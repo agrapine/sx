@@ -59,7 +59,12 @@ PSA crypto, which the stock file wires correctly — don't hand-roll). 12 option
 disabled vs stock: `MBEDTLS_FS_IO`, `MBEDTLS_NET_C`, the `MBEDTLS_SSL_PROTO_DTLS`
 family (+ DTLS anti-replay / hello-verify / client-port-reuse / connection-id),
 `MBEDTLS_SELF_TEST`, `MBEDTLS_TIMING_C`, `MBEDTLS_PSA_ITS_FILE_C`,
-`MBEDTLS_PSA_CRYPTO_STORAGE_C`, `MBEDTLS_DEBUG_C`.
+`MBEDTLS_PSA_CRYPTO_STORAGE_C`, `MBEDTLS_DEBUG_C`. 2 options enabled vs stock:
+`MBEDTLS_THREADING_C` and `MBEDTLS_THREADING_PTHREAD`. TLS 1.3 handshakes use
+PSA's process-global key store and RNG, and every connection minted from a
+config draws from its one DRBG, so mbedTLS needs its mutexes whenever more than
+one thread does TLS. `PTHREAD` initializes PSA's global mutexes statically, and
+every target std/http builds for has pthreads.
 
 `MBEDTLS_SSL_CLI_C` is **enabled**: the client `.c` sources are already in
 the `@import c` `@source` list, so this only ACTIVATES them — a server-only
@@ -81,6 +86,7 @@ external openssl, corpus/sandbox-friendly).
 ## Updating
 
 Re-clone the tag, copy `library/*.{c,h}` → `c/library/`, `include/{mbedtls,psa}`
-→ `c/include/`, re-apply the 13-option config trim onto the new stock
-`mbedtls_config.h` (keep it at `c/include/mbedtls/mbedtls_config.h`), keep the two
+→ `c/include/`, re-apply the config trim (the 15 options marked `/* sx: … */`:
+the 14 above and `MBEDTLS_SSL_CLI_C`) onto the new stock `mbedtls_config.h` (keep
+it at `c/include/mbedtls/mbedtls_config.h`), keep the two
 anchor headers, refresh the `@source` list in `mbedtls.sx`.

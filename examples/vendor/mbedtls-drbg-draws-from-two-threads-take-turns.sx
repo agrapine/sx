@@ -1,0 +1,66 @@
+// Two threads drawing from one CTR_DRBG take turns: while the first draw's
+// reseed holds the generator in its entropy callback, the second draw waits.
+// The hold ends when the second draw completes or 500 ms pass.
+@import "modules/std.sx";
+@import "modules/std/atomic.sx";
+@import "vendors/mbedtls/mbedtls.sx";
+
+Shared :: struct {
+    drbg: mbedtls.CtrDrbg = .{};
+    // 1 once seeding is done; the next entropy call takes it to 2 and holds.
+    armed: atomic.Atomic(i64) = .{ value = 0 };
+    holding: atomic.Atomic(i64) = .{ value = 0 };
+    secondDone: atomic.Atomic(i64) = .{ value = 0 };
+    overlapped: bool = false;
+}
+
+entropy :: (data: *void, output: [*]u8, len: usize) -> i32 abi(.c) {
+    sh : *Shared = data.(*Shared);
+    i : usize = 0;
+    while i < len {
+        output[i] = i.(u8);
+        i += 1;
+    }
+    if sh.armed.load(.acquire) != 1 { return 0; }
+    sh.armed.store(2, .release);
+    sh.holding.store(1, .release);
+    deadline := time.monoMs() + 500;
+    while sh.secondDone.load(.acquire) == 0 and time.monoMs() < deadline {
+        c.usleep(1000);
+    }
+    sh.overlapped = sh.secondDone.load(.acquire) == 1;
+    return 0;
+}
+
+firstEntry :: (arg: *void) -> *void abi(.c) {
+    sh : *Shared = arg.(*Shared);
+    out : [16]u8 = ---;
+    _ := mbedtls.mbedtls_ctr_drbg_random(*sh.drbg, *out[0], 16);
+    return null;
+}
+
+secondEntry :: (arg: *void) -> *void abi(.c) {
+    sh : *Shared = arg.(*Shared);
+    while sh.holding.load(.acquire) == 0 { c.usleep(1000); }
+    out : [16]u8 = ---;
+    _ := mbedtls.mbedtls_ctr_drbg_random(*sh.drbg, *out[0], 16);
+    sh.secondDone.store(1, .release);
+    return null;
+}
+
+main :: () -> i32 {
+    sh : Shared = .{};
+    mbedtls.mbedtls_ctr_drbg_init(*sh.drbg);
+    if mbedtls.mbedtls_ctr_drbg_seed(*sh.drbg, entropy, *sh, null, 0) != 0 { return 1; }
+    mbedtls.mbedtls_ctr_drbg_set_prediction_resistance(*sh.drbg, mbedtls.MBEDTLS_CTR_DRBG_PR_ON);
+    sh.armed.store(1, .release);
+    a, ae := thread.Thread.spawn(firstEntry, *sh);
+    if ae { return 1; }
+    b, be := thread.Thread.spawn(secondEntry, *sh);
+    if be { return 1; }
+    a.join();
+    b.join();
+    mbedtls.mbedtls_ctr_drbg_free(*sh.drbg);
+    if sh.overlapped { print("draws overlapped\n"); } else { print("draws took turns\n"); }
+    0
+}
