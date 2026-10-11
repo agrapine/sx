@@ -121,6 +121,14 @@ process :: scope {
         inheritEnv: bool = true;
         // The child leads a new process group whose id is its pid, for Child.killGroup.
         newGroup: bool = false;
+        // Applied after stdin, stdout and stderr; spawn leaves each parent descriptor open.
+        fds:    []ChildFd = .[];
+    }
+
+    // The caller's descriptor parent becomes the spawned process's descriptor child, open across exec.
+    ChildFd :: struct {
+        parent: i32;
+        child:  i32;
     }
 
     // Ends with a null pointer; glibc's and musl's clearenv set environ itself to null.
@@ -224,6 +232,9 @@ process :: scope {
         // child ends map to standard slots; parent ends belong to the returned Child.
         child  : [3]i32 = .[-1, -1, -1];
         parent : [3]i32 = .[-1, -1, -1];
+        // Copies of the opts.fds parent descriptors at floor or above; the first nPassed are open.
+        passed := mem.alloc(context.allocator, i32, opts.fds.len);
+        nPassed := 0;
         handedOff := false;
         defer {
             s := 0;
@@ -232,6 +243,8 @@ process :: scope {
                 if !handedOff and parent[s] >= 0 { c.close(parent[s]); }
                 s += 1;
             }
+            for p in passed[0 .. nPassed] { c.close(p); }
+            mem.free(context.allocator, passed);
             freeArgv(vec, argv.len);
             if dir := cwdZ { mem.free(context.allocator, dir); }
             if p := envp { freeArgv(p.ptr, p.len); }
@@ -267,20 +280,28 @@ process :: scope {
             slot += 1;
         }
 
-        // Lift pipe ends above 0/1/2 so dup2 cannot overwrite another source or retain CLOEXEC.
+        // The child's descriptors before its dup2s, report included, sit at floor or above, past
+        // every target, so no dup2 overwrites one or leaves its target close-on-exec.
+        floor : i32 = 3;
+        for m in opts.fds { if m.child >= floor { floor = m.child + 1; } }
         slot = 0;
         while slot < 3 {
-            if child[slot] >= 0 and !liftAboveStdio(*child[slot]) { raise .Pipe; }
+            if child[slot] >= 0 and !liftTo(*child[slot], floor) { raise .Pipe; }
             slot += 1;
         }
+        while nPassed < opts.fds.len {
+            fd := c.fcntl(opts.fds[nPassed].parent, F_DUPFD_CLOEXEC, floor);
+            if fd < 0 { raise .Pipe; }
+            passed[nPassed] = fd;
+            nPassed += 1;
+        }
 
-        // The child writes a ChildFailure to report, lifted clear of the dup2 targets;
-        // a successful exec closes it instead.
+        // The child writes a ChildFailure to report; a successful exec closes it instead.
         reportPipe : [2]c.Fd = ---;
         if c.pipe(*reportPipe) != 0 { raise .Pipe; }
         defer c.close(reportPipe[0]);
         report : i32 = reportPipe[1];
-        if !setCloexec(reportPipe[0]) or !setCloexec(report) or !liftAboveStdio(*report) {
+        if !setCloexec(reportPipe[0]) or !setCloexec(report) or !liftTo(*report, floor) {
             c.close(report);
             raise .Pipe;
         }
@@ -293,6 +314,8 @@ process :: scope {
             if child[0] >= 0 { c.dup2(child[0], 0); }
             if child[1] >= 0 { c.dup2(child[1], 1); }
             if child[2] >= 0 { c.dup2(child[2], 2); }
+            k := 0;
+            while k < opts.fds.len { c.dup2(passed[k], opts.fds[k].child); k += 1; }
             if dir := cwdZ {
                 if c.chdir(dir) != 0 { failChild(report, .cwd); }
             }
@@ -330,10 +353,10 @@ process :: scope {
         return c.fcntl(fd, F_SETFD, FD_CLOEXEC) >= 0;
     }
 
-    // Moves a descriptor in 0..2 to the lowest free one above 2, close-on-exec.
-    liftAboveStdio :: (fd: *i32) -> bool {
-        if fd.* > 2 { return true; }
-        lifted := c.fcntl(fd.*, F_DUPFD_CLOEXEC, 3);
+    // Moves a descriptor below floor to the lowest free one at floor or above, close-on-exec.
+    liftTo :: (fd: *i32, floor: i32) -> bool {
+        if fd.* >= floor { return true; }
+        lifted := c.fcntl(fd.*, F_DUPFD_CLOEXEC, floor);
         if lifted < 0 { return false; }
         c.close(fd.*);
         fd.* = lifted;
