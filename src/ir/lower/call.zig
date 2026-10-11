@@ -1243,18 +1243,50 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             return self.lowerComptimeCall(sf.decl, c, written_order);
     }
 
+    // A static type head that is ambiguous or not visible is terminal: report it
+    // before the arguments, which have no parameter types to lower against.
+    const static_head: Lowering.StaticStructHead = switch (c.callee.data) {
+        .field_access => |fa| if (qualified_author == null and qualified_call_verdict == .type_prefix)
+            self.staticStructHead(fa.object)
+        else
+            .none,
+        else => .none,
+    };
+    switch (static_head) {
+        .ambiguous => {
+            const fa = c.callee.data.field_access;
+            if (self.diagnostics) |d| {
+                if (fa.object.data == .field_access and fa.object.data.field_access.object.data == .identifier) {
+                    const alias = fa.object.data.field_access.object.data.identifier.name;
+                    d.addFmt(.err, fa.object.span, "namespace '{s}' is ambiguous: aliases from multiple flat-imported modules point at different targets; declare the alias locally", .{alias});
+                } else {
+                    const head = self.qualifiedTypeName(fa.object) orelse "<type>";
+                    d.addFmt(.err, fa.object.span, "type '{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{head});
+                }
+            }
+            return Ref.none;
+        },
+        .not_visible => {
+            const fa = c.callee.data.field_access;
+            if (self.diagnostics) |d| {
+                const head = self.qualifiedTypeName(fa.object) orelse "<type>";
+                d.addFmt(.err, fa.object.span, "type '{s}' is not visible; @import the module that declares it", .{head});
+            }
+            return Ref.none;
+        },
+        .resolved, .none => {},
+    }
+
     // Selected static plain-struct pack/comptime methods must dispatch before
     // ordinary argument lowering: both specialized lowerers consume and lower
     // the AST arguments themselves. Reaching the later namespace/static arm
     // after the loop below would evaluate every argument twice. The same rule
     // applies to the target-typed `.method(...)` shorthand.
     const early_static_method: ?Lowering.PlainStructMethod = switch (c.callee.data) {
-        .field_access => |fa| if (qualified_author == null and qualified_call_verdict == .type_prefix) blk: {
-            break :blk switch (self.staticStructHead(fa.object)) {
-                .resolved => |owner_ty| self.plainStructMethod(owner_ty, fa.field),
-                .ambiguous, .not_visible, .none => null,
-            };
-        } else null,
+        .field_access => |fa| switch (static_head) {
+            .resolved => |owner_ty| self.plainStructMethod(owner_ty, fa.field),
+            .ambiguous, .not_visible, .none => null,
+        },
         .enum_literal => |el| if (self.target_type) |tgt| self.plainStructMethod(tgt, el.name) else null,
         else => null,
     };
@@ -1809,7 +1841,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 // `StructName.method` entry. This precedes
                 // namespace-name stripping so `a.Thing.init()` retains a's
                 // TypeId and body provenance end to end.
-                switch (self.staticStructHead(fa.object)) {
+                switch (static_head) {
                     .resolved => |owner_ty| {
                         if (self.plainStructMethod(owner_ty, fa.field)) |method| {
                             const fd = method.fd;
@@ -1841,26 +1873,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         if (self.hasPlainStructAuthor(owner_ty))
                             return self.emitError(fa.field, c.callee.span);
                     },
-                    .ambiguous => {
-                        if (self.diagnostics) |d| {
-                            if (fa.object.data == .field_access and fa.object.data.field_access.object.data == .identifier) {
-                                const alias = fa.object.data.field_access.object.data.identifier.name;
-                                d.addFmt(.err, fa.object.span, "namespace '{s}' is ambiguous: aliases from multiple flat-imported modules point at different targets; declare the alias locally", .{alias});
-                            } else {
-                                const head = self.qualifiedTypeName(fa.object) orelse "<type>";
-                                d.addFmt(.err, fa.object.span, "type '{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{head});
-                            }
-                        }
-                        return Ref.none;
-                    },
-                    .not_visible => {
-                        if (self.diagnostics) |d| {
-                            const head = self.qualifiedTypeName(fa.object) orelse "<type>";
-                            d.addFmt(.err, fa.object.span, "type '{s}' is not visible; @import the module that declares it", .{head});
-                        }
-                        return Ref.none;
-                    },
-                    .none => {},
+                    .ambiguous, .not_visible, .none => {},
                 }
 
                 // Namespace call: module.func(args) — don't prepend object
