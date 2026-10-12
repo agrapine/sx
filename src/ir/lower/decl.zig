@@ -1286,7 +1286,7 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             else => {},
         }
     }
-    refreshNumericConstTypes(self, decls);
+    refreshExpressionConstTypes(self, decls);
     var fields_registered = true;
     while (fields_registered) {
         fields_registered = false;
@@ -1397,7 +1397,7 @@ fn constantIndexAuthor(self: *Lowering, name: []const u8, sel: SelectedConst, pa
     return constantIndexOperand(self, sel.info.value, &frame);
 }
 
-fn refreshNumericConstTypes(self: *Lowering, decls: []const *const Node) void {
+fn refreshExpressionConstTypes(self: *Lowering, decls: []const *const Node) void {
     var changed = true;
     while (changed) {
         changed = false;
@@ -1416,7 +1416,7 @@ fn refreshNumericConstTypes(self: *Lowering, decls: []const *const Node) void {
             };
             if (!self.isIntEx(sel.info.ty) and !isFloat(sel.info.ty)) continue;
             const ty = self.inferExprType(cd.value);
-            if ((!self.isIntEx(ty) and !isFloat(ty)) or ty == sel.info.ty) continue;
+            if (ty == .unresolved or ty == sel.info.ty) continue;
             var info = sel.info;
             info.ty = ty;
             self.putModuleConst(self.declId(.{ .const_decl = cd }, decl.source_file), cd.name, info);
