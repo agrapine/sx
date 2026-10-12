@@ -4404,7 +4404,8 @@ Restrictions:
 
 ### Bitwise Operators
 
-All bitwise operators work on integer types. `>>` is arithmetic (sign-extending) for signed types and logical (zero-filling) for unsigned types.
+All bitwise operators work on integer types, and `&`, `|` and `^` also on two
+`bool` operands. `>>` is arithmetic (sign-extending) for signed types and logical (zero-filling) for unsigned types.
 
 A shift happens in the LEFT operand's own width — there is no promotion to a
 wider type — so the amount must be less than that width. A constant amount that

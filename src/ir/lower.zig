@@ -3754,17 +3754,22 @@ pub const Lowering = struct {
     }
 
     /// Operands valid for bitwise/shift ops (`& | ^ << >>`): integers
-    /// (incl. custom widths), enums (flags are int-backed), bool, and SIMD
-    /// vectors. NOT floats, strings, pointers, or aggregates. `.unresolved`
-    /// passes (see `isOrderingOperand`).
+    /// (incl. custom widths), enums (flags are int-backed), and SIMD
+    /// vectors. NOT bool, floats, strings, pointers, or aggregates.
+    /// `.unresolved` passes (see `isOrderingOperand`).
     pub fn isBitwiseOperand(self: *Lowering, ty: TypeId) bool {
         if (ty == .unresolved) return true;
-        if (self.isIntEx(ty) or ty == .bool) return true;
+        if (self.isIntEx(ty)) return true;
         if (ty.isBuiltin()) return false;
         return switch (self.module.types.get(ty)) {
             .@"enum", .vector => true,
             else => false,
         };
+    }
+
+    /// A bool meets only a bool: it converts to and from numbers only explicitly.
+    fn isBoolOperand(ty: TypeId) bool {
+        return ty == .bool or ty == .unresolved;
     }
 
     /// Human-readable description of a typed module-const initializer, used in
@@ -3808,17 +3813,30 @@ pub const Lowering = struct {
     /// or feeds mismatched LLVM types to `icmp` (ordering → verifier failure).
     /// True when the pairing was diagnosed.
     pub fn diagOperandTypes(self: *Lowering, op: ast.BinaryOp.Op, lhs_ty: TypeId, rhs_ty: TypeId, span: ast.Span) bool {
-        const ok = switch (op) {
-            .add, .sub, .mul, .div, .mod => self.isArithOperand(lhs_ty) and self.isArithOperand(rhs_ty),
-            .lt, .lte, .gt, .gte => self.isOrderingOperand(lhs_ty) and self.isOrderingOperand(rhs_ty),
-            .bit_and, .bit_or, .bit_xor, .shl, .shr => self.isBitwiseOperand(lhs_ty) and self.isBitwiseOperand(rhs_ty),
-            else => true,
+        if (self.operandsFit(op, lhs_ty, rhs_ty)) return false;
+        const d = self.diagnostics orelse return true;
+        const beside_bool: ?TypeId = if (lhs_ty == .bool) rhs_ty else if (rhs_ty == .bool) lhs_ty else null;
+        if (beside_bool) |ty| if (self.coercionResolver().isNumericScalar(ty) and self.operandsFit(op, ty, ty)) {
+            d.addFmt(.err, span, "cannot apply '{s}' to operands of type '{s}' and '{s}'; use an explicit cast (`.({s})`)", .{
+                binOpSymbol(op), self.formatTypeName(lhs_ty), self.formatTypeName(rhs_ty), self.formatTypeName(ty),
+            });
+            return true;
         };
-        if (ok) return false;
-        if (self.diagnostics) |d| d.addFmt(.err, span, "cannot apply '{s}' to operands of type '{s}' and '{s}'", .{
+        d.addFmt(.err, span, "cannot apply '{s}' to operands of type '{s}' and '{s}'", .{
             binOpSymbol(op), self.formatTypeName(lhs_ty), self.formatTypeName(rhs_ty),
         });
         return true;
+    }
+
+    fn operandsFit(self: *Lowering, op: ast.BinaryOp.Op, lhs_ty: TypeId, rhs_ty: TypeId) bool {
+        return switch (op) {
+            .add, .sub, .mul, .div, .mod => self.isArithOperand(lhs_ty) and self.isArithOperand(rhs_ty),
+            .lt, .lte, .gt, .gte => self.isOrderingOperand(lhs_ty) and self.isOrderingOperand(rhs_ty),
+            .bit_and, .bit_or, .bit_xor => (self.isBitwiseOperand(lhs_ty) and self.isBitwiseOperand(rhs_ty)) or
+                (isBoolOperand(lhs_ty) and isBoolOperand(rhs_ty)),
+            .shl, .shr => self.isBitwiseOperand(lhs_ty) and self.isBitwiseOperand(rhs_ty),
+            else => true,
+        };
     }
 
     pub fn binOpSymbol(op: ast.BinaryOp.Op) []const u8 {
