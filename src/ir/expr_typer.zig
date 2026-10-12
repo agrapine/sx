@@ -328,7 +328,7 @@ pub const ExprTyper = struct {
                     if (!self.l.identifierBindsVisibleValue(root)) {
                         switch (self.l.qualifiedMemberVerdict(path)) {
                             .selected => |sel| {
-                                const synth = Node{ .span = node.span, .data = .{ .identifier = .{ .name = sel.member } } };
+                                const synth = Node{ .span = node.span, .data = .{ .identifier = .{ .name = node.data.field_access.field } } };
                                 const saved_src = self.l.lexicalContext();
                                 self.l.setAuthorContext(sel.author.id);
                                 defer self.l.restoreLexicalContext(saved_src);
