@@ -281,7 +281,7 @@ Box :: struct { private secret: i64 = 0; }
 
 Visibility does not chain. Two flat imports of the same name are ambiguous; an own declaration wins. `private` is file-local on a top-level identifier or a struct field.
 
-`@import "modules/std.sx"` is the prelude (`print`, `List`, `Context`, …) plus `mem`, `fs`, `process`, `socket`, `json`, `cli`, `hash`, `xml`, `log`, `test`.
+`@import "modules/std.sx"` is the prelude (`print`, `List`, `Context`, …) plus `mem`, `fs`, `process`, `term`, `socket`, `json`, `cli`, `hash`, `xml`, `log`, `test`.
 
 ### Implicit Context
 
