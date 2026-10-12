@@ -5,6 +5,7 @@ process :: scope {
     @import "modules/std/writer.sx";
     @import "modules/std/c.sx";
     @import "modules/std/posix.sx";
+    @import "modules/std/term.sx";
     @import "modules/std/trace.sx";
 
     popen  :: (cmd: [*:0]u8, mode: [*:0]u8) -> *void extern c.libc;
@@ -102,7 +103,8 @@ process :: scope {
 
     // Cwd and Exec: the child cannot enter opts.cwd or exec argv[0]. spawn has reaped
     // it, and posix.errno() reads the errno of its failed chdir or execvp.
-    SpawnErr :: error { EmptyArgv; Pipe; Fork; Cwd; Exec }
+    // Terminal: the pseudo-terminal for opts.terminal cannot be opened.
+    SpawnErr :: error { EmptyArgv; Pipe; Fork; Terminal; Cwd; Exec }
 
     // NoGroup: the child was spawned without newGroup or has been reaped.
     // Signal: kill failed, and posix.errno() reads why.
@@ -121,6 +123,10 @@ process :: scope {
         inheritEnv: bool = true;
         // The child leads a new process group whose id is its pid, for Child.killGroup.
         newGroup: bool = false;
+        // The child leads a new session, and so a new process group, whose controlling terminal
+        // is a new pseudo-terminal of this size. Its slave is each of the child's descriptors
+        // 0-2 that stdin, stdout and stderr leave .inherit; Child.terminal is its master.
+        terminal: ?term.Winsize = null;
         // Applied after stdin, stdout and stderr; spawn leaves each parent descriptor open.
         fds:    []ChildFd = .[];
     }
@@ -147,8 +153,9 @@ process :: scope {
         stdin:  i32 = -1;
         stdout: i32 = -1;
         stderr: i32 = -1;
+        terminal: i32 = -1;
         status: ?i32 = null;
-        // Spawned with SpawnOpts.newGroup.
+        // Spawned with SpawnOpts.newGroup or SpawnOpts.terminal.
         leadsGroup: bool = false;
 
         stdinWrite :: (self: *Child, line: []u8) -> isize {
@@ -160,6 +167,14 @@ process :: scope {
         stderrRead :: (self: *Child, buf: []u8) -> isize {
             return c.read(self.stderr, buf.ptr, buf.len);
         }
+        // Writes reach the child as typed input, which the terminal echoes by default.
+        terminalWrite :: (self: *Child, bytes: []u8) -> isize {
+            return c.write(self.terminal, bytes.ptr, bytes.len);
+        }
+        // Once no process holds the slave open, a read returns 0 on Darwin and fails with EIO on Linux.
+        terminalRead :: (self: *Child, buf: []u8) -> isize {
+            return c.read(self.terminal, buf.ptr, buf.len);
+        }
 
         stdinClose :: (self: *Child) {
             if self.stdin >= 0 { c.close(self.stdin); self.stdin = -1; }
@@ -169,6 +184,9 @@ process :: scope {
         }
         stderrClose :: (self: *Child) {
             if self.stderr >= 0 { c.close(self.stderr); self.stderr = -1; }
+        }
+        terminalClose :: (self: *Child) {
+            if self.terminal >= 0 { c.close(self.terminal); self.terminal = -1; }
         }
 
         // kill(-1, sig) broadcasts; kill(0, sig) targets the process group.
@@ -232,6 +250,8 @@ process :: scope {
         // child ends map to standard slots; parent ends belong to the returned Child.
         child  : [3]i32 = .[-1, -1, -1];
         parent : [3]i32 = .[-1, -1, -1];
+        master : i32 = -1;
+        slave  : i32 = -1;
         // Copies of the opts.fds parent descriptors at floor or above; the first nPassed are open.
         passed := mem.alloc(context.allocator, i32, opts.fds.len);
         nPassed := 0;
@@ -243,6 +263,8 @@ process :: scope {
                 if !handedOff and parent[s] >= 0 { c.close(parent[s]); }
                 s += 1;
             }
+            if slave >= 0 { c.close(slave); }
+            if !handedOff and master >= 0 { c.close(master); }
             for p in passed[0 .. nPassed] { c.close(p); }
             mem.free(context.allocator, passed);
             freeArgv(vec, argv.len);
@@ -280,6 +302,14 @@ process :: scope {
             slot += 1;
         }
 
+        if size := opts.terminal {
+            master = term.posix_openpt(O_RDWR | term.O_NOCTTY);
+            if master < 0 or !setCloexec(master) or term.grantpt(master) != 0 or term.unlockpt(master) != 0 { raise .Terminal; }
+            if name := term.ptsname(master) { slave = c.open(name, O_RDWR | term.O_NOCTTY); }
+            if slave < 0 or !setCloexec(slave) { raise .Terminal; }
+            if c.ioctl(master, term.TIOCSWINSZ, *size) != 0 { raise .Terminal; }
+        }
+
         // The child's descriptors before its dup2s, report included, sit at floor or above, past
         // every target, so no dup2 overwrites one or leaves its target close-on-exec.
         floor : i32 = 3;
@@ -289,6 +319,7 @@ process :: scope {
             if child[slot] >= 0 and !liftTo(*child[slot], floor) { raise .Pipe; }
             slot += 1;
         }
+        if slave >= 0 and !liftTo(*slave, floor) { raise .Pipe; }
         while nPassed < opts.fds.len {
             fd := c.fcntl(opts.fds[nPassed].parent, F_DUPFD_CLOEXEC, floor);
             if fd < 0 { raise .Pipe; }
@@ -309,8 +340,18 @@ process :: scope {
         pid := c.fork();
         // Only async-signal-safe calls: allocator locks may belong to threads absent in the child.
         if pid == 0 {
-            // A fork child is not a session leader, so setpgid cannot fail.
-            if opts.newGroup { c.setpgid(0, 0); }
+            // A fork child leads neither a session nor a group, so setsid and setpgid cannot fail;
+            // the new session has no controlling terminal and the new slave is no session's, so
+            // TIOCSCTTY cannot fail.
+            if slave >= 0 {
+                c.setsid();
+                c.ioctl(slave, term.TIOCSCTTY, null);
+                c.dup2(slave, 0);
+                c.dup2(slave, 1);
+                c.dup2(slave, 2);
+            } else if opts.newGroup {
+                c.setpgid(0, 0);
+            }
             if child[0] >= 0 { c.dup2(child[0], 0); }
             if child[1] >= 0 { c.dup2(child[1], 1); }
             if child[2] >= 0 { c.dup2(child[2], 2); }
@@ -341,7 +382,7 @@ process :: scope {
         }
 
         handedOff = true;
-        return Child{ pid = pid, stdin = parent[0], stdout = parent[1], stderr = parent[2], leadsGroup = opts.newGroup };
+        return Child{ pid = pid, stdin = parent[0], stdout = parent[1], stderr = parent[2], terminal = master, leadsGroup = opts.newGroup or master >= 0 };
     }
 
     // SIGPIPE disposition is process-wide.
