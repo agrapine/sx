@@ -1424,7 +1424,8 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                 .selected => |sel| {
                     const synth = self.alloc.create(Node) catch null;
                     if (synth) |n| {
-                        n.* = .{ .span = span, .data = .{ .identifier = .{ .name = sel.member } } };
+                        // The name outlives `full_path`, so it is the AST's own slice.
+                        n.* = .{ .span = span, .data = .{ .identifier = .{ .name = fa.field } } };
                         const saved_src = self.lexicalContext();
                         self.setAuthorContext(sel.author.id);
                         defer self.restoreLexicalContext(saved_src);
@@ -1490,7 +1491,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
 
                     const synth = self.alloc.create(Node) catch null;
                     if (synth) |n| {
-                        n.* = .{ .span = fa.object.span, .data = .{ .identifier = .{ .name = sel.member } } };
+                        n.* = .{ .span = fa.object.span, .data = .{ .identifier = .{ .name = fa.object.data.field_access.field } } };
                         const stripped = ast.FieldAccess{ .object = n, .field = fa.field, .is_optional = fa.is_optional };
                         const saved_member_src = self.lexicalContext();
                         self.setAuthorContext(sel.author.id);
