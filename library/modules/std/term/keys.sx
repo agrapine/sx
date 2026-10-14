@@ -1,0 +1,223 @@
+// Keys decoded from the bytes a terminal in raw mode sends.
+@import "modules/std/core.sx";
+@import "modules/std/c.sx";
+@import "modules/std/list.sx";
+@import "modules/std/encoding.sx";
+
+Key :: enum {
+    // A printable character, by its code point.
+    char: u32;
+    // The text of a bracketed paste, whole: a newline in it is text, not Enter.
+    paste: string;
+    enter;
+    tab;
+    backTab;
+    backspace;
+    delete;
+    escape;
+    left;
+    right;
+    up;
+    down;
+    home;
+    end;
+    pageUp;
+    pageDown;
+    // A control key by its lowercase letter: ctrl-c is .ctrl{'c'}. Enter, Tab
+    // and Backspace are keys of their own.
+    ctrl: u8;
+}
+
+private PASTE_END :: "\x1b[201~";
+
+// Turns the bytes fed to it into keys. Bytes that name no key, such as an
+// unknown escape sequence, are dropped.
+KeyDecoder :: struct {
+    pending: List(u8);
+    // The first byte of pending not yet decoded.
+    head: i64 = 0;
+    paste: List(u8);
+    pasting: bool = false;
+    alloc: Allocator;
+
+    init :: () -> KeyDecoder {
+        .{ pending = .{}, paste = .{}, alloc = context.allocator }
+    }
+
+    deinit :: (self: *KeyDecoder) {
+        self.pending.deinit(self.alloc);
+        self.paste.deinit(self.alloc);
+    }
+
+    feed :: (self: *KeyDecoder, bytes: []u8) {
+        if self.head > 0 {
+            rest := self.pending.items.len - self.head;
+            if rest > 0 { c.memmove(self.pending.items.ptr, *self.pending.items.ptr[self.head], rest); }
+            self.pending.items.len = rest;
+            self.head = 0;
+        }
+        for b in bytes { self.pending.append(b, self.alloc); }
+    }
+
+    // Whether fed bytes wait for the rest of a key.
+    waiting :: (self: *KeyDecoder) -> bool {
+        self.head < self.pending.items.len
+    }
+
+    // The next whole key, or null when the bytes fed so far end inside one.
+    // settled says no more bytes are coming soon: a lone Escape byte is then
+    // the Escape key, and a sequence cut short is dropped. A paste's text is a
+    // view that the next call to feed or next ends.
+    next :: (self: *KeyDecoder, settled: bool) -> ?Key {
+        while self.head < self.pending.items.len {
+            bytes := self.pending.items[self.head ..];
+            if self.pasting {
+                if at := find(bytes, PASTE_END) {
+                    for b in bytes[0 .. at] { self.paste.append(b, self.alloc); }
+                    self.head += at + PASTE_END.len;
+                    self.pasting = false;
+                    return Key.paste{ self.paste.items };
+                }
+                // The tail may begin the end marker.
+                keep := if bytes.len < PASTE_END.len - 1 then bytes.len else PASTE_END.len - 1;
+                for b in bytes[0 .. bytes.len - keep] { self.paste.append(b, self.alloc); }
+                self.head += bytes.len - keep;
+                return null;
+            }
+            b := bytes[0];
+            if b == 0x1b {
+                if bytes.len == 1 {
+                    if !settled { return null; }
+                    self.head += 1;
+                    return .escape;
+                }
+                if bytes[1] == '[' {
+                    if seq := csi(bytes) {
+                        self.head += seq.len;
+                        if seq.final == '~' and seq.param == 200 {
+                            self.pasting = true;
+                            self.paste.items.len = 0;
+                            continue;
+                        }
+                        if k := csiKey(seq) { return k; }
+                        continue;
+                    }
+                    if !settled { return null; }
+                    self.head += 1;
+                    return .escape;
+                }
+                if bytes[1] == 'O' {
+                    if bytes.len < 3 {
+                        if !settled { return null; }
+                        self.head += 1;
+                        return .escape;
+                    }
+                    self.head += 3;
+                    if k := ss3Key(bytes[2]) { return k; }
+                    continue;
+                }
+                self.head += 1;
+                return .escape;
+            }
+            if b < 0x20 or b == 0x7f {
+                self.head += 1;
+                if k := controlKey(b) { return k; }
+                continue;
+            }
+            if b < 0x80 {
+                self.head += 1;
+                return Key.char{ b };
+            }
+            if n := encoding.utf8SeqLen(b) {
+                if bytes.len < n {
+                    if !settled { return null; }
+                } else if cp := encoding.decodeUtf8(bytes[0 .. n]) {
+                    self.head += n;
+                    if cp < 0xa0 { continue; }
+                    return Key.char{ cp.(u32) };
+                }
+            }
+            self.head += 1;
+        }
+        null
+    }
+}
+
+// A control sequence: ESC [ parameters final.
+private Csi :: struct {
+    param: i64;
+    final: u8;
+    len: i64;
+}
+
+// The control sequence bytes open with, or null when they end before its final byte.
+private csi :: (bytes: []u8) -> ?Csi {
+    i := 2;
+    param := 0;
+    first := true;
+    while i < bytes.len {
+        b := bytes[i];
+        if 0x40 <= b <= 0x7e { return Csi{ param = param, final = b, len = i + 1 }; }
+        if b == ';' { first = false; }
+        if first and '0' <= b <= '9' { param = param * 10 + (b - '0'); }
+        i += 1;
+    }
+    null
+}
+
+private csiKey :: (seq: Csi) -> ?Key {
+    match seq.final {
+        case 'A': return .up;
+        case 'B': return .down;
+        case 'C': return .right;
+        case 'D': return .left;
+        case 'H': return .home;
+        case 'F': return .end;
+        case 'Z': return .backTab;
+        case '~': {
+            match seq.param {
+                case 1: return .home;
+                case 7: return .home;
+                case 3: return .delete;
+                case 4: return .end;
+                case 8: return .end;
+                case 5: return .pageUp;
+                case 6: return .pageDown;
+                else: return null;
+            }
+        }
+        else: return null;
+    }
+    null
+}
+
+private ss3Key :: (final: u8) -> ?Key {
+    match final {
+        case 'A': return .up;
+        case 'B': return .down;
+        case 'C': return .right;
+        case 'D': return .left;
+        case 'H': return .home;
+        case 'F': return .end;
+        else: return null;
+    }
+    null
+}
+
+private controlKey :: (b: u8) -> ?Key {
+    if b == '\r' or b == '\n' { return .enter; }
+    if b == '\t' { return .tab; }
+    if b == 0x08 or b == 0x7f { return .backspace; }
+    if 0x01 <= b <= 0x1a { return Key.ctrl{ b + 0x60 }; }
+    null
+}
+
+// Where needle first starts in hay.
+private find :: (hay: []u8, needle: string) -> ?i64 {
+    i := 0;
+    while i + needle.len <= hay.len {
+        if hay[i .. i + needle.len] == needle { return i; }
+        i += 1;
+    }
+    null
+}

@@ -1,0 +1,793 @@
+// Prompts a user answers with keys, drawn below the caret and folded to one
+// line once answered; plain lines read whole when the session has no
+// terminal.
+@import "modules/std/core.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/writer.sx";
+@import "modules/std/list.sx";
+@import "modules/std/c.sx";
+@import "modules/std/encoding.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/thread.sx";
+@import "modules/std/term.sx";
+@import "modules/std/tui/session.sx";
+
+// Back: Escape. Cancelled: ctrl-c. Signal: SIGHUP, SIGINT or SIGTERM arrived.
+// The prompt is erased before any of them, or a session error, is raised.
+PromptErr :: SessionErr | error { Back; Cancelled; Signal: i32 };
+
+// The left margin of every prompt line.
+INDENT :: "  ";
+
+// A caret position inside a region: its line from the region's first, and its column.
+Caret :: struct {
+    row: i64;
+    col: i64;
+}
+
+// Lines being composed for a region, in the session's styles.
+Lines :: struct {
+    color: bool;
+    text: StringBuilder;
+    count: i64 = 1;
+    // The columns taken on the line being composed.
+    col: i64 = 0;
+    caret: ?Caret = null;
+
+    init :: (s: *Session) -> Lines {
+        .{ color = s.color, text = StringBuilder.init() }
+    }
+
+    deinit :: (self: *Lines) {
+        mem.free(self.text.alloc, self.text.finish());
+    }
+
+    add :: (self: *Lines, style: term.Style, text: string) {
+        term.writeStyled(*self.text, style, text, self.color);
+        self.col += term.displayWidth(text);
+    }
+
+    // Adds text cut with "…" to the columns left before cols.
+    addFit :: (self: *Lines, style: term.Style, text: string, cols: i64) {
+        f := term.fit(text, cols - self.col);
+        self.add(style, f.head);
+        if f.cut { self.add(style, "…"); }
+    }
+
+    newline :: (self: *Lines) {
+        self.text.write("\n");
+        self.count += 1;
+        self.col = 0;
+    }
+
+    // The caret goes where the next text would.
+    placeCaret :: (self: *Lines) {
+        self.caret = Caret{ row = self.count - 1, col = self.col };
+    }
+
+    // text wrapped to cols, each line after indent.
+    paragraph :: (self: *Lines, style: term.Style, text: string, indent: string, cols: i64) {
+        wrapped := term.wrap(text, cols - term.displayWidth(indent));
+        defer mem.free(context.allocator, wrapped);
+        for line, i in wrapped, 0.. {
+            if i > 0 { self.newline(); }
+            self.add(term.PLAIN, indent);
+            self.add(style, line);
+        }
+    }
+}
+
+// Lines drawn from the caret's line down, redrawn in place.
+Region :: struct {
+    // The line the caret is on, from the region's first.
+    caretRow: i64 = 0;
+
+    // Shows lines in place of what the region showed, with the caret where
+    // lines placed it, or hidden.
+    draw :: (self: *Region, s: *Session, lines: *Lines) {
+        s.write(term.SYNC_BEGIN);
+        s.showCaret(false);
+        self.home(s);
+        s.write(term.CLEAR_DOWN);
+        s.write(lines.text.bytes);
+        self.caretRow = lines.count - 1;
+        if at := lines.caret {
+            term.caretUp(s, self.caretRow - at.row);
+            term.caretColumn(s, at.col);
+            self.caretRow = at.row;
+            s.showCaret(true);
+        }
+        s.write(term.SYNC_END);
+        s.flush();
+    }
+
+    // Erases the region, leaving the caret where it began.
+    clear :: (self: *Region, s: *Session) {
+        self.home(s);
+        s.write(term.CLEAR_DOWN);
+        s.showCaret(true);
+        s.flush();
+        self.* = .{};
+    }
+
+    // Shows lines for good, and starts the region again on the line below.
+    commit :: (self: *Region, s: *Session, lines: *Lines) {
+        lines.caret = null;
+        self.draw(s, lines);
+        s.write("\n");
+        s.showCaret(true);
+        s.flush();
+        self.* = .{};
+    }
+
+    // The terminal's text is lost: the region starts again at the caret.
+    forget :: (self: *Region) {
+        self.* = .{};
+    }
+
+    home :: (self: *Region, s: *Session) {
+        term.caretUp(s, self.caretRow);
+        s.write("\r");
+    }
+}
+
+// The usable columns of a region's lines: the window's, less one so a full
+// line never wraps.
+private regionCols :: (s: *Session) -> i64 {
+    cols := s.size.cols.(i64) - 1;
+    if cols < 8 then 8 else cols
+}
+
+// Raises the prompt error an event ends a prompt with.
+private eventEnds :: (ev: Event) -> !PromptErr {
+    match ev {
+        case .signal: |sig| { raise .Signal{ sig }; }
+        else: {}
+    }
+}
+
+// What a key does to a prompt.
+private Act :: enum {
+    none;
+    submit;
+    back;
+    cancel;
+}
+
+private keyAct :: (k: term.Key) -> Act {
+    match k {
+        case .enter: return .submit;
+        case .escape: return .back;
+        case .ctrl: |ch| { if ch == 'c' { return .cancel; } }
+        else: {}
+    }
+    .none
+}
+
+private nextEvent :: (s: *Session, region: *Region) -> (Event, !PromptErr) {
+    ev := s.next() catch |e| {
+        region.clear(s);
+        raise e;
+    };
+    eventEnds(ev) catch |e| {
+        region.clear(s);
+        raise e;
+    };
+    if ev == .resume { region.forget(); }
+    ev
+}
+
+// ── Text ────────────────────────────────────────────────────────────────
+
+// A line of text being edited, with a caret between two characters.
+Edit :: struct {
+    bytes: List(u8);
+    // The byte offset of the caret.
+    caret: i64 = 0;
+    alloc: Allocator;
+
+    init :: (text: string) -> Edit {
+        e := Edit{ bytes = .{}, alloc = context.allocator };
+        e.insert(text);
+        e
+    }
+
+    deinit :: (self: *Edit) {
+        self.bytes.deinit(self.alloc);
+    }
+
+    text :: (self: *Edit) -> string {
+        self.bytes.items
+    }
+
+    clear :: (self: *Edit) {
+        self.bytes.items.len = 0;
+        self.caret = 0;
+    }
+
+    // Inserts text at the caret, without its line ends.
+    insert :: (self: *Edit, text: string) {
+        for b in text {
+            if b == '\n' or b == '\r' { continue; }
+            self.bytes.insert(self.caret, b, self.alloc);
+            self.caret += 1;
+        }
+    }
+
+    insertChar :: (self: *Edit, cp: u32) {
+        buf : [4]u8 = ---;
+        if seq := encoding.encodeUtf8(cp, buf[0 ..]) { self.insert(seq); }
+    }
+
+    // The offset of the character before at.
+    before :: (self: *Edit, at: i64) -> i64 {
+        i := at - 1;
+        while i > 0 and (self.bytes.items[i] & 0xc0) == 0x80 { i -= 1; }
+        if i < 0 then 0 else i
+    }
+
+    // The offset of the character after at.
+    after :: (self: *Edit, at: i64) -> i64 {
+        if at >= self.bytes.items.len { return at; }
+        at + term.firstChar(self.bytes.items[at ..]).len
+    }
+
+    backspace :: (self: *Edit) {
+        if self.caret == 0 { return; }
+        from := self.before(self.caret);
+        self.cut(from, self.caret);
+        self.caret = from;
+    }
+
+    delete :: (self: *Edit) {
+        self.cut(self.caret, self.after(self.caret));
+    }
+
+    cut :: (self: *Edit, from: i64, to: i64) {
+        n := to - from;
+        if n <= 0 { return; }
+        i := from;
+        while i + n < self.bytes.items.len {
+            self.bytes.items[i] = self.bytes.items[i + n];
+            i += 1;
+        }
+        self.bytes.items.len -= n;
+    }
+
+    // Applies an editing key; false when k edits nothing.
+    key :: (self: *Edit, k: term.Key) -> bool {
+        match k {
+            case .char: |cp| { self.insertChar(cp); }
+            case .paste: |text| { self.insert(text); }
+            case .backspace: { self.backspace(); }
+            case .delete: { self.delete(); }
+            case .left: { self.caret = self.before(self.caret); }
+            case .right: { self.caret = self.after(self.caret); }
+            case .home: { self.caret = 0; }
+            case .end: { self.caret = self.bytes.items.len; }
+            case .ctrl: |ch| {
+                if ch == 'a' { self.caret = 0; return true; }
+                if ch == 'e' { self.caret = self.bytes.items.len; return true; }
+                if ch == 'u' { self.cut(0, self.caret); self.caret = 0; return true; }
+                return false;
+            }
+            else: return false;
+        }
+        true
+    }
+}
+
+private charCount :: (text: string) -> i64 {
+    n := 0;
+    i := 0;
+    while i < text.len {
+        i += term.firstChar(text[i ..]).len;
+        n += 1;
+    }
+    n
+}
+
+// A dot per character of text, from context.allocator.
+private dots :: (text: string) -> string {
+    dot :: "•";
+    out := mem.alloc(context.allocator, u8, dot.len * charCount(text));
+    i := 0;
+    while i < out.len {
+        c.memcpy(*out[i], dot.ptr, dot.len);
+        i += dot.len;
+    }
+    out
+}
+
+// A question answered with a line of text.
+Field :: struct {
+    label: string;
+    // Dim lines above the field saying what it asks and where the answer is found.
+    explain: string = "";
+    // Shown dim in the empty field until the first key.
+    example: string = "";
+    // The field's text at the start, to take or edit.
+    default: string = "";
+    // A dim line under the field naming its keys.
+    keys: string = "";
+    // A dot per character in place of the text; the answer is never shown.
+    hidden: bool = false;
+    // The columns the label takes, so the answers of several fields line up.
+    labelCols: i64 = 0;
+    // Runs on Enter with the answer while a spinner turns beside checking.
+    // True takes the answer, and what check wrote is shown in its place on the
+    // folded line; false refuses it, and what check wrote is shown under the
+    // emptied field.
+    check: ?Closure(string, Writer) -> bool = null;
+    checking: string = "";
+}
+
+// The columns a label takes, padded to at least least.
+private labelWidth :: (label: string, least: i64) -> i64 {
+    own := term.displayWidth(label);
+    if least > own then least else own
+}
+
+private labelOf :: (lines: *Lines, label: string, cols: i64, style: term.Style) {
+    lines.add(style, label);
+    pad := cols - term.displayWidth(label);
+    while pad > 0 { lines.add(term.PLAIN, " "); pad -= 1; }
+}
+
+// The line an answered prompt folds to: ✓, the label, and value.
+private fold :: (s: *Session, label: string, width: i64, value: string) -> Lines {
+    lines := Lines.init(s);
+    cols := regionCols(s);
+    lines.add(term.PLAIN, INDENT);
+    lines.add(term.GREEN, "✓ ");
+    labelOf(*lines, label, width, term.PLAIN);
+    if value.len > 0 {
+        lines.add(term.PLAIN, "  ");
+        lines.addFit(term.PLAIN, value, cols);
+    }
+    lines
+}
+
+// The state of a field being answered.
+private FieldState :: struct {
+    edit: Edit;
+    // A key was typed: the example is gone.
+    typed: bool = false;
+    // Refusal from check, under the field.
+    message: StringBuilder;
+    // check is running: the spinner's line takes the keys' place.
+    checking: bool = false;
+}
+
+private drawField :: (s: *Session, region: *Region, f: Field, st: *FieldState) {
+    lines := Lines.init(s);
+    defer lines.deinit();
+    cols := regionCols(s);
+    if f.explain.len > 0 {
+        lines.newline();
+        lines.paragraph(term.DIM, f.explain, INDENT, cols);
+        lines.newline();
+    }
+    lines.add(term.PLAIN, INDENT);
+    labelOf(*lines, f.label, labelWidth(f.label, f.labelCols), term.ACCENT);
+    lines.add(term.DIM, " › ");
+    text := st.edit.text();
+    if text.len == 0 and !st.typed and f.example.len > 0 {
+        if !st.checking { lines.placeCaret(); }
+        lines.addFit(term.DIM, f.example, cols);
+    } else {
+        shown := if f.hidden then dots(text) else text;
+        defer { if f.hidden { mem.free(context.allocator, shown); } }
+        shownCaret := if f.hidden then "•".len * charCount(text[0 .. st.edit.caret]) else st.edit.caret;
+        room := cols - lines.col - 1;
+        // The text scrolls left to keep the caret in view, behind "…".
+        start := 0;
+        if term.displayWidth(shown[0 .. shownCaret]) > room {
+            while start < shownCaret and term.displayWidth(shown[start .. shownCaret]) > room - 1 {
+                start += term.firstChar(shown[start ..]).len;
+            }
+            lines.add(term.DIM, "…");
+        }
+        caretCol := lines.col + term.displayWidth(shown[start .. shownCaret]);
+        lines.addFit(term.PLAIN, shown[start ..], cols);
+        if !st.checking { lines.caret = Caret{ row = lines.count - 1, col = caretCol }; }
+    }
+    if st.message.bytes.len > 0 and !st.checking {
+        lines.newline();
+        lines.add(term.PLAIN, INDENT);
+        lines.add(term.RED, "✗ ");
+        wrapped := term.wrap(st.message.bytes, cols - 4);
+        defer mem.free(context.allocator, wrapped);
+        for line, i in wrapped, 0.. {
+            if i > 0 {
+                lines.newline();
+                lines.add(term.PLAIN, "    ");
+            }
+            lines.add(term.RED, line);
+        }
+    }
+    if st.checking {
+        lines.newline();
+    } else if f.keys.len > 0 {
+        lines.newline();
+        lines.newline();
+        lines.add(term.PLAIN, INDENT);
+        lines.addFit(term.DIM, f.keys, cols);
+    }
+    region.draw(s, *lines);
+}
+
+// Asks f and returns the answer, from context.allocator.
+ask :: (s: *Session, f: Field) -> (string, !PromptErr) {
+    if !s.interactive { return try askLine(s, f); }
+    st := FieldState{ edit = Edit.init(f.default), message = StringBuilder.init() };
+    defer {
+        st.edit.deinit();
+        mem.free(st.message.alloc, st.message.finish());
+    }
+    region : Region = .{};
+    while true {
+        drawField(s, *region, f, *st);
+        ev := try nextEvent(s, *region);
+        k := keyOf(ev);
+        if k == null { continue; }
+        act := keyAct(k);
+        if act == .back { region.clear(s); raise .Back; }
+        if act == .cancel { region.clear(s); raise .Cancelled; }
+        if act == .submit {
+            answer := mem.clone(context.allocator, st.edit.text());
+            st.message.bytes.len = 0;
+            if chk := f.check {
+                st.checking = true;
+                drawField(s, *region, f, *st);
+                run := |w: Writer|_{ chk, answer } -> bool chk(answer, w);
+                ok := spinWhile(s, f.checking, *run, *st.message);
+                st.checking = false;
+                if !ok {
+                    mem.free(context.allocator, answer);
+                    st.edit.clear();
+                    continue;
+                }
+            }
+            value := if st.message.bytes.len > 0 then st.message.bytes else if f.hidden then "" else answer;
+            lines := fold(s, f.label, labelWidth(f.label, f.labelCols), value);
+            defer lines.deinit();
+            region.commit(s, *lines);
+            return answer;
+        }
+        if st.edit.key(k) {
+            st.typed = true;
+            st.message.bytes.len = 0;
+        }
+    }
+    raise .Closed;
+}
+
+private keyOf :: (ev: Event) -> ?term.Key {
+    match ev {
+        case .key: |k| { return k; }
+        else: {}
+    }
+    null
+}
+
+// ── Lines, without a terminal ───────────────────────────────────────────
+
+// The next line of input, unechoed when hidden; the prompt's line is ended
+// when there is none.
+private readAnswer :: (s: *Session, hidden: bool) -> (string, !PromptErr) {
+    read := if hidden then term.readLineHidden else term.readLine;
+    line := read(s.input) catch |e| {
+        s.write("\n");
+        s.flush();
+        if e == .Closed { raise .Closed; }
+        raise .Read;
+    };
+    line
+}
+
+private askLine :: (s: *Session, f: Field) -> (string, !PromptErr) {
+    if f.explain.len > 0 {
+        s.write("\n");
+        writeParagraph(s, f.explain);
+    }
+    message := StringBuilder.init();
+    defer mem.free(message.alloc, message.finish());
+    while true {
+        s.write(INDENT);
+        s.write(f.label);
+        pad := labelWidth(f.label, f.labelCols) - term.displayWidth(f.label);
+        while pad > 0 { s.write(" "); pad -= 1; }
+        s.write(" › ");
+        s.flush();
+        answer := try readAnswer(s, f.hidden);
+        if answer.len == 0 and f.default.len > 0 {
+            mem.free(context.allocator, answer);
+            answer = mem.clone(context.allocator, f.default);
+        }
+        if !f.hidden { s.write(answer); }
+        s.write("\n");
+        if chk := f.check {
+            message.bytes.len = 0;
+            ok := chk(answer, *message);
+            if !ok {
+                s.write(INDENT);
+                s.write("✗ ");
+                s.write(message.bytes);
+                s.write("\n");
+                mem.free(context.allocator, answer);
+                continue;
+            }
+            if message.bytes.len > 0 {
+                s.write(INDENT);
+                s.write("✓ ");
+                s.write(message.bytes);
+                s.write("\n");
+            }
+        }
+        s.flush();
+        return answer;
+    }
+    raise .Closed;
+}
+
+private writeParagraph :: (s: *Session, text: string) {
+    wrapped := term.wrap(text, regionCols(s) - INDENT.len);
+    defer mem.free(context.allocator, wrapped);
+    for line in wrapped {
+        s.write(INDENT);
+        s.write(line);
+        s.write("\n");
+    }
+}
+
+// ── Progress ────────────────────────────────────────────────────────────
+
+SPINNER :: .["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+SPINNER_MS :: 80;
+
+private Spinner :: struct {
+    fd: c.Fd;
+    text: string;
+    color: bool;
+    cols: i64;
+    stop: atomic.Atomic(i64);
+    alloc: Allocator;
+}
+
+// Turns the spinner on the caret's line until stop is set.
+private spin :: (arg: *void) -> *void abi(.c) {
+    sp : *Spinner = arg.(*Spinner);
+    push .{ allocator = sp.alloc } {
+        frame := 0;
+        while sp.stop.load(.acquire) == 0 {
+            w := FdWriter.init(sp.fd);
+            w.write("\r");
+            w.write(INDENT);
+            term.writeStyled(*w, term.ACCENT, SPINNER[frame % SPINNER.len], sp.color);
+            w.write(" ");
+            term.writeFit(*w, sp.text, sp.cols - 4);
+            w.write(term.CLEAR_LINE_END);
+            frame += 1;
+            waited := 0;
+            while waited < SPINNER_MS and sp.stop.load(.acquire) == 0 {
+                c.usleep(10000);
+                waited += 10;
+            }
+        }
+    }
+    return null;
+}
+
+// Runs work(out) with the spinner turning beside text on the caret's
+// line, which the caller has drawn last with the caret hidden. Keys typed
+// meanwhile wait.
+private spinWhile :: (s: *Session, text: string, work: Closure(Writer) -> bool, out: *StringBuilder) -> bool {
+    s.flush();
+    sp := Spinner{ fd = s.output, text = text, color = s.color, cols = regionCols(s), stop = atomic.Atomic(i64).init(0), alloc = context.allocator };
+    spinner, failed := thread.Thread.spawn(spin, *sp);
+    ok := work(out);
+    if !failed {
+        sp.stop.store(1, .release);
+        spinner.join();
+    }
+    ok
+}
+
+// Runs work with a spinner turning beside text on a line of its own, then
+// leaves ✓ or ✗ there with what work wrote, or with text when it wrote
+// nothing. True when work returned true. Keys typed meanwhile wait.
+progress :: (s: *Session, text: string, work: Closure(Writer) -> bool) -> bool {
+    out := StringBuilder.init();
+    defer mem.free(out.alloc, out.finish());
+    ok := false;
+    if s.interactive {
+        region : Region = .{};
+        lines := Lines.init(s);
+        defer lines.deinit();
+        region.draw(s, *lines);
+        ok = spinWhile(s, text, work, *out);
+        done := Lines.init(s);
+        defer done.deinit();
+        done.add(term.PLAIN, INDENT);
+        done.add(if ok then term.GREEN else term.RED, if ok then "✓ " else "✗ ");
+        done.addFit(if ok then term.PLAIN else term.RED, if out.bytes.len > 0 then out.bytes else text, regionCols(s));
+        region.commit(s, *done);
+    } else {
+        ok = work(*out);
+        s.write(INDENT);
+        s.write(if ok then "✓ " else "✗ ");
+        s.write(if out.bytes.len > 0 then out.bytes else text);
+        s.write("\n");
+        s.flush();
+    }
+    ok
+}
+
+// ── Menus ───────────────────────────────────────────────────────────────
+
+Row :: struct {
+    text: string;
+    // Dim, after the row's text.
+    note: string = "";
+    // Picking the row asks this field in place of the menu.
+    field: ?Field = null;
+}
+
+Menu :: struct {
+    // The menu's name, over its rows and on the line it folds to; with none
+    // the menu is erased once picked.
+    label: string = "";
+    explain: string = "";
+    keys: string = "";
+    rows: []Row;
+    // The row in focus at the start.
+    focus: i64 = 0;
+    labelCols: i64 = 0;
+}
+
+// The picked row, and the answer its field took, from context.allocator.
+Choice :: struct {
+    row: i64;
+    answer: ?string = null;
+}
+
+FOCUS :: term.Style{ fg = .blue, inverse = true };
+
+private drawMenu :: (s: *Session, region: *Region, m: Menu, focus: i64) {
+    lines := Lines.init(s);
+    defer lines.deinit();
+    cols := regionCols(s);
+    if m.explain.len > 0 {
+        lines.newline();
+        lines.paragraph(term.DIM, m.explain, INDENT, cols);
+        lines.newline();
+    }
+    if m.label.len > 0 {
+        lines.add(term.PLAIN, INDENT);
+        lines.addFit(term.ACCENT, m.label, cols);
+        lines.newline();
+    }
+    for row, i in m.rows, 0.. {
+        if i > 0 { lines.newline(); }
+        lines.add(term.PLAIN, INDENT);
+        if i == focus {
+            lines.add(FOCUS, "› ");
+            lines.addFit(FOCUS, row.text, cols);
+        } else {
+            lines.add(term.PLAIN, "  ");
+            lines.addFit(term.PLAIN, row.text, cols);
+        }
+        if row.note.len > 0 and lines.col + 3 < cols {
+            lines.add(term.PLAIN, "  ");
+            lines.addFit(term.DIM, row.note, cols);
+        }
+    }
+    if m.keys.len > 0 {
+        lines.newline();
+        lines.newline();
+        lines.add(term.PLAIN, INDENT);
+        lines.addFit(term.DIM, m.keys, cols);
+    }
+    region.draw(s, *lines);
+}
+
+// Shows m's rows, of which there is at least one, with one in focus, moved
+// with ↑ and ↓, and returns the row Enter picks. A row with a field asks it
+// in the menu's place; Escape there comes back to the menu.
+menu :: (s: *Session, m: Menu) -> (Choice, !PromptErr) {
+    if !s.interactive { return try menuLine(s, m); }
+    focus := if 0 <= m.focus < m.rows.len then m.focus else 0;
+    region : Region = .{};
+    while true {
+        drawMenu(s, *region, m, focus);
+        ev := try nextEvent(s, *region);
+        k := keyOf(ev);
+        if k == null { continue; }
+        act := keyAct(k);
+        if act == .back { region.clear(s); raise .Back; }
+        if act == .cancel { region.clear(s); raise .Cancelled; }
+        if k == .up and focus > 0 { focus -= 1; }
+        if k == .down and focus < m.rows.len - 1 { focus += 1; }
+        if k == .home or k == .pageUp { focus = 0; }
+        if k == .end or k == .pageDown { focus = m.rows.len - 1; }
+        if act == .submit {
+            row := m.rows[focus];
+            if f := row.field {
+                region.clear(s);
+                answer, e := ask(s, f);
+                if e {
+                    if e == .Back { continue; }
+                    raise e;
+                }
+                return Choice{ row = focus, answer = answer };
+            }
+            if m.label.len > 0 {
+                lines := fold(s, m.label, labelWidth(m.label, m.labelCols), row.text);
+                defer lines.deinit();
+                region.commit(s, *lines);
+            } else {
+                region.clear(s);
+            }
+            return Choice{ row = focus };
+        }
+    }
+    raise .Closed;
+}
+
+private menuLine :: (s: *Session, m: Menu) -> (Choice, !PromptErr) {
+    if m.explain.len > 0 {
+        s.write("\n");
+        writeParagraph(s, m.explain);
+    }
+    for row, i in m.rows, 1.. {
+        s.write(INDENT);
+        writeInt(s, i);
+        s.write("  ");
+        s.write(row.text);
+        if row.note.len > 0 {
+            s.write("  ");
+            s.write(row.note);
+        }
+        s.write("\n");
+    }
+    while true {
+        s.write(INDENT);
+        if m.label.len > 0 { s.write(m.label); s.write(" "); }
+        s.write("› ");
+        s.flush();
+        answer := try readAnswer(s, false);
+        defer mem.free(context.allocator, answer);
+        s.write(answer);
+        s.write("\n");
+        picked : ?i64 = null;
+        for row, i in m.rows, 0.. {
+            if answer == row.text { picked = i; }
+        }
+        if n := parseIndex(answer) {
+            if 1 <= n <= m.rows.len { picked = n - 1; }
+        }
+        if at := picked {
+            if f := m.rows[at].field {
+                return Choice{ row = at, answer = try askLine(s, f) };
+            }
+            s.flush();
+            return Choice{ row = at };
+        }
+        s.write(INDENT);
+        s.write("✗ a row's number, from 1 to ");
+        writeInt(s, m.rows.len);
+        s.write("\n");
+    }
+    raise .Closed;
+}
+
+private parseIndex :: (text: string) -> ?i64 {
+    if text.len == 0 or text.len > 9 { return null; }
+    n := 0;
+    for b in text {
+        if b < '0' or b > '9' { return null; }
+        n = n * 10 + (b - '0');
+    }
+    n
+}

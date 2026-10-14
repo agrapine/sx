@@ -1,0 +1,357 @@
+// The whole window: a frame drawn on a canvas of cells, shown by writing
+// only the cells that changed; and the bars, sections, boxes and panes a
+// full-screen view is laid out with.
+@import "modules/std/core.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/list.sx";
+@import "modules/std/c.sx";
+@import "modules/std/encoding.sx";
+@import "modules/std/term.sx";
+@import "modules/std/tui/session.sx";
+
+Cell :: struct {
+    cp: u32 = ' ';
+    // The right half of the wide character in the cell before.
+    half: bool = false;
+    style: term.Style = .{};
+}
+
+// Rows and columns of a canvas, the first being 0.
+Rect :: struct {
+    row: i64 = 0;
+    col: i64 = 0;
+    rows: i64 = 0;
+    cols: i64 = 0;
+
+    // The top n rows, taken off r.
+    takeTop :: (r: *Rect, n: i64) -> Rect {
+        k := clamp(n, 0, r.rows);
+        top := Rect{ row = r.row, col = r.col, rows = k, cols = r.cols };
+        r.row += k;
+        r.rows -= k;
+        top
+    }
+
+    // The bottom n rows, taken off r.
+    takeBottom :: (r: *Rect, n: i64) -> Rect {
+        k := clamp(n, 0, r.rows);
+        r.rows -= k;
+        Rect{ row = r.row + r.rows, col = r.col, rows = k, cols = r.cols }
+    }
+
+    // A rect of rows by cols in the middle of r, no larger than r.
+    center :: (r: Rect, rows: i64, cols: i64) -> Rect {
+        h := clamp(rows, 0, r.rows);
+        w := clamp(cols, 0, r.cols);
+        Rect{ row = r.row + (r.rows - h) / 2, col = r.col + (r.cols - w) / 2, rows = h, cols = w }
+    }
+}
+
+private clamp :: (v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo then lo else if v > hi then hi else v
+}
+
+private max :: (a: i64, b: i64) -> i64 {
+    if a > b then a else b
+}
+
+Canvas :: struct {
+    rows: i64;
+    cols: i64;
+    cells: []Cell;
+    alloc: Allocator;
+
+    init :: (rows: i64, cols: i64) -> Canvas {
+        cv := Canvas{ rows = rows, cols = cols, cells = mem.alloc(context.allocator, Cell, rows * cols), alloc = context.allocator };
+        cv.clear();
+        cv
+    }
+
+    deinit :: (self: *Canvas) {
+        mem.free(self.alloc, self.cells);
+    }
+
+    bounds :: (self: *Canvas) -> Rect {
+        Rect{ rows = self.rows, cols = self.cols }
+    }
+
+    clear :: (self: *Canvas) {
+        for *cell in self.cells { cell.* = .{}; }
+    }
+
+    // Blanks r in style.
+    fill :: (self: *Canvas, r: Rect, style: term.Style) {
+        row := max(r.row, 0);
+        while row < r.row + r.rows and row < self.rows {
+            col := max(r.col, 0);
+            while col < r.col + r.cols and col < self.cols {
+                self.cells[row * self.cols + col] = Cell{ style = style };
+                col += 1;
+            }
+            row += 1;
+        }
+    }
+
+    // Writes text from row and col in style, cut with "…" to the columns
+    // before limit, or before the canvas's edge. Returns the column after it.
+    put :: (self: *Canvas, row: i64, col: i64, text: string, style: term.Style, limit: ?i64 = null) -> i64 {
+        if row < 0 or row >= self.rows { return col; }
+        end := limit ?? self.cols;
+        if end > self.cols { end = self.cols; }
+        f := term.fit(text, end - col);
+        at := self.putRun(row, col, f.head, style);
+        if f.cut { at = self.putRun(row, at, "…", style); }
+        at
+    }
+
+    putRun :: (self: *Canvas, row: i64, col: i64, text: string, style: term.Style) -> i64 {
+        at := col;
+        i := 0;
+        while i < text.len {
+            ch := term.firstChar(text[i ..]);
+            i += ch.len;
+            w := term.charWidth(ch.cp);
+            if w == 0 { continue; }
+            if at >= 0 and at + w <= self.cols {
+                self.cells[row * self.cols + at] = Cell{ cp = ch.cp.(u32), style = style };
+                if w == 2 { self.cells[row * self.cols + at + 1] = Cell{ half = true, style = style }; }
+            }
+            at += w;
+        }
+        at
+    }
+
+    // A full-width bar on row in style: left from its start, right against its end.
+    bar :: (self: *Canvas, row: i64, left: string, right: string, style: term.Style) {
+        self.fill(Rect{ row = row, rows = 1, cols = self.cols }, style);
+        rightCols := term.displayWidth(right);
+        rightAt := max(self.cols - 1 - rightCols, 0);
+        self.put(row, 1, left, style, rightAt - 1);
+        if right.len > 0 { self.put(row, rightAt, right, style); }
+    }
+
+    // A section titled on r's first row, "─ title ───…", with the rows below
+    // it returned for its body.
+    section :: (self: *Canvas, r: Rect, title: string, style: term.Style = term.DIM) -> Rect {
+        body := r;
+        head := body.takeTop(1);
+        if head.rows == 0 { return body; }
+        at := self.put(head.row, head.col, "─ ", style, head.col + head.cols);
+        at = self.put(head.row, at, title, term.BOLD, head.col + head.cols);
+        at = self.put(head.row, at, " ", style, head.col + head.cols);
+        while at < head.col + head.cols { at = self.put(head.row, at, "─", style, head.col + head.cols); }
+        body
+    }
+
+    // A box drawn over r, its title in its top border and its inside blanked;
+    // the inside is returned.
+    box :: (self: *Canvas, r: Rect, title: string, style: term.Style = term.PLAIN) -> Rect {
+        if r.rows < 2 or r.cols < 2 { return Rect{ row = r.row, col = r.col }; }
+        self.fill(r, term.PLAIN);
+        last := r.row + r.rows - 1;
+        right := r.col + r.cols - 1;
+        self.put(r.row, r.col, "┌", style);
+        self.put(last, r.col, "└", style);
+        col := r.col + 1;
+        while col < right {
+            self.put(r.row, col, "─", style);
+            self.put(last, col, "─", style);
+            col += 1;
+        }
+        self.put(r.row, right, "┐", style);
+        self.put(last, right, "┘", style);
+        row := r.row + 1;
+        while row < last {
+            self.put(row, r.col, "│", style);
+            self.put(row, right, "│", style);
+            row += 1;
+        }
+        if title.len > 0 and r.cols > 4 {
+            at := self.put(r.row, r.col + 1, " ", style, right);
+            at = self.put(r.row, at, title, term.BOLD, right - 1);
+            self.put(r.row, at, " ", style, right);
+        }
+        Rect{ row = r.row + 1, col = r.col + 1, rows = r.rows - 2, cols = r.cols - 2 }
+    }
+}
+
+// The window as a canvas. A frame is drawn on the back canvas and shown by
+// writing the cells in which it differs from the frame before, inside
+// synchronized output.
+Screen :: struct {
+    front: Canvas;
+    back: Canvas;
+    // The next show writes every row: the terminal's text is unknown.
+    whole: bool = true;
+
+    // Takes the whole window: the alternate screen, with the caret hidden.
+    open :: (s: *Session) -> Screen {
+        s.enterFullScreen();
+        rows := s.size.rows.(i64);
+        cols := s.size.cols.(i64);
+        Screen{ front = Canvas.init(rows, cols), back = Canvas.init(rows, cols) }
+    }
+
+    // Gives the window back as it was.
+    close :: (self: *Screen, s: *Session) {
+        s.leaveFullScreen();
+        self.front.deinit();
+        self.back.deinit();
+    }
+
+    // The next show repaints every row.
+    invalidate :: (self: *Screen) {
+        self.whole = true;
+    }
+
+    // The canvas for the next frame, blank and the window's size.
+    frame :: (self: *Screen, s: *Session) -> *Canvas {
+        rows := s.size.rows.(i64);
+        cols := s.size.cols.(i64);
+        if rows != self.back.rows or cols != self.back.cols {
+            self.front.deinit();
+            self.back.deinit();
+            self.front = Canvas.init(rows, cols);
+            self.back = Canvas.init(rows, cols);
+            self.whole = true;
+        }
+        self.back.clear();
+        *self.back
+    }
+
+    show :: (self: *Screen, s: *Session) {
+        s.write(term.SYNC_BEGIN);
+        if self.whole {
+            s.write(term.RESET);
+            s.write(term.CLEAR_SCREEN);
+        }
+        cols := self.back.cols;
+        row := 0;
+        while row < self.back.rows {
+            now := self.back.cells[row * cols .. (row + 1) * cols];
+            was := self.front.cells[row * cols .. (row + 1) * cols];
+            first := 0;
+            last := cols;
+            if !self.whole {
+                while first < cols and now[first] == was[first] { first += 1; }
+                while last > first and now[last - 1] == was[last - 1] { last -= 1; }
+            }
+            if first < last {
+                if now[first].half and first > 0 { first -= 1; }
+                term.caretTo(s, row, first);
+                writeCells(s, now[first .. last], s.color);
+            }
+            row += 1;
+        }
+        s.write(term.SYNC_END);
+        s.flush();
+        c.memcpy(self.front.cells.ptr, self.back.cells.ptr, self.back.cells.len * @sizeOf(Cell));
+        self.whole = false;
+    }
+}
+
+private writeCells :: (w: Writer, cells: []Cell, color: bool) {
+    current := term.PLAIN;
+    for cell in cells {
+        if cell.half { continue; }
+        if color and cell.style != current {
+            term.writeStyle(w, cell.style);
+            current = cell.style;
+        }
+        buf : [4]u8 = ---;
+        if seq := encoding.encodeUtf8(cell.cp, buf[0 ..]) { w.write(seq); }
+    }
+    if current != term.PLAIN { w.write(term.RESET); }
+}
+
+// Lines kept as they come, shown in a rect: following the newest line, or
+// scrolled back with PgUp, PgDn, ↑ and ↓ until End follows again.
+Pane :: struct {
+    lines: List(string);
+    // Lines before it are evicted, and compacted away once they outnumber the
+    // kept ones.
+    first: i64 = 0;
+    // The first kept line shown while scrolled back; null follows the newest.
+    top: ?i64 = null;
+    // The rows the pane last showed.
+    page: i64 = 1;
+    // The most lines kept; the oldest go first.
+    limit: i64 = 10000;
+    alloc: Allocator;
+
+    init :: () -> Pane {
+        .{ lines = .{}, alloc = context.allocator }
+    }
+
+    deinit :: (self: *Pane) {
+        for line in self.kept() { mem.free(self.alloc, line); }
+        self.lines.deinit(self.alloc);
+    }
+
+    // The lines kept, oldest first.
+    kept :: (self: *Pane) -> []string {
+        self.lines.items[self.first ..]
+    }
+
+    // Keeps a copy of line.
+    push :: (self: *Pane, line: string) {
+        if self.kept().len >= self.limit and self.kept().len > 0 {
+            mem.free(self.alloc, self.lines.items[self.first]);
+            self.first += 1;
+            if t := self.top { self.top = max(t - 1, 0); }
+            n := self.kept().len;
+            if self.first >= n {
+                for i in 0 .. n { self.lines.items[i] = self.lines.items[self.first + i]; }
+                self.lines.items.len = n;
+                self.first = 0;
+            }
+        }
+        self.lines.append(mem.clone(self.alloc, line), self.alloc);
+    }
+
+    following :: (self: *Pane) -> bool {
+        self.top == null
+    }
+
+    // The first line shown when following.
+    bottomTop :: (self: *Pane) -> i64 {
+        max(self.kept().len - self.page, 0)
+    }
+
+    // Scrolls for k; false when k does not scroll a pane.
+    key :: (self: *Pane, k: term.Key) -> bool {
+        top := self.top ?? self.bottomTop();
+        match k {
+            case .pageUp: { top -= self.page; }
+            case .pageDown: { top += self.page; }
+            case .up: { top -= 1; }
+            case .down: { top += 1; }
+            case .end: {
+                self.top = null;
+                return true;
+            }
+            case .home: { top = 0; }
+            else: return false;
+        }
+        top = max(top, 0);
+        self.top = if top >= self.bottomTop() then null else top;
+        true
+    }
+
+    draw :: (self: *Pane, cv: *Canvas, r: Rect, style: term.Style = term.PLAIN) {
+        self.page = max(r.rows, 1);
+        lines := self.kept();
+        first := self.top ?? self.bottomTop();
+        row := 0;
+        while row < r.rows and first + row < lines.len {
+            cv.put(r.row + row, r.col, lines[first + row], style, r.col + r.cols);
+            row += 1;
+        }
+    }
+
+    // How many lines lie below the ones shown.
+    below :: (self: *Pane) -> i64 {
+        if t := self.top { return max(self.kept().len - t - self.page, 0); }
+        0
+    }
+}

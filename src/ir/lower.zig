@@ -4600,6 +4600,7 @@ pub const Lowering = struct {
     pub const lowerStructConstant = lower_expr.lowerStructConstant;
     pub const lowerStringLiteral = lower_expr.lowerStringLiteral;
     pub const stringLiteralBytes = lower_expr.stringLiteralBytes;
+    pub const typeNamedHere = lower_expr.typeNamedHere;
     pub const literalShape = lower_expr.literalShape;
     pub const literalType = lower_expr.literalType;
     pub const literalNodeType = lower_expr.literalNodeType;

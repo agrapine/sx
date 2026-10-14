@@ -234,7 +234,10 @@ The fraction and exponent contain no whitespace. `1e10` is a float, `1.5E-3`
 is `0.0015`, and `1e` is invalid. A dot without a following digit starts the
 ordinary member, cast or range syntax.
 
-String literals support escape sequences (`\n`, `\t`, `\r`, `\\`, `\"`, `\0`) and may span multiple lines directly:
+String literals support escape sequences (`\n`, `\t`, `\r`, `\\`, `\"`, `\0`,
+`\xNN` for the byte of one or two hex digits, and `\u{X}` for the UTF-8 bytes of
+a Unicode scalar, as in a char literal); a backslash before any other character
+is an error. String literals may span multiple lines directly:
 ```sx
 shaderSrc := "#version 330 core
 void main() {
