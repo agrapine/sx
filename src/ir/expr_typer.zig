@@ -312,7 +312,7 @@ pub const ExprTyper = struct {
                     const oname = fa.object.data.identifier.name;
                     const shadowed = if (self.l.scope) |s| s.lookup(oname) != null else false;
                     if (!shadowed and !self.l.program_index.contains(.global, oname)) {
-                        if (self.l.module.types.findByName(self.l.module.types.internString(oname))) |ty| {
+                        if (self.l.typeNamedHere(oname)) |ty| {
                             if (!ty.isBuiltin() and self.l.isPayloadlessVariant(ty, fa.field)) return ty;
                         }
                     }

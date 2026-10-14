@@ -1365,6 +1365,18 @@ fn comptimeStructRef(self: *Lowering, name: []const u8, fields: []const lower.Lo
     return self.builder.emit(.{ .struct_init = .{ .fields = refs } }, tid);
 }
 
+/// The type a bare name denotes in the current source's view, where its own
+/// and flat-imported authors win over a same-name type declared elsewhere.
+pub fn typeNamedHere(self: *Lowering, name: []const u8) ?TypeId {
+    if (self.current_source_file orelse self.main_file) |from| {
+        switch (self.selectNominalLeaf(name, self.environmentForSource(from).?, false)) {
+            .resolved => |ty| return ty,
+            else => {},
+        }
+    }
+    return self.module.types.findByName(self.module.types.internString(name));
+}
+
 pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.Span) Ref {
     // An `inline for` element capture as the receiver: re-enter with the
     // synthesized `<iterable>[<i>]` as the object, so every element rule below
@@ -1526,7 +1538,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
         const oname = fa.object.data.identifier.name;
         const shadowed = if (self.scope) |s| s.lookup(oname) != null else false;
         if (!shadowed and !self.program_index.contains(.global, oname)) {
-            if (self.module.types.findByName(self.module.types.internString(oname))) |ty| {
+            if (self.typeNamedHere(oname)) |ty| {
                 if (!ty.isBuiltin() and self.isElseMember(ty, fa.field)) {
                     self.refuseBareElseMember(ty, fa.field, span);
                     return self.builder.enumInit(0, Ref.none, ty);
