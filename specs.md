@@ -6417,6 +6417,8 @@ arity-switched cdecl trampoline).
 | `fs.exists(path) -> bool` | `access(F_OK)` |
 | `fs.basename(p) -> string` / `fs.dirname(p) -> string` | text-only path split |
 | `fs.realPath(path) -> ?string` | `realpath`: absolute, with `.`, `..` and symlinks resolved (null if it does not resolve) |
+| `fs.symlink(target, path) -> !fs.LinkErr` | `symlink`: a link at `path` holding `target` as given |
+| `fs.readLink(path) -> (string, !fs.LinkErr)` | `readlink`: the target a link holds, as stored |
 
 `fs.File` is a small value-typed handle wrapping a POSIX fd, with
 methods `isValid / close / read / write / seek`. Higher-level helpers
