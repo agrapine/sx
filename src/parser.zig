@@ -4116,7 +4116,7 @@ pub const Parser = struct {
                 // raw includes quotes
                 const raw = self.tokens.slice(self.tok);
                 const inner = raw[1 .. raw.len - 1];
-                unescape.checkString(inner) catch |err| return self.fail(unescape.stringEscapeReason(err));
+                unescape.checkString(inner) catch |err| return self.fail(unescape.escapeReason(err, .string));
                 self.advance();
                 return try self.createNode(start, .{ .string_literal = .{ .raw = inner } });
             },
