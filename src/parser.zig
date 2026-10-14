@@ -4115,8 +4115,10 @@ pub const Parser = struct {
             .string_literal => {
                 // raw includes quotes
                 const raw = self.tokens.slice(self.tok);
+                const inner = raw[1 .. raw.len - 1];
+                unescape.checkString(inner) catch |err| return self.fail(unescape.stringEscapeReason(err));
                 self.advance();
-                return try self.createNode(start, .{ .string_literal = .{ .raw = raw[1 .. raw.len - 1] } });
+                return try self.createNode(start, .{ .string_literal = .{ .raw = inner } });
             },
             .raw_string_literal => {
                 // @string heredoc — token span is content only, no stripping needed

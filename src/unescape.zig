@@ -1,29 +1,98 @@
 const std = @import("std");
 
+/// Errors raised for a malformed escape in a `"..."` string literal.
+pub const StringEscapeError = error{
+    BadEscape,
+    BadHexEscape,
+    BadUnicodeEscape,
+    CodePointOutOfRange,
+    SurrogateCodePoint,
+};
+
+/// One escape of a string literal: the bytes it denotes and the raw bytes it spans.
+const Escape = struct {
+    bytes: [4]u8,
+    len: usize,
+    consumed: usize,
+};
+
+/// Decode the escape `raw` opens with (`raw[0]` is the backslash). `\xNN` takes
+/// one or two hex digits and denotes that byte; `\u{X}` denotes the UTF-8
+/// encoding of a Unicode scalar.
+fn decodeStringEscape(raw: []const u8) StringEscapeError!Escape {
+    if (raw.len < 2) return error.BadEscape;
+    var e = Escape{ .bytes = undefined, .len = 1, .consumed = 2 };
+    switch (raw[1]) {
+        'n' => e.bytes[0] = '\n',
+        't' => e.bytes[0] = '\t',
+        'r' => e.bytes[0] = '\r',
+        '\\' => e.bytes[0] = '\\',
+        '"' => e.bytes[0] = '"',
+        '0' => e.bytes[0] = 0,
+        'x' => {
+            var n: usize = 0;
+            while (n < 2 and 2 + n < raw.len and std.ascii.isHex(raw[2 + n])) n += 1;
+            if (n == 0) return error.BadHexEscape;
+            e.bytes[0] = std.fmt.parseInt(u8, raw[2 .. 2 + n], 16) catch return error.BadHexEscape;
+            e.consumed = 2 + n;
+        },
+        'u' => {
+            if (raw.len < 4 or raw[2] != '{') return error.BadUnicodeEscape;
+            const end = std.mem.indexOfScalarPos(u8, raw, 3, '}') orelse return error.BadUnicodeEscape;
+            const digits = raw[3..end];
+            if (digits.len == 0 or digits.len > 6) return error.BadUnicodeEscape;
+            const v = std.fmt.parseInt(u21, digits, 16) catch return error.BadUnicodeEscape;
+            if (v > 0x10FFFF) return error.CodePointOutOfRange;
+            if (v >= 0xD800 and v <= 0xDFFF) return error.SurrogateCodePoint;
+            e.len = std.unicode.utf8Encode(v, &e.bytes) catch return error.BadUnicodeEscape;
+            e.consumed = end + 1;
+        },
+        else => return error.BadEscape,
+    }
+    return e;
+}
+
 /// Process escape sequences in a raw string literal.
 pub fn unescapeString(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     var result = try allocator.alloc(u8, raw.len);
     var i: usize = 0;
     var j: usize = 0;
     while (i < raw.len) {
-        if (raw[i] == '\\' and i + 1 < raw.len) {
-            i += 1;
-            result[j] = switch (raw[i]) {
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                '\\' => '\\',
-                '"' => '"',
-                '0' => 0,
-                else => raw[i],
-            };
+        if (raw[i] == '\\') {
+            const e = try decodeStringEscape(raw[i..]);
+            @memcpy(result[j .. j + e.len], e.bytes[0..e.len]);
+            j += e.len;
+            i += e.consumed;
         } else {
             result[j] = raw[i];
+            j += 1;
+            i += 1;
         }
-        j += 1;
-        i += 1;
     }
     return result[0..j];
+}
+
+/// Check every escape of a raw string literal.
+pub fn checkString(raw: []const u8) StringEscapeError!void {
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '\\') {
+            i += (try decodeStringEscape(raw[i..])).consumed;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// A short human-readable reason for a `StringEscapeError`.
+pub fn stringEscapeReason(err: StringEscapeError) []const u8 {
+    return switch (err) {
+        error.BadEscape => "unknown escape sequence in string literal",
+        error.BadHexEscape => "malformed \\xNN escape (expect 1-2 hex digits)",
+        error.BadUnicodeEscape => "malformed \\u{...} escape (expect 1-6 hex digits in braces)",
+        error.CodePointOutOfRange => "unicode code point out of range (max U+10FFFF)",
+        error.SurrogateCodePoint => "unicode surrogate code points (U+D800..U+DFFF) are not allowed",
+    };
 }
 
 /// Errors raised by `decodeCharLiteral` for a malformed `'...'` literal.
