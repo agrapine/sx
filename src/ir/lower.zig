@@ -872,6 +872,14 @@ pub const Lowering = struct {
     /// then adds exactly what the taken groups contributed since.
     scanned_decls: std.AutoHashMap(*const Node, void),
     incremental_scan: bool = false,
+    /// Namespace lists scanned, settled by the module front, and reserved by
+    /// the layout and error-set passes that run ahead of each scan.
+    scanned_namespaces: ast.DeclLists,
+    settled_namespaces: ast.DeclLists,
+    layout_reserved_namespaces: ast.DeclLists,
+    error_set_reserved_namespaces: ast.DeclLists,
+    /// Namespace nodes whose runtime classes are registered.
+    runtime_class_namespaces: std.AutoHashMap(*const ast.NamespaceDecl, void),
     /// Set when a Context STRUCTURAL error was diagnosed (field-name collision,
     /// missing default, unresolvable field type). Such an error poisons
     /// every downstream `context.field` access — `lowerRoot` halts after
@@ -1608,6 +1616,11 @@ pub const Lowering = struct {
             .protocol_info_by_type = std.AutoHashMap(TypeId, program_index_mod.ProtocolDeclInfo).init(module.alloc),
             .protocol_ast_by_type = std.AutoHashMap(TypeId, *const ast.ProtocolDecl).init(module.alloc),
             .scanned_decls = std.AutoHashMap(*const ast.Node, void).init(module.alloc),
+            .scanned_namespaces = .init(module.alloc),
+            .settled_namespaces = .init(module.alloc),
+            .layout_reserved_namespaces = .init(module.alloc),
+            .error_set_reserved_namespaces = .init(module.alloc),
+            .runtime_class_namespaces = std.AutoHashMap(*const ast.NamespaceDecl, void).init(module.alloc),
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
             .body_local_structs = std.AutoHashMap(*const ast.StructDecl, void).init(module.alloc),

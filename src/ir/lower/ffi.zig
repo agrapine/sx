@@ -1195,7 +1195,9 @@ pub fn getJniEnvTlFids(self: *Lowering) struct { get: FuncId, set: FuncId } {
 /// scan/lower already handles bare-name registration; this only adds the
 /// qualified-name entry, so cross-class refs in method signatures
 /// (`*View` → bare lookup) still work.
-pub fn registerNamespacedRuntimeClasses(self: *Lowering, ns: ast.NamespaceDecl) void {
+pub fn registerNamespacedRuntimeClasses(self: *Lowering, ns: *const ast.NamespaceDecl) void {
+    const gop = self.runtime_class_namespaces.getOrPut(ns) catch @panic("out of memory");
+    if (gop.found_existing) return;
     for (ns.decls) |inner| {
         if (inner.data == .runtime_class_decl) {
             const fcd = &inner.data.runtime_class_decl;
@@ -1203,7 +1205,7 @@ pub fn registerNamespacedRuntimeClasses(self: *Lowering, ns: ast.NamespaceDecl) 
             upsertRuntimeClass(self, qualified, fcd);
         } else if (inner.data == .namespace_decl) {
             // Nested namespaces — qualify with both prefixes.
-            self.registerNamespacedRuntimeClasses(inner.data.namespace_decl);
+            self.registerNamespacedRuntimeClasses(&inner.data.namespace_decl);
         }
     }
 }

@@ -331,59 +331,95 @@ pub fn processCImport(
 
 // ── extern ref validation ───────────────────────────────────────────
 
-/// Registers each `@library` constant under its bare name and under every
-/// dotted suffix of its enclosing scope path (`libc`, `c.libc`, `s.c.libc`).
-fn collectExternRefTargets(arena: std.mem.Allocator, valid: *std.StringHashMap(void), path: *std.ArrayList([]const u8), decls: []const *Node) !void {
-    for (decls) |d| {
-        switch (d.data) {
-            .library_decl => |ld| {
-                try valid.put(ld.name, {});
-                for (0..path.items.len) |from| {
-                    const prefix = try std.mem.join(arena, ".", path.items[from..]);
-                    try valid.put(try std.fmt.allocPrint(arena, "{s}.{s}", .{ prefix, ld.name }), {});
-                }
-            },
-            .scope_decl => |scope| {
-                try path.append(arena, scope.name);
-                defer _ = path.pop();
-                try collectExternRefTargets(arena, valid, path, scope.decls);
-            },
-            .namespace_decl => |ns| {
-                // A NAMED `@import c` unit lowers to a namespace wrapping
-                // its c_import_decl — the namespace name is the unit ref.
-                for (ns.decls) |nd| {
-                    if (nd.data == .c_import_decl) {
-                        try valid.put(ns.name, {});
-                        break;
-                    }
-                }
-                try path.append(arena, ns.name);
-                defer _ = path.pop();
-                try collectExternRefTargets(arena, valid, path, ns.decls);
-            },
+/// Every declaration list reachable from the root, each once.
+const ReachableLists = struct {
+    seen: ast.DeclLists,
+    lists: std.ArrayList([]const *Node) = .empty,
+
+    fn collect(self: *ReachableLists, arena: std.mem.Allocator, decls: []const *Node) !void {
+        if (!self.seen.enter(decls)) return;
+        try self.lists.append(arena, decls);
+        for (decls) |d| switch (d.data) {
+            .namespace_decl => |ns| try self.collect(arena, ns.decls),
+            .scope_decl => |scope| try self.collect(arena, scope.decls),
             else => {},
-        }
+        };
     }
+};
+
+/// The name and members of a scope or namespace declaration.
+fn container(d: *const Node) ?struct { name: []const u8, decls: []const *Node } {
+    return switch (d.data) {
+        .namespace_decl => |ns| .{ .name = ns.name, .decls = ns.decls },
+        .scope_decl => |scope| .{ .name = scope.name, .decls = scope.decls },
+        else => null,
+    };
 }
 
-fn checkExternRefs(valid: *const std.StringHashMap(void), decls: []const *Node, diags: *@import("errors.zig").DiagnosticList) void {
-    for (decls) |d| {
-        switch (d.data) {
-            .fn_decl => |fd| {
-                // A library reference rides on the `extern LIB` keyword
-                // (extern_lib); it must name a declared @library / @import c unit.
-                if (fd.extern_export != .extern_) continue;
-                const ref = fd.extern_lib orelse continue;
-                if (!valid.contains(ref)) {
-                    diags.addFmtInFile(.err, d.source_file, d.span, "extern library '{s}' is not declared; expected a @library constant or a named '@import c' unit", .{ref});
-                }
+/// Whether `ref` names an extern target: a `@library` constant by its bare
+/// name or by any dotted suffix of its enclosing scope path (`libc`,
+/// `c.libc`, `s.c.libc`), or a NAMED `@import c` unit, which lowers to a
+/// namespace wrapping its c_import_decl.
+fn namesExternTarget(lists: []const []const *Node, ref: []const u8) bool {
+    const dot = std.mem.indexOfScalar(u8, ref, '.') orelse {
+        for (lists) |list| for (list) |d| switch (d.data) {
+            .library_decl => |ld| if (std.mem.eql(u8, ld.name, ref)) return true,
+            .namespace_decl => |ns| if (std.mem.eql(u8, ns.name, ref)) {
+                for (ns.decls) |nd| if (nd.data == .c_import_decl) return true;
             },
-            .namespace_decl => |ns| checkExternRefs(valid, ns.decls, diags),
-            .scope_decl => |scope| checkExternRefs(valid, scope.decls, diags),
             else => {},
+        };
+        return false;
+    };
+    for (lists) |list| for (list) |d| {
+        const outer = container(d) orelse continue;
+        if (std.mem.eql(u8, outer.name, ref[0..dot]) and pathNamesLibrary(outer.decls, ref[dot + 1 ..])) return true;
+    };
+    return false;
+}
+
+fn pathNamesLibrary(decls: []const *Node, path: []const u8) bool {
+    const dot = std.mem.indexOfScalar(u8, path, '.') orelse {
+        for (decls) |d| if (d.data == .library_decl and std.mem.eql(u8, d.data.library_decl.name, path)) return true;
+        return false;
+    };
+    for (decls) |d| {
+        const inner = container(d) orelse continue;
+        if (std.mem.eql(u8, inner.name, path[0..dot]) and pathNamesLibrary(inner.decls, path[dot + 1 ..])) return true;
+    }
+    return false;
+}
+
+const ExternRefCheck = struct {
+    lists: []const []const *Node,
+    verdicts: std.StringHashMap(bool),
+    walked: ast.DeclLists,
+    checked: std.AutoHashMap(*const Node, void),
+    diags: *@import("errors.zig").DiagnosticList,
+
+    fn check(self: *ExternRefCheck, decls: []const *Node) !void {
+        if (!self.walked.enter(decls)) return;
+        for (decls) |d| {
+            switch (d.data) {
+                .fn_decl => |fd| {
+                    // A library reference rides on the `extern LIB` keyword
+                    // (extern_lib); it must name a declared @library / @import c unit.
+                    if (fd.extern_export != .extern_) continue;
+                    const ref = fd.extern_lib orelse continue;
+                    if ((try self.checked.getOrPut(d)).found_existing) continue;
+                    const verdict = try self.verdicts.getOrPut(ref);
+                    if (!verdict.found_existing) verdict.value_ptr.* = namesExternTarget(self.lists, ref);
+                    if (!verdict.value_ptr.*) {
+                        self.diags.addFmtInFile(.err, d.source_file, d.span, "extern library '{s}' is not declared; expected a @library constant or a named '@import c' unit", .{ref});
+                    }
+                },
+                .namespace_decl => |ns| try self.check(ns.decls),
+                .scope_decl => |scope| try self.check(scope.decls),
+                else => {},
+            }
         }
     }
-}
+};
 
 /// Validate every `extern <ref>` in the merged program: the ref must
 /// name a `@library` constant or a NAMED `@import c` unit. Refs are
@@ -396,10 +432,16 @@ pub fn validateExternRefs(allocator: std.mem.Allocator, root: *const Node, diags
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var valid = std.StringHashMap(void).init(arena);
-    var path = std.ArrayList([]const u8).empty;
-    try collectExternRefTargets(arena, &valid, &path, root.data.root.decls);
-    checkExternRefs(&valid, root.data.root.decls, diags);
+    var reachable = ReachableLists{ .seen = .init(arena) };
+    try reachable.collect(arena, root.data.root.decls);
+    var check = ExternRefCheck{
+        .lists = reachable.lists.items,
+        .verdicts = .init(arena),
+        .walked = .init(arena),
+        .checked = .init(arena),
+        .diags = diags,
+    };
+    try check.check(root.data.root.decls);
 }
 
 /// A cached entry must at least LOOK like an object file (Mach-O,

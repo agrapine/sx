@@ -994,6 +994,12 @@ pub const ProtocolResolver = struct {
     /// the end of `lowerRoot`; walks exactly where registration walked
     /// (top-level decls, plus namespace decls in full-program hosts).
     pub fn diagnoseUnregisteredImpls(self: ProtocolResolver, authored: []const *const Node) void {
+        var namespaces = ast.DeclLists.init(self.l.alloc);
+        defer namespaces.deinit();
+        self.diagnoseUnregisteredImplsIn(authored, &namespaces);
+    }
+
+    fn diagnoseUnregisteredImplsIn(self: ProtocolResolver, authored: []const *const Node, namespaces: *ast.DeclLists) void {
         const saved_context = self.l.lexicalContext();
         defer self.l.restoreLexicalContext(saved_context);
         const decls = ast.scopeDeclarations(self.l.alloc, authored) catch @panic("out of memory");
@@ -1018,7 +1024,7 @@ pub const ProtocolResolver = struct {
                         diags.addFmt(.err, decl.span, "impl '{s}' cannot register: target type '{s}' does not resolve in this module", .{ ib.protocol_name, ib.target_type });
                     }
                 },
-                .namespace_decl => |ns| if (self.l.main_file != null) self.diagnoseUnregisteredImpls(ns.decls),
+                .namespace_decl => |ns| if (self.l.main_file != null and namespaces.enter(ns.decls)) self.diagnoseUnregisteredImplsIn(ns.decls, namespaces),
                 else => {},
             }
         }

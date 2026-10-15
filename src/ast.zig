@@ -1038,6 +1038,27 @@ pub const NamespaceDecl = struct {
     is_raw: bool = false,
 };
 
+/// Declaration lists a walk has entered, by identity. Every namespace node
+/// importing one module shares that module's transitive list, so a walk over
+/// the import DAG that enters each list once stays linear in the program.
+pub const DeclLists = struct {
+    entered: std.AutoHashMap(struct { ptr: usize, len: usize }, void),
+
+    pub fn init(alloc: std.mem.Allocator) DeclLists {
+        return .{ .entered = .init(alloc) };
+    }
+
+    pub fn deinit(self: *DeclLists) void {
+        self.entered.deinit();
+    }
+
+    /// True the first time `list` is entered.
+    pub fn enter(self: *DeclLists, list: []const *Node) bool {
+        const gop = self.entered.getOrPut(.{ .ptr = @intFromPtr(list.ptr), .len = list.len }) catch @panic("out of memory");
+        return !gop.found_existing;
+    }
+};
+
 pub const LibraryDecl = struct {
     lib_name: []const u8,
     name: []const u8, // sx-side constant name

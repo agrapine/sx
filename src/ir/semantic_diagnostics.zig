@@ -50,6 +50,8 @@ pub const UnknownTypeChecker = struct {
     types: *TypeTable,
     index: *ProgramIndex,
     main_file: ?[]const u8,
+    /// Namespace lists the binding-name walk has entered.
+    binding_namespaces: *ast.DeclLists,
     /// Source that authors the declaration currently being checked. This is
     /// semantic lookup authority, kept separate from the diagnostic renderer's
     /// mutable current file so an already-visited facade cannot reclassify a
@@ -341,7 +343,7 @@ pub const UnknownTypeChecker = struct {
             // reserved-name binding is rejected too.
             .namespace_decl => |nd| {
                 self.checkDeclName(node, nd.name, nd.is_raw);
-                for (nd.decls) |d| self.checkBindingNames(d);
+                if (self.binding_namespaces.enter(nd.decls)) for (nd.decls) |d| self.checkBindingNames(d);
             },
             .const_decl => |cd| {
                 // A const BINDS `cd.name`. Reject a bare reserved spelling
