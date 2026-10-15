@@ -1196,7 +1196,7 @@ pub fn getJniEnvTlFids(self: *Lowering) struct { get: FuncId, set: FuncId } {
 /// qualified-name entry, so cross-class refs in method signatures
 /// (`*View` → bare lookup) still work.
 pub fn registerNamespacedRuntimeClasses(self: *Lowering, ns: *const ast.NamespaceDecl) void {
-    const gop = self.runtime_class_namespaces.getOrPut(.{ .ns = ns, .reporting = self.diagnostics != null }) catch @panic("out of memory");
+    const gop = self.runtime_class_namespaces.getOrPut(ns) catch @panic("out of memory");
     if (gop.found_existing) return;
     for (ns.decls) |inner| {
         if (inner.data == .runtime_class_decl) {

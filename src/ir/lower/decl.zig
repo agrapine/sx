@@ -3335,6 +3335,8 @@ pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResoluti
                 .name = self.module.types.internString(name),
                 .fields = &.{},
             } });
+            // An undecided expansion group can still declare it.
+            if (self.bareNamePending(name)) return .unresolved;
             if (self.diagnostics) |d|
                 d.addFmt(.err, span, "unknown type '{s}'", .{name});
             return .unresolved;
