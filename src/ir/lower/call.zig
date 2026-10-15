@@ -3192,17 +3192,22 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
 
     const elem_ty = self.resolveTypeArg(c.args[0]);
     // Atomic-eligible T = a SCALAR that LLVM can load/store atomically: integer,
-    // float, bool, pointer, enum (integer-backed), or vector. Aggregates
-    // (struct/array/slice/string/tuple/…) are rejected LOUDLY here — without the
-    // kind check a same-sized aggregate (`[8]u8`, an 8-byte struct) slips through
-    // and the user gets a raw LLVM verifier error instead of a clean diagnostic.
+    // float, bool, pointer, optional pointer (a null pointer word), enum
+    // (integer-backed), or vector. Aggregates (struct/array/slice/string/tuple/…)
+    // are rejected LOUDLY here — without the kind check a same-sized aggregate
+    // (`[8]u8`, an 8-byte struct) slips through and the user gets a raw LLVM
+    // verifier error instead of a clean diagnostic.
     const scalar_ok = switch (self.module.types.get(elem_ty)) {
         .signed, .unsigned, .f32, .f64, .bool, .pointer, .many_pointer, .@"enum", .vector => true,
+        .optional => |o| switch (self.module.types.get(o.child)) {
+            .pointer, .many_pointer => true,
+            else => false,
+        },
         else => false,
     };
     const size = self.typeSizeBytes(elem_ty);
     if (!scalar_ok or (size != 1 and size != 2 and size != 4 and size != 8 and size != 16)) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic ops require a scalar type (integer/float/bool/pointer/enum/vector) of size 1/2/4/8/16 bytes — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
+        if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic ops require a scalar type (integer/float/bool/pointer/optional pointer/enum/vector) of size 1/2/4/8/16 bytes — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
         return Ref.none;
     }
     // RMW (A.1) is restricted to INTEGER types: arithmetic/bitwise/min-max on
@@ -3296,7 +3301,11 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
     if (is_load) {
         return self.builder.emit(.{ .atomic_load = .{ .ptr = ptr, .ordering = ordering } }, elem_ty);
     }
-    const val = self.lowerExpr(c.args[2]);
+    const saved_target = self.target_type;
+    self.target_type = elem_ty;
+    defer self.target_type = saved_target;
+    const raw_val = self.lowerExpr(c.args[2]);
+    const val = self.coerceToType(raw_val, self.builder.getRefType(raw_val), elem_ty);
     if (rmw_kind) |kind| {
         // RMW returns the OLD value (result type = T).
         return self.builder.emit(.{ .atomic_rmw = .{ .ptr = ptr, .operand = val, .val_ty = elem_ty, .ordering = ordering, .kind = kind } }, elem_ty);
