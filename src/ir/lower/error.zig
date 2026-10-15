@@ -1407,12 +1407,8 @@ fn lowerTryBoundary(self: *Lowering, block: *const Node, span: ast.Span) Ref {
     const fail_bb = self.freshBlockWithParams("tryblk.fail", &.{chan});
     const saved_boundary = self.error_boundary;
     self.error_boundary = .{ .chan = chan, .fail_bb = fail_bb, .defer_base = self.defer_stack.items.len };
-    const saved_terminated = self.block_terminated;
     const body = self.lowerDemandedBody(block, .value);
     self.error_boundary = saved_boundary;
-    // Control resumes at the join whatever the block did, so a `raise` at its
-    // tail must not make the enclosing body's later statements look dead.
-    self.block_terminated = saved_terminated;
 
     const tail: ?Ref = switch (body) {
         .value => |v| v,

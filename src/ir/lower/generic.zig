@@ -68,7 +68,6 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     const saved_counter = self.builder.inst_counter;
     const saved_scope = self.scope;
     const saved_defer_base = self.func_defer_base;
-    const saved_block_terminated = self.block_terminated;
     const saved_target = self.target_type;
     // Pack-fn mono state is lexical to the pack-fn body. A generic
     // function called from inside a pack-fn mono (e.g.
@@ -91,7 +90,6 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
         self.pack_arg_types = saved_pat;
     }
     self.func_defer_base = self.defer_stack.items.len;
-    self.block_terminated = false;
 
     // Install this instance's substitution — AFTER the isolation above, whose
     // nulls are the caller's pack state and not this instance's.
@@ -254,7 +252,6 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     // Restore builder state
     self.scope = saved_scope;
     self.func_defer_base = saved_defer_base;
-    self.block_terminated = saved_block_terminated;
     self.target_type = saved_target;
     self.builder.func = saved_func;
     self.builder.current_block = saved_block;

@@ -1997,15 +1997,6 @@ fn lowerComptimeCallArgsMode(
     self.cast_operand = null;
     defer self.cast_operand = saved_cast_operand;
 
-    // `block_terminated` says the enclosing FUNCTION's control flow ended. The
-    // enclosing function here is the callee, and control resumes in the caller
-    // at the join — a `return` inside the inlined body must not make the
-    // caller's own trailing statements look dead. Genuine divergence still
-    // stops the caller: its block carries the terminator.
-    const saved_block_terminated = self.block_terminated;
-    self.block_terminated = false;
-    defer self.block_terminated = saved_block_terminated;
-
     // The callee's named-return slots are ITS body's to synthesize, and an
     // enclosing `-> (x: A, y: B)` caller's are not. They live in a scope of
     // their own so binding them cannot overwrite a caller local of the same
@@ -2320,14 +2311,12 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     const saved_ppc = self.pack_param_count;
     const saved_pat = self.pack_arg_types;
     const saved_cpn = self.comptime_param_nodes;
-    const saved_block_terminated = self.block_terminated;
     const saved_target_type = self.target_type;
     const saved_func_defer_base = self.func_defer_base;
     self.pack_arg_nodes = null;
     self.pack_param_count = null;
     self.pack_arg_types = null;
     self.comptime_param_nodes = null;
-    self.block_terminated = false;
     self.target_type = null;
     self.func_defer_base = self.defer_stack.items.len;
     // A wrapper nested inside an expansion-driving body drives expansion too:
@@ -2342,7 +2331,6 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
         self.pack_param_count = saved_ppc;
         self.pack_arg_types = saved_pat;
         self.comptime_param_nodes = saved_cpn;
-        self.block_terminated = saved_block_terminated;
         self.target_type = saved_target_type;
         self.func_defer_base = saved_func_defer_base;
     }

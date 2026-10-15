@@ -854,7 +854,6 @@ pub const Lowering = struct {
     // slot has none). A defaulted named-return slot is seeded with its default
     // and exempt from the must-set rule.
     named_return_defaults: ?[]const ?*const ast.Node = null,
-    block_terminated: bool = false, // set when constant-folded if emits a return/br into current block
     in_lambda_body: bool = false, // true while lowering a closure-literal body; sharpens the `raise`-not-failable diagnostic (tell the user to annotate `-> (T, !)`)
     defer_stack: std.ArrayList(*const ast.Node) = std.ArrayList(*const ast.Node).empty, // block-scoped `defer` bodies, in declaration order
     func_defer_base: usize = 0, // defer stack base for current function (lowerReturn drains to this)
@@ -975,7 +974,7 @@ pub const Lowering = struct {
     /// Active when lowering an inlined comptime-call body. `return X;`
     /// inside the body must NOT emit a `ret` into the caller's LLVM
     /// function — instead it stores X into `.slot` (typed `.ret_ty`)
-    /// and sets `block_terminated` so the inliner can load the slot
+    /// and branches to the join, where the inliner loads the slot
     /// once the body finishes. Without this, a body like
     /// `{ return 42; }` truncates the caller's basic block mid-flight
     /// and trips LLVM's "Terminator found in the middle of a basic
@@ -1198,9 +1197,7 @@ pub const Lowering = struct {
     /// same-name author. `enter` snapshots the in-progress builder / scope /
     /// flag / pack / jni state and installs a fresh set for the nested body;
     /// `restore` puts the caller's state back. Lowering a callee must be
-    /// transparent to the caller's own lowering — notably `block_terminated`,
-    /// which leaking back would mark the caller's trailing statements
-    /// dead-after-terminator.
+    /// transparent to the caller's own lowering.
     pub const FnBodyReentry = struct {
         l: *Lowering,
         func: ?FuncId,
@@ -1208,7 +1205,6 @@ pub const Lowering = struct {
         counter: u32,
         scope: ?*Scope,
         defer_base: usize,
-        block_terminated: bool,
         force_block_value: bool,
         context: LexicalContext,
         module_const_frame: ?*const ConstFoldFrame,
@@ -1241,7 +1237,6 @@ pub const Lowering = struct {
                 .counter = l.builder.inst_counter,
                 .scope = l.scope,
                 .defer_base = l.func_defer_base,
-                .block_terminated = l.block_terminated,
                 .force_block_value = l.force_block_value,
                 .context = l.lexicalContext(),
                 .module_const_frame = l.module_const_frame,
@@ -1292,7 +1287,6 @@ pub const Lowering = struct {
             l.inline_return_target = null;
             l.error_boundary = null;
             l.func_defer_base = l.defer_stack.items.len;
-            l.block_terminated = false;
             l.force_block_value = false;
             l.module_const_frame = null;
             l.range_cursor = null;
@@ -1321,7 +1315,6 @@ pub const Lowering = struct {
             l.cast_operand = g.cast_operand;
             l.scope = g.scope;
             l.func_defer_base = g.defer_base;
-            l.block_terminated = g.block_terminated;
             l.force_block_value = g.force_block_value;
             l.builder.func = g.func;
             l.builder.current_block = g.block;

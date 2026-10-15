@@ -1242,7 +1242,6 @@ pub fn monomorphizePackFn(
     const saved_counter = self.builder.inst_counter;
     const saved_scope = self.scope;
     const saved_defer_base = self.func_defer_base;
-    const saved_block_terminated = self.block_terminated;
     const saved_target = self.target_type;
     const saved_pan = self.pack_arg_nodes;
     const saved_ppc = self.pack_param_count;
@@ -1250,11 +1249,9 @@ pub fn monomorphizePackFn(
     const saved_pcon = self.pack_constraint;
     const saved_ctx_ref = self.current_ctx_ref;
     self.func_defer_base = self.defer_stack.items.len;
-    self.block_terminated = false;
     defer {
         self.scope = saved_scope;
         self.func_defer_base = saved_defer_base;
-        self.block_terminated = saved_block_terminated;
         self.target_type = saved_target;
         self.pack_arg_nodes = saved_pan;
         self.pack_param_count = saved_ppc;
