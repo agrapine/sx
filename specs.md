@@ -5163,9 +5163,9 @@ mem :: scope {
   a nominal and a bare function get a trampoline synthesized around it. All
   three refuse a `Closure`, which carries an env rather than being one.
 - A `Closure` argument is returned unchanged, so `mem.closure` composes.
-- An empty env is zero-sized. `make`/`create` of a 0-sized T return null;
-  `make` does not write a null dest; `allocBytes(0)` returns null and
-  allocates nothing; `deallocBytes(null)` is a no-op.
+- An empty env is zero-sized. `make`/`create` of a 0-sized T return null
+  without calling the allocator; `make` does not write a null dest;
+  `deallocBytes(null)` is a no-op.
   `p := mem.make(alloc, @envOf(f))` is null for a 0-sized env, so an erased empty
   lambda carries a null env word and funds nothing.
 - `mem.free(alloc, cl)` releases the env through the allocator that funded it.
