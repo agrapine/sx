@@ -67,12 +67,7 @@ pub fn lowerBlock(self: *Lowering, node: *const Node) void {
 pub fn lowerInlineBranch(self: *Lowering, node: *const Node) Ref {
     if (node.data == .block) {
         self.lowerBlock(node);
-        // A `return` inside the branch terminates the current LLVM block; propagate
-        // that up so the enclosing block lowering stops emitting fall-through.
-        if (self.currentBlockHasTerminator()) {
-            self.block_terminated = true;
-            return .none;
-        }
+        if (self.currentBlockHasTerminator()) return .none;
         return self.builder.constInt(0, .void);
     }
     return self.lowerExpr(node);
@@ -128,18 +123,11 @@ pub fn lowerDemandedBody(self: *Lowering, node: *const Node, demand: TailDemand)
             const tail_len: usize = if (demand != .none and blk.produces_value and blk.stmts.len > 0) 1 else 0;
             self.force_block_value = false;
             for (blk.stmts[0 .. blk.stmts.len - tail_len]) |stmt| {
-                if (self.block_terminated) return unreachedTail(self, blk, tail_len);
                 self.lowerStmt(stmt);
-                // A bare `return`/`raise` mid-block terminates the current
-                // basic block but deliberately does NOT set `block_terminated`
-                // (that flag would leak past an `if cond { return }` merge
-                // block, skipping its trailing statements — see lowerReturn).
-                // Stop here so dead statements after the terminator aren't
-                // emitted into an already-closed block (invalid LLVM IR).
+                // Statements after a terminator would land in a closed block.
                 if (self.currentBlockHasTerminator()) return unreachedTail(self, blk, tail_len);
             }
             if (tail_len == 0) return .no_value;
-            if (self.block_terminated) return unreachedTail(self, blk, tail_len);
             return lowerTail(self, blk.stmts[blk.stmts.len - 1], demand);
         },
         // Single expression as body (arrow functions)

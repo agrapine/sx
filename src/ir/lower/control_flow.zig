@@ -731,10 +731,7 @@ fn lowerArmBody(self: *Lowering, node: *const Node, demand: lower_stmt.TailDeman
 fn lowerSelectedBranch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDemand) Ref {
     if (demand != .error_only) return self.lowerInlineBranch(node);
     lowerArmBody(self, node, demand);
-    if (self.currentBlockHasTerminator()) {
-        self.block_terminated = true;
-        return .none;
-    }
+    if (self.currentBlockHasTerminator()) return .none;
     return self.builder.constInt(0, .void);
 }
 
@@ -859,11 +856,7 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
                 return self.lowerReachedOperand(node, ie.then_branch);
             }
             lowerArmBody(self, ie.then_branch, demand);
-            // If then-branch terminated (return/break), mark block as dead
-            if (self.currentBlockHasTerminator()) {
-                self.block_terminated = true;
-                return .none;
-            }
+            if (self.currentBlockHasTerminator()) return .none;
             return self.builder.constInt(0, .void);
         } else {
             // Condition always false: only lower else-branch (if any)
@@ -872,10 +865,7 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
                     return self.lowerReachedOperand(node, eb);
                 }
                 lowerArmBody(self, eb, demand);
-                if (self.currentBlockHasTerminator()) {
-                    self.block_terminated = true;
-                    return .none;
-                }
+                if (self.currentBlockHasTerminator()) return .none;
             }
             return self.builder.constInt(0, .void);
         }
@@ -1101,15 +1091,6 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
 
     // Continue at merge
     self.builder.switchToBlock(merge_bb);
-    // The merge block is REACHABLE (control falls through this `if`) unless BOTH
-    // arms diverged with an explicit `else` covering the cond-false edge. Reset
-    // `block_terminated` to that reachability so the flag — which an inline-if in
-    // either arm may have set (control_flow.zig / stmt.zig `lowerInlineBranch`)
-    // when its taken branch returned — does NOT leak past this merge and wrongly
-    // drop the enclosing block's trailing statements. Mirrors the bare-`return`-
-    // statement rule documented in `lowerBlock` (a return terminates its block but
-    // never sets the flag).
-    self.block_terminated = then_diverged and has_else and else_diverged;
     if (is_value) {
         return self.builder.blockParam(merge_bb, 0, result_type);
     }
