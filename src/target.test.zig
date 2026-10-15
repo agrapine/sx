@@ -25,8 +25,8 @@ test "a native Linux build compiles C imports against the libc it links" {
     const ht = (try target.libcHeaderTarget(native, a, .linux)).?;
     defer a.free(ht.triple);
     try std.testing.expect(std.mem.indexOf(u8, ht.triple, "linux-musl") != null);
-    try std.testing.expectEqualStrings("musl", ht.layout.abi_suffix);
-    try std.testing.expectEqualStrings("generic-musl", ht.layout.generic);
+    try std.testing.expectEqualStrings("musl", ht.layout.linux.abi_suffix);
+    try std.testing.expectEqualStrings("generic-musl", ht.layout.linux.generic);
 }
 
 test "libcHeaderTarget: an explicit --target keeps its own libc" {
@@ -36,35 +36,44 @@ test "libcHeaderTarget: an explicit --target keeps its own libc" {
     const ht = (try target.libcHeaderTarget(cross, a, .macos)).?;
     defer a.free(ht.triple);
     try std.testing.expectEqualStrings("aarch64-linux-gnu", ht.triple);
-    try std.testing.expectEqualStrings("gnu", ht.layout.abi_suffix);
-
-    // A native macOS build links libSystem — no zig libc headers.
-    const native: TargetConfig = .{};
-    try std.testing.expect(try target.libcHeaderTarget(native, a, .macos) == null);
+    try std.testing.expectEqualStrings("gnu", ht.layout.linux.abi_suffix);
 }
 
 test "libcHeaderLayout: abi and arch spellings follow the link triple" {
-    const musl = (try target.libcHeaderLayout("x86_64-linux-musl")).?;
+    const musl = (try target.libcHeaderLayout("x86_64-linux-musl")).?.linux;
     try std.testing.expectEqualStrings("x86_64", musl.full_arch);
     try std.testing.expectEqualStrings("x86", musl.family_arch);
     try std.testing.expectEqualStrings("musl", musl.abi_suffix);
     try std.testing.expectEqualStrings("generic-musl", musl.generic);
 
-    const gnu = (try target.libcHeaderLayout("aarch64-linux-gnu")).?;
+    const gnu = (try target.libcHeaderLayout("aarch64-linux-gnu")).?.linux;
     try std.testing.expectEqualStrings("aarch64", gnu.full_arch);
     try std.testing.expectEqualStrings("aarch64", gnu.family_arch);
     try std.testing.expectEqualStrings("gnu", gnu.abi_suffix);
     try std.testing.expectEqualStrings("generic-glibc", gnu.generic);
 
     // An unspecified abi is musl — zig's default for a Linux target.
-    const bare = (try target.libcHeaderLayout("aarch64-linux")).?;
+    const bare = (try target.libcHeaderLayout("aarch64-linux")).?.linux;
     try std.testing.expectEqualStrings("musl", bare.abi_suffix);
 }
 
-test "libcHeaderLayout: only plain Linux triples carry a zig libc header set" {
-    try std.testing.expect(try target.libcHeaderLayout("aarch64-macos-none") == null);
+test "libcHeaderLayout: Windows, wasm and Android carry no zig libc header set" {
     try std.testing.expect(try target.libcHeaderLayout("x86_64-windows-gnu") == null);
     try std.testing.expect(try target.libcHeaderLayout("wasm32-unknown-emscripten") == null);
     // Android's bionic headers come from the NDK sysroot.
     try std.testing.expect(try target.libcHeaderLayout("aarch64-linux-android21") == null);
+}
+
+test "libcHeaderTarget: macOS takes zig's darwin headers only where no SDK serves them" {
+    const a = std.testing.allocator;
+    const macos: TargetConfig = .{ .triple = "aarch64-apple-darwin" };
+
+    const ht = (try target.libcHeaderTarget(macos, a, .linux)).?;
+    defer a.free(ht.triple);
+    try std.testing.expectEqualStrings("aarch64-apple-darwin", ht.triple);
+    try std.testing.expect(ht.layout == .darwin);
+
+    try std.testing.expect(try target.libcHeaderTarget(macos, a, .macos) == null);
+    const with_sdk: TargetConfig = .{ .triple = "aarch64-apple-darwin", .sysroot = "/sdk/MacOSX.sdk" };
+    try std.testing.expect(try target.libcHeaderTarget(with_sdk, a, .linux) == null);
 }
