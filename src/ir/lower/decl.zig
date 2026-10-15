@@ -292,12 +292,15 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // `semantic_diagnostics.UnknownTypeChecker`; built only when
     // diagnostics are active, querying ProgramIndex + TypeResolver.
     if (self.diagnostics) |diags| {
+        var binding_namespaces = ast.DeclLists.init(self.alloc);
+        defer binding_namespaces.deinit();
         const checker = semantic_diagnostics.UnknownTypeChecker{
             .alloc = self.alloc,
             .diagnostics = diags,
             .types = &self.module.types,
             .index = &self.program_index,
             .main_file = self.main_file,
+            .binding_namespaces = &binding_namespaces,
             .lowering = self,
         };
         checker.run(expanded);
@@ -610,7 +613,7 @@ pub fn lowerDecls(self: *Lowering, authored: []const *const Node) void {
             .runtime_class_decl => {
                 self.registerRuntimeClassDecl(&decl.data.runtime_class_decl);
             },
-            .namespace_decl => |ns| {
+            .namespace_decl => |*ns| {
                 self.registerNamespacedRuntimeClasses(ns);
                 if (self.main_file != null) {
                     self.lowerDecls(ns.decls);
@@ -1205,11 +1208,9 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             .runtime_class_decl => {
                 self.registerRuntimeClassDecl(&decl.data.runtime_class_decl);
             },
-            .namespace_decl => |ns| {
+            .namespace_decl => |*ns| {
                 self.registerNamespacedRuntimeClasses(ns);
-                if (self.main_file != null) {
-                    self.scanDecls(ns.decls);
-                }
+                if (self.main_file != null and self.scanned_namespaces.enter(ns.decls)) self.scanDecls(ns.decls);
             },
             .ufcs_alias => |ua| {
                 if (decl.visibility == .private) {
@@ -1971,7 +1972,8 @@ fn reserveStructLayouts(self: *Lowering, authored: []const *const Node) void {
     defer self.restoreLexicalContext(saved_source);
     for (decls) |decl| {
         if (decl.data == .namespace_decl) {
-            reserveStructLayouts(self, decl.data.namespace_decl.decls);
+            const list = decl.data.namespace_decl.decls;
+            if (self.layout_reserved_namespaces.enter(list)) reserveStructLayouts(self, list);
             continue;
         }
         const td = topLevelTypeDecl(decl) orelse continue;
@@ -1998,7 +2000,8 @@ fn reserveErrorSetSlots(self: *Lowering, authored: []const *const Node) void {
     }
     for (decls) |decl| {
         if (decl.data != .namespace_decl) continue;
-        reserveErrorSetSlots(self, decl.data.namespace_decl.decls);
+        const list = decl.data.namespace_decl.decls;
+        if (self.error_set_reserved_namespaces.enter(list)) reserveErrorSetSlots(self, list);
     }
 }
 
@@ -2551,6 +2554,12 @@ fn aliasResolved(self: *Lowering, cd: *const ast.ConstDecl) bool {
 
 /// Pass 2: Lower main function body and comptime side-effects.
 pub fn lowerMainAndComptime(self: *Lowering, authored: []const *const Node) void {
+    var namespaces = ast.DeclLists.init(self.alloc);
+    defer namespaces.deinit();
+    lowerMainAndComptimeIn(self, authored, &namespaces);
+}
+
+fn lowerMainAndComptimeIn(self: *Lowering, authored: []const *const Node, namespaces: *ast.DeclLists) void {
     const decls = ast.scopeDeclarations(self.alloc, authored) catch @panic("out of memory");
     for (decls) |decl| {
         // A `@run` body lowers in its OWN module's source context: `NAME :: @run f()` written in an imported module must
@@ -2584,8 +2593,8 @@ pub fn lowerMainAndComptime(self: *Lowering, authored: []const *const Node) void
                 self.lowerComptimeSideEffect(ct.expr);
             },
             .namespace_decl => |ns| {
-                if (self.main_file != null) {
-                    self.lowerMainAndComptime(ns.decls);
+                if (self.main_file != null and namespaces.enter(ns.decls)) {
+                    lowerMainAndComptimeIn(self, ns.decls, namespaces);
                 }
             },
             // Top-level global asm: capture the verbatim template; it

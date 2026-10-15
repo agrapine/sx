@@ -176,8 +176,8 @@ fn walk(self: *Lowering, node: *const Node) void {
         },
         .root => |r| for (r.decls) |d| walkIn(self, d),
         .namespace_decl => |nd| {
-            for (nd.decls) |d| walkIn(self, d);
-            for (nd.own_decls) |d| walkIn(self, d);
+            walkNamespaceList(self, nd.decls);
+            walkNamespaceList(self, nd.own_decls);
         },
         .fn_decl => |fd| {
             walkParams(self, fd.params);
@@ -406,6 +406,11 @@ fn walkIn(self: *Lowering, node: *const Node) void {
     defer self.restoreLexicalContext(saved_source);
     self.setDeclarationContext(node);
     walk(self, node);
+}
+
+fn walkNamespaceList(self: *Lowering, list: []const *Node) void {
+    if (!self.settled_namespaces.enter(list)) return;
+    for (list) |d| walkIn(self, d);
 }
 
 fn walkParams(self: *Lowering, params: []const ast.Param) void {
