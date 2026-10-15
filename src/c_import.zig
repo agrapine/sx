@@ -481,7 +481,7 @@ pub fn compileCToObjects(
     };
     const libc = switch (purpose) {
         .host_jit => null,
-        .linked_build => try @import("target.zig").linuxLibcIncludeDirs(allocator, io, target_config),
+        .linked_build => try @import("target.zig").libcIncludeDirs(allocator, io, target_config),
     };
     const selection = selectCCompile(
         purpose,
@@ -498,9 +498,9 @@ pub fn compileCToObjects(
 
         // Build clang args: -I dirs, -D defines, raw flags
         var args_list = std.ArrayList([*c]const u8).empty;
-        // Cross-compile target: forward -target / -isysroot when set. A Linux
-        // link through the zig backend names the target instead — it owns the
-        // libc below, and `target_config.triple` is null for a native build.
+        // Cross-compile target: forward -target / -isysroot when set. A zig
+        // libc header set names its link target instead — it owns the libc
+        // below, and `target_config.triple` is null for a native build.
         if (selection.clang_triple) |triple| {
             try args_list.append(allocator, "-target");
             try args_list.append(allocator, (try allocator.dupeZ(u8, triple)).ptr);
@@ -521,15 +521,15 @@ pub fn compileCToObjects(
                 try args_list.append(allocator, sysroot.ptr);
             }
         }
-        // Linux target linked by the zig backend: the embedded clang has no
-        // libc headers for it. Point it at the bundled-zig libc include set
-        // (musl/glibc, mirroring `zig cc`) so `<string.h>`/`<stdio.h>` resolve.
+        // Target linked by the zig backend: the embedded clang has no libc
+        // headers for it. Point it at the bundled-zig libc include set
+        // (musl/glibc/darwin, mirroring `zig cc`) so `<string.h>`/`<stdio.h>`
+        // resolve.
         // `-isystem` (not `-I`) so user `-I` anchors still win and these are
         // searched as system headers (warnings suppressed). `-nostdlibinc`
         // drops the standard system dirs (keeping clang's own builtin headers)
-        // so a native-Linux host's `/usr/include` cannot supply a second libc
-        // behind these — the link resolves exactly one. See
-        // target.linuxLibcIncludeDirs.
+        // so a host's `/usr/include` cannot supply a second libc behind
+        // these — the link resolves exactly one. See target.libcIncludeDirs.
         if (selection.use_link_libc) {
             const lh = libc.?;
             try args_list.append(allocator, "-nostdlibinc");
