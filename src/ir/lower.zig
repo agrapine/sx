@@ -874,6 +874,9 @@ pub const Lowering = struct {
     /// the DECIDED declaration space before it runs, and the whole-program pass
     /// then adds exactly what the taken groups contributed since.
     scanned_decls: std.AutoHashMap(*const Node, void),
+    /// Declarations a driver-time scan left to a later scan, each with the name
+    /// it waits on that an undecided group can still declare.
+    held_decls: std.AutoHashMap(imports_mod.DeclId, []const u8),
     incremental_scan: bool = false,
     /// Namespace lists scanned, settled by the module front, and reserved by
     /// the layout and error-set passes that run ahead of each scan.
@@ -1616,6 +1619,7 @@ pub const Lowering = struct {
             .protocol_info_by_type = std.AutoHashMap(TypeId, program_index_mod.ProtocolDeclInfo).init(module.alloc),
             .protocol_ast_by_type = std.AutoHashMap(TypeId, *const ast.ProtocolDecl).init(module.alloc),
             .scanned_decls = std.AutoHashMap(*const ast.Node, void).init(module.alloc),
+            .held_decls = std.AutoHashMap(imports_mod.DeclId, []const u8).init(module.alloc),
             .scanned_namespaces = .init(module.alloc),
             .settled_namespaces = .init(module.alloc),
             .layout_reserved_namespaces = .init(module.alloc),
@@ -3568,8 +3572,9 @@ pub const Lowering = struct {
 
     /// The bare-name counterpart of `namespaceMissWaits`.
     pub fn bareNameMissWaits(self: *Lowering, name: []const u8) bool {
-        if (!self.expansion.scheduled() or !self.bareNamePending(name)) return false;
-        self.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to be declared", .{name}) catch @panic("out of memory"));
+        if (!self.expansion.scheduled()) return false;
+        const awaited = self.pendingLookup(null, name) orelse return false;
+        self.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to be declared", .{awaited}) catch @panic("out of memory"));
         return true;
     }
 
@@ -3610,10 +3615,13 @@ pub const Lowering = struct {
             .{ .scope = view }
         else
             .{ .namespace = .{ .table = self.program_index.declarations(), .environment = miss.environment orelse return false } };
-        return self.pendingLookup(target, miss.member);
+        return self.pendingLookup(target, miss.member) != null;
     }
 
-    fn pendingLookup(self: *Lowering, target: ?resolver_mod.Resolver.Qualifier, name: []const u8) bool {
+    /// The name a lookup of `name` waits on: `name` itself where only an
+    /// undecided group can declare it, or what the held declaration it selects
+    /// waits on.
+    pub fn pendingLookup(self: *Lowering, target: ?resolver_mod.Resolver.Qualifier, name: []const u8) ?[]const u8 {
         const lookup = @import("../name_lookup.zig");
         const table = self.program_index.declarations();
         var resolver_ = self.resolver();
@@ -3622,13 +3630,13 @@ pub const Lowering = struct {
         const context = self.lookupContext(self.current_environment orelse if (target) |qualifier| switch (qualifier) {
             .namespace => |namespace| namespace.environment,
             .scope => |scope| scope.context.environment,
-        } else return false);
+        } else return null);
         const published = if (target) |qualifier|
             query.surface(qualifier, name, context.source()) catch @panic("out of memory")
         else
             query.bare(context, name, context.source()) catch @panic("out of memory");
         defer self.alloc.free(published.imported);
-        if (published.found()) return false;
+        if (published.found()) return self.held_decls.get((published.own orelse published.imported[0]).declaration.id);
         const contributions = self.expansion.contributions(table);
         defer self.alloc.free(contributions.declarations);
         defer self.alloc.free(contributions.spreads);
@@ -3639,15 +3647,15 @@ pub const Lowering = struct {
         else
             query.bare(context, name, context.source()) catch @panic("out of memory");
         defer self.alloc.free(possible.imported);
-        return possible.found();
+        return if (possible.found()) name else null;
     }
 
     pub fn scopeMemberPending(self: *Lowering, view: resolver_mod.ScopeView, name: []const u8) bool {
-        return self.pendingLookup(.{ .scope = view }, name);
+        return self.pendingLookup(.{ .scope = view }, name) != null;
     }
 
     pub fn bareNamePending(self: *Lowering, name: []const u8) bool {
-        return self.pendingLookup(null, name);
+        return self.pendingLookup(null, name) != null;
     }
 
     pub fn qualifiedMemberVerdict(self: *Lowering, path: []const u8) QualifiedMemberVerdict {

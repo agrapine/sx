@@ -845,10 +845,14 @@ fn freshDecls(self: *Lowering, decls: []const *const Node) []const *const Node {
 
 /// While a driver decides, a declaration that reads a name an undecided group
 /// can still declare is left to a later scan, with every declaration that reads
-/// its name: registered now, it would bind that name's absence.
+/// its name: registered now, it would bind that name's absence. Each one left is
+/// held under the name it waits on, so a read of it waits too.
 fn withoutPendingReads(self: *Lowering, decls: []const *const Node) []const *const Node {
     var arena = std.heap.ArenaAllocator.init(self.alloc);
     defer arena.deinit();
+    for (decls) |decl| if (nodeDeclId(self, decl)) |id| {
+        _ = self.held_decls.remove(id);
+    };
     const contributions = self.expansion.contributions(self.program_index.declarations());
     defer self.alloc.free(contributions.declarations);
     defer self.alloc.free(contributions.spreads);
@@ -861,43 +865,55 @@ fn withoutPendingReads(self: *Lowering, decls: []const *const Node) []const *con
     const saved = self.lexicalContext();
     defer self.restoreLexicalContext(saved);
     const reads = arena.allocator().alloc([]const []const u8, decls.len) catch @panic("out of memory");
-    const left = arena.allocator().alloc(bool, decls.len) catch @panic("out of memory");
-    var left_names = std.StringHashMap(void).init(arena.allocator());
-    for (decls, reads, left) |decl, *read, *is_left| {
+    const awaits = arena.allocator().alloc(?[]const u8, decls.len) catch @panic("out of memory");
+    var left_names = std.StringHashMap([]const u8).init(arena.allocator());
+    for (decls, reads, awaits) |decl, *read, *awaited| {
         var collector = ReadCollector{ .alloc = arena.allocator() };
         collector.node(decl);
         read.* = collector.reads.items;
         self.setDeclarationContext(decl);
-        is_left.* = for (read.*) |name| {
-            if (bounded and !readsAny(&.{name}, &contributed)) continue;
-            if (readPending(self, name, decl.source_file orelse self.main_file)) break true;
-        } else false;
-        if (is_left.*) if (decl.data.declName()) |name| left_names.put(name, {}) catch @panic("out of memory");
+        awaited.* = for (read.*) |name| {
+            if (bounded and readOf(void, &.{name}, &contributed) == null) continue;
+            if (readPending(self, name, decl.source_file orelse self.main_file)) |pending| break pending;
+        } else null;
+        if (awaited.*) |pending| if (decl.data.declName()) |name| left_names.put(name, pending) catch @panic("out of memory");
     }
     var grew = left_names.count() > 0;
     while (grew) {
         grew = false;
-        for (decls, reads, left) |decl, read, *is_left| {
-            if (is_left.* or !readsAny(read, &left_names)) continue;
-            is_left.* = true;
+        for (decls, reads, awaits) |decl, read, *awaited| {
+            if (awaited.* != null) continue;
+            awaited.* = readOf([]const u8, read, &left_names) orelse continue;
             if (decl.data.declName()) |name| {
-                left_names.put(name, {}) catch @panic("out of memory");
+                left_names.put(name, awaited.*.?) catch @panic("out of memory");
                 grew = true;
             }
         }
     }
     var out = std.ArrayList(*const Node).empty;
-    for (decls, left) |decl, is_left| if (!is_left) out.append(self.alloc, decl) catch @panic("out of memory");
+    for (decls, awaits) |decl, awaited| {
+        const pending = awaited orelse {
+            out.append(self.alloc, decl) catch @panic("out of memory");
+            continue;
+        };
+        if (nodeDeclId(self, decl)) |id| self.held_decls.put(id, self.alloc.dupe(u8, pending) catch @panic("out of memory")) catch @panic("out of memory");
+    }
     return out.toOwnedSlice(self.alloc) catch @panic("out of memory");
 }
 
-fn readPending(self: *Lowering, name: []const u8, from: ?[]const u8) bool {
-    const dot = std.mem.indexOfScalar(u8, name, '.') orelse return self.bareNamePending(name);
-    return switch (self.qualifiedMemberVerdictFrom(name, from orelse return false)) {
+fn nodeDeclId(self: *Lowering, decl: *const Node) ?imports.DeclId {
+    return declIdOf(self, imports.rawDeclRefOf(decl) orelse return null);
+}
+
+/// The name a read waits on, where an undecided group can still declare it.
+fn readPending(self: *Lowering, name: []const u8, from: ?[]const u8) ?[]const u8 {
+    const dot = std.mem.indexOfScalar(u8, name, '.') orelse return self.pendingLookup(null, name);
+    const pending = switch (self.qualifiedMemberVerdictFrom(name, from orelse return null)) {
         .missing => |m| self.namespaceMissPending(m),
         .not_qualified => self.bareNamePending(name[0..dot]),
         .selected, .ambiguous => false,
     };
+    return if (pending) name else null;
 }
 
 /// Parks the fold on the first name `node` reads that an undecided group can
@@ -908,19 +924,20 @@ pub fn pendingReadWaits(self: *Lowering, node: *const Node) bool {
     defer arena.deinit();
     var collector = ReadCollector{ .alloc = arena.allocator() };
     collector.node(node);
-    for (collector.reads.items) |name| if (readPending(self, name, self.current_source_file orelse self.main_file)) {
-        self.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to be declared", .{name}) catch @panic("out of memory"));
+    for (collector.reads.items) |name| if (readPending(self, name, self.current_source_file orelse self.main_file)) |pending| {
+        self.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to be declared", .{pending}) catch @panic("out of memory"));
         return true;
     };
     return false;
 }
 
-fn readsAny(reads: []const []const u8, names: *const std.StringHashMap(void)) bool {
+/// The entry of `names` under the first segment of `reads` it holds.
+fn readOf(comptime V: type, reads: []const []const u8, names: *const std.StringHashMap(V)) ?V {
     for (reads) |read| {
         var segments = std.mem.splitScalar(u8, read, '.');
-        while (segments.next()) |segment| if (names.contains(segment)) return true;
+        while (segments.next()) |segment| if (names.get(segment)) |entry| return entry;
     }
-    return false;
+    return null;
 }
 
 /// The names a declaration reads outside its function bodies, which lower
@@ -3467,7 +3484,7 @@ pub fn resolveNominalLeaf(self: *Lowering, name: []const u8, raw: bool, span: ?a
 /// Diagnostics report at `span` in the current source, which need not be `from`.
 pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResolution, from: []const u8, span: ?ast.Span) TypeId {
     switch (leaf) {
-        .undeclared, .not_visible, .private_elsewhere => if (self.bareNameMissWaits(name)) return .unresolved,
+        .undeclared, .not_visible, .private_elsewhere, .pending, .forward => if (self.bareNameMissWaits(name)) return .unresolved,
         else => {},
     }
     return switch (leaf) {
