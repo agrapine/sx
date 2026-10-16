@@ -331,12 +331,13 @@ pub const GenericResolver = struct {
     }
 
     /// A name the call site resolves to a type, bare or qualified (`ns.T`), an
-    /// alias (`Handle :: *i32`) included. A local of that name is a value.
+    /// alias (`Handle :: *i32`) included. A local of that name is a value. A
+    /// bare name only an undecided group can declare parks the fold on it.
     fn argNamesType(self: GenericResolver, arg: *const Node) bool {
         return switch (arg.data) {
             .identifier => |id| {
                 if (self.l.scope) |scope| if (scope.lookup(id.name) != null) return false;
-                return self.l.selectHeadType(id.name) == .resolved;
+                return self.l.selectHeadType(id.name) == .resolved or self.l.bareNameMissWaits(id.name);
             },
             .field_access => self.l.isStaticTypeArg(arg),
             else => false,

@@ -466,6 +466,7 @@ pub const ExprTyper = struct {
                         }
                     }
                     if (leaf) |tid| return tid;
+                    if (self.l.bareNameMissWaits(name)) return .unresolved;
                     const name_id = self.l.module.types.internString(name);
                     return self.l.module.types.findByName(name_id) orelse
                         self.l.module.types.intern(.{ .@"struct" = .{ .name = name_id, .fields = &.{} } });

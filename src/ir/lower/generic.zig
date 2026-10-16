@@ -647,6 +647,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
                 .proceed => {},
             }
             if (self.program_index.lookup(.type_alias, te.name)) |alias_ty| return alias_ty;
+            if (plain and self.bareNameMissWaits(te.name)) return .unresolved;
             return type_bridge.resolveAstType(node, &self.module.types, &self.program_index);
         },
         .call => |cl| {
