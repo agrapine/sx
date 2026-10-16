@@ -2005,6 +2005,7 @@ pub const Lowering = struct {
     pub fn resolveArrayLen(self: *Lowering, len_node: *const Node) ?u32 {
         const result = program_index_mod.foldDimU32(len_node, self, 0);
         if (result == .ok) return result.ok;
+        if (result == .not_const and lower_decl.pendingReadWaits(self, len_node)) return null;
         // A non-const / oversized / negative dim is a hard error. Emit the
         // shared diagnostic (single wording source — `program_index.reportDimError`,
         // also used by the stateless alias path so the two cannot diverge) and

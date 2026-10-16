@@ -900,6 +900,21 @@ fn readPending(self: *Lowering, name: []const u8, from: ?[]const u8) bool {
     };
 }
 
+/// Parks the fold on the first name `node` reads that an undecided group can
+/// still declare.
+pub fn pendingReadWaits(self: *Lowering, node: *const Node) bool {
+    if (!self.expansion.scheduled()) return false;
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    var collector = ReadCollector{ .alloc = arena.allocator() };
+    collector.node(node);
+    for (collector.reads.items) |name| if (readPending(self, name, self.current_source_file orelse self.main_file)) {
+        self.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to be declared", .{name}) catch @panic("out of memory"));
+        return true;
+    };
+    return false;
+}
+
 fn readsAny(reads: []const []const u8, names: *const std.StringHashMap(void)) bool {
     for (reads) |read| {
         var segments = std.mem.splitScalar(u8, read, '.');
@@ -3449,6 +3464,10 @@ pub fn resolveNominalLeaf(self: *Lowering, name: []const u8, raw: bool, span: ?a
 /// The `TypeId` of the leaf `selectNominalLeaf` chose as seen from `from`.
 /// Diagnostics report at `span` in the current source, which need not be `from`.
 pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResolution, from: []const u8, span: ?ast.Span) TypeId {
+    switch (leaf) {
+        .undeclared, .not_visible, .private_elsewhere => if (self.bareNameMissWaits(name)) return .unresolved,
+        else => {},
+    }
     return switch (leaf) {
         .resolved => |t| t,
         // A forward alias (`.pending`) or a forward / not-yet-interned named

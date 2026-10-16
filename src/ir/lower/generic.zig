@@ -579,6 +579,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
             if (self.program_index.lookup(.type_alias, id.name)) |alias_ty| return alias_ty;
             const name_id = self.module.types.internString(id.name);
             if (self.module.types.findByName(name_id)) |t| return t;
+            if (self.bareNameMissWaits(id.name)) return .unresolved;
             if (self.diagnostics) |diags| {
                 diags.addFmt(.err, node.span, "unresolved type: '{s}'", .{id.name});
             }
@@ -1701,6 +1702,7 @@ const HeadTypeGate = union(enum) {
 };
 pub fn headTypeGate(self: *Lowering, name: []const u8, span: ?ast.Span) HeadTypeGate {
     const gate = self.selectHeadType(name);
+    if (gate == .not_visible and self.bareNameMissWaits(name)) return gate;
     if (self.diagnostics) |d| switch (gate) {
         .ambiguous => d.addFmt(.err, span, "type '{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{name}),
         .not_visible => d.addFmt(.err, span, "type '{s}' is not visible; @import the module that declares it", .{name}),
@@ -2710,6 +2712,9 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
     // Try struct first
     if (findStructInBody(fd.body)) |struct_decl| {
         const layout = type_bridge.buildStructLayout(&struct_decl, table, self) orelse return .unresolved;
+        // A waiting fold lowers this again; minted now, the instance would keep
+        // the fields the wait left unresolved.
+        if (self.expansion.awaiting()) return .unresolved;
 
         // Always register under mangled name
         const mangled_info: types.TypeInfo = .{ .@"struct" = .{
