@@ -952,6 +952,17 @@ fn lowerComptimePlainStructMethod(
     return self.lowerComptimeMethodCallArgs(fd, effective_args.items, effective_order, recv_node != null, call_span);
 }
 
+/// A type function — a `-> Type` generic declaring only `$` parameters —
+/// called in value position is the `Type` its instance is; a monomorphized
+/// body cannot lower a `return struct { … }`.
+fn typeFunctionCallValue(self: *Lowering, name: []const u8, fd: *const ast.FnDecl, c: *const ast.Call) ?Ref {
+    if (!lower_decl.fnReturnsTypeValue(fd)) return null;
+    for (fd.params) |*p| if (!isTypeParamDecl(p, fd.type_params)) return null;
+    const ty = self.instantiateTypeFunction(name, name, fd, c.args) orelse return null;
+    if (ty == .unresolved) return self.emitPlaceholder(name);
+    return self.builder.constType(ty);
+}
+
 pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
     self.openCall(c_in);
     defer _ = self.open_calls.pop();
@@ -1165,6 +1176,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             // `type_params > 0`), so this branch fires only on the winner.
             const shadowed = if (self.scope) |scope| scope.lookup(c.callee.data.identifier.name) != null else false;
             if (fd.type_params.len > 0 and !shadowed) {
+                if (typeFunctionCallValue(self, c.callee.data.identifier.name, fd, c)) |ty| return ty;
                 if (self.expandSpreadArgNodes(c.args)) |expanded| {
                     const syn_call = ast.Call{ .callee = c.callee, .args = expanded };
                     return self.lowerCall(&syn_call);
@@ -1817,8 +1829,10 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 // extern/intrinsic stubs use that declaration's registered fid.
                 if (qualified_author) |sf| {
                     const fd = sf.decl;
-                    if (fd.type_params.len > 0)
+                    if (fd.type_params.len > 0) {
+                        if (typeFunctionCallValue(self, fa.field, fd, c)) |ty| return ty;
                         return self.lowerGenericCall(fd, selectedDispatchName(self, sf), c, args.items);
+                    }
                     if (self.checkCallArity(fd, fd.name, args.items.len, false, c.callee.span)) return Ref.none;
                     const fid: FuncId = if (fd.extern_export == .extern_ or fd.body.data == .intrinsic_expr)
                         self.declFuncId(fd) orelse declared: {
