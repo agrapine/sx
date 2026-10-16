@@ -1525,7 +1525,7 @@ fn cloneValue(
     }
 }
 
-fn holdsNode(comptime T: type) bool {
+pub fn holdsNode(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .pointer => |p| switch (p.size) {
             .one => p.child == Node,

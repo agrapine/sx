@@ -560,25 +560,26 @@ const Expansion = struct {
     }
 
     /// Register the decided declaration space the way `lowerRoot` registers the
-    /// whole program: the `@context.extend` collection, then the scan. Both are
-    /// incremental — a declaration is registered once, whichever pass reached
-    /// it first — so a group spliced since the last evaluation is all that is
-    /// added, and the whole-program pass later adds only what expansion never
-    /// decided. Quiet: a declaration error here is reported by that pass, at
-    /// its own site, once.
+    /// whole program: the `@context.extend` collection, then the scan. The scan
+    /// is incremental — a declaration is registered once, whichever pass
+    /// reached it first — so a group spliced since the last evaluation is all
+    /// that is added, and the whole-program pass later adds only what expansion
+    /// never registered. The scan therefore reports its declarations' errors; the
+    /// collection is quiet, since the whole-program pass collects and validates
+    /// every extension again. A namespaced list stays open to later scans, which
+    /// register what this one left to them.
     fn registerDecided(ex: *Expansion) void {
         const self = ex.self;
         const space = ex.decidedList();
         const saved_diags = self.diagnostics;
         const saved_src = self.lexicalContext();
-        self.diagnostics = null;
         self.incremental_scan = true;
-        defer {
-            self.diagnostics = saved_diags;
-            self.restoreLexicalContext(saved_src);
-        }
+        defer self.restoreLexicalContext(saved_src);
+        self.diagnostics = null;
         self.collectContextExtensions(space);
+        self.diagnostics = saved_diags;
         self.scanDecls(space);
+        self.scanned_namespaces.entered.clearRetainingCapacity();
     }
 
     fn decidedList(ex: *Expansion) []const *const Node {
