@@ -657,6 +657,10 @@ pub const Lowering = struct {
     /// but not its FuncId, so name-keyed tracking can't tell them apart; this
     /// records which specific FuncIds have had a real body lowered.
     lowered_fids: std.AutoHashMap(FuncId, void),
+    /// Functions declared while a fold waited, whose signatures are resolved
+    /// again at their next declaration once nothing waits, or when expansion
+    /// ends.
+    speculative_signatures: std.AutoHashMap(FuncId, *const ast.FnDecl),
     local_fn_counter: u32 = 0, // unique counter for mangling local function names
     /// Per-declaration nominal identity bookkeeping. The FIRST source to
     /// register a given top-level type NAME keeps `nominal_id = 0` (structural);
@@ -1588,6 +1592,7 @@ pub const Lowering = struct {
             .global_decl_infos = std.AutoHashMap(*const ast.VarDecl, GlobalInfo).init(module.alloc),
             .ahead_globals = std.AutoHashMap(*const ast.VarDecl, inst_mod.GlobalId).init(module.alloc),
             .lowered_fids = std.AutoHashMap(FuncId, void).init(module.alloc),
+            .speculative_signatures = std.AutoHashMap(FuncId, *const ast.FnDecl).init(module.alloc),
             .nominal_name_authors = std.AutoHashMap(types.StringId, []const u8).init(module.alloc),
             .struct_instances = instances.Cache(TypeId).init(module.alloc),
             .type_function_instances = instances.Cache(TypeId).init(module.alloc),
@@ -2005,6 +2010,7 @@ pub const Lowering = struct {
     pub fn resolveArrayLen(self: *Lowering, len_node: *const Node) ?u32 {
         const result = program_index_mod.foldDimU32(len_node, self, 0);
         if (result == .ok) return result.ok;
+        if (result == .not_const and lower_decl.pendingReadWaits(self, len_node)) return null;
         // A non-const / oversized / negative dim is a hard error. Emit the
         // shared diagnostic (single wording source — `program_index.reportDimError`,
         // also used by the stateless alias path so the two cannot diverge) and

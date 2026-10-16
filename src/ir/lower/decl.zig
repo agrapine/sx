@@ -900,6 +900,21 @@ fn readPending(self: *Lowering, name: []const u8, from: ?[]const u8) bool {
     };
 }
 
+/// Parks the fold on the first name `node` reads that an undecided group can
+/// still declare.
+pub fn pendingReadWaits(self: *Lowering, node: *const Node) bool {
+    if (!self.expansion.scheduled()) return false;
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    var collector = ReadCollector{ .alloc = arena.allocator() };
+    collector.node(node);
+    for (collector.reads.items) |name| if (readPending(self, name, self.current_source_file orelse self.main_file)) {
+        self.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to be declared", .{name}) catch @panic("out of memory"));
+        return true;
+    };
+    return false;
+}
+
 fn readsAny(reads: []const []const u8, names: *const std.StringHashMap(void)) bool {
     for (reads) |read| {
         var segments = std.mem.splitScalar(u8, read, '.');
@@ -943,6 +958,8 @@ const ReadCollector = struct {
                 c.value([]const ast.Param, fd.params);
                 c.value(?*Node, fd.return_type);
                 c.value([]const ast.StructTypeParam, fd.type_params);
+                // A type function's body is what a type position that calls it reads.
+                if (fnReturnsTypeValue(&fd)) c.node(fd.body);
             },
             .lambda => |l| {
                 c.value([]const ast.Param, l.params);
@@ -3449,6 +3466,10 @@ pub fn resolveNominalLeaf(self: *Lowering, name: []const u8, raw: bool, span: ?a
 /// The `TypeId` of the leaf `selectNominalLeaf` chose as seen from `from`.
 /// Diagnostics report at `span` in the current source, which need not be `from`.
 pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResolution, from: []const u8, span: ?ast.Span) TypeId {
+    switch (leaf) {
+        .undeclared, .not_visible, .private_elsewhere => if (self.bareNameMissWaits(name)) return .unresolved,
+        else => {},
+    }
     return switch (leaf) {
         .resolved => |t| t,
         // A forward alias (`.pending`) or a forward / not-yet-interned named
@@ -3696,7 +3717,11 @@ pub fn dedupeExternSymbol(self: *Lowering, fd: *const ast.FnDecl, sym_name: Stri
 pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
     // One declaration is one function, so a module reached along two import
     // paths declares its functions once.
-    if (self.declFuncId(fd) != null) return;
+    if (self.declFuncId(fd)) |fid| {
+        if (!self.expansion.awaiting() and self.speculative_signatures.remove(fid)) redeclareSignature(self, fd, fid);
+        return;
+    }
+    defer if (self.expansion.awaiting()) if (self.declFuncId(fd)) |fid| self.speculative_signatures.put(fid, fd) catch @panic("out of memory");
 
     // An intrinsic body binds to the registry (`ir/intrinsics.zig`) by
     // (module, name). Validate here — above the generic-template guard, since
@@ -3779,14 +3804,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
         }) catch unreachable;
     }
     for (effective_params, 0..) |p, i| {
-        // A synthesized protocol-default method carries an exact concrete
-        // receiver registered before declaration. Its body/signature otherwise
-        // belongs to the protocol module, where text-resolving `*Target` can
-        // be invisible or select a different same-display-name declaration.
-        const pty = if (i == 0)
-            self.protocol_impl_receiver_types.get(fd) orelse self.resolveParamType(&p)
-        else
-            self.resolveParamType(&p);
+        const pty = declaredParamType(self, fd, i);
         // `..$xs/P` is the comptime heterogeneous pack — each element keeps
         // its concrete type and calls monomorphize, so every kind takes part.
         if (!p.is_pack and !p.is_comptime)
@@ -3861,6 +3879,38 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     // as "comptime-only fn called at runtime" even though it never runs at runtime.
     if (fnReturnsTypeValue(fd)) func.comptime_role = .type_builder;
     self.bindDeclFuncId(fd, fid);
+}
+
+fn declaredParamType(self: *Lowering, fd: *const ast.FnDecl, i: usize) TypeId {
+    // A synthesized protocol-default method carries an exact concrete
+    // receiver registered before declaration. Its body/signature otherwise
+    // belongs to the protocol module, where text-resolving `*Target` can
+    // be invisible or select a different same-display-name declaration.
+    if (i == 0) if (self.protocol_impl_receiver_types.get(fd)) |receiver| return receiver;
+    return self.resolveParamType(&fd.params[i]);
+}
+
+/// Resolve again the signature `fid` took while a fold waited.
+fn redeclareSignature(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
+    const func = self.module.getFunctionMut(fid);
+    const params = self.module.slice_arena.allocator().dupe(Function.Param, func.params) catch @panic("out of memory");
+    for (params[@intFromBool(func.has_implicit_ctx)..], 0..) |*param, i| param.ty = declaredParamType(self, fd, i);
+    func.params = params;
+    func.ret = self.resolveReturnType(fd);
+    if (self.expansion.awaiting()) self.speculative_signatures.put(fid, fd) catch @panic("out of memory");
+}
+
+/// Resolve again, against the decided declaration space, every signature a
+/// waiting fold took that no later declaration resolved.
+pub fn settleSpeculativeSignatures(self: *Lowering) void {
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    var it = self.speculative_signatures.iterator();
+    while (it.next()) |entry| {
+        self.setFunctionContext(entry.value_ptr.*);
+        redeclareSignature(self, entry.value_ptr.*, entry.key_ptr.*);
+    }
+    self.speculative_signatures.clearRetainingCapacity();
 }
 
 /// Validate an intrinsic declaration against the registry. The registry IS the
