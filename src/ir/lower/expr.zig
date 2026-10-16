@@ -4338,7 +4338,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             }
             // Unknown identifier
             if (self.bareNameMissWaits(id.name)) break :blk self.emitPlaceholder(id.name);
-            break :blk self.emitError(id.name, node.span);
+            break :blk self.emitMiss(id.name, node.span, .bare);
         },
 
         .binary_op => self.lowerBinaryOp(node),

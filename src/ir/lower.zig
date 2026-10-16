@@ -492,6 +492,15 @@ pub fn nameVisibleOverEdges(
 /// operand must fit the type it takes.
 pub const CastOperand = enum { typed, untyped };
 
+/// How a missed name was read. A dot-call reads only a dot-callable declaration.
+pub const NameRead = enum { bare, dot_call };
+
+fn dotCallable(info: imports_mod.DeclInfo) bool {
+    if (info.kind == .ufcs_alias) return true;
+    const ref = info.ref orelse return false;
+    return ref == .fn_decl and ref.fn_decl.is_ufcs;
+}
+
 // ── Lowering ────────────────────────────────────────────────────────────
 
 /// A literal belongs to its source function's specialization, including inside initializer thunks.
@@ -2872,7 +2881,6 @@ pub const Lowering = struct {
 
     pub fn emitError(self: *Lowering, name: []const u8, span: ?ast.Span) Ref {
         if (self.diagnostics) |diags| {
-            if (self.diagnoseUntakenBranch(name, span)) return self.emitPlaceholder(name);
             // The literal message carries the lowering's `current_source_file`
             // and enclosing function name. The diagnostic renderer's
             // `source_file` -> `file:line:col` prefix can drift when a span is
@@ -2897,10 +2905,17 @@ pub const Lowering = struct {
         return self.emitPlaceholder(name);
     }
 
+    /// A `name` nothing answers: the untaken branch that declares it, else
+    /// the unresolved error.
+    pub fn emitMiss(self: *Lowering, name: []const u8, span: ?ast.Span, read: NameRead) Ref {
+        if (self.diagnoseUntakenBranch(name, span, read)) return self.emitPlaceholder(name);
+        return self.emitError(name, span);
+    }
+
     /// A bare `name` no declaration in the reader's view answers, though one
     /// outside it does: the import advice, then the unresolved error.
     pub fn emitNotVisible(self: *Lowering, name: []const u8, span: ?ast.Span) Ref {
-        if (self.diagnoseUntakenBranch(name, span)) return self.emitPlaceholder(name);
+        if (self.diagnoseUntakenBranch(name, span, .bare)) return self.emitPlaceholder(name);
         if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' is not visible; @import the module that declares it", .{name});
         return self.emitError(name, span);
     }
@@ -3659,10 +3674,9 @@ pub const Lowering = struct {
         return if (possible.found()) name else null;
     }
 
-    /// The unselected branch a bare `name` would have read, and the
-    /// declaration it would have read there. Null when anything published
-    /// answers the name.
-    fn untakenDeclaration(self: *Lowering, name: []const u8) ?struct { branch: lower_worklist.Untaken, declaration: imports_mod.DeclId } {
+    /// The unselected branch `name` would have read, and the declaration it
+    /// would have read there. Null when anything published answers the name.
+    fn untakenDeclaration(self: *Lowering, name: []const u8, read: NameRead) ?struct { branch: lower_worklist.Untaken, declaration: imports_mod.DeclId } {
         const lookup = @import("../name_lookup.zig");
         const table = self.program_index.declarations();
         var resolver_ = self.resolver();
@@ -3681,16 +3695,17 @@ pub const Lowering = struct {
             const possible = query.bare(context, name, context.source()) catch @panic("out of memory");
             defer self.alloc.free(possible.imported);
             const selected = possible.own orelse if (possible.imported.len > 0) possible.imported[0] else continue;
+            if (read == .dot_call and !dotCallable(self.program_index.declaration(selected.declaration.id))) continue;
             return .{ .branch = branch, .declaration = selected.declaration.id };
         }
         return null;
     }
 
-    /// Report a bare `name` that only an unselected branch declares, as that
+    /// Report a `name` that only an unselected branch declares, as that
     /// branch. True when it is one.
-    pub fn diagnoseUntakenBranch(self: *Lowering, name: []const u8, span: ?ast.Span) bool {
+    fn diagnoseUntakenBranch(self: *Lowering, name: []const u8, span: ?ast.Span, read: NameRead) bool {
         const d = self.diagnostics orelse return false;
-        const untaken = self.untakenDeclaration(name) orelse return false;
+        const untaken = self.untakenDeclaration(name, read) orelse return false;
         const id = d.addFmtId(.err, span, "'{s}' is declared only in a branch that is not taken", .{name});
         const saved = d.current_source_file;
         defer d.current_source_file = saved;

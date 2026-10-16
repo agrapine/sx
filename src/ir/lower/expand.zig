@@ -945,7 +945,7 @@ fn protocolHead(node: *const Node) *const Node {
 fn driverWhat(decl: *const Node) []const u8 {
     return switch (decl.data) {
         .for_expr => "this `inline for`",
-        .match_expr => "this `inline if ... ==`",
+        .match_expr => "this `inline match`",
         else => "this `inline if`",
     };
 }
