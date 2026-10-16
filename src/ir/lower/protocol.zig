@@ -156,7 +156,7 @@ fn implFactWaits(self: *Lowering, proto_ty: ?TypeId, proto_name: []const u8, ty:
         std.fmt.allocPrint(self.alloc, "'{s}' impls to be final before '{s}' is judged its unique conformer", .{ proto_name, self.formatTypeName(ty) })
     else
         std.fmt.allocPrint(self.alloc, "'{s}' impls to be final before '{s}' is judged a non-conformer", .{ proto_name, self.formatTypeName(ty) });
-    self.expansion.awaitFact(fact catch "an impl set to be final");
+    self.awaitFact(fact catch "an impl set to be final");
     return true;
 }
 
@@ -170,7 +170,7 @@ pub fn conformanceTable(self: *Lowering, contract: TypeId) ?inst_mod.GlobalId {
     const pd = self.getProtocolInfo(contract) orelse return null;
     if (self.expansion.scheduled() and self.expansion.mayImpl(pd.name)) {
         const fact = std.fmt.allocPrint(self.alloc, "'{s}' impls to be final before its conformance table is built", .{pd.name});
-        self.expansion.awaitFact(fact catch "an impl set to be final");
+        self.awaitFact(fact catch "an impl set to be final");
         return null;
     }
     const row_ty: TypeId = if (pd.isErased()) self.module.types.ptrTo(.void) else .bool;

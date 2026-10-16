@@ -1112,6 +1112,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             intrinsics.findByName(eff_name) == null and
             !self.isNameVisible(eff_name))
         {
+            if (self.bareNameMissWaits(id_name)) return Ref.none;
             if (self.diagnostics) |d| {
                 if (nameAuthoredOnlyPrivately(self, eff_name))
                     d.addFmt(.err, c.callee.span, "'{s}' is private to its declaring module", .{eff_name})
@@ -1672,6 +1673,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 if (ty != .unresolved) return self.builder.constType(ty);
             }
             // Unresolved function call
+            if (self.bareNameMissWaits(id.name)) return self.emitPlaceholder(id.name);
             return self.emitError(id.name, c.callee.span);
         },
         .field_access => |fa| {

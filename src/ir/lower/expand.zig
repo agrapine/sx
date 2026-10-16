@@ -556,7 +556,7 @@ const Expansion = struct {
     }
 
     fn awaitContext(ex: *Expansion) void {
-        ex.self.expansion.awaitFact("the program Context to be final");
+        ex.self.awaitFact("the program Context to be final");
     }
 
     /// Register the decided declaration space the way `lowerRoot` registers the
@@ -607,7 +607,7 @@ const Expansion = struct {
             .value => |v| return v,
             .unevaluable => return null,
             .parked => |e| {
-                self.expansion.awaitFact(lower_open_set.describeFact(self, e.state.parked));
+                self.awaitFact(lower_open_set.describeFact(self, e.state.parked));
                 return null;
             },
         };
@@ -625,7 +625,7 @@ const Expansion = struct {
         const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
         if (evaluation.state == .parked) {
             ex.runs.put(node, .{ .parked = evaluation }) catch {};
-            self.expansion.awaitFact(lower_open_set.describeFact(self, evaluation.state.parked));
+            self.awaitFact(lower_open_set.describeFact(self, evaluation.state.parked));
             return null;
         }
         return ex.settleRun(node, evaluation);
@@ -674,6 +674,7 @@ const Expansion = struct {
         const saved = ex.self.expansion.folding;
         ex.self.expansion.folding = true;
         defer ex.self.expansion.folding = saved;
+        defer ex.self.dropSpeculativeDiagnostics();
         return typeListLiteral(ex, iterable, src, 0);
     }
 
@@ -684,6 +685,7 @@ const Expansion = struct {
         const saved = ex.self.expansion.folding;
         ex.self.expansion.folding = true;
         defer ex.self.expansion.folding = saved;
+        defer ex.self.dropSpeculativeDiagnostics();
         return ex.driveCondition(condition, src, 0);
     }
 
@@ -721,7 +723,7 @@ const Expansion = struct {
             .identifier => |id| {
                 if (ex.self.evalComptimeCondition(node)) |folded| return folded;
                 const cd = constNamed(ex, id.name, src) orelse {
-                    ex.awaitBareName(id.name);
+                    _ = ex.self.bareNameMissWaits(id.name);
                     return null;
                 };
                 const saved = ex.self.lexicalContext();
@@ -777,16 +779,11 @@ const Expansion = struct {
             },
             .not_qualified => {
                 const head = path[0 .. std.mem.indexOfScalar(u8, path, '.') orelse path.len];
-                ex.awaitBareName(head);
+                _ = ex.self.bareNameMissWaits(head);
                 return null;
             },
             .ambiguous => return null,
         }
-    }
-
-    fn awaitBareName(ex: *Expansion, name: []const u8) void {
-        if (!ex.self.bareNamePending(name)) return;
-        ex.self.expansion.awaitFact(std.fmt.allocPrint(ex.self.alloc, "'{s}' to be declared", .{name}) catch @panic("out of memory"));
     }
 
     /// `T is <target>` as a driver condition. The question is answerable only
