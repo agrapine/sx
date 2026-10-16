@@ -564,9 +564,10 @@ const Expansion = struct {
     /// is incremental — a declaration is registered once, whichever pass
     /// reached it first — so a group spliced since the last evaluation is all
     /// that is added, and the whole-program pass later adds only what expansion
-    /// never decided. The scan therefore reports its declarations' errors; the
+    /// never registered. The scan therefore reports its declarations' errors; the
     /// collection is quiet, since the whole-program pass collects and validates
-    /// every extension again.
+    /// every extension again. A namespaced list stays open to later scans, which
+    /// register what this one left to them.
     fn registerDecided(ex: *Expansion) void {
         const self = ex.self;
         const space = ex.decidedList();
@@ -578,6 +579,7 @@ const Expansion = struct {
         self.collectContextExtensions(space);
         self.diagnostics = saved_diags;
         self.scanDecls(space);
+        self.scanned_namespaces.entered.clearRetainingCapacity();
     }
 
     fn decidedList(ex: *Expansion) []const *const Node {

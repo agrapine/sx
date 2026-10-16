@@ -3551,16 +3551,19 @@ pub const Lowering = struct {
     /// waits until the exact scope it would have to come from is final (§7.9);
     /// at finality the ordinary namespace diagnostic stands.
     pub fn namespaceMissWaits(self: *Lowering, miss: MissingMember) bool {
-        if (!self.expansion.scheduled()) return false;
-        const target: resolver_mod.Resolver.Qualifier = if (miss.scope_view) |view|
-            .{ .scope = view }
-        else
-            .{ .namespace = .{ .table = self.program_index.declarations(), .environment = miss.environment orelse return false } };
-        if (!self.pendingLookup(target, miss.member)) return false;
+        if (!self.expansion.scheduled() or !self.namespaceMissPending(miss)) return false;
         self.expansion.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to declare '{s}'", .{
             miss.namespace, miss.member,
         }) catch "a module scope to be final");
         return true;
+    }
+
+    pub fn namespaceMissPending(self: *Lowering, miss: MissingMember) bool {
+        const target: resolver_mod.Resolver.Qualifier = if (miss.scope_view) |view|
+            .{ .scope = view }
+        else
+            .{ .namespace = .{ .table = self.program_index.declarations(), .environment = miss.environment orelse return false } };
+        return self.pendingLookup(target, miss.member);
     }
 
     fn pendingLookup(self: *Lowering, target: ?resolver_mod.Resolver.Qualifier, name: []const u8) bool {

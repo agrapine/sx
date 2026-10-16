@@ -839,8 +839,146 @@ fn freshDecls(self: *Lowering, decls: []const *const Node) []const *const Node {
         if (self.scanned_decls.contains(decl)) continue;
         out.append(self.alloc, decl) catch {};
     }
-    return out.toOwnedSlice(self.alloc) catch decls;
+    const fresh = out.toOwnedSlice(self.alloc) catch decls;
+    return if (self.expansion.scheduled()) withoutPendingReads(self, fresh) else fresh;
 }
+
+/// While a driver decides, a declaration that reads a name an undecided group
+/// can still declare is left to a later scan, with every declaration that reads
+/// its name: registered now, it would bind that name's absence.
+fn withoutPendingReads(self: *Lowering, decls: []const *const Node) []const *const Node {
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    const contributions = self.expansion.contributions(self.program_index.declarations());
+    defer self.alloc.free(contributions.declarations);
+    defer self.alloc.free(contributions.spreads);
+    defer self.alloc.free(contributions.imports);
+    // A pending spread or import can contribute any name.
+    const bounded = contributions.spreads.len == 0 and contributions.imports.len == 0;
+    if (bounded and contributions.declarations.len == 0) return decls;
+    var contributed = std.StringHashMap(void).init(arena.allocator());
+    for (contributions.declarations) |d| contributed.put(d.info().name, {}) catch @panic("out of memory");
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    const reads = arena.allocator().alloc([]const []const u8, decls.len) catch @panic("out of memory");
+    const left = arena.allocator().alloc(bool, decls.len) catch @panic("out of memory");
+    var left_names = std.StringHashMap(void).init(arena.allocator());
+    for (decls, reads, left) |decl, *read, *is_left| {
+        var collector = ReadCollector{ .alloc = arena.allocator() };
+        collector.node(decl);
+        read.* = collector.reads.items;
+        self.setDeclarationContext(decl);
+        is_left.* = for (read.*) |name| {
+            if (bounded and !readsAny(&.{name}, &contributed)) continue;
+            if (readPending(self, name, decl.source_file orelse self.main_file)) break true;
+        } else false;
+        if (is_left.*) if (decl.data.declName()) |name| left_names.put(name, {}) catch @panic("out of memory");
+    }
+    var grew = left_names.count() > 0;
+    while (grew) {
+        grew = false;
+        for (decls, reads, left) |decl, read, *is_left| {
+            if (is_left.* or !readsAny(read, &left_names)) continue;
+            is_left.* = true;
+            if (decl.data.declName()) |name| {
+                left_names.put(name, {}) catch @panic("out of memory");
+                grew = true;
+            }
+        }
+    }
+    var out = std.ArrayList(*const Node).empty;
+    for (decls, left) |decl, is_left| if (!is_left) out.append(self.alloc, decl) catch @panic("out of memory");
+    return out.toOwnedSlice(self.alloc) catch @panic("out of memory");
+}
+
+fn readPending(self: *Lowering, name: []const u8, from: ?[]const u8) bool {
+    const dot = std.mem.indexOfScalar(u8, name, '.') orelse return self.bareNamePending(name);
+    return switch (self.qualifiedMemberVerdictFrom(name, from orelse return false)) {
+        .missing => |m| self.namespaceMissPending(m),
+        .not_qualified => self.bareNamePending(name[0..dot]),
+        .selected, .ambiguous => false,
+    };
+}
+
+fn readsAny(reads: []const []const u8, names: *const std.StringHashMap(void)) bool {
+    for (reads) |read| {
+        var segments = std.mem.splitScalar(u8, read, '.');
+        while (segments.next()) |segment| if (names.contains(segment)) return true;
+    }
+    return false;
+}
+
+/// The names a declaration reads outside its function bodies, which lower
+/// against the program as it stands when they are reached.
+const ReadCollector = struct {
+    alloc: Allocator,
+    reads: std.ArrayList([]const u8) = .empty,
+
+    fn add(c: *ReadCollector, name: []const u8) void {
+        if (name.len > 0) c.reads.append(c.alloc, name) catch @panic("out of memory");
+    }
+
+    fn node(c: *ReadCollector, n: *const Node) void {
+        switch (n.data) {
+            .identifier => |id| c.add(id.name),
+            .type_expr => |te| {
+                if (!te.is_generic) c.add(te.name);
+                c.value([]const *Node, te.protocol_constraints);
+            },
+            .field_access => |fa| if (c.path(n)) |dotted| c.add(dotted) else c.node(fa.object),
+            .parameterized_type_expr => |pt| {
+                c.add(pt.name);
+                c.value([]const *Node, pt.args);
+            },
+            .struct_literal => |sl| {
+                if (sl.struct_name) |name| c.add(name);
+                c.value(ast.StructLiteral, sl);
+            },
+            .impl_block => |ib| {
+                c.add(ib.protocol_name);
+                c.add(ib.target_type);
+                c.value(ast.ImplBlock, ib);
+            },
+            .fn_decl => |fd| {
+                c.value([]const ast.Param, fd.params);
+                c.value(?*Node, fd.return_type);
+                c.value([]const ast.StructTypeParam, fd.type_params);
+            },
+            .lambda => |l| {
+                c.value([]const ast.Param, l.params);
+                c.value(?*Node, l.return_type);
+                c.value([]const ast.StructTypeParam, l.type_params);
+            },
+            .namespace_decl => {},
+            inline else => |payload| c.value(@TypeOf(payload), payload),
+        }
+    }
+
+    fn path(c: *ReadCollector, n: *const Node) ?[]const u8 {
+        return switch (n.data) {
+            .identifier => |id| id.name,
+            .field_access => |fa| std.fmt.allocPrint(c.alloc, "{s}.{s}", .{ c.path(fa.object) orelse return null, fa.field }) catch @panic("out of memory"),
+            else => null,
+        };
+    }
+
+    fn value(c: *ReadCollector, comptime T: type, v: T) void {
+        if (comptime !ast.holdsNode(T)) return;
+        switch (@typeInfo(T)) {
+            .pointer => |p| switch (p.size) {
+                .one => c.node(v),
+                .slice => for (v) |elem| c.value(p.child, elem),
+                else => {},
+            },
+            .optional => |o| if (v) |inner| c.value(o.child, inner),
+            .@"struct" => |s| inline for (s.fields) |f| c.value(f.type, @field(v, f.name)),
+            .@"union" => switch (v) {
+                inline else => |payload| c.value(@TypeOf(payload), payload),
+            },
+            else => {},
+        }
+    }
+};
 
 /// Claim `decl` for the registration loop; false once any scan has registered
 /// it. The claim is taken where the loop REACHES a declaration, not where the
@@ -3335,8 +3473,6 @@ pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResoluti
                 .name = self.module.types.internString(name),
                 .fields = &.{},
             } });
-            // An undecided expansion group can still declare it.
-            if (self.bareNamePending(name)) return .unresolved;
             if (self.diagnostics) |d|
                 d.addFmt(.err, span, "unknown type '{s}'", .{name});
             return .unresolved;
