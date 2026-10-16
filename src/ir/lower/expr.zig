@@ -417,6 +417,17 @@ fn coerceStructInitializer(self: *Lowering, value: Ref, field: types.TypeInfo.St
     return self.coerceOrErase(value, src_ty, field.ty, node);
 }
 
+/// A driver's fold runs before the `UnknownTypeChecker`, so there the head of
+/// a literal no group can still declare reports its own miss.
+fn structLiteralHeadType(self: *Lowering, name: []const u8, span: ast.Span) TypeId {
+    const from = self.current_source_file orelse return self.resolveNominalLeaf(name, false, span);
+    const leaf = self.selectNominalLeaf(name, self.environmentForSource(from).?, false);
+    if (leaf != .undeclared or !self.expansion.scheduled()) return self.nominalLeafType(name, leaf, from, span);
+    if (self.bareNameMissWaits(name)) return .unresolved;
+    if (self.diagnostics) |d| d.addFmt(.err, span, "unknown type '{s}'", .{name});
+    return .unresolved;
+}
+
 pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: ast.Span) Ref {
     // `.{ }` is a struct literal. It is not a handle and not `?I` absence.
     if (sl.type_expr == null and sl.field_inits.len == 0) {
@@ -602,9 +613,10 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         // Source-aware: a bare struct-literal type name resolves to the
         // querying source's OWN same-name author, not the global `findByName`
         // first-match — so `Box{...}` in module B builds B's `Box`, never a
-        // flat-imported A's. `.undeclared`/`.pending` keep the empty-struct
-        // stub; `.ambiguous`/`.not_visible` surface their loud diagnostic + poison.
-        self.resolveNominalLeaf(name, false, span)
+        // flat-imported A's. `.pending`, and `.undeclared` outside a fold, keep
+        // the empty-struct stub; `.ambiguous`/`.not_visible` surface their loud
+        // diagnostic + poison.
+        structLiteralHeadType(self, name, span)
     else if (sl.type_expr) |te|
         // Generic struct literal: Pair(i32){ ... } — resolve type from type_expr
         self.resolveTypeWithBindings(te)
