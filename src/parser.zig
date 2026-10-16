@@ -203,7 +203,7 @@ pub const Parser = struct {
                 const saved_module_expansion = self.in_module_expansion;
                 self.in_module_expansion = true;
                 defer self.in_module_expansion = saved_module_expansion;
-                const expr = try self.parseMatchExpr();
+                const expr = try self.parseMatchExpr(.module);
                 expr.data.match_expr.is_comptime = true;
                 return expr;
             }
@@ -3433,7 +3433,7 @@ pub const Parser = struct {
             }
             if (self.peekNext() == .kw_match) {
                 self.advance(); // skip 'inline'
-                const expr = try self.parseMatchExpr();
+                const expr = try self.parseMatchExpr(placement);
                 expr.data.match_expr.is_comptime = true;
                 try self.endExprStatement(expr);
                 return expr;
@@ -3455,7 +3455,7 @@ pub const Parser = struct {
             return expr;
         }
         if (self.tokens.tag(self.tok) == .kw_match) {
-            const expr = try self.parseMatchExpr();
+            const expr = try self.parseMatchExpr(.local);
             try self.endExprStatement(expr);
             return expr;
         }
@@ -4263,7 +4263,7 @@ pub const Parser = struct {
                 return self.parseIfExpr(pipe, .local);
             },
             .kw_match => {
-                return self.parseMatchExpr();
+                return self.parseMatchExpr(.local);
             },
             .kw_while => {
                 return self.parseWhileExpr();
@@ -4620,17 +4620,17 @@ pub const Parser = struct {
 
     /// `match <subject> { case … }` — the subject is a header expression, so
     /// the `{` that closes it opens the arm list.
-    fn parseMatchExpr(self: *Parser) anyerror!*Node {
+    fn parseMatchExpr(self: *Parser, placement: Placement) anyerror!*Node {
         const start = self.tokens.start(self.tok);
         self.advance(); // skip 'match'
         const saved_hdr = self.header;
         self.header = .{ .kind = .match_subject, .depth = self.tokens.depth(self.tok) };
         const subject = try self.parseExpr();
         self.header = saved_hdr;
-        return self.parseMatchBody(subject, start);
+        return self.parseMatchBody(subject, start, placement);
     }
 
-    fn parseMatchBody(self: *Parser, subject: *Node, start_pos: u32) anyerror!*Node {
+    fn parseMatchBody(self: *Parser, subject: *Node, start_pos: u32, placement: Placement) anyerror!*Node {
         try self.expect(.l_brace);
         // An arm body is its own statement list — an arm wrapper always carries
         // the arm's value, so the arms decide nothing about the statement the
@@ -4689,14 +4689,16 @@ pub const Parser = struct {
                 const body = try self.createNode(arm_start, .{ .block = .{ .stmts = &.{} } });
                 try arms.append(self.allocator, .{ .pattern = pattern, .body = body, .is_break = true, .capture = capture, .capture_span = capture_span, .capture_is_raw = capture_is_raw });
             } else {
-                const stmts_start = self.tokens.start(self.tok);
-                var stmts = std.ArrayList(*Node).empty;
-                while (self.tokens.tag(self.tok) != .kw_case and self.tokens.tag(self.tok) != .kw_else and self.tokens.tag(self.tok) != .r_brace and self.tokens.tag(self.tok) != .eof) {
-                    try stmts.append(self.allocator, try self.parseStmt());
-                }
-                // The wrapper yields its last statement's value — which, for a
-                // braced-block arm body, is that inner block's own value.
-                const body = try self.createNode(stmts_start, .{ .block = .{ .stmts = try stmts.toOwnedSlice(self.allocator), .produces_value = true } });
+                const body = if (self.atModuleGroup(placement)) try self.parseBlockAt(.module) else body: {
+                    const stmts_start = self.tokens.start(self.tok);
+                    var stmts = std.ArrayList(*Node).empty;
+                    while (self.tokens.tag(self.tok) != .kw_case and self.tokens.tag(self.tok) != .kw_else and self.tokens.tag(self.tok) != .r_brace and self.tokens.tag(self.tok) != .eof) {
+                        try stmts.append(self.allocator, try self.parseStmtAt(placement));
+                    }
+                    // The wrapper yields its last statement's value — which, for a
+                    // braced-block arm body, is that inner block's own value.
+                    break :body try self.createNode(stmts_start, .{ .block = .{ .stmts = try stmts.toOwnedSlice(self.allocator), .produces_value = true } });
+                };
                 try arms.append(self.allocator, .{ .pattern = pattern, .body = body, .is_break = false, .capture = capture, .capture_span = capture_span, .capture_is_raw = capture_is_raw });
             }
         }
@@ -4705,15 +4707,23 @@ pub const Parser = struct {
             const else_start = self.tokens.start(self.tok);
             self.advance(); // skip 'else'
             try self.expect(.colon);
-            var stmts = std.ArrayList(*Node).empty;
-            while (self.tokens.tag(self.tok) != .r_brace and self.tokens.tag(self.tok) != .eof) {
-                try stmts.append(self.allocator, try self.parseStmt());
-            }
-            const body = try self.createNode(else_start, .{ .block = .{ .stmts = try stmts.toOwnedSlice(self.allocator), .produces_value = true } });
+            const body = if (self.atModuleGroup(placement)) try self.parseBlockAt(.module) else body: {
+                var stmts = std.ArrayList(*Node).empty;
+                while (self.tokens.tag(self.tok) != .r_brace and self.tokens.tag(self.tok) != .eof) {
+                    try stmts.append(self.allocator, try self.parseStmtAt(placement));
+                }
+                break :body try self.createNode(else_start, .{ .block = .{ .stmts = try stmts.toOwnedSlice(self.allocator), .produces_value = true } });
+            };
             try arms.append(self.allocator, .{ .pattern = null, .body = body, .is_break = false });
         }
         try self.expect(.r_brace);
         return try self.createNode(start_pos, .{ .match_expr = .{ .subject = subject, .arms = try arms.toOwnedSlice(self.allocator) } });
+    }
+
+    /// A braced arm of a module-scope match is its declaration group, as an
+    /// `inline if` block is.
+    fn atModuleGroup(self: *Parser, placement: Placement) bool {
+        return placement == .module and self.tokens.tag(self.tok) == .l_brace;
     }
 
     fn isErrorContractCall(self: *Parser) bool {
