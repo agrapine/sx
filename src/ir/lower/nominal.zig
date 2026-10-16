@@ -513,9 +513,10 @@ pub fn adoptsForwardStructStub(existing: types.TypeInfo, incoming: types.TypeInf
 /// same-name shadow per the import facts): the FIRST source to register keeps
 /// 0, each later source gets a fresh monotonic id. Gating on the import facts
 /// keeps the single-author path at id 0 (byte-identical) even when one logical
-/// type is re-registered from several `current_source_file` contexts.
+/// type is re-registered from several `current_source_file` contexts. The
+/// first source is recorded while the name still has one author, since a group
+/// decided later can declare the second.
 pub fn shadowNominalId(self: *Lowering, name_id: types.StringId) u32 {
-    if (!self.nameHasMultipleTypeAuthors(self.module.types.getString(name_id))) return 0;
     const src = self.current_source_file orelse self.main_file orelse "";
     const gop = self.nominal_name_authors.getOrPut(name_id) catch return 0;
     if (!gop.found_existing) {
@@ -523,6 +524,7 @@ pub fn shadowNominalId(self: *Lowering, name_id: types.StringId) u32 {
         return 0;
     }
     if (std.mem.eql(u8, gop.value_ptr.*, src)) return 0;
+    if (!self.nameHasMultipleTypeAuthors(self.module.types.getString(name_id))) return 0;
     self.next_nominal_id += 1;
     return self.next_nominal_id;
 }
