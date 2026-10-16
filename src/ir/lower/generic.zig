@@ -375,10 +375,38 @@ pub fn isStaticTypeArg(self: *Lowering, node: *const Node) bool {
                     return self.isStaticTypeArg(cl.args[0]);
                 }
             }
+            // A type-function or generic-struct call is static only when the
+            // types it binds are.
+            if (typeReturningCallDecl(self, node)) |fd| {
+                const resolver = self.genericResolver();
+                for (fd.params, 0..) |*p, i| {
+                    if (i >= cl.args.len) break;
+                    for (fd.type_params) |tp| {
+                        if (!std.mem.eql(u8, p.name, tp.name)) continue;
+                        if (resolver.bindsTypeArgument(tp, fd.body.source_file) and isRuntimeTypeLeaf(self, cl.args[i])) return false;
+                    }
+                }
+            } else if (headNameOfCallee(cl.callee)) |head| if (self.program_index.lookup(.struct_template, head.name)) |tmpl| {
+                for (cl.args, 0..) |a, i| {
+                    const tp = tmpl.type_params[@min(i, tmpl.type_params.len - 1)];
+                    if (i >= tmpl.type_params.len and !tp.is_variadic) break;
+                    if ((tp.is_type_param or tp.is_variadic) and isRuntimeTypeLeaf(self, a)) return false;
+                }
+            };
             return true;
         },
         else => return false,
     }
+}
+
+/// A runtime `Type` reaches a type slot as a value name, a call over one, or a
+/// pointer prefix over either.
+fn isRuntimeTypeLeaf(self: *Lowering, node: *const Node) bool {
+    return switch (node.data) {
+        .identifier, .call => !self.isStaticTypeArg(node),
+        .unary_op => |u| u.op == .address_of and isRuntimeTypeLeaf(self, u.operand),
+        else => false,
+    };
 }
 
 /// True iff `node` is a Type-shaped expression that resolves to a
@@ -467,21 +495,26 @@ pub fn resolveTupleLiteralTypeArg(self: *Lowering, node: *const Node) TypeId {
 /// This lets a synthesized result type flow as a type argument, e.g.
 /// `makeVariant(RaceResult(T), i, winner.value)` in the `race` runtime.
 pub fn isTypeReturningCallNode(self: *Lowering, node: *const Node) bool {
-    if (node.data != .call) return false;
+    return typeReturningCallDecl(self, node) != null;
+}
+
+/// The generic `-> Type` function `node` calls, or null when it calls none.
+fn typeReturningCallDecl(self: *Lowering, node: *const Node) ?*const ast.FnDecl {
+    if (node.data != .call) return null;
     const cl = node.data.call;
     // Only a GENERIC `-> Type` fn resolves through `instantiateTypeFunction`; a
     // non-generic one would fall to a named-type lookup that this call shape
     // can't satisfy, so gate on both (matches `resolveTypeCallWithBindings`).
     const fd = switch (cl.callee.data) {
-        .identifier => |id| self.visibleTypeFnHead(id.name) orelse return false,
+        .identifier => |id| self.visibleTypeFnHead(id.name) orelse return null,
         .field_access => |fa| member: {
             const resolved_name = if (self.scope) |scope| (scope.lookupFn(fa.field) orelse fa.field) else fa.field;
-            const fd = self.program_index.lookup(.function, resolved_name) orelse return false;
-            break :member if (fd.type_params.len > 0) fd else return false;
+            const fd = self.program_index.lookup(.function, resolved_name) orelse return null;
+            break :member if (fd.type_params.len > 0) fd else return null;
         },
-        else => return false,
+        else => return null,
     };
-    return lower_decl.fnReturnsTypeValue(fd);
+    return if (lower_decl.fnReturnsTypeValue(fd)) fd else null;
 }
 
 /// True iff `node` is a generic type-CONSTRUCTOR head applied to arguments —
@@ -2759,14 +2792,7 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
             // those locals resolve; the bare return-expr path leaves them
             // unresolved.
             // A no-prelude body stays on the simpler `evalComptimeType` path.
-            const has_prelude = fd.body.data == .block and blk: {
-                for (fd.body.data.block.stmts) |stmt| {
-                    if (stmt.data == .return_stmt) break :blk false;
-                    break :blk true; // a non-return statement precedes the return
-                }
-                break :blk false;
-            };
-            const tid = (if (has_prelude)
+            const tid = (if (hasPrelude(fd.body))
                 self.evalComptimeTypeBody(fd.body, ret_node)
             else
                 self.evalComptimeType(ret_node)) orelse return .unresolved;
@@ -2783,14 +2809,23 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
     // `Make(N, i64)`, `Make(3, i64)`, and `Make(M + 1, i64)` all yield the
     // same TypeId. `.unresolved` means the return wasn't a type expression
     // (e.g. a value-returning function in a type position) → fall through to
-    // the caller's fallback rather than fabricating a type.
+    // the caller's fallback rather than fabricating a type. Statements before
+    // the `return` (an early `return` under an `if`) decide the type, so such
+    // a body runs on the comptime VM.
     if (findReturnTypeExpr(fd.body)) |ret_node| {
-        const ty = self.resolveTypeWithBindings(ret_node);
+        const ty = if (hasPrelude(fd.body) and lower_decl.fnReturnsTypeValue(fd))
+            self.evalComptimeTypeBody(fd.body, ret_node) orelse return .unresolved
+        else
+            self.resolveTypeWithBindings(ret_node);
         if (self.expansion.awaiting()) return .unresolved;
         if (ty != .unresolved) return rememberTypeFunction(self, key, ty, false);
     }
 
     return null;
+}
+
+fn hasPrelude(body: *const Node) bool {
+    return body.data == .block and body.data.block.stmts.len > 0 and body.data.block.stmts[0].data != .return_stmt;
 }
 
 fn rememberTypeFunction(self: *Lowering, key: instances.Key, ty: TypeId, minted: bool) TypeId {

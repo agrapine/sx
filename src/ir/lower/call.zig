@@ -952,6 +952,22 @@ fn lowerComptimePlainStructMethod(
     return self.lowerComptimeMethodCallArgs(fd, effective_args.items, effective_order, recv_node != null, call_span);
 }
 
+/// A type function — a `-> Type` generic declaring only `$` parameters —
+/// called in value position with compile-time type arguments is the `Type`
+/// its instance is; a monomorphized body cannot lower a `return struct { … }`.
+fn typeFunctionCallValue(self: *Lowering, name: []const u8, fd: *const ast.FnDecl, c: *const ast.Call) ?Ref {
+    if (!lower_decl.fnReturnsTypeValue(fd)) return null;
+    for (fd.params) |*p| if (!isTypeParamDecl(p, fd.type_params)) return null;
+    const resolver = self.genericResolver();
+    for (fd.type_params, 0..) |tp, i| {
+        if (i >= c.args.len) break;
+        if (resolver.bindsTypeArgument(tp, fd.body.source_file) and !resolver.argBindsType(c.args[i])) return null;
+    }
+    const ty = self.instantiateTypeFunction(name, name, fd, c.args) orelse return null;
+    if (ty == .unresolved) return self.emitPlaceholder(name);
+    return self.builder.constType(ty);
+}
+
 pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
     self.openCall(c_in);
     defer _ = self.open_calls.pop();
@@ -1165,6 +1181,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             // `type_params > 0`), so this branch fires only on the winner.
             const shadowed = if (self.scope) |scope| scope.lookup(c.callee.data.identifier.name) != null else false;
             if (fd.type_params.len > 0 and !shadowed) {
+                if (typeFunctionCallValue(self, c.callee.data.identifier.name, fd, c)) |ty| return ty;
                 if (self.expandSpreadArgNodes(c.args)) |expanded| {
                     const syn_call = ast.Call{ .callee = c.callee, .args = expanded };
                     return self.lowerCall(&syn_call);
@@ -1817,8 +1834,10 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 // extern/intrinsic stubs use that declaration's registered fid.
                 if (qualified_author) |sf| {
                     const fd = sf.decl;
-                    if (fd.type_params.len > 0)
+                    if (fd.type_params.len > 0) {
+                        if (typeFunctionCallValue(self, fa.field, fd, c)) |ty| return ty;
                         return self.lowerGenericCall(fd, selectedDispatchName(self, sf), c, args.items);
+                    }
                     if (self.checkCallArity(fd, fd.name, args.items.len, false, c.callee.span)) return Ref.none;
                     const fid: FuncId = if (fd.extern_export == .extern_ or fd.body.data == .intrinsic_expr)
                         self.declFuncId(fd) orelse declared: {
@@ -2157,7 +2176,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         defer eff_args.deinit(self.alloc);
                         eff_args.append(self.alloc, effective_obj_node) catch unreachable;
                         for (c.args) |a| eff_args.append(self.alloc, a) catch unreachable;
-                        var gbindings = callBindings(self, gm.fd, fa.field, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
+                        var gbindings = callBindings(self, gm.fd, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
                         defer gbindings.deinit();
                         const base = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ gm.inst_name, self.accessorEffName(gm.fd) }) catch fa.field;
                         const gmangled = self.genericResolver().mangleGenericName(base, gm.fd, &gbindings);
@@ -2199,7 +2218,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         eff_args.append(self.alloc, effective_obj_node) catch unreachable;
                         for (c.args) |a| eff_args.append(self.alloc, a) catch unreachable;
 
-                        var gbindings = callBindings(self, gen_fd, fa.field, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
+                        var gbindings = callBindings(self, gen_fd, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
                         defer gbindings.deinit();
 
                         const generic_base = if (nominal_method) |m| self.plainStructMethodName(m) else qualified;
@@ -2366,7 +2385,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         // Nothing more specific applies now: a receiver already
                         // lowered cannot reach a destination-first parameter.
                         if (refuseDestinationFirstDispatch(self, fd, fa.field, obj_ty, c.callee.span)) return Ref.none;
-                        var gbindings = callBindings(self, fd, eff_field, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
+                        var gbindings = callBindings(self, fd, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
                         defer gbindings.deinit();
                         const gmangled = self.genericResolver().mangleGenericName(eff_field, fd, &gbindings);
                         if (self.monomorphizeFunction(fd, gmangled, &gbindings)) |gfid| {
@@ -2904,7 +2923,7 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
 /// Caller owns the returned map and must call `.deinit()`.
 /// Lower a call to a generic function by monomorphizing it with inferred type arguments.
 pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []const u8, call_node: *const ast.Call, lowered_args: []Ref) Ref {
-    var bindings = callBindings(self, fd, base_name, call_node.callee.span, call_node.args, lowered_args) orelse return Ref.none;
+    var bindings = callBindings(self, fd, call_node.callee.span, call_node.args, lowered_args) orelse return Ref.none;
     defer bindings.deinit();
 
     const types_passed_explicitly = self.genericResolver().typesPassedExplicitly(fd, call_node.args);
@@ -2968,7 +2987,6 @@ pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []con
 fn callBindings(
     self: *Lowering,
     fd: *const ast.FnDecl,
-    name: []const u8,
     span: ast.Span,
     args_ast: []const *const Node,
     lowered: []Ref,
@@ -2980,7 +2998,7 @@ fn callBindings(
         if (!self.genericResolver().bindsTypeArgument(tp, fd.body.source_file)) continue;
         if (bindings.contains(tp.name)) continue;
         if (self.diagnostics) |d|
-            d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, name });
+            d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, fd.name });
         bindings.deinit();
         return null;
     };

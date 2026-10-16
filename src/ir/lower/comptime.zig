@@ -2313,12 +2313,14 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     const saved_cpn = self.comptime_param_nodes;
     const saved_target_type = self.target_type;
     const saved_func_defer_base = self.func_defer_base;
+    const saved_force_block_value = self.force_block_value;
     self.pack_arg_nodes = null;
     self.pack_param_count = null;
     self.pack_arg_types = null;
     self.comptime_param_nodes = null;
     self.target_type = null;
     self.func_defer_base = self.defer_stack.items.len;
+    self.force_block_value = false;
     // A wrapper nested inside an expansion-driving body drives expansion too:
     // its result feeds the outer one, which is still being evaluated during
     // lowering.
@@ -2333,6 +2335,7 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
         self.comptime_param_nodes = saved_cpn;
         self.target_type = saved_target_type;
         self.func_defer_base = saved_func_defer_base;
+        self.force_block_value = saved_force_block_value;
     }
 
     // Build params: implicit `__sx_ctx` at slot 0 when the program

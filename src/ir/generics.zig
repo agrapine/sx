@@ -365,6 +365,11 @@ pub const GenericResolver = struct {
         };
     }
 
+    /// Whether `arg` binds a `$T: Type` slot at the call.
+    pub fn argBindsType(self: GenericResolver, arg: *const Node) bool {
+        return !self.argIsRuntimeType(arg) and self.argIsType(arg);
+    }
+
     /// Build the `$T → concrete TypeId` bindings for a generic call site.
     /// Strategy 1: explicit type args (the param named `$T` IS a type
     /// expression). Strategy 2: infer from value params that use `T`
@@ -421,7 +426,7 @@ pub const GenericResolver = struct {
             if (types_passed_explicitly) {
                 for (fd.params, 0..) |param, pi| {
                     if (std.mem.eql(u8, param.name, tp.name)) {
-                        if (pi < args_ast.len and !self.argIsRuntimeType(args_ast[pi]) and self.argIsType(args_ast[pi])) {
+                        if (pi < args_ast.len and self.argBindsType(args_ast[pi])) {
                             const ty = self.l.resolveTypeArg(args_ast[pi]);
                             bindings.put(tp.name, ty) catch {};
                             found = true;
