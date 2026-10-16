@@ -469,19 +469,19 @@ pub fn resolveTupleLiteralTypeArg(self: *Lowering, node: *const Node) TypeId {
 pub fn isTypeReturningCallNode(self: *Lowering, node: *const Node) bool {
     if (node.data != .call) return false;
     const cl = node.data.call;
-    const callee_name: []const u8 = switch (cl.callee.data) {
-        .identifier => |id| id.name,
-        .field_access => |fa| fa.field,
-        else => return false,
-    };
-    const resolved_name = if (self.scope) |scope| (scope.lookupFn(callee_name) orelse callee_name) else callee_name;
-    const fd = self.program_index.lookup(.function, resolved_name) orelse return false;
     // Only a GENERIC `-> Type` fn resolves through `instantiateTypeFunction`; a
     // non-generic one would fall to a named-type lookup that this call shape
     // can't satisfy, so gate on both (matches `resolveTypeCallWithBindings`).
-    if (fd.type_params.len == 0) return false;
-    const rt = fd.return_type orelse return false;
-    return rt.data == .type_expr and std.mem.eql(u8, rt.data.type_expr.name, "Type");
+    const fd = switch (cl.callee.data) {
+        .identifier => |id| self.visibleTypeFnHead(id.name) orelse return false,
+        .field_access => |fa| member: {
+            const resolved_name = if (self.scope) |scope| (scope.lookupFn(fa.field) orelse fa.field) else fa.field;
+            const fd = self.program_index.lookup(.function, resolved_name) orelse return false;
+            break :member if (fd.type_params.len > 0) fd else return false;
+        },
+        else => return false,
+    };
+    return lower_decl.fnReturnsTypeValue(fd);
 }
 
 /// True iff `node` is a generic type-CONSTRUCTOR head applied to arguments —

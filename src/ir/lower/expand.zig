@@ -78,6 +78,7 @@ pub fn expandModuleDrivers(self: *Lowering, decls: []const *Node) []const *Node 
     // The member surface publishes last, per module, and only where no driver
     // that could still declare into that scope remains.
     ex.publishNamespaceMembers();
+    lower_decl.settleSpeculativeSignatures(self);
     return expanded;
 }
 

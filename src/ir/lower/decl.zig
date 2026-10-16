@@ -958,6 +958,8 @@ const ReadCollector = struct {
                 c.value([]const ast.Param, fd.params);
                 c.value(?*Node, fd.return_type);
                 c.value([]const ast.StructTypeParam, fd.type_params);
+                // A type function's body is what a type position that calls it reads.
+                if (fnReturnsTypeValue(&fd)) c.node(fd.body);
             },
             .lambda => |l| {
                 c.value([]const ast.Param, l.params);
@@ -3719,7 +3721,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
         if (!self.expansion.awaiting() and self.speculative_signatures.remove(fid)) redeclareSignature(self, fd, fid);
         return;
     }
-    defer if (self.expansion.awaiting()) if (self.declFuncId(fd)) |fid| self.speculative_signatures.put(fid, {}) catch @panic("out of memory");
+    defer if (self.expansion.awaiting()) if (self.declFuncId(fd)) |fid| self.speculative_signatures.put(fid, fd) catch @panic("out of memory");
 
     // An intrinsic body binds to the registry (`ir/intrinsics.zig`) by
     // (module, name). Validate here — above the generic-template guard, since
@@ -3895,6 +3897,20 @@ fn redeclareSignature(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void 
     for (params[@intFromBool(func.has_implicit_ctx)..], 0..) |*param, i| param.ty = declaredParamType(self, fd, i);
     func.params = params;
     func.ret = self.resolveReturnType(fd);
+    if (self.expansion.awaiting()) self.speculative_signatures.put(fid, fd) catch @panic("out of memory");
+}
+
+/// Resolve again, against the decided declaration space, every signature a
+/// waiting fold took that no later declaration resolved.
+pub fn settleSpeculativeSignatures(self: *Lowering) void {
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    var it = self.speculative_signatures.iterator();
+    while (it.next()) |entry| {
+        self.setFunctionContext(entry.value_ptr.*);
+        redeclareSignature(self, entry.value_ptr.*, entry.key_ptr.*);
+    }
+    self.speculative_signatures.clearRetainingCapacity();
 }
 
 /// Validate an intrinsic declaration against the registry. The registry IS the
