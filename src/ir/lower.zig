@@ -3578,6 +3578,20 @@ pub const Lowering = struct {
         self.expansion.awaitFact(fact);
     }
 
+    /// A monomorph lowered while the fold awaits leaves its cache, and its slot
+    /// returns to an extern stub under its name, which the next instantiation
+    /// upgrades in place.
+    pub fn discardSpeculativeInstance(self: *Lowering, cache: *instances.Cache(FuncId), key: instances.Key, fid: FuncId) void {
+        if (!self.expansion.awaiting()) return;
+        const func = &self.module.functions.items[@intFromEnum(fid)];
+        func.deinit(self.module.alloc);
+        func.* = Function.init(func.name, func.params, func.ret);
+        func.is_extern = true;
+        func.linkage = .external;
+        _ = cache.remove(key);
+        _ = self.instance_names.remove(self.module.types.getString(func.name));
+    }
+
     pub fn dropSpeculativeDiagnostics(self: *Lowering) void {
         if (!self.expansion.awaiting()) return;
         const d = self.diagnostics orelse return;

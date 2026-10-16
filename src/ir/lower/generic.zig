@@ -248,6 +248,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
         self.lowerFunctionBody(fd.body, ret_ty);
         self.builder.finalize();
     }
+    self.discardSpeculativeInstance(&self.function_instances, key, func_id);
 
     // Restore builder state
     self.scope = saved_scope;

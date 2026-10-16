@@ -1464,6 +1464,7 @@ pub fn monomorphizePackFn(
     // this pack-fn instance can't drift from them.
     self.lowerFunctionBody(fd.body, ret_ty);
     self.builder.finalize();
+    self.discardSpeculativeInstance(&self.pack_instances, key, fid);
     return fid;
 }
 
