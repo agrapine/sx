@@ -657,6 +657,9 @@ pub const Lowering = struct {
     /// but not its FuncId, so name-keyed tracking can't tell them apart; this
     /// records which specific FuncIds have had a real body lowered.
     lowered_fids: std.AutoHashMap(FuncId, void),
+    /// Functions declared while a fold waited, whose signatures are resolved
+    /// again at their next declaration once nothing waits.
+    speculative_signatures: std.AutoHashMap(FuncId, void),
     local_fn_counter: u32 = 0, // unique counter for mangling local function names
     /// Per-declaration nominal identity bookkeeping. The FIRST source to
     /// register a given top-level type NAME keeps `nominal_id = 0` (structural);
@@ -1588,6 +1591,7 @@ pub const Lowering = struct {
             .global_decl_infos = std.AutoHashMap(*const ast.VarDecl, GlobalInfo).init(module.alloc),
             .ahead_globals = std.AutoHashMap(*const ast.VarDecl, inst_mod.GlobalId).init(module.alloc),
             .lowered_fids = std.AutoHashMap(FuncId, void).init(module.alloc),
+            .speculative_signatures = std.AutoHashMap(FuncId, void).init(module.alloc),
             .nominal_name_authors = std.AutoHashMap(types.StringId, []const u8).init(module.alloc),
             .struct_instances = instances.Cache(TypeId).init(module.alloc),
             .type_function_instances = instances.Cache(TypeId).init(module.alloc),

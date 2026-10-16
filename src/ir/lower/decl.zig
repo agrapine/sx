@@ -3715,7 +3715,11 @@ pub fn dedupeExternSymbol(self: *Lowering, fd: *const ast.FnDecl, sym_name: Stri
 pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
     // One declaration is one function, so a module reached along two import
     // paths declares its functions once.
-    if (self.declFuncId(fd) != null) return;
+    if (self.declFuncId(fd)) |fid| {
+        if (!self.expansion.awaiting() and self.speculative_signatures.remove(fid)) redeclareSignature(self, fd, fid);
+        return;
+    }
+    defer if (self.expansion.awaiting()) if (self.declFuncId(fd)) |fid| self.speculative_signatures.put(fid, {}) catch @panic("out of memory");
 
     // An intrinsic body binds to the registry (`ir/intrinsics.zig`) by
     // (module, name). Validate here — above the generic-template guard, since
@@ -3798,14 +3802,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
         }) catch unreachable;
     }
     for (effective_params, 0..) |p, i| {
-        // A synthesized protocol-default method carries an exact concrete
-        // receiver registered before declaration. Its body/signature otherwise
-        // belongs to the protocol module, where text-resolving `*Target` can
-        // be invisible or select a different same-display-name declaration.
-        const pty = if (i == 0)
-            self.protocol_impl_receiver_types.get(fd) orelse self.resolveParamType(&p)
-        else
-            self.resolveParamType(&p);
+        const pty = declaredParamType(self, fd, i);
         // `..$xs/P` is the comptime heterogeneous pack — each element keeps
         // its concrete type and calls monomorphize, so every kind takes part.
         if (!p.is_pack and !p.is_comptime)
@@ -3880,6 +3877,24 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     // as "comptime-only fn called at runtime" even though it never runs at runtime.
     if (fnReturnsTypeValue(fd)) func.comptime_role = .type_builder;
     self.bindDeclFuncId(fd, fid);
+}
+
+fn declaredParamType(self: *Lowering, fd: *const ast.FnDecl, i: usize) TypeId {
+    // A synthesized protocol-default method carries an exact concrete
+    // receiver registered before declaration. Its body/signature otherwise
+    // belongs to the protocol module, where text-resolving `*Target` can
+    // be invisible or select a different same-display-name declaration.
+    if (i == 0) if (self.protocol_impl_receiver_types.get(fd)) |receiver| return receiver;
+    return self.resolveParamType(&fd.params[i]);
+}
+
+/// Resolve again the signature `fid` took while a fold waited.
+fn redeclareSignature(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
+    const func = self.module.getFunctionMut(fid);
+    const params = self.module.slice_arena.allocator().dupe(Function.Param, func.params) catch @panic("out of memory");
+    for (params[@intFromBool(func.has_implicit_ctx)..], 0..) |*param, i| param.ty = declaredParamType(self, fd, i);
+    func.params = params;
+    func.ret = self.resolveReturnType(fd);
 }
 
 /// Validate an intrinsic declaration against the registry. The registry IS the

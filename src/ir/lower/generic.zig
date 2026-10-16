@@ -2628,7 +2628,9 @@ pub fn instantiateGenericStructBound(
 /// Instantiate a type-returning function: `Foo :: Complex(u32)` where
 /// `Complex :: ($T:Type) -> Type { return struct { value: T; count: u32; }; }`
 /// Walks the function body to find the returned struct/enum, resolves field types
-/// with the provided type bindings, and registers the result.
+/// with the provided type bindings, and registers the result. A fold that
+/// waits mints and remembers no instance: it lowers this again once its wait
+/// is answered.
 pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template_name: []const u8, fd: *const ast.FnDecl, args: []const *const Node) ?TypeId {
     const table = &self.module.types;
 
@@ -2712,8 +2714,6 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
     // Try struct first
     if (findStructInBody(fd.body)) |struct_decl| {
         const layout = type_bridge.buildStructLayout(&struct_decl, table, self) orelse return .unresolved;
-        // A waiting fold lowers this again; minted now, the instance would keep
-        // the fields the wait left unresolved.
         if (self.expansion.awaiting()) return .unresolved;
 
         // Always register under mangled name
@@ -2745,7 +2745,8 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
 
     // Try payload enum/union
     if (findUnionInBody(fd.body)) |enum_decl| {
-        const ty = self.instantiateTypeUnion(if (has_alias) self.instanceName(alias_name) else mangled_name, mangled_name, &enum_decl) orelse return null;
+        const ty = self.instantiateTypeUnion(if (has_alias) self.instanceName(alias_name) else mangled_name, mangled_name, &enum_decl);
+        if (ty == .unresolved) return ty;
         return rememberTypeFunction(self, key, ty, !has_alias);
     }
 
@@ -2767,6 +2768,7 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
                 self.evalComptimeTypeBody(fd.body, ret_node)
             else
                 self.evalComptimeType(ret_node)) orelse return .unresolved;
+            if (self.expansion.awaiting()) return .unresolved;
             self.renameNominalType(tid, if (has_alias) self.instanceName(alias_name) else mangled_name);
             return rememberTypeFunction(self, key, tid, !has_alias);
         }
@@ -2782,6 +2784,7 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
     // the caller's fallback rather than fabricating a type.
     if (findReturnTypeExpr(fd.body)) |ret_node| {
         const ty = self.resolveTypeWithBindings(ret_node);
+        if (self.expansion.awaiting()) return .unresolved;
         if (ty != .unresolved) return rememberTypeFunction(self, key, ty, false);
     }
 
@@ -2826,7 +2829,7 @@ pub fn returnExprMintsType(self: *Lowering, ret: *const Node) bool {
 }
 
 /// Instantiate an enum from a type function body.
-pub fn instantiateTypeUnion(self: *Lowering, alias_name: []const u8, mangled_name: []const u8, ed: *const ast.EnumDecl) ?TypeId {
+pub fn instantiateTypeUnion(self: *Lowering, alias_name: []const u8, mangled_name: []const u8, ed: *const ast.EnumDecl) TypeId {
     const table = &self.module.types;
 
     var variant_fields = std.ArrayList(types.TypeInfo.EnumInfo.Variant).empty;
@@ -2840,6 +2843,7 @@ pub fn instantiateTypeUnion(self: *Lowering, alias_name: []const u8, mangled_nam
             .payload = payload_ty,
         }) catch {};
     }
+    if (self.expansion.awaiting()) return .unresolved;
 
     const alias_name_id = table.internString(alias_name);
     const info: types.TypeInfo = .{ .@"enum" = .{
