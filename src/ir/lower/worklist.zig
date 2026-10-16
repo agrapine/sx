@@ -115,9 +115,21 @@ pub const Parked = struct {
     source_file: ?[]const u8,
 };
 
+/// A branch its decided driver did not select. A bare name only its
+/// contributions declare is reported as this branch.
+pub const Untaken = struct {
+    branch: *const Node,
+    environment: ?imports.EnvironmentId,
+    /// What to call the driver in the diagnostic, and where it is.
+    what: []const u8,
+    span: ast.Span,
+    source_file: ?[]const u8,
+};
+
 pub const Worklist = struct {
     alloc: std.mem.Allocator,
     items: std.ArrayList(Item),
+    untaken: std.ArrayList(Untaken) = .empty,
     /// Everything the drain left waiting. Quiescence with any of these is the
     /// expansion deadlock.
     parked: std.ArrayList(Parked) = .empty,
@@ -173,30 +185,21 @@ pub const Worklist = struct {
         };
         defer scan.counted.deinit();
         scan.driver(node, 0, environment);
-        const impls = scan.impls.toOwnedSlice(w.alloc) catch @panic("out of memory");
-        const names = scan.names.toOwnedSlice(w.alloc) catch @panic("out of memory");
-        for (impls) |p| bump(&w.open_impls, p);
-        for (names) |name| {
+        const item = scan.item(environment);
+        for (item.impls) |p| bump(&w.open_impls, p);
+        for (item.names) |name| {
             bump(&w.open_environments, name.environment);
             bump(&w.open_decls, name);
         }
-        const pending_imports = scan.pending_imports.toOwnedSlice(w.alloc) catch @panic("out of memory");
-        for (pending_imports) |imp| bump(&w.open_environments, imp.environment);
-        const spreads = scan.spreads.toOwnedSlice(w.alloc) catch @panic("out of memory");
-        for (spreads) |spread| bump(&w.open_environments, spread.environment);
-        w.open_contexts += scan.contexts;
+        for (item.pending_imports) |imp| bump(&w.open_environments, imp.environment);
+        for (item.spreads) |spread| bump(&w.open_environments, spread.environment);
+        w.open_contexts += item.contexts;
         w.known.put(node, w.items.items.len) catch @panic("out of memory");
-        w.items.append(w.alloc, .{
-            .kind = .module_driver,
-            .impls = impls,
-            .environment = environment,
-            .names = names,
-            .pending_imports = pending_imports,
-            .declarations = scan.declarations.toOwnedSlice(w.alloc) catch @panic("out of memory"),
-            .spreads = spreads,
-            .contexts = scan.contexts,
-            .retired = false,
-        }) catch @panic("out of memory");
+        w.items.append(w.alloc, item) catch @panic("out of memory");
+    }
+
+    pub fn recordUntaken(w: *Worklist, untaken: Untaken) void {
+        w.untaken.append(w.alloc, untaken) catch @panic("out of memory");
     }
 
     /// A driver has been decided — taken, rejected, or run out of iterations.
@@ -368,23 +371,28 @@ pub const Worklist = struct {
     }
 
     pub fn contributions(w: *const Worklist, table: *const imports.DeclTable) lookup.Contributions {
-        var declarations: std.ArrayList(lookup.Declaration) = .empty;
-        var spreads: std.ArrayList(*const Node) = .empty;
-        var pending_imports: std.ArrayList(lookup.Contributions.Import) = .empty;
+        var gathered = Gathered{ .alloc = w.alloc, .table = table };
         for (w.items.items) |item| {
-            if (item.retired) continue;
-            for (item.declarations) |id| declarations.append(w.alloc, .{ .table = table, .id = id }) catch @panic("out of memory");
-            for (item.spreads) |spread| spreads.append(w.alloc, spread.node) catch @panic("out of memory");
-            for (item.pending_imports) |imp| pending_imports.append(w.alloc, .{
-                .context = .{ .table = table, .environment = imp.environment, .block = imp.block },
-                .target = .{ .table = table, .environment = imp.target },
-            }) catch @panic("out of memory");
+            if (!item.retired) gathered.add(item);
         }
-        return .{
-            .declarations = declarations.toOwnedSlice(w.alloc) catch @panic("out of memory"),
-            .spreads = spreads.toOwnedSlice(w.alloc) catch @panic("out of memory"),
-            .imports = pending_imports.toOwnedSlice(w.alloc) catch @panic("out of memory"),
+        return gathered.contributions();
+    }
+
+    /// What `untaken` would have contributed, had its driver selected it.
+    pub fn untakenContributions(w: *const Worklist, untaken: Untaken, table: *imports.DeclTable, cache: ?*const imports.ModuleCache) lookup.Contributions {
+        var scan = Scan{
+            .alloc = w.alloc,
+            .cache = cache,
+            .table = table,
+            .impls = std.ArrayList([]const u8).empty,
+            .names = .empty,
+            .counted = .init(w.alloc),
         };
+        defer scan.counted.deinit();
+        scan.body(untaken.branch, 0, untaken.environment);
+        var gathered = Gathered{ .alloc = w.alloc, .table = table };
+        gathered.add(scan.item(untaken.environment));
+        return gathered.contributions();
     }
 
     fn bump(map: anytype, key: anytype) void {
@@ -405,6 +413,31 @@ pub const Worklist = struct {
     }
 };
 
+const Gathered = struct {
+    alloc: std.mem.Allocator,
+    table: *const imports.DeclTable,
+    declarations: std.ArrayList(lookup.Declaration) = .empty,
+    spreads: std.ArrayList(*const Node) = .empty,
+    imports: std.ArrayList(lookup.Contributions.Import) = .empty,
+
+    fn add(g: *Gathered, item: Item) void {
+        for (item.declarations) |id| g.declarations.append(g.alloc, .{ .table = g.table, .id = id }) catch @panic("out of memory");
+        for (item.spreads) |spread| g.spreads.append(g.alloc, spread.node) catch @panic("out of memory");
+        for (item.pending_imports) |imp| g.imports.append(g.alloc, .{
+            .context = .{ .table = g.table, .environment = imp.environment, .block = imp.block },
+            .target = .{ .table = g.table, .environment = imp.target },
+        }) catch @panic("out of memory");
+    }
+
+    fn contributions(g: *Gathered) lookup.Contributions {
+        return .{
+            .declarations = g.declarations.toOwnedSlice(g.alloc) catch @panic("out of memory"),
+            .spreads = g.spreads.toOwnedSlice(g.alloc) catch @panic("out of memory"),
+            .imports = g.imports.toOwnedSlice(g.alloc) catch @panic("out of memory"),
+        };
+    }
+};
+
 /// The conservative syntactic sweep over an unexpanded driver: every branch of
 /// an `inline if`, every arm of its match spelling, and the body of an
 /// `inline for` — the cursor is unsubstituted, which only widens the answer.
@@ -422,6 +455,21 @@ const Scan = struct {
     spreads: std.ArrayList(PendingSpread) = .empty,
     contexts: u32 = 0,
     counted: std.StringHashMap(void),
+
+    /// The swept contributions, as a driver registered with them.
+    fn item(s: *Scan, environment: ?imports.EnvironmentId) Item {
+        return .{
+            .kind = .module_driver,
+            .impls = s.impls.toOwnedSlice(s.alloc) catch @panic("out of memory"),
+            .environment = environment,
+            .names = s.names.toOwnedSlice(s.alloc) catch @panic("out of memory"),
+            .pending_imports = s.pending_imports.toOwnedSlice(s.alloc) catch @panic("out of memory"),
+            .declarations = s.declarations.toOwnedSlice(s.alloc) catch @panic("out of memory"),
+            .spreads = s.spreads.toOwnedSlice(s.alloc) catch @panic("out of memory"),
+            .contexts = s.contexts,
+            .retired = false,
+        };
+    }
 
     fn driver(s: *Scan, node: *const Node, depth: u8, environment: ?imports.EnvironmentId) void {
         if (depth > 16) return;

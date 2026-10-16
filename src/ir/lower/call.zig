@@ -1691,7 +1691,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             }
             // Unresolved function call
             if (self.bareNameMissWaits(id.name)) return self.emitPlaceholder(id.name);
-            return self.emitError(id.name, c.callee.span);
+            return self.emitMiss(id.name, c.callee.span, .bare);
         },
         .field_access => |fa| {
             if (qualified_callable) |selected| {
@@ -2464,7 +2464,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 }
                 return Ref.none;
             }
-            return self.emitError(fa.field, c.callee.span);
+            return self.emitMiss(fa.field, c.callee.span, .dot_call);
         },
         .enum_literal => |el| {
             const target_opt: ?TypeId = self.target_type;

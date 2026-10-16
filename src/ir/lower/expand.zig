@@ -898,6 +898,16 @@ const Expansion = struct {
         return .{ .nodes = ex.decidedList() };
     }
 
+    fn recordUntaken(ex: *Expansion, decl: *const Node, branch: *const Node, src: ?[]const u8) void {
+        ex.self.expansion.recordUntaken(.{
+            .branch = branch,
+            .environment = ex.self.current_environment,
+            .what = driverWhat(decl),
+            .span = driverSpan(decl),
+            .source_file = src,
+        });
+    }
+
     /// A `@error` reached in live code. A non-selected group never reaches
     /// here, which is how `std/c.sx`'s per-target tables guard their `else`
     /// arms.
@@ -935,7 +945,7 @@ fn protocolHead(node: *const Node) *const Node {
 fn driverWhat(decl: *const Node) []const u8 {
     return switch (decl.data) {
         .for_expr => "this `inline for`",
-        .match_expr => "this `inline if ... ==`",
+        .match_expr => "this `inline match`",
         else => "this `inline if`",
     };
 }
@@ -1017,12 +1027,17 @@ const Group = struct {
                     return true;
                 };
                 const taken: ?*const Node = if (is_true) ie.then_branch else ie.else_branch;
+                const untaken: ?*const Node = if (is_true) ie.else_branch else ie.then_branch;
+                if (mint) if (untaken) |branch| g.ex.recordUntaken(decl, branch, src);
                 const body = taken orelse return true;
                 return g.spliceGroup(body, src, mint, declared, cursor);
             },
             .match_expr => |me| {
                 const mint = g.claimRegistration(decl);
                 const body = g.ex.self.evalComptimeMatch(&me) orelse return true;
+                if (mint) for (me.arms) |arm| {
+                    if (arm.body != body) g.ex.recordUntaken(decl, arm.body, src);
+                };
                 return g.spliceGroup(body, src, mint, declared, cursor);
             },
             .for_expr => |fe| return g.expandInlineFor(decl, &fe, src),

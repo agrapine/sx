@@ -4122,9 +4122,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     },
                     .not_visible => {
                         if (self.bareNameMissWaits(id.name)) break :blk self.emitPlaceholder(id.name);
-                        if (self.diagnostics) |d|
-                            d.addFmt(.err, node.span, "'{s}' is not visible; @import the module that declares it", .{id.name});
-                        break :blk self.emitError(id.name, node.span);
+                        break :blk self.emitNotVisible(id.name, node.span);
                     },
                     .untracked => break :blk self.builder.emit(.{ .global_get = gi.id }, gi.ty),
                 }
@@ -4133,9 +4131,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             if (self.program_index.lookup(.module_const, id.name)) |ci_global| {
                 if (!self.isNameVisible(id.name)) {
                     if (self.bareNameMissWaits(id.name)) break :blk self.emitPlaceholder(id.name);
-                    if (self.diagnostics) |d|
-                        d.addFmt(.err, node.span, "'{s}' is not visible; @import the module that declares it", .{id.name});
-                    break :blk self.emitError(id.name, node.span);
+                    break :blk self.emitNotVisible(id.name, node.span);
                 }
                 // Emit the SOURCE-AWARE author's value (own-wins), not the
                 // global last-wins `ci_global`. ≥2 flat-visible same-name const
@@ -4179,9 +4175,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     !self.isNameVisible(eff_fn_name))
                 {
                     if (self.bareNameMissWaits(id.name)) break :blk self.emitPlaceholder(id.name);
-                    if (self.diagnostics) |d|
-                        d.addFmt(.err, node.span, "'{s}' is not visible; @import the module that declares it", .{eff_fn_name});
-                    break :blk self.emitError(eff_fn_name, node.span);
+                    break :blk self.emitNotVisible(eff_fn_name, node.span);
                 }
                 // Type-as-value: a bare function name in a `Type` (`.type_value`)
                 // slot is its FUNCTION TYPE — `const_type(() -> R)` — so it prints
@@ -4344,7 +4338,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             }
             // Unknown identifier
             if (self.bareNameMissWaits(id.name)) break :blk self.emitPlaceholder(id.name);
-            break :blk self.emitError(id.name, node.span);
+            break :blk self.emitMiss(id.name, node.span, .bare);
         },
 
         .binary_op => self.lowerBinaryOp(node),
