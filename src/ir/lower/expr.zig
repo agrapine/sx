@@ -417,9 +417,13 @@ fn coerceStructInitializer(self: *Lowering, value: Ref, field: types.TypeInfo.St
     return self.coerceOrErase(value, src_ty, field.ty, node);
 }
 
-/// A driver's fold runs before the `UnknownTypeChecker`, so there the head of
-/// a literal no group can still declare reports its own miss.
+/// A bound generic parameter answers first. A driver's fold runs before the
+/// `UnknownTypeChecker`, so there the head of a literal no group can still
+/// declare reports its own miss.
 fn structLiteralHeadType(self: *Lowering, name: []const u8, span: ast.Span) TypeId {
+    if (self.type_bindings) |tb| {
+        if (tb.get(name)) |bound| return bound;
+    }
     const from = self.current_source_file orelse return self.resolveNominalLeaf(name, false, span);
     const leaf = self.selectNominalLeaf(name, self.environmentForSource(from).?, false);
     if (leaf != .undeclared or !self.expansion.scheduled()) return self.nominalLeafType(name, leaf, from, span);
@@ -584,9 +588,12 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
     };
     var inferred_ty: TypeId = .unresolved;
     if (sl.struct_name) |name| {
-        // The source-aware leaf answers first: a concrete struct this file can
-        // see owns its name over a same-name generic template imported flat.
+        // A bound generic parameter or a concrete struct this file can see
+        // owns its name over a same-name generic template imported flat.
         const concrete = blk: {
+            if (self.type_bindings) |tb| {
+                if (tb.contains(name)) break :blk true;
+            }
             const from = self.current_source_file orelse self.main_file orelse break :blk false;
             break :blk switch (self.selectNominalLeaf(name, self.environmentForSource(from).?, false)) {
                 .resolved => |lt| self.hasPlainStructAuthor(lt),
