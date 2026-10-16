@@ -934,6 +934,8 @@ pub const Lowering = struct {
     /// (lower/worklist.zig). Its unretired contributions are what finality —
     /// `setFinal`, a namespace's member surface — reads before publishing.
     expansion: lower_worklist.Worklist,
+    /// What had been reported when the current fold first waited.
+    speculation: struct { diagnostics: ?usize = null, assignability_errors: usize = 0 } = .{},
     /// Which comptime phase the wrapper body being lowered belongs to, or null
     /// outside every comptime body (§7.9's phase law). An EXPANSION-driving
     /// body runs during lowering, so it reads the sets as they stand and can
@@ -3552,10 +3554,49 @@ pub const Lowering = struct {
     /// at finality the ordinary namespace diagnostic stands.
     pub fn namespaceMissWaits(self: *Lowering, miss: MissingMember) bool {
         if (!self.expansion.scheduled() or !self.namespaceMissPending(miss)) return false;
-        self.expansion.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to declare '{s}'", .{
+        self.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to declare '{s}'", .{
             miss.namespace, miss.member,
         }) catch "a module scope to be final");
         return true;
+    }
+
+    /// The bare-name counterpart of `namespaceMissWaits`.
+    pub fn bareNameMissWaits(self: *Lowering, name: []const u8) bool {
+        if (!self.expansion.scheduled() or !self.bareNamePending(name)) return false;
+        self.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to be declared", .{name}) catch @panic("out of memory"));
+        return true;
+    }
+
+    /// Record a fact the current fold waits on. Everything the fold lowers from
+    /// its first wait on is lowered again once the fact fires, so what it
+    /// reports meanwhile is dropped when the fold ends.
+    pub fn awaitFact(self: *Lowering, fact: []const u8) void {
+        if (self.expansion.awaited == null) self.speculation = .{
+            .diagnostics = if (self.diagnostics) |d| d.items.items.len else null,
+            .assignability_errors = self.assignability_error_count,
+        };
+        self.expansion.awaitFact(fact);
+    }
+
+    /// A monomorph lowered while the fold awaits leaves its cache, and its slot
+    /// returns to an extern stub under its name, which the next instantiation
+    /// upgrades in place.
+    pub fn discardSpeculativeInstance(self: *Lowering, cache: *instances.Cache(FuncId), key: instances.Key, fid: FuncId) void {
+        if (!self.expansion.awaiting()) return;
+        const func = &self.module.functions.items[@intFromEnum(fid)];
+        func.deinit(self.module.alloc);
+        func.* = Function.init(func.name, func.params, func.ret);
+        func.is_extern = true;
+        func.linkage = .external;
+        _ = cache.remove(key);
+        _ = self.instance_names.remove(self.module.types.getString(func.name));
+    }
+
+    pub fn dropSpeculativeDiagnostics(self: *Lowering) void {
+        if (!self.expansion.awaiting()) return;
+        const d = self.diagnostics orelse return;
+        d.items.shrinkRetainingCapacity(self.speculation.diagnostics orelse return);
+        self.assignability_error_count = self.speculation.assignability_errors;
     }
 
     pub fn namespaceMissPending(self: *Lowering, miss: MissingMember) bool {

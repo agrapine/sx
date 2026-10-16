@@ -4102,6 +4102,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         break :blk self.emitPlaceholder(id.name);
                     },
                     .not_visible => {
+                        if (self.bareNameMissWaits(id.name)) break :blk self.emitPlaceholder(id.name);
                         if (self.diagnostics) |d|
                             d.addFmt(.err, node.span, "'{s}' is not visible; @import the module that declares it", .{id.name});
                         break :blk self.emitError(id.name, node.span);
@@ -4112,6 +4113,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             // Check module-level value constants (e.g. AF_INET :i32: 2)
             if (self.program_index.lookup(.module_const, id.name)) |ci_global| {
                 if (!self.isNameVisible(id.name)) {
+                    if (self.bareNameMissWaits(id.name)) break :blk self.emitPlaceholder(id.name);
                     if (self.diagnostics) |d|
                         d.addFmt(.err, node.span, "'{s}' is not visible; @import the module that declares it", .{id.name});
                     break :blk self.emitError(id.name, node.span);
@@ -4157,6 +4159,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     self.ufcsAliasTarget(id.name) == null and
                     !self.isNameVisible(eff_fn_name))
                 {
+                    if (self.bareNameMissWaits(id.name)) break :blk self.emitPlaceholder(id.name);
                     if (self.diagnostics) |d|
                         d.addFmt(.err, node.span, "'{s}' is not visible; @import the module that declares it", .{eff_fn_name});
                     break :blk self.emitError(eff_fn_name, node.span);
@@ -4321,6 +4324,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 break :blk self.builder.constType(ty);
             }
             // Unknown identifier
+            if (self.bareNameMissWaits(id.name)) break :blk self.emitPlaceholder(id.name);
             break :blk self.emitError(id.name, node.span);
         },
 

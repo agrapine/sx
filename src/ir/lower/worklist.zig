@@ -335,6 +335,12 @@ pub const Worklist = struct {
         return w.folding;
     }
 
+    /// Has this fold met a read it cannot answer yet? What it lowers from then
+    /// on is lowered again once the fact fires.
+    pub fn awaiting(w: *const Worklist) bool {
+        return w.folding and w.awaited != null;
+    }
+
     pub fn environmentFinal(w: *const Worklist, environment: imports.EnvironmentId) bool {
         return (w.open_environments.get(environment) orelse 0) == 0;
     }

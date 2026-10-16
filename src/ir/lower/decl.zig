@@ -4080,6 +4080,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
         // Already promoted (e.g., via lowerComptimeDeps) — skip.
         return;
     }
+    const stub = func.*;
     func.ret = ret_ty;
     func.is_extern = false; // promote from extern stub to real function
     // `export` defines force external linkage + C ABI.
@@ -4169,6 +4170,13 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     self.lowerFunctionBody(fd.body, ret_ty);
 
     self.builder.finalize();
+    if (self.expansion.awaiting()) {
+        const lowered = &self.module.functions.items[@intFromEnum(fid)];
+        lowered.deinit(self.module.alloc);
+        lowered.* = stub;
+        _ = self.lowered_fids.remove(fid);
+        _ = self.lowered_functions.remove(name);
+    }
 }
 
 /// Lower a single function declaration.
