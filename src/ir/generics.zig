@@ -345,7 +345,7 @@ pub const GenericResolver = struct {
 
     /// Whether `arg` spells a type a `$T: Type` slot binds from. A prefix `*`
     /// over one is its pointer type.
-    fn argIsType(self: GenericResolver, arg: *const Node) bool {
+    pub fn argIsType(self: GenericResolver, arg: *const Node) bool {
         if (arg.data == .unary_op and arg.data.unary_op.op == .address_of)
             return self.argIsType(arg.data.unary_op.operand);
         return type_bridge.isTypeShapedAstNode(arg, &self.l.module.types) or

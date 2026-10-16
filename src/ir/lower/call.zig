@@ -953,11 +953,16 @@ fn lowerComptimePlainStructMethod(
 }
 
 /// A type function — a `-> Type` generic declaring only `$` parameters —
-/// called in value position is the `Type` its instance is; a monomorphized
-/// body cannot lower a `return struct { … }`.
+/// called in value position with compile-time type arguments is the `Type`
+/// its instance is; a monomorphized body cannot lower a `return struct { … }`.
 fn typeFunctionCallValue(self: *Lowering, name: []const u8, fd: *const ast.FnDecl, c: *const ast.Call) ?Ref {
     if (!lower_decl.fnReturnsTypeValue(fd)) return null;
     for (fd.params) |*p| if (!isTypeParamDecl(p, fd.type_params)) return null;
+    const resolver = self.genericResolver();
+    for (fd.type_params, 0..) |tp, i| {
+        if (i >= c.args.len) break;
+        if (resolver.bindsTypeArgument(tp, fd.body.source_file) and !resolver.argIsType(c.args[i])) return null;
+    }
     const ty = self.instantiateTypeFunction(name, name, fd, c.args) orelse return null;
     if (ty == .unresolved) return self.emitPlaceholder(name);
     return self.builder.constType(ty);
