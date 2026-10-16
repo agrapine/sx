@@ -399,10 +399,12 @@ pub fn isStaticTypeArg(self: *Lowering, node: *const Node) bool {
     }
 }
 
-/// A runtime `Type` reaches a type slot as a value name or a call over one.
+/// A runtime `Type` reaches a type slot as a value name, a call over one, or a
+/// pointer prefix over either.
 fn isRuntimeTypeLeaf(self: *Lowering, node: *const Node) bool {
     return switch (node.data) {
         .identifier, .call => !self.isStaticTypeArg(node),
+        .unary_op => |u| u.op == .address_of and isRuntimeTypeLeaf(self, u.operand),
         else => false,
     };
 }
