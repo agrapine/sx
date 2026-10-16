@@ -2140,6 +2140,7 @@ pub fn resolveTypeCallWithBindings(self: *Lowering, cl: *const ast.Call) TypeId 
     // struct template (or alias), not a type-returning function, not a named
     // type. A silent `.unresolved` here reaches LLVM emission as a panic;
     // diagnose and poison (the parameterized sibling below already does).
+    if (!is_qualified and self.bareNameMissWaits(callee_name)) return .unresolved;
     if (self.diagnostics) |d|
         d.addFmt(.err, cl.callee.span, "unknown type '{s}'", .{callee_name});
     return .unresolved;
@@ -2220,6 +2221,7 @@ pub fn resolveParameterizedWithBindings(self: *Lowering, pt: *const ast.Paramete
     // function. A silent 0-field stub here would mis-size every downstream
     // `b.field` / `b.len`; emit the diagnostic and poison with `.unresolved`
     // (the `.call`-node sibling `resolveTypeCallWithBindings` already poisons).
+    if (!is_qualified and self.bareNameMissWaits(base_name)) return .unresolved;
     if (self.diagnostics) |d|
         d.addFmt(.err, span, "unknown type '{s}'", .{base_name});
     return .unresolved;
