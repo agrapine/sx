@@ -375,10 +375,36 @@ pub fn isStaticTypeArg(self: *Lowering, node: *const Node) bool {
                     return self.isStaticTypeArg(cl.args[0]);
                 }
             }
+            // A type-function or generic-struct call is static only when the
+            // types it binds are.
+            if (typeReturningCallDecl(self, node)) |fd| {
+                const resolver = self.genericResolver();
+                for (fd.params, 0..) |*p, i| {
+                    if (i >= cl.args.len) break;
+                    for (fd.type_params) |tp| {
+                        if (!std.mem.eql(u8, p.name, tp.name)) continue;
+                        if (resolver.bindsTypeArgument(tp, fd.body.source_file) and isRuntimeTypeLeaf(self, cl.args[i])) return false;
+                    }
+                }
+            } else if (headNameOfCallee(cl.callee)) |head| if (self.program_index.lookup(.struct_template, head.name)) |tmpl| {
+                for (cl.args, 0..) |a, i| {
+                    const tp = tmpl.type_params[@min(i, tmpl.type_params.len - 1)];
+                    if (i >= tmpl.type_params.len and !tp.is_variadic) break;
+                    if ((tp.is_type_param or tp.is_variadic) and isRuntimeTypeLeaf(self, a)) return false;
+                }
+            };
             return true;
         },
         else => return false,
     }
+}
+
+/// A runtime `Type` reaches a type slot as a value name or a call over one.
+fn isRuntimeTypeLeaf(self: *Lowering, node: *const Node) bool {
+    return switch (node.data) {
+        .identifier, .call => !self.isStaticTypeArg(node),
+        else => false,
+    };
 }
 
 /// True iff `node` is a Type-shaped expression that resolves to a
@@ -467,21 +493,26 @@ pub fn resolveTupleLiteralTypeArg(self: *Lowering, node: *const Node) TypeId {
 /// This lets a synthesized result type flow as a type argument, e.g.
 /// `makeVariant(RaceResult(T), i, winner.value)` in the `race` runtime.
 pub fn isTypeReturningCallNode(self: *Lowering, node: *const Node) bool {
-    if (node.data != .call) return false;
+    return typeReturningCallDecl(self, node) != null;
+}
+
+/// The generic `-> Type` function `node` calls, or null when it calls none.
+fn typeReturningCallDecl(self: *Lowering, node: *const Node) ?*const ast.FnDecl {
+    if (node.data != .call) return null;
     const cl = node.data.call;
     // Only a GENERIC `-> Type` fn resolves through `instantiateTypeFunction`; a
     // non-generic one would fall to a named-type lookup that this call shape
     // can't satisfy, so gate on both (matches `resolveTypeCallWithBindings`).
     const fd = switch (cl.callee.data) {
-        .identifier => |id| self.visibleTypeFnHead(id.name) orelse return false,
+        .identifier => |id| self.visibleTypeFnHead(id.name) orelse return null,
         .field_access => |fa| member: {
             const resolved_name = if (self.scope) |scope| (scope.lookupFn(fa.field) orelse fa.field) else fa.field;
-            const fd = self.program_index.lookup(.function, resolved_name) orelse return false;
-            break :member if (fd.type_params.len > 0) fd else return false;
+            const fd = self.program_index.lookup(.function, resolved_name) orelse return null;
+            break :member if (fd.type_params.len > 0) fd else return null;
         },
-        else => return false,
+        else => return null,
     };
-    return lower_decl.fnReturnsTypeValue(fd);
+    return if (lower_decl.fnReturnsTypeValue(fd)) fd else null;
 }
 
 /// True iff `node` is a generic type-CONSTRUCTOR head applied to arguments —

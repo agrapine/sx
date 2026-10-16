@@ -961,7 +961,7 @@ fn typeFunctionCallValue(self: *Lowering, name: []const u8, fd: *const ast.FnDec
     const resolver = self.genericResolver();
     for (fd.type_params, 0..) |tp, i| {
         if (i >= c.args.len) break;
-        if (resolver.bindsTypeArgument(tp, fd.body.source_file) and !resolver.argIsType(c.args[i])) return null;
+        if (resolver.bindsTypeArgument(tp, fd.body.source_file) and !resolver.argBindsType(c.args[i])) return null;
     }
     const ty = self.instantiateTypeFunction(name, name, fd, c.args) orelse return null;
     if (ty == .unresolved) return self.emitPlaceholder(name);
@@ -2176,7 +2176,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         defer eff_args.deinit(self.alloc);
                         eff_args.append(self.alloc, effective_obj_node) catch unreachable;
                         for (c.args) |a| eff_args.append(self.alloc, a) catch unreachable;
-                        var gbindings = callBindings(self, gm.fd, fa.field, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
+                        var gbindings = callBindings(self, gm.fd, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
                         defer gbindings.deinit();
                         const base = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ gm.inst_name, self.accessorEffName(gm.fd) }) catch fa.field;
                         const gmangled = self.genericResolver().mangleGenericName(base, gm.fd, &gbindings);
@@ -2218,7 +2218,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         eff_args.append(self.alloc, effective_obj_node) catch unreachable;
                         for (c.args) |a| eff_args.append(self.alloc, a) catch unreachable;
 
-                        var gbindings = callBindings(self, gen_fd, fa.field, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
+                        var gbindings = callBindings(self, gen_fd, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
                         defer gbindings.deinit();
 
                         const generic_base = if (nominal_method) |m| self.plainStructMethodName(m) else qualified;
@@ -2385,7 +2385,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         // Nothing more specific applies now: a receiver already
                         // lowered cannot reach a destination-first parameter.
                         if (refuseDestinationFirstDispatch(self, fd, fa.field, obj_ty, c.callee.span)) return Ref.none;
-                        var gbindings = callBindings(self, fd, eff_field, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
+                        var gbindings = callBindings(self, fd, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
                         defer gbindings.deinit();
                         const gmangled = self.genericResolver().mangleGenericName(eff_field, fd, &gbindings);
                         if (self.monomorphizeFunction(fd, gmangled, &gbindings)) |gfid| {
@@ -2923,7 +2923,7 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
 /// Caller owns the returned map and must call `.deinit()`.
 /// Lower a call to a generic function by monomorphizing it with inferred type arguments.
 pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []const u8, call_node: *const ast.Call, lowered_args: []Ref) Ref {
-    var bindings = callBindings(self, fd, base_name, call_node.callee.span, call_node.args, lowered_args) orelse return Ref.none;
+    var bindings = callBindings(self, fd, call_node.callee.span, call_node.args, lowered_args) orelse return Ref.none;
     defer bindings.deinit();
 
     const types_passed_explicitly = self.genericResolver().typesPassedExplicitly(fd, call_node.args);
@@ -2987,7 +2987,6 @@ pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []con
 fn callBindings(
     self: *Lowering,
     fd: *const ast.FnDecl,
-    name: []const u8,
     span: ast.Span,
     args_ast: []const *const Node,
     lowered: []Ref,
@@ -2999,7 +2998,7 @@ fn callBindings(
         if (!self.genericResolver().bindsTypeArgument(tp, fd.body.source_file)) continue;
         if (bindings.contains(tp.name)) continue;
         if (self.diagnostics) |d|
-            d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, name });
+            d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, fd.name });
         bindings.deinit();
         return null;
     };

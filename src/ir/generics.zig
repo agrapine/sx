@@ -345,7 +345,7 @@ pub const GenericResolver = struct {
 
     /// Whether `arg` spells a type a `$T: Type` slot binds from. A prefix `*`
     /// over one is its pointer type.
-    pub fn argIsType(self: GenericResolver, arg: *const Node) bool {
+    fn argIsType(self: GenericResolver, arg: *const Node) bool {
         if (arg.data == .unary_op and arg.data.unary_op.op == .address_of)
             return self.argIsType(arg.data.unary_op.operand);
         return type_bridge.isTypeShapedAstNode(arg, &self.l.module.types) or
@@ -363,6 +363,11 @@ pub const GenericResolver = struct {
             .call, .field_access => !self.l.isStaticTypeArg(arg),
             else => false,
         };
+    }
+
+    /// Whether `arg` binds a `$T: Type` slot at the call.
+    pub fn argBindsType(self: GenericResolver, arg: *const Node) bool {
+        return !self.argIsRuntimeType(arg) and self.argIsType(arg);
     }
 
     /// Build the `$T → concrete TypeId` bindings for a generic call site.
@@ -421,7 +426,7 @@ pub const GenericResolver = struct {
             if (types_passed_explicitly) {
                 for (fd.params, 0..) |param, pi| {
                     if (std.mem.eql(u8, param.name, tp.name)) {
-                        if (pi < args_ast.len and !self.argIsRuntimeType(args_ast[pi]) and self.argIsType(args_ast[pi])) {
+                        if (pi < args_ast.len and self.argBindsType(args_ast[pi])) {
                             const ty = self.l.resolveTypeArg(args_ast[pi]);
                             bindings.put(tp.name, ty) catch {};
                             found = true;
