@@ -1532,11 +1532,12 @@ monomorphizing an impl — evaluates under one dataflow discipline:
   unexpanded branch can still declare the name.
 - **The program Context is a single layout**, so an evaluation that
   reads it waits for that layout to settle: while any unexpanded branch
-  could still declare a `@context.extend`, the field set is not final,
-  and the evaluation suspends against Context-ready exactly as it
-  suspends against an open conformer set. Contribution is judged
-  syntactically, like an `impl`'s. Once nothing can contribute, the
-  decided declaration space registers, the deterministic layout
+  could still declare a `@context.extend` or the `Context` struct
+  itself, the Context is not final, and the evaluation suspends against
+  Context-ready exactly as it suspends against an open conformer set.
+  Contribution is judged syntactically, like an `impl`'s. Once nothing
+  can contribute, the decided declaration space settles whether the
+  program has a Context and registers, the deterministic layout
   assembles, and the default context is built from the selected
   branches' defaults — an untaken branch contributes no field.
 - An evaluation needing a not-yet-utterable answer **suspends** — its VM
