@@ -1084,7 +1084,7 @@ const Group = struct {
     fn unselectable(g: *Group, me: *const ast.MatchExpr, mint: bool) bool {
         if (!mint) return true;
         if (g.ex.self.diagnostics) |diags| {
-            diags.addFmt(.err, me.subject.span, "cannot evaluate this module-scope `inline match` subject; it must fold to an integer, bool or enum constant", .{});
+            diags.addFmt(.err, me.subject.span, "cannot evaluate this module-scope `inline match` subject; it must fold to an integer, bool or `@host` fact", .{});
         }
         return true;
     }
