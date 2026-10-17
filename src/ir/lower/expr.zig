@@ -1637,7 +1637,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                     if (!head_ty.isBuiltin() and self.plain_struct_authors.contains(head_ty)) {
                         author_tracked = true;
                         if (self.struct_const_by_tid.get(.{ .ty = head_ty, .name = self.module.types.internString(fa.field) })) |info|
-                            return self.lowerStructConstant(info);
+                            return self.lowerStructConstant(info, head_name, fa.field);
                     }
                 },
                 else => {},
@@ -1646,7 +1646,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
         if (!author_tracked) {
             const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ head_name, fa.field }) catch fa.field;
             if (self.struct_const_map.get(qualified)) |info| {
-                return self.lowerStructConstant(info);
+                return self.lowerStructConstant(info, head_name, fa.field);
             }
         }
     }
@@ -2014,7 +2014,17 @@ pub fn stringLiteralFits(self: *Lowering, ty: TypeId) bool {
 }
 
 /// Lower a struct-level constant value (e.g., Phys.GRAVITY).
-pub fn lowerStructConstant(self: *Lowering, info: StructConstInfo) Ref {
+pub fn lowerStructConstant(self: *Lowering, info: StructConstInfo, head: []const u8, field: []const u8) Ref {
+    var frame = self.struct_const_frame;
+    while (frame) |f| : (frame = f.parent) {
+        if (f.value != info.value) continue;
+        if (self.diagnostics) |d|
+            d.addFmt(.err, info.value.span, "constant '{s}.{s}' depends on itself", .{ head, field });
+        return self.builder.constUndef(info.ty orelse .unresolved);
+    }
+    const next = Lowering.ConstValueFrame{ .value = info.value, .parent = self.struct_const_frame };
+    self.struct_const_frame = &next;
+    defer self.struct_const_frame = next.parent;
     var demand = self.enterDemand(if (info.ty) |ty| .{ .coerce = ty } else null);
     defer demand.restore();
     const value = self.lowerExpr(info.value);
