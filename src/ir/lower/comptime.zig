@@ -866,7 +866,7 @@ pub fn selectComptimeArm(self: *Lowering, me: *const ast.MatchExpr, cv: Lowering
             for (me.arms) |arm| {
                 const pattern = arm.pattern orelse continue;
                 const tag = enumVariantOf(self, pattern, et.ty) orelse {
-                    if (self.diagnostics) |d| d.addFmt(.err, pattern.span, "this arm names no variant of '{s}'", .{self.formatTypeName(et.ty)});
+                    if (self.diagnostics) |d| d.addFmt(.err, pattern.span, "this arm names no variant of '{s}{s}'", .{ if (isHostEnum(self, et.ty)) "target." else "", self.formatTypeName(et.ty) });
                     continue;
                 };
                 if (selected == null and tag == et.tag) selected = arm.body;
