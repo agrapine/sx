@@ -147,7 +147,7 @@ fn untypedSelected(self: *Lowering, sel: ConstLeaf) ?program_index_mod.Untyped {
     while (frame) |f| : (frame = f.parent) {
         if (f.value == sel.value) return null;
     }
-    const next = Lowering.UntypedConstFrame{ .value = sel.value, .parent = self.untyped_const_frame };
+    const next = Lowering.ConstValueFrame{ .value = sel.value, .parent = self.untyped_const_frame };
     self.untyped_const_frame = &next;
     defer self.untyped_const_frame = next.parent;
     const pin = self.pinConstValue(sel.value, sel.environment);

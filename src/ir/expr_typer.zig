@@ -23,6 +23,20 @@ const TypeResolver = @import("type_resolver.zig").TypeResolver;
 pub const ExprTyper = struct {
     l: *Lowering,
 
+    /// An unannotated struct constant takes its initializer's type; a cyclic
+    /// initializer has none.
+    fn structConstType(self: ExprTyper, info: Lowering.StructConstInfo) TypeId {
+        if (info.ty) |t| return t;
+        var frame = self.l.struct_const_type_frame;
+        while (frame) |f| : (frame = f.parent) {
+            if (f.value == info.value) return .unresolved;
+        }
+        const next = Lowering.ConstValueFrame{ .value = info.value, .parent = self.l.struct_const_type_frame };
+        self.l.struct_const_type_frame = &next;
+        defer self.l.struct_const_type_frame = next.parent;
+        return self.l.inferExprType(info.value);
+    }
+
     pub fn memberType(self: ExprTyper, receiver: TypeId, field: []const u8, optional: bool) ?TypeId {
         var ty = receiver;
         if (!ty.isBuiltin() and self.l.module.types.get(ty) == .pointer)
@@ -237,9 +251,8 @@ pub const ExprTyper = struct {
                             .resolved => |head_ty| {
                                 if (!head_ty.isBuiltin() and self.l.plain_struct_authors.contains(head_ty)) {
                                     author_tracked = true;
-                                    if (self.l.struct_const_by_tid.get(.{ .ty = head_ty, .name = self.l.module.types.internString(fa.field) })) |info| {
-                                        if (info.ty) |t| return t;
-                                    }
+                                    if (self.l.struct_const_by_tid.get(.{ .ty = head_ty, .name = self.l.module.types.internString(fa.field) })) |info|
+                                        return self.structConstType(info);
                                 }
                             },
                             else => {},
@@ -247,9 +260,8 @@ pub const ExprTyper = struct {
                     }
                     if (!author_tracked) {
                         const qualified = std.fmt.allocPrint(self.l.alloc, "{s}.{s}", .{ obj_name, fa.field }) catch fa.field;
-                        if (self.l.struct_const_map.get(qualified)) |info| {
-                            if (info.ty) |t| return t;
-                        }
+                        if (self.l.struct_const_map.get(qualified)) |info|
+                            return self.structConstType(info);
                     }
                 }
                 // Numeric-limit accessor: `<Type>.min`/`.max` (int or float) or a
@@ -365,6 +377,11 @@ pub const ExprTyper = struct {
                                     .resolved => |ty| if (!ty.isBuiltin() and self.l.isPayloadlessVariant(ty, fa.field)) return ty,
                                     else => {},
                                 }
+                                var head = Node{ .span = fa.object.span, .data = .{ .identifier = .{ .name = fa.object.data.field_access.field } } };
+                                const stripped = Node{ .span = node.span, .data = .{ .field_access = .{ .object = &head, .field = fa.field, .is_optional = fa.is_optional } } };
+                                self.l.setAuthorContext(sel.author.id);
+                                defer self.l.restoreLexicalContext(saved_src);
+                                return self.l.inferExprType(&stripped);
                             },
                             .not_qualified, .missing, .ambiguous => {},
                         }

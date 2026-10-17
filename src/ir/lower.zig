@@ -751,7 +751,8 @@ pub const Lowering = struct {
     current_lookup_order: ?@import("../name_lookup.zig").Order = null,
     /// Uncached nested bodies remain part of the active constant expansion.
     module_const_frame: ?*const ConstFoldFrame = null,
-    untyped_const_frame: ?*const UntypedConstFrame = null,
+    untyped_const_frame: ?*const ConstValueFrame = null,
+    struct_const_type_frame: ?*const ConstValueFrame = null,
     // Implicit Context parameter machinery. When the program imports
     // `std.sx` (and therefore declares `Context :: struct {...}`), every
     // default-conv sx function gains a synthetic `__sx_ctx: *void` param
@@ -1090,7 +1091,7 @@ pub const Lowering = struct {
         };
     };
 
-    pub const UntypedConstFrame = struct { value: *const Node, parent: ?*const UntypedConstFrame };
+    pub const ConstValueFrame = struct { value: *const Node, parent: ?*const ConstValueFrame };
 
     pub const StructConstInfo = struct {
         value: *const Node,
