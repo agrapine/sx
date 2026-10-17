@@ -1055,6 +1055,41 @@ pub fn registerStructDecl(self: *Lowering, sd: *const ast.StructDecl, source_fil
     }
 }
 
+/// A struct body declares fields, methods and value constants; a constant
+/// whose value is a type is refused at its name.
+pub fn refuseTypeMembers(self: *Lowering, sd: *const ast.StructDecl) void {
+    const d = self.diagnostics orelse return;
+    for (sd.constants) |node| {
+        const cd = &node.data.const_decl;
+        if (!denotesType(self, cd.value, sd.type_params)) continue;
+        d.addFmt(.err, cd.name_span, "'{s}' is a type; a struct body declares fields, methods and value constants", .{cd.name});
+    }
+}
+
+fn denotesType(self: *Lowering, value: *const Node, type_params: []const ast.StructTypeParam) bool {
+    switch (value.data) {
+        .struct_decl,
+        .enum_decl,
+        .union_decl,
+        .error_set_decl,
+        .tuple_type_expr,
+        .array_type_expr,
+        .slice_type_expr,
+        .optional_type_expr,
+        .pointer_type_expr,
+        .many_pointer_type_expr,
+        .function_type_expr,
+        .closure_type_expr,
+        .parameterized_type_expr,
+        => return true,
+        .identifier => |id| for (type_params) |tp| {
+            if (std.mem.eql(u8, tp.name, id.name)) return self.genericResolver().bindsTypeArgument(tp, self.current_source_file);
+        },
+        else => {},
+    }
+    return self.inferExprType(value) == .type_value;
+}
+
 /// Register a top-level ENUM decl under a per-decl nominal identity — the
 /// enum twin of `registerStructDecl`. A GENUINE same-name shadow already
 /// reserved its DISTINCT slot up-front in `scanDecls` (the first at id 0, the

@@ -940,6 +940,9 @@ print("{}\n", p.sum());  // 7
 
 Methods receive the struct (typically as a pointer) as their first parameter. Dot-call syntax `obj.method(args)` resolves struct methods — it is **not** UFCS for arbitrary free functions. A free function becomes dot-callable only by opting in with `ufcs`.
 
+A struct body declares fields, methods and value constants; a constant whose
+value is a type (`Inner :: Mode;`) is refused where it is declared.
+
 ### Constraints and Interfaces
 
 A **constraint** and an **interface** each name a set of method
