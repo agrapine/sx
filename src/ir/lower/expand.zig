@@ -764,10 +764,22 @@ const Expansion = struct {
                 const saved = ex.self.lexicalContext();
                 defer ex.self.restoreLexicalContext(saved);
                 ex.self.setDeclarationContext(cd);
-                return ex.driveValue(cd.data.const_decl.value, cd.source_file, depth + 1);
+                const decl = cd.data.const_decl;
+                if (decl.type_annotation) |annotation| if (decl.value.data == .enum_literal) {
+                    const enum_name = ast.bareName(annotation) orelse return null;
+                    return ex.enumTag(enum_name, decl.value.data.enum_literal.name) orelse {
+                        _ = ex.self.bareNameMissWaits(enum_name);
+                        return null;
+                    };
+                };
+                return ex.driveValue(decl.value, cd.source_file, depth + 1);
             },
             .field_access => |fa| {
                 if (ex.self.evalComptimeValue(fa.object)) |root| if (root == .struct_val) return null;
+                if (ex.self.qualifiedTypeName(fa.object)) |enum_name| {
+                    defer ex.self.alloc.free(enum_name);
+                    if (ex.enumTag(enum_name, fa.field)) |tag| return tag;
+                }
                 return ex.driveQualified(Lowering.ComptimeValue, driveValue, node, src, depth);
             },
             .comptime_expr => |ce| {
@@ -783,6 +795,24 @@ const Expansion = struct {
             },
             else => return null,
         }
+    }
+
+    /// The tag `variant` names in the enum `enum_name` denotes, which is
+    /// registered for the read. Null when the name selects no enum, or the enum
+    /// no payloadless `variant`.
+    fn enumTag(ex: *Expansion, enum_name: []const u8, variant: []const u8) ?Lowering.ComptimeValue {
+        const id = ex.declarationNamed(enum_name) orelse return null;
+        const decl = ex.self.program_index.declaration(id).node.?;
+        const ed: *const ast.EnumDecl = switch (decl.data) {
+            .enum_decl => |*ed| ed,
+            .const_decl => |cd| if (cd.value.data == .enum_decl) &cd.value.data.enum_decl else return null,
+            else => return null,
+        };
+        ex.primeDecl(enum_name);
+        const ty = ex.self.module.types.type_decl_tids.get(@ptrCast(ed)) orelse return null;
+        if (!ex.self.isPayloadlessVariant(ty, variant)) return null;
+        const tag = ex.self.findVariantIndex(ex.self.module.types.get(ty).@"enum".variants, variant).?;
+        return .{ .enum_tag = .{ .ty = ty, .tag = tag } };
     }
 
     /// A namespace-qualified constant as a driver operand. A HIT is readable
@@ -1085,7 +1115,7 @@ const Group = struct {
     fn unselectable(g: *Group, me: *const ast.MatchExpr, mint: bool) bool {
         if (!mint) return true;
         if (g.ex.self.diagnostics) |diags| {
-            diags.addFmt(.err, me.subject.span, "cannot evaluate this module-scope `inline match` subject; it must fold to an integer, bool or `@host` fact", .{});
+            diags.addFmt(.err, me.subject.span, "cannot evaluate this module-scope `inline match` subject; it must fold to an integer, bool, enum constant or `@host` fact", .{});
         }
         return true;
     }

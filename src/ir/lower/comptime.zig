@@ -21,6 +21,7 @@ const lower = @import("../lower.zig");
 const lower_bound = @import("bound.zig");
 const lower_decl = @import("decl.zig");
 const lower_open_set = @import("open_set.zig");
+const lower_error = @import("error.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const ConstFoldFrame = lower.ConstFoldFrame;
@@ -663,16 +664,7 @@ fn evalComptimeConditionDepth(self: *Lowering, node: *const Node, depth: u32) ?b
 pub fn compareComptimeValue(self: *Lowering, cv: Lowering.ComptimeValue, bo: *const ast.BinaryOp) ?bool {
     switch (cv) {
         .enum_tag => |et| {
-            // RHS must be an enum literal (.variant)
-            const variant_name = switch (bo.rhs.data) {
-                .enum_literal => |el| el.name,
-                else => return null,
-            };
-            // Look up variant index in the enum type
-            const enum_info = self.module.types.get(et.ty);
-            if (enum_info != .@"enum") return null;
-            const variant_idx = self.findVariantIndex(enum_info.@"enum".variants, variant_name);
-            const result = et.tag == variant_idx;
+            const result = et.tag == (enumVariantOf(self, bo.rhs, et.ty) orelse return null);
             return if (bo.op == .eq) result else !result;
         },
         .target_variant => |tv| {
@@ -825,6 +817,28 @@ fn isTargetEnumPath(node: *const Node, enum_name: []const u8) bool {
     return std.mem.eql(u8, fa.object.data.identifier.name, "target") and std.mem.eql(u8, fa.field, enum_name);
 }
 
+/// The variant of the enum `ty` an arm or `==` operand names: `.leaf`, or a
+/// leaf qualified by a prefix denoting `ty`. A `@host` enum also takes the
+/// `targetArmVariant` spelling. Null for any other spelling, or a leaf naming
+/// no variant.
+fn enumVariantOf(self: *Lowering, node: *const Node, ty: TypeId) ?u32 {
+    const leaf = switch (node.data) {
+        .enum_literal => |el| el.name,
+        .field_access => |fa| if (lower_error.armPrefixType(self, fa.object) == ty or
+            (isHostEnum(self, ty) and isTargetEnumPath(fa.object, self.module.types.typeName(ty)))) fa.field else return null,
+        else => return null,
+    };
+    return self.findVariantIndex(self.module.types.get(ty).@"enum".variants, leaf);
+}
+
+fn isHostEnum(self: *Lowering, ty: TypeId) bool {
+    const host = self.comptime_constants.get("@host") orelse return false;
+    for (host.struct_val) |field| {
+        if (field.value == .enum_tag and field.value.enum_tag.ty == ty) return true;
+    }
+    return false;
+}
+
 /// Report every arm of an `inline match` on a `@host` field that
 /// `targetArmVariant` cannot read, whichever arm the target selects.
 fn refuseTargetArms(self: *Lowering, me: *const ast.MatchExpr, enum_name: []const u8) void {
@@ -848,15 +862,16 @@ pub fn evalComptimeMatch(self: *Lowering, me: *const ast.MatchExpr) ?*const Node
 pub fn selectComptimeArm(self: *Lowering, me: *const ast.MatchExpr, cv: Lowering.ComptimeValue) ?InlineMatchSel {
     switch (cv) {
         .enum_tag => |et| {
-            const enum_info = self.module.types.get(et.ty);
-            if (enum_info != .@"enum") return null;
-            const enum_name = self.module.types.typeName(et.ty);
-            refuseTargetArms(self, me, enum_name);
+            var selected: ?*const Node = null;
             for (me.arms) |arm| {
                 const pattern = arm.pattern orelse continue;
-                const name = targetArmVariant(pattern, enum_name) orelse continue;
-                if (et.tag == self.findVariantIndex(enum_info.@"enum".variants, name)) return .{ .body = arm.body };
+                const tag = enumVariantOf(self, pattern, et.ty) orelse {
+                    if (self.diagnostics) |d| d.addFmt(.err, pattern.span, "this arm names no variant of '{s}'", .{self.formatTypeName(et.ty)});
+                    continue;
+                };
+                if (selected == null and tag == et.tag) selected = arm.body;
             }
+            if (selected) |body| return .{ .body = body };
         },
         .int_val => |iv| for (me.arms) |arm| {
             const pattern = arm.pattern orelse continue;
