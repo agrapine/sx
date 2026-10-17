@@ -11,8 +11,8 @@
 //! which ones is judged SYNTACTICALLY and conservatively (specs.md §6.9): an
 //! unexpanded body mentioning `impl P for …` contributes an impl of `P`, and
 //! every declaration name it spells is a name the module scope may still gain,
-//! and every `@context.extend` it spells is a field the program Context may
-//! still gain. Every branch and every iteration counts — the whole node is
+//! and every `@context.extend` or `Context` it spells is program Context it
+//! may still gain. Every branch and every iteration counts — the whole node is
 //! unexpanded, so no arm can be ruled out yet.
 //!
 //! A branch-local `@import` spells a whole MODULE, so the sweep counts what
@@ -41,6 +41,7 @@ const imports = @import("../../imports.zig");
 const comptime_vm = @import("../comptime_vm.zig");
 const Node = ast.Node;
 const lookup = @import("../../name_lookup.zig");
+const lower_decl = @import("decl.zig");
 
 /// What a driver is. The drain treats all three alike — register, run, retire
 /// — and the kind exists so a class can be recognized in the registry.
@@ -63,8 +64,8 @@ const Item = struct {
     pending_imports: []const PendingImport,
     declarations: []const imports.DeclId,
     spreads: []const PendingSpread,
-    /// How many `@context.extend` declarations its unexpanded branches could
-    /// still put into the program Context.
+    /// How many `@context.extend` and `Context` declarations its unexpanded
+    /// branches could still put into the program Context.
     contexts: u32,
     retired: bool,
 };
@@ -144,8 +145,9 @@ pub const Worklist = struct {
     /// `@run` nodes being driven right now — a condition that reaches the run
     /// it is itself part of would otherwise recurse forever.
     driving: std.AutoHashMap(*const Node, void),
-    /// How many `@context.extend` declarations unretired drivers could still
-    /// add. The program Context is ONE layout, so it publishes only at zero.
+    /// How many `@context.extend` and `Context` declarations unretired drivers
+    /// could still add. The program Context is ONE layout, so it publishes only
+    /// at zero.
     open_contexts: u32 = 0,
     /// Registered-but-untaken monomorphization rounds.
     rounds: u32 = 0,
@@ -348,10 +350,10 @@ pub const Worklist = struct {
         return (w.open_environments.get(environment) orelse 0) == 0;
     }
 
-    /// Has the program Context stopped growing? Its layout is program-global
-    /// and single: an evaluation that reads it must see the one the whole
-    /// program ends up with, so it publishes only once no undecided driver can
-    /// still write a `@context.extend`.
+    /// Has the program Context stopped growing? Its presence and layout are
+    /// program-global and single: an evaluation that reads them must see the
+    /// ones the whole program ends up with, so they publish only once no
+    /// undecided driver can still write a `@context.extend` or a `Context`.
     pub fn contextFinal(w: *const Worklist) bool {
         return w.open_contexts == 0;
     }
@@ -501,6 +503,9 @@ const Scan = struct {
             .scope_decl => |scope| for (scope.decls) |decl| s.declaration(decl, depth + 1, environment),
             .impl_block => |ib| s.addImpl(ib.protocol_name),
             .context_extend_decl => s.contexts += 1,
+            .struct_decl, .const_decl => if (lower_decl.isContextDecl(node)) {
+                s.contexts += 1;
+            },
             .import_decl => |imp| {
                 if (imp.name) |name| s.addName(environment, name);
                 s.module(imp.path, if (imp.name == null) environment else null, node.lexical_block, depth + 1);

@@ -226,9 +226,9 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // imports `std.sx` it has Context, and every default-conv sx
     // function gets the implicit `__sx_ctx` param. Otherwise the
     // implicit-ctx machinery stays fully disabled — programs that
-    // call only libc directly keep their bare C ABI.
-    self.implicit_ctx_enabled = detectContextDecl(source_decls);
-    self.module.has_implicit_ctx = self.implicit_ctx_enabled;
+    // call only libc directly keep their bare C ABI. A taken branch can
+    // still bring Context in, so expansion settles the answer again.
+    self.adoptContextMode(source_decls);
     // Pass 0a: fold every module-scope `inline if` / `inline for` and splice
     // the selected group at the driver's own place, minting the pre-lowering
     // facts (module scope, import graph, raw decls, DeclIds) that were built
@@ -237,6 +237,7 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // (extern-ref validation, C-import collection) sees the expanded program.
     const expanded = self.expandModuleDrivers(source_decls);
     root.data.root.decls = expanded;
+    self.adoptContextMode(expanded);
     const decls = ast.scopeDeclarations(self.alloc, expanded) catch @panic("out of memory");
     // Pass 0b: collect every `@context.extend` declaration program-wide into
     // ProgramIndex (sorted, validated). Runs UNCONDITIONALLY — in a
@@ -672,15 +673,27 @@ fn admitOpenVariants(self: *Lowering, decls: []const *const Node) void {
 pub fn detectContextDecl(decls: []const *const Node) bool {
     for (decls) |decl| {
         const found = switch (decl.data) {
-            .struct_decl => |sd| std.mem.eql(u8, sd.name, "Context"),
-            .const_decl => |cd| std.mem.eql(u8, cd.name, "Context") and cd.value.data == .struct_decl,
             .namespace_decl => |ns| detectContextDecl(ns.decls),
             .scope_decl => |scope| detectContextDecl(scope.decls),
-            else => false,
+            else => isContextDecl(decl),
         };
         if (found) return true;
     }
     return false;
+}
+
+pub fn isContextDecl(decl: *const Node) bool {
+    return switch (decl.data) {
+        .struct_decl => |sd| std.mem.eql(u8, sd.name, "Context"),
+        .const_decl => |cd| std.mem.eql(u8, cd.name, "Context") and cd.value.data == .struct_decl,
+        else => false,
+    };
+}
+
+/// Implicit-context mode is on exactly when `decls` declare `Context`.
+pub fn adoptContextMode(self: *Lowering, decls: []const *const Node) void {
+    self.implicit_ctx_enabled = detectContextDecl(decls);
+    self.module.has_implicit_ctx = self.implicit_ctx_enabled;
 }
 
 /// Returns true if a sx function declaration should receive the

@@ -528,17 +528,17 @@ const Expansion = struct {
     /// wrote plus what taken groups have spliced — and, where the program has
     /// one, the implicit Context. The Context is a single program-global
     /// layout, so it cannot be read before it is settled: while any undecided
-    /// driver could still write a `@context.extend`, the fact is not
-    /// publishable and the asking driver parks against it exactly as it parks
-    /// against an open set whose layout is not final. Once nothing can
-    /// contribute, the decided space registers (incrementally — a declaration is
-    /// scanned once), the Context layout assembles, and the exact
-    /// `kDefaultContext` is emitted. A field type a taken group has not
-    /// declared yet is the same wait: another driver's group can still supply
-    /// it.
+    /// driver could still write a `@context.extend` or a `Context`, the fact
+    /// is not publishable and the asking driver parks against it exactly as it
+    /// parks against an open set whose layout is not final. Once nothing can
+    /// contribute, the decided space settles whether the program has a Context
+    /// and registers (incrementally — a declaration is scanned once), the
+    /// Context layout assembles, and the exact `kDefaultContext` is emitted. A
+    /// field type a taken group has not declared yet is the same wait: another
+    /// driver's group can still supply it.
     fn contextReady(ex: *Expansion) bool {
         const self = ex.self;
-        if (self.implicit_ctx_enabled and !self.expansion.contextFinal()) {
+        if (!self.expansion.contextFinal()) {
             ex.awaitContext();
             return false;
         }
@@ -561,17 +561,18 @@ const Expansion = struct {
     }
 
     /// Register the decided declaration space the way `lowerRoot` registers the
-    /// whole program: the `@context.extend` collection, then the scan. The scan
-    /// is incremental — a declaration is registered once, whichever pass
-    /// reached it first — so a group spliced since the last evaluation is all
-    /// that is added, and the whole-program pass later adds only what expansion
-    /// never registered. The scan therefore reports its declarations' errors; the
-    /// collection is quiet, since the whole-program pass collects and validates
-    /// every extension again. A namespaced list stays open to later scans, which
-    /// register what this one left to them.
+    /// whole program: the Context mode, the `@context.extend` collection, then
+    /// the scan. The scan is incremental — a declaration is registered once,
+    /// whichever pass reached it first — so a group spliced since the last
+    /// evaluation is all that is added, and the whole-program pass later adds
+    /// only what expansion never registered. The scan therefore reports its
+    /// declarations' errors; the collection is quiet, since the whole-program
+    /// pass collects and validates every extension again. A namespaced list
+    /// stays open to later scans, which register what this one left to them.
     fn registerDecided(ex: *Expansion) void {
         const self = ex.self;
         const space = ex.decidedList();
+        self.adoptContextMode(space);
         const saved_diags = self.diagnostics;
         const saved_src = self.lexicalContext();
         self.incremental_scan = true;

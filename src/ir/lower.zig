@@ -4283,6 +4283,7 @@ pub const Lowering = struct {
     pub const lowerDeferredTypeFns = lower_decl.lowerDeferredTypeFns;
     pub const lowerDecls = lower_decl.lowerDecls;
     pub const detectContextDecl = lower_decl.detectContextDecl;
+    pub const adoptContextMode = lower_decl.adoptContextMode;
     pub const collectContextExtensions = lower_context_ext.collectContextExtensions;
     pub const assembleContext = lower_context_ext.assembleContext;
     pub const assembleContextEarly = lower_context_ext.assembleContextEarly;
