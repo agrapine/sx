@@ -70,13 +70,6 @@ pub const Parser = struct {
     /// (`::` bindings, assignments, `return`, `defer`) have nothing else to
     /// clear it.
     last_stmt_produces_value: bool = false,
-    /// True while parsing the body of a MODULE-SCOPE expansion form — an
-    /// `inline if` branch or an `inline for` iteration group. Their statements
-    /// are top-level declarations after comptime flattening, so `private` and
-    /// the declaration-only forms (`impl`) remain legal on them.
-    /// Function/lambda bodies clear it — a nested body's declarations are
-    /// locals, never module scope.
-    in_module_expansion: bool = false,
     /// True while parsing a parameter's default expression — the one place
     /// `@caller` may be written.
     in_param_default: bool = false,
@@ -191,27 +184,18 @@ pub const Parser = struct {
         if (self.tokens.tag(self.tok) == .kw_inline) {
             if (self.peekNext() == .kw_if) {
                 self.advance(); // skip 'inline'
-                const saved_module_expansion = self.in_module_expansion;
-                self.in_module_expansion = true;
-                defer self.in_module_expansion = saved_module_expansion;
                 const expr = try self.parseIfExpr(.bit_or, .module);
                 expr.data.if_expr.is_comptime = true;
                 return expr;
             }
             if (self.peekNext() == .kw_match) {
                 self.advance(); // skip 'inline'
-                const saved_module_expansion = self.in_module_expansion;
-                self.in_module_expansion = true;
-                defer self.in_module_expansion = saved_module_expansion;
                 const expr = try self.parseMatchExpr(.module);
                 expr.data.match_expr.is_comptime = true;
                 return expr;
             }
             if (self.peekNext() == .kw_for) {
                 self.advance(); // skip 'inline'
-                const saved_module_expansion = self.in_module_expansion;
-                self.in_module_expansion = true;
-                defer self.in_module_expansion = saved_module_expansion;
                 const expr = try self.parseForExpr(.module);
                 expr.data.for_expr.is_inline = true;
                 return expr;
@@ -1875,10 +1859,6 @@ pub const Parser = struct {
             // Optional body (default method) or semicolon
             var default_body: ?*Node = null;
             if (self.tokens.tag(self.tok) == .l_brace) {
-                // A default-method body's declarations are locals.
-                const saved_module_expansion = self.in_module_expansion;
-                self.in_module_expansion = false;
-                defer self.in_module_expansion = saved_module_expansion;
                 default_body = try self.parseBlock();
             } else {
                 if (self.tokens.tag(self.tok) == .semicolon) self.advance();
@@ -2322,10 +2302,6 @@ pub const Parser = struct {
             // Lowered as a single-statement block holding `expr`.
             var body_node: ?*Node = null;
             if (self.tokens.tag(self.tok) == .l_brace) {
-                // A runtime-class method body's declarations are locals.
-                const saved_module_expansion = self.in_module_expansion;
-                self.in_module_expansion = false;
-                defer self.in_module_expansion = saved_module_expansion;
                 body_node = try self.parseBlock();
             } else if (self.tokens.tag(self.tok) == .fat_arrow) {
                 self.advance();
@@ -2855,12 +2831,9 @@ pub const Parser = struct {
             return_type = try self.parseFnReturnType();
         }
 
-        const body = if (self.tokens.tag(self.tok) == .l_brace) blk: {
-            const saved_module_expansion = self.in_module_expansion;
-            self.in_module_expansion = false;
-            defer self.in_module_expansion = saved_module_expansion;
-            break :blk try self.parseBlock();
-        } else blk: {
+        const body = if (self.tokens.tag(self.tok) == .l_brace)
+            try self.parseBlock()
+        else blk: {
             const body_start = self.tokens.start(self.tok);
             try self.expectStatementEnd();
             break :blk try self.createNode(body_start, .{ .intrinsic_expr = {} });
@@ -2951,13 +2924,6 @@ pub const Parser = struct {
         // body placeholder, and lowering routes on the modifier rather than this
         // block (no `*_expr` node — naming-constraint rule). `export` keeps its
         // `{ … }` body and flows through the normal chain below.
-        //
-        // A function body is never module scope — even inside a module-level
-        // `inline if` branch its declarations are locals, so `private` stops
-        // being legal here.
-        const saved_module_expansion = self.in_module_expansion;
-        self.in_module_expansion = false;
-        defer self.in_module_expansion = saved_module_expansion;
         var is_arrow = false;
         const body = if (extern_export == .extern_) blk: {
             const semi_start = self.tokens.start(self.tok);
@@ -3164,11 +3130,15 @@ pub const Parser = struct {
         self.last_stmt_produces_value = false;
     }
 
-    pub fn parseStmt(self: *Parser) anyerror!*Node {
-        return self.parseStmtAt(.local);
+    /// A module-placement item has the file top level's grammar.
+    fn parseStmtAt(self: *Parser, placement: Placement) anyerror!*Node {
+        return switch (placement) {
+            .module => self.parseTopLevel(),
+            .local => self.parseStmt(),
+        };
     }
 
-    fn parseStmtAt(self: *Parser, placement: Placement) anyerror!*Node {
+    pub fn parseStmt(self: *Parser) anyerror!*Node {
         // Default: a statement carries no value unless `expectSemicolonAfter`
         // marks it an expression statement. Non-expression statements (decls,
         // return/raise, break/continue, defer) never set it, so they
@@ -3184,65 +3154,15 @@ pub const Parser = struct {
         // `@context.extend` is a top-level-only directive: the Context is
         // assembled once per program, so a function-local declaration is
         // meaningless — reject it here with a placement error rather than
-        // letting it fall through to a generic expression-parse failure. A
-        // MODULE-SCOPE expansion body is top level, though: its statements
-        // become module-scope declarations, and a branch that declares a
-        // Context field is exactly what the expansion scheduler weighs.
+        // letting it fall through to a generic expression-parse failure.
         if (self.tokens.tag(self.tok) == .at_context_extend) {
-            if (!self.in_module_expansion) {
-                return self.fail("'@context.extend' is only allowed at top level (module scope)");
-            }
-            return self.parseContextExtend(self.tokens.start(self.tok));
+            return self.fail("'@context.extend' is only allowed at top level (module scope)");
         }
-        // `impl Protocol for T { … }` inside a MODULE-SCOPE expansion body is an
-        // ordinary module-scope declaration that the flatten pass surfaces to
-        // the top level (comptime-expanded conformance). A bare `impl` followed
-        // by a binding operator is the ordinary name.
-        if (self.tokens.tag(self.tok) == .kw_impl and self.in_module_expansion and self.peekNext() == .identifier) {
-            return self.parseImplBlock(self.tokens.start(self.tok));
-        }
-        // `private` on a statement: legal only inside a MODULE-SCOPE expansion
-        // body, whose statements become top-level declarations after comptime
-        // flattening. Anywhere else (function/method/lambda bodies) the
-        // declaration is a local — visibility does not apply.
         if (self.tokens.tag(self.tok) == .kw_private) {
-            if (!self.in_module_expansion) {
-                return self.fail("'private' is only allowed on module-scope declarations");
-            }
-            self.advance();
-            if (self.tokens.tag(self.tok) == .dot_dot) return self.fail("'private' is not allowed on a spread");
-            if (!self.isIdentLike() and self.tokens.tag(self.tok) != .kw_Self) {
-                return self.fail("expected a declaration name after 'private'");
-            }
-            const decl_start = self.tokens.start(self.tok);
-            const decl_name = self.tokens.slice(self.tok);
-            const decl_name_span = ast.Span{ .start = self.tokens.start(self.tok), .end = self.tokens.end(self.tok) };
-            const decl_is_raw = self.tokens.flagsOf(self.tok).is_raw;
-            self.advance();
-            const node = switch (self.tokens.tag(self.tok)) {
-                .colon_colon => blk: {
-                    self.advance();
-                    break :blk try self.parseConstBinding(decl_name, decl_name_span, decl_start, decl_is_raw, placement);
-                },
-                .colon => blk: {
-                    self.advance();
-                    break :blk try self.parseTypedBinding(decl_name, decl_name_span, decl_start, decl_is_raw);
-                },
-                .colon_equal => blk: {
-                    self.advance();
-                    const value = try self.parseExpr();
-                    try self.endDeclaration(value);
-                    break :blk try self.createNode(decl_start, .{ .var_decl = .{ .name = decl_name, .name_span = decl_name_span, .type_annotation = null, .value = value, .is_raw = decl_is_raw } });
-                },
-                else => return self.fail("expected '::', ':=', or ':' after the 'private' declaration name"),
-            };
-            if (node.data == .scope_decl) return self.failAt(node.span, "'private' is not allowed on a scope block");
-            node.visibility = .private;
-            return node;
+            return self.fail("'private' is only allowed on module-scope declarations");
         }
         if (self.tokens.tag(self.tok) == .dot_dot) {
-            if (placement != .module) return self.fail("a scope spread is only allowed at file top level or inside another scope");
-            return self.parseSpreadDecl();
+            return self.fail("a scope spread is only allowed at file top level or inside another scope");
         }
         // Check if this is a declaration (IDENT followed by ::, :=, or : type)
         if (self.isIdentLike()) {
@@ -3255,7 +3175,7 @@ pub const Parser = struct {
 
             if (self.tokens.tag(self.tok) == .colon_colon) {
                 self.advance();
-                return self.parseConstBinding(name, name_span, start, name_is_raw, placement);
+                return self.parseConstBinding(name, name_span, start, name_is_raw, .local);
             }
             if (self.tokens.tag(self.tok) == .colon_equal) {
                 self.advance();
@@ -3392,55 +3312,32 @@ pub const Parser = struct {
             return try self.createNode(start, .{ .insert_expr = .{ .expr = inner } });
         }
 
-        // `@import "path";` / `@framework "Name";` inside a block body.
-        // Only meaningful inside an `inline if @host.os == ... { ... }` arm —
-        // module-scope expansion surfaces those declarations to the top level
-        // before resolution. Anywhere else these nodes survive into lowering
-        // and produce a clear error.
         if (self.tokens.tag(self.tok) == .at_import) {
-            const start = self.tokens.start(self.tok);
-            self.advance();
-            if (self.tokens.tag(self.tok) != .string_literal) {
-                return self.fail("expected string path after '@import'");
-            }
-            const raw = self.tokens.slice(self.tok);
-            const path = raw[1 .. raw.len - 1];
-            self.advance();
-            try self.expectStatementEnd();
-            return try self.createNode(start, .{ .import_decl = .{ .path = path, .name = null } });
+            return self.fail("'@import' is only allowed at top level (module scope)");
         }
         if (self.tokens.tag(self.tok) == .at_framework) {
-            const start = self.tokens.start(self.tok);
-            self.advance();
-            if (self.tokens.tag(self.tok) != .string_literal) {
-                return self.fail("expected string after '@framework'");
-            }
-            const raw = self.tokens.slice(self.tok);
-            const fw_name = raw[1 .. raw.len - 1];
-            self.advance();
-            try self.expectStatementEnd();
-            return try self.createNode(start, .{ .framework_decl = .{ .name = fw_name } });
+            return self.fail("'@framework' is only allowed at top level (module scope)");
         }
 
         // inline if / inline match — compile-time conditionals
         if (self.tokens.tag(self.tok) == .kw_inline) {
             if (self.peekNext() == .kw_if) {
                 self.advance(); // skip 'inline'
-                const expr = try self.parseIfExpr(.bit_or, placement);
+                const expr = try self.parseIfExpr(.bit_or, .local);
                 expr.data.if_expr.is_comptime = true;
                 try self.endExprStatement(expr);
                 return expr;
             }
             if (self.peekNext() == .kw_match) {
                 self.advance(); // skip 'inline'
-                const expr = try self.parseMatchExpr(placement);
+                const expr = try self.parseMatchExpr(.local);
                 expr.data.match_expr.is_comptime = true;
                 try self.endExprStatement(expr);
                 return expr;
             }
             if (self.peekNext() == .kw_for) {
                 self.advance(); // skip 'inline'
-                const expr = try self.parseForExpr(placement);
+                const expr = try self.parseForExpr(.local);
                 expr.data.for_expr.is_inline = true;
                 try self.endExprStatement(expr);
                 return expr;
@@ -3479,7 +3376,6 @@ pub const Parser = struct {
         // EXPRESSION that happens to end in a block — a trailing-block call, an
         // aggregate literal — is a different thing and keeps chaining.
         if (self.tokens.tag(self.tok) == .l_brace) {
-            if (placement == .module) return self.fail("a module-scope group takes declarations, not a block");
             const block = try self.parseBlock();
             try self.endExprStatement(block);
             return block;
@@ -4945,24 +4841,18 @@ pub const Parser = struct {
 
     const FunctionBoundary = struct {
         defer_body: bool,
-        module: bool,
     };
 
     /// A closure or trailing-block body is a function boundary: cleanup-body
-    /// flags and module expansion do not apply inside it.
+    /// flags do not apply inside it.
     fn beginFunctionBoundary(self: *Parser) FunctionBoundary {
-        const saved: FunctionBoundary = .{
-            .defer_body = self.in_defer_body,
-            .module = self.in_module_expansion,
-        };
+        const saved: FunctionBoundary = .{ .defer_body = self.in_defer_body };
         self.in_defer_body = false;
-        self.in_module_expansion = false;
         return saved;
     }
 
     fn endFunctionBoundary(self: *Parser, saved: FunctionBoundary) void {
         self.in_defer_body = saved.defer_body;
-        self.in_module_expansion = saved.module;
     }
 
     /// The name a self-trailing block binds the value's pointer to, with the
