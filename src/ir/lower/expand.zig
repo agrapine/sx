@@ -1068,15 +1068,9 @@ const Group = struct {
                     return true;
                 }
                 const mint = g.claimRegistration(decl);
-                const value = subject orelse {
-                    if (mint) {
-                        if (g.ex.self.diagnostics) |diags| {
-                            diags.addFmt(.err, me.subject.span, "cannot evaluate this module-scope `inline match` subject; it must fold to a compile-time constant", .{});
-                        }
-                    }
-                    return true;
-                };
-                const taken = g.ex.self.selectComptimeArm(&me, value);
+                const sel = g.ex.self.selectComptimeArm(&me, subject orelse return g.unselectable(&me, mint)) orelse
+                    return g.unselectable(&me, mint);
+                const taken: ?*const Node = if (sel == .body) sel.body else null;
                 if (mint) for (me.arms) |arm| {
                     if (taken != arm.body) g.ex.recordUntaken(decl, arm.body, src);
                 };
@@ -1085,6 +1079,14 @@ const Group = struct {
             .for_expr => |fe| return g.expandInlineFor(decl, &fe, src),
             else => return true,
         }
+    }
+
+    fn unselectable(g: *Group, me: *const ast.MatchExpr, mint: bool) bool {
+        if (!mint) return true;
+        if (g.ex.self.diagnostics) |diags| {
+            diags.addFmt(.err, me.subject.span, "cannot evaluate this module-scope `inline match` subject; it must fold to an integer, bool or enum constant", .{});
+        }
+        return true;
     }
 
     fn spliceGroup(g: *Group, body: *const Node, src: ?[]const u8, mint: bool, declared: ?*std.StringHashMap([]const u8), cursor: []const u8) bool {

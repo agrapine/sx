@@ -705,12 +705,10 @@ pub fn compareComptimeValue(self: *Lowering, cv: Lowering.ComptimeValue, bo: *co
     }
 }
 
-/// Evaluate a compile-time match expression for `inline match ... { case ... }`.
-/// Returns the body of the matching arm, or null if the match can't be resolved.
-/// The selection an `inline` TYPE match folds to: a single arm body, or
-/// nothing (no arm matched and no `else:` — the runtime form's
-/// skip-to-merge, expressed statically).
-pub const StaticTypeMatchSel = union(enum) {
+/// The selection an `inline match` folds to: a single arm body, or nothing
+/// (no arm matched and no `else:` — the runtime form's skip-to-merge,
+/// expressed statically).
+pub const InlineMatchSel = union(enum) {
     body: *const Node,
     none_matched,
 };
@@ -725,7 +723,7 @@ pub const StaticTypeMatchSel = union(enum) {
 /// elimination; a `compile_error(…)` arm fires only when SELECTED.
 /// Null → not foldable here (subject isn't a bound type param) — the
 /// caller keeps the runtime tag-switch lowering.
-pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?StaticTypeMatchSel {
+pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMatchSel {
     const sname = switch (me.subject.data) {
         .identifier => |id| id.name,
         .type_expr => |te| te.name,
@@ -838,13 +836,16 @@ fn refuseTargetArms(self: *Lowering, me: *const ast.MatchExpr, enum_name: []cons
     }
 }
 
+/// The arm body an `inline match` over a foldable subject selects; null when
+/// the subject does not fold or no arm matches.
 pub fn evalComptimeMatch(self: *Lowering, me: *const ast.MatchExpr) ?*const Node {
-    return selectComptimeArm(self, me, evalComptimeValue(self, me.subject) orelse return null);
+    const sel = selectComptimeArm(self, me, evalComptimeValue(self, me.subject) orelse return null) orelse return null;
+    return if (sel == .body) sel.body else null;
 }
 
 /// The arm an `inline match` over the subject value `cv` selects; null when no
-/// arm matches and there is no `else:`.
-pub fn selectComptimeArm(self: *Lowering, me: *const ast.MatchExpr, cv: Lowering.ComptimeValue) ?*const Node {
+/// arm pattern can test a value of `cv`'s kind.
+pub fn selectComptimeArm(self: *Lowering, me: *const ast.MatchExpr, cv: Lowering.ComptimeValue) ?InlineMatchSel {
     switch (cv) {
         .enum_tag => |et| {
             const enum_info = self.module.types.get(et.ty);
@@ -852,45 +853,38 @@ pub fn selectComptimeArm(self: *Lowering, me: *const ast.MatchExpr, cv: Lowering
             const enum_name = self.module.types.typeName(et.ty);
             refuseTargetArms(self, me, enum_name);
             for (me.arms) |arm| {
-                const pattern = arm.pattern orelse continue; // default arm
+                const pattern = arm.pattern orelse continue;
                 const name = targetArmVariant(pattern, enum_name) orelse continue;
-                if (et.tag == self.findVariantIndex(enum_info.@"enum".variants, name)) return arm.body;
+                if (et.tag == self.findVariantIndex(enum_info.@"enum".variants, name)) return .{ .body = arm.body };
             }
-            // No match — try default arm
-            for (me.arms) |arm| {
-                if (arm.pattern == null) return arm.body;
-            }
-            return null;
         },
-        .int_val => |iv| {
-            for (me.arms) |arm| {
-                if (arm.pattern == null) continue;
-                const rhs_val: i64 = switch (arm.pattern.?.data) {
-                    .int_literal => |il| il.value,
-                    .char_literal => |cl| cl.value,
-                    else => continue,
-                };
-                if (iv == rhs_val) return arm.body;
-            }
-            for (me.arms) |arm| {
-                if (arm.pattern == null) return arm.body;
-            }
-            return null;
+        .int_val => |iv| for (me.arms) |arm| {
+            const pattern = arm.pattern orelse continue;
+            const rhs_val: i64 = switch (pattern.data) {
+                .int_literal => |il| il.value,
+                .char_literal => |cl| cl.value,
+                else => continue,
+            };
+            if (iv == rhs_val) return .{ .body = arm.body };
+        },
+        .bool_val => |bv| for (me.arms) |arm| {
+            const pattern = arm.pattern orelse continue;
+            if (pattern.data == .bool_literal and pattern.data.bool_literal.value == bv) return .{ .body = arm.body };
         },
         .target_variant => |tv| {
             refuseTargetArms(self, me, tv.enum_name);
             for (me.arms) |arm| {
                 const pattern = arm.pattern orelse continue;
                 const name = targetArmVariant(pattern, tv.enum_name) orelse continue;
-                if (std.mem.eql(u8, tv.variant, name)) return arm.body;
+                if (std.mem.eql(u8, tv.variant, name)) return .{ .body = arm.body };
             }
-            for (me.arms) |arm| {
-                if (arm.pattern == null) return arm.body;
-            }
-            return null;
         },
-        .bool_val, .struct_val => return null,
+        .struct_val => return null,
     }
+    for (me.arms) |arm| {
+        if (arm.pattern == null) return .{ .body = arm.body };
+    }
+    return .none_matched;
 }
 
 /// Evaluate an `inline for` range bound to a comptime integer. Delegates to
