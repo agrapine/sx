@@ -1442,8 +1442,14 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
         self.setDeclarationContext(decl);
         switch (cd.value.data) {
             .struct_literal, .postfix_cast => {},
-            // A member of a type (`Mode.b`, `S.K`, `i32.max`) is a compile-time constant.
-            .field_access => |fa| if (self.inferExprType(fa.object) != .type_value) continue,
+            // A value member of a type (`Mode.b`, `S.K`, `i32.max`) is a compile-time constant.
+            .field_access => |fa| {
+                if (self.inferExprType(fa.object) != .type_value) continue;
+                switch (self.inferExprType(cd.value)) {
+                    .unresolved, .type_value => continue,
+                    else => {},
+                }
+            },
             else => continue,
         }
         self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = self.inferExprType(cd.value) });
