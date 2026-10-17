@@ -3312,31 +3312,11 @@ pub const Parser = struct {
             return try self.createNode(start, .{ .insert_expr = .{ .expr = inner } });
         }
 
-        // `@import "path";` / `@framework "Name";` are top-level directives;
-        // in a block the node reaches lowering, which refuses it.
         if (self.tokens.tag(self.tok) == .at_import) {
-            const start = self.tokens.start(self.tok);
-            self.advance();
-            if (self.tokens.tag(self.tok) != .string_literal) {
-                return self.fail("expected string path after '@import'");
-            }
-            const raw = self.tokens.slice(self.tok);
-            const path = raw[1 .. raw.len - 1];
-            self.advance();
-            try self.expectStatementEnd();
-            return try self.createNode(start, .{ .import_decl = .{ .path = path, .name = null } });
+            return self.fail("'@import' is only allowed at top level (module scope)");
         }
         if (self.tokens.tag(self.tok) == .at_framework) {
-            const start = self.tokens.start(self.tok);
-            self.advance();
-            if (self.tokens.tag(self.tok) != .string_literal) {
-                return self.fail("expected string after '@framework'");
-            }
-            const raw = self.tokens.slice(self.tok);
-            const fw_name = raw[1 .. raw.len - 1];
-            self.advance();
-            try self.expectStatementEnd();
-            return try self.createNode(start, .{ .framework_decl = .{ .name = fw_name } });
+            return self.fail("'@framework' is only allowed at top level (module scope)");
         }
 
         // inline if / inline match — compile-time conditionals
