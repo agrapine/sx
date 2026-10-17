@@ -656,9 +656,11 @@ fn evalComptimeConditionDepth(self: *Lowering, node: *const Node, depth: u32) ?b
         return evalComptimeConditionDepth(self, bo.rhs, depth + 1);
     }
     if (bo.op != .eq and bo.op != .neq) return null;
+    return compareComptimeValue(self, evalComptimeValue(self, bo.lhs) orelse return null, bo);
+}
 
-    const cv = evalComptimeValue(self, bo.lhs) orelse return null;
-
+/// `cv == rhs` (or `!=`, per `bo.op`) against the literal spelling `bo.rhs`.
+pub fn compareComptimeValue(self: *Lowering, cv: Lowering.ComptimeValue, bo: *const ast.BinaryOp) ?bool {
     switch (cv) {
         .enum_tag => |et| {
             // RHS must be an enum literal (.variant)
@@ -837,8 +839,12 @@ fn refuseTargetArms(self: *Lowering, me: *const ast.MatchExpr, enum_name: []cons
 }
 
 pub fn evalComptimeMatch(self: *Lowering, me: *const ast.MatchExpr) ?*const Node {
-    const cv = evalComptimeValue(self, me.subject) orelse return null;
+    return selectComptimeArm(self, me, evalComptimeValue(self, me.subject) orelse return null);
+}
 
+/// The arm an `inline match` over the subject value `cv` selects; null when no
+/// arm matches and there is no `else:`.
+pub fn selectComptimeArm(self: *Lowering, me: *const ast.MatchExpr, cv: Lowering.ComptimeValue) ?*const Node {
     switch (cv) {
         .enum_tag => |et| {
             const enum_info = self.module.types.get(et.ty);
