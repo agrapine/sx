@@ -515,7 +515,7 @@ fn targetEnumValue(self: *Lowering, enum_name: []const u8, variant: []const u8) 
     const enum_ty = registerHostEnum(self, enum_name) orelse
         return .{ .target_variant = .{ .enum_name = enum_name, .variant = variant } };
     const variants = self.module.types.get(enum_ty).@"enum".variants;
-    return .{ .enum_tag = .{ .ty = enum_ty, .tag = self.findVariantIndex(variants, variant) } };
+    return .{ .enum_tag = .{ .ty = enum_ty, .tag = self.findVariantIndex(variants, variant).? } };
 }
 
 /// Register the `name` enum declared in target.sx's `target` scope and return
@@ -539,12 +539,12 @@ fn registerHostEnum(self: *Lowering, name: []const u8) ?TypeId {
     return null;
 }
 
-pub fn findVariantIndex(self: *Lowering, variants: []const types.TypeInfo.EnumInfo.Variant, name: []const u8) u32 {
+pub fn findVariantIndex(self: *Lowering, variants: []const types.TypeInfo.EnumInfo.Variant, name: []const u8) ?u32 {
     const name_id = self.module.types.internString(name);
     for (variants, 0..) |v, i| {
         if (v.name == name_id) return @intCast(i);
     }
-    return 0; // fallback to first variant
+    return null;
 }
 
 /// Lower functions that were deferred because they use type-category matching.
