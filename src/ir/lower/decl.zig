@@ -1532,7 +1532,7 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
         if (!recv_is_agg) continue;
         self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = .i64 });
     }
-    registerCallConsts(self, decls);
+    registerValueConsts(self, decls);
     // Pass 2c: the const-alias fixpoint again. Its pass-0a' run can only see
     // the LITERAL consts pass 0 registers; an aggregate const (`C :: S{…}`,
     // `A :: .[…]`) does not reach `module_const_map` until pass 1/2, so an
@@ -1666,18 +1666,19 @@ pub fn registerConstAliases(self: *Lowering, decls: []const *const Node) void {
 }
 
 /// Fixpoint over the untyped consts whose initializer calls a function
-/// returning a value (`X :: f(1)`) and the aliases naming them. A call
-/// registers once its type resolves, so one typed by an argument naming another
-/// such const waits for it. The stored value node stays the call, so each read
-/// lowers it; a call that never types registers last, untyped, and its read
-/// reports the call's own error.
-fn registerCallConsts(self: *Lowering, decls: []const *const Node) void {
+/// returning a value (`X :: f(1)`) or reads a type's value member
+/// (`M :: S.K`), and the aliases naming them. Each registers once its type
+/// resolves, so one typed through another such const waits for it. The stored
+/// value node stays the initializer, so each read lowers it; one that never
+/// types registers last, untyped, and its read reports the initializer's own
+/// error.
+fn registerValueConsts(self: *Lowering, decls: []const *const Node) void {
     var changed = true;
     while (changed) {
         changed = false;
         registerConstAliases(self, decls);
         for (decls) |decl| {
-            const cd = enterValueCallConst(self, decl) orelse continue;
+            const cd = enterValueConst(self, decl) orelse continue;
             const id = self.declId(.{ .const_decl = cd }, decl.source_file);
             if (self.program_index.get(.module_const, id) != null) continue;
             const ty = self.inferExprType(cd.value);
@@ -1687,7 +1688,7 @@ fn registerCallConsts(self: *Lowering, decls: []const *const Node) void {
         }
     }
     for (decls) |decl| {
-        const cd = enterValueCallConst(self, decl) orelse continue;
+        const cd = enterValueConst(self, decl) orelse continue;
         const id = self.declId(.{ .const_decl = cd }, decl.source_file);
         if (self.program_index.get(.module_const, id) == null)
             self.putModuleConst(id, cd.name, .{ .value = cd.value, .ty = .unresolved });
@@ -1695,14 +1696,24 @@ fn registerCallConsts(self: *Lowering, decls: []const *const Node) void {
 }
 
 /// Enter `decl`'s declaration context and answer its const when it is untyped
-/// and its initializer calls a function returning a value.
-fn enterValueCallConst(self: *Lowering, decl: *const Node) ?*const ast.ConstDecl {
+/// and its initializer calls a function returning a value or reads a type's
+/// value member.
+fn enterValueConst(self: *Lowering, decl: *const Node) ?*const ast.ConstDecl {
     if (decl.data != .const_decl) return null;
     const cd = &decl.data.const_decl;
-    if (cd.type_annotation != null or cd.value.data != .call) return null;
+    if (cd.type_annotation != null) return null;
     self.setDeclarationContext(decl);
-    const source = self.current_source_file orelse self.main_file orelse return null;
-    return if (valueMayBindType(self, cd.value, source)) null else cd;
+    switch (cd.value.data) {
+        .call => {
+            const source = self.current_source_file orelse self.main_file orelse return null;
+            return if (valueMayBindType(self, cd.value, source)) null else cd;
+        },
+        .field_access => |fa| {
+            if (self.inferExprType(fa.object) != .type_value) return null;
+            return if (self.inferExprType(cd.value) == .type_value) null else cd;
+        },
+        else => return null,
+    }
 }
 
 /// Register a typed module-level value constant (`AF_INET :i32: 2`). Run in
