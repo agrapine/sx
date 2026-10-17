@@ -1439,11 +1439,13 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
         if (decl.data != .const_decl) continue;
         const cd = decl.data.const_decl;
         if (cd.type_annotation != null) continue;
+        self.setDeclarationContext(decl);
         switch (cd.value.data) {
             .struct_literal, .postfix_cast => {},
+            // A member of a type (`Mode.b`, `S.K`, `i32.max`) is a compile-time constant.
+            .field_access => |fa| if (self.inferExprType(fa.object) != .type_value) continue,
             else => continue,
         }
-        self.setDeclarationContext(decl);
         self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = self.inferExprType(cd.value) });
     }
     // Pass 2: registrations that resolve a top-level type annotation run
