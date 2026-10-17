@@ -760,19 +760,34 @@ pub fn followAliasChain(self: *Lowering, author: resolver_mod.RawAuthor) ?resolv
 
 /// The single author a name spelling denotes from `source`: a bare identifier
 /// via the visible-author walk, `ns.X` through `source`'s namespace edge into
-/// the target module's own member. Null when it selects no single author.
+/// the target module's own member, `S.f` as plain struct `S`'s method `f`.
+/// Null when it selects no single author.
 pub fn nameAuthor(self: *Lowering, node: *const Node, source: []const u8) ?resolver_mod.RawAuthor {
     return switch (node.data) {
         .identifier => |id| singleVisibleAuthor(self, id.name, source),
-        .field_access => blk: {
+        .field_access => |fa| blk: {
             const path = self.qualifiedTypeName(node) orelse break :blk null;
             defer self.alloc.free(path);
             break :blk switch (self.qualifiedMemberVerdictFrom(path, source)) {
                 .selected => |sel| sel.author,
-                .not_qualified, .missing, .ambiguous => null,
+                .not_qualified => structMethodAuthor(self, fa.object, fa.field, source),
+                .missing, .ambiguous => null,
             };
         },
         else => null,
+    };
+}
+
+fn structMethodAuthor(self: *Lowering, receiver: *const Node, method: []const u8, source: []const u8) ?resolver_mod.RawAuthor {
+    const head = nameAuthor(self, receiver, source) orelse return null;
+    const terminal = followAliasChain(self, head) orelse return null;
+    const sd = structDeclOfRaw(terminal.raw) orelse return null;
+    if (sd.type_params.len > 0) return null;
+    const fd = Lowering.structMethodFn(sd, method) orelse return null;
+    return .{
+        .id = self.program_index.internRef(.{ .fn_decl = fd }, self.environmentForSource(terminal.source)),
+        .raw = .{ .fn_decl = fd },
+        .source = terminal.source,
     };
 }
 

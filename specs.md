@@ -2445,8 +2445,9 @@ alias (`ns.BoxAlias(..)`) is unsupported.
 
 ### Function Aliases
 
-Functions alias the same way — bare or namespace-member RHS, renamed or
-same-name — and the alias dispatches exactly like the target. This covers
+Functions alias the same way — bare, namespace-member, or a plain struct's
+method (`make :: Point.make;`) as RHS, renamed or same-name — and the alias
+dispatches exactly like the target. This covers
 every fn kind: plain, runtime-generic (`[]$T` / `$T: Type`), and
 comptime-pack (`..$args`, e.g. `print` / `format`):
 
