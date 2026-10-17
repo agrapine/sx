@@ -1557,6 +1557,12 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
                 d.addFmt(.err, cd.value.span, "constant '{s}' must be initialized by a compile-time constant", .{cd.name});
         }
     }
+    for (decls) |decl| {
+        const td = topLevelTypeDecl(decl) orelse continue;
+        if (td != .@"struct") continue;
+        self.setDeclarationContext(decl);
+        self.refuseTypeMembers(td.@"struct");
+    }
 }
 
 fn constantIndexOperand(self: *Lowering, node: *const Node, frame: ?*const lower.ConstFoldFrame) bool {

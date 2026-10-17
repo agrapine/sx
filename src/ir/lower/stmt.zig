@@ -690,6 +690,7 @@ pub fn lowerStmt(self: *Lowering, node: *const Node) void {
             recordBodyLocalStruct(self, sd);
             self.recordLocalTypeName(sd.name);
             self.registerStructDecl(sd, node.source_file orelse self.current_source_file);
+            self.refuseTypeMembers(sd);
         },
         .enum_decl => {
             if (node.data.declName()) |dn| self.recordLocalTypeName(dn);
@@ -1109,6 +1110,7 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
         recordBodyLocalStruct(self, sd);
         self.recordLocalTypeName(cd.name);
         self.registerStructDecl(sd, self.current_source_file);
+        self.refuseTypeMembers(sd);
         return;
     }
     if (cd.value.data == .enum_decl) {
