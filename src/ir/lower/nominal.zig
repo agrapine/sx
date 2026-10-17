@@ -741,6 +741,12 @@ fn followToTemplate(self: *Lowering, author: resolver_mod.RawAuthor) ?StructTemp
 pub fn followAliasChain(self: *Lowering, author: resolver_mod.RawAuthor) ?resolver_mod.RawAuthor {
     var visited: std.ArrayList(*const ast.ConstDecl) = .empty;
     defer visited.deinit(self.alloc);
+    return followAliasChainVisiting(self, author, &visited);
+}
+
+/// `followAliasChain` over the walk's `visited` decls, shared with the walk of
+/// an `S.f` hop's receiver so a cycle through that receiver is diagnosed too.
+fn followAliasChainVisiting(self: *Lowering, author: resolver_mod.RawAuthor, visited: *std.ArrayList(*const ast.ConstDecl)) ?resolver_mod.RawAuthor {
     const saved_context = self.lexicalContext();
     defer self.restoreLexicalContext(saved_context);
     var cur = author;
@@ -754,7 +760,7 @@ pub fn followAliasChain(self: *Lowering, author: resolver_mod.RawAuthor) ?resolv
             }
         }
         visited.append(self.alloc, cd) catch @panic("out of memory");
-        cur = nameAuthor(self, cd.value, cur.source) orelse return null;
+        cur = nameAuthorVisiting(self, cd.value, cur.source, visited) orelse return null;
     }
 }
 
@@ -763,6 +769,12 @@ pub fn followAliasChain(self: *Lowering, author: resolver_mod.RawAuthor) ?resolv
 /// the target module's own member, `S.f` as plain struct `S`'s method `f`.
 /// Null when it selects no single author.
 pub fn nameAuthor(self: *Lowering, node: *const Node, source: []const u8) ?resolver_mod.RawAuthor {
+    var visited: std.ArrayList(*const ast.ConstDecl) = .empty;
+    defer visited.deinit(self.alloc);
+    return nameAuthorVisiting(self, node, source, &visited);
+}
+
+fn nameAuthorVisiting(self: *Lowering, node: *const Node, source: []const u8, visited: *std.ArrayList(*const ast.ConstDecl)) ?resolver_mod.RawAuthor {
     return switch (node.data) {
         .identifier => |id| singleVisibleAuthor(self, id.name, source),
         .field_access => |fa| blk: {
@@ -770,7 +782,7 @@ pub fn nameAuthor(self: *Lowering, node: *const Node, source: []const u8) ?resol
             defer self.alloc.free(path);
             break :blk switch (self.qualifiedMemberVerdictFrom(path, source)) {
                 .selected => |sel| sel.author,
-                .not_qualified => structMethodAuthor(self, fa.object, fa.field, source),
+                .not_qualified => structMethodAuthor(self, fa.object, fa.field, source, visited),
                 .missing, .ambiguous => null,
             };
         },
@@ -778,9 +790,9 @@ pub fn nameAuthor(self: *Lowering, node: *const Node, source: []const u8) ?resol
     };
 }
 
-fn structMethodAuthor(self: *Lowering, receiver: *const Node, method: []const u8, source: []const u8) ?resolver_mod.RawAuthor {
-    const head = nameAuthor(self, receiver, source) orelse return null;
-    const terminal = followAliasChain(self, head) orelse return null;
+fn structMethodAuthor(self: *Lowering, receiver: *const Node, method: []const u8, source: []const u8, visited: *std.ArrayList(*const ast.ConstDecl)) ?resolver_mod.RawAuthor {
+    const head = nameAuthorVisiting(self, receiver, source, visited) orelse return null;
+    const terminal = followAliasChainVisiting(self, head, visited) orelse return null;
     const sd = structDeclOfRaw(terminal.raw) orelse return null;
     if (sd.type_params.len > 0) return null;
     const fd = Lowering.structMethodFn(sd, method) orelse return null;
