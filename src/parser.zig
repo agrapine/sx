@@ -3479,6 +3479,7 @@ pub const Parser = struct {
         // EXPRESSION that happens to end in a block — a trailing-block call, an
         // aggregate literal — is a different thing and keeps chaining.
         if (self.tokens.tag(self.tok) == .l_brace) {
+            if (placement == .module) return self.fail("a module-scope group takes declarations, not a block");
             const block = try self.parseBlock();
             try self.endExprStatement(block);
             return block;
@@ -4606,7 +4607,7 @@ pub const Parser = struct {
             // one statement parsed in place, so it isolates it here.
             const saved_produces = self.last_stmt_produces_value;
             defer self.last_stmt_produces_value = saved_produces;
-            body = try self.parseStmtAt(placement);
+            body = if (self.atModuleGroup(placement)) try self.parseBlockAt(.module) else try self.parseStmtAt(placement);
         } else {
             body = try self.parseBlockAt(placement);
         }
@@ -4720,8 +4721,7 @@ pub const Parser = struct {
         return try self.createNode(start_pos, .{ .match_expr = .{ .subject = subject, .arms = try arms.toOwnedSlice(self.allocator) } });
     }
 
-    /// A braced arm of a module-scope match is its declaration group, as an
-    /// `inline if` block is.
+    /// A braced body at module placement is a declaration group.
     fn atModuleGroup(self: *Parser, placement: Placement) bool {
         return placement == .module and self.tokens.tag(self.tok) == .l_brace;
     }
