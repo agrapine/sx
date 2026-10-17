@@ -753,6 +753,7 @@ pub const Lowering = struct {
     module_const_frame: ?*const ConstFoldFrame = null,
     untyped_const_frame: ?*const ConstValueFrame = null,
     struct_const_type_frame: ?*const ConstValueFrame = null,
+    struct_const_frame: ?*const ConstValueFrame = null,
     // Implicit Context parameter machinery. When the program imports
     // `std.sx` (and therefore declares `Context :: struct {...}`), every
     // default-conv sx function gains a synthetic `__sx_ctx: *void` param
@@ -1221,6 +1222,7 @@ pub const Lowering = struct {
         force_block_value: bool,
         context: LexicalContext,
         module_const_frame: ?*const ConstFoldFrame,
+        struct_const_frame: ?*const ConstValueFrame,
         type_bindings: ?std.StringHashMap(TypeId),
         comptime_value_bindings: ?std.StringHashMap(i64),
         range_cursor: ?*const RangeCursor,
@@ -1253,6 +1255,7 @@ pub const Lowering = struct {
                 .force_block_value = l.force_block_value,
                 .context = l.lexicalContext(),
                 .module_const_frame = l.module_const_frame,
+                .struct_const_frame = l.struct_const_frame,
                 .type_bindings = l.type_bindings,
                 .comptime_value_bindings = l.comptime_value_bindings,
                 .range_cursor = l.range_cursor,
@@ -1302,6 +1305,7 @@ pub const Lowering = struct {
             l.func_defer_base = l.defer_stack.items.len;
             l.force_block_value = false;
             l.module_const_frame = null;
+            l.struct_const_frame = null;
             l.range_cursor = null;
             l.target_type = null;
             l.cast_operand = null;
@@ -1321,6 +1325,7 @@ pub const Lowering = struct {
             const l = g.l;
             l.restoreLexicalContext(g.context);
             l.module_const_frame = g.module_const_frame;
+            l.struct_const_frame = g.struct_const_frame;
             l.type_bindings = g.type_bindings;
             l.comptime_value_bindings = g.comptime_value_bindings;
             l.range_cursor = g.range_cursor;
@@ -1393,6 +1398,7 @@ pub const Lowering = struct {
         fixed_callable_ret: ?TypeId,
         lambda_sig_target: ?lower_closure.CallableSig,
         module_const_frame: ?*const ConstFoldFrame,
+        struct_const_frame: ?*const ConstValueFrame,
         type_bindings: ?std.StringHashMap(TypeId),
         comptime_value_bindings: ?std.StringHashMap(i64),
         range_cursor: ?*const RangeCursor,
@@ -1405,6 +1411,7 @@ pub const Lowering = struct {
                 .fixed_callable_ret = l.fixed_callable_ret,
                 .lambda_sig_target = l.lambda_sig_target,
                 .module_const_frame = l.module_const_frame,
+                .struct_const_frame = l.struct_const_frame,
                 .type_bindings = l.type_bindings,
                 .comptime_value_bindings = l.comptime_value_bindings,
                 .range_cursor = l.range_cursor,
@@ -1444,6 +1451,7 @@ pub const Lowering = struct {
         pub fn enterCached(l: *Lowering) NestedBodyGuard {
             const g = enter(l);
             l.module_const_frame = null;
+            l.struct_const_frame = null;
             l.type_bindings = null;
             l.comptime_value_bindings = null;
             l.range_cursor = null;
@@ -1473,6 +1481,7 @@ pub const Lowering = struct {
             g.l.fixed_callable_ret = g.fixed_callable_ret;
             g.l.lambda_sig_target = g.lambda_sig_target;
             g.l.module_const_frame = g.module_const_frame;
+            g.l.struct_const_frame = g.struct_const_frame;
             g.l.type_bindings = g.type_bindings;
             g.l.comptime_value_bindings = g.comptime_value_bindings;
             g.l.range_cursor = g.range_cursor;
