@@ -1085,6 +1085,8 @@ fn denotesType(self: *Lowering, value: *const Node, type_params: []const ast.Str
         .identifier => |id| for (type_params) |tp| {
             if (std.mem.eql(u8, tp.name, id.name)) return self.genericResolver().bindsTypeArgument(tp, self.current_source_file);
         },
+        // `P :: *T` parses as address_of; a `::` constant has no comptime address.
+        .unary_op => |u| if (u.op == .address_of) return denotesType(self, u.operand, type_params),
         else => {},
     }
     return self.inferExprType(value) == .type_value;
