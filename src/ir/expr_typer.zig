@@ -498,33 +498,9 @@ pub const ExprTyper = struct {
                     if (self.l.qualifiedErrorMember(te)) |qm| return qm.set;
                     // `Ev.key{ ... }` — qualified payload enum variant
                     // construction: the literal's TYPE is the payload enum
-                    // `Ev`, not a resolvable `Ev.key` type. Recognize it here
-                    // (side-effect-free `findByName`) so inference doesn't fall
-                    // to the type_bridge "field_access in type position"
-                    // warning; lowering routes the same shape.
+                    // `Ev`, not a resolvable `Ev.key` type.
                     if (te.data == .field_access) {
-                        const fa = te.data.field_access;
-                        if (self.l.qualifiedTypeName(fa.object)) |path| {
-                            defer self.l.alloc.free(path);
-                            switch (self.l.qualifiedMemberVerdict(path)) {
-                                .selected => |sel| switch (self.l.selectNominalLeaf(sel.member, self.l.program_index.declaration(sel.author.id).environment.?, false)) {
-                                    .resolved => |oty| if (!oty.isBuiltin() and self.l.module.types.get(oty) == .@"enum" and self.l.module.types.get(oty).@"enum".hasPayload()) return oty,
-                                    else => {},
-                                },
-                                .not_qualified, .missing, .ambiguous => {},
-                            }
-                        }
-                        const obj_name: ?[]const u8 = switch (fa.object.data) {
-                            .identifier => |id| id.name,
-                            .type_expr => |t| t.name,
-                            else => null,
-                        };
-                        if (obj_name) |on| {
-                            const oid = self.l.module.types.internString(on);
-                            if (self.l.module.types.findByName(oid)) |oty| {
-                                if (self.l.module.types.get(oty) == .@"enum" and self.l.module.types.get(oty).@"enum".hasPayload()) return oty;
-                            }
-                        }
+                        if (self.l.payloadEnumHead(te.data.field_access)) |ety| return ety;
                     }
                     // A `.X{ … }` head names a variant, never a type — what it
                     // builds is the contextual target's, settled below.
