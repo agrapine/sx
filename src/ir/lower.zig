@@ -4404,7 +4404,6 @@ pub const Lowering = struct {
     pub const shadowNominalId = lower_nominal.shadowNominalId;
     pub const declIdentityName = lower_nominal.declIdentityName;
     pub const nameHasMultipleTypeAuthors = lower_nominal.nameHasMultipleTypeAuthors;
-    pub const nameHasMultipleAuthors = lower_nominal.nameHasMultipleAuthors;
     pub const rawNamedTypePtr = lower_nominal.rawNamedTypePtr;
     pub const buildGenericStructTemplate = lower_nominal.buildGenericStructTemplate;
     pub const qualifiedStructTemplate = lower_nominal.qualifiedStructTemplate;
