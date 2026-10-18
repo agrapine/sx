@@ -1,0 +1,199 @@
+// A terminal's screen of rows by columns: the cells the bytes a program
+// writes to its terminal fill, read back as text.
+@import "modules/std/core.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/list.sx";
+@import "modules/std/encoding.sx";
+@import "modules/std/writer.sx";
+@import "modules/std/term/width.sx";
+
+private Cell :: enum {
+    char: u32;
+    // The right half of the wide character in the cell before.
+    half;
+}
+
+private BLANK :: Cell.char{ ' ' };
+
+private isBlank :: (cell: Cell) -> bool {
+    match cell {
+        case .char: |cp| cp == ' ';
+        case .half: false;
+    }
+}
+
+Screen :: struct {
+    private rows: i64;
+    private cols: i64;
+    // Row after row, cols cells each.
+    private cells: []Cell;
+    private caretRow: i64 = 0;
+    private caretCol: i64 = 0;
+    // The caret is at the last column, and the next printable code point
+    // wraps to the start of the next row first.
+    private wrapPending: bool = false;
+    // The scroll region's first and last rows.
+    private top: i64 = 0;
+    private bottom: i64;
+    // A UTF-8 sequence's bytes fed so far: its lead and continuation bytes.
+    private utf8: List(u8);
+    private alloc: Allocator;
+
+    // rows >= 1 and cols >= 2.
+    init :: (rows: i64, cols: i64) -> Screen {
+        s := Screen{
+            rows = rows,
+            cols = cols,
+            cells = mem.alloc(context.allocator, Cell, rows * cols),
+            bottom = rows - 1,
+            utf8 = .{},
+            alloc = context.allocator,
+        };
+        for *cell in s.cells { cell.* = BLANK; }
+        s
+    }
+
+    deinit :: (self: *Screen) {
+        mem.free(self.alloc, self.cells);
+        self.utf8.deinit(self.alloc);
+    }
+
+    feed :: (self: *Screen, bytes: []u8) {
+        for b in bytes {
+            if self.utf8.items.len > 0 and (b & 0xc0) == 0x80 {
+                self.utf8.append(b, self.alloc);
+                if encoding.utf8SeqLen(self.utf8.items[0]) == self.utf8.items.len { self.flushUtf8(); }
+                continue;
+            }
+            self.flushUtf8();
+            if b < 0x80 {
+                self.ascii(b);
+            } else if encoding.utf8SeqLen(b) != null {
+                self.utf8.append(b, self.alloc);
+            } else {
+                self.put(0xfffd);
+            }
+        }
+    }
+
+    // The text of row r, 0 <= r < rows, from context.allocator: a code point
+    // per cell, without the trailing blanks.
+    row :: (self: *Screen, r: i64) -> string {
+        sb := StringBuilder.init();
+        self.writeRow(*sb, r);
+        sb.finish()
+    }
+
+    // Every row's text joined by "\n", without the blank rows at the bottom,
+    // from context.allocator.
+    text :: (self: *Screen) -> string {
+        last := self.rows - 1;
+        while last >= 0 and self.blankRow(last) { last -= 1; }
+        sb := StringBuilder.init();
+        r := 0;
+        while r <= last {
+            if r > 0 { sb.write("\n"); }
+            self.writeRow(*sb, r);
+            r += 1;
+        }
+        sb.finish()
+    }
+}
+
+private writeRow :: ufcs (s: *Screen, sb: *StringBuilder, r: i64) {
+    end := s.cols;
+    while end > 0 and isBlank(s.cells[r * s.cols + end - 1]) { end -= 1; }
+    buf : [4]u8 = ---;
+    for cell in s.cells[r * s.cols .. r * s.cols + end] {
+        match cell {
+            case .char: |cp| { if seq := encoding.encodeUtf8(cp, buf[0 ..]) { sb.write(seq); } }
+            case .half: {}
+        }
+    }
+}
+
+private blankRow :: ufcs (s: *Screen, r: i64) -> bool {
+    for cell in s.cells[r * s.cols .. (r + 1) * s.cols] {
+        if !isBlank(cell) { return false; }
+    }
+    true
+}
+
+// Writes the pending UTF-8 bytes as term.firstChar reads them.
+private flushUtf8 :: ufcs (s: *Screen) {
+    p := s.utf8.items;
+    i := 0;
+    while i < p.len {
+        ch := firstChar(p[i ..]);
+        s.put(ch.cp);
+        i += ch.len;
+    }
+    s.utf8.items.len = 0;
+}
+
+private ascii :: ufcs (s: *Screen, b: u8) {
+    if 0x20 <= b < 0x7f {
+        s.put(b);
+    } else if b == '\r' {
+        s.caretCol = 0;
+        s.wrapPending = false;
+    } else if b == '\n' or b == 0x0b or b == 0x0c {
+        s.lineFeed();
+    } else if b == 0x08 {
+        if s.caretCol > 0 { s.caretCol -= 1; }
+        s.wrapPending = false;
+    } else if b == '\t' {
+        s.caretCol = (s.caretCol / 8 + 1) * 8;
+        if s.caretCol >= s.cols { s.caretCol = s.cols - 1; }
+        s.wrapPending = false;
+    }
+}
+
+// Moves the caret down a row, scrolling the region at its bottom margin.
+private lineFeed :: ufcs (s: *Screen) {
+    s.wrapPending = false;
+    if s.caretRow == s.bottom {
+        s.scrollUp();
+    } else if s.caretRow < s.rows - 1 {
+        s.caretRow += 1;
+    }
+}
+
+// Moves the region's rows up one: its top row is gone, and a blank row
+// enters at its bottom.
+private scrollUp :: ufcs (s: *Screen) {
+    cols := s.cols;
+    for *cell, i in s.cells[s.top * cols .. s.bottom * cols], 0.. {
+        cell.* = s.cells[(s.top + 1) * cols + i];
+    }
+    for *cell in s.cells[s.bottom * cols .. (s.bottom + 1) * cols] { cell.* = BLANK; }
+}
+
+// Writes code point cp at the caret and moves the caret past it.
+private put :: ufcs (s: *Screen, cp: i64) {
+    w := charWidth(cp);
+    if w == 0 { return; }
+    if s.wrapPending or s.caretCol + w > s.cols {
+        s.caretCol = 0;
+        s.lineFeed();
+    }
+    r := s.caretRow;
+    col := s.caretCol;
+    s.splitWide(r, col, col + w);
+    s.cells[r * s.cols + col] = Cell.char{ cp.(u32) };
+    if w == 2 { s.cells[r * s.cols + col + 1] = .half; }
+    if col + w == s.cols {
+        s.caretCol = s.cols - 1;
+        s.wrapPending = true;
+    } else {
+        s.caretCol = col + w;
+    }
+}
+
+// Blanks the half of a wide character outside columns from ..< to of row
+// r when its other half is inside them.
+private splitWide :: ufcs (s: *Screen, r: i64, from: i64, to: i64) {
+    at := r * s.cols;
+    if s.cells[at + from] == .half { s.cells[at + from - 1] = BLANK; }
+    if to < s.cols and s.cells[at + to] == .half { s.cells[at + to] = BLANK; }
+}
