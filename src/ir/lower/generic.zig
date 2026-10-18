@@ -815,9 +815,24 @@ fn instanceSpelling(self: *Lowering, name: []const u8, arguments: []const instan
 }
 
 fn placedSpelling(self: *Lowering, spelled: []const u8, decl: imports.DeclInfo) []const u8 {
-    if (!self.nameHasMultipleAuthors(decl.name, authorsTypeName)) return spelled;
+    if (!hasVisibleRival(self, decl)) return spelled;
     const src = decl.source orelse return spelled;
     return std.fmt.allocPrint(self.alloc, "{s} ({s})", .{ spelled, src }) catch spelled;
+}
+
+/// Another author of `decl.name` as a type that the diagnosing file can see.
+fn hasVisibleRival(self: *Lowering, decl: imports.DeclInfo) bool {
+    const table = self.program_index.decl_table orelse return false;
+    const site = self.current_source_file orelse self.main_file orelse "";
+    for (table.environments.items) |env| {
+        const id = env.names.get(decl.name) orelse continue;
+        if (id == decl.id) continue;
+        const rival = table.get(id);
+        if (!authorsTypeName(rival.ref orelse continue)) continue;
+        if (rival.visibility == .private and !std.mem.eql(u8, rival.source.?, site)) continue;
+        return true;
+    }
+    return false;
 }
 
 fn authorsTypeName(ref: resolver_mod.RawDeclRef) bool {
