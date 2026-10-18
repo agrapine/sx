@@ -432,6 +432,42 @@ fn structLiteralHeadType(self: *Lowering, name: []const u8, span: ast.Span) Type
     return .unresolved;
 }
 
+/// The payload enum a `Ev.key{ ... }` head constructs a variant of, resolving
+/// `Ev` from the source being lowered. Diagnostic-free: the object may equally
+/// be a namespace alias (`m.Cfg{...}`), whose head resolution owns the
+/// diagnostics.
+pub fn payloadEnumHead(self: *Lowering, fa: ast.FieldAccess) ?TypeId {
+    var resolved: TypeId = .unresolved;
+    if (self.qualifiedTypeName(fa.object)) |path| {
+        defer self.alloc.free(path);
+        switch (self.qualifiedMemberVerdict(path)) {
+            .selected => |sel| resolved = switch (self.selectNominalLeaf(sel.member, self.program_index.declaration(sel.author.id).environment.?, false)) {
+                .resolved => |ty| ty,
+                else => .unresolved,
+            },
+            .not_qualified, .missing, .ambiguous => {},
+        }
+    }
+    if (resolved == .unresolved) {
+        const obj_name: []const u8 = switch (fa.object.data) {
+            .identifier => |id| id.name,
+            .type_expr => |t| t.name,
+            else => return null,
+        };
+        if (self.current_source_file orelse self.main_file) |f| {
+            resolved = switch (self.selectNominalLeaf(obj_name, self.environmentForSource(f).?, false)) {
+                .resolved => |ty| ty,
+                else => .unresolved,
+            };
+        } else {
+            resolved = self.module.types.findByName(self.module.types.internString(obj_name)) orelse .unresolved;
+        }
+    }
+    if (resolved.isBuiltin()) return null;
+    const info = self.module.types.get(resolved);
+    return if (info == .@"enum" and info.@"enum".hasPayload()) resolved else null;
+}
+
 pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: ast.Span) Ref {
     // `.{ }` is a struct literal. It is not a handle and not `?I` absence.
     if (sl.type_expr == null and sl.field_inits.len == 0) {
@@ -483,49 +519,8 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         // `Ev.key` in type position and returns `.unresolved` → LLVM panic.
         if (te.data == .field_access) {
             const fa = te.data.field_access;
-            var resolved: TypeId = .unresolved;
-            if (self.qualifiedTypeName(fa.object)) |path| {
-                defer self.alloc.free(path);
-                switch (self.qualifiedMemberVerdict(path)) {
-                    .selected => |sel| resolved = switch (self.selectNominalLeaf(sel.member, self.program_index.declaration(sel.author.id).environment.?, false)) {
-                        .resolved => |ty| ty,
-                        else => .unresolved,
-                    },
-                    .not_qualified, .missing, .ambiguous => {},
-                }
-            }
-            if (resolved == .unresolved) {
-                const obj_name: ?[]const u8 = switch (fa.object.data) {
-                    .identifier => |id| id.name,
-                    .type_expr => |t| t.name,
-                    else => null,
-                };
-                // Diagnostic-free PROBE: this pass only decides whether the
-                // head is a payload enum (`Ev.key{...}` variant construction).
-                // The object may equally be a namespace alias (`m.Cfg{...}`)
-                // — the real head resolution below owns the
-                // diagnostics, so a loud `resolveNominalLeaf` here would blast
-                // "unknown type 'm'" for a perfectly valid qualified literal
-                // lowered in a non-main module.
-                if (obj_name) |on| {
-                    const from = self.current_source_file orelse self.main_file;
-                    if (from) |f| {
-                        resolved = switch (self.selectNominalLeaf(on, self.environmentForSource(f).?, false)) {
-                            .resolved => |ty| ty,
-                            else => .unresolved,
-                        };
-                    } else {
-                        const sid = self.module.types.internString(on);
-                        resolved = self.module.types.findByName(sid) orelse .unresolved;
-                    }
-                }
-            }
-            if (!resolved.isBuiltin() and resolved != .unresolved) {
-                const info = self.module.types.get(resolved);
-                if (info == .@"enum" and info.@"enum".hasPayload()) {
-                    return self.lowerTaggedEnumLiteral(sl, fa.field, resolved, info.@"enum", span);
-                }
-            }
+            if (payloadEnumHead(self, fa)) |resolved|
+                return self.lowerTaggedEnumLiteral(sl, fa.field, resolved, self.module.types.get(resolved).@"enum", span);
         }
     }
 

@@ -4404,7 +4404,6 @@ pub const Lowering = struct {
     pub const shadowNominalId = lower_nominal.shadowNominalId;
     pub const declIdentityName = lower_nominal.declIdentityName;
     pub const nameHasMultipleTypeAuthors = lower_nominal.nameHasMultipleTypeAuthors;
-    pub const nameHasMultipleAuthors = lower_nominal.nameHasMultipleAuthors;
     pub const rawNamedTypePtr = lower_nominal.rawNamedTypePtr;
     pub const buildGenericStructTemplate = lower_nominal.buildGenericStructTemplate;
     pub const qualifiedStructTemplate = lower_nominal.qualifiedStructTemplate;
@@ -4712,6 +4711,7 @@ pub const Lowering = struct {
 
     // --- lower/expr.zig (lower_expr) ---
     pub const lowerStructLiteral = lower_expr.lowerStructLiteral;
+    pub const payloadEnumHead = lower_expr.payloadEnumHead;
     pub const StructLiteralIndices = lower_expr.StructLiteralIndices;
     pub const literalSpreadTypes = lower_expr.literalSpreadTypes;
     pub const checkPlainInitializerNames = lower_expr.checkPlainInitializerNames;
