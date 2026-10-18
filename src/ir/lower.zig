@@ -2353,15 +2353,24 @@ pub const Lowering = struct {
         // is what keeps `resolveNominalLeaf` from fabricating a zero-field `{}`
         // stub that ships to codegen as a real type. A registered dotted type is
         // honored first, so a name that resolves to a real type is never rejected.
-        if (self.aliasDeclaredAnywhere(name[0..dot])) return null;
+        const prefix = name[0..dot];
+        if (self.aliasDeclaredAnywhere(prefix)) return null;
         const sid = self.module.types.internString(name);
         if (self.module.types.findByName(sid)) |tid| {
             const info = self.module.types.get(tid);
             const is_empty_stub = info == .@"struct" and info.@"struct".fields.len == 0;
             if (!is_empty_stub) return tid;
         }
-        if (self.diagnostics) |d|
-            d.addFmt(.err, span, "expected a type, found a value '{s}' in type position", .{name});
+        if (self.diagnostics) |d| {
+            const ambiguous = if (self.current_source_file orelse self.main_file) |from|
+                self.selectNominalLeaf(prefix, self.environmentForSource(from).?, is_raw) == .ambiguous
+            else
+                false;
+            if (ambiguous)
+                d.addFmt(.err, span, "type '{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{prefix})
+            else
+                d.addFmt(.err, span, "expected a type, found a value '{s}' in type position", .{name});
+        }
         return .unresolved;
     }
 
