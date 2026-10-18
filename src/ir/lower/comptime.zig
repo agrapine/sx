@@ -33,13 +33,17 @@ const isFloat = Lowering.isFloat;
 /// Try to convert an array literal's elements into a compile-time
 /// ConstantValue.aggregate, a `[N:X]T`'s terminator included. `array_ty` is the
 /// array's resolved TypeId; its element type drives type-aware serialization of
-/// struct-literal and nested-array elements. Returns null if `array_ty` is not
-/// an array type or any element is not a compile-time constant.
+/// struct-literal and nested-array elements. An empty literal at an
+/// unterminated slice type folds to the zeroed slice. Returns null for any
+/// other non-array type or when an element is not a compile-time constant.
 pub fn constArrayLiteral(self: *Lowering, elements: []const *const Node, array_ty: TypeId) ?inst_mod.ConstantValue {
     return constArrayLiteralInner(self, elements, array_ty, null);
 }
 
 fn constArrayLiteralInner(self: *Lowering, elements: []const *const Node, array_ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
+    if (self.module.types.sliceInfoOf(array_ty)) |s| {
+        return if (elements.len == 0 and s.sentinel == null) .zeroinit else null;
+    }
     if (array_ty.isBuiltin()) return null;
     const info: types.TypeInfo.ArrayInfo = switch (self.module.types.get(array_ty)) {
         .array => |a| a,
