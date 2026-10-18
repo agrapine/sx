@@ -34,15 +34,20 @@ const isFloat = Lowering.isFloat;
 /// ConstantValue.aggregate, a `[N:X]T`'s terminator included. `array_ty` is the
 /// array's resolved TypeId; its element type drives type-aware serialization of
 /// struct-literal and nested-array elements. An empty literal at an
-/// unterminated slice type folds to the zeroed slice. Returns null for any
-/// other non-array type or when an element is not a compile-time constant.
+/// unterminated slice type folds to a zero-length slice over a static `[0]T`.
+/// Returns null for any other non-array type or when an element is not a
+/// compile-time constant.
 pub fn constArrayLiteral(self: *Lowering, elements: []const *const Node, array_ty: TypeId) ?inst_mod.ConstantValue {
     return constArrayLiteralInner(self, elements, array_ty, null);
 }
 
 fn constArrayLiteralInner(self: *Lowering, elements: []const *const Node, array_ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
     if (self.module.types.sliceInfoOf(array_ty)) |s| {
-        return if (elements.len == 0 and s.sentinel == null) .zeroinit else null;
+        if (elements.len != 0 or s.sentinel != null) return null;
+        const fields = self.alloc.alloc(inst_mod.ConstantValue, 2) catch return null;
+        fields[0] = .{ .global_ref = emptyArray(self, s.element) };
+        fields[1] = .{ .int = 0 };
+        return .{ .aggregate = fields };
     }
     if (array_ty.isBuiltin()) return null;
     const info: types.TypeInfo.ArrayInfo = switch (self.module.types.get(array_ty)) {
@@ -55,6 +60,20 @@ fn constArrayLiteralInner(self: *Lowering, elements: []const *const Node, array_
     }
     if (info.sentinel) |x| vals[elements.len] = sentinelConstant(x, info.element);
     return .{ .aggregate = vals };
+}
+
+/// The `[0]T` global a folded empty `[]T` points at. Its address is not null,
+/// so the slice reads present as a `?[]T`, as a runtime `.[]` does.
+fn emptyArray(self: *Lowering, element: TypeId) inst_mod.GlobalId {
+    if (self.empty_arrays.get(element)) |gid| return gid;
+    const gid = self.module.addGlobal(.{
+        .name = self.module.types.internString("__sx_empty_array"),
+        .ty = self.module.types.arrayOf(element, 0),
+        .init_val = .zeroinit,
+        .is_const = true,
+    });
+    self.empty_arrays.put(element, gid) catch @panic("out of memory");
+    return gid;
 }
 
 /// A `[N:X]T` terminator as a constant of the element type.
