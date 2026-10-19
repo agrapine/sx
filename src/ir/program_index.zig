@@ -316,13 +316,15 @@ pub fn untypedConst(node: *const Node, ctx: anytype) ?Untyped {
 }
 
 pub fn untypedBinary(b: ast.BinaryOp, ctx: anytype) ?Untyped {
+    // The right operand is checked first: a chain leans left, so a typed
+    // operand fails it without walking the chain.
     return switch (b.op) {
         .add, .sub, .mul, .div, .mod => blk: {
-            const lhs = untypedNumeric(b.lhs, ctx) orelse break :blk null;
             const rhs = untypedNumeric(b.rhs, ctx) orelse break :blk null;
+            const lhs = untypedNumeric(b.lhs, ctx) orelse break :blk null;
             break :blk if (lhs == .float or rhs == .float) .float else .integer;
         },
-        .bit_and, .bit_or, .bit_xor => if (untypedInteger(b.lhs, ctx) != null) untypedInteger(b.rhs, ctx) else null,
+        .bit_and, .bit_or, .bit_xor => if (untypedInteger(b.rhs, ctx) != null) untypedInteger(b.lhs, ctx) else null,
         .shl, .shr => untypedInteger(b.lhs, ctx),
         else => null,
     };

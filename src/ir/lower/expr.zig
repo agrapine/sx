@@ -5647,19 +5647,23 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         const peer_ty = self.inferExprType(bop.rhs);
         if (peer_ty != .unresolved and peer_ty != .void) self.target_type = peer_ty;
     }
-    const float_operands = program_index_mod.floatOperandTypes(bop.*, self.operandType(self.inferExprType(bop.lhs)), self.operandType(self.inferExprType(bop.rhs)), self);
+    const lhs_float_target = if (self.isAdaptableFloat(bop.lhs)) program_index_mod.floatOperandTypes(bop.*, self.operandType(self.inferExprType(bop.lhs)), self.operandType(self.inferExprType(bop.rhs)), self).lhs else null;
+    const untyped = program_index_mod.untypedBinary(bop.*, self);
     // An untyped operand of an untyped operation computes in its type; of a
     // typed one, with no typed peer, in `i64`.
-    const untyped_ty = untypedOperationType(self, bop);
+    const untyped_ty = untypedOperationType(self, untyped);
     const shift = bop.op == .shl or bop.op == .shr;
     const lhs_adopted = self.untypedOperandType(bop.op, bop.lhs, bop.rhs) orelse untyped_ty orelse untypedBesideTyped(self, comparison, bop.lhs, self.inferExprType(bop.rhs));
     const operand_target = self.saveTarget();
     self.reachOperand(node, bop.lhs);
-    if (self.isAdaptableFloat(bop.lhs)) self.target_type = float_operands.lhs;
+    if (lhs_float_target) |ty| self.target_type = ty;
     if (lhs_adopted) |ty| self.target_type = ty;
+    self.lowered_operation = null;
     var lhs = self.lowerExpr(bop.lhs);
+    const lhs_lowered = loweredOperationType(self, bop.lhs);
     operand_target.restore();
     if (comparison) self.target_type = null;
+    const lhs_inferred = lhs_lowered orelse self.inferExprType(bop.lhs);
     // A `for *x in xs` capture is a pointer; in a value position (here, an
     // operand) it auto-derefs to the element.
     const lhs_ref_pointee = self.refCapturePointee(bop.lhs);
@@ -5671,8 +5675,7 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         if (lhs_ref_pointee) |p| break :blk p;
         if (lhs_adopted) |ty| break :blk ty;
         if (self.isAdaptableFloat(bop.lhs)) break :blk self.builder.getRefType(lhs);
-        const it = self.inferExprType(bop.lhs);
-        break :blk if (it == .unresolved) self.builder.getRefType(lhs) else it;
+        break :blk if (lhs_inferred == .unresolved) self.builder.getRefType(lhs) else lhs_inferred;
     };
     const rhs_untyped = comparison and self.inferExprType(bop.rhs) == .unresolved;
     const saved_target = self.saveTarget();
@@ -5704,21 +5707,34 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
             break :blk lhs_ty;
         };
     }
-    if (self.isAdaptableFloat(bop.rhs)) self.target_type = float_operands.rhs;
-    const rhs_adopted = self.untypedOperandType(bop.op, bop.rhs, bop.lhs) orelse (if (shift) null else untyped_ty) orelse untypedBesideTyped(self, comparison, bop.rhs, lhs_ty);
+    if (self.isAdaptableFloat(bop.rhs)) self.target_type = program_index_mod.floatOperandTypes(bop.*, self.operandType(lhs_inferred), self.operandType(self.inferExprType(bop.rhs)), self).rhs;
+    const rhs_adopted = self.untypedOperandTypeBeside(bop.op, bop.rhs, bop.lhs, self.operandType(lhs_inferred)) orelse (if (shift) null else untyped_ty) orelse untypedBesideTyped(self, comparison, bop.rhs, lhs_ty);
     if (rhs_adopted) |ty| self.target_type = ty;
+    self.lowered_operation = null;
     var rhs = self.lowerExpr(bop.rhs);
+    const rhs_lowered = loweredOperationType(self, bop.rhs);
     const rhs_ref_pointee = self.refCapturePointee(bop.rhs);
     if (rhs_ref_pointee) |p| rhs = self.builder.load(rhs, p);
     saved_target.restore();
+    const rhs_inferred = rhs_lowered orelse self.inferExprType(bop.rhs);
     const rhs_ty = blk: {
         if (rhs_ref_pointee) |p| break :blk p;
         if (rhs_adopted) |ty| break :blk ty;
         if (self.isAdaptableFloat(bop.rhs)) break :blk self.builder.getRefType(rhs);
-        const it = self.inferExprType(bop.rhs);
-        break :blk if (it == .unresolved) self.builder.getRefType(rhs) else it;
+        break :blk if (rhs_inferred == .unresolved) self.builder.getRefType(rhs) else rhs_inferred;
     };
-    return lowerBinaryValues(self, bop.op, lhs, lhs_ty, bop.lhs.span, rhs, rhs_ty, bop.rhs.span);
+    const result = lowerBinaryValues(self, bop.op, lhs, lhs_ty, bop.lhs.span, rhs, rhs_ty, bop.rhs.span);
+    self.lowered_operation = switch (bop.op) {
+        .eq, .neq, .lt, .lte, .gt, .gte, .in_op => null,
+        else => .{ .node = node, .ty = if (untyped != null and untyped.? == .float) .f64 else self.exprTyper().operationType(bop.*, lhs_inferred, rhs_inferred) },
+    };
+    return result;
+}
+
+/// The inferred type of `operand`, when `lowerBinaryOp` lowered it last.
+fn loweredOperationType(self: *Lowering, operand: *const Node) ?TypeId {
+    const lowered = self.lowered_operation orelse return null;
+    return if (lowered.node == operand) lowered.ty else null;
 }
 
 fn isPlaceholder(self: *Lowering, ref: Ref) bool {
@@ -6363,8 +6379,8 @@ pub fn meetArithOperands(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, lhs_ty:
 
 /// The type an untyped integer operation computes in: an integer destination's
 /// type, else `i64`.
-fn untypedOperationType(self: *Lowering, bop: *const ast.BinaryOp) ?TypeId {
-    const kind = program_index_mod.untypedBinary(bop.*, self) orelse return null;
+fn untypedOperationType(self: *Lowering, untyped: ?program_index_mod.Untyped) ?TypeId {
+    const kind = untyped orelse return null;
     if (kind != .integer) return null;
     return self.integerContext(self.target_type) orelse .i64;
 }
