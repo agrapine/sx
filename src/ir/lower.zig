@@ -4327,6 +4327,7 @@ pub const Lowering = struct {
 
     // --- lower/stmt.zig (lower_stmt) ---
     pub const lowerBlock = lower_stmt.lowerBlock;
+    pub const declareLocalTypes = lower_stmt.declareLocalTypes;
     pub const lowerInlineBranch = lower_stmt.lowerInlineBranch;
     pub const lowerBlockValue = lower_stmt.lowerBlockValue;
     pub const TailDemand = lower_stmt.TailDemand;

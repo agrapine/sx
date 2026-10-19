@@ -122,6 +122,7 @@ pub fn lowerDemandedBody(self: *Lowering, node: *const Node, demand: TailDemand)
             // statement is then just a statement.
             const tail_len: usize = if (demand != .none and blk.produces_value and blk.stmts.len > 0) 1 else 0;
             self.force_block_value = false;
+            declareLocalTypes(self, blk.stmts);
             for (blk.stmts[0 .. blk.stmts.len - tail_len]) |stmt| {
                 self.lowerStmt(stmt);
                 // Statements after a terminator would land in a closed block.
@@ -687,24 +688,21 @@ pub fn lowerStmt(self: *Lowering, node: *const Node) void {
         },
         // Block-local type declarations
         .struct_decl => |*sd| {
-            self.recordLocalTypeName(sd.name, sd);
+            declareLocalType(self, sd.name, node);
             recordBodyLocalStruct(self, sd);
-            self.reserveLocalTypeSlot(node);
             self.registerStructDecl(sd, node.source_file orelse self.current_source_file);
             self.refuseTypeMembers(sd);
         },
-        .enum_decl => {
-            self.recordLocalTypeName(node.data.enum_decl.name, &node.data.enum_decl);
-            self.reserveLocalTypeSlot(node);
-            self.registerEnumDecl(&node.data.enum_decl);
+        .enum_decl => |*ed| {
+            declareLocalType(self, ed.name, node);
+            self.registerEnumDecl(ed);
         },
-        .union_decl => {
-            self.recordLocalTypeName(node.data.union_decl.name, &node.data.union_decl);
-            self.reserveLocalTypeSlot(node);
-            self.registerUnionDecl(&node.data.union_decl);
+        .union_decl => |*ud| {
+            declareLocalType(self, ud.name, node);
+            self.registerUnionDecl(ud);
         },
-        .error_set_decl => {
-            self.recordLocalTypeName(node.data.error_set_decl.name, &node.data.error_set_decl);
+        .error_set_decl => |ed| {
+            declareLocalType(self, ed.name, node);
             self.registerErrorSetDecl(node);
         },
         .ufcs_alias => |ua| {
@@ -1064,6 +1062,27 @@ fn bindVoidPlaceholder(self: *Lowering, name: []const u8) void {
     scope.put(name, .{ .ref = self.emitPlaceholder(name), .ty = .unresolved, .is_alloca = false });
 }
 
+/// A block's local types are in view throughout the block, so a sibling
+/// declared earlier can name one declared later.
+pub fn declareLocalTypes(self: *Lowering, stmts: []const *const Node) void {
+    for (stmts) |stmt| switch (stmt.data) {
+        .const_decl => |cd| declareLocalType(self, cd.name, cd.value),
+        else => if (stmt.data.declName()) |name| declareLocalType(self, name, stmt),
+    };
+}
+
+fn declareLocalType(self: *Lowering, name: []const u8, decl: *const Node) void {
+    const declaration: *const anyopaque = switch (decl.data) {
+        .struct_decl => |*sd| sd,
+        .enum_decl => |*ed| ed,
+        .union_decl => |*ud| ud,
+        .error_set_decl => |*ed| ed,
+        else => return,
+    };
+    self.recordLocalTypeName(name, declaration);
+    self.reserveLocalTypeSlot(decl);
+}
+
 fn recordBodyLocalStruct(self: *Lowering, sd: *const ast.StructDecl) void {
     self.body_local_structs.put(sd, {}) catch @panic("out of memory");
     const view = self.captureLocalTypes();
@@ -1121,22 +1140,19 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
     }
 
     // Handle local type declarations: MyType :: struct/union/enum { ... }
-    self.reserveLocalTypeSlot(cd.value);
+    declareLocalType(self, cd.name, cd.value);
     if (cd.value.data == .struct_decl) {
         const sd = &cd.value.data.struct_decl;
-        self.recordLocalTypeName(cd.name, sd);
         recordBodyLocalStruct(self, sd);
         self.registerStructDecl(sd, self.current_source_file);
         self.refuseTypeMembers(sd);
         return;
     }
     if (cd.value.data == .enum_decl) {
-        self.recordLocalTypeName(cd.name, &cd.value.data.enum_decl);
         self.registerEnumDecl(&cd.value.data.enum_decl);
         return;
     }
     if (cd.value.data == .union_decl) {
-        self.recordLocalTypeName(cd.name, &cd.value.data.union_decl);
         self.registerUnionDecl(&cd.value.data.union_decl);
         return;
     }
