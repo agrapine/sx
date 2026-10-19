@@ -428,6 +428,20 @@ pub const Scope = struct {
         return false;
     }
 
+    /// Every local type in scope, the innermost declaration of a name winning.
+    pub fn visibleTypes(self: *const Scope, alloc: std.mem.Allocator) std.StringHashMap([]const u8) {
+        var visible = std.StringHashMap([]const u8).init(alloc);
+        var s: ?*const Scope = self;
+        while (s) |sc| : (s = sc.parent) {
+            var it = sc.type_names.iterator();
+            while (it.next()) |e| {
+                const gop = visible.getOrPut(e.key_ptr.*) catch @panic("out of memory");
+                if (!gop.found_existing) gop.value_ptr.* = e.value_ptr.*;
+            }
+        }
+        return visible;
+    }
+
     pub fn lookupFn(self: *const Scope, name: []const u8) ?[]const u8 {
         if (self.fn_names.get(name)) |mangled| return mangled;
         if (self.boundary == .lambda) return null;
@@ -939,6 +953,9 @@ pub const Lowering = struct {
     /// structs included.
     body_local_fns: std.AutoHashMap(*const ast.FnDecl, void),
     body_local_structs: std.AutoHashMap(*const ast.StructDecl, void),
+    /// Method of a body-local struct → the local types in scope at the struct's
+    /// declaration, which its body sees.
+    local_method_types: std.AutoHashMap(*const ast.FnDecl, std.StringHashMap([]const u8)),
     /// Construction-handle defaults follow the flattened layout; spread fields have none.
     struct_defaults_by_tid: std.AutoHashMap(TypeId, []const ?*const Node),
     /// (concrete TypeId, const name) → struct-level constant. TypeId-keyed
@@ -1668,6 +1685,7 @@ pub const Lowering = struct {
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
             .body_local_structs = std.AutoHashMap(*const ast.StructDecl, void).init(module.alloc),
+            .local_method_types = std.AutoHashMap(*const ast.FnDecl, std.StringHashMap([]const u8)).init(module.alloc),
             .struct_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
             .struct_const_by_tid = std.AutoHashMap(StructConstTidKey, StructConstInfo).init(module.alloc),
             .unique_lambdas = std.AutoHashMap(TypeId, lower_closure.UniqueLambda).init(module.alloc),
@@ -4383,6 +4401,7 @@ pub const Lowering = struct {
     pub const namedRefTid = lower_decl.namedRefTid;
     pub const nameAuthoredAsTypeAnywhere = lower_decl.nameAuthoredAsTypeAnywhere;
     pub const recordLocalTypeName = lower_decl.recordLocalTypeName;
+    pub const seedLocalMethodTypes = lower_decl.seedLocalMethodTypes;
     pub const localTypeInSource = lower_decl.localTypeInSource;
     pub const localTypeInAnySource = lower_decl.localTypeInAnySource;
     pub const resolveNominalLeaf = lower_decl.resolveNominalLeaf;

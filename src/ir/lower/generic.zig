@@ -170,6 +170,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     var scope = Scope.init(self.alloc, null, &self.next_binding_id);
     defer scope.deinit();
     self.scope = &scope;
+    self.seedLocalMethodTypes(&scope, fd);
 
     // `abi(.naked)` (naked): no frame — params arrive in registers, read by the
     // asm body, never spilled to allocas (the LLVM verifier rejects a naked

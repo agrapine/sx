@@ -687,8 +687,8 @@ pub fn lowerStmt(self: *Lowering, node: *const Node) void {
         },
         // Block-local type declarations
         .struct_decl => |*sd| {
-            recordBodyLocalStruct(self, sd);
             self.recordLocalTypeName(sd.name);
+            recordBodyLocalStruct(self, sd);
             self.registerStructDecl(sd, node.source_file orelse self.current_source_file);
             self.refuseTypeMembers(sd);
         },
@@ -1063,8 +1063,11 @@ fn bindVoidPlaceholder(self: *Lowering, name: []const u8) void {
 
 fn recordBodyLocalStruct(self: *Lowering, sd: *const ast.StructDecl) void {
     self.body_local_structs.put(sd, {}) catch @panic("out of memory");
+    const visible = self.scope.?.visibleTypes(self.alloc);
     for (sd.methods) |method| {
-        if (method.data == .fn_decl) self.body_local_fns.put(&method.data.fn_decl, {}) catch @panic("out of memory");
+        if (method.data != .fn_decl) continue;
+        self.body_local_fns.put(&method.data.fn_decl, {}) catch @panic("out of memory");
+        self.local_method_types.put(&method.data.fn_decl, visible) catch @panic("out of memory");
     }
 }
 
@@ -1107,8 +1110,8 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
     // Handle local type declarations: MyType :: struct/union/enum { ... }
     if (cd.value.data == .struct_decl) {
         const sd = &cd.value.data.struct_decl;
-        recordBodyLocalStruct(self, sd);
         self.recordLocalTypeName(cd.name);
+        recordBodyLocalStruct(self, sd);
         self.registerStructDecl(sd, self.current_source_file);
         self.refuseTypeMembers(sd);
         return;
