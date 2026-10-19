@@ -1063,18 +1063,28 @@ fn bindVoidPlaceholder(self: *Lowering, name: []const u8) void {
 
 fn recordBodyLocalStruct(self: *Lowering, sd: *const ast.StructDecl) void {
     self.body_local_structs.put(sd, {}) catch @panic("out of memory");
-    const visible = self.scope.?.visibleTypes(self.alloc);
-    for (sd.methods) |method| {
-        if (method.data != .fn_decl) continue;
-        self.body_local_fns.put(&method.data.fn_decl, {}) catch @panic("out of memory");
-        self.local_method_types.put(&method.data.fn_decl, visible) catch @panic("out of memory");
+    const view = self.captureLocalTypes();
+    self.writer_types.put(sd, view) catch @panic("out of memory");
+    for (sd.constants) |c| {
+        if (c.data == .const_decl) self.writer_types.put(c.data.const_decl.value, view) catch @panic("out of memory");
     }
+    for (sd.methods) |method| {
+        if (method.data == .fn_decl) recordBodyLocalFn(self, &method.data.fn_decl, view);
+    }
+}
+
+/// `@insert`-parsed statements reach lowering unstamped, so the signature is
+/// recorded here too.
+fn recordBodyLocalFn(self: *Lowering, fd: *const ast.FnDecl, view: ?*const lower.LocalTypes) void {
+    self.body_local_fns.put(fd, {}) catch @panic("out of memory");
+    self.writer_types.put(fd, view) catch @panic("out of memory");
+    ast.recordFnSignature(fd, &self.program_index.declarations().signature_writers) catch @panic("out of memory");
 }
 
 /// Handle a bare fn_decl node as a local function declaration.
 /// The parser produces `fn_decl` (not `const_decl`) for `name :: (params) -> T { body }`.
 pub fn lowerLocalFnDecl(self: *Lowering, fd: *const ast.FnDecl) void {
-    self.body_local_fns.put(fd, {}) catch @panic("out of memory");
+    recordBodyLocalFn(self, fd, self.captureLocalTypes());
     // Use mangled name for local functions to support block-scoped shadowing
     const name = if (self.scope) |scope| blk: {
         const mangled = std.fmt.allocPrint(self.alloc, "{s}__{d}", .{ fd.name, self.local_fn_counter }) catch fd.name;
@@ -1090,7 +1100,7 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
     // Handle local function declarations: fx :: (s: i64) -> i64 { ... }
     if (cd.value.data == .fn_decl) {
         const fd = &cd.value.data.fn_decl;
-        self.body_local_fns.put(fd, {}) catch @panic("out of memory");
+        recordBodyLocalFn(self, fd, self.captureLocalTypes());
         // Use mangled name for local functions to support block-scoped shadowing
         const name = if (self.scope != null) blk: {
             const mangled = std.fmt.allocPrint(self.alloc, "{s}__{d}", .{ cd.name, self.local_fn_counter }) catch cd.name;

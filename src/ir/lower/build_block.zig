@@ -44,6 +44,7 @@ pub const Site = struct {
     /// forming caller's, not the accepting function's.
     source_file: ?[]const u8,
     environment: ?@import("../../imports.zig").EnvironmentId,
+    local_types: ?*const lower.LocalTypes,
     /// Locals the body reads, captured BY REFERENCE: the environment holds
     /// their addresses, so a replay in another frame reads them live and a
     /// second `run` observes a mutation.
@@ -178,6 +179,7 @@ fn siteFor(self: *Lowering, arg: *const Node, protocol: TypeId) u32 {
         .protocol = protocol,
         .source_file = src,
         .environment = self.current_environment,
+        .local_types = self.captureLocalTypes(),
         .captures = deduped.toOwnedSlice(self.alloc) catch &.{},
         .env_ty = env_ty,
         .indexed = indexed,
@@ -393,7 +395,7 @@ fn replayBody(
     // function replaying it: a block does not inherit the collector's namespace.
     const saved_file = self.lexicalContext();
     defer self.restoreLexicalContext(saved_file);
-    self.restoreLexicalContext(.{ .source_file = record.source_file, .environment = record.environment });
+    self.restoreLexicalContext(.{ .source_file = record.source_file, .environment = record.environment, .view = .{ .captured = record.local_types } });
     self.lowerBlock(record.lambda.data.lambda.body);
 }
 

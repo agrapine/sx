@@ -3474,14 +3474,6 @@ pub fn nameAuthoredAsTypeAnywhere(self: *Lowering, name: []const u8) bool {
     return self.program_index.contains(.type_alias, name);
 }
 
-/// A body-local struct's method body sees the local types in scope at the
-/// struct's declaration.
-pub fn seedLocalMethodTypes(self: *Lowering, scope: *Scope, fd: *const ast.FnDecl) void {
-    const visible = self.local_method_types.get(fd) orelse return;
-    var it = visible.iterator();
-    while (it.next()) |e| scope.type_names.put(e.key_ptr.*, e.value_ptr.*) catch @panic("out of memory");
-}
-
 /// Record a name declared as a BLOCK-LOCAL type so the bare-TYPE gate never
 /// mistakes it for a namespaced-only leak (see `local_type_names`). Keyed by the
 /// declaring source (the function being lowered) so the local is visible only
@@ -4218,7 +4210,6 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     var scope = Scope.init(self.alloc, null, &self.next_binding_id);
     defer scope.deinit();
     self.scope = &scope;
-    self.seedLocalMethodTypes(&scope, fd);
 
     // The implicit `__sx_ctx` param (when present) lives at slot 0; user
     // params shift by one. `current_ctx_ref` is bound to slot 0 so call-site

@@ -76,14 +76,30 @@ pub const AuthoredDefault = struct {
     substitution: DeclSubstitution,
 };
 
-/// The generic substitution a declaration's own code lowers under at a use
-/// site written elsewhere.
-pub const DeclSubstitution = union(enum) {
-    /// The declaration sits inside a function body, so the substitution at its
-    /// use site is that body's.
-    ambient,
-    /// The declaration's own type bindings; null when it binds none.
-    own: ?std.StringHashMap(TypeId),
+/// The generic substitution and local types a declaration's own code lowers
+/// under at a use site written elsewhere.
+pub const DeclSubstitution = struct {
+    bindings: Bindings,
+    /// The local types in view where the declaration is written.
+    local_types: ?*const LocalTypes,
+
+    pub const Bindings = union(enum) {
+        /// The declaration sits inside a function body, so the substitution at
+        /// its use site is that body's.
+        ambient,
+        /// The declaration's own type bindings; null when it binds none.
+        own: ?std.StringHashMap(TypeId),
+    };
+};
+
+/// Local type name → the source that declares it.
+pub const LocalTypes = std.StringHashMap([]const u8);
+
+/// The local types a type-name verdict sees: the live scopes above `floor`,
+/// then `captured`, the view where the code being lowered is written.
+pub const TypeView = struct {
+    floor: ?*const Scope = null,
+    captured: ?*const LocalTypes = null,
 };
 
 /// Call-site provenance retained while a declaration-authored default AST is
@@ -340,8 +356,7 @@ pub const Binding = struct {
 pub const Scope = struct {
     map: std.StringHashMap(Binding),
     fn_names: std.StringHashMap([]const u8), // bare name → mangled name for local functions
-    /// Local type name → the source that declares it.
-    type_names: std.StringHashMap([]const u8),
+    type_names: LocalTypes,
     parent: ?*Scope,
     /// Where `put` takes a new binding's identity from.
     next_binding_id: *u64,
@@ -367,7 +382,7 @@ pub const Scope = struct {
         return .{
             .map = std.StringHashMap(Binding).init(alloc),
             .fn_names = std.StringHashMap([]const u8).init(alloc),
-            .type_names = std.StringHashMap([]const u8).init(alloc),
+            .type_names = LocalTypes.init(alloc),
             .parent = parent,
             .next_binding_id = next_binding_id,
         };
@@ -417,29 +432,6 @@ pub const Scope = struct {
             if (crossed == .none) crossed = sc.boundary;
         }
         return .{ .binding = null, .crossed = .none };
-    }
-
-    /// Whether a local type `name` declared in `source` is in scope.
-    pub fn declaresType(self: *const Scope, name: []const u8, source: []const u8) bool {
-        var s: ?*const Scope = self;
-        while (s) |sc| : (s = sc.parent) {
-            if (sc.type_names.get(name)) |declaring| return std.mem.eql(u8, declaring, source);
-        }
-        return false;
-    }
-
-    /// Every local type in scope, the innermost declaration of a name winning.
-    pub fn visibleTypes(self: *const Scope, alloc: std.mem.Allocator) std.StringHashMap([]const u8) {
-        var visible = std.StringHashMap([]const u8).init(alloc);
-        var s: ?*const Scope = self;
-        while (s) |sc| : (s = sc.parent) {
-            var it = sc.type_names.iterator();
-            while (it.next()) |e| {
-                const gop = visible.getOrPut(e.key_ptr.*) catch @panic("out of memory");
-                if (!gop.found_existing) gop.value_ptr.* = e.value_ptr.*;
-            }
-        }
-        return visible;
     }
 
     pub fn lookupFn(self: *const Scope, name: []const u8) ?[]const u8 {
@@ -782,6 +774,7 @@ pub const Lowering = struct {
     current_environment: ?imports_mod.EnvironmentId = null,
     current_lexical_block: ?imports_mod.LexicalBlockId = null,
     current_lookup_order: ?@import("../name_lookup.zig").Order = null,
+    type_view: TypeView = .{},
     /// Uncached nested bodies remain part of the active constant expansion.
     module_const_frame: ?*const ConstFoldFrame = null,
     untyped_const_frame: ?*const ConstValueFrame = null,
@@ -953,9 +946,12 @@ pub const Lowering = struct {
     /// structs included.
     body_local_fns: std.AutoHashMap(*const ast.FnDecl, void),
     body_local_structs: std.AutoHashMap(*const ast.StructDecl, void),
-    /// Method of a body-local struct → the local types in scope at the struct's
-    /// declaration, which its body sees.
-    local_method_types: std.AutoHashMap(*const ast.FnDecl, std.StringHashMap([]const u8)),
+    /// A body-local declaration, or a node lowered away from where it is
+    /// written → the local types in view there.
+    writer_types: std.AutoHashMap(*const anyopaque, ?*const LocalTypes),
+    /// Anonymous struct with field defaults → the local types in view where it
+    /// is first resolved, which its defaults see.
+    anon_default_views: std.AutoHashMap(TypeId, ?*const LocalTypes),
     /// Construction-handle defaults follow the flattened layout; spread fields have none.
     struct_defaults_by_tid: std.AutoHashMap(TypeId, []const ?*const Node),
     /// (concrete TypeId, const name) → struct-level constant. TypeId-keyed
@@ -1529,22 +1525,25 @@ pub const Lowering = struct {
         l: *Lowering,
         type_bindings: ?std.StringHashMap(TypeId),
         comptime_value_bindings: ?std.StringHashMap(i64),
+        type_view: TypeView,
 
         pub fn enter(l: *Lowering, substitution: DeclSubstitution) SubstitutionPin {
-            const pin = SubstitutionPin{ .l = l, .type_bindings = l.type_bindings, .comptime_value_bindings = l.comptime_value_bindings };
-            switch (substitution) {
+            const pin = SubstitutionPin{ .l = l, .type_bindings = l.type_bindings, .comptime_value_bindings = l.comptime_value_bindings, .type_view = l.type_view };
+            switch (substitution.bindings) {
                 .ambient => {},
                 .own => |bindings| {
                     l.type_bindings = bindings;
                     l.comptime_value_bindings = null;
                 },
             }
+            l.enterTypeView(substitution.local_types);
             return pin;
         }
 
         pub fn restore(pin: SubstitutionPin) void {
             pin.l.type_bindings = pin.type_bindings;
             pin.l.comptime_value_bindings = pin.comptime_value_bindings;
+            pin.l.type_view = pin.type_view;
         }
     };
 
@@ -1685,7 +1684,8 @@ pub const Lowering = struct {
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
             .body_local_structs = std.AutoHashMap(*const ast.StructDecl, void).init(module.alloc),
-            .local_method_types = std.AutoHashMap(*const ast.FnDecl, std.StringHashMap([]const u8)).init(module.alloc),
+            .writer_types = std.AutoHashMap(*const anyopaque, ?*const LocalTypes).init(module.alloc),
+            .anon_default_views = std.AutoHashMap(TypeId, ?*const LocalTypes).init(module.alloc),
             .struct_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
             .struct_const_by_tid = std.AutoHashMap(StructConstTidKey, StructConstInfo).init(module.alloc),
             .unique_lambdas = std.AutoHashMap(TypeId, lower_closure.UniqueLambda).init(module.alloc),
@@ -1792,6 +1792,10 @@ pub const Lowering = struct {
         // resolve `x`, the inference yields `.unresolved`, and that reaches LLVM
         // emission as `func.ret`. Without the temporary scope, whether it slips
         // through depends on a same-named binding lingering from earlier lowering.
+        // The body is fd's code, so it infers in fd's context.
+        const saved_context = self.lexicalContext();
+        defer self.restoreLexicalContext(saved_context);
+        self.setFunctionContext(fd);
         var tmp_scope = Scope.init(self.alloc, self.scope, &self.next_binding_id);
         defer tmp_scope.deinit();
         const saved_scope = self.scope;
@@ -2034,6 +2038,11 @@ pub const Lowering = struct {
             if (default) |node| {
                 if (node.source_file == null) @constCast(node).source_file = self.current_source_file;
             }
+        }
+        // One written anonymous struct is one TypeId, first resolved where it is written.
+        if (self.module.types.isAnonStruct(ty)) {
+            const view = self.anon_default_views.getOrPut(ty) catch @panic("out of memory");
+            if (!view.found_existing) view.value_ptr.* = self.captureLocalTypes();
         }
         self.struct_defaults_by_tid.put(ty, defaults) catch @panic("out of memory");
     }
@@ -2446,6 +2455,7 @@ pub const Lowering = struct {
         const saved_context = self.lexicalContext();
         defer self.restoreLexicalContext(saved_context);
         if (node.lexical_block != null) self.setDeclarationContext(node);
+        _ = self.enterSignatureView(node);
         // Prefix `*` in a type position: the value grammar parses `*T` as an
         // address_of unary (one glyph, kind-resolved), so type-position
         // consumers (@sizeOf, Type args, typed-literal heads) unwrap it here:
@@ -2722,16 +2732,16 @@ pub const Lowering = struct {
         const authored_default = self.authored_call_defaults.get(node);
         const saved_scope = self.scope;
         const saved_source = self.lexicalContext();
+        defer self.restoreLexicalContext(saved_source);
         const substitution: ?SubstitutionPin = if (authored_default) |dflt| .enter(self, dflt.substitution) else null;
         defer if (substitution) |pin| pin.restore();
         if (authored_default) |dflt| {
             self.scope = null;
             self.setCurrentEnvironment(dflt.environment);
             if (node.lexical_block != null) self.setDeclarationContext(node);
-        }
+        } else if (self.writer_types.get(node)) |written| self.enterTypeView(written);
         defer if (authored_default != null) {
             self.scope = saved_scope;
-            self.restoreLexicalContext(saved_source);
         };
         return switch (node.data) {
             .call => |*c| self.callResolver().resultType(c),
@@ -2815,11 +2825,16 @@ pub const Lowering = struct {
 
         pub fn enter(lowering: *Lowering, node: *const Node) AuthorScope {
             const saved = lowering.lexicalContext();
+            var switched = false;
             if (node.lexical_block != null or node.source_file != null) {
                 lowering.setDeclarationContext(node);
-                return .{ .lowering = lowering, .saved = saved, .switched = true };
+                switched = true;
             }
-            return .{ .lowering = lowering, .saved = saved, .switched = false };
+            if (lowering.writer_types.get(node)) |written| {
+                lowering.enterTypeView(written);
+                switched = true;
+            } else if (lowering.enterSignatureView(node)) switched = true;
+            return .{ .lowering = lowering, .saved = saved, .switched = switched };
         }
 
         pub fn leave(self: AuthorScope) void {
@@ -2832,6 +2847,7 @@ pub const Lowering = struct {
         environment: ?imports_mod.EnvironmentId,
         block: ?imports_mod.LexicalBlockId = null,
         order: ?@import("../name_lookup.zig").Order = null,
+        view: TypeView,
     };
 
     pub fn rangeCursorValue(self: *const Lowering, name: []const u8) ?i64 {
@@ -2843,7 +2859,7 @@ pub const Lowering = struct {
     }
 
     pub fn lexicalContext(self: *const Lowering) LexicalContext {
-        return .{ .source_file = self.current_source_file, .environment = self.current_environment, .block = self.current_lexical_block, .order = self.current_lookup_order };
+        return .{ .source_file = self.current_source_file, .environment = self.current_environment, .block = self.current_lexical_block, .order = self.current_lookup_order, .view = self.type_view };
     }
 
     pub fn restoreLexicalContext(self: *Lowering, context: LexicalContext) void {
@@ -2851,6 +2867,7 @@ pub const Lowering = struct {
         self.current_environment = context.environment;
         self.current_lexical_block = context.block;
         self.current_lookup_order = context.order;
+        self.type_view = context.view;
         if (self.diagnostics) |d| d.current_source_file = context.source_file;
     }
 
@@ -2869,6 +2886,7 @@ pub const Lowering = struct {
             .source_file = source_file,
             .environment = self.environmentForSource(source_file),
             .block = if (source_file != null and self.current_source_file != null and std.mem.eql(u8, source_file.?, self.current_source_file.?)) self.current_lexical_block else null,
+            .view = self.type_view,
         });
     }
 
@@ -2877,6 +2895,7 @@ pub const Lowering = struct {
             .source_file = if (environment) |env| self.program_index.declarations().environment(env).source else null,
             .environment = environment,
             .block = if (environment == self.current_environment) self.current_lexical_block else null,
+            .view = self.type_view,
         });
     }
 
@@ -2897,6 +2916,68 @@ pub const Lowering = struct {
         if (fd.body.lexical_block != null) {
             self.setDeclarationContext(fd.body);
         } else self.setCurrentEnvironment(self.functionEnvironment(fd));
+        self.enterTypeView(self.writerTypes(fd));
+    }
+
+    /// Whether a local type `name` declared in `from` is in view.
+    pub fn localTypeDeclared(self: *const Lowering, name: []const u8, from: []const u8) bool {
+        var s: ?*const Scope = self.scope;
+        while (s) |sc| : (s = sc.parent) {
+            if (self.type_view.floor) |floor| if (sc == floor) break;
+            if (sc.type_names.get(name)) |declaring| return std.mem.eql(u8, declaring, from);
+        }
+        const captured = self.type_view.captured orelse return false;
+        const declaring = captured.get(name) orelse return false;
+        return std.mem.eql(u8, declaring, from);
+    }
+
+    /// The local types in view, the innermost declaration of a name winning;
+    /// null when there are none.
+    pub fn captureLocalTypes(self: *Lowering) ?*const LocalTypes {
+        var live: ?*LocalTypes = null;
+        var s: ?*const Scope = self.scope;
+        while (s) |sc| : (s = sc.parent) {
+            if (self.type_view.floor) |floor| if (sc == floor) break;
+            var it = sc.type_names.iterator();
+            while (it.next()) |e| {
+                const view = live orelse blk: {
+                    const fresh = self.alloc.create(LocalTypes) catch @panic("out of memory");
+                    fresh.* = LocalTypes.init(self.alloc);
+                    live = fresh;
+                    break :blk fresh;
+                };
+                const gop = view.getOrPut(e.key_ptr.*) catch @panic("out of memory");
+                if (!gop.found_existing) gop.value_ptr.* = e.value_ptr.*;
+            }
+        }
+        const view = live orelse return self.type_view.captured;
+        if (self.type_view.captured) |captured| {
+            var it = captured.iterator();
+            while (it.next()) |e| {
+                const gop = view.getOrPut(e.key_ptr.*) catch @panic("out of memory");
+                if (!gop.found_existing) gop.value_ptr.* = e.value_ptr.*;
+            }
+        }
+        return view;
+    }
+
+    /// Hide the live scopes from type-name verdicts and see `captured` instead;
+    /// scopes pushed afterwards stay in view.
+    pub fn enterTypeView(self: *Lowering, captured: ?*const LocalTypes) void {
+        self.type_view = .{ .floor = self.scope, .captured = captured };
+    }
+
+    /// The local types in view where `writer` is written; null for module-level code.
+    pub fn writerTypes(self: *const Lowering, writer: *const anyopaque) ?*const LocalTypes {
+        return self.writer_types.get(writer) orelse null;
+    }
+
+    /// Enter the view of the declaration whose written signature holds `node`;
+    /// false when no signature holds it.
+    pub fn enterSignatureView(self: *Lowering, node: *const Node) bool {
+        const writer = self.program_index.declarations().signature_writers.get(node) orelse return false;
+        self.enterTypeView(self.writerTypes(writer));
+        return true;
     }
 
     pub fn setDeclarationContext(self: *Lowering, node: *const Node) void {
@@ -2936,6 +3017,7 @@ pub const Lowering = struct {
     pub fn stampCallerSource(self: *Lowering, node: *Node) void {
         if (node.source_file != null) return;
         if (self.current_source_file) |src| node.source_file = src;
+        self.writer_types.put(node, self.captureLocalTypes()) catch @panic("out of memory");
     }
 
     pub fn emitError(self: *Lowering, name: []const u8, span: ?ast.Span) Ref {
@@ -3396,7 +3478,7 @@ pub const Lowering = struct {
     /// alias decl whose RHS is `ns.X`: `ns` binds in the alias author's file,
     /// not the use site's).
     pub fn namespaceAliasVerdictFrom(self: *Lowering, alias: []const u8, from: []const u8) AliasVerdict {
-        if (self.scope) |scope| if (scope.declaresType(alias, from)) return .none;
+        if (self.localTypeDeclared(alias, from)) return .none;
         return self.namespaceAliasVerdictIn(alias, self.environmentForSource(from).?);
     }
 
@@ -3567,7 +3649,7 @@ pub const Lowering = struct {
 
     pub fn qualifiedMemberVerdictFrom(self: *Lowering, path: []const u8, from: []const u8) QualifiedMemberVerdict {
         const first_dot = std.mem.indexOfScalar(u8, path, '.') orelse return .not_qualified;
-        if (self.scope) |scope| if (scope.declaresType(path[0..first_dot], from)) return .not_qualified;
+        if (self.localTypeDeclared(path[0..first_dot], from)) return .not_qualified;
         const table = self.program_index.declarations();
         var resolver_ = self.resolver();
         const context = self.lookupContext(self.environmentForSource(from).?);
@@ -4401,7 +4483,6 @@ pub const Lowering = struct {
     pub const namedRefTid = lower_decl.namedRefTid;
     pub const nameAuthoredAsTypeAnywhere = lower_decl.nameAuthoredAsTypeAnywhere;
     pub const recordLocalTypeName = lower_decl.recordLocalTypeName;
-    pub const seedLocalMethodTypes = lower_decl.seedLocalMethodTypes;
     pub const localTypeInSource = lower_decl.localTypeInSource;
     pub const localTypeInAnySource = lower_decl.localTypeInAnySource;
     pub const resolveNominalLeaf = lower_decl.resolveNominalLeaf;

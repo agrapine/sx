@@ -533,6 +533,7 @@ fn formationLambda(self: *Lowering, lam: *const ast.Lambda, env_ty: TypeId, sig_
         .scope = Scope.init(self.alloc, null, &self.next_binding_id),
         .context = self.lexicalContext(),
     };
+    formation.context.view = .{ .floor = null, .captured = self.captureLocalTypes() };
     var scope = self.scope;
     while (scope) |s| : (scope = s.parent) {
         var names = s.fn_names.iterator();

@@ -715,6 +715,7 @@ pub const DeclTable = struct {
     blocks: std.ArrayList(LexicalBlock) = .empty,
     written_targets: std.AutoHashMap(*const Node, WrittenTarget),
     spread_sources: std.AutoHashMap(*const Node, SpreadSource),
+    signature_writers: ast.SignatureWriters,
     // Namespace selections borrow member slices across expansion.
     member_slices: std.ArrayList([]const DeclId) = .empty,
 
@@ -727,6 +728,7 @@ pub const DeclTable = struct {
             .scopes_by_path = .init(alloc),
             .written_targets = .init(alloc),
             .spread_sources = .init(alloc),
+            .signature_writers = .init(alloc),
         };
     }
 
@@ -758,6 +760,7 @@ pub const DeclTable = struct {
         self.blocks.deinit(self.alloc);
         self.written_targets.deinit();
         self.spread_sources.deinit();
+        self.signature_writers.deinit();
         for (self.member_slices.items) |slice| self.alloc.free(slice);
         self.member_slices.deinit(self.alloc);
     }
@@ -899,7 +902,7 @@ pub const DeclTable = struct {
     }
 
     pub fn prepareExpansion(self: *DeclTable, node: *Node, owner: LexicalBlockId) std.mem.Allocator.Error!void {
-        ast.stampLexicalBlock(node, owner);
+        try ast.stampLexicalBlock(node, owner, &self.signature_writers);
         node.source_file = self.environment(self.block(owner).environment).source;
         if (node.data == .const_decl) try self.recordWrittenTarget(owner, node);
         switch (node.data) {
@@ -943,7 +946,7 @@ pub const DeclTable = struct {
                 const decls = spread.c_decls orelse break :blk .missing;
                 const env = self.block(owner).environment;
                 for (decls) |decl| {
-                    ast.stampLexicalBlock(decl, owner);
+                    try ast.stampLexicalBlock(decl, owner, &self.signature_writers);
                     decl.source_file = self.environment(env).source;
                 }
                 break :blk .{ .c_import = try self.memberIds(env, decls) };
@@ -1058,7 +1061,7 @@ pub const DeclTable = struct {
             // C namespace lookup selects the first member of a name; every prototype retains its identity.
             for (ns.own_decls) |member| {
                 if (rawDeclRefOf(member) == null) continue;
-                ast.stampLexicalBlock(member, body_block);
+                try ast.stampLexicalBlock(member, body_block, &self.signature_writers);
                 _ = try self.claim(target_env, member);
             }
         }
@@ -1279,7 +1282,7 @@ fn resolveBlockImports(
     var seen_nodes = std.AutoHashMap(*Node, void).init(allocator);
 
     for (nodes.*) |decl| {
-        ast.stampLexicalBlock(decl, block_id);
+        try ast.stampLexicalBlock(decl, block_id, &cache.declarations.signature_writers);
         decl.source_file = canonical_file;
         try cache.declarations.recordWrittenTarget(block_id, decl);
         if (decl.data == .spread_decl) {
@@ -1356,7 +1359,7 @@ fn resolveBlockImports(
                 // Flat: add fn_decls directly + keep c_import_decl
                 for (result.fn_decls) |fd| {
                     fd.source_file = file_path;
-                    ast.stampLexicalBlock(fd, block_id);
+                    try ast.stampLexicalBlock(fd, block_id, &cache.declarations.signature_writers);
                     reportDuplicateDecl(diagnostics, try mod.addOwnDecl(allocator, &cache.declarations, &decl_list, &own_decl_list, &seen_in_list, fd), fd);
                 }
                 decl.source_file = file_path;
@@ -1626,7 +1629,7 @@ fn resolveBranchBodyImports(
         try cache.declarations.recordSpread(body.lexical_block.?, stmt, .deferred);
     };
     for (stmts) |stmt| {
-        ast.stampLexicalBlock(stmt, body.lexical_block.?);
+        try ast.stampLexicalBlock(stmt, body.lexical_block.?, &cache.declarations.signature_writers);
         stmt.source_file = file_path;
         try cache.declarations.recordWrittenTarget(body.lexical_block.?, stmt);
         if (stmt.data == .spread_decl) {
