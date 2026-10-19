@@ -1199,16 +1199,23 @@ pub fn lowerCoercedDefault(self: *Lowering, default_expr: *const Node, field_ty:
 /// (`BI :: Box(i64)`; the alias name carries mirrored bindings) — so a default
 /// that references a type param, e.g. `sz: i64 = @sizeOf(T)`, monomorphizes to
 /// THIS instantiation's concrete arg. A struct declared inside a function body
-/// reads that body's; any other binds none.
+/// reads that body's; any other binds none. The defaults see the local types
+/// where the struct is written.
 pub fn fieldDefaultSubstitution(self: *Lowering, ty: TypeId) lower.DeclSubstitution {
-    if (ty.isBuiltin()) return .{ .own = null };
+    const none: lower.DeclSubstitution = .{ .bindings = .{ .own = null }, .local_types = null };
+    if (ty.isBuiltin()) return none;
     const info = self.module.types.get(ty);
-    if (info != .@"struct") return .{ .own = null };
-    if (self.struct_instance_bindings.get(self.module.types.getString(info.@"struct".name))) |bindings| return .{ .own = bindings };
-    if (self.plain_struct_authors.get(ty)) |author| {
-        if (self.body_local_structs.contains(author.decl)) return .ambient;
+    if (info != .@"struct") return none;
+    const name = self.module.types.getString(info.@"struct".name);
+    if (self.struct_instance_bindings.get(name)) |bindings| {
+        const template = self.struct_instance_author.get(name);
+        return .{ .bindings = .{ .own = bindings }, .local_types = if (template) |decl| self.writerTypes(decl) else null };
     }
-    return .{ .own = null };
+    if (self.plain_struct_authors.get(ty)) |author| {
+        const bindings: lower.DeclSubstitution.Bindings = if (self.body_local_structs.contains(author.decl)) .ambient else .{ .own = null };
+        return .{ .bindings = bindings, .local_types = self.writerTypes(author.decl) };
+    }
+    return .{ .bindings = .{ .own = null }, .local_types = self.anon_default_views.get(ty) orelse null };
 }
 
 /// Lower a struct field's default expression under its struct's substitution

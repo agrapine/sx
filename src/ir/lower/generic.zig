@@ -539,6 +539,9 @@ pub fn isGenericTypeConstructorHead(self: *Lowering, name: []const u8) bool {
 }
 
 pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
+    const saved_context = self.lexicalContext();
+    defer self.restoreLexicalContext(saved_context);
+    _ = self.enterSignatureView(node);
     // Prefix `*` (parsed address_of) over a type operand IS the pointer
     // type — `describe(*Padded)`, `List(*T)`-style args, recursively for
     // `**T` (mirrors the resolveTypeWithBindings arm).
@@ -2622,6 +2625,7 @@ pub fn instantiateGenericStructBound(
     const saved_src = self.lexicalContext();
     const saved_diag_src = if (self.diagnostics) |d| d.current_source_file else null;
     if (self.declarationEnvironment(.{ .struct_decl = tmpl.decl }, tmpl.source_file)) |env| self.setCurrentEnvironment(env);
+    self.enterTypeView(self.writerTypes(tmpl.decl));
 
     const layout = type_bridge.buildStructLayout(tmpl.decl, table, self);
 

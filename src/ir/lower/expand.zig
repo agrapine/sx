@@ -1276,7 +1276,7 @@ const Group = struct {
             const table = self.program_index.declarations();
             const child = stmt.data.scope_decl.body_block orelse
                 (table.addScopeBlock(stmt.lexical_block.?, stmt) catch @panic("out of memory"));
-            for (stmt.data.scope_decl.decls) |decl| ast.stampLexicalBlock(decl, child);
+            for (stmt.data.scope_decl.decls) |decl| ast.stampLexicalBlock(decl, child, &table.signature_writers) catch @panic("out of memory");
             g.ex.registerDrivers(stmt.data.scope_decl.decls);
             var out: std.ArrayList(*Node) = .empty;
             const ledger = self.alloc.create(Ledger) catch @panic("out of memory");

@@ -4746,7 +4746,10 @@ fn defaultArgAtCall(
     self.authored_call_defaults.put(n, .{
         .site = caller_site,
         .environment = if (dflt.data == .caller_site) self.current_environment else author_environment,
-        .substitution = if (self.body_local_fns.contains(fd)) .ambient else .{ .own = own },
+        .substitution = .{
+            .bindings = if (self.body_local_fns.contains(fd)) .ambient else .{ .own = own },
+            .local_types = if (dflt.data == .caller_site) self.captureLocalTypes() else self.writerTypes(fd),
+        },
     }) catch return null;
     return n;
 }
@@ -5454,7 +5457,7 @@ fn bindSplicedDefaults(self: *Lowering, fd: *const ast.FnDecl, args: []const *co
     const bindings = self.genericResolver().buildTypeBindings(fd, args);
     for (args) |a| {
         const entry = self.authored_call_defaults.getPtr(a) orelse continue;
-        if (entry.substitution == .own) entry.substitution = .{ .own = bindings };
+        if (entry.substitution.bindings == .own) entry.substitution.bindings = .{ .own = bindings };
     }
 }
 

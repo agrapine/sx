@@ -529,7 +529,11 @@ fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: Ty
         }
         const resolved = value orelse blk: {
             if (i < field_defaults.len) {
-                if (field_defaults[i]) |e| break :blk constExprValueInner(self, e, sf.ty, frame) orelse return null;
+                if (field_defaults[i]) |e| {
+                    const pin = Lowering.SubstitutionPin.enter(self, self.fieldDefaultSubstitution(ty));
+                    defer pin.restore();
+                    break :blk constExprValueInner(self, e, sf.ty, frame) orelse return null;
+                }
             }
             break :blk self.defaultConstant(sf.ty) orelse .zeroinit;
         };
@@ -2748,7 +2752,7 @@ fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
     // Each hop resolves from the PREVIOUS hop's author, so a chain whose middle
     // link is visible only inside its own module still follows. The pin is
     // restored on every exit path, including the terminal return.
-    const entry = self.pinConstEnvironment(self.current_environment);
+    const entry = self.pinConstEnvironment(self.current_environment, null);
     defer entry.unpin();
 
     var current = name;
@@ -2912,6 +2916,7 @@ pub fn authorGlobal(self: *Lowering, author: resolver_mod.RawAuthor) ?program_in
     defer reentry.restore();
     self.scope = null;
     self.setAuthorContext(author.id);
+    self.enterTypeView(null);
     self.lowerComptimeGlobal(author.id, cd.name, cd.value.data.comptime_expr.expr, cd.type_annotation);
     return self.program_index.get(.global, author.id);
 }
@@ -3013,16 +3018,17 @@ const ConstEnvironmentPin = struct {
     }
 };
 
-/// A pinned constant sees its declaring environment and none of the use site's values.
-pub fn pinConstEnvironment(self: *Lowering, environment: ?@import("../../imports.zig").EnvironmentId) ConstEnvironmentPin {
+/// A pinned constant sees its declaring environment, the local types where it
+/// is written, and none of the use site's values.
+pub fn pinConstEnvironment(self: *Lowering, environment: ?@import("../../imports.zig").EnvironmentId, local_types: ?*const lower.LocalTypes) ConstEnvironmentPin {
     const saved = self.lexicalContext();
     const use_site: ConstEnvironmentPin.UseSiteValues = .take(self);
     if (environment) |env| self.setCurrentEnvironment(env);
-    return .{ .lowering = self, .saved = saved, .use_site = use_site, .substitution = .enter(self, .{ .own = null }) };
+    return .{ .lowering = self, .saved = saved, .use_site = use_site, .substitution = .enter(self, .{ .bindings = .{ .own = null }, .local_types = local_types }) };
 }
 
 pub fn pinConstValue(self: *Lowering, node: *const Node, environment: ?@import("../../imports.zig").EnvironmentId) ConstEnvironmentPin {
-    const pin = self.pinConstEnvironment(environment);
+    const pin = self.pinConstEnvironment(environment, self.writerTypes(node));
     if (node.lexical_block != null) self.setDeclarationContext(node);
     return pin;
 }

@@ -1293,6 +1293,9 @@ const containsSelf = program_index_mod.typeNodeContainsSelf;
 /// this, `[]Self` would resolve to a real `.slice` named `[]Self` ≠ `[]T` and
 /// the conformance gate would FALSELY reject a correct `[]T` impl.
 pub fn resolveProtoTypeSubSelf(self: *Lowering, node: *const Node, concrete_ty: TypeId, proto_src: ?[]const u8) TypeId {
+    const saved_context = self.lexicalContext();
+    defer self.restoreLexicalContext(saved_context);
+    _ = self.enterSignatureView(node);
     switch (node.data) {
         .type_expr => |te| {
             if (std.mem.eql(u8, te.name, "Self")) return concrete_ty;
