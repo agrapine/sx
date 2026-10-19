@@ -160,7 +160,7 @@ fn constLeaf(self: *Lowering, node: *const Node) ?ConstLeaf {
         };
         const author = self.plain_struct_authors.get(ty) orelse return null;
         const info = self.struct_const_by_tid.get(.{ .ty = ty, .name = self.module.types.internString(fa.field) }) orelse return null;
-        return .{ .source = author.source, .environment = self.program_index.declaration(self.declIdOf(.{ .struct_decl = author.decl }).?).environment, .value = info.value, .declared_type = info.ty };
+        return .{ .source = author.source, .environment = self.declarationEnvironment(.{ .struct_decl = author.decl }, author.source), .value = info.value, .declared_type = info.ty };
     }
     return null;
 }
