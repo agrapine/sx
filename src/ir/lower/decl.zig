@@ -4501,9 +4501,6 @@ pub fn numericConstValue(self: *Lowering, ci: ModuleConstInfo, ctx: lower.Source
 pub fn emitModuleConst(self: *Lowering, name: []const u8, ci: ModuleConstInfo, environment: ?imports.EnvironmentId) Ref {
     const author_pin = self.pinConstValue(ci.value, environment);
     defer author_pin.unpin();
-    const saved_scope = self.scope;
-    self.scope = null;
-    defer self.scope = saved_scope;
     if (lower.constFoldFrameContains(self.module_const_frame, name, environment)) {
         if (self.diagnostics) |d|
             d.addFmt(.err, ci.value.span, "constant '{s}' depends on itself", .{name});
