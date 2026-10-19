@@ -3305,6 +3305,12 @@ pub const Lowering = struct {
         return self.untypedOperandTypeAt(op, operand, self.operandType(self.inferExprType(peer)));
     }
 
+    /// `untypedOperandType` beside a peer whose operand type is `peer_ty`.
+    pub fn untypedOperandTypeBeside(self: *Lowering, op: ast.BinaryOp.Op, operand: *const Node, peer: *const Node, peer_ty: TypeId) ?TypeId {
+        if (program_index_mod.untypedConst(peer, self) != null) return null;
+        return self.untypedOperandTypeAt(op, operand, peer_ty);
+    }
+
     /// The type an untyped operand of an arithmetic or bitwise `op` takes from
     /// a peer of `peer_ty`: an integer takes a numeric peer's type or a vector
     /// peer's lane type, and a float takes a vector peer's float lane type.

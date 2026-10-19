@@ -140,9 +140,11 @@ pub const ExprTyper = struct {
                 },
                 .and_op, .or_op, .in_op, .is_op => .bool,
                 else => blk: {
-                    const operands = program_index_mod.floatOperandTypes(bop, self.l.operandType(self.l.inferExprType(bop.lhs)), self.l.operandType(self.l.inferExprType(bop.rhs)), self.l);
-                    const lhs_ty = self.l.untypedOperandType(bop.op, bop.lhs, bop.rhs) orelse operands.lhs.?;
-                    const rhs_ty = self.l.untypedOperandType(bop.op, bop.rhs, bop.lhs) orelse operands.rhs.?;
+                    const lhs_operand = self.l.operandType(self.l.inferExprType(bop.lhs));
+                    const rhs_operand = self.l.operandType(self.l.inferExprType(bop.rhs));
+                    const operands = program_index_mod.floatOperandTypes(bop, lhs_operand, rhs_operand, self.l);
+                    const lhs_ty = self.l.untypedOperandTypeBeside(bop.op, bop.lhs, bop.rhs, rhs_operand) orelse operands.lhs.?;
+                    const rhs_ty = self.l.untypedOperandTypeBeside(bop.op, bop.rhs, bop.lhs, lhs_operand) orelse operands.rhs.?;
                     break :blk switch (self.l.arithResultType(bop.op, lhs_ty, rhs_ty)) {
                         .type => |ty| ty,
                         .signedness, .lane => .unresolved,
