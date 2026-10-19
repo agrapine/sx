@@ -519,6 +519,10 @@ pub const Lowering = struct {
     /// operand, and each operand a reached node computes its value from at its
     /// own target (see `reachOperand`).
     cast_reached: ?*const Node = null,
+    /// The inferred type of the arithmetic, bitwise or shift operation
+    /// `lowerBinaryOp` lowered last, which its parent operation reads in place
+    /// of typing that operand's subtree.
+    lowered_operation: ?LoweredOperation = null,
     block_counter: u32 = 0,
     comptime_counter: u32 = 0,
     /// Hands out `BindingId`s to every scope this lowering builds. It is NOT
@@ -1566,6 +1570,8 @@ pub const Lowering = struct {
         }
         return scope;
     }
+
+    pub const LoweredOperation = struct { node: *const Node, ty: TypeId };
 
     /// The target and the cast reach an operand is lowered under, restored
     /// together.

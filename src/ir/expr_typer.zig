@@ -111,6 +111,20 @@ pub const ExprTyper = struct {
         return table.sliceOfLen(element, table.lenTypeOf(receiver));
     }
 
+    /// The type of an arithmetic, bitwise or shift `bop` whose operands infer
+    /// as `lhs` and `rhs`.
+    pub fn operationType(self: ExprTyper, bop: ast.BinaryOp, lhs: TypeId, rhs: TypeId) TypeId {
+        const lhs_operand = self.l.operandType(lhs);
+        const rhs_operand = self.l.operandType(rhs);
+        const operands = program_index_mod.floatOperandTypes(bop, lhs_operand, rhs_operand, self.l);
+        const lhs_ty = self.l.untypedOperandTypeBeside(bop.op, bop.lhs, bop.rhs, rhs_operand) orelse operands.lhs.?;
+        const rhs_ty = self.l.untypedOperandTypeBeside(bop.op, bop.rhs, bop.lhs, lhs_operand) orelse operands.rhs.?;
+        return switch (self.l.arithResultType(bop.op, lhs_ty, rhs_ty)) {
+            .type => |ty| ty,
+            .signedness, .lane => .unresolved,
+        };
+    }
+
     /// Infer the IR type an expression evaluates to (without lowering it).
     /// Recurses through `Lowering.inferExprType` so a nested call node is typed
     /// by its one owner.
@@ -139,17 +153,7 @@ pub const ExprTyper = struct {
                     break :blk .bool;
                 },
                 .and_op, .or_op, .in_op, .is_op => .bool,
-                else => blk: {
-                    const lhs_operand = self.l.operandType(self.l.inferExprType(bop.lhs));
-                    const rhs_operand = self.l.operandType(self.l.inferExprType(bop.rhs));
-                    const operands = program_index_mod.floatOperandTypes(bop, lhs_operand, rhs_operand, self.l);
-                    const lhs_ty = self.l.untypedOperandTypeBeside(bop.op, bop.lhs, bop.rhs, rhs_operand) orelse operands.lhs.?;
-                    const rhs_ty = self.l.untypedOperandTypeBeside(bop.op, bop.rhs, bop.lhs, lhs_operand) orelse operands.rhs.?;
-                    break :blk switch (self.l.arithResultType(bop.op, lhs_ty, rhs_ty)) {
-                        .type => |ty| ty,
-                        .signedness, .lane => .unresolved,
-                    };
-                },
+                else => self.operationType(bop, self.l.inferExprType(bop.lhs), self.l.inferExprType(bop.rhs)),
             },
             .unary_op => |uop| switch (uop.op) {
                 .not => .bool,
