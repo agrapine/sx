@@ -176,9 +176,6 @@ fn untypedSelected(self: *Lowering, sel: ConstLeaf) ?program_index_mod.Untyped {
     defer self.untyped_const_frame = next.parent;
     const pin = self.pinConstValue(sel.value, sel.environment);
     defer pin.unpin();
-    const saved_scope = self.scope;
-    self.scope = null;
-    defer self.scope = saved_scope;
     return program_index_mod.untypedConst(sel.value, self);
 }
 
@@ -2545,6 +2542,7 @@ pub fn selectQualifiedConst(self: *Lowering, ns: []const u8, field: []const u8) 
     // (where `ns` binds). A main-file body carries a null `current_source_file`
     // (it IS the root), so fall back to `main_file`, matching `selectModuleConst`.
     const from = self.current_source_file orelse self.main_file orelse return null;
+    if (self.identifierBindsVisibleValue(ns[0 .. std.mem.indexOfScalar(u8, ns, '.') orelse ns.len])) return null;
     const path = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ ns, field }) catch return null;
     defer self.alloc.free(path);
     const sel = switch (self.qualifiedMemberVerdictFrom(path, from)) {
@@ -2981,18 +2979,46 @@ fn anyRawAuthor(self: *Lowering, name: []const u8) bool {
 const ConstEnvironmentPin = struct {
     lowering: *Lowering,
     saved: Lowering.LexicalContext,
+    use_site: UseSiteValues,
     substitution: Lowering.SubstitutionPin,
+
+    /// The use site's value bindings, each of which hides a same-named module alias.
+    const UseSiteValues = struct {
+        scope: ?*Scope,
+        range_cursor: ?*const lower.RangeCursor,
+        comptime_param_nodes: ?std.StringHashMap(*const Node),
+        comptime_value_ref_bindings: ?std.StringHashMap(Ref),
+        pack_arg_nodes: ?std.StringHashMap([]const *const Node),
+        pack_param_count: ?std.StringHashMap(u32),
+        pack_arg_types: ?std.StringHashMap([]const TypeId),
+
+        fn take(l: *Lowering) UseSiteValues {
+            var values: UseSiteValues = undefined;
+            inline for (std.meta.fields(UseSiteValues)) |f| {
+                @field(values, f.name) = @field(l, f.name);
+                @field(l, f.name) = null;
+            }
+            return values;
+        }
+
+        fn restore(values: UseSiteValues, l: *Lowering) void {
+            inline for (std.meta.fields(UseSiteValues)) |f| @field(l, f.name) = @field(values, f.name);
+        }
+    };
 
     pub fn unpin(self: ConstEnvironmentPin) void {
         self.lowering.restoreLexicalContext(self.saved);
+        self.use_site.restore(self.lowering);
         self.substitution.restore();
     }
 };
 
+/// A pinned constant sees its declaring environment and none of the use site's values.
 pub fn pinConstEnvironment(self: *Lowering, environment: ?@import("../../imports.zig").EnvironmentId) ConstEnvironmentPin {
     const saved = self.lexicalContext();
+    const use_site: ConstEnvironmentPin.UseSiteValues = .take(self);
     if (environment) |env| self.setCurrentEnvironment(env);
-    return .{ .lowering = self, .saved = saved, .substitution = .enter(self, .{ .own = null }) };
+    return .{ .lowering = self, .saved = saved, .use_site = use_site, .substitution = .enter(self, .{ .own = null }) };
 }
 
 pub fn pinConstValue(self: *Lowering, node: *const Node, environment: ?@import("../../imports.zig").EnvironmentId) ConstEnvironmentPin {
