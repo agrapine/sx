@@ -462,6 +462,24 @@ pub fn reserveShadowSlot(self: *Lowering, td: ShadowTypeDecl) void {
     }
 }
 
+/// A body-local named type is a nominal type of its own, distinct from every
+/// same-named type in the program, so its slot is reserved under a fresh
+/// nominal id before it registers.
+pub fn reserveLocalTypeSlot(self: *Lowering, decl: *const Node) void {
+    const td = topLevelTypeDecl(decl) orelse return;
+    const table = &self.module.types;
+    if (td.isGeneric() or table.type_decl_tids.contains(td.key())) return;
+    const name_id = table.internString(td.name());
+    const empty: types.TypeInfo = switch (td) {
+        .@"struct" => .{ .@"struct" = .{ .name = name_id, .fields = &.{} } },
+        .@"enum" => .{ .@"enum" = .{ .name = name_id, .variants = &.{} } },
+        .@"union" => .{ .@"union" = .{ .name = name_id, .fields = &.{} } },
+        .@"error", .protocol => return,
+    };
+    self.next_nominal_id += 1;
+    table.type_decl_tids.put(td.key(), table.internNominal(empty, self.next_nominal_id)) catch @panic("out of memory");
+}
+
 /// A named type declaration reuses its per-author nominal slot on re-registration.
 /// The first author (nominal_id == 0) adopts a forward stub; shadow authors keep
 /// distinct slots keyed by declaration identity.

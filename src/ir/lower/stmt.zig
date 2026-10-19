@@ -687,21 +687,24 @@ pub fn lowerStmt(self: *Lowering, node: *const Node) void {
         },
         // Block-local type declarations
         .struct_decl => |*sd| {
-            self.recordLocalTypeName(sd.name);
+            self.recordLocalTypeName(sd.name, sd);
             recordBodyLocalStruct(self, sd);
+            self.reserveLocalTypeSlot(node);
             self.registerStructDecl(sd, node.source_file orelse self.current_source_file);
             self.refuseTypeMembers(sd);
         },
         .enum_decl => {
-            if (node.data.declName()) |dn| self.recordLocalTypeName(dn);
+            self.recordLocalTypeName(node.data.enum_decl.name, &node.data.enum_decl);
+            self.reserveLocalTypeSlot(node);
             self.registerEnumDecl(&node.data.enum_decl);
         },
         .union_decl => {
-            if (node.data.declName()) |dn| self.recordLocalTypeName(dn);
+            self.recordLocalTypeName(node.data.union_decl.name, &node.data.union_decl);
+            self.reserveLocalTypeSlot(node);
             self.registerUnionDecl(&node.data.union_decl);
         },
         .error_set_decl => {
-            if (node.data.declName()) |dn| self.recordLocalTypeName(dn);
+            self.recordLocalTypeName(node.data.error_set_decl.name, &node.data.error_set_decl);
             self.registerErrorSetDecl(node);
         },
         .ufcs_alias => |ua| {
@@ -1118,21 +1121,22 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
     }
 
     // Handle local type declarations: MyType :: struct/union/enum { ... }
+    self.reserveLocalTypeSlot(cd.value);
     if (cd.value.data == .struct_decl) {
         const sd = &cd.value.data.struct_decl;
-        self.recordLocalTypeName(cd.name);
+        self.recordLocalTypeName(cd.name, sd);
         recordBodyLocalStruct(self, sd);
         self.registerStructDecl(sd, self.current_source_file);
         self.refuseTypeMembers(sd);
         return;
     }
     if (cd.value.data == .enum_decl) {
-        self.recordLocalTypeName(cd.name);
+        self.recordLocalTypeName(cd.name, &cd.value.data.enum_decl);
         self.registerEnumDecl(&cd.value.data.enum_decl);
         return;
     }
     if (cd.value.data == .union_decl) {
-        self.recordLocalTypeName(cd.name);
+        self.recordLocalTypeName(cd.name, &cd.value.data.union_decl);
         self.registerUnionDecl(&cd.value.data.union_decl);
         return;
     }

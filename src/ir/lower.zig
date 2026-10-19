@@ -92,8 +92,13 @@ pub const DeclSubstitution = struct {
     };
 };
 
-/// Local type name → the source that declares it.
-pub const LocalTypes = std.StringHashMap([]const u8);
+/// Local type name → its declaration.
+pub const LocalTypes = std.StringHashMap(LocalType);
+
+pub const LocalType = struct {
+    source: []const u8,
+    decl: *const anyopaque,
+};
 
 /// The local types a type-name verdict sees: the live scopes above `floor`,
 /// then `captured`, the view where the code being lowered is written.
@@ -2919,16 +2924,21 @@ pub const Lowering = struct {
         self.enterTypeView(self.writerTypes(fd));
     }
 
-    /// Whether a local type `name` declared in `from` is in view.
-    pub fn localTypeDeclared(self: *const Lowering, name: []const u8, from: []const u8) bool {
+    /// The innermost local type `name` in view.
+    pub fn localTypeInView(self: *const Lowering, name: []const u8) ?LocalType {
         var s: ?*const Scope = self.scope;
         while (s) |sc| : (s = sc.parent) {
             if (self.type_view.floor) |floor| if (sc == floor) break;
-            if (sc.type_names.get(name)) |declaring| return std.mem.eql(u8, declaring, from);
+            if (sc.type_names.get(name)) |local| return local;
         }
-        const captured = self.type_view.captured orelse return false;
-        const declaring = captured.get(name) orelse return false;
-        return std.mem.eql(u8, declaring, from);
+        const captured = self.type_view.captured orelse return null;
+        return captured.get(name);
+    }
+
+    /// Whether a local type `name` declared in `from` is in view.
+    pub fn localTypeDeclared(self: *const Lowering, name: []const u8, from: []const u8) bool {
+        const local = self.localTypeInView(name) orelse return false;
+        return std.mem.eql(u8, local.source, from);
     }
 
     /// The local types in view, the innermost declaration of a name winning;
@@ -4538,6 +4548,7 @@ pub const Lowering = struct {
     pub const reserveShadowProtocolSlot = lower_nominal.reserveShadowProtocolSlot;
     pub const topLevelTypeDecl = lower_nominal.topLevelTypeDecl;
     pub const reserveShadowSlot = lower_nominal.reserveShadowSlot;
+    pub const reserveLocalTypeSlot = lower_nominal.reserveLocalTypeSlot;
     pub const internNamedTypeDecl = lower_nominal.internNamedTypeDecl;
     pub const adoptsForwardStructStub = lower_nominal.adoptsForwardStructStub;
     pub const shadowNominalId = lower_nominal.shadowNominalId;
