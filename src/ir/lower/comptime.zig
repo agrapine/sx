@@ -2979,23 +2979,46 @@ fn anyRawAuthor(self: *Lowering, name: []const u8) bool {
 const ConstEnvironmentPin = struct {
     lowering: *Lowering,
     saved: Lowering.LexicalContext,
-    scope: ?*Scope,
+    use_site: UseSiteValues,
     substitution: Lowering.SubstitutionPin,
+
+    /// The use site's value bindings, each of which hides a same-named module alias.
+    const UseSiteValues = struct {
+        scope: ?*Scope,
+        range_cursor: ?*const lower.RangeCursor,
+        comptime_param_nodes: ?std.StringHashMap(*const Node),
+        comptime_value_ref_bindings: ?std.StringHashMap(Ref),
+        pack_arg_nodes: ?std.StringHashMap([]const *const Node),
+        pack_param_count: ?std.StringHashMap(u32),
+        pack_arg_types: ?std.StringHashMap([]const TypeId),
+
+        fn take(l: *Lowering) UseSiteValues {
+            var values: UseSiteValues = undefined;
+            inline for (std.meta.fields(UseSiteValues)) |f| {
+                @field(values, f.name) = @field(l, f.name);
+                @field(l, f.name) = null;
+            }
+            return values;
+        }
+
+        fn restore(values: UseSiteValues, l: *Lowering) void {
+            inline for (std.meta.fields(UseSiteValues)) |f| @field(l, f.name) = @field(values, f.name);
+        }
+    };
 
     pub fn unpin(self: ConstEnvironmentPin) void {
         self.lowering.restoreLexicalContext(self.saved);
-        self.lowering.scope = self.scope;
+        self.use_site.restore(self.lowering);
         self.substitution.restore();
     }
 };
 
-/// A pinned constant sees its declaring environment and none of the use site's locals.
+/// A pinned constant sees its declaring environment and none of the use site's values.
 pub fn pinConstEnvironment(self: *Lowering, environment: ?@import("../../imports.zig").EnvironmentId) ConstEnvironmentPin {
     const saved = self.lexicalContext();
-    const scope = self.scope;
-    self.scope = null;
+    const use_site: ConstEnvironmentPin.UseSiteValues = .take(self);
     if (environment) |env| self.setCurrentEnvironment(env);
-    return .{ .lowering = self, .saved = saved, .scope = scope, .substitution = .enter(self, .{ .own = null }) };
+    return .{ .lowering = self, .saved = saved, .use_site = use_site, .substitution = .enter(self, .{ .own = null }) };
 }
 
 pub fn pinConstValue(self: *Lowering, node: *const Node, environment: ?@import("../../imports.zig").EnvironmentId) ConstEnvironmentPin {
