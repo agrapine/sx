@@ -3477,9 +3477,11 @@ pub fn nameAuthoredAsTypeAnywhere(self: *Lowering, name: []const u8) bool {
 /// Record a name declared as a BLOCK-LOCAL type so the bare-TYPE gate never
 /// mistakes it for a namespaced-only leak (see `local_type_names`). Keyed by the
 /// declaring source (the function being lowered) so the local is visible only
-/// within that source.
+/// within that source. The lexical scope records it too, where it hides a
+/// same-named module alias.
 pub fn recordLocalTypeName(self: *Lowering, name: []const u8) void {
     const src = self.current_source_file orelse self.main_file orelse return;
+    if (self.scope) |scope| scope.type_names.put(name, src) catch @panic("out of memory");
     const gop = self.local_type_names.getOrPut(src) catch return;
     if (!gop.found_existing) gop.value_ptr.* = std.StringHashMap(void).init(std.heap.page_allocator);
     gop.value_ptr.put(name, {}) catch {};

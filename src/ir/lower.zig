@@ -340,6 +340,8 @@ pub const Binding = struct {
 pub const Scope = struct {
     map: std.StringHashMap(Binding),
     fn_names: std.StringHashMap([]const u8), // bare name → mangled name for local functions
+    /// Local type name → the source that declares it.
+    type_names: std.StringHashMap([]const u8),
     parent: ?*Scope,
     /// Where `put` takes a new binding's identity from.
     next_binding_id: *u64,
@@ -365,6 +367,7 @@ pub const Scope = struct {
         return .{
             .map = std.StringHashMap(Binding).init(alloc),
             .fn_names = std.StringHashMap([]const u8).init(alloc),
+            .type_names = std.StringHashMap([]const u8).init(alloc),
             .parent = parent,
             .next_binding_id = next_binding_id,
         };
@@ -373,6 +376,7 @@ pub const Scope = struct {
     pub fn deinit(self: *Scope) void {
         self.map.deinit();
         self.fn_names.deinit();
+        self.type_names.deinit();
     }
 
     pub fn put(self: *Scope, name: []const u8, binding: Binding) void {
@@ -413,6 +417,15 @@ pub const Scope = struct {
             if (crossed == .none) crossed = sc.boundary;
         }
         return .{ .binding = null, .crossed = .none };
+    }
+
+    /// Whether a local type `name` declared in `source` is in scope.
+    pub fn declaresType(self: *const Scope, name: []const u8, source: []const u8) bool {
+        var s: ?*const Scope = self;
+        while (s) |sc| : (s = sc.parent) {
+            if (sc.type_names.get(name)) |declaring| return std.mem.eql(u8, declaring, source);
+        }
+        return false;
     }
 
     pub fn lookupFn(self: *const Scope, name: []const u8) ?[]const u8 {
@@ -3357,7 +3370,7 @@ pub const Lowering = struct {
     /// the same alias are ambiguous.
     pub fn namespaceAliasVerdict(self: *Lowering, alias: []const u8) AliasVerdict {
         const from = self.current_source_file orelse return .none;
-        return self.namespaceAliasVerdictIn(alias, self.environmentForSource(from).?);
+        return self.namespaceAliasVerdictFrom(alias, from);
     }
 
     /// `namespaceAliasVerdict` with an explicit querying source — for callers
@@ -3365,6 +3378,7 @@ pub const Lowering = struct {
     /// alias decl whose RHS is `ns.X`: `ns` binds in the alias author's file,
     /// not the use site's).
     pub fn namespaceAliasVerdictFrom(self: *Lowering, alias: []const u8, from: []const u8) AliasVerdict {
+        if (self.scope) |scope| if (scope.declaresType(alias, from)) return .none;
         return self.namespaceAliasVerdictIn(alias, self.environmentForSource(from).?);
     }
 
@@ -3535,6 +3549,7 @@ pub const Lowering = struct {
 
     pub fn qualifiedMemberVerdictFrom(self: *Lowering, path: []const u8, from: []const u8) QualifiedMemberVerdict {
         const first_dot = std.mem.indexOfScalar(u8, path, '.') orelse return .not_qualified;
+        if (self.scope) |scope| if (scope.declaresType(path[0..first_dot], from)) return .not_qualified;
         const table = self.program_index.declarations();
         var resolver_ = self.resolver();
         const context = self.lookupContext(self.environmentForSource(from).?);
