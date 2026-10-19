@@ -1974,7 +1974,9 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     };
     if (gi.id.index() >= self.module.globals.items.len) return;
     if (runInitializer(self, vd, gi.ty) != null) return;
-    self.module.globals.items[gi.id.index()].init_val = self.globalInitValue(vd, gi.ty);
+    // Folding can append to `module.globals`, moving its items.
+    const init_val = self.globalInitValue(vd, gi.ty);
+    self.module.globals.items[gi.id.index()].init_val = init_val;
 }
 
 /// The expression a global's `@run` initializer evaluates for the global's

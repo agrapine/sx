@@ -584,6 +584,8 @@ pub const Lowering = struct {
     open_set_tags: std.AutoHashMap(mod_mod.Module.OpenSetMember, i64),
     /// Each set's `tag → member Type` table global, written at the freeze.
     open_set_tables: std.AutoHashMap(TypeId, inst_mod.GlobalId),
+    /// Each element type's `[0]T` global, the storage a folded empty `[]T` points at.
+    empty_arrays: std.AutoHashMap(TypeId, inst_mod.GlobalId),
     /// The `@Init` target each synthesized formation write fills, keyed by the
     /// write's own statement node. The write is `dest.* = <source>` in a thunk
     /// body, and it is the only store the language decides as FORMATION: what
@@ -1661,6 +1663,7 @@ pub const Lowering = struct {
             .open_set_generic_pending = std.ArrayList(lower_open_set.PendingGenericMember).empty,
             .open_set_tags = std.AutoHashMap(mod_mod.Module.OpenSetMember, i64).init(module.alloc),
             .open_set_tables = std.AutoHashMap(TypeId, inst_mod.GlobalId).init(module.alloc),
+            .empty_arrays = std.AutoHashMap(TypeId, inst_mod.GlobalId).init(module.alloc),
             .open_set_dispatch = std.AutoHashMap(lower_open_set.MethodKey, usize).init(module.alloc),
             .open_set_arms = std.AutoHashMap(lower_open_set.ArmKey, inst_mod.FuncId).init(module.alloc),
             .struct_instance_bindings = std.StringHashMap(std.StringHashMap(TypeId)).init(module.alloc),
