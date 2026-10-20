@@ -1091,21 +1091,29 @@ fn localTypeNode(self: *Lowering, written: *const Node) ?*const Node {
     return copy.value_ptr.*;
 }
 
-/// A struct's methods are copied with it, so the copy's methods are functions
-/// of their own.
+/// A struct's methods and constant values are copied with it, so each is
+/// lowered in the view of the instance declaring the copy.
 fn copyLocalType(self: *Lowering, written: *const Node) *const Node {
-    const node = self.alloc.create(Node) catch @panic("out of memory");
-    node.* = written.*;
+    const node = copyNode(self, written);
     if (node.data == .struct_decl) {
         const sd = &node.data.struct_decl;
         const methods = self.alloc.alloc(*Node, sd.methods.len) catch @panic("out of memory");
-        for (sd.methods, methods) |method, *copy| {
-            copy.* = self.alloc.create(Node) catch @panic("out of memory");
-            copy.*.* = method.*;
-        }
+        for (sd.methods, methods) |method, *copy| copy.* = copyNode(self, method);
         sd.methods = methods;
+        const constants = self.alloc.alloc(*Node, sd.constants.len) catch @panic("out of memory");
+        for (sd.constants, constants) |constant, *copy| {
+            copy.* = copyNode(self, constant);
+            if (copy.*.data == .const_decl) copy.*.data.const_decl.value = copyNode(self, constant.data.const_decl.value);
+        }
+        sd.constants = constants;
     }
     return node;
+}
+
+fn copyNode(self: *Lowering, node: *const Node) *Node {
+    const copy = self.alloc.create(Node) catch @panic("out of memory");
+    copy.* = node.*;
+    return copy;
 }
 
 fn localTypeDeclaration(decl: *const Node) ?*const anyopaque {
