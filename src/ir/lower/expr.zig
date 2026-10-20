@@ -4807,6 +4807,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 self.scope = saved_scope;
                 block_scope.deinit();
             }
+            self.declareLocalTypes(blk.stmts);
             // A block in expression position yields its last statement's
             // value when that statement is an expression; otherwise it runs as
             // statements and evaluates to void.

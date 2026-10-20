@@ -92,8 +92,21 @@ pub const DeclSubstitution = struct {
     };
 };
 
-/// Local type name → the source that declares it.
-pub const LocalTypes = std.StringHashMap([]const u8);
+/// Local type name → its declaration.
+pub const LocalTypes = std.StringHashMap(LocalType);
+
+fn putAbsentLocalTypes(view: *LocalTypes, from: *const LocalTypes) void {
+    var it = from.iterator();
+    while (it.next()) |e| {
+        const gop = view.getOrPut(e.key_ptr.*) catch @panic("out of memory");
+        if (!gop.found_existing) gop.value_ptr.* = e.value_ptr.*;
+    }
+}
+
+pub const LocalType = struct {
+    source: []const u8,
+    decl: *const anyopaque,
+};
 
 /// The local types a type-name verdict sees: the live scopes above `floor`,
 /// then `captured`, the view where the code being lowered is written.
@@ -357,6 +370,9 @@ pub const Scope = struct {
     map: std.StringHashMap(Binding),
     fn_names: std.StringHashMap([]const u8), // bare name → mangled name for local functions
     type_names: LocalTypes,
+    /// The first declaration of every local type name the block declares,
+    /// whether or not it is declared yet.
+    block_types: LocalTypes,
     parent: ?*Scope,
     /// Where `put` takes a new binding's identity from.
     next_binding_id: *u64,
@@ -383,6 +399,7 @@ pub const Scope = struct {
             .map = std.StringHashMap(Binding).init(alloc),
             .fn_names = std.StringHashMap([]const u8).init(alloc),
             .type_names = LocalTypes.init(alloc),
+            .block_types = LocalTypes.init(alloc),
             .parent = parent,
             .next_binding_id = next_binding_id,
         };
@@ -392,6 +409,7 @@ pub const Scope = struct {
         self.map.deinit();
         self.fn_names.deinit();
         self.type_names.deinit();
+        self.block_types.deinit();
     }
 
     pub fn put(self: *Scope, name: []const u8, binding: Binding) void {
@@ -2919,16 +2937,21 @@ pub const Lowering = struct {
         self.enterTypeView(self.writerTypes(fd));
     }
 
-    /// Whether a local type `name` declared in `from` is in view.
-    pub fn localTypeDeclared(self: *const Lowering, name: []const u8, from: []const u8) bool {
+    /// The innermost local type `name` in view.
+    pub fn localTypeInView(self: *const Lowering, name: []const u8) ?LocalType {
         var s: ?*const Scope = self.scope;
         while (s) |sc| : (s = sc.parent) {
             if (self.type_view.floor) |floor| if (sc == floor) break;
-            if (sc.type_names.get(name)) |declaring| return std.mem.eql(u8, declaring, from);
+            if (sc.type_names.get(name)) |local| return local;
         }
-        const captured = self.type_view.captured orelse return false;
-        const declaring = captured.get(name) orelse return false;
-        return std.mem.eql(u8, declaring, from);
+        const captured = self.type_view.captured orelse return null;
+        return captured.get(name);
+    }
+
+    /// Whether a local type `name` declared in `from` is in view.
+    pub fn localTypeDeclared(self: *const Lowering, name: []const u8, from: []const u8) bool {
+        const local = self.localTypeInView(name) orelse return false;
+        return std.mem.eql(u8, local.source, from);
     }
 
     /// The local types in view, the innermost declaration of a name winning;
@@ -2951,13 +2974,20 @@ pub const Lowering = struct {
             }
         }
         const view = live orelse return self.type_view.captured;
-        if (self.type_view.captured) |captured| {
-            var it = captured.iterator();
-            while (it.next()) |e| {
-                const gop = view.getOrPut(e.key_ptr.*) catch @panic("out of memory");
-                if (!gop.found_existing) gop.value_ptr.* = e.value_ptr.*;
-            }
-        }
+        if (self.type_view.captured) |captured| putAbsentLocalTypes(view, captured);
+        return view;
+    }
+
+    /// The local types a type declaration of the current block resolves under:
+    /// the block's declared types, then the rest of the types it declares, then
+    /// the local types in view.
+    pub fn declarationTypes(self: *Lowering) ?*const LocalTypes {
+        const scope = self.scope orelse return self.captureLocalTypes();
+        if (self.type_view.floor) |floor| if (scope == floor) return self.captureLocalTypes();
+        const view = self.alloc.create(LocalTypes) catch @panic("out of memory");
+        view.* = scope.type_names.clone() catch @panic("out of memory");
+        putAbsentLocalTypes(view, &scope.block_types);
+        if (self.captureLocalTypes()) |in_view| putAbsentLocalTypes(view, in_view);
         return view;
     }
 
@@ -4317,6 +4347,7 @@ pub const Lowering = struct {
 
     // --- lower/stmt.zig (lower_stmt) ---
     pub const lowerBlock = lower_stmt.lowerBlock;
+    pub const declareLocalTypes = lower_stmt.declareLocalTypes;
     pub const lowerInlineBranch = lower_stmt.lowerInlineBranch;
     pub const lowerBlockValue = lower_stmt.lowerBlockValue;
     pub const TailDemand = lower_stmt.TailDemand;
@@ -4538,6 +4569,7 @@ pub const Lowering = struct {
     pub const reserveShadowProtocolSlot = lower_nominal.reserveShadowProtocolSlot;
     pub const topLevelTypeDecl = lower_nominal.topLevelTypeDecl;
     pub const reserveShadowSlot = lower_nominal.reserveShadowSlot;
+    pub const reserveLocalTypeSlot = lower_nominal.reserveLocalTypeSlot;
     pub const internNamedTypeDecl = lower_nominal.internNamedTypeDecl;
     pub const adoptsForwardStructStub = lower_nominal.adoptsForwardStructStub;
     pub const shadowNominalId = lower_nominal.shadowNominalId;

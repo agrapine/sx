@@ -122,6 +122,7 @@ pub fn lowerDemandedBody(self: *Lowering, node: *const Node, demand: TailDemand)
             // statement is then just a statement.
             const tail_len: usize = if (demand != .none and blk.produces_value and blk.stmts.len > 0) 1 else 0;
             self.force_block_value = false;
+            declareLocalTypes(self, blk.stmts);
             for (blk.stmts[0 .. blk.stmts.len - tail_len]) |stmt| {
                 self.lowerStmt(stmt);
                 // Statements after a terminator would land in a closed block.
@@ -687,21 +688,25 @@ pub fn lowerStmt(self: *Lowering, node: *const Node) void {
         },
         // Block-local type declarations
         .struct_decl => |*sd| {
-            self.recordLocalTypeName(sd.name);
+            const saved_view = declareLocalType(self, sd.name, sd, node);
+            defer self.type_view = saved_view;
             recordBodyLocalStruct(self, sd);
             self.registerStructDecl(sd, node.source_file orelse self.current_source_file);
             self.refuseTypeMembers(sd);
         },
-        .enum_decl => {
-            if (node.data.declName()) |dn| self.recordLocalTypeName(dn);
-            self.registerEnumDecl(&node.data.enum_decl);
+        .enum_decl => |*ed| {
+            const saved_view = declareLocalType(self, ed.name, ed, node);
+            defer self.type_view = saved_view;
+            self.registerEnumDecl(ed);
         },
-        .union_decl => {
-            if (node.data.declName()) |dn| self.recordLocalTypeName(dn);
-            self.registerUnionDecl(&node.data.union_decl);
+        .union_decl => |*ud| {
+            const saved_view = declareLocalType(self, ud.name, ud, node);
+            defer self.type_view = saved_view;
+            self.registerUnionDecl(ud);
         },
-        .error_set_decl => {
-            if (node.data.declName()) |dn| self.recordLocalTypeName(dn);
+        .error_set_decl => |*ed| {
+            const saved_view = declareLocalType(self, ed.name, ed, node);
+            defer self.type_view = saved_view;
             self.registerErrorSetDecl(node);
         },
         .ufcs_alias => |ua| {
@@ -1061,6 +1066,44 @@ fn bindVoidPlaceholder(self: *Lowering, name: []const u8) void {
     scope.put(name, .{ .ref = self.emitPlaceholder(name), .ty = .unresolved, .is_alloca = false });
 }
 
+/// Reserves the slot of every local type a block declares and records the first
+/// declaration of each name among the block's types, which each type declaration
+/// of the block sees.
+pub fn declareLocalTypes(self: *Lowering, stmts: []const *const Node) void {
+    const source = self.current_source_file orelse self.main_file;
+    for (stmts) |stmt| {
+        const name, const decl = switch (stmt.data) {
+            .const_decl => |cd| .{ cd.name, cd.value },
+            else => .{ stmt.data.declName() orelse continue, stmt },
+        };
+        const declaration = localTypeDeclaration(decl) orelse continue;
+        self.reserveLocalTypeSlot(decl);
+        const src = source orelse continue;
+        const gop = self.scope.?.block_types.getOrPut(name) catch @panic("out of memory");
+        if (!gop.found_existing) gop.value_ptr.* = .{ .source = src, .decl = declaration };
+    }
+}
+
+fn localTypeDeclaration(decl: *const Node) ?*const anyopaque {
+    return switch (decl.data) {
+        .struct_decl => |*sd| sd,
+        .enum_decl => |*ed| ed,
+        .union_decl => |*ud| ud,
+        .error_set_decl => |*ed| ed,
+        else => null,
+    };
+}
+
+/// Brings a local type into view of the statements after it and enters the view
+/// its declaration resolves under; answers the view to restore.
+fn declareLocalType(self: *Lowering, name: []const u8, declaration: *const anyopaque, decl: *const Node) lower.TypeView {
+    self.recordLocalTypeName(name, declaration);
+    self.reserveLocalTypeSlot(decl);
+    const saved = self.type_view;
+    self.enterTypeView(self.declarationTypes());
+    return saved;
+}
+
 fn recordBodyLocalStruct(self: *Lowering, sd: *const ast.StructDecl) void {
     self.body_local_structs.put(sd, {}) catch @panic("out of memory");
     const view = self.captureLocalTypes();
@@ -1118,23 +1161,20 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
     }
 
     // Handle local type declarations: MyType :: struct/union/enum { ... }
-    if (cd.value.data == .struct_decl) {
-        const sd = &cd.value.data.struct_decl;
-        self.recordLocalTypeName(cd.name);
-        recordBodyLocalStruct(self, sd);
-        self.registerStructDecl(sd, self.current_source_file);
-        self.refuseTypeMembers(sd);
-        return;
-    }
-    if (cd.value.data == .enum_decl) {
-        self.recordLocalTypeName(cd.name);
-        self.registerEnumDecl(&cd.value.data.enum_decl);
-        return;
-    }
-    if (cd.value.data == .union_decl) {
-        self.recordLocalTypeName(cd.name);
-        self.registerUnionDecl(&cd.value.data.union_decl);
-        return;
+    if (localTypeDeclaration(cd.value)) |declaration| {
+        const saved_view = declareLocalType(self, cd.name, declaration, cd.value);
+        defer self.type_view = saved_view;
+        switch (cd.value.data) {
+            .struct_decl => |*sd| {
+                recordBodyLocalStruct(self, sd);
+                self.registerStructDecl(sd, self.current_source_file);
+                self.refuseTypeMembers(sd);
+                return;
+            },
+            .enum_decl => |*ed| return self.registerEnumDecl(ed),
+            .union_decl => |*ud| return self.registerUnionDecl(ud),
+            else => {},
+        }
     }
 
     // For a body-local `@run` const (`L :: @run f()`), record the const NAME so

@@ -3237,6 +3237,10 @@ pub fn selectNominalLeaf(self: *Lowering, name: []const u8, environment: imports
     if (contracts.isAtName(name) and contracts.find(name) != null) {
         if (table.findByName(table.internString(name))) |existing| return .{ .resolved = existing };
     }
+    // A local type in view hides every module author of its name.
+    if (self.localTypeInView(name)) |local| if (std.mem.eql(u8, local.source, from)) {
+        if (table.type_decl_tids.get(local.decl)) |tid| return .{ .resolved = tid };
+    };
     // Bare nominal name. A bare TYPE name is visible iff a flat-import-
     // reachable module authors it AS A TYPE — and a TYPE author is EITHER a
     // named type (struct/enum/union/error-set/protocol/runtime class) OR a
@@ -3351,14 +3355,10 @@ pub fn selectNominalLeaf(self: *Lowering, name: []const u8, environment: imports
         }
     }
 
-    // 2. A block-local type (declared inside a fn / init body) clobbers the
-    //    global entry for its name, so `existing` IS that local type. A local is
-    //    visible ONLY in its OWN source. Resolve it ungated when the query
-    //    originates in the local's source: a legitimately-scoped local must
-    //    not be rejected just because a namespaced-only import also authors a
-    //    top-level type of the same name. When the same name is a block-local of a
-    //    DIFFERENT source — e.g. an imported template's field naming a type the
-    //    CALLER declared block-local — the local is NOT visible here.
+    // 2. A block-local type of `from` out of view resolves to the first
+    //    registered type of its name. A block-local of a DIFFERENT source —
+    //    e.g. an imported template's field naming a type the CALLER declared
+    //    block-local — is NOT visible here.
     if (self.localTypeInSource(from, name)) {
         if (registered) |existing| return .{ .resolved = existing };
     } else if (self.localTypeInAnySource(name)) {
@@ -3477,11 +3477,11 @@ pub fn nameAuthoredAsTypeAnywhere(self: *Lowering, name: []const u8) bool {
 /// Record a name declared as a BLOCK-LOCAL type so the bare-TYPE gate never
 /// mistakes it for a namespaced-only leak (see `local_type_names`). Keyed by the
 /// declaring source (the function being lowered) so the local is visible only
-/// within that source. The lexical scope records it too, where it hides a
-/// same-named module alias.
-pub fn recordLocalTypeName(self: *Lowering, name: []const u8) void {
+/// within that source. The lexical scope records its declaration too, where it
+/// hides a same-named module type or alias.
+pub fn recordLocalTypeName(self: *Lowering, name: []const u8, decl: *const anyopaque) void {
     const src = self.current_source_file orelse self.main_file orelse return;
-    if (self.scope) |scope| scope.type_names.put(name, src) catch @panic("out of memory");
+    if (self.scope) |scope| scope.type_names.put(name, .{ .source = src, .decl = decl }) catch @panic("out of memory");
     const gop = self.local_type_names.getOrPut(src) catch return;
     if (!gop.found_existing) gop.value_ptr.* = std.StringHashMap(void).init(std.heap.page_allocator);
     gop.value_ptr.put(name, {}) catch {};

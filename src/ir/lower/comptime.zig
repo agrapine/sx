@@ -2417,6 +2417,7 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     // Lower any prelude statements (type-fn body locals) so the result
     // expression can reference the names they bind. Empty for the common
     // single-expression case.
+    self.declareLocalTypes(prelude);
     for (prelude) |stmt| self.lowerStmt(stmt);
 
     // An `.unresolved` request is a question the AST could not answer — a block
