@@ -1066,8 +1066,9 @@ fn bindVoidPlaceholder(self: *Lowering, name: []const u8) void {
     scope.put(name, .{ .ref = self.emitPlaceholder(name), .ty = .unresolved, .is_alloca = false });
 }
 
-/// Reserves the slot of every local type a block declares and records it among
-/// the block's types, which each type declaration of the block sees.
+/// Reserves the slot of every local type a block declares and records the first
+/// declaration of each name among the block's types, which each type declaration
+/// of the block sees.
 pub fn declareLocalTypes(self: *Lowering, stmts: []const *const Node) void {
     const source = self.current_source_file orelse self.main_file;
     for (stmts) |stmt| {
@@ -1077,7 +1078,9 @@ pub fn declareLocalTypes(self: *Lowering, stmts: []const *const Node) void {
         };
         const declaration = localTypeDeclaration(decl) orelse continue;
         self.reserveLocalTypeSlot(decl);
-        if (source) |src| self.scope.?.block_types.put(name, .{ .source = src, .decl = declaration }) catch @panic("out of memory");
+        const src = source orelse continue;
+        const gop = self.scope.?.block_types.getOrPut(name) catch @panic("out of memory");
+        if (!gop.found_existing) gop.value_ptr.* = .{ .source = src, .decl = declaration };
     }
 }
 

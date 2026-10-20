@@ -370,7 +370,8 @@ pub const Scope = struct {
     map: std.StringHashMap(Binding),
     fn_names: std.StringHashMap([]const u8), // bare name → mangled name for local functions
     type_names: LocalTypes,
-    /// Every local type the block declares, whether or not it is declared yet.
+    /// The first declaration of every local type name the block declares,
+    /// whether or not it is declared yet.
     block_types: LocalTypes,
     parent: ?*Scope,
     /// Where `put` takes a new binding's identity from.
