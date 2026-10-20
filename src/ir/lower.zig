@@ -95,6 +95,14 @@ pub const DeclSubstitution = struct {
 /// Local type name → its declaration.
 pub const LocalTypes = std.StringHashMap(LocalType);
 
+fn putAbsentLocalTypes(view: *LocalTypes, from: *const LocalTypes) void {
+    var it = from.iterator();
+    while (it.next()) |e| {
+        const gop = view.getOrPut(e.key_ptr.*) catch @panic("out of memory");
+        if (!gop.found_existing) gop.value_ptr.* = e.value_ptr.*;
+    }
+}
+
 pub const LocalType = struct {
     source: []const u8,
     decl: *const anyopaque,
@@ -362,6 +370,8 @@ pub const Scope = struct {
     map: std.StringHashMap(Binding),
     fn_names: std.StringHashMap([]const u8), // bare name → mangled name for local functions
     type_names: LocalTypes,
+    /// Every local type the block declares, whether or not it is declared yet.
+    block_types: LocalTypes,
     parent: ?*Scope,
     /// Where `put` takes a new binding's identity from.
     next_binding_id: *u64,
@@ -388,6 +398,7 @@ pub const Scope = struct {
             .map = std.StringHashMap(Binding).init(alloc),
             .fn_names = std.StringHashMap([]const u8).init(alloc),
             .type_names = LocalTypes.init(alloc),
+            .block_types = LocalTypes.init(alloc),
             .parent = parent,
             .next_binding_id = next_binding_id,
         };
@@ -397,6 +408,7 @@ pub const Scope = struct {
         self.map.deinit();
         self.fn_names.deinit();
         self.type_names.deinit();
+        self.block_types.deinit();
     }
 
     pub fn put(self: *Scope, name: []const u8, binding: Binding) void {
@@ -2961,13 +2973,20 @@ pub const Lowering = struct {
             }
         }
         const view = live orelse return self.type_view.captured;
-        if (self.type_view.captured) |captured| {
-            var it = captured.iterator();
-            while (it.next()) |e| {
-                const gop = view.getOrPut(e.key_ptr.*) catch @panic("out of memory");
-                if (!gop.found_existing) gop.value_ptr.* = e.value_ptr.*;
-            }
-        }
+        if (self.type_view.captured) |captured| putAbsentLocalTypes(view, captured);
+        return view;
+    }
+
+    /// The local types a type declaration of the current block resolves under:
+    /// the block's declared types, then the rest of the types it declares, then
+    /// the local types in view.
+    pub fn declarationTypes(self: *Lowering) ?*const LocalTypes {
+        const scope = self.scope orelse return self.captureLocalTypes();
+        if (self.type_view.floor) |floor| if (scope == floor) return self.captureLocalTypes();
+        const view = self.alloc.create(LocalTypes) catch @panic("out of memory");
+        view.* = scope.type_names.clone() catch @panic("out of memory");
+        putAbsentLocalTypes(view, &scope.block_types);
+        if (self.captureLocalTypes()) |in_view| putAbsentLocalTypes(view, in_view);
         return view;
     }
 
