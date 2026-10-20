@@ -108,6 +108,11 @@ pub const LocalType = struct {
     decl: *const anyopaque,
 };
 
+pub const LocalTypeSite = struct {
+    decl: *const Node,
+    func: FuncId,
+};
+
 /// The local types a type-name verdict sees: the live scopes above `floor`,
 /// then `captured`, the view where the code being lowered is written.
 pub const TypeView = struct {
@@ -964,6 +969,12 @@ pub const Lowering = struct {
     /// structs included.
     body_local_fns: std.AutoHashMap(*const ast.FnDecl, void),
     body_local_structs: std.AutoHashMap(*const ast.StructDecl, void),
+    /// A body-local type declaration → the IR function that lowers it first,
+    /// which declares its type from the written node.
+    local_type_owners: std.AutoHashMap(*const Node, FuncId),
+    /// A body-local type declaration lowered by another function → the copy of
+    /// it that function declares its type from.
+    local_type_copies: std.AutoHashMap(LocalTypeSite, *const Node),
     /// A body-local declaration, or a node lowered away from where it is
     /// written → the local types in view there.
     writer_types: std.AutoHashMap(*const anyopaque, ?*const LocalTypes),
@@ -1702,6 +1713,8 @@ pub const Lowering = struct {
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
             .body_local_structs = std.AutoHashMap(*const ast.StructDecl, void).init(module.alloc),
+            .local_type_owners = std.AutoHashMap(*const Node, FuncId).init(module.alloc),
+            .local_type_copies = std.AutoHashMap(LocalTypeSite, *const Node).init(module.alloc),
             .writer_types = std.AutoHashMap(*const anyopaque, ?*const LocalTypes).init(module.alloc),
             .anon_default_views = std.AutoHashMap(TypeId, ?*const LocalTypes).init(module.alloc),
             .struct_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),

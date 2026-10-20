@@ -687,27 +687,20 @@ pub fn lowerStmt(self: *Lowering, node: *const Node) void {
             _ = self.builder.emit(.{ .call = .{ .callee = fids.set, .args = restore_args } }, .void);
         },
         // Block-local type declarations
-        .struct_decl => |*sd| {
-            const saved_view = declareLocalType(self, sd.name, sd, node);
+        .struct_decl, .enum_decl, .union_decl, .error_set_decl => {
+            const decl = localTypeNode(self, node).?;
+            const saved_view = declareLocalType(self, node.data.declName().?, decl);
             defer self.type_view = saved_view;
-            recordBodyLocalStruct(self, sd);
-            self.registerStructDecl(sd, node.source_file orelse self.current_source_file);
-            self.refuseTypeMembers(sd);
-        },
-        .enum_decl => |*ed| {
-            const saved_view = declareLocalType(self, ed.name, ed, node);
-            defer self.type_view = saved_view;
-            self.registerEnumDecl(ed);
-        },
-        .union_decl => |*ud| {
-            const saved_view = declareLocalType(self, ud.name, ud, node);
-            defer self.type_view = saved_view;
-            self.registerUnionDecl(ud);
-        },
-        .error_set_decl => |*ed| {
-            const saved_view = declareLocalType(self, ed.name, ed, node);
-            defer self.type_view = saved_view;
-            self.registerErrorSetDecl(node);
+            switch (decl.data) {
+                .struct_decl => |*sd| {
+                    recordBodyLocalStruct(self, sd);
+                    self.registerStructDecl(sd, decl.source_file orelse self.current_source_file);
+                    self.refuseTypeMembers(sd);
+                },
+                .enum_decl => |*ed| self.registerEnumDecl(ed),
+                .union_decl => |*ud| self.registerUnionDecl(ud),
+                else => self.registerErrorSetDecl(decl),
+            }
         },
         .ufcs_alias => |ua| {
             self.program_index.put(.ufcs_alias, self.program_index.internDecl(node, self.environmentForSource(node.source_file)), ua.name, .{ .target = ua.target });
@@ -1072,16 +1065,47 @@ fn bindVoidPlaceholder(self: *Lowering, name: []const u8) void {
 pub fn declareLocalTypes(self: *Lowering, stmts: []const *const Node) void {
     const source = self.current_source_file orelse self.main_file;
     for (stmts) |stmt| {
-        const name, const decl = switch (stmt.data) {
+        const name, const written = switch (stmt.data) {
             .const_decl => |cd| .{ cd.name, cd.value },
             else => .{ stmt.data.declName() orelse continue, stmt },
         };
-        const declaration = localTypeDeclaration(decl) orelse continue;
+        const decl = localTypeNode(self, written) orelse continue;
         self.reserveLocalTypeSlot(decl);
         const src = source orelse continue;
         const gop = self.scope.?.block_types.getOrPut(name) catch @panic("out of memory");
-        if (!gop.found_existing) gop.value_ptr.* = .{ .source = src, .decl = declaration };
+        if (!gop.found_existing) gop.value_ptr.* = .{ .source = src, .decl = localTypeDeclaration(decl).? };
     }
+}
+
+/// The declaration a local type written at `written` lowers from in the current
+/// function; null when `written` declares no type. Each function lowering it,
+/// one per instance of a generic body, declares a type of its own.
+fn localTypeNode(self: *Lowering, written: *const Node) ?*const Node {
+    if (localTypeDeclaration(written) == null) return null;
+    const func = self.builder.func orelse return written;
+    const owner = self.local_type_owners.getOrPut(written) catch @panic("out of memory");
+    if (!owner.found_existing) owner.value_ptr.* = func;
+    if (owner.value_ptr.* == func) return written;
+    const copy = self.local_type_copies.getOrPut(.{ .decl = written, .func = func }) catch @panic("out of memory");
+    if (!copy.found_existing) copy.value_ptr.* = copyLocalType(self, written);
+    return copy.value_ptr.*;
+}
+
+/// A struct's methods are copied with it, so the copy's methods are functions
+/// of their own.
+fn copyLocalType(self: *Lowering, written: *const Node) *const Node {
+    const node = self.alloc.create(Node) catch @panic("out of memory");
+    node.* = written.*;
+    if (node.data == .struct_decl) {
+        const sd = &node.data.struct_decl;
+        const methods = self.alloc.alloc(*Node, sd.methods.len) catch @panic("out of memory");
+        for (sd.methods, methods) |method, *copy| {
+            copy.* = self.alloc.create(Node) catch @panic("out of memory");
+            copy.*.* = method.*;
+        }
+        sd.methods = methods;
+    }
+    return node;
 }
 
 fn localTypeDeclaration(decl: *const Node) ?*const anyopaque {
@@ -1096,8 +1120,8 @@ fn localTypeDeclaration(decl: *const Node) ?*const anyopaque {
 
 /// Brings a local type into view of the statements after it and enters the view
 /// its declaration resolves under; answers the view to restore.
-fn declareLocalType(self: *Lowering, name: []const u8, declaration: *const anyopaque, decl: *const Node) lower.TypeView {
-    self.recordLocalTypeName(name, declaration);
+fn declareLocalType(self: *Lowering, name: []const u8, decl: *const Node) lower.TypeView {
+    self.recordLocalTypeName(name, localTypeDeclaration(decl).?);
     self.reserveLocalTypeSlot(decl);
     const saved = self.type_view;
     self.enterTypeView(self.declarationTypes());
@@ -1161,10 +1185,10 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
     }
 
     // Handle local type declarations: MyType :: struct/union/enum { ... }
-    if (localTypeDeclaration(cd.value)) |declaration| {
-        const saved_view = declareLocalType(self, cd.name, declaration, cd.value);
+    if (localTypeNode(self, cd.value)) |decl| {
+        const saved_view = declareLocalType(self, cd.name, decl);
         defer self.type_view = saved_view;
-        switch (cd.value.data) {
+        switch (decl.data) {
             .struct_decl => |*sd| {
                 recordBodyLocalStruct(self, sd);
                 self.registerStructDecl(sd, self.current_source_file);
