@@ -1,7 +1,11 @@
-// GLES3 backend for the GPU protocol, on Android.
+// GLES3 backend for the GPU protocol. It renders into whichever GLES3
+// context is current: on Android the EGL context AndroidPlatform makes
+// current, elsewhere one the caller made current (gpu/offscreen_gles3.sx).
 //
 // We use opengl.sx's runtime-loaded function-pointer variables for every
-// GL call, populated via `loadGl(@eglGetProcAddress)` in `init()`.
+// GL call. On Android `init()` populates them via
+// `loadGl(eglGetProcAddress)`; on any other host the caller loads them
+// before `init()`.
 //
 // Conventions:
 //   - One shared VAO with the renderer's fixed 16-float layout
@@ -76,6 +80,12 @@ Gles3Gpu :: struct {
     bonePalette: [GPU_MAX_BONES]BoneMatrix = ---;
     boneCount: i32 = 0;
 
+    // Offscreen mode (initOffscreen): the framebuffer object every frame
+    // renders into, with its color and depth renderbuffers.
+    offscreenFbo: u32 = 0;
+    offscreenColor: u32 = 0;
+    offscreenDepth: u32 = 0;
+
     shaders:  List(Gles3ShaderSlot)  = .{};
     buffers:  List(u32)              = .{};
     indices:  List(u32)              = .{};
@@ -86,25 +96,74 @@ Gles3Gpu :: struct {
     // glyph_cache atlas-grow during render) is currently inside a transient
     // arena context.
     parentAllocator: Allocator = ---;
+
+    // Offscreen init: every frame renders into a framebuffer object with
+    // RGBA8 color and 24-bit depth, read back with readOffscreen, instead
+    // of the context's default framebuffer. Not part of the GPU protocol.
+    // The caller has made a GLES3 context current and loaded opengl.sx's
+    // pointers (gpu/offscreen_gles3.sx).
+    initOffscreen :: (self: *Gles3Gpu, pixelW: i32, pixelH: i32) -> bool {
+        if pixelW <= 0 or pixelH <= 0 { return false; }
+        if !self.init(null, pixelW, pixelH) { return false; }
+
+        glGenRenderbuffers(1, *self.offscreenColor);
+        glBindRenderbuffer(GL_RENDERBUFFER, self.offscreenColor);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, pixelW, pixelH);
+        glGenRenderbuffers(1, *self.offscreenDepth);
+        glBindRenderbuffer(GL_RENDERBUFFER, self.offscreenDepth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, pixelW, pixelH);
+
+        glGenFramebuffers(1, *self.offscreenFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, self.offscreenFbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, self.offscreenColor);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, self.offscreenDepth);
+        glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
+    }
+
+    // Copy the offscreen target into `out` (pixelW × pixelH × 4 bytes) as
+    // top-down RGBA: GL reads rows bottom-up, so they are flipped in place.
+    readOffscreen :: (self: *Gles3Gpu, out: [*]u8) -> bool {
+        if self.offscreenFbo == 0 { return false; }
+        glBindFramebuffer(GL_FRAMEBUFFER, self.offscreenFbo);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, self.pixelW, self.pixelH, GL_RGBA, GL_UNSIGNED_BYTE, out);
+
+        rowBytes : i64 = self.pixelW * 4;
+        top : i64 = 0;
+        bot : i64 = self.pixelH - 1;
+        while top < bot {
+            i : i64 = 0;
+            while i < rowBytes {
+                t := out[top * rowBytes + i];
+                out[top * rowBytes + i] = out[bot * rowBytes + i];
+                out[bot * rowBytes + i] = t;
+                i += 1;
+            }
+            top += 1;
+            bot -= 1;
+        }
+        true
+    }
 }
 
 // ── GPU impl ───────────────────────────────────────────────────────────
 
 impl GPU for Gles3Gpu {
-    // EGL is owned by AndroidPlatform; init() here populates the GL
-    // function pointers (via opengl.sx's loadGl) and sets up the
-    // single shared VAO. Must be called once the EGL context is
-    // current (AndroidPlatform.runFrameLoop ensures this before
-    // invoking the user's per-frame closure). `target` is unused.
+    // Must be called once a GLES3 context is current. On Android EGL is
+    // owned by AndroidPlatform (runFrameLoop makes its context current
+    // before invoking the user's per-frame closure) and init() populates
+    // the GL function pointers via opengl.sx's loadGl. Sets up the VAOs.
+    // `target` is unused.
     init :: (self: *Gles3Gpu, target: *void, pixelW: i32, pixelH: i32) -> bool {
-        inline if @host.os != .android { return false; }
         self.pixelW = pixelW;
         self.pixelH = pixelH;
         self.parentAllocator = context.allocator;
 
-        if !self.glLoaded {
-            loadGl(eglGetProcAddress);
-            self.glLoaded = true;
+        inline if @host.os == .android {
+            if !self.glLoaded {
+                loadGl(eglGetProcAddress);
+                self.glLoaded = true;
+            }
         }
 
         // Create the VAO. Attribute layout is deferred to setVertexBuffer
@@ -135,7 +194,6 @@ impl GPU for Gles3Gpu {
     // AndroidPlatform.runFrameLoop; beginFrame here just clears the
     // active framebuffer. Returns true so callers don't bail out.
     beginFrame :: (self: *Gles3Gpu, clear: ClearColor) -> bool {
-        inline if @host.os != .android { return false; }
         glViewport(0, 0, self.pixelW, self.pixelH);
         glClearColor(clear.r, clear.g, clear.b, clear.a);
         // glClear honours the depth write mask, so the mask must be open
@@ -152,8 +210,6 @@ impl GPU for Gles3Gpu {
     // ── Resources ────────────────────────────────────────────────────────
 
     createShader :: (self: *Gles3Gpu, vsrc: string, fsrc: string) -> ShaderHandle {
-        inline if @host.os != .android { return 0; }
-
         prog := createProgram(vsrc, fsrc);
         if prog == 0 { return 0; }
         slot : Gles3ShaderSlot = .{
@@ -168,7 +224,6 @@ impl GPU for Gles3Gpu {
     }
 
     createBuffer :: (self: *Gles3Gpu, sizeBytes: i64) -> BufferHandle {
-        inline if @host.os != .android { return 0; }
         if sizeBytes <= 0 { return 0; }
         b : u32 = 0;
         glGenBuffers(1, *b);
@@ -179,7 +234,6 @@ impl GPU for Gles3Gpu {
     }
 
     createIndexBuffer :: (self: *Gles3Gpu, sizeBytes: i64) -> IndexHandle {
-        inline if @host.os != .android { return 0; }
         if sizeBytes <= 0 { return 0; }
         b : u32 = 0;
         glGenBuffers(1, *b);
@@ -193,7 +247,6 @@ impl GPU for Gles3Gpu {
     }
 
     updateIndexBuffer :: (self: *Gles3Gpu, handle: IndexHandle, data: *void, sizeBytes: i64) {
-        inline if @host.os != .android { return; }
         buf := gles3LookupIndex(self, handle);
         if buf == 0 { return; }
         if data == null { return; }
@@ -204,7 +257,6 @@ impl GPU for Gles3Gpu {
     }
 
     updateBuffer :: (self: *Gles3Gpu, handle: BufferHandle, data: *void, sizeBytes: i64) {
-        inline if @host.os != .android { return; }
         buf := gles3LookupBuffer(self, handle);
         if buf == 0 { return; }
         if data == null { return; }
@@ -214,7 +266,6 @@ impl GPU for Gles3Gpu {
     }
 
     updateBufferAt :: (self: *Gles3Gpu, handle: BufferHandle, data: *void, sizeBytes: i64, byteOffset: i64) {
-        inline if @host.os != .android { return; }
         buf := gles3LookupBuffer(self, handle);
         if buf == 0 { return; }
         if data == null { return; }
@@ -225,7 +276,6 @@ impl GPU for Gles3Gpu {
     }
 
     createTexture :: (self: *Gles3Gpu, w: i32, h: i32, format: TextureFormat, pixels: *void) -> TextureHandle {
-        inline if @host.os != .android { return 0; }
         if w <= 0 { return 0; }
         if h <= 0 { return 0; }
 
@@ -258,7 +308,6 @@ impl GPU for Gles3Gpu {
     }
 
     updateTextureRegion :: (self: *Gles3Gpu, handle: TextureHandle, x: i32, y: i32, w: i32, h: i32, pixels: *void) {
-        inline if @host.os != .android { return; }
         if handle == 0 { return; }
         if handle > self.textures.len { return; }
         slot := self.textures.items[handle - 1];
@@ -277,7 +326,6 @@ impl GPU for Gles3Gpu {
     destroyShader  :: (self: *Gles3Gpu, sh:  ShaderHandle) { }
 
     destroyBuffer  :: (self: *Gles3Gpu, handle: BufferHandle) {
-        inline if @host.os != .android { return; }
         buf := gles3LookupBuffer(self, handle);
         if buf == 0 { return; }
         if self.currentVbo == buf { self.currentVbo = 0; }
@@ -286,7 +334,6 @@ impl GPU for Gles3Gpu {
     }
 
     destroyIndexBuffer :: (self: *Gles3Gpu, handle: IndexHandle) {
-        inline if @host.os != .android { return; }
         buf := gles3LookupIndex(self, handle);
         if buf == 0 { return; }
         if self.currentIbo == buf { self.currentIbo = 0; }
@@ -295,7 +342,6 @@ impl GPU for Gles3Gpu {
     }
 
     destroyTexture :: (self: *Gles3Gpu, tex: TextureHandle) {
-        inline if @host.os != .android { return; }
         if tex == 0 { return; }
         if tex > self.textures.len { return; }
         t := self.textures.items[tex - 1].tex;
@@ -307,7 +353,6 @@ impl GPU for Gles3Gpu {
     // ── Per-draw state ───────────────────────────────────────────────────
 
     setShader :: (self: *Gles3Gpu, handle: ShaderHandle) {
-        inline if @host.os != .android { return; }
         if handle == 0 { return; }
         if handle > self.shaders.len { return; }
         prog := self.shaders.items[handle - 1].program;
@@ -317,7 +362,6 @@ impl GPU for Gles3Gpu {
     }
 
     setVertexBuffer :: (self: *Gles3Gpu, handle: BufferHandle) {
-        inline if @host.os != .android { return; }
         buf := gles3LookupBuffer(self, handle);
         if buf == 0 { return; }
         self.currentVbo = buf;
@@ -340,12 +384,10 @@ impl GPU for Gles3Gpu {
     }
 
     setIndexBuffer :: (self: *Gles3Gpu, handle: IndexHandle) {
-        inline if @host.os != .android { return; }
         self.currentIbo = gles3LookupIndex(self, handle);
     }
 
     setTexture :: (self: *Gles3Gpu, slot: u32, handle: TextureHandle) {
-        inline if @host.os != .android { return; }
         if slot != 0 { return; } // renderer only uses unit 0
         if handle == 0 { return; }
         if handle > self.textures.len { return; }
@@ -365,7 +407,6 @@ impl GPU for Gles3Gpu {
     // uProj`; slot 2 + 16 bytes is the mesh tint into `uniform vec4 uTint`.
     // Look up via the current shader's cached uniform locations.
     setVertexConstants :: (self: *Gles3Gpu, slot: u32, data: *void, sizeBytes: i64) {
-        inline if @host.os != .android { return; }
         if self.currentShader == 0 { return; }
         if self.currentShader > self.shaders.len { return; }
         shader: *Gles3ShaderSlot = *self.shaders.items[self.currentShader - 1];
@@ -380,24 +421,20 @@ impl GPU for Gles3Gpu {
     }
 
     setScissor :: (self: *Gles3Gpu, x: i32, y: i32, w: i32, h: i32) {
-        inline if @host.os != .android { return; }
         glEnable(GL_SCISSOR_TEST);
         glScissor(x, self.pixelH - (y + h), w, h);
     }
 
     disableScissor :: (self: *Gles3Gpu) {
-        inline if @host.os != .android { return; }
         glDisable(GL_SCISSOR_TEST);
     }
 
     setDepthMode :: (self: *Gles3Gpu, mode: DepthMode) {
-        inline if @host.os != .android { return; }
         self.depthMode = mode;
         gles3ApplyDepthMode(self);
     }
 
     setBonePalette :: (self: *Gles3Gpu, data: *void, count: i32) {
-        inline if @host.os != .android { return; }
         if data == null { return; }
         if count < 0 { return; }
         if count > GPU_MAX_BONES { return; }
@@ -407,14 +444,12 @@ impl GPU for Gles3Gpu {
     }
 
     drawTriangles :: (self: *Gles3Gpu, vertexOffset: i32, vertexCount: i32) {
-        inline if @host.os != .android { return; }
         if vertexCount <= 0 { return; }
         glBindVertexArray(self.vao);
         glDrawArrays(GL_TRIANGLES, vertexOffset, vertexCount);
     }
 
     drawIndexed :: (self: *Gles3Gpu, indexOffset: i32, indexCount: i32) {
-        inline if @host.os != .android { return; }
         if indexCount <= 0 { return; }
         if indexOffset < 0 { return; }
         if self.currentVbo == 0 { return; }
@@ -435,7 +470,6 @@ impl GPU for Gles3Gpu {
     }
 
     drawSkinned :: (self: *Gles3Gpu, indexOffset: i32, indexCount: i32) {
-        inline if @host.os != .android { return; }
         if indexCount <= 0 { return; }
         if indexOffset < 0 { return; }
         if self.boneCount <= 0 { return; }
@@ -468,7 +502,6 @@ impl GPU for Gles3Gpu {
 }
 
 gles3ApplyDepthMode :: (self: *Gles3Gpu) {
-    inline if @host.os != .android { return; }
     if self.depthMode == .disabled {
         glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
@@ -484,21 +517,18 @@ gles3ApplyDepthMode :: (self: *Gles3Gpu) {
 }
 
 gles3BonesLoc :: (self: *Gles3Gpu) -> i32 {
-    inline if @host.os != .android { return -1; }
     if self.currentShader == 0 { return -1; }
     if self.currentShader > self.shaders.len { return -1; }
     self.shaders.items[self.currentShader - 1].bonesLoc
 }
 
 gles3LookupBuffer :: (self: *Gles3Gpu, handle: u32) -> u32 {
-    inline if @host.os != .android { return 0; }
     if handle == 0 { return 0; }
     if handle > self.buffers.len { return 0; }
     self.buffers.items[handle - 1]
 }
 
 gles3LookupIndex :: (self: *Gles3Gpu, handle: u32) -> u32 {
-    inline if @host.os != .android { return 0; }
     if handle == 0 { return 0; }
     if handle > self.indices.len { return 0; }
     self.indices.items[handle - 1]
