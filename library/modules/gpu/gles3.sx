@@ -15,8 +15,14 @@
 //   - `setVertexConstants(slot=1, data, 64)` is treated as the 4x4
 //     projection matrix and uploaded via `glUniformMatrix4fv(uProj)`,
 //     matching the renderer.sx shader contract. Other slots are no-ops.
-//   - `setTexture(slot=0, tex)` binds texture unit 0 and sets
-//     `uniform sampler2D uTex` to 0. Other slots are no-ops.
+//   - Texture slot `k` is texture unit `k`. Slot 0 samples through
+//     `uniform sampler2D uTex`, slot `k > 0` through `uTex<k>`;
+//     createShader points each at its unit. Each unit holds the sampler
+//     object of its slot's TextureAddress, so a texture's own filter and
+//     wrap parameters never apply.
+//   - Fragment-constant slot `k` is the uniform buffer at binding point
+//     `k`, which the fragment shader declares as
+//     `layout(std140) uniform uFrag<k> { ... };`.
 //   - The skinned shader takes the bone palette as
 //     `uniform vec4 uBones[240]`. Bone `i` is the three rows
 //     `uBones[i*3+0..2]` of a row-major affine transform, applied by
@@ -46,15 +52,26 @@ eglGetProcAddress :: (name: [*:0]u8) -> *void abi(.c) extern;
 Gles3TextureSlot :: struct {
     tex: u32 = 0;
     bytesPerPixel: u32 = 0;
+    // Levels past 0 are regenerated from level 0 after every upload.
+    mipmapped: bool = false;
 }
 
 Gles3ShaderSlot :: struct {
     program: u32 = 0;
     projLoc: i32 = 0 - 1;
-    texLoc:  i32 = 0 - 1;
     tintLoc: i32 = 0 - 1;
     bonesLoc: i32 = 0 - 1;
 }
+
+// The sampler uniform of each texture slot.
+GLES3_TEXTURE_UNIFORMS : [GPU_TEXTURE_SLOTS][*:0]u8 : .[
+    "uTex", "uTex1", "uTex2", "uTex3", "uTex4", "uTex5", "uTex6", "uTex7",
+];
+
+// The uniform block of each fragment-constant slot.
+GLES3_FRAGMENT_BLOCKS : [GPU_FRAGMENT_CONSTANT_SLOTS][*:0]u8 : .[
+    "uFrag0", "uFrag1", "uFrag2", "uFrag3", "uFrag4", "uFrag5", "uFrag6", "uFrag7",
+];
 
 Gles3Gpu :: struct {
     pixelW: i32 = 0;
@@ -79,6 +96,14 @@ Gles3Gpu :: struct {
     // Only the first `boneCount` matrices carry a live transform.
     bonePalette: [GPU_MAX_BONES]BoneMatrix = ---;
     boneCount: i32 = 0;
+
+    // Sampler objects indexed clamp, repeat; each texture unit holds the
+    // one its slot's sticky mode names.
+    samplers: [2]u32;
+    textureAddress: [GPU_TEXTURE_SLOTS]TextureAddress;
+
+    // The uniform buffer behind each fragment-constant slot.
+    fragmentUbos: [GPU_FRAGMENT_CONSTANT_SLOTS]u32;
 
     // Offscreen mode (initOffscreen): the framebuffer object every frame
     // renders into, with its color and depth renderbuffers.
@@ -144,6 +169,41 @@ Gles3Gpu :: struct {
         }
         true
     }
+
+    newTexture :: (self: *Gles3Gpu, w: i32, h: i32, format: TextureFormat, pixels: *void, mipmapped: bool) -> TextureHandle {
+        if w <= 0 { return 0; }
+        if h <= 0 { return 0; }
+
+        internalFmt : i32 = 0;
+        extFmt : u32 = 0;
+        bpp : u32 = 0;
+        if format == .rgba8 {
+            internalFmt = GL_RGBA;
+            extFmt = GL_RGBA;
+            bpp = 4;
+        } else {
+            internalFmt = GL_R8;
+            extFmt = GL_RED;
+            bpp = 1;
+        }
+
+        t : u32 = 0;
+        glGenTextures(1, *t);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, internalFmt, w, h, 0, extFmt, GL_UNSIGNED_BYTE, pixels);
+        // The slot samplers filter between mip levels; a texture that has
+        // only level 0 stays complete by ending its chain there.
+        if mipmapped {
+            glGenerateMipmap(GL_TEXTURE_2D);
+        } else {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        }
+
+        slot : Gles3TextureSlot = .{ tex = t, bytesPerPixel = bpp, mipmapped = mipmapped };
+        self.textures.append(slot, self.parentAllocator);
+        self.textures.len.(u32)
+    }
 }
 
 // ── GPU impl ───────────────────────────────────────────────────────────
@@ -152,8 +212,9 @@ impl GPU for Gles3Gpu {
     // Must be called once a GLES3 context is current. On Android EGL is
     // owned by AndroidPlatform (runFrameLoop makes its context current
     // before invoking the user's per-frame closure) and init() populates
-    // the GL function pointers via opengl.sx's loadGl. Sets up the VAOs.
-    // `target` is unused.
+    // the GL function pointers via opengl.sx's loadGl. Sets up the VAOs,
+    // the slot samplers and the fragment-constant buffers. `target` is
+    // unused.
     init :: (self: *Gles3Gpu, target: *void, pixelW: i32, pixelH: i32) -> bool {
         self.pixelW = pixelW;
         self.pixelH = pixelH;
@@ -173,6 +234,17 @@ impl GPU for Gles3Gpu {
         glGenVertexArrays(1, *self.vao);
         glGenVertexArrays(1, *self.meshVao);
         glGenVertexArrays(1, *self.skinVao);
+
+        glGenSamplers(2, *self.samplers[0]);
+        gles3ConfigureSampler(self.samplers[0], GL_CLAMP_TO_EDGE);
+        gles3ConfigureSampler(self.samplers[1], GL_REPEAT);
+        unit : u32 = 0;
+        while unit < GPU_TEXTURE_SLOTS {
+            glBindSampler(unit, gles3Sampler(self, self.textureAddress[unit]));
+            unit += 1;
+        }
+
+        glGenBuffers(GPU_FRAGMENT_CONSTANT_SLOTS, *self.fragmentUbos[0]);
 
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -215,10 +287,30 @@ impl GPU for Gles3Gpu {
         slot : Gles3ShaderSlot = .{
             program = prog,
             projLoc = glGetUniformLocation(prog, "uProj".ptr),
-            texLoc  = glGetUniformLocation(prog, "uTex".ptr),
             tintLoc = glGetUniformLocation(prog, "uTint".ptr),
             bonesLoc = glGetUniformLocation(prog, "uBones".ptr),
         };
+
+        // Sampler uniforms are program state set through the current
+        // program; the shader in use is restored after.
+        glUseProgram(prog);
+        k : i64 = 0;
+        while k < GPU_TEXTURE_SLOTS {
+            loc := glGetUniformLocation(prog, GLES3_TEXTURE_UNIFORMS[k]);
+            if loc >= 0 { glUniform1i(loc, k.(i32)); }
+            k += 1;
+        }
+        inUse : u32 = 0;
+        if self.currentShader != 0 { inUse = self.shaders.items[self.currentShader - 1].program; }
+        glUseProgram(inUse);
+
+        k = 0;
+        while k < GPU_FRAGMENT_CONSTANT_SLOTS {
+            block := glGetUniformBlockIndex(prog, GLES3_FRAGMENT_BLOCKS[k]);
+            if block != GL_INVALID_INDEX { glUniformBlockBinding(prog, block, k.(u32)); }
+            k += 1;
+        }
+
         self.shaders.append(slot, self.parentAllocator);
         self.shaders.len.(u32)
     }
@@ -276,35 +368,11 @@ impl GPU for Gles3Gpu {
     }
 
     createTexture :: (self: *Gles3Gpu, w: i32, h: i32, format: TextureFormat, pixels: *void) -> TextureHandle {
-        if w <= 0 { return 0; }
-        if h <= 0 { return 0; }
+        self.newTexture(w, h, format, pixels, false)
+    }
 
-        internalFmt : i32 = 0;
-        extFmt : u32 = 0;
-        bpp : u32 = 0;
-        if format == .rgba8 {
-            internalFmt = GL_RGBA;
-            extFmt = GL_RGBA;
-            bpp = 4;
-        } else {
-            internalFmt = GL_R8;
-            extFmt = GL_RED;
-            bpp = 1;
-        }
-
-        t : u32 = 0;
-        glGenTextures(1, *t);
-        glBindTexture(GL_TEXTURE_2D, t);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(GL_TEXTURE_2D, 0, internalFmt, w, h, 0, extFmt, GL_UNSIGNED_BYTE, pixels);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-        slot : Gles3TextureSlot = .{ tex = t, bytesPerPixel = bpp };
-        self.textures.append(slot, self.parentAllocator);
-        self.textures.len.(u32)
+    createTextureMipmapped :: (self: *Gles3Gpu, w: i32, h: i32, format: TextureFormat, pixels: *void) -> TextureHandle {
+        self.newTexture(w, h, format, pixels, true)
     }
 
     updateTextureRegion :: (self: *Gles3Gpu, handle: TextureHandle, x: i32, y: i32, w: i32, h: i32, pixels: *void) {
@@ -319,6 +387,7 @@ impl GPU for Gles3Gpu {
         glBindTexture(GL_TEXTURE_2D, slot.tex);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, extFmt, GL_UNSIGNED_BYTE, pixels);
+        if slot.mipmapped { glGenerateMipmap(GL_TEXTURE_2D); }
     }
 
     // A no-op on Android: opengl.sx's loader carries no glDeleteProgram,
@@ -388,19 +457,19 @@ impl GPU for Gles3Gpu {
     }
 
     setTexture :: (self: *Gles3Gpu, slot: u32, handle: TextureHandle) {
-        if slot != 0 { return; } // renderer only uses unit 0
+        if slot >= GPU_TEXTURE_SLOTS { return; }
         if handle == 0 { return; }
         if handle > self.textures.len { return; }
         t := self.textures.items[handle - 1].tex;
         if t == 0 { return; }
-        glActiveTexture(GL_TEXTURE0);
+        glActiveTexture(GL_TEXTURE0 + slot);
         glBindTexture(GL_TEXTURE_2D, t);
-        if self.currentShader != 0 {
-            if self.currentShader <= self.shaders.len {
-                loc := self.shaders.items[self.currentShader - 1].texLoc;
-                if loc >= 0 { glUniform1i(loc, 0); }
-            }
-        }
+    }
+
+    setTextureAddress :: (self: *Gles3Gpu, slot: u32, mode: TextureAddress) {
+        if slot >= GPU_TEXTURE_SLOTS { return; }
+        self.textureAddress[slot] = mode;
+        glBindSampler(slot, gles3Sampler(self, mode));
     }
 
     // Slot 1 + 64 bytes is the 4x4 projection matrix into `uniform mat4
@@ -418,6 +487,16 @@ impl GPU for Gles3Gpu {
             if shader.tintLoc < 0 { return; }
             glUniform4fv(shader.tintLoc, 1, data);
         }
+    }
+
+    setFragmentConstants :: (self: *Gles3Gpu, slot: u32, data: *void, sizeBytes: i64) {
+        if slot >= GPU_FRAGMENT_CONSTANT_SLOTS { return; }
+        if data == null { return; }
+        if sizeBytes <= 0 { return; }
+        ubo := self.fragmentUbos[slot];
+        glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+        glBufferData(GL_UNIFORM_BUFFER, sizeBytes, data, GL_DYNAMIC_DRAW);
+        glBindBufferBase(GL_UNIFORM_BUFFER, slot, ubo);
     }
 
     setScissor :: (self: *Gles3Gpu, x: i32, y: i32, w: i32, h: i32) {
@@ -514,6 +593,17 @@ gles3ApplyDepthMode :: (self: *Gles3Gpu) {
     } else {
         glDepthFunc(GL_LEQUAL);
     }
+}
+
+gles3ConfigureSampler :: (sampler: u32, wrap: u32) {
+    glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glSamplerParameteri(sampler, GL_TEXTURE_WRAP_S, wrap.(i32));
+    glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T, wrap.(i32));
+}
+
+gles3Sampler :: (self: *Gles3Gpu, mode: TextureAddress) -> u32 {
+    if mode == .repeat then self.samplers[1] else self.samplers[0]
 }
 
 gles3BonesLoc :: (self: *Gles3Gpu) -> i32 {

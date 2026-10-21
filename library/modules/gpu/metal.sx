@@ -68,6 +68,13 @@ MTL_COMPARE_FUNCTION_ALWAYS :u64: 7;
 MTL_BLEND_FACTOR_SRC_ALPHA       :u64: 4;
 MTL_BLEND_FACTOR_ONE_MINUS_SRC_A :u64: 5;
 
+// MTLSamplerMinMagFilter / MTLSamplerMipFilter / MTLSamplerAddressMode —
+// the subset texture slots sample with.
+MTL_SAMPLER_MIN_MAG_FILTER_LINEAR :u64: 1;
+MTL_SAMPLER_MIP_FILTER_LINEAR     :u64: 2;
+MTL_SAMPLER_ADDRESS_CLAMP_TO_EDGE :u64: 0;
+MTL_SAMPLER_ADDRESS_REPEAT        :u64: 2;
+
 // MTLClearColor is an f64 HFA; MTLRegion (48 B) and MTLScissorRect
 // (32 B) are large integer aggregates passed by value. DSL dispatch
 // marshals both classes per the C ABI (HFA registers / caller copy +
@@ -112,6 +119,19 @@ MTLDepthStencilDescriptor :: @ObjcClass("MTLDepthStencilDescriptor", extends = N
     init :: (self: *Self) -> *MTLDepthStencilDescriptor;
     setDepthCompareFunction :: (self: *Self, fn: u64);
     setDepthWriteEnabled :: (self: *Self, on: BOOL);
+}
+
+MTLSamplerState :: @ObjcClass("MTLSamplerState", extends = NSObject) extern {
+}
+
+MTLSamplerDescriptor :: @ObjcClass("MTLSamplerDescriptor", extends = NSObject) extern {
+    alloc :: () -> *MTLSamplerDescriptor;
+    init :: (self: *Self) -> *MTLSamplerDescriptor;
+    setMinFilter :: (self: *Self, f: u64);
+    setMagFilter :: (self: *Self, f: u64);
+    setMipFilter :: (self: *Self, f: u64);
+    setSAddressMode :: (self: *Self, mode: u64);
+    setTAddressMode :: (self: *Self, mode: u64);
 }
 
 MTLLibrary :: @ObjcClass("MTLLibrary", extends = NSObject) extern {
@@ -177,7 +197,9 @@ MTLRenderCommandEncoder :: @ObjcClass("MTLRenderCommandEncoder") extern {
     setRenderPipelineState :: (self: *Self, state: *MTLRenderPipelineState);
     setVertexBuffer_offset_atIndex :: (self: *Self, buf: *MTLBuffer, offset: u64, index: u64);
     setFragmentTexture_atIndex :: (self: *Self, tex: *MTLTexture, index: u64);
+    setFragmentSamplerState_atIndex :: (self: *Self, state: *MTLSamplerState, index: u64);
     setVertexBytes_length_atIndex :: (self: *Self, bytes: *void, length: u64, index: u64);
+    setFragmentBytes_length_atIndex :: (self: *Self, bytes: *void, length: u64, index: u64);
     setScissorRect :: (self: *Self, rect: MTLScissorRect);
     setDepthStencilState :: (self: *Self, state: *MTLDepthStencilState);
     drawPrimitives_vertexStart_vertexCount :: (self: *Self, prim: u64, start: u64, count: u64);
@@ -187,6 +209,7 @@ MTLRenderCommandEncoder :: @ObjcClass("MTLRenderCommandEncoder") extern {
 MTLBlitCommandEncoder :: @ObjcClass("MTLBlitCommandEncoder") extern {
     endEncoding :: (self: *Self);
     copyFromTexture_toTexture :: (self: *Self, src: *MTLTexture, dst: *MTLTexture);
+    generateMipmapsForTexture :: (self: *Self, tex: *MTLTexture);
 }
 
 CAMetalDrawable :: @ObjcClass("CAMetalDrawable") extern {
@@ -219,6 +242,7 @@ MTLDevice :: @ObjcClass("MTLDevice") extern {
     newLibraryWithSource_options_error :: (self: *Self, src: *NSString, options: *void, err: **void) -> *MTLLibrary;
     newRenderPipelineStateWithDescriptor_error :: (self: *Self, desc: *MTLRenderPipelineDescriptor, err: **void) -> *MTLRenderPipelineState;
     newDepthStencilStateWithDescriptor :: (self: *Self, desc: *MTLDepthStencilDescriptor) -> *MTLDepthStencilState;
+    newSamplerStateWithDescriptor :: (self: *Self, desc: *MTLSamplerDescriptor) -> *MTLSamplerState;
 }
 
 // Pixel sub-format storage for textures. Tracks the bytes-per-pixel for the
@@ -226,6 +250,8 @@ MTLDevice :: @ObjcClass("MTLDevice") extern {
 TextureSlot :: struct {
     tex: *MTLTexture = null;
     bytesPerPixel: u32 = 0;
+    // Levels past 0 are regenerated from level 0 after every upload.
+    mipmapped: bool = false;
 }
 
 MetalGPU :: struct {
@@ -262,6 +288,11 @@ MetalGPU :: struct {
     depthStates: [3]*MTLDepthStencilState = .[null, null, null];
 
     boundIndex: *MTLBuffer = null;
+
+    // Sticky per-slot addressing, bound with the slot's texture. A sampler
+    // state per TextureAddress, built on first use.
+    textureAddress: [GPU_TEXTURE_SLOTS]TextureAddress;
+    samplerStates: [2]*MTLSamplerState = .[null, null];
 
     // Only the first `boneCount` matrices carry a live transform.
     bonePalette: [GPU_MAX_BONES]BoneMatrix = ---;
@@ -322,6 +353,84 @@ MetalGPU :: struct {
         desc.release();
         self.depthStates[idx] = st;
         st
+    }
+
+    samplerState :: (self: *MetalGPU, mode: TextureAddress) -> *MTLSamplerState {
+        idx : i64 = if mode == .repeat then 1 else 0;
+        cached := self.samplerStates[idx];
+        if cached != null { return cached; }
+        if self.device == null { return null; }
+
+        address := if mode == .repeat then MTL_SAMPLER_ADDRESS_REPEAT else MTL_SAMPLER_ADDRESS_CLAMP_TO_EDGE;
+        desc := MTLSamplerDescriptor.alloc().init();
+        desc.setMinFilter(MTL_SAMPLER_MIN_MAG_FILTER_LINEAR);
+        desc.setMagFilter(MTL_SAMPLER_MIN_MAG_FILTER_LINEAR);
+        desc.setMipFilter(MTL_SAMPLER_MIP_FILTER_LINEAR);
+        desc.setSAddressMode(address);
+        desc.setTAddressMode(address);
+
+        st := self.device.newSamplerStateWithDescriptor(desc);
+        desc.release();
+        self.samplerStates[idx] = st;
+        st
+    }
+
+    bindSampler :: (self: *MetalGPU, slot: u32) {
+        st := self.samplerState(self.textureAddress[slot]);
+        if st == null { return; }
+        self.encoder.setFragmentSamplerState_atIndex(st, slot);
+    }
+
+    newTexture :: (self: *MetalGPU, w: i32, h: i32, format: TextureFormat, pixels: *void, mipmapped: bool) -> TextureHandle {
+        if self.device == null { return 0; }
+        if w <= 0 { return 0; }
+        if h <= 0 { return 0; }
+
+        pixelFormat : u64 = 0;
+        bytesPerPixel : u32 = 0;
+        if format == .rgba8 {
+            pixelFormat = MTL_PIXEL_FORMAT_RGBA8_UNORM;
+            bytesPerPixel = 4;
+        } else {
+            pixelFormat = MTL_PIXEL_FORMAT_R8_UNORM;
+            bytesPerPixel = 1;
+        }
+
+        desc := MTLTextureDescriptor.texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            pixelFormat, w.(u64), h.(u64), mipmapped.(BOOL));
+        if desc == null { return 0; }
+
+        // Force shared storage so the CPU can keep writing pixels (atlas updates,
+        // sprite uploads). On iOS-sim under Apple Silicon the convenience class
+        // method's default storage isn't reliably shared for every format.
+        desc.setStorageMode(MTL_STORAGE_MODE_SHARED);
+
+        tex := self.device.newTextureWithDescriptor(desc);
+        if tex == null { return 0; }
+
+        slot : TextureSlot = .{ tex = tex, bytesPerPixel = bytesPerPixel, mipmapped = mipmapped };
+        self.textures.append(slot, self.parentAllocator);
+        handle : u32 = self.textures.len.(u32);
+
+        if pixels != null {
+            self.updateTextureRegion(handle, 0, 0, w, h, pixels);
+        }
+
+        handle
+    }
+
+    // Rebuild every level past 0 from level 0. Waits for the blit, so the
+    // next CPU upload cannot race the GPU reading level 0.
+    generateMipmaps :: (self: *MetalGPU, tex: *MTLTexture) {
+        if self.queue == null { return; }
+        cmd := self.queue.commandBuffer();
+        if cmd == null { return; }
+        blit := cmd.blitCommandEncoder();
+        if blit == null { return; }
+        blit.generateMipmapsForTexture(tex);
+        blit.endEncoding();
+        cmd.commit();
+        cmd.waitUntilCompleted();
     }
 
     ensureDepthTexture :: (self: *MetalGPU) -> *MTLTexture {
@@ -669,41 +778,11 @@ impl GPU for MetalGPU {
     }
 
     createTexture :: (self: *MetalGPU, w: i32, h: i32, format: TextureFormat, pixels: *void) -> TextureHandle {
-        if self.device == null { return 0; }
-        if w <= 0 { return 0; }
-        if h <= 0 { return 0; }
+        self.newTexture(w, h, format, pixels, false)
+    }
 
-        pixelFormat : u64 = 0;
-        bytesPerPixel : u32 = 0;
-        if format == .rgba8 {
-            pixelFormat = MTL_PIXEL_FORMAT_RGBA8_UNORM;
-            bytesPerPixel = 4;
-        } else {
-            pixelFormat = MTL_PIXEL_FORMAT_R8_UNORM;
-            bytesPerPixel = 1;
-        }
-
-        desc := MTLTextureDescriptor.texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            pixelFormat, w.(u64), h.(u64), 0);
-        if desc == null { return 0; }
-
-        // Force shared storage so the CPU can keep writing pixels (atlas updates,
-        // sprite uploads). On iOS-sim under Apple Silicon the convenience class
-        // method's default storage isn't reliably shared for every format.
-        desc.setStorageMode(MTL_STORAGE_MODE_SHARED);
-
-        tex := self.device.newTextureWithDescriptor(desc);
-        if tex == null { return 0; }
-
-        slot : TextureSlot = .{ tex = tex, bytesPerPixel = bytesPerPixel };
-        self.textures.append(slot, self.parentAllocator);
-
-        if pixels != null {
-            handle : u32 = self.textures.len.(u32);
-            self.updateTextureRegion(handle, 0, 0, w, h, pixels);
-        }
-
-        self.textures.len.(u32)
+    createTextureMipmapped :: (self: *MetalGPU, w: i32, h: i32, format: TextureFormat, pixels: *void) -> TextureHandle {
+        self.newTexture(w, h, format, pixels, true)
     }
 
     updateTextureRegion :: (self: *MetalGPU, tex: TextureHandle, x: i32, y: i32, w: i32, h: i32, pixels: *void) {
@@ -721,6 +800,7 @@ impl GPU for MetalGPU {
         };
         bytesPerRow : u64 = slot.bytesPerPixel * w.(u32);
         slot.tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, pixels, bytesPerRow);
+        if slot.mipmapped { self.generateMipmaps(slot.tex); }
     }
 
     // ── Destroy ──────────────────────────────────────────────────────────
@@ -767,6 +847,7 @@ impl GPU for MetalGPU {
         obj.release();
         self.textures.items[tex - 1].tex = null;
         self.textures.items[tex - 1].bytesPerPixel = 0;
+        self.textures.items[tex - 1].mipmapped = false;
     }
 
     // ── Per-draw state ───────────────────────────────────────────────────
@@ -793,11 +874,20 @@ impl GPU for MetalGPU {
 
     setTexture :: (self: *MetalGPU, slot: u32, tex: TextureHandle) {
         if self.encoder == null { return; }
+        if slot >= GPU_TEXTURE_SLOTS { return; }
         if tex == 0 { return; }
         if tex > self.textures.len { return; }
         mtex := self.textures.items[tex - 1].tex;
         if mtex == null { return; }
         self.encoder.setFragmentTexture_atIndex(mtex, slot);
+        self.bindSampler(slot);
+    }
+
+    setTextureAddress :: (self: *MetalGPU, slot: u32, mode: TextureAddress) {
+        if slot >= GPU_TEXTURE_SLOTS { return; }
+        self.textureAddress[slot] = mode;
+        if self.encoder == null { return; }
+        self.bindSampler(slot);
     }
 
     setVertexConstants :: (self: *MetalGPU, slot: u32, data: *void, sizeBytes: i64) {
@@ -805,6 +895,14 @@ impl GPU for MetalGPU {
         if data == null { return; }
         if sizeBytes <= 0 { return; }
         self.encoder.setVertexBytes_length_atIndex(data, sizeBytes.(u64), slot);
+    }
+
+    setFragmentConstants :: (self: *MetalGPU, slot: u32, data: *void, sizeBytes: i64) {
+        if self.encoder == null { return; }
+        if slot >= GPU_FRAGMENT_CONSTANT_SLOTS { return; }
+        if data == null { return; }
+        if sizeBytes <= 0 { return; }
+        self.encoder.setFragmentBytes_length_atIndex(data, sizeBytes.(u64), slot);
     }
 
     setScissor :: (self: *MetalGPU, x: i32, y: i32, w: i32, h: i32) {
