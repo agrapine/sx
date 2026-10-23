@@ -3046,7 +3046,8 @@ const FieldLvalue = struct { ptr: Ref, ty: TypeId };
 /// pointer object dereferenced. A pointer held in a field, an element or a
 /// deref arrives as its slot's address and is loaded out of it; any other
 /// pointer object's value already is the address. A guard-narrowed `?*T` local
-/// unwraps to its pointee; a narrowed `?Struct` value stays the optional.
+/// unwraps to its pointee, and any other narrowed optional local to its payload
+/// in the optional's own slot, so a write reaches the local.
 fn fieldObject(self: *Lowering, obj: *const Node) FieldLvalue {
     const ptr = self.lowerExprAsPtr(obj);
     const ty = self.inferExprType(obj);
@@ -3058,6 +3059,7 @@ fn fieldObject(self: *Lowering, obj: *const Node) FieldLvalue {
             const unwrapped = self.builder.emit(.{ .optional_unwrap = .{ .operand = self.builder.load(ptr, ty) } }, child);
             return .{ .ptr = unwrapped, .ty = self.module.types.get(child).pointer.pointee };
         }
+        return .{ .ptr = self.builder.structGepTyped(ptr, 0, self.module.types.ptrTo(child), ty), .ty = child };
     }
     if (info != .pointer) return .{ .ptr = ptr, .ty = ty };
     const in_slot = obj.data == .field_access or obj.data == .index_expr or

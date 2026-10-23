@@ -2259,13 +2259,15 @@ got == null or got.len != want.len
 
 A narrowed binding reads as its payload: a declaration without a type
 annotation that copies it (`y := x`) takes the payload type, and `?!` on it is
-refused (§Force Unwrap).
+refused (§Force Unwrap). A field of its payload is a place in the binding's own
+storage, so `c.n = 7` writes `c`.
 
 Reassignment kills narrowing.
 
 Taking a binding's address lets a write through that address clear it: from
 then on, every call and every store to anything but a bare name kills its
-narrowing, and a fresh guard narrows it again.
+narrowing, and a fresh guard narrows it again. A field's address (`*c.n`) is
+not the binding's address and leaves its narrowing alone.
 
 No proof of the forming frame narrows a binding in a build block's body, so a
 call the body makes that passes one of the frame's bindings by name, as an
