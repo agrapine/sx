@@ -1,0 +1,122 @@
+// GLES3 offscreen host for the GPU protocol: a pbuffer EGL context from a
+// libEGL loaded at runtime, with Gles3Gpu rendering into a framebuffer
+// object (Gles3Gpu.initOffscreen). It needs no window, display server or
+// device, so a desktop renders GLES3 goldens through ANGLE, the GLES3
+// implementation the Android emulator ships.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/ffi/opengl.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/gles3.sx";
+
+EGL_SURFACE_TYPE          :i32: 0x3033;
+EGL_PBUFFER_BIT           :i32: 0x0001;
+EGL_RENDERABLE_TYPE       :i32: 0x3040;
+EGL_OPENGL_ES3_BIT        :i32: 0x0040;
+EGL_RED_SIZE              :i32: 0x3024;
+EGL_GREEN_SIZE            :i32: 0x3023;
+EGL_BLUE_SIZE             :i32: 0x3022;
+EGL_ALPHA_SIZE            :i32: 0x3021;
+EGL_WIDTH                 :i32: 0x3057;
+EGL_HEIGHT                :i32: 0x3056;
+EGL_NONE                  :i32: 0x3038;
+EGL_CONTEXT_MAJOR_VERSION :i32: 0x3098;
+EGL_OPENGL_ES_API         :u32: 0x30A0;
+
+inline if @host.os == .macos {
+    ANGLE_EGL_IN_SDK :: "emulator/lib64/gles_angle/libEGL.dylib";
+} else {
+    ANGLE_EGL_IN_SDK :: "emulator/lib64/gles_angle/libEGL.so";
+}
+
+// The path, from context.allocator, of the ANGLE libEGL of the Android
+// SDK at $ANDROID_HOME, $ANDROID_SDK_ROOT or ~/Library/Android/sdk, the
+// first that holds one.
+angleEglPath :: () -> ?string {
+    if sdk := process.env("ANDROID_HOME") {
+        defer mem.free(context.allocator, sdk);
+        if p := angleEglIn(sdk) { return p; }
+    }
+    if sdk := process.env("ANDROID_SDK_ROOT") {
+        defer mem.free(context.allocator, sdk);
+        if p := angleEglIn(sdk) { return p; }
+    }
+    if home := process.env("HOME") {
+        defer mem.free(context.allocator, home);
+        sdk := pathJoin(home, "Library/Android/sdk");
+        found := angleEglIn(sdk);
+        context.allocator.free(sdk);
+        if p := found { return p; }
+    }
+    null
+}
+
+angleEglIn :: (sdk: string) -> ?string {
+    p := pathJoin(sdk, ANGLE_EGL_IN_SDK);
+    if fs.exists(p) { return p; }
+    context.allocator.free(p);
+    null
+}
+
+Gles3Offscreen :: struct {
+    gpu: Gles3Gpu;
+
+    // Make a pbuffer GLES3 context from the libEGL at `eglPath` current,
+    // load opengl.sx's pointers through it, and init `gpu` offscreen at
+    // w × h. The pbuffer is 1 × 1: frames render into the gpu's
+    // framebuffer object.
+    open :: (self: *Gles3Offscreen, eglPath: string, w: i32, h: i32) -> bool {
+        pathZ := mem.cloneZ(context.allocator, eglPath);
+        lib := c.dlopen(pathZ, c.RTLD_NOW);
+        mem.free(context.allocator, pathZ);
+        if lib == null { return false; }
+        getProc := c.dlsym(lib, "eglGetProcAddress")?.(([*:0]u8) -> *void abi(.c));
+        if getProc == null { return false; }
+
+        eglGetDisplay : (?*void) -> ?*void abi(.c) = ---;
+        eglInitialize : (*void, *i32, *i32) -> u32 abi(.c) = ---;
+        eglBindAPI : (u32) -> u32 abi(.c) = ---;
+        eglChooseConfig : (*void, [*]i32, **void, i32, *i32) -> u32 abi(.c) = ---;
+        eglCreatePbufferSurface : (*void, *void, [*]i32) -> ?*void abi(.c) = ---;
+        eglCreateContext : (*void, *void, ?*void, [*]i32) -> ?*void abi(.c) = ---;
+        eglMakeCurrent : (*void, *void, *void, *void) -> u32 abi(.c) = ---;
+        loadFn(*eglGetDisplay, "eglGetDisplay", getProc);
+        loadFn(*eglInitialize, "eglInitialize", getProc);
+        loadFn(*eglBindAPI, "eglBindAPI", getProc);
+        loadFn(*eglChooseConfig, "eglChooseConfig", getProc);
+        loadFn(*eglCreatePbufferSurface, "eglCreatePbufferSurface", getProc);
+        loadFn(*eglCreateContext, "eglCreateContext", getProc);
+        loadFn(*eglMakeCurrent, "eglMakeCurrent", getProc);
+
+        display := eglGetDisplay(null);
+        if display == null { return false; }
+        major : i32 = 0;
+        minor : i32 = 0;
+        if eglInitialize(display, *major, *minor) == 0 { return false; }
+        if eglBindAPI(EGL_OPENGL_ES_API) == 0 { return false; }
+
+        configAttrs : [13]i32 = .[
+            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+            EGL_NONE,
+        ];
+        config : *void = null;
+        count : i32 = 0;
+        if eglChooseConfig(display, *configAttrs[0], *config, 1, *count) == 0 { return false; }
+        if count < 1 { return false; }
+
+        surfaceAttrs : [5]i32 = .[EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE];
+        surface := eglCreatePbufferSurface(display, config, *surfaceAttrs[0]);
+        if surface == null { return false; }
+        contextAttrs : [3]i32 = .[EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE];
+        ctx := eglCreateContext(display, config, null, *contextAttrs[0]);
+        if ctx == null { return false; }
+        if eglMakeCurrent(display, surface, surface, ctx) == 0 { return false; }
+
+        loadGl(getProc);
+        self.gpu.initOffscreen(w, h)
+    }
+}
