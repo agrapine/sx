@@ -3258,6 +3258,14 @@ pub const Lowering = struct {
         return self.builder.emit(.{ .widen = .{ .operand = len, .from = len_ty, .to = .i64 } }, .i64);
     }
 
+    /// An integer position (a range or slice bound, a part index) as the `i64`
+    /// its offset arithmetic runs in, extended by its own signedness.
+    pub fn positionI64(self: *Lowering, pos: Ref) Ref {
+        const ty = self.builder.getRefType(pos);
+        if (ty == .i64 or self.module.types.integerLayout(ty) == null) return pos;
+        return self.coerceExplicit(pos, ty, .i64);
+    }
+
     /// The element type when `ty` is a POINTER TO AN ARRAY (`*[N]T` → T),
     /// else null. Indexing auto-derefs this shape (GEP the pointee array
     /// through the pointer value); kept OUT of `getElementType` so the

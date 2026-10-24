@@ -4184,7 +4184,7 @@ fn lowerBoxedViewIntrinsic(self: *Lowering, id: intrinsics.Id, c: *const ast.Cal
     // target does not leak into it.
     const saved_target = self.target_type;
     self.target_type = .i64;
-    const idx = self.lowerExpr(c.args[1]);
+    const idx = self.positionI64(self.lowerExpr(c.args[1]));
     self.target_type = saved_target;
 
     // A fat pointer's parts stride from the buffer its header names, off a
@@ -4508,7 +4508,7 @@ pub fn tryLowerReflectionCall(self: *Lowering, name: []const u8, c: *const ast.C
         // into an `xx` index argument.
         const saved_target = self.target_type;
         self.target_type = .i64;
-        const idx = self.lowerExpr(c.args[2]);
+        const idx = self.positionI64(self.lowerExpr(c.args[2]));
         self.target_type = saved_target;
         var tag: Ref = undefined;
         var elem_size: Ref = undefined;

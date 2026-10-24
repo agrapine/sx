@@ -3322,10 +3322,10 @@ pub fn lowerSliceExpr(self: *Lowering, se: *const ast.SliceExpr) Ref {
     }
     const elem_ty = self.getElementType(obj_ty);
     const sentinel = if (se.end == null) self.module.types.sentinelOf(obj_ty) else null;
-    var lo = if (se.start) |s| self.lowerExpr(s) else self.builder.constInt(0, .i64);
+    var lo = if (se.start) |s| self.positionI64(self.lowerExpr(s)) else self.builder.constInt(0, .i64);
     if (se.start_exclusive) lo = self.builder.add(lo, self.builder.constInt(1, .i64), .i64);
     var hi = if (se.end) |e|
-        self.lowerExpr(e)
+        self.positionI64(self.lowerExpr(e))
     else if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .many_pointer) blk: {
         if (sentinel) |x| break :blk emitTerminatorScan(self, obj, lo, elem_ty, x);
         if (self.diagnostics) |d|
@@ -6066,8 +6066,8 @@ fn lowerSequenceEquality(self: *Lowering, lhs: Ref, rhs: Ref, elem: TypeId, want
             self.builder.emit(.{ .str_ne = cmp }, .bool);
     }
 
-    const l_len = self.builder.emit(.{ .length = .{ .operand = l } }, self.module.types.lenTypeOf(self.builder.getRefType(l)));
-    const r_len = self.builder.emit(.{ .length = .{ .operand = r } }, self.module.types.lenTypeOf(self.builder.getRefType(r)));
+    const l_len = self.emitLengthI64(l, self.builder.getRefType(l));
+    const r_len = self.emitLengthI64(r, self.builder.getRefType(r));
     const len_eq = self.builder.cmpEq(l_len, r_len);
 
     const head_bb = self.freshBlockWithParams("seqeq.head", &.{.i64});
