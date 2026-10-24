@@ -274,6 +274,25 @@ pub const Module = struct {
         return &self.functions.items[id.index()];
     }
 
+    /// Frees `fid`'s body and leaves it an extern stub with its signature.
+    pub fn discardToStub(self: *Module, fid: FuncId) void {
+        const func = self.getFunctionMut(fid);
+        func.deinit(self.alloc);
+        func.blocks = .empty;
+        func.refs = .empty;
+        func.is_extern = true;
+        func.linkage = .external;
+    }
+
+    /// Frees `fid`'s body and puts back `stub`, a copy of the function taken
+    /// while it was an extern stub. The copy owns no blocks and no table.
+    pub fn restoreStub(self: *Module, fid: FuncId, stub: Function) void {
+        std.debug.assert(stub.is_extern and stub.blocks.capacity == 0 and stub.refs.capacity == 0);
+        const func = self.getFunctionMut(fid);
+        func.deinit(self.alloc);
+        func.* = stub;
+    }
+
     pub fn addGlobal(self: *Module, global: Global) GlobalId {
         const id = GlobalId.fromIndex(@intCast(self.globals.items.len));
         self.globals.append(self.alloc, global) catch unreachable;
@@ -337,16 +356,21 @@ pub const ConstFloatInfo = struct {
 
 pub const Builder = struct {
     module: *Module,
-    func: ?FuncId = null,
-    current_block: ?BlockId = null,
-    /// Running instruction counter within the current function (for Ref assignment).
-    inst_counter: u32 = 0,
+    cursor: Cursor = .{},
     /// Source span stamped onto every instruction emitted via `emit`/`emitVoid`
     /// Lowering sets it (save/restore) at each AST node so the IR
     /// carries per-instruction locations for DWARF `.debug_line` + comptime
     /// frame resolution. Defaults empty for instructions emitted outside a
     /// node context (synthetic prologue/epilogue, etc.).
     current_span: Span = .{},
+
+    /// Where emission goes: a function, its current block, and the ref its
+    /// next instruction takes.
+    pub const Cursor = struct {
+        func: ?FuncId = null,
+        block: ?BlockId = null,
+        counter: u32 = 0,
+    };
 
     pub fn init(module: *Module) Builder {
         return .{ .module = module };
@@ -363,19 +387,28 @@ pub const Builder = struct {
                 existing.params = self.module.slice_arena.allocator().dupe(Function.Param, params) catch params;
                 existing.ret = ret_ty;
                 const id = FuncId.fromIndex(@intCast(i));
-                self.func = id;
-                self.inst_counter = @intCast(params.len);
-                self.current_block = null;
+                _ = self.enterFunction(id);
                 return id;
             }
         }
-        const func = Function.init(name, params, ret_ty);
-        const id = self.module.addFunction(func);
-        self.func = id;
-        // Reserve refs 0..N-1 for function parameters; instructions start at ref N.
-        self.inst_counter = @intCast(params.len);
-        self.current_block = null;
+        const id = self.module.addFunction(Function.init(name, params, ret_ty));
+        _ = self.enterFunction(id);
         return id;
+    }
+
+    /// Starts `func`'s body: the cursor names `func`, with refs 0..N-1
+    /// reserved for its parameters and no block. Returns the cursor it
+    /// replaced.
+    pub fn enterFunction(self: *Builder, func: FuncId) Cursor {
+        const f = self.module.getFunction(func);
+        std.debug.assert(f.blocks.items.len == 0 and f.refs.items.len == 0);
+        const outer = self.cursor;
+        self.cursor = .{ .func = func, .counter = @intCast(f.params.len) };
+        return outer;
+    }
+
+    pub fn restoreCursor(self: *Builder, cursor: Cursor) void {
+        self.cursor = cursor;
     }
 
     /// Declare an extern function (no body, external linkage).
@@ -388,9 +421,7 @@ pub const Builder = struct {
     }
 
     pub fn finalize(self: *Builder) void {
-        self.func = null;
-        self.current_block = null;
-        self.inst_counter = 0;
+        self.cursor = .{};
     }
 
     // ── Blocks ──────────────────────────────────────────────────────
@@ -408,31 +439,36 @@ pub const Builder = struct {
     }
 
     pub fn switchToBlock(self: *Builder, block: BlockId) void {
-        self.current_block = block;
+        self.cursor.block = block;
         // Record the starting ref index for this block
         const func = self.currentFunc();
         const blk = &func.blocks.items[block.index()];
-        blk.first_ref = self.inst_counter;
+        blk.first_ref = self.cursor.counter;
+    }
+
+    /// The instruction that defined `ref` in the current function, or null
+    /// when there is no current function or `ref` names a parameter or no
+    /// instruction.
+    fn refInst(self: *Builder, ref: Ref) ?*const Inst {
+        const func = self.module.getFunction(self.cursor.func orelse return null);
+        const ref_idx = @intFromEnum(ref);
+        if (ref_idx < func.params.len) return null;
+        const i = ref_idx - func.params.len;
+        if (i >= func.refs.items.len) return null;
+        const site = func.refs.items[i];
+        return &func.blocks.items[site.block.index()].insts.items[site.index];
     }
 
     /// Get the type of a previously emitted instruction Ref. A ref that can't
     /// be located (no active function, or an out-of-range ref) has no knowable
     /// type — return the `.unresolved` sentinel rather than a fabricated `.i64`.
     pub fn getRefType(self: *Builder, ref: Ref) TypeId {
-        if (self.func == null) return .unresolved;
-        const func = self.currentFunc();
+        const func_id = self.cursor.func orelse return .unresolved;
+        const params = self.module.getFunction(func_id).params;
         const ref_idx = @intFromEnum(ref);
-        // Check function parameters first (refs 0..N-1)
-        if (ref_idx < func.params.len) {
-            return func.params[ref_idx].ty;
-        }
-        for (func.blocks.items) |*block| {
-            const first = block.first_ref;
-            if (ref_idx >= first and ref_idx < first + @as(u32, @intCast(block.insts.items.len))) {
-                return block.insts.items[ref_idx - first].ty;
-            }
-        }
-        return .unresolved;
+        if (ref_idx < params.len) return params[ref_idx].ty;
+        const i = self.refInst(ref) orelse return .unresolved;
+        return i.ty;
     }
 
     /// The Op of the instruction that defined `ref`, or null when the ref is
@@ -441,17 +477,8 @@ pub const Builder = struct {
     /// inspect the defining shape (e.g. "was this value loaded from storage,
     /// and from which address?"), they don't mutate it.
     pub fn getRefOp(self: *Builder, ref: Ref) ?Op {
-        if (self.func == null) return null;
-        const func = self.currentFunc();
-        const ref_idx = @intFromEnum(ref);
-        if (ref_idx < func.params.len) return null;
-        for (func.blocks.items) |*block| {
-            const first = block.first_ref;
-            if (ref_idx >= first and ref_idx < first + @as(u32, @intCast(block.insts.items.len))) {
-                return block.insts.items[ref_idx - first].op;
-            }
-        }
-        return null;
+        const i = self.refInst(ref) orelse return null;
+        return i.op;
     }
 
     /// If `ref` points at a compile-time `const_float` instruction, return its
@@ -459,21 +486,11 @@ pub const Builder = struct {
     /// float→int coercion rule reads this to fold an integral literal to its
     /// int (and to locate a non-integral one for its diagnostic).
     pub fn constFloatInfo(self: *Builder, ref: Ref) ?ConstFloatInfo {
-        if (self.func == null) return null;
-        const func = self.currentFunc();
-        const ref_idx = @intFromEnum(ref);
-        if (ref_idx < func.params.len) return null;
-        for (func.blocks.items) |*block| {
-            const first = block.first_ref;
-            if (ref_idx >= first and ref_idx < first + @as(u32, @intCast(block.insts.items.len))) {
-                const i = block.insts.items[ref_idx - first];
-                return switch (i.op) {
-                    .const_float => |v| .{ .value = v, .span = i.span },
-                    else => null,
-                };
-            }
-        }
-        return null;
+        const i = self.refInst(ref) orelse return null;
+        return switch (i.op) {
+            .const_float => |v| .{ .value = v, .span = i.span },
+            else => null,
+        };
     }
 
     // ── Emit helpers ────────────────────────────────────────────────
@@ -483,18 +500,24 @@ pub const Builder = struct {
     }
 
     fn emitSpan(self: *Builder, op: Op, ty: TypeId, span: Span) Ref {
-        const block = self.currentBlock();
-        const ref = Ref.fromIndex(self.inst_counter);
-        self.inst_counter += 1;
-        block.insts.append(self.module.alloc, .{ .op = op, .ty = ty, .span = span }) catch unreachable;
+        const ref = Ref.fromIndex(self.cursor.counter);
+        self.append(.{ .op = op, .ty = ty, .span = span });
         return ref;
     }
 
     /// Emit an instruction with no meaningful result (terminators, stores).
     pub fn emitVoid(self: *Builder, op: Op, ty: TypeId) void {
-        const block = self.currentBlock();
-        self.inst_counter += 1;
-        block.insts.append(self.module.alloc, .{ .op = op, .ty = ty, .span = self.current_span }) catch unreachable;
+        self.append(.{ .op = op, .ty = ty, .span = self.current_span });
+    }
+
+    fn append(self: *Builder, instruction: Inst) void {
+        const func = self.currentFunc();
+        const block_id = self.cursor.block.?;
+        const block = &func.blocks.items[block_id.index()];
+        std.debug.assert(func.params.len + func.refs.items.len == self.cursor.counter);
+        func.refs.append(self.module.alloc, .{ .block = block_id, .index = @intCast(block.insts.items.len) }) catch unreachable;
+        block.insts.append(self.module.alloc, instruction) catch unreachable;
+        self.cursor.counter += 1;
     }
 
     // ── Constants ───────────────────────────────────────────────────
@@ -743,11 +766,6 @@ pub const Builder = struct {
     // ── Internal helpers ────────────────────────────────────────────
 
     pub fn currentFunc(self: *Builder) *Function {
-        return self.module.getFunctionMut(self.func.?);
-    }
-
-    fn currentBlock(self: *Builder) *Block {
-        const f = self.currentFunc();
-        return &f.blocks.items[self.current_block.?.index()];
+        return self.module.getFunctionMut(self.cursor.func.?);
     }
 };

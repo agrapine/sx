@@ -1237,9 +1237,7 @@ pub fn monomorphizePackFn(
 
     // Save state — mirrors monomorphizeFunction. The mono body's exit is
     // isolated by the guard above, which owns the inline-return target.
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     const saved_scope = self.scope;
     const saved_defer_base = self.func_defer_base;
     const saved_target = self.target_type;
@@ -1258,9 +1256,7 @@ pub fn monomorphizePackFn(
         self.pack_arg_types = saved_pat;
         self.pack_constraint = saved_pcon;
         self.current_ctx_ref = saved_ctx_ref;
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     // Generic type-params inferred at the call site (e.g. `$R` from the
