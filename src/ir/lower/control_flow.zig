@@ -1444,10 +1444,12 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
     self.endLoopProofs(&.{fe.body});
     self.builder.br(header_bb, &.{});
 
-    // Header: first cursor against the first bound.
+    // Header: first cursor against the first bound, in the cursor's type.
     self.builder.switchToBlock(header_bb);
     const cur0 = self.builder.load(preps.items[0].slot, .i64);
-    const cmp = self.builder.cmpLt(cur0, limit);
+    const limit_ty = self.builder.getRefType(limit);
+    const bound = if (limit_ty != .i64 and self.module.types.integerLayout(limit_ty) != null) self.coerceExplicit(limit, limit_ty, .i64) else limit;
+    const cmp = self.builder.cmpLt(cur0, bound);
     self.builder.condBr(cmp, body_bb, &.{}, exit_bb, &.{});
 
     // Body: bind one capture per position (when captures are present).

@@ -542,10 +542,22 @@ pub fn tryLowerErrorSetEquality(self: *Lowering, bop: *const ast.BinaryOp) ?Ref 
             }
         };
     }
+    // Two channel values compare as the channel that holds the other's members.
+    var lhs = lv;
+    var rhs = rv;
+    const lt = self.builder.getRefType(lv);
+    const rt = self.builder.getRefType(rv);
+    if (!self.module.types.sameType(lt, rt)) {
+        if (errorSetValueRetypeIsLegal(self, lt, rt)) {
+            lhs = self.coerceToType(lv, lt, rt);
+        } else if (errorSetValueRetypeIsLegal(self, rt, lt)) {
+            rhs = self.coerceToType(rv, rt, lt);
+        }
+    }
     return if (bop.op == .eq)
-        self.builder.cmpEq(lv, rv)
+        self.builder.cmpEq(lhs, rhs)
     else
-        self.builder.emit(.{ .cmp_ne = .{ .lhs = lv, .rhs = rv } }, .bool);
+        self.builder.emit(.{ .cmp_ne = .{ .lhs = lhs, .rhs = rhs } }, .bool);
 }
 
 /// The declared return type of the function currently being lowered (the

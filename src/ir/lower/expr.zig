@@ -6298,6 +6298,11 @@ fn lowerComparison(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, rhs: Ref, spa
                 }
                 return null;
             }
+            // A payload-less enum compares with an integer as its backing integer.
+            if (self.enumBackingType(lhs_ty)) |backing| if (self.isIntEx(rhs_ty))
+                return lowerComparison(self, op, self.coerceExplicit(lhs, lhs_ty, backing), rhs, span);
+            if (self.enumBackingType(rhs_ty)) |backing| if (self.isIntEx(lhs_ty))
+                return lowerComparison(self, op, lhs, self.coerceExplicit(rhs, rhs_ty, backing), span);
             return compareValues(self, op, lhs, rhs);
         },
     }
