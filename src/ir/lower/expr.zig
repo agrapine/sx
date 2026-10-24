@@ -6407,9 +6407,9 @@ fn convertArithOperand(self: *Lowering, val: Ref, ty: TypeId, mode: CoerceMode) 
     const src_ty = self.builder.getRefType(val);
     const vector = self.isVectorType(ty);
     const dst_ty = if (vector) self.module.types.get(ty).vector.element else ty;
-    if (!vector and !self.module.types.sameType(src_ty, dst_ty)) {
+    if (!self.module.types.sameType(src_ty, dst_ty)) {
         if (self.enumBackingType(src_ty)) |backing| return convertArithOperand(self, self.coerceExplicit(val, src_ty, backing), ty, mode);
-        if (self.enumBackingType(dst_ty)) |backing| return self.coerceExplicit(convertArithOperand(self, val, backing, mode), backing, dst_ty);
+        if (!vector) if (self.enumBackingType(dst_ty)) |backing| return self.coerceExplicit(convertArithOperand(self, val, backing, mode), backing, dst_ty);
     }
     const coercions = self.coercionResolver();
     if (!coercions.isNumericScalar(src_ty) or !coercions.isNumericScalar(dst_ty)) return val;
