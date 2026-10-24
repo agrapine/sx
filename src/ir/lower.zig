@@ -3259,9 +3259,11 @@ pub const Lowering = struct {
     }
 
     /// An integer position (a range or slice bound, a part index) as the `i64`
-    /// its offset arithmetic runs in, extended by its own signedness.
+    /// its offset arithmetic runs in, extended by its own signedness. A
+    /// payload-less enum is its backing integer.
     pub fn positionI64(self: *Lowering, pos: Ref) Ref {
         const ty = self.builder.getRefType(pos);
+        if (self.enumBackingType(ty)) |backing| return self.positionI64(self.coerceExplicit(pos, ty, backing));
         if (ty == .i64 or self.module.types.integerLayout(ty) == null) return pos;
         return self.coerceExplicit(pos, ty, .i64);
     }
