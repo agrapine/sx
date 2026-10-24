@@ -3483,7 +3483,7 @@ pub fn recordLocalTypeName(self: *Lowering, name: []const u8, decl: *const anyop
     const src = self.current_source_file orelse self.main_file orelse return;
     if (self.scope) |scope| scope.type_names.put(name, .{ .source = src, .decl = decl }) catch @panic("out of memory");
     const gop = self.local_type_names.getOrPut(src) catch return;
-    if (!gop.found_existing) gop.value_ptr.* = std.StringHashMap(void).init(std.heap.page_allocator);
+    if (!gop.found_existing) gop.value_ptr.* = std.StringHashMap(void).init(self.alloc);
     gop.value_ptr.put(name, {}) catch {};
 }
 
