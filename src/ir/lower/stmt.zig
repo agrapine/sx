@@ -2741,12 +2741,11 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
             if (self.lookupObjcDefinedStateFieldOnPointer(fa.object, fa.field)) |info| {
                 const obj_ref = self.lowerExpr(fa.object);
                 const state_ptr = self.lowerObjcDefinedStateForObj(obj_ref, info.fcd) orelse return;
-                const ptr_void = self.module.types.ptrTo(.void);
                 const field_addr = self.builder.emit(.{ .struct_gep = .{
                     .base = state_ptr,
                     .field_index = info.field_idx,
                     .base_type = info.state_ty,
-                } }, ptr_void);
+                } }, self.module.types.ptrTo(info.field_ty));
                 self.storeOrCompound(field_addr, val, asgn.op, info.field_ty);
                 return;
             }
