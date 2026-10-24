@@ -672,6 +672,8 @@ pub const TypeTable = struct {
     instance_shapes: std.StringHashMap(TypeId),
     /// Construction handles retain annotation defaults; equality uses this shape handle.
     canonical_types: std.AutoHashMap(TypeId, TypeId),
+    /// Name → the lowest-index struct, union, enum or error type holding it.
+    name_index: std.AutoHashMap(StringId, TypeId),
     alloc: Allocator,
     /// Owns the element/param slices duped by the type constructors
     /// (`functionType*`, `closureType*`, `packType`). Freed wholesale in
@@ -693,6 +695,7 @@ pub const TypeTable = struct {
             .anon_defaults_map = std.StringHashMap(TypeId).init(alloc),
             .instance_shapes = std.StringHashMap(TypeId).init(alloc),
             .canonical_types = std.AutoHashMap(TypeId, TypeId).init(alloc),
+            .name_index = std.AutoHashMap(StringId, TypeId).init(alloc),
             .alloc = alloc,
             .slice_arena = std.heap.ArenaAllocator.init(alloc),
         };
@@ -748,6 +751,7 @@ pub const TypeTable = struct {
         self.anon_defaults_map.deinit();
         self.instance_shapes.deinit();
         self.canonical_types.deinit();
+        self.name_index.deinit();
         self.slice_arena.deinit();
     }
 
@@ -756,14 +760,23 @@ pub const TypeTable = struct {
         return self.infos.items[id.index()];
     }
 
+    fn appendInfo(self: *TypeTable, info: TypeInfo) TypeId {
+        const id = TypeId.fromIndex(@intCast(self.infos.items.len));
+        self.infos.append(self.alloc, info) catch unreachable;
+        if (indexedName(info)) |name| {
+            const gop = self.name_index.getOrPut(name) catch unreachable;
+            if (!gop.found_existing) gop.value_ptr.* = id;
+        }
+        return id;
+    }
+
     /// Intern a TypeInfo, returning the existing TypeId if structurally equal.
     pub fn intern(self: *TypeTable, info: TypeInfo) TypeId {
         const key = TypeKey{ .info = info };
         if (self.intern_map.get(key)) |existing| {
             return existing;
         }
-        const id = TypeId.fromIndex(@intCast(self.infos.items.len));
-        self.infos.append(self.alloc, info) catch unreachable;
+        const id = self.appendInfo(info);
         self.intern_map.putNoClobber(key, id) catch unreachable;
         self.recordCanonicalType(id, info, false);
         return id;
@@ -864,8 +877,7 @@ pub const TypeTable = struct {
             key.appendSlice(self.alloc, std.mem.asBytes(&value)) catch unreachable;
         }
         if (self.anon_defaults_map.get(key.items)) |existing| return existing;
-        const id = TypeId.fromIndex(@intCast(self.infos.items.len));
-        self.infos.append(self.alloc, info) catch unreachable;
+        const id = self.appendInfo(info);
         const owned_key = self.slice_arena.allocator().dupe(u8, key.items) catch unreachable;
         self.anon_defaults_map.put(owned_key, id) catch unreachable;
         self.canonical_types.put(id, self.canonicalType(shape)) catch unreachable;
@@ -1012,8 +1024,7 @@ pub const TypeTable = struct {
             else => unreachable,
         }
         if (self.anon_struct_map.get(key.items)) |existing| return existing;
-        const id = TypeId.fromIndex(@intCast(self.infos.items.len));
-        self.infos.append(self.alloc, info) catch unreachable;
+        const id = self.appendInfo(info);
         const owned_key = self.slice_arena.allocator().dupe(u8, key.items) catch unreachable;
         self.anon_struct_map.put(owned_key, id) catch unreachable;
         self.recordCanonicalType(id, info, true);
@@ -1046,6 +1057,7 @@ pub const TypeTable = struct {
         const idx = id.index();
         const old = self.infos.items[idx];
         std.debug.assert((TypeKeyContext{}).eql(.{ .info = old }, .{ .info = info }));
+        std.debug.assert(std.meta.eql(indexedName(old), indexedName(info)));
         self.infos.items[idx] = info;
     }
 
@@ -1060,6 +1072,24 @@ pub const TypeTable = struct {
         _ = self.intern_map.remove(.{ .info = old });
         self.infos.items[idx] = info;
         self.intern_map.put(.{ .info = info }, id) catch unreachable;
+        const old_name = indexedName(old);
+        const new_name = indexedName(info);
+        if (std.meta.eql(old_name, new_name)) return;
+        if (old_name) |name| {
+            const lowest = self.name_index.getPtr(name).?;
+            if (lowest.* == id) {
+                for (self.infos.items[idx + 1 ..], idx + 1..) |later, i| {
+                    if (indexedName(later) == name) {
+                        lowest.* = TypeId.fromIndex(@intCast(i));
+                        break;
+                    }
+                } else _ = self.name_index.remove(name);
+            }
+        }
+        if (new_name) |name| {
+            const gop = self.name_index.getOrPut(name) catch unreachable;
+            if (!gop.found_existing or gop.value_ptr.index() > idx) gop.value_ptr.* = id;
+        }
     }
 
     /// The prelude's `TypeInfo` — the shape `@typeInfo` reflects a type into.
@@ -1068,20 +1098,9 @@ pub const TypeTable = struct {
         return self.findByName(self.internString("TypeInfo")) orelse .unresolved;
     }
 
-    /// Find a named type (struct/union/enum) by its StringId name.
-    /// Returns the TypeId if found, null otherwise.
+    /// The lowest-index struct, union, enum or error type named `name`.
     pub fn findByName(self: *const TypeTable, name: StringId) ?TypeId {
-        for (self.infos.items, 0..) |info, i| {
-            const n: ?StringId = switch (info) {
-                .@"struct" => |s| s.name,
-                .@"union" => |u| u.name,
-                .@"enum" => |e| e.name,
-                .@"error" => |e| e.name,
-                else => null,
-            };
-            if (n != null and n.? == name) return TypeId.fromIndex(@intCast(i));
-        }
-        return null;
+        return self.name_index.get(name);
     }
 
     /// True when `id` is some declaration's registered slot — as opposed to a
@@ -1402,14 +1421,7 @@ pub const TypeTable = struct {
     pub fn findUniqueByName(self: *const TypeTable, name: StringId) ?TypeId {
         var found: ?TypeId = null;
         for (self.infos.items, 0..) |info, i| {
-            const n: ?StringId = switch (info) {
-                .@"struct" => |s| s.name,
-                .@"union" => |u| u.name,
-                .@"enum" => |e| e.name,
-                .@"error" => |e| e.name,
-                else => null,
-            };
-            if (n != null and n.? == name) {
+            if (indexedName(info) == name) {
                 std.debug.assert(found == null);
                 found = TypeId.fromIndex(@intCast(i));
             }
@@ -2499,6 +2511,18 @@ pub const TypeTable = struct {
 
 // ── Intern map support ──────────────────────────────────────────────────
 // We use a custom hash/eql context so structurally identical types dedup.
+
+/// The name `TypeTable.findByName` answers for: a struct's, union's, enum's or
+/// error set's.
+fn indexedName(info: TypeInfo) ?StringId {
+    return switch (info) {
+        .@"struct" => |s| s.name,
+        .@"union" => |u| u.name,
+        .@"enum" => |e| e.name,
+        .@"error" => |e| e.name,
+        else => null,
+    };
+}
 
 const TypeKey = struct {
     info: TypeInfo,
