@@ -376,13 +376,9 @@ pub fn emitObjcDefinedClassPropertyImps(self: *Lowering, fcd: *const ast.Runtime
 }
 
 pub fn emitObjcDefinedPropertyGetter(self: *Lowering, fcd: *const ast.RuntimeClassDecl, field: ast.RuntimeFieldDecl, state_ty: TypeId, fidx: u32, field_ty: TypeId) void {
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     defer {
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     const imp_name = std.fmt.allocPrint(self.alloc, "__{s}_{s}_imp", .{ fcd.name, field.name }) catch return;
@@ -455,13 +451,9 @@ pub fn emitObjcDefinedPropertyGetter(self: *Lowering, fcd: *const ast.RuntimeCla
 }
 
 pub fn emitObjcDefinedPropertySetter(self: *Lowering, fcd: *const ast.RuntimeClassDecl, field: ast.RuntimeFieldDecl, state_ty: TypeId, fidx: u32, field_ty: TypeId) void {
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     defer {
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     // Setter selector: set<Field>:  →  imp name: __<Cls>_set<Field>_imp
@@ -645,13 +637,9 @@ pub fn emitObjcDefinedClassImp(self: *Lowering, fcd: *const ast.RuntimeClassDecl
 
     // Save+restore builder state — we're switching into a new fn
     // mid-pass and need to restore for the next emit_llvm steps.
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     defer {
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     const imp_name = std.fmt.allocPrint(self.alloc, "__{s}_{s}_imp", .{ fcd.name, md.name }) catch return;
@@ -771,13 +759,9 @@ pub fn emitObjcDefinedClassImp(self: *Lowering, fcd: *const ast.RuntimeClassDecl
 /// flows through to per-instance allocator capture without going via
 /// the IMP.
 pub fn emitObjcDefinedClassAllocImp(self: *Lowering, fcd: *const ast.RuntimeClassDecl) void {
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     defer {
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     const imp_name = std.fmt.allocPrint(self.alloc, "__{s}_alloc_imp", .{fcd.name}) catch return;
@@ -981,13 +965,9 @@ pub fn emitObjcDefinedAllocAndInit(
 ///
 /// No ivar read — class methods have no per-instance state.
 pub fn emitObjcDefinedClassStaticImp(self: *Lowering, fcd: *const ast.RuntimeClassDecl, md: ast.RuntimeMethodDecl) void {
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     defer {
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     const imp_name = std.fmt.allocPrint(self.alloc, "__{s}_{s}_imp", .{ fcd.name, md.name }) catch return;
@@ -1082,13 +1062,9 @@ pub fn emitObjcDefinedClassStaticImp(self: *Lowering, fcd: *const ast.RuntimeCla
 /// freed by the class that owns the `__sx_state` slot, at the end of the
 /// chain.
 pub fn emitObjcDefinedClassDeallocImp(self: *Lowering, fcd: *const ast.RuntimeClassDecl) void {
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     defer {
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     const imp_name = std.fmt.allocPrint(self.alloc, "__{s}_dealloc_imp", .{fcd.name}) catch return;

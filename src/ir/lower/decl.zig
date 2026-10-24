@@ -4167,13 +4167,11 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     defer self.current_fn_decl = saved_fn_decl;
     self.current_fn_decl = fd;
 
-    // Re-use the existing function slot — switch builder to it. Pin the
-    // function's OWN source BEFORE resolving the return type, so a same-name
-    // shadowed type in the signature resolves against THIS
+    // Pin the function's OWN source BEFORE resolving the return type, so a
+    // same-name shadowed type in the signature resolves against THIS
     // function's module rather than the caller's (which, importing two
     // same-name authors, would be ambiguous). Param types below already
     // resolve after this point.
-    self.builder.func = fid;
     const func = &self.module.functions.items[@intFromEnum(fid)];
     self.setFunctionContext(fd);
 
@@ -4195,11 +4193,10 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     // `export` defines force external linkage + C ABI.
     func.linkage = if (isExportedEntryName(name) or fd.extern_export == .export_) .external else .internal;
     if (fd.abi == .c or fd.extern_export == .export_) func.call_conv = .c;
-    // Set inst_counter to param count (params occupy refs 0..N-1). IR params
-    // = AST params + 1 if the function carries `__sx_ctx` at slot 0.
+    // IR params = AST params + 1 if the function carries `__sx_ctx` at slot 0.
     const ctx_slots: usize = if (func.has_implicit_ctx) 1 else 0;
     std.debug.assert(func.params.len == fd.params.len + ctx_slots);
-    self.builder.inst_counter = @intCast(func.params.len);
+    _ = self.builder.enterFunction(fid);
 
     // Create entry block
     const entry_name = self.module.types.internString("entry");
@@ -4280,9 +4277,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
 
     self.builder.finalize();
     if (self.expansion.awaiting()) {
-        const lowered = &self.module.functions.items[@intFromEnum(fid)];
-        lowered.deinit(self.module.alloc);
-        lowered.* = stub;
+        self.module.restoreStub(fid, stub);
         _ = self.lowered_fids.remove(fid);
         _ = self.lowered_functions.remove(name);
     }

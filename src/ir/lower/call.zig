@@ -2933,7 +2933,7 @@ pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []con
         self.mono_sites.append(self.alloc, .{
             .source = call_node.callee.source_file orelse self.current_source_file,
             .span = call_node.callee.span,
-            .caller_func = self.builder.func,
+            .caller_func = self.builder.cursor.func,
         }) catch {};
         defer self.mono_sites.items.len -= 1;
         break :blk self.monomorphizeFunction(fd, mangled_name, &bindings);
@@ -4734,7 +4734,7 @@ fn defaultArgAtCall(
     const caller_site = lower.DefaultCallSite{
         .source = call_site.source_file orelse self.current_source_file,
         .span = call_site.span,
-        .caller_func = self.builder.func,
+        .caller_func = self.builder.cursor.func,
         .node = call_site,
     };
     if (dflt.data == .caller_site) {

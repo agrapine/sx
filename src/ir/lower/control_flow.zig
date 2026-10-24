@@ -711,7 +711,7 @@ pub fn matchContributesNull(self: *Lowering, me: *const ast.MatchExpr) bool {
 /// instruction must adopt it. The params slice is arena-owned (dup'd on create),
 /// so patching in place is safe.
 pub fn setMergeParamType(self: *Lowering, block: BlockId, ty: TypeId) void {
-    const func = self.builder.module.getFunctionMut(self.builder.func.?);
+    const func = self.builder.module.getFunctionMut(self.builder.cursor.func.?);
     const params = func.blocks.items[block.index()].params;
     if (params.len > 0) {
         const mut: []TypeId = @constCast(params);
@@ -2708,8 +2708,8 @@ pub fn freshBlockWithParams(self: *Lowering, prefix: []const u8, params: []const
 }
 
 pub fn currentBlockHasTerminator(self: *Lowering) bool {
-    const func = self.builder.module.getFunctionMut(self.builder.func.?);
-    const block_idx = self.builder.current_block orelse return true;
+    const func = self.builder.module.getFunctionMut(self.builder.cursor.func.?);
+    const block_idx = self.builder.cursor.block orelse return true;
     const block = &func.blocks.items[block_idx.index()];
     if (block.insts.items.len > 0) {
         const last_op = block.insts.items[block.insts.items.len - 1].op;

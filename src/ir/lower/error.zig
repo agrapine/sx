@@ -553,7 +553,7 @@ pub fn tryLowerErrorSetEquality(self: *Lowering, bop: *const ast.BinaryOp) ?Ref 
 /// there is no enclosing function.
 pub fn effectiveReturnType(self: *Lowering) ?TypeId {
     if (self.inline_return_target) |exit| return exit.ret_ty;
-    if (self.builder.func) |fid| return self.module.functions.items[@intFromEnum(fid)].ret;
+    if (self.builder.cursor.func) |fid| return self.module.functions.items[@intFromEnum(fid)].ret;
     return null;
 }
 
@@ -1254,7 +1254,7 @@ pub fn lowerCallerSite(self: *Lowering, node: *const Node) Ref {
     // place the caller's identity survives that. A marker that IS the whole
     // default was re-authored onto the call site and reads the same way.
     const call_site = if (self.active_default_call_site) |site|
-        if (site.caller_func == self.builder.func) site else null
+        if (site.caller_func == self.builder.cursor.func) site else null
     else
         null;
     const file = if (call_site) |site|
@@ -1340,7 +1340,7 @@ pub fn sourceForFile(self: *Lowering, file: []const u8) []const u8 {
 /// Name of the function currently being lowered (the caller, at a
 /// `@caller` site), or "" outside any function.
 pub fn currentFunctionName(self: *Lowering) []const u8 {
-    const fid = self.builder.func orelse return "";
+    const fid = self.builder.cursor.func orelse return "";
     return self.module.types.getString(self.module.functions.items[@intFromEnum(fid)].name);
 }
 
