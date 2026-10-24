@@ -248,6 +248,8 @@ pub fn lowerPackToSlice(self: *Lowering, pack_name: []const u8, slice_ty: TypeId
             if (source_ty != .any) val = self.boxAnyOf(val, source_ty, arg);
         } else if (elem_is_protocol) {
             if (source_ty != elem_ty) val = self.buildProtocolErasure(val, arg, source_ty, elem_ty);
+        } else if (source_ty != elem_ty) {
+            val = self.coerceExplicit(val, source_ty, elem_ty);
         }
         const ep = self.builder.emit(.{ .index_gep = .{ .lhs = array_slot, .rhs = self.builder.constInt(@intCast(i), .i64) } }, self.module.types.ptrTo(elem_ty));
         self.builder.store(ep, val);
