@@ -22,6 +22,7 @@ const Function = inst_mod.Function;
 const Module = mod_mod.Module;
 
 const lower = @import("../lower.zig");
+const CoerceMode = @import("coerce.zig").CoerceMode;
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const binOpSymbol = Lowering.binOpSymbol;
@@ -5872,6 +5873,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
 
     if (self.diagOperandTypes(op, ty, self.operandType(rhs_ty), lhs_span)) return self.emitPlaceholder("operand-type-mismatch");
 
+    var shift_amount: ?i64 = null;
     switch (op) {
         .eq, .neq, .lt, .lte, .gt, .gte => {
             const span = ast.Span{ .start = lhs_span.start, .end = rhs_span.end };
@@ -5880,6 +5882,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
         else => {
             const span: ast.Span = .{ .start = lhs_span.start, .end = rhs_span.end };
             const met = meetArithOperands(self, op, lhs, ty, rhs, self.operandType(rhs_ty), span) orelse return self.emitPlaceholder("arith-meet");
+            if (op == .shl or op == .shr) shift_amount = constIntOf(self, rhs);
             lhs = met.lhs;
             rhs = met.rhs;
             ty = met.ty;
@@ -5891,7 +5894,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
     switch (op) {
         .shl, .shr => {
             if (self.module.types.integerLayout(ty)) |layout| {
-                if (constIntOf(self, rhs)) |amount| {
+                if (shift_amount) |amount| {
                     const width: i64 = @intCast(layout.width);
                     if (amount < 0 or amount >= width) {
                         if (self.diagnostics) |diags| {
@@ -6374,8 +6377,9 @@ pub fn meetArithOperands(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, lhs_ty:
             return null;
         },
     };
+    // A shift amount converts explicitly to the shifted operand's type.
     const shift = op == .shl or op == .shr;
-    return .{ .lhs = convertArithOperand(self, lhs, ty), .rhs = if (shift) rhs else convertArithOperand(self, rhs, ty), .ty = ty };
+    return .{ .lhs = convertArithOperand(self, lhs, ty, .implicit), .rhs = convertArithOperand(self, rhs, ty, if (shift) .explicit else .implicit), .ty = ty };
 }
 
 /// The type an untyped integer operation computes in: an integer destination's
@@ -6386,14 +6390,16 @@ fn untypedOperationType(self: *Lowering, untyped: ?program_index_mod.Untyped) ?T
     return self.integerContext(self.target_type) orelse .i64;
 }
 
-/// A numeric scalar operand converts to its operation's type, or beside a
-/// vector to the lane type, which emission splats.
-fn convertArithOperand(self: *Lowering, val: Ref, ty: TypeId) Ref {
+/// A numeric scalar operand converts under `mode` to its operation's type, or
+/// beside a vector to the lane type, splatted across the vector.
+fn convertArithOperand(self: *Lowering, val: Ref, ty: TypeId, mode: CoerceMode) Ref {
     const src_ty = self.builder.getRefType(val);
-    const dst_ty = if (self.isVectorType(ty)) self.module.types.get(ty).vector.element else ty;
+    const vector = self.isVectorType(ty);
+    const dst_ty = if (vector) self.module.types.get(ty).vector.element else ty;
     const coercions = self.coercionResolver();
-    if (src_ty == dst_ty or !coercions.isNumericScalar(src_ty) or !coercions.isNumericScalar(dst_ty)) return val;
-    return self.coerceToType(val, src_ty, dst_ty);
+    if (!coercions.isNumericScalar(src_ty) or !coercions.isNumericScalar(dst_ty)) return val;
+    const lane = if (src_ty == dst_ty) val else self.coerceMode(val, src_ty, dst_ty, mode);
+    return if (vector) self.builder.emit(.{ .vec_splat = .{ .operand = lane } }, ty) else lane;
 }
 
 fn coerceCompareOperand(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId) Ref {

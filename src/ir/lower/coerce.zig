@@ -1231,7 +1231,7 @@ pub fn lowerDefaultWithBindings(
     return self.lowerCoercedDefault(default_expr, field_ty);
 }
 
-const CoerceMode = enum { implicit, explicit };
+pub const CoerceMode = enum { implicit, explicit };
 
 /// Insert a conversion if src_ty and dst_ty differ.
 /// Handles int widening/narrowing, float widening/narrowing, and int↔float.
