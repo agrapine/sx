@@ -28,6 +28,9 @@ pub const Module = struct {
     /// declaration owns — a monomorph instance, a thunk, a C symbol — is
     /// reached through here.
     first_func_by_name: std.AutoHashMap(StringId, FuncId),
+    /// Name → its extern stubs, in `FuncId` order. Only `Module` sets or
+    /// clears a function's `is_extern`, and it keeps this index as it does.
+    extern_stubs: std.AutoHashMap(StringId, std.ArrayList(FuncId)),
     globals: std.ArrayList(Global),
     /// Maps (protocol_ty, concrete_ty) → list of method FuncIds.
     impl_table: ImplTable,
@@ -127,6 +130,7 @@ pub const Module = struct {
             .types = TypeTable.init(alloc),
             .functions = std.ArrayList(Function).empty,
             .first_func_by_name = std.AutoHashMap(StringId, FuncId).init(alloc),
+            .extern_stubs = std.AutoHashMap(StringId, std.ArrayList(FuncId)).init(alloc),
             .globals = std.ArrayList(Global).empty,
             .impl_table = ImplTable.init(alloc),
             .objc_selector_cache = std.ArrayList(ObjcSelectorEntry).empty,
@@ -146,6 +150,9 @@ pub const Module = struct {
         }
         self.functions.deinit(self.alloc);
         self.first_func_by_name.deinit();
+        var stubs = self.extern_stubs.valueIterator();
+        while (stubs.next()) |list| list.deinit(self.alloc);
+        self.extern_stubs.deinit();
         self.globals.deinit(self.alloc);
         self.impl_table.deinit();
         self.objc_selector_cache.deinit(self.alloc);
@@ -258,7 +265,41 @@ pub const Module = struct {
         self.functions.append(self.alloc, func) catch unreachable;
         const gop = self.first_func_by_name.getOrPut(name) catch @panic("out of memory");
         if (!gop.found_existing) gop.value_ptr.* = id;
+        if (func.is_extern) self.indexStub(id);
         return id;
+    }
+
+    /// The lowest-index extern stub named `name`.
+    pub fn firstStub(self: *const Module, name: StringId) ?FuncId {
+        const stubs = self.extern_stubs.get(name) orelse return null;
+        return if (stubs.items.len > 0) stubs.items[0] else null;
+    }
+
+    /// Makes extern stub `fid` a function that takes a body.
+    pub fn promoteStub(self: *Module, fid: FuncId) void {
+        const func = self.getFunctionMut(fid);
+        std.debug.assert(func.is_extern);
+        const stubs = self.extern_stubs.getPtr(func.name).?;
+        const at = stubPlace(stubs.items, fid);
+        std.debug.assert(at < stubs.items.len and stubs.items[at] == fid);
+        _ = stubs.orderedRemove(at);
+        func.is_extern = false;
+    }
+
+    fn indexStub(self: *Module, fid: FuncId) void {
+        const gop = self.extern_stubs.getOrPut(self.getFunction(fid).name) catch unreachable;
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        const at = stubPlace(gop.value_ptr.items, fid);
+        std.debug.assert(at == gop.value_ptr.items.len or gop.value_ptr.items[at] != fid);
+        gop.value_ptr.insert(self.alloc, at, fid) catch unreachable;
+    }
+
+    fn stubPlace(stubs: []const FuncId, fid: FuncId) usize {
+        return std.sort.lowerBound(FuncId, stubs, fid, struct {
+            fn order(target: FuncId, item: FuncId) std.math.Order {
+                return std.math.order(target.index(), item.index());
+            }
+        }.order);
     }
 
     /// The function registered under `name`, or null when nothing carries it.
@@ -282,6 +323,7 @@ pub const Module = struct {
         func.refs = .empty;
         func.is_extern = true;
         func.linkage = .external;
+        self.indexStub(fid);
     }
 
     /// Frees `fid`'s body and puts back `stub`, a copy of the function taken
@@ -291,6 +333,7 @@ pub const Module = struct {
         const func = self.getFunctionMut(fid);
         func.deinit(self.alloc);
         func.* = stub;
+        self.indexStub(fid);
     }
 
     pub fn addGlobal(self: *Module, global: Global) GlobalId {
@@ -379,17 +422,15 @@ pub const Builder = struct {
     // ── Function setup ──────────────────────────────────────────────
 
     pub fn beginFunction(self: *Builder, name: StringId, params: []const Function.Param, ret_ty: TypeId) FuncId {
-        // Check if there's an existing extern stub with this name — upgrade it in-place
-        for (self.module.functions.items, 0..) |*existing, i| {
-            if (existing.name == name and existing.is_extern) {
-                existing.is_extern = false;
-                existing.linkage = .internal;
-                existing.params = self.module.slice_arena.allocator().dupe(Function.Param, params) catch params;
-                existing.ret = ret_ty;
-                const id = FuncId.fromIndex(@intCast(i));
-                _ = self.enterFunction(id);
-                return id;
-            }
+        // An extern stub with this name is upgraded in place.
+        if (self.module.firstStub(name)) |id| {
+            self.module.promoteStub(id);
+            const existing = self.module.getFunctionMut(id);
+            existing.linkage = .internal;
+            existing.params = self.module.slice_arena.allocator().dupe(Function.Param, params) catch params;
+            existing.ret = ret_ty;
+            _ = self.enterFunction(id);
+            return id;
         }
         const id = self.module.addFunction(Function.init(name, params, ret_ty));
         _ = self.enterFunction(id);

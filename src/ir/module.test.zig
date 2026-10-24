@@ -334,7 +334,7 @@ test "a stub put back with restoreStub takes a second body whose refs answer fro
     const fid = b.declareExtern(mod.types.internString("f"), &.{}, .void);
     const stub = mod.getFunction(fid).*;
 
-    mod.getFunctionMut(fid).is_extern = false;
+    mod.promoteStub(fid);
     _ = b.enterFunction(fid);
     b.switchToBlock(b.appendBlock(.empty, &.{}));
     const first = b.constInt(1, .i32);
@@ -347,7 +347,7 @@ test "a stub put back with restoreStub takes a second body whose refs answer fro
     try std.testing.expect(mod.getFunction(fid).is_extern);
     try std.testing.expectEqual(@as(usize, 0), mod.getFunction(fid).refs.items.len);
 
-    mod.getFunctionMut(fid).is_extern = false;
+    mod.promoteStub(fid);
     _ = b.enterFunction(fid);
     b.switchToBlock(b.appendBlock(.empty, &.{}));
     const second = b.constFloat(3.5, .f64);
@@ -357,6 +357,85 @@ test "a stub put back with restoreStub takes a second body whose refs answer fro
     try std.testing.expectEqual(TypeId.unresolved, b.getRefType(later));
     b.retVoid();
     b.finalize();
+}
+
+fn giveBody(b: *Builder) void {
+    b.switchToBlock(b.appendBlock(.empty, &.{}));
+    b.retVoid();
+    b.finalize();
+}
+
+test "beginFunction upgrades the first of two same-name stubs, then the second" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const name = mod.types.internString("f");
+    const first = b.declareExtern(name, &.{}, .void);
+    const second = b.declareExtern(name, &.{}, .void);
+
+    try std.testing.expectEqual(first, b.beginFunction(name, &.{}, .void));
+    giveBody(&b);
+    try std.testing.expect(!mod.getFunction(first).is_extern);
+    try std.testing.expect(mod.getFunction(second).is_extern);
+    try std.testing.expectEqual(second, b.beginFunction(name, &.{}, .void));
+    giveBody(&b);
+    try std.testing.expect(mod.firstStub(name) == null);
+}
+
+test "a stub discarded after its upgrade is upgraded again before a later same-name stub" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const name = mod.types.internString("f");
+    const first = b.declareExtern(name, &.{}, .void);
+    const second = b.declareExtern(name, &.{}, .void);
+
+    try std.testing.expectEqual(first, b.beginFunction(name, &.{}, .void));
+    giveBody(&b);
+    mod.discardToStub(first);
+    try std.testing.expectEqual(first, mod.firstStub(name).?);
+    try std.testing.expectEqual(first, b.beginFunction(name, &.{}, .void));
+    giveBody(&b);
+    try std.testing.expectEqual(second, mod.firstStub(name).?);
+}
+
+test "a stub promoted, put back with restoreStub, and promoted again is indexed only while it is a stub" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const name = mod.types.internString("f");
+    const fid = b.declareExtern(name, &.{}, .void);
+    const stub = mod.getFunction(fid).*;
+
+    mod.promoteStub(fid);
+    try std.testing.expect(mod.firstStub(name) == null);
+    _ = b.enterFunction(fid);
+    giveBody(&b);
+    mod.restoreStub(fid, stub);
+    try std.testing.expectEqual(fid, mod.firstStub(name).?);
+    mod.promoteStub(fid);
+    try std.testing.expect(!mod.getFunction(fid).is_extern);
+    try std.testing.expect(mod.firstStub(name) == null);
+}
+
+test "a later same-name stub put back with restoreStub is upgraded after the earlier one" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const name = mod.types.internString("f");
+    const first = b.declareExtern(name, &.{}, .void);
+    const second = b.declareExtern(name, &.{}, .void);
+    const stub = mod.getFunction(second).*;
+
+    mod.promoteStub(second);
+    _ = b.enterFunction(second);
+    giveBody(&b);
+    mod.restoreStub(second, stub);
+
+    try std.testing.expectEqual(first, b.beginFunction(name, &.{}, .void));
+    giveBody(&b);
+    try std.testing.expectEqual(second, b.beginFunction(name, &.{}, .void));
+    giveBody(&b);
 }
 
 test "a body entered inside another returns the outer cursor, and emission resumes in the outer block" {
