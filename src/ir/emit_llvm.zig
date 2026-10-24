@@ -2092,11 +2092,11 @@ pub const LLVMEmitter = struct {
             .neg => |un| self.ops().emitNeg(instruction, un),
 
             // ── Bitwise ────────────────────────────────────────────
-            .bit_and => |bin| self.ops().emitBitAnd(instruction, bin),
-            .bit_or => |bin| self.ops().emitBitOr(instruction, bin),
-            .bit_xor => |bin| self.ops().emitBitXor(instruction, bin),
+            .bit_and => |bin| self.ops().emitBitAnd(bin),
+            .bit_or => |bin| self.ops().emitBitOr(bin),
+            .bit_xor => |bin| self.ops().emitBitXor(bin),
             .bit_not => |un| self.ops().emitBitNot(un),
-            .shl => |bin| self.ops().emitShl(instruction, bin),
+            .shl => |bin| self.ops().emitShl(bin),
             .shr => |bin| self.ops().emitShr(instruction, bin),
 
             // ── Comparisons ───────────────────────────────────────
@@ -3167,14 +3167,6 @@ pub const LLVMEmitter = struct {
             .any => .boxed,
             else => .bare,
         };
-    }
-
-    /// Coerce both binary operands to match the instruction's result type.
-    /// E.g. if result is i64 but one operand is i32, sext it.
-    pub fn matchBinOpTypes(self: *LLVMEmitter, lhs: *c.LLVMValueRef, rhs: *c.LLVMValueRef, result_ty: TypeId) void {
-        const target = self.toLLVMType(result_ty);
-        lhs.* = self.coerceArg(lhs.*, target);
-        rhs.* = self.coerceArg(rhs.*, target);
     }
 
     // ── Type conversion ─────────────────────────────────────────────
