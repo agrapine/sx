@@ -1753,7 +1753,13 @@ pub fn finishCatchHandler(self: *Lowering, body_val: ?Ref, succ_ty: TypeId, merg
     const bv: Ref = blk: {
         if (body_val) |v| {
             const vty = self.builder.getRefType(v);
-            if (vty != .void) break :blk self.coerceToType(v, vty, succ_ty);
+            if (vty != .void) {
+                const converted = self.coerceToType(v, vty, succ_ty);
+                // A value that did not convert beside errors reported elsewhere
+                // passes an undefined one.
+                if (self.module.types.sameType(self.builder.getRefType(converted), succ_ty)) break :blk converted;
+                break :blk self.builder.constUndef(succ_ty);
+            }
         }
         if (self.diagnostics) |diags| {
             diags.addFmt(.err, span, "`catch` body must produce a value of type '{s}' (or diverge with `return` / `raise`)", .{self.formatTypeName(succ_ty)});
