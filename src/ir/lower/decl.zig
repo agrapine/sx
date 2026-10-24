@@ -4188,8 +4188,8 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
         return;
     }
     const stub = func.*;
+    self.module.promoteStub(fid);
     func.ret = ret_ty;
-    func.is_extern = false; // promote from extern stub to real function
     // `export` defines force external linkage + C ABI.
     func.linkage = if (isExportedEntryName(name) or fd.extern_export == .export_) .external else .internal;
     if (fd.abi == .c or fd.extern_export == .export_) func.call_conv = .c;
