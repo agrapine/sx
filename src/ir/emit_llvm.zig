@@ -1824,6 +1824,19 @@ pub const LLVMEmitter = struct {
             }
         }
 
+        // A param the ABI passes as another LLVM type reads back as its own
+        // type at entry. A memory-resident param is the address of its storage.
+        if (func.blocks.items.len > 0) {
+            const entry_bb = self.block_map.get(makeBlockKey(func_idx, 0)) orelse unreachable;
+            c.LLVMPositionBuilderAtEnd(self.builder, entry_bb);
+            for (func.params, 0..) |param, pi| {
+                if (self.isMemoryResident(param.ty)) continue;
+                const passed = self.ref_map.get(@intCast(pi)).?;
+                const own = self.toLLVMType(param.ty);
+                if (c.LLVMTypeOf(passed) != own) self.ref_map.put(@intCast(pi), self.coerceArg(passed, own)) catch unreachable;
+            }
+        }
+
         // Clear pending phis for this function
         self.pending_phis.clearRetainingCapacity();
         self.term_block_map.clearRetainingCapacity();
@@ -1874,6 +1887,9 @@ pub const LLVMEmitter = struct {
         if (entry_bb == cur_bb) {
             return c.LLVMBuildAlloca(self.builder, ty, name);
         }
+        // Positioning before an instruction takes that instruction's debug
+        // location, so the builder's own is put back with its position.
+        const loc = c.LLVMGetCurrentDebugLocation2(self.builder);
         var insert_before = c.LLVMGetFirstInstruction(entry_bb);
         while (insert_before != null) : (insert_before = c.LLVMGetNextInstruction(insert_before)) {
             if (c.LLVMGetInstructionOpcode(insert_before) != c.LLVMAlloca) break;
@@ -1885,6 +1901,7 @@ pub const LLVMEmitter = struct {
         }
         const result = c.LLVMBuildAlloca(self.builder, ty, name);
         c.LLVMPositionBuilderAtEnd(self.builder, cur_bb);
+        c.LLVMSetCurrentDebugLocation2(self.builder, loc);
         return result;
     }
 
