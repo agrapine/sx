@@ -6402,15 +6402,18 @@ fn untypedOperationType(self: *Lowering, untyped: ?program_index_mod.Untyped) ?T
 
 /// A numeric scalar operand converts under `mode` to its operation's type, or
 /// beside a vector to the lane type, splatted across the vector. A payload-less
-/// enum on either side converts as its backing integer.
+/// enum, as the operand, the operation's type or the lane type, converts as its
+/// backing integer.
 fn convertArithOperand(self: *Lowering, val: Ref, ty: TypeId, mode: CoerceMode) Ref {
     const src_ty = self.builder.getRefType(val);
     const vector = self.isVectorType(ty);
     const dst_ty = if (vector) self.module.types.get(ty).vector.element else ty;
-    if (!self.module.types.sameType(src_ty, dst_ty)) {
-        if (self.enumBackingType(src_ty)) |backing| return convertArithOperand(self, self.coerceExplicit(val, src_ty, backing), ty, mode);
-        if (!vector) if (self.enumBackingType(dst_ty)) |backing| return self.coerceExplicit(convertArithOperand(self, val, backing, mode), backing, dst_ty);
-    }
+    const same = self.module.types.sameType(src_ty, dst_ty);
+    if (!same) if (self.enumBackingType(src_ty)) |backing| return convertArithOperand(self, self.coerceExplicit(val, src_ty, backing), ty, mode);
+    if (!vector or !self.isVectorType(src_ty)) if (self.enumBackingType(dst_ty)) |backing| {
+        const lane = if (same) val else self.coerceExplicit(convertArithOperand(self, val, backing, mode), backing, dst_ty);
+        return if (vector) self.builder.emit(.{ .vec_splat = .{ .operand = lane } }, ty) else lane;
+    };
     const coercions = self.coercionResolver();
     if (!coercions.isNumericScalar(src_ty) or !coercions.isNumericScalar(dst_ty)) return val;
     const lane = if (src_ty == dst_ty) val else self.coerceMode(val, src_ty, dst_ty, mode);
