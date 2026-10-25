@@ -1971,10 +1971,14 @@ pub const Server = struct {
     /// module can't be lowered on its own — lowering only type-checks functions
     /// reachable from a root — so we drive the entry and map results back. A
     /// bundled help is folded into its primary's message. Pure of transport, so
-    /// it is unit-testable; empty on a parse failure or unreadable entry.
+    /// it is unit-testable; empty on a parse failure or unreadable entry. The
+    /// compilation lives in an arena over `documents.backing` that is freed on
+    /// return; the diagnostics are copied into `self.allocator`.
     fn collectProjectDiagnostics(self: *Server, entry_path: []const u8) []const ProjectDiag {
         const entry_doc = self.documents.getOrLoad(entry_path) catch return &.{};
-        var comp = sx.core.Compilation.init(self.allocator, self.io, entry_path, entry_doc.source, .{}, self.stdlib_paths);
+        var check = std.heap.ArenaAllocator.init(self.documents.backing);
+        defer check.deinit();
+        var comp = sx.core.Compilation.init(check.allocator(), self.io, entry_path, entry_doc.source, .{}, self.stdlib_paths);
         defer comp.deinit();
         comp.parse() catch return &.{};
         comp.resolveImports() catch {};
@@ -1989,12 +1993,12 @@ pub const Server = struct {
             var message = d.message;
             for (comp.diagnostics.items.items) |h| {
                 if (h.level == .help and h.primary == i) {
-                    message = std.fmt.allocPrint(self.allocator, "{s} — {s}", .{ message, h.message }) catch message;
+                    message = std.fmt.allocPrint(check.allocator(), "{s} — {s}", .{ message, h.message }) catch message;
                     break;
                 }
             }
             out.append(self.allocator, .{
-                .file_path = file_path,
+                .file_path = self.allocator.dupe(u8, file_path) catch continue,
                 .range = spanToRange(src, span),
                 .severity = switch (d.level) {
                     .err => 1,
@@ -2002,7 +2006,7 @@ pub const Server = struct {
                     .note => 3,
                     .help => 4,
                 },
-                .message = message,
+                .message = self.allocator.dupe(u8, message) catch continue,
             }) catch {};
         }
         return out.toOwnedSlice(self.allocator) catch &.{};
@@ -3936,6 +3940,59 @@ test "lsp/project: whole-program check attributes a reachable error to its modul
         }
     }
     try std.testing.expect(found);
+}
+
+test "lsp/project: a project check returns its memory when it ends" {
+    const io = test_io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.sx", .data =
+        \\main :: () -> i32 {
+        \\    Cell :: struct { x: i64; }
+        \\    c := Cell{ x = 1 };
+        \\    return xx c.y;
+        \\}
+        \\
+    });
+    var dirbuf: [4096]u8 = undefined;
+    const root = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    var session = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer session.deinit();
+    var message = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer message.deinit();
+    const published = try tmp.dir.createFile(io, "published", .{ .read = true });
+    defer published.close(io);
+    var transport = Transport.init(message.allocator(), io, undefined, published);
+    var server = Server{
+        .allocator = message.allocator(),
+        .documents = doc_mod.DocumentStore.init(session.allocator(), io, &.{}, std.testing.allocator),
+        .transport = &transport,
+        .io = io,
+        .root_path = root,
+        .project_diag_uris = std.StringHashMap(void).init(session.allocator()),
+    };
+    defer {
+        var docs = server.documents.by_path.valueIterator();
+        while (docs.next()) |doc| doc.*.text.release();
+        if (server.project_diag_arena) |arena| arena.release();
+    }
+
+    // Publishing one diagnostic fits well under this; compiling `main.sx` does not.
+    const message_bound = 16 * 1024;
+    var first: []const u8 = "";
+    var seen: usize = 0;
+    for (0..3) |_| {
+        server.runProjectCheck();
+        try std.testing.expect(message.queryCapacity() < message_bound);
+        _ = message.reset(.retain_capacity);
+        const transcript = try tmp.dir.readFileAlloc(io, "published", session.allocator(), .unlimited);
+        const run = transcript[seen..];
+        seen = transcript.len;
+        if (first.len == 0) first = run else try std.testing.expectEqualStrings(first, run);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, first, "/main.sx\",\"diagnostics\":[{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "field 'y' not found on type 'Cell'") != null);
 }
 
 // ---- Context extension LSP (design/context-extension.md, context-lsp unit) ----
