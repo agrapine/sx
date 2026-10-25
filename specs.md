@@ -661,6 +661,17 @@ carries no pipes (`case .none: 0`). The body that follows is a block
 (`case .variant: |name| { body }`) or an expression
 (`case .variant: |name| expr;`).
 
+#### Equality
+```sx
+Shape.rect{1} == Shape.rect{1}   // true
+Shape.rect{1} == Shape.rect{2}   // false
+s == .rect                       // the tag alone
+```
+Two enum values are equal iff they hold one variant with `==`-equal payloads,
+the payload compared by its own type's rule. A variant spelled without its
+payload names the tag alone. `==` on two values is a compile error when a
+variant's payload has no value-equality.
+
 #### Enum Interpolation
 Payload-less enums print as `.variant`. Enums with payloads print as `.variant(value)` or `<TypeName tag=N>`:
 ```sx
@@ -886,8 +897,7 @@ struct layout). Each field is compared against its own type — an `f64` field u
 the ordered IEEE compare (NaN semantics per §Operators — consequently a struct
 containing a NaN field is NOT equal to itself), an array, slice or `string`
 field uses content equality (§Array Types), a nested struct/tuple field
-recurses, a payload enum field compares by tag only (matching a bare payload
-enum `==`), a pointer field compares by identity, and an `?T` field
+recurses, a pointer field compares by identity, and an `?T` field
 compares by the optional value-equality rule (§Optional Types — both-null
 equal, one-null unequal, both-present → payload compare). Because the comparison walks named
 fields, **padding bytes are never read** — a byte-wise compare would be
@@ -2146,8 +2156,8 @@ and arithmetic / ordering on un-narrowed optionals stay rejected.
 - `?T == ?T`: equal iff both are null, or both are present with `==`-equal
   payloads. The payload compares by its own type's rule (a float payload uses
   the IEEE ordered compare — a present NaN is not equal to itself; a string
-  payload compares by content; a struct payload recurses field-wise; a
-  payload enum payload compares by tag only). A null payload is never read.
+  payload compares by content; a struct payload recurses field-wise). A null
+  payload is never read.
 - `?T == T` (either order): false when the optional is null, otherwise the
   payload compare. A literal on the concrete side types at the payload
   (`optWidth == 40.0` against a `?f32`).

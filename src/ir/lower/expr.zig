@@ -5616,6 +5616,7 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
     // validates membership.
     if (bop.op == .eq or bop.op == .neq) {
         if (self.tryLowerErrorSetEquality(bop)) |result| return result;
+        if (tryLowerVariantTest(self, bop)) |result| return result;
     }
 
     // Set target_type for null literals to match the other operand's type.
@@ -5849,7 +5850,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
     // each field's TypeId + the operand span are available: emit a per-field
     // `cmp_eq`/`cmp_ne` against the field's OWN type (so a float field gets
     // fcmp, a string field str_eq, a nested struct recurses, a payload enum
-    // field tag-compares) and AND-reduce (`==`) / OR-reduce (`!=`). This keeps
+    // field compares tag and payload) and AND-reduce (`==`) / OR-reduce (`!=`). This keeps
     // the `emit_llvm` struct arm (which handles only a 2-scalar-field shape,
     // silently drops fields 2+, and mis-ICMPs non-int fields) from ever seeing
     // a user struct — it sees only the string/slice/payload enum `{ptr,len}` /
@@ -5867,6 +5868,10 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
                 return self.emitPlaceholder("distinct-struct-equality");
             }
             return self.lowerStructEquality(op, lhs, rhs, ty, lhs_span);
+        }
+        if (eq_info == .@"enum" and eq_info.@"enum".hasPayload() and self.module.types.sameType(refTypeOr(self, rhs, rhs_ty), ty)) {
+            const eq = lowerEnumValueEquality(self, lhs, rhs, ty, lhs_span) orelse return self.emitPlaceholder("uncomparable-enum-payload-eq");
+            return if (op == .neq) self.builder.emit(.{ .bool_not = .{ .operand = eq } }, .bool) else eq;
         }
     }
 
@@ -6019,6 +6024,88 @@ pub fn lowerOptionalMixedEquality(self: *Lowering, opt: Ref, conc: Ref, inner_ty
     return self.builder.blockParam(merge_bb, 0, .bool);
 }
 
+/// Build a `bool` Ref for `lv == rv` over two values of the payload enum `ty`:
+/// the tags name one variant and that variant's payload compares by its own
+/// type's rule. Each payload read sits behind the tag test that proves its
+/// variant live. Null (after a located diagnostic) when a payload type has no
+/// value-equality.
+fn lowerEnumValueEquality(self: *Lowering, lv: Ref, rv: Ref, ty: TypeId, span: ast.Span) ?Ref {
+    const info = self.module.types.get(ty).@"enum";
+    const tag_l = self.builder.enumTag(lv, info.tag_type);
+    const tag_r = self.builder.enumTag(rv, info.tag_type);
+    const merge_bb = self.freshBlockWithParams("enumeq.merge", &.{.bool});
+    const same_bb = self.freshBlock("enumeq.same");
+    self.builder.condBr(self.builder.cmpEq(tag_l, tag_r), same_bb, &.{}, merge_bb, &.{self.builder.constBool(false)});
+    self.builder.switchToBlock(same_bb);
+    var rejected = false;
+    for (info.variants, 0..) |v, i| {
+        if (v.payload == .void) continue;
+        const live_bb = self.freshBlock("enumeq.variant");
+        const next_bb = self.freshBlock("enumeq.next");
+        const tag: i64 = if (info.values) |vals| vals[i] else @intCast(i);
+        self.builder.condBr(self.builder.cmpEq(tag_l, self.builder.constInt(tag, info.tag_type)), live_bb, &.{}, next_bb, &.{});
+        self.builder.switchToBlock(live_bb);
+        const pl = self.builder.emit(.{ .enum_payload = .{ .base = lv, .field_index = @intCast(i) } }, v.payload);
+        const pr = self.builder.emit(.{ .enum_payload = .{ .base = rv, .field_index = @intCast(i) } }, v.payload);
+        const eq = self.lowerFieldEquality(pl, pr, v.payload, span) orelse blk: {
+            rejected = true;
+            break :blk self.builder.constBool(false);
+        };
+        self.builder.br(merge_bb, &.{eq});
+        self.builder.switchToBlock(next_bb);
+    }
+    // The live variant carries no payload, so the matching tags settle it.
+    self.builder.br(merge_bb, &.{self.builder.constBool(true)});
+    self.builder.switchToBlock(merge_bb);
+    if (rejected) return null;
+    return self.builder.blockParam(merge_bb, 0, .bool);
+}
+
+/// The payload enum `ty` is, or holds as an optional's payload.
+fn payloadEnumOf(self: *Lowering, ty: TypeId) ?TypeId {
+    const inner = if (!ty.isBuiltin() and self.module.types.get(ty) == .optional) self.module.types.get(ty).optional.child else ty;
+    if (inner.isBuiltin()) return null;
+    const info = self.module.types.get(inner);
+    return if (info == .@"enum" and info.@"enum".hasPayload()) inner else null;
+}
+
+/// `v == .X` / `v != .X` over a payload enum or an optional of one: a variant
+/// spelled without its payload names the tag alone. Null when neither operand
+/// is such a spelling of a variant `v`'s enum declares.
+fn tryLowerVariantTest(self: *Lowering, bop: *const ast.BinaryOp) ?Ref {
+    const spelled, const operand = if (bop.rhs.data == .enum_literal)
+        .{ bop.rhs.data.enum_literal.name, bop.lhs }
+    else if (bop.lhs.data == .enum_literal)
+        .{ bop.lhs.data.enum_literal.name, bop.rhs }
+    else
+        return null;
+    const operand_ty = self.inferExprType(operand);
+    const enum_ty = payloadEnumOf(self, operand_ty) orelse return null;
+    if (!self.hasVariant(enum_ty, spelled)) return null;
+
+    const saved = self.saveTarget();
+    self.target_type = null;
+    var v = self.lowerExpr(operand);
+    saved.restore();
+    if (self.refCapturePointee(operand)) |p| v = self.builder.load(v, p);
+    const tag_ty = self.module.types.get(enum_ty).@"enum".tag_type;
+    const tag = self.builder.constInt(self.resolveVariantValue(enum_ty, spelled), tag_ty);
+    const is_variant = if (operand_ty == enum_ty)
+        self.builder.cmpEq(self.builder.enumTag(v, tag_ty), tag)
+    else blk: {
+        const has = self.builder.emit(.{ .optional_has_value = .{ .operand = v } }, .bool);
+        const has_bb = self.freshBlock("varianttest.has");
+        const merge_bb = self.freshBlockWithParams("varianttest.merge", &.{.bool});
+        self.builder.condBr(has, has_bb, &.{}, merge_bb, &.{self.builder.constBool(false)});
+        self.builder.switchToBlock(has_bb);
+        const payload = self.builder.optionalUnwrap(v, enum_ty);
+        self.builder.br(merge_bb, &.{self.builder.cmpEq(self.builder.enumTag(payload, tag_ty), tag)});
+        self.builder.switchToBlock(merge_bb);
+        break :blk self.builder.blockParam(merge_bb, 0, .bool);
+    };
+    return if (bop.op == .eq) is_variant else self.builder.emit(.{ .bool_not = .{ .operand = is_variant } }, .bool);
+}
+
 fn refTypeOr(self: *Lowering, r: Ref, fallback: TypeId) TypeId {
     const t = self.builder.getRefType(r);
     return if (t == .unresolved) fallback else t;
@@ -6121,9 +6208,8 @@ pub fn lowerFieldEquality(self: *Lowering, lf: Ref, rf: Ref, field_ty: TypeId, s
             if (bad) break :blk null;
             break :blk acc.?;
         },
-        // Enum and pointers-by-info: scalar identity; a payload-carrying enum
-        // compares its tag only (emit_llvm's tag-only arm).
-        .@"enum", .pointer, .many_pointer => self.builder.cmpEq(lf, rf),
+        .@"enum" => |e| if (e.hasPayload()) lowerEnumValueEquality(self, lf, rf, field_ty, span) else self.builder.cmpEq(lf, rf),
+        .pointer, .many_pointer => self.builder.cmpEq(lf, rf),
         // Optional field: both-null equal, one-null unequal, both-present →
         // payload compare — the same rule as bare `?T == ?T`.
         .optional => self.lowerOptionalEquality(lf, rf, fi.optional.child, span),
