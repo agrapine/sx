@@ -2347,10 +2347,9 @@ pub const Vm = struct {
         // (which carries `defined = false`).
 
         const tbl = @constCast(table);
-        const ident = nominalIdentOf(table.get(handle)) orelse
-            return self.failMsg("comptime register_type: handle is not a declare_type'd nominal slot");
-        if (self.hasDefinition(table, handle, ident.name))
-            return self.failFmt("comptime register_type: '{s}' already has a definition, and a type cannot be re-defined", .{tbl.getString(ident.name)});
+        if (self.hasDefinition(table, handle))
+            return self.failFmt("comptime register_type: '{s}' already has a definition, and a type cannot be re-defined", .{table.formatTypeName(self.machine.arena.allocator(), handle, null)});
+        const ident = nominalIdentOf(table.get(handle)).?;
 
         switch (kind) {
             2 => { // enum — members are variants, `ty` the payload (`void` for none)
@@ -2379,14 +2378,13 @@ pub const Vm = struct {
     /// placeholder or a forward-reference stub — under a name no source
     /// declaration claims. A declaration that registers later still defines
     /// the name, so it counts before its slot exists.
-    fn hasDefinition(self: *const Vm, table: *const types.TypeTable, handle: TypeId, name: types.StringId) bool {
+    fn hasDefinition(self: *const Vm, table: *const types.TypeTable, handle: TypeId) bool {
         if (table.meta_defined.contains(handle)) return true;
-        const unfilled = switch (table.get(handle)) {
-            .@"enum" => |e| !e.defined,
-            .@"struct" => |s| s.fields.len == 0 and !table.isDeclSlot(handle),
-            else => false,
+        const name = switch (table.get(handle)) {
+            .@"enum" => |e| if (e.defined) return true else e.name,
+            .@"struct" => |s| if (s.fields.len > 0 or table.isDeclSlot(handle)) return true else s.name,
+            else => return true,
         };
-        if (!unfilled) return true;
         const scheduler = self.fact_scheduler orelse return false;
         return scheduler.declares_type(scheduler.ctx, name);
     }
