@@ -666,6 +666,9 @@ pub const TypeTable = struct {
     /// identity without threading the wrapping `ast.Node`. Populated by the
     /// resolver as it assigns nominal ids.
     type_decl_tids: std.AutoHashMap(*const anyopaque, TypeId),
+    /// The last nominal id handed out. Every type that needs an id of its own
+    /// draws it from this one counter, so no two intern under one key.
+    last_nominal_id: u32 = 0,
     /// Anonymous construction shapes retain each field's construction handle.
     anon_struct_map: std.StringHashMap(TypeId),
     anon_defaults_map: std.StringHashMap(TypeId),
@@ -1035,6 +1038,12 @@ pub const TypeTable = struct {
             else => std.debug.assert(nominal_id == 0),
         }
         return self.intern(stamped);
+    }
+
+    /// A nominal id no other type holds.
+    pub fn freshNominalId(self: *TypeTable) u32 {
+        self.last_nominal_id += 1;
+        return self.last_nominal_id;
     }
 
     /// Replace the TypeInfo for an existing TypeId WITHOUT changing its intern

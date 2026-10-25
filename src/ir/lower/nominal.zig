@@ -476,8 +476,7 @@ pub fn reserveLocalTypeSlot(self: *Lowering, decl: *const Node) void {
         .@"union" => .{ .@"union" = .{ .name = name_id, .fields = &.{} } },
         .@"error", .protocol => return,
     };
-    self.next_nominal_id += 1;
-    table.type_decl_tids.put(td.key(), table.internNominal(empty, self.next_nominal_id)) catch @panic("out of memory");
+    table.type_decl_tids.put(td.key(), table.internNominal(empty, table.freshNominalId())) catch @panic("out of memory");
 }
 
 /// A named type declaration reuses its per-author nominal slot on re-registration.
@@ -543,8 +542,7 @@ pub fn shadowNominalId(self: *Lowering, name_id: types.StringId) u32 {
     }
     if (std.mem.eql(u8, gop.value_ptr.*, src)) return 0;
     if (!self.nameHasMultipleTypeAuthors(self.module.types.getString(name_id))) return 0;
-    self.next_nominal_id += 1;
-    return self.next_nominal_id;
+    return self.module.types.freshNominalId();
 }
 
 pub fn declIdentityName(self: *Lowering, name: []const u8, decl: *const anyopaque) []const u8 {
