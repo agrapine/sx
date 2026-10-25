@@ -1148,8 +1148,9 @@ pub const TypeTable = struct {
         return self.name_index.get(name);
     }
 
-    /// The type a declaration named `name` adopts: `findByName` passing over
-    /// the slots `meta.declare` minted, which belong to their sites.
+    /// The type a declaration named `name` adopts, and that a reference to the
+    /// declaration binds before it registers: `findByName` passing over the
+    /// slots `meta.declare` minted, which belong to their sites.
     pub fn findAdoptableByName(self: *const TypeTable, name: StringId) ?TypeId {
         const lowest = self.name_index.get(name) orelse return null;
         if (!self.declared_slots.contains(lowest)) return lowest;
