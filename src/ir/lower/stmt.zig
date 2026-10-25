@@ -344,7 +344,10 @@ pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId) 
                 const saved_span = self.builder.current_span;
                 self.builder.current_span = .{ .start = span.start, .end = span.end };
                 defer self.builder.current_span = saved_span;
-                if (self.rejectBlockReturn(val_ty, span)) return;
+                if (self.rejectBlockReturn(val_ty, span)) {
+                    self.ensureTerminator(ret_ty);
+                    return;
+                }
                 // Value-carrying failable `-> (T..., !)`: a trailing success
                 // EXPRESSION (no explicit `return`) yields just the value part —
                 // the compiler must append the success error slot (0). Mirror the
@@ -963,7 +966,9 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
                     ref = self.coerceToType(ref, ref_ty, ty);
                 }
             }
-            self.builder.store(slot, ref);
+            // A value that did not convert beside errors reported elsewhere
+            // leaves the slot unwritten.
+            if (self.module.types.sameType(self.builder.getRefType(ref), ty)) self.builder.store(slot, ref);
         } else {
             // No value: zero-initialize or apply struct defaults
             const zero = self.buildDefaultValue(ty);
@@ -997,7 +1002,9 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
         if (self.rejectBlockBinding(val, vd.name, ty)) return;
         if (rejectVoidInitializer(self, val, vd.name, ty, errs_before)) return;
         const slot = self.builder.alloca(ty);
-        self.builder.store(slot, ref);
+        // An initializer that reported an error and yielded no value leaves its
+        // slot unwritten.
+        if (!ref.isNone()) self.builder.store(slot, ref);
         if (self.scope) |scope| {
             const literal_init: ?*const Node = if (self.untypedString(val) != null) val else null;
             scope.put(vd.name, .{ .ref = slot, .ty = ty, .is_alloca = true, .literal_init = literal_init });
@@ -2741,12 +2748,11 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
             if (self.lookupObjcDefinedStateFieldOnPointer(fa.object, fa.field)) |info| {
                 const obj_ref = self.lowerExpr(fa.object);
                 const state_ptr = self.lowerObjcDefinedStateForObj(obj_ref, info.fcd) orelse return;
-                const ptr_void = self.module.types.ptrTo(.void);
                 const field_addr = self.builder.emit(.{ .struct_gep = .{
                     .base = state_ptr,
                     .field_index = info.field_idx,
                     .base_type = info.state_ty,
-                } }, ptr_void);
+                } }, self.module.types.ptrTo(info.field_ty));
                 self.storeOrCompound(field_addr, val, asgn.op, info.field_ty);
                 return;
             }
@@ -3607,13 +3613,19 @@ pub fn storeOrCompound(self: *Lowering, gep: Ref, val: Ref, op: ast.Assignment.O
     assignPlace(self, .{ .slot = .{ .ptr = gep, .ty = ty } }, val, op);
 }
 
+/// The value a refused compound assignment yields: a recovery value of the
+/// place's type, after the refusal is reported.
+fn refusedOperation(self: *Lowering, reason: []const u8, ty: TypeId) Ref {
+    return self.builder.emit(.{ .placeholder = self.module.types.internString(reason) }, ty);
+}
+
 pub fn emitCompoundOp(self: *Lowering, lhs: Ref, rhs: Ref, op: ast.Assignment.Op, ty: TypeId) Ref {
     const rhs_ty = self.builder.getRefType(rhs);
     const span = ast.Span{ .start = self.builder.current_span.start, .end = self.builder.current_span.end };
     if (op != .assign and self.diagOperandTypes(compoundAssignToBinaryOp(op), ty, self.operandType(rhs_ty), span))
-        return self.emitPlaceholder("operand-type-mismatch");
+        return refusedOperation(self, "operand-type-mismatch", ty);
     const rhs_c = if (self.isVectorType(ty) and !self.isVectorType(rhs_ty))
-        (self.meetArithOperands(compoundAssignToBinaryOp(op), lhs, ty, rhs, self.operandType(rhs_ty), span) orelse return self.emitPlaceholder("arith-meet")).rhs
+        (self.meetArithOperands(compoundAssignToBinaryOp(op), lhs, ty, rhs, self.operandType(rhs_ty), span) orelse return refusedOperation(self, "arith-meet", ty)).rhs
     else if (rhs_ty != ty and rhs_ty != .void and ty != .void)
         self.coerceToType(rhs, rhs_ty, ty)
     else

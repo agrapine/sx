@@ -231,8 +231,8 @@ pub fn lowerPackToSlice(self: *Lowering, pack_name: []const u8, slice_ty: TypeId
         break :blk ei == .@"struct" and ei.@"struct".is_protocol;
     };
     const slice_slot = self.builder.alloca(slice_ty);
-    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(elem_ty), slice_ty);
-    const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, slice_ty);
+    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(self.module.types.ptrTo(elem_ty)), slice_ty);
+    const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), slice_ty);
     if (arg_nodes.len == 0) {
         self.builder.store(ptr_gep, self.builder.constNull(self.module.types.ptrTo(elem_ty)));
         self.builder.store(len_gep, self.builder.constInt(0, .i64));
@@ -248,6 +248,8 @@ pub fn lowerPackToSlice(self: *Lowering, pack_name: []const u8, slice_ty: TypeId
             if (source_ty != .any) val = self.boxAnyOf(val, source_ty, arg);
         } else if (elem_is_protocol) {
             if (source_ty != elem_ty) val = self.buildProtocolErasure(val, arg, source_ty, elem_ty);
+        } else if (source_ty != elem_ty) {
+            val = self.coerceExplicit(val, source_ty, elem_ty);
         }
         const ep = self.builder.emit(.{ .index_gep = .{ .lhs = array_slot, .rhs = self.builder.constInt(@intCast(i), .i64) } }, self.module.types.ptrTo(elem_ty));
         self.builder.store(ep, val);
@@ -270,9 +272,9 @@ pub fn lowerVariadicArgs(self: *Lowering, param_name: []const u8, call_args: []c
         const zero_len = self.builder.constInt(0, .i64);
         const slice_slot = self.builder.alloca(any_slice_ty);
         // Store ptr (field 0) and len (field 1) into the slice alloca
-        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(.any), any_slice_ty);
+        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(self.module.types.ptrTo(.any)), any_slice_ty);
         self.builder.store(ptr_gep, null_ptr);
-        const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, any_slice_ty);
+        const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), any_slice_ty);
         self.builder.store(len_gep, zero_len);
         if (self.scope) |scope| {
             scope.put(param_name, .{ .ref = slice_slot, .ty = any_slice_ty, .is_alloca = true });
@@ -334,9 +336,9 @@ pub fn lowerVariadicArgs(self: *Lowering, param_name: []const u8, call_args: []c
     const data_ptr = self.builder.emit(.{ .index_gep = .{ .lhs = array_slot, .rhs = zero } }, self.module.types.ptrTo(.any));
     const len_ref = self.builder.constInt(@intCast(n), .i64);
     // Store into slice fields
-    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(.any), any_slice_ty);
+    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(self.module.types.ptrTo(.any)), any_slice_ty);
     self.builder.store(ptr_gep, data_ptr);
-    const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, any_slice_ty);
+    const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), any_slice_ty);
     self.builder.store(len_gep, len_ref);
 
     if (self.scope) |scope| {
@@ -441,9 +443,9 @@ pub fn packVariadicCallArgs(self: *Lowering, fd: *const ast.FnDecl, c: *const as
                 const null_ptr = self.builder.constNull(self.module.types.ptrTo(elem_ty));
                 const zero_len = self.builder.constInt(0, len_ty);
                 const slice_slot = self.builder.alloca(slice_ty);
-                const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(elem_ty), slice_ty);
+                const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(self.module.types.ptrTo(elem_ty)), slice_ty);
                 self.builder.store(ptr_gep, null_ptr);
-                const len_gep = self.builder.structGepTyped(slice_slot, 1, len_ty, slice_ty);
+                const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(len_ty), slice_ty);
                 self.builder.store(len_gep, zero_len);
                 args.shrinkRetainingCapacity(fixed_count);
                 args.append(self.alloc, self.builder.load(slice_slot, slice_ty)) catch unreachable;
@@ -459,9 +461,9 @@ pub fn packVariadicCallArgs(self: *Lowering, fd: *const ast.FnDecl, c: *const as
         const null_ptr = self.builder.constNull(self.module.types.ptrTo(elem_ty));
         const zero_len = self.builder.constInt(0, len_ty);
         const slice_slot = self.builder.alloca(slice_ty);
-        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(elem_ty), slice_ty);
+        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(self.module.types.ptrTo(elem_ty)), slice_ty);
         self.builder.store(ptr_gep, null_ptr);
-        const len_gep = self.builder.structGepTyped(slice_slot, 1, len_ty, slice_ty);
+        const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(len_ty), slice_ty);
         self.builder.store(len_gep, zero_len);
         const slice_val = self.builder.load(slice_slot, slice_ty);
         // Replace args: keep fixed args, append slice
@@ -559,9 +561,9 @@ pub fn packVariadicCallArgs(self: *Lowering, fd: *const ast.FnDecl, c: *const as
     const zero = self.builder.constInt(0, .i64);
     const data_ptr = self.builder.emit(.{ .index_gep = .{ .lhs = array_slot, .rhs = zero } }, self.module.types.ptrTo(array_elem));
     const len_ref = self.builder.constInt(@intCast(variadic_count), len_ty);
-    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(array_elem), slice_ty);
+    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(self.module.types.ptrTo(array_elem)), slice_ty);
     self.builder.store(ptr_gep, data_ptr);
-    const len_gep = self.builder.structGepTyped(slice_slot, 1, len_ty, slice_ty);
+    const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(len_ty), slice_ty);
     self.builder.store(len_gep, len_ref);
     const slice_val = self.builder.load(slice_slot, slice_ty);
 
@@ -599,9 +601,9 @@ pub fn buildPackSliceValue(self: *Lowering, arg_types: []const TypeId) Ref {
         const null_ptr = self.builder.constNull(ty_ptr_ty);
         const zero_len = self.builder.constInt(0, .i64);
         const slice_slot = self.builder.alloca(ty_slice_ty);
-        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, ty_ptr_ty, ty_slice_ty);
+        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(ty_ptr_ty), ty_slice_ty);
         self.builder.store(ptr_gep, null_ptr);
-        const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, ty_slice_ty);
+        const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), ty_slice_ty);
         self.builder.store(len_gep, zero_len);
         return self.builder.load(slice_slot, ty_slice_ty);
     }
@@ -620,9 +622,9 @@ pub fn buildPackSliceValue(self: *Lowering, arg_types: []const TypeId) Ref {
     const zero = self.builder.constInt(0, .i64);
     const data_ptr = self.builder.emit(.{ .index_gep = .{ .lhs = array_slot, .rhs = zero } }, ty_ptr_ty);
     const len_ref = self.builder.constInt(@intCast(arg_types.len), .i64);
-    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, ty_ptr_ty, ty_slice_ty);
+    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(ty_ptr_ty), ty_slice_ty);
     self.builder.store(ptr_gep, data_ptr);
-    const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, ty_slice_ty);
+    const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), ty_slice_ty);
     self.builder.store(len_gep, len_ref);
     return self.builder.load(slice_slot, ty_slice_ty);
 }
@@ -641,9 +643,9 @@ pub fn materialisePackSlice(
         const null_ptr = self.builder.constNull(any_ptr_ty);
         const zero_len = self.builder.constInt(0, .i64);
         const slice_slot = self.builder.alloca(any_slice_ty);
-        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, any_ptr_ty, any_slice_ty);
+        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(any_ptr_ty), any_slice_ty);
         self.builder.store(ptr_gep, null_ptr);
-        const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, any_slice_ty);
+        const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), any_slice_ty);
         self.builder.store(len_gep, zero_len);
         scope.put(pack_name, .{ .ref = slice_slot, .ty = any_slice_ty, .is_alloca = true });
         return;
@@ -664,9 +666,9 @@ pub fn materialisePackSlice(
     const zero = self.builder.constInt(0, .i64);
     const data_ptr = self.builder.emit(.{ .index_gep = .{ .lhs = array_slot, .rhs = zero } }, any_ptr_ty);
     const len_ref = self.builder.constInt(@intCast(arg_types.len), .i64);
-    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, any_ptr_ty, any_slice_ty);
+    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(any_ptr_ty), any_slice_ty);
     self.builder.store(ptr_gep, data_ptr);
-    const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, any_slice_ty);
+    const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), any_slice_ty);
     self.builder.store(len_gep, len_ref);
     scope.put(pack_name, .{ .ref = slice_slot, .ty = any_slice_ty, .is_alloca = true });
 }
@@ -1237,9 +1239,7 @@ pub fn monomorphizePackFn(
 
     // Save state — mirrors monomorphizeFunction. The mono body's exit is
     // isolated by the guard above, which owns the inline-return target.
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     const saved_scope = self.scope;
     const saved_defer_base = self.func_defer_base;
     const saved_target = self.target_type;
@@ -1258,9 +1258,7 @@ pub fn monomorphizePackFn(
         self.pack_arg_types = saved_pat;
         self.pack_constraint = saved_pcon;
         self.current_ctx_ref = saved_ctx_ref;
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     // Generic type-params inferred at the call site (e.g. `$R` from the

@@ -751,6 +751,9 @@ pub const Function = struct {
     params: []const Param,
     ret: TypeId,
     blocks: std.ArrayList(Block),
+    /// The block and index of every instruction, by ref: entry `i` is ref
+    /// `params.len + i`.
+    refs: std.ArrayList(RefSite) = .empty,
     is_extern: bool = false,
     /// WHY this function is compiler-only, when it is. Three unrelated facts used
     /// to share one `is_comptime` bool, which is why `runComptimeSideEffects` had
@@ -824,6 +827,11 @@ pub const Function = struct {
         ty: TypeId,
     };
 
+    pub const RefSite = struct {
+        block: BlockId,
+        index: u32,
+    };
+
     pub const Linkage = enum {
         internal,
         external,
@@ -851,6 +859,7 @@ pub const Function = struct {
             block.deinit(alloc);
         }
         self.blocks.deinit(alloc);
+        self.refs.deinit(alloc);
     }
 };
 

@@ -2337,9 +2337,7 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     // saves, nested comptime calls leak outer state into the interp-executed
     // wrapper, producing garbage stores (a null `storeAtRawPtr`). The guard
     // above owns the inlined-body exit.
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     const saved_scope = self.scope;
     const saved_ctx_ref = self.current_ctx_ref;
     const saved_pan = self.pack_arg_nodes;
@@ -2443,9 +2441,7 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     // Restore builder state
     self.scope = saved_scope;
     ct_scope.deinit();
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
 
     return func_id;
 }
