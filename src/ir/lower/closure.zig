@@ -364,15 +364,13 @@ fn lambdaSignature(self: *Lowering, lam: *const ast.Lambda, sig_target: ?Callabl
 }
 
 fn lambdaOwner(self: *Lowering) ?FuncId {
-    const func = self.builder.func orelse return null;
+    const func = self.builder.cursor.func orelse return null;
     return self.init_recipe_owners.get(func) orelse func;
 }
 
 fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8, env_struct_ty: TypeId, sig_target: ?CallableSig, kind: LambdaKind) LambdaFn {
-    const saved_func = self.builder.func;
+    const saved_cursor = self.builder.cursor;
     const owner = lambdaOwner(self);
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
     const saved_scope = self.scope;
 
     const signature = lambdaSignature(self, lam, sig_target);
@@ -511,9 +509,7 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
     self.pack_arg_types = saved_lam_pat;
     self.pack_constraint = saved_lam_pcon;
     lambda_scope.deinit();
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
     self.current_ctx_ref = saved_ctx_ref_lam;
 
     return .{ .func_id = func_id, .user_params = signature.userParams(self.alloc), .ret_ty = ret_ty, .wants_ctx = lambda_wants_ctx };
@@ -533,6 +529,7 @@ fn formationLambda(self: *Lowering, lam: *const ast.Lambda, env_ty: TypeId, sig_
         .scope = Scope.init(self.alloc, null, &self.next_binding_id),
         .context = self.lexicalContext(),
     };
+    formation.context.view = .{ .floor = null, .captured = self.captureLocalTypes() };
     var scope = self.scope;
     while (scope) |s| : (scope = s.parent) {
         var names = s.fn_names.iterator();
@@ -889,24 +886,6 @@ pub fn callTrampolineOf(self: *Lowering, ty: TypeId) ?FuncId {
     return fid;
 }
 
-/// Builder state around a synthesized function body, so emitting one from the
-/// middle of another body leaves the outer builder where it was.
-const BuilderState = struct {
-    func: ?FuncId,
-    block: ?inst_mod.BlockId,
-    counter: u32,
-
-    fn save(self: *Lowering) BuilderState {
-        return .{ .func = self.builder.func, .block = self.builder.current_block, .counter = self.builder.inst_counter };
-    }
-
-    fn restore(state: BuilderState, self: *Lowering) void {
-        self.builder.func = state.func;
-        self.builder.current_block = state.block;
-        self.builder.inst_counter = state.counter;
-    }
-};
-
 /// Open a synthesized `([ctx?], env: *void, params…) -> ret` body and switch
 /// the builder into it. Returns the new function together with the ref index
 /// the first user parameter occupies.
@@ -931,8 +910,7 @@ fn beginTrampoline(
     var func = inst_mod.Function.init(self.module.types.internString(name), owned, ret);
     func.has_implicit_ctx = wants_ctx;
     const func_id = self.module.addFunction(func);
-    self.builder.func = func_id;
-    self.builder.inst_counter = @intCast(owned.len);
+    _ = self.builder.enterFunction(func_id);
     self.builder.switchToBlock(self.builder.appendBlock(self.module.types.internString("entry"), &.{}));
     return .{ .id = func_id, .first_arg = @intCast(owned.len - params.len) };
 }
@@ -950,7 +928,7 @@ fn endTrampoline(self: *Lowering, result: Ref, ret: TypeId) void {
 /// `@callPtr` for a bare function type: the env holds the pointer, and the
 /// trampoline loads it and calls through.
 fn fnPtrTrampoline(self: *Lowering, ty: TypeId, info: types.TypeInfo.FunctionInfo) FuncId {
-    const saved = BuilderState.save(self);
+    const saved = self.builder.cursor;
     const t = beginTrampoline(self, "__persist_fnptr", info.params, info.ret);
     const callee = self.builder.load(trampolineEnv(self), ty);
     var args = std.ArrayList(Ref).empty;
@@ -960,7 +938,7 @@ fn fnPtrTrampoline(self: *Lowering, ty: TypeId, info: types.TypeInfo.FunctionInf
     const owned = self.alloc.dupe(Ref, args.items) catch unreachable;
     const result = self.builder.emit(.{ .call_indirect = .{ .callee = callee, .args = owned } }, info.ret);
     endTrampoline(self, result, info.ret);
-    BuilderState.restore(saved, self);
+    self.builder.restoreCursor(saved);
     return t.id;
 }
 
@@ -974,7 +952,7 @@ fn nominalTrampoline(self: *Lowering, cn: lower_protocol.CallableNominal) ?FuncI
     }
     const ret_ty = self.module.functions.items[@intFromEnum(target)].ret;
     const target_wants_ctx = self.module.functions.items[@intFromEnum(target)].has_implicit_ctx;
-    const saved = BuilderState.save(self);
+    const saved = self.builder.cursor;
     const t = beginTrampoline(self, "__persist_call", cn.params, ret_ty);
     var args = std.ArrayList(Ref).empty;
     defer args.deinit(self.alloc);
@@ -984,7 +962,7 @@ fn nominalTrampoline(self: *Lowering, cn: lower_protocol.CallableNominal) ?FuncI
     const owned = self.alloc.dupe(Ref, args.items) catch unreachable;
     const result = self.builder.call(target, owned, ret_ty);
     endTrampoline(self, result, ret_ty);
-    BuilderState.restore(saved, self);
+    self.builder.restoreCursor(saved);
     return t.id;
 }
 
@@ -1018,18 +996,12 @@ pub fn createBareFnTrampoline(self: *Lowering, bare_func_id: FuncId, closure_inf
     const tramp_name = std.fmt.bufPrint(&name_buf, "__tramp_{s}", .{bare_name}) catch "__tramp";
     const tramp_name_id = self.module.types.internString(tramp_name);
 
-    // Save builder state
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
-
     // Create function
     const owned_params = self.alloc.dupe(inst_mod.Function.Param, params.items) catch unreachable;
     var func = inst_mod.Function.init(tramp_name_id, owned_params, closure_info.ret);
     func.has_implicit_ctx = wants_ctx;
     const func_id = self.module.addFunction(func);
-    self.builder.func = func_id;
-    self.builder.inst_counter = @intCast(owned_params.len); // params occupy refs 0..N-1
+    const saved_cursor = self.builder.enterFunction(func_id);
     const entry_name = self.module.types.internString("entry");
     const entry_block = self.builder.appendBlock(entry_name, &.{});
     self.builder.switchToBlock(entry_block);
@@ -1058,9 +1030,7 @@ pub fn createBareFnTrampoline(self: *Lowering, bare_func_id: FuncId, closure_inf
     self.builder.finalize();
 
     // Restore builder state
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
 
     return func_id;
 }
@@ -1098,16 +1068,11 @@ pub fn createClosureToBareFnAdapter(self: *Lowering, closure_func_id: FuncId, fn
     const adapter_name = std.fmt.bufPrint(&name_buf, "__cl2fn_{s}", .{closure_name}) catch "__cl2fn";
     const adapter_name_id = self.module.types.internString(adapter_name);
 
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
-
     const owned_params = self.alloc.dupe(inst_mod.Function.Param, params.items) catch unreachable;
     var func = inst_mod.Function.init(adapter_name_id, owned_params, fn_info.ret);
     func.has_implicit_ctx = wants_ctx;
     const func_id = self.module.addFunction(func);
-    self.builder.func = func_id;
-    self.builder.inst_counter = @intCast(owned_params.len);
+    const saved_cursor = self.builder.enterFunction(func_id);
     const entry_name = self.module.types.internString("entry");
     const entry_block = self.builder.appendBlock(entry_name, &.{});
     self.builder.switchToBlock(entry_block);
@@ -1136,9 +1101,7 @@ pub fn createClosureToBareFnAdapter(self: *Lowering, closure_func_id: FuncId, fn
     }
     self.builder.finalize();
 
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
     return func_id;
 }
 

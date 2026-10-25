@@ -23,6 +23,20 @@ const TypeResolver = @import("type_resolver.zig").TypeResolver;
 pub const ExprTyper = struct {
     l: *Lowering,
 
+    /// An unannotated struct constant takes its initializer's type; a cyclic
+    /// initializer has none.
+    fn structConstType(self: ExprTyper, info: Lowering.StructConstInfo) TypeId {
+        if (info.ty) |t| return t;
+        var frame = self.l.struct_const_type_frame;
+        while (frame) |f| : (frame = f.parent) {
+            if (f.value == info.value) return .unresolved;
+        }
+        const next = Lowering.ConstValueFrame{ .value = info.value, .parent = self.l.struct_const_type_frame };
+        self.l.struct_const_type_frame = &next;
+        defer self.l.struct_const_type_frame = next.parent;
+        return self.l.inferExprType(info.value);
+    }
+
     pub fn memberType(self: ExprTyper, receiver: TypeId, field: []const u8, optional: bool) ?TypeId {
         var ty = receiver;
         if (!ty.isBuiltin() and self.l.module.types.get(ty) == .pointer)
@@ -97,6 +111,20 @@ pub const ExprTyper = struct {
         return table.sliceOfLen(element, table.lenTypeOf(receiver));
     }
 
+    /// The type of an arithmetic, bitwise or shift `bop` whose operands infer
+    /// as `lhs` and `rhs`.
+    pub fn operationType(self: ExprTyper, bop: ast.BinaryOp, lhs: TypeId, rhs: TypeId) TypeId {
+        const lhs_operand = self.l.operandType(lhs);
+        const rhs_operand = self.l.operandType(rhs);
+        const operands = program_index_mod.floatOperandTypes(bop, lhs_operand, rhs_operand, self.l);
+        const lhs_ty = self.l.untypedOperandTypeBeside(bop.op, bop.lhs, bop.rhs, rhs_operand) orelse operands.lhs.?;
+        const rhs_ty = self.l.untypedOperandTypeBeside(bop.op, bop.rhs, bop.lhs, lhs_operand) orelse operands.rhs.?;
+        return switch (self.l.arithResultType(bop.op, lhs_ty, rhs_ty)) {
+            .type => |ty| ty,
+            .signedness, .lane => .unresolved,
+        };
+    }
+
     /// Infer the IR type an expression evaluates to (without lowering it).
     /// Recurses through `Lowering.inferExprType` so a nested call node is typed
     /// by its one owner.
@@ -125,15 +153,7 @@ pub const ExprTyper = struct {
                     break :blk .bool;
                 },
                 .and_op, .or_op, .in_op, .is_op => .bool,
-                else => blk: {
-                    const operands = program_index_mod.floatOperandTypes(bop, self.l.operandType(self.l.inferExprType(bop.lhs)), self.l.operandType(self.l.inferExprType(bop.rhs)), self.l);
-                    const lhs_ty = self.l.untypedOperandType(bop.op, bop.lhs, bop.rhs) orelse operands.lhs.?;
-                    const rhs_ty = self.l.untypedOperandType(bop.op, bop.rhs, bop.lhs) orelse operands.rhs.?;
-                    break :blk switch (self.l.arithResultType(bop.op, lhs_ty, rhs_ty)) {
-                        .type => |ty| ty,
-                        .signedness, .lane => .unresolved,
-                    };
-                },
+                else => self.operationType(bop, self.l.inferExprType(bop.lhs), self.l.inferExprType(bop.rhs)),
             },
             .unary_op => |uop| switch (uop.op) {
                 .not => .bool,
@@ -237,9 +257,8 @@ pub const ExprTyper = struct {
                             .resolved => |head_ty| {
                                 if (!head_ty.isBuiltin() and self.l.plain_struct_authors.contains(head_ty)) {
                                     author_tracked = true;
-                                    if (self.l.struct_const_by_tid.get(.{ .ty = head_ty, .name = self.l.module.types.internString(fa.field) })) |info| {
-                                        if (info.ty) |t| return t;
-                                    }
+                                    if (self.l.struct_const_by_tid.get(.{ .ty = head_ty, .name = self.l.module.types.internString(fa.field) })) |info|
+                                        return self.structConstType(info);
                                 }
                             },
                             else => {},
@@ -247,9 +266,8 @@ pub const ExprTyper = struct {
                     }
                     if (!author_tracked) {
                         const qualified = std.fmt.allocPrint(self.l.alloc, "{s}.{s}", .{ obj_name, fa.field }) catch fa.field;
-                        if (self.l.struct_const_map.get(qualified)) |info| {
-                            if (info.ty) |t| return t;
-                        }
+                        if (self.l.struct_const_map.get(qualified)) |info|
+                            return self.structConstType(info);
                     }
                 }
                 // Numeric-limit accessor: `<Type>.min`/`.max` (int or float) or a
@@ -312,7 +330,7 @@ pub const ExprTyper = struct {
                     const oname = fa.object.data.identifier.name;
                     const shadowed = if (self.l.scope) |s| s.lookup(oname) != null else false;
                     if (!shadowed and !self.l.program_index.contains(.global, oname)) {
-                        if (self.l.module.types.findByName(self.l.module.types.internString(oname))) |ty| {
+                        if (self.l.typeNamedHere(oname)) |ty| {
                             if (!ty.isBuiltin() and self.l.isPayloadlessVariant(ty, fa.field)) return ty;
                         }
                     }
@@ -328,7 +346,7 @@ pub const ExprTyper = struct {
                     if (!self.l.identifierBindsVisibleValue(root)) {
                         switch (self.l.qualifiedMemberVerdict(path)) {
                             .selected => |sel| {
-                                const synth = Node{ .span = node.span, .data = .{ .identifier = .{ .name = sel.member } } };
+                                const synth = Node{ .span = node.span, .data = .{ .identifier = .{ .name = node.data.field_access.field } } };
                                 const saved_src = self.l.lexicalContext();
                                 self.l.setAuthorContext(sel.author.id);
                                 defer self.l.restoreLexicalContext(saved_src);
@@ -365,6 +383,11 @@ pub const ExprTyper = struct {
                                     .resolved => |ty| if (!ty.isBuiltin() and self.l.isPayloadlessVariant(ty, fa.field)) return ty,
                                     else => {},
                                 }
+                                var head = Node{ .span = fa.object.span, .data = .{ .identifier = .{ .name = fa.object.data.field_access.field } } };
+                                const stripped = Node{ .span = node.span, .data = .{ .field_access = .{ .object = &head, .field = fa.field, .is_optional = fa.is_optional } } };
+                                self.l.setAuthorContext(sel.author.id);
+                                defer self.l.restoreLexicalContext(saved_src);
+                                return self.l.inferExprType(&stripped);
                             },
                             .not_qualified, .missing, .ambiguous => {},
                         }
@@ -466,6 +489,7 @@ pub const ExprTyper = struct {
                         }
                     }
                     if (leaf) |tid| return tid;
+                    if (self.l.bareNameMissWaits(name)) return .unresolved;
                     const name_id = self.l.module.types.internString(name);
                     return self.l.module.types.findByName(name_id) orelse
                         self.l.module.types.intern(.{ .@"struct" = .{ .name = name_id, .fields = &.{} } });
@@ -480,33 +504,9 @@ pub const ExprTyper = struct {
                     if (self.l.qualifiedErrorMember(te)) |qm| return qm.set;
                     // `Ev.key{ ... }` — qualified payload enum variant
                     // construction: the literal's TYPE is the payload enum
-                    // `Ev`, not a resolvable `Ev.key` type. Recognize it here
-                    // (side-effect-free `findByName`) so inference doesn't fall
-                    // to the type_bridge "field_access in type position"
-                    // warning; lowering routes the same shape.
+                    // `Ev`, not a resolvable `Ev.key` type.
                     if (te.data == .field_access) {
-                        const fa = te.data.field_access;
-                        if (self.l.qualifiedTypeName(fa.object)) |path| {
-                            defer self.l.alloc.free(path);
-                            switch (self.l.qualifiedMemberVerdict(path)) {
-                                .selected => |sel| switch (self.l.selectNominalLeaf(sel.member, self.l.program_index.declaration(sel.author.id).environment.?, false)) {
-                                    .resolved => |oty| if (!oty.isBuiltin() and self.l.module.types.get(oty) == .@"enum" and self.l.module.types.get(oty).@"enum".hasPayload()) return oty,
-                                    else => {},
-                                },
-                                .not_qualified, .missing, .ambiguous => {},
-                            }
-                        }
-                        const obj_name: ?[]const u8 = switch (fa.object.data) {
-                            .identifier => |id| id.name,
-                            .type_expr => |t| t.name,
-                            else => null,
-                        };
-                        if (obj_name) |on| {
-                            const oid = self.l.module.types.internString(on);
-                            if (self.l.module.types.findByName(oid)) |oty| {
-                                if (self.l.module.types.get(oty) == .@"enum" and self.l.module.types.get(oty).@"enum".hasPayload()) return oty;
-                            }
-                        }
+                        if (self.l.payloadEnumHead(te.data.field_access)) |ety| return ety;
                     }
                     // A `.X{ … }` head names a variant, never a type — what it
                     // builds is the contextual target's, settled below.

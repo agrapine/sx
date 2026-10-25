@@ -5,7 +5,7 @@
 ..@import "modules/std/http/types.sx";
 ..@import "modules/std/http/tls.sx";
 ..@import "modules/std/http/fiber.sx";
-private clib :: @import "modules/std/c.sx";
+@import "modules/std/c.sx";
 @import "modules/std/thread.sx";
 @import "modules/std/event.sx";
 @import "modules/std/codecs/gzip.sx";
@@ -100,7 +100,7 @@ private decodeChunkedPass :: (src: [*]u8, avail: i64, maxBody: i64, commit: bool
         if rp + size + 1 >= avail { return ChunkResult{ status = ChunkStatus.NEED_MORE, resumeRp = cpRp, resumeDecoded = cpDecoded }; }
 
         if commit and wp != rp {
-            clib.c.memmove(*src[wp], *src[rp], size);
+            c.memmove(*src[wp], *src[rp], size);
         }
         wp += size;
         rp += size;
@@ -156,6 +156,7 @@ private statusLineFor :: (status: i64) -> string {
     if status == 408 { return "HTTP/1.1 408 Request Timeout"; }
     if status == 413 { return "HTTP/1.1 413 Content Too Large"; }
     if status == 417 { return "HTTP/1.1 417 Expectation Failed"; }
+    if status == 426 { return "HTTP/1.1 426 Upgrade Required"; }
     if status == 431 { return "HTTP/1.1 431 Request Header Fields Too Large"; }
     if status == 500 { return "HTTP/1.1 500 Internal Server Error"; }
     if status == 501 { return "HTTP/1.1 501 Not Implemented"; }
@@ -740,7 +741,7 @@ OutChan :: struct {
             space := self.cap - self.len;
             rem := n - off;
             take := if rem < space then rem else space;
-            clib.c.memcpy(*self.buf[self.len], *src[off], take);
+            c.memcpy(*self.buf[self.len], *src[off], take);
             self.len += take;
             off += take;
             w := self.hungry;
@@ -773,9 +774,9 @@ OutChan :: struct {
         self.mu.lock();
         n := if want < self.len then want else self.len;
         if n > 0 {
-            clib.c.memcpy(dst, self.buf, n);
+            c.memcpy(dst, self.buf, n);
             rest := self.len - n;
-            if rest > 0 { clib.c.memmove(self.buf, *self.buf[n], rest); }
+            if rest > 0 { c.memmove(self.buf, *self.buf[n], rest); }
             self.len = rest;
             self.cv.signal();
         }
@@ -808,8 +809,8 @@ OutChan :: struct {
         last := self.refs == 0;
         self.mu.unlock();
         if last {
-            self.mu.destroy();
-            self.cv.destroy();
+            self.mu.deinit();
+            self.cv.deinit();
             a := self.alloc;
             if self.buf != null { a.deallocBytes(self.buf); }
             a.deallocBytes(self);
@@ -818,19 +819,18 @@ OutChan :: struct {
 }
 
 createOutChan :: (alloc: Allocator, lp: event.Loop) -> *OutChan {
-    result := mem.create(alloc, OutChan);
+    result := mem.make(alloc, OutChan{ alloc = alloc, lp = lp });
     if result == null { return null; }
-    result.* = OutChan{ alloc = alloc, lp = lp };
-    if !result.mu.setup() { alloc.deallocBytes(result); return null; }
-    if !result.cv.setup() {
-        result.mu.destroy();
+    result.mu.setup() catch { alloc.deallocBytes(result); return null; };
+    result.cv.setup() catch {
+        result.mu.deinit();
         alloc.deallocBytes(result);
         return null;
-    }
+    };
     bytes := mem.alloc(alloc, u8, OUT_CHAN_CAP);
     if bytes.ptr == null {
-        result.cv.destroy();
-        result.mu.destroy();
+        result.cv.deinit();
+        result.mu.deinit();
         alloc.deallocBytes(result);
         return null;
     }
@@ -854,7 +854,7 @@ private HDR_CLOSE : string : "\r\nConnection: close\r\n";
 private HTTP_PFX  : string : "HTTP/1.1 ";
 
 private putStr :: (dst: [*]u8, off: i64, s: string) -> i64 {
-    clib.c.memcpy(*dst[off], s.ptr, s.len);
+    c.memcpy(*dst[off], s.ptr, s.len);
     return off + s.len;
 }
 
@@ -912,8 +912,40 @@ serializeBytes :: (resp: *Response, keep: bool, alloc: Allocator, headOnly: bool
     if raw == null { return .{}; }
     buf : [*]u8 = raw.([*]u8);
     w := respHeadWrite(resp, keep, date, serverName, noBodyStatus, false, buf);
-    if bodyLen > 0 { clib.c.memcpy(*buf[w], resp.body.ptr, bodyLen); }
+    if bodyLen > 0 { c.memcpy(*buf[w], resp.body.ptr, bodyLen); }
     return OutBytes{ buf = buf, len = w + bodyLen };
+}
+
+private HDR_SWITCH : string : "HTTP/1.1 101 Switching Protocols";
+
+// The head of an upgrading response: no framing, no Connection field of the
+// server's own — the handler's extraHeaders carry Upgrade and Connection.
+switchHeadLen :: (resp: *Response, date: string, serverName: string) -> i64 {
+    n := HDR_SWITCH.len + HDR_DATE.len + date.len + 2;
+    if serverName.len > 0 { n += HDR_SRV.len + serverName.len; }
+    return n + resp.extraHeaders.len + 2;
+}
+
+switchHeadWrite :: (resp: *Response, date: string, serverName: string, dst: [*]u8) -> i64 {
+    off := putStr(dst, 0, HDR_SWITCH);
+    off = putStr(dst, off, HDR_DATE);
+    off = putStr(dst, off, date);
+    if serverName.len > 0 {
+        off = putStr(dst, off, HDR_SRV);
+        off = putStr(dst, off, serverName);
+    }
+    off = putStr(dst, off, "\r\n");
+    if resp.extraHeaders.len > 0 { off = putStr(dst, off, resp.extraHeaders); }
+    dst[off] = '\r';
+    dst[off + 1] = '\n';
+    return off + 2;
+}
+
+serializeSwitch :: (resp: *Response, alloc: Allocator, date: string, serverName: string) -> OutBytes {
+    raw := alloc.allocBytes(switchHeadLen(resp, date, serverName));
+    if raw == null { return .{}; }
+    buf : [*]u8 = raw.([*]u8);
+    return OutBytes{ buf = buf, len = switchHeadWrite(resp, date, serverName, buf) };
 }
 
 serializeChunkedHead :: (resp: *Response, keep: bool, alloc: Allocator, date: string, serverName: string) -> OutBytes {

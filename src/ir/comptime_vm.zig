@@ -681,6 +681,10 @@ pub const Vm = struct {
                         if (fields.len > 0) try self.layoutConst(table, fields[0], o.child, addr);
                         if (fields.len > 1) try self.layoutConst(table, fields[1], .bool, addr + table.typeSizeBytes(o.child));
                     },
+                    .slice => |sl| {
+                        try self.layoutConst(table, fields[0], .usize, addr);
+                        try self.layoutConst(table, fields[1], sl.len_type, addr + table.lenWordOf(ty).?.offset);
+                    },
                     else => return self.failMsg("comptime VM: const aggregate at an unsupported type"),
                 }
             },

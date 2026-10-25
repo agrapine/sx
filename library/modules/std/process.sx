@@ -5,16 +5,15 @@ process :: scope {
     @import "modules/std/writer.sx";
     @import "modules/std/c.sx";
     @import "modules/std/posix.sx";
+    @import "modules/std/term.sx";
     @import "modules/std/trace.sx";
 
-    libc :: c.libc;
-
-    popen  :: (cmd: [*:0]u8, mode: [*:0]u8) -> *void extern libc;
-    pclose :: (stream: *void) -> i32 extern libc;
-    fread  :: (ptr: [*]u8, size: i64, nmemb: i64, stream: *void) -> usize extern libc;
-    feof   :: (stream: *void) -> i32 extern libc;
-    getenv :: (name: [*:0]u8) -> ?[*:0]u8 extern libc;
-    system :: (cmd: [*:0]u8) -> i32 extern libc;
+    popen  :: (cmd: [*:0]u8, mode: [*:0]u8) -> *void extern c.libc;
+    pclose :: (stream: *void) -> i32 extern c.libc;
+    fread  :: (ptr: [*]u8, size: i64, nmemb: i64, stream: *void) -> usize extern c.libc;
+    feof   :: (stream: *void) -> i32 extern c.libc;
+    getenv :: (name: [*:0]u8) -> ?[*:0]u8 extern c.libc;
+    system :: (cmd: [*:0]u8) -> i32 extern c.libc;
 
     ProcessResult :: struct {
         exitCode: i32;
@@ -24,8 +23,8 @@ process :: scope {
     // cmd is interpreted by /bin/sh; callers quote shell metacharacters.
     // Null means popen or pclose failed.
     run :: (cmd: string) -> ?ProcessResult {
-        z := mem.cloneZ(cmd);
-        defer mem.free(z);
+        z := mem.cloneZ(context.allocator, cmd);
+        defer mem.free(context.allocator, z);
         f := popen(z, "r");
         if f == null { return null; }
 
@@ -39,7 +38,7 @@ process :: scope {
         out := sb.finish();
         rawStatus := pclose(f);
         if rawStatus < 0 {
-            mem.free(out);
+            mem.free(context.allocator, out);
             return null;
         }
         ProcessResult{ exitCode = decodeStatus(rawStatus), stdout = out }
@@ -55,11 +54,11 @@ process :: scope {
 
     // Copy getenv's buffer because setenv can invalidate it.
     env :: (name: string) -> ?string {
-        z := mem.cloneZ(name);
-        defer mem.free(z);
+        z := mem.cloneZ(context.allocator, name);
+        defer mem.free(context.allocator, z);
         p := getenv(z);
         if p == null { return null; }
-        mem.clone(p[0..])
+        mem.clone(context.allocator, p[0..])
     }
 
     // name must be shell-safe for command -v.
@@ -82,10 +81,36 @@ process :: scope {
     F_GETFD    :i32: 1;
     F_SETFD    :i32: 2;
     WNOHANG    :i32: 1;
+    SIGHUP     :i32: 1;
+    SIGINT     :i32: 2;
     SIGKILL    :i32: 9;
     SIGPIPE    :i32: 13;
     SIGTERM    :i32: 15;
+    SIGWINCH   :i32: 28;
+    SIG_DFL    :usize: 0;
     SIG_IGN    :usize: 1;
+
+    inline match @host.os {
+        case .macos:
+            SIGTSTP :i32: 18;
+            SIGCONT :i32: 19;
+        case .ios:
+            SIGTSTP :i32: 18;
+            SIGCONT :i32: 19;
+        case .linux:
+            SIGTSTP :i32: 20;
+            SIGCONT :i32: 18;
+        case .android:
+            SIGTSTP :i32: 20;
+            SIGCONT :i32: 18;
+        case .wasm:
+            SIGTSTP :i32: 20;
+            SIGCONT :i32: 18;
+        else:
+            @error("std/process.sx: SIGTSTP and SIGCONT are only known for Darwin and Linux/Android/Emscripten — add a case for this target.");
+    }
+
+    getpid :: () -> i32 extern c.libc;
 
     inline match @host.os {
         case .macos:   F_DUPFD_CLOEXEC :i32: 67;
@@ -104,9 +129,10 @@ process :: scope {
 
     // Cwd and Exec: the child cannot enter opts.cwd or exec argv[0]. spawn has reaped
     // it, and posix.errno() reads the errno of its failed chdir or execvp.
-    SpawnErr :: error { EmptyArgv; Pipe; Fork; Cwd; Exec }
+    // Terminal: the pseudo-terminal for opts.terminal cannot be opened.
+    SpawnErr :: error { EmptyArgv; Pipe; Fork; Terminal; Cwd; Exec }
 
-    // NoGroup: the child was spawned without newGroup or has been reaped.
+    // NoGroup: the child was spawned without newGroup or terminal, or has been reaped.
     // Signal: kill failed, and posix.errno() reads why.
     KillErr :: error { NoGroup; Signal }
 
@@ -116,11 +142,25 @@ process :: scope {
         stderr: Stdio = .inherit;
         // The child's working directory; null keeps the caller's.
         cwd:    ?string = null;
-        // Overlaid on the caller's environment: NAME=value sets NAME, a bare NAME unsets
-        // it, and the last entry naming a variable wins. argv[0]'s PATH search uses the result.
+        // Overlaid on the caller's environment, or on an empty one without inheritEnv:
+        // NAME=value sets NAME, a bare NAME unsets it, and the last entry naming a variable
+        // wins. argv[0]'s PATH search uses the result.
         env:    ?[]string = null;
+        inheritEnv: bool = true;
         // The child leads a new process group whose id is its pid, for Child.killGroup.
         newGroup: bool = false;
+        // The child leads a new session, and so a new process group, whose controlling terminal
+        // is a new pseudo-terminal of this size. Its slave is each of the child's descriptors
+        // 0-2 that stdin, stdout and stderr leave .inherit; Child.terminal is its master.
+        terminal: ?term.Winsize = null;
+        // Applied after stdin, stdout and stderr; spawn leaves each parent descriptor open.
+        fds:    []ChildFd = .[];
+    }
+
+    // The caller's descriptor parent becomes the spawned process's descriptor child, open across exec.
+    ChildFd :: struct {
+        parent: i32;
+        child:  i32;
     }
 
     // Ends with a null pointer; glibc's and musl's clearenv set environ itself to null.
@@ -133,14 +173,16 @@ process :: scope {
         errno: i32;
     }
 
-    // A reaped pid and closed or unpiped descriptors are -1.
+    // A reaped pid and closed or unpiped standard descriptors are -1.
     Child :: struct {
         pid:    i32 = -1;
         stdin:  i32 = -1;
         stdout: i32 = -1;
         stderr: i32 = -1;
+        // The pseudo-terminal's master, until terminalClose.
+        terminal: ?i32 = null;
         status: ?i32 = null;
-        // Spawned with SpawnOpts.newGroup.
+        // Spawned with SpawnOpts.newGroup or SpawnOpts.terminal.
         leadsGroup: bool = false;
 
         stdinWrite :: (self: *Child, line: []u8) -> isize {
@@ -152,6 +194,14 @@ process :: scope {
         stderrRead :: (self: *Child, buf: []u8) -> isize {
             return c.read(self.stderr, buf.ptr, buf.len);
         }
+        // Writes reach the child as typed input, which the terminal echoes by default.
+        terminalWrite :: (self: *Child, bytes: []u8) -> isize {
+            return c.write(self.terminal?!, bytes.ptr, bytes.len);
+        }
+        // Once no process holds the slave open, a read returns 0 on Darwin and fails with EIO on Linux.
+        terminalRead :: (self: *Child, buf: []u8) -> isize {
+            return c.read(self.terminal?!, buf.ptr, buf.len);
+        }
 
         stdinClose :: (self: *Child) {
             if self.stdin >= 0 { c.close(self.stdin); self.stdin = -1; }
@@ -161,6 +211,9 @@ process :: scope {
         }
         stderrClose :: (self: *Child) {
             if self.stderr >= 0 { c.close(self.stderr); self.stderr = -1; }
+        }
+        terminalClose :: (self: *Child) {
+            if fd := self.terminal { c.close(fd); self.terminal = null; }
         }
 
         // kill(-1, sig) broadcasts; kill(0, sig) targets the process group.
@@ -211,19 +264,24 @@ process :: scope {
         vec : [*]?[*:0]u8 = mem.alloc(context.allocator, ?[*:0]u8, argv.len + 1).ptr;
         i := 0;
         while i < argv.len {
-            vec[i] = mem.cloneZ(argv[i]);
+            vec[i] = mem.cloneZ(context.allocator, argv[i]);
             i += 1;
         }
         vec[argv.len] = null;
         file := vec[0]?!;
         cwdZ : ?[:0]u8 = null;
-        if dir := opts.cwd { cwdZ = mem.cloneZ(dir); }
+        if dir := opts.cwd { cwdZ = mem.cloneZ(context.allocator, dir); }
         envp : ?[]?[*:0]u8 = null;
-        if vars := opts.env { envp = childEnv(vars); }
+        if !opts.inheritEnv or opts.env != null { envp = childEnv(opts.env ?? .[], opts.inheritEnv); }
 
         // child ends map to standard slots; parent ends belong to the returned Child.
         child  : [3]i32 = .[-1, -1, -1];
         parent : [3]i32 = .[-1, -1, -1];
+        master : ?i32 = null;
+        slave  : ?i32 = null;
+        // Copies of the opts.fds parent descriptors at floor or above; the first nPassed are open.
+        passed := mem.alloc(context.allocator, i32, opts.fds.len);
+        nPassed := 0;
         handedOff := false;
         defer {
             s := 0;
@@ -232,8 +290,12 @@ process :: scope {
                 if !handedOff and parent[s] >= 0 { c.close(parent[s]); }
                 s += 1;
             }
+            if fd := slave { c.close(fd); }
+            if fd := master { if !handedOff { c.close(fd); } }
+            for p in passed[0 .. nPassed] { c.close(p); }
+            mem.free(context.allocator, passed);
             freeArgv(vec, argv.len);
-            if dir := cwdZ { mem.free(dir); }
+            if dir := cwdZ { mem.free(context.allocator, dir); }
             if p := envp { freeArgv(p.ptr, p.len); }
         }
 
@@ -267,20 +329,43 @@ process :: scope {
             slot += 1;
         }
 
-        // Lift pipe ends above 0/1/2 so dup2 cannot overwrite another source or retain CLOEXEC.
+        // The child's descriptors before its dup2s, report included, sit at floor or above, past
+        // every target, so no dup2 overwrites one or leaves its target close-on-exec.
+        floor : i32 = 3;
+        for m in opts.fds { if m.child >= floor { floor = m.child + 1; } }
         slot = 0;
         while slot < 3 {
-            if child[slot] >= 0 and !liftAboveStdio(*child[slot]) { raise .Pipe; }
+            if child[slot] >= 0 and !liftTo(*child[slot], floor) { raise .Pipe; }
             slot += 1;
         }
+        if size := opts.terminal {
+            m := term.posix_openpt(O_RDWR | term.O_NOCTTY);
+            if m < 0 { raise .Terminal; }
+            master = m;
+            if !setCloexec(m) or term.grantpt(m) != 0 or term.unlockpt(m) != 0 { raise .Terminal; }
+            name := term.ptsname(m);
+            if name == null { raise .Terminal; }
+            s := c.open(name, O_RDWR | term.O_NOCTTY);
+            if s < 0 { raise .Terminal; }
+            if !setCloexec(s) { c.close(s); raise .Terminal; }
+            if !liftTo(*s, floor) { c.close(s); raise .Pipe; }
+            slave = s;
+            // Darwin's TIOCSWINSZ fails on a master until its slave is open.
+            if c.ioctl(m, term.TIOCSWINSZ, *size) != 0 { raise .Terminal; }
+        }
+        while nPassed < opts.fds.len {
+            fd := c.fcntl(opts.fds[nPassed].parent, F_DUPFD_CLOEXEC, floor);
+            if fd < 0 { raise .Pipe; }
+            passed[nPassed] = fd;
+            nPassed += 1;
+        }
 
-        // The child writes a ChildFailure to report, lifted clear of the dup2 targets;
-        // a successful exec closes it instead.
+        // The child writes a ChildFailure to report; a successful exec closes it instead.
         reportPipe : [2]c.Fd = ---;
         if c.pipe(*reportPipe) != 0 { raise .Pipe; }
         defer c.close(reportPipe[0]);
         report : i32 = reportPipe[1];
-        if !setCloexec(reportPipe[0]) or !setCloexec(report) or !liftAboveStdio(*report) {
+        if !setCloexec(reportPipe[0]) or !setCloexec(report) or !liftTo(*report, floor) {
             c.close(report);
             raise .Pipe;
         }
@@ -288,11 +373,23 @@ process :: scope {
         pid := c.fork();
         // Only async-signal-safe calls: allocator locks may belong to threads absent in the child.
         if pid == 0 {
-            // A fork child is not a session leader, so setpgid cannot fail.
-            if opts.newGroup { c.setpgid(0, 0); }
+            // A fork child leads neither a session nor a group, so setsid and setpgid cannot fail;
+            // the new session has no controlling terminal and the new slave is no session's, so
+            // TIOCSCTTY cannot fail.
+            if s := slave {
+                c.setsid();
+                c.ioctl(s, term.TIOCSCTTY, null);
+                c.dup2(s, 0);
+                c.dup2(s, 1);
+                c.dup2(s, 2);
+            } else if opts.newGroup {
+                c.setpgid(0, 0);
+            }
             if child[0] >= 0 { c.dup2(child[0], 0); }
             if child[1] >= 0 { c.dup2(child[1], 1); }
             if child[2] >= 0 { c.dup2(child[2], 2); }
+            k := 0;
+            while k < opts.fds.len { c.dup2(passed[k], opts.fds[k].child); k += 1; }
             if dir := cwdZ {
                 if c.chdir(dir) != 0 { failChild(report, .cwd); }
             }
@@ -318,7 +415,7 @@ process :: scope {
         }
 
         handedOff = true;
-        return Child{ pid = pid, stdin = parent[0], stdout = parent[1], stderr = parent[2], leadsGroup = opts.newGroup };
+        return Child{ pid = pid, stdin = parent[0], stdout = parent[1], stderr = parent[2], terminal = master, leadsGroup = opts.newGroup or master != null };
     }
 
     // SIGPIPE disposition is process-wide.
@@ -330,10 +427,10 @@ process :: scope {
         return c.fcntl(fd, F_SETFD, FD_CLOEXEC) >= 0;
     }
 
-    // Moves a descriptor in 0..2 to the lowest free one above 2, close-on-exec.
-    liftAboveStdio :: (fd: *i32) -> bool {
-        if fd.* > 2 { return true; }
-        lifted := c.fcntl(fd.*, F_DUPFD_CLOEXEC, 3);
+    // Moves a descriptor below floor to the lowest free one at floor or above, close-on-exec.
+    liftTo :: (fd: *i32, floor: i32) -> bool {
+        if fd.* >= floor { return true; }
+        lifted := c.fcntl(fd.*, F_DUPFD_CLOEXEC, floor);
         if lifted < 0 { return false; }
         c.close(fd.*);
         fd.* = lifted;
@@ -348,25 +445,27 @@ process :: scope {
         c.exit(127)
     }
 
-    // The caller's environ overlaid by vars, as SpawnOpts.env describes. The entries are
-    // owned copies, and a null pointer follows the last one.
-    childEnv :: (vars: []string) -> []?[*:0]u8 {
+    // The caller's environ, or an empty one without inherit, overlaid by vars as
+    // SpawnOpts.env describes. The entries are owned copies, and a null pointer follows the last one.
+    childEnv :: (vars: []string, inherit: bool) -> []?[*:0]u8 {
         inherited : []?[*:0]u8 = .[];
-        if all := environ {
-            k := 0;
-            while all[k] != null { k += 1; }
-            inherited = all[0 .. k];
+        if inherit {
+            if all := environ {
+                k := 0;
+                while all[k] != null { k += 1; }
+                inherited = all[0 .. k];
+            }
         }
         out := mem.alloc(context.allocator, ?[*:0]u8, inherited.len + vars.len + 1);
         n := 0;
         for e in inherited {
             entry := e?![0..];
-            if !namedIn(vars, envName(entry)) { out[n] = mem.cloneZ(entry); n += 1; }
+            if !namedIn(vars, envName(entry)) { out[n] = mem.cloneZ(context.allocator, entry); n += 1; }
         }
         i := 0;
         while i < vars.len {
             name := envName(vars[i]);
-            if name.len < vars[i].len and !namedIn(vars[i + 1 ..], name) { out[n] = mem.cloneZ(vars[i]); n += 1; }
+            if name.len < vars[i].len and !namedIn(vars[i + 1 ..], name) { out[n] = mem.cloneZ(context.allocator, vars[i]); n += 1; }
             i += 1;
         }
         out[n] = null;

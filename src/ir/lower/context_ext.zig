@@ -36,7 +36,7 @@ const lower = @import("../lower.zig");
 const Lowering = lower.Lowering;
 
 /// Program-index collection pass for `@context.extend` (pass 0a family; runs
-/// from `lowerRoot` right after `detectContextDecl`, before `scanDecls`).
+/// from `lowerRoot` right after `adoptContextMode`, before `scanDecls`).
 pub fn collectContextExtensions(self: *Lowering, decls: []const *const Node) void {
     var entries = std.ArrayList(ContextFieldDecl).empty;
     // The flat decl list dedups by node identity, but a module reachable both

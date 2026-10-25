@@ -70,13 +70,6 @@ pub const Parser = struct {
     /// (`::` bindings, assignments, `return`, `defer`) have nothing else to
     /// clear it.
     last_stmt_produces_value: bool = false,
-    /// True while parsing the body of a MODULE-SCOPE expansion form — an
-    /// `inline if` branch or an `inline for` iteration group. Their statements
-    /// are top-level declarations after comptime flattening, so `private` and
-    /// the declaration-only forms (`impl`) remain legal on them.
-    /// Function/lambda bodies clear it — a nested body's declarations are
-    /// locals, never module scope.
-    in_module_expansion: bool = false,
     /// True while parsing a parameter's default expression — the one place
     /// `@caller` may be written.
     in_param_default: bool = false,
@@ -191,27 +184,18 @@ pub const Parser = struct {
         if (self.tokens.tag(self.tok) == .kw_inline) {
             if (self.peekNext() == .kw_if) {
                 self.advance(); // skip 'inline'
-                const saved_module_expansion = self.in_module_expansion;
-                self.in_module_expansion = true;
-                defer self.in_module_expansion = saved_module_expansion;
                 const expr = try self.parseIfExpr(.bit_or, .module);
                 expr.data.if_expr.is_comptime = true;
                 return expr;
             }
             if (self.peekNext() == .kw_match) {
                 self.advance(); // skip 'inline'
-                const saved_module_expansion = self.in_module_expansion;
-                self.in_module_expansion = true;
-                defer self.in_module_expansion = saved_module_expansion;
-                const expr = try self.parseMatchExpr();
+                const expr = try self.parseMatchExpr(.module);
                 expr.data.match_expr.is_comptime = true;
                 return expr;
             }
             if (self.peekNext() == .kw_for) {
                 self.advance(); // skip 'inline'
-                const saved_module_expansion = self.in_module_expansion;
-                self.in_module_expansion = true;
-                defer self.in_module_expansion = saved_module_expansion;
                 const expr = try self.parseForExpr(.module);
                 expr.data.for_expr.is_inline = true;
                 return expr;
@@ -575,7 +559,7 @@ pub const Parser = struct {
             // name : type extern [LIB] ["csym"];   (extern data global, resolved
             // at link time)
             self.advance();
-            const tail = self.parseLinkageTail(true);
+            const tail = try self.parseLinkageTail(true);
             try self.expectStatementEnd();
             return try self.createNode(start_pos, .{ .var_decl = .{
                 .name = name,
@@ -1524,7 +1508,7 @@ pub const Parser = struct {
         const struct_extern = self.parseOptionalExternExport();
         var struct_extern_lib: ?[]const u8 = null;
         if (struct_extern != .none) {
-            struct_extern_lib = self.parseLinkageTail(false).lib;
+            struct_extern_lib = (try self.parseLinkageTail(false)).lib;
         }
 
         // Optional type params: struct($N: u32, $T: Type) { ... }
@@ -1875,10 +1859,6 @@ pub const Parser = struct {
             // Optional body (default method) or semicolon
             var default_body: ?*Node = null;
             if (self.tokens.tag(self.tok) == .l_brace) {
-                // A default-method body's declarations are locals.
-                const saved_module_expansion = self.in_module_expansion;
-                self.in_module_expansion = false;
-                defer self.in_module_expansion = saved_module_expansion;
                 default_body = try self.parseBlock();
             } else {
                 if (self.tokens.tag(self.tok) == .semicolon) self.advance();
@@ -2322,10 +2302,6 @@ pub const Parser = struct {
             // Lowered as a single-statement block holding `expr`.
             var body_node: ?*Node = null;
             if (self.tokens.tag(self.tok) == .l_brace) {
-                // A runtime-class method body's declarations are locals.
-                const saved_module_expansion = self.in_module_expansion;
-                self.in_module_expansion = false;
-                defer self.in_module_expansion = saved_module_expansion;
                 body_node = try self.parseBlock();
             } else if (self.tokens.tag(self.tok) == .fat_arrow) {
                 self.advance();
@@ -2855,12 +2831,9 @@ pub const Parser = struct {
             return_type = try self.parseFnReturnType();
         }
 
-        const body = if (self.tokens.tag(self.tok) == .l_brace) blk: {
-            const saved_module_expansion = self.in_module_expansion;
-            self.in_module_expansion = false;
-            defer self.in_module_expansion = saved_module_expansion;
-            break :blk try self.parseBlock();
-        } else blk: {
+        const body = if (self.tokens.tag(self.tok) == .l_brace)
+            try self.parseBlock()
+        else blk: {
             const body_start = self.tokens.start(self.tok);
             try self.expectStatementEnd();
             break :blk try self.createNode(body_start, .{ .intrinsic_expr = {} });
@@ -2940,7 +2913,7 @@ pub const Parser = struct {
         var extern_lib: ?[]const u8 = null;
         var extern_name: ?[]const u8 = null;
         if (extern_export != .none) {
-            const tail = self.parseLinkageTail(true);
+            const tail = try self.parseLinkageTail(true);
             extern_lib = tail.lib;
             extern_name = tail.name;
         }
@@ -2951,13 +2924,6 @@ pub const Parser = struct {
         // body placeholder, and lowering routes on the modifier rather than this
         // block (no `*_expr` node — naming-constraint rule). `export` keeps its
         // `{ … }` body and flows through the normal chain below.
-        //
-        // A function body is never module scope — even inside a module-level
-        // `inline if` branch its declarations are locals, so `private` stops
-        // being legal here.
-        const saved_module_expansion = self.in_module_expansion;
-        self.in_module_expansion = false;
-        defer self.in_module_expansion = saved_module_expansion;
         var is_arrow = false;
         const body = if (extern_export == .extern_) blk: {
             const semi_start = self.tokens.start(self.tok);
@@ -3164,11 +3130,15 @@ pub const Parser = struct {
         self.last_stmt_produces_value = false;
     }
 
-    pub fn parseStmt(self: *Parser) anyerror!*Node {
-        return self.parseStmtAt(.local);
+    /// A module-placement item has the file top level's grammar.
+    fn parseStmtAt(self: *Parser, placement: Placement) anyerror!*Node {
+        return switch (placement) {
+            .module => self.parseTopLevel(),
+            .local => self.parseStmt(),
+        };
     }
 
-    fn parseStmtAt(self: *Parser, placement: Placement) anyerror!*Node {
+    pub fn parseStmt(self: *Parser) anyerror!*Node {
         // Default: a statement carries no value unless `expectSemicolonAfter`
         // marks it an expression statement. Non-expression statements (decls,
         // return/raise, break/continue, defer) never set it, so they
@@ -3184,65 +3154,15 @@ pub const Parser = struct {
         // `@context.extend` is a top-level-only directive: the Context is
         // assembled once per program, so a function-local declaration is
         // meaningless — reject it here with a placement error rather than
-        // letting it fall through to a generic expression-parse failure. A
-        // MODULE-SCOPE expansion body is top level, though: its statements
-        // become module-scope declarations, and a branch that declares a
-        // Context field is exactly what the expansion scheduler weighs.
+        // letting it fall through to a generic expression-parse failure.
         if (self.tokens.tag(self.tok) == .at_context_extend) {
-            if (!self.in_module_expansion) {
-                return self.fail("'@context.extend' is only allowed at top level (module scope)");
-            }
-            return self.parseContextExtend(self.tokens.start(self.tok));
+            return self.fail("'@context.extend' is only allowed at top level (module scope)");
         }
-        // `impl Protocol for T { … }` inside a MODULE-SCOPE expansion body is an
-        // ordinary module-scope declaration that the flatten pass surfaces to
-        // the top level (comptime-expanded conformance). A bare `impl` followed
-        // by a binding operator is the ordinary name.
-        if (self.tokens.tag(self.tok) == .kw_impl and self.in_module_expansion and self.peekNext() == .identifier) {
-            return self.parseImplBlock(self.tokens.start(self.tok));
-        }
-        // `private` on a statement: legal only inside a MODULE-SCOPE expansion
-        // body, whose statements become top-level declarations after comptime
-        // flattening. Anywhere else (function/method/lambda bodies) the
-        // declaration is a local — visibility does not apply.
         if (self.tokens.tag(self.tok) == .kw_private) {
-            if (!self.in_module_expansion) {
-                return self.fail("'private' is only allowed on module-scope declarations");
-            }
-            self.advance();
-            if (self.tokens.tag(self.tok) == .dot_dot) return self.fail("'private' is not allowed on a spread");
-            if (!self.isIdentLike() and self.tokens.tag(self.tok) != .kw_Self) {
-                return self.fail("expected a declaration name after 'private'");
-            }
-            const decl_start = self.tokens.start(self.tok);
-            const decl_name = self.tokens.slice(self.tok);
-            const decl_name_span = ast.Span{ .start = self.tokens.start(self.tok), .end = self.tokens.end(self.tok) };
-            const decl_is_raw = self.tokens.flagsOf(self.tok).is_raw;
-            self.advance();
-            const node = switch (self.tokens.tag(self.tok)) {
-                .colon_colon => blk: {
-                    self.advance();
-                    break :blk try self.parseConstBinding(decl_name, decl_name_span, decl_start, decl_is_raw, placement);
-                },
-                .colon => blk: {
-                    self.advance();
-                    break :blk try self.parseTypedBinding(decl_name, decl_name_span, decl_start, decl_is_raw);
-                },
-                .colon_equal => blk: {
-                    self.advance();
-                    const value = try self.parseExpr();
-                    try self.endDeclaration(value);
-                    break :blk try self.createNode(decl_start, .{ .var_decl = .{ .name = decl_name, .name_span = decl_name_span, .type_annotation = null, .value = value, .is_raw = decl_is_raw } });
-                },
-                else => return self.fail("expected '::', ':=', or ':' after the 'private' declaration name"),
-            };
-            if (node.data == .scope_decl) return self.failAt(node.span, "'private' is not allowed on a scope block");
-            node.visibility = .private;
-            return node;
+            return self.fail("'private' is only allowed on module-scope declarations");
         }
         if (self.tokens.tag(self.tok) == .dot_dot) {
-            if (placement != .module) return self.fail("a scope spread is only allowed at file top level or inside another scope");
-            return self.parseSpreadDecl();
+            return self.fail("a scope spread is only allowed at file top level or inside another scope");
         }
         // Check if this is a declaration (IDENT followed by ::, :=, or : type)
         if (self.isIdentLike()) {
@@ -3255,7 +3175,7 @@ pub const Parser = struct {
 
             if (self.tokens.tag(self.tok) == .colon_colon) {
                 self.advance();
-                return self.parseConstBinding(name, name_span, start, name_is_raw, placement);
+                return self.parseConstBinding(name, name_span, start, name_is_raw, .local);
             }
             if (self.tokens.tag(self.tok) == .colon_equal) {
                 self.advance();
@@ -3392,55 +3312,32 @@ pub const Parser = struct {
             return try self.createNode(start, .{ .insert_expr = .{ .expr = inner } });
         }
 
-        // `@import "path";` / `@framework "Name";` inside a block body.
-        // Only meaningful inside an `inline if @host.os == ... { ... }` arm —
-        // module-scope expansion surfaces those declarations to the top level
-        // before resolution. Anywhere else these nodes survive into lowering
-        // and produce a clear error.
         if (self.tokens.tag(self.tok) == .at_import) {
-            const start = self.tokens.start(self.tok);
-            self.advance();
-            if (self.tokens.tag(self.tok) != .string_literal) {
-                return self.fail("expected string path after '@import'");
-            }
-            const raw = self.tokens.slice(self.tok);
-            const path = raw[1 .. raw.len - 1];
-            self.advance();
-            try self.expectStatementEnd();
-            return try self.createNode(start, .{ .import_decl = .{ .path = path, .name = null } });
+            return self.fail("'@import' is only allowed at top level (module scope)");
         }
         if (self.tokens.tag(self.tok) == .at_framework) {
-            const start = self.tokens.start(self.tok);
-            self.advance();
-            if (self.tokens.tag(self.tok) != .string_literal) {
-                return self.fail("expected string after '@framework'");
-            }
-            const raw = self.tokens.slice(self.tok);
-            const fw_name = raw[1 .. raw.len - 1];
-            self.advance();
-            try self.expectStatementEnd();
-            return try self.createNode(start, .{ .framework_decl = .{ .name = fw_name } });
+            return self.fail("'@framework' is only allowed at top level (module scope)");
         }
 
         // inline if / inline match — compile-time conditionals
         if (self.tokens.tag(self.tok) == .kw_inline) {
             if (self.peekNext() == .kw_if) {
                 self.advance(); // skip 'inline'
-                const expr = try self.parseIfExpr(.bit_or, placement);
+                const expr = try self.parseIfExpr(.bit_or, .local);
                 expr.data.if_expr.is_comptime = true;
                 try self.endExprStatement(expr);
                 return expr;
             }
             if (self.peekNext() == .kw_match) {
                 self.advance(); // skip 'inline'
-                const expr = try self.parseMatchExpr();
+                const expr = try self.parseMatchExpr(.local);
                 expr.data.match_expr.is_comptime = true;
                 try self.endExprStatement(expr);
                 return expr;
             }
             if (self.peekNext() == .kw_for) {
                 self.advance(); // skip 'inline'
-                const expr = try self.parseForExpr(placement);
+                const expr = try self.parseForExpr(.local);
                 expr.data.for_expr.is_inline = true;
                 try self.endExprStatement(expr);
                 return expr;
@@ -3455,7 +3352,7 @@ pub const Parser = struct {
             return expr;
         }
         if (self.tokens.tag(self.tok) == .kw_match) {
-            const expr = try self.parseMatchExpr();
+            const expr = try self.parseMatchExpr(.local);
             try self.endExprStatement(expr);
             return expr;
         }
@@ -4115,8 +4012,10 @@ pub const Parser = struct {
             .string_literal => {
                 // raw includes quotes
                 const raw = self.tokens.slice(self.tok);
+                const inner = raw[1 .. raw.len - 1];
+                unescape.checkString(inner) catch |err| return self.fail(unescape.escapeReason(err, .string));
                 self.advance();
-                return try self.createNode(start, .{ .string_literal = .{ .raw = raw[1 .. raw.len - 1] } });
+                return try self.createNode(start, .{ .string_literal = .{ .raw = inner } });
             },
             .raw_string_literal => {
                 // @string heredoc — token span is content only, no stripping needed
@@ -4261,7 +4160,7 @@ pub const Parser = struct {
                 return self.parseIfExpr(pipe, .local);
             },
             .kw_match => {
-                return self.parseMatchExpr();
+                return self.parseMatchExpr(.local);
             },
             .kw_while => {
                 return self.parseWhileExpr();
@@ -4604,7 +4503,7 @@ pub const Parser = struct {
             // one statement parsed in place, so it isolates it here.
             const saved_produces = self.last_stmt_produces_value;
             defer self.last_stmt_produces_value = saved_produces;
-            body = try self.parseStmtAt(placement);
+            body = if (self.atModuleGroup(placement)) try self.parseBlockAt(.module) else try self.parseStmtAt(placement);
         } else {
             body = try self.parseBlockAt(placement);
         }
@@ -4618,17 +4517,17 @@ pub const Parser = struct {
 
     /// `match <subject> { case … }` — the subject is a header expression, so
     /// the `{` that closes it opens the arm list.
-    fn parseMatchExpr(self: *Parser) anyerror!*Node {
+    fn parseMatchExpr(self: *Parser, placement: Placement) anyerror!*Node {
         const start = self.tokens.start(self.tok);
         self.advance(); // skip 'match'
         const saved_hdr = self.header;
         self.header = .{ .kind = .match_subject, .depth = self.tokens.depth(self.tok) };
         const subject = try self.parseExpr();
         self.header = saved_hdr;
-        return self.parseMatchBody(subject, start);
+        return self.parseMatchBody(subject, start, placement);
     }
 
-    fn parseMatchBody(self: *Parser, subject: *Node, start_pos: u32) anyerror!*Node {
+    fn parseMatchBody(self: *Parser, subject: *Node, start_pos: u32, placement: Placement) anyerror!*Node {
         try self.expect(.l_brace);
         // An arm body is its own statement list — an arm wrapper always carries
         // the arm's value, so the arms decide nothing about the statement the
@@ -4687,14 +4586,16 @@ pub const Parser = struct {
                 const body = try self.createNode(arm_start, .{ .block = .{ .stmts = &.{} } });
                 try arms.append(self.allocator, .{ .pattern = pattern, .body = body, .is_break = true, .capture = capture, .capture_span = capture_span, .capture_is_raw = capture_is_raw });
             } else {
-                const stmts_start = self.tokens.start(self.tok);
-                var stmts = std.ArrayList(*Node).empty;
-                while (self.tokens.tag(self.tok) != .kw_case and self.tokens.tag(self.tok) != .kw_else and self.tokens.tag(self.tok) != .r_brace and self.tokens.tag(self.tok) != .eof) {
-                    try stmts.append(self.allocator, try self.parseStmt());
-                }
-                // The wrapper yields its last statement's value — which, for a
-                // braced-block arm body, is that inner block's own value.
-                const body = try self.createNode(stmts_start, .{ .block = .{ .stmts = try stmts.toOwnedSlice(self.allocator), .produces_value = true } });
+                const body = if (self.atModuleGroup(placement)) try self.parseBlockAt(.module) else body: {
+                    const stmts_start = self.tokens.start(self.tok);
+                    var stmts = std.ArrayList(*Node).empty;
+                    while (self.tokens.tag(self.tok) != .kw_case and self.tokens.tag(self.tok) != .kw_else and self.tokens.tag(self.tok) != .r_brace and self.tokens.tag(self.tok) != .eof) {
+                        try stmts.append(self.allocator, try self.parseStmtAt(placement));
+                    }
+                    // The wrapper yields its last statement's value — which, for a
+                    // braced-block arm body, is that inner block's own value.
+                    break :body try self.createNode(stmts_start, .{ .block = .{ .stmts = try stmts.toOwnedSlice(self.allocator), .produces_value = true } });
+                };
                 try arms.append(self.allocator, .{ .pattern = pattern, .body = body, .is_break = false, .capture = capture, .capture_span = capture_span, .capture_is_raw = capture_is_raw });
             }
         }
@@ -4703,15 +4604,22 @@ pub const Parser = struct {
             const else_start = self.tokens.start(self.tok);
             self.advance(); // skip 'else'
             try self.expect(.colon);
-            var stmts = std.ArrayList(*Node).empty;
-            while (self.tokens.tag(self.tok) != .r_brace and self.tokens.tag(self.tok) != .eof) {
-                try stmts.append(self.allocator, try self.parseStmt());
-            }
-            const body = try self.createNode(else_start, .{ .block = .{ .stmts = try stmts.toOwnedSlice(self.allocator), .produces_value = true } });
+            const body = if (self.atModuleGroup(placement)) try self.parseBlockAt(.module) else body: {
+                var stmts = std.ArrayList(*Node).empty;
+                while (self.tokens.tag(self.tok) != .r_brace and self.tokens.tag(self.tok) != .eof) {
+                    try stmts.append(self.allocator, try self.parseStmtAt(placement));
+                }
+                break :body try self.createNode(else_start, .{ .block = .{ .stmts = try stmts.toOwnedSlice(self.allocator), .produces_value = true } });
+            };
             try arms.append(self.allocator, .{ .pattern = null, .body = body, .is_break = false });
         }
         try self.expect(.r_brace);
         return try self.createNode(start_pos, .{ .match_expr = .{ .subject = subject, .arms = try arms.toOwnedSlice(self.allocator) } });
+    }
+
+    /// A braced body at module placement is a declaration group.
+    fn atModuleGroup(self: *Parser, placement: Placement) bool {
+        return placement == .module and self.tokens.tag(self.tok) == .l_brace;
     }
 
     fn isErrorContractCall(self: *Parser) bool {
@@ -4933,24 +4841,18 @@ pub const Parser = struct {
 
     const FunctionBoundary = struct {
         defer_body: bool,
-        module: bool,
     };
 
     /// A closure or trailing-block body is a function boundary: cleanup-body
-    /// flags and module expansion do not apply inside it.
+    /// flags do not apply inside it.
     fn beginFunctionBoundary(self: *Parser) FunctionBoundary {
-        const saved: FunctionBoundary = .{
-            .defer_body = self.in_defer_body,
-            .module = self.in_module_expansion,
-        };
+        const saved: FunctionBoundary = .{ .defer_body = self.in_defer_body };
         self.in_defer_body = false;
-        self.in_module_expansion = false;
         return saved;
     }
 
     fn endFunctionBoundary(self: *Parser, saved: FunctionBoundary) void {
         self.in_defer_body = saved.defer_body;
-        self.in_module_expansion = saved.module;
     }
 
     /// The name a self-trailing block binds the value's pointer to, with the
@@ -5096,12 +4998,12 @@ pub const Parser = struct {
     };
 
     /// The `[LIB] ["csym"]` tail after `extern` / `export`. Both slots are
-    /// optional, and the declaration's `;` is what closes the tail.
-    fn parseLinkageTail(self: *Parser, admits_symbol: bool) LinkageTail {
+    /// optional, LIB may be a dotted path, and the declaration's `;` is what
+    /// closes the tail.
+    fn parseLinkageTail(self: *Parser, admits_symbol: bool) !LinkageTail {
         var tail: LinkageTail = .{};
         if (self.tokens.tag(self.tok) == .identifier) {
-            tail.lib = self.tokens.slice(self.tok);
-            self.advance();
+            tail.lib = try self.parseQualifiedName();
         }
         if (!admits_symbol) return tail;
         if (self.tokens.tag(self.tok) == .string_literal) {

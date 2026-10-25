@@ -63,12 +63,9 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     defer nested_guard.restore();
 
     // Save builder state
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     const saved_scope = self.scope;
     const saved_defer_base = self.func_defer_base;
-    const saved_block_terminated = self.block_terminated;
     const saved_target = self.target_type;
     // Pack-fn mono state is lexical to the pack-fn body. A generic
     // function called from inside a pack-fn mono (e.g.
@@ -91,7 +88,6 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
         self.pack_arg_types = saved_pat;
     }
     self.func_defer_base = self.defer_stack.items.len;
-    self.block_terminated = false;
 
     // Install this instance's substitution — AFTER the isolation above, whose
     // nulls are the caller's pack state and not this instance's.
@@ -250,15 +246,13 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
         self.lowerFunctionBody(fd.body, ret_ty);
         self.builder.finalize();
     }
+    self.discardSpeculativeInstance(&self.function_instances, key, func_id);
 
     // Restore builder state
     self.scope = saved_scope;
     self.func_defer_base = saved_defer_base;
-    self.block_terminated = saved_block_terminated;
     self.target_type = saved_target;
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
     return func_id;
 }
 
@@ -335,14 +329,8 @@ pub fn isStaticTypeArg(self: *Lowering, node: *const Node) bool {
                 .selected => |s| s,
                 .not_qualified, .missing, .ambiguous => return false,
             };
-            return switch (sel.author.raw) {
-                .struct_decl, .enum_decl, .union_decl, .error_set_decl, .protocol_decl, .runtime_class_decl => true,
-                .const_decl => |cd| switch (cd.value.data) {
-                    .struct_decl, .enum_decl, .union_decl, .error_set_decl, .identifier, .field_access => true,
-                    else => false,
-                },
-                else => false,
-            };
+            return isNamedTypeKind(sel.author.raw) or
+                (sel.author.raw == .const_decl and self.constAuthorType(sel.author) != null);
         },
         .pack_index_type_expr,
         .pointer_type_expr,
@@ -383,10 +371,38 @@ pub fn isStaticTypeArg(self: *Lowering, node: *const Node) bool {
                     return self.isStaticTypeArg(cl.args[0]);
                 }
             }
+            // A type-function or generic-struct call is static only when the
+            // types it binds are.
+            if (typeReturningCallDecl(self, node)) |fd| {
+                const resolver = self.genericResolver();
+                for (fd.params, 0..) |*p, i| {
+                    if (i >= cl.args.len) break;
+                    for (fd.type_params) |tp| {
+                        if (!std.mem.eql(u8, p.name, tp.name)) continue;
+                        if (resolver.bindsTypeArgument(tp, fd.body.source_file) and isRuntimeTypeLeaf(self, cl.args[i])) return false;
+                    }
+                }
+            } else if (headNameOfCallee(cl.callee)) |head| if (self.program_index.lookup(.struct_template, head.name)) |tmpl| {
+                for (cl.args, 0..) |a, i| {
+                    const tp = tmpl.type_params[@min(i, tmpl.type_params.len - 1)];
+                    if (i >= tmpl.type_params.len and !tp.is_variadic) break;
+                    if ((tp.is_type_param or tp.is_variadic) and isRuntimeTypeLeaf(self, a)) return false;
+                }
+            };
             return true;
         },
         else => return false,
     }
+}
+
+/// A runtime `Type` reaches a type slot as a value name, a call over one, or a
+/// pointer prefix over either.
+fn isRuntimeTypeLeaf(self: *Lowering, node: *const Node) bool {
+    return switch (node.data) {
+        .identifier, .call => !self.isStaticTypeArg(node),
+        .unary_op => |u| u.op == .address_of and isRuntimeTypeLeaf(self, u.operand),
+        else => false,
+    };
 }
 
 /// True iff `node` is a Type-shaped expression that resolves to a
@@ -475,21 +491,26 @@ pub fn resolveTupleLiteralTypeArg(self: *Lowering, node: *const Node) TypeId {
 /// This lets a synthesized result type flow as a type argument, e.g.
 /// `makeVariant(RaceResult(T), i, winner.value)` in the `race` runtime.
 pub fn isTypeReturningCallNode(self: *Lowering, node: *const Node) bool {
-    if (node.data != .call) return false;
+    return typeReturningCallDecl(self, node) != null;
+}
+
+/// The generic `-> Type` function `node` calls, or null when it calls none.
+fn typeReturningCallDecl(self: *Lowering, node: *const Node) ?*const ast.FnDecl {
+    if (node.data != .call) return null;
     const cl = node.data.call;
-    const callee_name: []const u8 = switch (cl.callee.data) {
-        .identifier => |id| id.name,
-        .field_access => |fa| fa.field,
-        else => return false,
-    };
-    const resolved_name = if (self.scope) |scope| (scope.lookupFn(callee_name) orelse callee_name) else callee_name;
-    const fd = self.program_index.lookup(.function, resolved_name) orelse return false;
     // Only a GENERIC `-> Type` fn resolves through `instantiateTypeFunction`; a
     // non-generic one would fall to a named-type lookup that this call shape
     // can't satisfy, so gate on both (matches `resolveTypeCallWithBindings`).
-    if (fd.type_params.len == 0) return false;
-    const rt = fd.return_type orelse return false;
-    return rt.data == .type_expr and std.mem.eql(u8, rt.data.type_expr.name, "Type");
+    const fd = switch (cl.callee.data) {
+        .identifier => |id| self.visibleTypeFnHead(id.name) orelse return null,
+        .field_access => |fa| member: {
+            const resolved_name = if (self.scope) |scope| (scope.lookupFn(fa.field) orelse fa.field) else fa.field;
+            const fd = self.program_index.lookup(.function, resolved_name) orelse return null;
+            break :member if (fd.type_params.len > 0) fd else return null;
+        },
+        else => return null,
+    };
+    return if (lower_decl.fnReturnsTypeValue(fd)) fd else null;
 }
 
 /// True iff `node` is a generic type-CONSTRUCTOR head applied to arguments —
@@ -514,6 +535,9 @@ pub fn isGenericTypeConstructorHead(self: *Lowering, name: []const u8) bool {
 }
 
 pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
+    const saved_context = self.lexicalContext();
+    defer self.restoreLexicalContext(saved_context);
+    _ = self.enterSignatureView(node);
     // Prefix `*` (parsed address_of) over a type operand IS the pointer
     // type — `describe(*Padded)`, `List(*T)`-style args, recursively for
     // `**T` (mirrors the resolveTypeWithBindings arm).
@@ -587,6 +611,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
             if (self.program_index.lookup(.type_alias, id.name)) |alias_ty| return alias_ty;
             const name_id = self.module.types.internString(id.name);
             if (self.module.types.findByName(name_id)) |t| return t;
+            if (self.bareNameMissWaits(id.name)) return .unresolved;
             if (self.diagnostics) |diags| {
                 diags.addFmt(.err, node.span, "unresolved type: '{s}'", .{id.name});
             }
@@ -621,6 +646,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
                 .proceed => {},
             }
             if (self.program_index.lookup(.type_alias, te.name)) |alias_ty| return alias_ty;
+            if (plain and self.bareNameMissWaits(te.name)) return .unresolved;
             return type_bridge.resolveAstType(node, &self.module.types, &self.program_index);
         },
         .call => |cl| {
@@ -788,9 +814,24 @@ fn instanceSpelling(self: *Lowering, name: []const u8, arguments: []const instan
 }
 
 fn placedSpelling(self: *Lowering, spelled: []const u8, decl: imports.DeclInfo) []const u8 {
-    if (!self.nameHasMultipleAuthors(decl.name, authorsTypeName)) return spelled;
+    if (!hasVisibleRival(self, decl)) return spelled;
     const src = decl.source orelse return spelled;
     return std.fmt.allocPrint(self.alloc, "{s} ({s})", .{ spelled, src }) catch spelled;
+}
+
+/// Another author of `decl.name` as a type that the diagnosing file can see.
+fn hasVisibleRival(self: *Lowering, decl: imports.DeclInfo) bool {
+    const table = self.program_index.decl_table orelse return false;
+    const site = self.current_source_file orelse self.main_file orelse "";
+    for (table.environments.items) |env| {
+        const id = env.names.get(decl.name) orelse continue;
+        if (id == decl.id) continue;
+        const rival = table.get(id);
+        if (!authorsTypeName(rival.ref orelse continue)) continue;
+        if (rival.visibility == .private and !std.mem.eql(u8, rival.source.?, site)) continue;
+        return true;
+    }
+    return false;
 }
 
 fn authorsTypeName(ref: resolver_mod.RawDeclRef) bool {
@@ -1709,6 +1750,7 @@ const HeadTypeGate = union(enum) {
 };
 pub fn headTypeGate(self: *Lowering, name: []const u8, span: ?ast.Span) HeadTypeGate {
     const gate = self.selectHeadType(name);
+    if (gate == .not_visible and self.bareNameMissWaits(name)) return gate;
     if (self.diagnostics) |d| switch (gate) {
         .ambiguous => d.addFmt(.err, span, "type '{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{name}),
         .not_visible => d.addFmt(.err, span, "type '{s}' is not visible; @import the module that declares it", .{name}),
@@ -2146,6 +2188,7 @@ pub fn resolveTypeCallWithBindings(self: *Lowering, cl: *const ast.Call) TypeId 
     // struct template (or alias), not a type-returning function, not a named
     // type. A silent `.unresolved` here reaches LLVM emission as a panic;
     // diagnose and poison (the parameterized sibling below already does).
+    if (!is_qualified and self.bareNameMissWaits(callee_name)) return .unresolved;
     if (self.diagnostics) |d|
         d.addFmt(.err, cl.callee.span, "unknown type '{s}'", .{callee_name});
     return .unresolved;
@@ -2226,6 +2269,7 @@ pub fn resolveParameterizedWithBindings(self: *Lowering, pt: *const ast.Paramete
     // function. A silent 0-field stub here would mis-size every downstream
     // `b.field` / `b.len`; emit the diagnostic and poison with `.unresolved`
     // (the `.call`-node sibling `resolveTypeCallWithBindings` already poisons).
+    if (!is_qualified and self.bareNameMissWaits(base_name)) return .unresolved;
     if (self.diagnostics) |d|
         d.addFmt(.err, span, "unknown type '{s}'", .{base_name});
     return .unresolved;
@@ -2577,6 +2621,7 @@ pub fn instantiateGenericStructBound(
     const saved_src = self.lexicalContext();
     const saved_diag_src = if (self.diagnostics) |d| d.current_source_file else null;
     if (self.declarationEnvironment(.{ .struct_decl = tmpl.decl }, tmpl.source_file)) |env| self.setCurrentEnvironment(env);
+    self.enterTypeView(self.writerTypes(tmpl.decl));
 
     const layout = type_bridge.buildStructLayout(tmpl.decl, table, self);
 
@@ -2634,7 +2679,9 @@ pub fn instantiateGenericStructBound(
 /// Instantiate a type-returning function: `Foo :: Complex(u32)` where
 /// `Complex :: ($T:Type) -> Type { return struct { value: T; count: u32; }; }`
 /// Walks the function body to find the returned struct/enum, resolves field types
-/// with the provided type bindings, and registers the result.
+/// with the provided type bindings, and registers the result. A fold that
+/// waits mints and remembers no instance: it lowers this again once its wait
+/// is answered.
 pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template_name: []const u8, fd: *const ast.FnDecl, args: []const *const Node) ?TypeId {
     const table = &self.module.types;
 
@@ -2718,6 +2765,7 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
     // Try struct first
     if (findStructInBody(fd.body)) |struct_decl| {
         const layout = type_bridge.buildStructLayout(&struct_decl, table, self) orelse return .unresolved;
+        if (self.expansion.awaiting()) return .unresolved;
 
         // Always register under mangled name
         const mangled_info: types.TypeInfo = .{ .@"struct" = .{
@@ -2748,7 +2796,8 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
 
     // Try payload enum/union
     if (findUnionInBody(fd.body)) |enum_decl| {
-        const ty = self.instantiateTypeUnion(if (has_alias) self.instanceName(alias_name) else mangled_name, mangled_name, &enum_decl) orelse return null;
+        const ty = self.instantiateTypeUnion(if (has_alias) self.instanceName(alias_name) else mangled_name, mangled_name, &enum_decl);
+        if (ty == .unresolved) return ty;
         return rememberTypeFunction(self, key, ty, !has_alias);
     }
 
@@ -2759,17 +2808,11 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
             // those locals resolve; the bare return-expr path leaves them
             // unresolved.
             // A no-prelude body stays on the simpler `evalComptimeType` path.
-            const has_prelude = fd.body.data == .block and blk: {
-                for (fd.body.data.block.stmts) |stmt| {
-                    if (stmt.data == .return_stmt) break :blk false;
-                    break :blk true; // a non-return statement precedes the return
-                }
-                break :blk false;
-            };
-            const tid = (if (has_prelude)
+            const tid = (if (hasPrelude(fd.body))
                 self.evalComptimeTypeBody(fd.body, ret_node)
             else
                 self.evalComptimeType(ret_node)) orelse return .unresolved;
+            if (self.expansion.awaiting()) return .unresolved;
             self.renameNominalType(tid, if (has_alias) self.instanceName(alias_name) else mangled_name);
             return rememberTypeFunction(self, key, tid, !has_alias);
         }
@@ -2782,13 +2825,23 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
     // `Make(N, i64)`, `Make(3, i64)`, and `Make(M + 1, i64)` all yield the
     // same TypeId. `.unresolved` means the return wasn't a type expression
     // (e.g. a value-returning function in a type position) → fall through to
-    // the caller's fallback rather than fabricating a type.
+    // the caller's fallback rather than fabricating a type. Statements before
+    // the `return` (an early `return` under an `if`) decide the type, so such
+    // a body runs on the comptime VM.
     if (findReturnTypeExpr(fd.body)) |ret_node| {
-        const ty = self.resolveTypeWithBindings(ret_node);
+        const ty = if (hasPrelude(fd.body) and lower_decl.fnReturnsTypeValue(fd))
+            self.evalComptimeTypeBody(fd.body, ret_node) orelse return .unresolved
+        else
+            self.resolveTypeWithBindings(ret_node);
+        if (self.expansion.awaiting()) return .unresolved;
         if (ty != .unresolved) return rememberTypeFunction(self, key, ty, false);
     }
 
     return null;
+}
+
+fn hasPrelude(body: *const Node) bool {
+    return body.data == .block and body.data.block.stmts.len > 0 and body.data.block.stmts[0].data != .return_stmt;
 }
 
 fn rememberTypeFunction(self: *Lowering, key: instances.Key, ty: TypeId, minted: bool) TypeId {
@@ -2829,7 +2882,7 @@ pub fn returnExprMintsType(self: *Lowering, ret: *const Node) bool {
 }
 
 /// Instantiate an enum from a type function body.
-pub fn instantiateTypeUnion(self: *Lowering, alias_name: []const u8, mangled_name: []const u8, ed: *const ast.EnumDecl) ?TypeId {
+pub fn instantiateTypeUnion(self: *Lowering, alias_name: []const u8, mangled_name: []const u8, ed: *const ast.EnumDecl) TypeId {
     const table = &self.module.types;
 
     var variant_fields = std.ArrayList(types.TypeInfo.EnumInfo.Variant).empty;
@@ -2843,6 +2896,7 @@ pub fn instantiateTypeUnion(self: *Lowering, alias_name: []const u8, mangled_nam
             .payload = payload_ty,
         }) catch {};
     }
+    if (self.expansion.awaiting()) return .unresolved;
 
     const alias_name_id = table.internString(alias_name);
     const info: types.TypeInfo = .{ .@"enum" = .{

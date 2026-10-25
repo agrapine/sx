@@ -127,6 +127,10 @@ portable static output is the entire point.
   `linux-arm` shorthands stay gnu/dynamic.
 - The LLVM emit triple is aligned to the link target so the `.o` links
   cleanly against the selected libc/CRT (§2).
+- `@import c` units compile against the libc headers zig carries for the
+  link target (`target.libcIncludeDirs`): musl/glibc for Linux, and
+  `any-darwin-any` for macOS off a Mac. On a Mac, or with `--sysroot`, macOS
+  units compile against the SDK.
 
 ### 3.5 Activation truth table
 

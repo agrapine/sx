@@ -21,6 +21,7 @@ const lower = @import("../lower.zig");
 const lower_bound = @import("bound.zig");
 const lower_decl = @import("decl.zig");
 const lower_open_set = @import("open_set.zig");
+const lower_error = @import("error.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const ConstFoldFrame = lower.ConstFoldFrame;
@@ -32,13 +33,22 @@ const isFloat = Lowering.isFloat;
 /// Try to convert an array literal's elements into a compile-time
 /// ConstantValue.aggregate, a `[N:X]T`'s terminator included. `array_ty` is the
 /// array's resolved TypeId; its element type drives type-aware serialization of
-/// struct-literal and nested-array elements. Returns null if `array_ty` is not
-/// an array type or any element is not a compile-time constant.
+/// struct-literal and nested-array elements. An empty literal at an
+/// unterminated slice type folds to a zero-length slice over a static `[0]T`.
+/// Returns null for any other non-array type or when an element is not a
+/// compile-time constant.
 pub fn constArrayLiteral(self: *Lowering, elements: []const *const Node, array_ty: TypeId) ?inst_mod.ConstantValue {
     return constArrayLiteralInner(self, elements, array_ty, null);
 }
 
 fn constArrayLiteralInner(self: *Lowering, elements: []const *const Node, array_ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
+    if (self.module.types.sliceInfoOf(array_ty)) |s| {
+        if (elements.len != 0 or s.sentinel != null) return null;
+        const fields = self.alloc.alloc(inst_mod.ConstantValue, 2) catch return null;
+        fields[0] = .{ .global_ref = emptyArray(self, s.element) };
+        fields[1] = .{ .int = 0 };
+        return .{ .aggregate = fields };
+    }
     if (array_ty.isBuiltin()) return null;
     const info: types.TypeInfo.ArrayInfo = switch (self.module.types.get(array_ty)) {
         .array => |a| a,
@@ -50,6 +60,20 @@ fn constArrayLiteralInner(self: *Lowering, elements: []const *const Node, array_
     }
     if (info.sentinel) |x| vals[elements.len] = sentinelConstant(x, info.element);
     return .{ .aggregate = vals };
+}
+
+/// The `[0]T` global a folded empty `[]T` points at. Its address is not null,
+/// so the slice reads present as a `?[]T`, as a runtime `.[]` does.
+fn emptyArray(self: *Lowering, element: TypeId) inst_mod.GlobalId {
+    if (self.empty_arrays.get(element)) |gid| return gid;
+    const gid = self.module.addGlobal(.{
+        .name = self.module.types.internString("__sx_empty_array"),
+        .ty = self.module.types.arrayOf(element, 0),
+        .init_val = .zeroinit,
+        .is_const = true,
+    });
+    self.empty_arrays.put(element, gid) catch @panic("out of memory");
+    return gid;
 }
 
 /// A `[N:X]T` terminator as a constant of the element type.
@@ -136,7 +160,7 @@ fn constLeaf(self: *Lowering, node: *const Node) ?ConstLeaf {
         };
         const author = self.plain_struct_authors.get(ty) orelse return null;
         const info = self.struct_const_by_tid.get(.{ .ty = ty, .name = self.module.types.internString(fa.field) }) orelse return null;
-        return .{ .source = author.source, .environment = self.program_index.declaration(self.declIdOf(.{ .struct_decl = author.decl }).?).environment, .value = info.value, .declared_type = info.ty };
+        return .{ .source = author.source, .environment = self.declarationEnvironment(.{ .struct_decl = author.decl }, author.source), .value = info.value, .declared_type = info.ty };
     }
     return null;
 }
@@ -147,14 +171,11 @@ fn untypedSelected(self: *Lowering, sel: ConstLeaf) ?program_index_mod.Untyped {
     while (frame) |f| : (frame = f.parent) {
         if (f.value == sel.value) return null;
     }
-    const next = Lowering.UntypedConstFrame{ .value = sel.value, .parent = self.untyped_const_frame };
+    const next = Lowering.ConstValueFrame{ .value = sel.value, .parent = self.untyped_const_frame };
     self.untyped_const_frame = &next;
     defer self.untyped_const_frame = next.parent;
     const pin = self.pinConstValue(sel.value, sel.environment);
     defer pin.unpin();
-    const saved_scope = self.scope;
-    self.scope = null;
-    defer self.scope = saved_scope;
     return program_index_mod.untypedConst(sel.value, self);
 }
 
@@ -508,7 +529,11 @@ fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: Ty
         }
         const resolved = value orelse blk: {
             if (i < field_defaults.len) {
-                if (field_defaults[i]) |e| break :blk constExprValueInner(self, e, sf.ty, frame) orelse return null;
+                if (field_defaults[i]) |e| {
+                    const pin = Lowering.SubstitutionPin.enter(self, self.fieldDefaultSubstitution(ty));
+                    defer pin.restore();
+                    break :blk constExprValueInner(self, e, sf.ty, frame) orelse return null;
+                }
             }
             break :blk self.defaultConstant(sf.ty) orelse .zeroinit;
         };
@@ -656,21 +681,14 @@ fn evalComptimeConditionDepth(self: *Lowering, node: *const Node, depth: u32) ?b
         return evalComptimeConditionDepth(self, bo.rhs, depth + 1);
     }
     if (bo.op != .eq and bo.op != .neq) return null;
+    return compareComptimeValue(self, evalComptimeValue(self, bo.lhs) orelse return null, bo);
+}
 
-    const cv = evalComptimeValue(self, bo.lhs) orelse return null;
-
+/// `cv == rhs` (or `!=`, per `bo.op`) against the literal spelling `bo.rhs`.
+pub fn compareComptimeValue(self: *Lowering, cv: Lowering.ComptimeValue, bo: *const ast.BinaryOp) ?bool {
     switch (cv) {
         .enum_tag => |et| {
-            // RHS must be an enum literal (.variant)
-            const variant_name = switch (bo.rhs.data) {
-                .enum_literal => |el| el.name,
-                else => return null,
-            };
-            // Look up variant index in the enum type
-            const enum_info = self.module.types.get(et.ty);
-            if (enum_info != .@"enum") return null;
-            const variant_idx = self.findVariantIndex(enum_info.@"enum".variants, variant_name);
-            const result = et.tag == variant_idx;
+            const result = et.tag == (enumVariantOf(self, bo.rhs, et.ty) orelse return null);
             return if (bo.op == .eq) result else !result;
         },
         .target_variant => |tv| {
@@ -703,12 +721,10 @@ fn evalComptimeConditionDepth(self: *Lowering, node: *const Node, depth: u32) ?b
     }
 }
 
-/// Evaluate a compile-time match expression for `inline match ... { case ... }`.
-/// Returns the body of the matching arm, or null if the match can't be resolved.
-/// The selection an `inline` TYPE match folds to: a single arm body, or
-/// nothing (no arm matched and no `else:` — the runtime form's
-/// skip-to-merge, expressed statically).
-pub const StaticTypeMatchSel = union(enum) {
+/// The selection an `inline match` folds to: a single arm body, or nothing
+/// (no arm matched and no `else:` — the runtime form's skip-to-merge,
+/// expressed statically).
+pub const InlineMatchSel = union(enum) {
     body: *const Node,
     none_matched,
 };
@@ -723,7 +739,7 @@ pub const StaticTypeMatchSel = union(enum) {
 /// elimination; a `compile_error(…)` arm fires only when SELECTED.
 /// Null → not foldable here (subject isn't a bound type param) — the
 /// caller keeps the runtime tag-switch lowering.
-pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?StaticTypeMatchSel {
+pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMatchSel {
     const sname = switch (me.subject.data) {
         .identifier => |id| id.name,
         .type_expr => |te| te.name,
@@ -825,6 +841,28 @@ fn isTargetEnumPath(node: *const Node, enum_name: []const u8) bool {
     return std.mem.eql(u8, fa.object.data.identifier.name, "target") and std.mem.eql(u8, fa.field, enum_name);
 }
 
+/// The variant of the enum `ty` an arm or `==` operand names: `.leaf`, or a
+/// leaf qualified by a prefix denoting `ty`. A `@host` enum also takes the
+/// `targetArmVariant` spelling. Null for any other spelling, or a leaf naming
+/// no variant.
+fn enumVariantOf(self: *Lowering, node: *const Node, ty: TypeId) ?u32 {
+    const leaf = switch (node.data) {
+        .enum_literal => |el| el.name,
+        .field_access => |fa| if (lower_error.armPrefixType(self, fa.object) == ty or
+            (isHostEnum(self, ty) and isTargetEnumPath(fa.object, self.module.types.typeName(ty)))) fa.field else return null,
+        else => return null,
+    };
+    return self.findVariantIndex(self.module.types.get(ty).@"enum".variants, leaf);
+}
+
+fn isHostEnum(self: *Lowering, ty: TypeId) bool {
+    const host = self.comptime_constants.get("@host") orelse return false;
+    for (host.struct_val) |field| {
+        if (field.value == .enum_tag and field.value.enum_tag.ty == ty) return true;
+    }
+    return false;
+}
+
 /// Report every arm of an `inline match` on a `@host` field that
 /// `targetArmVariant` cannot read, whichever arm the target selects.
 fn refuseTargetArms(self: *Lowering, me: *const ast.MatchExpr, enum_name: []const u8) void {
@@ -836,55 +874,56 @@ fn refuseTargetArms(self: *Lowering, me: *const ast.MatchExpr, enum_name: []cons
     }
 }
 
+/// The arm body an `inline match` over a foldable subject selects; null when
+/// the subject does not fold or no arm matches.
 pub fn evalComptimeMatch(self: *Lowering, me: *const ast.MatchExpr) ?*const Node {
-    const cv = evalComptimeValue(self, me.subject) orelse return null;
+    const sel = selectComptimeArm(self, me, evalComptimeValue(self, me.subject) orelse return null) orelse return null;
+    return if (sel == .body) sel.body else null;
+}
 
+/// The arm an `inline match` over the subject value `cv` selects; null when no
+/// arm pattern can test a value of `cv`'s kind.
+pub fn selectComptimeArm(self: *Lowering, me: *const ast.MatchExpr, cv: Lowering.ComptimeValue) ?InlineMatchSel {
     switch (cv) {
         .enum_tag => |et| {
-            const enum_info = self.module.types.get(et.ty);
-            if (enum_info != .@"enum") return null;
-            const enum_name = self.module.types.typeName(et.ty);
-            refuseTargetArms(self, me, enum_name);
+            var selected: ?*const Node = null;
             for (me.arms) |arm| {
-                const pattern = arm.pattern orelse continue; // default arm
-                const name = targetArmVariant(pattern, enum_name) orelse continue;
-                if (et.tag == self.findVariantIndex(enum_info.@"enum".variants, name)) return arm.body;
-            }
-            // No match — try default arm
-            for (me.arms) |arm| {
-                if (arm.pattern == null) return arm.body;
-            }
-            return null;
-        },
-        .int_val => |iv| {
-            for (me.arms) |arm| {
-                if (arm.pattern == null) continue;
-                const rhs_val: i64 = switch (arm.pattern.?.data) {
-                    .int_literal => |il| il.value,
-                    .char_literal => |cl| cl.value,
-                    else => continue,
+                const pattern = arm.pattern orelse continue;
+                const tag = enumVariantOf(self, pattern, et.ty) orelse {
+                    if (self.diagnostics) |d| d.addFmt(.err, pattern.span, "this arm names no variant of '{s}{s}'", .{ if (isHostEnum(self, et.ty)) "target." else "", self.formatTypeName(et.ty) });
+                    continue;
                 };
-                if (iv == rhs_val) return arm.body;
+                if (selected == null and tag == et.tag) selected = arm.body;
             }
-            for (me.arms) |arm| {
-                if (arm.pattern == null) return arm.body;
-            }
-            return null;
+            if (selected) |body| return .{ .body = body };
+        },
+        .int_val => |iv| for (me.arms) |arm| {
+            const pattern = arm.pattern orelse continue;
+            const rhs_val: i64 = switch (pattern.data) {
+                .int_literal => |il| il.value,
+                .char_literal => |cl| cl.value,
+                else => continue,
+            };
+            if (iv == rhs_val) return .{ .body = arm.body };
+        },
+        .bool_val => |bv| for (me.arms) |arm| {
+            const pattern = arm.pattern orelse continue;
+            if (pattern.data == .bool_literal and pattern.data.bool_literal.value == bv) return .{ .body = arm.body };
         },
         .target_variant => |tv| {
             refuseTargetArms(self, me, tv.enum_name);
             for (me.arms) |arm| {
                 const pattern = arm.pattern orelse continue;
                 const name = targetArmVariant(pattern, tv.enum_name) orelse continue;
-                if (std.mem.eql(u8, tv.variant, name)) return arm.body;
+                if (std.mem.eql(u8, tv.variant, name)) return .{ .body = arm.body };
             }
-            for (me.arms) |arm| {
-                if (arm.pattern == null) return arm.body;
-            }
-            return null;
         },
-        .bool_val, .struct_val => return null,
+        .struct_val => return null,
     }
+    for (me.arms) |arm| {
+        if (arm.pattern == null) return .{ .body = arm.body };
+    }
+    return .none_matched;
 }
 
 /// Evaluate an `inline for` range bound to a comptime integer. Delegates to
@@ -1617,8 +1656,10 @@ fn lowerComptimeRuntimeArg(
                 const name = arg.data.identifier.name;
                 const local = if (self.scope) |scope| scope.lookup(name) else null;
                 if (local) |binding| {
-                    if (binding.is_alloca and self.module.types.sameType(binding.ty, pointee))
+                    if (binding.is_alloca and self.module.types.sameType(binding.ty, pointee)) {
+                        self.exposeAddress(binding);
                         return self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, param_ty);
+                    }
                 } else if (self.resolveGlobalRef(name, null)) |global| {
                     if (self.module.types.sameType(global.ty, pointee) and !self.rootIsConstant(name)) {
                         const place = self.lowerExprAsPtr(arg);
@@ -1995,15 +2036,6 @@ fn lowerComptimeCallArgsMode(
     self.cast_operand = null;
     defer self.cast_operand = saved_cast_operand;
 
-    // `block_terminated` says the enclosing FUNCTION's control flow ended. The
-    // enclosing function here is the callee, and control resumes in the caller
-    // at the join — a `return` inside the inlined body must not make the
-    // caller's own trailing statements look dead. Genuine divergence still
-    // stops the caller: its block carries the terminator.
-    const saved_block_terminated = self.block_terminated;
-    self.block_terminated = false;
-    defer self.block_terminated = saved_block_terminated;
-
     // The callee's named-return slots are ITS body's to synthesize, and an
     // enclosing `-> (x: A, y: B)` caller's are not. They live in a scope of
     // their own so binding them cannot overwrite a caller local of the same
@@ -2309,25 +2341,23 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     // saves, nested comptime calls leak outer state into the interp-executed
     // wrapper, producing garbage stores (a null `storeAtRawPtr`). The guard
     // above owns the inlined-body exit.
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     const saved_scope = self.scope;
     const saved_ctx_ref = self.current_ctx_ref;
     const saved_pan = self.pack_arg_nodes;
     const saved_ppc = self.pack_param_count;
     const saved_pat = self.pack_arg_types;
     const saved_cpn = self.comptime_param_nodes;
-    const saved_block_terminated = self.block_terminated;
     const saved_target_type = self.target_type;
     const saved_func_defer_base = self.func_defer_base;
+    const saved_force_block_value = self.force_block_value;
     self.pack_arg_nodes = null;
     self.pack_param_count = null;
     self.pack_arg_types = null;
     self.comptime_param_nodes = null;
-    self.block_terminated = false;
     self.target_type = null;
     self.func_defer_base = self.defer_stack.items.len;
+    self.force_block_value = false;
     // A wrapper nested inside an expansion-driving body drives expansion too:
     // its result feeds the outer one, which is still being evaluated during
     // lowering.
@@ -2340,9 +2370,9 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
         self.pack_param_count = saved_ppc;
         self.pack_arg_types = saved_pat;
         self.comptime_param_nodes = saved_cpn;
-        self.block_terminated = saved_block_terminated;
         self.target_type = saved_target_type;
         self.func_defer_base = saved_func_defer_base;
+        self.force_block_value = saved_force_block_value;
     }
 
     // Build params: implicit `__sx_ctx` at slot 0 when the program
@@ -2385,6 +2415,7 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     // Lower any prelude statements (type-fn body locals) so the result
     // expression can reference the names they bind. Empty for the common
     // single-expression case.
+    self.declareLocalTypes(prelude);
     for (prelude) |stmt| self.lowerStmt(stmt);
 
     // An `.unresolved` request is a question the AST could not answer — a block
@@ -2414,9 +2445,7 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     // Restore builder state
     self.scope = saved_scope;
     ct_scope.deinit();
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
 
     return func_id;
 }
@@ -2514,6 +2543,7 @@ pub fn selectQualifiedConst(self: *Lowering, ns: []const u8, field: []const u8) 
     // (where `ns` binds). A main-file body carries a null `current_source_file`
     // (it IS the root), so fall back to `main_file`, matching `selectModuleConst`.
     const from = self.current_source_file orelse self.main_file orelse return null;
+    if (self.identifierBindsVisibleValue(ns[0 .. std.mem.indexOfScalar(u8, ns, '.') orelse ns.len])) return null;
     const path = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ ns, field }) catch return null;
     defer self.alloc.free(path);
     const sel = switch (self.qualifiedMemberVerdictFrom(path, from)) {
@@ -2719,7 +2749,7 @@ fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
     // Each hop resolves from the PREVIOUS hop's author, so a chain whose middle
     // link is visible only inside its own module still follows. The pin is
     // restored on every exit path, including the terminal return.
-    const entry = self.pinConstEnvironment(self.current_environment);
+    const entry = self.pinConstEnvironment(self.current_environment, null);
     defer entry.unpin();
 
     var current = name;
@@ -2883,6 +2913,7 @@ pub fn authorGlobal(self: *Lowering, author: resolver_mod.RawAuthor) ?program_in
     defer reentry.restore();
     self.scope = null;
     self.setAuthorContext(author.id);
+    self.enterTypeView(null);
     self.lowerComptimeGlobal(author.id, cd.name, cd.value.data.comptime_expr.expr, cd.type_annotation);
     return self.program_index.get(.global, author.id);
 }
@@ -2950,22 +2981,51 @@ fn anyRawAuthor(self: *Lowering, name: []const u8) bool {
 const ConstEnvironmentPin = struct {
     lowering: *Lowering,
     saved: Lowering.LexicalContext,
+    use_site: UseSiteValues,
     substitution: Lowering.SubstitutionPin,
+
+    /// The use site's value bindings, each of which hides a same-named module alias.
+    const UseSiteValues = struct {
+        scope: ?*Scope,
+        range_cursor: ?*const lower.RangeCursor,
+        comptime_param_nodes: ?std.StringHashMap(*const Node),
+        comptime_value_ref_bindings: ?std.StringHashMap(Ref),
+        pack_arg_nodes: ?std.StringHashMap([]const *const Node),
+        pack_param_count: ?std.StringHashMap(u32),
+        pack_arg_types: ?std.StringHashMap([]const TypeId),
+
+        fn take(l: *Lowering) UseSiteValues {
+            var values: UseSiteValues = undefined;
+            inline for (std.meta.fields(UseSiteValues)) |f| {
+                @field(values, f.name) = @field(l, f.name);
+                @field(l, f.name) = null;
+            }
+            return values;
+        }
+
+        fn restore(values: UseSiteValues, l: *Lowering) void {
+            inline for (std.meta.fields(UseSiteValues)) |f| @field(l, f.name) = @field(values, f.name);
+        }
+    };
 
     pub fn unpin(self: ConstEnvironmentPin) void {
         self.lowering.restoreLexicalContext(self.saved);
+        self.use_site.restore(self.lowering);
         self.substitution.restore();
     }
 };
 
-pub fn pinConstEnvironment(self: *Lowering, environment: ?@import("../../imports.zig").EnvironmentId) ConstEnvironmentPin {
+/// A pinned constant sees its declaring environment, the local types where it
+/// is written, and none of the use site's values.
+pub fn pinConstEnvironment(self: *Lowering, environment: ?@import("../../imports.zig").EnvironmentId, local_types: ?*const lower.LocalTypes) ConstEnvironmentPin {
     const saved = self.lexicalContext();
+    const use_site: ConstEnvironmentPin.UseSiteValues = .take(self);
     if (environment) |env| self.setCurrentEnvironment(env);
-    return .{ .lowering = self, .saved = saved, .substitution = .enter(self, .{ .own = null }) };
+    return .{ .lowering = self, .saved = saved, .use_site = use_site, .substitution = .enter(self, .{ .bindings = .{ .own = null }, .local_types = local_types }) };
 }
 
 pub fn pinConstValue(self: *Lowering, node: *const Node, environment: ?@import("../../imports.zig").EnvironmentId) ConstEnvironmentPin {
-    const pin = self.pinConstEnvironment(environment);
+    const pin = self.pinConstEnvironment(environment, self.writerTypes(node));
     if (node.lexical_block != null) self.setDeclarationContext(node);
     return pin;
 }

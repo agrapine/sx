@@ -102,25 +102,17 @@ the import can stand in for the canonical declaration:
 A contract need not be a type: an `@` name also declares a function, under the
 same (module, name) identity rule. Most are a signature with no body, which the
 compiler implements — `@volatileLoad` and `@volatileStore` (§Intrinsics,
-Memory), `@sqrt` / `@sin` / `@cos` / `@floor`, `@printf`, `@isComptime`
+Memory), `@sqrt` / `@sin` / `@cos` / `@floor`, `@isComptime`
 (§Compile-time Evaluation, `@isComptime()`).
 `@panic` is ordinary sx: a body written in the owning module, over the stderr
 writer and `@isComptime`. So is the postfix assertion's spelled form, `@cast`
 (§Postfix Cast), owned by `modules/std/core.sx`.
 
-`@printf($fmt: string, ..$args)` is an allocation-free formatted write to stdout.
-`$fmt` is a comptime string in the same `{}` vocabulary `print` takes — `{}`
-consumes the next argument, `{{` and `}}` write a brace — and the compiler
-expands the call into one write per segment and per argument, in source order.
-An argument is a slice of `u8`, a `bool`, an integer or a float; any other type
-is a compile error, because rendering it takes the allocating formatter, `print`.
-
 `@panic(msg: string, site: @SourceSite = @caller) -> noreturn` writes
 `file:line: msg` to stderr and stops the program; a site with `line == 0`
 writes bare `msg`. A `@run` panic exits the COMPILER with code 1, a compiled
-panic raises SIGABRT. It renders through the same stack-buffered writer
-`@printf` expands onto, so it reaches its message with a broken or exhausted
-allocator behind it.
+panic raises SIGABRT. It renders through an `FdWriter` and allocates nothing,
+so it reaches its message with a broken or exhausted allocator behind it.
 
 A contract name resolves program-wide, and `modules/std/core.sx` is in every
 program, so an `@` name needs no import. The registry admits exactly one
@@ -242,7 +234,10 @@ The fraction and exponent contain no whitespace. `1e10` is a float, `1.5E-3`
 is `0.0015`, and `1e` is invalid. A dot without a following digit starts the
 ordinary member, cast or range syntax.
 
-String literals support escape sequences (`\n`, `\t`, `\r`, `\\`, `\"`, `\0`) and may span multiple lines directly:
+String literals support escape sequences (`\n`, `\t`, `\r`, `\\`, `\"`, `\0`,
+`\xNN` for the byte of one or two hex digits, and `\u{X}` for the UTF-8 bytes of
+a Unicode scalar, as in a char literal); a backslash before any other character
+is an error. String literals may span multiple lines directly:
 ```sx
 shaderSrc := "#version 330 core
 void main() {
@@ -945,6 +940,9 @@ print("{}\n", p.sum());  // 7
 
 Methods receive the struct (typically as a pointer) as their first parameter. Dot-call syntax `obj.method(args)` resolves struct methods — it is **not** UFCS for arbitrary free functions. A free function becomes dot-callable only by opting in with `ufcs`.
 
+A struct body declares fields, methods and value constants; a constant whose
+value is a type (`Inner :: Mode;`) is refused where it is declared.
+
 ### Constraints and Interfaces
 
 A **constraint** and an **interface** each name a set of method
@@ -1537,11 +1535,12 @@ monomorphizing an impl — evaluates under one dataflow discipline:
   unexpanded branch can still declare the name.
 - **The program Context is a single layout**, so an evaluation that
   reads it waits for that layout to settle: while any unexpanded branch
-  could still declare a `@context.extend`, the field set is not final,
-  and the evaluation suspends against Context-ready exactly as it
-  suspends against an open conformer set. Contribution is judged
-  syntactically, like an `impl`'s. Once nothing can contribute, the
-  decided declaration space registers, the deterministic layout
+  could still declare a `@context.extend` or the `Context` struct
+  itself, the Context is not final, and the evaluation suspends against
+  Context-ready exactly as it suspends against an open conformer set.
+  Contribution is judged syntactically, like an `impl`'s. Once nothing
+  can contribute, the decided declaration space settles whether the
+  program has a Context and registers, the deterministic layout
   assembles, and the default context is built from the selected
   branches' defaults — an untaken branch contributes no field.
 - An evaluation needing a not-yet-utterable answer **suspends** — its VM
@@ -2091,9 +2090,9 @@ Conversion discipline:
   to one, takes either shape.
 - A value whose type carries no terminator does NOT coerce to either,
   whatever its bytes hold — a `string` window, a plain `[N]T`, a `[*]T`.
-  `mem.cloneZ(s, a = context.allocator)` makes an owned `[:0]T` copy,
-  which `mem.free` releases. Library APIs take `string` and terminate at
-  their own C calls: `z := mem.cloneZ(s); defer mem.free(z);`.
+  `mem.cloneZ(a, s)` makes an owned `[:0]T` copy, which `mem.free(a, z)`
+  releases. Library APIs take `string` and terminate at their own C calls:
+  `z := mem.cloneZ(context.allocator, s); defer mem.free(context.allocator, z);`.
 - Dropping the guarantee is implicit: `[:0]u8` → `string` is the
   `[:X]T` → `[]T` arm, so `string` methods take a `[:0]u8` receiver.
 - `[*:0]u8` does not coerce to `[:0]u8` implicitly — the length is an
@@ -2171,6 +2170,15 @@ Extracts the payload, traps at runtime if null:
 x: ?i32 = 42;
 val := x?!;            // val : i32 = 42
 ```
+On a binding that flow-sensitive narrowing proves present, `?!` is a compile
+error naming the binding: there the bare name is the payload, and its only
+spelling.
+```sx
+if x == null { return; }
+print("{}\n", x?!);    // error: 'x' is already proven present here
+```
+As the whole initializer of a declaration without a type annotation
+(`y := x?!`), it is a warning instead.
 
 #### Default (`??`)
 Returns the payload if present, otherwise evaluates the right-hand side:
@@ -2241,7 +2249,35 @@ if a == null or b == null { return; }
 // both a and b are narrowed after the guard
 ```
 
+The right operand of `and` sees what its left operand proves when true, and
+the right operand of `or` what its left operand proves when false. With
+`c: ?Cell` and `got: ?[]T`:
+```sx
+c != null and c.n > 0
+got == null or got.len != want.len
+```
+
+A narrowed binding reads as its payload: a declaration without a type
+annotation that copies it (`y := x`) takes the payload type, and `?!` on it is
+refused (§Force Unwrap). A field of its payload is a place in the binding's own
+storage, so `c.n = 7` writes `c`.
+
 Reassignment kills narrowing.
+
+Taking a binding's address lets a write through that address clear it: from
+then on, every call and every store to anything but a bare name kills its
+narrowing, and a fresh guard narrows it again. A field's address (`*c.n`) is
+not the binding's address and leaves its narrowing alone.
+
+No proof of the forming frame narrows a binding in a build block's body, so a
+call the body makes that passes one of the frame's bindings by name, as an
+argument or as a method's receiver, counts as taking that binding's address.
+
+A loop holds no proof from before it, in the loop or after it, of a binding it
+reassigns anywhere in its condition or body, or of one whose address is taken
+before the loop or within it. Within a loop, a call whose callee is, or is
+reached through, a name the loop declares counts as taking the address of each
+binding it passes by name.
 
 A guard proves the *binding* it names, so a declaration shadowing a narrowed
 name starts with no proof of presence.
@@ -2304,7 +2340,9 @@ SxFoo     :: @ObjcClass("SxFoo")    export { counter: i32; bump :: (self: *Self)
   it is passed to the linker (`-lname` on Unix); when omitted, the symbol must
   resolve at link time from a framework or an already-linked / auto-detected
   library. The `@library` declaration + build-flag linking mechanism is a separate
-  axis — `extern` *references* a library, it does not declare one.
+  axis — `extern` *references* a library, it does not declare one. `lib_ref` is
+  the constant's name or a dotted path through the scopes that declare it:
+  `extern c.libc` names the `libc` declared in `c :: scope { … }`.
 - `extern lib_ref "c_symbol"` (and `export "c_symbol"`) renames the binding: the
   sx name differs from the C symbol. This avoids name collisions (e.g. POSIX
   `write` vs an sx builtin) and gives an export a stable C-visible name.
@@ -2412,8 +2450,9 @@ alias (`ns.BoxAlias(..)`) is unsupported.
 
 ### Function Aliases
 
-Functions alias the same way — bare or namespace-member RHS, renamed or
-same-name — and the alias dispatches exactly like the target. This covers
+Functions alias the same way — bare, namespace-member, or a plain struct's
+method (`make :: Point.make;`) as RHS, renamed or same-name — and the alias
+dispatches exactly like the target. This covers
 every fn kind: plain, runtime-generic (`[]$T` / `$T: Type`), and
 comptime-pack (`..$args`, e.g. `print` / `format`):
 
@@ -3633,9 +3672,9 @@ button := store(Button{ label = "Play" });
 
 ```sx
 mem :: scope {
-    make    :: ufcs (a: Allocator, value: $I/@Init($T)) -> *T;
-    create  :: ufcs (a: Allocator, $T: Type) -> *T;
-    destroy :: ufcs (a: Allocator, p: *$T);
+    make   :: ufcs (a: Allocator, value: $I/@Init($T)) -> *T;
+    create :: ufcs (a: Allocator, $T: Type) -> *T;
+    free   :: ufcs (a: Allocator, x: $T);
 }
 ```
 
@@ -4375,7 +4414,8 @@ Restrictions:
 
 ### Bitwise Operators
 
-All bitwise operators work on integer types. `>>` is arithmetic (sign-extending) for signed types and logical (zero-filling) for unsigned types.
+All bitwise operators work on integer types, and `&`, `|` and `^` also on two
+`bool` operands. `>>` is arithmetic (sign-extending) for signed types and logical (zero-filling) for unsigned types.
 
 A shift happens in the LEFT operand's own width — there is no promotion to a
 wider type — so the amount must be less than that width. A constant amount that
@@ -4747,11 +4787,12 @@ therefore use kind-specific operations that would not type-check for other
 kinds (`x.len` in a slice arm, `x.(@Interface)` in an interface arm):
 
 ```sx
-free :: ufcs (x: $T, a: Allocator = context.allocator) {
+free :: ufcs (a: Allocator, x: $T) {
     inline match T {
         case closure:  { env := @reinterpret(@Closure, x).env; if env != null { a.deallocBytes(env); } }
-        case slice:    a.deallocBytes(@reinterpret([*]u8, x.ptr));
-        else:          @error("free expects a closure or a slice");
+        case slice:    a.deallocBytes(x.ptr);
+        case pointer:  a.deallocBytes(x);
+        else:          @error("free expects a closure, a slice or a pointer");
     }
 }
 ```
@@ -5129,12 +5170,12 @@ mem :: scope {
   a nominal and a bare function get a trampoline synthesized around it. All
   three refuse a `Closure`, which carries an env rather than being one.
 - A `Closure` argument is returned unchanged, so `mem.closure` composes.
-- An empty env is zero-sized. `make`/`create` of a 0-sized T return null;
-  `make` does not write a null dest; `allocBytes(0)` returns null and
-  allocates nothing; `deallocBytes(null)` is a no-op.
+- An empty env is zero-sized. `make`/`create` of a 0-sized T return null
+  without calling the allocator; `make` does not write a null dest;
+  `deallocBytes(null)` is a no-op.
   `p := mem.make(alloc, @envOf(f))` is null for a 0-sized env, so an erased empty
   lambda carries a null env word and funds nothing.
-- `mem.free(cl)` / `mem.free(cl, alloc)` releases the env the same allocator funded.
+- `mem.free(alloc, cl)` releases the env through the allocator that funded it.
 
 #### Factory Functions
 A factory either returns the unique lambda or erases it, and the return type says
@@ -5758,11 +5799,12 @@ inline match @host.os {
   only for the instantiations that actually select the arm:
 
 ```sx
-free :: ufcs (x: $T, a: Allocator = context.allocator) {
+free :: ufcs (a: Allocator, x: $T) {
     inline match T {
         case closure:  { ... }
-        case slice:    a.deallocBytes(@reinterpret([*]u8, x.ptr));
-        else:          @error("free expects a closure or a slice");
+        case slice:    a.deallocBytes(x.ptr);
+        case pointer:  a.deallocBytes(x);
+        else:          @error("free expects a closure, a slice or a pointer");
     }
 }
 ```
@@ -6194,11 +6236,39 @@ vendors/              vendored C libraries; the bindings sqlite, mbedtls,
                       gives sqlite.Sqlite
 ```
 
-`@import "modules/std.sx"` gives every prelude name bare, plus `mem.GPA`,
-`json.parse`, `fs.exists`, `hash.sha256Hex`, `log.warn`, ... through the
-carried namespace tail. A self-scoped file supplies its scope on direct
-import: `@import "modules/std/mem.sx";` exposes `mem.GPA`. Unscoped files
-provide bare access, such as `List` from `modules/std/list.sx`.
+`@import "modules/std.sx"` gives every prelude name bare, plus `json.parse`,
+`fs.exists`, `hash.sha256Hex`, `log.warn`, ... through the carried namespace
+tail. std.sx spreads the `mem` scope (`..mem;`), so its surface carries `mem`
+and each of its members bare (`GPA`, `Arena`, `create`, `free`, ...). A
+self-scoped file supplies its scope on direct import:
+`@import "modules/std/mem.sx";` exposes `mem.GPA`. Unscoped files provide bare
+access, such as `List` from `modules/std/list.sx`.
+
+A `ufcs` function of `mem` that allocates or frees takes the allocator as its
+first parameter, with no default, so its dot spelling is a call on the
+allocator wherever mem is spread, std.sx included; a caller wanting the current
+one passes `context.allocator`:
+
+```sx
+mem :: scope {
+    create  :: ufcs (a: Allocator, $T: Type) -> *T;
+    make    :: ufcs (a: Allocator, value: $I/@Init($T)) -> *T;
+    alloc   :: ufcs (a: Allocator, $T: Type, count: i64) -> []T;
+    free    :: ufcs (a: Allocator, x: $T);
+    clone   :: ufcs (a: Allocator, src: []$T) -> []T;
+    cloneZ  :: ufcs (a: Allocator, src: []$T) -> [:0]T;
+    resize  :: ufcs (a: Allocator, slice: []$T, newCount: i64) -> ?[]T;
+    realloc :: ufcs (a: Allocator, ptr: *void, old: i64, new: i64, align: i64) -> *void;
+}
+
+xs := context.allocator.alloc(i64, 4);
+ys := context.allocator.clone(xs);
+context.allocator.free(ys);
+```
+
+`free` releases one item from `create` or `make` (a pointer), a slice, or a
+closure's environment. `allocStringZ :: (size: i64) -> [:0]u8` takes `size`
+zeroed bytes from `context.allocator`.
 
 `modules/std/http.sx` is a scope facade:
 
@@ -6354,6 +6424,8 @@ arity-switched cdecl trampoline).
 | `fs.exists(path) -> bool` | `access(F_OK)` |
 | `fs.basename(p) -> string` / `fs.dirname(p) -> string` | text-only path split |
 | `fs.realPath(path) -> ?string` | `realpath`: absolute, with `.`, `..` and symlinks resolved (null if it does not resolve) |
+| `fs.symlink(target, path) -> !fs.LinkErr` | `symlink`: a link at `path` holding `target` as given |
+| `fs.readLink(path) -> (string, !fs.LinkErr)` | `readlink`: the target a link holds, as stored |
 
 `fs.File` is a small value-typed handle wrapping a POSIX fd, with
 methods `isValid / close / read / write / seek`. Higher-level helpers

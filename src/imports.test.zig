@@ -749,12 +749,12 @@ test "scope blocks merge by path and keep file-owned declarations and lexical pa
     var first: ?imports.LexicalBlockId = null;
     var first_nested: ?imports.LexicalBlockId = null;
     for (root.data.root.decls) |node| {
-        ast.stampLexicalBlock(node, root_block);
+        try ast.stampLexicalBlock(node, root_block, &table.signature_writers);
         try std.testing.expect(try table.claim(file, node));
         const block = try table.addScopeBlock(root_block, node);
         const env = table.block(block).environment;
         for (node.data.scope_decl.decls) |member| {
-            ast.stampLexicalBlock(member, block);
+            try ast.stampLexicalBlock(member, block, &table.signature_writers);
             try std.testing.expect(try table.claim(env, member));
         }
         const nested = try table.addScopeBlock(block, node.data.scope_decl.decls[1]);
@@ -773,14 +773,14 @@ test "scope blocks merge by path and keep file-owned declarations and lexical pa
     const other_file = try table.internEnvironment("other.sx", &.{});
     const other_block = try table.addBlock(other_file, null, other_root);
     const other_scope = other_root.data.root.decls[0];
-    ast.stampLexicalBlock(other_scope, other_block);
+    try ast.stampLexicalBlock(other_scope, other_block, &table.signature_writers);
     try std.testing.expect(try table.claim(other_file, other_scope));
     const other_body = try table.addScopeBlock(other_block, other_scope);
     const other_geo = table.block(other_body).environment;
     try std.testing.expect(geo != other_geo);
     try std.testing.expectEqual(table.environment(geo).scope.?, table.environment(other_geo).scope.?);
     const other_x = other_scope.data.scope_decl.decls[0];
-    ast.stampLexicalBlock(other_x, other_body);
+    try ast.stampLexicalBlock(other_x, other_body, &table.signature_writers);
     try std.testing.expect(try table.claim(other_geo, other_x));
     const x = table.environment(geo).names.get("x").?;
     const y = table.environment(geo).names.get("y").?;

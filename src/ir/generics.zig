@@ -330,13 +330,18 @@ pub const GenericResolver = struct {
         return type_bridge.typeInfoProjection(aliased) != null;
     }
 
-    /// A bare name the call site resolves to a type, an alias (`Handle :: *i32`)
-    /// included. A local of that name is a value.
+    /// A name the call site resolves to a type, bare or qualified (`ns.T`), an
+    /// alias (`Handle :: *i32`) included. A local of that name is a value. A
+    /// bare name only an undecided group can declare parks the fold on it.
     fn argNamesType(self: GenericResolver, arg: *const Node) bool {
-        if (arg.data != .identifier) return false;
-        const name = arg.data.identifier.name;
-        if (self.l.scope) |scope| if (scope.lookup(name) != null) return false;
-        return self.l.selectHeadType(name) == .resolved;
+        return switch (arg.data) {
+            .identifier => |id| {
+                if (self.l.scope) |scope| if (scope.lookup(id.name) != null) return false;
+                return self.l.selectHeadType(id.name) == .resolved or self.l.bareNameMissWaits(id.name);
+            },
+            .field_access => self.l.isStaticTypeArg(arg),
+            else => false,
+        };
     }
 
     /// Whether `arg` spells a type a `$T: Type` slot binds from. A prefix `*`
@@ -359,6 +364,11 @@ pub const GenericResolver = struct {
             .call, .field_access => !self.l.isStaticTypeArg(arg),
             else => false,
         };
+    }
+
+    /// Whether `arg` binds a `$T: Type` slot at the call.
+    pub fn argBindsType(self: GenericResolver, arg: *const Node) bool {
+        return !self.argIsRuntimeType(arg) and self.argIsType(arg);
     }
 
     /// Build the `$T → concrete TypeId` bindings for a generic call site.
@@ -417,7 +427,7 @@ pub const GenericResolver = struct {
             if (types_passed_explicitly) {
                 for (fd.params, 0..) |param, pi| {
                     if (std.mem.eql(u8, param.name, tp.name)) {
-                        if (pi < args_ast.len and !self.argIsRuntimeType(args_ast[pi]) and self.argIsType(args_ast[pi])) {
+                        if (pi < args_ast.len and self.argBindsType(args_ast[pi])) {
                             const ty = self.l.resolveTypeArg(args_ast[pi]);
                             bindings.put(tp.name, ty) catch {};
                             found = true;

@@ -156,7 +156,7 @@ fn implFactWaits(self: *Lowering, proto_ty: ?TypeId, proto_name: []const u8, ty:
         std.fmt.allocPrint(self.alloc, "'{s}' impls to be final before '{s}' is judged its unique conformer", .{ proto_name, self.formatTypeName(ty) })
     else
         std.fmt.allocPrint(self.alloc, "'{s}' impls to be final before '{s}' is judged a non-conformer", .{ proto_name, self.formatTypeName(ty) });
-    self.expansion.awaitFact(fact catch "an impl set to be final");
+    self.awaitFact(fact catch "an impl set to be final");
     return true;
 }
 
@@ -170,7 +170,7 @@ pub fn conformanceTable(self: *Lowering, contract: TypeId) ?inst_mod.GlobalId {
     const pd = self.getProtocolInfo(contract) orelse return null;
     if (self.expansion.scheduled() and self.expansion.mayImpl(pd.name)) {
         const fact = std.fmt.allocPrint(self.alloc, "'{s}' impls to be final before its conformance table is built", .{pd.name});
-        self.expansion.awaitFact(fact catch "an impl set to be final");
+        self.awaitFact(fact catch "an impl set to be final");
         return null;
     }
     const row_ty: TypeId = if (pd.isErased()) self.module.types.ptrTo(.void) else .bool;
@@ -988,10 +988,6 @@ pub fn createProtocolThunk(self: *Lowering, proto_ty: TypeId, proto_name: []cons
     const thunk_name = std.fmt.allocPrint(self.alloc, "__thunk_{s}_{s}_{s}", .{ concrete_dispatch_name, protocol_dispatch_name, method.name }) catch @panic("out of memory");
     const thunk_name_id = self.module.types.internString(thunk_name);
 
-    // Save builder state
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
     const saved_ctx_ref_thunk = self.current_ctx_ref;
     defer self.current_ctx_ref = saved_ctx_ref_thunk;
 
@@ -999,8 +995,7 @@ pub fn createProtocolThunk(self: *Lowering, proto_ty: TypeId, proto_name: []cons
     var func = inst_mod.Function.init(thunk_name_id, owned_params, method.ret_type);
     func.has_implicit_ctx = thunk_has_ctx;
     const func_id = self.module.addFunction(func);
-    self.builder.func = func_id;
-    self.builder.inst_counter = @intCast(owned_params.len);
+    const saved_cursor = self.builder.enterFunction(func_id);
     if (thunk_has_ctx) self.current_ctx_ref = Ref.fromIndex(0);
     const entry_block = self.builder.appendBlock(self.module.types.internString("entry"), &.{});
     self.builder.switchToBlock(entry_block);
@@ -1097,9 +1092,7 @@ pub fn createProtocolThunk(self: *Lowering, proto_ty: TypeId, proto_name: []cons
     self.builder.finalize();
 
     // Restore builder state
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
 
     return func_id;
 }
@@ -1293,6 +1286,9 @@ const containsSelf = program_index_mod.typeNodeContainsSelf;
 /// this, `[]Self` would resolve to a real `.slice` named `[]Self` ≠ `[]T` and
 /// the conformance gate would FALSELY reject a correct `[]T` impl.
 pub fn resolveProtoTypeSubSelf(self: *Lowering, node: *const Node, concrete_ty: TypeId, proto_src: ?[]const u8) TypeId {
+    const saved_context = self.lexicalContext();
+    defer self.restoreLexicalContext(saved_context);
+    _ = self.enterSignatureView(node);
     switch (node.data) {
         .type_expr => |te| {
             if (std.mem.eql(u8, te.name, "Self")) return concrete_ty;

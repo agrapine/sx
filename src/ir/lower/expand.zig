@@ -78,6 +78,7 @@ pub fn expandModuleDrivers(self: *Lowering, decls: []const *Node) []const *Node 
     // The member surface publishes last, per module, and only where no driver
     // that could still declare into that scope remains.
     ex.publishNamespaceMembers();
+    lower_decl.settleSpeculativeSignatures(self);
     return expanded;
 }
 
@@ -527,17 +528,17 @@ const Expansion = struct {
     /// wrote plus what taken groups have spliced — and, where the program has
     /// one, the implicit Context. The Context is a single program-global
     /// layout, so it cannot be read before it is settled: while any undecided
-    /// driver could still write a `@context.extend`, the fact is not
-    /// publishable and the asking driver parks against it exactly as it parks
-    /// against an open set whose layout is not final. Once nothing can
-    /// contribute, the decided space registers (incrementally — a declaration is
-    /// scanned once), the Context layout assembles, and the exact
-    /// `kDefaultContext` is emitted. A field type a taken group has not
-    /// declared yet is the same wait: another driver's group can still supply
-    /// it.
+    /// driver could still write a `@context.extend` or a `Context`, the fact
+    /// is not publishable and the asking driver parks against it exactly as it
+    /// parks against an open set whose layout is not final. Once nothing can
+    /// contribute, the decided space settles whether the program has a Context
+    /// and registers (incrementally — a declaration is scanned once), the
+    /// Context layout assembles, and the exact `kDefaultContext` is emitted. A
+    /// field type a taken group has not declared yet is the same wait: another
+    /// driver's group can still supply it.
     fn contextReady(ex: *Expansion) bool {
         const self = ex.self;
-        if (self.implicit_ctx_enabled and !self.expansion.contextFinal()) {
+        if (!self.expansion.contextFinal()) {
             ex.awaitContext();
             return false;
         }
@@ -556,29 +557,31 @@ const Expansion = struct {
     }
 
     fn awaitContext(ex: *Expansion) void {
-        ex.self.expansion.awaitFact("the program Context to be final");
+        ex.self.awaitFact("the program Context to be final");
     }
 
     /// Register the decided declaration space the way `lowerRoot` registers the
-    /// whole program: the `@context.extend` collection, then the scan. Both are
-    /// incremental — a declaration is registered once, whichever pass reached
-    /// it first — so a group spliced since the last evaluation is all that is
-    /// added, and the whole-program pass later adds only what expansion never
-    /// decided. Quiet: a declaration error here is reported by that pass, at
-    /// its own site, once.
+    /// whole program: the Context mode, the `@context.extend` collection, then
+    /// the scan. The scan is incremental — a declaration is registered once,
+    /// whichever pass reached it first — so a group spliced since the last
+    /// evaluation is all that is added, and the whole-program pass later adds
+    /// only what expansion never registered. The scan therefore reports its
+    /// declarations' errors; the collection is quiet, since the whole-program
+    /// pass collects and validates every extension again. A namespaced list
+    /// stays open to later scans, which register what this one left to them.
     fn registerDecided(ex: *Expansion) void {
         const self = ex.self;
         const space = ex.decidedList();
+        self.adoptContextMode(space);
         const saved_diags = self.diagnostics;
         const saved_src = self.lexicalContext();
-        self.diagnostics = null;
         self.incremental_scan = true;
-        defer {
-            self.diagnostics = saved_diags;
-            self.restoreLexicalContext(saved_src);
-        }
+        defer self.restoreLexicalContext(saved_src);
+        self.diagnostics = null;
         self.collectContextExtensions(space);
+        self.diagnostics = saved_diags;
         self.scanDecls(space);
+        self.scanned_namespaces.entered.clearRetainingCapacity();
     }
 
     fn decidedList(ex: *Expansion) []const *const Node {
@@ -606,7 +609,7 @@ const Expansion = struct {
             .value => |v| return v,
             .unevaluable => return null,
             .parked => |e| {
-                self.expansion.awaitFact(lower_open_set.describeFact(self, e.state.parked));
+                self.awaitFact(lower_open_set.describeFact(self, e.state.parked));
                 return null;
             },
         };
@@ -624,7 +627,7 @@ const Expansion = struct {
         const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
         if (evaluation.state == .parked) {
             ex.runs.put(node, .{ .parked = evaluation }) catch {};
-            self.expansion.awaitFact(lower_open_set.describeFact(self, evaluation.state.parked));
+            self.awaitFact(lower_open_set.describeFact(self, evaluation.state.parked));
             return null;
         }
         return ex.settleRun(node, evaluation);
@@ -662,28 +665,19 @@ const Expansion = struct {
         return progress;
     }
 
-    /// Fold one driver's condition under the scheduling discipline: every
+    /// Fold one driver's operand under the scheduling discipline: every
     /// non-monotone read it reaches — a membership question, an impl-visibility
     /// question, a name lookup — may WAIT here, because this fold is the one
     /// thing the drain can run again once the fact fires.
-    fn foldTypeList(ex: *Expansion, iterable: *const Node, src: ?[]const u8) ?*const ast.ArrayLiteral {
+    fn fold(ex: *Expansion, comptime T: type, comptime drive: fn (*Expansion, *const Node, ?[]const u8, u8) ?T, node: *const Node, src: ?[]const u8) ?T {
         const context = ex.self.lexicalContext();
         defer ex.self.restoreLexicalContext(context);
         ex.self.expansion.awaited = null;
         const saved = ex.self.expansion.folding;
         ex.self.expansion.folding = true;
         defer ex.self.expansion.folding = saved;
-        return typeListLiteral(ex, iterable, src, 0);
-    }
-
-    fn foldCondition(ex: *Expansion, condition: *const Node, src: ?[]const u8) ?bool {
-        const context = ex.self.lexicalContext();
-        defer ex.self.restoreLexicalContext(context);
-        ex.self.expansion.awaited = null;
-        const saved = ex.self.expansion.folding;
-        ex.self.expansion.folding = true;
-        defer ex.self.expansion.folding = saved;
-        return ex.driveCondition(condition, src, 0);
+        defer ex.self.dropSpeculativeDiagnostics();
+        return drive(ex, node, src, 0);
     }
 
     /// The sole evaluator of a module-scope driver condition. It folds the
@@ -712,15 +706,17 @@ const Expansion = struct {
                 }
                 // A conformance or category question is the driver's own fact:
                 // its answer parks against the impl set exactly as a body-level
-                // one does, so it is asked here rather than through the
-                // constant folder, which knows only `==` over module constants.
+                // one does, so it is asked here rather than through the value
+                // fold, which answers only `==`.
                 if (bo.op == .is_op) return ex.driveIsCondition(bo.lhs, bo.rhs, src);
-                return ex.self.evalComptimeCondition(node);
+                if (bo.op != .eq and bo.op != .neq) return null;
+                const lhs = ex.driveValue(bo.lhs, src, depth + 1) orelse return null;
+                return ex.self.compareComptimeValue(lhs, &bo);
             },
             .identifier => |id| {
                 if (ex.self.evalComptimeCondition(node)) |folded| return folded;
                 const cd = constNamed(ex, id.name, src) orelse {
-                    ex.awaitBareName(id.name);
+                    _ = ex.self.bareNameMissWaits(id.name);
                     return null;
                 };
                 const saved = ex.self.lexicalContext();
@@ -733,7 +729,7 @@ const Expansion = struct {
             // driver waits on.
             .field_access => |fa| {
                 const on_struct = if (ex.self.evalComptimeValue(fa.object)) |root| root == .struct_val else false;
-                if (!on_struct) return ex.driveQualifiedCondition(node, src, depth);
+                if (!on_struct) return ex.driveQualified(bool, driveCondition, node, src, depth);
                 const v = ex.self.evalComptimeValue(node) orelse return null;
                 return if (v == .bool_val) v.bool_val else null;
             },
@@ -751,13 +747,81 @@ const Expansion = struct {
         }
     }
 
-    /// A namespace-qualified constant as a driver condition. A HIT is readable
+    /// A module-scope driver operand as the value an `inline match` arm or an
+    /// `==` tests, read through the routes a condition takes.
+    fn driveValue(ex: *Expansion, node: *const Node, src: ?[]const u8, depth: u8) ?Lowering.ComptimeValue {
+        if (depth > 16) return null;
+        if (ex.self.evalComptimeValue(node)) |v| return v;
+        switch (node.data) {
+            .int_literal => |il| return .{ .int_val = il.value },
+            .char_literal => |cl| return .{ .int_val = cl.value },
+            .bool_literal => |bl| return .{ .bool_val = bl.value },
+            .identifier => |id| {
+                const cd = constNamed(ex, id.name, src) orelse {
+                    _ = ex.self.bareNameMissWaits(id.name);
+                    return null;
+                };
+                const saved = ex.self.lexicalContext();
+                defer ex.self.restoreLexicalContext(saved);
+                ex.self.setDeclarationContext(cd);
+                const decl = cd.data.const_decl;
+                if (decl.type_annotation) |annotation| if (decl.value.data == .enum_literal) {
+                    const enum_name = ast.bareName(annotation) orelse return null;
+                    return ex.enumTag(enum_name, decl.value.data.enum_literal.name) orelse {
+                        _ = ex.self.bareNameMissWaits(enum_name);
+                        return null;
+                    };
+                };
+                return ex.driveValue(decl.value, cd.source_file, depth + 1);
+            },
+            .field_access => |fa| {
+                if (ex.self.evalComptimeValue(fa.object)) |root| if (root == .struct_val) return null;
+                if (ex.self.qualifiedTypeName(fa.object)) |enum_name| {
+                    defer ex.self.alloc.free(enum_name);
+                    if (ex.enumTag(enum_name, fa.field)) |tag| return tag;
+                }
+                return ex.driveQualified(Lowering.ComptimeValue, driveValue, node, src, depth);
+            },
+            .comptime_expr => |ce| {
+                if (!ex.self.expansion.claimRun(node)) return null;
+                defer ex.self.expansion.releaseRun(node);
+                if (ex.driveValue(ce.expr, src, depth + 1)) |v| return v;
+                if (ex.self.expansion.awaited != null) return null;
+                return switch (ex.runValue(node, ce.expr, src, ex.self.inferExprType(ce.expr)) orelse return null) {
+                    .int => |i| .{ .int_val = i },
+                    .boolean => |b| .{ .bool_val = b },
+                    else => null,
+                };
+            },
+            else => return null,
+        }
+    }
+
+    /// The tag `variant` names in the enum `enum_name` denotes, which is
+    /// registered for the read. Null when the name selects no enum, or the enum
+    /// no payloadless `variant`.
+    fn enumTag(ex: *Expansion, enum_name: []const u8, variant: []const u8) ?Lowering.ComptimeValue {
+        const id = ex.declarationNamed(enum_name) orelse return null;
+        const decl = ex.self.program_index.declaration(id).node.?;
+        const ed: *const ast.EnumDecl = switch (decl.data) {
+            .enum_decl => |*ed| ed,
+            .const_decl => |cd| if (cd.value.data == .enum_decl) &cd.value.data.enum_decl else return null,
+            else => return null,
+        };
+        ex.primeDecl(enum_name);
+        const ty = ex.self.module.types.type_decl_tids.get(@ptrCast(ed)) orelse return null;
+        if (!ex.self.isPayloadlessVariant(ty, variant)) return null;
+        const tag = ex.self.findVariantIndex(ex.self.module.types.get(ty).@"enum".variants, variant).?;
+        return .{ .enum_tag = .{ .ty = ty, .tag = tag } };
+    }
+
+    /// A namespace-qualified constant as a driver operand. A HIT is readable
     /// the moment it exists — declarations are never removed — so it folds
     /// straight through the member's own value. A MISS is the non-monotone
     /// half: the named module may still be expanding, so the fold waits for
     /// that exact scope to stop growing rather than reading an absence
     /// (§7.9).
-    fn driveQualifiedCondition(ex: *Expansion, node: *const Node, src: ?[]const u8, depth: u8) ?bool {
+    fn driveQualified(ex: *Expansion, comptime T: type, comptime drive: fn (*Expansion, *const Node, ?[]const u8, u8) ?T, node: *const Node, src: ?[]const u8, depth: u8) ?T {
         const path = ex.self.qualifiedTypeName(node) orelse return null;
         defer ex.self.alloc.free(path);
         const from = src orelse ex.self.main_file orelse return null;
@@ -768,7 +832,7 @@ const Expansion = struct {
                 const saved = ex.self.lexicalContext();
                 defer ex.self.restoreLexicalContext(saved);
                 ex.self.setAuthorContext(sel.author.id);
-                return ex.driveCondition(decl.data.const_decl.value, sel.author.source, depth + 1);
+                return drive(ex, decl.data.const_decl.value, sel.author.source, depth + 1);
             },
             .missing => |m| {
                 _ = ex.self.namespaceMissWaits(m);
@@ -776,16 +840,11 @@ const Expansion = struct {
             },
             .not_qualified => {
                 const head = path[0 .. std.mem.indexOfScalar(u8, path, '.') orelse path.len];
-                ex.awaitBareName(head);
+                _ = ex.self.bareNameMissWaits(head);
                 return null;
             },
             .ambiguous => return null,
         }
-    }
-
-    fn awaitBareName(ex: *Expansion, name: []const u8) void {
-        if (!ex.self.bareNamePending(name)) return;
-        ex.self.expansion.awaitFact(std.fmt.allocPrint(ex.self.alloc, "'{s}' to be declared", .{name}) catch @panic("out of memory"));
     }
 
     /// `T is <target>` as a driver condition. The question is answerable only
@@ -899,6 +958,16 @@ const Expansion = struct {
         return .{ .nodes = ex.decidedList() };
     }
 
+    fn recordUntaken(ex: *Expansion, decl: *const Node, branch: *const Node, src: ?[]const u8) void {
+        ex.self.expansion.recordUntaken(.{
+            .branch = branch,
+            .environment = ex.self.current_environment,
+            .what = driverWhat(decl),
+            .span = driverSpan(decl),
+            .source_file = src,
+        });
+    }
+
     /// A `@error` reached in live code. A non-selected group never reaches
     /// here, which is how `std/c.sx`'s per-target tables guard their `else`
     /// arms.
@@ -936,7 +1005,7 @@ fn protocolHead(node: *const Node) *const Node {
 fn driverWhat(decl: *const Node) []const u8 {
     return switch (decl.data) {
         .for_expr => "this `inline for`",
-        .match_expr => "this `inline if ... ==`",
+        .match_expr => "this `inline match`",
         else => "this `inline if`",
     };
 }
@@ -996,7 +1065,7 @@ const Group = struct {
         g.ex.self.current_lexical_block = decl.lexical_block;
         switch (decl.data) {
             .if_expr => |ie| {
-                const folded = g.ex.foldCondition(ie.condition, src);
+                const folded = g.ex.fold(bool, Expansion.driveCondition, ie.condition, src);
                 // A read that cannot answer yet parks the whole fold: nothing
                 // is claimed, nothing is spliced, and the driver stays
                 // undecided until its fact fires.
@@ -1018,17 +1087,37 @@ const Group = struct {
                     return true;
                 };
                 const taken: ?*const Node = if (is_true) ie.then_branch else ie.else_branch;
+                const untaken: ?*const Node = if (is_true) ie.else_branch else ie.then_branch;
+                if (mint) if (untaken) |branch| g.ex.recordUntaken(decl, branch, src);
                 const body = taken orelse return true;
                 return g.spliceGroup(body, src, mint, declared, cursor);
             },
             .match_expr => |me| {
+                const subject = g.ex.fold(Lowering.ComptimeValue, Expansion.driveValue, me.subject, src);
+                if (subject == null and g.ex.self.expansion.awaited != null) {
+                    g.ex.just_parked = true;
+                    return true;
+                }
                 const mint = g.claimRegistration(decl);
-                const body = g.ex.self.evalComptimeMatch(&me) orelse return true;
-                return g.spliceGroup(body, src, mint, declared, cursor);
+                const sel = g.ex.self.selectComptimeArm(&me, subject orelse return g.unselectable(&me, mint)) orelse
+                    return g.unselectable(&me, mint);
+                const taken: ?*const Node = if (sel == .body) sel.body else null;
+                if (mint) for (me.arms) |arm| {
+                    if (taken != arm.body) g.ex.recordUntaken(decl, arm.body, src);
+                };
+                return g.spliceGroup(taken orelse return true, src, mint, declared, cursor);
             },
             .for_expr => |fe| return g.expandInlineFor(decl, &fe, src),
             else => return true,
         }
+    }
+
+    fn unselectable(g: *Group, me: *const ast.MatchExpr, mint: bool) bool {
+        if (!mint) return true;
+        if (g.ex.self.diagnostics) |diags| {
+            diags.addFmt(.err, me.subject.span, "cannot evaluate this module-scope `inline match` subject; it must fold to an integer, bool, enum constant or `@host` fact", .{});
+        }
+        return true;
     }
 
     fn spliceGroup(g: *Group, body: *const Node, src: ?[]const u8, mint: bool, declared: ?*std.StringHashMap([]const u8), cursor: []const u8) bool {
@@ -1187,7 +1276,7 @@ const Group = struct {
             const table = self.program_index.declarations();
             const child = stmt.data.scope_decl.body_block orelse
                 (table.addScopeBlock(stmt.lexical_block.?, stmt) catch @panic("out of memory"));
-            for (stmt.data.scope_decl.decls) |decl| ast.stampLexicalBlock(decl, child);
+            for (stmt.data.scope_decl.decls) |decl| ast.stampLexicalBlock(decl, child, &table.signature_writers) catch @panic("out of memory");
             g.ex.registerDrivers(stmt.data.scope_decl.decls);
             var out: std.ArrayList(*Node) = .empty;
             const ledger = self.alloc.create(Ledger) catch @panic("out of memory");
@@ -1299,7 +1388,7 @@ const Group = struct {
         // is claimed: a fold that parks must leave the driver exactly as it
         // found it, for the drain to run again.
         const list: ?*const ast.ArrayLiteral = if (fe.iterables.len > 0 and !fe.iterables[0].is_range)
-            g.ex.foldTypeList(fe.iterables[0].expr, src)
+            g.ex.fold(*const ast.ArrayLiteral, typeListLiteral, fe.iterables[0].expr, src)
         else
             null;
         if (list == null and self.expansion.awaited != null) {

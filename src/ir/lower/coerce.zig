@@ -199,7 +199,7 @@ pub fn lowerCoerce(self: *Lowering, operand: Ref, operand_node: *const Node, src
     if (self.coercionResolver().classify(src_ty, dst_ty) != .none)
         return self.coerceExplicit(operand, src_ty, dst_ty);
     if (self.lowerConvert(operand, operand_node, src_ty, dst_ty, null)) |converted| return converted;
-    diagnoseUnmodeledCoercion(self, src_ty, dst_ty, .explicit);
+    _ = diagnoseUnmodeledCoercion(self, src_ty, dst_ty, .explicit);
     return self.builder.constUndef(dst_ty);
 }
 
@@ -1199,16 +1199,23 @@ pub fn lowerCoercedDefault(self: *Lowering, default_expr: *const Node, field_ty:
 /// (`BI :: Box(i64)`; the alias name carries mirrored bindings) — so a default
 /// that references a type param, e.g. `sz: i64 = @sizeOf(T)`, monomorphizes to
 /// THIS instantiation's concrete arg. A struct declared inside a function body
-/// reads that body's; any other binds none.
+/// reads that body's; any other binds none. The defaults see the local types
+/// where the struct is written.
 pub fn fieldDefaultSubstitution(self: *Lowering, ty: TypeId) lower.DeclSubstitution {
-    if (ty.isBuiltin()) return .{ .own = null };
+    const none: lower.DeclSubstitution = .{ .bindings = .{ .own = null }, .local_types = null };
+    if (ty.isBuiltin()) return none;
     const info = self.module.types.get(ty);
-    if (info != .@"struct") return .{ .own = null };
-    if (self.struct_instance_bindings.get(self.module.types.getString(info.@"struct".name))) |bindings| return .{ .own = bindings };
-    if (self.plain_struct_authors.get(ty)) |author| {
-        if (self.body_local_structs.contains(author.decl)) return .ambient;
+    if (info != .@"struct") return none;
+    const name = self.module.types.getString(info.@"struct".name);
+    if (self.struct_instance_bindings.get(name)) |bindings| {
+        const template = self.struct_instance_author.get(name);
+        return .{ .bindings = .{ .own = bindings }, .local_types = if (template) |decl| self.writerTypes(decl) else null };
     }
-    return .{ .own = null };
+    if (self.plain_struct_authors.get(ty)) |author| {
+        const bindings: lower.DeclSubstitution.Bindings = if (self.body_local_structs.contains(author.decl)) .ambient else .{ .own = null };
+        return .{ .bindings = bindings, .local_types = self.writerTypes(author.decl) };
+    }
+    return .{ .bindings = .{ .own = null }, .local_types = self.anon_default_views.get(ty) orelse null };
 }
 
 /// Lower a struct field's default expression under its struct's substitution
@@ -1224,7 +1231,7 @@ pub fn lowerDefaultWithBindings(
     return self.lowerCoercedDefault(default_expr, field_ty);
 }
 
-const CoerceMode = enum { implicit, explicit };
+pub const CoerceMode = enum { implicit, explicit };
 
 /// Insert a conversion if src_ty and dst_ty differ.
 /// Handles int widening/narrowing, float widening/narrowing, and int↔float.
@@ -1440,7 +1447,7 @@ fn scansToSlice(self: *Lowering, src_ty: TypeId, dst_ty: TypeId) bool {
 pub fn refuseAddedTerminator(self: *Lowering, src_ty: TypeId, dst_ty: TypeId, span: ast.Span, local: ?lower.LiteralLocal) void {
     const d = self.diagnostics orelse return;
     const fix = if (src_ty == .string and self.conversionAvailable(.string_z, dst_ty, .implicit))
-        " — materialize one with mem.cloneZ(s)"
+        " — materialize one with mem.cloneZ(context.allocator, s)"
     else
         "";
     const id = d.addFmtId(.err, span, "a value of type '{s}' does not coerce to '{s}': no conversion adds a terminator{s}", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty), fix });
@@ -1460,12 +1467,15 @@ pub fn emitLiteralLocalHelps(self: *Lowering) void {
     }
 }
 
-fn diagnoseUnmodeledCoercion(self: *Lowering, src_ty: TypeId, dst_ty: TypeId, mode: CoerceMode) void {
+/// Refuses a coercion no plan models, unless it is part of an earlier error's
+/// recovery. True when it refused.
+fn diagnoseUnmodeledCoercion(self: *Lowering, src_ty: TypeId, dst_ty: TypeId, mode: CoerceMode) bool {
     const cs = self.builder.current_span;
     const span: ast.Span = .{ .start = cs.start, .end = cs.end };
-    if (refuseSetWeld(self, src_ty, dst_ty, span)) return;
-    if (recoveringConversion(self, src_ty, dst_ty)) return;
+    if (refuseSetWeld(self, src_ty, dst_ty, span)) return true;
+    if (recoveringConversion(self, src_ty, dst_ty)) return false;
     refuseConversion(self, src_ty, dst_ty, mode, span);
+    return true;
 }
 
 fn refuseConversion(self: *Lowering, src_ty: TypeId, dst_ty: TypeId, mode: CoerceMode, span: ast.Span) void {
@@ -1588,6 +1598,12 @@ fn implicitNumericConversion(self: *Lowering, src_ty: TypeId, dst_ty: TypeId) ?b
     };
 }
 
+/// The value a refused coercion yields: a recovery value of the destination
+/// type, after the refusal is reported.
+fn refusedCoercion(self: *Lowering, dst_ty: TypeId) Ref {
+    return self.builder.emit(.{ .placeholder = self.module.types.internString("refused-coercion") }, dst_ty);
+}
+
 pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mode: CoerceMode) Ref {
     if (mode == .implicit) {
         const cs = self.builder.current_span;
@@ -1632,7 +1648,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         }, dst_ty),
         .integer_retype, .error_set_retype => return self.builder.emit(.{ .bitcast = .{ .operand = val, .from = src_ty, .to = dst_ty } }, dst_ty),
         .none => {
-            diagnoseUnmodeledCoercion(self, src_ty, dst_ty, mode);
+            if (diagnoseUnmodeledCoercion(self, src_ty, dst_ty, mode)) return refusedCoercion(self, dst_ty);
             return val;
         },
         .failable_retype => {
@@ -1692,7 +1708,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
                 const cs = self.builder.current_span;
                 d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "a closure value cannot be passed as a bare function-pointer `(...) -> ...` — its environment can't be carried across the bare ABI; pass the closure literal directly at the call site, or declare the parameter type as `Closure(...)`", .{});
             }
-            return val;
+            return refusedCoercion(self, dst_ty);
         },
         .closure_signature_reject, .function_signature_reject => {
             if (self.externalErrorsExist()) return val;
@@ -1702,7 +1718,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
                 d.addFmt(.err, span, "cannot convert '{s}' to '{s}': {s} signatures differ", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty), if (isFunctionType(self, src_ty)) @as([]const u8, "function") else "closure" });
                 self.assignability_error_count += 1;
             }
-            return val;
+            return refusedCoercion(self, dst_ty);
         },
         // An empty-env unique erases like a bare function does: the lowered
         // function already takes the env slot, so the pair is {fn, null}.
@@ -1717,7 +1733,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
                 const id = d.addFmtId(.err, span, "a capturing lambda does not erase to '{s}' — its environment has no home here", .{self.module.types.formatTypeName(self.alloc, dst_ty, null)});
                 d.addHelpFmt(id, span, null, "persist it with 'mem.closure(f)', or 'mem.closure(f, alloc)' to choose the allocator; a pointer to it ('*f') erases by borrowing", .{});
             }
-            return val;
+            return refusedCoercion(self, dst_ty);
         },
         // The pointer IS the env word: the pair is {fn, ptr}, and the env lives
         // where the pointer says, for as long as it does.
@@ -1731,7 +1747,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
                 const span = ast.Span{ .start = cs.start, .end = cs.end };
                 d.addFmt(.err, span, "a pointer to this lambda does not erase to '{s}': the signatures differ", .{self.module.types.formatTypeName(self.alloc, dst_ty, null)});
             }
-            return val;
+            return refusedCoercion(self, dst_ty);
         },
         .struct_elementwise => {
             const si = self.module.types.get(src_ty);
@@ -1758,7 +1774,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
                     const cs = self.builder.current_span;
                     d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "cannot use a value of type '{s}' where '{s}' is expected: an optional does not implicitly unwrap; force-unwrap with '?!', supply a fallback with '?? <default>', bind it (`if v := ...`), or guard with '!= null'", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty) });
                 }
-                return val; // hasErrors() aborts before codegen
+                return refusedCoercion(self, dst_ty);
             }
             const child_ty = self.module.types.get(src_ty).optional.child;
             const unwrapped = self.builder.emit(.{ .optional_unwrap = .{ .operand = val } }, child_ty);
@@ -1772,12 +1788,12 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
                 const cs = self.builder.current_span;
                 d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "cannot use a value of type '{s}' where 'bool' is expected; test presence explicitly with '!= null'", .{self.formatTypeName(src_ty)});
             }
-            return val;
+            return refusedCoercion(self, dst_ty);
         },
         .adds_terminator_reject => {
             const cs = self.builder.current_span;
             self.refuseAddedTerminator(src_ty, dst_ty, .{ .start = cs.start, .end = cs.end }, self.literal_local_refs.get(val));
-            return val;
+            return refusedCoercion(self, dst_ty);
         },
         // void → Optional: produce null (void is the type of null_literal)
         .void_to_optional => return self.builder.constNull(dst_ty),
@@ -1837,7 +1853,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
                         d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "cannot wrap a value of type '{s}' into optional '{s}': its payload type is '{s}'", .{ self.formatTypeName(src_ty), self.formatTypeName(dst_ty), self.formatTypeName(child_ty) });
                     }
                 }
-                return val;
+                return refusedCoercion(self, dst_ty);
             }
             return self.builder.emit(.{ .optional_wrap = .{ .operand = coerced.ref } }, dst_ty);
         },
@@ -1900,7 +1916,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         },
         .error_to_int => {
             if (mode == .implicit) {
-                diagnoseUnmodeledCoercion(self, src_ty, dst_ty, mode);
+                if (diagnoseUnmodeledCoercion(self, src_ty, dst_ty, mode)) return refusedCoercion(self, dst_ty);
                 return val;
             }
             const tag = self.builder.enumTag(val, .i32);
@@ -1913,7 +1929,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
         },
         .single_to_many, .void_to_c_function => {
             if (mode == .implicit) {
-                diagnoseUnmodeledCoercion(self, src_ty, dst_ty, mode);
+                if (diagnoseUnmodeledCoercion(self, src_ty, dst_ty, mode)) return refusedCoercion(self, dst_ty);
                 return val;
             }
             return self.builder.emit(.{ .bitcast = .{ .operand = val, .from = src_ty, .to = dst_ty } }, dst_ty);
@@ -2001,7 +2017,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
                 else
                     d.addFmt(.err, span, "a many-pointer '[*]T' does not coerce to a slice '[]T' implicitly (it carries no length) — slice it with a length: ptr[0..len]", .{});
             }
-            return val;
+            return refusedCoercion(self, dst_ty);
         },
     }
 }

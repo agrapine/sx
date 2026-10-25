@@ -1,0 +1,406 @@
+// A terminal session: raw keys, buffered output, and one event loop for
+// keys, a timer, wake-ups from other threads and signals.
+@import "modules/std/core.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/writer.sx";
+@import "modules/std/c.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/posix.sx";
+@import "modules/std/socket.sx";
+@import "modules/std/process.sx";
+@import "modules/std/time.sx";
+@import "modules/std/term.sx";
+
+// The write end of the open session's signal pipe.
+private relayFd : ?i32 = null;
+
+private relay :: (sig: i32) abi(.c) {
+    if fd := relayFd {
+        e := c.errnoLocation().*;
+        b : [1]u8 = .[sig.(u8)];
+        c.write(fd, b[0 ..].ptr, 1);
+        c.errnoLocation().* = e;
+    }
+}
+
+private RELAYED :: .[process.SIGHUP, process.SIGINT, process.SIGTERM, process.SIGWINCH, process.SIGTSTP, process.SIGCONT];
+
+// The handlers RELAYED's signals had before the open session took them.
+private saved : [RELAYED.len]usize = ---;
+
+// The size a terminal that reports none is taken to have.
+DEFAULT_SIZE :: term.Winsize{ rows = 24, cols = 80 };
+
+Event :: enum {
+    key: term.Key;
+    // The window changed size: repaint at Session.size.
+    resize;
+    // Back from ctrl-z or another stop: what the terminal shows is unknown, so
+    // repaint it whole.
+    resume;
+    // The timer Session.tick set.
+    tick;
+    // A Waker woke the session.
+    wake;
+    // SIGHUP, SIGINT or SIGTERM arrived.
+    signal: i32;
+}
+
+// Busy: another session is open on a terminal. Pipe: a pipe could not be
+// made. Mode: the terminal refused raw mode, and posix.errno() reads why.
+OpenErr :: error { Busy; Pipe; Mode }
+
+// Closed: input ended. Read: reading input failed, and posix.errno() reads why.
+// Mode: back from a stop, the terminal refused raw mode.
+SessionErr :: error { Closed; Read; Mode }
+
+// Wakes a session's event loop from any thread.
+Waker :: struct {
+    fd: i32;
+
+    wake :: (self: Waker) {
+        b : [1]u8 = .[1];
+        c.write(self.fd, b[0 ..].ptr, 1);
+    }
+}
+
+// Sets a peer session's size from any thread: next returns .resize, with
+// Session.size the size set last.
+Resizer :: struct {
+    posted: *atomic.Atomic(u64);
+    fd: i32;
+
+    resize :: (self: Resizer, size: term.Winsize) {
+        self.posted.store(packSize(size), .release);
+        b : [1]u8 = .[process.SIGWINCH.(u8)];
+        c.write(self.fd, b[0 ..].ptr, 1);
+    }
+}
+
+// A session on a terminal, on a peer terminal, or on whatever input and output
+// are. While one is open with a terminal on both, the terminal is in raw mode
+// with bracketed paste, and SIGHUP, SIGINT, SIGTERM, SIGWINCH, SIGTSTP and
+// SIGCONT reach next as events instead of ending or stopping the program;
+// close gives all of it back. One session is open on a terminal at a time.
+Session :: struct {
+    input: c.Fd;
+    output: c.Fd;
+    // A terminal or a peer on input and output: keys, styles and redraw.
+    // Without one, prompts print plain lines and read whole lines.
+    interactive: bool;
+    // Styles are written: output is a terminal and NO_COLOR is unset or empty,
+    // or a peer opened with color.
+    color: bool;
+    size: term.Winsize;
+    keys: term.KeyDecoder;
+    // A terminal session's raw mode.
+    raw: ?term.Raw = null;
+    // A peer's size as a Resizer set it last, in packSize's layout.
+    posted: ?*atomic.Atomic(u64) = null;
+    // The output not yet written.
+    pending: StringBuilder;
+    fullScreen: bool = false;
+    caretShown: bool = true;
+    tickMs: ?i64 = null;
+    nextTick: i64 = 0;
+    // A byte for each signal relayed to a terminal session, and SIGWINCH's
+    // for each resize of a peer.
+    signals: [2]c.Fd;
+    wakes: [2]c.Fd;
+    alloc: Allocator;
+
+    open :: (input: c.Fd = .stdin, output: c.Fd = .stdout) -> (Session, !OpenErr) {
+        if relayFd != null { raise .Busy; }
+        s := try sessionOn(input, output, term.isTerminal(input) and term.isTerminal(output), term.isTerminal(output) and noColorUnset(), sizeOf(output));
+        if s.interactive {
+            raw := term.Raw.enter(input) catch {
+                s.release();
+                raise .Mode;
+            };
+            s.raw = raw;
+            relayFd = s.signals[1];
+            for sig, i in RELAYED, 0.. { saved[i] = c.signal(sig, @reinterpret(usize, relay)); }
+            s.write(term.PASTE_ON);
+            s.flush();
+        }
+        s
+    }
+
+    // A session on a terminal in another process, whose keys input carries and
+    // to which output writes, such as a socket or a pipe pair: interactive at
+    // size, with styles when color, and with bracketed paste on. Its size
+    // changes through resizer. It enters no raw mode and takes no signal, so it
+    // opens beside a terminal session and beside other peers, and ctrl-z
+    // arrives as a key. A write once output's reader is gone raises SIGPIPE,
+    // which ends the program unless it ignores SIGPIPE (process.ignoreSigpipe).
+    openPeer :: (input: c.Fd, output: c.Fd, size: term.Winsize, color: bool) -> (Session, !OpenErr) {
+        s := try sessionOn(input, output, true, color, size);
+        s.posted = mem.make(s.alloc, atomic.Atomic(u64).init(packSize(size)));
+        s.write(term.PASTE_ON);
+        s.flush();
+        s
+    }
+
+    // Leaves full screen and shows the caret; a terminal session also gives
+    // back the terminal's mode and the signals' handlers.
+    close :: (self: *Session) {
+        if self.interactive { self.leaveModes(); }
+        if self.raw != null {
+            for sig, i in RELAYED, 0.. { c.signal(sig, saved[i]); }
+            relayFd = null;
+        }
+        self.release();
+    }
+
+    release :: (self: *Session) {
+        c.close(self.signals[0]);
+        c.close(self.signals[1]);
+        c.close(self.wakes[0]);
+        c.close(self.wakes[1]);
+        self.keys.deinit();
+        mem.free(self.pending.alloc, self.pending.finish());
+        if p := self.posted { mem.free(self.alloc, p); }
+    }
+
+    // Writes what is pending.
+    flush :: (self: *Session) {
+        text := self.pending.bytes;
+        if text.len == 0 { return; }
+        w := FdWriter.init(self.output);
+        w.write(text);
+        self.pending.bytes.len = 0;
+    }
+
+    // Writes text in style, or plain when the session has no color.
+    styled :: (self: *Session, style: term.Style, text: string) {
+        term.writeStyled(self, style, text, self.color);
+    }
+
+    showCaret :: (self: *Session, shown: bool) {
+        if shown == self.caretShown { return; }
+        self.write(if shown then term.SHOW_CARET else term.HIDE_CARET);
+        self.caretShown = shown;
+    }
+
+    // The alternate screen, with the caret hidden; leaving it shows what the
+    // terminal showed before.
+    enterFullScreen :: (self: *Session) {
+        if self.fullScreen { return; }
+        self.write(term.ALT_SCREEN_ON);
+        self.showCaret(false);
+        self.fullScreen = true;
+        self.flush();
+    }
+
+    leaveFullScreen :: (self: *Session) {
+        if !self.fullScreen { return; }
+        self.write(term.ALT_SCREEN_OFF);
+        self.showCaret(true);
+        self.fullScreen = false;
+        self.flush();
+    }
+
+    // A tick event every ms milliseconds from now; null stops the timer.
+    tick :: (self: *Session, ms: ?i64) {
+        self.tickMs = ms;
+        if every := ms { self.nextTick = time.monoMs() + every; }
+    }
+
+    waker :: (self: *Session) -> Waker {
+        Waker{ fd = self.wakes[1] }
+    }
+
+    // The Resizer of a session openPeer made; null on any other.
+    resizer :: (self: *Session) -> ?Resizer {
+        if p := self.posted { return Resizer{ posted = p, fd = self.signals[1] }; }
+        null
+    }
+
+    // The next event. On a terminal, ctrl-z and SIGTSTP stop the program with
+    // the terminal given back, and next returns .resume once it continues.
+    next :: (self: *Session) -> (Event, !SessionErr) {
+        while true {
+            if k := self.keys.next(false) { return try self.keyEvent(k); }
+            now := time.monoMs();
+            timeout : ?i64 = null;
+            if every := self.tickMs {
+                if now >= self.nextTick {
+                    self.nextTick = if now - self.nextTick >= every then now + every else self.nextTick + every;
+                    return .tick;
+                }
+                timeout = self.nextTick - now;
+            }
+            settling := self.keys.waiting();
+            if settling and (timeout ?? term.ESCAPE_WAIT_MS) >= term.ESCAPE_WAIT_MS { timeout = term.ESCAPE_WAIT_MS; }
+            fds : [3]socket.PollFd = .[
+                .{ fd = self.input, events = socket.POLLIN },
+                .{ fd = self.signals[0], events = socket.POLLIN },
+                .{ fd = self.wakes[0], events = socket.POLLIN },
+            ];
+            ready := socket.poll(*fds[0], 3, (timeout ?? -1).(i32));
+            if ready < 0 {
+                if posix.errno() == posix.EINTR { continue; }
+                raise .Read;
+            }
+            if ready == 0 {
+                if settling {
+                    if k := self.keys.next(true) { return try self.keyEvent(k); }
+                }
+                continue;
+            }
+            if fds[1].revents != 0 {
+                b : [1]u8 = ---;
+                if c.read(self.signals[0], b[0 ..].ptr, 1) == 1 { return try self.signalEvent(b[0]); }
+            }
+            if fds[2].revents != 0 {
+                drain : [64]u8 = ---;
+                c.read(self.wakes[0], drain[0 ..].ptr, drain.len);
+                return .wake;
+            }
+            if fds[0].revents != 0 {
+                buf : [256]u8 = ---;
+                n := c.read(self.input, buf[0 ..].ptr, buf.len);
+                if n == 0 { raise .Closed; }
+                if n < 0 {
+                    if posix.errno() == posix.EINTR { continue; }
+                    raise .Read;
+                }
+                self.keys.feed(buf[0 .. n.(i64)]);
+            }
+        }
+        raise .Closed;
+    }
+
+    keyEvent :: (self: *Session, k: term.Key) -> (Event, !SessionErr) {
+        match k {
+            case .ctrl: |ch| {
+                if ch == 'z' and self.raw != null {
+                    try self.suspend();
+                    return .resume;
+                }
+            }
+            else: {}
+        }
+        Event.key{ k }
+    }
+
+    signalEvent :: (self: *Session, sig: u8) -> (Event, !SessionErr) {
+        n := sig.(i32);
+        if n == process.SIGWINCH {
+            self.size = self.currentSize();
+            return .resize;
+        }
+        if n == process.SIGTSTP {
+            try self.suspend();
+            return .resume;
+        }
+        if n == process.SIGCONT {
+            try self.enterModes();
+            return .resume;
+        }
+        Event.signal{ n }
+    }
+
+    // The size the terminal reports, or the one a peer's Resizer set last.
+    currentSize :: (self: *Session) -> term.Winsize {
+        if p := self.posted { return unpackSize(p.load(.acquire)); }
+        sizeOf(self.output)
+    }
+
+    // Stops the program the way ctrl-z does outside raw mode, with the
+    // terminal given back until it continues. The SIGCONT that continues it
+    // is not relayed: the return here already restores the terminal.
+    suspend :: (self: *Session) -> !SessionErr {
+        self.leaveModes();
+        c.signal(process.SIGTSTP, process.SIG_DFL);
+        c.signal(process.SIGCONT, process.SIG_DFL);
+        c.kill(0, process.SIGTSTP);
+        c.signal(process.SIGTSTP, @reinterpret(usize, relay));
+        c.signal(process.SIGCONT, @reinterpret(usize, relay));
+        try self.enterModes();
+    }
+
+    leaveModes :: (self: *Session) {
+        if self.fullScreen { self.write(term.ALT_SCREEN_OFF); }
+        if !self.caretShown { self.write(term.SHOW_CARET); }
+        self.write(term.PASTE_OFF);
+        self.flush();
+        if r := self.raw { r.leave(); }
+    }
+
+    enterModes :: (self: *Session) -> !SessionErr {
+        if r := self.raw { r.resume() catch { raise .Mode; }; }
+        self.write(term.PASTE_ON);
+        if self.fullScreen { self.write(term.ALT_SCREEN_ON); }
+        if !self.caretShown { self.write(term.HIDE_CARET); }
+        self.flush();
+        self.size = sizeOf(self.output);
+    }
+}
+
+impl Writer for Session {
+    write :: (self: *Session, text: string) -> void {
+        self.pending.write(text);
+    }
+}
+
+// A session on input and output, with its pipes made.
+private sessionOn :: (input: c.Fd, output: c.Fd, interactive: bool, color: bool, size: term.Winsize) -> (Session, !OpenErr) {
+    signals : [2]c.Fd = ---;
+    wakes : [2]c.Fd = ---;
+    if !makePipe(*signals) { raise .Pipe; }
+    if !makePipe(*wakes) {
+        c.close(signals[0]);
+        c.close(signals[1]);
+        raise .Pipe;
+    }
+    Session{
+        input = input,
+        output = output,
+        interactive = interactive,
+        color = color,
+        size = size,
+        keys = term.KeyDecoder.init(),
+        pending = StringBuilder.init(),
+        signals = signals,
+        wakes = wakes,
+        alloc = context.allocator,
+    }
+}
+
+private packSize :: (ws: term.Winsize) -> u64 {
+    ws.rows.(u64) | (ws.cols.(u64) << 16) | (ws.xpixel.(u64) << 32) | (ws.ypixel.(u64) << 48)
+}
+
+private unpackSize :: (v: u64) -> term.Winsize {
+    term.Winsize{ rows = (v & 0xffff).(u16), cols = ((v >> 16) & 0xffff).(u16), xpixel = ((v >> 32) & 0xffff).(u16), ypixel = (v >> 48).(u16) }
+}
+
+private sizeOf :: (fd: c.Fd) -> term.Winsize {
+    if ws := term.size(fd) {
+        if ws.rows > 0 and ws.cols > 0 { return ws; }
+    }
+    DEFAULT_SIZE
+}
+
+private noColorUnset :: () -> bool {
+    if v := process.env("NO_COLOR") {
+        set := v.len > 0;
+        mem.free(context.allocator, v);
+        return !set;
+    }
+    true
+}
+
+// A close-on-exec pipe whose ends never block.
+private makePipe :: (fds: *[2]c.Fd) -> bool {
+    if c.pipe(fds) != 0 { return false; }
+    for fd in fds.* {
+        if !socket.setNonblocking(fd) or !process.setCloexec(fd) {
+            c.close(fds[0]);
+            c.close(fds[1]);
+            return false;
+        }
+    }
+    true
+}

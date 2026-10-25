@@ -462,6 +462,24 @@ pub fn reserveShadowSlot(self: *Lowering, td: ShadowTypeDecl) void {
     }
 }
 
+/// A body-local named type is a nominal type of its own, distinct from every
+/// same-named type in the program, so its slot is reserved under a fresh
+/// nominal id before it registers.
+pub fn reserveLocalTypeSlot(self: *Lowering, decl: *const Node) void {
+    const td = topLevelTypeDecl(decl) orelse return;
+    const table = &self.module.types;
+    if (td.isGeneric() or table.type_decl_tids.contains(td.key())) return;
+    const name_id = table.internString(td.name());
+    const empty: types.TypeInfo = switch (td) {
+        .@"struct" => .{ .@"struct" = .{ .name = name_id, .fields = &.{} } },
+        .@"enum" => .{ .@"enum" = .{ .name = name_id, .variants = &.{} } },
+        .@"union" => .{ .@"union" = .{ .name = name_id, .fields = &.{} } },
+        .@"error", .protocol => return,
+    };
+    self.next_nominal_id += 1;
+    table.type_decl_tids.put(td.key(), table.internNominal(empty, self.next_nominal_id)) catch @panic("out of memory");
+}
+
 /// A named type declaration reuses its per-author nominal slot on re-registration.
 /// The first author (nominal_id == 0) adopts a forward stub; shadow authors keep
 /// distinct slots keyed by declaration identity.
@@ -513,9 +531,10 @@ pub fn adoptsForwardStructStub(existing: types.TypeInfo, incoming: types.TypeInf
 /// same-name shadow per the import facts): the FIRST source to register keeps
 /// 0, each later source gets a fresh monotonic id. Gating on the import facts
 /// keeps the single-author path at id 0 (byte-identical) even when one logical
-/// type is re-registered from several `current_source_file` contexts.
+/// type is re-registered from several `current_source_file` contexts. The
+/// first source is recorded while the name still has one author, since a group
+/// decided later can declare the second.
 pub fn shadowNominalId(self: *Lowering, name_id: types.StringId) u32 {
-    if (!self.nameHasMultipleTypeAuthors(self.module.types.getString(name_id))) return 0;
     const src = self.current_source_file orelse self.main_file orelse "";
     const gop = self.nominal_name_authors.getOrPut(name_id) catch return 0;
     if (!gop.found_existing) {
@@ -523,6 +542,7 @@ pub fn shadowNominalId(self: *Lowering, name_id: types.StringId) u32 {
         return 0;
     }
     if (std.mem.eql(u8, gop.value_ptr.*, src)) return 0;
+    if (!self.nameHasMultipleTypeAuthors(self.module.types.getString(name_id))) return 0;
     self.next_nominal_id += 1;
     return self.next_nominal_id;
 }
@@ -544,20 +564,12 @@ pub fn declIdentityName(self: *Lowering, name: []const u8, decl: *const anyopaqu
 }
 
 pub fn nameHasMultipleTypeAuthors(self: *Lowering, name: []const u8) bool {
-    return nameHasMultipleAuthors(self, name, namesType);
-}
-
-fn namesType(ref: resolver_mod.RawDeclRef) bool {
-    return rawNamedTypePtr(ref) != null;
-}
-
-pub fn nameHasMultipleAuthors(self: *Lowering, name: []const u8, comptime counts: fn (resolver_mod.RawDeclRef) bool) bool {
     const table = self.program_index.decl_table orelse return false;
     var first: ?@import("../../imports.zig").DeclId = null;
     for (table.environments.items) |env| {
         const id = env.names.get(name) orelse continue;
         const ref = table.get(id).ref orelse continue;
-        if (!counts(ref)) continue;
+        if (rawNamedTypePtr(ref) == null) continue;
         if (first) |previous| {
             if (previous != id) return true;
         } else first = id;
@@ -739,6 +751,12 @@ fn followToTemplate(self: *Lowering, author: resolver_mod.RawAuthor) ?StructTemp
 pub fn followAliasChain(self: *Lowering, author: resolver_mod.RawAuthor) ?resolver_mod.RawAuthor {
     var visited: std.ArrayList(*const ast.ConstDecl) = .empty;
     defer visited.deinit(self.alloc);
+    return followAliasChainVisiting(self, author, &visited);
+}
+
+/// `followAliasChain` over the walk's `visited` decls, shared with the walk of
+/// an `S.f` hop's receiver so a cycle through that receiver is diagnosed too.
+fn followAliasChainVisiting(self: *Lowering, author: resolver_mod.RawAuthor, visited: *std.ArrayList(*const ast.ConstDecl)) ?resolver_mod.RawAuthor {
     const saved_context = self.lexicalContext();
     defer self.restoreLexicalContext(saved_context);
     var cur = author;
@@ -752,25 +770,46 @@ pub fn followAliasChain(self: *Lowering, author: resolver_mod.RawAuthor) ?resolv
             }
         }
         visited.append(self.alloc, cd) catch @panic("out of memory");
-        cur = nameAuthor(self, cd.value, cur.source) orelse return null;
+        cur = nameAuthorVisiting(self, cd.value, cur.source, visited) orelse return null;
     }
 }
 
 /// The single author a name spelling denotes from `source`: a bare identifier
 /// via the visible-author walk, `ns.X` through `source`'s namespace edge into
-/// the target module's own member. Null when it selects no single author.
+/// the target module's own member, `S.f` as plain struct `S`'s method `f`.
+/// Null when it selects no single author.
 pub fn nameAuthor(self: *Lowering, node: *const Node, source: []const u8) ?resolver_mod.RawAuthor {
+    var visited: std.ArrayList(*const ast.ConstDecl) = .empty;
+    defer visited.deinit(self.alloc);
+    return nameAuthorVisiting(self, node, source, &visited);
+}
+
+fn nameAuthorVisiting(self: *Lowering, node: *const Node, source: []const u8, visited: *std.ArrayList(*const ast.ConstDecl)) ?resolver_mod.RawAuthor {
     return switch (node.data) {
         .identifier => |id| singleVisibleAuthor(self, id.name, source),
-        .field_access => blk: {
+        .field_access => |fa| blk: {
             const path = self.qualifiedTypeName(node) orelse break :blk null;
             defer self.alloc.free(path);
             break :blk switch (self.qualifiedMemberVerdictFrom(path, source)) {
                 .selected => |sel| sel.author,
-                .not_qualified, .missing, .ambiguous => null,
+                .not_qualified => structMethodAuthor(self, fa.object, fa.field, source, visited),
+                .missing, .ambiguous => null,
             };
         },
         else => null,
+    };
+}
+
+fn structMethodAuthor(self: *Lowering, receiver: *const Node, method: []const u8, source: []const u8, visited: *std.ArrayList(*const ast.ConstDecl)) ?resolver_mod.RawAuthor {
+    const head = nameAuthorVisiting(self, receiver, source, visited) orelse return null;
+    const terminal = followAliasChainVisiting(self, head, visited) orelse return null;
+    const sd = structDeclOfRaw(terminal.raw) orelse return null;
+    if (sd.type_params.len > 0) return null;
+    const fd = Lowering.structMethodFn(sd, method) orelse return null;
+    return .{
+        .id = self.program_index.internRef(.{ .fn_decl = fd }, self.environmentForSource(terminal.source)),
+        .raw = .{ .fn_decl = fd },
+        .source = terminal.source,
     };
 }
 
@@ -1024,6 +1063,43 @@ pub fn registerStructDecl(self: *Lowering, sd: *const ast.StructDecl, source_fil
             self.struct_const_map.put(qualified, info_entry) catch {};
         }
     }
+}
+
+/// A struct body declares fields, methods and value constants; a constant
+/// whose value is a type is refused at its name.
+pub fn refuseTypeMembers(self: *Lowering, sd: *const ast.StructDecl) void {
+    const d = self.diagnostics orelse return;
+    for (sd.constants) |node| {
+        const cd = &node.data.const_decl;
+        if (!denotesType(self, cd.value, sd.type_params)) continue;
+        d.addFmt(.err, cd.name_span, "'{s}' is a type; a struct body declares fields, methods and value constants", .{cd.name});
+    }
+}
+
+fn denotesType(self: *Lowering, value: *const Node, type_params: []const ast.StructTypeParam) bool {
+    switch (value.data) {
+        .struct_decl,
+        .enum_decl,
+        .union_decl,
+        .error_set_decl,
+        .tuple_type_expr,
+        .array_type_expr,
+        .slice_type_expr,
+        .optional_type_expr,
+        .pointer_type_expr,
+        .many_pointer_type_expr,
+        .function_type_expr,
+        .closure_type_expr,
+        .parameterized_type_expr,
+        => return true,
+        .identifier => |id| for (type_params) |tp| {
+            if (std.mem.eql(u8, tp.name, id.name)) return self.genericResolver().bindsTypeArgument(tp, self.current_source_file);
+        },
+        // `P :: *T` parses as address_of; a `::` constant has no comptime address.
+        .unary_op => |u| if (u.op == .address_of) return denotesType(self, u.operand, type_params),
+        else => {},
+    }
+    return self.inferExprType(value) == .type_value;
 }
 
 /// Register a top-level ENUM decl under a per-decl nominal identity — the

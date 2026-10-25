@@ -3,11 +3,20 @@
 @import "modules/std/list.sx";          // List
 @import "modules/std/mem.sx";
 @import "modules/std/http.sx";
-private clib    :: @import "modules/std/c.sx";
+@import "modules/std/c.sx";
 @import "modules/std/socket.sx";
 @import "modules/std/posix.sx";
 @import "modules/std/fs.sx";
 @import "vendors/mbedtls/mbedtls.sx";
+
+// Why a TlsServer or TlsClientConfig did not set up.
+TlsErr :: error {
+    Read;     // a PEM file could not be read
+    Seed;     // the DRBG did not seed from the platform entropy source
+    Cert;     // the certificate chain or trust anchor did not parse
+    Key;      // the private key did not parse
+    Config;   // mbedTLS refused the config defaults or the own-cert binding
+}
 
 // mbedTLS hands each its pBio ctx = the *TlsSession (set via set_bio); the
 // thunk reads its fd and issues one raw nonblocking read/write, translating
@@ -30,7 +39,7 @@ private tlsBioSend :: (ctx: *void, buf: [*]u8, len: usize) -> i32 abi(.c) {
 private tlsBioRecv :: (ctx: *void, buf: [*]u8, len: usize) -> i32 abi(.c) {
     s : *TlsSession = ctx.(*TlsSession);
     while true {
-        n := socket.read(s.fd, buf, len.(i64));
+        n := c.read(s.fd, buf, len.(i64));
         if n > 0 { return n.(i32); }
         if n == 0 { return 0; }   // orderly EOF — mbedTLS treats as conn closed
         e := socket.errno();
@@ -88,14 +97,15 @@ impl http.TlsConn for TlsSession {
         _ := mbedtls.mbedtls_ssl_close_notify(*self.ssl);
         mbedtls.mbedtls_ssl_free(*self.ssl);
         a := self.a;
-        mem.destroy(a, self);
+        mem.free(a, self);
     }
 }
 
 // Holds the parsed cert chain, private key, RNG, and the SslConfig all
-// sessions share. MUST outlive the Server (Config.tls borrows `@this`).
-// `ok` gates accept: a failed setup never mints a session, so a misconfigured
-// server drops every connection rather than serving it in the clear.
+// sessions share. MUST outlive the Server (Config.tls borrows `@this`). The
+// config points into the value itself, so it is set up in place.
+// `ok` gates accept: a server that is not set up never mints a session, so it
+// drops every connection rather than serving it in the clear.
 // Several threads may accept through one TlsServer once `setup` and every
 // mutator (setAlpn, addSniCert*, requireClientCert*) have returned, when the
 // setup allocator is thread-safe (a GPA): accept and close allocate and free
@@ -142,77 +152,70 @@ TlsServer :: struct {
     ca:    mbedtls.X509Crt;   // client-cert trust anchor (mTLS)
     caSet: bool = false;      // a trust anchor was parsed into `ca`
 
-    // Build the shared server TLS state from a PEM cert chain + private key.
-    // Returns false (and leaves `ok = false`) on ANY mbedTLS setup error — RNG
-    // seed, cert/key parse, config defaults, own-cert bind — so a bad cert/key
-    // is a loud "server won't accept TLS", never a silent plaintext
-    // fallthrough. `a` must outlive the TlsServer (it owns no copy of cert/key
-    // bytes after this returns; the parsed forms live in the mbedTLS contexts).
-    setup :: (self: *TlsServer, certPem: []u8, keyPem: []u8, a: Allocator) -> bool {
-        self.a  = a;
-        self.ok = false;
+    // Build the shared server TLS state from a PEM cert chain + private key,
+    // writing every field. A failed step — RNG seed, cert/key parse, config
+    // defaults, own-cert bind — raises with everything setup built already
+    // freed, so a bad cert/key is a loud "server won't accept TLS", never a
+    // silent plaintext fallthrough. `a` must outlive the TlsServer (it owns no
+    // copy of cert/key bytes after this returns; the parsed forms live in the
+    // mbedTLS contexts).
+    setup :: (self: *TlsServer, certPem: []u8, keyPem: []u8, a: Allocator) -> !TlsErr {
+        self.* = .{ a = a };
         mbedtls.mbedtls_ssl_config_init(*self.conf);
         mbedtls.mbedtls_x509_crt_init(*self.cert);
         mbedtls.mbedtls_pk_init(*self.pkey);
         mbedtls.mbedtls_ctr_drbg_init(*self.drbg);
         mbedtls.mbedtls_entropy_init(*self.entropy);
         mbedtls.mbedtls_x509_crt_init(*self.ca);   // parsed by requireClientCert; freed by deinit either way
+        defer if !self.ok self.deinit();
 
         // Seed the DRBG from the platform entropy source.
         if mbedtls.mbedtls_ctr_drbg_seed(*self.drbg, mbedtls.mbedtls_entropy_func, *self.entropy, null, 0) != 0 {
-            return false;
+            raise .Seed;
         }
 
         // Parse the cert chain (PEM: buflen must include the trailing NUL).
         cbuf, cn := nulDup(a, certPem);
         rc := mbedtls.mbedtls_x509_crt_parse(*self.cert, cbuf, cn);
         a.deallocBytes(cbuf);
-        if rc != 0 {
-            // Partial-parse hygiene, same as requireClientCert: a retried
-            // setup must not append onto leftovers from the failed call.
-            mbedtls.mbedtls_x509_crt_free(*self.cert);
-            mbedtls.mbedtls_x509_crt_init(*self.cert);
-            return false;
-        }
+        if rc != 0 { raise .Cert; }
 
         // Parse the private key (the DRBG seeds any PEM-decryption RNG).
         kbuf, kn := nulDup(a, keyPem);
         rk := mbedtls.mbedtls_pk_parse_key(*self.pkey, kbuf, kn, null, 0, mbedtls.mbedtls_ctr_drbg_random, *self.drbg);
         a.deallocBytes(kbuf);
-        if rk != 0 { return false; }
+        if rk != 0 { raise .Key; }
 
         // Server-side stream config; wire the RNG + own cert/key.
         if mbedtls.mbedtls_ssl_config_defaults(*self.conf, mbedtls.MBEDTLS_SSL_IS_SERVER, mbedtls.MBEDTLS_SSL_TRANSPORT_STREAM, mbedtls.MBEDTLS_SSL_PRESET_DEFAULT) != 0 {
-            return false;
+            raise .Config;
         }
         mbedtls.mbedtls_ssl_conf_rng(*self.conf, mbedtls.mbedtls_ctr_drbg_random, *self.drbg);
         if mbedtls.mbedtls_ssl_conf_own_cert(*self.conf, *self.cert, *self.pkey) != 0 {
-            return false;
+            raise .Config;
         }
 
         self.ok = true;
-        return true;
     }
 
     // Convenience: load the PEM cert chain + private key from FILE PATHS, then
     // `setup`. Reads each file (via `context.allocator`), hands the bytes to
     // `setup` (which copies them into the mbedTLS contexts), then frees the
-    // read buffers — so nothing is retained beyond the parsed forms. Returns
-    // false if EITHER file can't be read or `setup` fails (loud: leaves
-    // `ok = false`, so the server accepts no TLS). `a` is the allocator the
-    // parsed state + every minted session uses; it must outlive the TlsServer.
-    setupFiles :: (self: *TlsServer, certPath: string, keyPath: string, a: Allocator) -> bool {
-        ok := false;
+    // read buffers — so nothing is retained beyond the parsed forms. Raises
+    // Read if EITHER file can't be read, else whatever `setup` raises. `a` is
+    // the allocator the parsed state + every minted session uses; it must
+    // outlive the TlsServer.
+    setupFiles :: (self: *TlsServer, certPath: string, keyPath: string, a: Allocator) -> !TlsErr {
         if cert := fs.readFile(certPath) {
+            defer context.allocator.deallocBytes(cert.ptr);
             if key := fs.readFile(keyPath) {
+                defer context.allocator.deallocBytes(key.ptr);
                 cb : []u8 = .{ ptr = cert.ptr, len = cert.len };
                 kb : []u8 = .{ ptr = key.ptr,  len = key.len };
-                ok = self.setup(cb, kb, a);
-                context.allocator.deallocBytes(key.ptr);
+                return self.setup(cb, kb, a);
             }
-            context.allocator.deallocBytes(cert.ptr);
         }
-        return ok;
+        raise .Read;
     }
 
     // (Minimum TLS version: the config default floors at TLS 1.2 and prefers
@@ -284,7 +287,7 @@ TlsServer :: struct {
         if !ok {
             mbedtls.mbedtls_x509_crt_free(*e.cert);
             mbedtls.mbedtls_pk_free(*e.pkey);
-            mem.destroy(self.a, e);
+            mem.free(self.a, e);
             return false;
         }
 
@@ -388,7 +391,7 @@ TlsServer :: struct {
             mbedtls.mbedtls_x509_crt_free(*e.cert);
             mbedtls.mbedtls_pk_free(*e.pkey);
             self.a.deallocBytes(e.name);
-            mem.destroy(self.a, e);
+            mem.free(self.a, e);
             i += 1;
         }
         self.sni.deinit(self.a);
@@ -449,7 +452,7 @@ private tlsSniSelect :: (ctx: *void, ssl: *mbedtls.SslContext, name: [*]u8, name
 private nulDup :: (a: Allocator, src: []u8) -> ([*]u8, usize) {
     n := src.len;
     p : [*]u8 = mem.alloc(a, u8, n + 1).ptr;
-    if n > 0 { clib.c.memcpy(p, src.ptr, n); }
+    if n > 0 { c.memcpy(p, src.ptr, n); }
     p[n] = 0;
     return p, (n + 1).(usize);
 }
@@ -463,7 +466,7 @@ impl http.TlsAcceptor for TlsServer {
         mbedtls.mbedtls_ssl_init(*s.ssl);
         if mbedtls.mbedtls_ssl_setup(*s.ssl, *self.conf) != 0 {
             mbedtls.mbedtls_ssl_free(*s.ssl);
-            mem.destroy(self.a, s);
+            mem.free(self.a, s);
             return null;
         }
         s.fd = fd;
@@ -473,18 +476,24 @@ impl http.TlsAcceptor for TlsServer {
     }
 }
 
+// What a TlsClientConfig checks a server certificate against.
+TlsTrust :: enum {
+    // REQUIRED verification against this PEM trust anchor + the connect-time
+    // hostname (a self-signed server cert can BE the anchor — mbedTLS trusts
+    // an exact match in the CA list).
+    ca: []u8;
+    // VERIFY_NONE: accepts ANY certificate. The name is the warning; for
+    // tests and localhost tooling only.
+    insecure;
+}
+
 // The shared client TLS state: trust anchor + RNG + SslConfig. MUST outlive
-// every connection it minted (ClientOpts.tls borrows `@this`). Several
-// threads may connect through one config once its setup has returned, when
-// the setup allocator is thread-safe (a GPA): connect and close allocate and
-// free each session through it. Each connection is used by one thread at a
-// time. Two setups, both loud:
-//   setup(caPem)  — REQUIRED verification against the explicit trust
-//                    anchor + the connect-time hostname (a self-signed
-//                    server cert can BE the anchor — mbedTLS trusts an
-//                    exact match in the CA list).
-//   insecure()     — VERIFY_NONE: accepts ANY certificate. The name is the
-//                    warning; for tests and localhost tooling only.
+// every connection it minted (ClientOpts.tls borrows `@this`). The config
+// points into the value itself, so it is set up in place.
+// Several threads may connect through one config once its setup has returned,
+// when the setup allocator is thread-safe (a GPA): connect and close allocate
+// and free each session through it. Each connection is used by one thread at
+// a time.
 TlsClientConfig :: struct {
     conf:    mbedtls.SslConfig;
     ca:      mbedtls.X509Crt;
@@ -493,57 +502,47 @@ TlsClientConfig :: struct {
     a:       Allocator;
     ok:      bool = false;
 
-    // Shared init tail: config defaults (CLIENT) + RNG. Returns false on
-    // any mbedTLS error, leaving ok = false (connect mints nothing).
-    setupBase :: (self: *TlsClientConfig, a: Allocator) -> bool {
-        self.a  = a;
-        self.ok = false;
+    // Writes every field: config defaults (CLIENT) + RNG + `trust`. A
+    // failure raises with everything it built freed.
+    setup :: (self: *TlsClientConfig, trust: TlsTrust, a: Allocator = context.allocator) -> !TlsErr {
+        self.* = .{ a = a };
         mbedtls.mbedtls_ssl_config_init(*self.conf);
         mbedtls.mbedtls_x509_crt_init(*self.ca);
         mbedtls.mbedtls_ctr_drbg_init(*self.drbg);
         mbedtls.mbedtls_entropy_init(*self.entropy);
         if mbedtls.mbedtls_ctr_drbg_seed(*self.drbg, mbedtls.mbedtls_entropy_func, *self.entropy, null, 0) != 0 {
-            return false;
+            self.deinit();
+            raise .Seed;
         }
         if mbedtls.mbedtls_ssl_config_defaults(*self.conf, mbedtls.MBEDTLS_SSL_IS_CLIENT, mbedtls.MBEDTLS_SSL_TRANSPORT_STREAM, mbedtls.MBEDTLS_SSL_PRESET_DEFAULT) != 0 {
-            return false;
+            self.deinit();
+            raise .Config;
         }
         mbedtls.mbedtls_ssl_conf_rng(*self.conf, mbedtls.mbedtls_ctr_drbg_random, *self.drbg);
-        return true;
-    }
-
-    setup :: (self: *TlsClientConfig, caPem: []u8, a: Allocator) -> bool {
-        if !self.setupBase(a) { return false; }
-        buf, n := nulDup(a, caPem);
-        rc := mbedtls.mbedtls_x509_crt_parse(*self.ca, buf, n);
-        a.deallocBytes(buf);
-        if rc != 0 {
-            // partial-parse hygiene (same as the server's trust paths)
-            mbedtls.mbedtls_x509_crt_free(*self.ca);
-            mbedtls.mbedtls_x509_crt_init(*self.ca);
-            return false;
+        match trust {
+            case .ca: |caPem| {
+                buf, n := nulDup(a, caPem);
+                rc := mbedtls.mbedtls_x509_crt_parse(*self.ca, buf, n);
+                a.deallocBytes(buf);
+                if rc != 0 {
+                    self.deinit();
+                    raise .Cert;
+                }
+                mbedtls.mbedtls_ssl_conf_ca_chain(*self.conf, *self.ca, null);
+                mbedtls.mbedtls_ssl_conf_authmode(*self.conf, mbedtls.MBEDTLS_SSL_VERIFY_REQUIRED);
+            }
+            case .insecure: mbedtls.mbedtls_ssl_conf_authmode(*self.conf, mbedtls.MBEDTLS_SSL_VERIFY_NONE);
         }
-        mbedtls.mbedtls_ssl_conf_ca_chain(*self.conf, *self.ca, null);
-        mbedtls.mbedtls_ssl_conf_authmode(*self.conf, mbedtls.MBEDTLS_SSL_VERIFY_REQUIRED);
         self.ok = true;
-        return true;
     }
 
-    setupFiles :: (self: *TlsClientConfig, caPath: string, a: Allocator) -> bool {
-        ok := false;
+    setupFiles :: (self: *TlsClientConfig, caPath: string, a: Allocator) -> !TlsErr {
         if data := fs.readFile(caPath) {
+            defer context.allocator.deallocBytes(data.ptr);
             b : []u8 = .{ ptr = data.ptr, len = data.len };
-            ok = self.setup(b, a);
-            context.allocator.deallocBytes(data.ptr);
+            return self.setup(.ca{b}, a);
         }
-        return ok;
-    }
-
-    insecure :: (self: *TlsClientConfig, a: Allocator = context.allocator) -> bool {
-        if !self.setupBase(a) { return false; }
-        mbedtls.mbedtls_ssl_conf_authmode(*self.conf, mbedtls.MBEDTLS_SSL_VERIFY_NONE);
-        self.ok = true;
-        return true;
+        raise .Read;
     }
 
     deinit :: (self: *TlsClientConfig) {
@@ -576,12 +575,12 @@ impl http.TlsDialer for TlsClientConfig {
         mbedtls.mbedtls_ssl_init(*s.ssl);
         if mbedtls.mbedtls_ssl_setup(*s.ssl, *self.conf) != 0 {
             mbedtls.mbedtls_ssl_free(*s.ssl);
-            mem.destroy(self.a, s);
+            mem.free(self.a, s);
             return null;
         }
         if mbedtls.mbedtls_ssl_set_hostname(*s.ssl, *hb[0]) != 0 {
             mbedtls.mbedtls_ssl_free(*s.ssl);
-            mem.destroy(self.a, s);
+            mem.free(self.a, s);
             return null;
         }
         s.fd = fd;
@@ -593,7 +592,7 @@ impl http.TlsDialer for TlsClientConfig {
         // the dial (timeout, refusal, verification).
         if mbedtls.mbedtls_ssl_handshake(*s.ssl) != 0 {
             mbedtls.mbedtls_ssl_free(*s.ssl);
-            mem.destroy(self.a, s);
+            mem.free(self.a, s);
             return null;
         }
         return s;

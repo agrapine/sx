@@ -1,7 +1,7 @@
 // An allocation failure in std.http's content-encoding paths unwinds with
 // nothing leaked: each allocation of the gzip and deflate encoded producers and
-// of the out channel, and the first of response serialization and of the
-// client decoder.
+// of the out channel, the first of response serialization, and the client's
+// response storage and the first allocation of its decoder.
 @import "modules/std.sx";
 @import "modules/std/http.sx";
 wire :: @import "modules/std/http/wire.sx";
@@ -43,7 +43,7 @@ encodedCase :: (encoding: wire.Encoding, failAt: i64) -> (bool, i64) {
     if state != null { wire.destroyEncodedProducer(state, failing); }
     expected := if failAt == 0 then success and failing.failures == 0
                 else !success and failing.failures == 1;
-    return expected and failing.live == 0 and gpa.allocCount == 0, failing.sequence;
+    return expected and failing.live == 0 and gpa.allocCount.load(.relaxed) == 0, failing.sequence;
 }
 
 encodedSweep :: (encoding: wire.Encoding) -> bool {
@@ -66,7 +66,7 @@ outChanCase :: (lp: event.Loop, failAt: i64) -> (bool, i64) {
     if channel != null { channel.release(); }
     expected := if failAt == 0 then success and failing.failures == 0
                 else !success and failing.failures == 1;
-    return expected and failing.live == 0 and gpa.allocCount == 0, failing.sequence;
+    return expected and failing.live == 0 and gpa.allocCount.load(.relaxed) == 0, failing.sequence;
 }
 
 outChanSweep :: () -> bool {
@@ -95,36 +95,36 @@ serializationCase :: (chunked: bool, fail: bool) -> bool {
     success := output.buf != null;
     if output.buf != null { failing.deallocBytes(output.buf); }
     expected := if fail then !success and failing.failures == 1 else success;
-    expected and failing.live == 0 and gpa.allocCount == 0
+    expected and failing.live == 0 and gpa.allocCount.load(.relaxed) == 0
 }
 
 writeAll :: (fd: i32, data: string) -> bool {
     at : i64 = 0;
     while at < data.len {
-        n := socket.write(fd, *data.ptr[at], (data.len - at));
+        n := c.write(fd, *data.ptr[at], (data.len - at));
         if n <= 0 { return false; }
         at += n;
     }
     true
 }
 
-clientDecoderAllocation :: (packed: string) -> bool {
+clientDecoderAllocation :: (packed: string, failAt: i64) -> bool {
     gpa := GPA.init();
-    failing : FailingAllocator = .{ parent = gpa, failAt = 1 };
+    failing : FailingAllocator = .{ parent = gpa, failAt = failAt };
     pair : [2]i32 = ---;
     if socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]) != 0 { return false; }
     head := "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n";
     sent := writeAll(pair[1], head) and writeAll(pair[1], packed);
-    socket.close(pair[1]);
-    storage : [4096]u8 = ---;
+    c.close(pair[1]);
     failure := false;
     push .{ allocator = failing } {
-        _, e := http.Client.recv(pair[0], *storage[0], storage.len);
+        response, e := http.Client.recv(pair[0]);
+        if !e { response.deinit(); }
         failure = e == .Allocation;
     }
-    socket.close(pair[0]);
+    c.close(pair[0]);
     sent and failure and failing.failures == 1 and failing.live == 0
-        and gpa.allocCount == 0
+        and gpa.allocCount.load(.relaxed) == 0
 }
 
 main :: () -> i32 {
@@ -136,10 +136,11 @@ main :: () -> i32 {
         and serializationCase(false, true)
         and serializationCase(true, false)
         and serializationCase(true, true)
-        and clientDecoderAllocation(packed);
+        and clientDecoderAllocation(packed, 1)
+        and clientDecoderAllocation(packed, 2);
     gpa.deallocBytes(packed.ptr);
-    if !ok or gpa.allocCount != 0 {
-        print("http content-encoding allocation sweep failed; leaks={}\n", gpa.allocCount);
+    if !ok or gpa.allocCount.load(.relaxed) != 0 {
+        print("http content-encoding allocation sweep failed; leaks={}\n", gpa.allocCount.load(.relaxed));
         return 1;
     }
     print("http content-encoding allocation failures cleanly unwind\n");

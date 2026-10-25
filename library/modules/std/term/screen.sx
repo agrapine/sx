@@ -1,0 +1,386 @@
+// A terminal's screen of rows by columns: the cells the bytes a program
+// writes to its terminal fill, read back as text, and the hyperlink targets
+// its OSC 8 sequences name.
+@import "modules/std/core.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/list.sx";
+@import "modules/std/encoding.sx";
+@import "modules/std/writer.sx";
+@import "modules/std/term/width.sx";
+
+private Cell :: enum {
+    char: u32;
+    // The right half of the wide character in the cell before.
+    half;
+}
+
+private BLANK :: Cell.char{ ' ' };
+
+// Where feed is in an escape sequence.
+private State :: enum {
+    ground;
+    escape;
+    csi;
+    osc;
+    // A DCS, APC, PM or SOS string.
+    ignoredString;
+}
+
+private Caret :: struct {
+    row: i64;
+    col: i64;
+    wrapPending: bool;
+}
+
+private isBlank :: (cell: Cell) -> bool {
+    match cell {
+        case .char: |cp| cp == ' ';
+        case .half: false;
+    }
+}
+
+Screen :: struct {
+    private rows: i64;
+    private cols: i64;
+    // Row after row, cols cells each.
+    private cells: []Cell;
+    private caretRow: i64 = 0;
+    private caretCol: i64 = 0;
+    // The caret is at the last column, and the next printable code point
+    // wraps to the start of the next row first.
+    private wrapPending: bool = false;
+    // The scroll region's first and last rows.
+    private top: i64 = 0;
+    private bottom: i64;
+    // A UTF-8 sequence's bytes fed so far: its lead and continuation bytes.
+    private utf8: List(u8);
+    private state: State = .ground;
+    // The escape sequence's bytes fed so far: an ESC's intermediates, a
+    // CSI's parameters and intermediates, or an OSC's payload.
+    private seq: List(u8);
+    private saved: ?Caret = null;
+    private targets: List(string);
+    private alloc: Allocator;
+
+    // rows >= 1 and cols >= 2.
+    init :: (rows: i64, cols: i64) -> Screen {
+        s := Screen{
+            rows = rows,
+            cols = cols,
+            cells = mem.alloc(context.allocator, Cell, rows * cols),
+            bottom = rows - 1,
+            utf8 = .{},
+            seq = .{},
+            targets = .{},
+            alloc = context.allocator,
+        };
+        for *cell in s.cells { cell.* = BLANK; }
+        s
+    }
+
+    deinit :: (self: *Screen) {
+        mem.free(self.alloc, self.cells);
+        self.utf8.deinit(self.alloc);
+        self.seq.deinit(self.alloc);
+        for t in self.targets.items { mem.free(self.alloc, t); }
+        self.targets.deinit(self.alloc);
+    }
+
+    feed :: (self: *Screen, bytes: []u8) {
+        for b in bytes {
+            if b == 0x1b {
+                self.flushUtf8();
+                if self.state == .osc { self.osc(); }
+                self.state = .escape;
+                self.seq.items.len = 0;
+                continue;
+            }
+            match self.state {
+                case .ground: self.ground(b);
+                case .escape: self.escape(b);
+                case .csi: self.csi(b);
+                case .osc: {
+                    if b == 0x07 {
+                        self.state = .ground;
+                        self.osc();
+                    } else if b >= 0x20 {
+                        self.seq.append(b, self.alloc);
+                    }
+                }
+                case .ignoredString: { if b == 0x07 { self.state = .ground; } }
+            }
+        }
+    }
+
+    // The text of row r, 0 <= r < rows, from context.allocator: a code point
+    // per cell, without the trailing blanks.
+    row :: (self: *Screen, r: i64) -> string {
+        sb := StringBuilder.init();
+        self.writeRow(*sb, r);
+        sb.finish()
+    }
+
+    // Every row's text joined by "\n", without the blank rows at the bottom,
+    // from context.allocator.
+    text :: (self: *Screen) -> string {
+        last := self.rows - 1;
+        while last >= 0 and self.blankRow(last) { last -= 1; }
+        sb := StringBuilder.init();
+        r := 0;
+        while r <= last {
+            if r > 0 { sb.write("\n"); }
+            self.writeRow(*sb, r);
+            r += 1;
+        }
+        sb.finish()
+    }
+
+    // The distinct non-empty OSC 8 hyperlink targets, in the order first
+    // seen. The view lasts until the next feed or deinit.
+    links :: (self: *Screen) -> []string {
+        self.targets.items
+    }
+}
+
+private writeRow :: ufcs (s: *Screen, sb: *StringBuilder, r: i64) {
+    end := s.cols;
+    while end > 0 and isBlank(s.cells[r * s.cols + end - 1]) { end -= 1; }
+    buf : [4]u8 = ---;
+    for cell in s.cells[r * s.cols .. r * s.cols + end] {
+        match cell {
+            case .char: |cp| { if seq := encoding.encodeUtf8(cp, buf[0 ..]) { sb.write(seq); } }
+            case .half: {}
+        }
+    }
+}
+
+private blankRow :: ufcs (s: *Screen, r: i64) -> bool {
+    for cell in s.cells[r * s.cols .. (r + 1) * s.cols] {
+        if !isBlank(cell) { return false; }
+    }
+    true
+}
+
+// Writes the pending UTF-8 bytes as term.firstChar reads them.
+private flushUtf8 :: ufcs (s: *Screen) {
+    p := s.utf8.items;
+    i := 0;
+    while i < p.len {
+        ch := firstChar(p[i ..]);
+        s.put(ch.cp);
+        i += ch.len;
+    }
+    s.utf8.items.len = 0;
+}
+
+private ground :: ufcs (s: *Screen, b: u8) {
+    if s.utf8.items.len > 0 and (b & 0xc0) == 0x80 {
+        s.utf8.append(b, s.alloc);
+        if encoding.utf8SeqLen(s.utf8.items[0]) == s.utf8.items.len { s.flushUtf8(); }
+        return;
+    }
+    s.flushUtf8();
+    if b < 0x80 {
+        s.ascii(b);
+    } else if encoding.utf8SeqLen(b) != null {
+        s.utf8.append(b, s.alloc);
+    } else {
+        s.put(0xfffd);
+    }
+}
+
+private escape :: ufcs (s: *Screen, b: u8) {
+    if b < 0x20 { s.ascii(b); return; }
+    if b < 0x30 { s.seq.append(b, s.alloc); return; }
+    if b >= 0x7f { return; }
+    s.state = .ground;
+    if s.seq.items.len > 0 { return; }
+    match b {
+        case '[': s.state = .csi;
+        case ']': s.state = .osc;
+        case 'P': s.state = .ignoredString;
+        case 'X': s.state = .ignoredString;
+        case '^': s.state = .ignoredString;
+        case '_': s.state = .ignoredString;
+        case '7': s.saved = Caret{ row = s.caretRow, col = s.caretCol, wrapPending = s.wrapPending };
+        case '8': {
+            caret := s.saved ?? Caret{ row = 0, col = 0, wrapPending = false };
+            s.caretRow = caret.row;
+            s.caretCol = caret.col;
+            s.wrapPending = caret.wrapPending;
+        }
+        else: {}
+    }
+}
+
+private csi :: ufcs (s: *Screen, b: u8) {
+    if b < 0x20 { s.ascii(b); return; }
+    if b < 0x40 { s.seq.append(b, s.alloc); return; }
+    if b >= 0x7f { return; }
+    s.state = .ground;
+    // Private markers, intermediates and subparameters leave the sequence
+    // with no effect.
+    for p in s.seq.items {
+        if p != ';' and !('0' <= p <= '9') { return; }
+    }
+    n := s.param(0, 1);
+    match b {
+        case 'A': {
+            stop := if s.caretRow >= s.top then s.top else 0;
+            s.moveTo(if s.caretRow - n < stop then stop else s.caretRow - n, s.caretCol);
+        }
+        case 'B': {
+            stop := if s.caretRow <= s.bottom then s.bottom else s.rows - 1;
+            s.moveTo(if s.caretRow + n > stop then stop else s.caretRow + n, s.caretCol);
+        }
+        case 'C': s.moveTo(s.caretRow, s.caretCol + n);
+        case 'D': s.moveTo(s.caretRow, s.caretCol - n);
+        case 'G': s.moveTo(s.caretRow, n - 1);
+        case 'd': s.moveTo(n - 1, s.caretCol);
+        case 'H': s.moveTo(n - 1, s.param(1, 1) - 1);
+        case 'f': s.moveTo(n - 1, s.param(1, 1) - 1);
+        case 'K': s.eraseInRow(s.param(0, 0));
+        case 'J': {
+            mode := s.param(0, 0);
+            if mode == 0 {
+                s.eraseInRow(0);
+                for r in s.caretRow + 1 .. s.rows { s.erase(r, 0, s.cols); }
+            } else if mode == 1 {
+                s.eraseInRow(1);
+                for r in 0 .. s.caretRow { s.erase(r, 0, s.cols); }
+            } else if mode == 2 {
+                for r in 0 .. s.rows { s.erase(r, 0, s.cols); }
+            }
+        }
+        case 'r': {
+            last := s.param(1, s.rows);
+            if last > s.rows { last = s.rows; }
+            if n >= last { return; }
+            s.top = n - 1;
+            s.bottom = last - 1;
+            s.moveTo(0, 0);
+        }
+        else: {}
+    }
+}
+
+// The CSI's parameter i, or dflt when it is missing or 0. Digits past
+// 2^31, beyond any screen, are dropped so the count cannot overflow.
+private param :: ufcs (s: *Screen, i: i64, dflt: i64) -> i64 {
+    at := 0;
+    n := 0;
+    for p in s.seq.items {
+        if p == ';' {
+            at += 1;
+        } else if at == i and n < 0x80000000 {
+            n = n * 10 + (p - '0').(i64);
+        }
+    }
+    if n == 0 then dflt else n
+}
+
+// Puts the caret at row r and column col, each clamped to the screen.
+private moveTo :: ufcs (s: *Screen, r: i64, col: i64) {
+    s.caretRow = if r < 0 then 0 else if r >= s.rows then s.rows - 1 else r;
+    s.caretCol = if col < 0 then 0 else if col >= s.cols then s.cols - 1 else col;
+    s.wrapPending = false;
+}
+
+// Erases the caret's row from the caret to its end (mode 0), from its start
+// through the caret (1), or whole (2).
+private eraseInRow :: ufcs (s: *Screen, mode: i64) {
+    if mode == 0 {
+        s.erase(s.caretRow, s.caretCol, s.cols);
+    } else if mode == 1 {
+        s.erase(s.caretRow, 0, s.caretCol + 1);
+    } else if mode == 2 {
+        s.erase(s.caretRow, 0, s.cols);
+    }
+}
+
+// Blanks columns from ..< to of row r.
+private erase :: ufcs (s: *Screen, r: i64, from: i64, to: i64) {
+    s.splitWide(r, from, to);
+    for *cell in s.cells[r * s.cols + from .. r * s.cols + to] { cell.* = BLANK; }
+}
+
+// Adds the target of the OSC 8 hyperlink in s.seq to the links when it is new.
+private osc :: ufcs (s: *Screen) {
+    p := s.seq.items;
+    if p.len < 2 or p[0] != '8' or p[1] != ';' { return; }
+    i := 2;
+    while i < p.len and p[i] != ';' { i += 1; }
+    if i + 1 >= p.len { return; }
+    uri := p[i + 1 ..];
+    for t in s.targets.items {
+        if t == uri { return; }
+    }
+    s.targets.append(mem.clone(s.alloc, uri), s.alloc);
+}
+
+private ascii :: ufcs (s: *Screen, b: u8) {
+    if 0x20 <= b < 0x7f {
+        s.put(b);
+    } else if b == '\r' {
+        s.caretCol = 0;
+        s.wrapPending = false;
+    } else if b == '\n' or b == 0x0b or b == 0x0c {
+        s.lineFeed();
+    } else if b == 0x08 {
+        if s.caretCol > 0 { s.caretCol -= 1; }
+        s.wrapPending = false;
+    } else if b == '\t' {
+        s.caretCol = (s.caretCol / 8 + 1) * 8;
+        if s.caretCol >= s.cols { s.caretCol = s.cols - 1; }
+        s.wrapPending = false;
+    }
+}
+
+// Moves the caret down a row, scrolling the region at its bottom margin.
+private lineFeed :: ufcs (s: *Screen) {
+    s.wrapPending = false;
+    if s.caretRow == s.bottom {
+        s.scrollUp();
+    } else if s.caretRow < s.rows - 1 {
+        s.caretRow += 1;
+    }
+}
+
+// Moves the region's rows up one: its top row is gone, and a blank row
+// enters at its bottom.
+private scrollUp :: ufcs (s: *Screen) {
+    cols := s.cols;
+    for *cell, i in s.cells[s.top * cols .. s.bottom * cols], 0.. {
+        cell.* = s.cells[(s.top + 1) * cols + i];
+    }
+    for *cell in s.cells[s.bottom * cols .. (s.bottom + 1) * cols] { cell.* = BLANK; }
+}
+
+// Writes code point cp at the caret and moves the caret past it.
+private put :: ufcs (s: *Screen, cp: i64) {
+    w := charWidth(cp);
+    if w == 0 { return; }
+    if s.wrapPending or s.caretCol + w > s.cols {
+        s.caretCol = 0;
+        s.lineFeed();
+    }
+    r := s.caretRow;
+    col := s.caretCol;
+    s.splitWide(r, col, col + w);
+    s.cells[r * s.cols + col] = Cell.char{ cp.(u32) };
+    if w == 2 { s.cells[r * s.cols + col + 1] = .half; }
+    if col + w == s.cols {
+        s.caretCol = s.cols - 1;
+        s.wrapPending = true;
+    } else {
+        s.caretCol = col + w;
+    }
+}
+
+// Blanks the half of a wide character outside columns from ..< to of row
+// r when its other half is inside them.
+private splitWide :: ufcs (s: *Screen, r: i64, from: i64, to: i64) {
+    at := r * s.cols;
+    if s.cells[at + from] == .half { s.cells[at + from - 1] = BLANK; }
+    if to < s.cols and s.cells[at + to] == .half { s.cells[at + to] = BLANK; }
+}

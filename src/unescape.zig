@@ -1,41 +1,112 @@
 const std = @import("std");
 
+/// Errors raised for a malformed escape in a string or char literal.
+pub const EscapeError = error{
+    BadEscape,
+    BadHexEscape,
+    BadUnicodeEscape,
+    CodePointOutOfRange,
+    SurrogateCodePoint,
+};
+
+/// One escape: the byte or Unicode scalar it denotes and the raw bytes it spans.
+const Escape = struct {
+    value: union(enum) { byte: u8, scalar: u21 },
+    consumed: usize,
+};
+
+/// Decode the escape `raw` opens with (`raw[0]` is the backslash); `quote` is
+/// the literal's own quote. `\xNN` takes one or two hex digits and
+/// denotes that byte; `\u{X}` denotes a Unicode scalar.
+fn decodeEscape(raw: []const u8, quote: u8) EscapeError!Escape {
+    if (raw.len < 2) return error.BadEscape;
+    const c = raw[1];
+    const byte: u8 = switch (c) {
+        'n' => '\n',
+        't' => '\t',
+        'r' => '\r',
+        '\\' => '\\',
+        '0' => 0,
+        'x' => {
+            var n: usize = 0;
+            while (n < 2 and 2 + n < raw.len and std.ascii.isHex(raw[2 + n])) n += 1;
+            if (n == 0) return error.BadHexEscape;
+            const v = std.fmt.parseInt(u8, raw[2 .. 2 + n], 16) catch return error.BadHexEscape;
+            return .{ .value = .{ .byte = v }, .consumed = 2 + n };
+        },
+        'u' => {
+            if (raw.len < 4 or raw[2] != '{') return error.BadUnicodeEscape;
+            const end = std.mem.indexOfScalarPos(u8, raw, 3, '}') orelse return error.BadUnicodeEscape;
+            const digits = raw[3..end];
+            if (digits.len == 0 or digits.len > 6) return error.BadUnicodeEscape;
+            const v = std.fmt.parseInt(u21, digits, 16) catch return error.BadUnicodeEscape;
+            if (v > 0x10FFFF) return error.CodePointOutOfRange;
+            if (v >= 0xD800 and v <= 0xDFFF) return error.SurrogateCodePoint;
+            return .{ .value = .{ .scalar = v }, .consumed = end + 1 };
+        },
+        else => if (c == quote) c else return error.BadEscape,
+    };
+    return .{ .value = .{ .byte = byte }, .consumed = 2 };
+}
+
 /// Process escape sequences in a raw string literal.
 pub fn unescapeString(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     var result = try allocator.alloc(u8, raw.len);
     var i: usize = 0;
     var j: usize = 0;
     while (i < raw.len) {
-        if (raw[i] == '\\' and i + 1 < raw.len) {
-            i += 1;
-            result[j] = switch (raw[i]) {
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                '\\' => '\\',
-                '"' => '"',
-                '0' => 0,
-                else => raw[i],
-            };
+        if (raw[i] == '\\') {
+            const e = try decodeEscape(raw[i..], '"');
+            switch (e.value) {
+                .byte => |b| {
+                    result[j] = b;
+                    j += 1;
+                },
+                .scalar => |v| j += std.unicode.utf8Encode(v, result[j..]) catch unreachable,
+            }
+            i += e.consumed;
         } else {
             result[j] = raw[i];
+            j += 1;
+            i += 1;
         }
-        j += 1;
-        i += 1;
     }
     return result[0..j];
 }
 
+/// Check every escape of a raw string literal.
+pub fn checkString(raw: []const u8) EscapeError!void {
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '\\') {
+            i += (try decodeEscape(raw[i..], '"')).consumed;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+pub const Literal = enum { string, char };
+
+/// A short human-readable reason for an `EscapeError` in a `literal`.
+pub fn escapeReason(err: EscapeError, literal: Literal) []const u8 {
+    return switch (err) {
+        error.BadEscape => switch (literal) {
+            .string => "unknown escape sequence in string literal",
+            .char => "unknown escape sequence in char literal",
+        },
+        error.BadHexEscape => "malformed \\xNN escape (expect 1-2 hex digits)",
+        error.BadUnicodeEscape => "malformed \\u{...} escape (expect 1-6 hex digits in braces)",
+        error.CodePointOutOfRange => "unicode code point out of range (max U+10FFFF)",
+        error.SurrogateCodePoint => "unicode surrogate code points (U+D800..U+DFFF) are not allowed",
+    };
+}
+
 /// Errors raised by `decodeCharLiteral` for a malformed `'...'` literal.
-pub const CharLiteralError = error{
+pub const CharLiteralError = EscapeError || error{
     Empty,
     TooManyCharacters,
     UnterminatedEscape,
-    BadEscape,
-    BadHexEscape,
-    BadUnicodeEscape,
-    CodePointOutOfRange,
-    SurrogateCodePoint,
 };
 
 /// Decode the INNER body of a `'...'` char literal (the text between the
@@ -52,60 +123,14 @@ pub const CharLiteralError = error{
 pub fn decodeCharLiteral(raw: []const u8) CharLiteralError!i64 {
     if (raw.len == 0) return error.Empty;
 
-    // Escape sequence case.
     if (raw[0] == '\\') {
         if (raw.len < 2) return error.UnterminatedEscape;
-        switch (raw[1]) {
-            'n' => {
-                if (raw.len != 2) return error.TooManyCharacters;
-                return '\n';
-            },
-            't' => {
-                if (raw.len != 2) return error.TooManyCharacters;
-                return '\t';
-            },
-            'r' => {
-                if (raw.len != 2) return error.TooManyCharacters;
-                return '\r';
-            },
-            '\\' => {
-                if (raw.len != 2) return error.TooManyCharacters;
-                return '\\';
-            },
-            '\'' => {
-                if (raw.len != 2) return error.TooManyCharacters;
-                return '\'';
-            },
-            '0' => {
-                if (raw.len != 2) return error.TooManyCharacters;
-                return 0;
-            },
-            'x' => {
-                // \xNN — exactly 1..2 hex digits, no trailing characters.
-                if (raw.len < 3 or raw.len > 4) return error.BadHexEscape;
-                const digits = raw[2..raw.len];
-                const v = std.fmt.parseInt(u32, digits, 16) catch return error.BadHexEscape;
-                // \xNN is a raw byte value; it must fit in u8.
-                if (v > 0xFF) return error.BadHexEscape;
-                return @intCast(v);
-            },
-            'u' => {
-                // \u{XXXX} — 1..6 hex digits in braces.
-                if (raw.len < 4 or raw[2] != '{') return error.BadUnicodeEscape;
-                // Find the closing brace.
-                var end: usize = 3;
-                while (end < raw.len and raw[end] != '}') end += 1;
-                if (end >= raw.len) return error.BadUnicodeEscape;
-                if (end != raw.len - 1) return error.TooManyCharacters; // chars after '}'
-                const digits = raw[3..end];
-                if (digits.len == 0 or digits.len > 6) return error.BadUnicodeEscape;
-                const v = std.fmt.parseInt(u32, digits, 16) catch return error.BadUnicodeEscape;
-                if (v > 0x10FFFF) return error.CodePointOutOfRange;
-                if (v >= 0xD800 and v <= 0xDFFF) return error.SurrogateCodePoint;
-                return @intCast(v);
-            },
-            else => return error.BadEscape,
-        }
+        const e = try decodeEscape(raw, '\'');
+        if (e.consumed != raw.len) return error.TooManyCharacters;
+        return switch (e.value) {
+            .byte => |b| b,
+            .scalar => |v| v,
+        };
     }
 
     // Raw byte(s) case: the body is a literal source character (no escape).
@@ -130,10 +155,6 @@ pub fn charLiteralReason(err: CharLiteralError) []const u8 {
         error.Empty => "empty char literal",
         error.TooManyCharacters => "too many characters in char literal",
         error.UnterminatedEscape => "unterminated escape in char literal",
-        error.BadEscape => "unknown escape sequence in char literal",
-        error.BadHexEscape => "malformed \\xNN escape (expect 1-2 hex digits)",
-        error.BadUnicodeEscape => "malformed \\u{...} escape (expect 1-6 hex digits in braces)",
-        error.CodePointOutOfRange => "unicode code point out of range (max U+10FFFF)",
-        error.SurrogateCodePoint => "unicode surrogate code points (U+D800..U+DFFF) are not allowed",
+        else => |e| escapeReason(@errorCast(e), .char),
     };
 }

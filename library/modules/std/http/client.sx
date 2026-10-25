@@ -5,21 +5,23 @@
 //
 // The blocking surface:
 //   • `recv`/`recvOn` read Content-Length, close-delimited, or chunked
-//     responses. Chunk framing is removed, and gzip/deflate is decoded
-//     incrementally unless ClientOpts.acceptCompression is false. Output is
-//     always bounded by the caller's buffer.
-//   • `send` builds the request through `context.allocator` and does not free
-//     it; drive a long-lived client under an arena (or reset per request).
-//   • `method` and the `path`/`host`/`extraHeaders` of `send`/`sendOn`/
-//     `request` are sent verbatim (no CRLF sanitisation) — pass trusted
-//     values. `fetch` validates its `extraHeaders`.
+//     responses into storage from `context.allocator`, which the
+//     ClientResponse holds until `deinit` returns it. Chunk framing is
+//     removed, and gzip/deflate is decoded incrementally unless
+//     ClientOpts.acceptCompression is false. ClientOpts.maxResponseBytes
+//     bounds the bytes a response buffers.
+//   • `send`/`sendOn` build each request in one allocation from
+//     `context.allocator` and free it before returning.
+//   • A ClientRequest's `method`, `path`, `host` and `extraHeaders` are
+//     sent verbatim (no CRLF sanitisation) — pass trusted values. `fetch`
+//     validates its `extraHeaders`.
 @import "modules/std/http/wire.sx";
 @import "modules/std/core.sx";         // Allocator
 @import "modules/std/fmt.sx";          // concat, intToString
 @import "modules/std/list.sx";         // List
 @import "modules/std/mem.sx";
 @import "modules/std/encoding.sx";     // hexValue
-private clib :: @import "modules/std/c.sx";
+@import "modules/std/c.sx";
 @import "modules/std/posix.sx";
 @import "modules/std/socket.sx";
 
@@ -33,7 +35,7 @@ ClientErr :: error {
                 // or the socket faulted
     Recv;       // read() failed or timed out; the peer closed before a full
                 // response; or chunked framing was malformed
-    TooLarge;   // the response did not fit the caller's buffer
+    TooLarge;   // the response passed the connection's maxResponseBytes
     BadStatus;  // the status line was malformed / no header terminator
     Url;        // fetch: the URL did not parse (scheme/host/port)
     Redirect;   // fetch: the redirect chain exceeded maxRedirects
@@ -42,7 +44,8 @@ ClientErr :: error {
                 // differently depending on a race — the stale-keep-alive
                 // signature (the pool's ONLY safe retry window besides a send
                 // fault: the request provably never executed)
-    Allocation; // content-decoder state could not be allocated
+    Allocation; // response storage or content-decoder state could not be
+                // allocated
     Header;     // fetch: a caller header line is malformed or names a field
                 // fetch writes itself (see `fetch`)
 }
@@ -75,6 +78,11 @@ ClientOpts :: struct {
     // Accept-Encoding suppresses only the automatic field; decoding remains
     // enabled. False does neither and preserves every raw coding field/body.
     acceptCompression: bool = true;
+    // Bound the bytes a response buffers: its head plus its body as it
+    // arrives (chunk framing included until it is removed, decoded bytes for
+    // a content-coded body). Passing it is `ClientErr.TooLarge`. null =
+    // unbounded.
+    maxResponseBytes: ?i64 = null;
 }
 
 // An open client connection: the fd plus the optional TLS session all
@@ -86,35 +94,37 @@ ClientConn :: struct {
     // Set only after sendOn has written a complete request. recvOn uses it
     // to apply HEAD's bodyless response framing before looking at CL/TE.
     requestWasHead: bool = false;
+    maxResponseBytes: ?i64 = null;   // see ClientOpts.maxResponseBytes
 }
 
 // Open a connection to a prebuilt address (any family — unix included).
 // See ClientOpts for the timeout/TLS behavior.
 private openAddr :: (a: *socket.Addr, opts: ClientOpts) -> (ClientConn, !ClientErr) {
-    c : ClientConn = .{};
+    conn : ClientConn = .{};
     fd := socket.socket(socket.addrFamily(a), socket.SOCK_STREAM, 0);
     if fd < 0 { raise .Connect; }
-    if !socket.setNoSigpipe(fd) { socket.close(fd); raise .Connect; }
+    if !socket.setNoSigpipe(fd) { c.close(fd); raise .Connect; }
     if opts.connectTimeoutMs > 0 {
         if !socket.connectTimed(fd, a, opts.connectTimeoutMs) {
-            socket.close(fd);
+            c.close(fd);
             raise .Connect;
         }
     } else {
-        if !socket.connectBlocking(fd, a) { socket.close(fd); raise .Connect; }
+        if !socket.connectBlocking(fd, a) { c.close(fd); raise .Connect; }
     }
     if opts.ioTimeoutMs > 0 {
-        if !socket.setIoTimeout(fd, opts.ioTimeoutMs) { socket.close(fd); raise .Connect; }
+        if !socket.setIoTimeout(fd, opts.ioTimeoutMs) { c.close(fd); raise .Connect; }
     }
-    c.fd = fd;
-    c.acceptCompression = opts.acceptCompression;
+    conn.fd = fd;
+    conn.acceptCompression = opts.acceptCompression;
+    conn.maxResponseBytes = opts.maxResponseBytes;
     if opts.tls != null {
-        if opts.tlsHost.len == 0 { socket.close(fd); raise .Tls; }
+        if opts.tlsHost.len == 0 { c.close(fd); raise .Tls; }
         tc := opts.tls.connect(fd, opts.tlsHost);
-        if tc == null { socket.close(fd); raise .Tls; }
-        c.tls = tc;
+        if tc == null { c.close(fd); raise .Tls; }
+        conn.tls = tc;
     }
-    return c;
+    return conn;
 }
 
 // Resolve `host` (DNS or numeric) and open a connection. The TLS
@@ -128,14 +138,14 @@ private open :: (host: string, port: i64, opts: ClientOpts) -> (ClientConn, !Cli
 }
 
 // Close the connection (TLS close_notify + session teardown first).
-private closeConn :: (c: *ClientConn) {
-    if c.tls != null {
-        c.tls.close();
-        c.tls = null;
+private closeConn :: (conn: *ClientConn) {
+    if conn.tls != null {
+        conn.tls.close();
+        conn.tls = null;
     }
-    if c.fd >= 0 {
-        socket.close(c.fd);
-        c.fd = -1;
+    if conn.fd >= 0 {
+        c.close(conn.fd);
+        conn.fd = -1;
     }
 }
 
@@ -161,15 +171,15 @@ private READ_RESET :i64: -2;
 
 // One read step: > 0 bytes, 0 = orderly end of stream, READ_RESET = the peer
 // reset the conn, -1 = any other fault/timeout.
-private connReadStep :: (c: *ClientConn, buf: [*]u8, cap: i64) -> i64 {
-    if c.tls != null {
-        n, step := c.tls.read(buf, cap);
+private connReadStep :: (conn: *ClientConn, buf: [*]u8, cap: i64) -> i64 {
+    if conn.tls != null {
+        n, step := conn.tls.read(buf, cap);
         if step == TlsStep.Done { return n; }
         if step == TlsStep.Closed { return 0; }
         return -1;   // Want (io timeout on a blocking fd) or Fatal
     }
-    n := socket.read(c.fd, buf, cap);
-    while n < 0 and socket.errno() == posix.EINTR { n = socket.read(c.fd, buf, cap); }
+    n := c.read(conn.fd, buf, cap);
+    while n < 0 and socket.errno() == posix.EINTR { n = c.read(conn.fd, buf, cap); }
     if n < 0 {
         // READ_RESET, not a generic fault: an idle keep-alive conn the peer
         // has closed answers the request we just wrote with an RST, and the
@@ -182,9 +192,20 @@ private connReadStep :: (c: *ClientConn, buf: [*]u8, cap: i64) -> i64 {
     return n;
 }
 
+// One HTTP/1.1 request, as `send`, `sendOn` and `request` write it.
+// `extraHeaders` is preformatted "Name: value\r\n" lines (may be ""); a
+// Content-Length is added automatically for a non-empty `body`.
+ClientRequest :: struct {
+    method: string = "GET";
+    path: string = "/";
+    host: string = "";
+    extraHeaders: string = "";
+    body: string = "";
+}
+
 // A parsed HTTP response. `headersRaw` is the raw block between the status
-// line and the body; `body` is the entity body. All views point INTO the
-// caller's read buffer (valid until that buffer is reused).
+// line and the body; `body` is the entity body. Every view points into
+// `storage`, from `a`, until `deinit` returns it.
 ClientResponse :: struct {
     status: i64 = 0;
     reason: string = "";
@@ -194,6 +215,12 @@ ClientResponse :: struct {
     // Content-Length from headersRaw. null means no transform; a value names
     // the one coding removed. With acceptCompression=false this stays null.
     decodedFrom: ?ContentCoding = null;
+    storage: []u8;
+    a: Allocator;
+
+    deinit :: (self: *ClientResponse) {
+        mem.free(self.a, self.storage);
+    }
 
     // Case-insensitive header lookup (`name` lowercase); "" when absent.
     // Reuses the server-side parser by viewing headersRaw as a request
@@ -214,35 +241,10 @@ private dial :: (ip: u32, port: i64) -> (i32, !ClientErr) {
     return c.fd;
 }
 
-// Send one HTTP/1.1 request on `fd`. `extraHeaders` is preformatted
-// "Name: value\r\n" lines (may be ""); a Content-Length is added automatically
-// for a non-empty `body`. Concats through the current context allocator.
-private send :: (fd: i32, method: string, path: string, host: string, extraHeaders: string, body: string) -> !ClientErr {
-    req := concat(method, " ");
-    req = concat(req, path);
-    req = concat(req, " HTTP/1.1\r\nHost: ");
-    req = concat(req, host);
-    req = concat(req, "\r\n");
-    if body.len > 0 {
-        req = concat(req, "Content-Length: ");
-        req = concat(req, intToString(body.len));
-        req = concat(req, "\r\n");
-    }
-    req = concat(req, extraHeaders);
-    if !hasHeader(extraHeaders, "accept-encoding") and !hasHeader(extraHeaders, "range") {
-        req = concat(req, HDR_ACCEPT_ENCODING);
-    }
-    req = concat(req, "\r\n");
-    if body.len > 0 { req = concat(req, body); }
-
+// Send one HTTP/1.1 request on `fd`.
+private send :: (fd: i32, req: ClientRequest) -> !ClientErr {
     conn : ClientConn = .{ fd = fd };
-    sent : i64 = 0;
-    while sent < req.len {
-        n := connWriteStep(*conn, *req.ptr[sent], (req.len - sent));
-        if n <= 0 { raise .Send; }
-        sent += n;
-    }
-    return;
+    return sendOn(*conn, req);
 }
 
 // Parse the status code out of a status line "HTTP/1.1 200 OK". Returns
@@ -266,57 +268,57 @@ private parseStatusLine :: (line: string) -> (i64, string) {
     return code, reason;
 }
 
-// Read a full response on `fd` into `buf` (caller-owned, `cap` bytes), using
-// the same transfer/content decoding as recvOn. Returns views INTO `buf`.
-private recv :: (fd: i32, buf: [*]u8, cap: i64, requestMethod: string = "GET") -> (ClientResponse, !ClientErr) {
-    conn : ClientConn = .{ fd = fd, requestWasHead = ceAsciiIeq(requestMethod, "head") };
-    recvOn(*conn, buf, cap)
+// Read a full response on `fd`, using the same transfer/content decoding as
+// recvOn.
+private recv :: (fd: i32, requestMethod: string = "GET", maxResponseBytes: ?i64 = null) -> (ClientResponse, !ClientErr) {
+    conn : ClientConn = .{ fd = fd, requestWasHead = ceAsciiIeq(requestMethod, "head"), maxResponseBytes = maxResponseBytes };
+    recvOn(*conn)
 }
 
 // Send one HTTP/1.1 request on an open ClientConn (TLS-aware `send`).
 // The request is built into ONE allocation and freed before returning — no
 // arena required, nothing retained (a concat chain would leak every
 // intermediate into the caller's context). `credentials` false leaves the
-// Authorization and Cookie lines of `extraHeaders` out.
-private sendOn :: (c: *ClientConn, method: string, path: string, host: string, extraHeaders: string, body: string, credentials: bool = true) -> !ClientErr {
+// Authorization and Cookie lines of `req.extraHeaders` out.
+private sendOn :: (c: *ClientConn, req: ClientRequest, credentials: bool = true) -> !ClientErr {
     advertise := c.acceptCompression
-        and !hasHeader(extraHeaders, "accept-encoding")
-        and !hasHeader(extraHeaders, "range");
+        and !hasHeader(req.extraHeaders, "accept-encoding")
+        and !hasHeader(req.extraHeaders, "range");
     // Content-Length digits on the stack.
     clbuf : [20]u8 = ---;
     cln : i64 = 0;
-    if body.len > 0 {
-        v := body.len;
+    if req.body.len > 0 {
+        v := req.body.len;
         tmp : [20]u8 = ---;
         tn : i64 = 0;
         while v > 0 { tmp[tn] = ('0' + v % 10).(u8); v = v / 10; tn += 1; }
         while tn > 0 { tn -= 1; clbuf[cln] = tmp[tn]; cln += 1; }
     }
-    total := method.len + 1 + path.len + 11            // "<m> <p> HTTP/1.1\r\n"
-           + 6 + host.len + 2;                         // "Host: <h>\r\n"
-    if body.len > 0 { total += 16 + cln + 2; }         // "Content-Length: <n>\r\n"
+    total := req.method.len + 1 + req.path.len + 11            // "<m> <p> HTTP/1.1\r\n"
+           + 6 + req.host.len + 2;                             // "Host: <h>\r\n"
+    if req.body.len > 0 { total += 16 + cln + 2; }             // "Content-Length: <n>\r\n"
     if advertise { total += HDR_ACCEPT_ENCODING.len; }
-    total += extraHeaders.len + 2 + body.len;         // "<extra>\r\n<body>"
+    total += req.extraHeaders.len + 2 + req.body.len;          // "<extra>\r\n<body>"
     p : [*]u8 = mem.alloc(context.allocator, u8, total).ptr;
     w : i64 = 0;
-    w = put(p, w, method);
+    w = put(p, w, req.method);
     p[w] = ' '; w += 1;
-    w = put(p, w, path);
+    w = put(p, w, req.path);
     w = put(p, w, " HTTP/1.1\r\n");
     w = put(p, w, "Host: ");
-    w = put(p, w, host);
+    w = put(p, w, req.host);
     w = put(p, w, "\r\n");
-    if body.len > 0 {
+    if req.body.len > 0 {
         w = put(p, w, "Content-Length: ");
         cli : i64 = 0;
         while cli < cln { p[w] = clbuf[cli]; w += 1; cli += 1; }
         w = put(p, w, "\r\n");
     }
-    if credentials { w = put(p, w, extraHeaders); }
-    else { w = putWithoutCredentials(p, w, extraHeaders); }
+    if credentials { w = put(p, w, req.extraHeaders); }
+    else { w = putWithoutCredentials(p, w, req.extraHeaders); }
     if advertise { w = put(p, w, HDR_ACCEPT_ENCODING); }
     w = put(p, w, "\r\n");
-    w = put(p, w, body);
+    w = put(p, w, req.body);
 
     sent : i64 = 0;
     failed := false;
@@ -327,13 +329,13 @@ private sendOn :: (c: *ClientConn, method: string, path: string, host: string, e
     }
     context.allocator.deallocBytes(p);
     if failed { raise .Send; }
-    c.requestWasHead = ceAsciiIeq(method, "head");
+    c.requestWasHead = ceAsciiIeq(req.method, "head");
     return;
 }
 
 // Append `s` into the request build at offset `w`, returning the new offset.
 private put :: (p: [*]u8, w: i64, s: string) -> i64 {
-    if s.len > 0 { clib.c.memcpy(*p[w], s.ptr, s.len); }
+    if s.len > 0 { c.memcpy(*p[w], s.ptr, s.len); }
     return w + s.len;
 }
 
@@ -450,28 +452,16 @@ private parseUrl :: (url: string) -> (Url, bool) {
     return u, true;
 }
 
-// `u` with its host copied into `hb` (256 bytes). A parsed host views text
-// the next hop may free or overwrite: a Location copy, or a `url` viewing the
-// response buffer. false when the host does not fit.
-private ownHost :: (u: Url, hb: [*]u8) -> (Url, bool) {
-    if u.host.len > 255 { return u, false; }
+// `u` with its host and path copied into `text`, one allocation from
+// `context.allocator` that the caller frees.
+private ownUrl :: (u: Url) -> (Url, []u8, !ClientErr) {
+    text := mem.alloc(context.allocator, u8, u.host.len + u.path.len);
+    if text.ptr == null { raise .Allocation; }
+    put(text.ptr, put(text.ptr, 0, u.host), u.path);
     o := u;
-    if u.host.ptr != hb {
-        clib.c.memcpy(hb, u.host.ptr, u.host.len);
-        o.host = string{ ptr = hb, len = u.host.len };
-    }
-    return o, true;
-}
-
-// `s`, or a copy of it when it overlaps the `cap` bytes at `buf`, which each
-// hop's response overwrites. The copy is also returned, for the caller to free.
-private ownOutside :: (s: string, buf: [*]u8, cap: i64) -> (string, ?[*]u8) {
-    sa := @reinterpret(isize, s.ptr);
-    ba := @reinterpret(isize, buf);
-    if s.len == 0 or sa >= ba + cap or ba >= sa + s.len { return s, null; }
-    p : [*]u8 = mem.alloc(context.allocator, u8, s.len).ptr;
-    clib.c.memcpy(p, s.ptr, s.len);
-    return string{ ptr = p, len = s.len }, p;
+    o.host = text[0 .. u.host.len];
+    o.path = text[u.host.len ..];
+    return o, text;
 }
 
 // Whether a fetch hop to `u` carries the caller's credential lines: only
@@ -480,10 +470,10 @@ private sameOrigin :: (origin: Url, u: Url) -> bool {
     return origin.https == u.https and origin.port == u.port and ceAsciiIeq(origin.host, u.host);
 }
 
-// One request against a parsed URL over a FRESH connection; the conn is
-// returned (still open) alongside the response for the caller to reuse or
-// close. `verifyHost` is the TLS name ("" = the URL host).
-private fetchHop :: (u: Url, method: string, extraHeaders: string, credentials: bool, body: string, opts: ClientOpts, verifyHost: string, buf: [*]u8, cap: i64) -> (ClientConn, ClientResponse, !ClientErr) {
+// `req` sent to `u` over a FRESH connection; the conn is returned (still
+// open) alongside the response for the caller to reuse or close.
+// `verifyHost` is the TLS name ("" = the URL host).
+private fetchHop :: (u: Url, req: ClientRequest, credentials: bool, opts: ClientOpts, verifyHost: string) -> (ClientConn, ClientResponse, !ClientErr) {
     o := opts;
     if u.https {
         if o.tls == null { raise .Tls; }   // never plaintext to an https target
@@ -494,9 +484,9 @@ private fetchHop :: (u: Url, method: string, extraHeaders: string, credentials: 
     }
     c, oe := open(u.host, u.port, o);
     if oe { raise oe; }
-    se := sendOn(*c, method, u.path, u.host, extraHeaders, body, credentials);
+    se := sendOn(*c, req, credentials);
     if se { closeConn(*c); raise se; }
-    r, re := recvOn(*c, buf, cap);
+    r, re := recvOn(*c);
     if re { closeConn(*c); raise re; }
     return c, r;
 }
@@ -589,74 +579,44 @@ private isRedirect :: (status: i64) -> bool {
 // Host, Content-Length or Transfer-Encoding raises `ClientErr.Header`
 // before any connection opens.
 //
-// `method`, `extraHeaders` and `body` may view `buf`: the hops send the bytes
-// passed, though each response overwrites `buf`.
-private fetch :: (method: string, url: string, extraHeaders: string, body: string, opts: ClientOpts, buf: [*]u8, cap: i64) -> (ClientResponse, !ClientErr) {
-    // Owned copies of the current target — Location views the response
-    // buffer, which the next hop overwrites.
-    hostb : [256]u8 = ---;
-    pathp : [*]u8 = null;      // owned location copy (heap; freed each hop)
-    freeing := false;          // pathp needs a free
-
+// Each hop's response is read into storage from `context.allocator`; a
+// redirect's is returned once its Location is copied, and the returned
+// response holds its own until `deinit`.
+private fetch :: (method: string, url: string, extraHeaders: string, body: string, opts: ClientOpts) -> (ClientResponse, !ClientErr) {
     u, ok := parseUrl(url);
     if !ok { raise .Url; }
     if !validFetchHeaders(extraHeaders) { raise .Header; }
-    originb : [256]u8 = ---;
-    origin, ook := ownHost(u, *originb[0]);
-    if !ook { raise .Url; }
-    m, mo := ownOutside(method, buf, cap);
-    defer if p := mo { context.allocator.deallocBytes(p); };
-    hdrs, ho := ownOutside(extraHeaders, buf, cap);
-    defer if p := ho { context.allocator.deallocBytes(p); };
-    b, bo := ownOutside(body, buf, cap);
-    defer if p := bo { context.allocator.deallocBytes(p); };
+    origin := u;
+    // The current target's host and path, once a redirect has named it.
+    target : ?[]u8 = null;
+    defer if t := target { mem.free(context.allocator, t); };
+    req : ClientRequest = .{ method = method, path = u.path, host = u.host, extraHeaders = extraHeaders, body = body };
     hops : i64 = 0;
     first := true;
     while true {
-        // Materialize the host into the stack buffer and REPOINT u.host at
-        // it — a later relative hop must not leave u.host viewing a freed
-        // previous location copy (absolute-then-relative chains).
-        hu, hok := ownHost(u, *hostb[0]);
-        if !hok { if freeing { context.allocator.deallocBytes(pathp); } raise .Url; }
-        u = hu;
-
         vh := if first then opts.tlsHost else "";
-        c, r, he := fetchHop(hu, m, hdrs, sameOrigin(origin, hu), b, opts, vh, buf, cap);
-        if he { if freeing { context.allocator.deallocBytes(pathp); } raise he; }
-
-        if !isRedirect(r.status) or opts.maxRedirects <= 0 {
-            closeConn(*c);
-            if freeing { context.allocator.deallocBytes(pathp); }
-            return r;
-        }
-        loc := r.header("location");
-        if loc.len == 0 {
-            closeConn(*c);
-            if freeing { context.allocator.deallocBytes(pathp); }
-            return r;
-        }
-        hops += 1;
-        if hops > opts.maxRedirects {
-            closeConn(*c);
-            if freeing { context.allocator.deallocBytes(pathp); }
-            raise .Redirect;
-        }
-        // Build the next target BEFORE the buffer is reused: copy the
-        // location out, then re-parse.
-        np : [*]u8 = mem.alloc(context.allocator, u8, loc.len).ptr;
-        clib.c.memcpy(np, loc.ptr, loc.len);
-        locv := string{ ptr = np, len = loc.len };
+        c, r, he := fetchHop(u, req, sameOrigin(origin, u), opts, vh);
+        if he { raise he; }
         closeConn(*c);
-        if freeing { context.allocator.deallocBytes(pathp); }
-        pathp = np;
-        freeing = true;
-
-        nu := resolveLocation(u, locv);
-        if nu == null { context.allocator.deallocBytes(pathp); raise .Url; }
-        u = nu;
-        if r.status == 301 or r.status == 302 or r.status == 303 {
-            m = "GET";
-            b = "";
+        if !isRedirect(r.status) or opts.maxRedirects <= 0 { return r; }
+        loc := r.header("location");
+        if loc.len == 0 { return r; }
+        status := r.status;
+        hops += 1;
+        if hops > opts.maxRedirects { r.deinit(); raise .Redirect; }
+        nu := resolveLocation(u, loc);
+        if nu == null { r.deinit(); raise .Url; }
+        owned, text, oe := ownUrl(nu);
+        r.deinit();
+        if oe { raise oe; }
+        if t := target { mem.free(context.allocator, t); }
+        target = text;
+        u = owned;
+        req.path = u.path;
+        req.host = u.host;
+        if status == 301 or status == 302 or status == 303 {
+            req.method = "GET";
+            req.body = "";
         }
         first = false;
     }
@@ -697,6 +657,31 @@ private finishContentDecoder :: (decoder: *Decoder, output: string) -> (i64, boo
     return progress.produced, progress.status == .done;
 }
 
+// `buf` grown to at least `want` bytes and at most `limit`, doubling its
+// length and keeping its bytes. `.TooLarge` when `want` passes `limit`.
+private growResponse :: (buf: []u8, want: i64, limit: ?i64) -> ([]u8, !ClientErr) {
+    if want <= buf.len { return buf; }
+    n := buf.len * 2;
+    if n < want { n = want; }
+    if l := limit {
+        if want > l { raise .TooLarge; }
+        if n > l { n = l; }
+    }
+    grown := mem.resize(context.allocator, buf, n);
+    if grown == null { raise .Allocation; }
+    return grown;
+}
+
+// The unwritten tail of `buf.*` from `at`, grown first when it is empty;
+// "" once `buf.*` has reached `limit`.
+private outputWindow :: (buf: *[]u8, at: i64, limit: ?i64) -> (string, !ClientErr) {
+    if at >= buf.len {
+        if l := limit { if buf.len >= l { return ""; } }
+        buf.* = try growResponse(buf.*, at + 1, limit);
+    }
+    return buf.*[at ..];
+}
+
 // Header compaction leaves the decoded body at its original headEnd;
 // only the public headersRaw view shrinks.
 private normalizeDecodedHeaders :: (raw: [*]u8, len: i64) -> i64 {
@@ -718,7 +703,7 @@ private normalizeDecodedHeaders :: (raw: [*]u8, len: i64) -> i64 {
         }
         if !remove {
             count := after - readAt;
-            if writeAt != readAt { clib.c.memmove(*raw[writeAt], *raw[readAt], count); }
+            if writeAt != readAt { c.memmove(*raw[writeAt], *raw[readAt], count); }
             writeAt += count;
         }
         readAt = after;
@@ -727,14 +712,16 @@ private normalizeDecodedHeaders :: (raw: [*]u8, len: i64) -> i64 {
 }
 
 // Decode a gzip/deflate response while its transfer framing is read. The
-// caller's body region is the destination; compressed wire bytes live only
-// in one 16 KiB stack window, so chunked and close-delimited responses do not
-// require buffering their encoded form. `initial` is the body prefix that
-// arrived with the header read and is copied before output can overwrite it.
-private recvEncodedBody :: (c: *ClientConn, buf: [*]u8, cap: i64, headEnd: i64,
+// decoded body lands in `buf.*` from `headEnd`, growing it up to `limit`;
+// compressed wire bytes live only in one 16 KiB stack window, so chunked and
+// close-delimited responses do not require buffering their encoded form.
+// `initial` is the body prefix that arrived with the header read and is
+// copied before output can overwrite it.
+private recvEncodedBody :: (conn: *ClientConn, buf: *[]u8, limit: ?i64, headEnd: i64,
                       initial: string, contentLen: i64, chunked: bool,
                       contentEncoding: Encoding) -> (i64, !ClientErr) {
-    outputCap := cap - headEnd;
+    outputCap : i64 = i64.max;
+    if l := limit { outputCap = l - headEnd; }
     decoder := Decoder.init(contentEncoding, outputCap, context.allocator) catch |e| {
         if e == .AllocationFailed { raise .Allocation; }
         raise .Recv;
@@ -743,7 +730,7 @@ private recvEncodedBody :: (c: *ClientConn, buf: [*]u8, cap: i64, headEnd: i64,
 
     wire : [CLIENT_WIRE_PIECE]u8 = ---;
     if initial.len > CLIENT_WIRE_PIECE { raise .TooLarge; }
-    if initial.len > 0 { clib.c.memcpy(*wire[0], initial.ptr, initial.len); }
+    if initial.len > 0 { c.memcpy(*wire[0], initial.ptr, initial.len); }
     wireAt : i64 = 0;
     wireLen : i64 = initial.len;
     outputAt : i64 = 0;
@@ -768,7 +755,7 @@ private recvEncodedBody :: (c: *ClientConn, buf: [*]u8, cap: i64, headEnd: i64,
         }
 
         if wireAt >= wireLen {
-            n := connReadStep(c, *wire[0], CLIENT_WIRE_PIECE);
+            n := connReadStep(conn, *wire[0], CLIENT_WIRE_PIECE);
             if n < 0 { raise .Recv; }
             if n == 0 {
                 if chunked or contentLen >= 0 { raise .Recv; }
@@ -784,10 +771,7 @@ private recvEncodedBody :: (c: *ClientConn, buf: [*]u8, cap: i64, headEnd: i64,
             if contentLen >= 0 and take > fixedLeft { take = fixedLeft; }
             if decoderDone and take > 0 { raise .Recv; }
             while take > 0 {
-                output := "";
-                if outputAt < outputCap {
-                    output = string{ ptr = *buf[headEnd + outputAt], len = outputCap - outputAt };
-                }
+                output := try outputWindow(buf, headEnd + outputAt, limit);
                 consumed, produced, done := try feedContentDecoder(*decoder,
                     string{ ptr = *wire[wireAt], len = take }, output);
                 wireAt += consumed;
@@ -812,10 +796,7 @@ private recvEncodedBody :: (c: *ClientConn, buf: [*]u8, cap: i64, headEnd: i64,
             take := if available < chunkLeft then available else chunkLeft;
             if decoderDone and take > 0 { raise .Recv; }
             while take > 0 {
-                output := "";
-                if outputAt < outputCap {
-                    output = string{ ptr = *buf[headEnd + outputAt], len = outputCap - outputAt };
-                }
+                output := try outputWindow(buf, headEnd + outputAt, limit);
                 consumed, produced, done := try feedContentDecoder(*decoder,
                     string{ ptr = *wire[wireAt], len = take }, output);
                 wireAt += consumed;
@@ -910,10 +891,7 @@ private recvEncodedBody :: (c: *ClientConn, buf: [*]u8, cap: i64, headEnd: i64,
     }
 
     while !decoderDone {
-        output := "";
-        if outputAt < outputCap {
-            output = string{ ptr = *buf[headEnd + outputAt], len = outputCap - outputAt };
-        }
+        output := try outputWindow(buf, headEnd + outputAt, limit);
         produced, done := try finishContentDecoder(*decoder, output);
         outputAt += produced;
         decoderDone = done;
@@ -950,10 +928,18 @@ private responseHeadEnd :: (buf: [*]u8, len: i64) -> i64 {
     -1
 }
 
-private recvOn :: (c: *ClientConn, buf: [*]u8, cap: i64) -> (ClientResponse, !ClientErr) {
+private recvOn :: (conn: *ClientConn) -> (ClientResponse, !ClientErr) {
+    limit := conn.maxResponseBytes;
+    firstCap : i64 = CLIENT_WIRE_PIECE;
+    if l := limit { if l < firstCap { firstCap = l; } }
+    buf := mem.alloc(context.allocator, u8, firstCap);
+    if buf.ptr == null and firstCap > 0 { raise .Allocation; }
+    kept := false;
+    defer if !kept mem.free(context.allocator, buf);
     total : i64 = 0;
     headEnd : i64 = -1;
     headerStart : i64 = 0;
+    statusLineLen : i64 = 0;
     contentLen : i64 = -1;
     chunked := false;
     scan : ChunkScan = .{};
@@ -962,26 +948,25 @@ private recvOn :: (c: *ClientConn, buf: [*]u8, cap: i64) -> (ClientResponse, !Cl
     decodedFrom : ?ContentCoding = null;
     normalizedHeadersLen : i64 = -1;
     finalStatus: i64 = 0;
-    finalReason := "";
-    requestWasHead := c.requestWasHead;
-    c.requestWasHead = false;
+    requestWasHead := conn.requestWasHead;
+    conn.requestWasHead = false;
     sawInformational := false;
 
     while true {
         // Parse any complete head already buffered. This runs before another
         // read so a coalesced 1xx + final response cannot block waiting for
-        // bytes that are already in the caller's buffer.
-        if headEnd < 0 { headEnd = responseHeadEnd(buf, total); }
+        // bytes that are already buffered.
+        if headEnd < 0 { headEnd = responseHeadEnd(buf.ptr, total); }
         if headEnd >= 0 and finalStatus == 0 {
             sl : i64 = 0;
             while sl + 1 < headEnd and !(buf[sl] == '\r' and buf[sl+1] == '\n') { sl += 1; }
             if sl + 1 >= headEnd { raise .BadStatus; }
-            code, reason := parseStatusLine(string{ ptr = buf, len = sl });
+            code, _ := parseStatusLine(buf[0 .. sl]);
             if code == 0 { raise .BadStatus; }
 
             if code >= 100 and code < 200 {
                 remaining := total - headEnd;
-                if remaining > 0 { clib.c.memmove(buf, *buf[headEnd], remaining); }
+                if remaining > 0 { c.memmove(buf.ptr, *buf[headEnd], remaining); }
                 total = remaining;
                 headEnd = -1;
                 sawInformational = true;
@@ -989,9 +974,9 @@ private recvOn :: (c: *ClientConn, buf: [*]u8, cap: i64) -> (ClientResponse, !Cl
             }
 
             finalStatus = code;
-            finalReason = reason;
+            statusLineLen = sl;
             headerStart = sl + 2;
-            hdrs := string{ ptr = *buf[headerStart], len = headEnd - 2 - headerStart };
+            hdrs := buf[headerStart .. headEnd - 2];
 
             if !(requestWasHead or code == 204 or code == 304) {
                 tmp : Request = .{ headersRaw = hdrs };
@@ -1013,7 +998,7 @@ private recvOn :: (c: *ClientConn, buf: [*]u8, cap: i64) -> (ClientResponse, !Cl
                 }
 
                 rangeResponse := code == 206 or code == 416 or hasHeader(hdrs, "content-range");
-                if c.acceptCompression and !rangeResponse {
+                if conn.acceptCompression and !rangeResponse {
                     ceCount := countHeader(*tmp, "content-encoding");
                     if ceCount > 0 {
                         if ceCount != 1 { raise .Recv; }
@@ -1021,9 +1006,8 @@ private recvOn :: (c: *ClientConn, buf: [*]u8, cap: i64) -> (ClientResponse, !Cl
                         if encoding == .unacceptable { raise .Recv; }
                     }
                     if encoding != .identity {
-                        initial := string{ ptr = *buf[headEnd], len = total - headEnd };
-                        decoded = try recvEncodedBody(c, buf, cap, headEnd,
-                            initial, contentLen, chunked, encoding);
+                        decoded = try recvEncodedBody(conn, *buf, limit, headEnd,
+                            buf[headEnd .. total], contentLen, chunked, encoding);
                         decodedFrom = if encoding == .gzip then ContentCoding.gzip else ContentCoding.deflate;
                         normalizedHeadersLen = normalizeDecodedHeaders(*buf[headerStart], headEnd - 2 - headerStart);
                         total = headEnd + decoded;
@@ -1041,7 +1025,9 @@ private recvOn :: (c: *ClientConn, buf: [*]u8, cap: i64) -> (ClientResponse, !Cl
                 break;
             }
             if chunked {
-                r := decodeChunked(*buf[headEnd], total - headEnd, cap - headEnd, scan);
+                maxBody : i64 = i64.max;
+                if l := limit { maxBody = l - headEnd; }
+                r := decodeChunked(*buf[headEnd], total - headEnd, maxBody, scan);
                 if r.status == ChunkStatus.OK { decoded = r.decodedLen; break; }
                 if r.status == ChunkStatus.TOO_BIG { raise .TooLarge; }
                 if r.status != ChunkStatus.NEED_MORE { raise .Recv; }
@@ -1052,10 +1038,10 @@ private recvOn :: (c: *ClientConn, buf: [*]u8, cap: i64) -> (ClientResponse, !Cl
             }
         }
 
-        if total >= cap { raise .TooLarge; }
-        room := cap - total;
+        buf = try growResponse(buf, total + 1, limit);
+        room := buf.len - total;
         if headEnd < 0 and room > CLIENT_WIRE_PIECE { room = CLIENT_WIRE_PIECE; }
-        n := connReadStep(c, *buf[total], room);
+        n := connReadStep(conn, *buf[total], room);
         if n == READ_RESET and total == 0 and !sawInformational { raise .Closed; }
         if n < 0 { raise .Recv; }
         if n == 0 {
@@ -1075,31 +1061,35 @@ private recvOn :: (c: *ClientConn, buf: [*]u8, cap: i64) -> (ClientResponse, !Cl
     bodyLen := if decoded >= 0 then decoded
                 else if contentLen >= 0 then contentLen
                 else total - headEnd;
+    headersLen := if normalizedHeadersLen >= 0 then normalizedHeadersLen else headEnd - 2 - headerStart;
+    _, reason := parseStatusLine(buf[0 .. statusLineLen]);
+    kept = true;
     return ClientResponse{
         status = finalStatus,
-        reason = finalReason,
-        headersRaw = string{ ptr = *buf[headerStart], len = if normalizedHeadersLen >= 0 then normalizedHeadersLen else headEnd - 2 - headerStart },
-        body = string{ ptr = *buf[headEnd], len = bodyLen },
+        reason = reason,
+        headersRaw = buf[headerStart .. headerStart + headersLen],
+        body = buf[headEnd .. headEnd + bodyLen],
         decodedFrom = decodedFrom,
+        storage = buf,
+        a = context.allocator,
     };
 }
 
-// Convenience: dial ip:port, send the request, read the response into `buf`,
-// close the connection. One blocking round-trip.
-private request :: (ip: u32, port: i64, method: string, path: string, host: string, extraHeaders: string, body: string, buf: [*]u8, cap: i64) -> (ClientResponse, !ClientErr) {
+// Convenience: dial ip:port, send `req`, read the response, close the
+// connection. One blocking round-trip.
+private request :: (ip: u32, port: i64, req: ClientRequest, maxResponseBytes: ?i64 = null) -> (ClientResponse, !ClientErr) {
     fd := try dial(ip, port);
-    defer socket.close(fd);
-    try send(fd, method, path, host, extraHeaders, body);
-    return recv(fd, buf, cap, method);
+    defer c.close(fd);
+    try send(fd, req);
+    return recv(fd, req.method, maxResponseBytes);
 }
 
 // ── keep-alive connection pool ────────────────────────────────
 
 // One pooled keep-alive connection, keyed (https, host, port). `host` is a
-// pool-owned copy.
+// copy from the pool's allocator.
 private PoolEntry :: struct {
-    host: [*]u8 = null;
-    hostLen: i64 = 0;
+    host: string;
     port: i64 = 0;
     https: bool = false;
     conn: ClientConn;
@@ -1124,58 +1114,40 @@ ClientPool :: struct {
 
     // Fetch through the pool. Redirect hops are followed with the SAME
     // pooling (each hop reuses/creates its host's entry). `extraHeaders`
-    // is validated, and `method`, `extraHeaders` and `body` are sent, as by
-    // the free `fetch`; each may view `buf`.
-    fetch :: (self: *ClientPool, method: string, url: string, extraHeaders: string, body: string, buf: [*]u8, cap: i64) -> (ClientResponse, !ClientErr) {
+    // is validated, `method`, `extraHeaders` and `body` are sent, and each
+    // response is read into storage from `context.allocator`, as by the
+    // free `fetch`.
+    fetch :: (self: *ClientPool, method: string, url: string, extraHeaders: string, body: string) -> (ClientResponse, !ClientErr) {
         u, ok := parseUrl(url);
         if !ok { raise .Url; }
         if !validFetchHeaders(extraHeaders) { raise .Header; }
-        originb : [256]u8 = ---;
-        origin, ook := ownHost(u, *originb[0]);
-        if !ook { raise .Url; }
-        m, mo := ownOutside(method, buf, cap);
-        defer if p := mo { context.allocator.deallocBytes(p); };
-        hdrs, ho := ownOutside(extraHeaders, buf, cap);
-        defer if p := ho { context.allocator.deallocBytes(p); };
-        b, bo := ownOutside(body, buf, cap);
-        defer if p := bo { context.allocator.deallocBytes(p); };
-        hostb : [256]u8 = ---;
-        pathp : [*]u8 = null;
-        freeing := false;
+        origin := u;
+        target : ?[]u8 = null;
+        defer if t := target { mem.free(context.allocator, t); };
+        req : ClientRequest = .{ method = method, path = u.path, host = u.host, extraHeaders = extraHeaders, body = body };
         hops : i64 = 0;
         first := true;
         while true {
-            hu, hok := ownHost(u, *hostb[0]);
-            if !hok { if freeing { context.allocator.deallocBytes(pathp); } raise .Url; }
-            u = hu;
-            r, he := self.hop(u, m, hdrs, sameOrigin(origin, u), b, first, buf, cap);
-            if he { if freeing { context.allocator.deallocBytes(pathp); } raise he; }
-            if !isRedirect(r.status) or self.opts.maxRedirects <= 0 {
-                if freeing { context.allocator.deallocBytes(pathp); }
-                return r;
-            }
+            r := try self.hop(u, req, sameOrigin(origin, u), first);
+            if !isRedirect(r.status) or self.opts.maxRedirects <= 0 { return r; }
             loc := r.header("location");
-            if loc.len == 0 {
-                if freeing { context.allocator.deallocBytes(pathp); }
-                return r;
-            }
+            if loc.len == 0 { return r; }
+            status := r.status;
             hops += 1;
-            if hops > self.opts.maxRedirects {
-                if freeing { context.allocator.deallocBytes(pathp); }
-                raise .Redirect;
-            }
-            np : [*]u8 = mem.alloc(context.allocator, u8, loc.len).ptr;
-            clib.c.memcpy(np, loc.ptr, loc.len);
-            locv := string{ ptr = np, len = loc.len };
-            if freeing { context.allocator.deallocBytes(pathp); }
-            pathp = np;
-            freeing = true;
-            nu := resolveLocation(u, locv);
-            if nu == null { context.allocator.deallocBytes(pathp); raise .Url; }
-            u = nu;
-            if r.status == 301 or r.status == 302 or r.status == 303 {
-                m = "GET";
-                b = "";
+            if hops > self.opts.maxRedirects { r.deinit(); raise .Redirect; }
+            nu := resolveLocation(u, loc);
+            if nu == null { r.deinit(); raise .Url; }
+            owned, text, oe := ownUrl(nu);
+            r.deinit();
+            if oe { raise oe; }
+            if t := target { mem.free(context.allocator, t); }
+            target = text;
+            u = owned;
+            req.path = u.path;
+            req.host = u.host;
+            if status == 301 or status == 302 or status == 303 {
+                req.method = "GET";
+                req.body = "";
             }
             first = false;
         }
@@ -1189,7 +1161,7 @@ ClientPool :: struct {
     // alive signature). Every receipt failure after bytes arrived
     // (TooLarge/BadStatus/Recv) propagates AS ITSELF: the server may have
     // executed the request, and re-sending would double side effects.
-    hop :: (self: *ClientPool, u: Url, method: string, extraHeaders: string, credentials: bool, body: string, first: bool, buf: [*]u8, cap: i64) -> (ClientResponse, !ClientErr) {
+    hop :: (self: *ClientPool, u: Url, req: ClientRequest, credentials: bool, first: bool) -> (ClientResponse, !ClientErr) {
         idx := self.find(u);
         reused := idx >= 0 and self.entries.items[idx].live;
         attempt : i64 = 0;
@@ -1201,14 +1173,14 @@ ClientPool :: struct {
                 reused = false;
             }
             e: *PoolEntry = *self.entries.items[idx];
-            se := sendOn(*e.conn, method, u.path, u.host, extraHeaders, body, credentials);
+            se := sendOn(*e.conn, req, credentials);
             if se {
                 self.drop(idx);
                 idx = -1;
                 if reused and attempt == 0 { attempt += 1; reused = false; continue; }
                 raise se;
             }
-            r, re := recvOn(*e.conn, buf, cap);
+            r, re := recvOn(*e.conn);
             if re {
                 self.drop(idx);
                 idx = -1;
@@ -1245,15 +1217,7 @@ ClientPool :: struct {
         i : i64 = 0;
         while i < self.entries.len {
             e: *PoolEntry = *self.entries.items[i];
-            if e.live and e.https == u.https and e.port == u.port and e.hostLen == u.host.len {
-                same := true;
-                j : i64 = 0;
-                while j < e.hostLen {
-                    if e.host[j] != u.host[j] { same = false; break; }
-                    j += 1;
-                }
-                if same { return i; }
-            }
+            if e.live and e.https == u.https and e.port == u.port and e.host == u.host { return i; }
             i += 1;
         }
         return -1;
@@ -1266,14 +1230,10 @@ ClientPool :: struct {
             if !self.entries.items[i].live { break; }
             i += 1;
         }
-        hp : [*]u8 = mem.alloc(self.a, u8, u.host.len).ptr;
-        j : i64 = 0;
-        while j < u.host.len { hp[j] = u.host[j]; j += 1; }
-        ne : PoolEntry = .{ host = hp, hostLen = u.host.len, port = u.port,
+        ne : PoolEntry = .{ host = mem.clone(self.a, u.host), port = u.port,
                             https = u.https, conn = c, live = true };
         if i < self.entries.len {
-            old: *PoolEntry = *self.entries.items[i];
-            if old.host != null { self.a.deallocBytes(old.host); }
+            mem.free(self.a, self.entries.items[i].host);
             self.entries.items[i] = ne;
         } else {
             self.entries.append(ne, self.a);
@@ -1294,7 +1254,7 @@ ClientPool :: struct {
         while i < self.entries.len {
             e: *PoolEntry = *self.entries.items[i];
             if e.live { closeConn(*e.conn); e.live = false; }
-            if e.host != null { self.a.deallocBytes(e.host); e.host = null; }
+            mem.free(self.a, e.host);
             i += 1;
         }
         self.entries.deinit(self.a);
@@ -1305,16 +1265,14 @@ Client :: struct {
     // Open a blocking TCP connection to ip:port (see free `dial`).
     dial :: (ip: u32, port: i64) -> (i32, !ClientErr) { return dial(ip, port); }
     // Send one request on an open fd (see free `send`).
-    send :: (fd: i32, method: string, path: string, host: string, extraHeaders: string, body: string) -> !ClientErr {
-        return send(fd, method, path, host, extraHeaders, body);
-    }
+    send :: (fd: i32, req: ClientRequest) -> !ClientErr { return send(fd, req); }
     // Read a full response on an open fd (see free `recv`).
-    recv :: (fd: i32, buf: [*]u8, cap: i64, requestMethod: string = "GET") -> (ClientResponse, !ClientErr) {
-        return recv(fd, buf, cap, requestMethod);
+    recv :: (fd: i32, requestMethod: string = "GET", maxResponseBytes: ?i64 = null) -> (ClientResponse, !ClientErr) {
+        return recv(fd, requestMethod, maxResponseBytes);
     }
     // One blocking round-trip: dial → send → recv → close (see free `request`).
-    request :: (ip: u32, port: i64, method: string, path: string, host: string, extraHeaders: string, body: string, buf: [*]u8, cap: i64) -> (ClientResponse, !ClientErr) {
-        return request(ip, port, method, path, host, extraHeaders, body, buf, cap);
+    request :: (ip: u32, port: i64, req: ClientRequest, maxResponseBytes: ?i64 = null) -> (ClientResponse, !ClientErr) {
+        return request(ip, port, req, maxResponseBytes);
     }
     // ── sessions (see the free functions above) ────────────────
     open :: (host: string, port: i64, opts: ClientOpts) -> (ClientConn, !ClientErr) {
@@ -1323,15 +1281,11 @@ Client :: struct {
     openAddr :: (a: *socket.Addr, opts: ClientOpts) -> (ClientConn, !ClientErr) {
         return openAddr(a, opts);
     }
-    sendOn :: (c: *ClientConn, method: string, path: string, host: string, extraHeaders: string, body: string) -> !ClientErr {
-        return sendOn(c, method, path, host, extraHeaders, body);
-    }
-    recvOn :: (c: *ClientConn, buf: [*]u8, cap: i64) -> (ClientResponse, !ClientErr) {
-        return recvOn(c, buf, cap);
-    }
+    sendOn :: (c: *ClientConn, req: ClientRequest) -> !ClientErr { return sendOn(c, req); }
+    recvOn :: (c: *ClientConn) -> (ClientResponse, !ClientErr) { return recvOn(c); }
     closeConn :: (c: *ClientConn) { closeConn(c); }
     // ── (see the free `fetch`) ─────────────────────────────────
-    fetch :: (method: string, url: string, extraHeaders: string, body: string, opts: ClientOpts, buf: [*]u8, cap: i64) -> (ClientResponse, !ClientErr) {
-        return fetch(method, url, extraHeaders, body, opts, buf, cap);
+    fetch :: (method: string, url: string, extraHeaders: string, body: string, opts: ClientOpts) -> (ClientResponse, !ClientErr) {
+        return fetch(method, url, extraHeaders, body, opts);
     }
 }

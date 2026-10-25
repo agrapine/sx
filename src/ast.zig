@@ -1038,6 +1038,27 @@ pub const NamespaceDecl = struct {
     is_raw: bool = false,
 };
 
+/// Declaration lists a walk has entered, by identity. Every namespace node
+/// importing one module shares that module's transitive list, so a walk over
+/// the import DAG that enters each list once stays linear in the program.
+pub const DeclLists = struct {
+    entered: std.AutoHashMap(struct { ptr: usize, len: usize }, void),
+
+    pub fn init(alloc: std.mem.Allocator) DeclLists {
+        return .{ .entered = .init(alloc) };
+    }
+
+    pub fn deinit(self: *DeclLists) void {
+        self.entered.deinit();
+    }
+
+    /// True the first time `list` is entered.
+    pub fn enter(self: *DeclLists, list: []const *Node) bool {
+        const gop = self.entered.getOrPut(.{ .ptr = @intFromPtr(list.ptr), .len = list.len }) catch @panic("out of memory");
+        return !gop.found_existing;
+    }
+};
+
 pub const LibraryDecl = struct {
     lib_name: []const u8,
     name: []const u8, // sx-side constant name
@@ -1429,28 +1450,92 @@ fn substituteValue(comptime T: type, value: T, subst: *const Substitution) void 
     }
 }
 
-pub fn stampLexicalBlock(node: *Node, block: LexicalBlockId) void {
+/// Each node of a declaration's written signature → that declaration.
+pub const SignatureWriters = std.AutoHashMap(*const Node, *const anyopaque);
+
+pub fn stampLexicalBlock(node: *Node, block: LexicalBlockId, signatures: *SignatureWriters) std.mem.Allocator.Error!void {
     node.lexical_block = block;
+    try recordSignatures(node, signatures);
     switch (node.data) {
         .scope_decl, .namespace_decl => {},
-        inline else => |payload| stampBlockValue(@TypeOf(payload), payload, block),
+        inline else => |payload| try stampBlockValue(@TypeOf(payload), payload, block, signatures),
     }
 }
 
-fn stampBlockValue(comptime T: type, value: T, block: LexicalBlockId) void {
+fn stampBlockValue(comptime T: type, value: T, block: LexicalBlockId, signatures: *SignatureWriters) std.mem.Allocator.Error!void {
     if (comptime !holdsNode(T)) return;
     switch (@typeInfo(T)) {
         .pointer => |p| switch (p.size) {
-            .one => stampLexicalBlock(value, block),
-            .slice => for (value) |elem| stampBlockValue(p.child, elem, block),
+            .one => try stampLexicalBlock(value, block, signatures),
+            .slice => for (value) |elem| try stampBlockValue(p.child, elem, block, signatures),
             else => {},
         },
-        .optional => |o| if (value) |inner| stampBlockValue(o.child, inner, block),
+        .optional => |o| if (value) |inner| try stampBlockValue(o.child, inner, block, signatures),
         .@"struct" => |s| inline for (s.fields) |f| {
-            stampBlockValue(f.type, @field(value, f.name), block);
+            try stampBlockValue(f.type, @field(value, f.name), block, signatures);
         },
         .@"union" => switch (value) {
-            inline else => |payload| stampBlockValue(@TypeOf(payload), payload, block),
+            inline else => |payload| try stampBlockValue(@TypeOf(payload), payload, block, signatures),
+        },
+        else => {},
+    }
+}
+
+/// Record the written signatures `node` declares: a function's, or each member's
+/// of a protocol, open set or runtime class. Parameter defaults are not part of it.
+fn recordSignatures(node: *const Node, signatures: *SignatureWriters) std.mem.Allocator.Error!void {
+    switch (node.data) {
+        .fn_decl => |*fd| try recordFnSignature(fd, signatures),
+        .protocol_decl => |*pd| for (pd.methods) |*m| try recordMemberSignature(m, m.params, m.return_type, signatures),
+        .open_set_decl => |*os| for (os.methods) |*m| try recordMemberSignature(m, m.params, m.return_type, signatures),
+        .runtime_class_decl => |*rc| for (rc.members) |*member| switch (member.*) {
+            .method => |*m| try recordMemberSignature(m, m.params, m.return_type, signatures),
+            else => {},
+        },
+        else => {},
+    }
+}
+
+pub fn recordFnSignature(fd: *const FnDecl, signatures: *SignatureWriters) std.mem.Allocator.Error!void {
+    for (fd.params) |p| try recordSignatureNode(p.type_expr, fd, signatures);
+    if (fd.return_type) |rt| try recordSignatureNode(rt, fd, signatures);
+    for (fd.type_params) |tp| {
+        try recordSignatureNode(tp.constraint, fd, signatures);
+        for (tp.protocol_constraints) |c| try recordSignatureNode(c, fd, signatures);
+    }
+}
+
+fn recordMemberSignature(writer: *const anyopaque, params: []const *Node, return_type: ?*Node, signatures: *SignatureWriters) std.mem.Allocator.Error!void {
+    for (params) |p| try recordSignatureNode(p, writer, signatures);
+    if (return_type) |rt| try recordSignatureNode(rt, writer, signatures);
+}
+
+/// A function or lambda nested in a signature is body code with its own writer.
+fn recordSignatureNode(node: *const Node, writer: *const anyopaque, signatures: *SignatureWriters) std.mem.Allocator.Error!void {
+    switch (node.data) {
+        .fn_decl, .lambda => return,
+        else => {},
+    }
+    try signatures.put(node, writer);
+    switch (node.data) {
+        inline else => |payload| try recordSignatureValue(@TypeOf(payload), payload, writer, signatures),
+    }
+}
+
+fn recordSignatureValue(comptime T: type, value: T, writer: *const anyopaque, signatures: *SignatureWriters) std.mem.Allocator.Error!void {
+    if (comptime !holdsNode(T)) return;
+    switch (@typeInfo(T)) {
+        .pointer => |p| switch (p.size) {
+            .one => try recordSignatureNode(value, writer, signatures),
+            .slice => for (value) |elem| try recordSignatureValue(p.child, elem, writer, signatures),
+            else => {},
+        },
+        .optional => |o| if (value) |inner| try recordSignatureValue(o.child, inner, writer, signatures),
+        .@"struct" => |s| inline for (s.fields) |f| {
+            try recordSignatureValue(f.type, @field(value, f.name), writer, signatures);
+        },
+        .@"union" => switch (value) {
+            inline else => |payload| try recordSignatureValue(@TypeOf(payload), payload, writer, signatures),
         },
         else => {},
     }
@@ -1504,7 +1589,7 @@ fn cloneValue(
     }
 }
 
-fn holdsNode(comptime T: type) bool {
+pub fn holdsNode(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .pointer => |p| switch (p.size) {
             .one => p.child == Node,

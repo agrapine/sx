@@ -76,14 +76,43 @@ pub const AuthoredDefault = struct {
     substitution: DeclSubstitution,
 };
 
-/// The generic substitution a declaration's own code lowers under at a use
-/// site written elsewhere.
-pub const DeclSubstitution = union(enum) {
-    /// The declaration sits inside a function body, so the substitution at its
-    /// use site is that body's.
-    ambient,
-    /// The declaration's own type bindings; null when it binds none.
-    own: ?std.StringHashMap(TypeId),
+/// The generic substitution and local types a declaration's own code lowers
+/// under at a use site written elsewhere.
+pub const DeclSubstitution = struct {
+    bindings: Bindings,
+    /// The local types in view where the declaration is written.
+    local_types: ?*const LocalTypes,
+
+    pub const Bindings = union(enum) {
+        /// The declaration sits inside a function body, so the substitution at
+        /// its use site is that body's.
+        ambient,
+        /// The declaration's own type bindings; null when it binds none.
+        own: ?std.StringHashMap(TypeId),
+    };
+};
+
+/// Local type name → its declaration.
+pub const LocalTypes = std.StringHashMap(LocalType);
+
+fn putAbsentLocalTypes(view: *LocalTypes, from: *const LocalTypes) void {
+    var it = from.iterator();
+    while (it.next()) |e| {
+        const gop = view.getOrPut(e.key_ptr.*) catch @panic("out of memory");
+        if (!gop.found_existing) gop.value_ptr.* = e.value_ptr.*;
+    }
+}
+
+pub const LocalType = struct {
+    source: []const u8,
+    decl: *const anyopaque,
+};
+
+/// The local types a type-name verdict sees: the live scopes above `floor`,
+/// then `captured`, the view where the code being lowered is written.
+pub const TypeView = struct {
+    floor: ?*const Scope = null,
+    captured: ?*const LocalTypes = null,
 };
 
 /// Call-site provenance retained while a declaration-authored default AST is
@@ -340,6 +369,10 @@ pub const Binding = struct {
 pub const Scope = struct {
     map: std.StringHashMap(Binding),
     fn_names: std.StringHashMap([]const u8), // bare name → mangled name for local functions
+    type_names: LocalTypes,
+    /// The first declaration of every local type name the block declares,
+    /// whether or not it is declared yet.
+    block_types: LocalTypes,
     parent: ?*Scope,
     /// Where `put` takes a new binding's identity from.
     next_binding_id: *u64,
@@ -365,6 +398,8 @@ pub const Scope = struct {
         return .{
             .map = std.StringHashMap(Binding).init(alloc),
             .fn_names = std.StringHashMap([]const u8).init(alloc),
+            .type_names = LocalTypes.init(alloc),
+            .block_types = LocalTypes.init(alloc),
             .parent = parent,
             .next_binding_id = next_binding_id,
         };
@@ -373,6 +408,8 @@ pub const Scope = struct {
     pub fn deinit(self: *Scope) void {
         self.map.deinit();
         self.fn_names.deinit();
+        self.type_names.deinit();
+        self.block_types.deinit();
     }
 
     pub fn put(self: *Scope, name: []const u8, binding: Binding) void {
@@ -492,6 +529,15 @@ pub fn nameVisibleOverEdges(
 /// operand must fit the type it takes.
 pub const CastOperand = enum { typed, untyped };
 
+/// How a missed name was read. A dot-call reads only a dot-callable declaration.
+pub const NameRead = enum { bare, dot_call };
+
+fn dotCallable(info: imports_mod.DeclInfo) bool {
+    if (info.kind == .ufcs_alias) return true;
+    const ref = info.ref orelse return false;
+    return ref == .fn_decl and ref.fn_decl.is_ufcs;
+}
+
 // ── Lowering ────────────────────────────────────────────────────────────
 
 /// A literal belongs to its source function's specialization, including inside initializer thunks.
@@ -510,6 +556,10 @@ pub const Lowering = struct {
     /// operand, and each operand a reached node computes its value from at its
     /// own target (see `reachOperand`).
     cast_reached: ?*const Node = null,
+    /// The inferred type of the arithmetic, bitwise or shift operation
+    /// `lowerBinaryOp` lowered last, which its parent operation reads in place
+    /// of typing that operand's subtree.
+    lowered_operation: ?LoweredOperation = null,
     block_counter: u32 = 0,
     comptime_counter: u32 = 0,
     /// Hands out `BindingId`s to every scope this lowering builds. It is NOT
@@ -575,6 +625,8 @@ pub const Lowering = struct {
     open_set_tags: std.AutoHashMap(mod_mod.Module.OpenSetMember, i64),
     /// Each set's `tag → member Type` table global, written at the freeze.
     open_set_tables: std.AutoHashMap(TypeId, inst_mod.GlobalId),
+    /// Each element type's `[0]T` global, the storage a folded empty `[]T` points at.
+    empty_arrays: std.AutoHashMap(TypeId, inst_mod.GlobalId),
     /// The `@Init` target each synthesized formation write fills, keyed by the
     /// write's own statement node. The write is `dest.* = <source>` in a thunk
     /// body, and it is the only store the language decides as FORMATION: what
@@ -657,6 +709,10 @@ pub const Lowering = struct {
     /// but not its FuncId, so name-keyed tracking can't tell them apart; this
     /// records which specific FuncIds have had a real body lowered.
     lowered_fids: std.AutoHashMap(FuncId, void),
+    /// Functions declared while a fold waited, whose signatures are resolved
+    /// again at their next declaration once nothing waits, or when expansion
+    /// ends.
+    speculative_signatures: std.AutoHashMap(FuncId, *const ast.FnDecl),
     local_fn_counter: u32 = 0, // unique counter for mangling local function names
     /// Per-declaration nominal identity bookkeeping. The FIRST source to
     /// register a given top-level type NAME keeps `nominal_id = 0` (structural);
@@ -736,9 +792,12 @@ pub const Lowering = struct {
     current_environment: ?imports_mod.EnvironmentId = null,
     current_lexical_block: ?imports_mod.LexicalBlockId = null,
     current_lookup_order: ?@import("../name_lookup.zig").Order = null,
+    type_view: TypeView = .{},
     /// Uncached nested bodies remain part of the active constant expansion.
     module_const_frame: ?*const ConstFoldFrame = null,
-    untyped_const_frame: ?*const UntypedConstFrame = null,
+    untyped_const_frame: ?*const ConstValueFrame = null,
+    struct_const_type_frame: ?*const ConstValueFrame = null,
+    struct_const_frame: ?*const ConstValueFrame = null,
     // Implicit Context parameter machinery. When the program imports
     // `std.sx` (and therefore declares `Context :: struct {...}`), every
     // default-conv sx function gains a synthetic `__sx_ctx: *void` param
@@ -796,6 +855,13 @@ pub const Lowering = struct {
     /// A call's arguments evaluate in an unspecified order, so a proof made
     /// inside one argument does not reach that call's other arguments.
     narrowed: std.AutoHashMap(BindingId, []const CallArgument) = undefined,
+    /// Optional bindings whose address has been taken. A write through that
+    /// address can clear one, so its proof ends at every call, every store to
+    /// anything but a bare name, and every loop header.
+    exposed: std.AutoHashMapUnmanaged(BindingId, void) = .empty,
+    /// The proofs of an `and` / `or` left operand that lowering its right
+    /// operand ended, by operator node.
+    rhs_ended: std.AutoHashMapUnmanaged(*const Node, []const BindingId) = .empty,
     /// The calls being lowered, innermost last.
     open_calls: std.ArrayList(OpenCall) = .empty,
     /// The arguments of `open_calls` the lowering stands in.
@@ -842,7 +908,6 @@ pub const Lowering = struct {
     // slot has none). A defaulted named-return slot is seeded with its default
     // and exempt from the must-set rule.
     named_return_defaults: ?[]const ?*const ast.Node = null,
-    block_terminated: bool = false, // set when constant-folded if emits a return/br into current block
     in_lambda_body: bool = false, // true while lowering a closure-literal body; sharpens the `raise`-not-failable diagnostic (tell the user to annotate `-> (T, !)`)
     defer_stack: std.ArrayList(*const ast.Node) = std.ArrayList(*const ast.Node).empty, // block-scoped `defer` bodies, in declaration order
     func_defer_base: usize = 0, // defer stack base for current function (lowerReturn drains to this)
@@ -864,7 +929,18 @@ pub const Lowering = struct {
     /// the DECIDED declaration space before it runs, and the whole-program pass
     /// then adds exactly what the taken groups contributed since.
     scanned_decls: std.AutoHashMap(*const Node, void),
+    /// Declarations a driver-time scan left to a later scan, each with the name
+    /// it waits on that an undecided group can still declare.
+    held_decls: std.AutoHashMap(imports_mod.DeclId, []const u8),
     incremental_scan: bool = false,
+    /// Namespace lists scanned, settled by the module front, and reserved by
+    /// the layout and error-set passes that run ahead of each scan.
+    scanned_namespaces: ast.DeclLists,
+    settled_namespaces: ast.DeclLists,
+    layout_reserved_namespaces: ast.DeclLists,
+    error_set_reserved_namespaces: ast.DeclLists,
+    /// Namespace nodes whose runtime classes are registered.
+    runtime_class_namespaces: std.AutoHashMap(*const ast.NamespaceDecl, void),
     /// Set when a Context STRUCTURAL error was diagnosed (field-name collision,
     /// missing default, unresolvable field type). Such an error poisons
     /// every downstream `context.field` access — `lowerRoot` halts after
@@ -888,6 +964,12 @@ pub const Lowering = struct {
     /// structs included.
     body_local_fns: std.AutoHashMap(*const ast.FnDecl, void),
     body_local_structs: std.AutoHashMap(*const ast.StructDecl, void),
+    /// A body-local declaration, or a node lowered away from where it is
+    /// written → the local types in view there.
+    writer_types: std.AutoHashMap(*const anyopaque, ?*const LocalTypes),
+    /// Anonymous struct with field defaults → the local types in view where it
+    /// is first resolved, which its defaults see.
+    anon_default_views: std.AutoHashMap(TypeId, ?*const LocalTypes),
     /// Construction-handle defaults follow the flattened layout; spread fields have none.
     struct_defaults_by_tid: std.AutoHashMap(TypeId, []const ?*const Node),
     /// (concrete TypeId, const name) → struct-level constant. TypeId-keyed
@@ -920,6 +1002,8 @@ pub const Lowering = struct {
     /// (lower/worklist.zig). Its unretired contributions are what finality —
     /// `setFinal`, a namespace's member surface — reads before publishing.
     expansion: lower_worklist.Worklist,
+    /// What had been reported when the current fold first waited.
+    speculation: struct { diagnostics: ?usize = null, assignability_errors: usize = 0 } = .{},
     /// Which comptime phase the wrapper body being lowered belongs to, or null
     /// outside every comptime body (§7.9's phase law). An EXPANSION-driving
     /// body runs during lowering, so it reads the sets as they stand and can
@@ -954,7 +1038,7 @@ pub const Lowering = struct {
     /// Active when lowering an inlined comptime-call body. `return X;`
     /// inside the body must NOT emit a `ret` into the caller's LLVM
     /// function — instead it stores X into `.slot` (typed `.ret_ty`)
-    /// and sets `block_terminated` so the inliner can load the slot
+    /// and branches to the join, where the inliner loads the slot
     /// once the body finishes. Without this, a body like
     /// `{ return 42; }` truncates the caller's basic block mid-flight
     /// and trips LLVM's "Terminator found in the middle of a basic
@@ -1058,7 +1142,7 @@ pub const Lowering = struct {
         };
     };
 
-    pub const UntypedConstFrame = struct { value: *const Node, parent: ?*const UntypedConstFrame };
+    pub const ConstValueFrame = struct { value: *const Node, parent: ?*const ConstValueFrame };
 
     pub const StructConstInfo = struct {
         value: *const Node,
@@ -1177,20 +1261,16 @@ pub const Lowering = struct {
     /// same-name author. `enter` snapshots the in-progress builder / scope /
     /// flag / pack / jni state and installs a fresh set for the nested body;
     /// `restore` puts the caller's state back. Lowering a callee must be
-    /// transparent to the caller's own lowering — notably `block_terminated`,
-    /// which leaking back would mark the caller's trailing statements
-    /// dead-after-terminator.
+    /// transparent to the caller's own lowering.
     pub const FnBodyReentry = struct {
         l: *Lowering,
-        func: ?FuncId,
-        block: ?BlockId,
-        counter: u32,
+        cursor: Builder.Cursor,
         scope: ?*Scope,
         defer_base: usize,
-        block_terminated: bool,
         force_block_value: bool,
         context: LexicalContext,
         module_const_frame: ?*const ConstFoldFrame,
+        struct_const_frame: ?*const ConstValueFrame,
         type_bindings: ?std.StringHashMap(TypeId),
         comptime_value_bindings: ?std.StringHashMap(i64),
         range_cursor: ?*const RangeCursor,
@@ -1215,15 +1295,13 @@ pub const Lowering = struct {
         pub fn enter(l: *Lowering) FnBodyReentry {
             const g = FnBodyReentry{
                 .l = l,
-                .func = l.builder.func,
-                .block = l.builder.current_block,
-                .counter = l.builder.inst_counter,
+                .cursor = l.builder.cursor,
                 .scope = l.scope,
                 .defer_base = l.func_defer_base,
-                .block_terminated = l.block_terminated,
                 .force_block_value = l.force_block_value,
                 .context = l.lexicalContext(),
                 .module_const_frame = l.module_const_frame,
+                .struct_const_frame = l.struct_const_frame,
                 .type_bindings = l.type_bindings,
                 .comptime_value_bindings = l.comptime_value_bindings,
                 .range_cursor = l.range_cursor,
@@ -1271,9 +1349,9 @@ pub const Lowering = struct {
             l.inline_return_target = null;
             l.error_boundary = null;
             l.func_defer_base = l.defer_stack.items.len;
-            l.block_terminated = false;
             l.force_block_value = false;
             l.module_const_frame = null;
+            l.struct_const_frame = null;
             l.range_cursor = null;
             l.target_type = null;
             l.cast_operand = null;
@@ -1293,6 +1371,7 @@ pub const Lowering = struct {
             const l = g.l;
             l.restoreLexicalContext(g.context);
             l.module_const_frame = g.module_const_frame;
+            l.struct_const_frame = g.struct_const_frame;
             l.type_bindings = g.type_bindings;
             l.comptime_value_bindings = g.comptime_value_bindings;
             l.range_cursor = g.range_cursor;
@@ -1300,11 +1379,8 @@ pub const Lowering = struct {
             l.cast_operand = g.cast_operand;
             l.scope = g.scope;
             l.func_defer_base = g.defer_base;
-            l.block_terminated = g.block_terminated;
             l.force_block_value = g.force_block_value;
-            l.builder.func = g.func;
-            l.builder.current_block = g.block;
-            l.builder.inst_counter = g.counter;
+            l.builder.restoreCursor(g.cursor);
             l.jni_env_stack_base = g.jni_env_base;
             l.pack_arg_nodes = g.pack_arg_nodes;
             l.pack_param_count = g.pack_param_count;
@@ -1366,6 +1442,7 @@ pub const Lowering = struct {
         fixed_callable_ret: ?TypeId,
         lambda_sig_target: ?lower_closure.CallableSig,
         module_const_frame: ?*const ConstFoldFrame,
+        struct_const_frame: ?*const ConstValueFrame,
         type_bindings: ?std.StringHashMap(TypeId),
         comptime_value_bindings: ?std.StringHashMap(i64),
         range_cursor: ?*const RangeCursor,
@@ -1378,6 +1455,7 @@ pub const Lowering = struct {
                 .fixed_callable_ret = l.fixed_callable_ret,
                 .lambda_sig_target = l.lambda_sig_target,
                 .module_const_frame = l.module_const_frame,
+                .struct_const_frame = l.struct_const_frame,
                 .type_bindings = l.type_bindings,
                 .comptime_value_bindings = l.comptime_value_bindings,
                 .range_cursor = l.range_cursor,
@@ -1417,6 +1495,7 @@ pub const Lowering = struct {
         pub fn enterCached(l: *Lowering) NestedBodyGuard {
             const g = enter(l);
             l.module_const_frame = null;
+            l.struct_const_frame = null;
             l.type_bindings = null;
             l.comptime_value_bindings = null;
             l.range_cursor = null;
@@ -1446,6 +1525,7 @@ pub const Lowering = struct {
             g.l.fixed_callable_ret = g.fixed_callable_ret;
             g.l.lambda_sig_target = g.lambda_sig_target;
             g.l.module_const_frame = g.module_const_frame;
+            g.l.struct_const_frame = g.struct_const_frame;
             g.l.type_bindings = g.type_bindings;
             g.l.comptime_value_bindings = g.comptime_value_bindings;
             g.l.range_cursor = g.range_cursor;
@@ -1457,22 +1537,25 @@ pub const Lowering = struct {
         l: *Lowering,
         type_bindings: ?std.StringHashMap(TypeId),
         comptime_value_bindings: ?std.StringHashMap(i64),
+        type_view: TypeView,
 
         pub fn enter(l: *Lowering, substitution: DeclSubstitution) SubstitutionPin {
-            const pin = SubstitutionPin{ .l = l, .type_bindings = l.type_bindings, .comptime_value_bindings = l.comptime_value_bindings };
-            switch (substitution) {
+            const pin = SubstitutionPin{ .l = l, .type_bindings = l.type_bindings, .comptime_value_bindings = l.comptime_value_bindings, .type_view = l.type_view };
+            switch (substitution.bindings) {
                 .ambient => {},
                 .own => |bindings| {
                     l.type_bindings = bindings;
                     l.comptime_value_bindings = null;
                 },
             }
+            l.enterTypeView(substitution.local_types);
             return pin;
         }
 
         pub fn restore(pin: SubstitutionPin) void {
             pin.l.type_bindings = pin.type_bindings;
             pin.l.comptime_value_bindings = pin.comptime_value_bindings;
+            pin.l.type_view = pin.type_view;
         }
     };
 
@@ -1529,6 +1612,8 @@ pub const Lowering = struct {
         return scope;
     }
 
+    pub const LoweredOperation = struct { node: *const Node, ty: TypeId };
+
     /// The target and the cast reach an operand is lowered under, restored
     /// together.
     pub const TargetScope = struct {
@@ -1578,6 +1663,7 @@ pub const Lowering = struct {
             .global_decl_infos = std.AutoHashMap(*const ast.VarDecl, GlobalInfo).init(module.alloc),
             .ahead_globals = std.AutoHashMap(*const ast.VarDecl, inst_mod.GlobalId).init(module.alloc),
             .lowered_fids = std.AutoHashMap(FuncId, void).init(module.alloc),
+            .speculative_signatures = std.AutoHashMap(FuncId, *const ast.FnDecl).init(module.alloc),
             .nominal_name_authors = std.AutoHashMap(types.StringId, []const u8).init(module.alloc),
             .struct_instances = instances.Cache(TypeId).init(module.alloc),
             .type_function_instances = instances.Cache(TypeId).init(module.alloc),
@@ -1601,9 +1687,17 @@ pub const Lowering = struct {
             .protocol_info_by_type = std.AutoHashMap(TypeId, program_index_mod.ProtocolDeclInfo).init(module.alloc),
             .protocol_ast_by_type = std.AutoHashMap(TypeId, *const ast.ProtocolDecl).init(module.alloc),
             .scanned_decls = std.AutoHashMap(*const ast.Node, void).init(module.alloc),
+            .held_decls = std.AutoHashMap(imports_mod.DeclId, []const u8).init(module.alloc),
+            .scanned_namespaces = .init(module.alloc),
+            .settled_namespaces = .init(module.alloc),
+            .layout_reserved_namespaces = .init(module.alloc),
+            .error_set_reserved_namespaces = .init(module.alloc),
+            .runtime_class_namespaces = std.AutoHashMap(*const ast.NamespaceDecl, void).init(module.alloc),
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
             .body_local_structs = std.AutoHashMap(*const ast.StructDecl, void).init(module.alloc),
+            .writer_types = std.AutoHashMap(*const anyopaque, ?*const LocalTypes).init(module.alloc),
+            .anon_default_views = std.AutoHashMap(TypeId, ?*const LocalTypes).init(module.alloc),
             .struct_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
             .struct_const_by_tid = std.AutoHashMap(StructConstTidKey, StructConstInfo).init(module.alloc),
             .unique_lambdas = std.AutoHashMap(TypeId, lower_closure.UniqueLambda).init(module.alloc),
@@ -1618,6 +1712,7 @@ pub const Lowering = struct {
             .open_set_generic_pending = std.ArrayList(lower_open_set.PendingGenericMember).empty,
             .open_set_tags = std.AutoHashMap(mod_mod.Module.OpenSetMember, i64).init(module.alloc),
             .open_set_tables = std.AutoHashMap(TypeId, inst_mod.GlobalId).init(module.alloc),
+            .empty_arrays = std.AutoHashMap(TypeId, inst_mod.GlobalId).init(module.alloc),
             .open_set_dispatch = std.AutoHashMap(lower_open_set.MethodKey, usize).init(module.alloc),
             .open_set_arms = std.AutoHashMap(lower_open_set.ArmKey, inst_mod.FuncId).init(module.alloc),
             .struct_instance_bindings = std.StringHashMap(std.StringHashMap(TypeId)).init(module.alloc),
@@ -1709,6 +1804,10 @@ pub const Lowering = struct {
         // resolve `x`, the inference yields `.unresolved`, and that reaches LLVM
         // emission as `func.ret`. Without the temporary scope, whether it slips
         // through depends on a same-named binding lingering from earlier lowering.
+        // The body is fd's code, so it infers in fd's context.
+        const saved_context = self.lexicalContext();
+        defer self.restoreLexicalContext(saved_context);
+        self.setFunctionContext(fd);
         var tmp_scope = Scope.init(self.alloc, self.scope, &self.next_binding_id);
         defer tmp_scope.deinit();
         const saved_scope = self.scope;
@@ -1952,6 +2051,11 @@ pub const Lowering = struct {
                 if (node.source_file == null) @constCast(node).source_file = self.current_source_file;
             }
         }
+        // One written anonymous struct is one TypeId, first resolved where it is written.
+        if (self.module.types.isAnonStruct(ty)) {
+            const view = self.anon_default_views.getOrPut(ty) catch @panic("out of memory");
+            if (!view.found_existing) view.value_ptr.* = self.captureLocalTypes();
+        }
         self.struct_defaults_by_tid.put(ty, defaults) catch @panic("out of memory");
     }
 
@@ -1990,6 +2094,7 @@ pub const Lowering = struct {
     pub fn resolveArrayLen(self: *Lowering, len_node: *const Node) ?u32 {
         const result = program_index_mod.foldDimU32(len_node, self, 0);
         if (result == .ok) return result.ok;
+        if (result == .not_const and lower_decl.pendingReadWaits(self, len_node)) return null;
         // A non-const / oversized / negative dim is a hard error. Emit the
         // shared diagnostic (single wording source — `program_index.reportDimError`,
         // also used by the stateless alias path so the two cannot diverge) and
@@ -2309,15 +2414,24 @@ pub const Lowering = struct {
         // is what keeps `resolveNominalLeaf` from fabricating a zero-field `{}`
         // stub that ships to codegen as a real type. A registered dotted type is
         // honored first, so a name that resolves to a real type is never rejected.
-        if (self.aliasDeclaredAnywhere(name[0..dot])) return null;
+        const prefix = name[0..dot];
+        if (self.aliasDeclaredAnywhere(prefix)) return null;
         const sid = self.module.types.internString(name);
         if (self.module.types.findByName(sid)) |tid| {
             const info = self.module.types.get(tid);
             const is_empty_stub = info == .@"struct" and info.@"struct".fields.len == 0;
             if (!is_empty_stub) return tid;
         }
-        if (self.diagnostics) |d|
-            d.addFmt(.err, span, "expected a type, found a value '{s}' in type position", .{name});
+        if (self.diagnostics) |d| {
+            const ambiguous = if (self.current_source_file orelse self.main_file) |from|
+                self.selectNominalLeaf(prefix, self.environmentForSource(from).?, is_raw) == .ambiguous
+            else
+                false;
+            if (ambiguous)
+                d.addFmt(.err, span, "type '{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{prefix})
+            else
+                d.addFmt(.err, span, "expected a type, found a value '{s}' in type position", .{name});
+        }
         return .unresolved;
     }
 
@@ -2353,6 +2467,7 @@ pub const Lowering = struct {
         const saved_context = self.lexicalContext();
         defer self.restoreLexicalContext(saved_context);
         if (node.lexical_block != null) self.setDeclarationContext(node);
+        _ = self.enterSignatureView(node);
         // Prefix `*` in a type position: the value grammar parses `*T` as an
         // address_of unary (one glyph, kind-resolved), so type-position
         // consumers (@sizeOf, Type args, typed-literal heads) unwrap it here:
@@ -2629,16 +2744,16 @@ pub const Lowering = struct {
         const authored_default = self.authored_call_defaults.get(node);
         const saved_scope = self.scope;
         const saved_source = self.lexicalContext();
+        defer self.restoreLexicalContext(saved_source);
         const substitution: ?SubstitutionPin = if (authored_default) |dflt| .enter(self, dflt.substitution) else null;
         defer if (substitution) |pin| pin.restore();
         if (authored_default) |dflt| {
             self.scope = null;
             self.setCurrentEnvironment(dflt.environment);
             if (node.lexical_block != null) self.setDeclarationContext(node);
-        }
+        } else if (self.writer_types.get(node)) |written| self.enterTypeView(written);
         defer if (authored_default != null) {
             self.scope = saved_scope;
-            self.restoreLexicalContext(saved_source);
         };
         return switch (node.data) {
             .call => |*c| self.callResolver().resultType(c),
@@ -2722,11 +2837,16 @@ pub const Lowering = struct {
 
         pub fn enter(lowering: *Lowering, node: *const Node) AuthorScope {
             const saved = lowering.lexicalContext();
+            var switched = false;
             if (node.lexical_block != null or node.source_file != null) {
                 lowering.setDeclarationContext(node);
-                return .{ .lowering = lowering, .saved = saved, .switched = true };
+                switched = true;
             }
-            return .{ .lowering = lowering, .saved = saved, .switched = false };
+            if (lowering.writer_types.get(node)) |written| {
+                lowering.enterTypeView(written);
+                switched = true;
+            } else if (lowering.enterSignatureView(node)) switched = true;
+            return .{ .lowering = lowering, .saved = saved, .switched = switched };
         }
 
         pub fn leave(self: AuthorScope) void {
@@ -2739,6 +2859,7 @@ pub const Lowering = struct {
         environment: ?imports_mod.EnvironmentId,
         block: ?imports_mod.LexicalBlockId = null,
         order: ?@import("../name_lookup.zig").Order = null,
+        view: TypeView,
     };
 
     pub fn rangeCursorValue(self: *const Lowering, name: []const u8) ?i64 {
@@ -2750,7 +2871,7 @@ pub const Lowering = struct {
     }
 
     pub fn lexicalContext(self: *const Lowering) LexicalContext {
-        return .{ .source_file = self.current_source_file, .environment = self.current_environment, .block = self.current_lexical_block, .order = self.current_lookup_order };
+        return .{ .source_file = self.current_source_file, .environment = self.current_environment, .block = self.current_lexical_block, .order = self.current_lookup_order, .view = self.type_view };
     }
 
     pub fn restoreLexicalContext(self: *Lowering, context: LexicalContext) void {
@@ -2758,6 +2879,7 @@ pub const Lowering = struct {
         self.current_environment = context.environment;
         self.current_lexical_block = context.block;
         self.current_lookup_order = context.order;
+        self.type_view = context.view;
         if (self.diagnostics) |d| d.current_source_file = context.source_file;
     }
 
@@ -2776,6 +2898,7 @@ pub const Lowering = struct {
             .source_file = source_file,
             .environment = self.environmentForSource(source_file),
             .block = if (source_file != null and self.current_source_file != null and std.mem.eql(u8, source_file.?, self.current_source_file.?)) self.current_lexical_block else null,
+            .view = self.type_view,
         });
     }
 
@@ -2784,6 +2907,7 @@ pub const Lowering = struct {
             .source_file = if (environment) |env| self.program_index.declarations().environment(env).source else null,
             .environment = environment,
             .block = if (environment == self.current_environment) self.current_lexical_block else null,
+            .view = self.type_view,
         });
     }
 
@@ -2804,6 +2928,80 @@ pub const Lowering = struct {
         if (fd.body.lexical_block != null) {
             self.setDeclarationContext(fd.body);
         } else self.setCurrentEnvironment(self.functionEnvironment(fd));
+        self.enterTypeView(self.writerTypes(fd));
+    }
+
+    /// The innermost local type `name` in view.
+    pub fn localTypeInView(self: *const Lowering, name: []const u8) ?LocalType {
+        var s: ?*const Scope = self.scope;
+        while (s) |sc| : (s = sc.parent) {
+            if (self.type_view.floor) |floor| if (sc == floor) break;
+            if (sc.type_names.get(name)) |local| return local;
+        }
+        const captured = self.type_view.captured orelse return null;
+        return captured.get(name);
+    }
+
+    /// Whether a local type `name` declared in `from` is in view.
+    pub fn localTypeDeclared(self: *const Lowering, name: []const u8, from: []const u8) bool {
+        const local = self.localTypeInView(name) orelse return false;
+        return std.mem.eql(u8, local.source, from);
+    }
+
+    /// The local types in view, the innermost declaration of a name winning;
+    /// null when there are none.
+    pub fn captureLocalTypes(self: *Lowering) ?*const LocalTypes {
+        var live: ?*LocalTypes = null;
+        var s: ?*const Scope = self.scope;
+        while (s) |sc| : (s = sc.parent) {
+            if (self.type_view.floor) |floor| if (sc == floor) break;
+            var it = sc.type_names.iterator();
+            while (it.next()) |e| {
+                const view = live orelse blk: {
+                    const fresh = self.alloc.create(LocalTypes) catch @panic("out of memory");
+                    fresh.* = LocalTypes.init(self.alloc);
+                    live = fresh;
+                    break :blk fresh;
+                };
+                const gop = view.getOrPut(e.key_ptr.*) catch @panic("out of memory");
+                if (!gop.found_existing) gop.value_ptr.* = e.value_ptr.*;
+            }
+        }
+        const view = live orelse return self.type_view.captured;
+        if (self.type_view.captured) |captured| putAbsentLocalTypes(view, captured);
+        return view;
+    }
+
+    /// The local types a type declaration of the current block resolves under:
+    /// the block's declared types, then the rest of the types it declares, then
+    /// the local types in view.
+    pub fn declarationTypes(self: *Lowering) ?*const LocalTypes {
+        const scope = self.scope orelse return self.captureLocalTypes();
+        if (self.type_view.floor) |floor| if (scope == floor) return self.captureLocalTypes();
+        const view = self.alloc.create(LocalTypes) catch @panic("out of memory");
+        view.* = scope.type_names.clone() catch @panic("out of memory");
+        putAbsentLocalTypes(view, &scope.block_types);
+        if (self.captureLocalTypes()) |in_view| putAbsentLocalTypes(view, in_view);
+        return view;
+    }
+
+    /// Hide the live scopes from type-name verdicts and see `captured` instead;
+    /// scopes pushed afterwards stay in view.
+    pub fn enterTypeView(self: *Lowering, captured: ?*const LocalTypes) void {
+        self.type_view = .{ .floor = self.scope, .captured = captured };
+    }
+
+    /// The local types in view where `writer` is written; null for module-level code.
+    pub fn writerTypes(self: *const Lowering, writer: *const anyopaque) ?*const LocalTypes {
+        return self.writer_types.get(writer) orelse null;
+    }
+
+    /// Enter the view of the declaration whose written signature holds `node`;
+    /// false when no signature holds it.
+    pub fn enterSignatureView(self: *Lowering, node: *const Node) bool {
+        const writer = self.program_index.declarations().signature_writers.get(node) orelse return false;
+        self.enterTypeView(self.writerTypes(writer));
+        return true;
     }
 
     pub fn setDeclarationContext(self: *Lowering, node: *const Node) void {
@@ -2843,6 +3041,7 @@ pub const Lowering = struct {
     pub fn stampCallerSource(self: *Lowering, node: *Node) void {
         if (node.source_file != null) return;
         if (self.current_source_file) |src| node.source_file = src;
+        self.writer_types.put(node, self.captureLocalTypes()) catch @panic("out of memory");
     }
 
     pub fn emitError(self: *Lowering, name: []const u8, span: ?ast.Span) Ref {
@@ -2858,7 +3057,7 @@ pub const Lowering = struct {
             // failed. Setting SX_TRACE_UNRESOLVED=1 also dumps a Zig stack
             // trace at the emit site to surface the calling lowering path.
             const sf = self.current_source_file orelse "<unknown>";
-            const fn_name: []const u8 = if (self.builder.func) |fid|
+            const fn_name: []const u8 = if (self.builder.cursor.func) |fid|
                 self.module.types.getString(self.module.functions.items[@intFromEnum(fid)].name)
             else
                 "<top-level>";
@@ -2869,6 +3068,21 @@ pub const Lowering = struct {
             diags.addFmt(.err, span, "unresolved '{s}' (in {s} fn {s})", .{ name, sf, fn_name });
         }
         return self.emitPlaceholder(name);
+    }
+
+    /// A `name` nothing answers: the untaken branch that declares it, else
+    /// the unresolved error.
+    pub fn emitMiss(self: *Lowering, name: []const u8, span: ?ast.Span, read: NameRead) Ref {
+        if (self.diagnoseUntakenBranch(name, span, read)) return self.emitPlaceholder(name);
+        return self.emitError(name, span);
+    }
+
+    /// A bare `name` no declaration in the reader's view answers, though one
+    /// outside it does: the import advice, then the unresolved error.
+    pub fn emitNotVisible(self: *Lowering, name: []const u8, span: ?ast.Span) Ref {
+        if (self.diagnoseUntakenBranch(name, span, .bare)) return self.emitPlaceholder(name);
+        if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' is not visible; @import the module that declares it", .{name});
+        return self.emitError(name, span);
     }
 
     /// A body referenced an ENCLOSING function's local / param / local-const
@@ -2882,7 +3096,7 @@ pub const Lowering = struct {
     /// null-fallback re-lowers the same identifier through another guard.
     pub fn diagEnclosingLocalRef(self: *Lowering, name: []const u8, span: ?ast.Span, crossed: Scope.Boundary) Ref {
         if (self.diagnostics) |diags| {
-            const fn_idx: u32 = if (self.builder.func) |fid| @intFromEnum(fid) else std.math.maxInt(u32);
+            const fn_idx: u32 = if (self.builder.cursor.func) |fid| @intFromEnum(fid) else std.math.maxInt(u32);
             const key = std.fmt.allocPrint(self.alloc, "{d}:{s}", .{ fn_idx, name }) catch name;
             const gop = self.diag_enclosing_seen.getOrPut(key) catch null;
             const first = if (gop) |g| !g.found_existing else true;
@@ -3044,6 +3258,16 @@ pub const Lowering = struct {
         return self.builder.emit(.{ .widen = .{ .operand = len, .from = len_ty, .to = .i64 } }, .i64);
     }
 
+    /// An integer position (a range or slice bound, a part index) as the `i64`
+    /// its offset arithmetic runs in, extended by its own signedness. A
+    /// payload-less enum is its backing integer.
+    pub fn positionI64(self: *Lowering, pos: Ref) Ref {
+        const ty = self.builder.getRefType(pos);
+        if (self.enumBackingType(ty)) |backing| return self.positionI64(self.coerceExplicit(pos, ty, backing));
+        if (ty == .i64 or self.module.types.integerLayout(ty) == null) return pos;
+        return self.coerceExplicit(pos, ty, .i64);
+    }
+
     /// The element type when `ty` is a POINTER TO AN ARRAY (`*[N]T` → T),
     /// else null. Indexing auto-derefs this shape (GEP the pointee array
     /// through the pointer value); kept OUT of `getElementType` so the
@@ -3087,7 +3311,7 @@ pub const Lowering = struct {
     /// indexable presents that payload — the guard proved presence, so `o[i]`
     /// and `o.method()` reach the container itself. `null` for every other
     /// shape, and the declared type stands: an un-narrowed `o[i]` keeps its
-    /// optional-chain result, and identifier inference (`q := o`) never peels.
+    /// optional-chain result.
     pub fn narrowedContainerChild(self: *Lowering, node: *const ast.Node) ?TypeId {
         if (node.data != .identifier) return null;
         if (!self.provenPresent(node.data.identifier.name)) return null;
@@ -3234,6 +3458,12 @@ pub const Lowering = struct {
         return self.untypedOperandTypeAt(op, operand, self.operandType(self.inferExprType(peer)));
     }
 
+    /// `untypedOperandType` beside a peer whose operand type is `peer_ty`.
+    pub fn untypedOperandTypeBeside(self: *Lowering, op: ast.BinaryOp.Op, operand: *const Node, peer: *const Node, peer_ty: TypeId) ?TypeId {
+        if (program_index_mod.untypedConst(peer, self) != null) return null;
+        return self.untypedOperandTypeAt(op, operand, peer_ty);
+    }
+
     /// The type an untyped operand of an arithmetic or bitwise `op` takes from
     /// a peer of `peer_ty`: an integer takes a numeric peer's type or a vector
     /// peer's lane type, and a float takes a vector peer's float lane type.
@@ -3274,7 +3504,7 @@ pub const Lowering = struct {
     /// the same alias are ambiguous.
     pub fn namespaceAliasVerdict(self: *Lowering, alias: []const u8) AliasVerdict {
         const from = self.current_source_file orelse return .none;
-        return self.namespaceAliasVerdictIn(alias, self.environmentForSource(from).?);
+        return self.namespaceAliasVerdictFrom(alias, from);
     }
 
     /// `namespaceAliasVerdict` with an explicit querying source — for callers
@@ -3282,6 +3512,7 @@ pub const Lowering = struct {
     /// alias decl whose RHS is `ns.X`: `ns` binds in the alias author's file,
     /// not the use site's).
     pub fn namespaceAliasVerdictFrom(self: *Lowering, alias: []const u8, from: []const u8) AliasVerdict {
+        if (self.localTypeDeclared(alias, from)) return .none;
         return self.namespaceAliasVerdictIn(alias, self.environmentForSource(from).?);
     }
 
@@ -3452,6 +3683,7 @@ pub const Lowering = struct {
 
     pub fn qualifiedMemberVerdictFrom(self: *Lowering, path: []const u8, from: []const u8) QualifiedMemberVerdict {
         const first_dot = std.mem.indexOfScalar(u8, path, '.') orelse return .not_qualified;
+        if (self.localTypeDeclared(path[0..first_dot], from)) return .not_qualified;
         const table = self.program_index.declarations();
         var resolver_ = self.resolver();
         const context = self.lookupContext(self.environmentForSource(from).?);
@@ -3538,19 +3770,61 @@ pub const Lowering = struct {
     /// waits until the exact scope it would have to come from is final (§7.9);
     /// at finality the ordinary namespace diagnostic stands.
     pub fn namespaceMissWaits(self: *Lowering, miss: MissingMember) bool {
-        if (!self.expansion.scheduled()) return false;
-        const target: resolver_mod.Resolver.Qualifier = if (miss.scope_view) |view|
-            .{ .scope = view }
-        else
-            .{ .namespace = .{ .table = self.program_index.declarations(), .environment = miss.environment orelse return false } };
-        if (!self.pendingLookup(target, miss.member)) return false;
-        self.expansion.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to declare '{s}'", .{
+        if (!self.expansion.scheduled() or !self.namespaceMissPending(miss)) return false;
+        self.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to declare '{s}'", .{
             miss.namespace, miss.member,
         }) catch "a module scope to be final");
         return true;
     }
 
-    fn pendingLookup(self: *Lowering, target: ?resolver_mod.Resolver.Qualifier, name: []const u8) bool {
+    /// The bare-name counterpart of `namespaceMissWaits`.
+    pub fn bareNameMissWaits(self: *Lowering, name: []const u8) bool {
+        if (!self.expansion.scheduled()) return false;
+        const awaited = self.pendingLookup(null, name) orelse return false;
+        self.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to be declared", .{awaited}) catch @panic("out of memory"));
+        return true;
+    }
+
+    /// Record a fact the current fold waits on. Everything the fold lowers from
+    /// its first wait on is lowered again once the fact fires, so what it
+    /// reports meanwhile is dropped when the fold ends.
+    pub fn awaitFact(self: *Lowering, fact: []const u8) void {
+        if (self.expansion.awaited == null) self.speculation = .{
+            .diagnostics = if (self.diagnostics) |d| d.items.items.len else null,
+            .assignability_errors = self.assignability_error_count,
+        };
+        self.expansion.awaitFact(fact);
+    }
+
+    /// A monomorph lowered while the fold awaits leaves its cache, and its slot
+    /// returns to an extern stub under its name, keeping its signature, which
+    /// the next instantiation upgrades in place.
+    pub fn discardSpeculativeInstance(self: *Lowering, cache: *instances.Cache(FuncId), key: instances.Key, fid: FuncId) void {
+        if (!self.expansion.awaiting()) return;
+        self.module.discardToStub(fid);
+        _ = cache.remove(key);
+        _ = self.instance_names.remove(self.module.types.getString(self.module.getFunction(fid).name));
+    }
+
+    pub fn dropSpeculativeDiagnostics(self: *Lowering) void {
+        if (!self.expansion.awaiting()) return;
+        const d = self.diagnostics orelse return;
+        d.items.shrinkRetainingCapacity(self.speculation.diagnostics orelse return);
+        self.assignability_error_count = self.speculation.assignability_errors;
+    }
+
+    pub fn namespaceMissPending(self: *Lowering, miss: MissingMember) bool {
+        const target: resolver_mod.Resolver.Qualifier = if (miss.scope_view) |view|
+            .{ .scope = view }
+        else
+            .{ .namespace = .{ .table = self.program_index.declarations(), .environment = miss.environment orelse return false } };
+        return self.pendingLookup(target, miss.member) != null;
+    }
+
+    /// The name a lookup of `name` waits on: `name` itself where only an
+    /// undecided group can declare it, or what the held declaration it selects
+    /// waits on.
+    pub fn pendingLookup(self: *Lowering, target: ?resolver_mod.Resolver.Qualifier, name: []const u8) ?[]const u8 {
         const lookup = @import("../name_lookup.zig");
         const table = self.program_index.declarations();
         var resolver_ = self.resolver();
@@ -3559,13 +3833,13 @@ pub const Lowering = struct {
         const context = self.lookupContext(self.current_environment orelse if (target) |qualifier| switch (qualifier) {
             .namespace => |namespace| namespace.environment,
             .scope => |scope| scope.context.environment,
-        } else return false);
+        } else return null);
         const published = if (target) |qualifier|
             query.surface(qualifier, name, context.source()) catch @panic("out of memory")
         else
             query.bare(context, name, context.source()) catch @panic("out of memory");
         defer self.alloc.free(published.imported);
-        if (published.found()) return false;
+        if (published.found()) return self.held_decls.get((published.own orelse published.imported[0]).declaration.id);
         const contributions = self.expansion.contributions(table);
         defer self.alloc.free(contributions.declarations);
         defer self.alloc.free(contributions.spreads);
@@ -3576,15 +3850,58 @@ pub const Lowering = struct {
         else
             query.bare(context, name, context.source()) catch @panic("out of memory");
         defer self.alloc.free(possible.imported);
-        return possible.found();
+        return if (possible.found()) name else null;
+    }
+
+    /// The unselected branch `name` would have read, and the declaration it
+    /// would have read there. Null when anything published answers the name.
+    fn untakenDeclaration(self: *Lowering, name: []const u8, read: NameRead) ?struct { branch: lower_worklist.Untaken, declaration: imports_mod.DeclId } {
+        const lookup = @import("../name_lookup.zig");
+        const table = self.program_index.declarations();
+        var resolver_ = self.resolver();
+        var query = lookup.Query(*resolver_mod.Resolver).init(&resolver_, self.alloc);
+        defer query.deinit();
+        const context = self.lookupContext(self.current_environment orelse return null);
+        const published = query.bare(context, name, context.source()) catch @panic("out of memory");
+        defer self.alloc.free(published.imported);
+        if (published.found()) return null;
+        for (self.expansion.untaken.items) |branch| {
+            const contributions = self.expansion.untakenContributions(branch, table, self.program_index.module_cache);
+            defer self.alloc.free(contributions.declarations);
+            defer self.alloc.free(contributions.spreads);
+            defer self.alloc.free(contributions.imports);
+            query.contributions = contributions;
+            const possible = query.bare(context, name, context.source()) catch @panic("out of memory");
+            defer self.alloc.free(possible.imported);
+            const selected = possible.own orelse if (possible.imported.len > 0) possible.imported[0] else continue;
+            if (read == .dot_call and !dotCallable(self.program_index.declaration(selected.declaration.id))) continue;
+            return .{ .branch = branch, .declaration = selected.declaration.id };
+        }
+        return null;
+    }
+
+    /// Report a `name` that only an unselected branch declares, as that
+    /// branch. True when it is one.
+    fn diagnoseUntakenBranch(self: *Lowering, name: []const u8, span: ?ast.Span, read: NameRead) bool {
+        const d = self.diagnostics orelse return false;
+        const untaken = self.untakenDeclaration(name, read) orelse return false;
+        const id = d.addFmtId(.err, span, "'{s}' is declared only in a branch that is not taken", .{name});
+        const saved = d.current_source_file;
+        defer d.current_source_file = saved;
+        d.current_source_file = untaken.branch.source_file;
+        d.addNoteFmt(id, untaken.branch.span, "{s} does not take that branch", .{untaken.branch.what});
+        const info = self.program_index.declaration(untaken.declaration);
+        d.current_source_file = info.source;
+        d.addNoteFmt(id, info.span, "'{s}' is declared here", .{name});
+        return true;
     }
 
     pub fn scopeMemberPending(self: *Lowering, view: resolver_mod.ScopeView, name: []const u8) bool {
-        return self.pendingLookup(.{ .scope = view }, name);
+        return self.pendingLookup(.{ .scope = view }, name) != null;
     }
 
     pub fn bareNamePending(self: *Lowering, name: []const u8) bool {
-        return self.pendingLookup(null, name);
+        return self.pendingLookup(null, name) != null;
     }
 
     pub fn qualifiedMemberVerdict(self: *Lowering, path: []const u8) QualifiedMemberVerdict {
@@ -3747,17 +4064,22 @@ pub const Lowering = struct {
     }
 
     /// Operands valid for bitwise/shift ops (`& | ^ << >>`): integers
-    /// (incl. custom widths), enums (flags are int-backed), bool, and SIMD
-    /// vectors. NOT floats, strings, pointers, or aggregates. `.unresolved`
-    /// passes (see `isOrderingOperand`).
+    /// (incl. custom widths), enums (flags are int-backed), and SIMD
+    /// vectors. NOT bool, floats, strings, pointers, or aggregates.
+    /// `.unresolved` passes (see `isOrderingOperand`).
     pub fn isBitwiseOperand(self: *Lowering, ty: TypeId) bool {
         if (ty == .unresolved) return true;
-        if (self.isIntEx(ty) or ty == .bool) return true;
+        if (self.isIntEx(ty)) return true;
         if (ty.isBuiltin()) return false;
         return switch (self.module.types.get(ty)) {
             .@"enum", .vector => true,
             else => false,
         };
+    }
+
+    /// A bool meets only a bool: it converts to and from numbers only explicitly.
+    fn isBoolOperand(ty: TypeId) bool {
+        return ty == .bool or ty == .unresolved;
     }
 
     /// Human-readable description of a typed module-const initializer, used in
@@ -3801,17 +4123,30 @@ pub const Lowering = struct {
     /// or feeds mismatched LLVM types to `icmp` (ordering → verifier failure).
     /// True when the pairing was diagnosed.
     pub fn diagOperandTypes(self: *Lowering, op: ast.BinaryOp.Op, lhs_ty: TypeId, rhs_ty: TypeId, span: ast.Span) bool {
-        const ok = switch (op) {
-            .add, .sub, .mul, .div, .mod => self.isArithOperand(lhs_ty) and self.isArithOperand(rhs_ty),
-            .lt, .lte, .gt, .gte => self.isOrderingOperand(lhs_ty) and self.isOrderingOperand(rhs_ty),
-            .bit_and, .bit_or, .bit_xor, .shl, .shr => self.isBitwiseOperand(lhs_ty) and self.isBitwiseOperand(rhs_ty),
-            else => true,
+        if (self.operandsFit(op, lhs_ty, rhs_ty)) return false;
+        const d = self.diagnostics orelse return true;
+        const beside_bool: ?TypeId = if (lhs_ty == .bool) rhs_ty else if (rhs_ty == .bool) lhs_ty else null;
+        if (beside_bool) |ty| if (self.coercionResolver().isNumericScalar(ty) and self.operandsFit(op, ty, ty)) {
+            d.addFmt(.err, span, "cannot apply '{s}' to operands of type '{s}' and '{s}'; use an explicit cast (`.({s})`)", .{
+                binOpSymbol(op), self.formatTypeName(lhs_ty), self.formatTypeName(rhs_ty), self.formatTypeName(ty),
+            });
+            return true;
         };
-        if (ok) return false;
-        if (self.diagnostics) |d| d.addFmt(.err, span, "cannot apply '{s}' to operands of type '{s}' and '{s}'", .{
+        d.addFmt(.err, span, "cannot apply '{s}' to operands of type '{s}' and '{s}'", .{
             binOpSymbol(op), self.formatTypeName(lhs_ty), self.formatTypeName(rhs_ty),
         });
         return true;
+    }
+
+    fn operandsFit(self: *Lowering, op: ast.BinaryOp.Op, lhs_ty: TypeId, rhs_ty: TypeId) bool {
+        return switch (op) {
+            .add, .sub, .mul, .div, .mod => self.isArithOperand(lhs_ty) and self.isArithOperand(rhs_ty),
+            .lt, .lte, .gt, .gte => self.isOrderingOperand(lhs_ty) and self.isOrderingOperand(rhs_ty),
+            .bit_and, .bit_or, .bit_xor => (self.isBitwiseOperand(lhs_ty) and self.isBitwiseOperand(rhs_ty)) or
+                (isBoolOperand(lhs_ty) and isBoolOperand(rhs_ty)),
+            .shl, .shr => self.isBitwiseOperand(lhs_ty) and self.isBitwiseOperand(rhs_ty),
+            else => true,
+        };
     }
 
     pub fn binOpSymbol(op: ast.BinaryOp.Op) []const u8 {
@@ -3936,6 +4271,8 @@ pub const Lowering = struct {
     pub const foldComptimeStructField = lower_comptime.foldComptimeStructField;
     pub const evalComptimeCondition = lower_comptime.evalComptimeCondition;
     pub const evalComptimeMatch = lower_comptime.evalComptimeMatch;
+    pub const selectComptimeArm = lower_comptime.selectComptimeArm;
+    pub const compareComptimeValue = lower_comptime.compareComptimeValue;
     pub const evalStaticTypeMatch = lower_comptime.evalStaticTypeMatch;
     pub const staticTypeMatchesCategory = lower_comptime.staticTypeMatchesCategory;
     pub const isErasedProtocolType = lower_comptime.isErasedProtocolType;
@@ -4010,6 +4347,7 @@ pub const Lowering = struct {
 
     // --- lower/stmt.zig (lower_stmt) ---
     pub const lowerBlock = lower_stmt.lowerBlock;
+    pub const declareLocalTypes = lower_stmt.declareLocalTypes;
     pub const lowerInlineBranch = lower_stmt.lowerInlineBranch;
     pub const lowerBlockValue = lower_stmt.lowerBlockValue;
     pub const TailDemand = lower_stmt.TailDemand;
@@ -4082,6 +4420,11 @@ pub const Lowering = struct {
     pub const nullCmpBinding = lower_control_flow.nullCmpBinding;
     pub const collectPresentIfTrue = lower_control_flow.collectPresentIfTrue;
     pub const collectPresentIfFalse = lower_control_flow.collectPresentIfFalse;
+    pub const lowerShortCircuitRhs = lower_control_flow.lowerShortCircuitRhs;
+    pub const exposeAddress = lower_control_flow.exposeAddress;
+    pub const endExposedProofs = lower_control_flow.endExposedProofs;
+    pub const endLoopProofs = lower_control_flow.endLoopProofs;
+    pub const endBuildBlockProofs = lower_control_flow.endBuildBlockProofs;
     pub const narrowSnapshot = lower_control_flow.narrowSnapshot;
     pub const narrowSet = lower_control_flow.narrowSet;
     pub const narrowRestore = lower_control_flow.narrowRestore;
@@ -4120,6 +4463,7 @@ pub const Lowering = struct {
     pub const lowerDeferredTypeFns = lower_decl.lowerDeferredTypeFns;
     pub const lowerDecls = lower_decl.lowerDecls;
     pub const detectContextDecl = lower_decl.detectContextDecl;
+    pub const adoptContextMode = lower_decl.adoptContextMode;
     pub const collectContextExtensions = lower_context_ext.collectContextExtensions;
     pub const assembleContext = lower_context_ext.assembleContext;
     pub const assembleContextEarly = lower_context_ext.assembleContextEarly;
@@ -4162,6 +4506,7 @@ pub const Lowering = struct {
     pub const selectCallableAuthor = lower_decl.selectCallableAuthor;
     pub const callableAuthorFn = lower_decl.callableAuthorFn;
     pub const authorNamesNoType = lower_decl.authorNamesNoType;
+    pub const constAuthorType = lower_decl.constAuthorType;
     pub const CallableKinds = lower_decl.CallableKinds;
     pub const selectNominalLeaf = lower_decl.selectNominalLeaf;
     pub const typeNodeLeavesReady = lower_decl.typeNodeLeavesReady;
@@ -4198,6 +4543,7 @@ pub const Lowering = struct {
     pub const PlainStructMethod = lower_nominal.PlainStructMethod;
     pub const StaticStructHead = lower_nominal.StaticStructHead;
     pub const registerStructDecl = lower_nominal.registerStructDecl;
+    pub const refuseTypeMembers = lower_nominal.refuseTypeMembers;
     pub const reserveStructLayout = lower_nominal.reserveStructLayout;
     pub const staticStructHead = lower_nominal.staticStructHead;
     pub const hasPlainStructAuthor = lower_nominal.hasPlainStructAuthor;
@@ -4223,12 +4569,12 @@ pub const Lowering = struct {
     pub const reserveShadowProtocolSlot = lower_nominal.reserveShadowProtocolSlot;
     pub const topLevelTypeDecl = lower_nominal.topLevelTypeDecl;
     pub const reserveShadowSlot = lower_nominal.reserveShadowSlot;
+    pub const reserveLocalTypeSlot = lower_nominal.reserveLocalTypeSlot;
     pub const internNamedTypeDecl = lower_nominal.internNamedTypeDecl;
     pub const adoptsForwardStructStub = lower_nominal.adoptsForwardStructStub;
     pub const shadowNominalId = lower_nominal.shadowNominalId;
     pub const declIdentityName = lower_nominal.declIdentityName;
     pub const nameHasMultipleTypeAuthors = lower_nominal.nameHasMultipleTypeAuthors;
-    pub const nameHasMultipleAuthors = lower_nominal.nameHasMultipleAuthors;
     pub const rawNamedTypePtr = lower_nominal.rawNamedTypePtr;
     pub const buildGenericStructTemplate = lower_nominal.buildGenericStructTemplate;
     pub const qualifiedStructTemplate = lower_nominal.qualifiedStructTemplate;
@@ -4400,6 +4746,7 @@ pub const Lowering = struct {
     pub const intCastErrorSet = lower_call.intCastErrorSet;
     pub const lowerCall = lower_call.lowerCall;
     pub const ufcsGenericBindsAll = lower_call.ufcsGenericBindsAll;
+    pub const ufcsReceiverConcrete = lower_call.ufcsReceiverConcrete;
     pub const ufcsFunction = lower_call.ufcsFunction;
     pub const selectUfcsGenericByReceiver = lower_call.selectUfcsGenericByReceiver;
     pub const diagnoseMissingContext = lower_call.diagnoseMissingContext;
@@ -4411,7 +4758,6 @@ pub const Lowering = struct {
     pub const tryLowerReflectionCall = lower_call.tryLowerReflectionCall;
     pub const tryLowerAtomicIntrinsic = lower_call.tryLowerAtomicIntrinsic;
     pub const tryLowerVolatileIntrinsic = lower_call.tryLowerVolatileIntrinsic;
-    pub const tryLowerPrintfIntrinsic = lower_call.tryLowerPrintfIntrinsic;
     pub const runtimeBinding = lower_binding.runtimeBinding;
     pub const traceFrameType = lower_binding.traceFrameType;
     pub const isMetaMember = lower_binding.isMetaMember;
@@ -4426,6 +4772,7 @@ pub const Lowering = struct {
     pub const expandCallDefaults = lower_call.expandCallDefaults;
     pub const userParamTypes = lower_call.userParamTypes;
     pub const resolveCallParamTypes = lower_call.resolveCallParamTypes;
+    pub const writtenParamTypes = lower_call.writtenParamTypes;
     pub const callableLocalShadow = lower_call.callableLocalShadow;
 
     // --- lower/cvariadic.zig (lower_cvariadic) ---
@@ -4535,6 +4882,7 @@ pub const Lowering = struct {
 
     // --- lower/expr.zig (lower_expr) ---
     pub const lowerStructLiteral = lower_expr.lowerStructLiteral;
+    pub const payloadEnumHead = lower_expr.payloadEnumHead;
     pub const StructLiteralIndices = lower_expr.StructLiteralIndices;
     pub const literalSpreadTypes = lower_expr.literalSpreadTypes;
     pub const checkPlainInitializerNames = lower_expr.checkPlainInitializerNames;
@@ -4568,6 +4916,7 @@ pub const Lowering = struct {
     pub const lowerStructConstant = lower_expr.lowerStructConstant;
     pub const lowerStringLiteral = lower_expr.lowerStringLiteral;
     pub const stringLiteralBytes = lower_expr.stringLiteralBytes;
+    pub const typeNamedHere = lower_expr.typeNamedHere;
     pub const literalShape = lower_expr.literalShape;
     pub const literalType = lower_expr.literalType;
     pub const literalNodeType = lower_expr.literalNodeType;
@@ -4611,6 +4960,7 @@ pub const Lowering = struct {
     pub const lowerSliceExpr = lower_expr.lowerSliceExpr;
     pub const lowerTupleLiteral = lower_expr.lowerTupleLiteral;
     pub const lowerDerefExpr = lower_expr.lowerDerefExpr;
+    pub const diagProvenUnwrap = lower_expr.diagProvenUnwrap;
     pub const lowerForceUnwrap = lower_expr.lowerForceUnwrap;
     pub const diagOptionalOperand = lower_expr.diagOptionalOperand;
     pub const unwrapOptionalOperand = lower_expr.unwrapOptionalOperand;

@@ -196,19 +196,15 @@ serverEntry :: (arg: *void) -> *void abi(.c) {
     null
 }
 
-requestOn :: (conn: *http.ClientConn, path: string, headers: string,
-               storage: [*]u8, cap: i64) -> (ClientResponse, bool) {
-    se := http.Client.sendOn(conn, "GET", path, "content.test", headers, "");
-    if se { return .{}, true; }
-    response, re := http.Client.recvOn(conn, storage, cap);
-    if re { return .{}, true; }
-    return response, false;
+requestOn :: (conn: *http.ClientConn, path: string, headers: string) -> (ClientResponse, !http.ClientErr) {
+    try http.Client.sendOn(conn, .{ path = path, host = "content.test", extraHeaders = headers });
+    return http.Client.recvOn(conn);
 }
 
 writeAll :: (fd: i32, data: string) -> bool {
     at : i64 = 0;
     while at < data.len {
-        n := socket.write(fd, *data.ptr[at], (data.len - at));
+        n := c.write(fd, *data.ptr[at], (data.len - at));
         if n <= 0 { return false; }
         at += n;
     }
@@ -219,12 +215,12 @@ malformedResponseFails :: (wire: string) -> bool {
     pair : [2]i32 = ---;
     if socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]) != 0 { return false; }
     if !writeAll(pair[1], wire) {
-        socket.close(pair[0]); socket.close(pair[1]); return false;
+        c.close(pair[0]); c.close(pair[1]); return false;
     }
-    socket.close(pair[1]);
-    storage : [4096]u8 = ---;
-    _, e := http.Client.recv(pair[0], *storage[0], storage.len);
-    socket.close(pair[0]);
+    c.close(pair[1]);
+    response, e := http.Client.recv(pair[0]);
+    if !e { response.deinit(); }
+    c.close(pair[0]);
     e == .Recv
 }
 
@@ -233,29 +229,27 @@ exactCapacityDecodes :: (plain: string, packed: string) -> bool {
     if socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *pair[0]) != 0 { return false; }
     head := "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n";
     if !writeAll(pair[1], head) or !writeAll(pair[1], packed) {
-        socket.close(pair[0]); socket.close(pair[1]); return false;
+        c.close(pair[0]); c.close(pair[1]); return false;
     }
-    socket.close(pair[1]);
-    cap := head.len + plain.len;
-    storage := context.allocator.allocBytes(cap);
-    if storage == null { socket.close(pair[0]); return false; }
-    response, e := http.Client.recv(pair[0], storage, cap);
-    socket.close(pair[0]);
-    ok := !e and response.decodedFrom != null and response.decodedFrom?! == http.ContentCoding.gzip
+    c.close(pair[1]);
+    response, e := http.Client.recv(pair[0], "GET", head.len + plain.len);
+    c.close(pair[0]);
+    if e { return false; }
+    ok := response.decodedFrom != null and response.decodedFrom?! == http.ContentCoding.gzip
         and response.header("content-encoding").len == 0
         and same(response.body, plain);
-    context.allocator.deallocBytes(storage);
+    response.deinit();
     ok
 }
 
-faultedStreamRejected :: (port: i64, path: string, headers: string,
-                            storage: [*]u8, cap: i64) -> bool {
+faultedStreamRejected :: (port: i64, path: string, headers: string) -> bool {
     opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 5000 };
     conn, oe := http.Client.open("127.0.0.1", port, opts);
     if oe { return false; }
-    se := http.Client.sendOn(*conn, "GET", path, "content.test", headers, "");
+    se := http.Client.sendOn(*conn, .{ path = path, host = "content.test", extraHeaders = headers });
     if se { http.Client.closeConn(*conn); return false; }
-    _, re := http.Client.recvOn(*conn, storage, cap);
+    response, re := http.Client.recvOn(*conn);
+    if !re { response.deinit(); }
     http.Client.closeConn(*conn);
     re == .Recv
 }
@@ -280,208 +274,212 @@ runServerCases :: (app: *App, poolCount: i64) -> bool {
     opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 5000 };
     conn, oe := http.Client.open("127.0.0.1", port, opts);
     if oe { srv.stop(); t.join(); srv.close(); return false; }
-    storage : [*]u8 = context.allocator.allocBytes(BODY_LEN + 4096);
+    // Every response below is read into this arena and returned with it.
+    arena := mem.Arena.init(context.allocator, 65536);
     ok := true;
-
-    // The default client advertises both codings; the server tie-breaks gzip.
-    fixed, fe := requestOn(*conn, "/fixed", "", storage, BODY_LEN + 4096);
-    if fe or fixed.status != 200 or fixed.decodedFrom == null or fixed.decodedFrom?! != http.ContentCoding.gzip
-        or fixed.header("content-encoding").len != 0
-        or fixed.header("content-length").len != 0
-        or fixed.header("vary") != "Accept-Encoding"
-        or !same(fixed.body, app.body[..FIXED_LEN]) { ok = false; }
-    // Header normalization + decoded metadata make accidental double decode
-    // visible and prevent a compressed Content-Length from sizing plain data.
-    doubleBytes, doubleDecode := gzip.decode(fixed.body, BODY_LEN);
-    if !doubleDecode {
-        context.allocator.deallocBytes(doubleBytes.ptr);
-        ok = false;
-    }
-
-    // Explicit weights select RFC 9110 `deflate` (zlib framing).
-    deflated, de := requestOn(*conn, "/fixed",
-        "Accept-Encoding: deflate, gzip;q=0.5\r\n", storage, BODY_LEN + 4096);
-    if de or deflated.decodedFrom == null or deflated.decodedFrom?! != http.ContentCoding.deflate
-        or deflated.header("content-encoding").len != 0
-        or !same(deflated.body, app.body[..FIXED_LEN]) { ok = false; }
-
-    // Identity has a higher default q than a lower-weight gzip offer.
-    identity, ie := requestOn(*conn, "/fixed",
-        "Accept-Encoding: gzip;q=0.5\r\n", storage, BODY_LEN + 4096);
-    if ie or identity.header("content-encoding").len != 0
-        or identity.decodedFrom != null
-        or identity.header("vary") != "Accept-Encoding"
-        or !same(identity.body, app.body[..FIXED_LEN]) { ok = false; }
-
-    small, sme := requestOn(*conn, "/small", "", storage, BODY_LEN + 4096);
-    if sme or small.header("content-encoding").len != 0 or small.body != "small"
-        or small.header("vary") != "Accept-Encoding" { ok = false; }
-
-    png, pe := requestOn(*conn, "/png", "", storage, BODY_LEN + 4096);
-    if pe or png.header("content-encoding").len != 0
-        or !same(png.body, app.body[..FIXED_LEN]) { ok = false; }
-
-    jsonp, jpe := requestOn(*conn, "/jsonp", "", storage, BODY_LEN + 4096);
-    if jpe or jsonp.header("content-encoding").len != 0
-        or !same(jsonp.body, app.body[..FIXED_LEN]) { ok = false; }
-
-    disabled, die := requestOn(*conn, "/disabled", "", storage, BODY_LEN + 4096);
-    if die or disabled.header("content-encoding").len != 0
-        or !same(disabled.body, app.body[..FIXED_LEN]) { ok = false; }
-
-    partial, pae := requestOn(*conn, "/partial", "", storage, BODY_LEN + 4096);
-    if pae or partial.status != 206 or partial.decodedFrom != null
-        or partial.header("content-encoding").len != 0
-        or partial.header("content-range") != "bytes 0-65535/200000"
-        or !same(partial.body, app.body[..FIXED_LEN]) { ok = false; }
-
-    unchanged, ute := requestOn(*conn, "/no-transform", "", storage, BODY_LEN + 4096);
-    if ute or unchanged.decodedFrom != null or unchanged.header("content-encoding").len != 0
-        or unchanged.header("cache-control") != "public, no-transform"
-        or !same(unchanged.body, app.body[..FIXED_LEN]) { ok = false; }
-
-    repeated, rce := requestOn(*conn, "/no-transform-repeat", "", storage, BODY_LEN + 4096);
-    if rce or repeated.decodedFrom != null or repeated.header("content-encoding").len != 0
-        or !same(repeated.body, app.body[..FIXED_LEN]) { ok = false; }
-
-    strong, see := requestOn(*conn, "/strong-etag", "", storage, BODY_LEN + 4096);
-    if see or strong.decodedFrom != null or strong.header("etag") != "\"identity-v1\""
-        or !same(strong.body, app.body[..FIXED_LEN]) { ok = false; }
-
-    weak, wee := requestOn(*conn, "/weak-etag", "", storage, BODY_LEN + 4096);
-    if wee or weak.decodedFrom == null or weak.decodedFrom?! != http.ContentCoding.gzip
-        or weak.header("etag") != "W/\"semantic-v1\""
-        or !same(weak.body, app.body[..FIXED_LEN]) { ok = false; }
-
-    digest, dge := requestOn(*conn, "/digest", "", storage, BODY_LEN + 4096);
-    if dge or digest.decodedFrom != null or digest.header("content-digest").len == 0
-        or !same(digest.body, app.body[..FIXED_LEN]) { ok = false; }
-
-    ranged, rge := requestOn(*conn, "/range-request", "Range: bytes=0-99\r\n",
-        storage, BODY_LEN + 4096);
-    if rge or ranged.body != "range-no-ae" { ok = false; }
-
-    rangedMeta, rme := requestOn(*conn, "/content-range", "", storage, BODY_LEN + 4096);
-    if rme or rangedMeta.decodedFrom != null
-        or rangedMeta.header("content-range") != "bytes 0-65535/200000"
-        or !same(rangedMeta.body, app.body[..FIXED_LEN]) { ok = false; }
-
-    unsatisfied, use := requestOn(*conn, "/unsatisfied", "", storage, BODY_LEN + 4096);
-    if use or unsatisfied.status != 416 or unsatisfied.decodedFrom != null
-        or unsatisfied.header("content-range") != "bytes */200000" { ok = false; }
-
-    codedPartial, cpe := requestOn(*conn, "/coded-partial", "", storage, BODY_LEN + 4096);
-    if cpe or codedPartial.status != 206 or codedPartial.decodedFrom != null
-        or codedPartial.header("content-encoding") != "gzip"
-        or !same(codedPartial.body, app.packed) { ok = false; }
-
-    codedUnsat, cue := requestOn(*conn, "/coded-unsatisfied", "", storage, BODY_LEN + 4096);
-    if cue or codedUnsat.status != 416 or codedUnsat.decodedFrom != null
-        or codedUnsat.header("content-encoding") != "gzip"
-        or !same(codedUnsat.body, app.packed) { ok = false; }
-
-    existing, exe := requestOn(*conn, "/existing", "", storage, BODY_LEN + 4096);
-    if exe or existing.decodedFrom == null or existing.decodedFrom?! != http.ContentCoding.gzip
-        or !same(existing.body, app.body) { ok = false; }
-
-    refused, re := requestOn(*conn, "/fixed",
-        "Accept-Encoding: gzip;q=0, deflate;q=0, identity;q=0\r\n",
-        storage, BODY_LEN + 4096);
-    if re or refused.status != 406 or refused.body.len != 0 { ok = false; }
-
-    refusal := "Accept-Encoding: gzip, identity;q=0\r\n";
-    floorRefused, fre := requestOn(*conn, "/small", refusal, storage, BODY_LEN + 4096);
-    disabledRefused, dre := requestOn(*conn, "/disabled", refusal, storage, BODY_LEN + 4096);
-    mediaRefused, mre := requestOn(*conn, "/png", refusal, storage, BODY_LEN + 4096);
-    transformRefused, tre := requestOn(*conn, "/no-transform-repeat", refusal, storage, BODY_LEN + 4096);
-    rangeRefused, rre := requestOn(*conn, "/partial", refusal, storage, BODY_LEN + 4096);
-    validatorRefused, vre := requestOn(*conn, "/strong-etag", refusal, storage, BODY_LEN + 4096);
-    if fre or dre or mre or tre or rre or vre
-        or floorRefused.status != 406 or disabledRefused.status != 406
-        or mediaRefused.status != 406 or transformRefused.status != 406
-        or rangeRefused.status != 406 or validatorRefused.status != 406 { ok = false; }
-
-    framingCl, fce := requestOn(*conn, "/framing-cl", "", storage, BODY_LEN + 4096);
-    if fce or framingCl.status != 500 or framingCl.header("content-length") == "999" { ok = false; }
-    framingTe, fte := requestOn(*conn, "/framing-te", "", storage, BODY_LEN + 4096);
-    if fte or framingTe.status != 500 or framingTe.header("transfer-encoding") == "chunked" { ok = false; }
-
-    // Chunked transfer framing is removed before incremental gzip decode.
-    streamed, stre := requestOn(*conn, "/stream", "", storage, BODY_LEN + 4096);
-    if stre or streamed.header("transfer-encoding") != "chunked"
-        or streamed.header("content-encoding").len != 0
-        or streamed.decodedFrom == null or streamed.decodedFrom?! != http.ContentCoding.gzip
-        or !same(streamed.body, app.body) { ok = false; }
-
-    // The entire compressed transfer was consumed; keep-alive remains clean.
-    pong, poe := requestOn(*conn, "/small", "Accept-Encoding: identity\r\n",
-        storage, BODY_LEN + 4096);
-    if poe or pong.body != "small" { ok = false; }
-    http.Client.closeConn(*conn);
-
-    // A negative producer result is a fault, never clean EOF. Exercise before
-    // and after output, both raw and through the gzip encoder. A clean zero
-    // chunk would make the raw cases succeed, so Recv proves truncation.
-    if !faultedStreamRejected(port, "/fault-before", "Accept-Encoding: identity\r\n", storage, BODY_LEN + 4096)
-        or !faultedStreamRejected(port, "/fault-after", "Accept-Encoding: identity\r\n", storage, BODY_LEN + 4096)
-        or !faultedStreamRejected(port, "/fault-before", "", storage, BODY_LEN + 4096)
-        or !faultedStreamRejected(port, "/fault-after", "", storage, BODY_LEN + 4096) { ok = false; }
-
-    // Opting out leaves the content-coded representation and its headers
-    // intact. The caller can decode it explicitly exactly once.
-    rawOpts : http.ClientOpts = .{
-        connectTimeoutMs = 2000,
-        ioTimeoutMs = 5000,
-        acceptCompression = false,
-    };
-    rawConn, roe := http.Client.open("127.0.0.1", port, rawOpts);
-    if roe { ok = false; }
-    else {
-        rawFixed, rfe := requestOn(*rawConn, "/fixed",
-            "Accept-Encoding: gzip\r\n", storage, BODY_LEN + 4096);
-        if rfe or rawFixed.decodedFrom != null or rawFixed.header("content-encoding") != "gzip"
-            or rawFixed.header("content-length").len == 0 { ok = false; }
-        else {
-            explicit := gzip.decode(rawFixed.body, BODY_LEN) catch { ok = false; "" };
-            if ok { ok = same(explicit, app.body[..FIXED_LEN]); }
-            if explicit.ptr != null { context.allocator.deallocBytes(explicit.ptr); }
+    push .{ allocator = arena } {
+        // The default client advertises both codings; the server tie-breaks gzip.
+        fixed, fe := requestOn(*conn, "/fixed", "");
+        if fe or fixed.status != 200 or fixed.decodedFrom == null or fixed.decodedFrom?! != http.ContentCoding.gzip
+            or fixed.header("content-encoding").len != 0
+            or fixed.header("content-length").len != 0
+            or fixed.header("vary") != "Accept-Encoding"
+            or !same(fixed.body, app.body[..FIXED_LEN]) { ok = false; }
+        // Header normalization + decoded metadata make accidental double decode
+        // visible and prevent a compressed Content-Length from sizing plain data.
+        if !fe {
+            doubleBytes, doubleDecode := gzip.decode(fixed.body, BODY_LEN);
+            if !doubleDecode {
+                context.allocator.deallocBytes(doubleBytes.ptr);
+                ok = false;
+            }
         }
-        rawStacked, rse := requestOn(*rawConn, "/stacked",
-            "Accept-Encoding: br, gzip\r\n", storage, BODY_LEN + 4096);
-        if rse or rawStacked.decodedFrom != null or rawStacked.body != "raw-stacked"
-            or rawStacked.header("content-encoding") != "br"
-            or !contains(rawStacked.headersRaw, "Content-Encoding: gzip") { ok = false; }
-        http.Client.closeConn(*rawConn);
-    }
 
-    // Decoded size, not compressed size, is bounded by the caller buffer.
-    shortConn, soe := http.Client.open("127.0.0.1", port, opts);
-    if soe { ok = false; }
-    else {
-        trySend := http.Client.sendOn(*shortConn, "GET", "/stream", "content.test", "", "");
-        if trySend { ok = false; }
+        // Explicit weights select RFC 9110 `deflate` (zlib framing).
+        deflated, de := requestOn(*conn, "/fixed",
+            "Accept-Encoding: deflate, gzip;q=0.5\r\n");
+        if de or deflated.decodedFrom == null or deflated.decodedFrom?! != http.ContentCoding.deflate
+            or deflated.header("content-encoding").len != 0
+            or !same(deflated.body, app.body[..FIXED_LEN]) { ok = false; }
+
+        // Identity has a higher default q than a lower-weight gzip offer.
+        identity, ie := requestOn(*conn, "/fixed",
+            "Accept-Encoding: gzip;q=0.5\r\n");
+        if ie or identity.header("content-encoding").len != 0
+            or identity.decodedFrom != null
+            or identity.header("vary") != "Accept-Encoding"
+            or !same(identity.body, app.body[..FIXED_LEN]) { ok = false; }
+
+        small, sme := requestOn(*conn, "/small", "");
+        if sme or small.header("content-encoding").len != 0 or small.body != "small"
+            or small.header("vary") != "Accept-Encoding" { ok = false; }
+
+        png, pe := requestOn(*conn, "/png", "");
+        if pe or png.header("content-encoding").len != 0
+            or !same(png.body, app.body[..FIXED_LEN]) { ok = false; }
+
+        jsonp, jpe := requestOn(*conn, "/jsonp", "");
+        if jpe or jsonp.header("content-encoding").len != 0
+            or !same(jsonp.body, app.body[..FIXED_LEN]) { ok = false; }
+
+        disabled, die := requestOn(*conn, "/disabled", "");
+        if die or disabled.header("content-encoding").len != 0
+            or !same(disabled.body, app.body[..FIXED_LEN]) { ok = false; }
+
+        partial, pae := requestOn(*conn, "/partial", "");
+        if pae or partial.status != 206 or partial.decodedFrom != null
+            or partial.header("content-encoding").len != 0
+            or partial.header("content-range") != "bytes 0-65535/200000"
+            or !same(partial.body, app.body[..FIXED_LEN]) { ok = false; }
+
+        unchanged, ute := requestOn(*conn, "/no-transform", "");
+        if ute or unchanged.decodedFrom != null or unchanged.header("content-encoding").len != 0
+            or unchanged.header("cache-control") != "public, no-transform"
+            or !same(unchanged.body, app.body[..FIXED_LEN]) { ok = false; }
+
+        repeated, rce := requestOn(*conn, "/no-transform-repeat", "");
+        if rce or repeated.decodedFrom != null or repeated.header("content-encoding").len != 0
+            or !same(repeated.body, app.body[..FIXED_LEN]) { ok = false; }
+
+        strong, see := requestOn(*conn, "/strong-etag", "");
+        if see or strong.decodedFrom != null or strong.header("etag") != "\"identity-v1\""
+            or !same(strong.body, app.body[..FIXED_LEN]) { ok = false; }
+
+        weak, wee := requestOn(*conn, "/weak-etag", "");
+        if wee or weak.decodedFrom == null or weak.decodedFrom?! != http.ContentCoding.gzip
+            or weak.header("etag") != "W/\"semantic-v1\""
+            or !same(weak.body, app.body[..FIXED_LEN]) { ok = false; }
+
+        digest, dge := requestOn(*conn, "/digest", "");
+        if dge or digest.decodedFrom != null or digest.header("content-digest").len == 0
+            or !same(digest.body, app.body[..FIXED_LEN]) { ok = false; }
+
+        ranged, rge := requestOn(*conn, "/range-request", "Range: bytes=0-99\r\n");
+        if rge or ranged.body != "range-no-ae" { ok = false; }
+
+        rangedMeta, rme := requestOn(*conn, "/content-range", "");
+        if rme or rangedMeta.decodedFrom != null
+            or rangedMeta.header("content-range") != "bytes 0-65535/200000"
+            or !same(rangedMeta.body, app.body[..FIXED_LEN]) { ok = false; }
+
+        unsatisfied, use := requestOn(*conn, "/unsatisfied", "");
+        if use or unsatisfied.status != 416 or unsatisfied.decodedFrom != null
+            or unsatisfied.header("content-range") != "bytes */200000" { ok = false; }
+
+        codedPartial, cpe := requestOn(*conn, "/coded-partial", "");
+        if cpe or codedPartial.status != 206 or codedPartial.decodedFrom != null
+            or codedPartial.header("content-encoding") != "gzip"
+            or !same(codedPartial.body, app.packed) { ok = false; }
+
+        codedUnsat, cue := requestOn(*conn, "/coded-unsatisfied", "");
+        if cue or codedUnsat.status != 416 or codedUnsat.decodedFrom != null
+            or codedUnsat.header("content-encoding") != "gzip"
+            or !same(codedUnsat.body, app.packed) { ok = false; }
+
+        existing, exe := requestOn(*conn, "/existing", "");
+        if exe or existing.decodedFrom == null or existing.decodedFrom?! != http.ContentCoding.gzip
+            or !same(existing.body, app.body) { ok = false; }
+
+        refused, re := requestOn(*conn, "/fixed",
+            "Accept-Encoding: gzip;q=0, deflate;q=0, identity;q=0\r\n");
+        if re or refused.status != 406 or refused.body.len != 0 { ok = false; }
+
+        refusal := "Accept-Encoding: gzip, identity;q=0\r\n";
+        floorRefused, fre := requestOn(*conn, "/small", refusal);
+        disabledRefused, dre := requestOn(*conn, "/disabled", refusal);
+        mediaRefused, mre := requestOn(*conn, "/png", refusal);
+        transformRefused, tre := requestOn(*conn, "/no-transform-repeat", refusal);
+        rangeRefused, rre := requestOn(*conn, "/partial", refusal);
+        validatorRefused, vre := requestOn(*conn, "/strong-etag", refusal);
+        if fre or dre or mre or tre or rre or vre
+            or floorRefused.status != 406 or disabledRefused.status != 406
+            or mediaRefused.status != 406 or transformRefused.status != 406
+            or rangeRefused.status != 406 or validatorRefused.status != 406 { ok = false; }
+
+        framingCl, fce := requestOn(*conn, "/framing-cl", "");
+        if fce or framingCl.status != 500 or framingCl.header("content-length") == "999" { ok = false; }
+        framingTe, fte := requestOn(*conn, "/framing-te", "");
+        if fte or framingTe.status != 500 or framingTe.header("transfer-encoding") == "chunked" { ok = false; }
+
+        // Chunked transfer framing is removed before incremental gzip decode.
+        streamed, stre := requestOn(*conn, "/stream", "");
+        if stre or streamed.header("transfer-encoding") != "chunked"
+            or streamed.header("content-encoding").len != 0
+            or streamed.decodedFrom == null or streamed.decodedFrom?! != http.ContentCoding.gzip
+            or !same(streamed.body, app.body) { ok = false; }
+
+        // The entire compressed transfer was consumed; keep-alive remains clean.
+        pong, poe := requestOn(*conn, "/small", "Accept-Encoding: identity\r\n");
+        if poe or pong.body != "small" { ok = false; }
+        http.Client.closeConn(*conn);
+
+        // A negative producer result is a fault, never clean EOF. Exercise before
+        // and after output, both raw and through the gzip encoder. A clean zero
+        // chunk would make the raw cases succeed, so Recv proves truncation.
+        if !faultedStreamRejected(port, "/fault-before", "Accept-Encoding: identity\r\n")
+            or !faultedStreamRejected(port, "/fault-after", "Accept-Encoding: identity\r\n")
+            or !faultedStreamRejected(port, "/fault-before", "")
+            or !faultedStreamRejected(port, "/fault-after", "") { ok = false; }
+
+        // Opting out leaves the content-coded representation and its headers
+        // intact. The caller can decode it explicitly exactly once.
+        rawOpts : http.ClientOpts = .{
+            connectTimeoutMs = 2000,
+            ioTimeoutMs = 5000,
+            acceptCompression = false,
+        };
+        rawConn, roe := http.Client.open("127.0.0.1", port, rawOpts);
+        if roe { ok = false; }
         else {
-            _, shortError := http.Client.recvOn(*shortConn, storage, 4096);
-            if shortError != .TooLarge { ok = false; }
+            rawFixed, rfe := requestOn(*rawConn, "/fixed",
+                "Accept-Encoding: gzip\r\n");
+            if rfe or rawFixed.decodedFrom != null or rawFixed.header("content-encoding") != "gzip"
+                or rawFixed.header("content-length").len == 0 { ok = false; }
+            else {
+                explicit := gzip.decode(rawFixed.body, BODY_LEN) catch { ok = false; "" };
+                if ok { ok = same(explicit, app.body[..FIXED_LEN]); }
+                if explicit.ptr != null { context.allocator.deallocBytes(explicit.ptr); }
+            }
+            rawStacked, rse := requestOn(*rawConn, "/stacked",
+                "Accept-Encoding: br, gzip\r\n");
+            if rse or rawStacked.decodedFrom != null or rawStacked.body != "raw-stacked"
+                or rawStacked.header("content-encoding") != "br"
+                or !contains(rawStacked.headersRaw, "Content-Encoding: gzip") { ok = false; }
+            http.Client.closeConn(*rawConn);
         }
-        http.Client.closeConn(*shortConn);
-    }
 
-    // A handler-provided coding is never double-encoded; malformed payloads
-    // fail in the client rather than surfacing undecoded bytes.
-    badConn, boe := http.Client.open("127.0.0.1", port, opts);
-    if boe { ok = false; }
-    else {
-        badSend := http.Client.sendOn(*badConn, "GET", "/bad", "content.test", "", "");
-        if badSend { ok = false; }
+        // Decoded size, not compressed size, is bounded by maxResponseBytes.
+        shortOpts := opts;
+        shortOpts.maxResponseBytes = 4096;
+        shortConn, soe := http.Client.open("127.0.0.1", port, shortOpts);
+        if soe { ok = false; }
         else {
-            _, badError := http.Client.recvOn(*badConn, storage, BODY_LEN + 4096);
-            if badError != .Recv { ok = false; }
+            trySend := http.Client.sendOn(*shortConn, .{ path = "/stream", host = "content.test" });
+            if trySend { ok = false; }
+            else {
+                shortResponse, shortError := http.Client.recvOn(*shortConn);
+                if !shortError { ok = false; shortResponse.deinit(); }
+                else if shortError != .TooLarge { ok = false; }
+            }
+            http.Client.closeConn(*shortConn);
         }
-        http.Client.closeConn(*badConn);
-    }
 
-    context.allocator.deallocBytes(storage);
+        // A handler-provided coding is never double-encoded; malformed payloads
+        // fail in the client rather than surfacing undecoded bytes.
+        badConn, boe := http.Client.open("127.0.0.1", port, opts);
+        if boe { ok = false; }
+        else {
+            badSend := http.Client.sendOn(*badConn, .{ path = "/bad", host = "content.test" });
+            if badSend { ok = false; }
+            else {
+                badResponse, badError := http.Client.recvOn(*badConn);
+                if !badError { ok = false; badResponse.deinit(); }
+                else if badError != .Recv { ok = false; }
+            }
+            http.Client.closeConn(*badConn);
+        }
+    }
+    arena.deinit();
     srv.stop();
     t.join();
     srv.close();
@@ -542,8 +540,8 @@ main :: () -> i32 {
         if ok { result = 0; }
     }
     if result != 0 { print("std.http content encoding failed\n"); return result; }
-    if gpa.allocCount != 0 {
-        print("std.http content encoding leaked {} allocations\n", gpa.allocCount);
+    if gpa.allocCount.load(.relaxed) != 0 {
+        print("std.http content encoding leaked {} allocations\n", gpa.allocCount.load(.relaxed));
         return 3;
     }
     print("std.http gzip/deflate fixed+streamed ok; identity/malformed/.tgs ok; net-zero GPA\n");

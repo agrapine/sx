@@ -6,18 +6,16 @@ mem :: scope {
 
     // The allocated storage is uninitialised.
     create :: ufcs (a: Allocator, $T: Type) -> *T {
+        if @sizeOf(T) == 0 { return null; }
         a.allocBytes(@sizeOf(T)).(*T)
     }
 
     // The initializer writes into the allocation; a null destination stays unwritten.
     make :: ufcs (a: Allocator, value: $I/@Init($T)) -> *T {
+        if @sizeOf(T) == 0 { return null; }
         p := a.allocBytes(@sizeOf(T)).(*T);
         if p != null { value.write(p); }
         p
-    }
-
-    destroy :: ufcs (a: Allocator, ptr: *$T) {
-        a.deallocBytes(ptr);
     }
 
     alloc :: ufcs (a: Allocator, $T: Type, count: i64) -> []T {
@@ -25,14 +23,10 @@ mem :: scope {
         .{ ptr = raw.([*]T), len = count }
     }
 
-    // The zeroed buffer includes a NUL byte beyond its reported length.
-    allocString :: (size: i64) -> string {
+    allocStringZ :: (size: i64) -> [:0]u8 {
         raw := context.allocator.allocBytes(size + 1);
         c.memset(raw, 0, size + 1);
-        s : string = ---;
-        s.ptr = raw.([*]u8);
-        s.len = size;
-        s
+        .{ ptr = raw.([*]u8), len = size }
     }
 
     allocSlice :: ($T: Type, count: i64) -> []T {
@@ -55,27 +49,27 @@ mem :: scope {
         }
     }
 
-    // The default allocator is the one current at the free, which may differ from the allocator that funded x.
-    free :: ufcs (x: $T, a: Allocator = context.allocator) {
+    free :: ufcs (a: Allocator, x: $T) {
         inline match T {
             case interface:
-                @error("free on an interface handle — a handle borrows its referent and owns nothing; free the referent where it lives ('mem.destroy' for one made by 'mem.make')");
+                @error("free on an interface handle — a handle borrows its referent and owns nothing; free the referent where it lives (for one made by 'mem.make', the pointer it returned)");
             case closure: {
                 env := @reinterpret(@Closure, x).env;
                 if env != null { a.deallocBytes(env); }
             }
             case slice:    a.deallocBytes(x.ptr);
-            else:          @error("free expects a closure or a slice");
+            case pointer:  a.deallocBytes(x);
+            else:          @error("free expects a closure, a slice or a pointer");
         }
     }
 
-    clone :: ufcs (src: []$T, a: Allocator = context.allocator) -> []T {
+    clone :: ufcs (a: Allocator, src: []$T) -> []T {
         raw := a.allocBytes(src.len * @sizeOf(T));
         c.memcpy(raw, src.ptr, src.len * @sizeOf(T));
         .{ ptr = raw.([*]T), len = src.len }
     }
 
-    cloneZ :: ufcs (src: []$T, a: Allocator = context.allocator) -> [:0]T {
+    cloneZ :: ufcs (a: Allocator, src: []$T) -> [:0]T {
         raw := a.allocBytes((src.len + 1) * @sizeOf(T));
         c.memcpy(raw, src.ptr, src.len * @sizeOf(T));
         p := raw.([*]T);
@@ -84,7 +78,7 @@ mem :: scope {
     }
 
     // Failure leaves the original slice live and owned by the caller.
-    resize :: ufcs (slice: []$T, a: Allocator, newCount: i64) -> ?[]T {
+    resize :: ufcs (a: Allocator, slice: []$T, newCount: i64) -> ?[]T {
         raw := a.allocBytes(newCount * @sizeOf(T));
         if raw == null { return null; }
         n := if slice.len < newCount then slice.len else newCount;
@@ -94,7 +88,7 @@ mem :: scope {
     }
 
     // Failure preserves ptr. Alignment beyond the heap's natural alignment is not supported.
-    memRealloc :: ufcs (a: Allocator, ptr: *void, old: i64, new: i64, align: i64) -> *void {
+    realloc :: ufcs (a: Allocator, ptr: *void, old: i64, new: i64, align: i64) -> *void {
         raw := a.allocBytes(new);
         if raw == null { return null; }
         n := if old < new then old else new;
@@ -106,9 +100,9 @@ mem :: scope {
     CAllocator :: struct {}
 
     impl Allocator for CAllocator {
+        // `malloc(0)` may answer null, which reads as out of memory.
         allocBytes :: (self: *CAllocator, size: i64) -> *void {
-            if size == 0 { return null; }
-            return c.malloc(size);
+            c.malloc(if size == 0 then 1 else size)
         }
         deallocBytes :: (self: *CAllocator, ptr: *void) {
             c.free(ptr);
@@ -121,24 +115,22 @@ mem :: scope {
     @context.extend allocator: Allocator = cAllocator;
 
     GPA :: struct {
-        allocCount: i64;
+        allocCount: atomic.Atomic(i64);
 
         init :: () -> GPA {
-            GPA{ allocCount = 0 }
+            GPA{ allocCount = atomic.Atomic(i64).init(0) }
         }
     }
 
     impl Allocator for GPA {
         allocBytes :: (self: *GPA, size: i64) -> *void {
-            if size == 0 { return null; }
-            // Pool workers share this counter; readers observe it after joining.
-            @atomicFetchAdd(i64, *self.allocCount, 1, .relaxed);
-            return c.malloc(size);
+            self.allocCount.fetchAdd(1, .relaxed);
+            return cAllocator.allocBytes(size);
         }
         deallocBytes :: (self: *GPA, ptr: *void) {
             if ptr == null { return; }
-            @atomicFetchSub(i64, *self.allocCount, 1, .relaxed);
-            c.free(ptr);
+            self.allocCount.fetchSub(1, .relaxed);
+            cAllocator.deallocBytes(ptr);
         }
     }
 
@@ -197,7 +189,6 @@ mem :: scope {
 
     impl Allocator for Arena {
         allocBytes :: (self: *Arena, size: i64) -> *void {
-            if size == 0 { return null; }
             aligned := (size + 7) & (0 - 8);
             if self.first != null {
                 usable := self.first.cap - 16;
@@ -233,7 +224,6 @@ mem :: scope {
 
     impl Allocator for BufAlloc {
         allocBytes :: (self: *BufAlloc, size: i64) -> *void {
-            if size == 0 { return null; }
             aligned := (size + 7) & (0 - 8);
             if self.pos + aligned > self.len {
                 return null;
@@ -247,26 +237,26 @@ mem :: scope {
 
     TrackingAllocator :: struct {
         parent: Allocator;
-        allocCount: i64;
-        deallocCount: i64;
-        totalAllocBytes: i64;
+        allocCount: atomic.Atomic(i64);
+        deallocCount: atomic.Atomic(i64);
+        totalAllocBytes: atomic.Atomic(i64);
 
         init :: (parentAlloc: Allocator) -> TrackingAllocator {
             TrackingAllocator{
                 parent = parentAlloc,
-                allocCount = 0,
-                deallocCount = 0,
-                totalAllocBytes = 0,
+                allocCount = atomic.Atomic(i64).init(0),
+                deallocCount = atomic.Atomic(i64).init(0),
+                totalAllocBytes = atomic.Atomic(i64).init(0),
             }
         }
 
         leakCount :: (t: *TrackingAllocator) -> i64 {
-            t.allocCount - t.deallocCount
+            t.allocCount.load(.relaxed) - t.deallocCount.load(.relaxed)
         }
 
         report :: (t: *TrackingAllocator) {
             print("TrackingAllocator: allocs={} deallocs={} outstanding={} totalAllocBytes={}\n",
-                  t.allocCount, t.deallocCount, t.leakCount(), t.totalAllocBytes);
+                  t.allocCount.load(.relaxed), t.deallocCount.load(.relaxed), t.leakCount(), t.totalAllocBytes.load(.relaxed));
         }
     }
 
@@ -274,15 +264,15 @@ mem :: scope {
         allocBytes :: (self: *TrackingAllocator, size: i64) -> *void {
             ptr := self.parent.allocBytes(size);
             if ptr != null {
-                self.allocCount += 1;
-                self.totalAllocBytes += size;
+                self.allocCount.fetchAdd(1, .relaxed);
+                self.totalAllocBytes.fetchAdd(size, .relaxed);
             }
             ptr
         }
         deallocBytes :: (self: *TrackingAllocator, ptr: *void) {
             if ptr == null { return; }
             self.parent.deallocBytes(ptr);
-            self.deallocCount += 1;
+            self.deallocCount.fetchAdd(1, .relaxed);
         }
     }
 }

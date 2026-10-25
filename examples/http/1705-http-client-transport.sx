@@ -12,8 +12,8 @@
 //       defaults to the dialed host).
 //   tls_mbedtls.TlsClientConfig     — the client TLS provider: setupFiles
 //       (explicit trust anchor + hostname verification; a self-signed
-//       server cert can BE the anchor) or insecure() (VERIFY_NONE, loudly
-//       named).
+//       server cert can BE the anchor) or setup(.insecure) (VERIFY_NONE,
+//       loudly named).
 //
 // Cases (server on a background thread — the client is blocking):
 //   A. dialHost: open("localhost", …) → GET → 200 (resolver path).
@@ -22,7 +22,7 @@
 //      to the exact expected body, transparently, on a keep-alive conn
 //      that then serves a SECOND request (framing fully consumed).
 //   D. TLS: open with TlsClientConfig trusting the fixture cert +
-//      tlsHost matching its CN → HTTPS 200. insecure() also works.
+//      tlsHost matching its CN → HTTPS 200. setup(.insecure) also works.
 //      A client trusting a DIFFERENT cert must FAIL the open (verify).
 //   E. connect timeout: a dial into a full, never-accepted listen queue
 //      errors instead of hanging (bounded by connectTimeoutMs).
@@ -72,11 +72,11 @@ srvEntry :: (arg: *void) -> *void abi(.c) {
 // Case F: accept and hold — never write a byte, never close until told.
 muteEntry :: (arg: *void) -> *void abi(.c) {
     lfd : *i32 = arg;
-    c := socket.accept(lfd.*, null, null);
+    conn := socket.accept(lfd.*, null, null);
     // hold the conn open until the listener is closed under us
     hold : [1]u8 = ---;
-    _ := socket.read(c, *hold[0], 1);   // blocks until main closes lfd/conn or process exit
-    if c >= 0 { socket.close(c); }
+    _ := c.read(conn, *hold[0], 1);   // blocks until main closes lfd/conn or process exit
+    if conn >= 0 { c.close(conn); }
     return null;
 }
 
@@ -94,7 +94,7 @@ main :: () -> i32 {
     gpa := GPA.init();
     rc : i32 = 1;
     push .{ allocator = gpa } { rc = run(); }
-    leaked := gpa.allocCount;
+    leaked := gpa.allocCount.load(.relaxed);
     if rc != 0 { print("FAIL: case rc={}\n", rc); return rc; }
     if leaked != 0 { print("LEAK: {} outstanding allocations\n", leaked); return 7; }
     print("client transport ok: resolve + unix dialing, chunked decoded + keep-alive, TLS verified (and wrong-trust refused), connect + io timeouts bounded; net-zero GPA\n");
@@ -114,47 +114,48 @@ run :: () -> i32 {
     optsPlain : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 3000 };
     connA, ea := http.Client.open("localhost", srv.cfg.port, optsPlain);
     if ea { srv.stop(); t.join(); return 10; }
-    ba : [4096]u8 = ---;
-    sa := http.Client.sendOn(*connA, "GET", "/", "t", "", "");
+    sa := http.Client.sendOn(*connA, .{ host = "t" });
     if sa { http.Client.closeConn(*connA); srv.stop(); t.join(); return 11; }
-    ra, rae := http.Client.recvOn(*connA, *ba[0], 4096);
+    ra, rae := http.Client.recvOn(*connA);
     if rae { http.Client.closeConn(*connA); srv.stop(); t.join(); return 12; }
     if ra.status != 200 or ra.body != "pong" {
         http.Client.closeConn(*connA); srv.stop(); t.join(); return 12;
     }
+    ra.deinit();
     http.Client.closeConn(*connA);
 
     // ── C. chunked response, then keep-alive reuse on the same conn ──
-    bc : [*]u8 = context.allocator.allocBytes(CHUNK_TOTAL + 8192);
     connC, ec := http.Client.open("127.0.0.1", srv.cfg.port, optsPlain);
-    if ec { context.allocator.deallocBytes(bc); srv.stop(); t.join(); return 13; }
-    sc := http.Client.sendOn(*connC, "GET", "/chunky", "t", "", "");
-    if sc { http.Client.closeConn(*connC); context.allocator.deallocBytes(bc); srv.stop(); t.join(); return 14; }
-    rvc, rce := http.Client.recvOn(*connC, bc, CHUNK_TOTAL + 8192);
-    if rce { http.Client.closeConn(*connC); context.allocator.deallocBytes(bc); srv.stop(); t.join(); return 15; }
+    if ec { srv.stop(); t.join(); return 13; }
+    sc := http.Client.sendOn(*connC, .{ path = "/chunky", host = "t" });
+    if sc { http.Client.closeConn(*connC); srv.stop(); t.join(); return 14; }
+    rvc, rce := http.Client.recvOn(*connC);
+    if rce { http.Client.closeConn(*connC); srv.stop(); t.join(); return 15; }
     if rvc.status != 200 or !checkBody(rvc.body) {
-        http.Client.closeConn(*connC); context.allocator.deallocBytes(bc); srv.stop(); t.join(); return 15;
+        http.Client.closeConn(*connC); srv.stop(); t.join(); return 15;
     }
+    rvc.deinit();
     // keep-alive: the chunked framing must be FULLY consumed — a second
     // request on the same conn parses cleanly.
-    sc2 := http.Client.sendOn(*connC, "GET", "/", "t", "", "");
-    if sc2 { http.Client.closeConn(*connC); context.allocator.deallocBytes(bc); srv.stop(); t.join(); return 16; }
-    rc2, rc2e := http.Client.recvOn(*connC, bc, 4096);
-    if rc2e { http.Client.closeConn(*connC); context.allocator.deallocBytes(bc); srv.stop(); t.join(); return 17; }
+    sc2 := http.Client.sendOn(*connC, .{ host = "t" });
+    if sc2 { http.Client.closeConn(*connC); srv.stop(); t.join(); return 16; }
+    rc2, rc2e := http.Client.recvOn(*connC);
+    if rc2e { http.Client.closeConn(*connC); srv.stop(); t.join(); return 17; }
     if rc2.status != 200 or rc2.body != "pong" {
-        http.Client.closeConn(*connC); context.allocator.deallocBytes(bc); srv.stop(); t.join(); return 17;
+        http.Client.closeConn(*connC); srv.stop(); t.join(); return 17;
     }
+    rc2.deinit();
     http.Client.closeConn(*connC);
-    // The same chunked response into a buffer that cannot
-    // hold it must be `ClientErr.TooLarge` — the grow-and-retry signal — never
-    // "malformed framing".
-    connC2, ec2 := http.Client.open("127.0.0.1", srv.cfg.port, optsPlain);
-    if ec2 { context.allocator.deallocBytes(bc); srv.stop(); t.join(); return 18; }
-    sc3 := http.Client.sendOn(*connC2, "GET", "/chunky", "t", "", "");
-    if sc3 { http.Client.closeConn(*connC2); context.allocator.deallocBytes(bc); srv.stop(); t.join(); return 18; }
-    _, rce2 := http.Client.recvOn(*connC2, bc, 4096);
+    // The same chunked response on a connection whose maxResponseBytes
+    // cannot hold it is `ClientErr.TooLarge`, never "malformed framing".
+    optsSmall := optsPlain;
+    optsSmall.maxResponseBytes = 4096;
+    connC2, ec2 := http.Client.open("127.0.0.1", srv.cfg.port, optsSmall);
+    if ec2 { srv.stop(); t.join(); return 18; }
+    sc3 := http.Client.sendOn(*connC2, .{ path = "/chunky", host = "t" });
+    if sc3 { http.Client.closeConn(*connC2); srv.stop(); t.join(); return 18; }
+    _, rce2 := http.Client.recvOn(*connC2);
     http.Client.closeConn(*connC2);
-    context.allocator.deallocBytes(bc);
     if rce2 != .TooLarge { srv.stop(); t.join(); return 19; }
 
     // ── B. unix-socket dialing (fresh server on a path) ──
@@ -168,9 +169,8 @@ run :: () -> i32 {
     if !uok { usrv.stop(); ut.join(); srv.stop(); t.join(); return 22; }
     connU, eu := http.Client.openAddr(*uaddr, optsPlain);
     if eu { usrv.stop(); ut.join(); srv.stop(); t.join(); return 23; }
-    bu : [4096]u8 = ---;
-    su := http.Client.sendOn(*connU, "GET", "/", "t", "", "");
-    ru, rue := http.Client.recvOn(*connU, *bu[0], 4096);
+    su := http.Client.sendOn(*connU, .{ host = "t" });
+    ru, rue := http.Client.recvOn(*connU);
     http.Client.closeConn(*connU);
     usrv.stop();
     ut.join();
@@ -178,12 +178,13 @@ run :: () -> i32 {
     if su { srv.stop(); t.join(); return 24; }
     if rue { srv.stop(); t.join(); return 24; }
     if ru.status != 200 or ru.body != "pong" { srv.stop(); t.join(); return 24; }
+    ru.deinit();
 
     // ── D. TLS: trust the fixture cert, verify its hostname ──
     ts : tlsp.TlsServer = .{};
-    if !ts.setupFiles("examples/http/1705-http-client-transport/cert.pem",
-                       "examples/http/1705-http-client-transport/key.pem",
-                       context.allocator) { srv.stop(); t.join(); return 30; }
+    ts.setupFiles("examples/http/1705-http-client-transport/cert.pem",
+                  "examples/http/1705-http-client-transport/key.pem",
+                  context.allocator) catch { srv.stop(); t.join(); return 30; };
     tcfg : http.Config = .{ port = 0, timeoutRequestMs = 5000, maxConn = 8 };
     tcfg.tls = xx *ts;
     tsrv, tse := http.Server.init(tcfg, handler, 0);
@@ -192,40 +193,40 @@ run :: () -> i32 {
     if tte { srv.stop(); t.join(); return 32; }
 
     tcc : tlsp.TlsClientConfig = .{};
-    if !tcc.setupFiles("examples/http/1705-http-client-transport/cert.pem", context.allocator) {
+    tcc.setupFiles("examples/http/1705-http-client-transport/cert.pem", context.allocator) catch {
         tsrv.stop(); tt.join(); srv.stop(); t.join(); return 33;
-    }
+    };
     optsTls : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 5000,
                                     tls = xx *tcc, tlsHost = "client-transport.test" };
     connT, et := http.Client.open("127.0.0.1", tsrv.cfg.port, optsTls);
     if et { tcc.deinit(); tsrv.stop(); tt.join(); srv.stop(); t.join(); return 34; }
-    bt : [4096]u8 = ---;
-    st := http.Client.sendOn(*connT, "GET", "/", "t", "", "");
-    rt, rte := http.Client.recvOn(*connT, *bt[0], 4096);
+    st := http.Client.sendOn(*connT, .{ host = "t" });
+    rt, rte := http.Client.recvOn(*connT);
     http.Client.closeConn(*connT);
     if st { tcc.deinit(); tsrv.stop(); tt.join(); srv.stop(); t.join(); return 35; }
     if rte { tcc.deinit(); tsrv.stop(); tt.join(); srv.stop(); t.join(); return 35; }
     if rt.status != 200 or rt.body != "pong" {
         tcc.deinit(); tsrv.stop(); tt.join(); srv.stop(); t.join(); return 35;
     }
+    rt.deinit();
     // wrong trust anchor → open must FAIL (verification), never serve.
     wcc : tlsp.TlsClientConfig = .{};
-    if !wcc.setupFiles("examples/http/1703-http-tls-alpn-sni-mtls/alt-cert.pem", context.allocator) {
+    wcc.setupFiles("examples/http/1703-http-tls-alpn-sni-mtls/alt-cert.pem", context.allocator) catch {
         tcc.deinit(); tsrv.stop(); tt.join(); srv.stop(); t.join(); return 36;
-    }
+    };
     optsBad : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 5000,
                                     tls = xx *wcc, tlsHost = "client-transport.test" };
     connW, ew := http.Client.open("127.0.0.1", tsrv.cfg.port, optsBad);
     if !ew { http.Client.closeConn(*connW); wcc.deinit(); tcc.deinit(); tsrv.stop(); tt.join(); srv.stop(); t.join(); return 37; }
-    // insecure() accepts whatever cert is presented.
+    // setup(.insecure) accepts whatever cert is presented.
     icc : tlsp.TlsClientConfig = .{};
-    icc.insecure();
+    icc.setup(.insecure) catch { wcc.deinit(); tcc.deinit(); tsrv.stop(); tt.join(); srv.stop(); t.join(); return 38; };
     optsIns : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 5000,
                                     tls = xx *icc, tlsHost = "whatever.test" };
     connI, ei := http.Client.open("127.0.0.1", tsrv.cfg.port, optsIns);
     if ei { icc.deinit(); wcc.deinit(); tcc.deinit(); tsrv.stop(); tt.join(); srv.stop(); t.join(); return 38; }
-    si := http.Client.sendOn(*connI, "GET", "/", "t", "", "");
-    ri, rie := http.Client.recvOn(*connI, *bt[0], 4096);
+    si := http.Client.sendOn(*connI, .{ host = "t" });
+    ri, rie := http.Client.recvOn(*connI);
     http.Client.closeConn(*connI);
     tsrv.stop();
     tt.join();
@@ -237,15 +238,16 @@ run :: () -> i32 {
     if si { srv.stop(); t.join(); return 39; }
     if rie { srv.stop(); t.join(); return 39; }
     if ri.status != 200 { srv.stop(); t.join(); return 39; }
+    ri.deinit();
 
     // ── E. connect timeout: a full, never-accepted listen queue ──
     holdL := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
     if holdL < 0 { srv.stop(); t.join(); return 40; }
     haddr := socket.sockaddrIn(0, 0x0100007F);
-    if socket.bind(holdL, *haddr, 16) != 0 { socket.close(holdL); srv.stop(); t.join(); return 41; }
-    if socket.listen(holdL, 1) != 0 { socket.close(holdL); srv.stop(); t.join(); return 42; }
+    if socket.bind(holdL, *haddr, 16) != 0 { c.close(holdL); srv.stop(); t.join(); return 41; }
+    if socket.listen(holdL, 1) != 0 { c.close(holdL); srv.stop(); t.join(); return 42; }
     holdPort := socket.localPort(holdL);
-    if holdPort == null { socket.close(holdL); srv.stop(); t.join(); return 43; }
+    if holdPort == null { c.close(holdL); srv.stop(); t.join(); return 43; }
     // saturate the queue with pending, never-accepted connects
     pend : [24]i32 = ---;
     pi_ : i64 = 0;
@@ -263,35 +265,33 @@ run :: () -> i32 {
     // Either way the call RETURNED (the corpus timeout is the hang
     // backstop). Clean up the saturation sockets.
     pi_ = 0;
-    while pi_ < 24 { socket.close(pend[pi_]); pi_ += 1; }
-    socket.close(holdL);
+    while pi_ < 24 { c.close(pend[pi_]); pi_ += 1; }
+    c.close(holdL);
 
     // ── F. io timeout: accepted but mute ──
     muteL := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
     if muteL < 0 { srv.stop(); t.join(); return 50; }
     maddr := socket.sockaddrIn(0, 0x0100007F);
-    if socket.bind(muteL, *maddr, 16) != 0 { socket.close(muteL); srv.stop(); t.join(); return 51; }
-    if socket.listen(muteL, 4) != 0 { socket.close(muteL); srv.stop(); t.join(); return 52; }
+    if socket.bind(muteL, *maddr, 16) != 0 { c.close(muteL); srv.stop(); t.join(); return 51; }
+    if socket.listen(muteL, 4) != 0 { c.close(muteL); srv.stop(); t.join(); return 52; }
     mutePort := socket.localPort(muteL);
-    if mutePort == null { socket.close(muteL); srv.stop(); t.join(); return 57; }
+    if mutePort == null { c.close(muteL); srv.stop(); t.join(); return 57; }
     muteBox := muteL;
     mt, mte := thread.Thread.spawn(muteEntry, *muteBox);
-    if mte { socket.close(muteL); srv.stop(); t.join(); return 53; }
+    if mte { c.close(muteL); srv.stop(); t.join(); return 53; }
     optsIo : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 500 };
     connF, ef := http.Client.open("127.0.0.1", mutePort, optsIo);
     // On an open failure the holder thread is still blocked in
     // accept(), which close(muteL) does NOT reliably wake — skip the join
     // on this failure path (process exit reaps it) rather than deadlock.
-    if ef { socket.close(muteL); srv.stop(); t.join(); return 54; }
-    bf : [512]u8 = ---;
-    sf := http.Client.sendOn(*connF, "GET", "/", "t", "", "");
-    if sf { http.Client.closeConn(*connF); socket.close(muteL); mt.join(); srv.stop(); t.join(); return 55; }
-    rf, rfe := http.Client.recvOn(*connF, *bf[0], 512);
-    _ := rf;
-    if !rfe { http.Client.closeConn(*connF); socket.close(muteL); mt.join(); srv.stop(); t.join(); return 56; }   // MUST time out, not hang
+    if ef { c.close(muteL); srv.stop(); t.join(); return 54; }
+    sf := http.Client.sendOn(*connF, .{ host = "t" });
+    if sf { http.Client.closeConn(*connF); c.close(muteL); mt.join(); srv.stop(); t.join(); return 55; }
+    rf, rfe := http.Client.recvOn(*connF);
+    if !rfe { rf.deinit(); http.Client.closeConn(*connF); c.close(muteL); mt.join(); srv.stop(); t.join(); return 56; }   // MUST time out, not hang
     // closing our end unblocks the holder thread's read
     http.Client.closeConn(*connF);
-    socket.close(muteL);
+    c.close(muteL);
     mt.join();
 
     srv.stop();

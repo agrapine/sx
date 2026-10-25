@@ -354,7 +354,7 @@ fn callableBinderOf(fd: *const ast.FnDecl, name: []const u8) ?*const ast.Param {
 /// the `*` wrapper — `*Box($T)` (core `Box`, concrete) is strictly more specific
 /// than `*$T` (core `$T`, bare), so the structurally-narrower overload wins
 /// instead of tying.
-fn ufcsReceiverConcrete(fd: *const ast.FnDecl) bool {
+pub fn ufcsReceiverConcrete(fd: *const ast.FnDecl) bool {
     if (fd.params.len == 0) return false;
     var te = fd.params[0].type_expr;
     while (te.data == .pointer_type_expr) te = te.data.pointer_type_expr.pointee_type;
@@ -754,6 +754,7 @@ fn coerceGlobalFnPointerArgs(self: *Lowering, args: []Ref, info: types.TypeInfo.
                     if (self.scope) |scope| {
                         if (scope.lookup(c.args[ai].data.identifier.name)) |binding| {
                             if (binding.is_alloca) {
+                                self.exposeAddress(binding);
                                 arg.* = self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, dst_ty);
                                 continue;
                             }
@@ -951,9 +952,26 @@ fn lowerComptimePlainStructMethod(
     return self.lowerComptimeMethodCallArgs(fd, effective_args.items, effective_order, recv_node != null, call_span);
 }
 
+/// A type function — a `-> Type` generic declaring only `$` parameters —
+/// called in value position with compile-time type arguments is the `Type`
+/// its instance is; a monomorphized body cannot lower a `return struct { … }`.
+fn typeFunctionCallValue(self: *Lowering, name: []const u8, fd: *const ast.FnDecl, c: *const ast.Call) ?Ref {
+    if (!lower_decl.fnReturnsTypeValue(fd)) return null;
+    for (fd.params) |*p| if (!isTypeParamDecl(p, fd.type_params)) return null;
+    const resolver = self.genericResolver();
+    for (fd.type_params, 0..) |tp, i| {
+        if (i >= c.args.len) break;
+        if (resolver.bindsTypeArgument(tp, fd.body.source_file) and !resolver.argBindsType(c.args[i])) return null;
+    }
+    const ty = self.instantiateTypeFunction(name, name, fd, c.args) orelse return null;
+    if (ty == .unresolved) return self.emitPlaceholder(name);
+    return self.builder.constType(ty);
+}
+
 pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
     self.openCall(c_in);
     defer _ = self.open_calls.pop();
+    defer self.endExposedProofs();
     var c = c_in;
     // A bare reserved-type-name spelling in call position parses as a
     // `.type_expr` (e.g. `i8(4)`), but if a function of that name is in
@@ -1066,7 +1084,6 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
         // so lower them here (before generic arg lowering) like reflection calls.
         if (self.tryLowerAtomicIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
         if (self.tryLowerVolatileIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
-        if (self.tryLowerPrintfIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
         if (self.tryLowerCursorIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
     }
     // Qualified intrinsic spelling is legal too. Only dispatch a compiler
@@ -1078,7 +1095,6 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             if (self.tryLowerReflectionCall(sf.decl.name, c)) |ref| return ref;
             if (self.tryLowerAtomicIntrinsic(sf.decl.name, c)) |ref| return ref;
             if (self.tryLowerVolatileIntrinsic(sf.decl.name, c)) |ref| return ref;
-            if (self.tryLowerPrintfIntrinsic(sf.decl.name, c)) |ref| return ref;
             if (self.tryLowerCursorIntrinsic(sf.decl.name, c)) |ref| return ref;
         }
     }
@@ -1112,6 +1128,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             intrinsics.findByName(eff_name) == null and
             !self.isNameVisible(eff_name))
         {
+            if (self.bareNameMissWaits(id_name)) return Ref.none;
             if (self.diagnostics) |d| {
                 if (nameAuthoredOnlyPrivately(self, eff_name))
                     d.addFmt(.err, c.callee.span, "'{s}' is private to its declaring module", .{eff_name})
@@ -1164,6 +1181,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             // `type_params > 0`), so this branch fires only on the winner.
             const shadowed = if (self.scope) |scope| scope.lookup(c.callee.data.identifier.name) != null else false;
             if (fd.type_params.len > 0 and !shadowed) {
+                if (typeFunctionCallValue(self, c.callee.data.identifier.name, fd, c)) |ty| return ty;
                 if (self.expandSpreadArgNodes(c.args)) |expanded| {
                     const syn_call = ast.Call{ .callee = c.callee, .args = expanded };
                     return self.lowerCall(&syn_call);
@@ -1243,18 +1261,50 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             return self.lowerComptimeCall(sf.decl, c, written_order);
     }
 
+    // A static type head that is ambiguous or not visible is terminal: report it
+    // before the arguments, which have no parameter types to lower against.
+    const static_head: Lowering.StaticStructHead = switch (c.callee.data) {
+        .field_access => |fa| if (qualified_author == null and qualified_call_verdict == .type_prefix)
+            self.staticStructHead(fa.object)
+        else
+            .none,
+        else => .none,
+    };
+    switch (static_head) {
+        .ambiguous => {
+            const fa = c.callee.data.field_access;
+            if (self.diagnostics) |d| {
+                if (fa.object.data == .field_access and fa.object.data.field_access.object.data == .identifier) {
+                    const alias = fa.object.data.field_access.object.data.identifier.name;
+                    d.addFmt(.err, fa.object.span, "namespace '{s}' is ambiguous: aliases from multiple flat-imported modules point at different targets; declare the alias locally", .{alias});
+                } else {
+                    const head = self.qualifiedTypeName(fa.object) orelse "<type>";
+                    d.addFmt(.err, fa.object.span, "type '{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{head});
+                }
+            }
+            return Ref.none;
+        },
+        .not_visible => {
+            const fa = c.callee.data.field_access;
+            if (self.diagnostics) |d| {
+                const head = self.qualifiedTypeName(fa.object) orelse "<type>";
+                d.addFmt(.err, fa.object.span, "type '{s}' is not visible; @import the module that declares it", .{head});
+            }
+            return Ref.none;
+        },
+        .resolved, .none => {},
+    }
+
     // Selected static plain-struct pack/comptime methods must dispatch before
     // ordinary argument lowering: both specialized lowerers consume and lower
     // the AST arguments themselves. Reaching the later namespace/static arm
     // after the loop below would evaluate every argument twice. The same rule
     // applies to the target-typed `.method(...)` shorthand.
     const early_static_method: ?Lowering.PlainStructMethod = switch (c.callee.data) {
-        .field_access => |fa| if (qualified_author == null and qualified_call_verdict == .type_prefix) blk: {
-            break :blk switch (self.staticStructHead(fa.object)) {
-                .resolved => |owner_ty| self.plainStructMethod(owner_ty, fa.field),
-                .ambiguous, .not_visible, .none => null,
-            };
-        } else null,
+        .field_access => |fa| switch (static_head) {
+            .resolved => |owner_ty| self.plainStructMethod(owner_ty, fa.field),
+            .ambiguous, .not_visible, .none => null,
+        },
         .enum_literal => |el| if (self.target_type) |tgt| self.plainStructMethod(tgt, el.name) else null,
         else => null,
     };
@@ -1640,7 +1690,8 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 if (ty != .unresolved) return self.builder.constType(ty);
             }
             // Unresolved function call
-            return self.emitError(id.name, c.callee.span);
+            if (self.bareNameMissWaits(id.name)) return self.emitPlaceholder(id.name);
+            return self.emitMiss(id.name, c.callee.span, .bare);
         },
         .field_access => |fa| {
             if (qualified_callable) |selected| {
@@ -1783,8 +1834,10 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 // extern/intrinsic stubs use that declaration's registered fid.
                 if (qualified_author) |sf| {
                     const fd = sf.decl;
-                    if (fd.type_params.len > 0)
+                    if (fd.type_params.len > 0) {
+                        if (typeFunctionCallValue(self, fa.field, fd, c)) |ty| return ty;
                         return self.lowerGenericCall(fd, selectedDispatchName(self, sf), c, args.items);
+                    }
                     if (self.checkCallArity(fd, fd.name, args.items.len, false, c.callee.span)) return Ref.none;
                     const fid: FuncId = if (fd.extern_export == .extern_ or fd.body.data == .intrinsic_expr)
                         self.declFuncId(fd) orelse declared: {
@@ -1809,7 +1862,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 // `StructName.method` entry. This precedes
                 // namespace-name stripping so `a.Thing.init()` retains a's
                 // TypeId and body provenance end to end.
-                switch (self.staticStructHead(fa.object)) {
+                switch (static_head) {
                     .resolved => |owner_ty| {
                         if (self.plainStructMethod(owner_ty, fa.field)) |method| {
                             const fd = method.fd;
@@ -1841,26 +1894,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         if (self.hasPlainStructAuthor(owner_ty))
                             return self.emitError(fa.field, c.callee.span);
                     },
-                    .ambiguous => {
-                        if (self.diagnostics) |d| {
-                            if (fa.object.data == .field_access and fa.object.data.field_access.object.data == .identifier) {
-                                const alias = fa.object.data.field_access.object.data.identifier.name;
-                                d.addFmt(.err, fa.object.span, "namespace '{s}' is ambiguous: aliases from multiple flat-imported modules point at different targets; declare the alias locally", .{alias});
-                            } else {
-                                const head = self.qualifiedTypeName(fa.object) orelse "<type>";
-                                d.addFmt(.err, fa.object.span, "type '{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{head});
-                            }
-                        }
-                        return Ref.none;
-                    },
-                    .not_visible => {
-                        if (self.diagnostics) |d| {
-                            const head = self.qualifiedTypeName(fa.object) orelse "<type>";
-                            d.addFmt(.err, fa.object.span, "type '{s}' is not visible; @import the module that declares it", .{head});
-                        }
-                        return Ref.none;
-                    },
-                    .none => {},
+                    .ambiguous, .not_visible, .none => {},
                 }
 
                 // Namespace call: module.func(args) — don't prepend object
@@ -2142,7 +2176,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         defer eff_args.deinit(self.alloc);
                         eff_args.append(self.alloc, effective_obj_node) catch unreachable;
                         for (c.args) |a| eff_args.append(self.alloc, a) catch unreachable;
-                        var gbindings = callBindings(self, gm.fd, fa.field, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
+                        var gbindings = callBindings(self, gm.fd, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
                         defer gbindings.deinit();
                         const base = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ gm.inst_name, self.accessorEffName(gm.fd) }) catch fa.field;
                         const gmangled = self.genericResolver().mangleGenericName(base, gm.fd, &gbindings);
@@ -2184,7 +2218,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         eff_args.append(self.alloc, effective_obj_node) catch unreachable;
                         for (c.args) |a| eff_args.append(self.alloc, a) catch unreachable;
 
-                        var gbindings = callBindings(self, gen_fd, fa.field, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
+                        var gbindings = callBindings(self, gen_fd, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
                         defer gbindings.deinit();
 
                         const generic_base = if (nominal_method) |m| self.plainStructMethodName(m) else qualified;
@@ -2351,7 +2385,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         // Nothing more specific applies now: a receiver already
                         // lowered cannot reach a destination-first parameter.
                         if (refuseDestinationFirstDispatch(self, fd, fa.field, obj_ty, c.callee.span)) return Ref.none;
-                        var gbindings = callBindings(self, fd, eff_field, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
+                        var gbindings = callBindings(self, fd, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
                         defer gbindings.deinit();
                         const gmangled = self.genericResolver().mangleGenericName(eff_field, fd, &gbindings);
                         if (self.monomorphizeFunction(fd, gmangled, &gbindings)) |gfid| {
@@ -2430,7 +2464,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 }
                 return Ref.none;
             }
-            return self.emitError(fa.field, c.callee.span);
+            return self.emitMiss(fa.field, c.callee.span, .dot_call);
         },
         .enum_literal => |el| {
             const target_opt: ?TypeId = self.target_type;
@@ -2598,6 +2632,7 @@ fn lowerCallArg(self: *Lowering, arg: *const Node, ai: usize, param_types: []con
                 const local = if (self.scope) |scope| scope.lookup(nm) else null;
                 if (local) |binding| {
                     if (binding.is_alloca and self.module.types.sameType(binding.ty, pti.pointer.pointee)) {
+                        self.exposeAddress(binding);
                         const ptr_ty = self.module.types.ptrTo(binding.ty);
                         return self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, ptr_ty);
                     }
@@ -2640,7 +2675,7 @@ fn lowerCallArg(self: *Lowering, arg: *const Node, ai: usize, param_types: []con
         }
     }
     // Concrete lvalue → interface param: erase NODE-AWARE so the lvalue
-    // BORROWS (`mem.free(t, gpa)` aliases gpa) — the node-less coerceCallArgs
+    // BORROWS (`mem.free(gpa, t)` aliases gpa) — the node-less coerceCallArgs
     // layer would misread the lvalue as an rvalue and refuse.
     if (pt) |ptv| {
         if (protocolArgErasure(self, arg, ptv)) |r| return r;
@@ -2751,7 +2786,7 @@ pub fn prependCtxIfNeeded(self: *Lowering, callee: *const Function, args: []Ref)
 
 /// Concrete arg at an INTERFACE param target: erase NODE-AWARE so
 /// `buildProtocolErasure` classifies from the AST and BORROWS lvalues
-/// (`mem.free(t, gpa)` aliases `gpa`). A literal-with-init-block materializes
+/// (`mem.free(gpa, t)` aliases `gpa`). A literal-with-init-block materializes
 /// through a temp slot, which the node-LESS refStorageAddress heuristic
 /// would misread as an lvalue. Returns null when the shape doesn't apply
 /// (caller falls through to its normal path).
@@ -2847,7 +2882,6 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
         .@"@atomicCmpxchgWeak",
         .@"@volatileLoad",
         .@"@volatileStore",
-        .@"@printf",
         .@"@isComptime",
         .@"@error",
         .@"@vaStart",
@@ -2889,7 +2923,7 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
 /// Caller owns the returned map and must call `.deinit()`.
 /// Lower a call to a generic function by monomorphizing it with inferred type arguments.
 pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []const u8, call_node: *const ast.Call, lowered_args: []Ref) Ref {
-    var bindings = callBindings(self, fd, base_name, call_node.callee.span, call_node.args, lowered_args) orelse return Ref.none;
+    var bindings = callBindings(self, fd, call_node.callee.span, call_node.args, lowered_args) orelse return Ref.none;
     defer bindings.deinit();
 
     const types_passed_explicitly = self.genericResolver().typesPassedExplicitly(fd, call_node.args);
@@ -2899,7 +2933,7 @@ pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []con
         self.mono_sites.append(self.alloc, .{
             .source = call_node.callee.source_file orelse self.current_source_file,
             .span = call_node.callee.span,
-            .caller_func = self.builder.func,
+            .caller_func = self.builder.cursor.func,
         }) catch {};
         defer self.mono_sites.items.len -= 1;
         break :blk self.monomorphizeFunction(fd, mangled_name, &bindings);
@@ -2953,7 +2987,6 @@ pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []con
 fn callBindings(
     self: *Lowering,
     fd: *const ast.FnDecl,
-    name: []const u8,
     span: ast.Span,
     args_ast: []const *const Node,
     lowered: []Ref,
@@ -2965,7 +2998,7 @@ fn callBindings(
         if (!self.genericResolver().bindsTypeArgument(tp, fd.body.source_file)) continue;
         if (bindings.contains(tp.name)) continue;
         if (self.diagnostics) |d|
-            d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, name });
+            d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, fd.name });
         bindings.deinit();
         return null;
     };
@@ -3097,7 +3130,6 @@ fn isAtomicIntrinsic(name: []const u8) bool {
         .@"@floor",
         .@"@volatileLoad",
         .@"@volatileStore",
-        .@"@printf",
         .@"@isComptime",
         .@"@error",
         .@"@vaStart",
@@ -3180,17 +3212,22 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
 
     const elem_ty = self.resolveTypeArg(c.args[0]);
     // Atomic-eligible T = a SCALAR that LLVM can load/store atomically: integer,
-    // float, bool, pointer, enum (integer-backed), or vector. Aggregates
-    // (struct/array/slice/string/tuple/…) are rejected LOUDLY here — without the
-    // kind check a same-sized aggregate (`[8]u8`, an 8-byte struct) slips through
-    // and the user gets a raw LLVM verifier error instead of a clean diagnostic.
+    // float, bool, pointer, optional pointer (a null pointer word), enum
+    // (integer-backed), or vector. Aggregates (struct/array/slice/string/tuple/…)
+    // are rejected LOUDLY here — without the kind check a same-sized aggregate
+    // (`[8]u8`, an 8-byte struct) slips through and the user gets a raw LLVM
+    // verifier error instead of a clean diagnostic.
     const scalar_ok = switch (self.module.types.get(elem_ty)) {
         .signed, .unsigned, .f32, .f64, .bool, .pointer, .many_pointer, .@"enum", .vector => true,
+        .optional => |o| switch (self.module.types.get(o.child)) {
+            .pointer, .many_pointer => true,
+            else => false,
+        },
         else => false,
     };
     const size = self.typeSizeBytes(elem_ty);
     if (!scalar_ok or (size != 1 and size != 2 and size != 4 and size != 8 and size != 16)) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic ops require a scalar type (integer/float/bool/pointer/enum/vector) of size 1/2/4/8/16 bytes — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
+        if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic ops require a scalar type (integer/float/bool/pointer/optional pointer/enum/vector) of size 1/2/4/8/16 bytes — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
         return Ref.none;
     }
     // RMW (A.1) is restricted to INTEGER types: arithmetic/bitwise/min-max on
@@ -3284,7 +3321,11 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
     if (is_load) {
         return self.builder.emit(.{ .atomic_load = .{ .ptr = ptr, .ordering = ordering } }, elem_ty);
     }
-    const val = self.lowerExpr(c.args[2]);
+    const saved_target = self.target_type;
+    self.target_type = elem_ty;
+    defer self.target_type = saved_target;
+    const raw_val = self.lowerExpr(c.args[2]);
+    const val = self.coerceToType(raw_val, self.builder.getRefType(raw_val), elem_ty);
     if (rmw_kind) |kind| {
         // RMW returns the OLD value (result type = T).
         return self.builder.emit(.{ .atomic_rmw = .{ .ptr = ptr, .operand = val, .val_ty = elem_ty, .ordering = ordering, .kind = kind } }, elem_ty);
@@ -3303,7 +3344,6 @@ fn isVolatileIntrinsic(name: []const u8) bool {
         .@"@volatileStore",
         => true,
 
-        .@"@printf",
         .@"@isComptime",
         .@"@error",
         .@"@vaStart",
@@ -3424,191 +3464,6 @@ pub fn tryLowerVolatileIntrinsic(self: *Lowering, name: []const u8, c: *const as
     return Ref.none; // store has a void result
 }
 
-/// The argument kinds `@printf` renders. A string goes to the sink's own
-/// `write`; every other kind goes through a core.sx renderer that takes the
-/// erased `Writer` handle.
-const PrintfKind = enum {
-    str,
-    boolean,
-    signed,
-    unsigned,
-    float,
-
-    fn binding(self: PrintfKind) []const u8 {
-        return switch (self) {
-            .str => "FdWriter.write",
-            .boolean => "writeBool",
-            .signed => "writeInt",
-            .unsigned => "writeUint",
-            .float => "writeFloat",
-        };
-    }
-
-    fn param(self: PrintfKind) TypeId {
-        return switch (self) {
-            .str => .string,
-            .boolean => .bool,
-            .signed => .i64,
-            .unsigned => .u64,
-            .float => .f64,
-        };
-    }
-};
-
-/// The kind that renders a value of `ty`, or null when nothing does. A u8
-/// slice is text.
-fn printfKind(self: *Lowering, ty: TypeId) ?PrintfKind {
-    if (self.module.types.sliceInfoOf(ty)) |sl| return if (sl.element == .u8) .str else null;
-    switch (ty) {
-        .bool => return .boolean,
-        .i8, .i16, .i32, .i64, .isize => return .signed,
-        .u8, .u16, .u32, .u64, .usize => return .unsigned,
-        .f32, .f64 => return .float,
-        else => {},
-    }
-    if (ty.isBuiltin()) return null;
-    return switch (self.module.types.get(ty)) {
-        .signed => .signed,
-        .unsigned => .unsigned,
-        .f32, .f64 => .float,
-        else => null,
-    };
-}
-
-/// One `@printf` site's sink: a stdout `FdWriter` in a frame slot, and the
-/// `Writer` handle borrowed over that slot for the renderers.
-const PrintfSink = struct {
-    slot: Ref,
-    handle: Ref,
-};
-
-/// Call runtime binding `name` with `args`, the implicit context prepended
-/// when the callee takes one.
-fn callBinding(self: *Lowering, name: []const u8, args: []Ref) ?Ref {
-    const fid = self.runtimeBinding(name) orelse return null;
-    const callee = self.module.functions.items[@intFromEnum(fid)];
-    return self.builder.call(fid, self.prependCtxIfNeeded(&callee, args), callee.ret);
-}
-
-/// `w := FdWriter.init(.stdout)` in a frame slot, erased once to the `Writer`
-/// handle. The descriptor type and the interface type are read off the bound
-/// declarations, so the expansion spells no type name.
-fn openPrintfSink(self: *Lowering) ?PrintfSink {
-    const init_fid = self.runtimeBinding("FdWriter.init") orelse return null;
-    const init_fn = self.module.functions.items[@intFromEnum(init_fid)];
-    const fd_ty = init_fn.params[init_fn.params.len - 1].ty;
-    const sink_ty = init_fn.ret;
-    const render_fid = self.runtimeBinding("writeInt") orelse return null;
-    const render_fn = self.module.functions.items[@intFromEnum(render_fid)];
-    const iface_ty = render_fn.params[render_fn.params.len - 2].ty;
-
-    var init_args = [_]Ref{self.builder.enumInit(self.resolveVariantValue(fd_ty, "stdout"), Ref.none, fd_ty)};
-    const w = callBinding(self, "FdWriter.init", &init_args) orelse return null;
-    const slot = self.builder.alloca(sink_ty);
-    self.builder.store(slot, w);
-    const iface_info = self.module.types.get(iface_ty);
-    if (iface_info != .@"struct") return null;
-    const proto_name = self.module.types.getString(iface_info.@"struct".name);
-    const concrete_name = self.resolveConcreteTypeName(sink_ty) orelse return null;
-    const handle = self.buildProtocolValue(slot, proto_name, concrete_name, iface_ty, sink_ty);
-    return .{ .slot = slot, .handle = handle };
-}
-
-/// Write one value of `kind` through the sink.
-fn emitPrintfWrite(self: *Lowering, sink: PrintfSink, kind: PrintfKind, val: Ref) void {
-    var args = [_]Ref{ if (kind == .str) sink.slot else sink.handle, val };
-    _ = callBinding(self, kind.binding(), &args);
-}
-
-/// Write one literal run of the format string.
-fn emitPrintfSegment(self: *Lowering, sink: PrintfSink, text: []const u8) void {
-    if (text.len == 0) return;
-    const owned = self.alloc.dupe(u8, text) catch @panic("out of memory");
-    emitPrintfWrite(self, sink, .str, self.builder.constString(self.module.types.internString(owned)));
-}
-
-/// Write one `{}` argument, converted to its renderer's parameter type.
-fn emitPrintfArg(self: *Lowering, sink: PrintfSink, arg: *const Node) void {
-    const raw = self.lowerExpr(@constCast(arg));
-    const arg_ty = self.builder.getRefType(raw);
-    const kind = printfKind(self, arg_ty) orelse {
-        if (self.diagnostics) |d| d.addFmt(.err, arg.span, "@printf renders a string, a bool, an integer or a float — '{s}' takes the allocating formatter, `print`", .{self.formatTypeName(arg_ty)});
-        return;
-    };
-    // A u8 slice's length word need not fit `string`'s i64.
-    const val = if (kind == .str) self.coerceExplicit(raw, arg_ty, .string) else self.coerceToType(raw, arg_ty, kind.param());
-    emitPrintfWrite(self, sink, kind, val);
-}
-
-/// Recognize `@printf($fmt, ..$args)` and expand it onto a stdout `FdWriter`:
-/// one write per literal segment and one per argument, in source order, then
-/// `flush`. Every call goes by function id through the runtime-bindings
-/// table. The format vocabulary is `print`'s — `{}` takes the next argument,
-/// `{{` and `}}` write a brace.
-///
-/// Gated on the registry: the name reaches here only because
-/// `modules/std/core.sx` declares it, and `contracts` refuses the declaration
-/// in any other module; the module is in every program.
-pub fn tryLowerPrintfIntrinsic(self: *Lowering, name: []const u8, c: *const ast.Call) ?Ref {
-    const id = intrinsics.findByName(name) orelse return null;
-    if (id != .@"@printf") return null;
-
-    const span = c.callee.span;
-    if (c.args.len == 0) {
-        if (self.diagnostics) |d| d.addFmt(.err, span, "@printf expects a format string", .{});
-        return Ref.none;
-    }
-    // The format steers the expansion, so it is read at lowering: a literal is
-    // the only spelling whose bytes are in hand here.
-    const fmt_node = c.args[0];
-    if (fmt_node.data != .string_literal) {
-        if (self.diagnostics) |d| d.addFmt(.err, fmt_node.span, "@printf's format must be a string literal", .{});
-        return Ref.none;
-    }
-    const sink = openPrintfSink(self) orelse {
-        if (self.diagnostics) |d| d.addFmt(.err, span, "@printf writes through modules/std/core.sx, which is not in the program", .{});
-        return Ref.none;
-    };
-    const fmt = self.stringLiteralBytes(fmt_node.data.string_literal);
-
-    var seg: std.ArrayList(u8) = .empty;
-    defer seg.deinit(self.alloc);
-    var next_arg: usize = 1;
-    var i: usize = 0;
-    while (i < fmt.len) {
-        const pair: ?u8 = if (i + 1 < fmt.len) fmt[i + 1] else null;
-        if (fmt[i] == '{' and pair == '}') {
-            if (next_arg >= c.args.len) {
-                if (self.diagnostics) |d| d.addFmt(.err, span, "@printf's format has more '{{}}' placeholders than arguments", .{});
-                return Ref.none;
-            }
-            emitPrintfSegment(self, sink, seg.items);
-            seg.clearRetainingCapacity();
-            emitPrintfArg(self, sink, c.args[next_arg]);
-            next_arg += 1;
-            i += 2;
-            continue;
-        }
-        if ((fmt[i] == '{' and pair == '{') or (fmt[i] == '}' and pair == '}')) {
-            seg.append(self.alloc, fmt[i]) catch @panic("out of memory");
-            i += 2;
-            continue;
-        }
-        seg.append(self.alloc, fmt[i]) catch @panic("out of memory");
-        i += 1;
-    }
-    emitPrintfSegment(self, sink, seg.items);
-    var flush_args = [_]Ref{sink.slot};
-    _ = callBinding(self, "FdWriter.flush", &flush_args);
-
-    if (next_arg != c.args.len) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.args[next_arg].span, "@printf is passed {d} argument{s} the format has no '{{}}' for", .{
-            c.args.len - next_arg, if (c.args.len - next_arg == 1) @as([]const u8, "") else "s",
-        });
-    }
-    return Ref.none;
-}
-
 /// Strength rank of an atomic ordering, for the compare-exchange rule that the
 /// failure ordering may not be stronger than the success ordering.
 /// relaxed=0 < acquire=release=1 < acqRel=2 < seqCst=3.
@@ -3699,7 +3554,6 @@ fn isReflectionCall(name: []const u8) bool {
         .@"@atomicCmpxchgWeak",
         .@"@volatileLoad",
         .@"@volatileStore",
-        .@"@printf",
         .@"@vaStart",
         .@"@vaArg",
         .@"@vaCopy",
@@ -4330,7 +4184,7 @@ fn lowerBoxedViewIntrinsic(self: *Lowering, id: intrinsics.Id, c: *const ast.Cal
     // target does not leak into it.
     const saved_target = self.target_type;
     self.target_type = .i64;
-    const idx = self.lowerExpr(c.args[1]);
+    const idx = self.positionI64(self.lowerExpr(c.args[1]));
     self.target_type = saved_target;
 
     // A fat pointer's parts stride from the buffer its header names, off a
@@ -4654,7 +4508,7 @@ pub fn tryLowerReflectionCall(self: *Lowering, name: []const u8, c: *const ast.C
         // into an `xx` index argument.
         const saved_target = self.target_type;
         self.target_type = .i64;
-        const idx = self.lowerExpr(c.args[2]);
+        const idx = self.positionI64(self.lowerExpr(c.args[2]));
         self.target_type = saved_target;
         var tag: Ref = undefined;
         var elem_size: Ref = undefined;
@@ -4880,7 +4734,7 @@ fn defaultArgAtCall(
     const caller_site = lower.DefaultCallSite{
         .source = call_site.source_file orelse self.current_source_file,
         .span = call_site.span,
-        .caller_func = self.builder.func,
+        .caller_func = self.builder.cursor.func,
         .node = call_site,
     };
     if (dflt.data == .caller_site) {
@@ -4892,7 +4746,10 @@ fn defaultArgAtCall(
     self.authored_call_defaults.put(n, .{
         .site = caller_site,
         .environment = if (dflt.data == .caller_site) self.current_environment else author_environment,
-        .substitution = if (self.body_local_fns.contains(fd)) .ambient else .{ .own = own },
+        .substitution = .{
+            .bindings = if (self.body_local_fns.contains(fd)) .ambient else .{ .own = own },
+            .local_types = if (dflt.data == .caller_site) self.captureLocalTypes() else self.writerTypes(fd),
+        },
     }) catch return null;
     return n;
 }
@@ -5600,7 +5457,7 @@ fn bindSplicedDefaults(self: *Lowering, fd: *const ast.FnDecl, args: []const *co
     const bindings = self.genericResolver().buildTypeBindings(fd, args);
     for (args) |a| {
         const entry = self.authored_call_defaults.getPtr(a) orelse continue;
-        if (entry.substitution == .own) entry.substitution = .{ .own = bindings };
+        if (entry.substitution.bindings == .own) entry.substitution.bindings = .{ .own = bindings };
     }
 }
 
@@ -5919,8 +5776,8 @@ pub fn resolveCallParamTypes(
             if (!is_value) {
                 // Resolve the member from the selected namespace target before
                 // consulting process-global qualified/bare maps. This includes
-                // extern re-exports (`socket.write :: c.write`), whose literal C
-                // symbol intentionally has no distinct `socket.write` FuncId.
+                // extern re-exports (`abs :: native.abs`), whose literal C
+                // symbol has no FuncId under the re-exporting name.
                 // Without the signature here, the ambient expression target
                 // leaks into argument lowering (a `-> bool` caller truncated a
                 // byte count to i1 before calling libc).
@@ -6216,6 +6073,63 @@ pub fn resolveCallParamTypes(
     }
 
     return &.{};
+}
+
+/// The type of the parameter each written argument of `c` binds, as lowering
+/// `c` resolves it, read before `c` lowers: null for an argument no parameter
+/// types, and in place of the list when the callee resolves to no signature.
+pub fn writtenParamTypes(self: *Lowering, c: *const ast.Call) ?[]const ?TypeId {
+    const resolver = self.callResolver();
+    var qualified = resolver.classifyQualifiedCall(c);
+    var bare: Lowering.BareCallee = switch (qualified) {
+        .never_qualified, .value_receiver => resolver.selectedFreeAuthor(c),
+        .type_prefix, .func, .callable_value => .none,
+        .non_callable, .missing, .not_visible, .ambiguous => return null,
+    };
+    const sel_author: ?*SelectedFunc = switch (bare) {
+        .func => |*sf| sf,
+        else => switch (qualified) {
+            .func => |*sf| sf,
+            else => null,
+        },
+    };
+    const qualified_callable: ?GlobalInfo = switch (qualified) {
+        .callable_value => |cv| cv.global,
+        else => null,
+    };
+    const author_declines = bare == .ambiguous or bare == .not_callable;
+    const callee = namedCalleeDecl(self, c, sel_author, qualified == .func, qualified_callable, author_declines);
+    const off = if (callee) |nc| nc.receiver_params else 0;
+    // Declaration order past the receiver. A pack or comptime call binds its
+    // fixed parameters from the declaration. A shadowing author's come from its
+    // declaration too, so reading them lowers no body.
+    const demands: []const ParamDemand = demands: {
+        if (callee) |nc| if (isPackFn(nc.fd) or hasComptimeParams(nc.fd)) {
+            const fixed = self.alloc.alloc(ParamDemand, nc.fd.params.len -| off) catch unreachable;
+            for (fixed, off..) |*d, i| d.* = if (Lowering.isPackParam(nc.fd.params[i])) .none else lower_bound.paramDemand(self, nc.fd, i);
+            break :demands fixed;
+        };
+        if (c.callee.data == .identifier and bare == .func) break :demands astCalleeParamTypes(self, bare.func.decl, c.args);
+        break :demands self.resolveCallParamTypes(c, sel_author, qualified == .func, qualified_callable, author_declines);
+    };
+    if (callee == null and demands.len == 0) return null;
+    const params = self.alloc.alloc(?TypeId, c.args.len) catch unreachable;
+    @memset(params, null);
+    var pos: usize = 0;
+    for (c.args, params) |a, *param| switch (a.data) {
+        .named_arg => |na| if (callee) |nc| for (nc.fd.params, 0..) |p, i| {
+            if (i < off or !std.mem.eql(u8, p.name, na.name)) continue;
+            if (i - off < demands.len) param.* = demands[i - off].coerceType();
+            break;
+        },
+        .spread_expr => |se| pos += spreadArgWidth(self, se.operand) orelse 1,
+        .trailing_block => {},
+        else => {
+            if (pos < demands.len) param.* = demands[pos].coerceType();
+            pos += 1;
+        },
+    };
+    return params;
 }
 
 /// The open set a method-call receiver of type `ty` names — the set itself, or the

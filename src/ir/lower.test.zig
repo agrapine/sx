@@ -2416,7 +2416,7 @@ test "a guard-narrowed method receiver addresses the optional payload with its d
     const bump_id = lowering.resolveFuncByName("Box.bump").?;
     const bump = module.getFunction(bump_id);
     const receiver_index: usize = if (bump.has_implicit_ctx) 1 else 0;
-    lowering.builder.func = main_id;
+    lowering.builder.restoreCursor(.{ .func = main_id });
     var found = false;
     for (module.getFunction(main_id).blocks.items) |block| {
         for (block.insts.items) |inst| {
@@ -2434,6 +2434,66 @@ test "a guard-narrowed method receiver addresses the optional payload with its d
         }
     }
     try std.testing.expect(found);
+}
+
+test "a function lowered again keeps its body, and each of its refs answers its own type and op" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const source = try alloc.dupeZ(u8,
+        \\pick :: (x: i64) -> i64 {
+        \\    if x > 2 { return x * 3; }
+        \\    y : f64 = 1.5;
+        \\    if y > 1.0 { return x + 1; }
+        \\    x
+        \\}
+        \\main :: () -> i64 { pick(4) }
+        \\
+    );
+    var p = try parser.Parser.init(alloc, source);
+    const root = try p.parse();
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, source, "test.sx");
+    var lowering = Lowering.init(&module);
+    lowering.diagnostics = &diagnostics;
+    lowering.lowerRoot(root);
+    try std.testing.expect(!diagnostics.hasErrors());
+
+    const pick_id = lowering.resolveFuncByName("pick").?;
+    const pick_fd = for (root.data.root.decls) |node| {
+        if (node.data == .fn_decl and std.mem.eql(u8, node.data.fn_decl.name, "pick")) break &node.data.fn_decl;
+    } else return error.TestUnexpectedResult;
+    const blocks = module.getFunction(pick_id).blocks.items.len;
+    try std.testing.expect(blocks > 1);
+
+    lowering.lowerFunctionBodyInto(pick_fd, pick_id, "pick");
+    const pick = module.getFunction(pick_id);
+    try std.testing.expectEqual(blocks, pick.blocks.items.len);
+
+    // Each block was entered once, so its `first_ref` still names its first
+    // instruction and the blocks' ranges cover every instruction ref once.
+    var refs = pick.params.len;
+    for (pick.blocks.items) |block| refs += block.insts.items.len;
+    var seen = try alloc.alloc(bool, refs);
+    @memset(seen, false);
+    for (pick.blocks.items) |block| {
+        for (0..block.insts.items.len) |i| {
+            const ref = block.first_ref + i;
+            try std.testing.expect(ref >= pick.params.len and !seen[ref]);
+            seen[ref] = true;
+        }
+    }
+    for (seen[pick.params.len..]) |s| try std.testing.expect(s);
+
+    lowering.builder.restoreCursor(.{ .func = pick_id });
+    for (pick.blocks.items) |block| {
+        for (block.insts.items, 0..) |instruction, i| {
+            const ref = Ref.fromIndex(block.first_ref + @as(u32, @intCast(i)));
+            try std.testing.expectEqual(instruction.ty, lowering.builder.getRefType(ref));
+            try std.testing.expect(std.meta.eql(instruction.op, lowering.builder.getRefOp(ref).?));
+        }
+    }
 }
 
 test "a dot-call to a by-address generic ufcs function never reads its receiver as a value" {
@@ -3698,7 +3758,7 @@ test "pending scope members and block imports retire at their owners" {
     const pending_block = pending.data.scope_decl.body_block.?;
     const outer = table.block(pending_block).environment;
     const sibling = root.data.root.decls[1];
-    ast.stampLexicalBlock(sibling, file_block);
+    try ast.stampLexicalBlock(sibling, file_block, &table.signature_writers);
     const sibling_block = try table.addScopeBlock(file_block, sibling);
     const inner = table.findEnvironment("main.sx", &.{ "outer", "inner" }).?;
     var imported = try parser.Parser.init(alloc, "offered :: true;");

@@ -14,6 +14,7 @@ const BlockId = inst_mod.BlockId;
 const lower = @import("../lower.zig");
 const lower_stmt = @import("stmt.zig");
 const lower_error = @import("error.zig");
+const lower_juxtaposition = @import("juxtaposition.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const BindingId = lower.BindingId;
@@ -54,14 +55,17 @@ pub fn nullCmpBinding(self: *Lowering, bop: ast.BinaryOp) ?BindingId {
 }
 
 /// Bindings proven present when `cond` is TRUE: `x != null`, and the `and` of
-/// such tests (`a != null and b != null`).
+/// such tests (`a != null and b != null`). A proof of the left operand stands
+/// only if lowering the right operand did not end it.
 pub fn collectPresentIfTrue(self: *Lowering, cond: *const Node, out: *std.ArrayList(BindingId)) void {
     if (cond.data != .binary_op) return;
     const bop = cond.data.binary_op;
     switch (bop.op) {
         .neq => if (self.nullCmpBinding(bop)) |b| out.append(self.alloc, b) catch {},
         .and_op => {
+            const start = out.items.len;
             self.collectPresentIfTrue(bop.lhs, out);
+            dropEnded(self, cond, out, start);
             self.collectPresentIfTrue(bop.rhs, out);
         },
         else => {},
@@ -78,11 +82,405 @@ pub fn collectPresentIfFalse(self: *Lowering, cond: *const Node, out: *std.Array
     switch (bop.op) {
         .eq => if (self.nullCmpBinding(bop)) |b| out.append(self.alloc, b) catch {},
         .or_op => {
+            const start = out.items.len;
             self.collectPresentIfFalse(bop.lhs, out);
+            dropEnded(self, cond, out, start);
             self.collectPresentIfFalse(bop.rhs, out);
         },
         else => {},
     }
+}
+
+/// Drop from `proofs[start..]` every proof that lowering the right operand of
+/// `op` ended.
+fn dropEnded(self: *Lowering, op: *const Node, proofs: *std.ArrayList(BindingId), start: usize) void {
+    const ended = self.rhs_ended.get(op) orelse return;
+    var i = start;
+    while (i < proofs.items.len) {
+        if (std.mem.indexOfScalar(BindingId, ended, proofs.items[i]) != null) _ = proofs.swapRemove(i) else i += 1;
+    }
+}
+
+/// What running a subtree may do to the bindings in scope before it.
+const Writes = struct {
+    /// Bindings it assigns.
+    assigned: std.ArrayList(BindingId) = .empty,
+    /// Bindings whose address it takes.
+    addressed: std.ArrayList(lower.Binding) = .empty,
+    /// It splices code that is not in the tree (`@insert`).
+    unknown: bool = false,
+    /// The names it declares that are in scope where the walk stands.
+    declared: std.ArrayList([]const u8) = .empty,
+    /// The walk stands in a closure body. No proof of the forming frame narrows
+    /// a name there, so a call passing a binding by name may receive its address.
+    in_body: bool = false,
+
+    fn deinit(self: *Writes, alloc: std.mem.Allocator) void {
+        self.assigned.deinit(alloc);
+        self.addressed.deinit(alloc);
+        self.declared.deinit(alloc);
+    }
+
+    fn declares(self: *const Writes, name: []const u8) bool {
+        for (self.declared.items) |d| if (std.mem.eql(u8, d, name)) return true;
+        return false;
+    }
+
+    /// The binding `name` names where the walk stands: none for a name the
+    /// subtree declares.
+    fn binding(self: *const Writes, l: *Lowering, name: []const u8) ?lower.Binding {
+        if (self.declares(name)) return null;
+        const scope = l.scope orelse return null;
+        return scope.lookup(name);
+    }
+
+    fn declare(self: *Writes, alloc: std.mem.Allocator, name: []const u8) void {
+        self.declared.append(alloc, name) catch unreachable;
+    }
+
+    fn address(self: *Writes, l: *Lowering, node: *const Node) void {
+        if (node.data != .identifier) return;
+        const b = self.binding(l, node.data.identifier.name) orelse return;
+        self.addressed.append(l.alloc, b) catch unreachable;
+    }
+};
+
+fn collectWriteTarget(self: *Lowering, target: *const Node, out: *Writes) void {
+    if (target.data != .identifier) return collectWrites(self, target, out);
+    const b = out.binding(self, target.data.identifier.name) orelse return;
+    if (b.id) |id| out.assigned.append(self.alloc, id) catch unreachable;
+}
+
+/// Walk `body` with `name`, when there is one, declared in it.
+fn collectScopedWrites(self: *Lowering, name: ?[]const u8, body: *const Node, out: *Writes) void {
+    const mark = out.declared.items.len;
+    defer out.declared.shrinkRetainingCapacity(mark);
+    if (name) |n| out.declare(self.alloc, n);
+    collectWrites(self, body, out);
+}
+
+/// Walk a closure body with its parameters and env fields declared.
+fn collectBodyWrites(self: *Lowering, params: []const ast.Param, env: []const ast.EnvField, body: *const Node, out: *Writes) void {
+    const mark = out.declared.items.len;
+    const in_body = out.in_body;
+    defer {
+        out.declared.shrinkRetainingCapacity(mark);
+        out.in_body = in_body;
+    }
+    out.in_body = true;
+    for (params) |p| out.declare(self.alloc, p.name);
+    for (env) |f| out.declare(self.alloc, f.name);
+    collectWrites(self, body, out);
+}
+
+/// Gather each optional binding, its address not yet taken, that `c` passes by
+/// name to a parameter pointing at the binding's type. A callee the walk cannot
+/// resolve, because the subtree declares the name its path starts at or it
+/// resolves to no signature, may take the address of each one.
+fn collectArgumentAddresses(self: *Lowering, c: *const ast.Call, out: *Writes) void {
+    var resolved = false;
+    var params: ?[]const ?TypeId = null;
+    for (c.args, 0..) |a, k| {
+        const arg = if (a.data == .named_arg) a.data.named_arg.value else a;
+        if (arg.data != .identifier) continue;
+        const b = out.binding(self, arg.data.identifier.name) orelse continue;
+        const id = b.id orelse continue;
+        if (!b.is_alloca or b.ty.isBuiltin() or self.module.types.get(b.ty) != .optional or self.exposed.contains(id)) continue;
+        if (!resolved) {
+            resolved = true;
+            const root = calleeRoot(c.callee);
+            if (root == null or !out.declares(root.?)) params = self.writtenParamTypes(c);
+        }
+        const pt = (params orelse {
+            out.addressed.append(self.alloc, b) catch unreachable;
+            continue;
+        })[k] orelse continue;
+        if (pt.isBuiltin()) continue;
+        const info = self.module.types.get(pt);
+        if (info == .pointer and self.module.types.sameType(b.ty, info.pointer.pointee)) out.addressed.append(self.alloc, b) catch unreachable;
+    }
+}
+
+/// The name a callee path starts at.
+fn calleeRoot(callee: *const Node) ?[]const u8 {
+    var node = callee;
+    while (true) node = switch (node.data) {
+        .identifier => |id| return id.name,
+        .field_access => |fa| fa.object,
+        .index_expr => |ie| ie.object,
+        .deref_expr => |de| de.operand,
+        else => return null,
+    };
+}
+
+fn collectArmWrites(self: *Lowering, arm: ast.MatchArm, out: *Writes) void {
+    if (arm.pattern) |p| collectWrites(self, p, out);
+    collectScopedWrites(self, arm.capture, arm.body, out);
+}
+
+/// Gather into `out` what running `node` may do to the bindings in scope. A
+/// closure body is walked too: as a build block it runs on the forming frame's
+/// locals, and as a closure it names none of them. A nested function body
+/// names none of them.
+fn collectWrites(self: *Lowering, node: *const Node, out: *Writes) void {
+    const walk = collectWrites;
+    switch (node.data) {
+        .assignment => |a| {
+            collectWriteTarget(self, a.target, out);
+            walk(self, a.value, out);
+        },
+        .multi_assign => |ma| {
+            for (ma.targets) |t| collectWriteTarget(self, t, out);
+            for (ma.values) |v| walk(self, v, out);
+        },
+        .unary_op => |u| {
+            if (u.op == .address_of) out.address(self, u.operand);
+            walk(self, u.operand, out);
+        },
+        .call => |*c| {
+            if (out.in_body) {
+                if (c.callee.data == .field_access) out.address(self, c.callee.data.field_access.object);
+                for (c.args) |a| out.address(self, if (a.data == .named_arg) a.data.named_arg.value else a);
+            } else collectArgumentAddresses(self, c, out);
+            walk(self, c.callee, out);
+            for (c.args) |a| walk(self, a, out);
+        },
+        .ffi_intrinsic_call => |fi| for (fi.args) |a| walk(self, a, out),
+        .asm_expr => |ae| for (ae.operands) |op| if (op.role != .out_value) walk(self, op.payload, out),
+        // Unsettled: read as `settle` will, a construction's `name = value`
+        // items as field inits and a call's block as a closure body.
+        .juxtaposition => |jx| {
+            walk(self, jx.expr, out);
+            for (jx.env) |f| walk(self, f.value, out);
+            if (lower_juxtaposition.constructs(self, jx.expr)) {
+                for (jx.block.data.block.stmts) |s| switch (s.data) {
+                    .assignment => |a| if (a.op == .assign and a.target.data == .identifier) walk(self, a.value, out) else walk(self, s, out),
+                    else => walk(self, s, out),
+                };
+                if (jx.init_block) |ib| collectScopedWrites(self, jx.init_block_self orelse "self", ib, out);
+            } else collectBodyWrites(self, jx.params, jx.env, jx.block, out);
+        },
+        .lambda => |l| {
+            for (l.env) |f| walk(self, f.value, out);
+            collectBodyWrites(self, l.params, l.env, l.body, out);
+        },
+        .trailing_block => |tb| walk(self, tb.lambda, out),
+        .insert_expr => out.unknown = true,
+        .block => |blk| {
+            const mark = out.declared.items.len;
+            defer out.declared.shrinkRetainingCapacity(mark);
+            for (blk.stmts) |s| walk(self, s, out);
+        },
+        .if_expr => |ie| {
+            walk(self, ie.condition, out);
+            collectScopedWrites(self, ie.binding_name, ie.then_branch, out);
+            if (ie.else_branch) |e| walk(self, e, out);
+        },
+        .match_expr => |me| {
+            walk(self, me.subject, out);
+            for (me.arms) |arm| collectArmWrites(self, arm, out);
+        },
+        .match_arm => |arm| collectArmWrites(self, arm, out),
+        .while_expr => |we| {
+            walk(self, we.condition, out);
+            collectScopedWrites(self, we.binding_name, we.body, out);
+        },
+        .for_expr => |fe| {
+            for (fe.iterables) |it| {
+                walk(self, it.expr, out);
+                if (it.range_end) |e| walk(self, e, out);
+            }
+            const mark = out.declared.items.len;
+            defer out.declared.shrinkRetainingCapacity(mark);
+            for (fe.captures) |c| out.declare(self.alloc, c.name);
+            walk(self, fe.body, out);
+        },
+        .var_decl => |vd| {
+            if (vd.value) |v| walk(self, v, out);
+            out.declare(self.alloc, vd.name);
+        },
+        .const_decl => |cd| {
+            walk(self, cd.value, out);
+            out.declare(self.alloc, cd.name);
+        },
+        .destructure_decl => |dd| {
+            walk(self, dd.value, out);
+            for (dd.names) |n| out.declare(self.alloc, n);
+        },
+        .binary_op => |o| {
+            walk(self, o.lhs, out);
+            walk(self, o.rhs, out);
+        },
+        .chained_comparison => |cc| for (cc.operands) |o| walk(self, o, out),
+        .field_access => |fa| walk(self, fa.object, out),
+        .index_expr => |ie| {
+            walk(self, ie.object, out);
+            walk(self, ie.index, out);
+        },
+        .slice_expr => |se| {
+            walk(self, se.object, out);
+            if (se.start) |s| walk(self, s, out);
+            if (se.end) |e| walk(self, e, out);
+        },
+        .struct_literal => |sl| {
+            for (sl.field_inits) |fi| walk(self, fi.value, out);
+            if (sl.init_block) |ib| collectScopedWrites(self, sl.init_block_self orelse "self", ib, out);
+        },
+        .tuple_literal => |t| for (t.elements) |e| walk(self, e.value, out),
+        .array_literal => |al| for (al.elements) |e| walk(self, e, out),
+        .self_block => |sb| {
+            walk(self, sb.operand, out);
+            collectScopedWrites(self, sb.binder, sb.block, out);
+        },
+        .defer_stmt => |ds| walk(self, ds.expr, out),
+        .push_stmt => |ps| {
+            walk(self, ps.context_expr, out);
+            walk(self, ps.body, out);
+        },
+        .jni_env_block => |j| {
+            walk(self, j.env, out);
+            walk(self, j.body, out);
+        },
+        .comptime_expr => |ce| walk(self, ce.expr, out),
+        .return_stmt => |rs| if (rs.value) |v| walk(self, v, out),
+        .raise_stmt => |rs| walk(self, rs.tag, out),
+        .try_expr => |te| walk(self, te.operand, out),
+        .catch_expr => |ce| {
+            walk(self, ce.operand, out);
+            collectScopedWrites(self, ce.binding, ce.body, out);
+        },
+        .force_unwrap => |fu| walk(self, fu.operand, out),
+        .null_coalesce => |nc| {
+            walk(self, nc.lhs, out);
+            walk(self, nc.rhs, out);
+        },
+        .deref_expr => |de| walk(self, de.operand, out),
+        .postfix_cast => |pc| walk(self, pc.operand, out),
+        .spread_expr => |se| walk(self, se.operand, out),
+        .named_arg => |na| walk(self, na.value, out),
+
+        .fn_decl,
+        .root,
+        .namespace_decl,
+        .struct_decl,
+        .enum_decl,
+        .union_decl,
+        .error_set_decl,
+        .impl_block,
+        .protocol_decl,
+        .open_set_decl,
+        .runtime_class_decl,
+        .context_extend_decl,
+        .scope_decl,
+        .spread_decl,
+        .import_decl,
+        .c_import_decl,
+        .library_decl,
+        .framework_decl,
+        .ufcs_alias,
+        .asm_global,
+        .error_directive,
+        .param,
+        .type_expr,
+        .array_type_expr,
+        .slice_type_expr,
+        .parameterized_type_expr,
+        .pointer_type_expr,
+        .many_pointer_type_expr,
+        .optional_type_expr,
+        .error_type_expr,
+        .function_type_expr,
+        .closure_type_expr,
+        .tuple_type_expr,
+        .return_type_expr,
+        .pack_index_type_expr,
+        .comptime_pack_ref,
+        .int_literal,
+        .float_literal,
+        .bool_literal,
+        .string_literal,
+        .char_literal,
+        .identifier,
+        .enum_literal,
+        .null_literal,
+        .undef_literal,
+        .caller_site,
+        .break_expr,
+        .continue_expr,
+        .inferred_type,
+        .intrinsic_expr,
+        => {},
+    }
+}
+
+/// End what `writes` reaches: the proof of a binding it assigns, or every proof
+/// when it splices unseen code. A binding whose address it takes is exposed.
+fn endWrites(self: *Lowering, writes: *const Writes) void {
+    if (writes.unknown) {
+        self.narrowed.clearRetainingCapacity();
+        return;
+    }
+    for (writes.assigned.items) |b| _ = self.narrowed.remove(b);
+    for (writes.addressed.items) |b| self.exposeAddress(b);
+}
+
+/// Taking an optional binding's address: from here on, a call or a store to
+/// anything but a bare name may clear it.
+pub fn exposeAddress(self: *Lowering, binding: lower.Binding) void {
+    const id = binding.id orelse return;
+    if (binding.ty.isBuiltin() or self.module.types.get(binding.ty) != .optional) return;
+    self.exposed.put(self.alloc, id, {}) catch unreachable;
+}
+
+/// A call or a store to anything but a bare name ran: no binding whose address
+/// is taken is proven present any longer.
+pub fn endExposedProofs(self: *Lowering) void {
+    if (self.exposed.count() == 0 or self.narrowed.count() == 0) return;
+    var ended = std.ArrayList(BindingId).empty;
+    defer ended.deinit(self.alloc);
+    var it = self.narrowed.keyIterator();
+    while (it.next()) |b| if (self.exposed.contains(b.*)) ended.append(self.alloc, b.*) catch unreachable;
+    for (ended.items) |b| _ = self.narrowed.remove(b);
+}
+
+/// Entering a loop whose `parts` run on every iteration: a proof the loop may
+/// end is ended at the header, so neither a back edge nor a `break` carries it.
+/// That is the proof of a binding the loop assigns, and of every binding whose
+/// address is taken.
+pub fn endLoopProofs(self: *Lowering, parts: []const *const Node) void {
+    var writes = Writes{};
+    defer writes.deinit(self.alloc);
+    for (parts) |p| collectWrites(self, p, &writes);
+    endWrites(self, &writes);
+    self.endExposedProofs();
+}
+
+/// Forming the build block `l`: its body runs on the forming frame's locals
+/// within the call that receives it.
+pub fn endBuildBlockProofs(self: *Lowering, l: *const ast.Lambda) void {
+    var writes = Writes{};
+    defer writes.deinit(self.alloc);
+    collectBodyWrites(self, l.params, l.env, l.body, &writes);
+    endWrites(self, &writes);
+}
+
+/// Lower the right operand of `and` / `or` as a condition, under what reaching
+/// it proves: the left operand held for `and`, failed for `or`. Records in
+/// `rhs_ended` which of those proofs the right operand ends.
+pub fn lowerShortCircuitRhs(self: *Lowering, node: *const Node) Ref {
+    const bop = node.data.binary_op;
+    var present = std.ArrayList(BindingId).empty;
+    defer present.deinit(self.alloc);
+    if (bop.op == .and_op) self.collectPresentIfTrue(bop.lhs, &present) else self.collectPresentIfFalse(bop.lhs, &present);
+    if (present.items.len == 0) return self.lowerBoolCondition(bop.rhs);
+    var saved = self.narrowSnapshot();
+    self.applyNarrowing(present.items);
+    const rhs = self.lowerBoolCondition(bop.rhs);
+    var ended = std.ArrayList(BindingId).empty;
+    for (present.items) |b| if (!self.narrowed.contains(b)) ended.append(self.alloc, b) catch unreachable;
+    self.rhs_ended.put(self.alloc, node, ended.toOwnedSlice(self.alloc) catch unreachable) catch unreachable;
+    self.narrowRestore(&saved);
+    return rhs;
 }
 
 /// Snapshot the currently-narrowed bindings so a region (block / branch) can
@@ -313,7 +711,7 @@ pub fn matchContributesNull(self: *Lowering, me: *const ast.MatchExpr) bool {
 /// instruction must adopt it. The params slice is arena-owned (dup'd on create),
 /// so patching in place is safe.
 pub fn setMergeParamType(self: *Lowering, block: BlockId, ty: TypeId) void {
-    const func = self.builder.module.getFunctionMut(self.builder.func.?);
+    const func = self.builder.module.getFunctionMut(self.builder.cursor.func.?);
     const params = func.blocks.items[block.index()].params;
     if (params.len > 0) {
         const mut: []TypeId = @constCast(params);
@@ -333,10 +731,7 @@ fn lowerArmBody(self: *Lowering, node: *const Node, demand: lower_stmt.TailDeman
 fn lowerSelectedBranch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDemand) Ref {
     if (demand != .error_only) return self.lowerInlineBranch(node);
     lowerArmBody(self, node, demand);
-    if (self.currentBlockHasTerminator()) {
-        self.block_terminated = true;
-        return .none;
-    }
+    if (self.currentBlockHasTerminator()) return .none;
     return self.builder.constInt(0, .void);
 }
 
@@ -461,11 +856,7 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
                 return self.lowerReachedOperand(node, ie.then_branch);
             }
             lowerArmBody(self, ie.then_branch, demand);
-            // If then-branch terminated (return/break), mark block as dead
-            if (self.currentBlockHasTerminator()) {
-                self.block_terminated = true;
-                return .none;
-            }
+            if (self.currentBlockHasTerminator()) return .none;
             return self.builder.constInt(0, .void);
         } else {
             // Condition always false: only lower else-branch (if any)
@@ -474,10 +865,7 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
                     return self.lowerReachedOperand(node, eb);
                 }
                 lowerArmBody(self, eb, demand);
-                if (self.currentBlockHasTerminator()) {
-                    self.block_terminated = true;
-                    return .none;
-                }
+                if (self.currentBlockHasTerminator()) return .none;
             }
             return self.builder.constInt(0, .void);
         }
@@ -703,15 +1091,6 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
 
     // Continue at merge
     self.builder.switchToBlock(merge_bb);
-    // The merge block is REACHABLE (control falls through this `if`) unless BOTH
-    // arms diverged with an explicit `else` covering the cond-false edge. Reset
-    // `block_terminated` to that reachability so the flag — which an inline-if in
-    // either arm may have set (control_flow.zig / stmt.zig `lowerInlineBranch`)
-    // when its taken branch returned — does NOT leak past this merge and wrongly
-    // drop the enclosing block's trailing statements. Mirrors the bare-`return`-
-    // statement rule documented in `lowerBlock` (a return terminates its block but
-    // never sets the flag).
-    self.block_terminated = then_diverged and has_else and else_diverged;
     if (is_value) {
         return self.builder.blockParam(merge_bb, 0, result_type);
     }
@@ -808,6 +1187,7 @@ pub fn lowerWhile(self: *Lowering, we: *const ast.WhileExpr) Ref {
     const body_bb = self.freshBlock("while.body");
     const exit_bb = self.freshBlock("while.exit");
 
+    self.endLoopProofs(&.{ we.condition, we.body });
     // Branch to header
     self.builder.br(header_bb, &.{});
 
@@ -981,20 +1361,25 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             self.target_type = .i64;
             defer self.target_type = saved_target;
 
-            var start_ref = self.lowerExpr(it.expr);
+            var start_ref = self.positionI64(self.lowerExpr(it.expr));
             if (it.start_exclusive) start_ref = self.builder.add(start_ref, self.builder.constInt(1, .i64), .i64);
             const slot = self.builder.alloca(.i64);
             self.builder.store(slot, start_ref);
             if (i == 0) {
                 // Parser guarantees the first iterable is bounded.
-                var end_ref = self.lowerExpr(it.range_end.?);
+                var end_ref = self.positionI64(self.lowerExpr(it.range_end.?));
                 if (it.end_inclusive) end_ref = self.builder.add(end_ref, self.builder.constInt(1, .i64), .i64);
                 limit = end_ref;
             }
             preps.append(self.alloc, .{ .is_range = true, .slot = slot }) catch unreachable;
         } else {
-            var data = self.lowerExpr(it.expr);
-            var data_ty = self.inferExprType(it.expr);
+            // A guard-narrowed binding iterates its payload.
+            const narrowed_child = if (it.expr.data == .identifier and self.provenPresent(it.expr.data.identifier.name))
+                self.resolveOptionalInner(self.inferExprType(it.expr))
+            else
+                null;
+            var data = if (narrowed_child) |child| self.lowerNarrowedContainer(it.expr, child) else self.lowerExpr(it.expr);
+            var data_ty = narrowed_child orelse self.inferExprType(it.expr);
 
             // `*List` / `*[]T` etc. — deref to the collection value. Tracked
             // because a deref'd iterable's identifier binding holds the
@@ -1030,7 +1415,12 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
                 return self.builder.constInt(0, .void);
             }
             const is_array = !data_ty.isBuiltin() and self.module.types.get(data_ty) == .array;
-            const storage = if (is_array and !was_deref) self.getExprAlloca(it.expr) else null;
+            const storage = if (!is_array or was_deref)
+                null
+            else if (narrowed_child) |child|
+                self.narrowedContainerPtr(it.expr, child)
+            else
+                self.getExprAlloca(it.expr);
             const slot = self.builder.alloca(.i64);
             self.builder.store(slot, self.builder.constInt(0, .i64));
             if (i == 0) limit = len;
@@ -1051,6 +1441,7 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
     const inc_bb = self.freshBlock("for.inc");
     const exit_bb = self.freshBlock("for.exit");
 
+    self.endLoopProofs(&.{fe.body});
     self.builder.br(header_bb, &.{});
 
     // Header: first cursor against the first bound.
@@ -2317,8 +2708,8 @@ pub fn freshBlockWithParams(self: *Lowering, prefix: []const u8, params: []const
 }
 
 pub fn currentBlockHasTerminator(self: *Lowering) bool {
-    const func = self.builder.module.getFunctionMut(self.builder.func.?);
-    const block_idx = self.builder.current_block orelse return true;
+    const func = self.builder.module.getFunctionMut(self.builder.cursor.func.?);
+    const block_idx = self.builder.cursor.block orelse return true;
     const block = &func.blocks.items[block_idx.index()];
     if (block.insts.items.len > 0) {
         const last_op = block.insts.items[block.insts.items.len - 1].op;

@@ -414,7 +414,7 @@ pub const DocumentStore = struct {
         const env = table.block(block).environment;
         const source = table.environment(env).source;
         for (nodes) |decl| {
-            sx.ast.stampLexicalBlock(decl, block);
+            try sx.ast.stampLexicalBlock(decl, block, &table.signature_writers);
             decl.source_file = source;
             sx.imports.stampFnBodySource(decl, source);
             try table.recordWrittenTarget(block, decl);

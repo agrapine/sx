@@ -328,7 +328,7 @@ fn emitZigLinkArgv(
         // The object stays Mach-O (emitted from Apple's `apple-darwin` triple,
         // which LLVM needs), but zig's -target parser rejects that scheme — so
         // hand it zig's vendor-less `<arch>-macos`. No -static (libSystem can't
-        // be statically linked). Cross-to-macOS needs an SDK (out of scope).
+        // be statically linked). Frameworks off a Mac need an SDK (out of scope).
         const arch: []const u8 = if (tc.isAarch64()) "aarch64" else "x86_64";
         try argv.appendSlice(allocator, &.{ "-target", try std.fmt.allocPrint(allocator, "{s}-macos", .{arch}) });
     } else {
@@ -609,8 +609,14 @@ fn zigLibDir(allocator: std.mem.Allocator, io: std.Io, zig_path: []const u8) ![]
     return allocator.dupe(u8, rest[0..end]);
 }
 
-/// The `libc/include` layout for a Linux link triple.
-pub const LibcHeaderLayout = struct {
+/// The `libc/include` header set zig carries for a link triple.
+pub const LibcHeaderLayout = union(enum) {
+    linux: LinuxLibcLayout,
+    /// `any-darwin-any`, one set for every arch.
+    darwin,
+};
+
+pub const LinuxLibcLayout = struct {
     full_arch: []const u8,
     family_arch: []const u8,
     /// `<arch>-linux-<abi_suffix>`.
@@ -619,14 +625,16 @@ pub const LibcHeaderLayout = struct {
     generic: []const u8,
 };
 
-/// The libc header set a link triple needs, or null when the triple names no
-/// plain Linux libc — macOS/Windows/wasm, and Android (whose bionic headers
-/// come from the NDK sysroot instead).
+/// The libc header set a link triple needs, or null when zig carries none for
+/// it — Windows/wasm, and Android (whose bionic headers come from the NDK
+/// sysroot instead).
 ///
-/// ABI selection mirrors zig: a triple containing "gnu" picks glibc,
+/// Linux ABI selection mirrors zig: a triple containing "gnu" picks glibc,
 /// everything else (musl or an unspecified abi, e.g. bare `aarch64-linux`)
 /// picks musl — matching zig's default-to-musl for Linux.
 pub fn libcHeaderLayout(link_triple: []const u8) !?LibcHeaderLayout {
+    if (std.mem.indexOf(u8, link_triple, "darwin") != null or
+        std.mem.indexOf(u8, link_triple, "macos") != null) return .darwin;
     if (std.mem.indexOf(u8, link_triple, "linux") == null) return null;
     if (std.mem.indexOf(u8, link_triple, "android") != null) return null;
 
@@ -640,12 +648,12 @@ pub fn libcHeaderLayout(link_triple: []const u8) !?LibcHeaderLayout {
     }
 
     const is_gnu = std.mem.indexOf(u8, link_triple, "gnu") != null;
-    return .{
+    return .{ .linux = .{
         .full_arch = if (is_aarch64) "aarch64" else "x86_64",
         .family_arch = if (is_aarch64) "aarch64" else "x86",
         .abi_suffix = if (is_gnu) "gnu" else "musl",
         .generic = if (is_gnu) "generic-glibc" else "generic-musl",
-    };
+    } };
 }
 
 pub const LibcHeaderTarget = struct {
@@ -654,8 +662,9 @@ pub const LibcHeaderTarget = struct {
     layout: LibcHeaderLayout,
 };
 
-/// The Linux libc header set a build's `@import c` units compile against, or
-/// null when the target carries none (macOS/Windows/wasm/Android).
+/// The zig libc header set a build's `@import c` units compile against, or
+/// null when the target takes its headers elsewhere: Windows/wasm/Android,
+/// and macOS on a Mac host or with a `--sysroot`, where the SDK serves them.
 ///
 /// Reads the effective link triple, never `tc.triple` — that is null for a
 /// native build, which the zig backend still links as a synthesized triple.
@@ -669,10 +678,14 @@ pub fn libcHeaderTarget(tc: TargetConfig, allocator: std.mem.Allocator, host_os:
         allocator.free(link_triple);
         return null;
     };
+    if (layout == .darwin and (host_os == .macos or tc.sysroot != null)) {
+        allocator.free(link_triple);
+        return null;
+    }
     return .{ .triple = link_triple, .layout = layout };
 }
 
-pub const LinuxLibcHeaders = struct {
+pub const LibcHeaders = struct {
     /// The link target these headers belong to; the C compile targets it too.
     triple: []const u8,
     dirs: []const []const u8,
@@ -681,17 +694,18 @@ pub const LinuxLibcHeaders = struct {
 /// The libc headers a `@import c` unit compiles against, plus the target they
 /// belong to. sx's embedded clang carries no target libc headers, so a
 /// `@import c` unit (sqlite, mbedTLS, …) needs these to find `string.h` /
-/// `stdio.h` at all; the dirs mirror the set `zig cc` searches (arch-abi,
-/// generic-libc, arch-any, any-linux-any) and come from the
-/// bundled/discovered zig's `lib/zig/libc/include`.
+/// `stdio.h` at all; the dirs mirror the set `zig cc` searches (Linux:
+/// arch-abi, generic-libc, arch-any, any-linux-any; darwin: any-darwin-any)
+/// and come from the bundled/discovered zig's `lib/zig/libc/include`.
 ///
 /// Returns null when the link does not go through the zig backend, or when it
-/// does but targets no Linux libc — a system-cc link keeps the embedded
-/// clang's own header search (headers and linker then agree on the host libc).
+/// does but `libcHeaderTarget` names no zig header set — a system-cc link
+/// keeps the embedded clang's own header search (headers and linker then agree
+/// on the host libc).
 /// Errors loudly when zig or the expected header dirs can't be located.
 /// Caller owns the returned slice and each element.
-pub fn linuxLibcIncludeDirs(allocator: std.mem.Allocator, io: std.Io, tc: TargetConfig) !?LinuxLibcHeaders {
-    // The bundled-zig (musl/glibc) headers are correct only when the link goes
+pub fn libcIncludeDirs(allocator: std.mem.Allocator, io: std.Io, tc: TargetConfig) !?LibcHeaders {
+    // The bundled-zig headers are correct only when the link goes
     // through the zig backend, so mirror selectZigLinker's decision exactly —
     // otherwise headers and linker could disagree (compile musl, link glibc).
     const found = zig_backend.discoverZig(allocator);
@@ -703,23 +717,27 @@ pub fn linuxLibcIncludeDirs(allocator: std.mem.Allocator, io: std.Io, tc: Target
     if (!use_zig) return null;
 
     const header_target = (try libcHeaderTarget(tc, allocator, builtin.os.tag)) orelse return null;
-    const plan = header_target.layout;
 
     const zig_path = (found orelse {
-        std.debug.print("error: --self-contained Linux build needs a `zig` for its libc headers (set $SX_ZIG or put zig on PATH)\n", .{});
+        std.debug.print("error: --self-contained build needs a `zig` for its libc headers (set $SX_ZIG or put zig on PATH)\n", .{});
         return error.LinkError;
     }).path;
     const lib_dir = try zigLibDir(allocator, io, zig_path);
 
     var dirs = std.ArrayList([]const u8).empty;
-    // 1. arch+abi dir (e.g. aarch64-linux-musl)
-    try dirs.append(allocator, try resolveArchDir(allocator, io, lib_dir, plan.full_arch, plan.family_arch, plan.abi_suffix, zig_path));
-    // 2. generic libc dir — holds string.h/stdio.h/… (must exist)
-    try dirs.append(allocator, try requireDir(allocator, io, lib_dir, plan.generic, zig_path));
-    // 3. arch+any dir (e.g. x86-linux-any)
-    try dirs.append(allocator, try resolveArchDir(allocator, io, lib_dir, plan.full_arch, plan.family_arch, "any", zig_path));
-    // 4. any-linux-any — cross-arch Linux fallbacks (must exist)
-    try dirs.append(allocator, try requireDir(allocator, io, lib_dir, "any-linux-any", zig_path));
+    switch (header_target.layout) {
+        .linux => |plan| {
+            // 1. arch+abi dir (e.g. aarch64-linux-musl)
+            try dirs.append(allocator, try resolveArchDir(allocator, io, lib_dir, plan.full_arch, plan.family_arch, plan.abi_suffix, zig_path));
+            // 2. generic libc dir — holds string.h/stdio.h/… (must exist)
+            try dirs.append(allocator, try requireDir(allocator, io, lib_dir, plan.generic, zig_path));
+            // 3. arch+any dir (e.g. x86-linux-any)
+            try dirs.append(allocator, try resolveArchDir(allocator, io, lib_dir, plan.full_arch, plan.family_arch, "any", zig_path));
+            // 4. any-linux-any — cross-arch Linux fallbacks (must exist)
+            try dirs.append(allocator, try requireDir(allocator, io, lib_dir, "any-linux-any", zig_path));
+        },
+        .darwin => try dirs.append(allocator, try requireDir(allocator, io, lib_dir, "any-darwin-any", zig_path)),
+    }
     return .{ .triple = header_target.triple, .dirs = try dirs.toOwnedSlice(allocator) };
 }
 

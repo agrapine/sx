@@ -59,18 +59,21 @@ PSA crypto, which the stock file wires correctly — don't hand-roll). 12 option
 disabled vs stock: `MBEDTLS_FS_IO`, `MBEDTLS_NET_C`, the `MBEDTLS_SSL_PROTO_DTLS`
 family (+ DTLS anti-replay / hello-verify / client-port-reuse / connection-id),
 `MBEDTLS_SELF_TEST`, `MBEDTLS_TIMING_C`, `MBEDTLS_PSA_ITS_FILE_C`,
-`MBEDTLS_PSA_CRYPTO_STORAGE_C`, `MBEDTLS_DEBUG_C`. 2 options enabled vs stock:
-`MBEDTLS_THREADING_C` and `MBEDTLS_THREADING_PTHREAD`. TLS 1.3 handshakes use
-PSA's process-global key store and RNG, and every connection minted from a
-config draws from its one DRBG, so mbedTLS needs its mutexes whenever more than
-one thread does TLS. `PTHREAD` initializes PSA's global mutexes statically, and
-every target std/http builds for has pthreads.
+`MBEDTLS_PSA_CRYPTO_STORAGE_C`, `MBEDTLS_DEBUG_C`.
 
 `MBEDTLS_SSL_CLI_C` is **enabled**: the client `.c` sources are already in
 the `@import c` `@source` list, so this only ACTIVATES them — a server-only
 deployment never references the client code and the linker strips it. Enabling
 lets the in-process loopback TLS test run a self-contained client (no
 external openssl, corpus/sandbox-friendly).
+
+`MBEDTLS_THREADING_PTHREAD` and `MBEDTLS_THREADING_C` are **enabled** wherever
+the build has threads (all but an Emscripten build without `-pthread`): std's
+TLS runs on several threads, and the shared CTR-DRBG, entropy, RSA blinding and
+PSA state take their mutexes. The pthread layer needs no setup or teardown
+call: its global mutexes are static `PTHREAD_MUTEX_INITIALIZER`s, and each
+context's own mutex is created and destroyed by that context's
+`_init`/`_seed` and `_free`.
 
 ## Status
 
@@ -86,7 +89,6 @@ external openssl, corpus/sandbox-friendly).
 ## Updating
 
 Re-clone the tag, copy `library/*.{c,h}` → `c/library/`, `include/{mbedtls,psa}`
-→ `c/include/`, re-apply the config trim (the 15 options marked `/* sx: … */`:
-the 14 above and `MBEDTLS_SSL_CLI_C`) onto the new stock `mbedtls_config.h` (keep
-it at `c/include/mbedtls/mbedtls_config.h`), keep the two
-anchor headers, refresh the `@source` list in `mbedtls.sx`.
+→ `c/include/`, re-apply the config trim (every option marked `sx:`) onto the
+new stock `mbedtls_config.h` (keep it at `c/include/mbedtls/mbedtls_config.h`),
+keep the two anchor headers, refresh the `@source` list in `mbedtls.sx`.

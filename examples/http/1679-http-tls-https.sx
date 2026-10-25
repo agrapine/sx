@@ -6,7 +6,7 @@
 //
 // Cases:
 //   A. successful HTTPS request → 200 with the expected body.
-//   B. bad cert path → setupFiles returns false (server accepts no TLS; loud).
+//   B. bad cert path → setupFiles raises Read (server accepts no TLS; loud).
 //   C. handshake failure (a plaintext client sends garbage to the TLS port) →
 //      the server drops that slot, then still serves a fresh good client.
 //   + net-zero GPA leak gate across the whole run.
@@ -30,7 +30,7 @@ handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
 // ── client-side BIO over a bare nonblocking fd (ctx = *i32) ──
 cliSend :: (ctx: *void, buf: [*]u8, len: usize) -> i32 abi(.c) {
     fd : *i32 = ctx;
-    n := socket.write(fd.*, buf, len.(i64));
+    n := c.write(fd.*, buf, len.(i64));
     if n >= 0 { return xx n; }
     e := socket.errno();
     if e == posix.EINTR or socket.isWouldblock(e) { return mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE; }
@@ -38,7 +38,7 @@ cliSend :: (ctx: *void, buf: [*]u8, len: usize) -> i32 abi(.c) {
 }
 cliRecv :: (ctx: *void, buf: [*]u8, len: usize) -> i32 abi(.c) {
     fd : *i32 = ctx;
-    n := socket.read(fd.*, buf, len.(i64));
+    n := c.read(fd.*, buf, len.(i64));
     if n > 0 { return xx n; }
     if n == 0 { return 0; }
     e := socket.errno();
@@ -95,8 +95,8 @@ dial :: (port: i64) -> i32 {
     fd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
     if fd < 0 { return -1; }
     addr := socket.sockaddrIn(port, 0x0100007F);   // 127.0.0.1
-    if socket.connect(fd, *addr, 16) != 0 { socket.close(fd); return -1; }
-    if !socket.setNonblocking(fd) { socket.close(fd); return -1; }
+    if socket.connect(fd, *addr, 16) != 0 { c.close(fd); return -1; }
+    if !socket.setNonblocking(fd) { c.close(fd); return -1; }
     return fd;
 }
 
@@ -109,7 +109,7 @@ main :: () -> i32 {
     gpa := GPA.init();
     rc : i32 = 1;
     push .{ allocator = gpa } { rc = run(); }
-    leaked := gpa.allocCount;
+    leaked := gpa.allocCount.load(.relaxed);
     if rc != 0 { print("FAIL: case rc={}\n", rc); return rc; }
     if leaked != 0 { print("LEAK: {} outstanding allocations\n", leaked); return 7; }
     print("HTTPS ok: bad-cert rejected, handshake-failure dropped, 200 served; net-zero GPA\n");
@@ -119,15 +119,16 @@ main :: () -> i32 {
 run :: () -> i32 {
     // ── B. bad cert path → setupFiles must fail loudly ──
     bad : tlsp.TlsServer = .{};
-    if bad.setupFiles("examples/http/1679-http-tls-https/does-not-exist.pem", "examples/http/1679-http-tls-https/key.pem", context.allocator) {
-        return 1;   // setupFiles unexpectedly succeeded on a missing cert
+    badErr := bad.setupFiles("examples/http/1679-http-tls-https/does-not-exist.pem", "examples/http/1679-http-tls-https/key.pem", context.allocator);
+    if badErr != .Read {
+        return 1;   // setupFiles did not raise Read on a missing cert
     }
 
     // ── shared acceptor from the fixture cert/key ──
     ts : tlsp.TlsServer = .{};
-    if !ts.setupFiles("examples/http/1679-http-tls-https/cert.pem", "examples/http/1679-http-tls-https/key.pem", context.allocator) {
+    ts.setupFiles("examples/http/1679-http-tls-https/cert.pem", "examples/http/1679-http-tls-https/key.pem", context.allocator) catch {
         return 2;
-    }
+    };
     cfg : http.Config = .{ port = 0, timeoutRequestMs = 3000, maxConn = 8 };
     cfg.tls = xx *ts;
     srv, se := http.Server.init(cfg, handler, 0);
@@ -138,10 +139,10 @@ run :: () -> i32 {
     //      the slot. We drive a few ticks so the server processes + closes it. ──
     badFd := dial(srv.cfg.port);
     if badFd < 0 { return 4; }
-    socket.write(badFd, "GET / HTTP/1.1\r\n\r\n".ptr, 18);
+    c.write(badFd, "GET / HTTP/1.1\r\n\r\n".ptr, 18);
     t : i64 = 0;
     while t < 50 { srv.tick(5) catch {}; t += 1; }
-    socket.close(badFd);
+    c.close(badFd);
     t = 0;
     while t < 20 { srv.tick(5) catch {}; t += 1; }
 
@@ -155,7 +156,7 @@ run :: () -> i32 {
 
     mbedtls.mbedtls_ssl_close_notify(*cl.ssl);
     clientFree(*cl);
-    socket.close(fd);
+    c.close(fd);
     srv.close();
     ts.deinit();
     return rc;

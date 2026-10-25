@@ -226,9 +226,9 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // imports `std.sx` it has Context, and every default-conv sx
     // function gets the implicit `__sx_ctx` param. Otherwise the
     // implicit-ctx machinery stays fully disabled — programs that
-    // call only libc directly keep their bare C ABI.
-    self.implicit_ctx_enabled = detectContextDecl(source_decls);
-    self.module.has_implicit_ctx = self.implicit_ctx_enabled;
+    // call only libc directly keep their bare C ABI. A taken branch can
+    // still bring Context in, so expansion settles the answer again.
+    self.adoptContextMode(source_decls);
     // Pass 0a: fold every module-scope `inline if` / `inline for` and splice
     // the selected group at the driver's own place, minting the pre-lowering
     // facts (module scope, import graph, raw decls, DeclIds) that were built
@@ -237,6 +237,7 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // (extern-ref validation, C-import collection) sees the expanded program.
     const expanded = self.expandModuleDrivers(source_decls);
     root.data.root.decls = expanded;
+    self.adoptContextMode(expanded);
     const decls = ast.scopeDeclarations(self.alloc, expanded) catch @panic("out of memory");
     // Pass 0b: collect every `@context.extend` declaration program-wide into
     // ProgramIndex (sorted, validated). Runs UNCONDITIONALLY — in a
@@ -292,12 +293,15 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // `semantic_diagnostics.UnknownTypeChecker`; built only when
     // diagnostics are active, querying ProgramIndex + TypeResolver.
     if (self.diagnostics) |diags| {
+        var binding_namespaces = ast.DeclLists.init(self.alloc);
+        defer binding_namespaces.deinit();
         const checker = semantic_diagnostics.UnknownTypeChecker{
             .alloc = self.alloc,
             .diagnostics = diags,
             .types = &self.module.types,
             .index = &self.program_index,
             .main_file = self.main_file,
+            .binding_namespaces = &binding_namespaces,
             .lowering = self,
         };
         checker.run(expanded);
@@ -511,7 +515,7 @@ fn targetEnumValue(self: *Lowering, enum_name: []const u8, variant: []const u8) 
     const enum_ty = registerHostEnum(self, enum_name) orelse
         return .{ .target_variant = .{ .enum_name = enum_name, .variant = variant } };
     const variants = self.module.types.get(enum_ty).@"enum".variants;
-    return .{ .enum_tag = .{ .ty = enum_ty, .tag = self.findVariantIndex(variants, variant) } };
+    return .{ .enum_tag = .{ .ty = enum_ty, .tag = self.findVariantIndex(variants, variant).? } };
 }
 
 /// Register the `name` enum declared in target.sx's `target` scope and return
@@ -535,12 +539,12 @@ fn registerHostEnum(self: *Lowering, name: []const u8) ?TypeId {
     return null;
 }
 
-pub fn findVariantIndex(self: *Lowering, variants: []const types.TypeInfo.EnumInfo.Variant, name: []const u8) u32 {
+pub fn findVariantIndex(self: *Lowering, variants: []const types.TypeInfo.EnumInfo.Variant, name: []const u8) ?u32 {
     const name_id = self.module.types.internString(name);
     for (variants, 0..) |v, i| {
         if (v.name == name_id) return @intCast(i);
     }
-    return 0; // fallback to first variant
+    return null;
 }
 
 /// Lower functions that were deferred because they use type-category matching.
@@ -610,7 +614,7 @@ pub fn lowerDecls(self: *Lowering, authored: []const *const Node) void {
             .runtime_class_decl => {
                 self.registerRuntimeClassDecl(&decl.data.runtime_class_decl);
             },
-            .namespace_decl => |ns| {
+            .namespace_decl => |*ns| {
                 self.registerNamespacedRuntimeClasses(ns);
                 if (self.main_file != null) {
                     self.lowerDecls(ns.decls);
@@ -669,15 +673,27 @@ fn admitOpenVariants(self: *Lowering, decls: []const *const Node) void {
 pub fn detectContextDecl(decls: []const *const Node) bool {
     for (decls) |decl| {
         const found = switch (decl.data) {
-            .struct_decl => |sd| std.mem.eql(u8, sd.name, "Context"),
-            .const_decl => |cd| std.mem.eql(u8, cd.name, "Context") and cd.value.data == .struct_decl,
             .namespace_decl => |ns| detectContextDecl(ns.decls),
             .scope_decl => |scope| detectContextDecl(scope.decls),
-            else => false,
+            else => isContextDecl(decl),
         };
         if (found) return true;
     }
     return false;
+}
+
+pub fn isContextDecl(decl: *const Node) bool {
+    return switch (decl.data) {
+        .struct_decl => |sd| std.mem.eql(u8, sd.name, "Context"),
+        .const_decl => |cd| std.mem.eql(u8, cd.name, "Context") and cd.value.data == .struct_decl,
+        else => false,
+    };
+}
+
+/// Implicit-context mode is on exactly when `decls` declare `Context`.
+pub fn adoptContextMode(self: *Lowering, decls: []const *const Node) void {
+    self.implicit_ctx_enabled = detectContextDecl(decls);
+    self.module.has_implicit_ctx = self.implicit_ctx_enabled;
 }
 
 /// Returns true if a sx function declaration should receive the
@@ -836,8 +852,180 @@ fn freshDecls(self: *Lowering, decls: []const *const Node) []const *const Node {
         if (self.scanned_decls.contains(decl)) continue;
         out.append(self.alloc, decl) catch {};
     }
-    return out.toOwnedSlice(self.alloc) catch decls;
+    const fresh = out.toOwnedSlice(self.alloc) catch decls;
+    return if (self.expansion.scheduled()) withoutPendingReads(self, fresh) else fresh;
 }
+
+/// While a driver decides, a declaration that reads a name an undecided group
+/// can still declare is left to a later scan, with every declaration that reads
+/// its name: registered now, it would bind that name's absence. Each one left is
+/// held under the name it waits on, so a read of it waits too.
+fn withoutPendingReads(self: *Lowering, decls: []const *const Node) []const *const Node {
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    for (decls) |decl| if (nodeDeclId(self, decl)) |id| {
+        _ = self.held_decls.remove(id);
+    };
+    const contributions = self.expansion.contributions(self.program_index.declarations());
+    defer self.alloc.free(contributions.declarations);
+    defer self.alloc.free(contributions.spreads);
+    defer self.alloc.free(contributions.imports);
+    // A pending spread or import can contribute any name.
+    const bounded = contributions.spreads.len == 0 and contributions.imports.len == 0;
+    if (bounded and contributions.declarations.len == 0) return decls;
+    var contributed = std.StringHashMap(void).init(arena.allocator());
+    for (contributions.declarations) |d| contributed.put(d.info().name, {}) catch @panic("out of memory");
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    const reads = arena.allocator().alloc([]const []const u8, decls.len) catch @panic("out of memory");
+    const awaits = arena.allocator().alloc(?[]const u8, decls.len) catch @panic("out of memory");
+    var left_names = std.StringHashMap([]const u8).init(arena.allocator());
+    for (decls, reads, awaits) |decl, *read, *awaited| {
+        var collector = ReadCollector{ .alloc = arena.allocator() };
+        collector.node(decl);
+        read.* = collector.reads.items;
+        self.setDeclarationContext(decl);
+        awaited.* = for (read.*) |name| {
+            if (bounded and readOf(void, &.{name}, &contributed) == null) continue;
+            if (readPending(self, name, decl.source_file orelse self.main_file)) |pending| break pending;
+        } else null;
+        if (awaited.*) |pending| if (decl.data.declName()) |name| left_names.put(name, pending) catch @panic("out of memory");
+    }
+    var grew = left_names.count() > 0;
+    while (grew) {
+        grew = false;
+        for (decls, reads, awaits) |decl, read, *awaited| {
+            if (awaited.* != null) continue;
+            awaited.* = readOf([]const u8, read, &left_names) orelse continue;
+            if (decl.data.declName()) |name| {
+                left_names.put(name, awaited.*.?) catch @panic("out of memory");
+                grew = true;
+            }
+        }
+    }
+    var out = std.ArrayList(*const Node).empty;
+    for (decls, awaits) |decl, awaited| {
+        const pending = awaited orelse {
+            out.append(self.alloc, decl) catch @panic("out of memory");
+            continue;
+        };
+        if (nodeDeclId(self, decl)) |id| self.held_decls.put(id, self.alloc.dupe(u8, pending) catch @panic("out of memory")) catch @panic("out of memory");
+    }
+    return out.toOwnedSlice(self.alloc) catch @panic("out of memory");
+}
+
+fn nodeDeclId(self: *Lowering, decl: *const Node) ?imports.DeclId {
+    return declIdOf(self, imports.rawDeclRefOf(decl) orelse return null);
+}
+
+/// The name a read waits on, where an undecided group can still declare it.
+fn readPending(self: *Lowering, name: []const u8, from: ?[]const u8) ?[]const u8 {
+    const dot = std.mem.indexOfScalar(u8, name, '.') orelse return self.pendingLookup(null, name);
+    const pending = switch (self.qualifiedMemberVerdictFrom(name, from orelse return null)) {
+        .missing => |m| self.namespaceMissPending(m),
+        .not_qualified => self.bareNamePending(name[0..dot]),
+        .selected, .ambiguous => false,
+    };
+    return if (pending) name else null;
+}
+
+/// Parks the fold on the first name `node` reads that an undecided group can
+/// still declare.
+pub fn pendingReadWaits(self: *Lowering, node: *const Node) bool {
+    if (!self.expansion.scheduled()) return false;
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    var collector = ReadCollector{ .alloc = arena.allocator() };
+    collector.node(node);
+    for (collector.reads.items) |name| if (readPending(self, name, self.current_source_file orelse self.main_file)) |pending| {
+        self.awaitFact(std.fmt.allocPrint(self.alloc, "'{s}' to be declared", .{pending}) catch @panic("out of memory"));
+        return true;
+    };
+    return false;
+}
+
+/// The entry of `names` under the first segment of `reads` it holds.
+fn readOf(comptime V: type, reads: []const []const u8, names: *const std.StringHashMap(V)) ?V {
+    for (reads) |read| {
+        var segments = std.mem.splitScalar(u8, read, '.');
+        while (segments.next()) |segment| if (names.get(segment)) |entry| return entry;
+    }
+    return null;
+}
+
+/// The names a declaration reads outside its function bodies, which lower
+/// against the program as it stands when they are reached.
+const ReadCollector = struct {
+    alloc: Allocator,
+    reads: std.ArrayList([]const u8) = .empty,
+
+    fn add(c: *ReadCollector, name: []const u8) void {
+        if (name.len > 0) c.reads.append(c.alloc, name) catch @panic("out of memory");
+    }
+
+    fn node(c: *ReadCollector, n: *const Node) void {
+        switch (n.data) {
+            .identifier => |id| c.add(id.name),
+            .type_expr => |te| {
+                if (!te.is_generic) c.add(te.name);
+                c.value([]const *Node, te.protocol_constraints);
+            },
+            .field_access => |fa| if (c.path(n)) |dotted| c.add(dotted) else c.node(fa.object),
+            .parameterized_type_expr => |pt| {
+                c.add(pt.name);
+                c.value([]const *Node, pt.args);
+            },
+            .struct_literal => |sl| {
+                if (sl.struct_name) |name| c.add(name);
+                c.value(ast.StructLiteral, sl);
+            },
+            .impl_block => |ib| {
+                c.add(ib.protocol_name);
+                c.add(ib.target_type);
+                c.value(ast.ImplBlock, ib);
+            },
+            .fn_decl => |fd| {
+                c.value([]const ast.Param, fd.params);
+                c.value(?*Node, fd.return_type);
+                c.value([]const ast.StructTypeParam, fd.type_params);
+                // A type function's body is what a type position that calls it reads.
+                if (fnReturnsTypeValue(&fd)) c.node(fd.body);
+            },
+            .lambda => |l| {
+                c.value([]const ast.Param, l.params);
+                c.value(?*Node, l.return_type);
+                c.value([]const ast.StructTypeParam, l.type_params);
+            },
+            .namespace_decl => {},
+            inline else => |payload| c.value(@TypeOf(payload), payload),
+        }
+    }
+
+    fn path(c: *ReadCollector, n: *const Node) ?[]const u8 {
+        return switch (n.data) {
+            .identifier => |id| id.name,
+            .field_access => |fa| std.fmt.allocPrint(c.alloc, "{s}.{s}", .{ c.path(fa.object) orelse return null, fa.field }) catch @panic("out of memory"),
+            else => null,
+        };
+    }
+
+    fn value(c: *ReadCollector, comptime T: type, v: T) void {
+        if (comptime !ast.holdsNode(T)) return;
+        switch (@typeInfo(T)) {
+            .pointer => |p| switch (p.size) {
+                .one => c.node(v),
+                .slice => for (v) |elem| c.value(p.child, elem),
+                else => {},
+            },
+            .optional => |o| if (v) |inner| c.value(o.child, inner),
+            .@"struct" => |s| inline for (s.fields) |f| c.value(f.type, @field(v, f.name)),
+            .@"union" => switch (v) {
+                inline else => |payload| c.value(@TypeOf(payload), payload),
+            },
+            else => {},
+        }
+    }
+};
 
 /// Claim `decl` for the registration loop; false once any scan has registered
 /// it. The claim is taken where the loop REACHES a declaration, not where the
@@ -1205,11 +1393,9 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             .runtime_class_decl => {
                 self.registerRuntimeClassDecl(&decl.data.runtime_class_decl);
             },
-            .namespace_decl => |ns| {
+            .namespace_decl => |*ns| {
                 self.registerNamespacedRuntimeClasses(ns);
-                if (self.main_file != null) {
-                    self.scanDecls(ns.decls);
-                }
+                if (self.main_file != null and self.scanned_namespaces.enter(ns.decls)) self.scanDecls(ns.decls);
             },
             .ufcs_alias => |ua| {
                 if (decl.visibility == .private) {
@@ -1253,11 +1439,19 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
         if (decl.data != .const_decl) continue;
         const cd = decl.data.const_decl;
         if (cd.type_annotation != null) continue;
+        self.setDeclarationContext(decl);
         switch (cd.value.data) {
             .struct_literal, .postfix_cast => {},
+            // A value member of a type (`Mode.b`, `S.K`, `i32.max`) is a compile-time constant.
+            .field_access => |fa| {
+                if (self.inferExprType(fa.object) != .type_value) continue;
+                switch (self.inferExprType(cd.value)) {
+                    .unresolved, .type_value => continue,
+                    else => {},
+                }
+            },
             else => continue,
         }
-        self.setDeclarationContext(decl);
         self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = self.inferExprType(cd.value) });
     }
     // Pass 2: registrations that resolve a top-level type annotation run
@@ -1286,7 +1480,7 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             else => {},
         }
     }
-    refreshNumericConstTypes(self, decls);
+    refreshExpressionConstTypes(self, decls);
     var fields_registered = true;
     while (fields_registered) {
         fields_registered = false;
@@ -1338,7 +1532,7 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
         if (!recv_is_agg) continue;
         self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = .i64 });
     }
-    registerCallConsts(self, decls);
+    registerValueConsts(self, decls);
     // Pass 2c: the const-alias fixpoint again. Its pass-0a' run can only see
     // the LITERAL consts pass 0 registers; an aggregate const (`C :: S{…}`,
     // `A :: .[…]`) does not reach `module_const_map` until pass 1/2, so an
@@ -1362,6 +1556,12 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
             if (self.diagnostics) |d|
                 d.addFmt(.err, cd.value.span, "constant '{s}' must be initialized by a compile-time constant", .{cd.name});
         }
+    }
+    for (decls) |decl| {
+        const td = topLevelTypeDecl(decl) orelse continue;
+        if (td != .@"struct") continue;
+        self.setDeclarationContext(decl);
+        self.refuseTypeMembers(td.@"struct");
     }
 }
 
@@ -1397,7 +1597,7 @@ fn constantIndexAuthor(self: *Lowering, name: []const u8, sel: SelectedConst, pa
     return constantIndexOperand(self, sel.info.value, &frame);
 }
 
-fn refreshNumericConstTypes(self: *Lowering, decls: []const *const Node) void {
+fn refreshExpressionConstTypes(self: *Lowering, decls: []const *const Node) void {
     var changed = true;
     while (changed) {
         changed = false;
@@ -1416,7 +1616,7 @@ fn refreshNumericConstTypes(self: *Lowering, decls: []const *const Node) void {
             };
             if (!self.isIntEx(sel.info.ty) and !isFloat(sel.info.ty)) continue;
             const ty = self.inferExprType(cd.value);
-            if ((!self.isIntEx(ty) and !isFloat(ty)) or ty == sel.info.ty) continue;
+            if (ty == .unresolved or ty == sel.info.ty) continue;
             var info = sel.info;
             info.ty = ty;
             self.putModuleConst(self.declId(.{ .const_decl = cd }, decl.source_file), cd.name, info);
@@ -1472,18 +1672,19 @@ pub fn registerConstAliases(self: *Lowering, decls: []const *const Node) void {
 }
 
 /// Fixpoint over the untyped consts whose initializer calls a function
-/// returning a value (`X :: f(1)`) and the aliases naming them. A call
-/// registers once its type resolves, so one typed by an argument naming another
-/// such const waits for it. The stored value node stays the call, so each read
-/// lowers it; a call that never types registers last, untyped, and its read
-/// reports the call's own error.
-fn registerCallConsts(self: *Lowering, decls: []const *const Node) void {
+/// returning a value (`X :: f(1)`) or reads a type's value member
+/// (`M :: S.K`), and the aliases naming them. Each registers once its type
+/// resolves, so one typed through another such const waits for it. The stored
+/// value node stays the initializer, so each read lowers it; one that never
+/// types registers last, untyped, and its read reports the initializer's own
+/// error.
+fn registerValueConsts(self: *Lowering, decls: []const *const Node) void {
     var changed = true;
     while (changed) {
         changed = false;
         registerConstAliases(self, decls);
         for (decls) |decl| {
-            const cd = enterValueCallConst(self, decl) orelse continue;
+            const cd = enterValueConst(self, decl) orelse continue;
             const id = self.declId(.{ .const_decl = cd }, decl.source_file);
             if (self.program_index.get(.module_const, id) != null) continue;
             const ty = self.inferExprType(cd.value);
@@ -1493,7 +1694,7 @@ fn registerCallConsts(self: *Lowering, decls: []const *const Node) void {
         }
     }
     for (decls) |decl| {
-        const cd = enterValueCallConst(self, decl) orelse continue;
+        const cd = enterValueConst(self, decl) orelse continue;
         const id = self.declId(.{ .const_decl = cd }, decl.source_file);
         if (self.program_index.get(.module_const, id) == null)
             self.putModuleConst(id, cd.name, .{ .value = cd.value, .ty = .unresolved });
@@ -1501,14 +1702,24 @@ fn registerCallConsts(self: *Lowering, decls: []const *const Node) void {
 }
 
 /// Enter `decl`'s declaration context and answer its const when it is untyped
-/// and its initializer calls a function returning a value.
-fn enterValueCallConst(self: *Lowering, decl: *const Node) ?*const ast.ConstDecl {
+/// and its initializer calls a function returning a value or reads a type's
+/// value member.
+fn enterValueConst(self: *Lowering, decl: *const Node) ?*const ast.ConstDecl {
     if (decl.data != .const_decl) return null;
     const cd = &decl.data.const_decl;
-    if (cd.type_annotation != null or cd.value.data != .call) return null;
+    if (cd.type_annotation != null) return null;
     self.setDeclarationContext(decl);
-    const source = self.current_source_file orelse self.main_file orelse return null;
-    return if (valueMayBindType(self, cd.value, source)) null else cd;
+    switch (cd.value.data) {
+        .call => {
+            const source = self.current_source_file orelse self.main_file orelse return null;
+            return if (valueMayBindType(self, cd.value, source)) null else cd;
+        },
+        .field_access => |fa| {
+            if (self.inferExprType(fa.object) != .type_value) return null;
+            return if (self.inferExprType(cd.value) == .type_value) null else cd;
+        },
+        else => return null,
+    }
 }
 
 /// Register a typed module-level value constant (`AF_INET :i32: 2`). Run in
@@ -1763,7 +1974,9 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     };
     if (gi.id.index() >= self.module.globals.items.len) return;
     if (runInitializer(self, vd, gi.ty) != null) return;
-    self.module.globals.items[gi.id.index()].init_val = self.globalInitValue(vd, gi.ty);
+    // Folding can append to `module.globals`, moving its items.
+    const init_val = self.globalInitValue(vd, gi.ty);
+    self.module.globals.items[gi.id.index()].init_val = init_val;
 }
 
 /// The expression a global's `@run` initializer evaluates for the global's
@@ -1971,7 +2184,8 @@ fn reserveStructLayouts(self: *Lowering, authored: []const *const Node) void {
     defer self.restoreLexicalContext(saved_source);
     for (decls) |decl| {
         if (decl.data == .namespace_decl) {
-            reserveStructLayouts(self, decl.data.namespace_decl.decls);
+            const list = decl.data.namespace_decl.decls;
+            if (self.layout_reserved_namespaces.enter(list)) reserveStructLayouts(self, list);
             continue;
         }
         const td = topLevelTypeDecl(decl) orelse continue;
@@ -1998,7 +2212,8 @@ fn reserveErrorSetSlots(self: *Lowering, authored: []const *const Node) void {
     }
     for (decls) |decl| {
         if (decl.data != .namespace_decl) continue;
-        reserveErrorSetSlots(self, decl.data.namespace_decl.decls);
+        const list = decl.data.namespace_decl.decls;
+        if (self.error_set_reserved_namespaces.enter(list)) reserveErrorSetSlots(self, list);
     }
 }
 
@@ -2551,6 +2766,12 @@ fn aliasResolved(self: *Lowering, cd: *const ast.ConstDecl) bool {
 
 /// Pass 2: Lower main function body and comptime side-effects.
 pub fn lowerMainAndComptime(self: *Lowering, authored: []const *const Node) void {
+    var namespaces = ast.DeclLists.init(self.alloc);
+    defer namespaces.deinit();
+    lowerMainAndComptimeIn(self, authored, &namespaces);
+}
+
+fn lowerMainAndComptimeIn(self: *Lowering, authored: []const *const Node, namespaces: *ast.DeclLists) void {
     const decls = ast.scopeDeclarations(self.alloc, authored) catch @panic("out of memory");
     for (decls) |decl| {
         // A `@run` body lowers in its OWN module's source context: `NAME :: @run f()` written in an imported module must
@@ -2584,8 +2805,8 @@ pub fn lowerMainAndComptime(self: *Lowering, authored: []const *const Node) void
                 self.lowerComptimeSideEffect(ct.expr);
             },
             .namespace_decl => |ns| {
-                if (self.main_file != null) {
-                    self.lowerMainAndComptime(ns.decls);
+                if (self.main_file != null and namespaces.enter(ns.decls)) {
+                    lowerMainAndComptimeIn(self, ns.decls, namespaces);
                 }
             },
             // Top-level global asm: capture the verbatim template; it
@@ -2783,6 +3004,14 @@ pub fn authorNamesNoType(self: *Lowering, author: resolver_mod.RawAuthor) bool {
         .const_decl => |cd| typedValueConst(terminal.raw) or !valueMayBindType(self, cd.value, terminal.source),
         else => false,
     };
+}
+
+/// The type a const author names: its registered alias, or its alias chain
+/// resolved now, ahead of the declaration-order scan, so every consumer
+/// interns the one canonical TypeId. Null when the chain reaches no type.
+pub fn constAuthorType(self: *Lowering, author: resolver_mod.RawAuthor) ?TypeId {
+    if (self.program_index.get(.type_alias, author.id)) |tid| return tid;
+    return resolvePendingAliasType(self, author, author.raw.const_decl.name);
 }
 
 fn typedValueConst(raw: resolver_mod.RawDeclRef) bool {
@@ -3008,6 +3237,10 @@ pub fn selectNominalLeaf(self: *Lowering, name: []const u8, environment: imports
     if (contracts.isAtName(name) and contracts.find(name) != null) {
         if (table.findByName(table.internString(name))) |existing| return .{ .resolved = existing };
     }
+    // A local type in view hides every module author of its name.
+    if (self.localTypeInView(name)) |local| if (std.mem.eql(u8, local.source, from)) {
+        if (table.type_decl_tids.get(local.decl)) |tid| return .{ .resolved = tid };
+    };
     // Bare nominal name. A bare TYPE name is visible iff a flat-import-
     // reachable module authors it AS A TYPE — and a TYPE author is EITHER a
     // named type (struct/enum/union/error-set/protocol/runtime class) OR a
@@ -3064,12 +3297,7 @@ pub fn selectNominalLeaf(self: *Lowering, name: []const u8, environment: imports
                 if (self.namedRefTid(own.raw, name)) |tid| return .{ .resolved = tid };
                 return .forward;
             }
-            if (self.program_index.get(.type_alias, own.id)) |tid| return .{ .resolved = tid };
-            // Forward/qualified alias chains may be queried by an ABI consumer
-            // before declaration-order scanning reaches the alias. Resolve the
-            // raw chain now so params, returns, fields and wrappers all intern
-            // the same canonical protocol TypeId (issue 0323).
-            if (resolvePendingAliasType(self, own, name)) |tid| return .{ .resolved = tid };
+            if (constAuthorType(self, own)) |tid| return .{ .resolved = tid };
             // Own alias not yet resolved: pending (own takes priority over any
             // flat author — prevents flat-preemption).
             if (!authorNamesNoType(self, own)) return .pending;
@@ -3122,20 +3350,15 @@ pub fn selectNominalLeaf(self: *Lowering, name: []const u8, environment: imports
     //     is that primitive.
     for (author_set.flat) |fa| {
         if (fa.raw == .const_decl) {
-            if (self.program_index.get(.type_alias, fa.id)) |tid| return .{ .resolved = tid };
-            if (resolvePendingAliasType(self, fa, name)) |tid| return .{ .resolved = tid };
+            if (constAuthorType(self, fa)) |tid| return .{ .resolved = tid };
             if (!authorNamesNoType(self, fa)) return .pending;
         }
     }
 
-    // 2. A block-local type (declared inside a fn / init body) clobbers the
-    //    global entry for its name, so `existing` IS that local type. A local is
-    //    visible ONLY in its OWN source. Resolve it ungated when the query
-    //    originates in the local's source: a legitimately-scoped local must
-    //    not be rejected just because a namespaced-only import also authors a
-    //    top-level type of the same name. When the same name is a block-local of a
-    //    DIFFERENT source — e.g. an imported template's field naming a type the
-    //    CALLER declared block-local — the local is NOT visible here.
+    // 2. A block-local type of `from` out of view resolves to the first
+    //    registered type of its name. A block-local of a DIFFERENT source —
+    //    e.g. an imported template's field naming a type the CALLER declared
+    //    block-local — is NOT visible here.
     if (self.localTypeInSource(from, name)) {
         if (registered) |existing| return .{ .resolved = existing };
     } else if (self.localTypeInAnySource(name)) {
@@ -3254,11 +3477,13 @@ pub fn nameAuthoredAsTypeAnywhere(self: *Lowering, name: []const u8) bool {
 /// Record a name declared as a BLOCK-LOCAL type so the bare-TYPE gate never
 /// mistakes it for a namespaced-only leak (see `local_type_names`). Keyed by the
 /// declaring source (the function being lowered) so the local is visible only
-/// within that source.
-pub fn recordLocalTypeName(self: *Lowering, name: []const u8) void {
+/// within that source. The lexical scope records its declaration too, where it
+/// hides a same-named module type or alias.
+pub fn recordLocalTypeName(self: *Lowering, name: []const u8, decl: *const anyopaque) void {
     const src = self.current_source_file orelse self.main_file orelse return;
+    if (self.scope) |scope| scope.type_names.put(name, .{ .source = src, .decl = decl }) catch @panic("out of memory");
     const gop = self.local_type_names.getOrPut(src) catch return;
-    if (!gop.found_existing) gop.value_ptr.* = std.StringHashMap(void).init(std.heap.page_allocator);
+    if (!gop.found_existing) gop.value_ptr.* = std.StringHashMap(void).init(self.alloc);
     gop.value_ptr.put(name, {}) catch {};
 }
 
@@ -3300,6 +3525,10 @@ pub fn resolveNominalLeaf(self: *Lowering, name: []const u8, raw: bool, span: ?a
 /// The `TypeId` of the leaf `selectNominalLeaf` chose as seen from `from`.
 /// Diagnostics report at `span` in the current source, which need not be `from`.
 pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResolution, from: []const u8, span: ?ast.Span) TypeId {
+    switch (leaf) {
+        .undeclared, .not_visible, .private_elsewhere, .pending, .forward => if (self.bareNameMissWaits(name)) return .unresolved,
+        else => {},
+    }
     return switch (leaf) {
         .resolved => |t| t,
         // A forward alias (`.pending`) or a forward / not-yet-interned named
@@ -3547,7 +3776,11 @@ pub fn dedupeExternSymbol(self: *Lowering, fd: *const ast.FnDecl, sym_name: Stri
 pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
     // One declaration is one function, so a module reached along two import
     // paths declares its functions once.
-    if (self.declFuncId(fd) != null) return;
+    if (self.declFuncId(fd)) |fid| {
+        if (!self.expansion.awaiting() and self.speculative_signatures.remove(fid)) redeclareSignature(self, fd, fid);
+        return;
+    }
+    defer if (self.expansion.awaiting()) if (self.declFuncId(fd)) |fid| self.speculative_signatures.put(fid, fd) catch @panic("out of memory");
 
     // An intrinsic body binds to the registry (`ir/intrinsics.zig`) by
     // (module, name). Validate here — above the generic-template guard, since
@@ -3630,14 +3863,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
         }) catch unreachable;
     }
     for (effective_params, 0..) |p, i| {
-        // A synthesized protocol-default method carries an exact concrete
-        // receiver registered before declaration. Its body/signature otherwise
-        // belongs to the protocol module, where text-resolving `*Target` can
-        // be invisible or select a different same-display-name declaration.
-        const pty = if (i == 0)
-            self.protocol_impl_receiver_types.get(fd) orelse self.resolveParamType(&p)
-        else
-            self.resolveParamType(&p);
+        const pty = declaredParamType(self, fd, i);
         // `..$xs/P` is the comptime heterogeneous pack — each element keeps
         // its concrete type and calls monomorphize, so every kind takes part.
         if (!p.is_pack and !p.is_comptime)
@@ -3712,6 +3938,38 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     // as "comptime-only fn called at runtime" even though it never runs at runtime.
     if (fnReturnsTypeValue(fd)) func.comptime_role = .type_builder;
     self.bindDeclFuncId(fd, fid);
+}
+
+fn declaredParamType(self: *Lowering, fd: *const ast.FnDecl, i: usize) TypeId {
+    // A synthesized protocol-default method carries an exact concrete
+    // receiver registered before declaration. Its body/signature otherwise
+    // belongs to the protocol module, where text-resolving `*Target` can
+    // be invisible or select a different same-display-name declaration.
+    if (i == 0) if (self.protocol_impl_receiver_types.get(fd)) |receiver| return receiver;
+    return self.resolveParamType(&fd.params[i]);
+}
+
+/// Resolve again the signature `fid` took while a fold waited.
+fn redeclareSignature(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId) void {
+    const func = self.module.getFunctionMut(fid);
+    const params = self.module.slice_arena.allocator().dupe(Function.Param, func.params) catch @panic("out of memory");
+    for (params[@intFromBool(func.has_implicit_ctx)..], 0..) |*param, i| param.ty = declaredParamType(self, fd, i);
+    func.params = params;
+    func.ret = self.resolveReturnType(fd);
+    if (self.expansion.awaiting()) self.speculative_signatures.put(fid, fd) catch @panic("out of memory");
+}
+
+/// Resolve again, against the decided declaration space, every signature a
+/// waiting fold took that no later declaration resolved.
+pub fn settleSpeculativeSignatures(self: *Lowering) void {
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    var it = self.speculative_signatures.iterator();
+    while (it.next()) |entry| {
+        self.setFunctionContext(entry.value_ptr.*);
+        redeclareSignature(self, entry.value_ptr.*, entry.key_ptr.*);
+    }
+    self.speculative_signatures.clearRetainingCapacity();
 }
 
 /// Validate an intrinsic declaration against the registry. The registry IS the
@@ -3909,13 +4167,11 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     defer self.current_fn_decl = saved_fn_decl;
     self.current_fn_decl = fd;
 
-    // Re-use the existing function slot — switch builder to it. Pin the
-    // function's OWN source BEFORE resolving the return type, so a same-name
-    // shadowed type in the signature resolves against THIS
+    // Pin the function's OWN source BEFORE resolving the return type, so a
+    // same-name shadowed type in the signature resolves against THIS
     // function's module rather than the caller's (which, importing two
     // same-name authors, would be ambiguous). Param types below already
     // resolve after this point.
-    self.builder.func = fid;
     const func = &self.module.functions.items[@intFromEnum(fid)];
     self.setFunctionContext(fd);
 
@@ -3931,16 +4187,16 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
         // Already promoted (e.g., via lowerComptimeDeps) — skip.
         return;
     }
+    const stub = func.*;
+    self.module.promoteStub(fid);
     func.ret = ret_ty;
-    func.is_extern = false; // promote from extern stub to real function
     // `export` defines force external linkage + C ABI.
     func.linkage = if (isExportedEntryName(name) or fd.extern_export == .export_) .external else .internal;
     if (fd.abi == .c or fd.extern_export == .export_) func.call_conv = .c;
-    // Set inst_counter to param count (params occupy refs 0..N-1). IR params
-    // = AST params + 1 if the function carries `__sx_ctx` at slot 0.
+    // IR params = AST params + 1 if the function carries `__sx_ctx` at slot 0.
     const ctx_slots: usize = if (func.has_implicit_ctx) 1 else 0;
     std.debug.assert(func.params.len == fd.params.len + ctx_slots);
-    self.builder.inst_counter = @intCast(func.params.len);
+    _ = self.builder.enterFunction(fid);
 
     // Create entry block
     const entry_name = self.module.types.internString("entry");
@@ -4020,6 +4276,11 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     self.lowerFunctionBody(fd.body, ret_ty);
 
     self.builder.finalize();
+    if (self.expansion.awaiting()) {
+        self.module.restoreStub(fid, stub);
+        _ = self.lowered_fids.remove(fid);
+        _ = self.lowered_functions.remove(name);
+    }
 }
 
 /// Lower a single function declaration.
@@ -4237,9 +4498,6 @@ pub fn numericConstValue(self: *Lowering, ci: ModuleConstInfo, ctx: lower.Source
 pub fn emitModuleConst(self: *Lowering, name: []const u8, ci: ModuleConstInfo, environment: ?imports.EnvironmentId) Ref {
     const author_pin = self.pinConstValue(ci.value, environment);
     defer author_pin.unpin();
-    const saved_scope = self.scope;
-    self.scope = null;
-    defer self.scope = saved_scope;
     if (lower.constFoldFrameContains(self.module_const_frame, name, environment)) {
         if (self.diagnostics) |d|
             d.addFmt(.err, ci.value.span, "constant '{s}' depends on itself", .{name});

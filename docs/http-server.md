@@ -229,6 +229,75 @@ srv.run();   // each instance owns its loop, slots, buffers, stats
 
 ---
 
+## WebSocket
+
+`std/http/websocket.sx` (scope `websocket`, imported explicitly) speaks RFC
+6455 text messages on both sides — no extensions, no binary frames.
+
+A route handler makes its own checks and then calls `websocket.accept`. A
+valid upgrade answers 101 with `Sec-WebSocket-Accept`; an invalid one answers
+400, or 426 for a version other than 13; a handler that refuses answers an
+ordinary response.
+
+```sx
+hWs :: (rc: *http.RouteCtx) {
+    if http.findHeader(rc.req, "authorization") != "Bearer t" { rc.resp.status = 401; return; }
+    websocket.accept(rc, .{ onOpen = onOpen, onText = onText, onClose = onClose, ctx = *state });
+}
+```
+
+- Once the 101 is written the connection leaves the server and runs on a
+  thread of its own: it holds no pool worker, and no handler, request or
+  keep-alive deadline applies to it. `Server.stop` and `close` leave it
+  alone, and a wss connection's TLS session keeps borrowing `Config.tls`:
+  the acceptor outlives every upgraded connection until its `onClose`
+  returns. The mechanism is `Response.upgrade`, open to any protocol switch:
+  the server calls `Upgrade.take` with the socket, its TLS session and the
+  bytes read past the request.
+- The callbacks run on that thread, one at a time, each receiving `ctx` as
+  `*void`. `onText` gets whole messages — fragments reassembled, a message
+  past `maxMessage` failing the connection with 1009. `onClose` gets the
+  peer's close code, the code a protocol fault failed the connection with,
+  or 1006 when it ended without a close frame.
+- A `*websocket.Conn` is valid from `onOpen` until `onClose` returns.
+  `sendText` and `close` are safe from any thread in that span and return
+  `Closed` once the peer is gone — never SIGPIPE. Share a Conn across
+  threads under a lock that `onClose` takes to drop it.
+- Every `pingIntervalMs` the server pings; a ping still unanswered at the
+  next interval ends the connection as 1006, through `onClose`.
+- The Conn and its buffers come from the Server's allocator, which must be
+  thread-safe and outlives every upgraded connection: they return to it on
+  the connection's thread after `onClose` returns, which nothing reports, so
+  once a connection has upgraded the allocator stays live for the rest of
+  the process. The callbacks allocate through a GPA of their own thread.
+
+The client is blocking and single-threaded:
+
+```sx
+ws, e := websocket.connect("wss://host/ws", "Authorization: Bearer t\r\n", opts);
+ws.sendText("hi") catch {};
+m, re := ws.recv(3000);        // the next text, or the peer's close
+...
+m.deinit();
+ws.ping("p", 3000) catch {};   // awaits the pong
+ws.close(1000) catch {};       // returns the client's storage
+```
+
+`opts` is an `http.ClientOpts`: `connectTimeoutMs` bounds the connect,
+`ioTimeoutMs` each write and each read outside `recv` and `ping` (which take
+their own timeouts), and `tls` dials wss://. `connect`'s optional fourth
+argument, `maxMessage` (16 MiB by default, as on the server), bounds each
+inbound message: a longer one fails the connection with 1009 and `recv` or
+`ping` raises `TooLarge`. A non-101 answer is
+`Error.Refused`. The client masks its frames, answers the server's pings
+while it reads, and holds its storage — and each Message's — in the
+`context.allocator` current at `connect`.
+
+See `examples/http/websocket-upgraded-route-frees-its-pool-worker.sx` and the
+other `websocket-*` examples.
+
+---
+
 ## Negotiated response compression
 
 Response compression is off by default. Enable it explicitly:
@@ -282,7 +351,7 @@ except when the request already contains `Accept-Encoding` or contains
 chunked bodies. HEAD responses and 1xx/204/304 framing are resolved before
 Content-Length or Transfer-Encoding, and informational responses are consumed
 until the final response. The encoded input window is 16 KiB and decoded output
-is bounded by the caller's buffer. After transparent decoding,
+is bounded by `ClientOpts.maxResponseBytes`. After transparent decoding,
 `ClientResponse.decodedFrom` is the optional typed value
 `http.ContentCoding.gzip` or `.deflate`; null means no transform. Stale
 `Content-Encoding` plus encoded `Content-Length` fields are removed from
@@ -399,9 +468,9 @@ tls  :: @import "modules/std/http/tls_mbedtls.sx";
 
 main :: () -> i32 {
     server : tls.TlsServer = .{};
-    if !server.setupFiles("cert.pem", "key.pem", context.allocator) {
-        print("TLS setup failed\n"); return 1;
-    }
+    server.setupFiles("cert.pem", "key.pem", context.allocator) catch |err| {
+        print("TLS setup failed: {}\n", err); return 1;
+    };
     cfg : http.Config = .{ port = 443 };
     cfg.tls = xx @server;                       // null (the default) = plaintext
     srv, e := http.Server.init(cfg, handler, 0);
@@ -417,8 +486,11 @@ main :: () -> i32 {
   through a `CONN_TLS_HANDSHAKE` state before its first request; a per-session
   setup failure drops the connection — **it is never served in the clear**.
 - `setupFiles(cert, key, alloc)` loads a PEM cert chain + private key from disk;
-  `setup(certPem, keyPem, alloc)` takes the bytes directly. A bad cert/key
-  makes the server accept **no** TLS (loud `false`), never plaintext.
+  `setup(certPem, keyPem, alloc)` takes the bytes directly. Both set the
+  server up in place, since its config points into it. A bad cert/key raises
+  a `TlsErr` naming the step that failed (`Read`, `Seed`, `Cert`, `Key`,
+  `Config`) with nothing left to `deinit`, and the server accepts **no** TLS,
+  never plaintext.
 - The minimum version defaults to TLS 1.2 (preferring 1.3). The crypto is
   vendored + cross-compiled (no system mbedTLS); a `--self-contained` build
   links it statically into the binary — no per-target archive to ship.
@@ -590,6 +662,9 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   per-request handler timeout (hard in pool mode).
 - `http.Router`: method+path routing, path params, query/urlencoded-form
   parsing, JSON request/response helpers (over `std/json`).
+- WebSocket (`std/http/websocket.sx`): the server upgrade inside a route
+  handler and the ws:// / wss:// client, text messages only; protocol
+  switches in general through `Response.upgrade`.
 - Underlying `std/socket`, `std/event`, `std/thread`, `std/mem` — the stable
   subset this server stands on; per-OS-correct on macOS + Linux.
 
@@ -603,12 +678,17 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   (`open`/`openAddr`/`sendOn`/`recvOn`/`closeConn` under `ClientOpts`):
   resolver or `Addr` dialing (unix included), connect + per-op I/O
   timeouts, HTTPS through the `TlsDialer` seam
-  (`tls_mbedtls.TlsClientConfig` — explicit trust anchor with hostname
-  verification, or the loudly-named `insecure()`; TLS 1.3 session tickets
+  (`tls_mbedtls.TlsClientConfig` — `setup(.ca{pem})` verifies against an
+  explicit trust anchor and the hostname, the loudly-named
+  `setup(.insecure)` verifies nothing; TLS 1.3 session tickets
   handled), chunked transfer decoding plus bounded transparent gzip/deflate
   content decoding, and truncated responses surfaced as errors — never a
-  padded body. `ClientOpts.acceptCompression=false` retains the coded
-  representation instead.
+  padded body. A `ClientRequest` (method, path, host, extraHeaders, body)
+  is what `send`/`sendOn`/`request` write. Each `ClientResponse` holds its
+  bytes in storage from the `context.allocator` current at the read, until
+  its `deinit`; `ClientOpts.maxResponseBytes` bounds them.
+  `ClientOpts.acceptCompression=false` retains the coded representation
+  instead.
   `Client.fetch(method, url, extraHeaders, body, …)` adds URL parsing,
   caller header lines on every hop (validated; `Authorization` and
   `Cookie` go only to the first URL's origin) and redirect following

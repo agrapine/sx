@@ -72,6 +72,9 @@ PointerEvent :: struct {
     kind: PointerKind = .mouse;
     button: PointerButton = .none;
     position: Point = .{ x = 0.0, y = 0.0 };
+    // The motion since the pointer's previous event, in points. A locked
+    // pointer keeps moving at the window's edge, where its position holds.
+    delta: Point = .{ x = 0.0, y = 0.0 };
 }
 
 ScrollEvent :: struct {
@@ -126,9 +129,9 @@ InputEvent :: enum {
 // Coalescing touches ONLY the immediately-last queued event, so any
 // other event is an ordering barrier by construction: move·down·move
 // never merges, and every event that is not a move, a hover or a scroll
-// is neither coalesced nor dropped. Moves and hovers replace a
-// same-arm/same-pointer/same-root predecessor (latest position wins);
-// scrolls additionally ACCUMULATE their deltas.
+// is neither coalesced nor dropped. Moves, hovers and scrolls replace a
+// same-arm/same-pointer/same-root predecessor (latest position wins) and
+// ACCUMULATE its delta.
 InputQueue :: struct {
     events: List(InputEvent) = .{};
     gpa: Allocator;
@@ -159,7 +162,9 @@ InputQueue :: struct {
                     match last {
                         case .pointerMove: |lp| {
                             if lp.pointer.value == p.pointer.value and lp.header.root == p.header.root {
-                                self.events.items[self.events.len - 1] = ev;
+                                merged := p;
+                                merged.delta = lp.delta.add(p.delta);
+                                self.events.items[self.events.len - 1] = .pointerMove(merged);
                                 return;
                             }
                         }
@@ -169,7 +174,9 @@ InputQueue :: struct {
                     match last {
                         case .pointerHover: |lp| {
                             if lp.pointer.value == p.pointer.value and lp.header.root == p.header.root {
-                                self.events.items[self.events.len - 1] = ev;
+                                merged := p;
+                                merged.delta = lp.delta.add(p.delta);
+                                self.events.items[self.events.len - 1] = .pointerHover(merged);
                                 return;
                             }
                         }
@@ -238,63 +245,55 @@ InputQueue :: struct {
     }
 }
 
-SESSION_COMMITTED_CAP :: 1024;
-SESSION_MARKED_CAP :: 256;
-
 // --- TextInputSession — the editable document ---
 //
-// Committed text, the selection and the IME's marked (preedit) run in
-// inline storage: POD, no allocator, owned by value. The marked run is
-// NOT part of committed, and markedLen == 0 is "not composing". Every
-// offset is a UTF-8 byte offset — `anchor` and `caret` into committed,
-// markedSelStart/markedSelEnd into marked. The selection is
-// [anchor, caret); anchor == caret is a bare caret, and every edit
-// collapses it there.
+// Committed text, the selection and the IME's marked (preedit) run. The
+// committed and marked bytes live in lists grown through the session's
+// allocator, the `context.allocator` current at `init`, which `deinit`
+// returns. The marked run is NOT part of committed, and an empty marked run
+// is "not composing". Every offset is a UTF-8 byte offset — `anchor` and
+// `caret` into committed, markedSelStart/markedSelEnd into marked. The
+// selection is [anchor, caret); anchor == caret is a bare caret, and every
+// edit collapses it there.
 //
 // The session is the SOLE author of the events it publishes on
 // `queue`: that queue is its REPORT channel to everyone else, never a
-// channel it takes intents from. An op that would exceed capacity
-// changes no byte and publishes nothing.
+// channel it takes intents from.
 TextInputSession :: struct {
-    committed: [SESSION_COMMITTED_CAP]u8 = .{};
-    committedLen: i64 = 0;
+    committed: List(u8) = .{};
     anchor: i64 = 0;
     caret: i64 = 0;
-    marked: [SESSION_MARKED_CAP]u8 = .{};
-    markedLen: i64 = 0;
+    marked: List(u8) = .{};
     markedSelStart: i64 = 0;
     markedSelEnd: i64 = 0;
     queue: *InputQueue;
+    a: Allocator;
     // Written by whatever renders the session, read by the host's caret
     // and first-rect selectors.
     fieldFrame: Frame = .{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = 0.0, height = 0.0 } };
     caretFrame: Frame = .{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = 0.0, height = 0.0 } };
 
     init :: (queue: *InputQueue) -> TextInputSession {
-        TextInputSession{ queue = queue }
+        TextInputSession{ queue = queue, a = context.allocator }
     }
 
-    committedText :: (self: *TextInputSession) -> string {
-        s : string = ---;
-        s.ptr = *self.committed[0];
-        s.len = self.committedLen;
-        s
+    deinit :: (self: *TextInputSession) {
+        self.committed.deinit(self.a);
+        self.marked.deinit(self.a);
     }
 
-    markedText :: (self: *TextInputSession) -> string {
-        s : string = ---;
-        s.ptr = *self.marked[0];
-        s.len = self.markedLen;
-        s
-    }
+    committedText :: (self: *TextInputSession) -> string => self.committed.items;
 
-    isComposing :: (self: *TextInputSession) -> bool => self.markedLen > 0;
+    markedText :: (self: *TextInputSession) -> string => self.marked.items;
+
+    isComposing :: (self: *TextInputSession) -> bool => self.marked.len > 0;
 
     // The selection to edit next: clamped to committed, lo before hi. A
     // selection is not an edit, so nothing is published.
     select :: (self: *TextInputSession, lo: i64, hi: i64) {
-        a := if lo < 0 then 0 else if lo > self.committedLen then self.committedLen else lo;
-        b := if hi < a then a else if hi > self.committedLen then self.committedLen else hi;
+        n := self.committed.len;
+        a := if lo < 0 then 0 else if lo > n then n else lo;
+        b := if hi < a then a else if hi > n then n else hi;
         self.anchor = a;
         self.caret = b;
     }
@@ -304,10 +303,10 @@ TextInputSession :: struct {
     // Replaces the live marked run whole; empty text is the abandon. A
     // composition that starts over a selection takes its place.
     setMarked :: (self: *TextInputSession, text: string, selStart: i64, selEnd: i64) {
-        if text.len > SESSION_MARKED_CAP { return; }
-        if text.len > 0 and self.markedLen == 0 and self.hasSelection() { self.deleteSelection(); }
-        if text.len > 0 { c.memcpy(*self.marked[0], text.ptr, text.len); }
-        self.markedLen = text.len;
+        if text.len > 0 and self.marked.len == 0 and self.hasSelection() { self.deleteSelection(); }
+        self.marked.ensureCapacity(text.len, self.a);
+        if text.len > 0 { c.memcpy(self.marked.items.ptr, text.ptr, text.len); }
+        self.marked.len = text.len;
         self.markedSelStart = selStart;
         self.markedSelEnd = selEnd;
         self.publishMarked();
@@ -320,34 +319,29 @@ TextInputSession :: struct {
     // The marked run and the selection give way to `text` — one text
     // report, no composition report.
     insert :: (self: *TextInputSession, text: string) {
-        if self.committedLen - (self.caret - self.anchor) + text.len > SESSION_COMMITTED_CAP { return; }
         self.clearMark();
         if self.hasSelection() { self.deleteSelection(); }
-        self.spliceAtCaret(text.ptr, text.len);
+        self.spliceAtCaret(text);
         self.queue.push(.text(.{ text = text }));
     }
 
     // The marked bytes become committed text at the caret — the host's
     // unmarkText.
     commitMarked :: (self: *TextInputSession) {
-        if self.markedLen == 0 { return; }
-        n := self.markedLen;
-        if self.committedLen + n > SESSION_COMMITTED_CAP { return; }
+        if self.marked.len == 0 { return; }
+        n := self.marked.len;
         at := self.caret;
-        self.spliceAtCaret(*self.marked[0], n);
+        self.spliceAtCaret(self.marked.items);
         self.clearMark();
-        run : string = ---;
-        run.ptr = *self.committed[at];
-        run.len = n;
-        self.queue.push(.text(.{ text = run }));
+        self.queue.push(.text(.{ text = self.committed.items[at .. at + n] }));
     }
 
     // A whole UTF-8 scalar goes, never a byte; a selection goes whole.
     deleteBackward :: (self: *TextInputSession) {
-        if self.markedLen > 0 {
-            self.markedLen = utf8ScalarStart(self.markedText(), self.markedLen);
-            self.markedSelStart = self.markedLen;
-            self.markedSelEnd = self.markedLen;
+        if self.marked.len > 0 {
+            self.marked.len = utf8ScalarStart(self.markedText(), self.marked.len);
+            self.markedSelStart = self.marked.len;
+            self.markedSelEnd = self.marked.len;
             self.publishMarked();
             return;
         }
@@ -372,9 +366,9 @@ TextInputSession :: struct {
     }
 
     removeBeforeCaret :: (self: *TextInputSession, at: i64) {
-        tail := self.committedLen - self.caret;
-        if tail > 0 { c.memmove(*self.committed[at], *self.committed[self.caret], tail); }
-        self.committedLen -= self.caret - at;
+        tail := self.committed.len - self.caret;
+        if tail > 0 { c.memmove(*self.committed.items[at], *self.committed.items[self.caret], tail); }
+        self.committed.len = self.committed.len - (self.caret - at);
         self.caret = at;
         if self.anchor > at { self.anchor = at; }
     }
@@ -388,16 +382,18 @@ TextInputSession :: struct {
     }
 
     clearMark :: (self: *TextInputSession) {
-        self.markedLen = 0;
+        self.marked.clear();
         self.markedSelStart = 0;
         self.markedSelEnd = 0;
     }
 
-    spliceAtCaret :: (self: *TextInputSession, src: [*]u8, n: i64) {
-        tail := self.committedLen - self.caret;
-        if tail > 0 { c.memmove(*self.committed[self.caret + n], *self.committed[self.caret], tail); }
-        if n > 0 { c.memcpy(*self.committed[self.caret], src, n); }
-        self.committedLen += n;
+    spliceAtCaret :: (self: *TextInputSession, src: string) {
+        n := src.len;
+        tail := self.committed.len - self.caret;
+        self.committed.ensureCapacity(self.committed.len + n, self.a);
+        self.committed.len = self.committed.len + n;
+        if tail > 0 { c.memmove(*self.committed.items[self.caret + n], *self.committed.items[self.caret], tail); }
+        if n > 0 { c.memcpy(*self.committed.items[self.caret], src.ptr, n); }
         self.caret += n;
         self.anchor = self.caret;
     }
