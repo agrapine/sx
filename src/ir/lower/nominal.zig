@@ -491,7 +491,7 @@ pub fn internNamedTypeDecl(self: *Lowering, decl_key: *const anyopaque, name_id:
         return existing_id;
     }
     const id = if (nominal_id == 0)
-        (table.findByName(name_id) orelse table.internNominal(info, 0))
+        (table.findAdoptableByName(name_id) orelse table.internNominal(info, 0))
     else
         table.internNominal(info, nominal_id);
     const stamped = stampNominalId(info, nominal_id);
@@ -499,7 +499,7 @@ pub fn internNamedTypeDecl(self: *Lowering, decl_key: *const anyopaque, name_id:
     // referencing an error set declared later — forward-creates a
     // STRUCT placeholder under `Name` (the stateless resolver has no kind
     // context — `type_resolver.resolveNamed` always stubs a struct), which the
-    // `findByName` above then returns. Adopting a wrong-kind stub needs a
+    // `findAdoptableByName` above then returns. Adopting a wrong-kind stub needs a
     // re-key, NOT the in-place `updatePreservingKey` body-fill — whose
     // kind-stability assert trips on struct→enum/union/error.
     if (adoptsForwardStructStub(table.get(id), stamped))

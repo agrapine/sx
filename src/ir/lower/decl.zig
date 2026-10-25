@@ -1269,7 +1269,7 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
                         if (fd.type_params.len == 0 and fnReturnsTypeValue(fd)) {
                             // The minted type's NAME comes from its `TypeInfo`
                             // (via `define`), not the binding LHS — no rename.
-                            const tid = self.evalComptimeType(cd.value) orelse TypeId.unresolved;
+                            const tid = self.evalComptimeType(cd.value, .{ .declaration = &decl.data.const_decl }) orelse TypeId.unresolved;
                             self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, tid);
                             continue;
                         }

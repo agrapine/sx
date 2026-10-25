@@ -646,6 +646,20 @@ pub const TagRegistry = struct {
     }
 };
 
+/// The compile-time type construction a `meta.declare` runs in: the constant
+/// declaration whose value it computes, or the type-function instance it
+/// builds, named by its mangled instance name.
+pub const MintSite = union(enum) {
+    declaration: *const ast.ConstDecl,
+    instance: StringId,
+};
+
+/// A declared type's key: its site and the name the site declares.
+pub const DeclaredType = struct {
+    site: MintSite,
+    name: StringId,
+};
+
 // ── TypeTable ───────────────────────────────────────────────────────────
 // Holds all resolved types. Builtins in slots 0–15, user types interned from 16+.
 
@@ -666,6 +680,12 @@ pub const TypeTable = struct {
     /// identity without threading the wrapping `ast.Node`. Populated by the
     /// resolver as it assigns nominal ids.
     type_decl_tids: std.AutoHashMap(*const anyopaque, TypeId),
+    /// The slot each `meta.declare` names, keyed by the site whose evaluation
+    /// declares it and the declared name, never by the name alone.
+    declared_types: std.AutoHashMap(DeclaredType, TypeId),
+    /// Every slot `meta.declare` minted, with or without a site. No
+    /// declaration adopts one.
+    declared_slots: std.AutoHashMap(TypeId, void),
     /// The last nominal id handed out. Every type that needs an id of its own
     /// draws it from this one counter, so no two intern under one key.
     last_nominal_id: u32 = 0,
@@ -692,6 +712,8 @@ pub const TypeTable = struct {
             .tags = TagRegistry.init(alloc),
             .intern_map = std.HashMap(TypeKey, TypeId, TypeKeyContext, 80).init(alloc),
             .type_decl_tids = std.AutoHashMap(*const anyopaque, TypeId).init(alloc),
+            .declared_types = std.AutoHashMap(DeclaredType, TypeId).init(alloc),
+            .declared_slots = std.AutoHashMap(TypeId, void).init(alloc),
             .anon_struct_map = std.StringHashMap(TypeId).init(alloc),
             .anon_defaults_map = std.StringHashMap(TypeId).init(alloc),
             .instance_shapes = std.StringHashMap(TypeId).init(alloc),
@@ -747,6 +769,8 @@ pub const TypeTable = struct {
         self.tags.deinit(self.alloc);
         self.intern_map.deinit();
         self.type_decl_tids.deinit();
+        self.declared_types.deinit();
+        self.declared_slots.deinit();
         self.anon_struct_map.deinit();
         self.anon_defaults_map.deinit();
         self.instance_shapes.deinit();
@@ -1046,6 +1070,18 @@ pub const TypeTable = struct {
         return self.last_nominal_id;
     }
 
+    /// The forward slot `site` declares as `name`: the one an earlier
+    /// evaluation of `site` declared, else a new undefined enum placeholder
+    /// under a fresh nominal id, so a type declared elsewhere with that name
+    /// stays a different type. With no site, every declaration is new.
+    pub fn declaredType(self: *TypeTable, site: ?MintSite, name: StringId) TypeId {
+        if (site) |s| if (self.declared_types.get(.{ .site = s, .name = name })) |existing| return existing;
+        const id = self.internNominal(.{ .@"enum" = .{ .name = name, .variants = &.{}, .defined = false } }, self.freshNominalId());
+        if (site) |s| self.declared_types.put(.{ .site = s, .name = name }, id) catch unreachable;
+        self.declared_slots.put(id, {}) catch unreachable;
+        return id;
+    }
+
     /// Replace the TypeInfo for an existing TypeId WITHOUT changing its intern
     /// key. Used when a forward-declared type (struct with empty fields) gets
     /// its full definition later: the key is the display name + nominal id, and
@@ -1081,16 +1117,29 @@ pub const TypeTable = struct {
     /// Returns the TypeId if found, null otherwise.
     pub fn findByName(self: *const TypeTable, name: StringId) ?TypeId {
         for (self.infos.items, 0..) |info, i| {
-            const n: ?StringId = switch (info) {
-                .@"struct" => |s| s.name,
-                .@"union" => |u| u.name,
-                .@"enum" => |e| e.name,
-                .@"error" => |e| e.name,
-                else => null,
-            };
-            if (n != null and n.? == name) return TypeId.fromIndex(@intCast(i));
+            if (namedTypeName(info) == name) return TypeId.fromIndex(@intCast(i));
         }
         return null;
+    }
+
+    /// The type a declaration named `name` adopts: `findByName` passing over
+    /// the slots `meta.declare` minted, which belong to their sites.
+    pub fn findAdoptableByName(self: *const TypeTable, name: StringId) ?TypeId {
+        for (self.infos.items, 0..) |info, i| {
+            const id = TypeId.fromIndex(@intCast(i));
+            if (namedTypeName(info) == name and !self.declared_slots.contains(id)) return id;
+        }
+        return null;
+    }
+
+    fn namedTypeName(info: TypeInfo) ?StringId {
+        return switch (info) {
+            .@"struct" => |s| s.name,
+            .@"union" => |u| u.name,
+            .@"enum" => |e| e.name,
+            .@"error" => |e| e.name,
+            else => null,
+        };
     }
 
     /// True when `id` is some declaration's registered slot — as opposed to a

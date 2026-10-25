@@ -1082,20 +1082,21 @@ pub fn lowerInsertExprValue(self: *Lowering, expr: *const Node) Ref {
 
 /// Register an empty forward nominal type named by each `meta.declare("Name")`
 /// call reachable from `expr` (and, if `expr` calls a function, that function's
-/// body). Runs before the comptime expression lowers so a `*Name` self-reference
-/// resolves to this forward slot. Idempotent (skips an already-registered name).
-fn preregisterForwardTypes(self: *Lowering, expr: *const Node) void {
+/// body), as the slot `site` declares under that name. Runs before the comptime
+/// expression lowers so a `*Name` self-reference resolves to this forward slot.
+/// Idempotent: a second evaluation of `site` finds the slot the first declared.
+fn preregisterForwardTypes(self: *Lowering, expr: *const Node, site: types.MintSite) void {
     const alias_environment = self.environmentForSource(self.current_source_file);
-    scanDeclareNames(self, expr, alias_environment, 0);
+    scanDeclareNames(self, expr, alias_environment, site, 0);
     if (expr.data != .call) return;
     const fd = self.calleeFunction(expr.data.call.callee) orelse return;
     const context = self.lexicalContext();
     defer self.restoreLexicalContext(context);
     self.setFunctionContext(fd);
-    scanDeclareNames(self, fd.body, alias_environment, 0);
+    scanDeclareNames(self, fd.body, alias_environment, site, 0);
 }
 
-fn scanDeclareNames(self: *Lowering, node: *const Node, alias_environment: ?@import("../../imports.zig").EnvironmentId, depth: u32) void {
+fn scanDeclareNames(self: *Lowering, node: *const Node, alias_environment: ?@import("../../imports.zig").EnvironmentId, site: types.MintSite, depth: u32) void {
     if (depth > 64) return;
     switch (node.data) {
         .call => |c| {
@@ -1103,14 +1104,7 @@ fn scanDeclareNames(self: *Lowering, node: *const Node, alias_environment: ?@imp
                 callsMetaDeclare(self, c.callee))
             {
                 const nm = c.args[0].data.string_literal.raw;
-                const nid = self.module.types.internString(nm);
-                const tid = self.module.types.findByName(nid) orelse self.module.types.internNominal(.{
-                    .@"enum" = .{
-                        .name = nid,
-                        .variants = &.{},
-                        .defined = false, // forward placeholder — never-completed `declare` stays rejected
-                    },
-                }, 0);
+                const tid = self.module.types.declaredType(site, self.module.types.internString(nm));
                 // Bind the name as a type alias too: a `Name :: <ctor>()` decl
                 // makes `Name` a const_decl author, so a `*Name` self-reference
                 // resolves through the forward-ALIAS path — which checks
@@ -1118,18 +1112,18 @@ fn scanDeclareNames(self: *Lowering, node: *const Node, alias_environment: ?@imp
                 // alias path returns a pending empty-struct stub instead.
                 self.putTypeAlias(self.program_index.synthetic(nm, alias_environment), nm, tid);
             }
-            for (c.args) |a| scanDeclareNames(self, a, alias_environment, depth + 1);
+            for (c.args) |a| scanDeclareNames(self, a, alias_environment, site, depth + 1);
         },
-        .block => |b| for (b.stmts) |s| scanDeclareNames(self, s, alias_environment, depth + 1),
-        .return_stmt => |r| if (r.value) |v| scanDeclareNames(self, v, alias_environment, depth + 1),
-        .var_decl => |v| if (v.value) |val| scanDeclareNames(self, val, alias_environment, depth + 1),
-        .const_decl => |cd| scanDeclareNames(self, cd.value, alias_environment, depth + 1),
-        .struct_literal => |sl| for (sl.field_inits) |fi| scanDeclareNames(self, fi.value, alias_environment, depth + 1),
+        .block => |b| for (b.stmts) |s| scanDeclareNames(self, s, alias_environment, site, depth + 1),
+        .return_stmt => |r| if (r.value) |v| scanDeclareNames(self, v, alias_environment, site, depth + 1),
+        .var_decl => |v| if (v.value) |val| scanDeclareNames(self, val, alias_environment, site, depth + 1),
+        .const_decl => |cd| scanDeclareNames(self, cd.value, alias_environment, site, depth + 1),
+        .struct_literal => |sl| for (sl.field_inits) |fi| scanDeclareNames(self, fi.value, alias_environment, site, depth + 1),
         .self_block => |sb| {
-            scanDeclareNames(self, sb.operand, alias_environment, depth + 1);
-            scanDeclareNames(self, sb.block, alias_environment, depth + 1);
+            scanDeclareNames(self, sb.operand, alias_environment, site, depth + 1);
+            scanDeclareNames(self, sb.block, alias_environment, site, depth + 1);
         },
-        .array_literal => |al| for (al.elements) |e| scanDeclareNames(self, e, alias_environment, depth + 1),
+        .array_literal => |al| for (al.elements) |e| scanDeclareNames(self, e, alias_environment, site, depth + 1),
         else => {},
     }
 }
@@ -1143,24 +1137,25 @@ fn callsMetaDeclare(self: *Lowering, callee: *const Node) bool {
 /// `expr` (a call to any bodied `-> Type` fn) is wrapped in a throwaway comptime
 /// fn and run through the interpreter with the type-mint table enabled, so the
 /// `meta.declare`/`meta.define` calls reached inside it mutate the real type
-/// table. The result value is a `.type_tag`. A type minted via `meta.define` is
+/// table, each `meta.declare` naming the slot `site` owns under its name. The
+/// result value is a `.type_tag`. A type minted via `meta.define` is
 /// already named (the name travels in its `TypeInfo`); a caller needing a
 /// different identity name (the type-fn mangled-name path) renames afterwards
 /// via `renameNominalType`. Returns null (caller poisons) if evaluation didn't
 /// yield a Type.
-pub fn evalComptimeType(self: *Lowering, expr: *const Node) ?TypeId {
+pub fn evalComptimeType(self: *Lowering, expr: *const Node, site: types.MintSite) ?TypeId {
     // Pre-register every `meta.declare("Name")` forward type BEFORE lowering, so
     // a self-referential `*Name` payload resolves (the name is a known forward
     // type when the body lowers). Done up-front rather than at declare's
     // lowering because a `*Name` can lower before its `meta.declare` within the
     // same body. `meta.declare` returns this same slot; `meta.define` completes
     // it.
-    preregisterForwardTypes(self, expr);
+    preregisterForwardTypes(self, expr, site);
     // The wrapper returns a `Type` value → `.type_value` (the dedicated 8-byte
     // handle). The VM converts `func.ret` — `.type_value` → `.type_tag`; an
     // `.any` return would box the result and bail.
     const func_id = self.createComptimeFunction("__ctype", .expansion, expr, .type_value);
-    return self.runComptimeTypeFunc(func_id, expr.span);
+    return self.runComptimeTypeFunc(func_id, expr.span, site);
 }
 
 /// Comptime-evaluate a type-fn BODY that has local statements before its
@@ -1168,15 +1163,15 @@ pub fn evalComptimeType(self: *Lowering, expr: *const Node) ?TypeId {
 /// local declared before it is unresolved). Lowers the pre-return statements as
 /// a prelude, then the return expression. Only used for bodies that actually
 /// have a prelude — the no-prelude case stays on `evalComptimeType`.
-pub fn evalComptimeTypeBody(self: *Lowering, body: *const Node, ret_expr: *const Node) ?TypeId {
+pub fn evalComptimeTypeBody(self: *Lowering, body: *const Node, ret_expr: *const Node, site: types.MintSite) ?TypeId {
     // Scan the WHOLE body for `meta.declare("Name")` (a local
     // `h := meta.declare(…)` is in the prelude, not the return) so forward types
     // register before lowering.
-    preregisterForwardTypes(self, body);
+    preregisterForwardTypes(self, body, site);
     const prelude = preludeBeforeReturn(body);
     // Return type `.type_value` (a `Type` value) — see `evalComptimeType`.
     const func_id = self.createComptimeFunctionWithPrelude("__ctype", .expansion, prelude, ret_expr, .type_value);
-    return self.runComptimeTypeFunc(func_id, ret_expr.span);
+    return self.runComptimeTypeFunc(func_id, ret_expr.span, site);
 }
 
 /// The statements of a block body that PRECEDE its first `return` — the locals a
@@ -1193,8 +1188,9 @@ fn preludeBeforeReturn(body: *const Node) []const *const Node {
 /// Run a comptime type-construction function and post-process its result: render
 /// any interp bail as a build-gating diagnostic and reject a
 /// `meta.declare()` never completed by `meta.define()` (a zero-field nominal
-/// slot that would otherwise panic at codegen). `span` locates both diagnostics.
-pub fn runComptimeTypeFunc(self: *Lowering, func_id: FuncId, span: ast.Span) ?TypeId {
+/// slot that would otherwise panic at codegen). `span` locates both diagnostics;
+/// `site` owns the slots the function's `meta.declare` calls name.
+pub fn runComptimeTypeFunc(self: *Lowering, func_id: FuncId, span: ast.Span, site: types.MintSite) ?TypeId {
     // The scan-time context comes from the EARLY-emitted
     // `kDefaultContext` (see `evalComptimeType` — assembly + emission
     // run before the body lowers, and the emission's erasure folds force the
@@ -1214,7 +1210,7 @@ pub fn runComptimeTypeFunc(self: *Lowering, func_id: FuncId, span: ast.Span) ?Ty
     // fallback. The VM is hardened against malformed lowering-time IR (it BAILS,
     // never panics; see `comptime_vm.refTy`/`badRef`), and bails BEFORE any table
     // mutation, so a failed mint never leaves a partial type.
-    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
+    const evaluation = comptime_vm.tryEvalTypeConstruction(self.alloc, self.module, func_id, site, self.factScheduler());
     if (evaluation.state == .parked) {
         self.expansion.parkEvaluation(evaluation, "this compile-time type construction", lower_open_set.describeFact(self, evaluation.state.parked), span, self.current_source_file);
         return null;

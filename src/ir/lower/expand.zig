@@ -934,7 +934,7 @@ const Expansion = struct {
             if (tid != .unresolved) return true;
         }
         if (!ex.contextReady()) return true;
-        const minted = ex.self.evalComptimeType(cd.value) orelse return true;
+        const minted = ex.self.evalComptimeType(cd.value, .{ .declaration = &decl.data.const_decl }) orelse return true;
         ex.self.putTypeAlias(ex.self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, minted);
         return true;
     }
