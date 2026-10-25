@@ -1361,13 +1361,13 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             self.target_type = .i64;
             defer self.target_type = saved_target;
 
-            var start_ref = self.lowerExpr(it.expr);
+            var start_ref = self.positionI64(self.lowerExpr(it.expr));
             if (it.start_exclusive) start_ref = self.builder.add(start_ref, self.builder.constInt(1, .i64), .i64);
             const slot = self.builder.alloca(.i64);
             self.builder.store(slot, start_ref);
             if (i == 0) {
                 // Parser guarantees the first iterable is bounded.
-                var end_ref = self.lowerExpr(it.range_end.?);
+                var end_ref = self.positionI64(self.lowerExpr(it.range_end.?));
                 if (it.end_inclusive) end_ref = self.builder.add(end_ref, self.builder.constInt(1, .i64), .i64);
                 limit = end_ref;
             }
