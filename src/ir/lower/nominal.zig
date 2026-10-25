@@ -503,7 +503,7 @@ pub fn internNamedTypeDecl(self: *Lowering, decl_key: *const anyopaque, name_id:
     // `findByName` above then returns. Adopting a wrong-kind stub needs a
     // re-key, NOT the in-place `updatePreservingKey` body-fill — whose
     // kind-stability assert trips on struct→enum/union/error.
-    if (adoptsForwardStructStub(table.get(id), stamped))
+    if (adoptsForwardStructStub(table.get(id), stamped) or adoptsDeclarePlaceholder(table.get(id), stamped))
         table.replaceKeyedInfo(id, stamped)
     else
         table.updatePreservingKey(id, stamped);
@@ -524,6 +524,13 @@ pub fn adoptsForwardStructStub(existing: types.TypeInfo, incoming: types.TypeInf
         .@"enum", .@"union", .@"error" => true,
         else => false,
     };
+}
+
+/// TRUE when `existing` is a `meta.declare` placeholder no `meta.define`
+/// filled — the slot a refused define leaves under a declared name — and
+/// `incoming` is not an enum, so taking the slot changes its key.
+pub fn adoptsDeclarePlaceholder(existing: types.TypeInfo, incoming: types.TypeInfo) bool {
+    return existing == .@"enum" and !existing.@"enum".defined and incoming != .@"enum";
 }
 
 /// The `nominal_id` to register a NAMED type author of `name_id` under. 0
@@ -561,6 +568,23 @@ pub fn declIdentityName(self: *Lowering, name: []const u8, decl: *const anyopaqu
         gop.value_ptr.* = self.next_decl_identity;
     }
     return std.fmt.allocPrint(self.alloc, "{s}__d{d}", .{ name, gop.value_ptr.* }) catch @panic("out of memory while keying declaration identity");
+}
+
+/// True when some module of the program declares `name` as a named type. A
+/// generic struct or protocol names no type of its own, only its instances.
+pub fn nameHasTypeAuthor(self: *Lowering, name: []const u8) bool {
+    const table = self.program_index.decl_table orelse return false;
+    for (table.environments.items) |env| {
+        const id = env.names.get(name) orelse continue;
+        const ref = table.get(id).ref orelse continue;
+        const generic = switch (ref) {
+            .struct_decl => |d| d.type_params.len > 0,
+            .protocol_decl => |d| d.type_params.len > 0,
+            else => false,
+        };
+        if (rawNamedTypePtr(ref) != null and !generic) return true;
+    }
+    return false;
 }
 
 pub fn nameHasMultipleTypeAuthors(self: *Lowering, name: []const u8) bool {

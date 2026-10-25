@@ -1800,7 +1800,11 @@ const LayoutPublisher = struct {
     seen_measured: ?TypeId = null,
 
     fn scheduler(self: *LayoutPublisher) vm.FactScheduler {
-        return .{ .ctx = self, .resolve = resolve };
+        return .{ .ctx = self, .resolve = resolve, .declares_type = declaresNoType };
+    }
+
+    fn declaresNoType(_: ?*anyopaque, _: types.StringId) bool {
+        return false;
     }
 
     fn resolve(ctx: ?*anyopaque, request: vm.FactRequest) vm.FactAnswer {

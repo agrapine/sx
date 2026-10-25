@@ -914,7 +914,12 @@ pub fn resolveLayoutFact(self: *Lowering, measured: TypeId) comptime_vm.FactAnsw
 /// publishing it — and all of it happens while the evaluation stays suspended
 /// at the instruction that asked.
 pub fn factScheduler(self: *Lowering) comptime_vm.FactScheduler {
-    return .{ .ctx = self, .resolve = resolveFact };
+    return .{ .ctx = self, .resolve = resolveFact, .declares_type = declaresType };
+}
+
+fn declaresType(ctx: ?*anyopaque, name: types.StringId) bool {
+    const self: *Lowering = @ptrCast(@alignCast(ctx.?));
+    return self.nameHasTypeAuthor(self.module.types.getString(name));
 }
 
 fn resolveFact(ctx: ?*anyopaque, request: comptime_vm.FactRequest) comptime_vm.FactAnswer {
