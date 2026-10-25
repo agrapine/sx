@@ -1269,8 +1269,15 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
                         if (fd.type_params.len == 0 and fnReturnsTypeValue(fd)) {
                             // The minted type's NAME comes from its `TypeInfo`
                             // (via `define`), not the binding LHS — no rename.
+                            // A declaration reached again through another import
+                            // edge keeps the type it already minted: evaluating
+                            // it twice would define that type a second time.
+                            const ref: imports.RawDeclRef = .{ .const_decl = &decl.data.const_decl };
+                            if (self.program_index.forRef(.type_alias, ref)) |minted| {
+                                if (minted != .unresolved) continue;
+                            }
                             const tid = self.evalComptimeType(cd.value) orelse TypeId.unresolved;
-                            self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, tid);
+                            self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, tid);
                             continue;
                         }
                     }
