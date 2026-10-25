@@ -2377,12 +2377,13 @@ pub const Vm = struct {
     /// True unless `handle` is a slot nothing has defined yet — a `declare`
     /// placeholder or a forward-reference stub — under a name no source
     /// declaration claims. A declaration that registers later still defines
-    /// the name, so it counts before its slot exists.
+    /// the name, so it counts before its slot exists. Any other empty struct
+    /// (a generic instance, a type function's result) is defined.
     fn hasDefinition(self: *const Vm, table: *const types.TypeTable, handle: TypeId) bool {
         if (table.meta_defined.contains(handle)) return true;
         const name = switch (table.get(handle)) {
             .@"enum" => |e| if (e.defined) return true else e.name,
-            .@"struct" => |s| if (s.fields.len > 0 or table.isDeclSlot(handle)) return true else s.name,
+            .@"struct" => |s| if (s.fields.len > 0 or !table.forward_stubs.contains(handle) or table.isDeclSlot(handle)) return true else s.name,
             else => return true,
         };
         const scheduler = self.fact_scheduler orelse return false;

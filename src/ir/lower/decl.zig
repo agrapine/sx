@@ -3542,10 +3542,7 @@ pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResoluti
         // author (`.forward`) — keep the empty-struct stub the type adopts
         // when it registers. A raw or non-raw bare name both land the same
         // stub here.
-        .pending, .forward => self.module.types.intern(.{ .@"struct" = .{
-            .name = self.module.types.internString(name),
-            .fields = &.{},
-        } }),
+        .pending, .forward => self.module.types.forwardStub(self.module.types.internString(name)),
         // Genuinely undeclared: no type / alias / const author anywhere.
         .undeclared => {
             // The MAIN file is the `UnknownTypeChecker`'s domain — it emits
@@ -3556,10 +3553,7 @@ pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResoluti
             // A NON-main (imported / library) module is checker-trusted, so
             // this leaf is the sole guard: emit + poison with `.unresolved`.
             const is_main = if (self.main_file) |mf| std.mem.eql(u8, from, mf) else true;
-            if (is_main) return self.module.types.intern(.{ .@"struct" = .{
-                .name = self.module.types.internString(name),
-                .fields = &.{},
-            } });
+            if (is_main) return self.module.types.forwardStub(self.module.types.internString(name));
             if (self.diagnostics) |d|
                 d.addFmt(.err, span, "unknown type '{s}'", .{name});
             return .unresolved;
