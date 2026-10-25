@@ -2808,11 +2808,10 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
             // those locals resolve; the bare return-expr path leaves them
             // unresolved.
             // A no-prelude body stays on the simpler `evalComptimeType` path.
-            const site: types.MintSite = .{ .instance = mangled_name_id };
             const tid = (if (hasPrelude(fd.body))
-                self.evalComptimeTypeBody(fd.body, ret_node, site)
+                self.evalComptimeTypeBody(fd.body, ret_node)
             else
-                self.evalComptimeType(ret_node, site)) orelse return .unresolved;
+                self.evalComptimeType(ret_node)) orelse return .unresolved;
             if (self.expansion.awaiting()) return .unresolved;
             self.renameNominalType(tid, if (has_alias) self.instanceName(alias_name) else mangled_name);
             return rememberTypeFunction(self, key, tid, !has_alias);
@@ -2831,7 +2830,7 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
     // a body runs on the comptime VM.
     if (findReturnTypeExpr(fd.body)) |ret_node| {
         const ty = if (hasPrelude(fd.body) and lower_decl.fnReturnsTypeValue(fd))
-            self.evalComptimeTypeBody(fd.body, ret_node, .{ .instance = mangled_name_id }) orelse return .unresolved
+            self.evalComptimeTypeBody(fd.body, ret_node) orelse return .unresolved
         else
             self.resolveTypeWithBindings(ret_node);
         if (self.expansion.awaiting()) return .unresolved;

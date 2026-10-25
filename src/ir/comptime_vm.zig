@@ -371,7 +371,6 @@ fn startEvaluation(
     source_map: ?*const std.StringHashMap([:0]const u8),
     pass_options: bool,
     scheduler: ?FactScheduler,
-    mint_site: ?types.MintSite,
 ) *Evaluation {
     last_bail_reason = null;
     last_bail_was_bridge = false;
@@ -390,7 +389,6 @@ fn startEvaluation(
     e.vm.build_config = build_config;
     e.vm.source_map = source_map;
     e.vm.fact_scheduler = scheduler;
-    e.vm.mint_site = mint_site;
 
     const func = module.getFunction(func_id);
     if (func.is_extern or func.blocks.items.len == 0) {
@@ -436,13 +434,7 @@ fn evaluationTask(vm: *Vm, func_id: FuncId, extra: []const Reg) Error!Reg {
 /// param) as a zeroed Context in its own comptime memory — VM-local, never
 /// shared with another evaluation, and alive for as long as this one is.
 pub fn tryEval(gpa: std.mem.Allocator, module: *const Module, func_id: inst_mod.FuncId, build_config: ?*compiler_hooks.BuildConfig, source_map: ?*const std.StringHashMap([:0]const u8), scheduler: ?FactScheduler) *Evaluation {
-    return startEvaluation(gpa, module, func_id, build_config, source_map, false, scheduler, null);
-}
-
-/// Evaluate a compile-time type construction, like `tryEval`, with every
-/// `meta.declare` it reaches declaring under `site`.
-pub fn tryEvalTypeConstruction(gpa: std.mem.Allocator, module: *const Module, func_id: inst_mod.FuncId, site: types.MintSite, scheduler: ?FactScheduler) *Evaluation {
-    return startEvaluation(gpa, module, func_id, null, null, false, scheduler, site);
+    return startEvaluation(gpa, module, func_id, build_config, source_map, false, scheduler);
 }
 
 /// Run a post-link build callback on the VM (the post-codegen build driver — see
@@ -452,7 +444,7 @@ pub fn tryEvalTypeConstruction(gpa: std.mem.Allocator, module: *const Module, fu
 /// instance is materialized from the build config's snapshot and its address
 /// is passed after the implicit ctx.
 pub fn runBuildCallback(gpa: std.mem.Allocator, module: *const Module, func_id: inst_mod.FuncId, build_config: ?*compiler_hooks.BuildConfig, source_map: ?*const std.StringHashMap([:0]const u8), pass_options: bool, scheduler: ?FactScheduler) *Evaluation {
-    return startEvaluation(gpa, module, func_id, build_config, source_map, pass_options, scheduler, null);
+    return startEvaluation(gpa, module, func_id, build_config, source_map, pass_options, scheduler);
 }
 
 // ── Executor ────────────────────────────────────────────────────────────────
@@ -525,9 +517,6 @@ pub const Vm = struct {
     /// so `trace_resolve` can turn a packed `(func_id, span.start)` comptime frame into
     /// `file:line:col` + the source line. Null → line/col degrade to 1 / "".
     source_map: ?*const std.StringHashMap([:0]const u8) = null,
-    /// The type construction this evaluation runs, which owns the slots its
-    /// `declare_type` calls name. Null outside a type construction.
-    mint_site: ?types.MintSite = null,
     /// Current call-recursion depth, guarded against host stack overflow on deep /
     /// infinite comptime recursion.
     depth: u32 = 0,
@@ -2355,9 +2344,9 @@ pub const Vm = struct {
 
         const tbl = @constCast(table);
         // The slot's nominal identity — accept the forward enum placeholder from
-        // `declare_type` AND the slot an earlier evaluation of the same site
-        // already completed (so a re-fill is idempotent). A non-nominal handle
-        // (not a `declare_type`'d slot) is rejected.
+        // `declare_type` AND an already-completed nominal of the same name (so a
+        // re-fill via two import edges is idempotent). A non-nominal handle (not a
+        // `declare_type`'d slot) is rejected.
         const ident = nominalIdentOf(table.get(handle)) orelse
             return self.failMsg("comptime register_type: handle is not a declare_type'd nominal slot");
 
@@ -2383,14 +2372,17 @@ pub const Vm = struct {
         return @as(Reg, handle.index());
     }
 
-    /// The forward `declare`'d nominal slot named `text` that this evaluation's
-    /// site owns: an empty enum placeholder a later `define`/`register_type`
-    /// completes in place. Lowering may already have registered it (so a
-    /// `*Name` self-reference in the body resolved). Shared by the compiler-API
-    /// `declare_type` and the metatype `declare` builtin.
+    /// Mint (or find) a forward `declare`'d nominal slot named `text`: an empty
+    /// enum placeholder a later `define`/`register_type` completes in
+    /// place. Idempotent — lowering already registered the named forward slot (so a
+    /// `*Name` self-reference in the body resolved), so return THAT slot. Shared by
+    /// the compiler-API `declare_type` and the metatype `declare` builtin.
     fn declareNominal(self: *Vm, table: *const types.TypeTable, text: []const u8) TypeId {
+        _ = self;
         const tbl = @constCast(table);
-        return tbl.declaredType(self.mint_site, tbl.internString(text));
+        const name_id = tbl.internString(text);
+        if (tbl.findByName(name_id)) |existing| return existing;
+        return tbl.internNominal(.{ .@"enum" = .{ .name = name_id, .variants = &.{}, .defined = false } }, 0);
     }
 
     /// Decode a `[]{ name: string, ty: Type }` slice from comptime memory into interned

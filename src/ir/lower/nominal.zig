@@ -476,7 +476,8 @@ pub fn reserveLocalTypeSlot(self: *Lowering, decl: *const Node) void {
         .@"union" => .{ .@"union" = .{ .name = name_id, .fields = &.{} } },
         .@"error", .protocol => return,
     };
-    table.type_decl_tids.put(td.key(), table.internNominal(empty, table.freshNominalId())) catch @panic("out of memory");
+    self.next_nominal_id += 1;
+    table.type_decl_tids.put(td.key(), table.internNominal(empty, self.next_nominal_id)) catch @panic("out of memory");
 }
 
 /// A named type declaration reuses its per-author nominal slot on re-registration.
@@ -491,7 +492,7 @@ pub fn internNamedTypeDecl(self: *Lowering, decl_key: *const anyopaque, name_id:
         return existing_id;
     }
     const id = if (nominal_id == 0)
-        (table.findAdoptableByName(name_id) orelse table.internNominal(info, 0))
+        (table.findByName(name_id) orelse table.internNominal(info, 0))
     else
         table.internNominal(info, nominal_id);
     const stamped = stampNominalId(info, nominal_id);
@@ -499,7 +500,7 @@ pub fn internNamedTypeDecl(self: *Lowering, decl_key: *const anyopaque, name_id:
     // referencing an error set declared later — forward-creates a
     // STRUCT placeholder under `Name` (the stateless resolver has no kind
     // context — `type_resolver.resolveNamed` always stubs a struct), which the
-    // `findAdoptableByName` above then returns. Adopting a wrong-kind stub needs a
+    // `findByName` above then returns. Adopting a wrong-kind stub needs a
     // re-key, NOT the in-place `updatePreservingKey` body-fill — whose
     // kind-stability assert trips on struct→enum/union/error.
     if (adoptsForwardStructStub(table.get(id), stamped))
@@ -542,7 +543,8 @@ pub fn shadowNominalId(self: *Lowering, name_id: types.StringId) u32 {
     }
     if (std.mem.eql(u8, gop.value_ptr.*, src)) return 0;
     if (!self.nameHasMultipleTypeAuthors(self.module.types.getString(name_id))) return 0;
-    return self.module.types.freshNominalId();
+    self.next_nominal_id += 1;
+    return self.next_nominal_id;
 }
 
 pub fn declIdentityName(self: *Lowering, name: []const u8, decl: *const anyopaque) []const u8 {

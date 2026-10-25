@@ -717,10 +717,11 @@ pub const Lowering = struct {
     /// Per-declaration nominal identity bookkeeping. The FIRST source to
     /// register a given top-level type NAME keeps `nominal_id = 0` (structural);
     /// a later registration of the same name from a DIFFERENT source is a
-    /// same-name SHADOW and gets a fresh id from `TypeTable.freshNominalId`, so
-    /// the two authors intern to DISTINCT TypeIds. `nominal_name_authors`
-    /// records each name's first author source to make that decision.
+    /// same-name SHADOW and gets a fresh id from `next_nominal_id`, so the two
+    /// authors intern to DISTINCT TypeIds. `nominal_name_authors` records each
+    /// name's first author source to make that decision.
     nominal_name_authors: std.AutoHashMap(types.StringId, []const u8),
+    next_nominal_id: u32 = 0,
     /// Printable declaration-name disambiguators.
     decl_identity_first: std.StringHashMap(*const anyopaque),
     decl_identity_ids: std.AutoHashMap(*const anyopaque, u32),

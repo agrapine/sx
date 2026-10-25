@@ -1269,7 +1269,7 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
                         if (fd.type_params.len == 0 and fnReturnsTypeValue(fd)) {
                             // The minted type's NAME comes from its `TypeInfo`
                             // (via `define`), not the binding LHS — no rename.
-                            const tid = self.evalComptimeType(cd.value, .{ .declaration = &decl.data.const_decl }) orelse TypeId.unresolved;
+                            const tid = self.evalComptimeType(cd.value) orelse TypeId.unresolved;
                             self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, tid);
                             continue;
                         }
@@ -3432,32 +3432,32 @@ fn constWrappedNamedTypeRef(cd: *const ast.ConstDecl) ?resolver_mod.RawDeclRef {
 /// STRUCT resolves first through its `type_decl_tids` nominal identity
 /// keyed by the raw-facts decl pointer, so two same-name struct authors in
 /// different sources resolve to their OWN distinct TypeIds. A
-/// `type_decl_tids` MISS falls back to the global `findAdoptableByName`, which
-/// never answers a `meta.declare`'d slot — correct for a SINGLE-author struct
-/// registered via a non-`internNamedTypeDecl` path (a `struct #compiler`, a
-/// protocol-backed struct, a generic instance) or before it registers; a
-/// genuine same-name SHADOW always registers through `internNamedTypeDecl` and
-/// so is in `type_decl_tids`, never reaching the fallback. ENUM and UNION
-/// resolve the same per-decl way: registered through `internNamedTypeDecl`
-/// (`registerEnumDecl` / `registerUnionDecl`), keyed by the raw-facts decl
-/// pointer, with the same name fallback for a single author registered before
-/// its slot lands. Error-set and nullary protocol declarations likewise prefer
-/// their per-decl slots; runtime classes use the name lookup.
+/// `type_decl_tids` MISS falls back to the global `findByName` — correct for a
+/// SINGLE-author struct registered via a non-`internNamedTypeDecl` path (a
+/// `struct #compiler`, a protocol-backed struct, a generic instance) or before
+/// it registers; a genuine same-name SHADOW always registers through
+/// `internNamedTypeDecl` and so is in `type_decl_tids`, never reaching the
+/// fallback. ENUM and UNION resolve the same per-decl way: registered
+/// through `internNamedTypeDecl` (`registerEnumDecl` / `registerUnionDecl`),
+/// keyed by the raw-facts decl pointer, with the `findByName` fallback for a
+/// single author registered before its slot lands. Error-set and nullary
+/// protocol declarations likewise prefer their per-decl slots; runtime
+/// classes use the name lookup.
 pub fn namedRefTid(self: *Lowering, ref: resolver_mod.RawDeclRef, name: []const u8) ?TypeId {
     const table = &self.module.types;
     return switch (ref) {
-        .struct_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findAdoptableByName(table.internString(name))),
-        .enum_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findAdoptableByName(table.internString(name))),
-        .union_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findAdoptableByName(table.internString(name))),
+        .struct_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
+        .enum_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
+        .union_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
         // Error sets carry per-decl nominal identity, so prefer
         // the own author's reserved TypeId over the name-keyed first-author
-        // lookup — mirroring the struct/enum/union arms above. A set that
+        // `findByName` — mirroring the struct/enum/union arms above. A set that
         // was not decl-registered (no `type_decl_tids` entry) falls back to the
         // name lookup.
-        .error_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findAdoptableByName(table.internString(name))),
-        .protocol_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findAdoptableByName(table.internString(name))),
-        .open_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findAdoptableByName(table.internString(name))),
-        .runtime_class_decl => table.findAdoptableByName(table.internString(name)),
+        .error_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
+        .protocol_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
+        .open_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
+        .runtime_class_decl => table.findByName(table.internString(name)),
         .const_decl => |d| if (constWrappedNamedTypeRef(d)) |inner| self.namedRefTid(inner, name) else null,
         .fn_decl, .var_decl, .namespace_decl => null,
     };

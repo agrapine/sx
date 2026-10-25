@@ -684,23 +684,6 @@ test "forward-decl field fill preserves intern key" {
     try std.testing.expectEqual(id, table.findByName(foo).?);
 }
 
-test "a declared type is its site's own slot, which no same-named declaration adopts" {
-    const alloc = std.testing.allocator;
-    var table = TypeTable.init(alloc);
-    defer table.deinit();
-
-    const shape = table.internString("Shape");
-    const site: types.MintSite = .{ .instance = table.internString("Box__i64") };
-    const minted = table.declaredType(site, shape);
-    try std.testing.expect(table.findAdoptableByName(shape) == null);
-
-    const declared = table.internNominal(.{ .@"enum" = .{ .name = shape, .variants = &.{} } }, 0);
-    try std.testing.expect(declared != minted);
-    try std.testing.expectEqual(declared, table.findAdoptableByName(shape).?);
-    try std.testing.expectEqual(minted, table.declaredType(site, shape));
-    try std.testing.expect(table.declaredType(.{ .instance = table.internString("Box__u8") }, shape) != minted);
-}
-
 test "anon rename re-keys intern_map" {
     const alloc = std.testing.allocator;
     var table = TypeTable.init(alloc);
