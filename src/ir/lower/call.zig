@@ -2933,7 +2933,7 @@ pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []con
         self.mono_sites.append(self.alloc, .{
             .source = call_node.callee.source_file orelse self.current_source_file,
             .span = call_node.callee.span,
-            .caller_func = self.builder.func,
+            .caller_func = self.builder.cursor.func,
         }) catch {};
         defer self.mono_sites.items.len -= 1;
         break :blk self.monomorphizeFunction(fd, mangled_name, &bindings);
@@ -4184,7 +4184,7 @@ fn lowerBoxedViewIntrinsic(self: *Lowering, id: intrinsics.Id, c: *const ast.Cal
     // target does not leak into it.
     const saved_target = self.target_type;
     self.target_type = .i64;
-    const idx = self.lowerExpr(c.args[1]);
+    const idx = self.positionI64(self.lowerExpr(c.args[1]));
     self.target_type = saved_target;
 
     // A fat pointer's parts stride from the buffer its header names, off a
@@ -4508,7 +4508,7 @@ pub fn tryLowerReflectionCall(self: *Lowering, name: []const u8, c: *const ast.C
         // into an `xx` index argument.
         const saved_target = self.target_type;
         self.target_type = .i64;
-        const idx = self.lowerExpr(c.args[2]);
+        const idx = self.positionI64(self.lowerExpr(c.args[2]));
         self.target_type = saved_target;
         var tag: Ref = undefined;
         var elem_size: Ref = undefined;
@@ -4734,7 +4734,7 @@ fn defaultArgAtCall(
     const caller_site = lower.DefaultCallSite{
         .source = call_site.source_file orelse self.current_source_file,
         .span = call_site.span,
-        .caller_func = self.builder.func,
+        .caller_func = self.builder.cursor.func,
         .node = call_site,
     };
     if (dflt.data == .caller_site) {

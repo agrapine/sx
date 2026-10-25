@@ -709,6 +709,30 @@ test "anon rename re-keys intern_map" {
     try std.testing.expect(fresh != id);
 }
 
+test "findByName answers a name's first-interned holder across renames" {
+    const alloc = std.testing.allocator;
+    var table = TypeTable.init(alloc);
+    defer table.deinit();
+
+    const a = table.internString("A");
+    const b = table.internString("B");
+    const first = table.internNominal(.{ .@"struct" = .{ .name = a, .fields = &.{} } }, 1);
+    const second = table.internNominal(.{ .@"struct" = .{ .name = a, .fields = &.{} } }, 2);
+    try std.testing.expectEqual(first, table.findByName(a).?);
+
+    table.replaceKeyedInfo(first, .{ .@"struct" = .{ .name = b, .fields = &.{} } });
+    try std.testing.expectEqual(second, table.findByName(a).?);
+    try std.testing.expectEqual(first, table.findByName(b).?);
+
+    table.replaceKeyedInfo(second, .{ .@"union" = .{ .name = b, .fields = &.{} } });
+    try std.testing.expect(table.findByName(a) == null);
+    try std.testing.expectEqual(first, table.findByName(b).?);
+
+    table.replaceKeyedInfo(first, .{ .@"enum" = .{ .name = a, .variants = &.{} } });
+    try std.testing.expectEqual(first, table.findByName(a).?);
+    try std.testing.expectEqual(second, table.findByName(b).?);
+}
+
 test "generic struct instantiation interns by distinct names" {
     const alloc = std.testing.allocator;
     var table = TypeTable.init(alloc);

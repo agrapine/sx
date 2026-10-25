@@ -22,6 +22,7 @@ const Function = inst_mod.Function;
 const Module = mod_mod.Module;
 
 const lower = @import("../lower.zig");
+const CoerceMode = @import("coerce.zig").CoerceMode;
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const binOpSymbol = Lowering.binOpSymbol;
@@ -3321,10 +3322,10 @@ pub fn lowerSliceExpr(self: *Lowering, se: *const ast.SliceExpr) Ref {
     }
     const elem_ty = self.getElementType(obj_ty);
     const sentinel = if (se.end == null) self.module.types.sentinelOf(obj_ty) else null;
-    var lo = if (se.start) |s| self.lowerExpr(s) else self.builder.constInt(0, .i64);
+    var lo = if (se.start) |s| self.positionI64(self.lowerExpr(s)) else self.builder.constInt(0, .i64);
     if (se.start_exclusive) lo = self.builder.add(lo, self.builder.constInt(1, .i64), .i64);
     var hi = if (se.end) |e|
-        self.lowerExpr(e)
+        self.positionI64(self.lowerExpr(e))
     else if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .many_pointer) blk: {
         if (sentinel) |x| break :blk emitTerminatorScan(self, obj, lo, elem_ty, x);
         if (self.diagnostics) |d|
@@ -5380,14 +5381,15 @@ pub fn lowerBoolCondition(self: *Lowering, node: *const Node) Ref {
     }
     const v = self.lowerExpr(node);
     if (ty == .unresolved) return v;
+    const v_ty = self.builder.getRefType(v);
     return switch (self.module.types.get(ty)) {
         .signed, .unsigned, .usize, .isize, .@"enum", .@"error" => self.builder.emit(.{ .cmp_ne = .{
             .lhs = v,
-            .rhs = self.builder.constInt(0, ty),
+            .rhs = self.builder.constInt(0, v_ty),
         } }, .bool),
         .pointer, .many_pointer => self.builder.emit(.{ .cmp_ne = .{
             .lhs = v,
-            .rhs = self.builder.constNull(ty),
+            .rhs = self.builder.constNull(v_ty),
         } }, .bool),
         .optional => self.builder.emit(.{ .optional_has_value = .{ .operand = v } }, .bool),
         else => v,
@@ -5743,6 +5745,10 @@ fn isPlaceholder(self: *Lowering, ref: Ref) bool {
     return op == .placeholder;
 }
 
+fn isRefusedOperand(self: *Lowering, ref: Ref) bool {
+    return isPlaceholder(self, ref) or self.builder.getRefType(ref) == .unresolved;
+}
+
 /// A guard-narrowed optional operand's payload: it compares as its payload.
 fn narrowedPayload(self: *Lowering, operand: Ref, ty: TypeId) ?struct { ref: Ref, ty: TypeId } {
     if (ty.isBuiltin() or !self.narrowed_refs.contains(operand)) return null;
@@ -5753,9 +5759,9 @@ fn narrowedPayload(self: *Lowering, operand: Ref, ty: TypeId) ?struct { ref: Ref
 
 /// `lhs op rhs` over operands already lowered.
 fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_ty: TypeId, lhs_span: ast.Span, rhs_value: Ref, rhs_ty: TypeId, rhs_span: ast.Span) Ref {
-    // A refused operand already reported its error; the operation over it
-    // reports nothing further.
-    if (isPlaceholder(self, lhs_value) or isPlaceholder(self, rhs_value)) return self.emitPlaceholder("refused-operand");
+    // A refused or unresolved operand already reported its error; the
+    // operation over it reports nothing further.
+    if (isRefusedOperand(self, lhs_value) or isRefusedOperand(self, rhs_value)) return self.emitPlaceholder("refused-operand");
     var lhs = lhs_value;
     var rhs = rhs_value;
     // Optional value-equality: `?T == ?T` — equal iff both
@@ -5872,6 +5878,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
 
     if (self.diagOperandTypes(op, ty, self.operandType(rhs_ty), lhs_span)) return self.emitPlaceholder("operand-type-mismatch");
 
+    var shift_amount: ?i64 = null;
     switch (op) {
         .eq, .neq, .lt, .lte, .gt, .gte => {
             const span = ast.Span{ .start = lhs_span.start, .end = rhs_span.end };
@@ -5880,6 +5887,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
         else => {
             const span: ast.Span = .{ .start = lhs_span.start, .end = rhs_span.end };
             const met = meetArithOperands(self, op, lhs, ty, rhs, self.operandType(rhs_ty), span) orelse return self.emitPlaceholder("arith-meet");
+            if (op == .shl or op == .shr) shift_amount = constIntOf(self, rhs);
             lhs = met.lhs;
             rhs = met.rhs;
             ty = met.ty;
@@ -5891,7 +5899,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
     switch (op) {
         .shl, .shr => {
             if (self.module.types.integerLayout(ty)) |layout| {
-                if (constIntOf(self, rhs)) |amount| {
+                if (shift_amount) |amount| {
                     const width: i64 = @intCast(layout.width);
                     if (amount < 0 or amount >= width) {
                         if (self.diagnostics) |diags| {
@@ -6058,8 +6066,8 @@ fn lowerSequenceEquality(self: *Lowering, lhs: Ref, rhs: Ref, elem: TypeId, want
             self.builder.emit(.{ .str_ne = cmp }, .bool);
     }
 
-    const l_len = self.builder.emit(.{ .length = .{ .operand = l } }, self.module.types.lenTypeOf(self.builder.getRefType(l)));
-    const r_len = self.builder.emit(.{ .length = .{ .operand = r } }, self.module.types.lenTypeOf(self.builder.getRefType(r)));
+    const l_len = self.emitLengthI64(l, self.builder.getRefType(l));
+    const r_len = self.emitLengthI64(r, self.builder.getRefType(r));
     const len_eq = self.builder.cmpEq(l_len, r_len);
 
     const head_bb = self.freshBlockWithParams("seqeq.head", &.{.i64});
@@ -6295,6 +6303,11 @@ fn lowerComparison(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, rhs: Ref, spa
                 }
                 return null;
             }
+            // A payload-less enum compares with an integer as its backing integer.
+            if (self.enumBackingType(lhs_ty)) |backing| if (self.isIntEx(rhs_ty))
+                return lowerComparison(self, op, self.coerceExplicit(lhs, lhs_ty, backing), rhs, span);
+            if (self.enumBackingType(rhs_ty)) |backing| if (self.isIntEx(lhs_ty))
+                return lowerComparison(self, op, lhs, self.coerceExplicit(rhs, rhs_ty, backing), span);
             return compareValues(self, op, lhs, rhs);
         },
     }
@@ -6374,8 +6387,9 @@ pub fn meetArithOperands(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, lhs_ty:
             return null;
         },
     };
+    // A shift amount converts explicitly to the shifted operand's type.
     const shift = op == .shl or op == .shr;
-    return .{ .lhs = convertArithOperand(self, lhs, ty), .rhs = if (shift) rhs else convertArithOperand(self, rhs, ty), .ty = ty };
+    return .{ .lhs = convertArithOperand(self, lhs, ty, .implicit), .rhs = convertArithOperand(self, rhs, ty, if (shift) .explicit else .implicit), .ty = ty };
 }
 
 /// The type an untyped integer operation computes in: an integer destination's
@@ -6386,14 +6400,24 @@ fn untypedOperationType(self: *Lowering, untyped: ?program_index_mod.Untyped) ?T
     return self.integerContext(self.target_type) orelse .i64;
 }
 
-/// A numeric scalar operand converts to its operation's type, or beside a
-/// vector to the lane type, which emission splats.
-fn convertArithOperand(self: *Lowering, val: Ref, ty: TypeId) Ref {
+/// A numeric scalar operand converts under `mode` to its operation's type, or
+/// beside a vector to the lane type, splatted across the vector. A payload-less
+/// enum, as the operand, the operation's type or the lane type, converts as its
+/// backing integer.
+fn convertArithOperand(self: *Lowering, val: Ref, ty: TypeId, mode: CoerceMode) Ref {
     const src_ty = self.builder.getRefType(val);
-    const dst_ty = if (self.isVectorType(ty)) self.module.types.get(ty).vector.element else ty;
+    const vector = self.isVectorType(ty);
+    const dst_ty = if (vector) self.module.types.get(ty).vector.element else ty;
+    const same = self.module.types.sameType(src_ty, dst_ty);
+    if (!same) if (self.enumBackingType(src_ty)) |backing| return convertArithOperand(self, self.coerceExplicit(val, src_ty, backing), ty, mode);
+    if (!vector or !self.isVectorType(src_ty)) if (self.enumBackingType(dst_ty)) |backing| {
+        const lane = if (same) val else self.coerceExplicit(convertArithOperand(self, val, backing, mode), backing, dst_ty);
+        return if (vector) self.builder.emit(.{ .vec_splat = .{ .operand = lane } }, ty) else lane;
+    };
     const coercions = self.coercionResolver();
-    if (src_ty == dst_ty or !coercions.isNumericScalar(src_ty) or !coercions.isNumericScalar(dst_ty)) return val;
-    return self.coerceToType(val, src_ty, dst_ty);
+    if (!coercions.isNumericScalar(src_ty) or !coercions.isNumericScalar(dst_ty)) return val;
+    const lane = if (src_ty == dst_ty) val else self.coerceMode(val, src_ty, dst_ty, mode);
+    return if (vector) self.builder.emit(.{ .vec_splat = .{ .operand = lane } }, ty) else lane;
 }
 
 fn coerceCompareOperand(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId) Ref {

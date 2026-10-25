@@ -988,10 +988,6 @@ pub fn createProtocolThunk(self: *Lowering, proto_ty: TypeId, proto_name: []cons
     const thunk_name = std.fmt.allocPrint(self.alloc, "__thunk_{s}_{s}_{s}", .{ concrete_dispatch_name, protocol_dispatch_name, method.name }) catch @panic("out of memory");
     const thunk_name_id = self.module.types.internString(thunk_name);
 
-    // Save builder state
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
     const saved_ctx_ref_thunk = self.current_ctx_ref;
     defer self.current_ctx_ref = saved_ctx_ref_thunk;
 
@@ -999,8 +995,7 @@ pub fn createProtocolThunk(self: *Lowering, proto_ty: TypeId, proto_name: []cons
     var func = inst_mod.Function.init(thunk_name_id, owned_params, method.ret_type);
     func.has_implicit_ctx = thunk_has_ctx;
     const func_id = self.module.addFunction(func);
-    self.builder.func = func_id;
-    self.builder.inst_counter = @intCast(owned_params.len);
+    const saved_cursor = self.builder.enterFunction(func_id);
     if (thunk_has_ctx) self.current_ctx_ref = Ref.fromIndex(0);
     const entry_block = self.builder.appendBlock(self.module.types.internString("entry"), &.{});
     self.builder.switchToBlock(entry_block);
@@ -1097,9 +1092,7 @@ pub fn createProtocolThunk(self: *Lowering, proto_ty: TypeId, proto_name: []cons
     self.builder.finalize();
 
     // Restore builder state
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
 
     return func_id;
 }

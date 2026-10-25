@@ -246,3 +246,225 @@ test "category switch owns descriptor slices and integer reader retains its type
     try std.testing.expectEqual(yes, sw.category_cases[0].target);
     try std.testing.expectEqual(@as(usize, 0), function.blocks.items[yes.index()].params.len);
 }
+
+test "a ref answers its type and op after its block is left and entered again" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    _ = b.beginFunction(mod.types.internString("f"), &.{}, .void);
+    const first = b.appendBlock(.empty, &.{});
+    const second = b.appendBlock(.empty, &.{});
+
+    b.switchToBlock(first);
+    const a = b.constInt(1, .i32);
+    b.switchToBlock(second);
+    const c = b.constBool(true);
+    b.switchToBlock(first);
+    const d = b.constFloat(2.5, .f64);
+
+    try std.testing.expectEqual(TypeId.i32, b.getRefType(a));
+    try std.testing.expectEqual(@as(i64, 1), b.getRefOp(a).?.const_int);
+    try std.testing.expectEqual(TypeId.bool, b.getRefType(c));
+    try std.testing.expectEqual(@as(f64, 2.5), b.constFloatInfo(d).?.value);
+    b.finalize();
+}
+
+test "a parameter answers its declared type, and a block parameter its own type and op" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const params = [_]Function.Param{
+        .{ .name = mod.types.internString("p"), .ty = .i64 },
+        .{ .name = mod.types.internString("q"), .ty = .f32 },
+    };
+    _ = b.beginFunction(mod.types.internString("f"), &params, .i32);
+    const entry = b.appendBlock(.empty, &.{});
+    const join = b.appendBlock(.empty, &[_]TypeId{.u8});
+
+    b.switchToBlock(entry);
+    b.br(join, &.{b.constInt(3, .u8)});
+    b.switchToBlock(join);
+    const bp = b.blockParam(join, 0, .u8);
+
+    try std.testing.expectEqual(TypeId.i64, b.getRefType(Ref.fromIndex(0)));
+    try std.testing.expectEqual(TypeId.f32, b.getRefType(Ref.fromIndex(1)));
+    try std.testing.expect(b.getRefOp(Ref.fromIndex(1)) == null);
+    try std.testing.expectEqual(TypeId.u8, b.getRefType(bp));
+    const op = b.getRefOp(bp).?.block_param;
+    try std.testing.expectEqual(join, op.block);
+    try std.testing.expectEqual(@as(u32, 0), op.param_index);
+    b.finalize();
+}
+
+test "a function discarded to a stub is lowered again with its refs from the new body" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const name = mod.types.internString("f");
+    const params = [_]Function.Param{.{ .name = mod.types.internString("p"), .ty = .i64 }};
+
+    const fid = b.beginFunction(name, &params, .void);
+    b.switchToBlock(b.appendBlock(.empty, &.{}));
+    _ = b.constInt(1, .i32);
+    const discarded = b.constInt(2, .i32);
+    b.retVoid();
+    b.finalize();
+
+    mod.discardToStub(fid);
+    const stub = mod.getFunction(fid);
+    try std.testing.expect(stub.is_extern);
+    try std.testing.expectEqual(inst_mod.Function.Linkage.external, stub.linkage);
+    try std.testing.expectEqual(@as(usize, 0), stub.blocks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), stub.refs.items.len);
+
+    try std.testing.expectEqual(fid, b.beginFunction(name, &params, .void));
+    b.switchToBlock(b.appendBlock(.empty, &.{}));
+    const again = b.constBool(false);
+    try std.testing.expectEqual(Ref.fromIndex(1), again);
+    try std.testing.expectEqual(TypeId.bool, b.getRefType(again));
+    try std.testing.expectEqual(TypeId.unresolved, b.getRefType(discarded));
+    b.retVoid();
+    b.finalize();
+}
+
+test "a stub put back with restoreStub takes a second body whose refs answer from its own table" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const fid = b.declareExtern(mod.types.internString("f"), &.{}, .void);
+    const stub = mod.getFunction(fid).*;
+
+    mod.promoteStub(fid);
+    _ = b.enterFunction(fid);
+    b.switchToBlock(b.appendBlock(.empty, &.{}));
+    const first = b.constInt(1, .i32);
+    const later = b.constInt(2, .i32);
+    try std.testing.expectEqual(TypeId.i32, b.getRefType(later));
+    b.retVoid();
+    b.finalize();
+
+    mod.restoreStub(fid, stub);
+    try std.testing.expect(mod.getFunction(fid).is_extern);
+    try std.testing.expectEqual(@as(usize, 0), mod.getFunction(fid).refs.items.len);
+
+    mod.promoteStub(fid);
+    _ = b.enterFunction(fid);
+    b.switchToBlock(b.appendBlock(.empty, &.{}));
+    const second = b.constFloat(3.5, .f64);
+    try std.testing.expectEqual(first, second);
+    try std.testing.expectEqual(TypeId.f64, b.getRefType(second));
+    try std.testing.expectEqual(@as(f64, 3.5), b.constFloatInfo(second).?.value);
+    try std.testing.expectEqual(TypeId.unresolved, b.getRefType(later));
+    b.retVoid();
+    b.finalize();
+}
+
+fn giveBody(b: *Builder) void {
+    b.switchToBlock(b.appendBlock(.empty, &.{}));
+    b.retVoid();
+    b.finalize();
+}
+
+test "beginFunction upgrades the first of two same-name stubs, then the second" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const name = mod.types.internString("f");
+    const first = b.declareExtern(name, &.{}, .void);
+    const second = b.declareExtern(name, &.{}, .void);
+
+    try std.testing.expectEqual(first, b.beginFunction(name, &.{}, .void));
+    giveBody(&b);
+    try std.testing.expect(!mod.getFunction(first).is_extern);
+    try std.testing.expect(mod.getFunction(second).is_extern);
+    try std.testing.expectEqual(second, b.beginFunction(name, &.{}, .void));
+    giveBody(&b);
+    try std.testing.expect(mod.firstStub(name) == null);
+}
+
+test "a stub discarded after its upgrade is upgraded again before a later same-name stub" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const name = mod.types.internString("f");
+    const first = b.declareExtern(name, &.{}, .void);
+    const second = b.declareExtern(name, &.{}, .void);
+
+    try std.testing.expectEqual(first, b.beginFunction(name, &.{}, .void));
+    giveBody(&b);
+    mod.discardToStub(first);
+    try std.testing.expectEqual(first, mod.firstStub(name).?);
+    try std.testing.expectEqual(first, b.beginFunction(name, &.{}, .void));
+    giveBody(&b);
+    try std.testing.expectEqual(second, mod.firstStub(name).?);
+}
+
+test "a stub promoted, put back with restoreStub, and promoted again is indexed only while it is a stub" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const name = mod.types.internString("f");
+    const fid = b.declareExtern(name, &.{}, .void);
+    const stub = mod.getFunction(fid).*;
+
+    mod.promoteStub(fid);
+    try std.testing.expect(mod.firstStub(name) == null);
+    _ = b.enterFunction(fid);
+    giveBody(&b);
+    mod.restoreStub(fid, stub);
+    try std.testing.expectEqual(fid, mod.firstStub(name).?);
+    mod.promoteStub(fid);
+    try std.testing.expect(!mod.getFunction(fid).is_extern);
+    try std.testing.expect(mod.firstStub(name) == null);
+}
+
+test "a later same-name stub put back with restoreStub is upgraded after the earlier one" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const name = mod.types.internString("f");
+    const first = b.declareExtern(name, &.{}, .void);
+    const second = b.declareExtern(name, &.{}, .void);
+    const stub = mod.getFunction(second).*;
+
+    mod.promoteStub(second);
+    _ = b.enterFunction(second);
+    giveBody(&b);
+    mod.restoreStub(second, stub);
+
+    try std.testing.expectEqual(first, b.beginFunction(name, &.{}, .void));
+    giveBody(&b);
+    try std.testing.expectEqual(second, b.beginFunction(name, &.{}, .void));
+    giveBody(&b);
+}
+
+test "a body entered inside another returns the outer cursor, and emission resumes in the outer block" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const params = [_]Function.Param{.{ .name = mod.types.internString("p"), .ty = .i64 }};
+    const outer = b.beginFunction(mod.types.internString("outer"), &params, .void);
+    const entry = b.appendBlock(.empty, &.{});
+    b.switchToBlock(entry);
+    const x = b.constInt(7, .i64);
+
+    const inner = mod.addFunction(Function.init(mod.types.internString("inner"), &.{}, .void));
+    const saved = b.enterFunction(inner);
+    try std.testing.expectEqual(outer, saved.func.?);
+    try std.testing.expectEqual(entry, saved.block.?);
+    try std.testing.expectEqual(@as(u32, 2), saved.counter);
+    b.switchToBlock(b.appendBlock(.empty, &.{}));
+    const y = b.constBool(true);
+    try std.testing.expectEqual(Ref.fromIndex(0), y);
+    b.retVoid();
+
+    b.restoreCursor(saved);
+    const z = b.constInt(8, .i64);
+    try std.testing.expectEqual(Ref.fromIndex(2), z);
+    try std.testing.expectEqual(TypeId.i64, b.getRefType(x));
+    try std.testing.expectEqual(@as(i64, 8), b.getRefOp(z).?.const_int);
+    b.retVoid();
+    b.finalize();
+    try std.testing.expectEqual(@as(usize, 3), mod.getFunction(outer).blocks.items[entry.index()].insts.items.len);
+    try std.testing.expectEqual(@as(usize, 2), mod.getFunction(inner).blocks.items[0].insts.items.len);
+}
