@@ -452,6 +452,10 @@ pub fn constEnumLiteral(self: *Lowering, el: *const ast.EnumLiteral, ty: TypeId,
             const name_id = self.module.types.internString(el.name);
             for (e.variants, 0..) |variant, i| {
                 if (variant.name != name_id) continue;
+                if (variant.payload != .void) {
+                    self.refuseBarePayloadVariant(el.name, variant.payload, span);
+                    return null;
+                }
                 if (e.values) |vals| {
                     if (i < vals.len) return .{ .int = vals[i] };
                 }
