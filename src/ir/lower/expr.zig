@@ -810,7 +810,7 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
     const struct_fields = self.getStructFields(ty);
 
     const field_defaults: []const ?*const Node = self.struct_defaults_by_tid.get(ty) orelse &.{};
-    const default_substitution = self.fieldDefaultSubstitution(ty);
+    const default_substitution = self.memberSubstitution(ty);
 
     if (self.module.types.get(ty) == .@"struct") {
         const selected = self.alloc.alloc(?Ref, struct_fields.len) catch unreachable;
@@ -2021,6 +2021,8 @@ pub fn lowerStructConstant(self: *Lowering, info: StructConstInfo, head: []const
     const next = Lowering.ConstValueFrame{ .value = info.value, .parent = self.struct_const_frame };
     self.struct_const_frame = &next;
     defer self.struct_const_frame = next.parent;
+    const pin = Lowering.SubstitutionPin.enter(self, self.memberSubstitution(info.owner));
+    defer pin.restore();
     var demand = self.enterDemand(if (info.ty) |ty| .{ .coerce = ty } else null);
     defer demand.restore();
     const value = self.lowerExpr(info.value);

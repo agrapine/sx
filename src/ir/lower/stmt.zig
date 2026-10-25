@@ -1098,8 +1098,8 @@ fn localTypeNode(self: *Lowering, written: *const Node) ?*const Node {
     return copy.value_ptr.*;
 }
 
-/// A struct's methods and constant values are copied with it, so each is
-/// lowered in the view of the instance declaring the copy.
+/// A struct's methods are copied with it, so each is lowered in the view of
+/// the instance declaring the copy.
 fn copyLocalType(self: *Lowering, written: *const Node) *const Node {
     const node = copyNode(self, written);
     if (node.data == .struct_decl) {
@@ -1107,12 +1107,6 @@ fn copyLocalType(self: *Lowering, written: *const Node) *const Node {
         const methods = self.alloc.alloc(*Node, sd.methods.len) catch @panic("out of memory");
         for (sd.methods, methods) |method, *copy| copy.* = copyNode(self, method);
         sd.methods = methods;
-        const constants = self.alloc.alloc(*Node, sd.constants.len) catch @panic("out of memory");
-        for (sd.constants, constants) |constant, *copy| {
-            copy.* = copyNode(self, constant);
-            if (copy.*.data == .const_decl) copy.*.data.const_decl.value = copyNode(self, constant.data.const_decl.value);
-        }
-        sd.constants = constants;
     }
     return node;
 }
@@ -1143,13 +1137,15 @@ fn declareLocalType(self: *Lowering, name: []const u8, decl: *const Node) lower.
     return saved;
 }
 
+/// The bindings are cloned: a comptime call's maps are freed before its
+/// struct's members are read.
 fn recordBodyLocalStruct(self: *Lowering, sd: *const ast.StructDecl) void {
-    self.body_local_structs.put(sd, {}) catch @panic("out of memory");
+    self.body_local_structs.put(sd, .{
+        .types = if (self.type_bindings) |b| b.cloneWithAllocator(self.alloc) catch @panic("out of memory") else null,
+        .values = if (self.comptime_value_bindings) |b| b.cloneWithAllocator(self.alloc) catch @panic("out of memory") else null,
+    }) catch @panic("out of memory");
     const view = self.captureLocalTypes();
     self.writer_types.put(sd, view) catch @panic("out of memory");
-    for (sd.constants) |c| {
-        if (c.data == .const_decl) self.writer_types.put(c.data.const_decl.value, view) catch @panic("out of memory");
-    }
     for (sd.methods) |method| {
         if (method.data == .fn_decl) recordBodyLocalFn(self, &method.data.fn_decl, view);
     }

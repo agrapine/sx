@@ -34,6 +34,8 @@ pub const ExprTyper = struct {
         const next = Lowering.ConstValueFrame{ .value = info.value, .parent = self.l.struct_const_type_frame };
         self.l.struct_const_type_frame = &next;
         defer self.l.struct_const_type_frame = next.parent;
+        const pin = Lowering.SubstitutionPin.enter(self.l, self.l.memberSubstitution(info.owner));
+        defer pin.restore();
         return self.l.inferExprType(info.value);
     }
 
