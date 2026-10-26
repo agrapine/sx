@@ -1074,7 +1074,7 @@ fn promotedUnionMemberRead(
         if (!self.payloadPromotes(mty)) continue;
         switch (self.mentionField(mty, field, span)) {
             .missing => {},
-            .private => return self.poison(.unresolved),
+            .private => |h| return self.poison(h.ty),
             .hit => |h| {
                 const reinterpreted = self.builder.emit(.{ .union_get = .{ .base = obj, .field_index = 0 } }, mty);
                 return self.builder.structGet(reinterpreted, h.index, h.ty);
@@ -1154,10 +1154,10 @@ fn receiverPointer(self: *Lowering, place: Ref, obj_ty: TypeId) Ref {
 }
 
 /// A `*T` receiver never binds to a constant: its storage is read-only or absent.
-fn diagConstantReceiver(self: *Lowering, name: []const u8, span: ast.Span) Ref {
+fn diagConstantReceiver(self: *Lowering, name: []const u8, obj_ty: TypeId, span: ast.Span) Ref {
     if (self.diagnostics) |d|
         d.addFmt(.err, span, "cannot take the address of constant '{s}' for a '*T' receiver — constants are immutable (use a '=' variable or a local copy for mutable data)", .{name});
-    return self.poison(.unresolved);
+    return self.poison(self.module.types.ptrTo(obj_ty));
 }
 
 /// If a method's first param expects a pointer (*T) but we're passing T by value,
@@ -1181,7 +1181,7 @@ pub fn fixupMethodReceiver(self: *Lowering, method_args: *std.ArrayList(Ref), fu
             }
             self.noteStorageWrite(obj_node);
             if (self.constantRoot(obj_node)) |root| {
-                method_args.items[0] = diagConstantReceiver(self, root, obj_node.span);
+                method_args.items[0] = diagConstantReceiver(self, root, obj_ty, obj_node.span);
                 return;
             }
             if (place) |p| {
@@ -1205,7 +1205,7 @@ pub fn fixupMethodReceiver(self: *Lowering, method_args: *std.ArrayList(Ref), fu
                         return;
                     }
                     if (binding.origin == .local_const) {
-                        method_args.items[0] = diagConstantReceiver(self, nm, obj_node.span);
+                        method_args.items[0] = diagConstantReceiver(self, nm, obj_ty, obj_node.span);
                         return;
                     }
                     // A non-alloca local (SSA value / by-value param) has no
@@ -2517,7 +2517,7 @@ pub fn lowerFieldAccessOnType(self: *Lowering, obj: Ref, obj_ty: TypeId, field: 
     // Resolve struct field index and type
     switch (self.mentionField(obj_ty, field, span)) {
         .hit => |h| return self.builder.structGet(obj, h.index, h.ty),
-        .private => return self.poison(.unresolved),
+        .private => |h| return self.poison(h.ty),
         .missing => {},
     }
 
@@ -4444,7 +4444,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         if (!binding.is_ref_capture and binding.alias_node == null) {
                             if (self.diagnostics) |d|
                                 d.addFmt(.err, node.span, "cannot take the address of constant '{s}' — a scalar '::' constant has no storage (use a '=' variable or a local copy for mutable data)", .{id_name});
-                            break :blk self.poison(.unresolved);
+                            break :blk self.poison(self.module.types.ptrTo(binding.ty));
                         }
                     }
                 }
@@ -4462,7 +4462,8 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         .resolved, .ambiguous, .none => {
                             if (self.diagnostics) |d|
                                 d.addFmt(.err, node.span, "cannot take the address of constant '{s}' — a scalar '::' constant has no storage (use a '=' variable or a local copy for mutable data)", .{id_name});
-                            break :blk self.poison(.unresolved);
+                            const const_ty = self.inferExprType(uop.operand);
+                            break :blk self.poison(if (const_ty == .unresolved) .unresolved else self.module.types.ptrTo(const_ty));
                         },
                         .own_opaque, .not_a_const => {},
                     }
@@ -4492,12 +4493,11 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             if (uop.op == .pre_decrement) {
                 if (self.recoveryBinding(uop.operand)) |value| break :blk value;
                 self.noteStorageWrite(uop.operand);
-                if (self.diagConstRootWrite(uop.operand)) break :blk self.poison(.unresolved);
-                if (self.diagContextRootWrite(uop.operand)) break :blk self.poison(.unresolved);
-                if (self.diagEnclosingRootWrite(uop.operand)) break :blk self.poison(.unresolved);
-                if (self.diagNonstoreRootWrite(uop.operand)) break :blk self.poison(.unresolved);
+                if (self.diagConstRootWrite(uop.operand) or self.diagContextRootWrite(uop.operand) or
+                    self.diagEnclosingRootWrite(uop.operand) or self.diagNonstoreRootWrite(uop.operand))
+                    break :blk self.poison(self.inferExprType(uop.operand));
                 const place = self.resolveMutablePlace(uop.operand) orelse
-                    break :blk self.diagDecrementTarget(node.span);
+                    break :blk self.diagDecrementTarget(self.inferExprType(uop.operand), node.span);
                 const ty = Lowering.placeType(place);
                 if (!self.isIntEx(ty)) break :blk self.diagDecrementNonInteger(ty, node.span);
                 break :blk self.lowerPlaceRmw(place, .sub_assign, self.builder.constInt(1, ty));
@@ -5175,13 +5175,18 @@ pub fn asmResultType(self: *Lowering, ae: *const ast.AsmExpr) TypeId {
     );
 }
 
+/// The value of a refused asm: a poison at the type its outputs give it.
+fn refusedAsm(self: *Lowering, ae: *const ast.AsmExpr) Ref {
+    return self.poison(self.asmResultType(ae));
+}
+
 /// Inline assembly lowering: validate the asm shape with specific named
 /// diagnostics, then emit the `inline_asm` op. Every rejection returns a
-/// placeholder Ref instead of the op, so `hasErrors()` aborts the build on
+/// poison instead of the op, so `hasErrors()` aborts the build on
 /// whichever diagnostic fired.
 pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref {
     defer self.endExposedProofs();
-    const diags = self.diagnostics orelse return self.poison(.unresolved);
+    const diags = self.diagnostics orelse return refusedAsm(self, ae);
 
     // (1) The template must be a compile-time-known string (a `"..."` literal or
     // a `@string` heredoc), not a runtime expression.
@@ -5191,7 +5196,7 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
     };
     if (!template_is_string) {
         diags.addFmt(.err, ae.template.span, "asm template must be a compile-time-known string", .{});
-        return self.poison(.unresolved);
+        return refusedAsm(self, ae);
     }
 
     // (2) Operand-name validation (design §II.5 auto-naming rule). For each
@@ -5206,14 +5211,14 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
         if (pinnedRegister(op.constraint)) |reg| {
             if (std.mem.eql(u8, name, reg)) {
                 diags.addFmt(.err, span, "redundant asm operand name `{s}` — it already names the pinned register; drop the `[{s}]`", .{ name, name });
-                return self.poison(.unresolved);
+                return refusedAsm(self, ae);
             }
         }
         for (ae.operands[0..i]) |prev| {
             const pname = prev.name orelse continue;
             if (std.mem.eql(u8, name, pname)) {
                 diags.addFmt(.err, span, "duplicate asm operand name `{s}`", .{name});
-                return self.poison(.unresolved);
+                return refusedAsm(self, ae);
             }
         }
     }
@@ -5226,7 +5231,7 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
     }
     if (n_outputs == 0 and !ae.is_volatile) {
         diags.addFmt(.err, span, "asm expression with no outputs must be marked `volatile`", .{});
-        return self.poison(.unresolved);
+        return refusedAsm(self, ae);
     }
 
     // (4) Every `%[name]` in the template must name an operand (effective name:
@@ -5245,7 +5250,7 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
             if (nxt != '[') continue;
             const close = std.mem.indexOfScalarPos(u8, tmpl, i + 2, ']') orelse {
                 diags.addFmt(.err, span, "unterminated `%[` in asm template", .{});
-                return self.poison(.unresolved);
+                return refusedAsm(self, ae);
             };
             var ref_name = tmpl[i + 2 .. close];
             if (std.mem.indexOfScalar(u8, ref_name, ':')) |colon| ref_name = ref_name[0..colon];
@@ -5259,7 +5264,7 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
             }
             if (!found) {
                 diags.addFmt(.err, span, "asm template references `%[{s}]` but no operand is named `{s}`", .{ ref_name, ref_name });
-                return self.poison(.unresolved);
+                return refusedAsm(self, ae);
             }
             i = close;
         }
@@ -5270,7 +5275,7 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
     for (ae.operands) |op| {
         if (op.role == .out_place or std.mem.indexOfScalar(u8, op.constraint, '*') == null) continue;
         diags.addFmt(.err, op.payload.span, "asm constraint \"{s}\" is indirect: its operand is a place output, `-> *place`", .{op.constraint});
-        return self.poison(.unresolved);
+        return refusedAsm(self, ae);
     }
 
     // ── Build the IR op. Result type from the out_value operands (0→void,

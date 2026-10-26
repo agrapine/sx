@@ -1864,10 +1864,10 @@ pub fn diagNonstoreRootWrite(self: *Lowering, target: *const Node) bool {
 
 /// `--x` on a target that names no slot: a literal, an accessor property, a
 /// runtime-index field view — everything `resolveMutablePlace` answers null for.
-pub fn diagDecrementTarget(self: *Lowering, span: ast.Span) Ref {
+pub fn diagDecrementTarget(self: *Lowering, ty: TypeId, span: ast.Span) Ref {
     if (self.diagnostics) |d|
         d.add(.err, "pre-decrement needs an addressable storage place", span);
-    return self.poison(.unresolved);
+    return self.poison(ty);
 }
 
 pub fn diagDecrementNonInteger(self: *Lowering, ty: TypeId, span: ast.Span) Ref {
