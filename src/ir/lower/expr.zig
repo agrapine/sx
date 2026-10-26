@@ -3405,6 +3405,9 @@ pub fn lowerSliceExpr(self: *Lowering, se: *const ast.SliceExpr) Ref {
                 .base_ty = self.module.types.manyPtrTo(elem_ty),
             } }, slice_ty);
         }
+        // A recovery value's subslice is a recovery value of the slice type.
+        if (self.isRecovery(obj))
+            return self.builder.emit(.{ .subslice = .{ .base = obj, .lo = lo, .hi = hi, .base_ty = obj_ty } }, slice_ty);
         // Non-addressable array rvalue (a call result, a struct/array literal,
         // a by-value binding …): there is no persistent backing to view, so a
         // slice would alias a temporary that dies at the end of this statement
