@@ -2042,7 +2042,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 .value, .place => |r| r,
             };
             // A recovery receiver with no type has no method to look up.
-            if (self.isRecovery(obj) and self.builder.getRefType(obj) == .unresolved) return obj;
+            if (self.isTypelessRecovery(obj)) return obj;
 
             // A guard-narrowed optional receiver dispatches through its
             // child implicitly — parity with field reads and the
@@ -4680,10 +4680,10 @@ pub fn reflectionTypeArgGuard(self: *Lowering, name: []const u8, c: *const ast.C
     } else {
         for (c.args) |a| {
             if (self.reflectionArgIsType(a)) continue;
-            if (self.recoveryBinding(a) != null) {
+            if (self.recoveryBinding(a)) |value| if (self.isTypelessRecovery(value)) {
                 ok = false;
                 continue;
-            }
+            };
             if (self.diagnostics) |d| {
                 if (a.data == .comptime_pack_ref) {
                     d.addFmt(.err, a.span, "'$' introduces a generic parameter only in its declaration; write '{s}' here", .{a.data.comptime_pack_ref.pack_name});

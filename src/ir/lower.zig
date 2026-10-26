@@ -3884,6 +3884,12 @@ pub const Lowering = struct {
         return op == .poison or op == .awaiting;
     }
 
+    /// Whether `ref` is a recovery or wait value with no type, so a check of
+    /// its type has nothing to test.
+    pub fn isTypelessRecovery(self: *Lowering, ref: Ref) bool {
+        return self.isRecovery(ref) and self.builder.getRefType(ref) == .unresolved;
+    }
+
     /// The op `Builder.append` makes of an instruction typed `.unresolved`:
     /// `awaiting` while the fold awaits, `poison` after a reported error, and
     /// none (append it as it is) otherwise.

@@ -1379,7 +1379,7 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             else
                 null;
             var data = if (narrowed_child) |child| self.lowerNarrowedContainer(it.expr, child) else self.lowerExpr(it.expr);
-            const recovered = self.isRecovery(data);
+            const typeless = self.isTypelessRecovery(data);
             var data_ty = narrowed_child orelse self.inferExprType(it.expr);
 
             // `*List` / `*[]T` etc. — deref to the collection value. Tracked
@@ -1406,7 +1406,7 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
 
             const elem_ty = self.getElementType(data_ty);
             if (elem_ty == .unresolved) {
-                if (self.diagnostics) |d| if (!recovered) {
+                if (self.diagnostics) |d| if (!typeless) {
                     if (data_ty == .unresolved) {
                         d.addFmt(.err, it.expr.span, "cannot iterate this expression", .{});
                     } else {

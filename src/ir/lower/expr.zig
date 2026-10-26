@@ -3680,7 +3680,7 @@ pub fn lowerDerefExpr(self: *Lowering, de: *const ast.DerefExpr) Ref {
             return self.builder.emit(.{ .deref = .{ .operand = ptr } }, info.pointer.pointee);
         }
     }
-    if (self.isRecovery(ptr)) return self.recoveryAt(ptr, .unresolved);
+    if (self.isTypelessRecovery(ptr)) return ptr;
     // Operand isn't a pointer — `.*` is invalid. Diagnose here instead of
     // emitting a `.deref` with an `.unresolved` result type, which would
     // otherwise slip through to emit_llvm's "unresolved type reached LLVM
@@ -3748,7 +3748,7 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
 
     const lhs = self.lowerExpr(nc.lhs);
     const lhs_ty = self.inferExprType(nc.lhs);
-    if (self.isRecovery(lhs)) {
+    if (self.isTypelessRecovery(lhs)) {
         const payload_ty = if (!lhs_ty.isBuiltin() and self.module.types.get(lhs_ty) == .optional) self.module.types.get(lhs_ty).optional.child else .unresolved;
         const saved_target = self.target_type;
         self.target_type = payload_ty;
@@ -3808,7 +3808,7 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
         return self.builder.blockParam(merge_bb, 0, inner_ty);
     }
     const rhs_ty = self.builder.getRefType(rhs);
-    if (self.isRecovery(rhs)) {
+    if (self.isTypelessRecovery(rhs)) {
         rhs = self.recoveryAt(rhs, inner_ty);
     } else if (rhs_ty != inner_ty and self.conversionAvailable(rhs_ty, inner_ty, .implicit)) {
         rhs = self.coerceToType(rhs, rhs_ty, inner_ty);
@@ -4491,17 +4491,25 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             // operand is lowered: lowering it as a value would evaluate the
             // place's subexpressions a second time (`--xs[idx()]`).
             if (uop.op == .pre_decrement) {
-                if (self.recoveryBinding(uop.operand)) |value| break :blk value;
+                if (self.recoveryBinding(uop.operand)) |value| {
+                    const ty = self.builder.getRefType(value);
+                    if (ty != .unresolved and !self.isIntEx(ty)) break :blk self.diagDecrementNonInteger(ty, node.span);
+                    break :blk value;
+                }
                 self.noteStorageWrite(uop.operand);
                 if (self.diagConstRootWrite(uop.operand) or self.diagContextRootWrite(uop.operand) or
                     self.diagEnclosingRootWrite(uop.operand) or self.diagNonstoreRootWrite(uop.operand))
                     break :blk self.poison(self.inferExprType(uop.operand));
                 // Through a binding of a recovery value, the target's index
-                // and member path lowers, and only a missing place under a
-                // typed root reports.
+                // and member path lowers, and only a typed root's place is
+                // checked.
                 if (self.recoveryRoot(uop.operand)) |root| {
-                    if (self.resolveMutablePlace(uop.operand) == null and root.ty != .unresolved)
-                        break :blk self.diagDecrementTarget(self.inferExprType(uop.operand), node.span);
+                    const place = self.resolveMutablePlace(uop.operand);
+                    if (root.ty != .unresolved) {
+                        const p = place orelse break :blk self.diagDecrementTarget(self.inferExprType(uop.operand), node.span);
+                        const ty = Lowering.placeType(p);
+                        if (!self.isIntEx(ty)) break :blk self.diagDecrementNonInteger(ty, node.span);
+                    }
                     break :blk self.poison(self.inferExprType(uop.operand));
                 }
                 const place = self.resolveMutablePlace(uop.operand) orelse
@@ -4515,7 +4523,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 .negate, .bit_not => self.lowerReachedOperand(node, uop.operand),
                 else => self.lowerExpr(uop.operand),
             };
-            if (uop.op == .not and self.isRecovery(operand)) break :blk self.recoveryAt(operand, .bool);
+            if (uop.op == .not and self.isTypelessRecovery(operand)) break :blk self.recoveryAt(operand, .bool);
             break :blk switch (uop.op) {
                 .negate => blk2: {
                     const value = self.unwrapOptionalOperand(operand, self.builder.getRefType(operand), uop.operand.span) orelse operand;
