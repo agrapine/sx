@@ -5552,21 +5552,24 @@ pub fn expandCallDefaults(
             supplied += 1;
         }
     }
-    if (supplied >= fd.params.len) return null;
-    var end: usize = supplied;
-    while (end < fd.params.len) : (end += 1) {
-        if (fd.params[end].default_expr == null) break;
+    // A call that infers its type arguments writes none for a type
+    // parameter's declaration: its arguments bind the other parameters.
+    const resolver = self.genericResolver();
+    const skips_type_slots = fd.type_params.len > 0 and !resolver.typesPassedExplicitly(fd, c.args);
+    var defaults = std.ArrayList(*ast.Node).empty;
+    defer defaults.deinit(self.alloc);
+    var bound: usize = 0;
+    for (fd.params) |*p| {
+        if (skips_type_slots and resolver.declaresTypeSlot(fd, p)) continue;
+        if (bound < supplied) {
+            bound += 1;
+            continue;
+        }
+        const def = p.default_expr orelse break;
+        defaults.append(self.alloc, defaultArgAtCall(self, fd, def, c.callee, null) orelse return null) catch return null;
     }
-    if (end == supplied) return null;
-
-    const fill = end - supplied;
-    var new_args = self.alloc.alloc(*ast.Node, c.args.len + fill) catch return null;
-    for (c.args, 0..) |arg, i| new_args[i] = arg;
-    var i: usize = 0;
-    while (i < fill) : (i += 1) {
-        const def = fd.params[supplied + i].default_expr.?;
-        new_args[c.args.len + i] = defaultArgAtCall(self, fd, def, c.callee, null) orelse return null;
-    }
+    if (defaults.items.len == 0) return null;
+    const new_args = std.mem.concat(self.alloc, *ast.Node, &.{ c.args, defaults.items }) catch return null;
     const new_call = self.alloc.create(ast.Call) catch return null;
     new_call.* = .{ .callee = c.callee, .args = new_args };
     bindSplicedDefaults(self, fd, new_args);
