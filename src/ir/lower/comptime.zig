@@ -10,6 +10,7 @@ const comptime_vm = @import("../comptime_vm.zig");
 const program_index_mod = @import("../program_index.zig");
 const type_bridge = @import("../type_bridge.zig");
 const resolver_mod = @import("../resolver.zig");
+const generics_mod = @import("../generics.zig");
 const ModuleConstInfo = program_index_mod.ModuleConstInfo;
 
 const TypeId = types.TypeId;
@@ -1530,8 +1531,11 @@ pub fn substituteComptimeNodes(self: *Lowering, node: *const Node, cpn: std.Stri
 /// A module-level function's body is isolated from the caller as a selected
 /// method's is; one declared inside a body shares that body's names.
 pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
-    const body_bindings: BodyBindings = if (self.body_local_fns.contains(fd)) .ambient else .none;
-    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, 0, body_bindings == .none, false, body_bindings, call_node.callee.span);
+    if (self.body_local_fns.contains(fd))
+        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, 0, false, false, .ambient, call_node.callee.span);
+    var own = self.genericResolver().buildTypeBindings(fd, call_node.args);
+    defer own.deinit();
+    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, 0, true, false, .{ .own = own }, call_node.callee.span);
 }
 
 /// Core of `lowerComptimeCall`, parameterized over the EFFECTIVE call-site arg
@@ -1578,12 +1582,14 @@ pub fn lowerComptimeCallArgsSkip(self: *Lowering, fd: *const ast.FnDecl, call_ar
 }
 
 /// The type substitution an inlined comptime body lowers under.
-const BodyBindings = enum {
+const BodyBindings = union(enum) {
     /// The one in effect at the call: the callee's own bindings the method
     /// entry installs, or the enclosing body's for a function declared inside it.
     ambient,
-    /// A module-level free comptime function binds no type parameter of its own.
-    none,
+    /// A module-level free comptime function's own binders, inferred from the
+    /// call's arguments. They type its formals and its body; its arguments
+    /// lower under the caller's.
+    own: std.StringHashMap(TypeId),
 };
 
 /// The caller's side of an isolated inline call: a scope over the caller's,
@@ -1853,9 +1859,17 @@ fn stageRuntimeArg(
     param_idx: usize,
     arg_node: *const Node,
     is_receiver: bool,
+    body_bindings: BodyBindings,
     runtime_args: *std.ArrayList(StagedRuntimeArg),
 ) void {
-    const demand = lower_bound.paramDemand(self, fd, param_idx);
+    const demand = switch (body_bindings) {
+        .ambient => lower_bound.paramDemand(self, fd, param_idx),
+        .own => |own| demand: {
+            var callee = generics_mod.installTypeBindings(self, own);
+            defer callee.exit();
+            break :demand lower_bound.paramDemand(self, fd, param_idx);
+        },
+    };
     const arg_val = lowerComptimeRuntimeArg(self, arg_node, demand, is_receiver);
     // A callable-binder parameter's local IS the value handed to it.
     const pty = demand.coerceType() orelse self.builder.getRefType(arg_val);
@@ -1965,12 +1979,12 @@ fn lowerComptimeCallArgsMode(
         } else if (order != null) {
             ordered_params[pos] = param_idx;
         } else {
-            stageRuntimeArg(self, fd, param_idx, arg_node, first_arg_is_receiver and param_idx == skip_params, &runtime_args);
+            stageRuntimeArg(self, fd, param_idx, arg_node, first_arg_is_receiver and param_idx == skip_params, body_bindings, &runtime_args);
         }
     }
     if (order) |o| for (o) |pos| {
         const param_idx = ordered_params[pos] orelse continue;
-        stageRuntimeArg(self, fd, param_idx, call_args[pos], first_arg_is_receiver and param_idx == skip_params, &runtime_args);
+        stageRuntimeArg(self, fd, param_idx, call_args[pos], first_arg_is_receiver and param_idx == skip_params, body_bindings, &runtime_args);
     };
 
     // Runtime expressions above all saw caller bindings and no callee
@@ -2041,7 +2055,7 @@ fn lowerComptimeCallArgsMode(
         self.range_cursor = null;
         self.inline_arg_frame = &caller;
         // The pack types travel with the type substitution they belong to.
-        if (body_bindings == .none) {
+        if (body_bindings == .own) {
             self.pack_arg_types = null;
             self.pack_bindings = null;
         }
@@ -2101,9 +2115,11 @@ fn lowerComptimeCallArgsMode(
     const saved_source = self.lexicalContext();
     defer self.restoreLexicalContext(saved_source);
     self.setFunctionContext(fd);
-    const saved_type_bindings = self.type_bindings;
-    defer self.type_bindings = saved_type_bindings;
-    if (body_bindings == .none) self.type_bindings = null;
+    var own_bindings: ?generics_mod.TypeBindingScope = switch (body_bindings) {
+        .ambient => null,
+        .own => |own| generics_mod.installTypeBindings(self, own),
+    };
+    defer if (own_bindings) |*b| b.exit();
 
     // An inlined comptime body is still a function boundary for cleanup. Its
     // explicit `return` may emit defers declared inside the body, but must not
