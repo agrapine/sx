@@ -3437,12 +3437,15 @@ pub fn diagPayloadVariantWrite(self: *Lowering, obj_ty: TypeId, field: []const u
 /// binding with no storage of its own; a poison stands in for the
 /// address. Null when the chain may be addressed. A chain that itself types
 /// `.unresolved` already carries the diagnostic for why; naming its root
-/// would bury that one.
+/// would bury that one. A binding of a recovery value is no such root: the
+/// chain lowers, so its index and member are checked, and its address is a
+/// recovery value.
 pub fn nonstoreAddress(self: *Lowering, node: *const Node) ?Ref {
     if ((node.data == .field_access or node.data == .index_expr or self.fieldCall(node) != null) and
         self.inferExprType(node) != .unresolved)
     {
         if (nonstoreRootOf(self, node)) |root| {
+            if (self.isRecovery(root.binding.ref)) return null;
             diagNonstoreBindingAssign(self, node.span, root.name, root.binding, .address);
             return self.poison(.unresolved);
         }
