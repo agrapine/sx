@@ -2375,10 +2375,8 @@ pub fn ensureGenericInstanceMethodLowered(self: *Lowering, m: GenericStructMetho
 /// does — a plain `call` to a monomorphized FuncId would leave `$o` unresolved.
 ///
 /// Composition: install the struct's type bindings (so `T` / `*Box(T)` resolve
-/// in the body), pre-bind the receiver `self` in scope exactly as normal
-/// param-lowering does (alloca of the pointer param type, holding the receiver's
-/// address), then route the remaining (comptime) params through
-/// `lowerComptimeCallArgsSkip` with `skip_params = 1`. That reuses
+/// in the body), then inline the body through `lowerComptimeMethodCallArgs`
+/// with the receiver as the first argument, binding `self`. That reuses
 /// `bindComptimeValueParams` — so `comptimeIntNamed` / `comptimeValueRefNamed`
 /// resolve `$o` inside the body, identically to the free-function path.
 pub fn lowerComptimeGenericInstanceMethod(

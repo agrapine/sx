@@ -1532,13 +1532,12 @@ pub fn substituteComptimeNodes(self: *Lowering, node: *const Node, cpn: std.Stri
 /// Lower a call to a function with comptime params by inlining its body.
 /// Comptime params are substituted, `@insert` expressions are evaluated.
 /// `order` is the written order of a named call's argument positions.
-/// Its body is isolated from the caller as a selected method's is.
 pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
     if (self.body_local_fns.contains(fd))
-        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, 0, .{ .declaring = declaringScope(self, fd) }, false, .ambient, call_node.callee.span);
+        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = declaringScope(self, fd) }, false, .ambient, call_node.callee.span);
     var own = self.genericResolver().buildTypeBindings(fd, call_node.args);
     defer own.deinit();
-    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, 0, .module, false, .{ .own = own }, call_node.callee.span);
+    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, false, .{ .own = own }, call_node.callee.span);
 }
 
 /// The scope on the current chain that declares the body-local function `fd`.
@@ -1549,17 +1548,6 @@ fn declaringScope(self: *Lowering, fd: *const ast.FnDecl) ?*Scope {
         if (self.program_index.lookup(.function, mangled) == fd) return scope;
     }
     return null;
-}
-
-/// Core of `lowerComptimeCall`, parameterized over the EFFECTIVE call-site arg
-/// nodes. A free call passes `call_node.args`; a generic-struct method passes
-/// the receiver node prepended ahead of `call_node.args`, so `fd.params[0]`
-/// (`self`) binds from the receiver and the method's `$o` / comptime params bind
-/// from the rest. The caller is responsible for installing any type bindings
-/// (e.g. `type_bindings` for a generic struct's `T`) before invoking this — the
-/// body lowers with whatever bindings are active.
-pub fn lowerComptimeCallArgs(self: *Lowering, fd: *const ast.FnDecl, call_args: []const *Node) Ref {
-    return lowerComptimeCallArgsMode(self, fd, call_args, null, 0, .caller, false, .ambient, fd.body.span);
 }
 
 /// Inline a selected comptime METHOD with a hygienic call frame. `call_args`
@@ -1580,24 +1568,11 @@ pub fn lowerComptimeMethodCallArgs(
     first_arg_is_receiver: bool,
     call_span: ast.Span,
 ) Ref {
-    return lowerComptimeCallArgsMode(self, fd, call_args, order, 0, .module, first_arg_is_receiver, .ambient, call_span);
-}
-
-/// Generalization of `lowerComptimeCallArgs` that skips the FIRST `skip_params`
-/// formal params — they are PRE-BOUND in the current scope by the caller before
-/// invoking (the generic-struct-method path binds `self` via the normal
-/// receiver-fixup so a `self: *Box(T)` pointer param is correct, then routes the
-/// method's `$o`/comptime params through here). `call_args` corresponds to
-/// `fd.params[skip_params..]`. With `skip_params == 0` this is
-/// `lowerComptimeCallArgs`.
-pub fn lowerComptimeCallArgsSkip(self: *Lowering, fd: *const ast.FnDecl, call_args: []const *Node, skip_params: usize) Ref {
-    return lowerComptimeCallArgsMode(self, fd, call_args, null, skip_params, .caller, false, .ambient, fd.body.span);
+    return lowerComptimeCallArgsMode(self, fd, call_args, order, .module, first_arg_is_receiver, .ambient, call_span);
 }
 
 /// The names an inlined comptime body sees besides its own.
 const CalleeScope = union(enum) {
-    /// The caller's: the body shares its scope.
-    caller,
     /// None of the caller's: a module-level function or a method.
     module,
     /// A body-local function's declaring scope, across a nested function's
@@ -1710,11 +1685,10 @@ fn checkComptimeCallArity(
     self: *Lowering,
     fd: *const ast.FnDecl,
     supplied: usize,
-    skip_params: usize,
     first_arg_is_receiver: bool,
     span: ast.Span,
 ) bool {
-    const params = fd.params[skip_params..];
+    const params = fd.params;
     const type_args_explicit = supplied == params.len;
     var min: usize = 0;
     var max: ?usize = 0;
@@ -1905,13 +1879,12 @@ fn lowerComptimeCallArgsMode(
     fd: *const ast.FnDecl,
     call_args: []const *Node,
     order: ?[]const usize,
-    skip_params: usize,
     callee: CalleeScope,
     first_arg_is_receiver: bool,
     body_bindings: BodyBindings,
     call_span: ast.Span,
 ) Ref {
-    if (checkComptimeCallArity(self, fd, call_args.len, skip_params, first_arg_is_receiver, call_span))
+    if (checkComptimeCallArity(self, fd, call_args.len, first_arg_is_receiver, call_span))
         return Ref.none;
 
     const caller_scope = self.scope;
@@ -1919,7 +1892,6 @@ fn lowerComptimeCallArgsMode(
     defer at_entry.install(self);
     var staging_scope = Scope.init(self.alloc, caller_scope, &self.next_binding_id);
     defer staging_scope.deinit();
-    const isolate_callee = callee != .caller;
     var callee_scope = Scope.init(self.alloc, if (callee == .declaring) callee.declaring else null, &self.next_binding_id);
     if (callee == .declaring) callee_scope.boundary = .nested_fn;
     defer callee_scope.deinit();
@@ -1929,7 +1901,7 @@ fn lowerComptimeCallArgsMode(
     defer pack_arg_scope.deinit();
     var caller = at_entry;
     caller.scope = &pack_arg_scope;
-    if (isolate_callee) self.scope = &staging_scope;
+    self.scope = &staging_scope;
 
     // Build comptime param substitution map: param_name → call_site AST node
     var cpn = std.StringHashMap(*const Node).init(self.alloc);
@@ -1950,8 +1922,8 @@ fn lowerComptimeCallArgsMode(
     // A generic `$T: Type` declaration consumes a source argument only in the
     // explicit form. In the inferred form it has no argument slot, matching
     // GenericResolver.buildTypeBindings.
-    const type_args_explicit = call_args.len == fd.params.len - skip_params;
-    for (fd.params[skip_params..], skip_params..) |param, param_idx| {
+    const type_args_explicit = call_args.len == fd.params.len;
+    for (fd.params, 0..) |param, param_idx| {
         if (isComptimeTypeBindingParam(self, fd, &param)) {
             if (type_args_explicit and call_arg_idx < call_args.len) call_arg_idx += 1;
             continue;
@@ -1962,16 +1934,13 @@ fn lowerComptimeCallArgsMode(
             // Runtime slice-variadics are not pack functions, so a comptime
             // method can still reach this helper when another `$` param is
             // present. lowerVariadicArgs binds into the staging scope; carry
-            // its value into the parentless callee scope like every other
-            // runtime formal.
-            if (isolate_callee) {
-                if (staging_scope.map.get(param.name)) |binding| {
-                    const value = if (binding.is_alloca)
-                        self.builder.load(binding.ref, binding.ty)
-                    else
-                        binding.ref;
-                    runtime_args.append(self.alloc, .{ .name = param.name, .ty = binding.ty, .value = value }) catch unreachable;
-                }
+            // its value into the callee scope like every other runtime formal.
+            if (staging_scope.map.get(param.name)) |binding| {
+                const value = if (binding.is_alloca)
+                    self.builder.load(binding.ref, binding.ty)
+                else
+                    binding.ref;
+                runtime_args.append(self.alloc, .{ .name = param.name, .ty = binding.ty, .value = value }) catch unreachable;
             }
             // Only heterogeneous pack form `..$args` (is_comptime AND
             // is_variadic) registers for typed indexing. Plain
@@ -2005,17 +1974,17 @@ fn lowerComptimeCallArgsMode(
         } else if (order != null) {
             ordered_params[pos] = param_idx;
         } else {
-            stageRuntimeArg(self, fd, param_idx, arg_node, first_arg_is_receiver and param_idx == skip_params, body_bindings, &runtime_args);
+            stageRuntimeArg(self, fd, param_idx, arg_node, first_arg_is_receiver and param_idx == 0, body_bindings, &runtime_args);
         }
     }
     if (order) |o| for (o) |pos| {
         const param_idx = ordered_params[pos] orelse continue;
-        stageRuntimeArg(self, fd, param_idx, call_args[pos], first_arg_is_receiver and param_idx == skip_params, body_bindings, &runtime_args);
+        stageRuntimeArg(self, fd, param_idx, call_args[pos], first_arg_is_receiver and param_idx == 0, body_bindings, &runtime_args);
     };
 
     // Runtime expressions above all saw caller bindings and no callee
     // formals. Now install the staged values in the hygienic body scope.
-    if (isolate_callee) self.scope = &callee_scope;
+    self.scope = &callee_scope;
     for (runtime_args.items) |arg| {
         const slot = self.builder.alloca(arg.ty);
         self.builder.store(slot, arg.value);
@@ -2050,41 +2019,35 @@ fn lowerComptimeCallArgsMode(
     // default) per the value-param rules.
     const saved_value_bindings = self.comptime_value_bindings;
     const saved_value_ref_bindings = self.comptime_value_ref_bindings;
-    var value_bindings: ?std.StringHashMap(i64) = null;
-    var value_ref_bindings: ?std.StringHashMap(Ref) = null;
-    // An isolated body's comptime values are its own: none of the caller's
-    // seed its maps.
-    if (isolate_callee) {
-        value_bindings = std.StringHashMap(i64).init(self.alloc);
-        value_ref_bindings = std.StringHashMap(Ref).init(self.alloc);
-    }
+    // The body's comptime values are its own: none of the caller's seed its
+    // maps.
+    var value_bindings: ?std.StringHashMap(i64) = std.StringHashMap(i64).init(self.alloc);
+    var value_ref_bindings: ?std.StringHashMap(Ref) = std.StringHashMap(Ref).init(self.alloc);
     // Payload enum payload expressions belong to the caller. Materialize them
     // in the staging scope (whose parent is the caller), then transfer only the
-    // resulting comptime formal bindings into the parentless callee scope.
-    // This keeps the body hygienic without making `.circle(caller_local)` lose
-    // its authored scope.
+    // resulting comptime formal bindings into the callee scope. This keeps the
+    // body hygienic without making `.circle(caller_local)` lose its authored
+    // scope.
     const body_scope = self.scope;
-    if (isolate_callee) self.scope = &staging_scope;
+    self.scope = &staging_scope;
     self.bindComptimeValueParams(fd, cpn, &value_bindings, &value_ref_bindings);
-    if (isolate_callee) {
-        self.scope = body_scope;
-        for (fd.params) |param| {
-            if (!param.is_comptime or param.is_variadic) continue;
-            if (staging_scope.map.get(param.name)) |binding|
-                callee_scope.put(param.name, binding);
-        }
-        self.comptime_value_bindings = value_bindings;
-        self.comptime_value_ref_bindings = value_ref_bindings;
-        self.pack_arg_nodes = null;
-        self.pack_param_count = null;
-        self.pack_constraint = null;
-        self.range_cursor = null;
-        self.inline_arg_frame = &caller;
-        // The pack types travel with the type substitution they belong to.
-        if (body_bindings == .own) {
-            self.pack_arg_types = null;
-            self.pack_bindings = null;
-        }
+    self.scope = body_scope;
+    for (fd.params) |param| {
+        if (!param.is_comptime or param.is_variadic) continue;
+        if (staging_scope.map.get(param.name)) |binding|
+            callee_scope.put(param.name, binding);
+    }
+    self.comptime_value_bindings = value_bindings;
+    self.comptime_value_ref_bindings = value_ref_bindings;
+    self.pack_arg_nodes = null;
+    self.pack_param_count = null;
+    self.pack_constraint = null;
+    self.range_cursor = null;
+    self.inline_arg_frame = &caller;
+    // The pack types travel with the type substitution they belong to.
+    if (body_bindings == .own) {
+        self.pack_arg_types = null;
+        self.pack_bindings = null;
     }
     defer {
         if (value_bindings) |*vb| vb.deinit();
@@ -2121,8 +2084,6 @@ fn lowerComptimeCallArgsMode(
         pan_map.put(pn, pack_arg_slice) catch {};
         self.pack_arg_nodes = pan_map;
         pan_installed = true;
-        // A body sharing the caller's scope lowers its pack arguments in place.
-        if (!isolate_callee) self.inline_arg_frame = null;
     }
     defer {
         if (pan_installed) pan_map.deinit();
