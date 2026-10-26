@@ -282,9 +282,13 @@ fn internErrorSetSlot(self: *Lowering, esd: *const ast.ErrorSetDecl) void {
 /// Give a GENUINE same-name ERROR-SET shadow author its slot before any
 /// signature resolves, so a forward reference from `f :: (e: E)` binds the
 /// querying module's own author instead of whichever same-name type interned
-/// first.
+/// first. A set reserving under a name a `meta.define` filled is refused; a
+/// body-local set never reserves, so it stays a type of its own.
 pub fn reserveShadowErrorSetSlot(self: *Lowering, esd: *const ast.ErrorSetDecl) void {
     if (esd.tag_names.len == 0) return; // the empty-set diagnostic is registration's
+    const table = &self.module.types;
+    if (!table.type_decl_tids.contains(@ptrCast(esd)))
+        _ = refusesMetaDefinedName(self, .{ .error_set_decl = esd }, table.internString(esd.name));
     internErrorSetSlot(self, esd);
 }
 
