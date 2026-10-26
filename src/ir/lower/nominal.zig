@@ -295,12 +295,12 @@ pub fn reserveShadowErrorSetSlot(self: *Lowering, esd: *const ast.ErrorSetDecl) 
 /// The forward-reference stub a signature naming this set before it registered
 /// left under the spelling: that slot BECOMES the set, so both spellings
 /// address one TypeId. A slot another declaration already claims — a same-name
-/// struct shadow's reservation — is that declaration's, so the set interns its
-/// own instead.
+/// struct shadow's reservation — is that declaration's, and an empty struct a
+/// `meta.define` filled is defined, so the set interns its own instead.
 fn adoptableForwardStub(table: *types.TypeTable, info: types.TypeInfo) ?TypeId {
     const cand = table.findByName(info.@"error".name) orelse return null;
     if (!adoptsForwardStructStub(table.get(cand), info)) return null;
-    if (table.isDeclSlot(cand)) return null;
+    if (table.isDeclSlot(cand) or table.meta_defined.contains(cand)) return null;
     table.replaceKeyedInfo(cand, info);
     return cand;
 }
