@@ -1448,16 +1448,16 @@ fn lowerTryBoundary(self: *Lowering, block: *const Node, span: ast.Span) Ref {
     return self.builder.blockParam(done_bb, 0, ret_ty);
 }
 
-/// The failable an attempt consumes, evaluated. A `try { … }` boundary is
-/// lowered here rather than typed first: its success type is the block's tail,
-/// which only the block's own lowering settles. A non-failable operand has
-/// no lowered ref; the caller diagnoses its type.
 /// An attempt's operand: its type and lowered value, or the recovery or wait
 /// value it lowered to, which the attempt yields without a check.
 const Attempt = struct { ty: TypeId, ref: ?Ref, recovery: ?Ref = null };
 
-/// An operand inferred `.unresolved` is lowered before it is checked, so a
-/// recovery value its own site reported passes through.
+/// The failable an attempt consumes, evaluated. A `try { … }` boundary is
+/// lowered here rather than typed first: its success type is the block's tail,
+/// which only the block's own lowering settles. A non-failable operand has
+/// no lowered ref; the caller diagnoses its type. An operand inferred
+/// `.unresolved` is lowered before it is checked, so a recovery value its own
+/// site reported passes through.
 fn lowerAttempt(self: *Lowering, a: Attempted, span: ast.Span, marked: bool) Attempt {
     if (a.boundary) {
         const ref = lowerTryBoundary(self, a.node, span);
