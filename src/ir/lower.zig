@@ -603,6 +603,8 @@ pub const Lowering = struct {
     /// The env struct a `|…|_{ … }` literal IS, mapped to the function it calls.
     /// A type answers here exactly when it is some literal's own unique type.
     unique_lambdas: std.AutoHashMap(TypeId, lower_closure.UniqueLambda),
+    /// Lambdas whose body ended while the current fold attempt awaited.
+    awaited_lambdas: std.ArrayList(FuncId) = .empty,
     /// The `impl (sig) for T` a nominal carries, by conformer TypeId. A nominal
     /// holds at most one, so the map is the coherence check as well as the
     /// dispatch table.
@@ -3831,6 +3833,33 @@ pub const Lowering = struct {
         self.module.discardToStub(fid);
         _ = cache.remove(key);
         _ = self.instance_names.remove(self.module.types.getString(self.module.getFunction(fid).name));
+    }
+
+    /// A fold attempt that ends awaiting drops the memo entries and formation
+    /// instances of the lambdas whose body ended while it awaited, so its next
+    /// attempt lowers them again.
+    pub fn dropAwaitedLambdas(self: *Lowering) void {
+        defer self.awaited_lambdas.clearRetainingCapacity();
+        if (!self.expansion.awaiting() or self.awaited_lambdas.items.len == 0) return;
+        const awaited = self.awaited_lambdas.items;
+        var stale = std.ArrayList(TypeId).empty;
+        defer stale.deinit(self.alloc);
+        var it = self.unique_lambdas.iterator();
+        while (it.next()) |entry| switch (entry.value_ptr.func) {
+            .lowered => |fid| if (std.mem.indexOfScalar(FuncId, awaited, fid) != null) {
+                stale.append(self.alloc, entry.key_ptr.*) catch @panic("out of memory");
+            },
+            .formation => |formation| {
+                var kept: usize = 0;
+                for (formation.instances.items) |instance| {
+                    if (std.mem.indexOfScalar(FuncId, awaited, instance.func.lowered) != null) continue;
+                    formation.instances.items[kept] = instance;
+                    kept += 1;
+                }
+                formation.instances.shrinkRetainingCapacity(kept);
+            },
+        };
+        for (stale.items) |ty| _ = self.unique_lambdas.remove(ty);
     }
 
     pub fn dropSpeculativeDiagnostics(self: *Lowering) void {

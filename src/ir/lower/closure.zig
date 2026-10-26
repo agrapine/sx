@@ -501,6 +501,7 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
     self.in_lambda_body = saved_in_lambda;
     self.ensureTerminator(ret_ty);
     self.builder.finalize();
+    if (self.expansion.awaiting()) self.awaited_lambdas.append(self.alloc, func_id) catch @panic("out of memory");
 
     // Restore builder state
     self.scope = saved_scope;
@@ -874,7 +875,13 @@ pub fn callTrampolineOf(self: *Lowering, ty: TypeId) ?FuncId {
         .lowered => |fid| fid,
         .formation => null,
     };
-    if (self.persist_trampolines.get(ty)) |fid| return fid;
+    if (self.persist_trampolines.get(ty)) |fid| {
+        // A hit outside a wait lowers again the `call` a fold returned to its stub.
+        if (!self.expansion.awaiting()) {
+            if (self.callable_nominals.get(ty)) |cn| _ = ensureNominalCall(self, cn);
+        }
+        return fid;
+    }
     const fid = blk: {
         if (self.callable_nominals.get(ty)) |cn| break :blk nominalTrampoline(self, cn) orelse return null;
         if (ty.isBuiltin()) return null;
@@ -942,14 +949,20 @@ fn fnPtrTrampoline(self: *Lowering, ty: TypeId, info: types.TypeInfo.FunctionInf
     return t.id;
 }
 
-/// `@callPtr` for an `impl (sig) for T`: the env IS the receiver, so the
-/// trampoline hands it to `call` as `self`.
-fn nominalTrampoline(self: *Lowering, cn: lower_protocol.CallableNominal) ?FuncId {
+/// The `call` of a callable nominal, lowered.
+fn ensureNominalCall(self: *Lowering, cn: lower_protocol.CallableNominal) ?FuncId {
     const target = self.declFuncId(cn.fd) orelse return null;
     if (!self.lowered_fids.contains(target)) {
         self.lowered_fids.put(target, {}) catch @panic("out of memory");
         self.lowerFunctionBodyInto(cn.fd, target, cn.qualified);
     }
+    return target;
+}
+
+/// `@callPtr` for an `impl (sig) for T`: the env IS the receiver, so the
+/// trampoline hands it to `call` as `self`.
+fn nominalTrampoline(self: *Lowering, cn: lower_protocol.CallableNominal) ?FuncId {
+    const target = ensureNominalCall(self, cn) orelse return null;
     const ret_ty = self.module.functions.items[@intFromEnum(target)].ret;
     const target_wants_ctx = self.module.functions.items[@intFromEnum(target)].has_implicit_ctx;
     const saved = self.builder.cursor;

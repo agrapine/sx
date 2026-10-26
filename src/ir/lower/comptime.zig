@@ -965,9 +965,12 @@ pub fn evalComptimeInt(self: *Lowering, node: *const Node) ?i64 {
 /// Lower a `@run expr` that appears as a top-level constant binding:
 ///   NAME :: @run expr;
 /// Creates a comptime function wrapping the expression (for later
-/// interpretation), plus a global constant to hold the result.
+/// interpretation), plus a global constant to hold the result. While a fold
+/// awaits, no constant is made: its wrapper could call bodies the fold returns
+/// to their stubs, and the fold's next attempt reads the constant again.
 pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.zig").DeclId, name: []const u8, expr: *const Node, type_ann: ?*const Node) void {
     if (self.program_index.get(.global, declaration) != null) return;
+    if (self.expansion.awaiting()) return;
     // A cyclic reference reaches the constant while its initializer lowers and
     // reads no global.
     const lowering = self.lowering_comptime_globals.getOrPut(declaration) catch @panic("out of memory");
@@ -975,6 +978,7 @@ pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.
     defer _ = self.lowering_comptime_globals.remove(declaration);
     const declared: ?TypeId = if (type_ann) |n| self.resolveTypeWithBindings(n) else null;
     const func_id = createRunInitializer(self, name, expr, declared);
+    if (self.expansion.awaiting()) return;
     const global_ty = runGlobalType(self, self.module.getFunction(func_id).ret);
 
     // Add a global constant whose initializer will be filled by the interpreter.
