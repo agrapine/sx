@@ -89,6 +89,13 @@ pub const DeclSubstitution = struct {
         ambient,
         /// The declaration's own type bindings; null when it binds none.
         own: ?std.StringHashMap(TypeId),
+        /// The bindings of the function instance whose body declares it.
+        instance: Instance,
+    };
+
+    pub const Instance = struct {
+        types: ?std.StringHashMap(TypeId),
+        values: ?std.StringHashMap(i64),
     };
 };
 
@@ -106,6 +113,11 @@ fn putAbsentLocalTypes(view: *LocalTypes, from: *const LocalTypes) void {
 pub const LocalType = struct {
     source: []const u8,
     decl: *const anyopaque,
+};
+
+pub const LocalTypeSite = struct {
+    decl: *const Node,
+    func: FuncId,
 };
 
 /// The local types a type-name verdict sees: the live scopes above `floor`,
@@ -963,7 +975,13 @@ pub const Lowering = struct {
     /// Functions and structs declared inside a function body, methods of such
     /// structs included.
     body_local_fns: std.AutoHashMap(*const ast.FnDecl, void),
-    body_local_structs: std.AutoHashMap(*const ast.StructDecl, void),
+    body_local_structs: std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance),
+    /// A body-local type declaration → the IR function that lowers it first,
+    /// which declares its type from the written node.
+    local_type_owners: std.AutoHashMap(*const Node, FuncId),
+    /// A body-local type declaration lowered by another function → the copy of
+    /// it that function declares its type from.
+    local_type_copies: std.AutoHashMap(LocalTypeSite, *const Node),
     /// A body-local declaration, or a node lowered away from where it is
     /// written → the local types in view there.
     writer_types: std.AutoHashMap(*const anyopaque, ?*const LocalTypes),
@@ -1147,6 +1165,9 @@ pub const Lowering = struct {
     pub const StructConstInfo = struct {
         value: *const Node,
         ty: ?TypeId, // null if no type annotation (inferred)
+        /// The struct declaring the constant; its value lowers under the
+        /// struct's member substitution.
+        owner: TypeId,
     };
 
     /// Identity key for a struct-level constant: the declaring struct's
@@ -1547,6 +1568,10 @@ pub const Lowering = struct {
                     l.type_bindings = bindings;
                     l.comptime_value_bindings = null;
                 },
+                .instance => |instance| {
+                    l.type_bindings = instance.types;
+                    l.comptime_value_bindings = instance.values;
+                },
             }
             l.enterTypeView(substitution.local_types);
             return pin;
@@ -1695,7 +1720,9 @@ pub const Lowering = struct {
             .runtime_class_namespaces = std.AutoHashMap(*const ast.NamespaceDecl, void).init(module.alloc),
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
-            .body_local_structs = std.AutoHashMap(*const ast.StructDecl, void).init(module.alloc),
+            .body_local_structs = std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance).init(module.alloc),
+            .local_type_owners = std.AutoHashMap(*const Node, FuncId).init(module.alloc),
+            .local_type_copies = std.AutoHashMap(LocalTypeSite, *const Node).init(module.alloc),
             .writer_types = std.AutoHashMap(*const anyopaque, ?*const LocalTypes).init(module.alloc),
             .anon_default_views = std.AutoHashMap(TypeId, ?*const LocalTypes).init(module.alloc),
             .struct_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
@@ -4665,7 +4692,7 @@ pub const Lowering = struct {
     pub const zeroValue = lower_coerce.zeroValue;
     pub const lowerCoercedDefault = lower_coerce.lowerCoercedDefault;
     pub const lowerDefaultWithBindings = lower_coerce.lowerDefaultWithBindings;
-    pub const fieldDefaultSubstitution = lower_coerce.fieldDefaultSubstitution;
+    pub const memberSubstitution = lower_coerce.memberSubstitution;
     pub const declSignatureType = lower_coerce.declSignatureType;
     pub const functionSignatureType = lower_coerce.functionSignatureType;
     pub const bareFnNameSignature = lower_coerce.bareFnNameSignature;

@@ -1058,7 +1058,7 @@ pub fn registerStructDecl(self: *Lowering, sd: *const ast.StructDecl, source_fil
             const cd = const_node.data.const_decl;
             const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ sd.name, cd.name }) catch continue;
             const ty: ?TypeId = if (cd.type_annotation) |ta| self.resolveType(ta) else null;
-            const info_entry: Lowering.StructConstInfo = .{ .value = cd.value, .ty = ty };
+            const info_entry: Lowering.StructConstInfo = .{ .value = cd.value, .ty = ty, .owner = struct_ty };
             self.struct_const_by_tid.put(.{ .ty = struct_ty, .name = table.internString(cd.name) }, info_entry) catch {};
             self.struct_const_map.put(qualified, info_entry) catch {};
         }

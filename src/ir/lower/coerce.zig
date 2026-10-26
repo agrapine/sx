@@ -1093,7 +1093,7 @@ pub fn buildDefaultValue(self: *Lowering, ty: TypeId) Ref {
     if (info != .@"struct") return self.zeroValue(ty);
     const field_defaults = self.struct_defaults_by_tid.get(ty) orelse return self.zeroValue(ty);
     const fields = info.@"struct".fields;
-    const substitution = fieldDefaultSubstitution(self, ty);
+    const substitution = memberSubstitution(self, ty);
     var field_vals = std.ArrayList(Ref).empty;
     defer field_vals.deinit(self.alloc);
     for (fields, 0..) |f, i| {
@@ -1194,14 +1194,15 @@ pub fn lowerCoercedDefault(self: *Lowering, default_expr: *const Node, field_ty:
     return self.coerceToType(raw, self.builder.getRefType(raw), field_ty);
 }
 
-/// The substitution `ty`'s field defaults lower under. A generic instance's
-/// are its own bindings — spelled directly (`Box(i64)`) or through an alias
-/// (`BI :: Box(i64)`; the alias name carries mirrored bindings) — so a default
-/// that references a type param, e.g. `sz: i64 = @sizeOf(T)`, monomorphizes to
-/// THIS instantiation's concrete arg. A struct declared inside a function body
-/// reads that body's; any other binds none. The defaults see the local types
-/// where the struct is written.
-pub fn fieldDefaultSubstitution(self: *Lowering, ty: TypeId) lower.DeclSubstitution {
+/// The substitution `ty`'s member expressions (field defaults and constants)
+/// lower under. A generic instance's are its own bindings — spelled directly
+/// (`Box(i64)`) or through an alias (`BI :: Box(i64)`; the alias name carries
+/// mirrored bindings) — so a member that references a type param, e.g.
+/// `sz: i64 = @sizeOf(T)`, monomorphizes to THIS instantiation's concrete arg.
+/// A struct declared inside a function body reads the bindings of the function
+/// instance declaring it; any other binds none. The members see the local
+/// types where the struct is written.
+pub fn memberSubstitution(self: *Lowering, ty: TypeId) lower.DeclSubstitution {
     const none: lower.DeclSubstitution = .{ .bindings = .{ .own = null }, .local_types = null };
     if (ty.isBuiltin()) return none;
     const info = self.module.types.get(ty);
@@ -1212,14 +1213,14 @@ pub fn fieldDefaultSubstitution(self: *Lowering, ty: TypeId) lower.DeclSubstitut
         return .{ .bindings = .{ .own = bindings }, .local_types = if (template) |decl| self.writerTypes(decl) else null };
     }
     if (self.plain_struct_authors.get(ty)) |author| {
-        const bindings: lower.DeclSubstitution.Bindings = if (self.body_local_structs.contains(author.decl)) .ambient else .{ .own = null };
+        const bindings: lower.DeclSubstitution.Bindings = if (self.body_local_structs.get(author.decl)) |instance| .{ .instance = instance } else .{ .own = null };
         return .{ .bindings = bindings, .local_types = self.writerTypes(author.decl) };
     }
     return .{ .bindings = .{ .own = null }, .local_types = self.anon_default_views.get(ty) orelse null };
 }
 
 /// Lower a struct field's default expression under its struct's substitution
-/// (`fieldDefaultSubstitution`), never the reader's.
+/// (`memberSubstitution`), never the reader's.
 pub fn lowerDefaultWithBindings(
     self: *Lowering,
     default_expr: *const Node,
