@@ -368,9 +368,9 @@ pub const Binding = struct {
     untyped_integer: ?i128 = null,
     /// A `:=` local initialized from an untyped string constant: that initializer.
     literal_init: ?*const ast.Node = null,
-    /// A local `::` constant's initializer, or a `for` element's iterable: the
-    /// expression whose storage, if any, the value is read from.
-    source: ?*const ast.Node = null,
+    /// A local `::` constant or a `for` element that names no storage a slice
+    /// can view, judged where it is bound.
+    temporary: bool = false,
     /// The binding names a C `va_list` this frame BORROWS — an incoming
     /// boundary parameter. Its caller opened it and ends it, so `@vaStart` /
     /// `@vaEnd` here would act on another frame's list.

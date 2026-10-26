@@ -1264,7 +1264,8 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
 
     const untyped = if (annotated == null) localConstUntyped(self, cd.value, ref) else null;
     if (self.scope) |scope| {
-        scope.put(cd.name, .{ .ref = ref, .ty = ty, .is_alloca = false, .origin = .local_const, .untyped = untyped, .source = cd.value });
+        const temporary = !lower_expr.namesStorage(self, cd.value);
+        scope.put(cd.name, .{ .ref = ref, .ty = ty, .is_alloca = false, .origin = .local_const, .untyped = untyped, .temporary = temporary });
     }
 }
 
