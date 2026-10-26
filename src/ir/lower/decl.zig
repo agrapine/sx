@@ -1269,8 +1269,15 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
                         if (fd.type_params.len == 0 and fnReturnsTypeValue(fd)) {
                             // The minted type's NAME comes from its `TypeInfo`
                             // (via `define`), not the binding LHS — no rename.
+                            // A declaration reached again through another import
+                            // edge keeps the type it already minted: evaluating
+                            // it twice would define that type a second time.
+                            const ref: imports.RawDeclRef = .{ .const_decl = &decl.data.const_decl };
+                            if (self.program_index.forRef(.type_alias, ref)) |minted| {
+                                if (minted != .unresolved) continue;
+                            }
                             const tid = self.evalComptimeType(cd.value) orelse TypeId.unresolved;
-                            self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, tid);
+                            self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, tid);
                             continue;
                         }
                     }
@@ -3535,10 +3542,7 @@ pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResoluti
         // author (`.forward`) — keep the empty-struct stub the type adopts
         // when it registers. A raw or non-raw bare name both land the same
         // stub here.
-        .pending, .forward => self.module.types.intern(.{ .@"struct" = .{
-            .name = self.module.types.internString(name),
-            .fields = &.{},
-        } }),
+        .pending, .forward => self.module.types.forwardStub(self.module.types.internString(name)),
         // Genuinely undeclared: no type / alias / const author anywhere.
         .undeclared => {
             // The MAIN file is the `UnknownTypeChecker`'s domain — it emits
@@ -3549,10 +3553,7 @@ pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResoluti
             // A NON-main (imported / library) module is checker-trusted, so
             // this leaf is the sole guard: emit + poison with `.unresolved`.
             const is_main = if (self.main_file) |mf| std.mem.eql(u8, from, mf) else true;
-            if (is_main) return self.module.types.intern(.{ .@"struct" = .{
-                .name = self.module.types.internString(name),
-                .fields = &.{},
-            } });
+            if (is_main) return self.module.types.forwardStub(self.module.types.internString(name));
             if (self.diagnostics) |d|
                 d.addFmt(.err, span, "unknown type '{s}'", .{name});
             return .unresolved;

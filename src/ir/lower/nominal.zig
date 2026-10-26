@@ -4,6 +4,7 @@ const Node = ast.Node;
 const types = @import("../types.zig");
 const mod_mod = @import("../module.zig");
 const type_bridge = @import("../type_bridge.zig");
+const imports = @import("../../imports.zig");
 const program_index_mod = @import("../program_index.zig");
 const resolver_mod = @import("../resolver.zig");
 const cvariadic = @import("cvariadic.zig");
@@ -281,21 +282,25 @@ fn internErrorSetSlot(self: *Lowering, esd: *const ast.ErrorSetDecl) void {
 /// Give a GENUINE same-name ERROR-SET shadow author its slot before any
 /// signature resolves, so a forward reference from `f :: (e: E)` binds the
 /// querying module's own author instead of whichever same-name type interned
-/// first.
+/// first. A set reserving under a name a `meta.define` filled is refused; a
+/// body-local set never reserves, so it stays a type of its own.
 pub fn reserveShadowErrorSetSlot(self: *Lowering, esd: *const ast.ErrorSetDecl) void {
     if (esd.tag_names.len == 0) return; // the empty-set diagnostic is registration's
+    const table = &self.module.types;
+    if (!table.type_decl_tids.contains(@ptrCast(esd)))
+        _ = refusesMetaDefinedName(self, .{ .error_set_decl = esd }, table.internString(esd.name));
     internErrorSetSlot(self, esd);
 }
 
 /// The forward-reference stub a signature naming this set before it registered
 /// left under the spelling: that slot BECOMES the set, so both spellings
 /// address one TypeId. A slot another declaration already claims — a same-name
-/// struct shadow's reservation — is that declaration's, so the set interns its
-/// own instead.
+/// struct shadow's reservation — is that declaration's, and an empty struct a
+/// `meta.define` filled is defined, so the set interns its own instead.
 fn adoptableForwardStub(table: *types.TypeTable, info: types.TypeInfo) ?TypeId {
     const cand = table.findByName(info.@"error".name) orelse return null;
     if (!adoptsForwardStructStub(table.get(cand), info)) return null;
-    if (table.isDeclSlot(cand)) return null;
+    if (table.isDeclSlot(cand) or table.meta_defined.contains(cand)) return null;
     table.replaceKeyedInfo(cand, info);
     return cand;
 }
@@ -483,19 +488,26 @@ pub fn reserveLocalTypeSlot(self: *Lowering, decl: *const Node) void {
 /// A named type declaration reuses its per-author nominal slot on re-registration.
 /// The first author (nominal_id == 0) adopts a forward stub; shadow authors keep
 /// distinct slots keyed by declaration identity.
-pub fn internNamedTypeDecl(self: *Lowering, decl_key: *const anyopaque, name_id: types.StringId, info: types.TypeInfo, nominal_id: u32) TypeId {
+pub fn internNamedTypeDecl(self: *Lowering, ref: imports.RawDeclRef, name_id: types.StringId, info: types.TypeInfo, nominal_id: u32) TypeId {
     const table = &self.module.types;
+    const decl_key: *const anyopaque = switch (ref) {
+        inline else => |decl| @ptrCast(decl),
+    };
     // Slot already recorded (re-registration, or a reserve-before-fields shadow
     // reservation) → reuse its slot + nominal id, refresh the body.
     if (table.type_decl_tids.get(decl_key)) |existing_id| {
         table.updatePreservingKey(existing_id, stampNominalId(info, nominalIdOf(table.get(existing_id))));
         return existing_id;
     }
-    const id = if (nominal_id == 0)
+    const own_id = if (nominal_id == 0 and refusesMetaDefinedName(self, ref, name_id)) blk: {
+        self.next_nominal_id += 1;
+        break :blk self.next_nominal_id;
+    } else nominal_id;
+    const id = if (own_id == 0)
         (table.findByName(name_id) orelse table.internNominal(info, 0))
     else
-        table.internNominal(info, nominal_id);
-    const stamped = stampNominalId(info, nominal_id);
+        table.internNominal(info, own_id);
+    const stamped = stampNominalId(info, own_id);
     // A self / mutual `*Name` field in an enum/union body — or a fn signature
     // referencing an error set declared later — forward-creates a
     // STRUCT placeholder under `Name` (the stateless resolver has no kind
@@ -503,12 +515,27 @@ pub fn internNamedTypeDecl(self: *Lowering, decl_key: *const anyopaque, name_id:
     // `findByName` above then returns. Adopting a wrong-kind stub needs a
     // re-key, NOT the in-place `updatePreservingKey` body-fill — whose
     // kind-stability assert trips on struct→enum/union/error.
-    if (adoptsForwardStructStub(table.get(id), stamped))
+    if (adoptsForwardStructStub(table.get(id), stamped) or adoptsDeclarePlaceholder(table.get(id), stamped))
         table.replaceKeyedInfo(id, stamped)
     else
         table.updatePreservingKey(id, stamped);
     table.type_decl_tids.put(decl_key, id) catch {};
     return id;
+}
+
+/// True when a `meta.define` filled the type named `name_id`, which the
+/// declaration `ref` registering under that name would re-define. The
+/// declaration is refused where it is written, and the type keeps its
+/// definition.
+fn refusesMetaDefinedName(self: *Lowering, ref: imports.RawDeclRef, name_id: types.StringId) bool {
+    const table = &self.module.types;
+    const defined = table.findByName(name_id) orelse return false;
+    if (!table.meta_defined.contains(defined)) return false;
+    if (self.diagnostics) |d| {
+        const span = if (self.declIdOf(ref)) |id| self.program_index.declaration(id).span else null;
+        d.addFmt(.err, span, "'{s}' already has a definition, and a type cannot be re-defined", .{table.getString(name_id)});
+    }
+    return true;
 }
 
 /// TRUE when `existing` is a forward-reference STRUCT placeholder (empty
@@ -524,6 +551,13 @@ pub fn adoptsForwardStructStub(existing: types.TypeInfo, incoming: types.TypeInf
         .@"enum", .@"union", .@"error" => true,
         else => false,
     };
+}
+
+/// TRUE when `existing` is a `meta.declare` placeholder no `meta.define`
+/// filled — the slot a refused define leaves under a declared name — and
+/// `incoming` is not an enum, so taking the slot changes its key.
+pub fn adoptsDeclarePlaceholder(existing: types.TypeInfo, incoming: types.TypeInfo) bool {
+    return existing == .@"enum" and !existing.@"enum".defined and incoming != .@"enum";
 }
 
 /// The `nominal_id` to register a NAMED type author of `name_id` under. 0
@@ -563,9 +597,26 @@ pub fn declIdentityName(self: *Lowering, name: []const u8, decl: *const anyopaqu
     return std.fmt.allocPrint(self.alloc, "{s}__d{d}", .{ name, gop.value_ptr.* }) catch @panic("out of memory while keying declaration identity");
 }
 
+/// True when some module of the program declares `name` as a named type. A
+/// generic struct or protocol names no type of its own, only its instances.
+pub fn nameHasTypeAuthor(self: *Lowering, name: []const u8) bool {
+    const table = self.program_index.decl_table orelse return false;
+    for (table.environments.items) |env| {
+        const id = env.names.get(name) orelse continue;
+        const ref = table.get(id).ref orelse continue;
+        const generic = switch (ref) {
+            .struct_decl => |d| d.type_params.len > 0,
+            .protocol_decl => |d| d.type_params.len > 0,
+            else => false,
+        };
+        if (rawNamedTypePtr(ref) != null and !generic) return true;
+    }
+    return false;
+}
+
 pub fn nameHasMultipleTypeAuthors(self: *Lowering, name: []const u8) bool {
     const table = self.program_index.decl_table orelse return false;
-    var first: ?@import("../../imports.zig").DeclId = null;
+    var first: ?imports.DeclId = null;
     for (table.environments.items) |env| {
         const id = env.names.get(name) orelse continue;
         const ref = table.get(id).ref orelse continue;
@@ -955,7 +1006,12 @@ pub fn reserveStructLayout(self: *Lowering, sd: *const ast.StructDecl, source_fi
     const decl_key: *const anyopaque = @ptrCast(sd);
     const name_id = table.internString(sd.name);
     const ty = table.type_decl_tids.get(decl_key) orelse blk: {
-        const id = table.internNominal(.{ .@"struct" = .{ .name = name_id, .fields = &.{} } }, self.shadowNominalId(name_id));
+        const shadow_id = self.shadowNominalId(name_id);
+        const nominal_id = if (shadow_id == 0 and refusesMetaDefinedName(self, .{ .struct_decl = sd }, name_id)) own: {
+            self.next_nominal_id += 1;
+            break :own self.next_nominal_id;
+        } else shadow_id;
+        const id = table.internNominal(.{ .@"struct" = .{ .name = name_id, .fields = &.{} } }, nominal_id);
         table.type_decl_tids.put(decl_key, id) catch @panic("out of memory");
         break :blk id;
     };
@@ -1126,7 +1182,7 @@ pub fn registerEnumDecl(self: *Lowering, ed: *const ast.EnumDecl) void {
     const info = type_bridge.buildEnumInfo(ed, table, self);
     self.refuseIllegalElseMember(ed, info.@"enum");
     self.refuseIllegalTags(ed, info.@"enum");
-    _ = self.internNamedTypeDecl(decl_key, name_id, info, nominal_id);
+    _ = self.internNamedTypeDecl(.{ .enum_decl = ed }, name_id, info, nominal_id);
 }
 
 /// The declared `else` member the bridge recorded nowhere: the enum carries
@@ -1188,7 +1244,7 @@ pub fn registerUnionDecl(self: *Lowering, ud: *const ast.UnionDecl) void {
     const nominal_id: u32 = if (table.type_decl_tids.get(decl_key)) |id| nominalIdOf(table.get(id)) else self.shadowNominalId(name_id);
     // `self` as the visibility-aware `inner` hook — see `registerEnumDecl`.
     const info = type_bridge.buildUnionInfo(ud, table, self);
-    _ = self.internNamedTypeDecl(decl_key, name_id, info, nominal_id);
+    _ = self.internNamedTypeDecl(.{ .union_decl = ud }, name_id, info, nominal_id);
 }
 
 /// Rename an __anon type to a qualified name: ParentStruct.field_name

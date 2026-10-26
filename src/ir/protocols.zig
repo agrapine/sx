@@ -586,7 +586,7 @@ pub const ProtocolResolver = struct {
             Lowering.nominalIdOf(table.get(existing))
         else
             self.l.shadowNominalId(name_id);
-        const protocol_ty = self.l.internNamedTypeDecl(decl_key, name_id, struct_info, nominal_id);
+        const protocol_ty = self.l.internNamedTypeDecl(.{ .protocol_decl = pd }, name_id, struct_info, nominal_id);
 
         // Build protocol method info for dispatch. Resolve each method's
         // param/return type NAMES in the protocol's OWN declaring module

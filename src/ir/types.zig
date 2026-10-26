@@ -666,6 +666,11 @@ pub const TypeTable = struct {
     /// identity without threading the wrapping `ast.Node`. Populated by the
     /// resolver as it assigns nominal ids.
     type_decl_tids: std.AutoHashMap(*const anyopaque, TypeId),
+    /// Every slot a `meta.define` has filled.
+    meta_defined: std.AutoHashMap(TypeId, void),
+    /// Every empty struct a reference interned for a name no type had
+    /// registered yet: the slot that name's declaration or `meta.define` fills.
+    forward_stubs: std.AutoHashMap(TypeId, void),
     /// Anonymous construction shapes retain each field's construction handle.
     anon_struct_map: std.StringHashMap(TypeId),
     anon_defaults_map: std.StringHashMap(TypeId),
@@ -691,6 +696,8 @@ pub const TypeTable = struct {
             .tags = TagRegistry.init(alloc),
             .intern_map = std.HashMap(TypeKey, TypeId, TypeKeyContext, 80).init(alloc),
             .type_decl_tids = std.AutoHashMap(*const anyopaque, TypeId).init(alloc),
+            .meta_defined = std.AutoHashMap(TypeId, void).init(alloc),
+            .forward_stubs = std.AutoHashMap(TypeId, void).init(alloc),
             .anon_struct_map = std.StringHashMap(TypeId).init(alloc),
             .anon_defaults_map = std.StringHashMap(TypeId).init(alloc),
             .instance_shapes = std.StringHashMap(TypeId).init(alloc),
@@ -747,6 +754,8 @@ pub const TypeTable = struct {
         self.tags.deinit(self.alloc);
         self.intern_map.deinit();
         self.type_decl_tids.deinit();
+        self.meta_defined.deinit();
+        self.forward_stubs.deinit();
         self.anon_struct_map.deinit();
         self.anon_defaults_map.deinit();
         self.instance_shapes.deinit();
@@ -1101,6 +1110,14 @@ pub const TypeTable = struct {
     /// The lowest-index struct, union, enum or error type named `name`.
     pub fn findByName(self: *const TypeTable, name: StringId) ?TypeId {
         return self.name_index.get(name);
+    }
+
+    /// The empty struct a reference to `name` resolves to while no type of
+    /// that name has registered.
+    pub fn forwardStub(self: *TypeTable, name: StringId) TypeId {
+        const id = self.intern(.{ .@"struct" = .{ .name = name, .fields = &.{} } });
+        self.forward_stubs.put(id, {}) catch unreachable;
+        return id;
     }
 
     /// True when `id` is some declaration's registered slot — as opposed to a
