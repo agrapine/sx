@@ -1848,6 +1848,14 @@ pub fn noteStorageWrite(self: *Lowering, target: *const Node) void {
 /// a pointer-typed root, or indexing a pointer/slice/string. A binding
 /// reached ACROSS a nested-fn/lambda boundary belongs to
 /// diagEnclosingRootWrite.
+/// A member or element write rooted at a binding of a recovery value. It
+/// lowers as an ordinary write, so its right-hand side and its member are
+/// checked, and its place and store are recovery values.
+fn recoveryRootWrite(self: *Lowering, target: *const Node) bool {
+    const root = nonstoreRootOf(self, target) orelse return false;
+    return self.isRecovery(root.binding.ref);
+}
+
 pub fn diagNonstoreRootWrite(self: *Lowering, target: *const Node) bool {
     const root = nonstoreRootOf(self, target) orelse return false;
     diagNonstoreBindingAssign(self, target.span, root.name, root.binding, .member);
@@ -2546,7 +2554,7 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
     // Nonstore-root write guard: a member/element write rooted at a storage-
     // less binding (by-value capture, match payload, pack-element alias,
     // local `::` const) lands in a read-only copy.
-    if (diagNonstoreRootWrite(self, asgn.target)) return;
+    if (!recoveryRootWrite(self, asgn.target) and diagNonstoreRootWrite(self, asgn.target)) return;
     // `@set` property accessor: `obj.prop = rhs` (or `OP=`) dispatches to the
     // setter as `obj.prop$set(rhs)`. Must run before the RHS is lowered below
     // (the synthesized call lowers it itself). Falls through for ordinary fields.
