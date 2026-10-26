@@ -1849,6 +1849,38 @@ fn lowerComptimeRuntimeArg(
     return value;
 }
 
+/// The node a comptime parameter's call-site argument binds as. When the
+/// parameter is a string, an integer or a bool, it is a literal of the
+/// argument's value, evaluated in the caller's frame, which is current here:
+/// the body substitutes the parameter under its own scope, where the caller's
+/// names do not resolve. Any other argument binds as written.
+fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node) *const Node {
+    switch (arg.data) {
+        .string_literal, .int_literal, .bool_literal => return arg,
+        else => {},
+    }
+    const param_ty = self.resolveParamTypeInEnvironment(self.functionEnvironment(fd), param);
+    if (param_ty != .string and param_ty != .string_z and param_ty != .bool and !self.isIntEx(param_ty)) return arg;
+    const errors = if (self.diagnostics) |d| d.errorCount() else 0;
+    const func_id = self.createComptimeFunction("__ct", .expansion, arg, param_ty);
+    if (self.diagnostics) |d| if (d.errorCount() != errors) return arg;
+    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
+    if (evaluation.state == .parked) {
+        self.expansion.parkEvaluation(evaluation, "this comptime argument", lower_open_set.describeFact(self, evaluation.state.parked), arg.span, self.current_source_file);
+        return arg;
+    }
+    defer evaluation.destroy();
+    const data: Node.Data = switch (evaluation.completed() orelse return arg) {
+        .string => |text| .{ .string_literal = .{ .raw = self.alloc.dupe(u8, text) catch @panic("out of memory"), .form = .lines } },
+        .int => |value| .{ .int_literal = .{ .value = value } },
+        .boolean => |value| .{ .bool_literal = .{ .value = value } },
+        else => return arg,
+    };
+    const folded = self.alloc.create(Node) catch @panic("out of memory");
+    folded.* = .{ .span = arg.span, .source_file = arg.source_file, .data = data };
+    return folded;
+}
+
 /// Evaluates the runtime argument bound to `fd.params[param_idx]` and stages
 /// it for the callee's scope.
 fn stageRuntimeArg(
@@ -1903,7 +1935,7 @@ fn lowerComptimeCallArgsMode(
     caller.scope = &pack_arg_scope;
     self.scope = &staging_scope;
 
-    // Build comptime param substitution map: param_name → call_site AST node
+    // Build comptime param substitution map: param_name → the node its argument binds as
     var cpn = std.StringHashMap(*const Node).init(self.alloc);
     var call_arg_idx: usize = 0;
     var runtime_args = std.ArrayList(StagedRuntimeArg).empty;
@@ -1970,7 +2002,8 @@ fn lowerComptimeCallArgsMode(
         } else param.default_expr orelse break;
         if (param.is_comptime) {
             self.stampCallerSource(@constCast(arg_node));
-            cpn.put(param.name, arg_node) catch {};
+            const bound = if (pos < call_args.len) comptimeArgument(self, fd, &param, arg_node) else arg_node;
+            cpn.put(param.name, bound) catch {};
         } else if (order != null) {
             ordered_params[pos] = param_idx;
         } else {
