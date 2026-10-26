@@ -3434,7 +3434,7 @@ pub fn diagPayloadVariantWrite(self: *Lowering, obj_ty: TypeId, field: []const u
 }
 
 /// Diagnoses taking the address of a member or element chain rooted at a
-/// binding with no storage of its own; the placeholder stands in for the
+/// binding with no storage of its own; a poison stands in for the
 /// address. Null when the chain may be addressed. A chain that itself types
 /// `.unresolved` already carries the diagnostic for why; naming its root
 /// would bury that one.
@@ -3454,13 +3454,13 @@ pub fn nonstoreAddress(self: *Lowering, node: *const Node) ?Ref {
 pub fn lowerExprAsPtr(self: *Lowering, node: *const Node) Ref {
     const argument = self.enterArgument(node);
     defer self.leaveArgument(argument);
-    if (nonstoreAddress(self, node)) |placeholder| return placeholder;
+    if (nonstoreAddress(self, node)) |refused| return refused;
     switch (node.data) {
         .identifier => |id| {
             // An lvalue reached only ACROSS a nested-fn boundary is the
             // enclosing function's storage — dead here (the field-write path
             // would Bus-error through it). Diagnose; the
-            // placeholder Ref is never emitted (hasErrors() aborts).
+            // poison it yields is never emitted (hasErrors() aborts).
             if (self.scope) |scope| {
                 const crossed = scope.lookupBoundary(id.name).crossed;
                 if (crossed != .none) {

@@ -1239,8 +1239,8 @@ pub fn fixupMethodReceiver(self: *Lowering, method_args: *std.ArrayList(Ref), fu
                 obj_node.data.index_expr.object.data == .identifier and
                 self.isPackName(obj_node.data.index_expr.object.data.identifier.name);
             if (!is_pack_index and (obj_node.data == .field_access or obj_node.data == .index_expr or obj_node.data == .deref_expr)) {
-                if (self.nonstoreAddress(obj_node)) |placeholder| {
-                    method_args.items[0] = placeholder;
+                if (self.nonstoreAddress(obj_node)) |refused| {
+                    method_args.items[0] = refused;
                     return;
                 }
                 if (self.refStorageAddress(method_args.items[0])) |storage| {
