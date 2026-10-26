@@ -4515,6 +4515,7 @@ pub const Lowering = struct {
     pub const diagConstRootWrite = lower_stmt.diagConstRootWrite;
     pub const diagContextRootWrite = lower_stmt.diagContextRootWrite;
     pub const diagNonstoreRootWrite = lower_stmt.diagNonstoreRootWrite;
+    pub const recoveryRoot = lower_stmt.recoveryRoot;
     pub const noteStorageWrite = lower_stmt.noteStorageWrite;
     pub const diagDecrementTarget = lower_stmt.diagDecrementTarget;
     pub const diagDecrementNonInteger = lower_stmt.diagDecrementNonInteger;

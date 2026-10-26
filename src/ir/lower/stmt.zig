@@ -1847,19 +1847,21 @@ pub fn noteStorageWrite(self: *Lowering, target: *const Node) void {
 /// shared storage rather than the copy and stays allowed: an explicit deref,
 /// a pointer-typed root, or indexing a pointer/slice/string. A binding
 /// reached ACROSS a nested-fn/lambda boundary belongs to
-/// diagEnclosingRootWrite.
-/// A member or element write rooted at a binding of a recovery value. It
-/// lowers as an ordinary write, so its right-hand side and its member are
+/// diagEnclosingRootWrite. A binding of a recovery value is no such root: a
+/// write through it lowers as an ordinary write, so its index and member are
 /// checked, and its place and store are recovery values.
-fn recoveryRootWrite(self: *Lowering, target: *const Node) bool {
-    const root = nonstoreRootOf(self, target) orelse return false;
-    return self.isRecovery(root.binding.ref);
-}
-
 pub fn diagNonstoreRootWrite(self: *Lowering, target: *const Node) bool {
     const root = nonstoreRootOf(self, target) orelse return false;
+    if (self.isRecovery(root.binding.ref)) return false;
     diagNonstoreBindingAssign(self, target.span, root.name, root.binding, .member);
     return true;
+}
+
+/// The binding a member or element chain roots at, when it binds a recovery
+/// value.
+pub fn recoveryRoot(self: *Lowering, target: *const Node) ?Binding {
+    const root = nonstoreRootOf(self, target) orelse return null;
+    return if (self.isRecovery(root.binding.ref)) root.binding else null;
 }
 
 /// `--x` on a target that names no slot: a literal, an accessor property, a
@@ -2554,7 +2556,7 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
     // Nonstore-root write guard: a member/element write rooted at a storage-
     // less binding (by-value capture, match payload, pack-element alias,
     // local `::` const) lands in a read-only copy.
-    if (!recoveryRootWrite(self, asgn.target) and diagNonstoreRootWrite(self, asgn.target)) return;
+    if (diagNonstoreRootWrite(self, asgn.target)) return;
     // `@set` property accessor: `obj.prop = rhs` (or `OP=`) dispatches to the
     // setter as `obj.prop$set(rhs)`. Must run before the RHS is lowered below
     // (the synthesized call lowers it itself). Falls through for ordinary fields.

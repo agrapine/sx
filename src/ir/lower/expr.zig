@@ -4496,6 +4496,14 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 if (self.diagConstRootWrite(uop.operand) or self.diagContextRootWrite(uop.operand) or
                     self.diagEnclosingRootWrite(uop.operand) or self.diagNonstoreRootWrite(uop.operand))
                     break :blk self.poison(self.inferExprType(uop.operand));
+                // Through a binding of a recovery value, the target's index
+                // and member path lowers, and only a missing place under a
+                // typed root reports.
+                if (self.recoveryRoot(uop.operand)) |root| {
+                    if (self.resolveMutablePlace(uop.operand) == null and root.ty != .unresolved)
+                        break :blk self.diagDecrementTarget(self.inferExprType(uop.operand), node.span);
+                    break :blk self.poison(self.inferExprType(uop.operand));
+                }
                 const place = self.resolveMutablePlace(uop.operand) orelse
                     break :blk self.diagDecrementTarget(self.inferExprType(uop.operand), node.span);
                 const ty = Lowering.placeType(place);
