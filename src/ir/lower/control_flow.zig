@@ -1379,7 +1379,7 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             else
                 null;
             var data = if (narrowed_child) |child| self.lowerNarrowedContainer(it.expr, child) else self.lowerExpr(it.expr);
-            if (self.isRecovery(data)) return self.builder.constInt(0, .void);
+            const recovered = self.isRecovery(data);
             var data_ty = narrowed_child orelse self.inferExprType(it.expr);
 
             // `*List` / `*[]T` etc. — deref to the collection value. Tracked
@@ -1406,13 +1406,13 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
 
             const elem_ty = self.getElementType(data_ty);
             if (elem_ty == .unresolved) {
-                if (self.diagnostics) |d| {
+                if (self.diagnostics) |d| if (!recovered) {
                     if (data_ty == .unresolved) {
                         d.addFmt(.err, it.expr.span, "cannot iterate this expression", .{});
                     } else {
                         d.addFmt(.err, it.expr.span, "cannot iterate a value of type '{s}'", .{self.formatTypeName(data_ty)});
                     }
-                }
+                };
                 return self.builder.constInt(0, .void);
             }
             const is_array = !data_ty.isBuiltin() and self.module.types.get(data_ty) == .array;
