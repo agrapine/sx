@@ -2524,7 +2524,8 @@ pub fn lowerFieldAccessOnType(self: *Lowering, obj: Ref, obj_ty: TypeId, field: 
     return self.emitFieldError(obj_ty, field, span);
 }
 
-pub fn lowerEnumLiteral(self: *Lowering, el: *const ast.EnumLiteral) Ref {
+pub fn lowerEnumLiteral(self: *Lowering, node: *const Node) Ref {
+    const el = &node.data.enum_literal;
     var target = self.target_type orelse .unresolved;
 
     // An OPTIONAL destination types the literal by its CHILD: `.x` flowing
@@ -2570,6 +2571,7 @@ pub fn lowerEnumLiteral(self: *Lowering, el: *const ast.EnumLiteral) Ref {
                 for (e.variants) |v| {
                     if (v.name == name_id) {
                         known_variant = true;
+                        if (v.payload != .void and !isEqualityOperand(self, node)) self.refuseBarePayloadVariant(el.name, v.payload, span);
                         break;
                     }
                 }
@@ -2601,6 +2603,11 @@ pub fn lowerEnumLiteral(self: *Lowering, el: *const ast.EnumLiteral) Ref {
     return self.builder.enumInit(tag, Ref.none, target);
 }
 
+fn isEqualityOperand(self: *Lowering, node: *const Node) bool {
+    const eq = self.equality orelse return false;
+    return eq.lhs == node or eq.rhs == node;
+}
+
 /// Is `name` the `else` member of enum `ty`?
 pub fn isElseMember(self: *Lowering, ty: TypeId, name: []const u8) bool {
     if (ty.isBuiltin()) return false;
@@ -2627,6 +2634,14 @@ pub fn elseMemberCall(self: *Lowering, ty: TypeId, name: []const u8, args: []con
 /// The else member spelled without its value.
 pub fn refuseBareElseMember(self: *Lowering, ty: TypeId, name: []const u8, span: ast.Span) void {
     if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' takes the value it names: {s}.{s}(v)", .{ name, self.formatTypeName(ty), name });
+}
+
+/// A payload-carrying variant spelled without its payload where its enum's
+/// value is built.
+pub fn refuseBarePayloadVariant(self: *Lowering, name: []const u8, payload_ty: TypeId, span: ast.Span) void {
+    const d = self.diagnostics orelse return;
+    const id = d.addFmtId(.err, span, "'{s}' carries a payload of type '{s}', and this names it bare", .{ name, self.formatTypeName(payload_ty) });
+    d.addHelpFmt(id, span, null, "construct it — '.{s}{{ … }}'", .{name});
 }
 
 /// Is `field` a variant of enum `ty` whose payload is `void`? Used by
@@ -4773,7 +4788,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             defer self.xx_is_postfix = saved_postfix;
             break :blk self.lowerXX(operand, pc.operand);
         },
-        .enum_literal => |el| self.lowerEnumLiteral(&el),
+        .enum_literal => self.lowerEnumLiteral(node),
         .comptime_expr => |ct| self.lowerInlineComptime(ct.expr),
         .insert_expr => |ins| blk: {
             break :blk self.lowerInsertExprValue(ins.expr);
@@ -5558,6 +5573,9 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         self.cast_reached = null;
     }
     defer if (comparison) ambient.restore();
+    const enclosing_equality = self.equality;
+    defer self.equality = enclosing_equality;
+    if (bop.op == .eq or bop.op == .neq) self.equality = bop;
 
     // Type-literal comparison fold: when both sides are type-shaped
     // AST nodes (`i64`, `*u8`, `?T`, `[3]f64`, etc.) OR resolve to
