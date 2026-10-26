@@ -141,7 +141,7 @@ pub fn lowerXX(self: *Lowering, operand: Ref, operand_node: *const Node) Ref {
                         const cs = self.builder.current_span;
                         d.addFmt(.err, ast.Span{ .start = cs.start, .end = cs.end }, "the ctx recovery yields a pointer to the CONCRETE value, so its target must be the concrete pointee type (e.g. `p.(*YourConcrete)` or `p.(*void)`); to point at the handle itself, take its address with prefix `*`", .{});
                     }
-                    return self.builder.emit(.{ .placeholder = self.module.types.internString("protocol-ptr-recovery") }, dst_ty);
+                    return self.poison(dst_ty);
                 }
             }
             const void_ptr_ty = self.module.types.ptrTo(.void);
@@ -935,7 +935,7 @@ pub fn buildProtocolErasure(self: *Lowering, operand: Ref, operand_node: *const 
     if (concrete_type_name) |ctn| {
         if (is_rvalue) {
             self.refuseRvalueInterfaceErasure(dst_ty, operand_node.span);
-            return self.builder.emit(.{ .placeholder = self.module.types.internString("protocol-erasure") }, dst_ty);
+            return self.poison(dst_ty);
         }
         return self.buildProtocolValue(concrete_ptr, proto_name, ctn, dst_ty, concrete_ty);
     }
@@ -1602,10 +1602,11 @@ fn implicitNumericConversion(self: *Lowering, src_ty: TypeId, dst_ty: TypeId) ?b
 /// The value a refused coercion yields: a recovery value of the destination
 /// type, after the refusal is reported.
 fn refusedCoercion(self: *Lowering, dst_ty: TypeId) Ref {
-    return self.builder.emit(.{ .placeholder = self.module.types.internString("refused-coercion") }, dst_ty);
+    return self.poison(dst_ty);
 }
 
 pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mode: CoerceMode) Ref {
+    if (self.isRecovery(val)) return self.recoveryAt(val, dst_ty);
     if (mode == .implicit) {
         const cs = self.builder.current_span;
         const span = ast.Span{ .start = cs.start, .end = cs.end };
@@ -1874,7 +1875,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
                 concrete_ptr = addr;
             } else {
                 self.refuseRvalueInterfaceErasure(dst_ty, .{ .start = self.builder.current_span.start, .end = self.builder.current_span.end });
-                return self.builder.emit(.{ .placeholder = self.module.types.internString("protocol-erasure") }, dst_ty);
+                return self.poison(dst_ty);
             }
             return self.buildProtocolValue(concrete_ptr, proto_name, ctn, dst_ty, concrete_ty);
         },

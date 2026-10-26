@@ -2090,7 +2090,7 @@ fn lowerComptimeCallArgsMode(
         },
         .callable => |join| {
             self.builder.switchToBlock(join);
-            const fixed = self.fixed_callable_ret orelse return self.builder.constUndef(.unresolved);
+            const fixed = self.fixed_callable_ret orelse return self.typelessRecovery();
             return self.builder.blockParam(join, 0, fixed);
         },
         .unit => |join| {
@@ -2099,7 +2099,7 @@ fn lowerComptimeCallArgsMode(
         },
         .poison => |join| {
             self.builder.switchToBlock(join);
-            return self.builder.constUndef(.unresolved);
+            return self.typelessRecovery();
         },
         // The body closed the position it was inlined into. There is no live
         // place left to hold a result, and nothing that could read one.

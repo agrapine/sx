@@ -1379,6 +1379,7 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             else
                 null;
             var data = if (narrowed_child) |child| self.lowerNarrowedContainer(it.expr, child) else self.lowerExpr(it.expr);
+            if (self.isRecovery(data)) return self.builder.constInt(0, .void);
             var data_ty = narrowed_child orelse self.inferExprType(it.expr);
 
             // `*List` / `*[]T` etc. — deref to the collection value. Tracked

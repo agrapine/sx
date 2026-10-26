@@ -1560,13 +1560,12 @@ pub fn buildProtocolValue(self: *Lowering, concrete_ptr: Ref, proto_name: []cons
     // Neither polarity of the multiplicity read is publishable while an
     // undecided driver could still write another `impl` into this protocol.
     if (implFactWaits(self, proto_ty, pd.name, concrete_ty, true))
-        return self.builder.emit(.{ .placeholder = self.module.types.internString("erasure-await") }, proto_ty);
+        return self.awaiting(proto_ty);
 
     if (refuseNonConformer(self, proto_ty, concrete_type_name, concrete_ty, null)) {
-        // Return a placeholder TYPED AS THE PROTOCOL so a downstream coercion
-        // doesn't re-attempt erasure (and re-report) on a mistyped result. The
-        // build already has `hasErrors()`, so the placeholder never ships.
-        return self.builder.emit(.{ .placeholder = self.module.types.internString("protocol-erasure") }, proto_ty);
+        // A recovery value typed as the protocol, so a downstream coercion
+        // does not attempt the erasure again and report it twice.
+        return self.poison(proto_ty);
     }
 
     const thunks = self.getOrCreateThunks(proto_ty, concrete_type_name, concrete_ty);

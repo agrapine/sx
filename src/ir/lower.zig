@@ -1108,6 +1108,9 @@ pub const Lowering = struct {
     /// order does not matter.
     comptime_type_list_aliases: std.StringHashMap([]const u8),
     diagnostics: ?*errors.DiagnosticList = null, // error reporting with source locations
+    /// Errors a pass with `diagnostics` null suppressed, counted where a
+    /// `poison` follows one.
+    muted_errors: usize = 0,
     /// `(src, dst)` pairs an `Into` conversion is being lowered for: a `convert`
     /// body that re-enters the same pair is refused rather than monomorphized forever.
     convert_reentrancy: std.AutoHashMap(u64, void),
@@ -1855,8 +1858,8 @@ pub const Lowering = struct {
             const pty = self.resolveTypeWithBindings(p.type_expr);
             tmp_scope.put(p.name, .{ .ref = Ref.fromIndex(@intCast(i)), .ty = pty, .is_alloca = false });
         }
-        // A bodyless declaration is typed by the compiler at each call.
-        if (fd.body.data == .intrinsic_expr) return .unresolved;
+        // A bodyless declaration with no written return type returns nothing.
+        if (fd.body.data == .intrinsic_expr) return .void;
         // Arrow functions without explicit return type: infer from body expression.
         if (fd.is_arrow) {
             return self.inferExprType(fd.body);
@@ -3096,20 +3099,20 @@ pub const Lowering = struct {
             }
             diags.addFmt(.err, span, "unresolved '{s}' (in {s} fn {s})", .{ name, sf, fn_name });
         }
-        return self.emitPlaceholder(name);
+        return self.poison(.unresolved);
     }
 
     /// A `name` nothing answers: the untaken branch that declares it, else
     /// the unresolved error.
     pub fn emitMiss(self: *Lowering, name: []const u8, span: ?ast.Span, read: NameRead) Ref {
-        if (self.diagnoseUntakenBranch(name, span, read)) return self.emitPlaceholder(name);
+        if (self.diagnoseUntakenBranch(name, span, read)) return self.poison(.unresolved);
         return self.emitError(name, span);
     }
 
     /// A bare `name` no declaration in the reader's view answers, though one
     /// outside it does: the import advice, then the unresolved error.
     pub fn emitNotVisible(self: *Lowering, name: []const u8, span: ?ast.Span) Ref {
-        if (self.diagnoseUntakenBranch(name, span, .bare)) return self.emitPlaceholder(name);
+        if (self.diagnoseUntakenBranch(name, span, .bare)) return self.poison(.unresolved);
         if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' is not visible; @import the module that declares it", .{name});
         return self.emitError(name, span);
     }
@@ -3137,7 +3140,7 @@ pub const Lowering = struct {
                 .none, .nested_fn => diags.addFmt(.err, span, "a nested function cannot reference the enclosing local '{s}' — only a closure reaches it, by naming it in its env (`|…|_{{ {s} = {s} }} ...`)", .{ name, name, name }),
             };
         }
-        return self.emitPlaceholder(name);
+        return self.poison(.unresolved);
     }
 
     pub fn emitFieldError(self: *Lowering, obj_ty: TypeId, field: []const u8, span: ast.Span) Ref {
@@ -3166,7 +3169,7 @@ pub const Lowering = struct {
                 diags.addFmt(.err, span, "cannot access field '{s}': the object expression's type failed to resolve with no prior diagnostic — compiler inference gap; the access would lower to an undefined value (please reduce and file)", .{field});
             }
         }
-        return self.emitPlaceholder(field);
+        return self.poison(.unresolved);
     }
 
     /// Get the alloca Ref for an expression, if it's a simple variable reference.
@@ -3833,6 +3836,63 @@ pub const Lowering = struct {
         self.module.discardToStub(fid);
         _ = cache.remove(key);
         _ = self.instance_names.remove(self.module.types.getString(self.module.getFunction(fid).name));
+    }
+
+    /// The value of a site that reported an error. Under muted diagnostics
+    /// the pass suppressed that error, so it is counted here.
+    pub fn poison(self: *Lowering, ty: TypeId) Ref {
+        if (self.diagnostics == null) self.muted_errors += 1;
+        return self.builder.poison(ty);
+    }
+
+    /// The value of a site the current fold awaits.
+    pub fn awaiting(self: *Lowering, ty: TypeId) Ref {
+        std.debug.assert(self.expansion.awaiting());
+        return self.builder.awaiting(ty);
+    }
+
+    /// The value of a site with no type to give it: `awaiting` while the
+    /// fold awaits, a `poison` otherwise.
+    pub fn typelessRecovery(self: *Lowering) Ref {
+        return if (self.expansion.awaiting()) self.awaiting(.unresolved) else self.poison(.unresolved);
+    }
+
+    /// The recovery or wait value `recovery` is, at `ty`: `recovery` itself
+    /// when it already has that type.
+    pub fn recoveryAt(self: *Lowering, recovery: Ref, ty: TypeId) Ref {
+        if (self.builder.getRefType(recovery) == ty) return recovery;
+        return if (self.builder.getRefOp(recovery).? == .awaiting) self.awaiting(ty) else self.builder.poison(ty);
+    }
+
+    /// The recovery or wait value a bare name is bound to, when it is one.
+    pub fn recoveryBinding(self: *Lowering, node: *const Node) ?Ref {
+        if (node.data != .identifier) return null;
+        const scope = self.scope orelse return null;
+        const sb = scope.lookupBoundary(node.data.identifier.name);
+        if (sb.crossed != .none) return null;
+        const binding = sb.binding orelse return null;
+        if (binding.is_alloca or !self.isRecovery(binding.ref)) return null;
+        return binding.ref;
+    }
+
+    /// Whether `ref` is a recovery or wait value.
+    pub fn isRecovery(self: *Lowering, ref: Ref) bool {
+        const op = self.builder.getRefOp(ref) orelse return false;
+        return op == .poison or op == .awaiting;
+    }
+
+    /// The op `Builder.append` makes of an instruction typed `.unresolved`:
+    /// `awaiting` while the fold awaits, `poison` after a reported error, and
+    /// none (append it as it is) otherwise.
+    fn recoveryOp(ctx: *anyopaque) ?Builder.RecoveryOp {
+        const self: *Lowering = @ptrCast(@alignCast(ctx));
+        if (self.expansion.awaiting()) return .awaiting;
+        const d = self.diagnostics orelse return null;
+        return if (d.hasErrors()) .poison else null;
+    }
+
+    pub fn installRecovery(self: *Lowering) void {
+        self.builder.recovery = .{ .ctx = self, .op = recoveryOp };
     }
 
     /// A fold attempt that ends awaiting drops the memo entries and formation
@@ -4592,7 +4652,6 @@ pub const Lowering = struct {
     pub const bindDeclFuncId = lower_decl.bindDeclFuncId;
     pub const numericConstValue = lower_decl.numericConstValue;
     pub const emitModuleConst = lower_decl.emitModuleConst;
-    pub const emitPlaceholder = lower_decl.emitPlaceholder;
 
     // --- lower/nominal.zig (lower_nominal) ---
     pub const registerErrorSetDecl = lower_nominal.registerErrorSetDecl;

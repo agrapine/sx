@@ -3223,9 +3223,4 @@ pub const Ops = struct {
         }) catch unreachable;
         self.e.mapRef(phi);
     }
-
-    // ── Misc ───────────────────────────────────────────────
-    pub fn emitPlaceholder(self: Ops, instruction: *const Inst) void {
-        self.e.mapRef(self.e.undefOf(instruction.ty));
-    }
 };

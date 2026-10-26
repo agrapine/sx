@@ -788,6 +788,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
             var ref = self.lowerMarkedExpr(val, true);
             self.target_type = saved_target;
             self.force_block_value = saved_fbv;
+            if (bindRecovery(self, vd.name, ref, ty)) return;
             if (self.rejectBlockBinding(val, vd.name, self.builder.getRefType(ref))) return;
             if (rejectVoidInitializer(self, val, vd.name, self.builder.getRefType(ref), errs_before)) return;
             // If target is optional and value isn't null, wrap with optional_wrap
@@ -988,6 +989,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
         self.force_block_value = saved_fbv;
         self.target_type = saved_target;
         if (bindDivergingInitializer(self, vd.name, ref)) return;
+        if (bindRecovery(self, vd.name, ref, self.builder.getRefType(ref))) return;
         if (narrowed) ref = self.builder.optionalUnwrap(ref, self.resolveOptionalInner(self.builder.getRefType(ref)));
         const ty = self.builder.getRefType(ref);
         // Asked on the LOWERED type, so every shape a block can arrive through
@@ -1010,6 +1012,15 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
             scope.put(vd.name, .{ .ref = slot, .ty = ty, .is_alloca = true });
         }
     }
+}
+
+/// A declaration whose initializer is a recovery or wait value binds that
+/// value at `ty`, with no slot: every read of the name is that value.
+fn bindRecovery(self: *Lowering, name: []const u8, ref: Ref, ty: TypeId) bool {
+    if (!self.isRecovery(ref)) return false;
+    const value = self.recoveryAt(ref, ty);
+    if (self.scope) |scope| scope.put(name, .{ .ref = value, .ty = ty, .is_alloca = false });
+    return true;
 }
 
 /// A declaration whose initializer DIVERGES (`x := { spin() }` on a
@@ -1063,7 +1074,7 @@ fn rejectVoidAnnotation(
 
 fn bindVoidPlaceholder(self: *Lowering, name: []const u8) void {
     const scope = self.scope orelse return;
-    scope.put(name, .{ .ref = self.emitPlaceholder(name), .ty = .unresolved, .is_alloca = false });
+    scope.put(name, .{ .ref = self.poison(.unresolved), .ty = .unresolved, .is_alloca = false });
 }
 
 /// Reserves the slot of every local type a block declares and records the first
@@ -1847,13 +1858,13 @@ pub fn diagNonstoreRootWrite(self: *Lowering, target: *const Node) bool {
 pub fn diagDecrementTarget(self: *Lowering, span: ast.Span) Ref {
     if (self.diagnostics) |d|
         d.add(.err, "pre-decrement needs an addressable storage place", span);
-    return self.emitPlaceholder("pre-decrement");
+    return self.poison(.unresolved);
 }
 
 pub fn diagDecrementNonInteger(self: *Lowering, ty: TypeId, span: ast.Span) Ref {
     if (self.diagnostics) |d|
         d.addFmt(.err, span, "pre-decrement needs an integer target; got '{s}'", .{self.formatTypeName(ty)});
-    return self.emitPlaceholder("pre-decrement");
+    return self.poison(ty);
 }
 
 /// Which spelling of a write reached a non-storable binding: the binding
@@ -1878,12 +1889,12 @@ const WriteForm = enum { whole, member, address };
 ///                          §loops/captures these have no container storage
 ///                          to write back into — a `*x` hint would be a lie)
 /// - `.other`             → generic non-storable-binding message
-/// A `.unresolved`-typed binding is an error PLACEHOLDER from an earlier
-/// diagnostic (e.g. `y := xs` where `xs` is a pack — diagPackAsValue already
-/// fired); stay silent rather than cascade a second error off one root cause.
+/// A binding of a recovery or wait value, or one typed `.unresolved`, follows
+/// an earlier diagnostic (e.g. `y := xs` where `xs` is a pack); it stays
+/// silent rather than cascade a second error off one root cause.
 fn diagNonstoreBindingAssign(self: *Lowering, span: ast.Span, name: []const u8, b: Binding, form: WriteForm) void {
     const d = self.diagnostics orelse return;
-    if (b.ty == .unresolved) return;
+    if (b.ty == .unresolved or self.isRecovery(b.ref)) return;
     if (b.is_ref_capture) {
         d.addFmt(.err, span, "cannot assign to by-ref capture '{s}' directly — write through it with '{s}.* = ...'", .{ name, name });
         return;
@@ -3422,7 +3433,7 @@ pub fn nonstoreAddress(self: *Lowering, node: *const Node) ?Ref {
     {
         if (nonstoreRootOf(self, node)) |root| {
             diagNonstoreBindingAssign(self, node.span, root.name, root.binding, .address);
-            return self.emitPlaceholder("addr_of_nonstore");
+            return self.poison(.unresolved);
         }
     }
     return null;
@@ -3482,7 +3493,7 @@ pub fn lowerExprAsPtr(self: *Lowering, node: *const Node) Ref {
             }
         },
         .call => if (self.fieldCall(node) != null) {
-            const field = self.lowerFieldPlace(node) orelse return self.emitPlaceholder("field");
+            const field = self.lowerFieldPlace(node) orelse return self.poison(.unresolved);
             return field.ptr;
         },
         .field_access => |fa| {
@@ -3526,18 +3537,18 @@ pub fn lowerExprAsPtr(self: *Lowering, node: *const Node) Ref {
                         if (sw.len > 1) {
                             if (self.diagnostics) |d|
                                 d.addFmt(.err, node.span, "cannot take the address of swizzle '{s}'", .{fa.field});
-                            return self.emitPlaceholder(fa.field);
+                            return self.poison(.unresolved);
                         }
                     },
                     .none => {},
                     else => |p| {
                         self.diagnoseSwizzleParse(fa.field, p, node.span);
-                        return self.emitPlaceholder(fa.field);
+                        return self.poison(.unresolved);
                     },
                 }
             }
             switch (self.fieldLvalueMention(obj_ty, fa.field, node.span)) {
-                .diagnosed => return self.emitPlaceholder(fa.field),
+                .diagnosed => return self.poison(.unresolved),
                 .resolved => |res| if (fieldLvaluePtrFrom(self, obj_ptr, obj_ty, res)) |fl| return fl.ptr,
                 .missing => {},
             }
@@ -3643,17 +3654,17 @@ pub fn storeOrCompound(self: *Lowering, gep: Ref, val: Ref, op: ast.Assignment.O
 
 /// The value a refused compound assignment yields: a recovery value of the
 /// place's type, after the refusal is reported.
-fn refusedOperation(self: *Lowering, reason: []const u8, ty: TypeId) Ref {
-    return self.builder.emit(.{ .placeholder = self.module.types.internString(reason) }, ty);
+fn refusedOperation(self: *Lowering, ty: TypeId) Ref {
+    return self.poison(ty);
 }
 
 pub fn emitCompoundOp(self: *Lowering, lhs: Ref, rhs: Ref, op: ast.Assignment.Op, ty: TypeId) Ref {
     const rhs_ty = self.builder.getRefType(rhs);
     const span = ast.Span{ .start = self.builder.current_span.start, .end = self.builder.current_span.end };
     if (op != .assign and self.diagOperandTypes(compoundAssignToBinaryOp(op), ty, self.operandType(rhs_ty), span))
-        return refusedOperation(self, "operand-type-mismatch", ty);
+        return refusedOperation(self, ty);
     const rhs_c = if (self.isVectorType(ty) and !self.isVectorType(rhs_ty))
-        (self.meetArithOperands(compoundAssignToBinaryOp(op), lhs, ty, rhs, self.operandType(rhs_ty), span) orelse return refusedOperation(self, "arith-meet", ty)).rhs
+        (self.meetArithOperands(compoundAssignToBinaryOp(op), lhs, ty, rhs, self.operandType(rhs_ty), span) orelse return refusedOperation(self, ty)).rhs
     else if (rhs_ty != ty and rhs_ty != .void and ty != .void)
         self.coerceToType(rhs, rhs_ty, ty)
     else

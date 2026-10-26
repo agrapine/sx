@@ -2220,8 +2220,8 @@ pub const LLVMEmitter = struct {
             // ── Block params ─────────────────────────────────────────
             .block_param => |bp| self.ops().emitBlockParam(instruction, bp),
 
-            // ── Misc ─────────────────────────────────────────────────
-            .placeholder => self.ops().emitPlaceholder(instruction),
+            // ── Recovery ─────────────────────────────────────────────
+            .poison, .awaiting => std.debug.panic("'{s}' reached LLVM emission: an errored lowering or an awaiting fold is never emitted", .{@tagName(instruction.op)}),
         }
     }
 

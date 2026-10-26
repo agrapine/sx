@@ -207,7 +207,7 @@ pub fn diagPackAsValue(self: *Lowering, name: []const u8, span: ast.Span, kind: 
             .generic => d.addHelpFmt(id, span, null, "to store runtime values, use a tuple or slice instead of a pack", .{}),
         }
     }
-    return self.emitPlaceholder(name);
+    return self.poison(.unresolved);
 }
 
 /// True when `name` is a pack parameter bound in the current mono body.
@@ -221,8 +221,8 @@ pub fn isPackName(self: *Lowering, name: []const u8) bool {
 /// `xx`-erasing (`[]P`) it into a stack `[N]elem`, then return the slice.
 /// This is the explicit pack→slice bridge.
 pub fn lowerPackToSlice(self: *Lowering, pack_name: []const u8, slice_ty: TypeId) Ref {
-    const arg_nodes = (self.pack_arg_nodes orelse return self.builder.constInt(0, .unresolved)).get(pack_name) orelse
-        return self.builder.constInt(0, .unresolved);
+    const arg_nodes = (self.pack_arg_nodes orelse return self.typelessRecovery()).get(pack_name) orelse
+        return self.typelessRecovery();
     const elem_ty = self.module.types.sliceInfoOf(slice_ty).?.element;
     const is_any = elem_ty == .any;
     const elem_is_protocol = blk: {
