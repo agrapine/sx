@@ -1460,15 +1460,15 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                     }
                 },
                 .missing => |m| {
-                    if (self.namespaceMissWaits(m)) return Ref.none;
+                    if (self.namespaceMissWaits(m)) return self.awaiting(.unresolved);
                     if (self.diagnostics) |d|
                         d.addFmt(.err, CallResolver.pathSliceSpan(&full_node, full_path, m.member), "namespace '{s}' has no member '{s}'", .{ m.namespace, m.member });
-                    return Ref.none;
+                    return self.poison(.unresolved);
                 },
                 .ambiguous => |alias| {
                     if (self.diagnostics) |d|
                         alias.diagnose(d, span);
-                    return Ref.none;
+                    return self.poison(.unresolved);
                 },
                 .not_qualified => {},
             }
@@ -1527,15 +1527,15 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                     }
                 },
                 .missing => |m| {
-                    if (self.namespaceMissWaits(m)) return Ref.none;
+                    if (self.namespaceMissWaits(m)) return self.awaiting(.unresolved);
                     if (self.diagnostics) |d|
                         d.addFmt(.err, fa.object.span, "namespace '{s}' has no member '{s}'", .{ m.namespace, m.member });
-                    return Ref.none;
+                    return self.poison(.unresolved);
                 },
                 .ambiguous => |alias| {
                     if (self.diagnostics) |d|
                         alias.diagnose(d, fa.object.span);
-                    return Ref.none;
+                    return self.poison(.unresolved);
                 },
                 .not_qualified => {},
             }

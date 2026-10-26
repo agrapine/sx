@@ -1045,22 +1045,22 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
         .missing => |m| {
             if (self.diagnostics) |d|
                 d.addFmt(.err, m.span, "namespace '{s}' has no member '{s}'", .{ m.namespace, m.member });
-            return Ref.none;
+            return self.poison(.unresolved);
         },
         .not_visible => |hidden| {
             if (self.diagnostics) |d|
                 d.addFmt(.err, hidden.span, "namespace '{s}' is not visible; @import the module that declares it", .{hidden.alias});
-            return Ref.none;
+            return self.poison(.unresolved);
         },
         .ambiguous => |amb| {
             if (self.diagnostics) |d|
                 amb.alias.diagnose(d, amb.span);
-            return Ref.none;
+            return self.poison(.unresolved);
         },
         .non_callable => |nc| {
             if (self.diagnostics) |d|
                 d.addFmt(.err, nc.span, "cannot call '{s}' — this namespace member is not callable", .{nc.member});
-            return Ref.none;
+            return self.poison(.unresolved);
         },
         .never_qualified, .value_receiver, .type_prefix, .func, .callable_value => {},
     }
@@ -1931,7 +1931,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             const fd = self.namespaceFnMember(&target, fa.field) orelse {
                                 if (self.diagnostics) |d|
                                     d.addFmt(.err, c.callee.span, "namespace '{s}' has no member '{s}'", .{ oname, fa.field });
-                                return Ref.none;
+                                return self.poison(.unresolved);
                             };
                             // Extern / builtin / #compiler bodies keep their
                             // literal global symbol — the existing bare-name
@@ -1955,13 +1955,13 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         .ambiguous => {
                             if (self.diagnostics) |d|
                                 d.addFmt(.err, fa.object.span, "namespace '{s}' is ambiguous: aliases from multiple flat-imported modules point at different targets; declare the alias locally", .{oname});
-                            return Ref.none;
+                            return self.poison(.unresolved);
                         },
                         .none => {
                             if (self.aliasDeclaredAnywhere(oname)) {
                                 if (self.diagnostics) |d|
                                     d.addFmt(.err, fa.object.span, "namespace '{s}' is not visible; @import the module that declares it", .{oname});
-                                return Ref.none;
+                                return self.poison(.unresolved);
                             }
                         },
                     }
