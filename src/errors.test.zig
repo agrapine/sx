@@ -375,3 +375,15 @@ test "diagnostic identity includes its source file" {
     try testing.expectEqualStrings("a.sx", dl.items.items[a].source_file.?);
     try testing.expectEqualStrings("b.sx", dl.items.items[b].source_file.?);
 }
+
+test "a site reported again keeps its notes and helps once" {
+    var dl = errors.DiagnosticList.init(testing.allocator, "x", "main.sx");
+    defer dl.deinit();
+    const span = Span{ .start = 0, .end = 1 };
+    for (0..2) |_| {
+        const p = dl.addId(.err, "bad", span);
+        dl.addNote(p, span, "declared here");
+        dl.addHelp(p, span, "write it", null);
+    }
+    try testing.expectEqual(@as(usize, 3), dl.items.items.len);
+}
