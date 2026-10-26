@@ -685,6 +685,9 @@ pub const Vm = struct {
                         try self.layoutConst(table, fields[0], .usize, addr);
                         try self.layoutConst(table, fields[1], sl.len_type, addr + table.lenWordOf(ty).?.offset);
                     },
+                    // `{ tag, payload area }` of a payload-free variant: the
+                    // area is the zeroed destination.
+                    .@"enum" => |e| try self.layoutConst(table, fields[0], e.tag_type, addr),
                     else => return self.failMsg("comptime VM: const aggregate at an unsupported type"),
                 }
             },
