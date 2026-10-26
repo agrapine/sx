@@ -1527,9 +1527,11 @@ pub fn substituteComptimeNodes(self: *Lowering, node: *const Node, cpn: std.Stri
 /// Lower a call to a function with comptime params by inlining its body.
 /// Comptime params are substituted, `@insert` expressions are evaluated.
 /// `order` is the written order of a named call's argument positions.
+/// A module-level function's body is isolated from the caller as a selected
+/// method's is; one declared inside a body shares that body's names.
 pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
     const body_bindings: BodyBindings = if (self.body_local_fns.contains(fd)) .ambient else .none;
-    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, 0, false, false, body_bindings, call_node.callee.span);
+    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, 0, body_bindings == .none, false, body_bindings, call_node.callee.span);
 }
 
 /// Core of `lowerComptimeCall`, parameterized over the EFFECTIVE call-site arg
@@ -1582,6 +1584,72 @@ const BodyBindings = enum {
     ambient,
     /// A module-level free comptime function binds no type parameter of its own.
     none,
+};
+
+/// The caller's side of an isolated inline call: a scope over the caller's,
+/// and everything else the caller binds by name. The callee body sees none of
+/// it. A pack argument (`args[i]`) is a node of the call site, so it lowers and
+/// types here, under the frame the caller was itself inlined into.
+pub const InlineArgFrame = struct {
+    scope: ?*Scope,
+    type_bindings: ?std.StringHashMap(TypeId),
+    comptime_param_nodes: ?std.StringHashMap(*const Node),
+    comptime_value_bindings: ?std.StringHashMap(i64),
+    comptime_value_ref_bindings: ?std.StringHashMap(Ref),
+    pack_arg_nodes: ?std.StringHashMap([]const *const Node),
+    pack_param_count: ?std.StringHashMap(u32),
+    pack_arg_types: ?std.StringHashMap([]const TypeId),
+    pack_constraint: ?std.StringHashMap([]const u8),
+    pack_bindings: ?std.StringHashMap([]const TypeId),
+    range_cursor: ?*const lower.RangeCursor,
+    parent: ?*const InlineArgFrame,
+
+    /// The names in force now, with `scope` standing for the scope.
+    fn capture(l: *const Lowering, scope: ?*Scope) InlineArgFrame {
+        return .{
+            .scope = scope,
+            .type_bindings = l.type_bindings,
+            .comptime_param_nodes = l.comptime_param_nodes,
+            .comptime_value_bindings = l.comptime_value_bindings,
+            .comptime_value_ref_bindings = l.comptime_value_ref_bindings,
+            .pack_arg_nodes = l.pack_arg_nodes,
+            .pack_param_count = l.pack_param_count,
+            .pack_arg_types = l.pack_arg_types,
+            .pack_constraint = l.pack_constraint,
+            .pack_bindings = l.pack_bindings,
+            .range_cursor = l.range_cursor,
+            .parent = l.inline_arg_frame,
+        };
+    }
+
+    fn install(frame: *const InlineArgFrame, l: *Lowering) void {
+        l.scope = frame.scope;
+        l.type_bindings = frame.type_bindings;
+        l.comptime_param_nodes = frame.comptime_param_nodes;
+        l.comptime_value_bindings = frame.comptime_value_bindings;
+        l.comptime_value_ref_bindings = frame.comptime_value_ref_bindings;
+        l.pack_arg_nodes = frame.pack_arg_nodes;
+        l.pack_param_count = frame.pack_param_count;
+        l.pack_arg_types = frame.pack_arg_types;
+        l.pack_constraint = frame.pack_constraint;
+        l.pack_bindings = frame.pack_bindings;
+        l.range_cursor = frame.range_cursor;
+        l.inline_arg_frame = frame.parent;
+    }
+
+    pub fn lowerArg(frame: *const InlineArgFrame, l: *Lowering, arg: *const Node) Ref {
+        const body = capture(l, l.scope);
+        frame.install(l);
+        defer body.install(l);
+        return l.lowerExpr(arg);
+    }
+
+    pub fn argType(frame: *const InlineArgFrame, l: *Lowering, arg: *const Node) TypeId {
+        const body = capture(l, l.scope);
+        frame.install(l);
+        defer body.install(l);
+        return l.inferExprType(arg);
+    }
 };
 
 const StagedRuntimeArg = struct {
@@ -1809,12 +1877,19 @@ fn lowerComptimeCallArgsMode(
         return Ref.none;
 
     const caller_scope = self.scope;
+    const at_entry = InlineArgFrame.capture(self, caller_scope);
+    defer at_entry.install(self);
     var staging_scope = Scope.init(self.alloc, caller_scope, &self.next_binding_id);
     defer staging_scope.deinit();
     var callee_scope = Scope.init(self.alloc, null, &self.next_binding_id);
     defer callee_scope.deinit();
+    // Pack arguments lower over the caller's scope, never over the staging
+    // scope, which the value params and a slice variadic bind into.
+    var pack_arg_scope = Scope.init(self.alloc, caller_scope, &self.next_binding_id);
+    defer pack_arg_scope.deinit();
+    var caller = at_entry;
+    caller.scope = &pack_arg_scope;
     if (isolate_callee) self.scope = &staging_scope;
-    defer self.scope = caller_scope;
 
     // Build comptime param substitution map: param_name → call_site AST node
     var cpn = std.StringHashMap(*const Node).init(self.alloc);
@@ -1937,6 +2012,12 @@ fn lowerComptimeCallArgsMode(
     const saved_value_ref_bindings = self.comptime_value_ref_bindings;
     var value_bindings: ?std.StringHashMap(i64) = null;
     var value_ref_bindings: ?std.StringHashMap(Ref) = null;
+    // An isolated body's comptime values are its own: none of the caller's
+    // seed its maps.
+    if (isolate_callee) {
+        value_bindings = std.StringHashMap(i64).init(self.alloc);
+        value_ref_bindings = std.StringHashMap(Ref).init(self.alloc);
+    }
     // Payload enum payload expressions belong to the caller. Materialize them
     // in the staging scope (whose parent is the caller), then transfer only the
     // resulting comptime formal bindings into the parentless callee scope.
@@ -1951,6 +2032,18 @@ fn lowerComptimeCallArgsMode(
             if (!param.is_comptime or param.is_variadic) continue;
             if (staging_scope.map.get(param.name)) |binding|
                 callee_scope.put(param.name, binding);
+        }
+        self.comptime_value_bindings = value_bindings;
+        self.comptime_value_ref_bindings = value_ref_bindings;
+        self.pack_arg_nodes = null;
+        self.pack_param_count = null;
+        self.pack_constraint = null;
+        self.range_cursor = null;
+        self.inline_arg_frame = &caller;
+        // The pack types travel with the type substitution they belong to.
+        if (body_bindings == .none) {
+            self.pack_arg_types = null;
+            self.pack_bindings = null;
         }
     }
     defer {
@@ -1988,6 +2081,8 @@ fn lowerComptimeCallArgsMode(
         pan_map.put(pn, pack_arg_slice) catch {};
         self.pack_arg_nodes = pan_map;
         pan_installed = true;
+        // A body sharing the caller's scope lowers its pack arguments in place.
+        if (!isolate_callee) self.inline_arg_frame = null;
     }
     defer {
         if (pan_installed) pan_map.deinit();

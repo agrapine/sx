@@ -3136,6 +3136,7 @@ pub fn lowerIndexExpr(self: *Lowering, ie: *const ast.IndexExpr) Ref {
     // otherwise lose the type. Non-literal indices fall through to
     // the standard slice indexing path.
     if (self.packArgNodeAt(ie)) |arg_node| {
+        if (self.inline_arg_frame) |frame| return frame.lowerArg(self, arg_node);
         return self.lowerExpr(arg_node);
     }
     // Out-of-bounds pack indexing: object IS a pack name + index

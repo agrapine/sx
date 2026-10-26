@@ -1062,6 +1062,10 @@ pub const Lowering = struct {
     /// and trips LLVM's "Terminator found in the middle of a basic
     /// block" verifier.
     inline_return_target: ?InlineExit = null,
+    /// The caller's side of the isolated inline call whose body is being
+    /// lowered, or null outside one. A pack argument (`args[i]`) is a node of
+    /// the call site, so it lowers and types in this frame, not in the body.
+    inline_arg_frame: ?*const lower_comptime.InlineArgFrame = null,
     /// The `try { … }` boundary in scope. A `raise` or a failing `try` under
     /// it exits there instead of propagating to the function.
     error_boundary: ?ErrorBoundary = null,
@@ -1302,6 +1306,7 @@ pub const Lowering = struct {
         pack_param_count: ?std.StringHashMap(u32),
         pack_arg_types: ?std.StringHashMap([]const TypeId),
         inline_return_target: ?InlineExit,
+        inline_arg_frame: ?*const lower_comptime.InlineArgFrame,
         error_boundary: ?ErrorBoundary,
         narrowed: std.AutoHashMap(BindingId, []const CallArgument),
         open_calls: std.ArrayList(OpenCall),
@@ -1333,6 +1338,7 @@ pub const Lowering = struct {
                 .pack_param_count = l.pack_param_count,
                 .pack_arg_types = l.pack_arg_types,
                 .inline_return_target = l.inline_return_target,
+                .inline_arg_frame = l.inline_arg_frame,
                 .error_boundary = l.error_boundary,
                 // Flow narrowing is lexical to one function body — a nested
                 // (closure / local-fn) lowering starts with a fresh, empty
@@ -1368,6 +1374,7 @@ pub const Lowering = struct {
             l.pack_param_count = null;
             l.pack_arg_types = null;
             l.inline_return_target = null;
+            l.inline_arg_frame = null;
             l.error_boundary = null;
             l.func_defer_base = l.defer_stack.items.len;
             l.force_block_value = false;
@@ -1407,6 +1414,7 @@ pub const Lowering = struct {
             l.pack_param_count = g.pack_param_count;
             l.pack_arg_types = g.pack_arg_types;
             l.inline_return_target = g.inline_return_target;
+            l.inline_arg_frame = g.inline_arg_frame;
             l.error_boundary = g.error_boundary;
             l.narrowed.deinit();
             l.narrowed = g.narrowed;
@@ -1444,7 +1452,8 @@ pub const Lowering = struct {
     ///   that replay happens to be on the stack;
     /// - the inlined-body exit: `inline_return_target` names a slot in the
     ///   ENCLOSING function's `Ref` space and a block of its CFG, so a `return`
-    ///   in the nested body would store and branch across a function boundary.
+    ///   in the nested body would store and branch across a function boundary;
+    ///   `inline_arg_frame` names a scope of the enclosing function the same way.
     pub const NestedBodyGuard = struct {
         l: *Lowering,
         narrowed: std.AutoHashMap(BindingId, []const CallArgument),
@@ -1457,6 +1466,7 @@ pub const Lowering = struct {
         loop_defer_base: usize,
         build_scopes: std.ArrayList(lower_build_block.Scope),
         inline_return_target: ?InlineExit,
+        inline_arg_frame: ?*const lower_comptime.InlineArgFrame,
         error_boundary: ?ErrorBoundary,
         current_fn_decl: ?*const ast.FnDecl,
         pending_callable_return: ?*const ast.Node,
@@ -1490,6 +1500,7 @@ pub const Lowering = struct {
                 .loop_defer_base = l.loop_defer_base,
                 .build_scopes = l.build_scopes,
                 .inline_return_target = l.inline_return_target,
+                .inline_arg_frame = l.inline_arg_frame,
                 .error_boundary = l.error_boundary,
                 .current_fn_decl = l.current_fn_decl,
                 .cast_operand = l.cast_operand,
@@ -1504,6 +1515,7 @@ pub const Lowering = struct {
             l.loop_defer_base = 0;
             l.build_scopes = .empty;
             l.inline_return_target = null;
+            l.inline_arg_frame = null;
             l.error_boundary = null;
             l.current_fn_decl = null;
             l.pending_callable_return = null;
@@ -1540,6 +1552,7 @@ pub const Lowering = struct {
             g.l.build_scopes.deinit(g.l.alloc);
             g.l.build_scopes = g.build_scopes;
             g.l.inline_return_target = g.inline_return_target;
+            g.l.inline_arg_frame = g.inline_arg_frame;
             g.l.error_boundary = g.error_boundary;
             g.l.current_fn_decl = g.current_fn_decl;
             g.l.pending_callable_return = g.pending_callable_return;
