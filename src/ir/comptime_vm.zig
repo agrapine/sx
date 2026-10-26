@@ -236,11 +236,15 @@ pub const FactAnswer = union(enum) {
 };
 
 /// Resolves the fact a parked evaluation awaits, running whatever work that
-/// needs while the evaluation is suspended. Carried by the `Vm` that installed
-/// it, so two evaluations under different owners never share one.
+/// needs while the evaluation is suspended, and answers which type names the
+/// program declares. Carried by the `Vm` that installed it, so two evaluations
+/// under different owners never share one.
 pub const FactScheduler = struct {
     ctx: ?*anyopaque,
     resolve: *const fn (ctx: ?*anyopaque, request: FactRequest) FactAnswer,
+    /// True when the program's source declares a named type `name`, whether or
+    /// not that declaration has registered its slot yet.
+    declares_type: *const fn (ctx: ?*anyopaque, name: types.StringId) bool,
 };
 
 /// One OWNED comptime evaluation: the VM — its heap, globals, and VM-local
@@ -2343,12 +2347,9 @@ pub const Vm = struct {
         // (which carries `defined = false`).
 
         const tbl = @constCast(table);
-        // The slot's nominal identity — accept the forward enum placeholder from
-        // `declare_type` AND an already-completed nominal of the same name (so a
-        // re-fill via two import edges is idempotent). A non-nominal handle (not a
-        // `declare_type`'d slot) is rejected.
-        const ident = nominalIdentOf(table.get(handle)) orelse
-            return self.failMsg("comptime register_type: handle is not a declare_type'd nominal slot");
+        if (self.hasDefinition(table, handle))
+            return self.failFmt("comptime register_type: '{s}' already has a definition, and a type cannot be re-defined", .{table.formatTypeName(self.machine.arena.allocator(), handle, null)});
+        const ident = nominalIdentOf(table.get(handle)).?;
 
         switch (kind) {
             2 => { // enum — members are variants, `ty` the payload (`void` for none)
@@ -2369,7 +2370,24 @@ pub const Vm = struct {
             },
             else => return self.failMsg("comptime register_type: unknown kind code"),
         }
+        tbl.meta_defined.put(handle, {}) catch return self.failMsg("comptime register_type: out of memory");
         return @as(Reg, handle.index());
+    }
+
+    /// True unless `handle` is a slot nothing has defined yet — a `declare`
+    /// placeholder or a forward-reference stub — under a name no source
+    /// declaration claims. A declaration that registers later still defines
+    /// the name, so it counts before its slot exists. Any other empty struct
+    /// (a generic instance, a type function's result) is defined.
+    fn hasDefinition(self: *const Vm, table: *const types.TypeTable, handle: TypeId) bool {
+        if (table.meta_defined.contains(handle)) return true;
+        const name = switch (table.get(handle)) {
+            .@"enum" => |e| if (e.defined) return true else e.name,
+            .@"struct" => |s| if (s.fields.len > 0 or !table.forward_stubs.contains(handle) or table.isDeclSlot(handle)) return true else s.name,
+            else => return true,
+        };
+        const scheduler = self.fact_scheduler orelse return false;
+        return scheduler.declares_type(scheduler.ctx, name);
     }
 
     /// Mint (or find) a forward `declare`'d nominal slot named `text`: an empty

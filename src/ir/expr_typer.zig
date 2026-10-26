@@ -34,6 +34,8 @@ pub const ExprTyper = struct {
         const next = Lowering.ConstValueFrame{ .value = info.value, .parent = self.l.struct_const_type_frame };
         self.l.struct_const_type_frame = &next;
         defer self.l.struct_const_type_frame = next.parent;
+        const pin = Lowering.SubstitutionPin.enter(self.l, self.l.memberSubstitution(info.owner));
+        defer pin.restore();
         return self.l.inferExprType(info.value);
     }
 
@@ -492,7 +494,7 @@ pub const ExprTyper = struct {
                     if (self.l.bareNameMissWaits(name)) return .unresolved;
                     const name_id = self.l.module.types.internString(name);
                     return self.l.module.types.findByName(name_id) orelse
-                        self.l.module.types.intern(.{ .@"struct" = .{ .name = name_id, .fields = &.{} } });
+                        self.l.module.types.forwardStub(name_id);
                 }
                 // A qualified (`m.Cfg{…}`) or generic (`Pair(i32){…}`) prefix
                 // carries its type as a NODE — resolve it the same way lowering

@@ -89,6 +89,13 @@ pub const DeclSubstitution = struct {
         ambient,
         /// The declaration's own type bindings; null when it binds none.
         own: ?std.StringHashMap(TypeId),
+        /// The bindings of the function instance whose body declares it.
+        instance: Instance,
+    };
+
+    pub const Instance = struct {
+        types: ?std.StringHashMap(TypeId),
+        values: ?std.StringHashMap(i64),
     };
 };
 
@@ -106,6 +113,11 @@ fn putAbsentLocalTypes(view: *LocalTypes, from: *const LocalTypes) void {
 pub const LocalType = struct {
     source: []const u8,
     decl: *const anyopaque,
+};
+
+pub const LocalTypeSite = struct {
+    decl: *const Node,
+    func: FuncId,
 };
 
 /// The local types a type-name verdict sees: the live scopes above `floor`,
@@ -966,7 +978,13 @@ pub const Lowering = struct {
     /// Functions and structs declared inside a function body, methods of such
     /// structs included.
     body_local_fns: std.AutoHashMap(*const ast.FnDecl, void),
-    body_local_structs: std.AutoHashMap(*const ast.StructDecl, void),
+    body_local_structs: std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance),
+    /// A body-local type declaration → the IR function that lowers it first,
+    /// which declares its type from the written node.
+    local_type_owners: std.AutoHashMap(*const Node, FuncId),
+    /// A body-local type declaration lowered by another function → the copy of
+    /// it that function declares its type from.
+    local_type_copies: std.AutoHashMap(LocalTypeSite, *const Node),
     /// A body-local declaration, or a node lowered away from where it is
     /// written → the local types in view there.
     writer_types: std.AutoHashMap(*const anyopaque, ?*const LocalTypes),
@@ -1150,6 +1168,9 @@ pub const Lowering = struct {
     pub const StructConstInfo = struct {
         value: *const Node,
         ty: ?TypeId, // null if no type annotation (inferred)
+        /// The struct declaring the constant; its value lowers under the
+        /// struct's member substitution.
+        owner: TypeId,
     };
 
     /// Identity key for a struct-level constant: the declaring struct's
@@ -1267,9 +1288,7 @@ pub const Lowering = struct {
     /// transparent to the caller's own lowering.
     pub const FnBodyReentry = struct {
         l: *Lowering,
-        func: ?FuncId,
-        block: ?BlockId,
-        counter: u32,
+        cursor: Builder.Cursor,
         scope: ?*Scope,
         defer_base: usize,
         force_block_value: bool,
@@ -1300,9 +1319,7 @@ pub const Lowering = struct {
         pub fn enter(l: *Lowering) FnBodyReentry {
             const g = FnBodyReentry{
                 .l = l,
-                .func = l.builder.func,
-                .block = l.builder.current_block,
-                .counter = l.builder.inst_counter,
+                .cursor = l.builder.cursor,
                 .scope = l.scope,
                 .defer_base = l.func_defer_base,
                 .force_block_value = l.force_block_value,
@@ -1387,9 +1404,7 @@ pub const Lowering = struct {
             l.scope = g.scope;
             l.func_defer_base = g.defer_base;
             l.force_block_value = g.force_block_value;
-            l.builder.func = g.func;
-            l.builder.current_block = g.block;
-            l.builder.inst_counter = g.counter;
+            l.builder.restoreCursor(g.cursor);
             l.jni_env_stack_base = g.jni_env_base;
             l.pack_arg_nodes = g.pack_arg_nodes;
             l.pack_param_count = g.pack_param_count;
@@ -1556,6 +1571,10 @@ pub const Lowering = struct {
                     l.type_bindings = bindings;
                     l.comptime_value_bindings = null;
                 },
+                .instance => |instance| {
+                    l.type_bindings = instance.types;
+                    l.comptime_value_bindings = instance.values;
+                },
             }
             l.enterTypeView(substitution.local_types);
             return pin;
@@ -1704,7 +1723,9 @@ pub const Lowering = struct {
             .runtime_class_namespaces = std.AutoHashMap(*const ast.NamespaceDecl, void).init(module.alloc),
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
-            .body_local_structs = std.AutoHashMap(*const ast.StructDecl, void).init(module.alloc),
+            .body_local_structs = std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance).init(module.alloc),
+            .local_type_owners = std.AutoHashMap(*const Node, FuncId).init(module.alloc),
+            .local_type_copies = std.AutoHashMap(LocalTypeSite, *const Node).init(module.alloc),
             .writer_types = std.AutoHashMap(*const anyopaque, ?*const LocalTypes).init(module.alloc),
             .anon_default_views = std.AutoHashMap(TypeId, ?*const LocalTypes).init(module.alloc),
             .struct_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
@@ -3066,7 +3087,7 @@ pub const Lowering = struct {
             // failed. Setting SX_TRACE_UNRESOLVED=1 also dumps a Zig stack
             // trace at the emit site to surface the calling lowering path.
             const sf = self.current_source_file orelse "<unknown>";
-            const fn_name: []const u8 = if (self.builder.func) |fid|
+            const fn_name: []const u8 = if (self.builder.cursor.func) |fid|
                 self.module.types.getString(self.module.functions.items[@intFromEnum(fid)].name)
             else
                 "<top-level>";
@@ -3105,7 +3126,7 @@ pub const Lowering = struct {
     /// null-fallback re-lowers the same identifier through another guard.
     pub fn diagEnclosingLocalRef(self: *Lowering, name: []const u8, span: ?ast.Span, crossed: Scope.Boundary) Ref {
         if (self.diagnostics) |diags| {
-            const fn_idx: u32 = if (self.builder.func) |fid| @intFromEnum(fid) else std.math.maxInt(u32);
+            const fn_idx: u32 = if (self.builder.cursor.func) |fid| @intFromEnum(fid) else std.math.maxInt(u32);
             const key = std.fmt.allocPrint(self.alloc, "{d}:{s}", .{ fn_idx, name }) catch name;
             const gop = self.diag_enclosing_seen.getOrPut(key) catch null;
             const first = if (gop) |g| !g.found_existing else true;
@@ -3265,6 +3286,16 @@ pub const Lowering = struct {
         const len_ty = self.builder.getRefType(len);
         if (len_ty == .i64) return len;
         return self.builder.emit(.{ .widen = .{ .operand = len, .from = len_ty, .to = .i64 } }, .i64);
+    }
+
+    /// An integer position (a range or slice bound, a part index) as the `i64`
+    /// its offset arithmetic runs in, extended by its own signedness. A
+    /// payload-less enum is its backing integer.
+    pub fn positionI64(self: *Lowering, pos: Ref) Ref {
+        const ty = self.builder.getRefType(pos);
+        if (self.enumBackingType(ty)) |backing| return self.positionI64(self.coerceExplicit(pos, ty, backing));
+        if (ty == .i64 or self.module.types.integerLayout(ty) == null) return pos;
+        return self.coerceExplicit(pos, ty, .i64);
     }
 
     /// The element type when `ty` is a POINTER TO AN ARRAY (`*[N]T` → T),
@@ -3800,13 +3831,9 @@ pub const Lowering = struct {
     /// the next instantiation upgrades in place.
     pub fn discardSpeculativeInstance(self: *Lowering, cache: *instances.Cache(FuncId), key: instances.Key, fid: FuncId) void {
         if (!self.expansion.awaiting()) return;
-        const func = &self.module.functions.items[@intFromEnum(fid)];
-        func.deinit(self.module.alloc);
-        func.blocks = .empty;
-        func.is_extern = true;
-        func.linkage = .external;
+        self.module.discardToStub(fid);
         _ = cache.remove(key);
-        _ = self.instance_names.remove(self.module.types.getString(func.name));
+        _ = self.instance_names.remove(self.module.types.getString(self.module.getFunction(fid).name));
     }
 
     pub fn dropSpeculativeDiagnostics(self: *Lowering) void {
@@ -4577,6 +4604,7 @@ pub const Lowering = struct {
     pub const adoptsForwardStructStub = lower_nominal.adoptsForwardStructStub;
     pub const shadowNominalId = lower_nominal.shadowNominalId;
     pub const declIdentityName = lower_nominal.declIdentityName;
+    pub const nameHasTypeAuthor = lower_nominal.nameHasTypeAuthor;
     pub const nameHasMultipleTypeAuthors = lower_nominal.nameHasMultipleTypeAuthors;
     pub const rawNamedTypePtr = lower_nominal.rawNamedTypePtr;
     pub const buildGenericStructTemplate = lower_nominal.buildGenericStructTemplate;
@@ -4668,7 +4696,7 @@ pub const Lowering = struct {
     pub const zeroValue = lower_coerce.zeroValue;
     pub const lowerCoercedDefault = lower_coerce.lowerCoercedDefault;
     pub const lowerDefaultWithBindings = lower_coerce.lowerDefaultWithBindings;
-    pub const fieldDefaultSubstitution = lower_coerce.fieldDefaultSubstitution;
+    pub const memberSubstitution = lower_coerce.memberSubstitution;
     pub const declSignatureType = lower_coerce.declSignatureType;
     pub const functionSignatureType = lower_coerce.functionSignatureType;
     pub const bareFnNameSignature = lower_coerce.bareFnNameSignature;

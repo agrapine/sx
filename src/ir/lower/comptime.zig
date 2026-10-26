@@ -125,11 +125,22 @@ const ConstLeaf = struct {
     declared_type: ?TypeId,
     source: ?[]const u8,
     environment: ?@import("../../imports.zig").EnvironmentId,
+    /// The struct declaring a struct constant; null for any other constant.
+    owner: ?TypeId = null,
 
     fn fromSelected(sel: SelectedConst) ConstLeaf {
         return .{ .value = sel.info.value, .declared_type = sel.info.declared_type, .source = sel.source, .environment = sel.environment };
     }
 };
+
+/// A struct constant's value lowers under its struct's member substitution;
+/// any other constant's under its own (`pinConstValue`).
+fn pinConstLeaf(self: *Lowering, leaf: ConstLeaf) ConstEnvironmentPin {
+    const owner = leaf.owner orelse return self.pinConstValue(leaf.value, leaf.environment);
+    const pin = self.pinConstEnvironment(leaf.environment, self.memberSubstitution(owner));
+    if (leaf.value.lexical_block != null) self.setDeclarationContext(leaf.value);
+    return pin;
+}
 
 fn constLeaf(self: *Lowering, node: *const Node) ?ConstLeaf {
     const name = switch (node.data) {
@@ -160,7 +171,7 @@ fn constLeaf(self: *Lowering, node: *const Node) ?ConstLeaf {
         };
         const author = self.plain_struct_authors.get(ty) orelse return null;
         const info = self.struct_const_by_tid.get(.{ .ty = ty, .name = self.module.types.internString(fa.field) }) orelse return null;
-        return .{ .source = author.source, .environment = self.declarationEnvironment(.{ .struct_decl = author.decl }, author.source), .value = info.value, .declared_type = info.ty };
+        return .{ .source = author.source, .environment = self.declarationEnvironment(.{ .struct_decl = author.decl }, author.source), .value = info.value, .declared_type = info.ty, .owner = info.owner };
     }
     return null;
 }
@@ -174,7 +185,7 @@ fn untypedSelected(self: *Lowering, sel: ConstLeaf) ?program_index_mod.Untyped {
     const next = Lowering.ConstValueFrame{ .value = sel.value, .parent = self.untyped_const_frame };
     self.untyped_const_frame = &next;
     defer self.untyped_const_frame = next.parent;
-    const pin = self.pinConstValue(sel.value, sel.environment);
+    const pin = pinConstLeaf(self, sel);
     defer pin.unpin();
     return program_index_mod.untypedConst(sel.value, self);
 }
@@ -534,7 +545,7 @@ fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: Ty
         const resolved = value orelse blk: {
             if (i < field_defaults.len) {
                 if (field_defaults[i]) |e| {
-                    const pin = Lowering.SubstitutionPin.enter(self, self.fieldDefaultSubstitution(ty));
+                    const pin = Lowering.SubstitutionPin.enter(self, self.memberSubstitution(ty));
                     defer pin.restore();
                     break :blk constExprValueInner(self, e, sf.ty, frame) orelse return null;
                 }
@@ -2345,9 +2356,7 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     // saves, nested comptime calls leak outer state into the interp-executed
     // wrapper, producing garbage stores (a null `storeAtRawPtr`). The guard
     // above owns the inlined-body exit.
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     const saved_scope = self.scope;
     const saved_ctx_ref = self.current_ctx_ref;
     const saved_pan = self.pack_arg_nodes;
@@ -2451,9 +2460,7 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     // Restore builder state
     self.scope = saved_scope;
     ct_scope.deinit();
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
 
     return func_id;
 }
@@ -2625,7 +2632,7 @@ pub fn foldQualifiedConstNodeFloat(self: *Lowering, node: *const Node, frame: ?*
     defer self.alloc.free(path);
     if (constFoldFrameContains(frame, path, sel.environment)) return null;
     const f = ConstFoldFrame{ .name = path, .environment = sel.environment, .parent = frame };
-    const restore = self.pinConstValue(sel.value, sel.environment);
+    const restore = pinConstLeaf(self, sel);
     defer restore.unpin();
     return program_index_mod.evalConstFloatInit(sel.value, SourceConstCtx{ .lowering = self, .frame = &f }, sel.declared_type orelse .f64);
 }
@@ -2637,7 +2644,7 @@ pub fn qualifiedConstNodeIsFloatTyped(self: *Lowering, node: *const Node, frame:
     defer self.alloc.free(path);
     if (constFoldFrameContains(frame, path, sel.environment)) return false;
     const f = ConstFoldFrame{ .name = path, .environment = sel.environment, .parent = frame };
-    const restore = self.pinConstValue(sel.value, sel.environment);
+    const restore = pinConstLeaf(self, sel);
     defer restore.unpin();
     return program_index_mod.isFloatValuedExpr(sel.value, SourceConstCtx{ .lowering = self, .frame = &f });
 }
@@ -2757,7 +2764,7 @@ fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
     // Each hop resolves from the PREVIOUS hop's author, so a chain whose middle
     // link is visible only inside its own module still follows. The pin is
     // restored on every exit path, including the terminal return.
-    const entry = self.pinConstEnvironment(self.current_environment, null);
+    const entry = self.pinConstEnvironment(self.current_environment, .{ .bindings = .{ .own = null }, .local_types = null });
     defer entry.unpin();
 
     var current = name;
@@ -3023,17 +3030,17 @@ const ConstEnvironmentPin = struct {
     }
 };
 
-/// A pinned constant sees its declaring environment, the local types where it
-/// is written, and none of the use site's values.
-pub fn pinConstEnvironment(self: *Lowering, environment: ?@import("../../imports.zig").EnvironmentId, local_types: ?*const lower.LocalTypes) ConstEnvironmentPin {
+/// A pinned constant sees its declaring environment, its writer's
+/// substitution, and none of the use site's values.
+pub fn pinConstEnvironment(self: *Lowering, environment: ?@import("../../imports.zig").EnvironmentId, substitution: lower.DeclSubstitution) ConstEnvironmentPin {
     const saved = self.lexicalContext();
     const use_site: ConstEnvironmentPin.UseSiteValues = .take(self);
     if (environment) |env| self.setCurrentEnvironment(env);
-    return .{ .lowering = self, .saved = saved, .use_site = use_site, .substitution = .enter(self, .{ .bindings = .{ .own = null }, .local_types = local_types }) };
+    return .{ .lowering = self, .saved = saved, .use_site = use_site, .substitution = .enter(self, substitution) };
 }
 
 pub fn pinConstValue(self: *Lowering, node: *const Node, environment: ?@import("../../imports.zig").EnvironmentId) ConstEnvironmentPin {
-    const pin = self.pinConstEnvironment(environment, self.writerTypes(node));
+    const pin = self.pinConstEnvironment(environment, .{ .bindings = .{ .own = null }, .local_types = self.writerTypes(node) });
     if (node.lexical_block != null) self.setDeclarationContext(node);
     return pin;
 }

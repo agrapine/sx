@@ -376,13 +376,9 @@ pub fn emitObjcDefinedClassPropertyImps(self: *Lowering, fcd: *const ast.Runtime
 }
 
 pub fn emitObjcDefinedPropertyGetter(self: *Lowering, fcd: *const ast.RuntimeClassDecl, field: ast.RuntimeFieldDecl, state_ty: TypeId, fidx: u32, field_ty: TypeId) void {
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     defer {
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     const imp_name = std.fmt.allocPrint(self.alloc, "__{s}_{s}_imp", .{ fcd.name, field.name }) catch return;
@@ -455,13 +451,9 @@ pub fn emitObjcDefinedPropertyGetter(self: *Lowering, fcd: *const ast.RuntimeCla
 }
 
 pub fn emitObjcDefinedPropertySetter(self: *Lowering, fcd: *const ast.RuntimeClassDecl, field: ast.RuntimeFieldDecl, state_ty: TypeId, fidx: u32, field_ty: TypeId) void {
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     defer {
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     // Setter selector: set<Field>:  →  imp name: __<Cls>_set<Field>_imp
@@ -505,7 +497,7 @@ pub fn emitObjcDefinedPropertySetter(self: *Lowering, fcd: *const ast.RuntimeCla
     get_args[1] = ivar_handle;
     const state_ptr = self.builder.emit(.{ .call = .{ .callee = get_ivar_fid, .args = get_args } }, ptr_void);
 
-    const field_addr = self.builder.emit(.{ .struct_gep = .{ .base = state_ptr, .field_index = fidx, .base_type = state_ty } }, ptr_void);
+    const field_addr = self.builder.emit(.{ .struct_gep = .{ .base = state_ptr, .field_index = fidx, .base_type = state_ty } }, self.module.types.ptrTo(field_ty));
 
     // The ARC ops emitted follow the property's modifier kind.
     const kind = self.objc().objcPropertyKind(field);
@@ -645,13 +637,9 @@ pub fn emitObjcDefinedClassImp(self: *Lowering, fcd: *const ast.RuntimeClassDecl
 
     // Save+restore builder state — we're switching into a new fn
     // mid-pass and need to restore for the next emit_llvm steps.
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     defer {
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     const imp_name = std.fmt.allocPrint(self.alloc, "__{s}_{s}_imp", .{ fcd.name, md.name }) catch return;
@@ -771,13 +759,9 @@ pub fn emitObjcDefinedClassImp(self: *Lowering, fcd: *const ast.RuntimeClassDecl
 /// flows through to per-instance allocator capture without going via
 /// the IMP.
 pub fn emitObjcDefinedClassAllocImp(self: *Lowering, fcd: *const ast.RuntimeClassDecl) void {
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     defer {
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     const imp_name = std.fmt.allocPrint(self.alloc, "__{s}_alloc_imp", .{fcd.name}) catch return;
@@ -888,9 +872,9 @@ pub fn emitObjcDefinedAllocAndInit(
         },
     } });
     const super_alloca = self.builder.alloca(super_struct_ty);
-    const recv_gep = self.builder.emit(.{ .struct_gep = .{ .base = super_alloca, .field_index = 0, .base_type = super_struct_ty } }, ptr_void);
+    const recv_gep = self.builder.emit(.{ .struct_gep = .{ .base = super_alloca, .field_index = 0, .base_type = super_struct_ty } }, self.module.types.ptrTo(ptr_void));
     self.builder.store(recv_gep, cls_ref);
-    const scls_gep = self.builder.emit(.{ .struct_gep = .{ .base = super_alloca, .field_index = 1, .base_type = super_struct_ty } }, ptr_void);
+    const scls_gep = self.builder.emit(.{ .struct_gep = .{ .base = super_alloca, .field_index = 1, .base_type = super_struct_ty } }, self.module.types.ptrTo(ptr_void));
     self.builder.store(scls_gep, parent_meta);
 
     const sel_reg_fid = self.ensureCRuntimeDecl("sel_registerName", &.{ptr_void}, ptr_void);
@@ -945,7 +929,7 @@ pub fn emitObjcDefinedAllocAndInit(
         .base = state,
         .field_index = 0,
         .base_type = state_struct_ty,
-    } }, ptr_void);
+    } }, self.module.types.ptrTo(af.ty));
     self.builder.store(state_alloc_addr, allocator);
 
     // (5) object_setIvar(instance, load(@__<Cls>_state_ivar), state)
@@ -981,13 +965,9 @@ pub fn emitObjcDefinedAllocAndInit(
 ///
 /// No ivar read — class methods have no per-instance state.
 pub fn emitObjcDefinedClassStaticImp(self: *Lowering, fcd: *const ast.RuntimeClassDecl, md: ast.RuntimeMethodDecl) void {
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     defer {
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     const imp_name = std.fmt.allocPrint(self.alloc, "__{s}_{s}_imp", .{ fcd.name, md.name }) catch return;
@@ -1082,13 +1062,9 @@ pub fn emitObjcDefinedClassStaticImp(self: *Lowering, fcd: *const ast.RuntimeCla
 /// freed by the class that owns the `__sx_state` slot, at the end of the
 /// chain.
 pub fn emitObjcDefinedClassDeallocImp(self: *Lowering, fcd: *const ast.RuntimeClassDecl) void {
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     defer {
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     const imp_name = std.fmt.allocPrint(self.alloc, "__{s}_dealloc_imp", .{fcd.name}) catch return;
@@ -1270,7 +1246,7 @@ fn emitSuperDealloc(self: *Lowering, fcd: *const ast.RuntimeClassDecl, self_ref:
     const super_alloca = self.builder.alloca(super_struct_ty);
 
     // store receiver
-    const recv_gep = self.builder.emit(.{ .struct_gep = .{ .base = super_alloca, .field_index = 0, .base_type = super_struct_ty } }, ptr_void);
+    const recv_gep = self.builder.emit(.{ .struct_gep = .{ .base = super_alloca, .field_index = 0, .base_type = super_struct_ty } }, self.module.types.ptrTo(ptr_void));
     self.builder.store(recv_gep, self_ref);
 
     // store super_class = load @__<Cls>_class
@@ -1279,7 +1255,7 @@ fn emitSuperDealloc(self: *Lowering, fcd: *const ast.RuntimeClassDecl, self_ref:
     const class_global_id = self.lookupGlobalIdByName(class_global_name) orelse return;
     const class_addr = self.builder.emit(.{ .global_addr = class_global_id }, ptr_void);
     const class_val = self.builder.load(class_addr, ptr_void);
-    const cls_gep = self.builder.emit(.{ .struct_gep = .{ .base = super_alloca, .field_index = 1, .base_type = super_struct_ty } }, ptr_void);
+    const cls_gep = self.builder.emit(.{ .struct_gep = .{ .base = super_alloca, .field_index = 1, .base_type = super_struct_ty } }, self.module.types.ptrTo(ptr_void));
     self.builder.store(cls_gep, class_val);
 
     // sel_dealloc = sel_registerName("dealloc")

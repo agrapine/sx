@@ -344,7 +344,10 @@ pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId) 
                 const saved_span = self.builder.current_span;
                 self.builder.current_span = .{ .start = span.start, .end = span.end };
                 defer self.builder.current_span = saved_span;
-                if (self.rejectBlockReturn(val_ty, span)) return;
+                if (self.rejectBlockReturn(val_ty, span)) {
+                    self.ensureTerminator(ret_ty);
+                    return;
+                }
                 // Value-carrying failable `-> (T..., !)`: a trailing success
                 // EXPRESSION (no explicit `return`) yields just the value part —
                 // the compiler must append the success error slot (0). Mirror the
@@ -687,27 +690,20 @@ pub fn lowerStmt(self: *Lowering, node: *const Node) void {
             _ = self.builder.emit(.{ .call = .{ .callee = fids.set, .args = restore_args } }, .void);
         },
         // Block-local type declarations
-        .struct_decl => |*sd| {
-            const saved_view = declareLocalType(self, sd.name, sd, node);
+        .struct_decl, .enum_decl, .union_decl, .error_set_decl => {
+            const decl = localTypeNode(self, node).?;
+            const saved_view = declareLocalType(self, node.data.declName().?, decl);
             defer self.type_view = saved_view;
-            recordBodyLocalStruct(self, sd);
-            self.registerStructDecl(sd, node.source_file orelse self.current_source_file);
-            self.refuseTypeMembers(sd);
-        },
-        .enum_decl => |*ed| {
-            const saved_view = declareLocalType(self, ed.name, ed, node);
-            defer self.type_view = saved_view;
-            self.registerEnumDecl(ed);
-        },
-        .union_decl => |*ud| {
-            const saved_view = declareLocalType(self, ud.name, ud, node);
-            defer self.type_view = saved_view;
-            self.registerUnionDecl(ud);
-        },
-        .error_set_decl => |*ed| {
-            const saved_view = declareLocalType(self, ed.name, ed, node);
-            defer self.type_view = saved_view;
-            self.registerErrorSetDecl(node);
+            switch (decl.data) {
+                .struct_decl => |*sd| {
+                    recordBodyLocalStruct(self, sd);
+                    self.registerStructDecl(sd, decl.source_file orelse self.current_source_file);
+                    self.refuseTypeMembers(sd);
+                },
+                .enum_decl => |*ed| self.registerEnumDecl(ed),
+                .union_decl => |*ud| self.registerUnionDecl(ud),
+                else => self.registerErrorSetDecl(decl),
+            }
         },
         .ufcs_alias => |ua| {
             self.program_index.put(.ufcs_alias, self.program_index.internDecl(node, self.environmentForSource(node.source_file)), ua.name, .{ .target = ua.target });
@@ -963,7 +959,9 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
                     ref = self.coerceToType(ref, ref_ty, ty);
                 }
             }
-            self.builder.store(slot, ref);
+            // A value that did not convert beside errors reported elsewhere
+            // leaves the slot unwritten.
+            if (self.module.types.sameType(self.builder.getRefType(ref), ty)) self.builder.store(slot, ref);
         } else {
             // No value: zero-initialize or apply struct defaults
             const zero = self.buildDefaultValue(ty);
@@ -997,7 +995,9 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
         if (self.rejectBlockBinding(val, vd.name, ty)) return;
         if (rejectVoidInitializer(self, val, vd.name, ty, errs_before)) return;
         const slot = self.builder.alloca(ty);
-        self.builder.store(slot, ref);
+        // An initializer that reported an error and yielded no value leaves its
+        // slot unwritten.
+        if (!ref.isNone()) self.builder.store(slot, ref);
         if (self.scope) |scope| {
             const literal_init: ?*const Node = if (self.untypedString(val) != null) val else null;
             scope.put(vd.name, .{ .ref = slot, .ty = ty, .is_alloca = true, .literal_init = literal_init });
@@ -1072,16 +1072,49 @@ fn bindVoidPlaceholder(self: *Lowering, name: []const u8) void {
 pub fn declareLocalTypes(self: *Lowering, stmts: []const *const Node) void {
     const source = self.current_source_file orelse self.main_file;
     for (stmts) |stmt| {
-        const name, const decl = switch (stmt.data) {
+        const name, const written = switch (stmt.data) {
             .const_decl => |cd| .{ cd.name, cd.value },
             else => .{ stmt.data.declName() orelse continue, stmt },
         };
-        const declaration = localTypeDeclaration(decl) orelse continue;
+        const decl = localTypeNode(self, written) orelse continue;
         self.reserveLocalTypeSlot(decl);
         const src = source orelse continue;
         const gop = self.scope.?.block_types.getOrPut(name) catch @panic("out of memory");
-        if (!gop.found_existing) gop.value_ptr.* = .{ .source = src, .decl = declaration };
+        if (!gop.found_existing) gop.value_ptr.* = .{ .source = src, .decl = localTypeDeclaration(decl).? };
     }
+}
+
+/// The declaration a local type written at `written` lowers from in the current
+/// function; null when `written` declares no type. Each function lowering it,
+/// one per instance of a generic body, declares a type of its own.
+fn localTypeNode(self: *Lowering, written: *const Node) ?*const Node {
+    if (localTypeDeclaration(written) == null) return null;
+    const func = self.builder.cursor.func orelse return written;
+    const owner = self.local_type_owners.getOrPut(written) catch @panic("out of memory");
+    if (!owner.found_existing) owner.value_ptr.* = func;
+    if (owner.value_ptr.* == func) return written;
+    const copy = self.local_type_copies.getOrPut(.{ .decl = written, .func = func }) catch @panic("out of memory");
+    if (!copy.found_existing) copy.value_ptr.* = copyLocalType(self, written);
+    return copy.value_ptr.*;
+}
+
+/// A struct's methods are copied with it, so each is lowered in the view of
+/// the instance declaring the copy.
+fn copyLocalType(self: *Lowering, written: *const Node) *const Node {
+    const node = copyNode(self, written);
+    if (node.data == .struct_decl) {
+        const sd = &node.data.struct_decl;
+        const methods = self.alloc.alloc(*Node, sd.methods.len) catch @panic("out of memory");
+        for (sd.methods, methods) |method, *copy| copy.* = copyNode(self, method);
+        sd.methods = methods;
+    }
+    return node;
+}
+
+fn copyNode(self: *Lowering, node: *const Node) *Node {
+    const copy = self.alloc.create(Node) catch @panic("out of memory");
+    copy.* = node.*;
+    return copy;
 }
 
 fn localTypeDeclaration(decl: *const Node) ?*const anyopaque {
@@ -1096,21 +1129,23 @@ fn localTypeDeclaration(decl: *const Node) ?*const anyopaque {
 
 /// Brings a local type into view of the statements after it and enters the view
 /// its declaration resolves under; answers the view to restore.
-fn declareLocalType(self: *Lowering, name: []const u8, declaration: *const anyopaque, decl: *const Node) lower.TypeView {
-    self.recordLocalTypeName(name, declaration);
+fn declareLocalType(self: *Lowering, name: []const u8, decl: *const Node) lower.TypeView {
+    self.recordLocalTypeName(name, localTypeDeclaration(decl).?);
     self.reserveLocalTypeSlot(decl);
     const saved = self.type_view;
     self.enterTypeView(self.declarationTypes());
     return saved;
 }
 
+/// The bindings are cloned: a comptime call's maps are freed before its
+/// struct's members are read.
 fn recordBodyLocalStruct(self: *Lowering, sd: *const ast.StructDecl) void {
-    self.body_local_structs.put(sd, {}) catch @panic("out of memory");
+    self.body_local_structs.put(sd, .{
+        .types = if (self.type_bindings) |b| b.cloneWithAllocator(self.alloc) catch @panic("out of memory") else null,
+        .values = if (self.comptime_value_bindings) |b| b.cloneWithAllocator(self.alloc) catch @panic("out of memory") else null,
+    }) catch @panic("out of memory");
     const view = self.captureLocalTypes();
     self.writer_types.put(sd, view) catch @panic("out of memory");
-    for (sd.constants) |c| {
-        if (c.data == .const_decl) self.writer_types.put(c.data.const_decl.value, view) catch @panic("out of memory");
-    }
     for (sd.methods) |method| {
         if (method.data == .fn_decl) recordBodyLocalFn(self, &method.data.fn_decl, view);
     }
@@ -1161,10 +1196,10 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
     }
 
     // Handle local type declarations: MyType :: struct/union/enum { ... }
-    if (localTypeDeclaration(cd.value)) |declaration| {
-        const saved_view = declareLocalType(self, cd.name, declaration, cd.value);
+    if (localTypeNode(self, cd.value)) |decl| {
+        const saved_view = declareLocalType(self, cd.name, decl);
         defer self.type_view = saved_view;
-        switch (cd.value.data) {
+        switch (decl.data) {
             .struct_decl => |*sd| {
                 recordBodyLocalStruct(self, sd);
                 self.registerStructDecl(sd, self.current_source_file);
@@ -2741,12 +2776,11 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
             if (self.lookupObjcDefinedStateFieldOnPointer(fa.object, fa.field)) |info| {
                 const obj_ref = self.lowerExpr(fa.object);
                 const state_ptr = self.lowerObjcDefinedStateForObj(obj_ref, info.fcd) orelse return;
-                const ptr_void = self.module.types.ptrTo(.void);
                 const field_addr = self.builder.emit(.{ .struct_gep = .{
                     .base = state_ptr,
                     .field_index = info.field_idx,
                     .base_type = info.state_ty,
-                } }, ptr_void);
+                } }, self.module.types.ptrTo(info.field_ty));
                 self.storeOrCompound(field_addr, val, asgn.op, info.field_ty);
                 return;
             }
@@ -3607,13 +3641,19 @@ pub fn storeOrCompound(self: *Lowering, gep: Ref, val: Ref, op: ast.Assignment.O
     assignPlace(self, .{ .slot = .{ .ptr = gep, .ty = ty } }, val, op);
 }
 
+/// The value a refused compound assignment yields: a recovery value of the
+/// place's type, after the refusal is reported.
+fn refusedOperation(self: *Lowering, reason: []const u8, ty: TypeId) Ref {
+    return self.builder.emit(.{ .placeholder = self.module.types.internString(reason) }, ty);
+}
+
 pub fn emitCompoundOp(self: *Lowering, lhs: Ref, rhs: Ref, op: ast.Assignment.Op, ty: TypeId) Ref {
     const rhs_ty = self.builder.getRefType(rhs);
     const span = ast.Span{ .start = self.builder.current_span.start, .end = self.builder.current_span.end };
     if (op != .assign and self.diagOperandTypes(compoundAssignToBinaryOp(op), ty, self.operandType(rhs_ty), span))
-        return self.emitPlaceholder("operand-type-mismatch");
+        return refusedOperation(self, "operand-type-mismatch", ty);
     const rhs_c = if (self.isVectorType(ty) and !self.isVectorType(rhs_ty))
-        (self.meetArithOperands(compoundAssignToBinaryOp(op), lhs, ty, rhs, self.operandType(rhs_ty), span) orelse return self.emitPlaceholder("arith-meet")).rhs
+        (self.meetArithOperands(compoundAssignToBinaryOp(op), lhs, ty, rhs, self.operandType(rhs_ty), span) orelse return refusedOperation(self, "arith-meet", ty)).rhs
     else if (rhs_ty != ty and rhs_ty != .void and ty != .void)
         self.coerceToType(rhs, rhs_ty, ty)
     else

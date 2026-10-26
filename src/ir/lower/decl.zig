@@ -1269,8 +1269,15 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
                         if (fd.type_params.len == 0 and fnReturnsTypeValue(fd)) {
                             // The minted type's NAME comes from its `TypeInfo`
                             // (via `define`), not the binding LHS — no rename.
+                            // A declaration reached again through another import
+                            // edge keeps the type it already minted: evaluating
+                            // it twice would define that type a second time.
+                            const ref: imports.RawDeclRef = .{ .const_decl = &decl.data.const_decl };
+                            if (self.program_index.forRef(.type_alias, ref)) |minted| {
+                                if (minted != .unresolved) continue;
+                            }
                             const tid = self.evalComptimeType(cd.value) orelse TypeId.unresolved;
-                            self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, tid);
+                            self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, tid);
                             continue;
                         }
                     }
@@ -3483,7 +3490,7 @@ pub fn recordLocalTypeName(self: *Lowering, name: []const u8, decl: *const anyop
     const src = self.current_source_file orelse self.main_file orelse return;
     if (self.scope) |scope| scope.type_names.put(name, .{ .source = src, .decl = decl }) catch @panic("out of memory");
     const gop = self.local_type_names.getOrPut(src) catch return;
-    if (!gop.found_existing) gop.value_ptr.* = std.StringHashMap(void).init(std.heap.page_allocator);
+    if (!gop.found_existing) gop.value_ptr.* = std.StringHashMap(void).init(self.alloc);
     gop.value_ptr.put(name, {}) catch {};
 }
 
@@ -3535,10 +3542,7 @@ pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResoluti
         // author (`.forward`) — keep the empty-struct stub the type adopts
         // when it registers. A raw or non-raw bare name both land the same
         // stub here.
-        .pending, .forward => self.module.types.intern(.{ .@"struct" = .{
-            .name = self.module.types.internString(name),
-            .fields = &.{},
-        } }),
+        .pending, .forward => self.module.types.forwardStub(self.module.types.internString(name)),
         // Genuinely undeclared: no type / alias / const author anywhere.
         .undeclared => {
             // The MAIN file is the `UnknownTypeChecker`'s domain — it emits
@@ -3549,10 +3553,7 @@ pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResoluti
             // A NON-main (imported / library) module is checker-trusted, so
             // this leaf is the sole guard: emit + poison with `.unresolved`.
             const is_main = if (self.main_file) |mf| std.mem.eql(u8, from, mf) else true;
-            if (is_main) return self.module.types.intern(.{ .@"struct" = .{
-                .name = self.module.types.internString(name),
-                .fields = &.{},
-            } });
+            if (is_main) return self.module.types.forwardStub(self.module.types.internString(name));
             if (self.diagnostics) |d|
                 d.addFmt(.err, span, "unknown type '{s}'", .{name});
             return .unresolved;
@@ -4167,13 +4168,11 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     defer self.current_fn_decl = saved_fn_decl;
     self.current_fn_decl = fd;
 
-    // Re-use the existing function slot — switch builder to it. Pin the
-    // function's OWN source BEFORE resolving the return type, so a same-name
-    // shadowed type in the signature resolves against THIS
+    // Pin the function's OWN source BEFORE resolving the return type, so a
+    // same-name shadowed type in the signature resolves against THIS
     // function's module rather than the caller's (which, importing two
     // same-name authors, would be ambiguous). Param types below already
     // resolve after this point.
-    self.builder.func = fid;
     const func = &self.module.functions.items[@intFromEnum(fid)];
     self.setFunctionContext(fd);
 
@@ -4190,16 +4189,15 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
         return;
     }
     const stub = func.*;
+    self.module.promoteStub(fid);
     func.ret = ret_ty;
-    func.is_extern = false; // promote from extern stub to real function
     // `export` defines force external linkage + C ABI.
     func.linkage = if (isExportedEntryName(name) or fd.extern_export == .export_) .external else .internal;
     if (fd.abi == .c or fd.extern_export == .export_) func.call_conv = .c;
-    // Set inst_counter to param count (params occupy refs 0..N-1). IR params
-    // = AST params + 1 if the function carries `__sx_ctx` at slot 0.
+    // IR params = AST params + 1 if the function carries `__sx_ctx` at slot 0.
     const ctx_slots: usize = if (func.has_implicit_ctx) 1 else 0;
     std.debug.assert(func.params.len == fd.params.len + ctx_slots);
-    self.builder.inst_counter = @intCast(func.params.len);
+    _ = self.builder.enterFunction(fid);
 
     // Create entry block
     const entry_name = self.module.types.internString("entry");
@@ -4280,9 +4278,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
 
     self.builder.finalize();
     if (self.expansion.awaiting()) {
-        const lowered = &self.module.functions.items[@intFromEnum(fid)];
-        lowered.deinit(self.module.alloc);
-        lowered.* = stub;
+        self.module.restoreStub(fid, stub);
         _ = self.lowered_fids.remove(fid);
         _ = self.lowered_functions.remove(name);
     }
