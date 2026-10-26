@@ -891,7 +891,7 @@ pub const Lowering = struct {
     /// report the same error two or three times as the speculative fast path
     /// diagnoses and its null-fallback re-lowers through the guarded
     /// identifier machinery. First site wins; later sites stay silent-but-
-    /// poisoned (they still return placeholders, and hasErrors() aborts).
+    /// poisoned (they still return a poison, and hasErrors() aborts).
     diag_enclosing_seen: std.StringHashMap(void) = undefined,
     /// Dedupe for the const-alias-cycle diagnostic, keyed by the identity of
     /// the cycle's head declaration: `followAliasChain` is probed
@@ -3124,7 +3124,7 @@ pub const Lowering = struct {
     /// `name` across a boundary that cannot reach it: a static nested `::`
     /// function, which has no environment at all, or a lambda, whose
     /// environment is exactly the `_{ … }` it wrote. Diagnose loudly and emit a
-    /// placeholder; `hasErrors()` aborts before codegen so the placeholder
+    /// poison; `hasErrors()` aborts before codegen so the poison
     /// never runs. Deduped per
     /// (function, name): the guard sits at every resolution layer and a
     /// speculative fast path's diagnostic would otherwise repeat when its
