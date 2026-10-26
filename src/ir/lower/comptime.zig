@@ -1528,14 +1528,23 @@ pub fn substituteComptimeNodes(self: *Lowering, node: *const Node, cpn: std.Stri
 /// Lower a call to a function with comptime params by inlining its body.
 /// Comptime params are substituted, `@insert` expressions are evaluated.
 /// `order` is the written order of a named call's argument positions.
-/// A module-level function's body is isolated from the caller as a selected
-/// method's is; one declared inside a body shares that body's names.
+/// Its body is isolated from the caller as a selected method's is.
 pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
     if (self.body_local_fns.contains(fd))
-        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, 0, false, false, .ambient, call_node.callee.span);
+        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, 0, .{ .declaring = declaringScope(self, fd) }, false, .ambient, call_node.callee.span);
     var own = self.genericResolver().buildTypeBindings(fd, call_node.args);
     defer own.deinit();
-    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, 0, true, false, .{ .own = own }, call_node.callee.span);
+    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, 0, .module, false, .{ .own = own }, call_node.callee.span);
+}
+
+/// The scope on the current chain that declares the body-local function `fd`.
+fn declaringScope(self: *Lowering, fd: *const ast.FnDecl) ?*Scope {
+    var at = self.scope;
+    while (at) |scope| : (at = scope.parent) {
+        const mangled = scope.fn_names.get(fd.name) orelse continue;
+        if (self.program_index.lookup(.function, mangled) == fd) return scope;
+    }
+    return null;
 }
 
 /// Core of `lowerComptimeCall`, parameterized over the EFFECTIVE call-site arg
@@ -1546,7 +1555,7 @@ pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *con
 /// (e.g. `type_bindings` for a generic struct's `T`) before invoking this — the
 /// body lowers with whatever bindings are active.
 pub fn lowerComptimeCallArgs(self: *Lowering, fd: *const ast.FnDecl, call_args: []const *Node) Ref {
-    return lowerComptimeCallArgsMode(self, fd, call_args, null, 0, false, false, .ambient, fd.body.span);
+    return lowerComptimeCallArgsMode(self, fd, call_args, null, 0, .caller, false, .ambient, fd.body.span);
 }
 
 /// Inline a selected comptime METHOD with a hygienic call frame. `call_args`
@@ -1567,7 +1576,7 @@ pub fn lowerComptimeMethodCallArgs(
     first_arg_is_receiver: bool,
     call_span: ast.Span,
 ) Ref {
-    return lowerComptimeCallArgsMode(self, fd, call_args, order, 0, true, first_arg_is_receiver, .ambient, call_span);
+    return lowerComptimeCallArgsMode(self, fd, call_args, order, 0, .module, first_arg_is_receiver, .ambient, call_span);
 }
 
 /// Generalization of `lowerComptimeCallArgs` that skips the FIRST `skip_params`
@@ -1578,8 +1587,19 @@ pub fn lowerComptimeMethodCallArgs(
 /// `fd.params[skip_params..]`. With `skip_params == 0` this is
 /// `lowerComptimeCallArgs`.
 pub fn lowerComptimeCallArgsSkip(self: *Lowering, fd: *const ast.FnDecl, call_args: []const *Node, skip_params: usize) Ref {
-    return lowerComptimeCallArgsMode(self, fd, call_args, null, skip_params, false, false, .ambient, fd.body.span);
+    return lowerComptimeCallArgsMode(self, fd, call_args, null, skip_params, .caller, false, .ambient, fd.body.span);
 }
+
+/// The names an inlined comptime body sees besides its own.
+const CalleeScope = union(enum) {
+    /// The caller's: the body shares its scope.
+    caller,
+    /// None of the caller's: a module-level function or a method.
+    module,
+    /// A body-local function's declaring scope, across a nested function's
+    /// boundary: its siblings resolve, an enclosing runtime value does not.
+    declaring: ?*Scope,
+};
 
 /// The type substitution an inlined comptime body lowers under.
 const BodyBindings = union(enum) {
@@ -1882,7 +1902,7 @@ fn lowerComptimeCallArgsMode(
     call_args: []const *Node,
     order: ?[]const usize,
     skip_params: usize,
-    isolate_callee: bool,
+    callee: CalleeScope,
     first_arg_is_receiver: bool,
     body_bindings: BodyBindings,
     call_span: ast.Span,
@@ -1895,7 +1915,9 @@ fn lowerComptimeCallArgsMode(
     defer at_entry.install(self);
     var staging_scope = Scope.init(self.alloc, caller_scope, &self.next_binding_id);
     defer staging_scope.deinit();
-    var callee_scope = Scope.init(self.alloc, null, &self.next_binding_id);
+    const isolate_callee = callee != .caller;
+    var callee_scope = Scope.init(self.alloc, if (callee == .declaring) callee.declaring else null, &self.next_binding_id);
+    if (callee == .declaring) callee_scope.boundary = .nested_fn;
     defer callee_scope.deinit();
     // Pack arguments lower over the caller's scope, never over the staging
     // scope, which the value params and a slice variadic bind into.
