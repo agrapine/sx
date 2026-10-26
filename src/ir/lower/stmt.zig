@@ -960,6 +960,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
                     ref = self.coerceToType(ref, ref_ty, ty);
                 }
             }
+            if (bindRecovery(self, vd.name, ref, ty)) return;
             // A value that did not convert beside errors reported elsewhere
             // leaves the slot unwritten.
             if (self.module.types.sameType(self.builder.getRefType(ref), ty)) self.builder.store(slot, ref);
