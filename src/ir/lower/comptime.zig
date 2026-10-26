@@ -448,13 +448,12 @@ fn constSelectedValue(self: *Lowering, name: []const u8, sel: SelectedConst, exp
     return self.coerceConstant(value, sel.info.ty, expected_ty);
 }
 
-/// Serialize an enum-literal initializer (`.Variant`) into a static
-/// `ConstantValue.int` holding the variant's tag value, resolved against the
-/// destination enum type `ty`. The tag respects explicit variant values
-/// (`enum { a; b :: 5; }`); the enum's backing width is applied by the
-/// const emitters via the destination type's LLVM type. Plain enums only —
-/// a payload enum or non-enum destination is diagnosed loudly rather than
-/// silently zero-initialized.
+/// Serialize an enum-literal initializer (`.Variant`) into a static constant
+/// of the destination enum type `ty`, holding the variant's tag value. The tag
+/// respects explicit variant values (`enum { a; b :: 5; }`); the enum's
+/// backing width is applied by the const emitters via the destination type's
+/// LLVM type. A non-enum destination is diagnosed loudly rather than silently
+/// zero-initialized.
 pub fn constEnumLiteral(self: *Lowering, el: *const ast.EnumLiteral, ty: TypeId, span: ast.Span) ?inst_mod.ConstantValue {
     if (!ty.isBuiltin()) {
         const info = self.module.types.get(ty);
@@ -464,9 +463,9 @@ pub fn constEnumLiteral(self: *Lowering, el: *const ast.EnumLiteral, ty: TypeId,
             for (e.variants, 0..) |variant, i| {
                 if (variant.name != name_id) continue;
                 if (e.values) |vals| {
-                    if (i < vals.len) return .{ .int = vals[i] };
+                    if (i < vals.len) return tagConstant(self, e, vals[i]);
                 }
-                return .{ .int = @intCast(i) };
+                return tagConstant(self, e, @intCast(i));
             }
             if (self.diagnostics) |d|
                 d.addFmt(.err, span, "'.{s}' is not a variant of enum '{s}'", .{ el.name, self.module.types.getString(e.name) });
@@ -476,6 +475,17 @@ pub fn constEnumLiteral(self: *Lowering, el: *const ast.EnumLiteral, ty: TypeId,
     if (self.diagnostics) |d|
         d.addFmt(.err, span, "enum-literal global initializer '.{s}' is only supported for a plain enum destination type", .{el.name});
     return null;
+}
+
+/// The constant of a payload-free value of enum `e` with tag `tag`. A
+/// payload-free enum is its tag; one laid out as `{ tag, payload area }` (it
+/// carries a payload or states its layout) holds the tag over a zeroed area.
+fn tagConstant(self: *Lowering, e: types.TypeInfo.EnumInfo, tag: i64) inst_mod.ConstantValue {
+    if (!e.hasPayload() and e.layout == null) return .{ .int = tag };
+    const fields = self.alloc.alloc(inst_mod.ConstantValue, 2) catch @panic("out of memory");
+    fields[0] = .{ .int = tag };
+    fields[1] = .zeroinit;
+    return .{ .aggregate = fields };
 }
 
 /// Try to convert a struct literal into a compile-time ConstantValue.aggregate of the
