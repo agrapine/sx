@@ -568,6 +568,9 @@ pub const Lowering = struct {
     /// operand, and each operand a reached node computes its value from at its
     /// own target (see `reachOperand`).
     cast_reached: ?*const Node = null,
+    /// The `==`/`!=` whose operands `lowerBinaryOp` is lowering. A bare `.X`
+    /// operand of it names the variant's tag alone, payload or not.
+    equality: ?*const ast.BinaryOp = null,
     /// The inferred type of the arithmetic, bitwise or shift operation
     /// `lowerBinaryOp` lowered last, which its parent operation reads in place
     /// of typing that operand's subtree.
@@ -5061,6 +5064,7 @@ pub const Lowering = struct {
     pub const isElseMember = lower_expr.isElseMember;
     pub const elseMemberCall = lower_expr.elseMemberCall;
     pub const refuseBareElseMember = lower_expr.refuseBareElseMember;
+    pub const refuseBarePayloadVariant = lower_expr.refuseBarePayloadVariant;
     pub const dedupeExternSymbol = lower_decl.dedupeExternSymbol;
     pub const resolveVariantValue = lower_expr.resolveVariantValue;
     pub const resolveVariantIndex = lower_expr.resolveVariantIndex;
