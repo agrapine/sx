@@ -3405,8 +3405,9 @@ pub fn lowerSliceExpr(self: *Lowering, se: *const ast.SliceExpr) Ref {
                 .base_ty = self.module.types.manyPtrTo(elem_ty),
             } }, slice_ty);
         }
-        // A recovery value's subslice is a recovery value of the slice type.
-        if (self.isRecovery(obj))
+        // A recovery value of named storage has no address to walk back to;
+        // its subslice is a recovery value of the slice type.
+        if (self.isRecovery(obj) and namesStorage(self, se.object))
             return self.builder.emit(.{ .subslice = .{ .base = obj, .lo = lo, .hi = hi, .base_ty = obj_ty } }, slice_ty);
         // Non-addressable array rvalue (a call result, a struct/array literal,
         // a by-value binding …): there is no persistent backing to view, so a
@@ -3419,6 +3420,34 @@ pub fn lowerSliceExpr(self: *Lowering, se: *const ast.SliceExpr) Ref {
         return self.builder.emit(.{ .subslice = .{ .base = obj, .lo = lo, .hi = hi, .base_ty = obj_ty } }, slice_ty);
     }
     return self.builder.emit(.{ .subslice = .{ .base = obj, .lo = lo, .hi = hi, .base_ty = obj_ty } }, slice_ty);
+}
+
+/// Whether `node` names storage a slice can view: a name, a dereference, a
+/// member of storage or read through a pointer, or an element of storage or
+/// of anything but an array value. A local `::` constant names its
+/// initializer's storage, and a `for` element is an element of its iterable.
+fn namesStorage(self: *Lowering, node: *const Node) bool {
+    switch (node.data) {
+        .identifier => |id| {
+            const binding = (if (self.scope) |scope| scope.lookup(id.name) else null) orelse return true;
+            const source = binding.source orelse return true;
+            return if (binding.origin == .for_element) elementNamesStorage(self, source) else namesStorage(self, source);
+        },
+        .deref_expr => return true,
+        .field_access => |fa| {
+            const ty = self.inferExprType(fa.object);
+            return (!ty.isBuiltin() and self.module.types.get(ty) == .pointer) or namesStorage(self, fa.object);
+        },
+        .index_expr => |ie| return elementNamesStorage(self, ie.object),
+        else => return false,
+    }
+}
+
+/// Whether an element of `container` names storage: an array value's element
+/// is in the array's storage, and any other element is read through a pointer.
+fn elementNamesStorage(self: *Lowering, container: *const Node) bool {
+    const ty = self.inferExprType(container);
+    return ty.isBuiltin() or self.module.types.get(ty) != .array or namesStorage(self, container);
 }
 
 /// The index of the first `sentinel` at or after `lo` in the many-pointer `base`.

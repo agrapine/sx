@@ -1484,7 +1484,7 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             }
             break :blk self.builder.emit(.{ .index_get = .{ .lhs = prep.data, .rhs = cur } }, bind_ty);
         };
-        body_scope.put(cap.name, .{ .ref = elem, .ty = bind_ty, .is_alloca = false, .is_ref_capture = cap.by_ref, .origin = .for_element });
+        body_scope.put(cap.name, .{ .ref = elem, .ty = bind_ty, .is_alloca = false, .is_ref_capture = cap.by_ref, .origin = .for_element, .source = fe.iterables[i].expr });
     }
 
     // Save and set loop targets
