@@ -1663,19 +1663,6 @@ const StagedRuntimeArg = struct {
     value: Ref,
 };
 
-/// `isTypeParamDecl` includes every `$` parameter, including comptime VALUES
-/// such as `$o: Ord`. Only metatype/protocol-constrained params are argument
-/// slots that disappear in the inferred generic-call form.
-fn isComptimeTypeBindingParam(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param) bool {
-    for (fd.type_params) |tp| {
-        if (!std.mem.eql(u8, tp.name, param.name) or tp.constraint.data != .type_expr) continue;
-        const constraint = tp.constraint.data.type_expr.name;
-        return std.mem.eql(u8, constraint, "Type") or
-            self.isProtocolConstraint(constraint, fd.body.source_file);
-    }
-    return false;
-}
-
 /// Validate the source argument count using the same explicit-vs-inferred type
 /// parameter rule as the binder below. Comptime calls consume AST arguments
 /// themselves, before the ordinary call path, so leaving this check to
@@ -1685,15 +1672,15 @@ fn checkComptimeCallArity(
     self: *Lowering,
     fd: *const ast.FnDecl,
     supplied: usize,
+    type_args_explicit: bool,
     first_arg_is_receiver: bool,
     span: ast.Span,
 ) bool {
     const params = fd.params;
-    const type_args_explicit = supplied == params.len;
     var min: usize = 0;
     var max: ?usize = 0;
     for (params) |*param| {
-        if (isComptimeTypeBindingParam(self, fd, param) and !type_args_explicit) continue;
+        if (self.genericResolver().declaresTypeSlot(fd, param) and !type_args_explicit) continue;
         if (param.is_variadic) {
             max = null;
             break;
@@ -1916,7 +1903,8 @@ fn lowerComptimeCallArgsMode(
     body_bindings: BodyBindings,
     call_span: ast.Span,
 ) Ref {
-    if (checkComptimeCallArity(self, fd, call_args.len, first_arg_is_receiver, call_span))
+    const type_args_explicit = self.genericResolver().typesPassedExplicitly(fd, call_args);
+    if (checkComptimeCallArity(self, fd, call_args.len, type_args_explicit, first_arg_is_receiver, call_span))
         return Ref.none;
 
     const caller_scope = self.scope;
@@ -1951,12 +1939,8 @@ fn lowerComptimeCallArgsMode(
     var pack_arg_name: ?[]const u8 = null;
     var pack_arg_slice: []const *const Node = &.{};
 
-    // A generic `$T: Type` declaration consumes a source argument only in the
-    // explicit form. In the inferred form it has no argument slot, matching
-    // GenericResolver.buildTypeBindings.
-    const type_args_explicit = call_args.len == fd.params.len;
     for (fd.params, 0..) |param, param_idx| {
-        if (isComptimeTypeBindingParam(self, fd, &param)) {
+        if (self.genericResolver().declaresTypeSlot(fd, &param)) {
             if (type_args_explicit and call_arg_idx < call_args.len) call_arg_idx += 1;
             continue;
         }
