@@ -5788,7 +5788,7 @@ fn loweredOperationType(self: *Lowering, operand: *const Node) ?TypeId {
 }
 
 fn isRefusedOperand(self: *Lowering, ref: Ref) bool {
-    return self.isRecovery(ref) or self.builder.getRefType(ref) == .unresolved;
+    return self.builder.getRefType(ref) == .unresolved;
 }
 
 /// A guard-narrowed optional operand's payload: it compares as its payload.
@@ -5809,8 +5809,10 @@ fn refusedOperationType(op: ast.BinaryOp.Op, operands: TypeId) TypeId {
 
 /// `lhs op rhs` over operands already lowered.
 fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_ty: TypeId, lhs_span: ast.Span, rhs_value: Ref, rhs_ty: TypeId, rhs_span: ast.Span) Ref {
-    // A refused or unresolved operand already reported its error; the
-    // operation over it reports nothing further.
+    // An operand typed `.unresolved` already reported its error, or awaits
+    // its fold; the operation over it reports nothing further. A typed
+    // recovery operand takes the checks below, and `Builder.append` makes
+    // the operation a recovery value of its own type.
     if (isRefusedOperand(self, lhs_value) or isRefusedOperand(self, rhs_value)) {
         const ty = refusedOperationType(op, .unresolved);
         return if (self.expansion.awaiting()) self.awaiting(ty) else self.poison(ty);
