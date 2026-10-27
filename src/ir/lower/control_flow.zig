@@ -13,6 +13,7 @@ const BlockId = inst_mod.BlockId;
 
 const lower = @import("../lower.zig");
 const lower_stmt = @import("stmt.zig");
+const lower_expr = @import("expr.zig");
 const lower_error = @import("error.zig");
 const lower_juxtaposition = @import("juxtaposition.zig");
 const Lowering = lower.Lowering;
@@ -1286,6 +1287,7 @@ const IterPrep = struct {
     elem_ty: TypeId = .unresolved,
     is_array: bool = false,
     storage: ?Ref = null, // array's own alloca when addressable (not deref'd)
+    temporary: bool = false,
 };
 
 /// A written capture annotation names the ELEMENT type, whatever the capture
@@ -1379,6 +1381,7 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             else
                 null;
             var data = if (narrowed_child) |child| self.lowerNarrowedContainer(it.expr, child) else self.lowerExpr(it.expr);
+            const typeless = self.isTypelessRecovery(data);
             var data_ty = narrowed_child orelse self.inferExprType(it.expr);
 
             // `*List` / `*[]T` etc. — deref to the collection value. Tracked
@@ -1405,13 +1408,13 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
 
             const elem_ty = self.getElementType(data_ty);
             if (elem_ty == .unresolved) {
-                if (self.diagnostics) |d| {
+                if (self.diagnostics) |d| if (!typeless) {
                     if (data_ty == .unresolved) {
                         d.addFmt(.err, it.expr.span, "cannot iterate this expression", .{});
                     } else {
                         d.addFmt(.err, it.expr.span, "cannot iterate a value of type '{s}'", .{self.formatTypeName(data_ty)});
                     }
-                }
+                };
                 return self.builder.constInt(0, .void);
             }
             const is_array = !data_ty.isBuiltin() and self.module.types.get(data_ty) == .array;
@@ -1432,6 +1435,7 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
                 .elem_ty = elem_ty,
                 .is_array = is_array,
                 .storage = storage,
+                .temporary = !lower_expr.elementNamesStorage(self, it.expr),
             }) catch unreachable;
         }
     }
@@ -1483,7 +1487,7 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             }
             break :blk self.builder.emit(.{ .index_get = .{ .lhs = prep.data, .rhs = cur } }, bind_ty);
         };
-        body_scope.put(cap.name, .{ .ref = elem, .ty = bind_ty, .is_alloca = false, .is_ref_capture = cap.by_ref, .origin = .for_element });
+        body_scope.put(cap.name, .{ .ref = elem, .ty = bind_ty, .is_alloca = false, .is_ref_capture = cap.by_ref, .origin = .for_element, .temporary = prep.temporary });
     }
 
     // Save and set loop targets

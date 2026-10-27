@@ -964,7 +964,7 @@ fn typeFunctionCallValue(self: *Lowering, name: []const u8, fd: *const ast.FnDec
         if (resolver.bindsTypeArgument(tp, fd.body.source_file) and !resolver.argBindsType(c.args[i])) return null;
     }
     const ty = self.instantiateTypeFunction(name, name, fd, c.args) orelse return null;
-    if (ty == .unresolved) return self.emitPlaceholder(name);
+    if (ty == .unresolved) return self.poison(.unresolved);
     return self.builder.constType(ty);
 }
 
@@ -1045,22 +1045,22 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
         .missing => |m| {
             if (self.diagnostics) |d|
                 d.addFmt(.err, m.span, "namespace '{s}' has no member '{s}'", .{ m.namespace, m.member });
-            return Ref.none;
+            return self.poison(.unresolved);
         },
         .not_visible => |hidden| {
             if (self.diagnostics) |d|
                 d.addFmt(.err, hidden.span, "namespace '{s}' is not visible; @import the module that declares it", .{hidden.alias});
-            return Ref.none;
+            return self.poison(.unresolved);
         },
         .ambiguous => |amb| {
             if (self.diagnostics) |d|
                 amb.alias.diagnose(d, amb.span);
-            return Ref.none;
+            return self.poison(.unresolved);
         },
         .non_callable => |nc| {
             if (self.diagnostics) |d|
                 d.addFmt(.err, nc.span, "cannot call '{s}' — this namespace member is not callable", .{nc.member});
-            return Ref.none;
+            return self.poison(.unresolved);
         },
         .never_qualified, .value_receiver, .type_prefix, .func, .callable_value => {},
     }
@@ -1690,7 +1690,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 if (ty != .unresolved) return self.builder.constType(ty);
             }
             // Unresolved function call
-            if (self.bareNameMissWaits(id.name)) return self.emitPlaceholder(id.name);
+            if (self.bareNameMissWaits(id.name)) return self.awaiting(.unresolved);
             return self.emitMiss(id.name, c.callee.span, .bare);
         },
         .field_access => |fa| {
@@ -1931,7 +1931,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             const fd = self.namespaceFnMember(&target, fa.field) orelse {
                                 if (self.diagnostics) |d|
                                     d.addFmt(.err, c.callee.span, "namespace '{s}' has no member '{s}'", .{ oname, fa.field });
-                                return Ref.none;
+                                return self.poison(.unresolved);
                             };
                             // Extern / builtin / #compiler bodies keep their
                             // literal global symbol — the existing bare-name
@@ -1955,13 +1955,13 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         .ambiguous => {
                             if (self.diagnostics) |d|
                                 d.addFmt(.err, fa.object.span, "namespace '{s}' is ambiguous: aliases from multiple flat-imported modules point at different targets; declare the alias locally", .{oname});
-                            return Ref.none;
+                            return self.poison(.unresolved);
                         },
                         .none => {
                             if (self.aliasDeclaredAnywhere(oname)) {
                                 if (self.diagnostics) |d|
                                     d.addFmt(.err, fa.object.span, "namespace '{s}' is not visible; @import the module that declares it", .{oname});
-                                return Ref.none;
+                                return self.poison(.unresolved);
                             }
                         },
                     }
@@ -2041,6 +2041,8 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             var obj = switch (receiver) {
                 .value, .place => |r| r,
             };
+            // A recovery receiver with no type has no method to look up.
+            if (self.isTypelessRecovery(obj)) return obj;
 
             // A guard-narrowed optional receiver dispatches through its
             // child implicitly — parity with field reads and the
@@ -2530,7 +2532,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 if (self.diagnostics) |diags| {
                     diags.addFmt(.err, c.callee.span, "cannot infer enum type for '.{s}' \u{2014} use an explicit type or assign to a typed variable", .{el.name});
                 }
-                return self.emitPlaceholder(el.name);
+                return self.poison(.unresolved);
             };
             // Validate the variant EXISTS before resolving its index —
             // `resolveVariantIndex` returns 0 for an unknown name, which would
@@ -2757,7 +2759,7 @@ pub fn diagnoseMissingContext(self: *Lowering, what: []const u8) Ref {
         // program's context would have been, so the demand is traceable.
         self.noteRegisteredContextFields(id);
     }
-    return self.emitPlaceholder("missing-context");
+    return self.poison(.unresolved);
 }
 
 /// The `Allocator` value currently installed as `context.allocator`.
@@ -4009,16 +4011,16 @@ fn integerValue(layout: types.IntLayout, raw: i64) i128 {
 fn lowerIntCastIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
     if (c.args.len != 2) {
         if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@intCast takes 2 arguments, got {d}", .{c.args.len});
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     }
     const dst = if (self.isStaticTypeArg(c.args[0])) self.resolveTypeArg(c.args[0]) else TypeId.unresolved;
     if (dst == .unresolved) {
         if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "@intCast expects a type known at compile time", .{});
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     }
     const dst_layout = self.module.types.integerLayout(dst) orelse {
         if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "@intCast expects an integer destination type, got '{s}'", .{self.formatTypeName(dst)});
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     };
     const saved_target = self.target_type;
     self.target_type = null;
@@ -4027,7 +4029,7 @@ fn lowerIntCastIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
     const src = self.builder.getRefType(val);
     const src_layout = self.module.types.integerLayout(src) orelse {
         if (self.diagnostics) |d| d.addFmt(.err, c.args[1].span, "@intCast expects an integer value, got '{s}'", .{self.formatTypeName(src)});
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     };
     const dst_min = integerValue(dst_layout, dst_layout.limit(false));
     const dst_max = integerValue(dst_layout, dst_layout.limit(true));
@@ -4039,7 +4041,7 @@ fn lowerIntCastIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
     }
     const set = self.intCastErrorSet() orelse {
         if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@intCast needs 'IntCastError' in scope — @import \"modules/std/core.sx\"", .{});
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     };
     const result_ty = self.module.types.internFailable(dst, set);
     var fits = self.builder.constBool(true);
@@ -4159,7 +4161,7 @@ fn lowerBoxedViewIntrinsic(self: *Lowering, id: intrinsics.Id, c: *const ast.Cal
             },
             .out_of_bounds => |bad| {
                 diagFieldBounds(self, bad.object_ty, bad.index, c.args[1].span);
-                return self.builder.constUndef(.unresolved);
+                return self.typelessRecovery();
             },
             .dynamic => {},
         }
@@ -4678,6 +4680,10 @@ pub fn reflectionTypeArgGuard(self: *Lowering, name: []const u8, c: *const ast.C
     } else {
         for (c.args) |a| {
             if (self.reflectionArgIsType(a)) continue;
+            if (self.recoveryBinding(a)) |value| if (self.isTypelessRecovery(value)) {
+                ok = false;
+                continue;
+            };
             if (self.diagnostics) |d| {
                 if (a.data == .comptime_pack_ref) {
                     d.addFmt(.err, a.span, "'$' introduces a generic parameter only in its declaration; write '{s}' here", .{a.data.comptime_pack_ref.pack_name});

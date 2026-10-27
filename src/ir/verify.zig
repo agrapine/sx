@@ -33,10 +33,9 @@ pub const Check = enum {
     store_pointee,
     /// The operands of an arithmetic, bitwise or comparison op differ in type.
     operand_types,
-    /// The instruction is typed `.unresolved`.
+    /// The instruction is typed `.unresolved` and is neither a `poison` nor
+    /// an `awaiting`.
     unresolved,
-    /// The instruction is a `placeholder`.
-    placeholder,
 };
 
 pub const Violation = struct {
@@ -112,8 +111,7 @@ fn verifyInto(out: *Violations, module: *const Module, fid: FuncId) void {
             if (!view.branchArgsFit(instruction.op)) out.add(fid, block_id, at, .branch_args);
             if (!view.storeFits(instruction.op)) out.add(fid, block_id, at, .store_pointee);
             if (!view.operandsAgree(instruction.op)) out.add(fid, block_id, at, .operand_types);
-            if (instruction.ty == .unresolved) out.add(fid, block_id, at, .unresolved);
-            if (instruction.op == .placeholder) out.add(fid, block_id, at, .placeholder);
+            if (instruction.ty == .unresolved and instruction.op != .poison and instruction.op != .awaiting) out.add(fid, block_id, at, .unresolved);
         }
     }
 

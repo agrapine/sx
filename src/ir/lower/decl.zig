@@ -222,6 +222,7 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
         .root => |r| r.decls,
         else => return,
     };
+    self.installRecovery();
     // Pass 0: pre-scan for `Context :: struct {...}`. If the program
     // imports `std.sx` it has Context, and every default-conv sx
     // function gets the implicit `__sx_ctx` param. Otherwise the
@@ -4550,12 +4551,7 @@ pub fn emitModuleConst(self: *Lowering, name: []const u8, ci: ModuleConstInfo, e
             if (ci.value.data != .call or self.fieldCall(ci.value) != null or self.builder.getRefType(ref) != .void or errorCount(self) != errors_before) return ref;
             if (self.diagnostics) |d|
                 d.addFmt(.err, ci.value.span, "'{s}' cannot bind 'void' — this expression produces no value", .{name});
-            return self.emitPlaceholder(name);
+            return self.poison(.unresolved);
         },
     }
-}
-
-pub fn emitPlaceholder(self: *Lowering, name: []const u8) Ref {
-    const sid = self.module.types.internString(name);
-    return self.builder.emit(.{ .placeholder = sid }, .i64);
 }

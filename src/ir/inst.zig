@@ -312,9 +312,11 @@ pub const Op = union(enum) {
     ret_void,
     @"unreachable",
 
-    // ── Misc ────────────────────────────────────────────────────────
-    /// No-op placeholder for unlowered AST nodes.
-    placeholder: StringId, // name of the unlowered construct
+    // ── Recovery ────────────────────────────────────────────────────
+    /// The value of a site that reported an error, where lowering goes on.
+    poison,
+    /// The value of a site whose fold awaits a fact; the fold lowers it again.
+    awaiting,
 };
 
 // ── Operand structs ─────────────────────────────────────────────────────
