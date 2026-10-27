@@ -1962,15 +1962,20 @@ fn noCompileTimeValue(self: *Lowering, at: *const Node, name: []const u8) error{
 }
 
 /// `node` read at `ty` in the caller's frame. A literal tree stands for itself;
-/// a payload variant folds each payload leaf; anything else folds on the VM.
+/// a payload variant folds each payload leaf; any other value of an enum with
+/// payloads has no literal, so it is refused; anything else folds on the VM.
 /// A `leaf` of a payload variant may have no value at compile time: the
 /// parameter's bound value still reads it at run time.
 fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []const u8, leaf: bool) ArgumentValue {
     if (isLiteralTree(node)) return .{ .literal = node };
     const info: ?types.TypeInfo = if (ty.isBuiltin()) null else self.module.types.get(ty);
     if (info != null and info.? == .@"enum") {
-        const variant = payloadVariant(self, node, info.?.@"enum") orelse return .{ .literal = node };
-        return payloadValue(self, node, variant, param_name);
+        if (payloadVariant(self, node, info.?.@"enum")) |variant| return payloadValue(self, node, variant, param_name);
+        if (info.?.@"enum".hasPayload()) {
+            if (leaf) return .runtime;
+            diagVariantLiteral(self, param_name, ty, node.span);
+            return .refused;
+        }
     }
     // A payload leaf's runtime value is no error here: the bound value reads
     // it at run time.
@@ -2621,6 +2626,11 @@ pub fn bindEnumValueParam(
     }
 }
 
+fn diagVariantLiteral(self: *Lowering, name: []const u8, constraint_ty: TypeId, span: ast.Span) void {
+    if (self.diagnostics) |d|
+        d.addFmt(.err, span, "comptime enum value parameter '{s}' must be a constant variant literal of '{s}' (e.g. `.variant` or `.variant(payload)`)", .{ name, self.formatTypeName(constraint_ty) });
+}
+
 /// Bind a payload-carrying enum comptime value param. The arg is one of two
 /// constant forms:
 ///   - a bare variant literal `.point` (no payload), an `.enum_literal` node, or
@@ -2644,13 +2654,11 @@ pub fn bindPayloadEnumValueParam(
     const variant_name: []const u8 = switch (arg_node.data) {
         .enum_literal => |el| el.name,
         .call => |c| if (c.callee.data == .enum_literal) c.callee.data.enum_literal.name else {
-            if (self.diagnostics) |d|
-                d.addFmt(.err, arg_node.span, "comptime enum value parameter '{s}' must be a constant variant literal of '{s}' (e.g. `.variant` or `.variant(payload)`)", .{ name, self.formatTypeName(constraint_ty) });
+            diagVariantLiteral(self, name, constraint_ty, arg_node.span);
             return;
         },
         else => {
-            if (self.diagnostics) |d|
-                d.addFmt(.err, arg_node.span, "comptime enum value parameter '{s}' must be a constant variant literal of '{s}' (e.g. `.variant` or `.variant(payload)`)", .{ name, self.formatTypeName(constraint_ty) });
+            diagVariantLiteral(self, name, constraint_ty, arg_node.span);
             return;
         },
     };
