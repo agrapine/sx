@@ -580,13 +580,18 @@ fn calleeBeforeArgs(
                     .binding => |b| b,
                     .local_fn => return null,
                 };
-                if (nb.crossed != .none) return null;
                 const shape = self.callableShapeOf(binding.ty) orelse return null;
                 // A fn-pointer pack-element alias dispatches through its substitution.
                 if (shape == .fn_ptr and binding.alias_node != null) return null;
+                const scoped: lower.Scope.ScopedBinding = .{ .binding = binding, .crossed = nb.crossed, .owner = nb.owner };
+                const ref = if (scoped.constantOwner()) |owner|
+                    self.constantAgain(owner, binding.ref, binding.ty) orelse return null
+                else if (nb.crossed != .none)
+                    return null
+                else if (binding.is_alloca) Ref.none else binding.ref;
                 break :named .{
                     .ty = binding.ty,
-                    .ref = if (binding.is_alloca) Ref.none else binding.ref,
+                    .ref = ref,
                     .addr = if (binding.is_alloca) binding.ref else null,
                     .node = c.callee,
                     .name = id.name,
@@ -1553,8 +1558,10 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             // reference. A NON-callable crossed binding falls
                             // through unused: the enclosing local is invisible
                             // to a static nested fn, so the name correctly
-                            // resolves to the module-scope callable below.
-                            if (nb.crossed != .none and (ty_info == .closure or ty_info == .function or
+                            // resolves to the module-scope callable below. A
+                            // compile-time evaluation calls a local constant
+                            // whose value `calleeBeforeArgs` emitted again.
+                            if (nb.crossed != .none and callee_value == null and (ty_info == .closure or ty_info == .function or
                                 self.uniqueLambdaThrough(binding.ty) != null or self.callableNominalThrough(binding.ty) != null))
                             {
                                 _ = self.crossedBinding(id.name, c.callee.span, .{ .binding = binding, .crossed = nb.crossed, .owner = nb.owner }, .unresolved);

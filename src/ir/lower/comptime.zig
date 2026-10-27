@@ -115,7 +115,7 @@ pub fn untypedLeaf(self: *Lowering, node: *const Node) ?program_index_mod.Untype
     if (name) |n| {
         if (self.scope) |scope| {
             const scoped = scope.lookupBoundary(n);
-            if (scoped.crossed != .none) return null;
+            if (scoped.crossed != .none and scoped.constantOwner() == null) return null;
             if (scoped.binding) |binding| return binding.untyped;
         }
     }
@@ -2890,11 +2890,12 @@ pub fn comptimeIntNamed(self: *Lowering, name: []const u8) ?i128 {
     }
     if (self.scope) |scope| {
         const scoped = scope.lookupBoundary(name);
-        if (scoped.crossed != .none) return null;
+        const constant_owner = scoped.constantOwner();
+        if (scoped.crossed != .none and constant_owner == null) return null;
         if (scoped.binding) |binding| {
             if (binding.untyped_integer) |v| return v;
             if (binding.origin != .local_const or !self.isIntEx(binding.ty)) return null;
-            if (scoped.owner) |owner| return switch (self.builder.refOpIn(owner, binding.ref) orelse return null) {
+            if (constant_owner) |owner| return switch (self.builder.refOpIn(owner, binding.ref) orelse return null) {
                 .const_int => |v| self.intConstantValue(v, binding.ty),
                 else => null,
             };

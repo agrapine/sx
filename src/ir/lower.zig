@@ -411,8 +411,10 @@ pub const Scope = struct {
         /// by the boundary lookups, which name the env field to write.
         lambda,
         /// The ROOT scope of a compile-time evaluation over an enclosing body.
-        /// A local constant above it resolves; any other value binding above
-        /// it is a runtime value of `owner`, which has none at compile time.
+        /// A value binding above it belongs to `owner`, whose refs the
+        /// evaluation's function cannot read: a local constant's value is
+        /// emitted again, and any other binding is a runtime value, which has
+        /// none at compile time.
         comptime_eval,
     };
 
@@ -465,19 +467,30 @@ pub const Scope = struct {
     /// hit.
     /// `owner` is the function a binding reached across a `comptime_eval`
     /// boundary belongs to.
-    pub const ScopedBinding = struct { binding: ?Binding, crossed: Boundary, owner: ?FuncId = null };
+    pub const ScopedBinding = struct {
+        binding: ?Binding,
+        crossed: Boundary,
+        owner: ?FuncId = null,
+
+        /// The function a local constant reached across a `comptime_eval`
+        /// boundary belongs to; its value, not its ref, is what the
+        /// evaluation reads.
+        pub fn constantOwner(sb: ScopedBinding) ?FuncId {
+            const b = sb.binding orelse return null;
+            return if (sb.crossed == .comptime_eval and b.origin == .local_const) sb.owner else null;
+        }
+    };
     pub fn lookupBoundary(self: *const Scope, name: []const u8) ScopedBinding {
         var s: ?*const Scope = self;
         var crossing = Crossing{};
         while (s) |sc| : (s = sc.parent) {
-            if (sc.map.get(name)) |b| return .{ .binding = b, .crossed = crossing.of(b), .owner = crossing.owner };
+            if (sc.map.get(name)) |b| return .{ .binding = b, .crossed = crossing.of(), .owner = crossing.owner };
             crossing.cross(sc);
         }
         return .{ .binding = null, .crossed = .none };
     }
 
-    /// The boundaries a lookup has crossed so far. A `comptime_eval` boundary
-    /// lets a local constant through.
+    /// The boundaries a lookup has crossed so far.
     const Crossing = struct {
         first: Boundary = .none,
         owner: ?FuncId = null,
@@ -488,9 +501,9 @@ pub const Scope = struct {
             } else if (c.first == .none) c.first = sc.boundary;
         }
 
-        fn of(c: Crossing, b: Binding) Boundary {
+        fn of(c: Crossing) Boundary {
             if (c.first != .none) return c.first;
-            return if (c.owner != null and b.origin != .local_const) .comptime_eval else .none;
+            return if (c.owner != null) .comptime_eval else .none;
         }
     };
 
@@ -538,7 +551,7 @@ pub const Scope = struct {
         var s: ?*const Scope = self;
         var crossing = Crossing{};
         while (s) |sc| : (s = sc.parent) {
-            if (sc.map.get(name)) |b| return .{ .near = .{ .binding = b }, .crossed = crossing.of(b), .owner = crossing.owner };
+            if (sc.map.get(name)) |b| return .{ .near = .{ .binding = b }, .crossed = crossing.of(), .owner = crossing.owner };
             if (sc.fn_names.get(name)) |m| return .{ .near = .{ .local_fn = m }, .crossed = crossing.first };
             crossing.cross(sc);
         }
@@ -2370,11 +2383,12 @@ pub const Lowering = struct {
     pub fn lookupFloatName(self: *Lowering, name: []const u8) ?f64 {
         if (self.scope) |scope| {
             const scoped = scope.lookupBoundary(name);
-            if (scoped.crossed != .none) return null;
+            const constant_owner = scoped.constantOwner();
+            if (scoped.crossed != .none and constant_owner == null) return null;
             if (scoped.binding) |binding| {
                 if (binding.origin != .local_const) return null;
                 if (binding.untyped_integer) |v| return @floatFromInt(v);
-                if (scoped.owner) |owner| return switch (self.builder.refOpIn(owner, binding.ref) orelse return null) {
+                if (constant_owner) |owner| return switch (self.builder.refOpIn(owner, binding.ref) orelse return null) {
                     .const_float => |v| v,
                     .const_int => |v| @floatFromInt(v),
                     else => null,
@@ -2390,7 +2404,7 @@ pub const Lowering = struct {
     pub fn nameIsFloatTyped(self: *Lowering, name: []const u8) bool {
         if (self.scope) |scope| {
             const scoped = scope.lookupBoundary(name);
-            if (scoped.crossed != .none) return false;
+            if (scoped.crossed != .none and scoped.constantOwner() == null) return false;
             if (scoped.binding) |binding| return isFloat(binding.ty);
         }
         return self.sourceConstIsFloatTyped(name, null);
@@ -3218,6 +3232,15 @@ pub const Lowering = struct {
         return self.diagEnclosingLocalRef(name, span, sb.crossed);
     }
 
+    /// Whether `sb` is a local constant reached across a `comptime_eval`
+    /// boundary whose value is no recovery value: a site that judges a binding
+    /// by its storage judges it as it would in scope.
+    pub fn constantAcross(self: *Lowering, sb: Scope.ScopedBinding) bool {
+        const owner = sb.constantOwner() orelse return false;
+        const op = self.builder.refOpIn(owner, sb.binding.?.ref) orelse return false;
+        return op != .poison and op != .awaiting;
+    }
+
     /// `binding`, a local constant of `owner` that a compile-time evaluation
     /// reads across its boundary. A constant value is emitted again in the
     /// evaluation's own function; any other value is a runtime value of
@@ -3228,12 +3251,14 @@ pub const Lowering = struct {
     }
 
     /// `ref` of `owner` emitted again at `ty` in the current function, when its
-    /// value is a constant: a constant op, a variant of constants, or the call
-    /// of the `@run` wrapper that computes one.
-    fn constantAgain(self: *Lowering, owner: FuncId, ref: Ref, ty: TypeId) ?Ref {
+    /// value is a constant: a constant op, a function, a lambda with no env, a
+    /// variant of constants, or the call of the `@run` wrapper that computes
+    /// one.
+    pub fn constantAgain(self: *Lowering, owner: FuncId, ref: Ref, ty: TypeId) ?Ref {
         const op = self.builder.refOpIn(owner, ref) orelse return null;
         return switch (op) {
-            .const_int, .const_float, .const_bool, .const_string, .const_null, .const_type => self.builder.emit(op, ty),
+            .const_int, .const_float, .const_bool, .const_string, .const_null, .const_type, .func_ref => self.builder.emit(op, ty),
+            .closure_create => |cc| if (cc.env.isNone()) self.builder.emit(op, ty) else null,
             .enum_init => |e| {
                 if (e.payload == .none) return self.builder.enumInit(e.tag, .none, ty);
                 const payload_ty = self.builder.refTypeIn(owner, e.payload) orelse return null;

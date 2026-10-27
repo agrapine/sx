@@ -1705,7 +1705,7 @@ pub fn diagEnclosingRootWrite(self: *Lowering, target: *const Node) bool {
     if (root.data != .identifier) return false;
     const scope = self.scope orelse return false;
     const sb = scope.lookupBoundary(root.data.identifier.name);
-    if (sb.crossed == .none) return false;
+    if (sb.crossed == .none or self.constantAcross(sb)) return false;
     _ = self.crossedBinding(root.data.identifier.name, target.span, sb, .unresolved);
     return true;
 }
@@ -1805,7 +1805,7 @@ fn nonstoreRootOf(self: *Lowering, target: *const Node) ?NonstoreRoot {
     const scope = self.scope orelse return null;
     const name = storageRootName(self, target) orelse return null;
     const scoped = scope.lookupBoundary(name);
-    if (scoped.crossed != .none) return null;
+    if (scoped.crossed != .none and !self.constantAcross(scoped)) return null;
     const b = scoped.binding orelse return null;
     if (b.is_alloca or b.is_ref_capture) return null;
     return .{ .name = name, .binding = b };

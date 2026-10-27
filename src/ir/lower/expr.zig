@@ -4123,8 +4123,8 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             }
             if (self.scope) |scope| {
                 const sb = scope.lookupBoundary(id.name);
+                if (sb.constantOwner()) |owner| break :blk self.crossedConstant(id.name, node.span, sb.binding.?, owner);
                 if (sb.crossed != .none) break :blk self.crossedBinding(id.name, node.span, sb, sb.binding.?.ty);
-                if (sb.owner) |owner| break :blk self.crossedConstant(id.name, node.span, sb.binding.?, owner);
                 if (sb.binding) |binding| {
                     // `inline for x in xs` element capture — lower the
                     // synthesized `xs[<i>]` it aliases.
@@ -4456,14 +4456,15 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 const id_name = uop.operand.data.identifier.name;
                 if (self.scope) |scope| {
                     const sb = scope.lookupBoundary(id_name);
-                    if (sb.crossed != .none) break :blk self.crossedBinding(id_name, node.span, sb, self.module.types.ptrTo(sb.binding.?.ty));
+                    const across = self.constantAcross(sb);
+                    if (sb.crossed != .none and !across) break :blk self.crossedBinding(id_name, node.span, sb, self.module.types.ptrTo(sb.binding.?.ty));
                     if (sb.binding) |binding| {
                         if (binding.is_alloca) {
                             self.exposeAddress(binding);
                             const ptr_ty = self.module.types.ptrTo(binding.ty);
                             break :blk self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, ptr_ty);
                         }
-                        if (self.isRecovery(binding.ref)) break :blk self.recoveryAt(binding.ref, self.module.types.ptrTo(binding.ty));
+                        if (!across and self.isRecovery(binding.ref)) break :blk self.recoveryAt(binding.ref, self.module.types.ptrTo(binding.ty));
                         // A non-storage value binding — a scalar `::` constant
                         // folded to its value (`is_alloca == false`, not a
                         // ref-capture pointer or pack-element alias). It has NO
