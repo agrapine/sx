@@ -1540,11 +1540,15 @@ pub fn substituteComptimeNodes(self: *Lowering, node: *const Node, cpn: std.Stri
 /// Comptime params are substituted, `@insert` expressions are evaluated.
 /// `order` is the written order of a named call's argument positions.
 pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
-    if (self.body_local_fns.contains(fd))
-        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = declaringScope(self, fd) }, false, .ambient, call_node.callee.span);
     var own = self.genericResolver().buildTypeBindings(fd, call_node.args);
     defer own.deinit();
-    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, false, .{ .own = own }, call_node.callee.span);
+    if (!self.body_local_fns.contains(fd))
+        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, false, .{ .own = own }, call_node.callee.span);
+    var declared = if (self.type_bindings) |ambient| ambient.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
+    defer declared.deinit();
+    var it = own.iterator();
+    while (it.next()) |binding| declared.put(binding.key_ptr.*, binding.value_ptr.*) catch @panic("out of memory");
+    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = declaringScope(self, fd) }, false, .{ .own = declared }, call_node.callee.span);
 }
 
 /// The scope on the current chain that declares the body-local function `fd`.
@@ -1590,11 +1594,12 @@ const CalleeScope = union(enum) {
 /// The type substitution an inlined comptime body lowers under.
 const BodyBindings = union(enum) {
     /// The one in effect at the call: the callee's own bindings the method
-    /// entry installs, or the enclosing body's for a function declared inside it.
+    /// entry installs.
     ambient,
-    /// A module-level free comptime function's own binders, inferred from the
-    /// call's arguments. They type its formals and its body; its arguments
-    /// lower under the caller's.
+    /// A free comptime function's own binders, inferred from the call's
+    /// arguments, over the binders in force where a body-local one is
+    /// declared. They type its parameters and its body; its arguments lower
+    /// under the caller's.
     own: std.StringHashMap(TypeId),
 };
 
@@ -1873,10 +1878,19 @@ const ArgumentValue = union(enum) {
 /// and a leaf with no value at compile time leaves the parameter `runtime`.
 /// Null when the argument has no value at compile time: the reason is
 /// reported, or the fold awaits it.
-fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node) ?ComptimeArgument {
-    const param_ty = self.resolveParamTypeInEnvironment(self.functionEnvironment(fd), param);
+fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node, body_bindings: BodyBindings) ?ComptimeArgument {
+    const param_ty = param_ty: {
+        var own: ?generics_mod.TypeBindingScope = switch (body_bindings) {
+            .ambient => null,
+            .own => |own| generics_mod.installTypeBindings(self, own),
+        };
+        defer if (own) |*b| b.exit();
+        break :param_ty self.resolveParamTypeInEnvironment(self.functionEnvironment(fd), param);
+    };
     const written = callerFrameNode(self, arg) catch return null;
-    return switch (argumentValue(self, written, param_ty, param.name, false)) {
+    // A type that names a binder of its own (`$v: $T`) is the argument's.
+    const ty = if (param_ty == .unresolved) self.inferExprType(written) else param_ty;
+    return switch (argumentValue(self, written, ty, param.name, false)) {
         .literal => |node| .{ .node = node },
         .runtime => .{ .runtime = arg },
         .refused => null,
@@ -2196,7 +2210,7 @@ fn lowerComptimeCallArgsMode(
             self.stampCallerSource(@constCast(arg_node));
             if (pos >= call_args.len) {
                 cpn.put(param.name, .{ .node = arg_node }) catch {};
-            } else if (comptimeArgument(self, fd, &param, arg_node)) |bound| {
+            } else if (comptimeArgument(self, fd, &param, arg_node, body_bindings)) |bound| {
                 cpn.put(param.name, bound) catch {};
             } else unbound = true;
         } else if (order != null) {
