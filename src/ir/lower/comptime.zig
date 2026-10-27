@@ -1844,8 +1844,10 @@ fn lowerComptimeRuntimeArg(
 /// parameter is a string, an integer or a bool, it is a literal of the
 /// argument's value, evaluated in the caller's frame, which is current here:
 /// the body substitutes the parameter under its own scope, where the caller's
-/// names do not resolve. Any other argument binds as written.
-fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node) *const Node {
+/// names do not resolve. Any other argument binds as written. Null when the
+/// argument has no value at compile time: the reason is reported, or the fold
+/// awaits it.
+fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node) ?*const Node {
     switch (arg.data) {
         .string_literal, .int_literal, .bool_literal => return arg,
         else => {},
@@ -1854,14 +1856,18 @@ fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Pa
     if (param_ty != .string and param_ty != .string_z and param_ty != .bool and !self.isIntEx(param_ty)) return arg;
     const errors = if (self.diagnostics) |d| d.errorCount() else 0;
     const func_id = self.createComptimeFunction("__ct", .expansion, arg, param_ty);
-    if (self.diagnostics) |d| if (d.errorCount() != errors) return arg;
+    if (self.diagnostics) |d| if (d.errorCount() != errors) return null;
     const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
     if (evaluation.state == .parked) {
         self.expansion.parkEvaluation(evaluation, "this comptime argument", lower_open_set.describeFact(self, evaluation.state.parked), arg.span, self.current_source_file);
-        return arg;
+        return null;
     }
     defer evaluation.destroy();
-    const data: Node.Data = switch (evaluation.completed() orelse return arg) {
+    const data: Node.Data = switch (evaluation.completed() orelse {
+        if (self.diagnostics) |d| if (!d.hasErrors())
+            d.addFmt(.err, arg.span, "this argument has no value at compile time, so comptime parameter '{s}' has none", .{param.name});
+        return null;
+    }) {
         .string => |text| .{ .string_literal = .{ .raw = self.alloc.dupe(u8, text) catch @panic("out of memory"), .form = .lines } },
         .int => |value| .{ .int_literal = .{ .value = value } },
         .boolean => |value| .{ .bool_literal = .{ .value = value } },
@@ -1870,6 +1876,21 @@ fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Pa
     const folded = self.alloc.create(Node) catch @panic("out of memory");
     folded.* = .{ .span = arg.span, .source_file = arg.source_file, .data = data };
     return folded;
+}
+
+/// The value of an inlined call whose comptime parameter has no value: the
+/// body has nothing to specialize, so none of it lowers.
+fn unboundCallValue(self: *Lowering, fd: *const ast.FnDecl, body_bindings: BodyBindings) Ref {
+    const context = self.lexicalContext();
+    defer self.restoreLexicalContext(context);
+    self.setFunctionContext(fd);
+    var own_bindings: ?generics_mod.TypeBindingScope = switch (body_bindings) {
+        .ambient => null,
+        .own => |own| generics_mod.installTypeBindings(self, own),
+    };
+    defer if (own_bindings) |*b| b.exit();
+    const ret_ty = self.resolveReturnType(fd);
+    return if (self.expansion.awaiting()) self.awaiting(ret_ty) else self.poison(ret_ty);
 }
 
 /// Evaluates the runtime argument bound to `fd.params[param_idx]` and stages
@@ -1936,6 +1957,7 @@ fn lowerComptimeCallArgsMode(
     // named call to evaluate in `order` once every position is bound.
     const ordered_params = self.alloc.alloc(?usize, if (order != null) call_args.len else 0) catch unreachable;
     @memset(ordered_params, null);
+    var unbound = false;
     // When the fn declares a pack param, the slice of call-site arg nodes is
     // recorded under the pack name so the body's `args[$i]` lowering can
     // substitute the i-th arg with its concrete-typed value instead of the
@@ -1990,8 +2012,11 @@ fn lowerComptimeCallArgsMode(
         } else param.default_expr orelse break;
         if (param.is_comptime) {
             self.stampCallerSource(@constCast(arg_node));
-            const bound = if (pos < call_args.len) comptimeArgument(self, fd, &param, arg_node) else arg_node;
-            cpn.put(param.name, bound) catch {};
+            if (pos >= call_args.len) {
+                cpn.put(param.name, arg_node) catch {};
+            } else if (comptimeArgument(self, fd, &param, arg_node)) |bound| {
+                cpn.put(param.name, bound) catch {};
+            } else unbound = true;
         } else if (order != null) {
             ordered_params[pos] = param_idx;
         } else {
@@ -2002,6 +2027,10 @@ fn lowerComptimeCallArgsMode(
         const param_idx = ordered_params[pos] orelse continue;
         stageRuntimeArg(self, fd, param_idx, call_args[pos], first_arg_is_receiver and param_idx == 0, body_bindings, &runtime_args);
     };
+    if (unbound) {
+        self.scope = &callee_scope;
+        return unboundCallValue(self, fd, body_bindings);
+    }
 
     // Runtime expressions above all saw caller bindings and no callee
     // formals. Now install the staged values in the hygienic body scope.
