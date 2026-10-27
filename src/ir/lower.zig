@@ -1008,8 +1008,9 @@ pub const Lowering = struct {
     /// name the CALLER declared block-local.
     local_type_names: std.StringHashMap(std.StringHashMap(void)),
     /// Functions and structs declared inside a function body, methods of such
-    /// structs included.
-    body_local_fns: std.AutoHashMap(*const ast.FnDecl, void),
+    /// structs included. A function maps to the type bindings in force where
+    /// it is declared.
+    body_local_fns: std.AutoHashMap(*const ast.FnDecl, ?std.StringHashMap(TypeId)),
     body_local_structs: std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance),
     /// A body-local type declaration → the IR function that lowers it first,
     /// which declares its type from the written node.
@@ -1770,7 +1771,7 @@ pub const Lowering = struct {
             .error_set_reserved_namespaces = .init(module.alloc),
             .runtime_class_namespaces = std.AutoHashMap(*const ast.NamespaceDecl, void).init(module.alloc),
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
-            .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
+            .body_local_fns = std.AutoHashMap(*const ast.FnDecl, ?std.StringHashMap(TypeId)).init(module.alloc),
             .body_local_structs = std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance).init(module.alloc),
             .local_type_owners = std.AutoHashMap(*const Node, FuncId).init(module.alloc),
             .local_type_copies = std.AutoHashMap(LocalTypeSite, *const Node).init(module.alloc),

@@ -1164,9 +1164,11 @@ fn recordBodyLocalStruct(self: *Lowering, sd: *const ast.StructDecl) void {
 }
 
 /// `@insert`-parsed statements reach lowering unstamped, so the signature is
-/// recorded here too.
+/// recorded here too. The type bindings are cloned: a comptime call's maps
+/// are freed before the function is called.
 fn recordBodyLocalFn(self: *Lowering, fd: *const ast.FnDecl, view: ?*const lower.LocalTypes) void {
-    self.body_local_fns.put(fd, {}) catch @panic("out of memory");
+    const bindings = if (self.type_bindings) |b| b.cloneWithAllocator(self.alloc) catch @panic("out of memory") else null;
+    self.body_local_fns.put(fd, bindings) catch @panic("out of memory");
     self.writer_types.put(fd, view) catch @panic("out of memory");
     ast.recordFnSignature(fd, &self.program_index.declarations().signature_writers) catch @panic("out of memory");
 }

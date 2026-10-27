@@ -1542,9 +1542,9 @@ pub fn substituteComptimeNodes(self: *Lowering, node: *const Node, cpn: std.Stri
 pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
     var own = self.genericResolver().buildTypeBindings(fd, call_node.args);
     defer own.deinit();
-    if (!self.body_local_fns.contains(fd))
+    const declared_at = self.body_local_fns.get(fd) orelse
         return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, false, .{ .own = own }, call_node.callee.span);
-    var declared = if (self.type_bindings) |ambient| ambient.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
+    var declared = if (declared_at) |at| at.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
     defer declared.deinit();
     var it = own.iterator();
     while (it.next()) |binding| declared.put(binding.key_ptr.*, binding.value_ptr.*) catch @panic("out of memory");
