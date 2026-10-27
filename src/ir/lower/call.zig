@@ -2641,6 +2641,11 @@ fn lowerCallArg(self: *Lowering, arg: *const Node, ai: usize, param_types: []con
                 const local = if (self.scope) |scope| scope.lookup(nm) else null;
                 if (local) |binding| {
                     if (binding.is_alloca and self.module.types.sameType(binding.ty, pti.pointer.pointee)) {
+                        // An enclosing function's storage, reached across a
+                        // nested function's or a compile-time evaluation's
+                        // boundary, has no address here.
+                        const sb = self.scope.?.lookupBoundary(nm);
+                        if (sb.crossed != .none) return self.crossedBinding(nm, arg.span, sb, ptv);
                         self.exposeAddress(binding);
                         const ptr_ty = self.module.types.ptrTo(binding.ty);
                         return self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, ptr_ty);
