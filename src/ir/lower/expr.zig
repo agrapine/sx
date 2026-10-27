@@ -600,11 +600,11 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
             switch (self.selectGenericStructHead(name, null, false, span)) {
                 .template => |tmpl| {
                     const inferred = inferGenericLiteral(self, sl, &tmpl, span);
-                    if (inferred.ty == .unresolved) return self.builder.constUndef(.unresolved);
+                    if (inferred.ty == .unresolved) return self.typelessRecovery();
                     inferred_ty = inferred.ty;
                     prelowered = inferred.initializers;
                 },
-                .poisoned => return self.builder.constUndef(.unresolved),
+                .poisoned => return self.typelessRecovery(),
                 .not_generic => {},
             }
         }
@@ -715,7 +715,7 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
                     d.addFmt(.err, span, "cannot infer the type of this '.{{ }}' literal — annotate the binding or provide a target type", .{});
             }
         }
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     }
 
     // The C-variadic cursor is opaque: no literal builds one, and its storage
@@ -960,7 +960,7 @@ pub fn lowerSelfBlock(self: *Lowering, sb: *const ast.SelfBlock) Ref {
             const id = d.addId(.err, "a self-trailing block writes into a value; this operand is a type", sb.operand.span);
             d.addHelp(id, null, "construct the value first: `T{ … }.{ … }`", null);
         }
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     }
     const value = self.lowerExpr(sb.operand);
     return self.lowerInitBlock(value, ty, sb.block, sb.binder);
@@ -1074,7 +1074,7 @@ fn promotedUnionMemberRead(
         if (!self.payloadPromotes(mty)) continue;
         switch (self.mentionField(mty, field, span)) {
             .missing => {},
-            .private => return self.emitPlaceholder(field),
+            .private => |h| return self.poison(h.ty),
             .hit => |h| {
                 const reinterpreted = self.builder.emit(.{ .union_get = .{ .base = obj, .field_index = 0 } }, mty);
                 return self.builder.structGet(reinterpreted, h.index, h.ty);
@@ -1154,10 +1154,10 @@ fn receiverPointer(self: *Lowering, place: Ref, obj_ty: TypeId) Ref {
 }
 
 /// A `*T` receiver never binds to a constant: its storage is read-only or absent.
-fn diagConstantReceiver(self: *Lowering, name: []const u8, span: ast.Span) Ref {
+fn diagConstantReceiver(self: *Lowering, name: []const u8, obj_ty: TypeId, span: ast.Span) Ref {
     if (self.diagnostics) |d|
         d.addFmt(.err, span, "cannot take the address of constant '{s}' for a '*T' receiver — constants are immutable (use a '=' variable or a local copy for mutable data)", .{name});
-    return self.emitPlaceholder("addr_of_const");
+    return self.poison(self.module.types.ptrTo(obj_ty));
 }
 
 /// If a method's first param expects a pointer (*T) but we're passing T by value,
@@ -1181,7 +1181,7 @@ pub fn fixupMethodReceiver(self: *Lowering, method_args: *std.ArrayList(Ref), fu
             }
             self.noteStorageWrite(obj_node);
             if (self.constantRoot(obj_node)) |root| {
-                method_args.items[0] = diagConstantReceiver(self, root, obj_node.span);
+                method_args.items[0] = diagConstantReceiver(self, root, obj_ty, obj_node.span);
                 return;
             }
             if (place) |p| {
@@ -1205,7 +1205,7 @@ pub fn fixupMethodReceiver(self: *Lowering, method_args: *std.ArrayList(Ref), fu
                         return;
                     }
                     if (binding.origin == .local_const) {
-                        method_args.items[0] = diagConstantReceiver(self, nm, obj_node.span);
+                        method_args.items[0] = diagConstantReceiver(self, nm, obj_ty, obj_node.span);
                         return;
                     }
                     // A non-alloca local (SSA value / by-value param) has no
@@ -1239,8 +1239,8 @@ pub fn fixupMethodReceiver(self: *Lowering, method_args: *std.ArrayList(Ref), fu
                 obj_node.data.index_expr.object.data == .identifier and
                 self.isPackName(obj_node.data.index_expr.object.data.identifier.name);
             if (!is_pack_index and (obj_node.data == .field_access or obj_node.data == .index_expr or obj_node.data == .deref_expr)) {
-                if (self.nonstoreAddress(obj_node)) |placeholder| {
-                    method_args.items[0] = placeholder;
+                if (self.nonstoreAddress(obj_node)) |refused| {
+                    method_args.items[0] = refused;
                     return;
                 }
                 if (self.refStorageAddress(method_args.items[0])) |storage| {
@@ -1414,7 +1414,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
     if (fa.object.data == .identifier) {
         if (self.scope) |scope| {
             if (scope.lookup(fa.object.data.identifier.name)) |binding| {
-                if (self.refuseCursorMember(binding.ty, span)) return self.builder.constUndef(.unresolved);
+                if (self.refuseCursorMember(binding.ty, span)) return self.typelessRecovery();
             }
         }
     }
@@ -1423,7 +1423,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
     // "error", so `error.X` arrives here as a field access.
     if (fa.object.data == .identifier and std.mem.eql(u8, fa.object.data.identifier.name, "error")) {
         self.emitErrorKeywordMember(span, fa.field);
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     }
 
     if (self.qualifiedErrorSet(fa.object)) |set_ty| {
@@ -1460,15 +1460,15 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                     }
                 },
                 .missing => |m| {
-                    if (self.namespaceMissWaits(m)) return Ref.none;
+                    if (self.namespaceMissWaits(m)) return self.awaiting(.unresolved);
                     if (self.diagnostics) |d|
                         d.addFmt(.err, CallResolver.pathSliceSpan(&full_node, full_path, m.member), "namespace '{s}' has no member '{s}'", .{ m.namespace, m.member });
-                    return Ref.none;
+                    return self.poison(.unresolved);
                 },
                 .ambiguous => |alias| {
                     if (self.diagnostics) |d|
                         alias.diagnose(d, span);
-                    return Ref.none;
+                    return self.poison(.unresolved);
                 },
                 .not_qualified => {},
             }
@@ -1527,15 +1527,15 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                     }
                 },
                 .missing => |m| {
-                    if (self.namespaceMissWaits(m)) return Ref.none;
+                    if (self.namespaceMissWaits(m)) return self.awaiting(.unresolved);
                     if (self.diagnostics) |d|
                         d.addFmt(.err, fa.object.span, "namespace '{s}' has no member '{s}'", .{ m.namespace, m.member });
-                    return Ref.none;
+                    return self.poison(.unresolved);
                 },
                 .ambiguous => |alias| {
                     if (self.diagnostics) |d|
                         alias.diagnose(d, fa.object.span);
-                    return Ref.none;
+                    return self.poison(.unresolved);
                 },
                 .not_qualified => {},
             }
@@ -1918,7 +1918,7 @@ pub fn limitReceiverType(self: *Lowering, receiver: *const Node) ?TypeId {
 pub fn lowerNumericLimit(self: *Lowering, fa: *const ast.FieldAccess, span: ast.Span) ?Ref {
     if (!TypeResolver.isLimitField(fa.field)) return null;
     const ty = self.limitReceiverType(fa.object) orelse return null;
-    if (ty == .unresolved) return self.emitPlaceholder(fa.field);
+    if (ty == .unresolved) return self.poison(.unresolved);
 
     if (TypeResolver.isIntLimitField(fa.field)) {
         if (self.module.types.integerLimit(ty, std.mem.eql(u8, fa.field, "max"))) |value| {
@@ -1939,7 +1939,7 @@ pub fn lowerNumericLimit(self: *Lowering, fa: *const ast.FieldAccess, span: ast.
             d.addFmt(.err, span, "type '{s}' has no '.{s}' — numeric limits apply only to integer and float types", .{ name, fa.field });
         }
     }
-    return self.emitPlaceholder(fa.field);
+    return self.poison(.unresolved);
 }
 
 /// `<IntType>.min` / `.max` for the shared comptime-integer folder — the
@@ -2016,7 +2016,7 @@ pub fn lowerStructConstant(self: *Lowering, info: StructConstInfo, head: []const
         if (f.value != info.value) continue;
         if (self.diagnostics) |d|
             d.addFmt(.err, info.value.span, "constant '{s}.{s}' depends on itself", .{ head, field });
-        return self.builder.constUndef(info.ty orelse .unresolved);
+        return if (info.ty) |ty| self.builder.constUndef(ty) else self.typelessRecovery();
     }
     const next = Lowering.ConstValueFrame{ .value = info.value, .parent = self.struct_const_frame };
     self.struct_const_frame = &next;
@@ -2488,14 +2488,14 @@ pub fn lowerFieldAccessOnType(self: *Lowering, obj: Ref, obj_ty: TypeId, field: 
                 if (self.swizzleStaticLen(obj_ty)) |width| {
                     if (sw.maxLane() >= width) {
                         self.diagnoseSwizzleOob(field, sw, obj_ty, width, span);
-                        return self.emitPlaceholder(field);
+                        return self.poison(.unresolved);
                     }
                 }
                 return self.lowerSwizzleRead(obj, obj_ty, recv, sw);
             },
             else => |p| {
                 self.diagnoseSwizzleParse(field, p, span);
-                return self.emitPlaceholder(field);
+                return self.poison(.unresolved);
             },
         }
     }
@@ -2517,7 +2517,7 @@ pub fn lowerFieldAccessOnType(self: *Lowering, obj: Ref, obj_ty: TypeId, field: 
     // Resolve struct field index and type
     switch (self.mentionField(obj_ty, field, span)) {
         .hit => |h| return self.builder.structGet(obj, h.index, h.ty),
-        .private => return self.emitPlaceholder(field),
+        .private => |h| return self.poison(h.ty),
         .missing => {},
     }
 
@@ -2915,7 +2915,7 @@ pub fn lowerArrayLiteral(self: *Lowering, al: *const ast.ArrayLiteral, span: ast
     var elems = std.ArrayList(Ref).empty;
     defer elems.deinit(self.alloc);
 
-    const result_ty = self.builtArrayLiteralType(al, span) orelse return self.builder.constUndef(.unresolved);
+    const result_ty = self.builtArrayLiteralType(al, span) orelse return self.typelessRecovery();
     const elem_ty: TypeId, const sentinel: ?i64 = switch (self.module.types.get(result_ty)) {
         .array => |a| .{ a.element, a.sentinel },
         .vector => |v| .{ v.element, null },
@@ -3405,6 +3405,10 @@ pub fn lowerSliceExpr(self: *Lowering, se: *const ast.SliceExpr) Ref {
                 .base_ty = self.module.types.manyPtrTo(elem_ty),
             } }, slice_ty);
         }
+        // A recovery value of named storage has no address to walk back to;
+        // its subslice is a recovery value of the slice type.
+        if (self.isRecovery(obj) and namesStorage(self, se.object))
+            return self.builder.emit(.{ .subslice = .{ .base = obj, .lo = lo, .hi = hi, .base_ty = obj_ty } }, slice_ty);
         // Non-addressable array rvalue (a call result, a struct/array literal,
         // a by-value binding …): there is no persistent backing to view, so a
         // slice would alias a temporary that dies at the end of this statement
@@ -3416,6 +3420,33 @@ pub fn lowerSliceExpr(self: *Lowering, se: *const ast.SliceExpr) Ref {
         return self.builder.emit(.{ .subslice = .{ .base = obj, .lo = lo, .hi = hi, .base_ty = obj_ty } }, slice_ty);
     }
     return self.builder.emit(.{ .subslice = .{ .base = obj, .lo = lo, .hi = hi, .base_ty = obj_ty } }, slice_ty);
+}
+
+/// Whether `node` names storage a slice can view: a name, a dereference, a
+/// member of storage or read through a pointer, or an element of storage or
+/// of anything but an array value. A name bound `temporary`, or to a match
+/// payload (a copy of the variant's payload), names none.
+pub fn namesStorage(self: *Lowering, node: *const Node) bool {
+    switch (node.data) {
+        .identifier => |id| {
+            const binding = (if (self.scope) |scope| scope.lookup(id.name) else null) orelse return true;
+            return !binding.temporary and binding.origin != .match_payload;
+        },
+        .deref_expr => return true,
+        .field_access => |fa| {
+            const ty = self.inferExprType(fa.object);
+            return (!ty.isBuiltin() and self.module.types.get(ty) == .pointer) or namesStorage(self, fa.object);
+        },
+        .index_expr => |ie| return elementNamesStorage(self, ie.object),
+        else => return false,
+    }
+}
+
+/// Whether an element of `container` names storage: an array value's element
+/// is in the array's storage, and any other element is read through a pointer.
+pub fn elementNamesStorage(self: *Lowering, container: *const Node) bool {
+    const ty = self.inferExprType(container);
+    return ty.isBuiltin() or self.module.types.get(ty) != .array or namesStorage(self, container);
 }
 
 /// The index of the first `sentinel` at or after `lo` in the many-pointer `base`.
@@ -3483,7 +3514,7 @@ pub fn synthesizeAnonStruct(self: *Lowering, sl: *const ast.StructLiteral) Ref {
     defer self.target_type = saved_target;
     for (sl.field_inits) |fi| {
         if (fi.value.data == .spread_expr) {
-            const contributions = lowerLiteralSpread(self, fi.value) orelse return self.builder.constUndef(.unresolved);
+            const contributions = lowerLiteralSpread(self, fi.value) orelse return self.typelessRecovery();
             defer self.alloc.free(contributions);
             for (contributions) |contribution| {
                 shape.contribute(self.alloc, contribution.name, .spread, .{
@@ -3495,7 +3526,7 @@ pub fn synthesizeAnonStruct(self: *Lowering, sl: *const ast.StructLiteral) Ref {
             const value = self.lowerExpr(fi.value);
             shape.contribute(self.alloc, fi.name, .direct, .{ .ty = self.builder.getRefType(value), .value = value }) catch {
                 if (self.diagnostics) |d| d.addFmt(.err, fi.name_span orelse fi.value.span, "field '{s}' initialized twice", .{fi.name.?});
-                return self.builder.constUndef(.unresolved);
+                return self.typelessRecovery();
             };
         }
     }
@@ -3680,6 +3711,7 @@ pub fn lowerDerefExpr(self: *Lowering, de: *const ast.DerefExpr) Ref {
             return self.builder.emit(.{ .deref = .{ .operand = ptr } }, info.pointer.pointee);
         }
     }
+    if (self.isTypelessRecovery(ptr)) return ptr;
     // Operand isn't a pointer — `.*` is invalid. Diagnose here instead of
     // emitting a `.deref` with an `.unresolved` result type, which would
     // otherwise slip through to emit_llvm's "unresolved type reached LLVM
@@ -3747,6 +3779,14 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
 
     const lhs = self.lowerExpr(nc.lhs);
     const lhs_ty = self.inferExprType(nc.lhs);
+    if (self.isTypelessRecovery(lhs)) {
+        const payload_ty = if (!lhs_ty.isBuiltin() and self.module.types.get(lhs_ty) == .optional) self.module.types.get(lhs_ty).optional.child else .unresolved;
+        const saved_target = self.target_type;
+        self.target_type = payload_ty;
+        _ = self.lowerExpr(nc.rhs);
+        self.target_type = saved_target;
+        return self.recoveryAt(lhs, payload_ty);
+    }
 
     // `??` requires an optional left operand. A resolved non-optional lhs is
     // malformed user input: diagnose it here instead of letting the
@@ -3799,7 +3839,9 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
         return self.builder.blockParam(merge_bb, 0, inner_ty);
     }
     const rhs_ty = self.builder.getRefType(rhs);
-    if (rhs_ty != inner_ty and self.conversionAvailable(rhs_ty, inner_ty, .implicit)) {
+    if (self.isTypelessRecovery(rhs)) {
+        rhs = self.recoveryAt(rhs, inner_ty);
+    } else if (rhs_ty != inner_ty and self.conversionAvailable(rhs_ty, inner_ty, .implicit)) {
         rhs = self.coerceToType(rhs, rhs_ty, inner_ty);
     }
     // The merge-block param, the unwrapped LHS, and the coerced RHS must all
@@ -3904,7 +3946,7 @@ pub fn lowerExpr(self: *Lowering, node: *const Node) Ref {
         if (self.diagnostics) |d| d.add(.err, "a scope is not a value", node.span);
         const name = imports_mod.aliasPath(self.alloc, node).?;
         defer self.alloc.free(name);
-        return self.emitPlaceholder(name);
+        return self.poison(.unresolved);
     }
     const result = lowerExprInner(self, node);
     const ty = self.builder.getRefType(result);
@@ -3961,7 +4003,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     error.Overflow => "integer constant overflows 128 bits",
                     error.DivisionByZero => "integer constant divides by zero",
                 }, node.span);
-                return self.emitPlaceholder("integer-constant-fault");
+                return self.poison(.unresolved);
             };
             if (folded) |value| {
                 const ty = integerLiteralType(self, self.target_type);
@@ -4141,10 +4183,10 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     .ambiguous => {
                         if (self.diagnostics) |d|
                             d.addFmt(.err, node.span, "'{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{id.name});
-                        break :blk self.emitPlaceholder(id.name);
+                        break :blk self.poison(.unresolved);
                     },
                     .not_visible => {
-                        if (self.bareNameMissWaits(id.name)) break :blk self.emitPlaceholder(id.name);
+                        if (self.bareNameMissWaits(id.name)) break :blk self.awaiting(.unresolved);
                         break :blk self.emitNotVisible(id.name, node.span);
                     },
                     .untracked => break :blk self.builder.emit(.{ .global_get = gi.id }, gi.ty),
@@ -4153,7 +4195,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             // Check module-level value constants (e.g. AF_INET :i32: 2)
             if (self.program_index.lookup(.module_const, id.name)) |ci_global| {
                 if (!self.isNameVisible(id.name)) {
-                    if (self.bareNameMissWaits(id.name)) break :blk self.emitPlaceholder(id.name);
+                    if (self.bareNameMissWaits(id.name)) break :blk self.awaiting(.unresolved);
                     break :blk self.emitNotVisible(id.name, node.span);
                 }
                 // Emit the SOURCE-AWARE author's value (own-wins), not the
@@ -4171,7 +4213,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     .ambiguous => {
                         if (self.diagnostics) |d|
                             d.addFmt(.err, node.span, "'{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{id.name});
-                        break :blk self.emitPlaceholder(id.name);
+                        break :blk self.poison(.unresolved);
                     },
                     .none => break :blk self.emitModuleConst(id.name, ci_global, null),
                 }
@@ -4197,7 +4239,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     self.ufcsAliasTarget(id.name) == null and
                     !self.isNameVisible(eff_fn_name))
                 {
-                    if (self.bareNameMissWaits(id.name)) break :blk self.emitPlaceholder(id.name);
+                    if (self.bareNameMissWaits(id.name)) break :blk self.awaiting(.unresolved);
                     break :blk self.emitNotVisible(eff_fn_name, node.span);
                 }
                 // Type-as-value: a bare function name in a `Type` (`.type_value`)
@@ -4267,7 +4309,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                             if (self.slotReturnType(tt)) |slot_ret| {
                                 const declared_ret = self.module.functions.items[@intFromEnum(fid)].ret;
                                 if (!self.checkSlotChannel(declared_ret, slot_ret, node.span))
-                                    break :blk self.emitPlaceholder(eff_fn_name);
+                                    break :blk self.poison(.unresolved);
                             }
                             if (tt_info == .closure) {
                                 const tramp_id = self.createBareFnTrampoline(fid, tt_info.closure);
@@ -4303,7 +4345,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                                         const have_cc = if (func_cc == .c) "abi(.c)" else "default sx convention";
                                         d.addFmt(.err, node.span, "call-convention mismatch: '{s}' is declared with {s} but the target type expects {s}", .{ eff_fn_name, have_cc, want_cc });
                                     }
-                                    break :blk self.emitPlaceholder(eff_fn_name);
+                                    break :blk self.poison(.unresolved);
                                 }
                                 // A C-variadic tail is part of the ABI: the
                                 // caller promotes tail arguments and the callee
@@ -4316,7 +4358,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                                         const have_tail = if (target_fn.is_c_variadic) "a C-variadic '...' tail" else "a fixed parameter list";
                                         d.addFmt(.err, node.span, "variadic-tail mismatch: '{s}' is declared with {s} but the target type expects {s}", .{ eff_fn_name, have_tail, want_tail });
                                     }
-                                    break :blk self.emitPlaceholder(eff_fn_name);
+                                    break :blk self.poison(.unresolved);
                                 }
                             }
                         }
@@ -4346,7 +4388,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             // `.proceed`, falling through below.
             const ty = blk_ty: {
                 switch (self.headTypeGate(id.name, node.span)) {
-                    .ambiguous, .not_visible, .not_a_type => break :blk self.emitPlaceholder(id.name),
+                    .ambiguous, .not_visible, .not_a_type => break :blk self.poison(.unresolved),
                     .resolved => |tid| break :blk_ty tid,
                     .proceed => {},
                 }
@@ -4360,7 +4402,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 break :blk self.builder.constType(ty);
             }
             // Unknown identifier
-            if (self.bareNameMissWaits(id.name)) break :blk self.emitPlaceholder(id.name);
+            if (self.bareNameMissWaits(id.name)) break :blk self.awaiting(.unresolved);
             break :blk self.emitMiss(id.name, node.span, .bare);
         },
 
@@ -4419,6 +4461,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                             const ptr_ty = self.module.types.ptrTo(binding.ty);
                             break :blk self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, ptr_ty);
                         }
+                        if (self.isRecovery(binding.ref)) break :blk self.recoveryAt(binding.ref, self.module.types.ptrTo(binding.ty));
                         // A non-storage value binding — a scalar `::` constant
                         // folded to its value (`is_alloca == false`, not a
                         // ref-capture pointer or pack-element alias). It has NO
@@ -4432,7 +4475,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         if (!binding.is_ref_capture and binding.alias_node == null) {
                             if (self.diagnostics) |d|
                                 d.addFmt(.err, node.span, "cannot take the address of constant '{s}' — a scalar '::' constant has no storage (use a '=' variable or a local copy for mutable data)", .{id_name});
-                            break :blk self.emitPlaceholder("addr_of_const");
+                            break :blk self.poison(self.module.types.ptrTo(binding.ty));
                         }
                     }
                 }
@@ -4450,7 +4493,8 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                         .resolved, .ambiguous, .none => {
                             if (self.diagnostics) |d|
                                 d.addFmt(.err, node.span, "cannot take the address of constant '{s}' — a scalar '::' constant has no storage (use a '=' variable or a local copy for mutable data)", .{id_name});
-                            break :blk self.emitPlaceholder("addr_of_const");
+                            const const_ty = self.inferExprType(uop.operand);
+                            break :blk self.poison(if (const_ty == .unresolved) .unresolved else self.module.types.ptrTo(const_ty));
                         },
                         .own_opaque, .not_a_const => {},
                     }
@@ -4478,13 +4522,29 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             // operand is lowered: lowering it as a value would evaluate the
             // place's subexpressions a second time (`--xs[idx()]`).
             if (uop.op == .pre_decrement) {
+                if (self.recoveryBinding(uop.operand)) |value| {
+                    const ty = self.builder.getRefType(value);
+                    if (ty != .unresolved and !self.isIntEx(ty)) break :blk self.diagDecrementNonInteger(ty, node.span);
+                    break :blk value;
+                }
                 self.noteStorageWrite(uop.operand);
-                if (self.diagConstRootWrite(uop.operand)) break :blk self.emitPlaceholder("pre-decrement");
-                if (self.diagContextRootWrite(uop.operand)) break :blk self.emitPlaceholder("pre-decrement");
-                if (self.diagEnclosingRootWrite(uop.operand)) break :blk self.emitPlaceholder("pre-decrement");
-                if (self.diagNonstoreRootWrite(uop.operand)) break :blk self.emitPlaceholder("pre-decrement");
+                if (self.diagConstRootWrite(uop.operand) or self.diagContextRootWrite(uop.operand) or
+                    self.diagEnclosingRootWrite(uop.operand) or self.diagNonstoreRootWrite(uop.operand))
+                    break :blk self.poison(self.inferExprType(uop.operand));
+                // Through a binding of a recovery value, the target's index
+                // and member path lowers, and only a typed root's place is
+                // checked.
+                if (self.recoveryRoot(uop.operand)) |root| {
+                    const place = self.resolveMutablePlace(uop.operand);
+                    if (root.ty != .unresolved) {
+                        const p = place orelse break :blk self.diagDecrementTarget(self.inferExprType(uop.operand), node.span);
+                        const ty = Lowering.placeType(p);
+                        if (!self.isIntEx(ty)) break :blk self.diagDecrementNonInteger(ty, node.span);
+                    }
+                    break :blk self.poison(self.inferExprType(uop.operand));
+                }
                 const place = self.resolveMutablePlace(uop.operand) orelse
-                    break :blk self.diagDecrementTarget(node.span);
+                    break :blk self.diagDecrementTarget(self.inferExprType(uop.operand), node.span);
                 const ty = Lowering.placeType(place);
                 if (!self.isIntEx(ty)) break :blk self.diagDecrementNonInteger(ty, node.span);
                 break :blk self.lowerPlaceRmw(place, .sub_assign, self.builder.constInt(1, ty));
@@ -4494,6 +4554,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 .negate, .bit_not => self.lowerReachedOperand(node, uop.operand),
                 else => self.lowerExpr(uop.operand),
             };
+            if (uop.op == .not and self.isTypelessRecovery(operand)) break :blk self.recoveryAt(operand, .bool);
             break :blk switch (uop.op) {
                 .negate => blk2: {
                     const value = self.unwrapOptionalOperand(operand, self.builder.getRefType(operand), uop.operand.span) orelse operand;
@@ -4578,11 +4639,11 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 const child = recv_child orelse {
                     if (self.diagnostics) |d|
                         d.addFmt(.err, node.span, "'?.(T)' requires an optional receiver; got '{s}' — use '.(T)'", .{self.formatTypeName(recv_ty)});
-                    break :blk self.builder.constUndef(.unresolved);
+                    break :blk self.typelessRecovery();
                 };
                 if (child == .any) {
                     if (self.refuseProtocolAssertTargetOnAny(pc.type_expr, node.span))
-                        break :blk self.builder.constUndef(.unresolved);
+                        break :blk self.typelessRecovery();
                     if (lowerAnyAssertAtSet(self, &pc, node.span, true)) |answer| break :blk answer;
                     break :blk lowerChainedErasedAssert(self, &pc, node);
                 }
@@ -4591,7 +4652,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 if (dst == .unresolved) {
                     if (self.diagnostics) |d|
                         d.addFmt(.err, pc.type_expr.span, "unknown type in postfix cast '.(T)'", .{});
-                    break :blk self.builder.constUndef(.unresolved);
+                    break :blk self.typelessRecovery();
                 }
                 const dst_is_opt = !dst.isBuiltin() and self.module.types.get(dst) == .optional;
                 const result_ty = if (dst_is_opt) dst else self.module.types.optionalOf(dst);
@@ -4625,7 +4686,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 if (!recv_ty.isBuiltin() and self.module.types.get(recv_ty) == .optional) {
                     if (self.diagnostics) |d|
                         d.addFmt(.err, node.span, "the receiver is optional ('{s}') — chain with '?.(T)' (null propagates) or unwrap first (`if v := x {{ v.(T) }}`)", .{self.formatTypeName(recv_ty)});
-                    break :blk self.builder.constUndef(.unresolved);
+                    break :blk self.typelessRecovery();
                 }
             }
             // A set VALUE asked for a member: the tag decides which member the
@@ -4654,14 +4715,14 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                                     const amb_id = d.addFmtId(.err, target_node.span, "'{s}' is declared by more than one module here", .{nm});
                                     d.addHelpFmt(amb_id, target_node.span, null, "name the one this asks about through the module that declares it ('pkg.{s}')", .{nm});
                                 }
-                                break :blk self.builder.constUndef(.unresolved);
+                                break :blk self.typelessRecovery();
                             },
                             .not_visible => {
                                 if (self.diagnostics) |d| {
                                     const nv_id = d.addFmtId(.err, target_node.span, "'{s}' is declared, but not where this module can see it", .{nm});
                                     d.addHelpFmt(nv_id, target_node.span, null, "import the module that declares it, or name it through one ('pkg.{s}')", .{nm});
                                 }
-                                break :blk self.builder.constUndef(.unresolved);
+                                break :blk self.typelessRecovery();
                             },
                             .none => {},
                         }
@@ -4709,7 +4770,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     break :blk self.builder.structInit(&raw_fields, raw_dst);
                 }
                 if (self.refuseProtocolAssertTargetOnAny(pc.type_expr, node.span))
-                    break :blk self.builder.constUndef(.unresolved);
+                    break :blk self.typelessRecovery();
                 if (lowerAnyAssertAtSet(self, &pc, node.span, false)) |answer| break :blk answer;
                 break :blk lowerErasedAssert(self, &pc, pc.operand, node);
             }
@@ -4747,7 +4808,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             if (dst == .unresolved) {
                 if (self.diagnostics) |d|
                     d.addFmt(.err, pc.type_expr.span, "unknown type in postfix cast '.(T)'", .{});
-                break :blk self.builder.constUndef(.unresolved);
+                break :blk self.typelessRecovery();
             }
             // `expr.(I)`: an INTERFACE target over a CONCRETE (or pointer)
             // receiver builds the handle that borrows that receiver's
@@ -4958,7 +5019,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     d.addFmt(.err, node.span, "{s}", .{ed.message});
                 }
             }
-            break :blk self.emitPlaceholder("error_directive");
+            break :blk self.poison(.unresolved);
         },
         else => self.emitError("unknown_expr", node.span),
     };
@@ -4994,7 +5055,7 @@ fn mismatchTag(self: *Lowering, set: TypeId) Ref {
 fn diagCastErrorMissing(self: *Lowering, span: ast.Span) Ref {
     if (self.diagnostics) |d|
         d.addFmt(.err, span, "a consumed assertion needs 'CastError' in scope — @import \"modules/std/core.sx\"", .{});
-    return self.builder.constUndef(.unresolved);
+    return self.typelessRecovery();
 }
 
 /// A checked assertion whose receiver node `recv` lowers to an `any` view
@@ -5013,7 +5074,7 @@ fn lowerErasedAssert(self: *Lowering, pc: *const ast.PostfixCast, recv: *Node, n
     const target = self.resolveTypeArg(target_node);
     if (target == .unresolved) {
         if (self.diagnostics) |d| d.addFmt(.err, target_node.span, "unknown type in postfix cast '.(T)'", .{});
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     }
     const saved_target = self.target_type;
     self.target_type = .any;
@@ -5064,7 +5125,7 @@ fn lowerChainedErasedAssert(self: *Lowering, pc: *const ast.PostfixCast, node: *
     const target = self.resolveTypeArg(target_node);
     if (target == .unresolved) {
         if (self.diagnostics) |d| d.addFmt(.err, target_node.span, "unknown type in postfix cast '.(T)'", .{});
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     }
     const opt_ty = self.module.types.optionalOf(target);
     const set = self.castErrorSet();
@@ -5161,13 +5222,18 @@ pub fn asmResultType(self: *Lowering, ae: *const ast.AsmExpr) TypeId {
     );
 }
 
+/// The value of a refused asm: a poison at the type its outputs give it.
+fn refusedAsm(self: *Lowering, ae: *const ast.AsmExpr) Ref {
+    return self.poison(self.asmResultType(ae));
+}
+
 /// Inline assembly lowering: validate the asm shape with specific named
 /// diagnostics, then emit the `inline_asm` op. Every rejection returns a
-/// placeholder Ref instead of the op, so `hasErrors()` aborts the build on
+/// poison instead of the op, so `hasErrors()` aborts the build on
 /// whichever diagnostic fired.
 pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref {
     defer self.endExposedProofs();
-    const diags = self.diagnostics orelse return self.emitPlaceholder("inline_asm");
+    const diags = self.diagnostics orelse return refusedAsm(self, ae);
 
     // (1) The template must be a compile-time-known string (a `"..."` literal or
     // a `@string` heredoc), not a runtime expression.
@@ -5177,7 +5243,7 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
     };
     if (!template_is_string) {
         diags.addFmt(.err, ae.template.span, "asm template must be a compile-time-known string", .{});
-        return self.emitPlaceholder("inline_asm");
+        return refusedAsm(self, ae);
     }
 
     // (2) Operand-name validation (design §II.5 auto-naming rule). For each
@@ -5192,14 +5258,14 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
         if (pinnedRegister(op.constraint)) |reg| {
             if (std.mem.eql(u8, name, reg)) {
                 diags.addFmt(.err, span, "redundant asm operand name `{s}` — it already names the pinned register; drop the `[{s}]`", .{ name, name });
-                return self.emitPlaceholder("inline_asm");
+                return refusedAsm(self, ae);
             }
         }
         for (ae.operands[0..i]) |prev| {
             const pname = prev.name orelse continue;
             if (std.mem.eql(u8, name, pname)) {
                 diags.addFmt(.err, span, "duplicate asm operand name `{s}`", .{name});
-                return self.emitPlaceholder("inline_asm");
+                return refusedAsm(self, ae);
             }
         }
     }
@@ -5212,7 +5278,7 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
     }
     if (n_outputs == 0 and !ae.is_volatile) {
         diags.addFmt(.err, span, "asm expression with no outputs must be marked `volatile`", .{});
-        return self.emitPlaceholder("inline_asm");
+        return refusedAsm(self, ae);
     }
 
     // (4) Every `%[name]` in the template must name an operand (effective name:
@@ -5231,7 +5297,7 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
             if (nxt != '[') continue;
             const close = std.mem.indexOfScalarPos(u8, tmpl, i + 2, ']') orelse {
                 diags.addFmt(.err, span, "unterminated `%[` in asm template", .{});
-                return self.emitPlaceholder("inline_asm");
+                return refusedAsm(self, ae);
             };
             var ref_name = tmpl[i + 2 .. close];
             if (std.mem.indexOfScalar(u8, ref_name, ':')) |colon| ref_name = ref_name[0..colon];
@@ -5245,7 +5311,7 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
             }
             if (!found) {
                 diags.addFmt(.err, span, "asm template references `%[{s}]` but no operand is named `{s}`", .{ ref_name, ref_name });
-                return self.emitPlaceholder("inline_asm");
+                return refusedAsm(self, ae);
             }
             i = close;
         }
@@ -5256,14 +5322,14 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
     for (ae.operands) |op| {
         if (op.role == .out_place or std.mem.indexOfScalar(u8, op.constraint, '*') == null) continue;
         diags.addFmt(.err, op.payload.span, "asm constraint \"{s}\" is indirect: its operand is a place output, `-> *place`", .{op.constraint});
-        return self.emitPlaceholder("inline_asm");
+        return refusedAsm(self, ae);
     }
 
     // ── Build the IR op. Result type from the out_value operands (0→void,
     // 1→T, N→named tuple). N outputs → LLVM returns a struct {T1,…,Tn}, which
     // is exactly sx's tuple representation, so emit needs no special case. ──
     const result_ty = self.asmResultType(ae);
-    if (result_ty == .unresolved) return self.emitPlaceholder("inline_asm");
+    if (result_ty == .unresolved) return self.poison(.unresolved);
 
     // IR operands, in source order (= `%N` index space + LLVM operand order).
     const ir_ops = self.alloc.alloc(inst_mod.InlineAsm.AsmOperand, ae.operands.len) catch unreachable;
@@ -5295,7 +5361,7 @@ pub fn lowerAsmExpr(self: *Lowering, ae: *const ast.AsmExpr, span: ast.Span) Ref
                 } else .unresolved;
                 if (out_ty == .unresolved) {
                     diags.addFmt(.err, span, "asm `-> *place` output target must be an addressable place", .{});
-                    return self.emitPlaceholder("inline_asm");
+                    return self.poison(.unresolved);
                 }
             },
         }
@@ -5760,13 +5826,8 @@ fn loweredOperationType(self: *Lowering, operand: *const Node) ?TypeId {
     return if (lowered.node == operand) lowered.ty else null;
 }
 
-fn isPlaceholder(self: *Lowering, ref: Ref) bool {
-    const op = self.builder.getRefOp(ref) orelse return false;
-    return op == .placeholder;
-}
-
 fn isRefusedOperand(self: *Lowering, ref: Ref) bool {
-    return isPlaceholder(self, ref) or self.builder.getRefType(ref) == .unresolved;
+    return self.builder.getRefType(ref) == .unresolved;
 }
 
 /// A guard-narrowed optional operand's payload: it compares as its payload.
@@ -5777,11 +5838,24 @@ fn narrowedPayload(self: *Lowering, operand: Ref, ty: TypeId) ?struct { ref: Ref
     return .{ .ref = self.builder.emit(.{ .optional_unwrap = .{ .operand = operand } }, info.optional.child), .ty = info.optional.child };
 }
 
+/// The type a refused `op` yields: `bool` for a comparison, else `operands`.
+fn refusedOperationType(op: ast.BinaryOp.Op, operands: TypeId) TypeId {
+    return switch (op) {
+        .eq, .neq, .lt, .lte, .gt, .gte => .bool,
+        else => operands,
+    };
+}
+
 /// `lhs op rhs` over operands already lowered.
 fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_ty: TypeId, lhs_span: ast.Span, rhs_value: Ref, rhs_ty: TypeId, rhs_span: ast.Span) Ref {
-    // A refused or unresolved operand already reported its error; the
-    // operation over it reports nothing further.
-    if (isRefusedOperand(self, lhs_value) or isRefusedOperand(self, rhs_value)) return self.emitPlaceholder("refused-operand");
+    // An operand typed `.unresolved` already reported its error, or awaits
+    // its fold; the operation over it reports nothing further. A typed
+    // recovery operand takes the checks below, and `Builder.append` makes
+    // the operation a recovery value of its own type.
+    if (isRefusedOperand(self, lhs_value) or isRefusedOperand(self, rhs_value)) {
+        const ty = refusedOperationType(op, .unresolved);
+        return if (self.expansion.awaiting()) self.awaiting(ty) else self.poison(ty);
+    }
     var lhs = lhs_value;
     var rhs = rhs_value;
     // Optional value-equality: `?T == ?T` — equal iff both
@@ -5808,7 +5882,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
                 if (self.diagnostics) |d| d.addFmt(.err, rhs_span, "cannot compare values of distinct types '{s}' and '{s}'", .{
                     self.formatTypeName(l_actual), self.formatTypeName(rhs_ty),
                 });
-                return self.emitPlaceholder("distinct-optional-equality");
+                return self.poison(.bool);
             }
             const eq = self.lowerOptionalEquality(lhs, rhs, l_opt.?, lhs_span);
             return if (op == .neq) self.builder.emit(.{ .bool_not = .{ .operand = eq } }, .bool) else eq;
@@ -5848,7 +5922,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
             if (self.diagnostics) |d| d.addFmt(.err, rhs_span, "cannot compare values of distinct types '{s}' and '{s}'", .{
                 self.formatTypeName(l_ty), self.formatTypeName(r_ty),
             });
-            return self.emitPlaceholder("distinct-sequence-equality");
+            return self.poison(.bool);
         }
     }
 
@@ -5863,7 +5937,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
                 });
                 d.addNote(pid, lhs_span, "compare a specific variant field (e.g. `a.field == b.field`)");
             }
-            return self.emitPlaceholder("uncomparable-aggregate-eq");
+            return self.poison(.bool);
         }
     }
 
@@ -5890,23 +5964,23 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
                 if (self.diagnostics) |d| d.addFmt(.err, rhs_span, "cannot compare values of distinct types '{s}' and '{s}'", .{
                     self.formatTypeName(ty), self.formatTypeName(other_ty),
                 });
-                return self.emitPlaceholder("distinct-struct-equality");
+                return self.poison(.bool);
             }
             return self.lowerStructEquality(op, lhs, rhs, ty, lhs_span);
         }
     }
 
-    if (self.diagOperandTypes(op, ty, self.operandType(rhs_ty), lhs_span)) return self.emitPlaceholder("operand-type-mismatch");
+    if (self.diagOperandTypes(op, ty, self.operandType(rhs_ty), lhs_span)) return self.poison(refusedOperationType(op, .unresolved));
 
     var shift_amount: ?i64 = null;
     switch (op) {
         .eq, .neq, .lt, .lte, .gt, .gte => {
             const span = ast.Span{ .start = lhs_span.start, .end = rhs_span.end };
-            return lowerComparison(self, op, lhs, rhs, span) orelse self.emitPlaceholder("compare-meet");
+            return lowerComparison(self, op, lhs, rhs, span) orelse self.poison(.bool);
         },
         else => {
             const span: ast.Span = .{ .start = lhs_span.start, .end = rhs_span.end };
-            const met = meetArithOperands(self, op, lhs, ty, rhs, self.operandType(rhs_ty), span) orelse return self.emitPlaceholder("arith-meet");
+            const met = meetArithOperands(self, op, lhs, ty, rhs, self.operandType(rhs_ty), span) orelse return self.poison(.unresolved);
             if (op == .shl or op == .shr) shift_amount = constIntOf(self, rhs);
             lhs = met.lhs;
             rhs = met.rhs;
@@ -5932,7 +6006,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
                                 diags.addHelpFmt(id, rhs_span, null, "widen the operand to at least {d} bits before shifting", .{amount + 1});
                             }
                         }
-                        return self.emitPlaceholder("shift-amount-out-of-range");
+                        return self.poison(ty);
                     }
                 }
             }
@@ -5992,9 +6066,8 @@ pub fn lowerStructEquality(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, rhs: 
         else
             field_eq;
     }
-    // A non-comparable field already emitted a diagnostic; return a placeholder
-    // so IR stays well-formed (`hasErrors()` aborts before codegen).
-    if (rejected) return self.emitPlaceholder("uncomparable-struct-field-eq");
+    // A non-comparable field already reported its error.
+    if (rejected) return self.poison(.bool);
 
     const eq_all = result.?; // fields.len > 0 and no rejection ⇒ result is set
     return if (op == .neq)

@@ -1448,16 +1448,26 @@ fn lowerTryBoundary(self: *Lowering, block: *const Node, span: ast.Span) Ref {
     return self.builder.blockParam(done_bb, 0, ret_ty);
 }
 
+/// An attempt's operand: its type and lowered value, or the recovery or wait
+/// value it lowered to, which the attempt yields without a check.
+const Attempt = struct { ty: TypeId, ref: ?Ref, recovery: ?Ref = null };
+
 /// The failable an attempt consumes, evaluated. A `try { … }` boundary is
 /// lowered here rather than typed first: its success type is the block's tail,
 /// which only the block's own lowering settles. A non-failable operand has
-/// no lowered ref; the caller diagnoses its type.
-fn lowerAttempt(self: *Lowering, a: Attempted, span: ast.Span, marked: bool) struct { ty: TypeId, ref: ?Ref } {
+/// no lowered ref; the caller diagnoses its type. An operand inferred
+/// `.unresolved` is lowered before it is checked, so a recovery value its own
+/// site reported passes through.
+fn lowerAttempt(self: *Lowering, a: Attempted, span: ast.Span, marked: bool) Attempt {
     if (a.boundary) {
         const ref = lowerTryBoundary(self, a.node, span);
         return .{ .ty = self.builder.getRefType(ref), .ref = ref };
     }
     const ty = self.inferExprType(a.node);
+    if (ty == .unresolved) {
+        const ref = if (marked) self.lowerMarkedExpr(a.node, false) else self.lowerExpr(a.node);
+        return .{ .ty = ty, .ref = null, .recovery = if (self.isRecovery(ref)) ref else null };
+    }
     if (self.errorChannelOf(ty) == null) return .{ .ty = ty, .ref = null };
     return .{ .ty = ty, .ref = if (marked) self.lowerMarkedExpr(a.node, false) else self.lowerExpr(a.node) };
 }
@@ -1502,19 +1512,20 @@ pub fn lowerTry(self: *Lowering, operand_in: *const Node, span: ast.Span) Ref {
     //     function, or a `try { … }` boundary.
     const exit = errorExit(self) orelse {
         self.diagTryNotFailable(span);
-        return self.builder.constInt(0, .void);
+        return self.poison(.unresolved);
     };
     const caller_set = exit.set;
 
     // (2) The operand must be failable. This is the sole failable-operand
     //     check (the parser imposes none).
     const attempt = lowerAttempt(self, attempted, span, true);
+    if (attempt.recovery) |value| return self.recoveryAt(value, .unresolved);
     const op_ty = attempt.ty;
     const callee_set = self.errorChannelOf(op_ty) orelse {
         if (self.diagnostics) |diags| {
             diags.addFmt(.err, span, "`try` requires a failable expression; operand has type '{s}'", .{self.formatTypeName(op_ty)});
         }
-        return self.builder.constInt(0, .void);
+        return self.poison(.unresolved);
     };
 
     // A value-carrying callee (`-> (T..., !)`) returns a tuple
@@ -1616,12 +1627,13 @@ pub fn lowerCatch(self: *Lowering, ce_in: *const ast.CatchExpr, span: ast.Span) 
     }
 
     const attempt = lowerAttempt(self, attempted, span, true);
+    if (attempt.recovery) |value| return self.recoveryAt(value, .unresolved);
     const op_ty = attempt.ty;
     const err_set = self.errorChannelOf(op_ty) orelse {
         if (self.diagnostics) |diags| {
             diags.addFmt(.err, span, "`catch` requires a failable expression; operand has type '{s}'", .{self.formatTypeName(op_ty)});
         }
-        return self.builder.constInt(0, .void);
+        return self.poison(.unresolved);
     };
     // Pure-failable LHS (`-> !`): no success value. Run the body on the
     // error path; both paths fall through to a value-less merge.
@@ -2050,10 +2062,11 @@ pub fn lowerFailableCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
         const attempted = attemptedExpr(operand);
         const marked = !is_last or fail_target != null or operand.data == .try_expr;
         const attempt = lowerAttempt(self, attempted, operand.span, marked);
+        if (attempt.recovery) |value| return self.recoveryAt(value, .unresolved);
         const op_ty = attempt.ty;
         const op_set = self.errorChannelOf(op_ty) orelse {
             if (self.diagnostics) |d| d.addFmt(.err, operand.span, "operand of a failable `??` chain must be failable; got '{s}'", .{self.formatTypeName(op_ty)});
-            return self.builder.constInt(0, .void);
+            return self.poison(.unresolved);
         };
         const op_value_carrying = op_ty != op_set;
 

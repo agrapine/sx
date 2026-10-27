@@ -208,21 +208,23 @@ test "an instruction typed .unresolved is reported" {
     defer mod.deinit();
     var b = Builder.init(&mod);
     const func = beginVoid(&b, "f");
-    _ = b.constUndef(.unresolved);
+    _ = b.constUndef(.i64);
     b.retVoid();
     b.finalize();
+    mod.getFunctionMut(func).blocks.items[0].insts.items[0].ty = .unresolved;
 
     try expectFunction(&mod, func, &.{.{ .block = 0, .inst = 0, .check = .unresolved }});
 }
 
-test "a placeholder is reported" {
+test "a poison or an awaiting typed .unresolved is not reported" {
     var mod = Module.init(std.testing.allocator);
     defer mod.deinit();
     var b = Builder.init(&mod);
     const func = beginVoid(&b, "f");
-    _ = b.emit(.{ .placeholder = mod.types.internString("unlowered") }, .i64);
+    _ = b.poison(.unresolved);
+    _ = b.awaiting(.unresolved);
     b.retVoid();
     b.finalize();
 
-    try expectFunction(&mod, func, &.{.{ .block = 0, .inst = 0, .check = .placeholder }});
+    try expectFunction(&mod, func, &.{});
 }

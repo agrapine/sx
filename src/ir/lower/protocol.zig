@@ -674,13 +674,39 @@ pub fn refuseValuelessProtocol(self: *Lowering, ty: TypeId, span: ast.Span, what
     return true;
 }
 
+/// The concrete method a thunk of `method_name` calls, lowered. The explicit
+/// impl registry is keyed by nominal TypeId; the display-name path remains
+/// only for generic-struct instances, whose mangled names are already unique.
+fn ensureDispatchedMethod(self: *Lowering, proto_ty: TypeId, proto_name: []const u8, concrete_type_name: []const u8, concrete_ty: TypeId, method_name: []const u8) ?FuncId {
+    const identity_ty: ?TypeId = if (self.protocol_ast_by_type.contains(proto_ty)) proto_ty else null;
+    if (self.protocolResolver().protocolDispatchMethod(identity_ty, proto_name, concrete_ty, method_name)) |impl_method|
+        return ensureProtocolImplMethodLowered(self, proto_ty, proto_name, concrete_type_name, impl_method);
+    // A stamped generic-struct instance is the sole binding-aware textual
+    // route: its author stamp and instance bindings prove which template
+    // owns the method. Concrete parameterized-protocol impls must already
+    // have matched `protocolDispatchMethod` by protocol-instance + TypeId;
+    // consulting a flat `Type.method` name here would let a distinct
+    // same-display-name nominal type borrow another type's impl.
+    const gm = self.genericInstanceMethod(concrete_type_name, method_name) orelse return null;
+    const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ concrete_type_name, method_name }) catch @panic("out of memory");
+    return self.monomorphizeFunction(gm.fd, qualified, &gm.bindings);
+}
+
 /// Get or create thunks for a (protocol, concrete_type) pair.
-/// Returns a slice of FuncIds, one per protocol method.
+/// Returns a slice of FuncIds, one per protocol method. A hit outside a wait
+/// lowers again each method a fold returned to its stub.
 pub fn getOrCreateThunks(self: *Lowering, proto_ty: TypeId, concrete_type_name: []const u8, concrete_ty: TypeId) []const FuncId {
     const pd = self.getProtocolInfo(proto_ty) orelse return &.{};
     const identity_ty: ?TypeId = if (self.protocol_ast_by_type.contains(proto_ty)) proto_ty else null;
     const key = self.protocolResolver().protocolConcreteKey(identity_ty, pd.name, concrete_ty);
-    if (self.protocol_thunk_map.get(key)) |thunks| return thunks;
+    if (self.protocol_thunk_map.get(key)) |thunks| {
+        if (!self.expansion.awaiting()) {
+            for (pd.methods) |method| {
+                if (method.dispatchable) _ = ensureDispatchedMethod(self, proto_ty, pd.name, concrete_type_name, concrete_ty, method.name);
+            }
+        }
+        return thunks;
+    }
 
     // PLANNING: which methods need a thunk (owned by the registry).
     const methods = pd.methods;
@@ -1000,23 +1026,7 @@ pub fn createProtocolThunk(self: *Lowering, proto_ty: TypeId, proto_name: []cons
     const entry_block = self.builder.appendBlock(self.module.types.internString("entry"), &.{});
     self.builder.switchToBlock(entry_block);
 
-    // Ensure the exact protocol impl method is lowered. The explicit impl
-    // registry is keyed by nominal TypeId; the display-name path remains only
-    // for generic-struct instances, whose mangled names are already unique.
-    const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ concrete_type_name, method.name }) catch @panic("out of memory");
-    const identity_ty: ?TypeId = if (self.protocol_ast_by_type.contains(proto_ty)) proto_ty else null;
-    const selected_impl = self.protocolResolver().protocolDispatchMethod(identity_ty, proto_name, concrete_ty, method.name);
-    const selected_fid: ?FuncId = if (selected_impl) |impl_method|
-        ensureProtocolImplMethodLowered(self, proto_ty, proto_name, concrete_type_name, impl_method)
-    else if (self.genericInstanceMethod(concrete_type_name, method.name)) |gm| blk: {
-        // A stamped generic-struct instance is the sole binding-aware textual
-        // route: its author stamp and instance bindings prove which template
-        // owns the method. Concrete parameterized-protocol impls must already
-        // have matched `protocolDispatchMethod` by protocol-instance + TypeId;
-        // consulting a flat `Type.method` name here would let a distinct
-        // same-display-name nominal type borrow another type's impl.
-        break :blk self.monomorphizeFunction(gm.fd, qualified, &gm.bindings);
-    } else null;
+    const selected_fid = ensureDispatchedMethod(self, proto_ty, proto_name, concrete_type_name, concrete_ty, method.name);
 
     // Call the concrete method: ConcreteType.method(__sx_ctx?, ctx, args...).
     // The concrete method is itself an sx function that takes the
@@ -1550,13 +1560,12 @@ pub fn buildProtocolValue(self: *Lowering, concrete_ptr: Ref, proto_name: []cons
     // Neither polarity of the multiplicity read is publishable while an
     // undecided driver could still write another `impl` into this protocol.
     if (implFactWaits(self, proto_ty, pd.name, concrete_ty, true))
-        return self.builder.emit(.{ .placeholder = self.module.types.internString("erasure-await") }, proto_ty);
+        return self.awaiting(proto_ty);
 
     if (refuseNonConformer(self, proto_ty, concrete_type_name, concrete_ty, null)) {
-        // Return a placeholder TYPED AS THE PROTOCOL so a downstream coercion
-        // doesn't re-attempt erasure (and re-report) on a mistyped result. The
-        // build already has `hasErrors()`, so the placeholder never ships.
-        return self.builder.emit(.{ .placeholder = self.module.types.internString("protocol-erasure") }, proto_ty);
+        // A recovery value typed as the protocol, so a downstream coercion
+        // does not attempt the erasure again and report it twice.
+        return self.poison(proto_ty);
     }
 
     const thunks = self.getOrCreateThunks(proto_ty, concrete_type_name, concrete_ty);

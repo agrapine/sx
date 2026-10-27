@@ -451,12 +451,9 @@ fn printInst(instruction: *const Inst, ref_idx: u32, tt: *const TypeTable, write
             return;
         },
 
-        // ── Misc ────────────────────────────────────────────────
-        .placeholder => |sid| {
-            try writer.writeAll("placeholder \"");
-            try writer.writeAll(tt.getString(sid));
-            try writer.writeAll("\" : ");
-        },
+        // ── Recovery ────────────────────────────────────────────
+        .poison => try writer.writeAll("poison : "),
+        .awaiting => try writer.writeAll("awaiting : "),
     }
 
     // Default: print the result type

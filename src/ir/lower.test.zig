@@ -117,6 +117,44 @@ test "literal pack spread keeps diagnostics when argument metadata is shorter th
     try std.testing.expect(diagnostics.hasErrors());
 }
 
+test "an unknown name lowers to a poison typed .unresolved" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, "", "test.sx");
+    var lowering = Lowering.init(&module);
+    lowering.diagnostics = &diagnostics;
+    _ = lowering.builder.beginFunction(module.types.internString("probe"), &.{}, .void);
+    lowering.builder.switchToBlock(lowering.builder.appendBlock(module.types.internString("entry"), &.{}));
+
+    var nope = Node{ .span = .{ .start = 0, .end = 4 }, .data = .{ .identifier = .{ .name = "nope" } } };
+    const value = lowering.lowerExpr(&nope);
+    try std.testing.expect(diagnostics.hasErrors());
+    try std.testing.expectEqual(ir_mod.Op.poison, lowering.builder.getRefOp(value).?);
+    try std.testing.expectEqual(TypeId.unresolved, lowering.builder.getRefType(value));
+}
+
+test "a poison counts the error a pass with no diagnostics list suppressed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var lowering = Lowering.init(&module);
+    _ = lowering.builder.beginFunction(module.types.internString("muted"), &.{}, .void);
+    lowering.builder.switchToBlock(lowering.builder.appendBlock(module.types.internString("entry"), &.{}));
+    _ = lowering.poison(.i64);
+    try std.testing.expectEqual(@as(usize, 1), lowering.muted_errors);
+
+    var diagnostics = errors.DiagnosticList.init(alloc, "", "test.sx");
+    lowering.diagnostics = &diagnostics;
+    diagnostics.add(.err, "reported", .{ .start = 0, .end = 0 });
+    _ = lowering.poison(.i64);
+    try std.testing.expectEqual(@as(usize, 1), lowering.muted_errors);
+}
+
 test "lower: writable slice ptr keeps pointer type on wasm32" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

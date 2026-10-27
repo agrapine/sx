@@ -1636,6 +1636,28 @@ test "comptime_vm exec: division by zero and unsupported op bail loudly" {
     }
 }
 
+test "comptime_vm exec: a poison or an awaiting bails with its own detail" {
+    var table = types.TypeTable.init(std.testing.allocator);
+    defer table.deinit();
+    const cases = [_]struct { op: Op, detail: []const u8 }{
+        .{ .op = .poison, .detail = "comptime VM: reached a recovery value ('poison') of a site that reported an error" },
+        .{ .op = .awaiting, .detail = "comptime VM: reached a value ('awaiting') its fold still awaits" },
+    };
+    for (cases) |case| {
+        var fb = Fb.init(std.testing.allocator, &.{}, .i64);
+        defer fb.deinit();
+        const b0 = fb.block(&.{});
+        const r = fb.add(b0, inst(case.op, .i64));
+        _ = fb.add(b0, inst(.{ .ret = .{ .operand = ref(r) } }, .void));
+
+        var v = vm.Vm.init(std.testing.allocator);
+        v.table = &table;
+        defer v.deinit();
+        try std.testing.expectError(error.Unsupported, v.run(&fb.func, &.{}));
+        try std.testing.expectEqualStrings(case.detail, v.detail.?);
+    }
+}
+
 test "comptime_vm: allocBytes never returns null_addr and respects alignment" {
     var m = vm.Machine.init(std.testing.allocator);
     defer m.deinit();
