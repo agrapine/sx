@@ -547,6 +547,12 @@ pub const Builder = struct {
         return i.op;
     }
 
+    /// The type of an instruction result of the function `func_id`.
+    pub fn refTypeIn(self: *Builder, func_id: FuncId, ref: Ref) ?TypeId {
+        const i = self.instIn(func_id, ref) orelse return null;
+        return i.ty;
+    }
+
     /// Whether the function `func_id` holds a `poison` or an `awaiting`.
     pub fn holdsRecovery(self: *Builder, func_id: FuncId) bool {
         for (self.module.getFunction(func_id).blocks.items) |block| for (block.insts.items) |i| {

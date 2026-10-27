@@ -3223,11 +3223,30 @@ pub const Lowering = struct {
     /// evaluation's own function; any other value is a runtime value of
     /// `owner`.
     pub fn crossedConstant(self: *Lowering, name: []const u8, span: ?ast.Span, binding: Binding, owner: FuncId) Ref {
-        if (self.builder.refOpIn(owner, binding.ref)) |op| switch (op) {
-            .const_int, .const_float, .const_bool, .const_string, .const_null, .const_type => return self.builder.emit(op, binding.ty),
-            else => {},
+        return self.constantAgain(owner, binding.ref, binding.ty) orelse
+            self.crossedBinding(name, span, .{ .binding = binding, .crossed = .comptime_eval, .owner = owner }, binding.ty);
+    }
+
+    /// `ref` of `owner` emitted again at `ty` in the current function, when its
+    /// value is a constant: a constant op, a variant of constants, or the call
+    /// of the `@run` wrapper that computes one.
+    fn constantAgain(self: *Lowering, owner: FuncId, ref: Ref, ty: TypeId) ?Ref {
+        const op = self.builder.refOpIn(owner, ref) orelse return null;
+        return switch (op) {
+            .const_int, .const_float, .const_bool, .const_string, .const_null, .const_type => self.builder.emit(op, ty),
+            .enum_init => |e| {
+                if (e.payload == .none) return self.builder.enumInit(e.tag, .none, ty);
+                const payload_ty = self.builder.refTypeIn(owner, e.payload) orelse return null;
+                return self.builder.enumInit(e.tag, self.constantAgain(owner, e.payload, payload_ty) orelse return null, ty);
+            },
+            .call => |c| {
+                const callee = self.module.getFunction(c.callee);
+                if (callee.comptime_role != .run_wrapper) return null;
+                const args: []const Ref = if (callee.has_implicit_ctx) self.alloc.dupe(Ref, &.{self.current_ctx_ref}) catch @panic("out of memory") else &.{};
+                return self.builder.call(c.callee, args, ty);
+            },
+            else => null,
         };
-        return self.crossedBinding(name, span, .{ .binding = binding, .crossed = .comptime_eval, .owner = owner }, binding.ty);
     }
 
     pub fn emitFieldError(self: *Lowering, obj_ty: TypeId, field: []const u8, span: ast.Span) Ref {
