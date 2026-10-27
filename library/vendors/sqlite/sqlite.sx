@@ -19,10 +19,10 @@
 // text64's encoding arg — per-value sizes beyond 2 GiB are out of
 // scope). Deliberately NOT bound, each a real boundary rather than an
 // omission:
-//   * callback-taking APIs (exec's row callback, busy_handler,
-//     hooks, trace/progress, authorizer, create_function/collation)
-//     — they need C->sx function-pointer callbacks; busyTimeout and
-//     callback-less exec cover the storage layer's needs;
+//   * the callback-taking APIs other than the progress handler
+//     (exec's row callback, busy_handler, hooks, trace, authorizer,
+//     create_function/collation) — busyTimeout and callback-less exec
+//     cover the storage layer's needs;
 //   * the sqlite3_value_* family + bind/column_value — only
 //     meaningful with user-defined functions (callbacks, above);
 //   * varargs APIs (sqlite3_config, db_config, log, mprintf) —
@@ -53,7 +53,8 @@
 // Integer widths are SQLite's own, on the wrappers too: `i32` where
 // the C API says `int` (result codes, counts, indexes, byte sizes),
 // `u32`/`u64` where it says unsigned, and `i64` only for the genuinely
-// 64-bit APIs (rowids, changes64, memory accounting, serialize sizes).
+// 64-bit APIs (rowids, changes64, memory accounting, db_status64,
+// serialize sizes).
 // =====================================================================
 
 sqlite :: scope {
@@ -113,6 +114,12 @@ sqlite :: scope {
     sqlite3_limit              :: (db: usize, id: i32, newVal: i32) -> i32 extern lib "sqlite3_limit";
     sqlite3_exec               :: (db: usize, sql: [*:0]u8, cb: usize, arg: usize, errmsg: usize) -> i32 extern lib "sqlite3_exec";
     sqlite3_table_column_metadata :: (db: usize, dbName: [*:0]u8, table: [*:0]u8, column: [*:0]u8, outDataType: *usize, outCollSeq: *usize, outNotNull: *i32, outPrimaryKey: *i32, outAutoinc: *i32) -> i32 extern lib "sqlite3_table_column_metadata";
+    sqlite3_progress_handler   :: (db: usize, nOps: i32, xProgress: ?ProgressHandler, arg: *void) extern lib "sqlite3_progress_handler";
+    sqlite3_db_status64        :: (db: usize, op: i32, outCur: *i64, outHiwtr: *i64, resetFlg: i32) -> i32 extern lib "sqlite3_db_status64";
+
+    // int (*)(void *arg): runs on the thread stepping the statement, with
+    // the connection's mutex held; a non-zero return interrupts it.
+    ProgressHandler :: (*void) -> i32 abi(.c);
 
     // ── FFI: statements ───────────────────────────────────────────────────
     sqlite3_prepare_v2   :: (db: usize, sql: [*]u8, nbyte: i32, outStmt: *usize, outTail: usize) -> i32 extern lib "sqlite3_prepare_v2";
@@ -305,6 +312,22 @@ sqlite :: scope {
     SQLITE_STMTSTATUS_FILTER_HIT    :: 8;
     SQLITE_STMTSTATUS_MEMUSED       :: 99;
 
+    // ── dbStatus ops ─────────────────────────────────────────────────────
+    SQLITE_DBSTATUS_LOOKASIDE_USED      ::  0;
+    SQLITE_DBSTATUS_CACHE_USED          ::  1;
+    SQLITE_DBSTATUS_SCHEMA_USED         ::  2;
+    SQLITE_DBSTATUS_STMT_USED           ::  3;
+    SQLITE_DBSTATUS_LOOKASIDE_HIT       ::  4;
+    SQLITE_DBSTATUS_LOOKASIDE_MISS_SIZE ::  5;
+    SQLITE_DBSTATUS_LOOKASIDE_MISS_FULL ::  6;
+    SQLITE_DBSTATUS_CACHE_HIT           ::  7;
+    SQLITE_DBSTATUS_CACHE_MISS          ::  8;
+    SQLITE_DBSTATUS_CACHE_WRITE         ::  9;
+    SQLITE_DBSTATUS_DEFERRED_FKS        :: 10;
+    SQLITE_DBSTATUS_CACHE_USED_SHARED   :: 11;
+    SQLITE_DBSTATUS_CACHE_SPILL         :: 12;
+    SQLITE_DBSTATUS_TEMPBUF_SPILL       :: 13;
+
     // ── serialize / deserialize flags ─────────────────────────────────────
     SQLITE_SERIALIZE_NOCOPY        :: 1;
     SQLITE_DESERIALIZE_FREEONCLOSE :: 1;
@@ -327,6 +350,7 @@ sqlite :: scope {
         Backup;
         Serialize;
         Metadata;
+        Status;
     }
 
     // ── string helpers ────────────────────────────────────────────────────
@@ -579,6 +603,13 @@ sqlite :: scope {
         }
     }
 
+    // One SQLITE_DBSTATUS_* counter. The cache hit/miss/write/spill
+    // counters have no highwater (it reads 0).
+    DbStatus :: struct {
+        current: i64;
+        highwater: i64;
+    }
+
     // ── table column metadata (ENABLE_COLUMN_METADATA build) ─────────────
     ColumnMeta :: struct {
         dataType: string;
@@ -715,6 +746,21 @@ sqlite :: scope {
         }
         totalChanges :: (self: *Sqlite) -> i64 {
             return sqlite3_total_changes64(self.handle);
+        }
+        // Call `handler(arg)` every `nOps` virtual-machine steps of each
+        // statement on this connection; an integrity check counts its
+        // pages as steps. A null handler clears it.
+        progressHandler :: (self: *Sqlite, nOps: i32, handler: ?ProgressHandler, arg: *void) {
+            sqlite3_progress_handler(self.handle, nOps, handler, arg);
+        }
+        // `reset` sets the highwater back to the current value, and the
+        // cache counters back to 0.
+        dbStatus :: (self: *Sqlite, op: i32, reset: bool) -> (DbStatus, !Error) {
+            cur : i64 = 0;
+            hi : i64 = 0;
+            rc := sqlite3_db_status64(self.handle, op, *cur, *hi, if reset then 1 else 0);
+            if rc != SQLITE_OK { raise .Status; }
+            return DbStatus{ current = cur, highwater = hi };
         }
         // Set a SQLITE_LIMIT_* runtime limit; answers the PRIOR value.
         // newVal < 0 reads without changing.
