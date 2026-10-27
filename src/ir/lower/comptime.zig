@@ -1929,6 +1929,23 @@ fn callerFrameNode(self: *Lowering, node: *const Node) error{ NoValue, OutOfMemo
             copy.data = .{ .call = .{ .callee = call.callee, .args = args } };
             return copy;
         },
+        .binary_op => |op| {
+            const lhs = try callerFrameNode(self, op.lhs);
+            const rhs = try callerFrameNode(self, op.rhs);
+            if (lhs == op.lhs and rhs == op.rhs) return node;
+            const copy = try self.alloc.create(Node);
+            copy.* = node.*;
+            copy.data = .{ .binary_op = .{ .op = op.op, .lhs = @constCast(lhs), .rhs = @constCast(rhs) } };
+            return copy;
+        },
+        .unary_op => |op| {
+            const operand = try callerFrameNode(self, op.operand);
+            if (operand == op.operand) return node;
+            const copy = try self.alloc.create(Node);
+            copy.* = node.*;
+            copy.data = .{ .unary_op = .{ .op = op.op, .operand = @constCast(operand) } };
+            return copy;
+        },
         else => return node,
     }
 }
