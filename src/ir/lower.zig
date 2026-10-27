@@ -3259,6 +3259,11 @@ pub const Lowering = struct {
         return switch (op) {
             .const_int, .const_float, .const_bool, .const_string, .const_null, .const_type, .func_ref => self.builder.emit(op, ty),
             .closure_create => |cc| if (cc.env.isNone()) self.builder.emit(op, ty) else null,
+            // A `|…|_{ }` literal is its env struct, which has no fields.
+            .load => if (self.uniqueLambdaOf(ty) != null and self.module.types.get(ty).@"struct".fields.len == 0)
+                self.builder.load(self.builder.alloca(ty), ty)
+            else
+                null,
             .enum_init => |e| {
                 if (e.payload == .none) return self.builder.enumInit(e.tag, .none, ty);
                 const payload_ty = self.builder.refTypeIn(owner, e.payload) orelse return null;
