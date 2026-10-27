@@ -599,7 +599,7 @@ pub const Lowering = struct {
     /// tell a canonical `@` declaration from a same-named file elsewhere.
     stdlib_paths: []const []const u8 = &.{},
     resolved_root: ?*const Node = null, // full AST root (for building comptime modules)
-    comptime_param_nodes: ?std.StringHashMap(*const Node) = null, // active comptime substitutions
+    comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument) = null, // active comptime substitutions
     /// Impl binders to seed a monomorphization with: a blanket impl's method
     /// signature spells the impl's own binders (`$T` in
     /// `impl @BuildSink($T) for Sink($T)`), and only the carrier's
