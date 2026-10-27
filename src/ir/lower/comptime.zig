@@ -1936,11 +1936,18 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
         const variant = payloadVariant(self, node, info.?.@"enum") orelse return .{ .literal = node };
         return payloadValue(self, node, variant, param_name);
     }
-    // A value that failed to lower has its reason reported, or awaited.
-    if (namesRecovery(self, node)) return .refused;
+    // A payload leaf's runtime value is no error here: the bound value reads
+    // it at run time.
+    const saved_diagnostics = self.diagnostics;
+    if (leaf) self.diagnostics = null;
     const errors = if (self.diagnostics) |d| d.errorCount() else 0;
+    const muted = self.muted_errors;
     const func_id = self.createComptimeFunction("__ct", .expansion, node, ty);
+    self.diagnostics = saved_diagnostics;
+    if (self.muted_errors != muted) return if (leaf) .runtime else .refused;
     if (self.diagnostics) |d| if (d.errorCount() != errors) return .refused;
+    // A value that failed to lower has its reason reported, or awaited.
+    if (self.builder.holdsRecovery(func_id)) return .refused;
     const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
     if (evaluation.state == .parked) {
         self.expansion.parkEvaluation(evaluation, "this comptime argument", lower_open_set.describeFact(self, evaluation.state.parked), node.span, self.current_source_file);
@@ -1957,22 +1964,6 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
     if (self.diagnostics) |d|
         d.addFmt(.err, node.span, "comptime parameter '{s}' cannot bind a '{s}' computed at compile time; write it as a literal", .{ param_name, self.formatTypeName(ty) });
     return .refused;
-}
-
-/// True when `node` reads a binding of a value that failed to lower.
-fn namesRecovery(self: *Lowering, node: *const Node) bool {
-    return switch (node.data) {
-        .identifier => |id| binding: {
-            const binding = (self.scope orelse break :binding false).lookup(id.name) orelse break :binding false;
-            break :binding !binding.is_alloca and self.isRecovery(binding.ref);
-        },
-        .field_access, .index_expr => self.recoveryRoot(node) != null,
-        .call => |call| namesRecovery(self, call.callee) or for (call.args) |arg| {
-            if (namesRecovery(self, arg)) break true;
-        } else false,
-        .binary_op => |op| namesRecovery(self, op.lhs) or namesRecovery(self, op.rhs),
-        else => false,
-    };
 }
 
 /// The payload variant `node` constructs with one written argument.
@@ -2299,6 +2290,12 @@ fn lowerComptimeCallArgsMode(
         self.comptime_value_bindings = saved_value_bindings;
         self.comptime_value_ref_bindings = saved_value_ref_bindings;
     }
+    // A payload left to run time that failed to lower has its reason reported.
+    var bound_values = cpn.iterator();
+    while (bound_values.next()) |entry| if (entry.value_ptr.* == .runtime) {
+        const value = value_ref_bindings.?.get(entry.key_ptr.*) orelse continue;
+        if (self.isRecovery(value)) return unboundCallValue(self, fd, body_bindings);
+    };
 
     // Install comptime param nodes and lower the function body inline
     const saved_cpn = self.comptime_param_nodes;
@@ -2772,9 +2769,11 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     self.builder.switchToBlock(entry);
     if (wants_ctx) self.current_ctx_ref = Ref.fromIndex(0);
 
-    // Create a scope that chains to the enclosing scope (so the
-    // expression can reference names visible at the @run site).
+    // Chain to the enclosing scope: the expression reads the local constants
+    // visible at the @run site, and none of its runtime values.
     var ct_scope = Scope.init(self.alloc, saved_scope, &self.next_binding_id);
+    ct_scope.boundary = .comptime_eval;
+    ct_scope.owner = saved_cursor.func;
     self.scope = &ct_scope;
 
     // Lower any prelude statements (type-fn body locals) so the result

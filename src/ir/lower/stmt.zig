@@ -1695,9 +1695,9 @@ pub fn diagEnclosingRootWrite(self: *Lowering, target: *const Node) bool {
     }
     if (root.data != .identifier) return false;
     const scope = self.scope orelse return false;
-    const crossed = scope.lookupBoundary(root.data.identifier.name).crossed;
-    if (crossed == .none) return false;
-    _ = self.diagEnclosingLocalRef(root.data.identifier.name, target.span, crossed);
+    const sb = scope.lookupBoundary(root.data.identifier.name);
+    if (sb.crossed == .none) return false;
+    _ = self.crossedBinding(root.data.identifier.name, target.span, sb, .unresolved);
     return true;
 }
 
@@ -3466,9 +3466,9 @@ pub fn lowerExprAsPtr(self: *Lowering, node: *const Node) Ref {
             // would Bus-error through it). Diagnose; the
             // poison it yields is never emitted (hasErrors() aborts).
             if (self.scope) |scope| {
-                const crossed = scope.lookupBoundary(id.name).crossed;
-                if (crossed != .none) {
-                    return self.diagEnclosingLocalRef(id.name, node.span, crossed);
+                const sb = scope.lookupBoundary(id.name);
+                if (sb.crossed != .none) {
+                    return self.crossedBinding(id.name, node.span, sb, self.module.types.ptrTo(sb.binding.?.ty));
                 }
             }
             const local = if (self.scope) |scope| scope.lookup(id.name) else null;

@@ -4123,7 +4123,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             }
             if (self.scope) |scope| {
                 const sb = scope.lookupBoundary(id.name);
-                if (sb.crossed != .none) break :blk self.diagEnclosingLocalRef(id.name, node.span, sb.crossed);
+                if (sb.crossed != .none) break :blk self.crossedBinding(id.name, node.span, sb, sb.binding.?.ty);
                 if (sb.binding) |binding| {
                     // `inline for x in xs` element capture — lower the
                     // synthesized `xs[<i>]` it aliases.
@@ -4455,7 +4455,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 const id_name = uop.operand.data.identifier.name;
                 if (self.scope) |scope| {
                     const sb = scope.lookupBoundary(id_name);
-                    if (sb.crossed != .none) break :blk self.diagEnclosingLocalRef(id_name, node.span, sb.crossed);
+                    if (sb.crossed != .none) break :blk self.crossedBinding(id_name, node.span, sb, self.module.types.ptrTo(sb.binding.?.ty));
                     if (sb.binding) |binding| {
                         if (binding.is_alloca) {
                             self.exposeAddress(binding);

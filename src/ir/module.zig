@@ -506,7 +506,11 @@ pub const Builder = struct {
     /// when there is no current function or `ref` names a parameter or no
     /// instruction.
     fn refInst(self: *Builder, ref: Ref) ?*const Inst {
-        const func = self.module.getFunction(self.cursor.func orelse return null);
+        return self.instIn(self.cursor.func orelse return null, ref);
+    }
+
+    fn instIn(self: *Builder, func_id: FuncId, ref: Ref) ?*const Inst {
+        const func = self.module.getFunction(func_id);
         const ref_idx = @intFromEnum(ref);
         if (ref_idx < func.params.len) return null;
         const i = ref_idx - func.params.len;
@@ -535,6 +539,20 @@ pub const Builder = struct {
     pub fn getRefOp(self: *Builder, ref: Ref) ?Op {
         const i = self.refInst(ref) orelse return null;
         return i.op;
+    }
+
+    /// `getRefOp` of a ref of the function `func_id`.
+    pub fn refOpIn(self: *Builder, func_id: FuncId, ref: Ref) ?Op {
+        const i = self.instIn(func_id, ref) orelse return null;
+        return i.op;
+    }
+
+    /// Whether the function `func_id` holds a `poison` or an `awaiting`.
+    pub fn holdsRecovery(self: *Builder, func_id: FuncId) bool {
+        for (self.module.getFunction(func_id).blocks.items) |block| for (block.insts.items) |i| {
+            if (isRecovery(i.op)) return true;
+        };
+        return false;
     }
 
     /// If `ref` points at a compile-time `const_float` instruction, return its

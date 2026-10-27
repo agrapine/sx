@@ -1557,7 +1557,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             if (nb.crossed != .none and (ty_info == .closure or ty_info == .function or
                                 self.uniqueLambdaThrough(binding.ty) != null or self.callableNominalThrough(binding.ty) != null))
                             {
-                                _ = self.diagEnclosingLocalRef(id.name, c.callee.span, nb.crossed);
+                                _ = self.crossedBinding(id.name, c.callee.span, .{ .binding = binding, .crossed = nb.crossed, .owner = nb.owner }, .unresolved);
                                 return Ref.none;
                             }
                         }
@@ -1667,9 +1667,9 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 // A binding reachable only across a nested-fn boundary is an
                 // enclosing local — never a valid indirect-call target here
                 // (mirrors the callable-binding gate above).
-                const crossed = scope.lookupBoundary(id.name).crossed;
-                if (crossed != .none) {
-                    _ = self.diagEnclosingLocalRef(id.name, c.callee.span, crossed);
+                const sb = scope.lookupBoundary(id.name);
+                if (sb.crossed != .none) {
+                    _ = self.crossedBinding(id.name, c.callee.span, sb, .unresolved);
                     return Ref.none;
                 }
                 if (scope.lookup(id.name)) |binding| {

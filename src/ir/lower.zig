@@ -393,6 +393,9 @@ pub const Scope = struct {
     next_binding_id: *u64,
     /// What a value binding reached by crossing this scope is.
     boundary: Boundary = .none,
+    /// For a `comptime_eval` boundary: the function the bindings above it
+    /// belong to.
+    owner: ?FuncId = null,
 
     pub const Boundary = enum {
         /// Ordinary nesting — a binding above is in scope.
@@ -407,6 +410,10 @@ pub const Scope = struct {
         /// own locals, and its `_{ … }` fields; the chain above is walked only
         /// by the boundary lookups, which name the env field to write.
         lambda,
+        /// The ROOT scope of a compile-time evaluation over an enclosing body.
+        /// A local constant above it resolves; any other value binding above
+        /// it is a runtime value of `owner`, which has none at compile time.
+        comptime_eval,
     };
 
     pub fn init(alloc: Allocator, parent: ?*Scope, next_binding_id: *u64) Scope {
@@ -456,16 +463,36 @@ pub const Scope = struct {
     /// `binding` is null when the name is absent entirely (the ordinary
     /// unresolved path); non-null with `crossed == .none` is a normal in-scope
     /// hit.
-    pub const ScopedBinding = struct { binding: ?Binding, crossed: Boundary };
+    /// `owner` is the function a binding reached across a `comptime_eval`
+    /// boundary belongs to.
+    pub const ScopedBinding = struct { binding: ?Binding, crossed: Boundary, owner: ?FuncId = null };
     pub fn lookupBoundary(self: *const Scope, name: []const u8) ScopedBinding {
         var s: ?*const Scope = self;
-        var crossed: Boundary = .none;
+        var crossing = Crossing{};
         while (s) |sc| : (s = sc.parent) {
-            if (sc.map.get(name)) |b| return .{ .binding = b, .crossed = crossed };
-            if (crossed == .none) crossed = sc.boundary;
+            if (sc.map.get(name)) |b| return .{ .binding = b, .crossed = crossing.of(b), .owner = crossing.owner };
+            crossing.cross(sc);
         }
         return .{ .binding = null, .crossed = .none };
     }
+
+    /// The boundaries a lookup has crossed so far. A `comptime_eval` boundary
+    /// lets a local constant through.
+    const Crossing = struct {
+        first: Boundary = .none,
+        owner: ?FuncId = null,
+
+        fn cross(c: *Crossing, sc: *const Scope) void {
+            if (sc.boundary == .comptime_eval) {
+                c.owner = sc.owner;
+            } else if (c.first == .none) c.first = sc.boundary;
+        }
+
+        fn of(c: Crossing, b: Binding) Boundary {
+            if (c.first != .none) return c.first;
+            return if (c.owner != null and b.origin != .local_const) .comptime_eval else .none;
+        }
+    };
 
     pub fn lookupFn(self: *const Scope, name: []const u8) ?[]const u8 {
         if (self.fn_names.get(name)) |mangled| return mangled;
@@ -506,14 +533,14 @@ pub const Scope = struct {
     /// legally callable. A `.binding` found across it is an enclosing local
     /// (closure value, fn pointer, anything) the body cannot reach — the call
     /// site diagnoses instead of dispatching through the dead Ref (Bus error).
-    pub const NearestBoundary = struct { near: NearestName, crossed: Boundary };
+    pub const NearestBoundary = struct { near: NearestName, crossed: Boundary, owner: ?FuncId = null };
     pub fn lookupNearestBoundary(self: *const Scope, name: []const u8) ?NearestBoundary {
         var s: ?*const Scope = self;
-        var crossed: Boundary = .none;
+        var crossing = Crossing{};
         while (s) |sc| : (s = sc.parent) {
-            if (sc.map.get(name)) |b| return .{ .near = .{ .binding = b }, .crossed = crossed };
-            if (sc.fn_names.get(name)) |m| return .{ .near = .{ .local_fn = m }, .crossed = crossed };
-            if (crossed == .none) crossed = sc.boundary;
+            if (sc.map.get(name)) |b| return .{ .near = .{ .binding = b }, .crossed = crossing.of(b), .owner = crossing.owner };
+            if (sc.fn_names.get(name)) |m| return .{ .near = .{ .local_fn = m }, .crossed = crossing.first };
+            crossing.cross(sc);
         }
         return null;
     }
@@ -3157,9 +3184,22 @@ pub const Lowering = struct {
                     diags.addHelpFmt(id, span, null, "name it in the env: `|…|_{{ {s} }} …`, which is the copy `{s} = {s}`", .{ name, name, name });
                 },
                 .none, .nested_fn => diags.addFmt(.err, span, "a nested function cannot reference the enclosing local '{s}' — only a closure reaches it, by naming it in its env (`|…|_{{ {s} = {s} }} ...`)", .{ name, name, name }),
+                .comptime_eval => diags.addFmt(.err, span, "'{s}' has no value at compile time: it is a runtime value of the enclosing function", .{name}),
             };
         }
         return self.poison(.unresolved);
+    }
+
+    /// `sb`, a binding reached across a boundary that cannot reach it, read at
+    /// `ty`. A compile-time evaluation reads a recovery value of the enclosing
+    /// function as one of its own: its reason is reported, or awaited.
+    pub fn crossedBinding(self: *Lowering, name: []const u8, span: ?ast.Span, sb: Scope.ScopedBinding, ty: TypeId) Ref {
+        if (sb.crossed == .comptime_eval) if (self.builder.refOpIn(sb.owner.?, sb.binding.?.ref)) |op| switch (op) {
+            .poison => return self.builder.poison(ty),
+            .awaiting => return if (self.expansion.awaiting()) self.awaiting(ty) else self.builder.poison(ty),
+            else => {},
+        };
+        return self.diagEnclosingLocalRef(name, span, sb.crossed);
     }
 
     pub fn emitFieldError(self: *Lowering, obj_ty: TypeId, field: []const u8, span: ast.Span) Ref {
@@ -3198,7 +3238,9 @@ pub const Lowering = struct {
     /// indexed-read fast path / lvalue helpers dereference it.
     /// Diagnose and return null; every caller's null path lowers the
     /// expression through the identifier machinery, which is boundary-guarded
-    /// (the duplicate diagnostic is suppressed via `diag_enclosing_seen`).
+    /// (the duplicate diagnostic is suppressed via `diag_enclosing_seen`). A
+    /// compile-time evaluation's read is left to that machinery, which reads a
+    /// recovery value as one.
     pub fn getExprAlloca(self: *Lowering, node: *const Node) ?Ref {
         const name = switch (node.data) {
             .identifier => |id| id.name,
@@ -3208,7 +3250,7 @@ pub const Lowering = struct {
         if (self.scope) |scope| {
             const sb = scope.lookupBoundary(name);
             if (sb.crossed != .none) {
-                _ = self.diagEnclosingLocalRef(name, node.span, sb.crossed);
+                if (sb.crossed != .comptime_eval) _ = self.diagEnclosingLocalRef(name, node.span, sb.crossed);
                 return null;
             }
             if (sb.binding) |binding| {
