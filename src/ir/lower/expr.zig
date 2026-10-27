@@ -3424,12 +3424,13 @@ pub fn lowerSliceExpr(self: *Lowering, se: *const ast.SliceExpr) Ref {
 
 /// Whether `node` names storage a slice can view: a name, a dereference, a
 /// member of storage or read through a pointer, or an element of storage or
-/// of anything but an array value. A name bound `temporary` names none.
+/// of anything but an array value. A name bound `temporary`, or to a match
+/// payload (a copy of the variant's payload), names none.
 pub fn namesStorage(self: *Lowering, node: *const Node) bool {
     switch (node.data) {
         .identifier => |id| {
             const binding = (if (self.scope) |scope| scope.lookup(id.name) else null) orelse return true;
-            return !binding.temporary;
+            return !binding.temporary and binding.origin != .match_payload;
         },
         .deref_expr => return true,
         .field_access => |fa| {
