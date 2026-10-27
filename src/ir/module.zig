@@ -406,6 +406,19 @@ pub const Builder = struct {
     /// frame resolution. Defaults empty for instructions emitted outside a
     /// node context (synthetic prologue/epilogue, etc.).
     current_span: Span = .{},
+    /// Answers what an instruction typed `.unresolved` is appended as; null
+    /// when no lowering drives this builder.
+    recovery: ?Recovery = null,
+
+    pub const RecoveryOp = enum { poison, awaiting };
+
+    /// The lowering's answer for an instruction typed `.unresolved` that is
+    /// not already a recovery value: the op it becomes, or null to append it
+    /// as it is.
+    pub const Recovery = struct {
+        ctx: *anyopaque,
+        op: *const fn (ctx: *anyopaque) ?RecoveryOp,
+    };
 
     /// Where emission goes: a function, its current block, and the ref its
     /// next instruction takes.
@@ -413,6 +426,8 @@ pub const Builder = struct {
         func: ?FuncId = null,
         block: ?BlockId = null,
         counter: u32 = 0,
+        /// The function holds a `poison` or an `awaiting`.
+        recovery: bool = false,
     };
 
     pub fn init(module: *Module) Builder {
@@ -551,7 +566,23 @@ pub const Builder = struct {
         self.append(.{ .op = op, .ty = ty, .span = self.current_span });
     }
 
-    fn append(self: *Builder, instruction: Inst) void {
+    /// An operation over a recovery value is a recovery value of its own
+    /// type: `awaiting` when an operand awaits, else `poison`. An instruction
+    /// typed `.unresolved` that is neither becomes one, or a `ret` of it
+    /// `unreachable`, as the lowering's `recovery` answers.
+    fn append(self: *Builder, given: Inst) void {
+        var instruction = given;
+        if (self.cursor.recovery and !isTerminator(given.op)) {
+            if (self.recoveryOperand(given.op)) |op| instruction = .{ .op = recoveryInst(op), .ty = given.ty, .span = given.span };
+        }
+        if (instruction.ty == .unresolved and !isRecovery(instruction.op)) {
+            const recovery = self.recovery.?;
+            if (recovery.op(recovery.ctx)) |op| instruction = switch (given.op) {
+                .ret => .{ .op = .@"unreachable", .ty = .void, .span = given.span },
+                else => .{ .op = recoveryInst(op), .ty = .unresolved, .span = given.span },
+            };
+        }
+        if (isRecovery(instruction.op)) self.cursor.recovery = true;
         const func = self.currentFunc();
         const block_id = self.cursor.block.?;
         const block = &func.blocks.items[block_id.index()];
@@ -559,6 +590,58 @@ pub const Builder = struct {
         func.refs.append(self.module.alloc, .{ .block = block_id, .index = @intCast(block.insts.items.len) }) catch unreachable;
         block.insts.append(self.module.alloc, instruction) catch unreachable;
         self.cursor.counter += 1;
+    }
+
+    fn isRecovery(op: Op) bool {
+        return op == .poison or op == .awaiting;
+    }
+
+    fn recoveryInst(op: RecoveryOp) Op {
+        return switch (op) {
+            .poison => .poison,
+            .awaiting => .awaiting,
+        };
+    }
+
+    fn isTerminator(op: Op) bool {
+        return switch (op) {
+            .br, .cond_br, .switch_br, .ret, .ret_void, .@"unreachable" => true,
+            else => false,
+        };
+    }
+
+    /// The kind of recovery value among `op`'s operands: `awaiting` when one
+    /// awaits, else `poison` when one is a poison.
+    fn recoveryOperand(self: *Builder, op: Op) ?RecoveryOp {
+        var found: ?RecoveryOp = null;
+        switch (op) {
+            inline else => |payload| self.scanRecovery(payload, &found),
+        }
+        return found;
+    }
+
+    fn scanRecovery(self: *Builder, value: anytype, found: *?RecoveryOp) void {
+        const T = @TypeOf(value);
+        if (T == Ref) {
+            if (value.isNone()) return;
+            const defining = self.refInst(value) orelse return;
+            switch (defining.op) {
+                .awaiting => found.* = .awaiting,
+                .poison => if (found.* == null) {
+                    found.* = .poison;
+                },
+                else => {},
+            }
+            return;
+        }
+        switch (@typeInfo(T)) {
+            .@"struct" => |s| inline for (s.fields) |f| self.scanRecovery(@field(value, f.name), found),
+            .optional => if (value) |v| self.scanRecovery(v, found),
+            .pointer => |p| if (p.size == .slice and (p.child == Ref or @typeInfo(p.child) == .@"struct")) {
+                for (value) |v| self.scanRecovery(v, found);
+            },
+            else => {},
+        }
     }
 
     // ── Constants ───────────────────────────────────────────────────
@@ -585,6 +668,14 @@ pub const Builder = struct {
 
     pub fn constUndef(self: *Builder, ty: TypeId) Ref {
         return self.emit(.const_undef, ty);
+    }
+
+    pub fn poison(self: *Builder, ty: TypeId) Ref {
+        return self.emit(.poison, ty);
+    }
+
+    pub fn awaiting(self: *Builder, ty: TypeId) Ref {
+        return self.emit(.awaiting, ty);
     }
 
     /// Comptime-only Type value. Produces a `Value.type_tag(tid)` in

@@ -1672,6 +1672,9 @@ pub const Vm = struct {
             // never writes back, so the store has nowhere to land.
             .global_set => return self.failMsg("comptime code cannot mutate a global"),
 
+            .poison => return self.failMsg("comptime VM: reached a recovery value ('poison') of a site that reported an error"),
+            .awaiting => return self.failMsg("comptime VM: reached a value ('awaiting') its fold still awaits"),
+
             // An IR op with no VM arm — never a silent default.
             else => return self.failMissingOp(@tagName(ins.op)),
         }
