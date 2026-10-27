@@ -1542,21 +1542,26 @@ pub fn substituteComptimeNodes(self: *Lowering, node: *const Node, cpn: std.Stri
 pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
     var own = self.genericResolver().buildTypeBindings(fd, call_node.args);
     defer own.deinit();
-    const declared_at = self.body_local_fns.get(fd) orelse
+    if (!self.body_local_fns.contains(fd))
         return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, false, .{ .own = own }, call_node.callee.span);
+    const site = declarationSite(self, fd);
+    const declared_at = if (site) |at| self.local_fn_bindings.get(at.mangled).? else null;
     var declared = if (declared_at) |at| at.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
     defer declared.deinit();
     var it = own.iterator();
     while (it.next()) |binding| declared.put(binding.key_ptr.*, binding.value_ptr.*) catch @panic("out of memory");
-    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = declaringScope(self, fd) }, false, .{ .own = declared }, call_node.callee.span);
+    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = if (site) |at| at.scope else null }, false, .{ .own = declared }, call_node.callee.span);
 }
 
-/// The scope on the current chain that declares the body-local function `fd`.
-fn declaringScope(self: *Lowering, fd: *const ast.FnDecl) ?*Scope {
+const DeclarationSite = struct { scope: *Scope, mangled: []const u8 };
+
+/// The scope on the current chain that declares the body-local function `fd`,
+/// and the name it declares it under.
+fn declarationSite(self: *Lowering, fd: *const ast.FnDecl) ?DeclarationSite {
     var at = self.scope;
     while (at) |scope| : (at = scope.parent) {
         const mangled = scope.fn_names.get(fd.name) orelse continue;
-        if (self.program_index.lookup(.function, mangled) == fd) return scope;
+        if (self.program_index.lookup(.function, mangled) == fd) return .{ .scope = scope, .mangled = mangled };
     }
     return null;
 }

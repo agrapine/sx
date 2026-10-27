@@ -1164,13 +1164,18 @@ fn recordBodyLocalStruct(self: *Lowering, sd: *const ast.StructDecl) void {
 }
 
 /// `@insert`-parsed statements reach lowering unstamped, so the signature is
-/// recorded here too. The type bindings are cloned: a comptime call's maps
-/// are freed before the function is called.
+/// recorded here too.
 fn recordBodyLocalFn(self: *Lowering, fd: *const ast.FnDecl, view: ?*const lower.LocalTypes) void {
-    const bindings = if (self.type_bindings) |b| b.cloneWithAllocator(self.alloc) catch @panic("out of memory") else null;
-    self.body_local_fns.put(fd, bindings) catch @panic("out of memory");
+    self.body_local_fns.put(fd, {}) catch @panic("out of memory");
     self.writer_types.put(fd, view) catch @panic("out of memory");
     ast.recordFnSignature(fd, &self.program_index.declarations().signature_writers) catch @panic("out of memory");
+}
+
+/// The type bindings are cloned: a comptime call's maps are freed before the
+/// function is called.
+fn recordLocalFnBindings(self: *Lowering, mangled: []const u8) void {
+    const bindings = if (self.type_bindings) |b| b.cloneWithAllocator(self.alloc) catch @panic("out of memory") else null;
+    self.local_fn_bindings.put(mangled, bindings) catch @panic("out of memory");
 }
 
 /// Handle a bare fn_decl node as a local function declaration.
@@ -1182,6 +1187,7 @@ pub fn lowerLocalFnDecl(self: *Lowering, fd: *const ast.FnDecl) void {
         const mangled = std.fmt.allocPrint(self.alloc, "{s}__{d}", .{ fd.name, self.local_fn_counter }) catch fd.name;
         self.local_fn_counter += 1;
         scope.fn_names.put(fd.name, mangled) catch {};
+        recordLocalFnBindings(self, mangled);
         break :blk mangled;
     } else fd.name;
     self.program_index.registerFunction(name, fd, self.functionEnvironment(fd));
@@ -1201,6 +1207,7 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
             if (self.scope) |scope| {
                 scope.fn_names.put(cd.name, mangled) catch {};
             }
+            recordLocalFnBindings(self, mangled);
             break :blk mangled;
         } else cd.name;
         self.program_index.registerFunction(name, fd, self.functionEnvironment(fd));
