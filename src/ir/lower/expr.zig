@@ -4124,6 +4124,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             if (self.scope) |scope| {
                 const sb = scope.lookupBoundary(id.name);
                 if (sb.crossed != .none) break :blk self.crossedBinding(id.name, node.span, sb, sb.binding.?.ty);
+                if (sb.owner) |owner| break :blk self.crossedConstant(id.name, node.span, sb.binding.?, owner);
                 if (sb.binding) |binding| {
                     // `inline for x in xs` element capture — lower the
                     // synthesized `xs[<i>]` it aliases.

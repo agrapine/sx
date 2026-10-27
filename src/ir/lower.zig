@@ -1149,6 +1149,9 @@ pub const Lowering = struct {
     /// Errors a pass with `diagnostics` null suppressed, counted where a
     /// `poison` follows one.
     muted_errors: usize = 0,
+    /// Recovery values of an enclosing function that compile-time evaluations
+    /// have read.
+    crossed_recoveries: usize = 0,
     /// `(src, dst)` pairs an `Into` conversion is being lowered for: a `convert`
     /// body that re-enters the same pair is refused rather than monomorphized forever.
     convert_reentrancy: std.AutoHashMap(u64, void),
@@ -2367,6 +2370,11 @@ pub const Lowering = struct {
             if (scoped.binding) |binding| {
                 if (binding.origin != .local_const) return null;
                 if (binding.untyped_integer) |v| return @floatFromInt(v);
+                if (scoped.owner) |owner| return switch (self.builder.refOpIn(owner, binding.ref) orelse return null) {
+                    .const_float => |v| v,
+                    .const_int => |v| @floatFromInt(v),
+                    else => null,
+                };
                 if (self.builder.constFloatInfo(binding.ref)) |info| return info.value;
                 if (self.foldedInt(binding.ref)) |v| return @floatFromInt(v);
                 return null;
@@ -3193,14 +3201,29 @@ pub const Lowering = struct {
 
     /// `sb`, a binding reached across a boundary that cannot reach it, read at
     /// `ty`. A compile-time evaluation reads a recovery value of the enclosing
-    /// function as one of its own: its reason is reported, or awaited.
+    /// function as one of its own while the fold awaits, or after an error,
+    /// which is its reason.
     pub fn crossedBinding(self: *Lowering, name: []const u8, span: ?ast.Span, sb: Scope.ScopedBinding, ty: TypeId) Ref {
         if (sb.crossed == .comptime_eval) if (self.builder.refOpIn(sb.owner.?, sb.binding.?.ref)) |op| switch (op) {
-            .poison => return self.builder.poison(ty),
-            .awaiting => return if (self.expansion.awaiting()) self.awaiting(ty) else self.builder.poison(ty),
+            .poison, .awaiting => if (self.expansion.awaiting() or (self.diagnostics != null and self.diagnostics.?.hasErrors())) {
+                self.crossed_recoveries += 1;
+                return if (op == .awaiting and self.expansion.awaiting()) self.awaiting(ty) else self.builder.poison(ty);
+            },
             else => {},
         };
         return self.diagEnclosingLocalRef(name, span, sb.crossed);
+    }
+
+    /// `binding`, a local constant of `owner` that a compile-time evaluation
+    /// reads across its boundary. A constant value is emitted again in the
+    /// evaluation's own function; any other value is a runtime value of
+    /// `owner`.
+    pub fn crossedConstant(self: *Lowering, name: []const u8, span: ?ast.Span, binding: Binding, owner: FuncId) Ref {
+        if (self.builder.refOpIn(owner, binding.ref)) |op| switch (op) {
+            .const_int, .const_float, .const_bool, .const_string, .const_null, .const_type => return self.builder.emit(op, binding.ty),
+            else => {},
+        };
+        return self.crossedBinding(name, span, .{ .binding = binding, .crossed = .comptime_eval, .owner = owner }, binding.ty);
     }
 
     pub fn emitFieldError(self: *Lowering, obj_ty: TypeId, field: []const u8, span: ast.Span) Ref {

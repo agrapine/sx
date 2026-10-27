@@ -1973,12 +1973,14 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
     if (leaf) self.diagnostics = null;
     const errors = if (self.diagnostics) |d| d.errorCount() else 0;
     const muted = self.muted_errors;
+    const crossed = self.crossed_recoveries;
     const func_id = self.createComptimeFunction("__ct", .expansion, node, ty);
     self.diagnostics = saved_diagnostics;
     if (self.muted_errors != muted) return if (leaf) .runtime else .refused;
     if (self.diagnostics) |d| if (d.errorCount() != errors) return .refused;
-    // A value that failed to lower has its reason reported, or awaited.
-    if (self.builder.holdsRecovery(func_id)) return .refused;
+    // A recovery value the enclosing function holds has its reason reported,
+    // or awaited. Any other fails the evaluation, which reports below.
+    if (self.builder.holdsRecovery(func_id) and (self.expansion.awaiting() or self.crossed_recoveries != crossed)) return .refused;
     const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
     if (evaluation.state == .parked) {
         self.expansion.parkEvaluation(evaluation, "this comptime argument", lower_open_set.describeFact(self, evaluation.state.parked), node.span, self.current_source_file);
@@ -2879,6 +2881,10 @@ pub fn comptimeIntNamed(self: *Lowering, name: []const u8) ?i128 {
         if (scoped.binding) |binding| {
             if (binding.untyped_integer) |v| return v;
             if (binding.origin != .local_const or !self.isIntEx(binding.ty)) return null;
+            if (scoped.owner) |owner| return switch (self.builder.refOpIn(owner, binding.ref) orelse return null) {
+                .const_int => |v| self.intConstantValue(v, binding.ty),
+                else => null,
+            };
             return self.intConstantValue(self.foldedInt(binding.ref) orelse return null, binding.ty);
         }
     }
