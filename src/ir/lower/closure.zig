@@ -11,6 +11,7 @@ const Function = inst_mod.Function;
 
 const lower = @import("../lower.zig");
 const lower_protocol = @import("protocol.zig");
+const lower_returns = @import("returns.zig");
 const lower_init_plan = @import("init_plan.zig");
 const lower_build_block = @import("build_block.zig");
 const Lowering = lower.Lowering;
@@ -227,7 +228,7 @@ const LambdaSignature = struct {
     }
 };
 
-fn lambdaSignature(self: *Lowering, lam: *const ast.Lambda, sig_target: ?CallableSig) LambdaSignature {
+fn lambdaSignature(self: *Lowering, lam: *const ast.Lambda, env_ty: TypeId, sig_target: ?CallableSig) LambdaSignature {
     // Build param list. Convention when implicit_ctx is enabled:
     //   slot 0 = __sx_ctx: *void
     //   slot 1 = env: *void
@@ -331,33 +332,16 @@ fn lambdaSignature(self: *Lowering, lam: *const ast.Lambda, sig_target: ?Callabl
             }
         }
         if (sig_target) |s| if (s.ret != .unresolved) break :blk s.ret;
-        // Lambda without explicit return type — infer from the body.
-        // Temporarily bind params in scope so inference can resolve param types.
-        var temp_scope = Scope.init(self.alloc, self.scope, &self.next_binding_id);
-        const saved = self.scope;
-        self.scope = &temp_scope;
-        for (lam.params, 0..) |p, i| {
-            const pty = params.items[user_param_base + i].ty;
-            temp_scope.put(p.name, .{ .ref = @enumFromInt(0), .ty = pty, .is_alloca = false });
-        }
-        // Two body forms (parser.zig parseClosure), inferred exactly as a named
-        // fn (resolveReturnType in lower.zig):
-        //   |params| expr       — the body expression IS the value.
-        //   |params| { stmts }  — block: an explicit `return <val>` sets the
-        //                         type; with none the return is VOID (the
-        //                         block's tail is a discarded statement, not an
-        //                         implicit return — only an explicit `-> R`,
-        //                         handled above, makes the tail the value).
-        // A block body needs its own inference: plain `inferExprType(lam.body)`
-        // yields void/noreturn when the value comes only from early `return`s,
-        // or `.unresolved` when the tail references a block-local
-        // the temp scope never bound — both panic in LLVM.
-        const inferred = if (lam.body.data == .block)
-            self.findReturnValueType(lam.body) orelse .void
-        else
-            self.inferExprType(lam.body);
-        self.scope = saved;
-        temp_scope.deinit();
+        // Without an annotation the body's returns, typed under its parameters
+        // and env fields, give the return.
+        var param_types = std.ArrayList(TypeId).empty;
+        defer param_types.deinit(self.alloc);
+        for (params.items[user_param_base..]) |p| param_types.append(self.alloc, p.ty) catch unreachable;
+        const answer = lower_returns.ofLambda(self, lam, param_types.items, env_ty) orelse break :blk .unresolved;
+        const inferred: TypeId = switch (answer) {
+            .type => |ty| ty,
+            .untyped => .unresolved,
+        };
         break :blk inferred;
     };
     return .{ .params = params.items, .ret = ret_ty, .wants_ctx = lambda_wants_ctx };
@@ -373,7 +357,7 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
     const owner = lambdaOwner(self);
     const saved_scope = self.scope;
 
-    const signature = lambdaSignature(self, lam, sig_target);
+    const signature = lambdaSignature(self, lam, env_struct_ty, sig_target);
     const ret_ty = signature.ret;
     const lambda_wants_ctx = signature.wants_ctx;
     const user_param_base: usize = if (lambda_wants_ctx) 2 else 1;
@@ -518,7 +502,7 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
 
 fn formationLambda(self: *Lowering, lam: *const ast.Lambda, env_ty: TypeId, sig_target: ?CallableSig) UniqueLambda {
     if (self.unique_lambdas.get(env_ty)) |u| return u;
-    const signature = lambdaSignature(self, lam, sig_target);
+    const signature = lambdaSignature(self, lam, env_ty, sig_target);
     const params = signature.userParams(self.alloc);
     const formation = self.alloc.create(FormationLambda) catch unreachable;
     formation.* = .{

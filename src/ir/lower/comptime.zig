@@ -1555,6 +1555,12 @@ pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *con
 
 const DeclarationSite = struct { scope: *Scope, mangled: []const u8 };
 
+/// The scope on the current chain that declares the body-local function `fd`.
+pub fn declaringScope(self: *Lowering, fd: *const ast.FnDecl) ?*Scope {
+    const site = declarationSite(self, fd) orelse return null;
+    return site.scope;
+}
+
 /// The scope on the current chain that declares the body-local function `fd`,
 /// and the name it declares it under.
 fn declarationSite(self: *Lowering, fd: *const ast.FnDecl) ?DeclarationSite {

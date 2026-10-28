@@ -52,6 +52,7 @@ const lower_call = @import("lower/call.zig");
 const lower_binding = @import("lower/binding.zig");
 const lower_cvariadic = @import("lower/cvariadic.zig");
 const lower_pack = @import("lower/pack.zig");
+const lower_returns = @import("lower/returns.zig");
 const lower_generic = @import("lower/generic.zig");
 const lower_expr = @import("lower/expr.zig");
 const lower_closure = @import("lower/closure.zig");
@@ -1023,6 +1024,16 @@ pub const Lowering = struct {
     /// Functions and structs declared inside a function body, methods of such
     /// structs included.
     body_local_fns: std.AutoHashMap(*const ast.FnDecl, void),
+    /// The bodies whose return is being inferred, innermost last.
+    inferring_returns: std.ArrayList(lower_returns.Frame) = .empty,
+    /// Counts the times an inference met a body already on that stack.
+    return_recursions: u64 = 0,
+    /// Declared functions whose return the routine settles once every
+    /// declaration, global type and source site is registered.
+    unsettled_returns: std.ArrayList(UnsettledReturn) = .empty,
+    /// Every queued declaration's return has been settled; a declaration made
+    /// later infers at once.
+    returns_settled: bool = false,
     /// A body-local function's mangled name → the type bindings in force where
     /// that lowering of its enclosing body declares it. Each lowering of a
     /// generic body declares its functions under names of its own.
@@ -1338,6 +1349,9 @@ pub const Lowering = struct {
         pack_var_name: []const u8,
         ret_var_name: ?[]const u8,
     };
+
+    /// A declared function whose inferred return Pass 1h settles.
+    pub const UnsettledReturn = struct { fd: *const ast.FnDecl, fid: FuncId, name: []const u8 };
 
     /// Caller-state protection for lowering a function body re-entrantly — a
     /// lazily lowered callee, a qualified `ns.fn` alias, or an out-of-line
@@ -1893,81 +1907,12 @@ pub const Lowering = struct {
             }
             return resolved;
         }
-        const saved_target = self.target_type;
-        self.target_type = null;
-        defer self.target_type = saved_target;
-        // No explicit annotation — the type is inferred from the body, which
-        // references the function's own parameters (`|x: i32| x * 2`). Those
-        // params aren't pushed into `self.scope` until body lowering, so bind
-        // them into a temporary scope here; otherwise `inferExprType` can't
-        // resolve `x`, the inference yields `.unresolved`, and that reaches LLVM
-        // emission as `func.ret`. Without the temporary scope, whether it slips
-        // through depends on a same-named binding lingering from earlier lowering.
-        // The body is fd's code, so it infers in fd's context.
-        const saved_context = self.lexicalContext();
-        defer self.restoreLexicalContext(saved_context);
-        self.setFunctionContext(fd);
-        var tmp_scope = Scope.init(self.alloc, self.scope, &self.next_binding_id);
-        defer tmp_scope.deinit();
-        const saved_scope = self.scope;
-        self.scope = &tmp_scope;
-        defer self.scope = saved_scope;
-        for (fd.params, 0..) |p, i| {
-            // Bind only plain annotated value params — that's all the body's
-            // return type can depend on by name. Skip variadic / pack / comptime
-            // params (their concrete types come from per-call substitution) and
-            // unannotated ones (no context here). Resolve the type directly via
-            // resolveTypeWithBindings rather than resolveParamType: the latter
-            // does variadic/pack bookkeeping that must run exactly once, at body
-            // lowering — calling it here too corrupts that state.
-            if (p.is_variadic or p.is_pack or p.is_comptime) continue;
-            if (p.type_expr.data == .inferred_type) continue;
-            const pty = self.resolveTypeWithBindings(p.type_expr);
-            tmp_scope.put(p.name, .{ .ref = Ref.fromIndex(@intCast(i)), .ty = pty, .is_alloca = false });
-        }
-        // A bodyless declaration with no written return type returns nothing.
-        if (fd.body.data == .intrinsic_expr) return .void;
-        // Arrow functions without explicit return type: infer from body expression.
-        if (fd.is_arrow) {
-            return self.inferExprType(fd.body);
-        }
-        // Not arrow: an explicit `return <value>` statement wins. Otherwise
-        // default to void — the body's tail expression is a side-effect
-        // statement, not an implicit return.
-        if (self.findReturnValueType(fd.body)) |ty| return ty;
-        return .void;
+        return lower_returns.typeOfDeclaration(self, fd);
     }
 
-    /// Walk a function body and return the type of the first `return <value>;`
-    /// statement encountered. Does not descend into nested function or lambda
-    /// declarations (those have their own return types).
-    pub fn findReturnValueType(self: *Lowering, node: *const Node) ?TypeId {
-        return switch (node.data) {
-            .return_stmt => |rs| if (rs.value) |v| self.inferExprType(v) else null,
-            .block => |blk| blk: {
-                for (blk.stmts) |s| {
-                    if (self.findReturnValueType(s)) |t| break :blk t;
-                }
-                break :blk null;
-            },
-            .if_expr => |ie| blk: {
-                if (self.findReturnValueType(ie.then_branch)) |t| break :blk t;
-                if (ie.else_branch) |eb| {
-                    if (self.findReturnValueType(eb)) |t| break :blk t;
-                }
-                break :blk null;
-            },
-            .while_expr => |we| self.findReturnValueType(we.body),
-            .for_expr => |fe| self.findReturnValueType(fe.body),
-            .match_expr => |me| blk: {
-                for (me.arms) |arm| {
-                    if (self.findReturnValueType(arm.body)) |t| break :blk t;
-                }
-                break :blk null;
-            },
-            else => null,
-        };
-    }
+    pub const refuseUntypedReturn = lower_returns.refuseUntyped;
+    pub const returnOfCallee = lower_returns.returnOfCallee;
+    pub const returnOfSlot = lower_returns.returnOfSlot;
 
     /// A bare-paren `(A, B)` multi-return SIGNATURE is valid only as a
     /// function/closure return type — never as a VALUE type (a parameter /
@@ -5088,7 +5033,6 @@ pub const Lowering = struct {
     pub const packVariadicCallArgs = lower_pack.packVariadicCallArgs;
     pub const buildPackSliceValue = lower_pack.buildPackSliceValue;
     pub const materialisePackSlice = lower_pack.materialisePackSlice;
-    pub const inferPackBodyReturnType = lower_pack.inferPackBodyReturnType;
     pub const lowerPackFnCall = lower_pack.lowerPackFnCall;
     pub const lowerPackFnCallNamed = lower_pack.lowerPackFnCallNamed;
     pub const monomorphizePackFn = lower_pack.monomorphizePackFn;

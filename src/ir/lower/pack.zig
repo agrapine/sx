@@ -15,6 +15,7 @@ const FuncId = inst_mod.FuncId;
 const Function = inst_mod.Function;
 
 const lower = @import("../lower.zig");
+const lower_returns = @import("returns.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 
@@ -674,27 +675,6 @@ pub fn materialisePackSlice(
     scope.put(pack_name, .{ .ref = slice_slot, .ty = any_slice_ty, .is_alloca = true });
 }
 
-/// Infer the return type of a pack-fn body for the generic-`$R`
-/// case. Walks the body looking for the first concrete return
-/// type: a `return X;` statement's value type, or — failing that —
-/// the tail expression of an arrow-form body. Caller must have
-/// `pack_arg_nodes` installed so `args[<lit>]` substitutes during
-/// inference. Falls back to `.i64` if nothing concrete is found
-/// (matches the broader "default to .i64" convention elsewhere).
-pub fn inferPackBodyReturnType(self: *Lowering, body: *const Node) TypeId {
-    // First try explicit `return X;` — walks past structured
-    // control flow but stops at nested fn / lambda bodies.
-    if (self.findReturnValueType(body)) |ty| return ty;
-    // Arrow-form / tail-expression body: the body IS the value.
-    // For block bodies whose last stmt is an expression, walk down.
-    if (body.data == .block) {
-        const stmts = body.data.block.stmts;
-        if (stmts.len == 0) return .void;
-        return self.inferExprType(stmts[stmts.len - 1]);
-    }
-    return self.inferExprType(body);
-}
-
 /// AST-level spread expansion for a pack-fn call's arg list: each `..x`
 /// spread arg is replaced by per-element ACCESS NODES, so the pack machinery
 /// (per-arg typing, `pack_arg_nodes` substitution, the mangle) sees N
@@ -1323,15 +1303,21 @@ pub fn monomorphizePackFn(
     const saved_sig_src = self.lexicalContext();
     self.setFunctionContext(fd);
 
-    const declared_is_generic_ret = blk: {
+    // A return binder the call's bindings bind resolves under them; an unbound
+    // bare binder, or no annotation, is the body's inferred return.
+    const unbound_binder = blk: {
         const rt = fd.return_type orelse break :blk false;
-        if (rt.data != .type_expr) break :blk false;
-        break :blk rt.data.type_expr.is_generic;
+        if (rt.data != .type_expr or !rt.data.type_expr.is_generic) break :blk false;
+        const bindings = self.type_bindings orelse break :blk true;
+        break :blk !bindings.contains(rt.data.type_expr.name);
     };
-    const ret_ty: TypeId = if (declared_is_generic_ret)
-        self.inferPackBodyReturnType(fd.body)
-    else
-        self.resolveReturnType(fd);
+    const ret_ty: TypeId = if (unbound_binder or fd.return_type == null) inferred: {
+        const answer = lower_returns.ofPackInstance(self, fd, pack_param_idx, pack_synth_names.items, arg_types, unbound_binder or fd.is_arrow) orelse break :inferred .unresolved;
+        break :inferred switch (answer) {
+            .type => |ty| ty,
+            .untyped => .unresolved,
+        };
+    } else self.resolveReturnType(fd);
     self.target_type = ret_ty;
 
     // Param list: ctx (if needed) + fixed prefix + N pack params.

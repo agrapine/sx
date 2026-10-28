@@ -244,6 +244,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
         // can't drift from the decl path: it decides the demand from `ret_ty`
         // and owns every implicit exit.
         self.lowerFunctionBody(fd.body, ret_ty);
+        if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name);
         self.builder.finalize();
     }
     self.discardSpeculativeInstance(&self.function_instances, key, func_id);

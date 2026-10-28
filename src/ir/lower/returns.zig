@@ -1,0 +1,240 @@
+//! Return inference: the type a function returns when no annotation and no
+//! call binding names it. A body is typed under its own root scope — its
+//! parameters, a pack function's prefix parameters and elements, a lambda's
+//! parameters and env fields — never under its caller's names.
+
+const std = @import("std");
+const ast = @import("../../ast.zig");
+const Node = ast.Node;
+const types = @import("../types.zig");
+const inst_mod = @import("../inst.zig");
+const lower = @import("../lower.zig");
+const lower_comptime = @import("comptime.zig");
+
+const TypeId = types.TypeId;
+const Ref = inst_mod.Ref;
+const Lowering = lower.Lowering;
+const Scope = lower.Scope;
+
+/// A body's inferred return: `void` for no value, the value's type for one,
+/// the positional product for several. `untyped` names the value no type
+/// could be given to (a lone `null`, or a value nothing types).
+pub const Inferred = union(enum) {
+    type: TypeId,
+    untyped: ast.Span,
+};
+
+/// One inference in progress. A value whose typing reaches a body already
+/// on the stack (a self-call, mutual recursion) decides nothing.
+pub const Frame = struct {
+    body: *const Node,
+};
+
+/// The return of `body` typed under `root`. `tail_value` holds where the
+/// signature demands a value — an arrow body, a bare `-> $R` binder — so with
+/// no `return` value the body's tail is the value. Null while `body` is
+/// already being inferred.
+pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope) ?Inferred {
+    for (self.inferring_returns.items) |frame| {
+        if (frame.body == body) {
+            self.return_recursions += 1;
+            return null;
+        }
+    }
+    self.inferring_returns.append(self.alloc, .{ .body = body }) catch @panic("out of memory");
+    defer _ = self.inferring_returns.pop();
+
+    const saved_scope = self.scope;
+    self.scope = root;
+    defer self.scope = saved_scope;
+    const saved_target = self.target_type;
+    self.target_type = null;
+    defer self.target_type = saved_target;
+
+    var walk = Walk{ .l = self };
+    if (tail_value and body.data != .block) {
+        walk.value(body);
+    } else {
+        walk.visit(body);
+        if (tail_value and walk.values == 0) {
+            const stmts = body.data.block.stmts;
+            if (stmts.len > 0) walk.value(stmts[stmts.len - 1]);
+        }
+    }
+    return walk.answer();
+}
+
+const Walk = struct {
+    l: *Lowering,
+    values: usize = 0,
+    /// The typed value the answer met last, and the type met so far.
+    met: ?*const Node = null,
+    ty: ?TypeId = null,
+    null_span: ?ast.Span = null,
+    untyped_span: ?ast.Span = null,
+
+    fn visit(w: *Walk, node: *const Node) void {
+        switch (node.data) {
+            .return_stmt => |rs| if (rs.value) |v| w.value(v),
+            .block => |blk| for (blk.stmts) |s| w.visit(s),
+            .if_expr => |ie| {
+                w.visit(ie.then_branch);
+                if (ie.else_branch) |eb| w.visit(eb);
+            },
+            .while_expr => |we| w.visit(we.body),
+            .for_expr => |fe| w.visit(fe.body),
+            .match_expr => |me| for (me.arms) |arm| w.visit(arm.body),
+            else => {},
+        }
+    }
+
+    fn value(w: *Walk, v: *const Node) void {
+        w.values += 1;
+        if (v.data == .null_literal) {
+            if (w.null_span == null) w.null_span = v.span;
+            return;
+        }
+        const before = w.l.return_recursions;
+        const ty = w.l.inferExprType(v);
+        if (w.l.return_recursions != before) return;
+        if (ty == .noreturn) return;
+        if (ty == .unresolved) {
+            if (w.untyped_span == null) w.untyped_span = v.span;
+            return;
+        }
+        if (w.ty) |prev| {
+            w.ty = w.l.meetValueArms(w.met.?, prev, v, ty) orelse prev;
+        } else w.ty = ty;
+        w.met = v;
+    }
+
+    fn answer(w: *const Walk) Inferred {
+        if (w.ty) |ty| {
+            if (w.null_span == null) return .{ .type = ty };
+            if (ty == .void) return .{ .untyped = w.null_span.? };
+            if (!ty.isBuiltin() and w.l.module.types.get(ty) == .optional) return .{ .type = ty };
+            return .{ .type = w.l.module.types.optionalOf(ty) };
+        }
+        if (w.null_span) |span| return .{ .untyped = span };
+        if (w.untyped_span) |span| return .{ .untyped = span };
+        return .{ .type = .void };
+    }
+};
+
+/// The scope a declaration's root sits in: none for a module-level function or
+/// an instance, the declaring scope behind a nested-function boundary for a
+/// body-local one.
+fn declarationParent(self: *Lowering, fd: *const ast.FnDecl) ?*Scope {
+    if (!self.body_local_fns.contains(fd)) return null;
+    if (lower_comptime.declaringScope(self, fd)) |scope| return scope;
+    return self.scope;
+}
+
+/// `fd`'s inferred return, typed under its own root: each value parameter at
+/// its declared type, a comptime value parameter at its annotation, a
+/// synthesized protocol default's receiver at the conformer registered for it.
+pub fn ofDeclaration(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
+    if (fd.body.data == .intrinsic_expr) return .{ .type = .void };
+    const saved_context = self.lexicalContext();
+    defer self.restoreLexicalContext(saved_context);
+    self.setFunctionContext(fd);
+    const parent = declarationParent(self, fd);
+    var root = Scope.init(self.alloc, parent, &self.next_binding_id);
+    defer root.deinit();
+    if (parent != null) root.boundary = .nested_fn;
+    for (fd.params, 0..) |p, i| {
+        if (p.is_variadic or p.is_pack) continue;
+        if (p.type_expr.data == .inferred_type) continue;
+        const pty = if (i == 0) self.protocol_impl_receiver_types.get(fd) orelse self.resolveTypeWithBindings(p.type_expr) else self.resolveTypeWithBindings(p.type_expr);
+        root.put(p.name, .{ .ref = Ref.fromIndex(@intCast(i)), .ty = pty, .is_alloca = false });
+    }
+    const saved_pan = self.pack_arg_nodes;
+    const saved_ppc = self.pack_param_count;
+    const saved_pat = self.pack_arg_types;
+    self.pack_arg_nodes = null;
+    self.pack_param_count = null;
+    self.pack_arg_types = null;
+    defer {
+        self.pack_arg_nodes = saved_pan;
+        self.pack_param_count = saved_ppc;
+        self.pack_arg_types = saved_pat;
+    }
+    return infer(self, fd.body, fd.is_arrow, &root);
+}
+
+/// `fd`'s inferred return as a type: `.unresolved` while it is being
+/// inferred or when no value types it.
+pub fn typeOfDeclaration(self: *Lowering, fd: *const ast.FnDecl) TypeId {
+    const answer = ofDeclaration(self, fd) orelse return .unresolved;
+    return switch (answer) {
+        .type => |ty| ty,
+        .untyped => .unresolved,
+    };
+}
+
+/// The return of a call to `fd` read before its body lowers, under `fd`'s own
+/// context: its annotation, or the routine's answer.
+pub fn returnOfCallee(self: *Lowering, fd: *const ast.FnDecl) TypeId {
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    self.setFunctionContext(fd);
+    return self.resolveReturnType(fd);
+}
+
+/// The return a call to the declared function `fd` types as: the slot's
+/// settled return, or the routine's while the slot is not settled yet.
+pub fn returnOfSlot(self: *Lowering, fd: *const ast.FnDecl, ret: TypeId) TypeId {
+    if (fd.return_type != null or ret != .unresolved) return ret;
+    return returnOfCallee(self, fd);
+}
+
+/// A pack instance's inferred return: the fixed-prefix parameters at their
+/// declared types and each pack element under its synthesized name, with the
+/// pack maps the caller installed.
+pub fn ofPackInstance(self: *Lowering, fd: *const ast.FnDecl, pack_index: usize, element_names: []const []const u8, element_types: []const TypeId, tail_value: bool) ?Inferred {
+    var root = Scope.init(self.alloc, null, &self.next_binding_id);
+    defer root.deinit();
+    for (fd.params, 0..) |p, i| {
+        if (i == pack_index) break;
+        if (p.type_expr.data == .inferred_type) continue;
+        const pty = if (p.is_comptime) self.resolveTypeWithBindings(p.type_expr) else self.resolveDeclParamType(fd, i);
+        root.put(p.name, .{ .ref = Ref.fromIndex(@intCast(i)), .ty = pty, .is_alloca = false });
+    }
+    for (element_names, element_types, 0..) |name, ty, i| {
+        root.put(name, .{ .ref = Ref.fromIndex(@intCast(i)), .ty = ty, .is_alloca = false });
+    }
+    return infer(self, fd.body, tail_value, &root);
+}
+
+/// A lambda's inferred return: its parameters and the fields of its env
+/// behind a lambda boundary over the enclosing scope.
+pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId, env_struct_ty: ?TypeId) ?Inferred {
+    var root = Scope.init(self.alloc, self.scope, &self.next_binding_id);
+    defer root.deinit();
+    root.boundary = .lambda;
+    if (env_struct_ty) |env_ty| {
+        if (!env_ty.isBuiltin()) {
+            const info = self.module.types.get(env_ty);
+            if (info == .@"struct") {
+                for (info.@"struct".fields) |field| {
+                    root.put(self.module.types.getString(field.name), .{ .ref = Ref.fromIndex(0), .ty = field.ty, .is_alloca = false });
+                }
+            }
+        }
+    }
+    for (lam.params, params) |p, ty| root.put(p.name, .{ .ref = Ref.fromIndex(0), .ty = ty, .is_alloca = false });
+    return infer(self, lam.body, lam.body.data != .block, &root);
+}
+
+/// Refuse the value `fd`'s return could not be typed from, once its body has
+/// lowered and nothing else stops the build.
+pub fn refuseUntyped(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
+    if (fd.return_type != null) return;
+    const d = self.diagnostics orelse return;
+    if (d.hasErrors()) return;
+    const answer = ofDeclaration(self, fd) orelse return;
+    switch (answer) {
+        .type => {},
+        .untyped => |span| d.addFmt(.err, span, "cannot infer the return type of '{s}' from this value; annotate the return type", .{name}),
+    }
+}

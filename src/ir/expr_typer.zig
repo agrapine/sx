@@ -215,6 +215,14 @@ pub const ExprTyper = struct {
                     if (then_ty == .noreturn) return self.l.inferExprType(eb);
                     const else_ty = self.l.inferExprType(eb);
                     if (else_ty == .noreturn) return then_ty;
+                    // A `null` arm beside a `T` arm makes the value `?T`.
+                    const then_null = self.l.armContributesNull(ie.then_branch);
+                    if (then_null != self.l.armContributesNull(eb)) {
+                        const peer = if (then_null) else_ty else then_ty;
+                        if (peer == .void or peer == .unresolved) return peer;
+                        if (!peer.isBuiltin() and self.l.module.types.get(peer) == .optional) return peer;
+                        return self.l.module.types.optionalOf(peer);
+                    }
                     return self.l.meetValueArms(ie.then_branch, then_ty, eb, else_ty) orelse then_ty;
                 }
                 return .void;
@@ -399,7 +407,11 @@ pub const ExprTyper = struct {
             },
             .identifier => |id| {
                 if (self.l.scope) |scope| {
-                    if (scope.lookup(id.name)) |binding| {
+                    // A nested function's body reads no value of its enclosing
+                    // body but a local constant.
+                    const found = scope.lookupBoundary(id.name);
+                    const across_fn = found.crossed == .nested_fn and found.binding != null and found.binding.?.origin != .local_const;
+                    if (if (across_fn) null else scope.lookup(id.name)) |binding| {
                         // An `inline for` element capture types as the
                         // synthesized `<iterable>[<i>]` it aliases.
                         if (binding.alias_node) |elem| return self.l.inferExprType(elem);
