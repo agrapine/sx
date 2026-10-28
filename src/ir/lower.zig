@@ -3252,11 +3252,25 @@ pub const Lowering = struct {
 
     /// `ref` of `owner` emitted again at `ty` in the current function, when its
     /// value is a constant: a constant op, a function, a lambda with no env, a
-    /// variant of constants, or the call of the `@run` wrapper that computes
-    /// one.
+    /// variant, optional, aggregate or slice of constants, or the call of the
+    /// `@run` wrapper that computes one.
     pub fn constantAgain(self: *Lowering, owner: FuncId, ref: Ref, ty: TypeId) ?Ref {
         const op = self.builder.refOpIn(owner, ref) orelse return null;
         return switch (op) {
+            .struct_init => |si| {
+                const fields = self.alloc.alloc(Ref, si.fields.len) catch @panic("out of memory");
+                defer self.alloc.free(fields);
+                for (si.fields, fields) |field, *again| {
+                    const field_ty = self.builder.refTypeIn(owner, field) orelse return null;
+                    again.* = self.constantAgain(owner, field, field_ty) orelse return null;
+                }
+                return self.builder.structInit(fields, ty);
+            },
+            .optional_wrap, .array_to_slice => |u| {
+                const operand_ty = self.builder.refTypeIn(owner, u.operand) orelse return null;
+                const again: inst_mod.UnaryOp = .{ .operand = self.constantAgain(owner, u.operand, operand_ty) orelse return null };
+                return self.builder.emit(if (op == .optional_wrap) .{ .optional_wrap = again } else .{ .array_to_slice = again }, ty);
+            },
             .const_int, .const_float, .const_bool, .const_string, .const_null, .const_type, .func_ref => self.builder.emit(op, ty),
             .closure_create => |cc| if (cc.env.isNone()) self.builder.emit(op, ty) else null,
             // A `|…|_{ }` literal is its env struct, which has no fields.
