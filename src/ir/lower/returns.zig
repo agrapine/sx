@@ -11,7 +11,6 @@ const inst_mod = @import("../inst.zig");
 const instances = @import("../instances.zig");
 const lower = @import("../lower.zig");
 const lower_comptime = @import("comptime.zig");
-const lower_generic = @import("generic.zig");
 
 const TypeId = types.TypeId;
 const Ref = inst_mod.Ref;
@@ -88,13 +87,9 @@ fn leanOn(self: *Lowering, in_progress: *const Frame) void {
 
 /// The identity `fd`'s answer is kept under: its declaration and the type
 /// bindings in force. None for a body-local function, whose root reaches its
-/// declaring scope, for a comptime value parameter, whose value the body may
-/// read, and under a runtime class, which `Self` resolves to.
+/// declaring scope, and under a runtime class, which `Self` resolves to.
 fn declarationKey(self: *Lowering, fd: *const ast.FnDecl, arguments: *std.ArrayList(instances.Argument)) ?instances.Key {
     if (self.body_local_fns.contains(fd) or self.current_runtime_class != null) return null;
-    for (fd.params) |*p| {
-        if (p.is_comptime and !p.is_variadic and !lower_generic.isTypeParamDecl(p, fd.type_params)) return null;
-    }
     const declaration = self.declIdOf(.{ .fn_decl = fd }) orelse return null;
     if (self.type_bindings) |*bindings| instances.appendBindings(self.alloc, arguments, bindings);
     return .{ .declaration = declaration, .arguments = arguments.items };
