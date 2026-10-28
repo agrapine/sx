@@ -17,6 +17,7 @@
 a named `@import c` unit with the build's defines (`OPUS_BUILD`,
 `VAR_ARRAYS`, `HAVE_LRINT`, `HAVE_LRINTF`, `-O2`); sx compiles it through
 its content-addressed object cache, so it builds once per machine.
+On Linux, the module adds `-lm` to the link.
 Without upstream's `config.h`, `opus_get_version_string()` answers
 `libopus unknown`; this file pins the version.
 
