@@ -587,6 +587,7 @@ pub const ExprTyper = struct {
                     }
                 }
                 if (self.l.packArgNodeAt(&ie)) |arg_node| {
+                    if (self.l.inline_arg_frame) |frame| return frame.argType(self.l, arg_node);
                     return self.l.inferExprType(arg_node);
                 }
                 // A guard-narrowed container local indexes its payload — the

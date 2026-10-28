@@ -1171,6 +1171,13 @@ fn recordBodyLocalFn(self: *Lowering, fd: *const ast.FnDecl, view: ?*const lower
     ast.recordFnSignature(fd, &self.program_index.declarations().signature_writers) catch @panic("out of memory");
 }
 
+/// The type bindings are cloned: a comptime call's maps are freed before the
+/// function is called.
+fn recordLocalFnBindings(self: *Lowering, mangled: []const u8) void {
+    const bindings = if (self.type_bindings) |b| b.cloneWithAllocator(self.alloc) catch @panic("out of memory") else null;
+    self.local_fn_bindings.put(mangled, bindings) catch @panic("out of memory");
+}
+
 /// Handle a bare fn_decl node as a local function declaration.
 /// The parser produces `fn_decl` (not `const_decl`) for `name :: (params) -> T { body }`.
 pub fn lowerLocalFnDecl(self: *Lowering, fd: *const ast.FnDecl) void {
@@ -1180,6 +1187,7 @@ pub fn lowerLocalFnDecl(self: *Lowering, fd: *const ast.FnDecl) void {
         const mangled = std.fmt.allocPrint(self.alloc, "{s}__{d}", .{ fd.name, self.local_fn_counter }) catch fd.name;
         self.local_fn_counter += 1;
         scope.fn_names.put(fd.name, mangled) catch {};
+        recordLocalFnBindings(self, mangled);
         break :blk mangled;
     } else fd.name;
     self.program_index.registerFunction(name, fd, self.functionEnvironment(fd));
@@ -1199,6 +1207,7 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
             if (self.scope) |scope| {
                 scope.fn_names.put(cd.name, mangled) catch {};
             }
+            recordLocalFnBindings(self, mangled);
             break :blk mangled;
         } else cd.name;
         self.program_index.registerFunction(name, fd, self.functionEnvironment(fd));
@@ -1695,9 +1704,9 @@ pub fn diagEnclosingRootWrite(self: *Lowering, target: *const Node) bool {
     }
     if (root.data != .identifier) return false;
     const scope = self.scope orelse return false;
-    const crossed = scope.lookupBoundary(root.data.identifier.name).crossed;
-    if (crossed == .none) return false;
-    _ = self.diagEnclosingLocalRef(root.data.identifier.name, target.span, crossed);
+    const sb = scope.lookupBoundary(root.data.identifier.name);
+    if (sb.crossed == .none or self.constantAcross(sb)) return false;
+    _ = self.crossedBinding(root.data.identifier.name, target.span, sb, .unresolved);
     return true;
 }
 
@@ -1796,7 +1805,7 @@ fn nonstoreRootOf(self: *Lowering, target: *const Node) ?NonstoreRoot {
     const scope = self.scope orelse return null;
     const name = storageRootName(self, target) orelse return null;
     const scoped = scope.lookupBoundary(name);
-    if (scoped.crossed != .none) return null;
+    if (scoped.crossed != .none and !self.constantAcross(scoped)) return null;
     const b = scoped.binding orelse return null;
     if (b.is_alloca or b.is_ref_capture) return null;
     return .{ .name = name, .binding = b };
@@ -3464,11 +3473,13 @@ pub fn lowerExprAsPtr(self: *Lowering, node: *const Node) Ref {
             // An lvalue reached only ACROSS a nested-fn boundary is the
             // enclosing function's storage — dead here (the field-write path
             // would Bus-error through it). Diagnose; the
-            // poison it yields is never emitted (hasErrors() aborts).
+            // poison it yields is never emitted (hasErrors() aborts). A local
+            // constant reached across a compile-time evaluation's boundary is
+            // judged as in scope.
             if (self.scope) |scope| {
-                const crossed = scope.lookupBoundary(id.name).crossed;
-                if (crossed != .none) {
-                    return self.diagEnclosingLocalRef(id.name, node.span, crossed);
+                const sb = scope.lookupBoundary(id.name);
+                if (sb.crossed != .none and !self.constantAcross(sb)) {
+                    return self.crossedBinding(id.name, node.span, sb, self.module.types.ptrTo(sb.binding.?.ty));
                 }
             }
             const local = if (self.scope) |scope| scope.lookup(id.name) else null;

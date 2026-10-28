@@ -580,13 +580,18 @@ fn calleeBeforeArgs(
                     .binding => |b| b,
                     .local_fn => return null,
                 };
-                if (nb.crossed != .none) return null;
                 const shape = self.callableShapeOf(binding.ty) orelse return null;
                 // A fn-pointer pack-element alias dispatches through its substitution.
                 if (shape == .fn_ptr and binding.alias_node != null) return null;
+                const scoped: lower.Scope.ScopedBinding = .{ .binding = binding, .crossed = nb.crossed, .owner = nb.owner };
+                const ref = if (scoped.constantOwner()) |owner|
+                    self.constantAgain(owner, binding.ref, binding.ty) orelse return null
+                else if (nb.crossed != .none)
+                    return null
+                else if (binding.is_alloca) Ref.none else binding.ref;
                 break :named .{
                     .ty = binding.ty,
-                    .ref = if (binding.is_alloca) Ref.none else binding.ref,
+                    .ref = ref,
                     .addr = if (binding.is_alloca) binding.ref else null,
                     .node = c.callee,
                     .name = id.name,
@@ -1553,11 +1558,13 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             // reference. A NON-callable crossed binding falls
                             // through unused: the enclosing local is invisible
                             // to a static nested fn, so the name correctly
-                            // resolves to the module-scope callable below.
-                            if (nb.crossed != .none and (ty_info == .closure or ty_info == .function or
+                            // resolves to the module-scope callable below. A
+                            // compile-time evaluation calls a local constant
+                            // whose value `calleeBeforeArgs` emitted again.
+                            if (nb.crossed != .none and callee_value == null and (ty_info == .closure or ty_info == .function or
                                 self.uniqueLambdaThrough(binding.ty) != null or self.callableNominalThrough(binding.ty) != null))
                             {
-                                _ = self.diagEnclosingLocalRef(id.name, c.callee.span, nb.crossed);
+                                _ = self.crossedBinding(id.name, c.callee.span, .{ .binding = binding, .crossed = nb.crossed, .owner = nb.owner }, .unresolved);
                                 return Ref.none;
                             }
                         }
@@ -1667,9 +1674,9 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 // A binding reachable only across a nested-fn boundary is an
                 // enclosing local — never a valid indirect-call target here
                 // (mirrors the callable-binding gate above).
-                const crossed = scope.lookupBoundary(id.name).crossed;
-                if (crossed != .none) {
-                    _ = self.diagEnclosingLocalRef(id.name, c.callee.span, crossed);
+                const sb = scope.lookupBoundary(id.name);
+                if (sb.crossed != .none) {
+                    _ = self.crossedBinding(id.name, c.callee.span, sb, .unresolved);
                     return Ref.none;
                 }
                 if (scope.lookup(id.name)) |binding| {
@@ -2589,6 +2596,20 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
     }
 }
 
+/// What an identifier argument naming local storage of `T` passes to a `*T`
+/// parameter: that storage's address, so the callee's writes reach it. An
+/// enclosing function's storage, reached across a nested function's or a
+/// compile-time evaluation's boundary, has no address here. Null when
+/// `binding` is no storage of the pointee's type.
+pub fn localArgAddress(self: *Lowering, arg: *const Node, binding: lower.Binding, param_ty: TypeId) ?Ref {
+    if (!binding.is_alloca or !self.module.types.sameType(binding.ty, self.module.types.get(param_ty).pointer.pointee)) return null;
+    const name = arg.data.identifier.name;
+    const sb = self.scope.?.lookupBoundary(name);
+    if (sb.crossed != .none) return self.crossedBinding(name, arg.span, sb, param_ty);
+    self.exposeAddress(binding);
+    return self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, param_ty);
+}
+
 /// Lowers the argument bound to parameter slot `ai` under that parameter's
 /// demand: its value, or what a destination-first, build-block or cursor
 /// parameter takes in place of one.
@@ -2633,11 +2654,7 @@ fn lowerCallArg(self: *Lowering, arg: *const Node, ai: usize, param_types: []con
                 const nm = arg.data.identifier.name;
                 const local = if (self.scope) |scope| scope.lookup(nm) else null;
                 if (local) |binding| {
-                    if (binding.is_alloca and self.module.types.sameType(binding.ty, pti.pointer.pointee)) {
-                        self.exposeAddress(binding);
-                        const ptr_ty = self.module.types.ptrTo(binding.ty);
-                        return self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, ptr_ty);
-                    }
+                    if (self.localArgAddress(arg, binding, ptv)) |address| return address;
                 } else if (self.resolveGlobalRef(nm, null)) |gi| {
                     // MUTABLE global arg to a `*T` param: pass the global's
                     // LIVE address (`global_addr` via lowerExprAsPtr), not a
@@ -5558,21 +5575,24 @@ pub fn expandCallDefaults(
             supplied += 1;
         }
     }
-    if (supplied >= fd.params.len) return null;
-    var end: usize = supplied;
-    while (end < fd.params.len) : (end += 1) {
-        if (fd.params[end].default_expr == null) break;
+    // A call that infers its type arguments writes none for a type
+    // parameter's declaration: its arguments bind the other parameters.
+    const resolver = self.genericResolver();
+    const skips_type_slots = fd.type_params.len > 0 and !resolver.typesPassedExplicitly(fd, c.args);
+    var defaults = std.ArrayList(*ast.Node).empty;
+    defer defaults.deinit(self.alloc);
+    var bound: usize = 0;
+    for (fd.params) |*p| {
+        if (skips_type_slots and resolver.declaresTypeSlot(fd, p)) continue;
+        if (bound < supplied) {
+            bound += 1;
+            continue;
+        }
+        const def = p.default_expr orelse break;
+        defaults.append(self.alloc, defaultArgAtCall(self, fd, def, c.callee, null) orelse return null) catch return null;
     }
-    if (end == supplied) return null;
-
-    const fill = end - supplied;
-    var new_args = self.alloc.alloc(*ast.Node, c.args.len + fill) catch return null;
-    for (c.args, 0..) |arg, i| new_args[i] = arg;
-    var i: usize = 0;
-    while (i < fill) : (i += 1) {
-        const def = fd.params[supplied + i].default_expr.?;
-        new_args[c.args.len + i] = defaultArgAtCall(self, fd, def, c.callee, null) orelse return null;
-    }
+    if (defaults.items.len == 0) return null;
+    const new_args = std.mem.concat(self.alloc, *ast.Node, &.{ c.args, defaults.items }) catch return null;
     const new_call = self.alloc.create(ast.Call) catch return null;
     new_call.* = .{ .callee = c.callee, .args = new_args };
     bindSplicedDefaults(self, fd, new_args);

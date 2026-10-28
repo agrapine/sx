@@ -393,6 +393,9 @@ pub const Scope = struct {
     next_binding_id: *u64,
     /// What a value binding reached by crossing this scope is.
     boundary: Boundary = .none,
+    /// For a `comptime_eval` boundary: the function the bindings above it
+    /// belong to.
+    owner: ?FuncId = null,
 
     pub const Boundary = enum {
         /// Ordinary nesting — a binding above is in scope.
@@ -407,6 +410,12 @@ pub const Scope = struct {
         /// own locals, and its `_{ … }` fields; the chain above is walked only
         /// by the boundary lookups, which name the env field to write.
         lambda,
+        /// The ROOT scope of a compile-time evaluation over an enclosing body.
+        /// A value binding above it belongs to `owner`, whose refs the
+        /// evaluation's function cannot read: a local constant's value is
+        /// emitted again, and any other binding is a runtime value, which has
+        /// none at compile time.
+        comptime_eval,
     };
 
     pub fn init(alloc: Allocator, parent: ?*Scope, next_binding_id: *u64) Scope {
@@ -456,16 +465,47 @@ pub const Scope = struct {
     /// `binding` is null when the name is absent entirely (the ordinary
     /// unresolved path); non-null with `crossed == .none` is a normal in-scope
     /// hit.
-    pub const ScopedBinding = struct { binding: ?Binding, crossed: Boundary };
+    /// `owner` is the function a binding reached across a `comptime_eval`
+    /// boundary belongs to.
+    pub const ScopedBinding = struct {
+        binding: ?Binding,
+        crossed: Boundary,
+        owner: ?FuncId = null,
+
+        /// The function a local constant reached across a `comptime_eval`
+        /// boundary belongs to; its value, not its ref, is what the
+        /// evaluation reads.
+        pub fn constantOwner(sb: ScopedBinding) ?FuncId {
+            const b = sb.binding orelse return null;
+            return if (sb.crossed == .comptime_eval and b.origin == .local_const) sb.owner else null;
+        }
+    };
     pub fn lookupBoundary(self: *const Scope, name: []const u8) ScopedBinding {
         var s: ?*const Scope = self;
-        var crossed: Boundary = .none;
+        var crossing = Crossing{};
         while (s) |sc| : (s = sc.parent) {
-            if (sc.map.get(name)) |b| return .{ .binding = b, .crossed = crossed };
-            if (crossed == .none) crossed = sc.boundary;
+            if (sc.map.get(name)) |b| return .{ .binding = b, .crossed = crossing.of(), .owner = crossing.owner };
+            crossing.cross(sc);
         }
         return .{ .binding = null, .crossed = .none };
     }
+
+    /// The boundaries a lookup has crossed so far.
+    const Crossing = struct {
+        first: Boundary = .none,
+        owner: ?FuncId = null,
+
+        fn cross(c: *Crossing, sc: *const Scope) void {
+            if (sc.boundary == .comptime_eval) {
+                c.owner = sc.owner;
+            } else if (c.first == .none) c.first = sc.boundary;
+        }
+
+        fn of(c: Crossing) Boundary {
+            if (c.first != .none) return c.first;
+            return if (c.owner != null) .comptime_eval else .none;
+        }
+    };
 
     pub fn lookupFn(self: *const Scope, name: []const u8) ?[]const u8 {
         if (self.fn_names.get(name)) |mangled| return mangled;
@@ -506,14 +546,14 @@ pub const Scope = struct {
     /// legally callable. A `.binding` found across it is an enclosing local
     /// (closure value, fn pointer, anything) the body cannot reach — the call
     /// site diagnoses instead of dispatching through the dead Ref (Bus error).
-    pub const NearestBoundary = struct { near: NearestName, crossed: Boundary };
+    pub const NearestBoundary = struct { near: NearestName, crossed: Boundary, owner: ?FuncId = null };
     pub fn lookupNearestBoundary(self: *const Scope, name: []const u8) ?NearestBoundary {
         var s: ?*const Scope = self;
-        var crossed: Boundary = .none;
+        var crossing = Crossing{};
         while (s) |sc| : (s = sc.parent) {
-            if (sc.map.get(name)) |b| return .{ .near = .{ .binding = b }, .crossed = crossed };
-            if (sc.fn_names.get(name)) |m| return .{ .near = .{ .local_fn = m }, .crossed = crossed };
-            if (crossed == .none) crossed = sc.boundary;
+            if (sc.map.get(name)) |b| return .{ .near = .{ .binding = b }, .crossed = crossing.of(), .owner = crossing.owner };
+            if (sc.fn_names.get(name)) |m| return .{ .near = .{ .local_fn = m }, .crossed = crossing.first };
+            crossing.cross(sc);
         }
         return null;
     }
@@ -599,7 +639,7 @@ pub const Lowering = struct {
     /// tell a canonical `@` declaration from a same-named file elsewhere.
     stdlib_paths: []const []const u8 = &.{},
     resolved_root: ?*const Node = null, // full AST root (for building comptime modules)
-    comptime_param_nodes: ?std.StringHashMap(*const Node) = null, // active comptime substitutions
+    comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument) = null, // active comptime substitutions
     /// Impl binders to seed a monomorphization with: a blanket impl's method
     /// signature spells the impl's own binders (`$T` in
     /// `impl @BuildSink($T) for Sink($T)`), and only the carrier's
@@ -983,6 +1023,10 @@ pub const Lowering = struct {
     /// Functions and structs declared inside a function body, methods of such
     /// structs included.
     body_local_fns: std.AutoHashMap(*const ast.FnDecl, void),
+    /// A body-local function's mangled name → the type bindings in force where
+    /// that lowering of its enclosing body declares it. Each lowering of a
+    /// generic body declares its functions under names of its own.
+    local_fn_bindings: std.StringHashMap(?std.StringHashMap(TypeId)),
     body_local_structs: std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance),
     /// A body-local type declaration → the IR function that lowers it first,
     /// which declares its type from the written node.
@@ -1070,6 +1114,10 @@ pub const Lowering = struct {
     /// and trips LLVM's "Terminator found in the middle of a basic
     /// block" verifier.
     inline_return_target: ?InlineExit = null,
+    /// The caller's side of the isolated inline call whose body is being
+    /// lowered, or null outside one. A pack argument (`args[i]`) is a node of
+    /// the call site, so it lowers and types in this frame, not in the body.
+    inline_arg_frame: ?*const lower_comptime.InlineArgFrame = null,
     /// The `try { … }` boundary in scope. A `raise` or a failing `try` under
     /// it exits there instead of propagating to the function.
     error_boundary: ?ErrorBoundary = null,
@@ -1117,6 +1165,9 @@ pub const Lowering = struct {
     /// Errors a pass with `diagnostics` null suppressed, counted where a
     /// `poison` follows one.
     muted_errors: usize = 0,
+    /// Recovery values of an enclosing function that compile-time evaluations
+    /// have read.
+    crossed_recoveries: usize = 0,
     /// `(src, dst)` pairs an `Into` conversion is being lowered for: a `convert`
     /// body that re-enters the same pair is refused rather than monomorphized forever.
     convert_reentrancy: std.AutoHashMap(u64, void),
@@ -1313,6 +1364,7 @@ pub const Lowering = struct {
         pack_param_count: ?std.StringHashMap(u32),
         pack_arg_types: ?std.StringHashMap([]const TypeId),
         inline_return_target: ?InlineExit,
+        inline_arg_frame: ?*const lower_comptime.InlineArgFrame,
         error_boundary: ?ErrorBoundary,
         narrowed: std.AutoHashMap(BindingId, []const CallArgument),
         open_calls: std.ArrayList(OpenCall),
@@ -1344,6 +1396,7 @@ pub const Lowering = struct {
                 .pack_param_count = l.pack_param_count,
                 .pack_arg_types = l.pack_arg_types,
                 .inline_return_target = l.inline_return_target,
+                .inline_arg_frame = l.inline_arg_frame,
                 .error_boundary = l.error_boundary,
                 // Flow narrowing is lexical to one function body — a nested
                 // (closure / local-fn) lowering starts with a fresh, empty
@@ -1379,6 +1432,7 @@ pub const Lowering = struct {
             l.pack_param_count = null;
             l.pack_arg_types = null;
             l.inline_return_target = null;
+            l.inline_arg_frame = null;
             l.error_boundary = null;
             l.func_defer_base = l.defer_stack.items.len;
             l.force_block_value = false;
@@ -1418,6 +1472,7 @@ pub const Lowering = struct {
             l.pack_param_count = g.pack_param_count;
             l.pack_arg_types = g.pack_arg_types;
             l.inline_return_target = g.inline_return_target;
+            l.inline_arg_frame = g.inline_arg_frame;
             l.error_boundary = g.error_boundary;
             l.narrowed.deinit();
             l.narrowed = g.narrowed;
@@ -1455,7 +1510,8 @@ pub const Lowering = struct {
     ///   that replay happens to be on the stack;
     /// - the inlined-body exit: `inline_return_target` names a slot in the
     ///   ENCLOSING function's `Ref` space and a block of its CFG, so a `return`
-    ///   in the nested body would store and branch across a function boundary.
+    ///   in the nested body would store and branch across a function boundary;
+    ///   `inline_arg_frame` names a scope of the enclosing function the same way.
     pub const NestedBodyGuard = struct {
         l: *Lowering,
         narrowed: std.AutoHashMap(BindingId, []const CallArgument),
@@ -1468,6 +1524,7 @@ pub const Lowering = struct {
         loop_defer_base: usize,
         build_scopes: std.ArrayList(lower_build_block.Scope),
         inline_return_target: ?InlineExit,
+        inline_arg_frame: ?*const lower_comptime.InlineArgFrame,
         error_boundary: ?ErrorBoundary,
         current_fn_decl: ?*const ast.FnDecl,
         pending_callable_return: ?*const ast.Node,
@@ -1501,6 +1558,7 @@ pub const Lowering = struct {
                 .loop_defer_base = l.loop_defer_base,
                 .build_scopes = l.build_scopes,
                 .inline_return_target = l.inline_return_target,
+                .inline_arg_frame = l.inline_arg_frame,
                 .error_boundary = l.error_boundary,
                 .current_fn_decl = l.current_fn_decl,
                 .cast_operand = l.cast_operand,
@@ -1515,6 +1573,7 @@ pub const Lowering = struct {
             l.loop_defer_base = 0;
             l.build_scopes = .empty;
             l.inline_return_target = null;
+            l.inline_arg_frame = null;
             l.error_boundary = null;
             l.current_fn_decl = null;
             l.pending_callable_return = null;
@@ -1551,6 +1610,7 @@ pub const Lowering = struct {
             g.l.build_scopes.deinit(g.l.alloc);
             g.l.build_scopes = g.build_scopes;
             g.l.inline_return_target = g.inline_return_target;
+            g.l.inline_arg_frame = g.inline_arg_frame;
             g.l.error_boundary = g.error_boundary;
             g.l.current_fn_decl = g.current_fn_decl;
             g.l.pending_callable_return = g.pending_callable_return;
@@ -1731,6 +1791,7 @@ pub const Lowering = struct {
             .runtime_class_namespaces = std.AutoHashMap(*const ast.NamespaceDecl, void).init(module.alloc),
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
+            .local_fn_bindings = std.StringHashMap(?std.StringHashMap(TypeId)).init(module.alloc),
             .body_local_structs = std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance).init(module.alloc),
             .local_type_owners = std.AutoHashMap(*const Node, FuncId).init(module.alloc),
             .local_type_copies = std.AutoHashMap(LocalTypeSite, *const Node).init(module.alloc),
@@ -2322,10 +2383,16 @@ pub const Lowering = struct {
     pub fn lookupFloatName(self: *Lowering, name: []const u8) ?f64 {
         if (self.scope) |scope| {
             const scoped = scope.lookupBoundary(name);
-            if (scoped.crossed != .none) return null;
+            const constant_owner = scoped.constantOwner();
+            if (scoped.crossed != .none and constant_owner == null) return null;
             if (scoped.binding) |binding| {
                 if (binding.origin != .local_const) return null;
                 if (binding.untyped_integer) |v| return @floatFromInt(v);
+                if (constant_owner) |owner| return switch (self.builder.refOpIn(owner, binding.ref) orelse return null) {
+                    .const_float => |v| v,
+                    .const_int => |v| @floatFromInt(v),
+                    else => null,
+                };
                 if (self.builder.constFloatInfo(binding.ref)) |info| return info.value;
                 if (self.foldedInt(binding.ref)) |v| return @floatFromInt(v);
                 return null;
@@ -2337,7 +2404,7 @@ pub const Lowering = struct {
     pub fn nameIsFloatTyped(self: *Lowering, name: []const u8) bool {
         if (self.scope) |scope| {
             const scoped = scope.lookupBoundary(name);
-            if (scoped.crossed != .none) return false;
+            if (scoped.crossed != .none and scoped.constantOwner() == null) return false;
             if (scoped.binding) |binding| return isFloat(binding.ty);
         }
         return self.sourceConstIsFloatTyped(name, null);
@@ -3144,9 +3211,91 @@ pub const Lowering = struct {
                     diags.addHelpFmt(id, span, null, "name it in the env: `|…|_{{ {s} }} …`, which is the copy `{s} = {s}`", .{ name, name, name });
                 },
                 .none, .nested_fn => diags.addFmt(.err, span, "a nested function cannot reference the enclosing local '{s}' — only a closure reaches it, by naming it in its env (`|…|_{{ {s} = {s} }} ...`)", .{ name, name, name }),
+                .comptime_eval => diags.addFmt(.err, span, "'{s}' has no value at compile time: it is a runtime value of the enclosing function", .{name}),
             };
         }
         return self.poison(.unresolved);
+    }
+
+    /// `sb`, a binding reached across a boundary that cannot reach it, read at
+    /// `ty`. A compile-time evaluation reads a recovery value of the enclosing
+    /// function as one of its own while the fold awaits, or after an error,
+    /// which is its reason.
+    pub fn crossedBinding(self: *Lowering, name: []const u8, span: ?ast.Span, sb: Scope.ScopedBinding, ty: TypeId) Ref {
+        if (sb.crossed == .comptime_eval) if (self.builder.refOpIn(sb.owner.?, sb.binding.?.ref)) |op| switch (op) {
+            .poison, .awaiting => if (self.expansion.awaiting() or (self.diagnostics != null and self.diagnostics.?.hasErrors())) {
+                self.crossed_recoveries += 1;
+                return if (op == .awaiting and self.expansion.awaiting()) self.awaiting(ty) else self.builder.poison(ty);
+            },
+            else => {},
+        };
+        return self.diagEnclosingLocalRef(name, span, sb.crossed);
+    }
+
+    /// Whether `sb` is a local constant reached across a `comptime_eval`
+    /// boundary whose value is no recovery value: a site that judges a binding
+    /// by its storage judges it as it would in scope.
+    pub fn constantAcross(self: *Lowering, sb: Scope.ScopedBinding) bool {
+        const owner = sb.constantOwner() orelse return false;
+        const op = self.builder.refOpIn(owner, sb.binding.?.ref) orelse return false;
+        return op != .poison and op != .awaiting;
+    }
+
+    /// `binding`, a local constant of `owner` that a compile-time evaluation
+    /// reads across its boundary. A constant value is emitted again in the
+    /// evaluation's own function; any other value is a runtime value of
+    /// `owner`.
+    pub fn crossedConstant(self: *Lowering, name: []const u8, span: ?ast.Span, binding: Binding, owner: FuncId) Ref {
+        return self.constantAgain(owner, binding.ref, binding.ty) orelse
+            self.crossedBinding(name, span, .{ .binding = binding, .crossed = .comptime_eval, .owner = owner }, binding.ty);
+    }
+
+    /// `ref` of `owner` emitted again at `ty` in the current function, when its
+    /// value is a constant: a constant op, a function, a lambda with no env, an
+    /// aggregate of constants, a module constant or a read through its address,
+    /// an operation that reads only the values of constants, or the call of the
+    /// `@run` wrapper that computes one.
+    pub fn constantAgain(self: *Lowering, owner: FuncId, ref: Ref, ty: TypeId) ?Ref {
+        const op = self.builder.refOpIn(owner, ref) orelse return null;
+        return switch (op) {
+            .struct_init => |si| {
+                const fields = self.alloc.alloc(Ref, si.fields.len) catch @panic("out of memory");
+                defer self.alloc.free(fields);
+                for (si.fields, fields) |field, *again| {
+                    const field_ty = self.builder.refTypeIn(owner, field) orelse return null;
+                    again.* = self.constantAgain(owner, field, field_ty) orelse return null;
+                }
+                return self.builder.structInit(fields, ty);
+            },
+            inline .enum_init, .optional_wrap, .array_to_slice, .add, .sub, .mul, .div, .mod, .neg, .bit_and, .bit_or, .bit_xor, .bit_not, .shl, .shr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .str_eq, .str_ne, .bool_and, .bool_or, .bool_not, .widen, .narrow, .bitcast, .int_to_float, .float_to_int, .struct_get, .struct_gep, .index_gep, .enum_tag, .enum_payload, .union_get, .index_get, .length, .subslice, .optional_unwrap, .optional_has_value, .optional_coalesce => |operands, tag| {
+                var again = operands;
+                inline for (std.meta.fields(@TypeOf(operands))) |field| if (field.type == Ref) {
+                    const operand = @field(operands, field.name);
+                    if (!operand.isNone()) {
+                        const operand_ty = self.builder.refTypeIn(owner, operand) orelse return null;
+                        @field(again, field.name) = self.constantAgain(owner, operand, operand_ty) orelse return null;
+                    }
+                };
+                return self.builder.emit(@unionInit(inst_mod.Op, @tagName(tag), again), ty);
+            },
+            .const_int, .const_float, .const_bool, .const_string, .const_null, .const_type, .func_ref => self.builder.emit(op, ty),
+            .global_get, .global_addr => |g| if (self.module.globals.items[g.index()].is_const) self.builder.emit(op, ty) else null,
+            .closure_create => |cc| if (cc.env.isNone()) self.builder.emit(op, ty) else null,
+            .load => |l| {
+                // A `|…|_{ }` literal is its env struct, which has no fields.
+                if (self.uniqueLambdaOf(ty) != null and self.module.types.get(ty).@"struct".fields.len == 0)
+                    return self.builder.load(self.builder.alloca(ty), ty);
+                const ptr_ty = self.builder.refTypeIn(owner, l.operand) orelse return null;
+                return self.builder.load(self.constantAgain(owner, l.operand, ptr_ty) orelse return null, ty);
+            },
+            .call => |c| {
+                const callee = self.module.getFunction(c.callee);
+                if (callee.comptime_role != .run_wrapper) return null;
+                const args: []const Ref = if (callee.has_implicit_ctx) self.alloc.dupe(Ref, &.{self.current_ctx_ref}) catch @panic("out of memory") else &.{};
+                return self.builder.call(c.callee, args, ty);
+            },
+            else => null,
+        };
     }
 
     pub fn emitFieldError(self: *Lowering, obj_ty: TypeId, field: []const u8, span: ast.Span) Ref {
@@ -3185,7 +3334,9 @@ pub const Lowering = struct {
     /// indexed-read fast path / lvalue helpers dereference it.
     /// Diagnose and return null; every caller's null path lowers the
     /// expression through the identifier machinery, which is boundary-guarded
-    /// (the duplicate diagnostic is suppressed via `diag_enclosing_seen`).
+    /// (the duplicate diagnostic is suppressed via `diag_enclosing_seen`). A
+    /// compile-time evaluation's read is left to that machinery, which reads a
+    /// recovery value as one.
     pub fn getExprAlloca(self: *Lowering, node: *const Node) ?Ref {
         const name = switch (node.data) {
             .identifier => |id| id.name,
@@ -3195,7 +3346,7 @@ pub const Lowering = struct {
         if (self.scope) |scope| {
             const sb = scope.lookupBoundary(name);
             if (sb.crossed != .none) {
-                _ = self.diagEnclosingLocalRef(name, node.span, sb.crossed);
+                if (sb.crossed != .comptime_eval) _ = self.diagEnclosingLocalRef(name, node.span, sb.crossed);
                 return null;
             }
             if (sb.binding) |binding| {
@@ -4418,9 +4569,7 @@ pub const Lowering = struct {
     pub const runGlobalType = lower_comptime.runGlobalType;
     pub const lowerComptimeSideEffect = lower_comptime.lowerComptimeSideEffect;
     pub const lowerComptimeCall = lower_comptime.lowerComptimeCall;
-    pub const lowerComptimeCallArgs = lower_comptime.lowerComptimeCallArgs;
     pub const lowerComptimeMethodCallArgs = lower_comptime.lowerComptimeMethodCallArgs;
-    pub const lowerComptimeCallArgsSkip = lower_comptime.lowerComptimeCallArgsSkip;
     pub const bindComptimeValueParams = lower_comptime.bindComptimeValueParams;
     pub const recordComptimeTag = lower_comptime.recordComptimeTag;
     pub const recordComptimeValueRef = lower_comptime.recordComptimeValueRef;
@@ -4897,6 +5046,7 @@ pub const Lowering = struct {
     pub const persistEnvType = lower_call.persistEnvType;
     pub const appendDefaultArgs = lower_call.appendDefaultArgs;
     pub const lowerDefaultArg = lower_call.lowerDefaultArg;
+    pub const localArgAddress = lower_call.localArgAddress;
     pub const checkCallArity = lower_call.checkCallArity;
     pub const expandCallDefaults = lower_call.expandCallDefaults;
     pub const userParamTypes = lower_call.userParamTypes;

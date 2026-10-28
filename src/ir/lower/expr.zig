@@ -3151,6 +3151,7 @@ pub fn lowerIndexExpr(self: *Lowering, ie: *const ast.IndexExpr) Ref {
     // otherwise lose the type. Non-literal indices fall through to
     // the standard slice indexing path.
     if (self.packArgNodeAt(ie)) |arg_node| {
+        if (self.inline_arg_frame) |frame| return frame.lowerArg(self, arg_node);
         return self.lowerExpr(arg_node);
     }
     // Out-of-bounds pack indexing: object IS a pack name + index
@@ -4122,7 +4123,8 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             }
             if (self.scope) |scope| {
                 const sb = scope.lookupBoundary(id.name);
-                if (sb.crossed != .none) break :blk self.diagEnclosingLocalRef(id.name, node.span, sb.crossed);
+                if (sb.constantOwner()) |owner| break :blk self.crossedConstant(id.name, node.span, sb.binding.?, owner);
+                if (sb.crossed != .none) break :blk self.crossedBinding(id.name, node.span, sb, sb.binding.?.ty);
                 if (sb.binding) |binding| {
                     // `inline for x in xs` element capture — lower the
                     // synthesized `xs[<i>]` it aliases.
@@ -4454,14 +4456,15 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 const id_name = uop.operand.data.identifier.name;
                 if (self.scope) |scope| {
                     const sb = scope.lookupBoundary(id_name);
-                    if (sb.crossed != .none) break :blk self.diagEnclosingLocalRef(id_name, node.span, sb.crossed);
+                    const across = self.constantAcross(sb);
+                    if (sb.crossed != .none and !across) break :blk self.crossedBinding(id_name, node.span, sb, self.module.types.ptrTo(sb.binding.?.ty));
                     if (sb.binding) |binding| {
                         if (binding.is_alloca) {
                             self.exposeAddress(binding);
                             const ptr_ty = self.module.types.ptrTo(binding.ty);
                             break :blk self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, ptr_ty);
                         }
-                        if (self.isRecovery(binding.ref)) break :blk self.recoveryAt(binding.ref, self.module.types.ptrTo(binding.ty));
+                        if (!across and self.isRecovery(binding.ref)) break :blk self.recoveryAt(binding.ref, self.module.types.ptrTo(binding.ty));
                         // A non-storage value binding — a scalar `::` constant
                         // folded to its value (`is_alloca == false`, not a
                         // ref-capture pointer or pack-element alias). It has NO
@@ -4950,12 +4953,16 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
         // with a builtin type name (e.g. u8). Check scope first.
         .type_expr => |te| blk: {
             if (self.scope) |scope| {
-                if (scope.lookup(te.name)) |binding| {
+                const sb = scope.lookupBoundary(te.name);
+                // A lambda body does not see the enclosing local: the name is the type.
+                if (sb.crossed != .lambda) if (sb.binding) |binding| {
+                    if (sb.constantOwner()) |owner| break :blk self.crossedConstant(te.name, node.span, binding, owner);
+                    if (sb.crossed != .none) break :blk self.crossedBinding(te.name, node.span, sb, binding.ty);
                     if (binding.is_alloca) {
                         break :blk self.builder.load(binding.ref, binding.ty);
                     }
                     break :blk binding.ref;
-                }
+                };
             }
             if (self.lookupGlobal(te.name)) |gi| {
                 break :blk self.builder.emit(.{ .global_get = gi.id }, gi.ty);

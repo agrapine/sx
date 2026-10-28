@@ -7,6 +7,7 @@ const inst_mod = @import("../inst.zig");
 const generics_mod = @import("../generics.zig");
 const lower_bound = @import("bound.zig");
 const lower_init_plan = @import("init_plan.zig");
+const lower_comptime = @import("comptime.zig");
 
 const TypeId = types.TypeId;
 const Ref = inst_mod.Ref;
@@ -830,10 +831,7 @@ fn lowerPackPrefixArg(self: *Lowering, arg: *const Node, param_ty: TypeId, is_re
                 const name = arg.data.identifier.name;
                 const local = if (self.scope) |scope| scope.lookup(name) else null;
                 if (local) |binding| {
-                    if (binding.is_alloca and self.module.types.sameType(binding.ty, pointee)) {
-                        self.exposeAddress(binding);
-                        return self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, param_ty);
-                    }
+                    if (self.localArgAddress(arg, binding, param_ty)) |address| return address;
                 } else if (self.resolveGlobalRef(name, null)) |global| {
                     if (self.module.types.sameType(global.ty, pointee) and !self.rootIsConstant(name)) {
                         const place = self.lowerExprAsPtr(arg);
@@ -1389,7 +1387,7 @@ pub fn monomorphizePackFn(
     // comptime_param_nodes entries (so `@insert` substitution
     // works). Non-comptime non-pack params consume IR param
     // slots in order.
-    var cpn = std.StringHashMap(*const Node).init(self.alloc);
+    var cpn = std.StringHashMap(lower_comptime.ComptimeArgument).init(self.alloc);
     defer cpn.deinit();
     var param_idx: u32 = if (wants_ctx) 1 else 0;
     var ct_arg_idx: usize = 0;
@@ -1399,7 +1397,7 @@ pub fn monomorphizePackFn(
             if (ct_arg_idx < call_node.args.len) {
                 const call_arg = call_node.args[ct_arg_idx];
                 self.stampCallerSource(call_arg);
-                cpn.put(p.name, call_arg) catch return null;
+                cpn.put(p.name, .{ .node = call_arg }) catch return null;
                 // Bind as a runtime local for bare-name access.
                 // Lower the call arg as a value, then alloca + store.
                 const val = self.lowerExpr(call_arg);

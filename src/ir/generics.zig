@@ -371,10 +371,6 @@ pub const GenericResolver = struct {
         return !self.argIsRuntimeType(arg) and self.argIsType(arg);
     }
 
-    /// Build the `$T → concrete TypeId` bindings for a generic call site.
-    /// Strategy 1: explicit type args (the param named `$T` IS a type
-    /// expression). Strategy 2: infer from value params that use `T`
-    /// (`a: $T`, `items: []$T`), picking the widest match.
     /// Whether a generic call spells its type arguments. Exact arity answers on
     /// its own; a `...` tail or omitted defaulted trailing params keep the
     /// arity open, so the answer comes from what stands in the type-parameter
@@ -390,7 +386,7 @@ pub const GenericResolver = struct {
                 if (param.default_expr == null) return false;
                 continue;
             }
-            if (!Lowering.isTypeParamDecl(param, fd.type_params)) continue;
+            if (!self.declaresTypeSlot(fd, param)) continue;
             if (!self.argIsType(args_ast[pi])) return false;
         }
         return true;
@@ -406,6 +402,20 @@ pub const GenericResolver = struct {
         return std.mem.eql(u8, cname, "Type") or self.l.isProtocolConstraint(cname, source);
     }
 
+    /// Whether `param` declares a type parameter (`$T: Type`, `$T: Proto`): a
+    /// slot its argument fills only when the call spells its type arguments.
+    /// A comptime value parameter (`$tag: string`) always takes its argument.
+    pub fn declaresTypeSlot(self: GenericResolver, fd: *const ast.FnDecl, param: *const ast.Param) bool {
+        for (fd.type_params) |tp| {
+            if (std.mem.eql(u8, tp.name, param.name)) return self.bindsTypeArgument(tp, fd.body.source_file);
+        }
+        return false;
+    }
+
+    /// Build the `$T → concrete TypeId` bindings for a generic call site.
+    /// Strategy 1: explicit type args (the param named `$T` IS a type
+    /// expression). Strategy 2: infer from value params that use `T`
+    /// (`a: $T`, `items: []$T`), picking the widest match.
     pub fn buildTypeBindings(
         self: GenericResolver,
         fd: *const ast.FnDecl,
@@ -447,7 +457,7 @@ pub const GenericResolver = struct {
             for ([2]bool{ false, true }) |literal_round| {
                 var s2_arg_idx: usize = 0;
                 for (fd.params) |param| {
-                    const is_type_decl = Lowering.isTypeParamDecl(&param, fd.type_params);
+                    const is_type_decl = self.declaresTypeSlot(fd, &param);
                     defer if (!is_type_decl) {
                         s2_arg_idx += 1;
                     };
