@@ -3252,8 +3252,9 @@ pub const Lowering = struct {
 
     /// `ref` of `owner` emitted again at `ty` in the current function, when its
     /// value is a constant: a constant op, a function, a lambda with no env, an
-    /// aggregate of constants, an operation that reads only the values of
-    /// constants, or the call of the `@run` wrapper that computes one.
+    /// aggregate of constants, a module constant or a read through its address,
+    /// an operation that reads only the values of constants, or the call of the
+    /// `@run` wrapper that computes one.
     pub fn constantAgain(self: *Lowering, owner: FuncId, ref: Ref, ty: TypeId) ?Ref {
         const op = self.builder.refOpIn(owner, ref) orelse return null;
         return switch (op) {
@@ -3266,7 +3267,7 @@ pub const Lowering = struct {
                 }
                 return self.builder.structInit(fields, ty);
             },
-            inline .enum_init, .optional_wrap, .array_to_slice, .add, .sub, .mul, .div, .mod, .neg, .bit_and, .bit_or, .bit_xor, .bit_not, .shl, .shr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .str_eq, .str_ne, .bool_and, .bool_or, .bool_not, .widen, .narrow, .bitcast, .int_to_float, .float_to_int, .struct_get, .enum_tag, .enum_payload, .union_get, .index_get, .length, .subslice, .optional_unwrap, .optional_has_value, .optional_coalesce => |operands, tag| {
+            inline .enum_init, .optional_wrap, .array_to_slice, .add, .sub, .mul, .div, .mod, .neg, .bit_and, .bit_or, .bit_xor, .bit_not, .shl, .shr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .str_eq, .str_ne, .bool_and, .bool_or, .bool_not, .widen, .narrow, .bitcast, .int_to_float, .float_to_int, .struct_get, .struct_gep, .index_gep, .enum_tag, .enum_payload, .union_get, .index_get, .length, .subslice, .optional_unwrap, .optional_has_value, .optional_coalesce => |operands, tag| {
                 var again = operands;
                 inline for (std.meta.fields(@TypeOf(operands))) |field| if (field.type == Ref) {
                     const operand = @field(operands, field.name);
@@ -3278,12 +3279,15 @@ pub const Lowering = struct {
                 return self.builder.emit(@unionInit(inst_mod.Op, @tagName(tag), again), ty);
             },
             .const_int, .const_float, .const_bool, .const_string, .const_null, .const_type, .func_ref => self.builder.emit(op, ty),
+            .global_get, .global_addr => |g| if (self.module.globals.items[g.index()].is_const) self.builder.emit(op, ty) else null,
             .closure_create => |cc| if (cc.env.isNone()) self.builder.emit(op, ty) else null,
-            // A `|…|_{ }` literal is its env struct, which has no fields.
-            .load => if (self.uniqueLambdaOf(ty) != null and self.module.types.get(ty).@"struct".fields.len == 0)
-                self.builder.load(self.builder.alloca(ty), ty)
-            else
-                null,
+            .load => |l| {
+                // A `|…|_{ }` literal is its env struct, which has no fields.
+                if (self.uniqueLambdaOf(ty) != null and self.module.types.get(ty).@"struct".fields.len == 0)
+                    return self.builder.load(self.builder.alloca(ty), ty);
+                const ptr_ty = self.builder.refTypeIn(owner, l.operand) orelse return null;
+                return self.builder.load(self.constantAgain(owner, l.operand, ptr_ty) orelse return null, ty);
+            },
             .call => |c| {
                 const callee = self.module.getFunction(c.callee);
                 if (callee.comptime_role != .run_wrapper) return null;

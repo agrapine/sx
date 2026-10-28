@@ -3473,10 +3473,12 @@ pub fn lowerExprAsPtr(self: *Lowering, node: *const Node) Ref {
             // An lvalue reached only ACROSS a nested-fn boundary is the
             // enclosing function's storage — dead here (the field-write path
             // would Bus-error through it). Diagnose; the
-            // poison it yields is never emitted (hasErrors() aborts).
+            // poison it yields is never emitted (hasErrors() aborts). A local
+            // constant reached across a compile-time evaluation's boundary is
+            // judged as in scope.
             if (self.scope) |scope| {
                 const sb = scope.lookupBoundary(id.name);
-                if (sb.crossed != .none) {
+                if (sb.crossed != .none and !self.constantAcross(sb)) {
                     return self.crossedBinding(id.name, node.span, sb, self.module.types.ptrTo(sb.binding.?.ty));
                 }
             }
