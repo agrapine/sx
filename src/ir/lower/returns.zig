@@ -24,9 +24,9 @@ pub const Inferred = union(enum) {
     untyped: ast.Span,
 };
 
-/// One inference in progress, linked to the one it runs inside. A value whose
-/// typing reaches a body already on the chain (a self-call, mutual recursion)
-/// decides nothing.
+/// One inference in progress, linked to the one it runs inside. A call that
+/// reaches a body already on the chain (a self-call, mutual recursion) types as
+/// nothing while that body is being inferred.
 pub const Frame = struct {
     body: *const Node,
     outer: ?*const Frame,
@@ -39,10 +39,7 @@ pub const Frame = struct {
 pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope) ?Inferred {
     var at = self.inferring_returns;
     while (at) |frame| : (at = frame.outer) {
-        if (frame.body == body) {
-            self.return_recursions += 1;
-            return null;
-        }
+        if (frame.body == body) return null;
     }
     const frame = Frame{ .body = body, .outer = self.inferring_returns };
     self.inferring_returns = &frame;
@@ -98,9 +95,7 @@ const Walk = struct {
             if (w.null_span == null) w.null_span = v.span;
             return;
         }
-        const before = w.l.return_recursions;
         const ty = w.l.inferExprType(v);
-        if (w.l.return_recursions != before) return;
         if (ty == .noreturn) return;
         if (ty == .unresolved) {
             if (w.untyped_span == null) w.untyped_span = v.span;

@@ -407,11 +407,7 @@ pub const ExprTyper = struct {
             },
             .identifier => |id| {
                 if (self.l.scope) |scope| {
-                    // A nested function's body reads no value of its enclosing
-                    // body but a local constant.
-                    const found = scope.lookupBoundary(id.name);
-                    const across_fn = found.crossed == .nested_fn and found.binding != null and found.binding.?.origin != .local_const;
-                    if (if (across_fn) null else scope.lookup(id.name)) |binding| {
+                    if (scope.lookup(id.name)) |binding| {
                         // An `inline for` element capture types as the
                         // synthesized `<iterable>[<i>]` it aliases.
                         if (binding.alias_node) |elem| return self.l.inferExprType(elem);
