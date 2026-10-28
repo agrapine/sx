@@ -70,7 +70,7 @@ pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope,
         }
     }
     const answer = walk.answer();
-    if (key) |k| if (!frame.leans and self.returns_settled and !self.expansion.awaiting()) {
+    if (key) |k| if (!frame.leans and self.returns_settled) {
         self.inferred_returns.put(instances.ownKey(self.alloc, k), answer) catch @panic("out of memory");
     };
     return answer;
