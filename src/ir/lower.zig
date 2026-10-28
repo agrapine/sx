@@ -1024,8 +1024,8 @@ pub const Lowering = struct {
     /// Functions and structs declared inside a function body, methods of such
     /// structs included.
     body_local_fns: std.AutoHashMap(*const ast.FnDecl, void),
-    /// The bodies whose return is being inferred, innermost last.
-    inferring_returns: std.ArrayList(lower_returns.Frame) = .empty,
+    /// The innermost body whose return is being inferred.
+    inferring_returns: ?*const lower_returns.Frame = null,
     /// Counts the times an inference met a body already on that stack.
     return_recursions: u64 = 0,
     /// Declared functions whose return the routine settles once every

@@ -24,10 +24,12 @@ pub const Inferred = union(enum) {
     untyped: ast.Span,
 };
 
-/// One inference in progress. A value whose typing reaches a body already
-/// on the stack (a self-call, mutual recursion) decides nothing.
+/// One inference in progress, linked to the one it runs inside. A value whose
+/// typing reaches a body already on the chain (a self-call, mutual recursion)
+/// decides nothing.
 pub const Frame = struct {
     body: *const Node,
+    outer: ?*const Frame,
 };
 
 /// The return of `body` typed under `root`. `tail_value` holds where the
@@ -35,14 +37,16 @@ pub const Frame = struct {
 /// no `return` value the body's tail is the value. Null while `body` is
 /// already being inferred.
 pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope) ?Inferred {
-    for (self.inferring_returns.items) |frame| {
+    var at = self.inferring_returns;
+    while (at) |frame| : (at = frame.outer) {
         if (frame.body == body) {
             self.return_recursions += 1;
             return null;
         }
     }
-    self.inferring_returns.append(self.alloc, .{ .body = body }) catch @panic("out of memory");
-    defer _ = self.inferring_returns.pop();
+    const frame = Frame{ .body = body, .outer = self.inferring_returns };
+    self.inferring_returns = &frame;
+    defer self.inferring_returns = frame.outer;
 
     const saved_scope = self.scope;
     self.scope = root;

@@ -3979,7 +3979,8 @@ fn settleInferredReturns(self: *Lowering) void {
         const ret = self.resolveReturnType(unsettled.fd);
         self.module.getFunctionMut(unsettled.fid).ret = ret;
     }
-    self.unsettled_returns.clearRetainingCapacity();
+    self.unsettled_returns.deinit(self.alloc);
+    self.unsettled_returns = .empty;
 }
 
 /// Resolve again the signature `fid` took while a fold waited.
