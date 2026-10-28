@@ -466,14 +466,14 @@ fn nameAuthoredOnlyPrivately(self: *Lowering, name: []const u8) bool {
 pub fn callableLocalShadow(self: *Lowering, name: []const u8) bool {
     const scope = self.scope orelse return false;
     const near = scope.lookupNearest(name) orelse return false;
-    const binding = switch (near) {
+    var binding = switch (near) {
         // Nested local fn is nearest: the mangled-name direct-dispatch
         // path owns the call (innermost wins) — no value shadow.
         .local_fn => return false,
         .binding => |b| b,
     };
-    if (binding.alias_node != null) return false;
-    return self.callableSigOf(binding.ty) != null;
+    if (binding.alias_node != null and binding.alias_scope == null) return false;
+    return self.callableSigOf(self.bindingType(&binding)) != null;
 }
 
 /// Call the function a unique lambda's env `env_addr` belongs to. The value IS

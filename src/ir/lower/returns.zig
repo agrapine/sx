@@ -11,6 +11,8 @@ const inst_mod = @import("../inst.zig");
 const instances = @import("../instances.zig");
 const lower = @import("../lower.zig");
 const lower_comptime = @import("comptime.zig");
+const lower_generic = @import("generic.zig");
+const program_index_mod = @import("../program_index.zig");
 
 const TypeId = types.TypeId;
 const Ref = inst_mod.Ref;
@@ -66,7 +68,7 @@ pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope,
         walk.visit(body);
         if (tail_value and walk.values == 0) {
             const stmts = body.data.block.stmts;
-            if (stmts.len > 0) walk.value(stmts[stmts.len - 1]);
+            if (stmts.len > 0) walk.tail(stmts);
         }
     }
     const answer = walk.answer();
@@ -104,19 +106,60 @@ const Walk = struct {
     null_span: ?ast.Span = null,
     untyped_span: ?ast.Span = null,
 
+    /// Visit `node`'s returns, each statement's names bound for the
+    /// statements after it and each capture for its body.
     fn visit(w: *Walk, node: *const Node) void {
         switch (node.data) {
             .return_stmt => |rs| if (rs.value) |v| w.value(v),
-            .block => |blk| for (blk.stmts) |s| w.visit(s),
+            .block => |blk| {
+                var locals = Locals.open(w.l);
+                defer locals.close();
+                for (blk.stmts) |s| {
+                    w.visit(s);
+                    locals.bind(s);
+                }
+            },
             .if_expr => |ie| {
-                w.visit(ie.then_branch);
+                if (ie.binding_name) |name| {
+                    var locals = Locals.open(w.l);
+                    defer locals.close();
+                    locals.bindPayload(name, ie.condition);
+                    w.visit(ie.then_branch);
+                } else w.visit(ie.then_branch);
                 if (ie.else_branch) |eb| w.visit(eb);
             },
-            .while_expr => |we| w.visit(we.body),
-            .for_expr => |fe| w.visit(fe.body),
-            .match_expr => |me| for (me.arms) |arm| w.visit(arm.body),
+            .while_expr => |we| {
+                var locals = Locals.open(w.l);
+                defer locals.close();
+                if (we.binding_name) |name| locals.bindPayload(name, we.condition);
+                w.visit(we.body);
+            },
+            .for_expr => |*fe| {
+                var locals = Locals.open(w.l);
+                defer locals.close();
+                locals.bindCaptures(fe);
+                w.visit(fe.body);
+            },
+            .match_expr => |*me| {
+                const subject_ty = lower_generic.matchSubjectType(w.l, me);
+                for (me.arms) |arm| {
+                    var locals = Locals.open(w.l);
+                    defer locals.close();
+                    locals.bindArmCapture(subject_ty, &arm);
+                    w.visit(arm.body);
+                }
+            },
             else => {},
         }
+    }
+
+    /// Meet the last of `stmts` as the value, with the names the statements
+    /// before it bind in scope.
+    fn tail(w: *Walk, stmts: []const *Node) void {
+        var locals = Locals.open(w.l);
+        defer locals.close();
+        for (stmts[0 .. stmts.len - 1]) |s| locals.bind(s);
+        w.value(stmts[stmts.len - 1]);
     }
 
     fn value(w: *Walk, v: *const Node) void {
@@ -149,6 +192,192 @@ const Walk = struct {
         return .{ .type = .void };
     }
 };
+
+/// The names a run of statements binds, for typing what follows them. Each
+/// binding statement opens a scope of its own over the one before it, and each
+/// name aliases what it is declared from, typed under the scope in force at its
+/// declaration (`Binding.alias_scope`), so a name types only when a value
+/// reaches it and a shadowing name reads the one it shadows.
+pub const Locals = struct {
+    l: *Lowering,
+    /// The scope in force at `open`, restored by `close`.
+    saved: ?*Scope,
+    scopes: std.ArrayList(*Scope) = .empty,
+    /// The alias nodes the bindings own.
+    nodes: std.ArrayList(*Node) = .empty,
+
+    pub fn open(l: *Lowering) Locals {
+        return .{ .l = l, .saved = l.scope };
+    }
+
+    /// Restore the scope in force at `open` and free every scope and node
+    /// opened since.
+    pub fn close(self: *Locals) void {
+        self.l.scope = self.saved;
+        for (self.scopes.items) |s| {
+            s.deinit();
+            self.l.alloc.destroy(s);
+        }
+        self.scopes.deinit(self.l.alloc);
+        for (self.nodes.items) |n| self.l.alloc.destroy(n);
+        self.nodes.deinit(self.l.alloc);
+    }
+
+    /// A new scope over the one in force, made the one in force.
+    fn push(self: *Locals) *Scope {
+        const s = self.l.alloc.create(Scope) catch @panic("out of memory");
+        s.* = Scope.init(self.l.alloc, self.l.scope, &self.l.next_binding_id);
+        self.scopes.append(self.l.alloc, s) catch @panic("out of memory");
+        self.l.scope = s;
+        return s;
+    }
+
+    /// A node a binding aliases, owned until `close`.
+    fn node(self: *Locals, span: ast.Span, data: Node.Data) *Node {
+        const n = self.l.alloc.create(Node) catch @panic("out of memory");
+        n.* = .{ .span = span, .data = data };
+        self.nodes.append(self.l.alloc, n) catch @panic("out of memory");
+        return n;
+    }
+
+    /// Bind `name` to `of`, typed under the scope in force here.
+    fn alias(self: *Locals, name: []const u8, of: *Node, extra: Lazy) void {
+        const declared_in = self.l.scope;
+        self.push().put(name, .{
+            .ref = Ref.none,
+            .ty = .unresolved,
+            .is_alloca = false,
+            .is_ref_capture = extra.by_ref,
+            .alias_node = of,
+            .alias_scope = declared_in,
+            .origin = extra.origin,
+            .untyped = extra.untyped,
+        });
+    }
+
+    /// What an aliasing binding records besides its node.
+    const Lazy = struct {
+        by_ref: bool = false,
+        origin: lower.Binding.Origin = .other,
+        untyped: ?program_index_mod.Untyped = null,
+    };
+
+    /// `of` read at `annotation` when one is written.
+    fn annotated(self: *Locals, span: ast.Span, of: ?*Node, annotation: ?*Node) ?*Node {
+        const t = annotation orelse return of;
+        return self.node(span, .{ .postfix_cast = .{ .operand = of orelse t, .type_expr = t } });
+    }
+
+    /// Bind what `stmt` declares for the statements after it.
+    pub fn bind(self: *Locals, stmt: *Node) void {
+        switch (stmt.data) {
+            .fn_decl => |fd| self.alias(fd.name, stmt, .{}),
+            .var_decl => |vd| {
+                const of = self.annotated(stmt.span, vd.value, vd.type_annotation) orelse return;
+                self.alias(vd.name, of, .{});
+            },
+            .const_decl => |cd| {
+                switch (cd.value.data) {
+                    .fn_decl => return self.alias(cd.name, cd.value, .{}),
+                    .struct_decl, .enum_decl, .union_decl, .error_set_decl => return,
+                    else => {},
+                }
+                const untyped = if (cd.type_annotation == null) program_index_mod.untypedConst(cd.value, self.l) else null;
+                self.alias(cd.name, self.annotated(stmt.span, cd.value, cd.type_annotation).?, .{ .origin = .local_const, .untyped = untyped });
+            },
+            .destructure_decl => |dd| {
+                const declared_in = self.l.scope;
+                const s = self.push();
+                for (dd.names, 0..) |name, i| {
+                    if (std.mem.eql(u8, name, "_")) continue;
+                    s.put(name, .{ .ref = Ref.none, .ty = .unresolved, .is_alloca = false, .alias_node = dd.value, .alias_scope = declared_in, .alias_element = @intCast(i) });
+                }
+            },
+            else => {},
+        }
+    }
+
+    /// Bind `name` to the payload of the optional `of` (`if v := o`,
+    /// `while v := o`).
+    pub fn bindPayload(self: *Locals, name: []const u8, of: *Node) void {
+        self.alias(name, self.node(of.span, .{ .force_unwrap = .{ .operand = of } }), .{});
+    }
+
+    /// Bind a `for`'s captures: a range position as `i64`, an element as the
+    /// first element of its iterable or its annotation, `*x` as a pointer to it.
+    pub fn bindCaptures(self: *Locals, fe: *const ast.ForExpr) void {
+        for (fe.captures, 0..) |cap, i| {
+            if (i >= fe.iterables.len) break;
+            const it = fe.iterables[i];
+            if (it.is_range) {
+                self.push().put(cap.name, .{ .ref = Ref.none, .ty = .i64, .is_alloca = false, .origin = .range_index });
+                continue;
+            }
+            const zero = self.node(it.expr.span, .{ .int_literal = .{ .value = 0 } });
+            const element = self.node(it.expr.span, .{ .index_expr = .{ .object = it.expr, .index = zero } });
+            self.alias(cap.name, self.annotated(it.expr.span, element, cap.type_annotation).?, .{ .by_ref = cap.by_ref, .origin = .for_element });
+        }
+    }
+
+    /// Bind a match arm's capture at the type the subject's arm captures.
+    pub fn bindArmCapture(self: *Locals, subject_ty: TypeId, arm: *const ast.MatchArm) void {
+        const name = arm.capture orelse return;
+        const ty = lower_generic.matchCaptureType(self.l, subject_ty, arm.pattern) orelse return;
+        self.push().put(name, .{ .ref = Ref.none, .ty = ty, .is_alloca = false, .origin = .match_payload });
+    }
+};
+
+/// The type `binding` reads as. An aliasing binding types its node, under the
+/// scope it was declared in when it records one; a body-local function as its
+/// signature, a destructure target as its element, and a `*x` capture as a
+/// pointer to what it aliases. A binding that records its scope keeps the type
+/// it reads as, so each name types once.
+pub fn bindingType(self: *Lowering, binding: *lower.Binding) TypeId {
+    const of = binding.alias_node orelse return binding.ty;
+    const declared_in = binding.alias_scope;
+    const element = binding.alias_element;
+    const by_ref = binding.is_ref_capture;
+    const ty = if (of.data == .fn_decl) self.declSignatureType(&of.data.fn_decl) else blk: {
+        const saved = self.scope;
+        defer self.scope = saved;
+        if (declared_in) |s| self.scope = s;
+        const ty = self.inferExprType(of);
+        if (element) |i| break :blk elementType(self, ty, i);
+        if (by_ref and ty != .unresolved) break :blk self.module.types.ptrTo(ty);
+        break :blk ty;
+    };
+    if (declared_in != null) {
+        binding.ty = ty;
+        binding.alias_node = null;
+        binding.alias_scope = null;
+        binding.alias_element = null;
+    }
+    return ty;
+}
+
+/// The type a destructure binds at position `i` of a value of type `ty`: a
+/// struct's field, a failable's value slot or its error.
+fn elementType(self: *Lowering, ty: TypeId, i: u32) TypeId {
+    if (ty.isBuiltin()) return .unresolved;
+    switch (self.module.types.get(ty)) {
+        .@"struct" => |st| return if (i < st.fields.len) st.fields[i].ty else .unresolved,
+        .failable => |f| {
+            const n_vals = self.module.types.failableValueSlotCount(f);
+            if (i < n_vals) return self.module.types.failableValueSlotType(f, i);
+            return if (i == n_vals) f.err else .unresolved;
+        },
+        else => return .unresolved,
+    }
+}
+
+/// The type of the last of `stmts`, with the names the statements before it
+/// bind in scope.
+pub fn tailType(self: *Lowering, stmts: []const *Node) TypeId {
+    var locals = Locals.open(self);
+    defer locals.close();
+    for (stmts[0 .. stmts.len - 1]) |s| locals.bind(s);
+    return self.inferExprType(stmts[stmts.len - 1]);
+}
 
 /// The scope a declaration's root sits in: none for a module-level function or
 /// an instance, the declaring scope behind a nested-function boundary for a

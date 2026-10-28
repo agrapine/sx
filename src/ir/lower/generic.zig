@@ -17,6 +17,7 @@ const init_plan = @import("init_plan.zig");
 const build_block = @import("build_block.zig");
 const lower_decl = @import("decl.zig");
 const lower_error = @import("error.zig");
+const lower_returns = @import("returns.zig");
 
 const TypeId = types.TypeId;
 const Ref = inst_mod.Ref;
@@ -1224,21 +1225,23 @@ pub fn matchCaptureType(self: *Lowering, subject_ty: TypeId, pattern: ?*const No
     }
 }
 
-pub fn inferMatchResultType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
-    // Subject type for typing arm captures: payload types come from the
-    // subject's payload enum/optional info. A pointer subject auto-derefs in
-    // the lowering (`lowerMatch`), so normalize to the pointee here too —
-    // otherwise a `*PayloadEnum` subject types every capture-using arm
-    // `.unresolved` and a VALUE-position match leaks an unresolved result
-    // type to its consumer.
-    var subject_ty = self.inferExprType(me.subject);
+/// The type a match's arm captures read their payloads from: the subject's,
+/// a pointer to a payload enum read as the enum (`lowerMatch` auto-derefs
+/// it).
+pub fn matchSubjectType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
+    const subject_ty = self.inferExprType(me.subject);
     if (!subject_ty.isBuiltin()) {
         const sinfo = self.module.types.get(subject_ty);
         if (sinfo == .pointer and !sinfo.pointer.pointee.isBuiltin()) {
             const pinfo = self.module.types.get(sinfo.pointer.pointee);
-            if (pinfo == .@"enum") subject_ty = sinfo.pointer.pointee;
+            if (pinfo == .@"enum") return sinfo.pointer.pointee;
         }
     }
+    return subject_ty;
+}
+
+pub fn inferMatchResultType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
+    const subject_ty = matchSubjectType(self, me);
     // Unify the result type across ALL value-producing arms.
     // `null` arms contribute optionality (?T), diverging (`noreturn`) and
     // non-inferable (`.unresolved`) arms don't decide, and the remaining arm
@@ -1301,7 +1304,10 @@ pub fn inferMatchResultType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
         // An arm whose type isn't inferable from the AST alone (e.g. a bare
         // enum literal) doesn't decide — keep looking; the caller falls back
         // to the contextual target type if none of the arms resolve.
-        const arm_ty = self.inferExprType(last_node);
+        const arm_ty = if (arm.body.data == .block and arm.body.data.block.stmts.len > 0)
+            lower_returns.tailType(self, arm.body.data.block.stmts)
+        else
+            self.inferExprType(last_node);
         // A diverging arm (`noreturn` — `return` / `raise` / `break` /
         // `continue`) doesn't produce a value, so it doesn't decide the
         // result type; keep looking. The match is `noreturn` only if EVERY
@@ -1322,7 +1328,7 @@ pub fn inferMatchResultType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
             // substitutes a zero/undef of the result type for a valueless arm.
             continue;
         }
-        if (untypedValue(self, last_node)) |kind| {
+        if (untypedValue(self, arm.body)) |kind| {
             untyped = if (kind == .float) kind else untyped orelse kind;
             untyped_node = untyped_node orelse last_node;
             continue;
@@ -1397,11 +1403,16 @@ pub fn meetValueArms(self: *Lowering, a: *const Node, a_ty: TypeId, b: *const No
     return unifyValueArmTypes(self, a_ty, b_ty);
 }
 
-/// The numeric untyped constant `node` yields, a block through its tail.
+/// The numeric untyped constant `node` yields, a block through its tail with
+/// the block's names in scope.
 fn untypedValue(self: *Lowering, node: *const Node) ?program_index_mod.Untyped {
     if (node.data == .block) {
         const b = node.data.block;
-        return if (b.produces_value and b.stmts.len > 0) untypedValue(self, b.stmts[b.stmts.len - 1]) else null;
+        if (!b.produces_value or b.stmts.len == 0) return null;
+        var locals = lower_returns.Locals.open(self);
+        defer locals.close();
+        for (b.stmts[0 .. b.stmts.len - 1]) |s| locals.bind(s);
+        return untypedValue(self, b.stmts[b.stmts.len - 1]);
     }
     const kind = program_index_mod.untypedConst(node, self) orelse return null;
     return if (kind == .string) null else kind;
