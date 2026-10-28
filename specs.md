@@ -6230,7 +6230,7 @@ modules/platform/     bundle.sx, uikit.sx, android.sx, sdl3.sx, ... —
                       windowing/bundling backends
 modules/gpu/, modules/ui/   GPU layer + retained UI toolkit
 vendors/              vendored C libraries; the bindings sqlite, mbedtls,
-                      stb_image, stb_truetype, kb_text_shape and file_utils
+                      opus, stb_image, stb_truetype, kb_text_shape and file_utils
                       (vendors/V/V.sx) are each self-scoped and imported
                       explicitly: @import "vendors/sqlite/sqlite.sx";
                       gives sqlite.Sqlite
