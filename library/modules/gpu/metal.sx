@@ -64,9 +64,16 @@ MTL_COMPARE_FUNCTION_LESS   :u64: 1;
 MTL_COMPARE_FUNCTION_LEQUAL :u64: 3;
 MTL_COMPARE_FUNCTION_ALWAYS :u64: 7;
 
-// MTLBlendFactor — the subset used for normal alpha blending.
+// MTLBlendFactor — the subset BlendMode maps onto.
+MTL_BLEND_FACTOR_ONE             :u64: 1;
 MTL_BLEND_FACTOR_SRC_ALPHA       :u64: 4;
 MTL_BLEND_FACTOR_ONE_MINUS_SRC_A :u64: 5;
+
+// MTLCullMode / MTLWinding.
+MTL_CULL_MODE_NONE  :u64: 0;
+MTL_CULL_MODE_FRONT :u64: 1;
+MTL_CULL_MODE_BACK  :u64: 2;
+MTL_WINDING_COUNTER_CLOCKWISE :u64: 1;
 
 // MTLSamplerMinMagFilter / MTLSamplerMipFilter / MTLSamplerAddressMode —
 // the subset texture slots sample with.
@@ -134,10 +141,11 @@ MTLSamplerDescriptor :: @ObjcClass("MTLSamplerDescriptor", extends = NSObject) e
     setTAddressMode :: (self: *Self, mode: u64);
 }
 
+MTLFunction :: @ObjcClass("MTLFunction", extends = NSObject) extern {
+}
+
 MTLLibrary :: @ObjcClass("MTLLibrary", extends = NSObject) extern {
-    // MTLFunction is only handed straight back to the pipeline
-    // descriptor — untyped is enough.
-    newFunctionWithName :: (self: *Self, name: *NSString) -> *void;
+    newFunctionWithName :: (self: *Self, name: *NSString) -> *MTLFunction;
 }
 
 MTLTextureDescriptor :: @ObjcClass("MTLTextureDescriptor", extends = NSObject) extern {
@@ -162,8 +170,8 @@ MTLRenderPipelineColorAttachmentArray :: @ObjcClass("MTLRenderPipelineColorAttac
 MTLRenderPipelineDescriptor :: @ObjcClass("MTLRenderPipelineDescriptor", extends = NSObject) extern {
     alloc :: () -> *MTLRenderPipelineDescriptor;
     init :: (self: *Self) -> *MTLRenderPipelineDescriptor;
-    setVertexFunction :: (self: *Self, f: *void);
-    setFragmentFunction :: (self: *Self, f: *void);
+    setVertexFunction :: (self: *Self, f: *MTLFunction);
+    setFragmentFunction :: (self: *Self, f: *MTLFunction);
     colorAttachments :: (self: *Self) -> *MTLRenderPipelineColorAttachmentArray;
     setDepthAttachmentPixelFormat :: (self: *Self, fmt: u64);
 }
@@ -202,6 +210,8 @@ MTLRenderCommandEncoder :: @ObjcClass("MTLRenderCommandEncoder") extern {
     setFragmentBytes_length_atIndex :: (self: *Self, bytes: *void, length: u64, index: u64);
     setScissorRect :: (self: *Self, rect: MTLScissorRect);
     setDepthStencilState :: (self: *Self, state: *MTLDepthStencilState);
+    setCullMode :: (self: *Self, mode: u64);
+    setFrontFacingWinding :: (self: *Self, winding: u64);
     drawPrimitives_vertexStart_vertexCount :: (self: *Self, prim: u64, start: u64, count: u64);
     drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset :: (self: *Self, prim: u64, count: u64, indexType: u64, buf: *MTLBuffer, offset: u64);
 }
@@ -243,6 +253,14 @@ MTLDevice :: @ObjcClass("MTLDevice") extern {
     newRenderPipelineStateWithDescriptor_error :: (self: *Self, desc: *MTLRenderPipelineDescriptor, err: **void) -> *MTLRenderPipelineState;
     newDepthStencilStateWithDescriptor :: (self: *Self, desc: *MTLDepthStencilDescriptor) -> *MTLDepthStencilState;
     newSamplerStateWithDescriptor :: (self: *Self, desc: *MTLSamplerDescriptor) -> *MTLSamplerState;
+}
+
+// Blending is pipeline state in Metal, so a shader keeps its functions and
+// builds a pipeline per BlendMode it is drawn with, indexed by the mode.
+MetalShaderSlot :: struct {
+    vfn: *MTLFunction = null;
+    ffn: *MTLFunction = null;
+    pipelines: [4]?*MTLRenderPipelineState = .[null, null, null, null];
 }
 
 // Pixel sub-format storage for textures. Tracks the bytes-per-pixel for the
@@ -289,6 +307,12 @@ MetalGPU :: struct {
 
     boundIndex: *MTLBuffer = null;
 
+    // The shader whose pipeline the live encoder holds; 0 before
+    // setShader in a frame.
+    currentShader: ShaderHandle = 0;
+    blendMode: BlendMode = .alpha;
+    cullMode: CullMode = .none;
+
     // Sticky per-slot addressing, bound with the slot's texture. A sampler
     // state per TextureAddress, built on first use.
     textureAddress: [GPU_TEXTURE_SLOTS]TextureAddress;
@@ -299,7 +323,7 @@ MetalGPU :: struct {
     boneCount: i32 = 0;
 
     // Resource tables. Handles are 1-based indices (0 = invalid).
-    shaders:  List(*MTLRenderPipelineState) = .{};
+    shaders:  List(MetalShaderSlot)         = .{};
     buffers:  List(*MTLBuffer)              = .{};
     indices:  List(*MTLBuffer)              = .{};
     textures: List(TextureSlot)             = .{};
@@ -322,10 +346,54 @@ MetalGPU :: struct {
         self.indices.items[handle - 1]
     }
 
-    lookupShader :: (self: *MetalGPU, handle: u32) -> *MTLRenderPipelineState {
+    // The pipeline of shader `handle` blending by `mode`, built on first
+    // use.
+    pipeline :: (self: *MetalGPU, handle: ShaderHandle, mode: BlendMode) -> ?*MTLRenderPipelineState {
         if handle == 0 { return null; }
         if handle > self.shaders.len { return null; }
-        self.shaders.items[handle - 1]
+        slot : *MetalShaderSlot = *self.shaders.items[handle - 1];
+        if slot.vfn == null { return null; }
+        i : i64 = mode;
+        if slot.pipelines[i] == null {
+            slot.pipelines[i] = self.newPipeline(slot.vfn, slot.ffn, mode);
+        }
+        slot.pipelines[i]
+    }
+
+    newPipeline :: (self: *MetalGPU, vfn: *MTLFunction, ffn: *MTLFunction, mode: BlendMode) -> ?*MTLRenderPipelineState {
+        desc := MTLRenderPipelineDescriptor.alloc().init();
+        desc.setVertexFunction(vfn);
+        desc.setFragmentFunction(ffn);
+
+        att0 := desc.colorAttachments().objectAtIndexedSubscript(0);
+        att0.setPixelFormat(self.targetFormat);
+        if mode != .opaque {
+            src := if mode == .premultiplied then MTL_BLEND_FACTOR_ONE else MTL_BLEND_FACTOR_SRC_ALPHA;
+            dst := if mode == .additive then MTL_BLEND_FACTOR_ONE else MTL_BLEND_FACTOR_ONE_MINUS_SRC_A;
+            att0.setBlendingEnabled(1);
+            att0.setSourceRGBBlendFactor(src);
+            att0.setDestinationRGBBlendFactor(dst);
+            att0.setSourceAlphaBlendFactor(src);
+            att0.setDestinationAlphaBlendFactor(dst);
+        }
+
+        desc.setDepthAttachmentPixelFormat(MTL_PIXEL_FORMAT_DEPTH32_FLOAT);
+
+        err : *void = null;
+        state := self.device.newRenderPipelineStateWithDescriptor_error(desc, *err);
+        desc.release();
+        if state == null {
+            NSLog(nsstring("[metal] pipeline state creation failed\n"));
+            return null;
+        }
+        state
+    }
+
+    bindPipeline :: (self: *MetalGPU) {
+        if self.encoder == null { return; }
+        if state := self.pipeline(self.currentShader, self.blendMode) {
+            self.encoder.setRenderPipelineState(state);
+        }
     }
 
     depthState :: (self: *MetalGPU, mode: DepthMode) -> *MTLDepthStencilState {
@@ -624,6 +692,9 @@ impl GPU for MetalGPU {
 
         st := self.depthState(self.depthMode);
         if st != null { self.encoder.setDepthStencilState(st); }
+        self.encoder.setFrontFacingWinding(MTL_WINDING_COUNTER_CLOCKWISE);
+        self.encoder.setCullMode(metalCullMode(self.cullMode));
+        self.currentShader = 0;
 
         true
     }
@@ -669,10 +740,10 @@ impl GPU for MetalGPU {
     // Handle = 1-based index into the backing List (0 = invalid).
 
     // Compile the MSL source, look up the conventional entry points `vmain`
-    // (vertex) and `fmain` (fragment), and produce an `MTLRenderPipelineState`
-    // targeted at the render target's pixel format with standard alpha
-    // blending. The fsrc parameter is ignored — Metal's library is one MSL
-    // file with both functions; pass the combined source as vsrc.
+    // (vertex) and `fmain` (fragment), and build the `.alpha` pipeline,
+    // targeted at the render target's pixel format. The fsrc parameter is
+    // ignored — Metal's library is one MSL file with both functions; pass
+    // the combined source as vsrc.
     createShader :: (self: *MetalGPU, vsrc: string, fsrc: string) -> ShaderHandle {
         if self.device == null { return 0; }
 
@@ -688,29 +759,16 @@ impl GPU for MetalGPU {
         if vfn == null { NSLog(nsstring("[metal] missing vmain in MSL\n")); return 0; }
         if ffn == null { NSLog(nsstring("[metal] missing fmain in MSL\n")); return 0; }
 
-        desc := MTLRenderPipelineDescriptor.alloc().init();
-        desc.setVertexFunction(vfn);
-        desc.setFragmentFunction(ffn);
-
-        // colorAttachments[0]: pixel format + alpha blending.
-        att0 := desc.colorAttachments().objectAtIndexedSubscript(0);
-        att0.setPixelFormat(self.targetFormat);
-        att0.setBlendingEnabled(1);
-        att0.setSourceRGBBlendFactor(MTL_BLEND_FACTOR_SRC_ALPHA);
-        att0.setDestinationRGBBlendFactor(MTL_BLEND_FACTOR_ONE_MINUS_SRC_A);
-        att0.setSourceAlphaBlendFactor(MTL_BLEND_FACTOR_SRC_ALPHA);
-        att0.setDestinationAlphaBlendFactor(MTL_BLEND_FACTOR_ONE_MINUS_SRC_A);
-
-        desc.setDepthAttachmentPixelFormat(MTL_PIXEL_FORMAT_DEPTH32_FLOAT);
-
-        err2 : *void = null;
-        state := self.device.newRenderPipelineStateWithDescriptor_error(desc, *err2);
-        if state == null {
-            NSLog(nsstring("[metal] pipeline state creation failed\n"));
+        slot : MetalShaderSlot = .{ vfn = vfn, ffn = ffn };
+        alpha : i64 = BlendMode.alpha;
+        slot.pipelines[alpha] = self.newPipeline(vfn, ffn, .alpha);
+        if slot.pipelines[alpha] == null {
+            vfn.release();
+            ffn.release();
             return 0;
         }
 
-        self.shaders.append(state, self.parentAllocator);
+        self.shaders.append(slot, self.parentAllocator);
         self.shaders.len.(u32)
     }
 
@@ -814,10 +872,15 @@ impl GPU for MetalGPU {
     destroyShader :: (self: *MetalGPU, sh: ShaderHandle) {
         if sh == 0 { return; }
         if sh > self.shaders.len { return; }
-        obj := self.shaders.items[sh - 1];
-        if obj == null { return; }
-        obj.release();
-        self.shaders.items[sh - 1] = null;
+        slot : *MetalShaderSlot = *self.shaders.items[sh - 1];
+        if slot.vfn == null { return; }
+        for p in slot.pipelines {
+            if state := p { state.release(); }
+        }
+        slot.vfn.release();
+        slot.ffn.release();
+        self.shaders.items[sh - 1] = .{};
+        if self.currentShader == sh { self.currentShader = 0; }
     }
 
     destroyBuffer :: (self: *MetalGPU, buf: BufferHandle) {
@@ -856,9 +919,10 @@ impl GPU for MetalGPU {
 
     setShader :: (self: *MetalGPU, sh: ShaderHandle) {
         if self.encoder == null { return; }
-        state := self.lookupShader(sh);
-        if state == null { return; }
-        self.encoder.setRenderPipelineState(state);
+        if state := self.pipeline(sh, self.blendMode) {
+            self.currentShader = sh;
+            self.encoder.setRenderPipelineState(state);
+        }
     }
 
     setVertexBuffer :: (self: *MetalGPU, buf: BufferHandle) {
@@ -925,6 +989,17 @@ impl GPU for MetalGPU {
         self.encoder.setDepthStencilState(st);
     }
 
+    setBlendMode :: (self: *MetalGPU, mode: BlendMode) {
+        self.blendMode = mode;
+        self.bindPipeline();
+    }
+
+    setCullMode :: (self: *MetalGPU, mode: CullMode) {
+        self.cullMode = mode;
+        if self.encoder == null { return; }
+        self.encoder.setCullMode(metalCullMode(mode));
+    }
+
     // The skinned shader takes the palette as
     // `constant float4* bones [[buffer(8)]]`, and declares SkinnedVertex
     // with packed members (packed_float3 position, packed_float3 normal,
@@ -975,4 +1050,10 @@ impl GPU for MetalGPU {
             MTL_PRIMITIVE_TYPE_TRIANGLE, indexCount.(u64), MTL_INDEX_TYPE_UINT32,
             self.boundIndex, byteOffset);
     }
+}
+
+metalCullMode :: (mode: CullMode) -> u64 {
+    if mode == .back { return MTL_CULL_MODE_BACK; }
+    if mode == .front { return MTL_CULL_MODE_FRONT; }
+    MTL_CULL_MODE_NONE
 }
