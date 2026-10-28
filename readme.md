@@ -361,6 +361,8 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Atomics** — `@import "modules/std/atomic.sx"`. `atomic.Atomic($T)` with `atomic.Ordering` (`.relaxed` … `.seqCst`). `compareExchange` returns `?T` (`null` = success).
 
+**Audio** — `@import "modules/std/audio.sx"`. `audio.openOutput(rate, channels, fill)` opens the default output (CoreAudio on macOS) and calls `fill` for interleaved `f32` frames on the device's thread; `audio.opus.decode(bytes)` reads Ogg Opus into an `audio.Clip`.
+
 **Volatile** — `@volatileLoad(T, addr)` / `@volatileStore(T, addr, v)` from `core.sx`. Not atomic.
 
 **C-variadic** — a trailing `..` on an `abi(.c)` / `extern` / `export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.
