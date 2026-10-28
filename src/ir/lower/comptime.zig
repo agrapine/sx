@@ -1974,11 +1974,11 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
             return .refused;
         }
     }
+    const errors = if (self.diagnostics) |d| d.errorCount() else 0;
     // A payload leaf's runtime value is no error here: the bound value reads
     // it at run time.
     const saved_diagnostics = self.diagnostics;
     if (leaf) self.diagnostics = null;
-    const errors = if (self.diagnostics) |d| d.errorCount() else 0;
     const muted = self.muted_errors;
     const crossed = self.crossed_recoveries;
     const func_id = self.createComptimeFunction("__ct", .expansion, node, ty);
