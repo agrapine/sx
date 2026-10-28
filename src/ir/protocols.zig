@@ -846,7 +846,7 @@ pub const ProtocolResolver = struct {
 
         var params = std.ArrayList(TypeId).empty;
         for (fd.params[1..]) |p| params.append(self.l.alloc, self.l.resolveTypeInEnvironment(self.l.environmentForSource(sig_source), p.type_expr)) catch return;
-        const ret = if (fd.return_type) |rt| self.l.resolveTypeInEnvironment(self.l.environmentForSource(sig_source), rt) else TypeId.void;
+        const ret = if (fd.return_type) |rt| self.l.resolveTypeInEnvironment(self.l.environmentForSource(sig_source), rt) else self.l.returnOfCallee(fd);
 
         const fte = fn_ty.data.function_type_expr;
         var head_params = std.ArrayList(TypeId).empty;
