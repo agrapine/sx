@@ -4953,12 +4953,16 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
         // with a builtin type name (e.g. u8). Check scope first.
         .type_expr => |te| blk: {
             if (self.scope) |scope| {
-                if (scope.lookup(te.name)) |binding| {
+                const sb = scope.lookupBoundary(te.name);
+                // A lambda body does not see the enclosing local: the name is the type.
+                if (sb.crossed != .lambda) if (sb.binding) |binding| {
+                    if (sb.constantOwner()) |owner| break :blk self.crossedConstant(te.name, node.span, binding, owner);
+                    if (sb.crossed != .none) break :blk self.crossedBinding(te.name, node.span, sb, binding.ty);
                     if (binding.is_alloca) {
                         break :blk self.builder.load(binding.ref, binding.ty);
                     }
                     break :blk binding.ref;
-                }
+                };
             }
             if (self.lookupGlobal(te.name)) |gi| {
                 break :blk self.builder.emit(.{ .global_get = gi.id }, gi.ty);

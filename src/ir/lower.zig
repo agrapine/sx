@@ -5027,6 +5027,7 @@ pub const Lowering = struct {
     pub const persistEnvType = lower_call.persistEnvType;
     pub const appendDefaultArgs = lower_call.appendDefaultArgs;
     pub const lowerDefaultArg = lower_call.lowerDefaultArg;
+    pub const localArgAddress = lower_call.localArgAddress;
     pub const checkCallArity = lower_call.checkCallArity;
     pub const expandCallDefaults = lower_call.expandCallDefaults;
     pub const userParamTypes = lower_call.userParamTypes;

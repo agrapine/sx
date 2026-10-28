@@ -2596,6 +2596,20 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
     }
 }
 
+/// What an identifier argument naming local storage of `T` passes to a `*T`
+/// parameter: that storage's address, so the callee's writes reach it. An
+/// enclosing function's storage, reached across a nested function's or a
+/// compile-time evaluation's boundary, has no address here. Null when
+/// `binding` is no storage of the pointee's type.
+pub fn localArgAddress(self: *Lowering, arg: *const Node, binding: lower.Binding, param_ty: TypeId) ?Ref {
+    if (!binding.is_alloca or !self.module.types.sameType(binding.ty, self.module.types.get(param_ty).pointer.pointee)) return null;
+    const name = arg.data.identifier.name;
+    const sb = self.scope.?.lookupBoundary(name);
+    if (sb.crossed != .none) return self.crossedBinding(name, arg.span, sb, param_ty);
+    self.exposeAddress(binding);
+    return self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, param_ty);
+}
+
 /// Lowers the argument bound to parameter slot `ai` under that parameter's
 /// demand: its value, or what a destination-first, build-block or cursor
 /// parameter takes in place of one.
@@ -2640,16 +2654,7 @@ fn lowerCallArg(self: *Lowering, arg: *const Node, ai: usize, param_types: []con
                 const nm = arg.data.identifier.name;
                 const local = if (self.scope) |scope| scope.lookup(nm) else null;
                 if (local) |binding| {
-                    if (binding.is_alloca and self.module.types.sameType(binding.ty, pti.pointer.pointee)) {
-                        // An enclosing function's storage, reached across a
-                        // nested function's or a compile-time evaluation's
-                        // boundary, has no address here.
-                        const sb = self.scope.?.lookupBoundary(nm);
-                        if (sb.crossed != .none) return self.crossedBinding(nm, arg.span, sb, ptv);
-                        self.exposeAddress(binding);
-                        const ptr_ty = self.module.types.ptrTo(binding.ty);
-                        return self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, ptr_ty);
-                    }
+                    if (self.localArgAddress(arg, binding, ptv)) |address| return address;
                 } else if (self.resolveGlobalRef(nm, null)) |gi| {
                     // MUTABLE global arg to a `*T` param: pass the global's
                     // LIVE address (`global_addr` via lowerExprAsPtr), not a
