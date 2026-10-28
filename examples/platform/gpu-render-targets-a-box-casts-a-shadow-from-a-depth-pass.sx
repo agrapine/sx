@@ -3,18 +3,20 @@
 // on Metal and on GLES3, each compared with its own reference.
 //
 //   - A pass draws the scene from the sun into a target holding only a
-//     depth texture.
-//   - A second pass draws the lit scene from above into a target holding
-//     only a colour texture. It draws the box before the ground, so its own
-//     depth buffer is what keeps the box's top in view.
-//   - The frame draws the scene from the camera, then the top view as an
-//     inset in its corner.
-//   - Every lit fragment compares its depth from the sun against the depth
-//     texture through texture slot 1.
+//     depth texture, at the `.alpha` blend mode draws start at.
+//   - A second pass draws the box close up, unshadowed, into a target
+//     holding only a colour texture. It draws the box before the ground, so
+//     its own depth buffer is what keeps the box in view, and a scissor
+//     keeps its bottom rows the sky's.
+//   - The frame draws the close-up as an inset in its corner, sampling the
+//     colour texture through texture slot 0, then the scene from the
+//     camera, each fragment comparing its depth from the sun against the
+//     depth texture through texture slot 1.
 //
-// Metal renders windowless on macOS. GLES3 renders through ANGLE, as the
+// Metal renders windowless on macOS, its API validation checking each
+// pass's pipelines against the pass. GLES3 renders through ANGLE, as the
 // Android emulator ships it, found under the Android SDK:
-//     ANDROID_HOME=~/Library/Android/sdk sx run examples/platform/gpu-render-targets-a-box-casts-a-shadow-from-a-depth-pass.sx
+//     MTL_DEBUG_LAYER=1 ANDROID_HOME=~/Library/Android/sdk sx run examples/platform/gpu-render-targets-a-box-casts-a-shadow-from-a-depth-pass.sx
 // Regenerate the references by adding SX_UPDATE_PIXELS=1.
 //
 // The corpus compiles this file but does not run it: the pixel comparison
@@ -105,6 +107,40 @@ fragment float4 fmain(VOut v [[stage_in]],
 }
 MSL;
 
+SHADE_MSL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct MeshVertex {
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 uv;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float3 normal;
+    float paint;
+};
+
+vertex VOut vmain(uint vid [[vertex_id]],
+                  device const MeshVertex* verts [[buffer(0)]],
+                  constant float4x4& viewProj [[buffer(1)]]) {
+    VOut o;
+    o.position = viewProj * float4(float3(verts[vid].position), 1.0);
+    o.position.z = (o.position.z + o.position.w) * 0.5;
+    o.normal = float3(verts[vid].normal);
+    o.paint = verts[vid].uv[0];
+    return o;
+}
+
+fragment float4 fmain(VOut v [[stage_in]]) {
+    float sunlight = max(dot(normalize(v.normal), normalize(float3(-0.8, 0.9, -0.6))), 0.0);
+    float3 albedo = mix(float3(0.55, 0.52, 0.42), float3(0.85, 0.35, 0.25), v.paint);
+    return float4(albedo * (0.3 + 0.7 * sunlight), 1.0);
+}
+MSL;
+
 INSET_MSL :: @string MSL
 #include <metal_stdlib>
 using namespace metal;
@@ -183,6 +219,20 @@ void main() {
     vec4 s = sunViewProj * vec4(vWorld, 1.0);
     float lit = texture(uTex1, vec3(0.5 + 0.5 * s.xy, 0.5 + 0.5 * s.z - 0.004));
     float sunlight = max(dot(normalize(vNormal), toSun.xyz), 0.0) * lit;
+    vec3 albedo = mix(vec3(0.55, 0.52, 0.42), vec3(0.85, 0.35, 0.25), vPaint);
+    FragColor = vec4(albedo * (0.3 + 0.7 * sunlight), 1.0);
+}
+GLSL;
+
+SHADE_FRAG_ES :: @string GLSL
+#version 300 es
+precision highp float;
+in vec3 vWorld;
+in vec3 vNormal;
+in float vPaint;
+out vec4 FragColor;
+void main() {
+    float sunlight = max(dot(normalize(vNormal), normalize(vec3(-0.8, 0.9, -0.6))), 0.0);
     vec3 albedo = mix(vec3(0.55, 0.52, 0.42), vec3(0.85, 0.35, 0.25), vPaint);
     FragColor = vec4(albedo * (0.3 + 0.7 * sunlight), 1.0);
 }
@@ -304,6 +354,7 @@ sunView :: (d: [3]f32) -> Mat4 {
 Shaders :: struct {
     depth: ShaderHandle;
     lit:   ShaderHandle;
+    shade: ShaderHandle;
     inset: ShaderHandle;
 }
 
@@ -338,12 +389,11 @@ renderScene :: (gpu: GPU, sh: Shaders) -> bool {
     toSun : [3]f32 = .[sunward[0] / tl, sunward[1] / tl, sunward[2] / tl];
     sunViewProj := Mat4.ortho(-7.0, 7.0, -7.0, 7.0, -10.0, 10.0).mul(sunView(toSun));
     sun : Sun = .{ viewProj = sunViewProj.data, toSun = .[toSun[0], toSun[1], toSun[2], 0.0] };
-    topViewProj := Mat4.ortho(-3.5, 3.5, -3.5, 3.5, -5.0, 5.0).mul(Mat4.rotateX(1.5707964));
+    closeViewProj := Mat4.ortho(-1.6, 1.6, -1.6, 1.6, -6.0, 6.0).mul(Mat4.rotateX(0.6)).mul(Mat4.rotateY(0.9)).mul(Mat4.translate(0.0, -0.8, 0.0));
     proj := Mat4.perspective(0.9, W.(f32) / H.(f32), 0.1, 60.0);
     viewProj := proj.mul(Mat4.translate(0.0, -0.6, -11.0)).mul(Mat4.rotateX(0.5)).mul(Mat4.rotateY(0.4));
 
     gpu.setDepthMode(.less);
-    gpu.setBlendMode(.opaque);
     gpu.setCullMode(.back);
 
     if !gpu.beginPass(shadow, ClearColor.black()) { return false; }
@@ -354,18 +404,27 @@ renderScene :: (gpu: GPU, sh: Shaders) -> bool {
     gpu.drawIndexed(0, GROUND_INDICES + BOX_INDICES);
     gpu.endPass();
 
+    gpu.setBlendMode(.opaque);
+
     if !gpu.beginPass(inset, SKY) { return false; }
-    gpu.setShader(sh.lit);
+    gpu.setShader(sh.shade);
     gpu.setVertexBuffer(vb);
     gpu.setIndexBuffer(ib);
-    gpu.setVertexConstants(1, *topViewProj.data[0], 64);
-    gpu.setFragmentConstants(0, *sun, @sizeOf(Sun));
-    gpu.setTexture(1, shadowDepth);
+    gpu.setVertexConstants(1, *closeViewProj.data[0], 64);
+    gpu.setScissor(0, 0, INSET_SIZE, INSET_SIZE - 12);
     gpu.drawIndexed(GROUND_INDICES, BOX_INDICES);
     gpu.drawIndexed(0, GROUND_INDICES);
+    gpu.disableScissor();
     gpu.endPass();
 
     if !gpu.beginFrame(SKY) { return false; }
+    gpu.setDepthMode(.disabled);
+    gpu.setShader(sh.inset);
+    gpu.setVertexBuffer(insetVb);
+    gpu.setIndexBuffer(insetIb);
+    gpu.setTexture(0, insetColor);
+    gpu.drawIndexed(0, 6);
+    gpu.setDepthMode(.less);
     gpu.setShader(sh.lit);
     gpu.setVertexBuffer(vb);
     gpu.setIndexBuffer(ib);
@@ -373,13 +432,6 @@ renderScene :: (gpu: GPU, sh: Shaders) -> bool {
     gpu.setFragmentConstants(0, *sun, @sizeOf(Sun));
     gpu.setTexture(1, shadowDepth);
     gpu.drawIndexed(0, GROUND_INDICES + BOX_INDICES);
-    gpu.setDepthMode(.disabled);
-    gpu.setCullMode(.none);
-    gpu.setShader(sh.inset);
-    gpu.setVertexBuffer(insetVb);
-    gpu.setIndexBuffer(insetIb);
-    gpu.setTexture(0, insetColor);
-    gpu.drawIndexed(0, 6);
     gpu.endFrame(0.0);
 
     gpu.destroyRenderTarget(inset);
@@ -405,9 +457,10 @@ renderMetal :: () -> bool {
     sh : Shaders = .{
         depth = gpu.createShader(DEPTH_MSL, ""),
         lit   = gpu.createShader(LIT_MSL, ""),
+        shade = gpu.createShader(SHADE_MSL, ""),
         inset = gpu.createShader(INSET_MSL, ""),
     };
-    if sh.depth == 0 or sh.lit == 0 or sh.inset == 0 { print("metal FAIL: shader\n"); return false; }
+    if sh.depth == 0 or sh.lit == 0 or sh.shade == 0 or sh.inset == 0 { print("metal FAIL: shader\n"); return false; }
     if !renderScene(gpu, sh) { print("metal FAIL: frame\n"); return false; }
 
     px := mem.alloc(context.allocator, u8, W * H * 4);
@@ -430,9 +483,10 @@ renderGles3 :: () -> bool {
     sh : Shaders = .{
         depth = gpu.createShader(DEPTH_VERT_ES, DEPTH_FRAG_ES),
         lit   = gpu.createShader(LIT_VERT_ES, LIT_FRAG_ES),
+        shade = gpu.createShader(LIT_VERT_ES, SHADE_FRAG_ES),
         inset = gpu.createShader(INSET_VERT_ES, INSET_FRAG_ES),
     };
-    if sh.depth == 0 or sh.lit == 0 or sh.inset == 0 { print("gles3 FAIL: shader\n"); return false; }
+    if sh.depth == 0 or sh.lit == 0 or sh.shade == 0 or sh.inset == 0 { print("gles3 FAIL: shader\n"); return false; }
     if !renderScene(gpu, sh) { print("gles3 FAIL: frame\n"); return false; }
 
     px := host.gpu.readOffscreen();
