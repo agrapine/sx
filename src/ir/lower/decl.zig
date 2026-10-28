@@ -328,6 +328,9 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // Runs after every type is registered (source AND comptime-constructed) and
     // before body lowering, which is the first consumer of type sizes.
     self.checkInfiniteSize();
+    // Pass 1h: settle every inferred return a declaration left unsettled, now
+    // that every declaration, global type and source site is registered.
+    settleInferredReturns(self);
     // Pass 2: lower main (and comptime side-effects)
     self.lowerMainAndComptime(decls);
     // Pass 2b: force-lower the stdlib build driver `defaultPipeline` (in the
@@ -3799,7 +3802,14 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
         return;
     }
 
-    const ret_ty = self.resolveReturnType(fd);
+    // An inferred return is settled once every declaration, global type and
+    // source site is registered (Pass 1h); a declaration made later infers at once.
+    const settles_later = fd.return_type == null and !self.returns_settled and
+        fd.body.data != .intrinsic_expr and fd.extern_export != .extern_;
+    const ret_ty: TypeId = if (settles_later) .unresolved else self.resolveReturnType(fd);
+    defer if (settles_later) if (self.declFuncId(fd)) |fid| {
+        self.unsettled_returns.append(self.alloc, .{ .fd = fd, .fid = fid, .name = name }) catch @panic("out of memory");
+    };
     if (fd.return_type) |rtn| {
         _ = self.refuseValuelessProtocol(ret_ty, rtn.span, "declare a return of type");
         _ = self.refuseCursorEscape(ret_ty, rtn.span, "declare a return of type");
@@ -3949,6 +3959,28 @@ fn declaredParamType(self: *Lowering, fd: *const ast.FnDecl, i: usize) TypeId {
     // be invisible or select a different same-display-name declaration.
     if (i == 0) if (self.protocol_impl_receiver_types.get(fd)) |receiver| return receiver;
     return self.resolveParamType(&fd.params[i]);
+}
+
+/// Settle each queued declaration's inferred return under its own function
+/// context. A body that lowered before this pass carries its return already.
+fn settleInferredReturns(self: *Lowering) void {
+    self.returns_settled = true;
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    const saved_fc = self.current_runtime_class;
+    defer self.current_runtime_class = saved_fc;
+    var i: usize = 0;
+    while (i < self.unsettled_returns.items.len) : (i += 1) {
+        const unsettled = self.unsettled_returns.items[i];
+        const func = self.module.getFunction(unsettled.fid);
+        if (!func.is_extern or func.ret != .unresolved) continue;
+        self.current_runtime_class = self.lookupObjcDefinedClassForMethod(unsettled.name);
+        self.setFunctionContext(unsettled.fd);
+        const ret = self.resolveReturnType(unsettled.fd);
+        self.module.getFunctionMut(unsettled.fid).ret = ret;
+    }
+    self.unsettled_returns.deinit(self.alloc);
+    self.unsettled_returns = .empty;
 }
 
 /// Resolve again the signature `fid` took while a fold waited.
@@ -4275,7 +4307,8 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     }
     self.pending_callable_return = callableReturnBinder(fd, ret_ty);
     self.fixed_callable_ret = null;
-    self.lowerFunctionBody(fd.body, ret_ty);
+    self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
+    if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, name);
 
     self.builder.finalize();
     if (self.expansion.awaiting()) {
@@ -4451,7 +4484,8 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     }
     self.pending_callable_return = callableReturnBinder(fd, ret_ty);
     self.fixed_callable_ret = null;
-    self.lowerFunctionBody(fd.body, ret_ty);
+    self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
+    if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, name);
 
     self.builder.finalize();
 }

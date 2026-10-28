@@ -2414,7 +2414,12 @@ s := @sqrt(9.0);     // 3.0
 
 ### Function Types
 Expressed as `(param_types) -> return_type`.
-A function with no return type annotation returns void.
+A function with no return type annotation returns what its body's `return`
+values hand back — nothing (`void`), one value, or the positional product of
+several — typed under its own parameters, never under its caller's names. An
+arrow body's value is its return. The values meet at one type as an `if`'s
+results do ([§If Expression](#if-expression)); a value no type can be given to
+(a lone `null`) is refused: annotate the return type.
 ```sx
 // type is (i32) -> i32
 compute :: (x: i32) -> i32 { x * x; }
@@ -3446,7 +3451,8 @@ name :: (params) -> return_type {
 ```
 
 - Parameters: `name: type` separated by commas
-- Return type: `-> type` (omit for void). A multi-value return is `-> (T1, T2)`.
+- Return type: `-> type`; omitted, the function returns what its `return`
+  values hand back ([Function Types](#function-types)). A multi-value return is `-> (T1, T2)`.
 - Body: a block whose **value** is its last statement when that statement is an
   expression (see [Block values](#block-values)). That value is the implicit
   return; an explicit `return` works too.
@@ -4656,9 +4662,11 @@ if i == 2 continue;
 y := x + if false { 7 } else { 12 };
 ```
 
-The results of an `if`, and the arms of a value `match`, meet at one type. An
-untyped result takes its typed peer's type, as an untyped operand does in
+The results of an `if`, the arms of a value `match`, and the values a body
+without a return annotation returns, meet at one type. An untyped result takes
+its typed peer's type, as an untyped operand does in
 [§Arithmetic](#arithmetic); with no typed result the untyped default applies.
+A `null` result beside a `T` result makes the value `?T`.
 With `v : u8`, `if c then v else 0` is `u8`, and `if c then 1 else 2` is `i64`.
 
 `then` is an optional delimiter between the condition and the result. It is

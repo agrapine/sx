@@ -1555,6 +1555,12 @@ pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *con
 
 const DeclarationSite = struct { scope: *Scope, mangled: []const u8 };
 
+/// The scope on the current chain that declares the body-local function `fd`.
+pub fn declaringScope(self: *Lowering, fd: *const ast.FnDecl) ?*Scope {
+    const site = declarationSite(self, fd) orelse return null;
+    return site.scope;
+}
+
 /// The scope on the current chain that declares the body-local function `fd`,
 /// and the name it declares it under.
 fn declarationSite(self: *Lowering, fd: *const ast.FnDecl) ?DeclarationSite {
@@ -2455,7 +2461,8 @@ fn lowerComptimeCallArgsMode(
     defer self.scope = saved_body_scope;
     self.bindNamedReturnSlots(fd, ret_ty, &named_return_scope);
 
-    self.lowerFunctionBody(fd.body, ret_ty);
+    self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
+    if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name);
 
     // The call's value is formed at the destination and nowhere else.
     switch (inline_exit.dest) {

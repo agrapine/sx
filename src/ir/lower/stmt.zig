@@ -293,10 +293,12 @@ fn returnDemand(self: *Lowering, ret_ty: TypeId) Lowering.ParamDemand {
     return .{ .coerce = ret_ty };
 }
 
-/// THE entry for every user-authored function body. Callers pass a body and a
-/// declared return type and decide nothing else: the demand, the tail's
-/// destination, return position and the implicit exit are all owned here.
-pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId) void {
+/// THE entry for every user-authored function body. Callers pass a body, its
+/// declared return type, and whether the return routine refuses an untyped
+/// inferred return once the body lowers; they decide nothing else: the demand,
+/// the tail's destination, return position and the implicit exit are all owned
+/// here.
+pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId, untyped_refused: bool) void {
     var ret_ty = ret_ty_in;
     // The body types against its OWN return type: a bare `.{...}` / `.X` in the
     // tail resolves to it rather than to whatever leaked in from the caller. A
@@ -399,8 +401,10 @@ pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId) 
         // Only the body produced no value AND no error was reported while
         // lowering it — a genuine "missing trailing value", not the fallout of
         // an already-diagnosed failed return. (If a real error fired, surfacing
-        // the redundant missing-value note would just be noise.)
-        if (diags.errorCount() == errs_before) {
+        // the redundant missing-value note would just be noise.) An unresolved
+        // return whose untyped value the return routine refuses after the body
+        // is left to that refusal.
+        if (diags.errorCount() == errs_before and !(ret_ty == .unresolved and untyped_refused)) {
             if (self.pending_callable_return) |binder| {
                 diags.addFmt(.err, bodyTailSpan(body), "'${s}' is the callable this body hands back, and this body hands back none", .{binder.data.type_expr.name});
             } else {

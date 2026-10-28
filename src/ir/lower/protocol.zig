@@ -1240,7 +1240,7 @@ pub fn firstUnimplementedMethod(self: *Lowering, proto_ty: TypeId, concrete_type
             // thunk and silently miscompiles.
             if (pd_ast) |pda| {
                 if (methodAst(pda, m.name)) |mast| {
-                    if (signatureMismatch(self, mast, m, fd, concrete_ty, pda.source_file)) |nc| return nc;
+                    if (signatureMismatch(self, mast, m, impl_method, concrete_ty, pda.source_file)) |nc| return nc;
                 }
             }
             continue;
@@ -1350,7 +1350,8 @@ pub fn resolveProtoTypeSubSelf(self: *Lowering, node: *const Node, concrete_ty: 
 /// BOTH sides resolve to concrete, fully-known types and their identities differ
 /// — conservative against false positives on any shape we cannot resolve.
 ///
-fn signatureMismatch(self: *Lowering, mast: ast.ProtocolMethodDecl, m: ProtocolMethodInfo, fd: *const ast.FnDecl, concrete_ty: TypeId, proto_src: ?[]const u8) ?NonConformance {
+fn signatureMismatch(self: *Lowering, mast: ast.ProtocolMethodDecl, m: ProtocolMethodInfo, impl_method: ProtocolImplMethod, concrete_ty: TypeId, proto_src: ?[]const u8) ?NonConformance {
+    const fd = impl_method.fd;
     // The concrete VALUE type (strip a single pointer): `*Self` substitutes to
     // `*T`, so `Self` itself must substitute to the value `T`.
     const value_ty: TypeId = blk: {
@@ -1397,7 +1398,14 @@ fn signatureMismatch(self: *Lowering, mast: ast.ProtocolMethodDecl, m: ProtocolM
 
     // Return type check.
     const proto_ret: TypeId = if (mast.return_type) |rt| resolveProtoTypeSubSelf(self, rt, value_ty, proto_src) else .void;
-    const impl_ret: TypeId = if (fd.return_type) |rt| self.resolveTypeInEnvironment(self.functionEnvironment(fd), rt) else .void;
+    // A synthesized default reads as its declaration does; a conformer's own
+    // unannotated method returns what its body hands back.
+    const impl_ret: TypeId = if (fd.return_type) |rt|
+        self.resolveTypeInEnvironment(self.functionEnvironment(fd), rt)
+    else if (impl_method.is_synthesized_default)
+        .void
+    else
+        self.returnOfCallee(fd);
     if (typesClearlyDiffer(self, proto_ret, impl_ret)) {
         const proto_name = self.formatTypeName(proto_ret);
         const impl_name = self.formatTypeName(impl_ret);

@@ -578,8 +578,6 @@ pub const GenericResolver = struct {
 
     /// Infer the return type of a generic function call by resolving type bindings.
     pub fn inferGenericReturnType(self: GenericResolver, fd: *const ast.FnDecl, c: *const ast.Call) TypeId {
-        if (fd.return_type == null) return .void;
-
         // ONE binding builder: the same `buildTypeBindings` the lowering /
         // monomorphization path uses, so plan-side return typing can't
         // disagree with the instance actually dispatched. A builder that binds
@@ -621,7 +619,8 @@ pub const GenericResolver = struct {
         const saved_src = self.l.lexicalContext();
         defer self.l.restoreLexicalContext(saved_src);
         self.l.setFunctionContext(fd);
-        return self.l.resolveTypeWithBindings(fd.return_type.?);
+        const rt = fd.return_type orelse return self.l.resolveReturnType(fd);
+        return self.l.resolveTypeWithBindings(rt);
     }
 };
 

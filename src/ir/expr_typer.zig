@@ -215,6 +215,14 @@ pub const ExprTyper = struct {
                     if (then_ty == .noreturn) return self.l.inferExprType(eb);
                     const else_ty = self.l.inferExprType(eb);
                     if (else_ty == .noreturn) return then_ty;
+                    // A `null` arm beside a `T` arm makes the value `?T`.
+                    const then_null = self.l.armContributesNull(ie.then_branch);
+                    if (then_null != self.l.armContributesNull(eb)) {
+                        const peer = if (then_null) else_ty else then_ty;
+                        if (peer == .void or peer == .unresolved) return peer;
+                        if (!peer.isBuiltin() and self.l.module.types.get(peer) == .optional) return peer;
+                        return self.l.module.types.optionalOf(peer);
+                    }
                     return self.l.meetValueArms(ie.then_branch, then_ty, eb, else_ty) orelse then_ty;
                 }
                 return .void;
