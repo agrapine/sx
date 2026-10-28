@@ -1,0 +1,288 @@
+// Pixel golden for the GPU protocol's blend and cull modes: two opaque
+// boxes behind three blended quads, drawn through the erased `GPU` on Metal
+// and on GLES3, each compared with its own reference.
+//
+//   - The left box is culled by its back faces with no depth test. Its
+//     back faces come last in the index buffer, so they would paint over
+//     the front ones if they were drawn.
+//   - The right box is culled by its front faces under the depth test, so
+//     its inside shows.
+//   - Both boxes draw opaque while their fragments carry alpha 0.3.
+//   - Over them an alpha quad, a premultiplied quad and an additive quad
+//     overlap each other, the boxes and the sky.
+//
+// The boxes' modes are set before the frame begins and before the shader
+// is bound; the quads' blend modes are set while that shader stays bound.
+//
+// Metal renders windowless on macOS. GLES3 renders through ANGLE, as the
+// Android emulator ships it, found under the Android SDK:
+//     ANDROID_HOME=~/Library/Android/sdk sx run examples/platform/gpu-blend-and-cull-modes-an-opaque-culled-box-behind-blended-quads.sx
+// Regenerate the references by adding SX_UPDATE_PIXELS=1.
+//
+// The corpus compiles this file but does not run it: the pixel comparison
+// is a manual host gate. A backend this host cannot open reports a skip.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/math";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/metal.sx";
+@import "modules/gpu/offscreen_gles3.sx";
+@import "modules/ui/pixeltest.sx";
+
+W :i32: 192;
+H :i32: 128;
+
+MAX_CHANNEL_DELTA :i64: 6;
+
+// A face's colour is `color.rgb` times, weighted by `byNormal.x`, its
+// outward normal mapped from [-1, 1] to [0, 1].
+Paint :: struct {
+    color:    [4]f32;
+    byNormal: [4]f32;
+}
+
+SCENE_MSL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct MeshVertex {
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 uv;
+};
+
+struct Paint {
+    float4 color;
+    float4 byNormal;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float3 normal;
+};
+
+vertex VOut vmain(uint vid [[vertex_id]],
+                  device const MeshVertex* verts [[buffer(0)]],
+                  constant float4x4& mvp [[buffer(1)]]) {
+    VOut o;
+    o.position = mvp * float4(float3(verts[vid].position), 1.0);
+    // GL clip depth spans [-w, w]; Metal's spans [0, w].
+    o.position.z = (o.position.z + o.position.w) * 0.5;
+    o.normal = float3(verts[vid].normal);
+    return o;
+}
+
+fragment float4 fmain(VOut v [[stage_in]], constant Paint& paint [[buffer(0)]]) {
+    float3 facing = mix(float3(1.0), 0.5 + 0.5 * v.normal, paint.byNormal.x);
+    return float4(paint.color.rgb * facing, paint.color.a);
+}
+MSL;
+
+SCENE_VERT_ES :: @string GLSL
+#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+uniform mat4 uProj;
+out vec3 vNormal;
+void main() {
+    vNormal = aNormal;
+    gl_Position = uProj * vec4(aPos, 1.0);
+}
+GLSL;
+
+SCENE_FRAG_ES :: @string GLSL
+#version 300 es
+precision highp float;
+in vec3 vNormal;
+layout(std140) uniform uFrag0 {
+    vec4 color;
+    vec4 byNormal;
+};
+out vec4 FragColor;
+void main() {
+    vec3 facing = mix(vec3(1.0), 0.5 + 0.5 * vNormal, byNormal.x);
+    FragColor = vec4(color.rgb * facing, color.a);
+}
+GLSL;
+
+NIGHT :: ClearColor{ r = 0.1, g = 0.12, b = 0.2, a = 1.0 };
+
+BOX_INDICES  :i32: 36;
+QUAD_INDICES :i32: 6;
+
+// A face as its outward normal and two axes in its plane, u × v = normal.
+Face :: struct {
+    normal: [3]f32;
+    u:      [3]f32;
+    v:      [3]f32;
+}
+
+// The faces the camera sees of either box first, the hidden ones last.
+BOX_FACES : [6]Face : .[
+    .{ normal = .[1.0, 0.0, 0.0],  u = .[0.0, 1.0, 0.0], v = .[0.0, 0.0, 1.0] },
+    .{ normal = .[0.0, 1.0, 0.0],  u = .[0.0, 0.0, 1.0], v = .[1.0, 0.0, 0.0] },
+    .{ normal = .[0.0, 0.0, 1.0],  u = .[1.0, 0.0, 0.0], v = .[0.0, 1.0, 0.0] },
+    .{ normal = .[-1.0, 0.0, 0.0], u = .[0.0, 0.0, 1.0], v = .[0.0, 1.0, 0.0] },
+    .{ normal = .[0.0, -1.0, 0.0], u = .[1.0, 0.0, 0.0], v = .[0.0, 0.0, 1.0] },
+    .{ normal = .[0.0, 0.0, -1.0], u = .[0.0, 1.0, 0.0], v = .[1.0, 0.0, 0.0] },
+];
+
+// A unit box's 24 vertices and 36 indices, then three quads facing the
+// camera, counter-clockwise: x in [x0, x1], y in [y0, y1] at depth z.
+Scene :: struct {
+    verts: [36]MeshVertex;
+    idx:   [54]u32;
+    nv: i64 = 0;
+    ni: i64 = 0;
+
+    corner :: (self: *Scene, f: Face, su: f32, sv: f32) {
+        p : [3]f32 = ---;
+        k := 0;
+        while k < 3 {
+            p[k] = 0.5 * (f.normal[k] + su * f.u[k] + sv * f.v[k]);
+            k += 1;
+        }
+        self.verts[self.nv] = .{ position = p, normal = f.normal, uv = .[0.0, 0.0] };
+        self.nv += 1;
+    }
+
+    quadIndices :: (self: *Scene) {
+        base : u32 = (self.nv - 4).(u32);
+        order : [6]u32 = .[0, 1, 2, 0, 2, 3];
+        for o in order {
+            self.idx[self.ni] = base + o;
+            self.ni += 1;
+        }
+    }
+
+    // Corners −u−v, +u−v, +u+v, −u+v: counter-clockwise from outside.
+    face :: (self: *Scene, f: Face) {
+        self.corner(f, -1.0, -1.0);
+        self.corner(f, 1.0, -1.0);
+        self.corner(f, 1.0, 1.0);
+        self.corner(f, -1.0, 1.0);
+        self.quadIndices();
+    }
+
+    quad :: (self: *Scene, x0: f32, x1: f32, y0: f32, y1: f32, z: f32) {
+        n : [3]f32 = .[0.0, 0.0, 1.0];
+        self.verts[self.nv]     = .{ position = .[x0, y0, z], normal = n, uv = .[0.0, 0.0] };
+        self.verts[self.nv + 1] = .{ position = .[x1, y0, z], normal = n, uv = .[1.0, 0.0] };
+        self.verts[self.nv + 2] = .{ position = .[x1, y1, z], normal = n, uv = .[1.0, 1.0] };
+        self.verts[self.nv + 3] = .{ position = .[x0, y1, z], normal = n, uv = .[0.0, 1.0] };
+        self.nv += 4;
+        self.quadIndices();
+    }
+}
+
+buildScene :: (s: *Scene) {
+    for f in BOX_FACES { s.face(f); }
+    s.quad(-3.0, -0.4, -1.6, 0.4, -4.0);
+    s.quad(0.4, 3.0, -1.6, 0.4, -4.0);
+    s.quad(-1.2, 1.2, -0.6, 1.6, -3.5);
+}
+
+renderScene :: (gpu: GPU, shader: ShaderHandle) -> bool {
+    scene : Scene = .{};
+    buildScene(*scene);
+    vbytes : i64 = @sizeOf(MeshVertex) * scene.nv;
+    ibytes : i64 = 4 * scene.ni;
+    vb := gpu.createBuffer(vbytes);
+    ib := gpu.createIndexBuffer(ibytes);
+    if vb == 0 or ib == 0 { return false; }
+    gpu.updateBuffer(vb, *scene.verts[0], vbytes);
+    gpu.updateIndexBuffer(ib, *scene.idx[0], ibytes);
+
+    proj := Mat4.perspective(1.0, W.(f32) / H.(f32), 0.1, 50.0);
+    turn := Mat4.rotateX(0.5).mul(Mat4.rotateY(-0.7)).mul(Mat4.scale(1.8, 1.8, 1.8));
+    leftBox := proj.mul(Mat4.translate(-2.2, 0.0, -6.0)).mul(turn);
+    rightBox := proj.mul(Mat4.translate(2.2, 0.0, -6.0)).mul(turn);
+
+    box : Paint = .{ color = .[1.0, 1.0, 1.0, 0.3], byNormal = .[1.0, 0.0, 0.0, 0.0] };
+    alpha : Paint = .{ color = .[0.2, 0.5, 1.0, 0.5], byNormal = .[0.0, 0.0, 0.0, 0.0] };
+    premultiplied : Paint = .{ color = .[0.45, 0.1, 0.3, 0.5], byNormal = .[0.0, 0.0, 0.0, 0.0] };
+    additive : Paint = .{ color = .[1.0, 0.55, 0.1, 0.6], byNormal = .[0.0, 0.0, 0.0, 0.0] };
+
+    gpu.setDepthMode(.disabled);
+    gpu.setBlendMode(.opaque);
+    gpu.setCullMode(.back);
+    if !gpu.beginFrame(NIGHT) { return false; }
+    gpu.setShader(shader);
+    gpu.setVertexBuffer(vb);
+    gpu.setIndexBuffer(ib);
+    gpu.setFragmentConstants(0, *box, @sizeOf(Paint));
+    gpu.setVertexConstants(1, *leftBox.data[0], 64);
+    gpu.drawIndexed(0, BOX_INDICES);
+
+    gpu.setDepthMode(.less);
+    gpu.setCullMode(.front);
+    gpu.setVertexConstants(1, *rightBox.data[0], 64);
+    gpu.drawIndexed(0, BOX_INDICES);
+
+    gpu.setCullMode(.none);
+    gpu.setVertexConstants(1, *proj.data[0], 64);
+    gpu.setBlendMode(.alpha);
+    gpu.setFragmentConstants(0, *alpha, @sizeOf(Paint));
+    gpu.drawIndexed(BOX_INDICES, QUAD_INDICES);
+    gpu.setBlendMode(.premultiplied);
+    gpu.setFragmentConstants(0, *premultiplied, @sizeOf(Paint));
+    gpu.drawIndexed(BOX_INDICES + QUAD_INDICES, QUAD_INDICES);
+    gpu.setBlendMode(.additive);
+    gpu.setFragmentConstants(0, *additive, @sizeOf(Paint));
+    gpu.drawIndexed(BOX_INDICES + 2 * QUAD_INDICES, QUAD_INDICES);
+    gpu.endFrame(0.0);
+
+    gpu.destroyIndexBuffer(ib);
+    gpu.destroyBuffer(vb);
+    true
+}
+
+renderMetal :: () -> bool {
+    inline if @host.os != .macos {
+        print("metal skipped: Metal renders on macOS\n");
+        return true;
+    }
+    backend : MetalGPU = .{};
+    if !backend.initOffscreen(W, H) {
+        print("metal skipped: no Metal device\n");
+        return true;
+    }
+    gpu := backend.(GPU);
+    sh := gpu.createShader(SCENE_MSL, "");
+    if sh == 0 { print("metal FAIL: shader\n"); return false; }
+    if !renderScene(gpu, sh) { print("metal FAIL: frame\n"); return false; }
+
+    px := mem.alloc(context.allocator, u8, W * H * 4);
+    defer mem.free(context.allocator, px);
+    if !backend.readOffscreen(px.ptr) { print("metal FAIL: readback\n"); return false; }
+    print("metal: ");
+    pixelGolden(px, W, H, "examples/platform/pixels/gpu-blend-and-cull-modes-metal.png", MAX_CHANNEL_DELTA)
+}
+
+renderGles3 :: () -> bool {
+    eglPath := angleEglPath();
+    if eglPath == null {
+        print("gles3 skipped: no ANGLE libEGL under an Android SDK\n");
+        return true;
+    }
+    defer mem.free(context.allocator, eglPath);
+    host : Gles3Offscreen = .{};
+    if !host.open(eglPath, W, H) { print("gles3 FAIL: ANGLE context\n"); return false; }
+    gpu := host.gpu.(GPU);
+    sh := gpu.createShader(SCENE_VERT_ES, SCENE_FRAG_ES);
+    if sh == 0 { print("gles3 FAIL: shader\n"); return false; }
+    if !renderScene(gpu, sh) { print("gles3 FAIL: frame\n"); return false; }
+
+    px := host.gpu.readOffscreen();
+    if px == null { print("gles3 FAIL: readback\n"); return false; }
+    defer mem.free(context.allocator, px);
+    print("gles3: ");
+    pixelGolden(px, W, H, "examples/platform/pixels/gpu-blend-and-cull-modes-gles3.png", MAX_CHANNEL_DELTA)
+}
+
+main :: () {
+    metalOk := renderMetal();
+    gles3Ok := renderGles3();
+    if !metalOk or !gles3Ok { process.exit(1); }
+}
