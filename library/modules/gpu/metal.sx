@@ -32,6 +32,7 @@
 MTLCreateSystemDefaultDevice :: () -> *MTLDevice extern;
 
 // Pixel formats.
+MTL_PIXEL_FORMAT_INVALID     :u64: 0;
 MTL_PIXEL_FORMAT_BGRA8_UNORM :u64: 80;
 MTL_PIXEL_FORMAT_RGBA8_UNORM :u64: 70;
 MTL_PIXEL_FORMAT_R8_UNORM    :u64: 10;
@@ -62,7 +63,8 @@ MTL_INDEX_TYPE_UINT32 :u64: 1;
 // The vertex buffer index drawIndexedInstanced binds the instance buffer at.
 MTL_INSTANCE_BUFFER_INDEX :u64: 9;
 
-// MTLCompareFunction — the subset DepthMode maps onto.
+// MTLCompareFunction — the subset DepthMode and a depth texture's
+// comparison sampler map onto.
 MTL_COMPARE_FUNCTION_LESS   :u64: 1;
 MTL_COMPARE_FUNCTION_LEQUAL :u64: 3;
 MTL_COMPARE_FUNCTION_ALWAYS :u64: 7;
@@ -142,6 +144,7 @@ MTLSamplerDescriptor :: @ObjcClass("MTLSamplerDescriptor", extends = NSObject) e
     setMipFilter :: (self: *Self, f: u64);
     setSAddressMode :: (self: *Self, mode: u64);
     setTAddressMode :: (self: *Self, mode: u64);
+    setCompareFunction :: (self: *Self, fn: u64);
 }
 
 MTLFunction :: @ObjcClass("MTLFunction", extends = NSObject) extern {
@@ -259,12 +262,15 @@ MTLDevice :: @ObjcClass("MTLDevice") extern {
     newSamplerStateWithDescriptor :: (self: *Self, desc: *MTLSamplerDescriptor) -> *MTLSamplerState;
 }
 
-// Blending is pipeline state in Metal, so a shader keeps its functions and
-// builds a pipeline per BlendMode it is drawn with, indexed by the mode.
+// Blending and the colour format are pipeline state in Metal, so a shader
+// keeps its functions and builds a pipeline per pass colour format and
+// BlendMode it is drawn with, indexed by metalPassFormatIndex and the mode.
 MetalShaderSlot :: struct {
     vfn: *MTLFunction = null;
     ffn: *MTLFunction = null;
-    pipelines: [4]?*MTLRenderPipelineState = .[null, null, null, null];
+    pipelines: [3][4]?*MTLRenderPipelineState = .[
+        .[null, null, null, null], .[null, null, null, null], .[null, null, null, null],
+    ];
 }
 
 // Pixel sub-format storage for textures. Tracks the bytes-per-pixel for the
@@ -274,6 +280,23 @@ TextureSlot :: struct {
     bytesPerPixel: u32 = 0;
     // Levels past 0 are regenerated from level 0 after every upload.
     mipmapped: bool = false;
+    // A render target's texture, which takes no upload and is released
+    // with its target.
+    target: bool = false;
+    // A render target's depth texture, sampled through the comparison
+    // sampler.
+    depth: bool = false;
+}
+
+// A render target's textures are entries of `textures`. Its passes
+// depth-test against its depth texture, or against `hiddenDepth` when it
+// holds none.
+MetalRenderTarget :: struct {
+    w: i32;
+    h: i32;
+    color: ?TextureHandle;
+    depth: ?TextureHandle;
+    hiddenDepth: *MTLTexture = null;
 }
 
 MetalGPU :: struct {
@@ -293,11 +316,16 @@ MetalGPU :: struct {
     // RGBA8 so readback hands out RGBA rows with no swizzle.
     targetFormat: u64 = MTL_PIXEL_FORMAT_BGRA8_UNORM;
 
-    // Per-frame transients. Live only between beginFrame and endFrame.
+    // Per-frame transients. Live only between beginFrame and endFrame, or
+    // beginPass and endPass.
     drawable:   *CAMetalDrawable = null;
     cmdBuffer: *MTLCommandBuffer = null;
     encoder:    *MTLRenderCommandEncoder = null;
     presentsWithTransaction: bool = false;
+    // The open pass's colour format and size.
+    passFormat: u64 = MTL_PIXEL_FORMAT_INVALID;
+    passW: i32 = 0;
+    passH: i32 = 0;
 
     // Every render pass carries a depth attachment and every pipeline
     // declares MTL_PIXEL_FORMAT_DEPTH32_FLOAT: Metal rejects a draw whose
@@ -319,9 +347,10 @@ MetalGPU :: struct {
     cullMode: CullMode = .none;
 
     // Sticky per-slot addressing, bound with the slot's texture. A sampler
-    // state per TextureAddress, built on first use.
+    // state per TextureAddress, plain and comparing, built on first use.
     textureAddress: [GPU_TEXTURE_SLOTS]TextureAddress;
-    samplerStates: [2]*MTLSamplerState = .[null, null];
+    slotCompares: [GPU_TEXTURE_SLOTS]bool;
+    samplerStates: [4]?*MTLSamplerState = .[null, null, null, null];
 
     // Only the first `boneCount` matrices carry a live transform.
     bonePalette: [GPU_MAX_BONES]BoneMatrix = ---;
@@ -332,6 +361,7 @@ MetalGPU :: struct {
     buffers:  List(*MTLBuffer)              = .{};
     indices:  List(*MTLBuffer)              = .{};
     textures: List(TextureSlot)             = .{};
+    targets:  List(?MetalRenderTarget)      = .{};
 
     // Captured at init() so resource creation always grows the cache lists
     // through the long-lived allocator, even when the caller is currently
@@ -351,27 +381,34 @@ MetalGPU :: struct {
         self.indices.items[handle - 1]
     }
 
-    // The pipeline of shader `handle` blending by `mode`, built on first
-    // use.
+    lookupTarget :: (self: *MetalGPU, handle: RenderTargetHandle) -> ?MetalRenderTarget {
+        if handle == 0 { return null; }
+        if handle > self.targets.len { return null; }
+        self.targets.items[handle - 1]
+    }
+
+    // The pipeline of shader `handle` blending by `mode` into the open
+    // pass's colour format, built on first use.
     pipeline :: (self: *MetalGPU, handle: ShaderHandle, mode: BlendMode) -> ?*MTLRenderPipelineState {
         if handle == 0 { return null; }
         if handle > self.shaders.len { return null; }
         slot : *MetalShaderSlot = *self.shaders.items[handle - 1];
         if slot.vfn == null { return null; }
+        f := metalPassFormatIndex(self.passFormat);
         i : i64 = mode;
-        if slot.pipelines[i] == null {
-            slot.pipelines[i] = self.newPipeline(slot.vfn, slot.ffn, mode);
+        if slot.pipelines[f][i] == null {
+            slot.pipelines[f][i] = self.newPipeline(slot.vfn, slot.ffn, mode, self.passFormat);
         }
-        slot.pipelines[i]
+        slot.pipelines[f][i]
     }
 
-    newPipeline :: (self: *MetalGPU, vfn: *MTLFunction, ffn: *MTLFunction, mode: BlendMode) -> ?*MTLRenderPipelineState {
+    newPipeline :: (self: *MetalGPU, vfn: *MTLFunction, ffn: *MTLFunction, mode: BlendMode, format: u64) -> ?*MTLRenderPipelineState {
         desc := MTLRenderPipelineDescriptor.alloc().init();
         desc.setVertexFunction(vfn);
         desc.setFragmentFunction(ffn);
 
         att0 := desc.colorAttachments().objectAtIndexedSubscript(0);
-        att0.setPixelFormat(self.targetFormat);
+        att0.setPixelFormat(format);
         if mode != .opaque {
             src := if mode == .premultiplied then MTL_BLEND_FACTOR_ONE else MTL_BLEND_FACTOR_SRC_ALPHA;
             dst := if mode == .additive then MTL_BLEND_FACTOR_ONE else MTL_BLEND_FACTOR_ONE_MINUS_SRC_A;
@@ -428,10 +465,10 @@ MetalGPU :: struct {
         st
     }
 
-    samplerState :: (self: *MetalGPU, mode: TextureAddress) -> *MTLSamplerState {
+    samplerState :: (self: *MetalGPU, mode: TextureAddress, compare: bool) -> ?*MTLSamplerState {
         idx : i64 = if mode == .repeat then 1 else 0;
-        cached := self.samplerStates[idx];
-        if cached != null { return cached; }
+        if compare { idx += 2; }
+        if cached := self.samplerStates[idx] { return cached; }
         if self.device == null { return null; }
 
         address := if mode == .repeat then MTL_SAMPLER_ADDRESS_REPEAT else MTL_SAMPLER_ADDRESS_CLAMP_TO_EDGE;
@@ -441,17 +478,19 @@ MetalGPU :: struct {
         desc.setMipFilter(MTL_SAMPLER_MIP_FILTER_LINEAR);
         desc.setSAddressMode(address);
         desc.setTAddressMode(address);
+        if compare { desc.setCompareFunction(MTL_COMPARE_FUNCTION_LEQUAL); }
 
         st := self.device.newSamplerStateWithDescriptor(desc);
         desc.release();
+        if st == null { return null; }
         self.samplerStates[idx] = st;
         st
     }
 
     bindSampler :: (self: *MetalGPU, slot: u32) {
-        st := self.samplerState(self.textureAddress[slot]);
-        if st == null { return; }
-        self.encoder.setFragmentSamplerState_atIndex(st, slot);
+        if st := self.samplerState(self.textureAddress[slot], self.slotCompares[slot]) {
+            self.encoder.setFragmentSamplerState_atIndex(st, slot);
+        }
     }
 
     newTexture :: (self: *MetalGPU, w: i32, h: i32, format: TextureFormat, pixels: *void, mipmapped: bool) -> ?TextureHandle {
@@ -504,6 +543,61 @@ MetalGPU :: struct {
         blit.endEncoding();
         cmd.commit();
         cmd.waitUntilCompleted();
+    }
+
+    // Open the encoder of `pass`, colour format `format` and w × h, its
+    // depth attachment `depth` cleared to the far plane, with the sticky
+    // per-draw state applied.
+    openPass :: (self: *MetalGPU, pass: *MTLRenderPassDescriptor, depth: *MTLTexture, format: u64, w: i32, h: i32) -> bool {
+        d := pass.depthAttachment();
+        d.setTexture(depth);
+        d.setLoadAction(MTL_LOAD_ACTION_CLEAR);
+        d.setStoreAction(MTL_STORE_ACTION_STORE);
+        d.setClearDepth(1.0);
+
+        self.cmdBuffer = self.queue.commandBuffer();             // autoreleased
+        if self.cmdBuffer == null { return false; }
+
+        self.encoder = self.cmdBuffer.renderCommandEncoderWithDescriptor(pass);  // autoreleased
+        if self.encoder == null { self.cmdBuffer = null; return false; }
+
+        self.passFormat = format;
+        self.passW = w;
+        self.passH = h;
+        st := self.depthState(self.depthMode);
+        if st != null { self.encoder.setDepthStencilState(st); }
+        self.encoder.setFrontFacingWinding(MTL_WINDING_COUNTER_CLOCKWISE);
+        self.encoder.setCullMode(metalCullMode(self.cullMode));
+        self.currentShader = 0;
+        true
+    }
+
+    // A private texture of `format` a pass renders into, readable by
+    // shaders when `sampled`.
+    newTargetTexture :: (self: *MetalGPU, format: u64, w: i32, h: i32, sampled: bool) -> ?*MTLTexture {
+        desc := MTLTextureDescriptor.texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            format, w.(u64), h.(u64), 0);
+        if desc == null { return null; }
+        usage := MTL_TEXTURE_USAGE_RENDER_TARGET;
+        if sampled { usage = usage | MTL_TEXTURE_USAGE_SHADER_READ; }
+        desc.setUsage(usage);
+        desc.setStorageMode(MTL_STORAGE_MODE_PRIVATE);
+        tex := self.device.newTextureWithDescriptor(desc);
+        if tex == null { return null; }
+        tex
+    }
+
+    addTargetTexture :: (self: *MetalGPU, tex: *MTLTexture, depth: bool) -> TextureHandle {
+        slot : TextureSlot = .{ tex = tex, target = true, depth = depth };
+        self.textures.append(slot, self.parentAllocator);
+        self.textures.len.(u32)
+    }
+
+    releaseTargetTexture :: (self: *MetalGPU, handle: ?TextureHandle) {
+        if h := handle {
+            self.textures.items[h - 1].tex.release();
+            self.textures.items[h - 1] = .{};
+        }
     }
 
     ensureDepthTexture :: (self: *MetalGPU) -> *MTLTexture {
@@ -683,25 +777,42 @@ impl GPU for MetalGPU {
 
         depth := self.ensureDepthTexture();
         if depth == null { self.drawable = null; return false; }
-        d := pass.depthAttachment();
-        d.setTexture(depth);
-        d.setLoadAction(MTL_LOAD_ACTION_CLEAR);
-        d.setStoreAction(MTL_STORE_ACTION_STORE);
-        d.setClearDepth(1.0);
-
-        self.cmdBuffer = self.queue.commandBuffer();             // autoreleased
-        if self.cmdBuffer == null { self.drawable = null; return false; }
-
-        self.encoder = self.cmdBuffer.renderCommandEncoderWithDescriptor(pass);  // autoreleased
-        if self.encoder == null { self.cmdBuffer = null; self.drawable = null; return false; }
-
-        st := self.depthState(self.depthMode);
-        if st != null { self.encoder.setDepthStencilState(st); }
-        self.encoder.setFrontFacingWinding(MTL_WINDING_COUNTER_CLOCKWISE);
-        self.encoder.setCullMode(metalCullMode(self.cullMode));
-        self.currentShader = 0;
-
+        if !self.openPass(pass, depth, self.targetFormat, self.pixelW, self.pixelH) {
+            self.drawable = null;
+            return false;
+        }
         true
+    }
+
+    endPass :: (self: *MetalGPU) {
+        if self.encoder == null { return; }
+        if self.cmdBuffer == null { return; }
+        self.encoder.endEncoding();
+        // A queue runs its command buffers in commit order, so the frame
+        // committed after this one samples what the pass drew.
+        self.cmdBuffer.commit();
+        self.encoder = null;
+        self.cmdBuffer = null;
+    }
+
+    beginPass :: (self: *MetalGPU, rt: RenderTargetHandle, clear: ClearColor) -> bool {
+        if self.queue == null { return false; }
+        t := self.lookupTarget(rt);
+        if t == null { return false; }
+
+        pass := MTLRenderPassDescriptor.renderPassDescriptor();   // autoreleased
+        format := MTL_PIXEL_FORMAT_INVALID;
+        if color := t.color {
+            color0 := pass.colorAttachments().objectAtIndexedSubscript(0);
+            color0.setTexture(self.textures.items[color - 1].tex);
+            color0.setLoadAction(MTL_LOAD_ACTION_CLEAR);
+            color0.setStoreAction(MTL_STORE_ACTION_STORE);
+            color0.setClearColor(.{ red = clear.r, green = clear.g, blue = clear.b, alpha = clear.a });
+            format = MTL_PIXEL_FORMAT_RGBA8_UNORM;
+        }
+        depth := t.hiddenDepth;
+        if d := t.depth { depth = self.textures.items[d - 1].tex; }
+        self.openPass(pass, depth, format, t.w, t.h)
     }
 
     endFrame :: (self: *MetalGPU, targetTime: f64) {
@@ -766,8 +877,9 @@ impl GPU for MetalGPU {
 
         slot : MetalShaderSlot = .{ vfn = vfn, ffn = ffn };
         alpha : i64 = BlendMode.alpha;
-        slot.pipelines[alpha] = self.newPipeline(vfn, ffn, .alpha);
-        if slot.pipelines[alpha] == null {
+        frame := metalPassFormatIndex(self.targetFormat);
+        slot.pipelines[frame][alpha] = self.newPipeline(vfn, ffn, .alpha, self.targetFormat);
+        if slot.pipelines[frame][alpha] == null {
             vfn.release();
             ffn.release();
             return 0;
@@ -848,11 +960,55 @@ impl GPU for MetalGPU {
         self.newTexture(w, h, format, pixels, true)
     }
 
+    createRenderTarget :: (self: *MetalGPU, w: i32, h: i32, color: RenderTargetColor, depth: RenderTargetDepth) -> ?RenderTargetHandle {
+        if self.device == null { return null; }
+        if w <= 0 or h <= 0 { return null; }
+        if color == .none and depth == .none { return null; }
+
+        t : MetalRenderTarget = .{ w = w, h = h, color = null, depth = null };
+        if color == .rgba8 {
+            if tex := self.newTargetTexture(MTL_PIXEL_FORMAT_RGBA8_UNORM, w, h, true) {
+                t.color = self.addTargetTexture(tex, false);
+            } else {
+                return null;
+            }
+        }
+        if depth == .depth32f {
+            if tex := self.newTargetTexture(MTL_PIXEL_FORMAT_DEPTH32_FLOAT, w, h, true) {
+                t.depth = self.addTargetTexture(tex, true);
+            } else {
+                self.releaseTargetTexture(t.color);
+                return null;
+            }
+        } else {
+            if hidden := self.newTargetTexture(MTL_PIXEL_FORMAT_DEPTH32_FLOAT, w, h, false) {
+                t.hiddenDepth = hidden;
+            } else {
+                self.releaseTargetTexture(t.color);
+                return null;
+            }
+        }
+
+        self.targets.append(t, self.parentAllocator);
+        self.targets.len.(u32)
+    }
+
+    renderTargetColor :: (self: *MetalGPU, rt: RenderTargetHandle) -> ?TextureHandle {
+        if t := self.lookupTarget(rt) { return t.color; }
+        null
+    }
+
+    renderTargetDepth :: (self: *MetalGPU, rt: RenderTargetHandle) -> ?TextureHandle {
+        if t := self.lookupTarget(rt) { return t.depth; }
+        null
+    }
+
     updateTextureRegion :: (self: *MetalGPU, tex: TextureHandle, x: i32, y: i32, w: i32, h: i32, pixels: *void) {
         if tex == 0 { return; }
         if tex > self.textures.len { return; }
         slot := self.textures.items[tex - 1];
         if slot.tex == null { return; }
+        if slot.target { return; }
         if pixels == null { return; }
         if w <= 0 { return; }
         if h <= 0 { return; }
@@ -879,8 +1035,10 @@ impl GPU for MetalGPU {
         if sh > self.shaders.len { return; }
         slot : *MetalShaderSlot = *self.shaders.items[sh - 1];
         if slot.vfn == null { return; }
-        for p in slot.pipelines {
-            if state := p { state.release(); }
+        for row in slot.pipelines {
+            for p in row {
+                if state := p { state.release(); }
+            }
         }
         slot.vfn.release();
         slot.ffn.release();
@@ -913,15 +1071,26 @@ impl GPU for MetalGPU {
         if tex > self.textures.len { return; }
         obj := self.textures.items[tex - 1].tex;
         if obj == null { return; }
+        if self.textures.items[tex - 1].target { return; }
         obj.release();
         self.textures.items[tex - 1].tex = null;
         self.textures.items[tex - 1].bytesPerPixel = 0;
         self.textures.items[tex - 1].mipmapped = false;
     }
 
+    destroyRenderTarget :: (self: *MetalGPU, rt: RenderTargetHandle) {
+        t := self.lookupTarget(rt);
+        if t == null { return; }
+        self.releaseTargetTexture(t.color);
+        self.releaseTargetTexture(t.depth);
+        if t.hiddenDepth != null { t.hiddenDepth.release(); }
+        self.targets.items[rt - 1] = null;
+    }
+
     // ── Per-draw state ───────────────────────────────────────────────────
     // All operate on `self.encoder`, which is live only between beginFrame
-    // and endFrame. Calling these outside that window is a silent no-op.
+    // and endFrame, or beginPass and endPass. Calling these outside that
+    // window is a silent no-op.
 
     setShader :: (self: *MetalGPU, sh: ShaderHandle) {
         if self.encoder == null { return; }
@@ -954,6 +1123,7 @@ impl GPU for MetalGPU {
         mtex := self.textures.items[tex - 1].tex;
         if mtex == null { return; }
         self.encoder.setFragmentTexture_atIndex(mtex, slot);
+        self.slotCompares[slot] = self.textures.items[tex - 1].depth;
         self.bindSampler(slot);
     }
 
@@ -986,9 +1156,9 @@ impl GPU for MetalGPU {
 
     disableScissor :: (self: *MetalGPU) {
         if self.encoder == null { return; }
-        // Metal has no "disable scissor" — set the rect to cover the full
-        // drawable so subsequent draws aren't clipped.
-        self.encoder.setScissorRect(.{ x = 0, y = 0, width = self.pixelW.(u64), height = self.pixelH.(u64) });
+        // Metal has no "disable scissor" — set the rect to cover the whole
+        // pass so subsequent draws aren't clipped.
+        self.encoder.setScissorRect(.{ x = 0, y = 0, width = self.passW.(u64), height = self.passH.(u64) });
     }
 
     setDepthMode :: (self: *MetalGPU, mode: DepthMode) {
@@ -1074,6 +1244,15 @@ impl GPU for MetalGPU {
             MTL_PRIMITIVE_TYPE_TRIANGLE, indexCount.(u64), MTL_INDEX_TYPE_UINT32,
             self.boundIndex, byteOffset);
     }
+}
+
+// The colour formats a pass renders: the drawable's, RGBA8 (an offscreen
+// frame, a render target's colour texture), and none (a render target
+// holding only depth).
+metalPassFormatIndex :: (format: u64) -> i64 {
+    if format == MTL_PIXEL_FORMAT_BGRA8_UNORM { return 0; }
+    if format == MTL_PIXEL_FORMAT_RGBA8_UNORM { return 1; }
+    2
 }
 
 metalCullMode :: (mode: CullMode) -> u64 {
