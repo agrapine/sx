@@ -1025,7 +1025,9 @@ pub const Lowering = struct {
     /// structs included.
     body_local_fns: std.AutoHashMap(*const ast.FnDecl, void),
     /// The innermost body whose return is being inferred.
-    inferring_returns: ?*const lower_returns.Frame = null,
+    inferring_returns: ?*lower_returns.Frame = null,
+    /// Settled inferred returns, by declaration and the substitution in force.
+    inferred_returns: instances.Cache(lower_returns.Inferred),
     /// Declared functions whose return the routine settles once every
     /// declaration, global type and source site is registered.
     unsettled_returns: std.ArrayList(UnsettledReturn) = .empty,
@@ -1778,6 +1780,7 @@ pub const Lowering = struct {
             .type_function_mints = std.AutoHashMap(TypeId, instances.Key).init(module.alloc),
             .function_instances = instances.Cache(FuncId).init(module.alloc),
             .pack_instances = instances.Cache(FuncId).init(module.alloc),
+            .inferred_returns = instances.Cache(lower_returns.Inferred).init(module.alloc),
             .protocol_instances = instances.Cache(TypeId).init(module.alloc),
             .protocol_instance_names = instances.Cache([]const u8).init(module.alloc),
             .instance_names = std.StringHashMap(void).init(module.alloc),

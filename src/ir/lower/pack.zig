@@ -1313,7 +1313,7 @@ pub fn monomorphizePackFn(
     };
     var untyped: ?ast.Span = null;
     const ret_ty: TypeId = if (unbound_binder or fd.return_type == null) inferred: {
-        const answer = lower_returns.ofPackInstance(self, fd, pack_param_idx, pack_synth_names.items, arg_types, unbound_binder or fd.is_arrow) orelse break :inferred .unresolved;
+        const answer = lower_returns.ofPackInstance(self, fd, key, pack_param_idx, pack_synth_names.items, arg_types, unbound_binder or fd.is_arrow) orelse break :inferred .unresolved;
         break :inferred switch (answer) {
             .type => |ty| ty,
             .untyped => |span| value: {

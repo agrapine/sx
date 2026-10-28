@@ -8,8 +8,10 @@ const ast = @import("../../ast.zig");
 const Node = ast.Node;
 const types = @import("../types.zig");
 const inst_mod = @import("../inst.zig");
+const instances = @import("../instances.zig");
 const lower = @import("../lower.zig");
 const lower_comptime = @import("comptime.zig");
+const lower_generic = @import("generic.zig");
 
 const TypeId = types.TypeId;
 const Ref = inst_mod.Ref;
@@ -26,22 +28,28 @@ pub const Inferred = union(enum) {
 
 /// One inference in progress, linked to the one it runs inside. A call that
 /// reaches a body already on the chain (a self-call, mutual recursion) types as
-/// nothing while that body is being inferred.
+/// nothing while that body is being inferred, and every inference running
+/// inside that body leans on its unfinished answer.
 pub const Frame = struct {
     body: *const Node,
-    outer: ?*const Frame,
+    outer: ?*Frame,
+    leans: bool = false,
 };
 
 /// The return of `body` typed under `root`. `tail_value` holds where the
 /// signature demands a value — an arrow body, a bare `-> $R` binder — so with
 /// no `return` value the body's tail is the value. Null while `body` is
-/// already being inferred.
-pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope) ?Inferred {
+/// already being inferred. Under `key`, an answer that leans on no unfinished
+/// one is kept once the declared returns are being settled.
+pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope, key: ?instances.Key) ?Inferred {
     var at = self.inferring_returns;
     while (at) |frame| : (at = frame.outer) {
-        if (frame.body == body) return null;
+        if (frame.body == body) {
+            leanOn(self, frame);
+            return null;
+        }
     }
-    const frame = Frame{ .body = body, .outer = self.inferring_returns };
+    var frame = Frame{ .body = body, .outer = self.inferring_returns };
     self.inferring_returns = &frame;
     defer self.inferring_returns = frame.outer;
 
@@ -62,7 +70,34 @@ pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope)
             if (stmts.len > 0) walk.value(stmts[stmts.len - 1]);
         }
     }
-    return walk.answer();
+    const answer = walk.answer();
+    if (key) |k| if (!frame.leans and self.returns_settled and !self.expansion.awaiting()) {
+        self.inferred_returns.put(instances.ownKey(self.alloc, k), answer) catch @panic("out of memory");
+    };
+    return answer;
+}
+
+/// Mark every inference running inside `in_progress` as leaning on it.
+fn leanOn(self: *Lowering, in_progress: *const Frame) void {
+    var at = self.inferring_returns;
+    while (at) |frame| : (at = frame.outer) {
+        if (frame == in_progress) return;
+        frame.leans = true;
+    }
+}
+
+/// The identity `fd`'s answer is kept under: its declaration and the type
+/// bindings in force. None for a body-local function, whose root reaches its
+/// declaring scope, for a comptime value parameter, whose value the body may
+/// read, and under a runtime class, which `Self` resolves to.
+fn declarationKey(self: *Lowering, fd: *const ast.FnDecl, arguments: *std.ArrayList(instances.Argument)) ?instances.Key {
+    if (self.body_local_fns.contains(fd) or self.current_runtime_class != null) return null;
+    for (fd.params) |*p| {
+        if (p.is_comptime and !p.is_variadic and !lower_generic.isTypeParamDecl(p, fd.type_params)) return null;
+    }
+    const declaration = self.declIdOf(.{ .fn_decl = fd }) orelse return null;
+    if (self.type_bindings) |*bindings| instances.appendBindings(self.alloc, arguments, bindings);
+    return .{ .declaration = declaration, .arguments = arguments.items };
 }
 
 const Walk = struct {
@@ -134,6 +169,10 @@ fn declarationParent(self: *Lowering, fd: *const ast.FnDecl) ?*Scope {
 /// synthesized protocol default's receiver at the conformer registered for it.
 pub fn ofDeclaration(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     if (fd.body.data == .intrinsic_expr) return .{ .type = .void };
+    var arguments = std.ArrayList(instances.Argument).empty;
+    defer arguments.deinit(self.alloc);
+    const key = declarationKey(self, fd, &arguments);
+    if (key) |k| if (self.inferred_returns.get(k)) |answer| return answer;
     const saved_context = self.lexicalContext();
     defer self.restoreLexicalContext(saved_context);
     self.setFunctionContext(fd);
@@ -158,7 +197,7 @@ pub fn ofDeclaration(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
         self.pack_param_count = saved_ppc;
         self.pack_arg_types = saved_pat;
     }
-    return infer(self, fd.body, fd.is_arrow, &root);
+    return infer(self, fd.body, fd.is_arrow, &root, key);
 }
 
 /// `fd`'s inferred return as a type: `.unresolved` while it is being
@@ -187,10 +226,11 @@ pub fn returnOfSlot(self: *Lowering, fd: *const ast.FnDecl, ret: TypeId) TypeId 
     return returnOfCallee(self, fd);
 }
 
-/// A pack instance's inferred return: the fixed-prefix parameters at their
-/// declared types and each pack element under its synthesized name, with the
-/// pack maps the caller installed.
-pub fn ofPackInstance(self: *Lowering, fd: *const ast.FnDecl, pack_index: usize, element_names: []const []const u8, element_types: []const TypeId, tail_value: bool) ?Inferred {
+/// A pack instance's inferred return, kept under the instance's `key`: the
+/// fixed-prefix parameters at their declared types and each pack element under
+/// its synthesized name, with the pack maps the caller installed.
+pub fn ofPackInstance(self: *Lowering, fd: *const ast.FnDecl, key: instances.Key, pack_index: usize, element_names: []const []const u8, element_types: []const TypeId, tail_value: bool) ?Inferred {
+    if (self.inferred_returns.get(key)) |answer| return answer;
     var root = Scope.init(self.alloc, null, &self.next_binding_id);
     defer root.deinit();
     for (fd.params, 0..) |p, i| {
@@ -202,7 +242,7 @@ pub fn ofPackInstance(self: *Lowering, fd: *const ast.FnDecl, pack_index: usize,
     for (element_names, element_types, 0..) |name, ty, i| {
         root.put(name, .{ .ref = Ref.fromIndex(@intCast(i)), .ty = ty, .is_alloca = false });
     }
-    return infer(self, fd.body, tail_value, &root);
+    return infer(self, fd.body, tail_value, &root, key);
 }
 
 /// A lambda's inferred return: its parameters and the fields of its env
@@ -222,7 +262,7 @@ pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId,
         }
     }
     for (lam.params, params) |p, ty| root.put(p.name, .{ .ref = Ref.fromIndex(0), .ty = ty, .is_alloca = false });
-    return infer(self, lam.body, lam.body.data != .block, &root);
+    return infer(self, lam.body, lam.body.data != .block, &root, null);
 }
 
 /// Refuse the value `fd`'s return could not be typed from, once its body has
