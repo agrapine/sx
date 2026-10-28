@@ -1311,11 +1311,15 @@ pub fn monomorphizePackFn(
         const bindings = self.type_bindings orelse break :blk true;
         break :blk !bindings.contains(rt.data.type_expr.name);
     };
+    var untyped: ?ast.Span = null;
     const ret_ty: TypeId = if (unbound_binder or fd.return_type == null) inferred: {
         const answer = lower_returns.ofPackInstance(self, fd, pack_param_idx, pack_synth_names.items, arg_types, unbound_binder or fd.is_arrow) orelse break :inferred .unresolved;
         break :inferred switch (answer) {
             .type => |ty| ty,
-            .untyped => .unresolved,
+            .untyped => |span| value: {
+                untyped = span;
+                break :value .unresolved;
+            },
         };
     } else self.resolveReturnType(fd);
     self.target_type = ret_ty;
@@ -1445,6 +1449,7 @@ pub fn monomorphizePackFn(
     // Delegate to the shared body owner (mirrors the decl + generic paths) so
     // this pack-fn instance can't drift from them.
     self.lowerFunctionBody(fd.body, ret_ty);
+    if (untyped) |span| if (!self.expansion.awaiting()) lower_returns.refuseUntypedValue(self, span, fd.name);
     self.builder.finalize();
     self.discardSpeculativeInstance(&self.pack_instances, key, fid);
     return fid;

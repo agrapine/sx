@@ -229,11 +229,19 @@ pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId,
 /// lowered and nothing else stops the build.
 pub fn refuseUntyped(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
     if (fd.return_type != null) return;
-    const d = self.diagnostics orelse return;
-    if (d.hasErrors()) return;
     const answer = ofDeclaration(self, fd) orelse return;
     switch (answer) {
         .type => {},
-        .untyped => |span| d.addFmt(.err, span, "cannot infer the return type of '{s}' from this value; annotate the return type", .{name}),
+        .untyped => |span| refuseUntypedValue(self, span, name),
     }
+}
+
+/// Refuse `span`, the value a return could not be typed from, once its body
+/// has lowered and nothing else stops the build. A null `name` is a lambda's.
+pub fn refuseUntypedValue(self: *Lowering, span: ast.Span, name: ?[]const u8) void {
+    const d = self.diagnostics orelse return;
+    if (d.hasErrors()) return;
+    if (name) |n| {
+        d.addFmt(.err, span, "cannot infer the return type of '{s}' from this value; annotate the return type", .{n});
+    } else d.addFmt(.err, span, "cannot infer the return type of this lambda from this value; annotate the return type", .{});
 }

@@ -219,6 +219,8 @@ const LambdaSignature = struct {
     params: []const Function.Param,
     ret: TypeId,
     wants_ctx: bool,
+    /// The value an inferred return could not be typed from.
+    untyped: ?ast.Span = null,
 
     fn userParams(self: LambdaSignature, alloc: std.mem.Allocator) []const TypeId {
         const base: usize = if (self.wants_ctx) 2 else 1;
@@ -302,6 +304,7 @@ fn lambdaSignature(self: *Lowering, lam: *const ast.Lambda, env_ty: TypeId, sig_
         }) catch unreachable;
     }
 
+    var untyped: ?ast.Span = null;
     const ret_ty = blk: {
         if (lam.return_type) |rt| {
             const errors_before = if (self.diagnostics) |d| d.errorCount() else 0;
@@ -340,11 +343,14 @@ fn lambdaSignature(self: *Lowering, lam: *const ast.Lambda, env_ty: TypeId, sig_
         const answer = lower_returns.ofLambda(self, lam, param_types.items, env_ty) orelse break :blk .unresolved;
         const inferred: TypeId = switch (answer) {
             .type => |ty| ty,
-            .untyped => .unresolved,
+            .untyped => |span| value: {
+                untyped = span;
+                break :value .unresolved;
+            },
         };
         break :blk inferred;
     };
-    return .{ .params = params.items, .ret = ret_ty, .wants_ctx = lambda_wants_ctx };
+    return .{ .params = params.items, .ret = ret_ty, .wants_ctx = lambda_wants_ctx, .untyped = untyped };
 }
 
 fn lambdaOwner(self: *Lowering) ?FuncId {
@@ -482,6 +488,7 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
     // itself when the literal sits in a call argument — does not leak in as the
     // body's destination.
     self.lowerFunctionBody(lam.body, ret_ty);
+    if (signature.untyped) |span| if (!self.expansion.awaiting()) lower_returns.refuseUntypedValue(self, span, null);
     self.in_lambda_body = saved_in_lambda;
     self.ensureTerminator(ret_ty);
     self.builder.finalize();
