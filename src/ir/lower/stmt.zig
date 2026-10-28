@@ -399,8 +399,9 @@ pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId) 
         // Only the body produced no value AND no error was reported while
         // lowering it — a genuine "missing trailing value", not the fallout of
         // an already-diagnosed failed return. (If a real error fired, surfacing
-        // the redundant missing-value note would just be noise.)
-        if (diags.errorCount() == errs_before) {
+        // the redundant missing-value note would just be noise.) An inferred
+        // return that no value types is the return routine's to refuse.
+        if (diags.errorCount() == errs_before and !(ret_ty == .unresolved and self.pending_callable_return == null)) {
             if (self.pending_callable_return) |binder| {
                 diags.addFmt(.err, bodyTailSpan(body), "'${s}' is the callable this body hands back, and this body hands back none", .{binder.data.type_expr.name});
             } else {
