@@ -243,7 +243,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
         // Delegate to the shared body owner so the generic-instantiation path
         // can't drift from the decl path: it decides the demand from `ret_ty`
         // and owns every implicit exit.
-        self.lowerFunctionBody(fd.body, ret_ty);
+        self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
         if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name);
         self.builder.finalize();
     }

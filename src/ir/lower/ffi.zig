@@ -1361,7 +1361,7 @@ pub fn synthesizeJniMainStub(self: *Lowering, fcd: *const ast.RuntimeClassDecl, 
         self.named_return_names = saved_nrn_jni;
         self.named_return_defaults = saved_nrd_jni;
     }
-    self.lowerFunctionBody(md.body.?, ret_ty);
+    self.lowerFunctionBody(md.body.?, ret_ty, false);
 
     self.builder.finalize();
 }

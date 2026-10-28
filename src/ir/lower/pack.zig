@@ -1448,7 +1448,7 @@ pub fn monomorphizePackFn(
 
     // Delegate to the shared body owner (mirrors the decl + generic paths) so
     // this pack-fn instance can't drift from them.
-    self.lowerFunctionBody(fd.body, ret_ty);
+    self.lowerFunctionBody(fd.body, ret_ty, untyped != null);
     if (untyped) |span| if (!self.expansion.awaiting()) lower_returns.refuseUntypedValue(self, span, fd.name);
     self.builder.finalize();
     self.discardSpeculativeInstance(&self.pack_instances, key, fid);

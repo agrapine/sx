@@ -2461,7 +2461,7 @@ fn lowerComptimeCallArgsMode(
     defer self.scope = saved_body_scope;
     self.bindNamedReturnSlots(fd, ret_ty, &named_return_scope);
 
-    self.lowerFunctionBody(fd.body, ret_ty);
+    self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
     if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name);
 
     // The call's value is formed at the destination and nowhere else.

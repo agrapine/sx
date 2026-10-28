@@ -487,7 +487,7 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
     // against `-> E`, and the enclosing expression's target — the closure type
     // itself when the literal sits in a call argument — does not leak in as the
     // body's destination.
-    self.lowerFunctionBody(lam.body, ret_ty);
+    self.lowerFunctionBody(lam.body, ret_ty, signature.untyped != null);
     if (signature.untyped) |span| if (!self.expansion.awaiting()) lower_returns.refuseUntypedValue(self, span, null);
     self.in_lambda_body = saved_in_lambda;
     self.ensureTerminator(ret_ty);

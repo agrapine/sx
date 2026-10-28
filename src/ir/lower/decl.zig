@@ -4307,7 +4307,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     }
     self.pending_callable_return = callableReturnBinder(fd, ret_ty);
     self.fixed_callable_ret = null;
-    self.lowerFunctionBody(fd.body, ret_ty);
+    self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
     if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, name);
 
     self.builder.finalize();
@@ -4484,7 +4484,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     }
     self.pending_callable_return = callableReturnBinder(fd, ret_ty);
     self.fixed_callable_ret = null;
-    self.lowerFunctionBody(fd.body, ret_ty);
+    self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
     if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, name);
 
     self.builder.finalize();
