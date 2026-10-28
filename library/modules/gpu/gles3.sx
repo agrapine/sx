@@ -18,8 +18,11 @@
 //   - Texture slot `k` is texture unit `k`. Slot 0 samples through
 //     `uniform sampler2D uTex`, slot `k > 0` through `uTex<k>`;
 //     createShader points each at its unit. Each unit holds the sampler
-//     object of its slot's TextureAddress, so a texture's own filter and
-//     wrap parameters never apply.
+//     object of its slot's TextureAddress, comparing for a render
+//     target's depth texture, so a texture's own filter, wrap and compare
+//     parameters never apply.
+//   - A render target is a framebuffer object over its textures. A pass
+//     binds it, beginFrame binds the frame's framebuffer again.
 //   - Fragment-constant slot `k` is the uniform buffer at binding point
 //     `k`, which the fragment shader declares as
 //     `layout(std140) uniform uFrag<k> { ... };`.
@@ -58,6 +61,24 @@ Gles3TextureSlot :: struct {
     bytesPerPixel: u32 = 0;
     // Levels past 0 are regenerated from level 0 after every upload.
     mipmapped: bool = false;
+    // A render target's texture, which takes no upload and is released
+    // with its target.
+    target: bool = false;
+    // A render target's depth texture, sampled through a comparing
+    // sampler.
+    depth: bool = false;
+}
+
+// A render target's textures are entries of `textures`. Its passes
+// depth-test against its depth texture, or against the renderbuffer
+// `hiddenDepth` when it holds none.
+Gles3RenderTarget :: struct {
+    w: i32;
+    h: i32;
+    fbo: u32;
+    color: ?TextureHandle;
+    depth: ?TextureHandle;
+    hiddenDepth: u32 = 0;
 }
 
 Gles3ShaderSlot :: struct {
@@ -106,21 +127,26 @@ Gles3Gpu :: struct {
     blendMode: BlendMode = .alpha;
     cullMode: CullMode = .none;
     glLoaded: bool = false;
+    // The open pass's height, which setScissor flips against.
+    passH: i32 = 0;
 
     // Only the first `boneCount` matrices carry a live transform.
     bonePalette: [GPU_MAX_BONES]BoneMatrix = ---;
     boneCount: i32 = 0;
 
-    // Sampler objects indexed clamp, repeat; each texture unit holds the
-    // one its slot's sticky mode names.
-    samplers: [2]u32;
+    // Sampler objects indexed clamp, repeat, then the same comparing;
+    // each texture unit holds the one its slot's sticky mode and texture
+    // name.
+    samplers: [4]u32;
     textureAddress: [GPU_TEXTURE_SLOTS]TextureAddress;
+    slotCompares: [GPU_TEXTURE_SLOTS]bool;
 
     // The uniform buffer behind each fragment-constant slot.
     fragmentUbos: [GPU_FRAGMENT_CONSTANT_SLOTS]u32;
 
     // Offscreen mode (initOffscreen): the framebuffer object every frame
-    // renders into, with its color and depth renderbuffers.
+    // renders into, with its color and depth renderbuffers. 0, the
+    // context's default framebuffer, otherwise.
     offscreenFbo: u32 = 0;
     offscreenColor: u32 = 0;
     offscreenDepth: u32 = 0;
@@ -129,6 +155,7 @@ Gles3Gpu :: struct {
     buffers:  List(u32)              = .{};
     indices:  List(u32)              = .{};
     textures: List(Gles3TextureSlot) = .{};
+    targets:  List(?Gles3RenderTarget) = .{};
 
     // Captured at init() time so resource creation always grows the cache
     // lists through the long-lived allocator, even when a caller (e.g.
@@ -221,6 +248,35 @@ Gles3Gpu :: struct {
         self.textures.append(slot, self.parentAllocator);
         self.textures.len.(u32)
     }
+
+    lookupTarget :: (self: *Gles3Gpu, handle: RenderTargetHandle) -> ?Gles3RenderTarget {
+        if handle == 0 { return null; }
+        if handle > self.targets.len { return null; }
+        self.targets.items[handle - 1]
+    }
+
+    // A texture of `internalFmt` attached to the bound framebuffer at
+    // `attachment`.
+    addTargetTexture :: (self: *Gles3Gpu, w: i32, h: i32, internalFmt: u32, extFmt: u32, pixelType: u32, attachment: u32) -> TextureHandle {
+        t : u32 = 0;
+        glGenTextures(1, *t);
+        glActiveTexture(GL_TEXTURE0 + GLES3_UPLOAD_UNIT);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexImage2D(GL_TEXTURE_2D, 0, internalFmt.(i32), w, h, 0, extFmt, pixelType, null);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, attachment, GL_TEXTURE_2D, t, 0);
+
+        slot : Gles3TextureSlot = .{ tex = t, target = true, depth = attachment == GL_DEPTH_ATTACHMENT };
+        self.textures.append(slot, self.parentAllocator);
+        self.textures.len.(u32)
+    }
+
+    releaseTargetTexture :: (self: *Gles3Gpu, handle: ?TextureHandle) {
+        if h := handle {
+            glDeleteTextures(1, *self.textures.items[h - 1].tex);
+            self.textures.items[h - 1] = .{};
+        }
+    }
 }
 
 // ── GPU impl ───────────────────────────────────────────────────────────
@@ -253,12 +309,14 @@ impl GPU for Gles3Gpu {
         glGenVertexArrays(1, *self.skinVao);
         glGenVertexArrays(1, *self.instanceVao);
 
-        glGenSamplers(2, *self.samplers[0]);
-        gles3ConfigureSampler(self.samplers[0], GL_CLAMP_TO_EDGE);
-        gles3ConfigureSampler(self.samplers[1], GL_REPEAT);
+        glGenSamplers(4, *self.samplers[0]);
+        gles3ConfigureSampler(self.samplers[0], GL_CLAMP_TO_EDGE, false);
+        gles3ConfigureSampler(self.samplers[1], GL_REPEAT, false);
+        gles3ConfigureSampler(self.samplers[2], GL_CLAMP_TO_EDGE, true);
+        gles3ConfigureSampler(self.samplers[3], GL_REPEAT, true);
         unit : u32 = 0;
         while unit < GPU_TEXTURE_SLOTS {
-            glBindSampler(unit, gles3Sampler(self, self.textureAddress[unit]));
+            glBindSampler(unit, gles3Sampler(self, unit));
             unit += 1;
         }
 
@@ -280,22 +338,27 @@ impl GPU for Gles3Gpu {
         self.pixelH = pixelH;
     }
 
-    // The render-target setup (eglMakeCurrent + glViewport) lives in
-    // AndroidPlatform.runFrameLoop; beginFrame here just clears the
-    // active framebuffer. Returns true so callers don't bail out.
+    // eglMakeCurrent lives in AndroidPlatform.runFrameLoop; beginFrame
+    // binds the frame's framebuffer and clears it. Returns true so callers
+    // don't bail out.
     beginFrame :: (self: *Gles3Gpu, clear: ClearColor) -> bool {
-        glViewport(0, 0, self.pixelW, self.pixelH);
-        glClearColor(clear.r, clear.g, clear.b, clear.a);
-        // glClear honours the depth write mask, so the mask must be open
-        // for the clear even when the mode leaves it closed for draws.
-        glDepthMask(GL_TRUE);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        gles3ApplyDepthMode(self);
+        glBindFramebuffer(GL_FRAMEBUFFER, self.offscreenFbo);
+        gles3Clear(self, self.pixelW, self.pixelH, clear);
         true
     }
 
     // eglSwapBuffers happens in AndroidPlatform.endFrame; nothing for us.
     endFrame :: (self: *Gles3Gpu, targetTime: f64) { }
+
+    beginPass :: (self: *Gles3Gpu, rt: RenderTargetHandle, clear: ClearColor) -> bool {
+        t := self.lookupTarget(rt);
+        if t == null { return false; }
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        gles3Clear(self, t.w, t.h, clear);
+        true
+    }
+
+    endPass :: (self: *Gles3Gpu) { }
 
     // ── Resources ────────────────────────────────────────────────────────
 
@@ -393,11 +456,52 @@ impl GPU for Gles3Gpu {
         self.newTexture(w, h, format, pixels, true)
     }
 
+    createRenderTarget :: (self: *Gles3Gpu, w: i32, h: i32, color: RenderTargetColor, depth: RenderTargetDepth) -> ?RenderTargetHandle {
+        if w <= 0 or h <= 0 { return null; }
+        if color == .none and depth == .none { return null; }
+
+        t : Gles3RenderTarget = .{ w = w, h = h, fbo = 0, color = null, depth = null };
+        glGenFramebuffers(1, *t.fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        if color == .rgba8 {
+            t.color = self.addTargetTexture(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_COLOR_ATTACHMENT0);
+        }
+        if depth == .depth32f {
+            t.depth = self.addTargetTexture(w, h, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, GL_DEPTH_ATTACHMENT);
+        } else {
+            glGenRenderbuffers(1, *t.hiddenDepth);
+            glBindRenderbuffer(GL_RENDERBUFFER, t.hiddenDepth);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, t.hiddenDepth);
+        }
+        complete := glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        glBindFramebuffer(GL_FRAMEBUFFER, self.offscreenFbo);
+
+        self.targets.append(t, self.parentAllocator);
+        handle : RenderTargetHandle = self.targets.len.(u32);
+        if !complete {
+            self.destroyRenderTarget(handle);
+            return null;
+        }
+        handle
+    }
+
+    renderTargetColor :: (self: *Gles3Gpu, rt: RenderTargetHandle) -> ?TextureHandle {
+        if t := self.lookupTarget(rt) { return t.color; }
+        null
+    }
+
+    renderTargetDepth :: (self: *Gles3Gpu, rt: RenderTargetHandle) -> ?TextureHandle {
+        if t := self.lookupTarget(rt) { return t.depth; }
+        null
+    }
+
     updateTextureRegion :: (self: *Gles3Gpu, handle: TextureHandle, x: i32, y: i32, w: i32, h: i32, pixels: *void) {
         if handle == 0 { return; }
         if handle > self.textures.len { return; }
         slot := self.textures.items[handle - 1];
         if slot.tex == 0 { return; }
+        if slot.target { return; }
         if pixels == null { return; }
         if w <= 0 { return; }
         if h <= 0 { return; }
@@ -435,8 +539,19 @@ impl GPU for Gles3Gpu {
         if tex > self.textures.len { return; }
         t := self.textures.items[tex - 1].tex;
         if t == 0 { return; }
+        if self.textures.items[tex - 1].target { return; }
         glDeleteTextures(1, *t);
         self.textures.items[tex - 1].tex = 0;
+    }
+
+    destroyRenderTarget :: (self: *Gles3Gpu, rt: RenderTargetHandle) {
+        t := self.lookupTarget(rt);
+        if t == null { return; }
+        self.releaseTargetTexture(t.color);
+        self.releaseTargetTexture(t.depth);
+        glDeleteRenderbuffers(1, *t.hiddenDepth);
+        glDeleteFramebuffers(1, *t.fbo);
+        self.targets.items[rt - 1] = null;
     }
 
     // ── Per-draw state ───────────────────────────────────────────────────
@@ -488,12 +603,14 @@ impl GPU for Gles3Gpu {
         if t == 0 { return; }
         glActiveTexture(GL_TEXTURE0 + slot);
         glBindTexture(GL_TEXTURE_2D, t);
+        self.slotCompares[slot] = self.textures.items[handle - 1].depth;
+        glBindSampler(slot, gles3Sampler(self, slot));
     }
 
     setTextureAddress :: (self: *Gles3Gpu, slot: u32, mode: TextureAddress) {
         if slot >= GPU_TEXTURE_SLOTS { return; }
         self.textureAddress[slot] = mode;
-        glBindSampler(slot, gles3Sampler(self, mode));
+        glBindSampler(slot, gles3Sampler(self, slot));
     }
 
     // Slot 1 + 64 bytes is the 4x4 projection matrix into `uniform mat4
@@ -525,7 +642,7 @@ impl GPU for Gles3Gpu {
 
     setScissor :: (self: *Gles3Gpu, x: i32, y: i32, w: i32, h: i32) {
         glEnable(GL_SCISSOR_TEST);
-        glScissor(x, self.pixelH - (y + h), w, h);
+        glScissor(x, self.passH - (y + h), w, h);
     }
 
     disableScissor :: (self: *Gles3Gpu) {
@@ -646,6 +763,18 @@ impl GPU for Gles3Gpu {
     }
 }
 
+// Clear the bound framebuffer, w × h, to `clear` and the far plane.
+gles3Clear :: (self: *Gles3Gpu, w: i32, h: i32, clear: ClearColor) {
+    self.passH = h;
+    glViewport(0, 0, w, h);
+    glClearColor(clear.r, clear.g, clear.b, clear.a);
+    // glClear honours the depth write mask, so the mask must be open
+    // for the clear even when the mode leaves it closed for draws.
+    glDepthMask(GL_TRUE);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    gles3ApplyDepthMode(self);
+}
+
 gles3ApplyDepthMode :: (self: *Gles3Gpu) {
     if self.depthMode == .disabled {
         glDisable(GL_DEPTH_TEST);
@@ -685,15 +814,22 @@ gles3ApplyCullMode :: (self: *Gles3Gpu) {
     glCullFace(if self.cullMode == .front then GL_FRONT else GL_BACK);
 }
 
-gles3ConfigureSampler :: (sampler: u32, wrap: u32) {
+gles3ConfigureSampler :: (sampler: u32, wrap: u32, compare: bool) {
     glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glSamplerParameteri(sampler, GL_TEXTURE_WRAP_S, wrap.(i32));
     glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T, wrap.(i32));
+    if compare {
+        glSamplerParameteri(sampler, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        glSamplerParameteri(sampler, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+    }
 }
 
-gles3Sampler :: (self: *Gles3Gpu, mode: TextureAddress) -> u32 {
-    if mode == .repeat then self.samplers[1] else self.samplers[0]
+// The sampler object `slot` samples through.
+gles3Sampler :: (self: *Gles3Gpu, slot: u32) -> u32 {
+    i : i64 = if self.textureAddress[slot] == .repeat then 1 else 0;
+    if self.slotCompares[slot] { i += 2; }
+    self.samplers[i]
 }
 
 gles3BonesLoc :: (self: *Gles3Gpu) -> i32 {
