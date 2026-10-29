@@ -532,7 +532,7 @@ pub const Scope = struct {
 
         fn of(c: Crossing, b: Binding) Boundary {
             if (c.first != .none) return c.first;
-            if (!c.evaluation or (b.ref == Ref.none and b.constant_of != null)) return .none;
+            if (!c.evaluation or b.constant_of != null) return .none;
             return .comptime_eval;
         }
     };
@@ -3265,6 +3265,19 @@ pub const Lowering = struct {
     pub fn crossedConstant(self: *Lowering, name: []const u8, span: ?ast.Span, binding: Binding, owner: FuncId) Ref {
         return self.constantAgain(owner, binding.ref, binding.ty) orelse
             self.crossedBinding(name, span, .{ .binding = binding, .crossed = .comptime_eval, .owner = owner }, binding.ty);
+    }
+
+    /// A local constant a return inference binds, read by a compile-time
+    /// evaluation: `of`, what it is declared from, lowered under `declared_in`,
+    /// the scope it was declared in, across the evaluation's boundary.
+    pub fn inferredConstant(self: *Lowering, of: *const ast.Node, declared_in: ?*Scope) Ref {
+        var evaluation = Scope.init(self.alloc, declared_in, &self.next_binding_id);
+        defer evaluation.deinit();
+        evaluation.boundary = .comptime_eval;
+        const saved = self.scope;
+        defer self.scope = saved;
+        self.scope = &evaluation;
+        return self.lowerExpr(of);
     }
 
     /// `ref` of `owner` emitted again at `ty` in the current function, when its

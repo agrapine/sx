@@ -4126,6 +4126,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 if (sb.constantOwner()) |owner| break :blk self.crossedConstant(id.name, node.span, sb.binding.?, owner);
                 if (sb.crossed != .none) break :blk self.crossedBinding(id.name, node.span, sb, sb.binding.?.ty);
                 if (sb.binding) |binding| {
+                    if (binding.constant_of) |of| break :blk self.inferredConstant(of, binding.constant_scope);
                     // `inline for x in xs` element capture — lower the
                     // synthesized `xs[<i>]` it aliases.
                     if (binding.alias_node) |elem| break :blk self.lowerExpr(elem);
@@ -4958,6 +4959,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 if (sb.crossed != .lambda) if (sb.binding) |binding| {
                     if (sb.constantOwner()) |owner| break :blk self.crossedConstant(te.name, node.span, binding, owner);
                     if (sb.crossed != .none) break :blk self.crossedBinding(te.name, node.span, sb, binding.ty);
+                    if (binding.constant_of) |of| break :blk self.inferredConstant(of, binding.constant_scope);
                     if (binding.is_alloca) {
                         break :blk self.builder.load(binding.ref, binding.ty);
                     }
