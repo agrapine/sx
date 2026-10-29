@@ -2306,15 +2306,14 @@ pub const GenericStructMethod = struct {
 
 /// The RETURN type of a selected generic-instance method, resolved under the
 /// instance's stored bindings in the method's defining module — the plan-side
-/// twin of `ensureGenericInstanceMethodLowered`, so call-result typing works
-/// BEFORE the method has ever monomorphized (with no plan arm the
-/// first use of `inst.method()` in a chain typed `.unresolved` and the chain
-/// lowered to a silent zero).
+/// twin of `ensureGenericInstanceMethodLowered`, so a call types before the
+/// method has monomorphized. An unannotated method returns the routine's
+/// answer for its body under those bindings.
 pub fn genericInstanceMethodReturnType(self: *Lowering, gm: GenericStructMethod) TypeId {
-    const rt_node = gm.fd.return_type orelse return .void;
     const saved = self.type_bindings;
     self.type_bindings = gm.bindings;
     defer self.type_bindings = saved;
+    const rt_node = gm.fd.return_type orelse return lower_returns.typeOfDeclaration(self, gm.fd);
     const saved_src = self.lexicalContext();
     defer self.restoreLexicalContext(saved_src);
     self.setFunctionContext(gm.fd);
