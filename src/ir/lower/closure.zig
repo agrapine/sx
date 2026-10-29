@@ -592,6 +592,9 @@ pub fn specializeFormationLambda(self: *Lowering, u: UniqueLambda, arg_types: []
 
     var guard = Lowering.NestedBodyGuard.enterCached(self);
     defer guard.restore();
+    // A specialization is reached only by lowering it, so the literals its body
+    // forms belong to its own function whether typed or lowered.
+    self.forming_instance = null;
     const saved_scope = self.scope;
     const saved_source = self.lexicalContext();
     const saved_bindings = self.type_bindings;
