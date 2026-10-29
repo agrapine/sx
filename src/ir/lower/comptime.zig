@@ -2019,13 +2019,17 @@ fn noCompileTimeValue(self: *Lowering, at: *const Node, name: []const u8) error{
     return error.NoValue;
 }
 
-/// `node` read at `ty` in the caller's frame. A literal tree stands for itself;
-/// a payload variant folds each payload leaf; any other value of an enum with
-/// payloads has no literal, so it is refused; anything else folds on the VM.
-/// A `leaf` of a payload variant may have no value at compile time: the
-/// parameter's bound value still reads it at run time.
+/// `node` read at `ty` in the caller's frame. A literal tree stands for itself,
+/// a struct literal as the value it builds; a payload variant folds each payload
+/// leaf; any other value of an enum with payloads has no literal, so it is
+/// refused; anything else folds on the VM. A `leaf` of a payload variant may
+/// have no value at compile time: the parameter's bound value still reads it at
+/// run time.
 fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []const u8, leaf: bool) ArgumentValue {
-    if (isLiteralTree(node)) return .{ .literal = node };
+    if (isLiteralTree(node)) {
+        if (node.data == .struct_literal) if (builtStruct(self, node, ty)) |built| return .{ .literal = built };
+        return .{ .literal = node };
+    }
     const info: ?types.TypeInfo = if (ty.isBuiltin()) null else self.module.types.get(ty);
     if (info != null and info.? == .@"enum") {
         if (payloadVariant(self, node, info.?.@"enum")) |variant| return payloadValue(self, node, variant, param_name);
@@ -2065,6 +2069,23 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
     if (self.diagnostics) |d|
         d.addFmt(.err, node.span, "comptime parameter '{s}' cannot bind a '{s}' computed at compile time; write it as a literal", .{ param_name, self.formatTypeName(ty) });
     return .refused;
+}
+
+/// The struct literal tree `node` spelled as the value it builds at the struct
+/// type `ty`: its fields in declared order, each default filled in. Null when
+/// it does not fold, or no literal spells what it builds.
+fn builtStruct(self: *Lowering, node: *const Node, ty: TypeId) ?*const Node {
+    if (ty.isBuiltin() or self.module.types.get(ty) != .@"struct") return null;
+    const saved_diagnostics = self.diagnostics;
+    self.diagnostics = null;
+    const muted = self.muted_errors;
+    const func_id = self.createComptimeFunction("__ct", .expansion, node, ty);
+    self.diagnostics = saved_diagnostics;
+    if (self.muted_errors != muted) return null;
+    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
+    defer evaluation.destroy();
+    if (evaluation.state == .parked) return null;
+    return valueLiteral(self, evaluation.completed() orelse return null, ty, node);
 }
 
 /// The payload variant `node` constructs with one written argument.
