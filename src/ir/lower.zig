@@ -114,9 +114,9 @@ fn putAbsentLocalTypes(view: *LocalTypes, from: *const LocalTypes) void {
 pub const LocalType = struct {
     source: []const u8,
     decl: *const anyopaque,
-    /// Brought into view by return inference before its declaration lowers:
-    /// each function lowering the declaration gives it a type of its own, so
-    /// a name of it has none yet.
+    /// Brought into view before the function being built lowers its
+    /// declaration, or by return inference: each function lowering the
+    /// declaration gives it a type of its own, so a name of it has none yet.
     unlowered: bool = false,
 };
 
@@ -2832,6 +2832,7 @@ pub const Lowering = struct {
             // Settling is the shared routine's other caller: a type question
             // asked before the node lowers answers off the settled reading.
             .juxtaposition => blk: {
+                if (lower_juxtaposition.appliesUnloweredLocalType(self, node)) break :blk .unresolved;
                 self.settleJuxtaposition(node);
                 break :blk self.inferExprType(node);
             },

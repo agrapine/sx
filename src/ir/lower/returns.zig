@@ -299,10 +299,18 @@ pub const Locals = struct {
         }
     }
 
-    /// Bring the local type `decl` declares as `name` into view, unlowered.
+    /// Bring the local type `decl` declares as `name` into view as the type the
+    /// function being built gave it once it lowered the declaration. Unlowered
+    /// before then, and in a return inference, which types a body apart from
+    /// any of its lowerings.
     fn bindType(self: *Locals, name: []const u8, decl: *const Node) void {
         const source = self.l.current_source_file orelse self.l.main_file orelse return;
-        self.push().type_names.put(name, .{ .source = source, .decl = lower_stmt.localTypeDeclaration(decl).?, .unlowered = true }) catch @panic("out of memory");
+        const lowered = if (self.l.inferring_returns == null) lower_stmt.loweredLocalType(self.l, decl) else null;
+        self.push().type_names.put(name, .{
+            .source = source,
+            .decl = lowered orelse lower_stmt.localTypeDeclaration(decl).?,
+            .unlowered = lowered == null,
+        }) catch @panic("out of memory");
     }
 
     /// Bind `name` to the payload of the optional `of` (`if v := o`,

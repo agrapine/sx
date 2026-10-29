@@ -1133,6 +1133,17 @@ fn copyNode(self: *Lowering, node: *const Node) *Node {
     return copy;
 }
 
+/// The declaration of the local type written at `written` that the function
+/// being built has given a type; null before it has.
+pub fn loweredLocalType(self: *Lowering, written: *const Node) ?*const anyopaque {
+    const func = self.builder.cursor.func orelse return null;
+    const owner = self.local_type_owners.get(written) orelse return null;
+    const node = if (owner == func) written else self.local_type_copies.get(.{ .decl = written, .func = func }) orelse return null;
+    const decl = localTypeDeclaration(node).?;
+    if (!self.module.types.type_decl_tids.contains(decl)) return null;
+    return decl;
+}
+
 pub fn localTypeDeclaration(decl: *const Node) ?*const anyopaque {
     return switch (decl.data) {
         .struct_decl => |*sd| sd,

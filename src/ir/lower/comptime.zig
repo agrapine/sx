@@ -2837,19 +2837,26 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
         self.lowerExpr(expr)
     else
         lowerComptimeResult(self, expr, ret_ty);
-    if (ret_ty == .unresolved) {
+    // A type the expression declares has none until the wrapper lowers it, so
+    // an `.unresolved` request is asked again once the expression has lowered,
+    // and the value converts to the answer.
+    const ret = if (ret_ty == .unresolved) self.inferExprType(expr) else ret_ty;
+    if (ret == .unresolved) {
         if (self.diagnostics) |d| if (!d.hasErrors() and !self.isRecovery(result))
             d.add(.err, "cannot infer the type of this comptime expression", expr.span);
     }
-    if (ret_ty == .void) {
+    self.module.getFunctionMut(func_id).ret = ret;
+    if (ret == .void) {
         self.builder.retVoid();
-    } else if (!ret_ty.isBuiltin() and self.module.types.get(ret_ty) == .failable) {
+    } else if (!ret.isBuiltin() and self.module.types.get(ret) == .failable) {
         const saved_span = self.builder.current_span;
         defer self.builder.current_span = saved_span;
         self.builder.current_span = .{ .start = expr.span.start, .end = expr.span.end };
-        self.lowerFailableSuccessReturn(result, ret_ty, expr.span);
+        self.lowerFailableSuccessReturn(result, ret, expr.span);
+    } else if (ret_ty == .unresolved and ret != .unresolved) {
+        self.builder.ret(convertComptimeResult(self, result, expr, ret), ret);
     } else {
-        self.builder.ret(result, ret_ty);
+        self.builder.ret(result, ret);
     }
 
     self.builder.finalize();
@@ -2867,6 +2874,12 @@ fn lowerComptimeResult(self: *Lowering, expr: *const Node, ret_ty: TypeId) Ref {
     self.target_type = ret_ty;
     const value = self.lowerExpr(expr);
     self.target_type = null;
+    return convertComptimeResult(self, value, expr, ret_ty);
+}
+
+/// `value`, lowered from `expr`, converted to `ret_ty` as an initializer
+/// converts.
+fn convertComptimeResult(self: *Lowering, value: Ref, expr: *const Node, ret_ty: TypeId) Ref {
     const value_ty = self.builder.getRefType(value);
     if (value_ty == ret_ty or value_ty == .void) return value;
     const saved_span = self.builder.current_span;
