@@ -1412,18 +1412,24 @@ pub fn declSignatureType(self: *Lowering, fd: *const ast.FnDecl) TypeId {
 }
 
 /// A non-generic bare function's signature, available before argument lowering.
+/// A body-local function has no slot: its signature is read off its declaration.
 pub fn bareFnNameSignature(self: *Lowering, node: *const Node) ?TypeId {
     if (node.data != .identifier) return null;
     const name = node.data.identifier.name;
-    if (self.scope) |scope| if (scope.lookup(name) != null) return null;
-    if (self.ufcsAliasTarget(name) != null) return null;
-    const fd: *const ast.FnDecl = switch (self.selectCallableAuthor(name, self.environmentForSource(self.current_source_file orelse return null).?, .non_generic)) {
+    var local: ?[]const u8 = null;
+    if (self.scope) |scope| {
+        if (scope.lookup(name) != null) return null;
+        local = scope.lookupFn(name);
+    }
+    if (local == null and self.ufcsAliasTarget(name) != null) return null;
+    const fd: *const ast.FnDecl = if (local) |mangled| self.program_index.lookup(.function, mangled) orelse return null else switch (self.selectCallableAuthor(name, self.environmentForSource(self.current_source_file orelse return null).?, .non_generic)) {
         .func => |sf| sf.decl,
         .none => self.program_index.lookup(.function, name) orelse return null,
         .ambiguous, .not_callable => return null,
     };
     if (fd.type_params.len > 0) return null;
     for (fd.params) |p| if (p.is_pack or p.is_comptime) return null;
+    if (local != null) return declSignatureType(self, fd);
     const fid = self.declFuncId(fd) orelse return null;
     return functionSignatureType(self, fid);
 }

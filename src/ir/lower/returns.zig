@@ -500,7 +500,7 @@ pub const Locals = struct {
     /// Bind what `stmt` declares for the statements after it.
     pub fn bind(self: *Locals, stmt: *Node) void {
         switch (stmt.data) {
-            .fn_decl => |*fd| self.bindFn(fd.name, fd, stmt),
+            .fn_decl => |*fd| self.bindFn(fd.name, fd),
             .struct_decl, .enum_decl, .union_decl, .error_set_decl => self.bindType(stmt.data.declName().?, stmt),
             .var_decl => |vd| {
                 const of = self.annotated(stmt.span, vd.value, vd.type_annotation) orelse return;
@@ -508,7 +508,7 @@ pub const Locals = struct {
             },
             .const_decl => |cd| {
                 switch (cd.value.data) {
-                    .fn_decl => return self.bindFn(cd.name, &cd.value.data.fn_decl, cd.value),
+                    .fn_decl => return self.bindFn(cd.name, &cd.value.data.fn_decl),
                     .struct_decl, .enum_decl, .union_decl, .error_set_decl => return self.bindType(cd.name, cd.value),
                     else => {},
                 }
@@ -527,11 +527,11 @@ pub const Locals = struct {
         }
     }
 
-    /// Bind the body-local function `fd` as `name`, typed as its signature, and
-    /// declare it for the body forming it, the function that body's lowering
-    /// declares, which a compile-time evaluation the inference runs calls.
-    fn bindFn(self: *Locals, name: []const u8, fd: *const ast.FnDecl, of: *Node) void {
-        self.alias(name, of, .{});
+    /// Declare the body-local function `fd` as `name` for the body forming it,
+    /// the function that body's lowering declares, which a compile-time
+    /// evaluation the inference runs calls.
+    fn bindFn(self: *Locals, name: []const u8, fd: *const ast.FnDecl) void {
+        _ = self.push();
         _ = lower_stmt.declareBodyLocalFn(self.l, name, fd);
     }
 
@@ -577,16 +577,15 @@ pub const Locals = struct {
 };
 
 /// The type `binding` reads as. An aliasing binding types its node, under the
-/// scope it was declared in when it records one; a body-local function as its
-/// signature, a destructure target as its element, and a `*x` capture as a
-/// pointer to what it aliases. A binding that records its scope keeps the type
-/// it reads as, so each name types once.
+/// scope it was declared in when it records one; a destructure target as its
+/// element, and a `*x` capture as a pointer to what it aliases. A binding that
+/// records its scope keeps the type it reads as, so each name types once.
 pub fn bindingType(self: *Lowering, binding: *lower.Binding) TypeId {
     const of = binding.alias_node orelse return binding.ty;
     const declared_in = binding.alias_scope;
     const element = binding.alias_element;
     const by_ref = binding.is_ref_capture;
-    const ty = if (of.data == .fn_decl) self.declSignatureType(&of.data.fn_decl) else blk: {
+    const ty = blk: {
         const saved = self.scope;
         defer self.scope = saved;
         if (declared_in) |s| self.scope = s;
