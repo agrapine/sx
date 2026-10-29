@@ -3487,9 +3487,8 @@ pub fn inferAnonStructType(self: *Lowering, sl: *const ast.StructLiteral) TypeId
     const saved_target = self.target_type;
     self.target_type = null;
     defer self.target_type = saved_target;
-    const saved_diag = self.diagnostics;
-    self.diagnostics = null;
-    defer self.diagnostics = saved_diag;
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
     for (sl.field_inits) |fi| {
         if (fi.value.data == .spread_expr) {
             const contributions = literalSpreadTypes(self, fi.value.data.spread_expr.operand) orelse return .unresolved;

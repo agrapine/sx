@@ -1910,9 +1910,8 @@ fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Pa
 /// the bindings `fd`'s binders take from the call. Null when the lowering
 /// refuses it.
 pub fn argumentBinding(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node, callee: std.StringHashMap(TypeId)) ?ComptimeArgument {
-    const saved_diagnostics = self.diagnostics;
-    self.diagnostics = null;
-    defer self.diagnostics = saved_diagnostics;
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
     const param_ty = param_ty: {
         var own = generics_mod.installTypeBindings(self, callee);
         defer own.exit();
@@ -2043,12 +2042,11 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
     const errors = if (self.diagnostics) |d| d.errorCount() else 0;
     // A payload leaf's runtime value is no error here: the bound value reads
     // it at run time.
-    const saved_diagnostics = self.diagnostics;
-    if (leaf) self.diagnostics = null;
+    const mute: ?Lowering.Mute = if (leaf) Lowering.Mute.enter(self) else null;
     const muted = self.muted_errors;
     const crossed = self.crossed_recoveries;
     const func_id = self.createComptimeFunction("__ct", .expansion, node, ty);
-    self.diagnostics = saved_diagnostics;
+    if (mute) |m| m.restore();
     if (self.muted_errors != muted) return if (leaf) .runtime else .refused;
     if (self.diagnostics) |d| if (d.errorCount() != errors) return .refused;
     // A recovery value the enclosing function holds has its reason reported,
@@ -2062,6 +2060,9 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
     defer evaluation.destroy();
     const value = evaluation.completed() orelse {
         if (leaf) return .runtime;
+        // A recovery value the evaluation reached has its reason reported, or
+        // awaits.
+        if (evaluation.reachedRecovery()) return .refused;
         if (self.diagnostics) |d|
             d.addFmt(.err, node.span, "this argument has no value at compile time, so comptime parameter '{s}' has none", .{param_name});
         return .refused;
@@ -2077,11 +2078,10 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
 /// it does not fold, or no literal spells what it builds.
 fn builtStruct(self: *Lowering, node: *const Node, ty: TypeId) ?*const Node {
     if (ty.isBuiltin() or self.module.types.get(ty) != .@"struct") return null;
-    const saved_diagnostics = self.diagnostics;
-    self.diagnostics = null;
+    const mute = Lowering.Mute.enter(self);
     const muted = self.muted_errors;
     const func_id = self.createComptimeFunction("__ct", .expansion, node, ty);
-    self.diagnostics = saved_diagnostics;
+    mute.restore();
     if (self.muted_errors != muted) return null;
     const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
     defer evaluation.destroy();

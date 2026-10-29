@@ -284,6 +284,11 @@ pub const Evaluation = struct {
         };
     }
 
+    /// Whether a bail reached a recovery value.
+    pub fn reachedRecovery(e: *const Evaluation) bool {
+        return e.vm.reached_recovery;
+    }
+
     /// Hand the awaited fact's answer to the parked evaluation and run it on.
     /// The resume lands AT the awaiting instruction, with every frame below it
     /// the one that parked — nothing before it runs a second time.
@@ -528,6 +533,9 @@ pub const Vm = struct {
     /// tag name or a one-line explanation, so the host can surface a real message,
     /// not a bare error.
     detail: ?[]const u8 = null,
+    /// The last bail reached a recovery value, whose site reported its error or
+    /// awaits.
+    reached_recovery: bool = false,
     /// The instruction a `DivisionByZero` / `IntegerOverflow` bail failed at.
     arithmetic_fault: ?struct { source_file: ?[]const u8, span: inst_mod.Span } = null,
     /// Per-global memo of comptime-evaluated globals: `global_get` caches a
@@ -1672,8 +1680,14 @@ pub const Vm = struct {
             // never writes back, so the store has nowhere to land.
             .global_set => return self.failMsg("comptime code cannot mutate a global"),
 
-            .poison => return self.failMsg("comptime VM: reached a recovery value ('poison') of a site that reported an error"),
-            .awaiting => return self.failMsg("comptime VM: reached a value ('awaiting') its fold still awaits"),
+            .poison => {
+                self.reached_recovery = true;
+                return self.failMsg("comptime VM: reached a recovery value ('poison') of a site that reported an error");
+            },
+            .awaiting => {
+                self.reached_recovery = true;
+                return self.failMsg("comptime VM: reached a value ('awaiting') its fold still awaits");
+            },
 
             // An IR op with no VM arm — never a silent default.
             else => return self.failMissingOp(@tagName(ins.op)),

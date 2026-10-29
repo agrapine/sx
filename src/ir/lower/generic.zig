@@ -2372,9 +2372,8 @@ pub fn genericStaticHeadMethod(self: *Lowering, head: *const Node, method: []con
     if (head.data != .call) return null;
     const hc = head.data.call;
     const tmpl = blk: {
-        const saved = self.diagnostics;
-        self.diagnostics = null;
-        defer self.diagnostics = saved;
+        const mute = Lowering.Mute.enter(self);
+        defer mute.restore();
         break :blk switch (self.selectGenericStructCallee(hc.callee, null)) {
             .template => |t| t,
             .poisoned, .not_generic => return null,
@@ -2764,6 +2763,11 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
         .arguments = arguments.items,
     };
     if (self.type_function_instances.get(key)) |existing| return existing;
+    // The instance is remembered for every caller, so its body reports its
+    // errors under a caller's muted pass too.
+    const saved_diagnostics = self.diagnostics;
+    self.diagnostics = self.diagnostics orelse self.muted_diagnostics;
+    defer self.diagnostics = saved_diagnostics;
     const mangled_name = self.instanceName(name_parts.items);
     const mangled_name_id = table.internString(mangled_name);
 

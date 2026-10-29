@@ -1116,11 +1116,10 @@ pub fn tryConstBoolCondition(self: *Lowering, node: *const Node) ?bool {
             // diagnostics stay quiet, and `.unresolved` on either side means
             // a runtime value, not a type — fall through to normal `if`
             // lowering instead of erroring or folding on two unresolved IDs.
-            const saved_diags = self.diagnostics;
-            self.diagnostics = null;
+            const mute = Lowering.Mute.enter(self);
             const lhs_ty = self.resolveTypeArg(b.lhs);
             const rhs_ty = self.resolveTypeArg(b.rhs);
-            self.diagnostics = saved_diags;
+            mute.restore();
             if (lhs_ty == .unresolved or rhs_ty == .unresolved) return null;
             const matched = self.module.types.sameType(lhs_ty, rhs_ty);
             return if (b.op == .eq) matched else !matched;

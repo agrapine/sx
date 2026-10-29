@@ -1219,6 +1219,10 @@ pub const Lowering = struct {
     /// order does not matter.
     comptime_type_list_aliases: std.StringHashMap([]const u8),
     diagnostics: ?*errors.DiagnosticList = null, // error reporting with source locations
+    /// The list a pass with `diagnostics` null suppresses (`Mute`). A body
+    /// lowered once for every caller, and a type-function instance, report to
+    /// it whichever pass reaches them first.
+    muted_diagnostics: ?*errors.DiagnosticList = null,
     /// Errors a pass with `diagnostics` null suppressed, counted where a
     /// `poison` follows one.
     muted_errors: usize = 0,
@@ -1438,10 +1442,12 @@ pub const Lowering = struct {
         forming_instance: ?u32,
         inline_call: ?lower_returns.InlineCall,
         comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument),
+        diagnostics: ?*errors.DiagnosticList,
 
         pub fn enter(l: *Lowering) FnBodyReentry {
             const g = FnBodyReentry{
                 .l = l,
+                .diagnostics = l.diagnostics,
                 .cursor = l.builder.cursor,
                 .scope = l.scope,
                 .defer_base = l.func_defer_base,
@@ -1512,9 +1518,11 @@ pub const Lowering = struct {
         }
 
         /// A declared body is lowered once and shared by every caller, so no
-        /// caller's generic substitution or comptime parameter reaches it.
+        /// caller's generic substitution or comptime parameter reaches it, and
+        /// it reports its errors under a caller's muted pass too.
         pub fn enterCached(l: *Lowering) FnBodyReentry {
             const g = enter(l);
+            l.diagnostics = l.diagnostics orelse l.muted_diagnostics;
             l.type_bindings = null;
             l.comptime_value_bindings = null;
             l.comptime_param_nodes = null;
@@ -1524,6 +1532,7 @@ pub const Lowering = struct {
 
         pub fn restore(g: FnBodyReentry) void {
             const l = g.l;
+            l.diagnostics = g.diagnostics;
             l.restoreLexicalContext(g.context);
             l.module_const_frame = g.module_const_frame;
             l.struct_const_frame = g.struct_const_frame;
@@ -1611,10 +1620,12 @@ pub const Lowering = struct {
         forming_instance: ?u32,
         inline_call: ?lower_returns.InlineCall,
         comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument),
+        diagnostics: ?*errors.DiagnosticList,
 
         pub fn enter(l: *Lowering) NestedBodyGuard {
             const g = NestedBodyGuard{
                 .l = l,
+                .diagnostics = l.diagnostics,
                 .pending_callable_return = l.pending_callable_return,
                 .fixed_callable_ret = l.fixed_callable_ret,
                 .lambda_sig_target = l.lambda_sig_target,
@@ -1663,6 +1674,7 @@ pub const Lowering = struct {
 
         pub fn enterCached(l: *Lowering) NestedBodyGuard {
             const g = enter(l);
+            l.diagnostics = l.diagnostics orelse l.muted_diagnostics;
             l.module_const_frame = null;
             l.struct_const_frame = null;
             l.type_bindings = null;
@@ -1674,6 +1686,7 @@ pub const Lowering = struct {
         }
 
         pub fn restore(g: NestedBodyGuard) void {
+            g.l.diagnostics = g.diagnostics;
             g.l.narrowed.deinit();
             g.l.narrowed = g.narrowed;
             g.l.open_calls.deinit(g.l.alloc);
@@ -1705,6 +1718,26 @@ pub const Lowering = struct {
             g.l.forming_instance = g.forming_instance;
             g.l.inline_call = g.inline_call;
             g.l.comptime_param_nodes = g.comptime_param_nodes;
+        }
+    };
+
+    /// Diagnostics off until `restore`, the list they would reach kept as
+    /// `muted_diagnostics`.
+    pub const Mute = struct {
+        l: *Lowering,
+        diagnostics: ?*errors.DiagnosticList,
+        muted_diagnostics: ?*errors.DiagnosticList,
+
+        pub fn enter(l: *Lowering) Mute {
+            const m = Mute{ .l = l, .diagnostics = l.diagnostics, .muted_diagnostics = l.muted_diagnostics };
+            if (l.diagnostics) |d| l.muted_diagnostics = d;
+            l.diagnostics = null;
+            return m;
+        }
+
+        pub fn restore(m: Mute) void {
+            m.l.diagnostics = m.diagnostics;
+            m.l.muted_diagnostics = m.muted_diagnostics;
         }
     };
 

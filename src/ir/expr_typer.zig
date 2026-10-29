@@ -487,9 +487,8 @@ pub const ExprTyper = struct {
                     if (leaf) |tid| if (self.l.hasPlainStructAuthor(tid)) return tid;
                     // A bare generic head is the instance its fields infer.
                     {
-                        const saved_diag = self.l.diagnostics;
-                        self.l.diagnostics = null;
-                        defer self.l.diagnostics = saved_diag;
+                        const mute = Lowering.Mute.enter(self.l);
+                        defer mute.restore();
                         switch (self.l.selectGenericStructHead(name, null, false, null)) {
                             .template => |tmpl| if (self.l.genericLiteralType(&sl, &tmpl)) |tid| return tid,
                             else => {},
