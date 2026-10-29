@@ -482,7 +482,7 @@ pub const GenericResolver = struct {
                             // A guard-narrowed container argument binds through its
                             // payload — `[]$T` against `[]i64`, not `?[]i64`.
                             const inferred = self.l.narrowedContainerChild(args_ast[s2_arg_idx]) orelse
-                                self.l.inferExprType(args_ast[s2_arg_idx]);
+                                argumentType(self.l, param.type_expr, args_ast[s2_arg_idx]);
                             // A bare fn NAME has no inferable expression type — it
                             // is a value whose type lives in its declaration. Bind
                             // `$F` to that signature so the instance's param is a
@@ -696,4 +696,13 @@ pub const TypeBindingScope = struct {
 /// until the returned scope exits.
 pub fn installTypeBindings(l: *Lowering, bindings: std.StringHashMap(TypeId)) TypeBindingScope {
     return TypeBindingScope.enter(l, bindings);
+}
+
+/// An argument's type where its parameter is written: a parameter bounded by a
+/// callable types the argument under the bound's signature, as it lowers.
+fn argumentType(l: *Lowering, param_type: *const Node, arg: *const Node) TypeId {
+    const saved = l.lambda_sig_target;
+    defer l.lambda_sig_target = saved;
+    l.lambda_sig_target = if (Lowering.callableBound(param_type) != null) l.boundCallableSig(param_type) else null;
+    return l.inferExprType(arg);
 }
