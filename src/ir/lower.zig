@@ -1427,6 +1427,8 @@ pub const Lowering = struct {
         loop_defer_base: usize,
         build_scopes: std.ArrayList(lower_build_block.Scope),
         forming_instance: ?u32,
+        inline_call: ?lower_returns.InlineCall,
+        comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument),
 
         pub fn enter(l: *Lowering) FnBodyReentry {
             const g = FnBodyReentry{
@@ -1465,6 +1467,8 @@ pub const Lowering = struct {
                 .loop_defer_base = l.loop_defer_base,
                 .build_scopes = l.build_scopes,
                 .forming_instance = l.forming_instance,
+                .inline_call = l.inline_call,
+                .comptime_param_nodes = l.comptime_param_nodes,
             };
             l.narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(l.alloc);
             l.open_calls = .empty;
@@ -1499,11 +1503,13 @@ pub const Lowering = struct {
         }
 
         /// A declared body is lowered once and shared by every caller, so no
-        /// caller's generic substitution reaches it.
+        /// caller's generic substitution or comptime parameter reaches it.
         pub fn enterCached(l: *Lowering) FnBodyReentry {
             const g = enter(l);
             l.type_bindings = null;
             l.comptime_value_bindings = null;
+            l.comptime_param_nodes = null;
+            l.inline_call = null;
             return g;
         }
 
@@ -1544,6 +1550,8 @@ pub const Lowering = struct {
             l.build_scopes.deinit(l.alloc);
             l.build_scopes = g.build_scopes;
             l.forming_instance = g.forming_instance;
+            l.inline_call = g.inline_call;
+            l.comptime_param_nodes = g.comptime_param_nodes;
         }
     };
 
@@ -1592,6 +1600,8 @@ pub const Lowering = struct {
         range_cursor: ?*const RangeCursor,
         cast_operand: ?CastOperand,
         forming_instance: ?u32,
+        inline_call: ?lower_returns.InlineCall,
+        comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument),
 
         pub fn enter(l: *Lowering) NestedBodyGuard {
             const g = NestedBodyGuard{
@@ -1619,6 +1629,8 @@ pub const Lowering = struct {
                 .current_fn_decl = l.current_fn_decl,
                 .cast_operand = l.cast_operand,
                 .forming_instance = l.forming_instance,
+                .inline_call = l.inline_call,
+                .comptime_param_nodes = l.comptime_param_nodes,
             };
             l.narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(l.alloc);
             l.open_calls = .empty;
@@ -1646,6 +1658,8 @@ pub const Lowering = struct {
             l.struct_const_frame = null;
             l.type_bindings = null;
             l.comptime_value_bindings = null;
+            l.comptime_param_nodes = null;
+            l.inline_call = null;
             l.range_cursor = null;
             return g;
         }
@@ -1680,6 +1694,8 @@ pub const Lowering = struct {
             g.l.range_cursor = g.range_cursor;
             g.l.cast_operand = g.cast_operand;
             g.l.forming_instance = g.forming_instance;
+            g.l.inline_call = g.inline_call;
+            g.l.comptime_param_nodes = g.comptime_param_nodes;
         }
     };
 
