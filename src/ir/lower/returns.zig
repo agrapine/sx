@@ -323,7 +323,7 @@ const Walk = struct {
         switch (node.data) {
             .return_stmt => |rs| if (rs.value) |v| w.value(v),
             .block => |blk| {
-                var locals = Locals.open(w.l);
+                var locals = Locals.openBlock(w.l, blk.stmts);
                 defer locals.close();
                 for (blk.stmts) |s| {
                     w.visit(s);
@@ -367,7 +367,7 @@ const Walk = struct {
     /// Meet the last of `stmts` as the value, with the names the statements
     /// before it bind in scope.
     fn tail(w: *Walk, stmts: []const *Node) void {
-        var locals = Locals.open(w.l);
+        var locals = Locals.openBlock(w.l, stmts);
         defer locals.close();
         for (stmts[0 .. stmts.len - 1]) |s| locals.bind(s);
         w.value(stmts[stmts.len - 1]);
@@ -419,9 +419,22 @@ pub const Locals = struct {
     scopes: std.ArrayList(*Scope) = .empty,
     /// The alias nodes the bindings own.
     nodes: std.ArrayList(*Node) = .empty,
+    /// The local types the block declares, which each of its type declarations
+    /// sees whether or not it is declared yet.
+    block_types: ?*const lower.LocalTypes = null,
 
     pub fn open(l: *Lowering) Locals {
         return .{ .l = l, .saved = l.scope };
+    }
+
+    /// Open the names a block's statements bind, its local types declared
+    /// before any statement as the block's lowering declares them.
+    pub fn openBlock(l: *Lowering, stmts: []const *Node) Locals {
+        var locals = open(l);
+        const s = locals.push();
+        lower_stmt.declareLocalTypes(l, stmts);
+        locals.block_types = &s.block_types;
+        return locals;
     }
 
     /// Restore the scope in force at `open` and free every scope and node
@@ -525,7 +538,11 @@ pub const Locals = struct {
     /// Declare the local type `written` declares as `name` for the body
     /// forming it, the type that body's lowering declares.
     fn bindType(self: *Locals, name: []const u8, written: *const Node) void {
-        _ = self.push();
+        const s = self.push();
+        if (self.block_types) |declared| {
+            s.block_types.deinit();
+            s.block_types = declared.clone() catch @panic("out of memory");
+        }
         lower_stmt.declareBodyLocalType(self.l, name, written);
     }
 
@@ -605,7 +622,7 @@ fn elementType(self: *Lowering, ty: TypeId, i: u32) TypeId {
 /// The type of the last of `stmts`, with the names the statements before it
 /// bind in scope.
 pub fn tailType(self: *Lowering, stmts: []const *Node) TypeId {
-    var locals = Locals.open(self);
+    var locals = Locals.openBlock(self, stmts);
     defer locals.close();
     for (stmts[0 .. stmts.len - 1]) |s| locals.bind(s);
     return self.inferExprType(stmts[stmts.len - 1]);

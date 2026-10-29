@@ -1420,7 +1420,7 @@ fn untypedValue(self: *Lowering, node: *const Node) ?program_index_mod.Untyped {
     if (node.data == .block) {
         const b = node.data.block;
         if (!b.produces_value or b.stmts.len == 0) return null;
-        var locals = lower_returns.Locals.open(self);
+        var locals = lower_returns.Locals.openBlock(self, b.stmts);
         defer locals.close();
         for (b.stmts[0 .. b.stmts.len - 1]) |s| locals.bind(s);
         return untypedValue(self, b.stmts[b.stmts.len - 1]);
