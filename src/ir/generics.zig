@@ -533,6 +533,8 @@ pub const GenericResolver = struct {
         self.l.lambda_sig_target = if (Lowering.callableBound(param_type) != null) sig: {
             var in_scope = self.formationBindings(fd, bound);
             defer in_scope.deinit();
+            // A binder the call has not bound yet types nothing in the bound.
+            for (fd.type_params) |tp| if (!bound.contains(tp.name)) in_scope.put(tp.name, .unresolved) catch unreachable;
             var scope = installTypeBindings(self.l, in_scope);
             defer scope.exit();
             break :sig self.l.boundCallableSig(param_type);
