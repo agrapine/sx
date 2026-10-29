@@ -50,6 +50,11 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     var arguments = std.ArrayList(instances.Argument).empty;
     defer arguments.deinit(self.alloc);
     instances.appendBindings(self.alloc, &arguments, bindings);
+    // A body-local function is written inside its declaring body, so its
+    // instances read the comptime parameters of the inline call that body is
+    // lowered for, and each such call makes its own.
+    const body_local = self.body_local_fns.contains(fd);
+    if (body_local) if (self.inline_call) |call| arguments.appendSlice(self.alloc, call.arguments) catch @panic("out of memory");
     const key: instances.Key = .{
         .declaration = self.declId(.{ .fn_decl = fd }, fd.body.source_file),
         .arguments = arguments.items,
@@ -62,6 +67,10 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     // caller's `narrowed`/`narrowed_refs` to avoid a false-positive unwrap gate.
     var nested_guard = Lowering.NestedBodyGuard.enterCached(self);
     defer nested_guard.restore();
+    if (body_local) {
+        self.comptime_param_nodes = nested_guard.comptime_param_nodes;
+        self.inline_call = nested_guard.inline_call;
+    }
 
     // Save builder state
     const saved_cursor = self.builder.cursor;

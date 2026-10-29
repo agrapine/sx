@@ -51,6 +51,8 @@ const FormationLambda = struct {
     pack_arg_types: ?std.StringHashMap([]const TypeId),
     scope: Scope,
     context: Lowering.LexicalContext,
+    /// The comptime parameters of the inline call whose body forms it.
+    comptime_param_nodes: @FieldType(Lowering, "comptime_param_nodes"),
     instances: std.ArrayList(UniqueLambda) = .empty,
 };
 
@@ -551,6 +553,7 @@ fn formationLambda(self: *Lowering, lam: *const ast.Lambda, env_ty: TypeId, sig_
         .pack_arg_types = if (self.pack_arg_types) |b| b.clone() catch unreachable else null,
         .scope = Scope.init(self.alloc, null, &self.next_binding_id),
         .context = self.lexicalContext(),
+        .comptime_param_nodes = if (self.comptime_param_nodes) |nodes| nodes.clone() catch unreachable else null,
     };
     formation.context.view = .{ .floor = null, .captured = self.captureLocalTypes() };
     var scope = self.scope;
@@ -593,8 +596,11 @@ pub fn specializeFormationLambda(self: *Lowering, u: UniqueLambda, arg_types: []
     var guard = Lowering.NestedBodyGuard.enterCached(self);
     defer guard.restore();
     // A specialization is reached only by lowering it, so the literals its body
-    // forms belong to its own function whether typed or lowered.
+    // forms belong to its own function whether typed or lowered. Its body reads
+    // the comptime parameters of the inline call that formed it, wherever it is
+    // called.
     self.forming_instance = null;
+    self.comptime_param_nodes = formation.comptime_param_nodes;
     const saved_scope = self.scope;
     const saved_source = self.lexicalContext();
     const saved_bindings = self.type_bindings;
