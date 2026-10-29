@@ -455,6 +455,8 @@ pub const Locals = struct {
             .is_ref_capture = extra.by_ref,
             .alias_node = of,
             .alias_scope = declared_in,
+            .constant_of = if (extra.origin == .local_const) of else null,
+            .constant_scope = if (extra.origin == .local_const) declared_in else null,
             .origin = extra.origin,
             .untyped = extra.untyped,
         });

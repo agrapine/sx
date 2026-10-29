@@ -374,6 +374,10 @@ pub const Binding = struct {
     /// A destructure target: the element at this position of the value
     /// `alias_node` names.
     alias_element: ?u32 = null,
+    /// A local constant a return inference binds: what it is declared from,
+    /// and the scope that reads it, kept once its type is known.
+    constant_of: ?*ast.Node = null,
+    constant_scope: ?*Scope = null,
     origin: Origin = .other,
     untyped: ?program_index_mod.Untyped = null,
     /// An untyped integer local constant's exact value, which each read folds

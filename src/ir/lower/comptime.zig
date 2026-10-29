@@ -1965,10 +1965,10 @@ fn callerFrameNode(self: *Lowering, node: *const Node) error{ NoValue, OutOfMemo
             const binding = if (self.scope) |scope| scope.lookup(id.name) else null;
             // A local constant a return inference binds stands for what it is
             // declared from.
-            if (binding) |b| if (b.origin == .local_const) if (b.alias_node) |of| {
+            if (binding) |b| if (b.constant_of) |of| {
                 const saved_scope = self.scope;
                 defer self.scope = saved_scope;
-                if (b.alias_scope) |declared_in| self.scope = declared_in;
+                if (b.constant_scope) |declared_in| self.scope = declared_in;
                 return callerFrameNode(self, of);
             };
             if (binding == null or binding.?.origin == .range_index) if (self.rangeCursorValue(id.name)) |value| {
