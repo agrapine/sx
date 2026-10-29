@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const program_index_mod = @import("program_index.zig");
 const lower = @import("lower.zig");
 const lower_closure = @import("lower/closure.zig");
+const lower_returns = @import("lower/returns.zig");
 
 const Node = ast.Node;
 const TypeId = types.TypeId;
@@ -235,11 +236,10 @@ pub const ExprTyper = struct {
             // success type.
             .return_stmt, .raise_stmt, .break_expr, .continue_expr => .noreturn,
             .block => |blk| {
-                // A block's type is its last statement's type when that
-                // statement is an expression; otherwise it is void.
-                if (blk.produces_value and blk.stmts.len > 0) {
-                    return self.l.inferExprType(blk.stmts[blk.stmts.len - 1]);
-                }
+                // A block's type is its last statement's type, with the
+                // block's names in scope, when that statement is an
+                // expression; otherwise it is void.
+                if (blk.produces_value and blk.stmts.len > 0) return lower_returns.tailType(self.l, blk.stmts);
                 return .void;
             },
             .field_access => |fa| {
@@ -407,12 +407,7 @@ pub const ExprTyper = struct {
             },
             .identifier => |id| {
                 if (self.l.scope) |scope| {
-                    if (scope.lookup(id.name)) |binding| {
-                        // An `inline for` element capture types as the
-                        // synthesized `<iterable>[<i>]` it aliases.
-                        if (binding.alias_node) |elem| return self.l.inferExprType(elem);
-                        return binding.ty;
-                    }
+                    if (scope.lookupPtr(id.name)) |binding| return self.l.bindingType(binding);
                 }
                 // `context` is the implicit-ctx identifier; type is Context
                 // when the program has registered it (i.e. std.sx imported).

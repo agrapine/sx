@@ -1002,9 +1002,8 @@ pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.
 }
 
 /// The wrapper a global's `@run expr` initializer runs. It returns `declared`,
-/// else `expr`'s own type, settled from the lowered body when the AST cannot
-/// answer it. A failable `@run` (bare, no `catch`/`??`) keeps its error channel
-/// on the return so emit can halt on an escaping error; a handled
+/// else `expr`'s own type. A failable `@run` (bare, no `catch`/`??`) keeps its
+/// error channel on the return so emit can halt on an escaping error; a handled
 /// `@run … catch/?? …` arrives already non-failable.
 pub fn createRunInitializer(self: *Lowering, name: []const u8, expr: *const Node, declared: ?TypeId) FuncId {
     const expr_ty = self.inferExprType(expr);
@@ -2832,26 +2831,32 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     self.declareLocalTypes(prelude);
     for (prelude) |stmt| self.lowerStmt(stmt);
 
-    // An `.unresolved` request is a question the AST could not answer — a block
-    // body binds the locals its tail reads only as it lowers — so the lowered
-    // result's own type settles the wrapper's return.
     const result = if (ret_ty == .unresolved or self.errorChannelOf(ret_ty) != null)
         self.lowerMarkedExpr(expr, false)
     else if (ret_ty == .void)
         self.lowerExpr(expr)
     else
         lowerComptimeResult(self, expr, ret_ty);
-    const settled_ret: TypeId = if (ret_ty == .unresolved) self.builder.getRefType(result) else ret_ty;
-    self.module.getFunctionMut(func_id).ret = settled_ret;
-    if (settled_ret == .void) {
+    // A type the expression declares has none until the wrapper lowers it, so
+    // an `.unresolved` request is asked again once the expression has lowered,
+    // and the value converts to the answer.
+    const ret = if (ret_ty == .unresolved) self.inferExprType(expr) else ret_ty;
+    if (ret == .unresolved) {
+        if (self.diagnostics) |d| if (!d.hasErrors() and !self.isRecovery(result))
+            d.add(.err, "cannot infer the type of this comptime expression", expr.span);
+    }
+    self.module.getFunctionMut(func_id).ret = ret;
+    if (ret == .void) {
         self.builder.retVoid();
-    } else if (!settled_ret.isBuiltin() and self.module.types.get(settled_ret) == .failable) {
+    } else if (!ret.isBuiltin() and self.module.types.get(ret) == .failable) {
         const saved_span = self.builder.current_span;
         defer self.builder.current_span = saved_span;
         self.builder.current_span = .{ .start = expr.span.start, .end = expr.span.end };
-        self.lowerFailableSuccessReturn(result, settled_ret, expr.span);
+        self.lowerFailableSuccessReturn(result, ret, expr.span);
+    } else if (ret_ty == .unresolved and ret != .unresolved) {
+        self.builder.ret(convertComptimeResult(self, result, expr, ret), ret);
     } else {
-        self.builder.ret(result, settled_ret);
+        self.builder.ret(result, ret);
     }
 
     self.builder.finalize();
@@ -2869,6 +2874,12 @@ fn lowerComptimeResult(self: *Lowering, expr: *const Node, ret_ty: TypeId) Ref {
     self.target_type = ret_ty;
     const value = self.lowerExpr(expr);
     self.target_type = null;
+    return convertComptimeResult(self, value, expr, ret_ty);
+}
+
+/// `value`, lowered from `expr`, converted to `ret_ty` as an initializer
+/// converts.
+fn convertComptimeResult(self: *Lowering, value: Ref, expr: *const Node, ret_ty: TypeId) Ref {
     const value_ty = self.builder.getRefType(value);
     if (value_ty == ret_ty or value_ty == .void) return value;
     const saved_span = self.builder.current_span;

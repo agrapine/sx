@@ -114,6 +114,10 @@ fn putAbsentLocalTypes(view: *LocalTypes, from: *const LocalTypes) void {
 pub const LocalType = struct {
     source: []const u8,
     decl: *const anyopaque,
+    /// Brought into view before the function being built lowers its
+    /// declaration, or by return inference: each function lowering the
+    /// declaration gives it a type of its own, so a name of it has none yet.
+    unlowered: bool = false,
 };
 
 pub const LocalTypeSite = struct {
@@ -360,8 +364,16 @@ pub const Binding = struct {
     /// `<iterable>[<i>]` of the current unroll iteration (`ref` is `.none`).
     /// Identifier consumers substitute this node, so the capture inherits the
     /// element's full semantics — concrete-arg substitution, typing, and the
-    /// interface-only constraint check.
+    /// interface-only constraint check. A name return inference binds aliases
+    /// what it is declared from (`returns.Locals`).
     alias_node: ?*ast.Node = null,
+    /// The scope `alias_node` types under: the one in force where the name was
+    /// declared, which never holds the name itself. Null types it under the
+    /// name's use.
+    alias_scope: ?*Scope = null,
+    /// A destructure target: the element at this position of the value
+    /// `alias_node` names.
+    alias_element: ?u32 = null,
     origin: Origin = .other,
     untyped: ?program_index_mod.Untyped = null,
     /// An untyped integer local constant's exact value, which each read folds
@@ -444,6 +456,14 @@ pub const Scope = struct {
             self.next_binding_id.* += 1;
         }
         self.map.put(name, declared) catch unreachable;
+    }
+
+    /// `lookup`'s binding in place, so a lazy binding is typed once.
+    pub fn lookupPtr(self: *Scope, name: []const u8) ?*Binding {
+        if (self.map.getPtr(name)) |b| return b;
+        if (self.boundary == .lambda) return null;
+        if (self.parent) |p| return p.lookupPtr(name);
+        return null;
     }
 
     pub fn bindingId(self: *const Scope, name: []const u8) ?BindingId {
@@ -1914,6 +1934,7 @@ pub const Lowering = struct {
     pub const refuseUntypedReturn = lower_returns.refuseUntyped;
     pub const returnOfCallee = lower_returns.returnOfCallee;
     pub const returnOfSlot = lower_returns.returnOfSlot;
+    pub const bindingType = lower_returns.bindingType;
 
     /// A bare-paren `(A, B)` multi-return SIGNATURE is valid only as a
     /// function/closure return type — never as a VALUE type (a parameter /
@@ -2811,6 +2832,7 @@ pub const Lowering = struct {
             // Settling is the shared routine's other caller: a type question
             // asked before the node lowers answers off the settled reading.
             .juxtaposition => blk: {
+                if (lower_juxtaposition.appliesUnloweredLocalType(self, node)) break :blk .unresolved;
                 self.settleJuxtaposition(node);
                 break :blk self.inferExprType(node);
             },
