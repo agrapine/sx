@@ -51,8 +51,10 @@ const FormationLambda = struct {
     pack_arg_types: ?std.StringHashMap([]const TypeId),
     scope: Scope,
     context: Lowering.LexicalContext,
-    /// The comptime parameters of the inline call whose body forms it.
+    /// The comptime parameters of the inline call whose body forms it, and
+    /// that call.
     comptime_param_nodes: @FieldType(Lowering, "comptime_param_nodes"),
+    inline_call: ?lower_returns.InlineCall,
     instances: std.ArrayList(UniqueLambda) = .empty,
 };
 
@@ -554,6 +556,7 @@ fn formationLambda(self: *Lowering, lam: *const ast.Lambda, env_ty: TypeId, sig_
         .scope = Scope.init(self.alloc, null, &self.next_binding_id),
         .context = self.lexicalContext(),
         .comptime_param_nodes = if (self.comptime_param_nodes) |nodes| nodes.clone() catch unreachable else null,
+        .inline_call = if (self.inline_call) |call| call.clone(self.alloc) else null,
     };
     formation.context.view = .{ .floor = null, .captured = self.captureLocalTypes() };
     var scope = self.scope;
@@ -601,6 +604,7 @@ pub fn specializeFormationLambda(self: *Lowering, u: UniqueLambda, arg_types: []
     // called.
     self.forming_instance = null;
     self.comptime_param_nodes = formation.comptime_param_nodes;
+    self.inline_call = formation.inline_call;
     const saved_scope = self.scope;
     const saved_source = self.lexicalContext();
     const saved_bindings = self.type_bindings;

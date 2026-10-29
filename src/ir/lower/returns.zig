@@ -110,6 +110,15 @@ pub const InlineCall = struct {
     /// The literal each of `arguments` is the value of.
     values: []const *const Node,
 
+    pub fn clone(call: InlineCall, alloc: std.mem.Allocator) InlineCall {
+        const arguments = alloc.dupe(instances.Argument, call.arguments) catch @panic("out of memory");
+        for (arguments) |*argument| switch (argument.*) {
+            .string, .tree => |*bytes| bytes.* = alloc.dupe(u8, bytes.*) catch @panic("out of memory"),
+            else => {},
+        };
+        return .{ .fd = call.fd, .arguments = arguments, .values = alloc.dupe(*const Node, call.values) catch @panic("out of memory") };
+    }
+
     pub fn deinit(call: InlineCall, alloc: std.mem.Allocator) void {
         for (call.arguments) |argument| switch (argument) {
             .string, .tree => |bytes| alloc.free(bytes),
