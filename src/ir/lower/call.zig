@@ -576,10 +576,23 @@ fn calleeBeforeArgs(
         .identifier => |id| named: {
             if (resolveBuiltin(id.name) != null) return null;
             if (self.scope) |scope| if (scope.lookupNearestBoundary(id.name)) |nb| {
-                const binding = switch (nb.near) {
+                var binding = switch (nb.near) {
                     .binding => |b| b,
                     .local_fn => return null,
                 };
+                // A return inference's local constant has no ref: it is what it
+                // is declared from.
+                if (binding.constant_of) |of| {
+                    binding.ty = self.inferExprType(c.callee);
+                    if (self.callableShapeOf(binding.ty) == null) return null;
+                    break :named .{
+                        .ty = binding.ty,
+                        .ref = self.inferredConstant(of, binding.constant_scope),
+                        .node = c.callee,
+                        .name = id.name,
+                        .origin = .{ .local = binding },
+                    };
+                }
                 const shape = self.callableShapeOf(binding.ty) orelse return null;
                 // A fn-pointer pack-element alias dispatches through its substitution.
                 if (shape == .fn_ptr and binding.alias_node != null) return null;
