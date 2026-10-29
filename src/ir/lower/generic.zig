@@ -2316,11 +2316,11 @@ pub fn genericInstanceMethodReturnType(self: *Lowering, gm: GenericStructMethod)
     const saved = self.type_bindings;
     self.type_bindings = gm.bindings;
     defer self.type_bindings = saved;
-    const rt_node = gm.fd.return_type orelse return lower_returns.typeOfDeclaration(self, gm.fd);
+    if (lower_returns.answersReturn(self, gm.fd)) return lower_returns.typeOfDeclaration(self, gm.fd);
     const saved_src = self.lexicalContext();
     defer self.restoreLexicalContext(saved_src);
     self.setFunctionContext(gm.fd);
-    return self.resolveTypeWithBindings(rt_node);
+    return self.resolveTypeWithBindings(gm.fd.return_type.?);
 }
 
 /// THE single body-axis reader: select `method` of generic-struct instance

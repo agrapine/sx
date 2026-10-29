@@ -574,6 +574,12 @@ fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     return infer(self, fd.body, fd.is_arrow or binder != null, &root, key, sig);
 }
 
+/// Whether the routine answers `fd`'s return: it has no annotation, or its
+/// annotation is a callable binder the bindings in force leave open.
+pub fn answersReturn(self: *Lowering, fd: *const ast.FnDecl) bool {
+    return fd.return_type == null or lower_decl.callableReturnBinder(self, fd) != null;
+}
+
 /// `fd`'s inferred return as a type: `.unresolved` while it is being
 /// inferred or when no value types it.
 pub fn typeOfDeclaration(self: *Lowering, fd: *const ast.FnDecl) TypeId {
@@ -644,7 +650,7 @@ pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId,
 /// Refuse the value `fd`'s return could not be typed from, once its body has
 /// lowered and nothing else stops the build.
 pub fn refuseUntyped(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
-    if (fd.return_type != null and lower_decl.callableReturnBinder(self, fd) == null) return;
+    if (!answersReturn(self, fd)) return;
     const answer = ofDeclaration(self, fd) orelse return;
     switch (answer) {
         .type => {},

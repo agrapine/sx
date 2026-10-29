@@ -3806,7 +3806,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
 
     // An inferred return is settled once every declaration, global type and
     // source site is registered (Pass 1h); a declaration made later infers at once.
-    const settles_later = (fd.return_type == null or callableReturnBinder(self, fd) != null) and !self.returns_settled and
+    const settles_later = lower_returns.answersReturn(self, fd) and !self.returns_settled and
         fd.body.data != .intrinsic_expr and fd.extern_export != .extern_;
     const ret_ty: TypeId = if (settles_later) .unresolved else self.resolveReturnType(fd);
     defer if (settles_later) if (self.declFuncId(fd)) |fid| {
