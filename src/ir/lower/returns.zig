@@ -623,6 +623,9 @@ pub fn ofDeclaration(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
 
 fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     if (fd.body.data == .intrinsic_expr) return .{ .type = .void };
+    const saved_call = self.inline_call;
+    self.inline_call = callReadBy(self, fd);
+    defer self.inline_call = saved_call;
     var arguments = std.ArrayList(instances.Argument).empty;
     defer arguments.deinit(self.alloc);
     const key = declarationKey(self, fd, &arguments);
@@ -657,6 +660,15 @@ fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     const binder = lower_decl.callableReturnBinder(self, fd);
     const sig = if (binder) |b| self.boundCallableSig(b) else null;
     return infer(self, fd.body, fd.is_arrow or binder != null, &root, key, sig);
+}
+
+/// The inline call whose comptime parameters `fd`'s body reads: a call to
+/// `fd`, or the call a body-local `fd` is written in. Another function's body
+/// reads none.
+fn callReadBy(self: *Lowering, fd: *const ast.FnDecl) ?InlineCall {
+    const call = self.inline_call orelse return null;
+    if (call.fd == fd or self.body_local_fns.contains(fd)) return call;
+    return null;
 }
 
 /// Whether the routine answers `fd`'s return: it has no annotation, or its
@@ -696,6 +708,9 @@ pub fn returnOfSlot(self: *Lowering, fd: *const ast.FnDecl, ret: TypeId) TypeId 
 /// its synthesized name, with the pack maps the caller installed.
 pub fn ofPackInstance(self: *Lowering, fd: *const ast.FnDecl, key: instances.Key, pack_index: usize, element_names: []const []const u8, element_types: []const TypeId, tail_value: bool) ?Inferred {
     if (self.inferred_returns.get(key)) |answer| return answer;
+    const saved_call = self.inline_call;
+    self.inline_call = callReadBy(self, fd);
+    defer self.inline_call = saved_call;
     var root = Scope.init(self.alloc, null, &self.next_binding_id);
     defer root.deinit();
     for (fd.params, 0..) |p, i| {
