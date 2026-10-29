@@ -90,14 +90,105 @@ fn leanOn(self: *Lowering, in_progress: *const Frame) void {
     }
 }
 
-/// The identity `fd`'s answer is kept under: its declaration and the type
-/// bindings in force. None for a body-local function, whose root reaches its
-/// declaring scope, and under a runtime class, which `Self` resolves to.
+/// The identity `fd`'s answer is kept under: its declaration, the type
+/// bindings in force and an inline call's comptime arguments. None for a
+/// body-local function, whose root reaches its declaring scope, and under a
+/// runtime class, which `Self` resolves to.
 fn declarationKey(self: *Lowering, fd: *const ast.FnDecl, arguments: *std.ArrayList(instances.Argument)) ?instances.Key {
     if (self.body_local_fns.contains(fd) or self.current_runtime_class != null) return null;
     const declaration = self.declIdOf(.{ .fn_decl = fd }) orelse return null;
     if (self.type_bindings) |*bindings| instances.appendBindings(self.alloc, arguments, bindings);
+    appendInlineArguments(self, fd, arguments);
     return .{ .declaration = declaration, .arguments = arguments.items };
+}
+
+/// An inline call of a comptime function and the arguments its comptime
+/// parameters take there, which tell its instances apart.
+pub const InlineCall = struct {
+    fd: *const ast.FnDecl,
+    arguments: []const instances.Argument,
+};
+
+/// The inline call `args` makes to `fd`, read in the caller's frame: each
+/// comptime argument as `instances.Argument.literal` spells it or the value it
+/// names: a comptime parameter of the enclosing inline call, a module
+/// constant, a local string constant. An argument with no spelling ends them,
+/// as a pack instance's does. The caller frees `arguments`.
+pub fn inlineCall(self: *Lowering, fd: *const ast.FnDecl, args: []const *const Node) InlineCall {
+    var arguments = std.ArrayList(instances.Argument).empty;
+    var params = ComptimeParams.of(self, fd, args);
+    while (params.next()) |at| {
+        const argument = spelledArgument(self, args[at.arg]) orelse break;
+        arguments.append(self.alloc, argument) catch @panic("out of memory");
+    }
+    return .{ .fd = fd, .arguments = arguments.toOwnedSlice(self.alloc) catch @panic("out of memory") };
+}
+
+fn spelledArgument(self: *Lowering, arg: *const Node) ?instances.Argument {
+    if (instances.Argument.literal(arg)) |argument| return argument;
+    if (arg.data != .identifier) return null;
+    const name = arg.data.identifier.name;
+    if (self.inline_call) |call| {
+        var params = ComptimeParams.of(self, call.fd, null);
+        var k: usize = 0;
+        while (params.next()) |at| : (k += 1) {
+            if (k >= call.arguments.len) break;
+            if (std.mem.eql(u8, call.fd.params[at.param].name, name)) return call.arguments[k];
+        }
+    }
+    if (self.scope) |scope| if (scope.lookup(name)) |binding| {
+        const untyped = binding.untyped orelse return null;
+        return if (untyped == .string) .{ .string = untyped.string.raw } else null;
+    };
+    const constant = self.program_index.lookupInEnvironment(.module_const, self.lexicalContext().environment, name) orelse return null;
+    return instances.Argument.literal(constant.value);
+}
+
+/// `fd`'s comptime value parameters in order, each with the position of the
+/// call argument it takes: a type slot takes one only when the call spells its
+/// types, and a variadic parameter, or one the call leaves to its default,
+/// ends them.
+const ComptimeParams = struct {
+    l: *Lowering,
+    fd: *const ast.FnDecl,
+    arg_count: ?usize,
+    explicit: bool,
+    param: usize = 0,
+    arg: usize = 0,
+
+    fn of(l: *Lowering, fd: *const ast.FnDecl, args: ?[]const *const Node) ComptimeParams {
+        return .{
+            .l = l,
+            .fd = fd,
+            .arg_count = if (args) |a| a.len else null,
+            .explicit = if (args) |a| l.genericResolver().typesPassedExplicitly(fd, a) else false,
+        };
+    }
+
+    fn next(it: *ComptimeParams) ?struct { param: usize, arg: usize } {
+        const resolver = it.l.genericResolver();
+        while (it.param < it.fd.params.len) {
+            const p = &it.fd.params[it.param];
+            const index = it.param;
+            it.param += 1;
+            if (resolver.declaresTypeSlot(it.fd, p)) {
+                if (it.explicit) it.arg += 1;
+                continue;
+            }
+            if (p.is_variadic) return null;
+            if (it.arg_count) |n| if (it.arg >= n) return null;
+            const arg = it.arg;
+            it.arg += 1;
+            if (p.is_comptime) return .{ .param = index, .arg = arg };
+        }
+        return null;
+    }
+};
+
+fn appendInlineArguments(self: *Lowering, fd: *const ast.FnDecl, arguments: *std.ArrayList(instances.Argument)) void {
+    const call = self.inline_call orelse return;
+    if (call.fd != fd) return;
+    arguments.appendSlice(self.alloc, call.arguments) catch @panic("out of memory");
 }
 
 /// The number the function instance `key` forms its literals under.
@@ -109,9 +200,9 @@ pub fn instanceOwner(self: *Lowering, key: instances.Key) u32 {
 }
 
 /// The instance `fd`'s body forms its literals under: its declaration and,
-/// for a generic or body-local one, the type bindings in force. A comptime
-/// value argument types nothing, so it does not tell instances apart. Null for
-/// a declaration the index does not hold.
+/// for a generic or body-local one, the type bindings in force, and for an
+/// inline call the comptime arguments it takes. Null for a declaration the
+/// index does not hold.
 pub fn formingInstance(self: *Lowering, fd: *const ast.FnDecl) ?u32 {
     const declaration = self.declIdOf(.{ .fn_decl = fd }) orelse return null;
     var arguments = std.ArrayList(instances.Argument).empty;
@@ -119,6 +210,7 @@ pub fn formingInstance(self: *Lowering, fd: *const ast.FnDecl) ?u32 {
     if (fd.type_params.len > 0 or self.body_local_fns.contains(fd)) {
         if (self.type_bindings) |*bindings| instances.appendBindings(self.alloc, &arguments, bindings);
     }
+    appendInlineArguments(self, fd, &arguments);
     return instanceOwner(self, .{ .declaration = declaration, .arguments = arguments.items });
 }
 

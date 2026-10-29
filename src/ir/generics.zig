@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const type_bridge = @import("type_bridge.zig");
 const lower = @import("lower.zig");
 const init_plan = @import("lower/init_plan.zig");
+const lower_returns = @import("lower/returns.zig");
 const program_index = @import("program_index.zig");
 
 const Node = ast.Node;
@@ -602,6 +603,11 @@ pub const GenericResolver = struct {
         // is the `T` stub and print's Any boxing mis-tags the value.
         var tmp_bindings = self.buildTypeBindings(fd, c.args);
         defer tmp_bindings.deinit();
+        const saved_inline_call = self.l.inline_call;
+        defer self.l.inline_call = saved_inline_call;
+        const inline_call: ?lower_returns.InlineCall = if (Lowering.hasComptimeParams(fd) and !Lowering.isPackFn(fd)) lower_returns.inlineCall(self.l, fd, c.args) else null;
+        defer if (inline_call) |call| self.l.alloc.free(call.arguments);
+        self.l.inline_call = inline_call;
 
         // A TYPE param the arguments leave unbound resolves as `.unresolved`:
         // its return leaf names the template's own parameter, which has no

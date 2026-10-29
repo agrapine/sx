@@ -916,6 +916,8 @@ pub const Lowering = struct {
     /// The instance whose body, its lambdas' bodies included, is being typed or
     /// lowered; null outside any function instance.
     forming_instance: ?u32 = null,
+    /// The inline call of a comptime function being typed or lowered.
+    inline_call: ?lower_returns.InlineCall = null,
     /// The literal each such env type was named for.
     env_lambdas: std.AutoHashMap(TypeId, *const ast.Lambda),
     /// The callable signature each such literal was formed against, which a

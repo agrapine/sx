@@ -2161,6 +2161,8 @@ fn lowerComptimeCallArgsMode(
         return Ref.none;
 
     const caller_scope = self.scope;
+    const inline_call = lower_returns.inlineCall(self, fd, call_args);
+    defer self.alloc.free(inline_call.arguments);
     const at_entry = InlineArgFrame.capture(self, caller_scope);
     defer at_entry.install(self);
     var staging_scope = Scope.init(self.alloc, caller_scope, &self.next_binding_id);
@@ -2401,6 +2403,10 @@ fn lowerComptimeCallArgsMode(
     const saved_func_defer_base = self.func_defer_base;
     self.func_defer_base = self.defer_stack.items.len;
     defer self.func_defer_base = saved_func_defer_base;
+
+    const saved_inline_call = self.inline_call;
+    self.inline_call = inline_call;
+    defer self.inline_call = saved_inline_call;
 
     // The body is lowered by the SAME owner a real function's body goes
     // through, so the demand its declared return type carries, the tail's
