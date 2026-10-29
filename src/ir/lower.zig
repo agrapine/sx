@@ -124,6 +124,23 @@ pub const LocalTypeSite = struct {
 pub const LocalFnSite = struct {
     decl: *const ast.FnDecl,
     owner: LambdaOwner,
+    /// The type bindings in force, as `instances.appendBindings` lists them:
+    /// an `inline for` over types declares the function once per type.
+    bindings: []const instances.Argument,
+
+    pub const Context = struct {
+        pub fn hash(_: Context, site: LocalFnSite) u64 {
+            var h = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&h, site.decl);
+            std.hash.autoHash(&h, site.owner);
+            std.hash.autoHashStrat(&h, site.bindings, .DeepRecursive);
+            return h.final();
+        }
+
+        pub fn eql(_: Context, a: LocalFnSite, b: LocalFnSite) bool {
+            return a.decl == b.decl and std.meta.eql(a.owner, b.owner) and instances.argumentsEql(a.bindings, b.bindings);
+        }
+    };
 };
 
 /// The local types a type-name verdict sees: the live scopes above `floor`,
@@ -1086,8 +1103,9 @@ pub const Lowering = struct {
     /// generic body declares its functions under names of its own.
     local_fn_bindings: std.StringHashMap(?std.StringHashMap(TypeId)),
     /// A body-local function → the name of the function each body declaring it
-    /// declares, alike when its return is inferred and when it lowers.
-    local_fn_names: std.AutoHashMap(LocalFnSite, []const u8),
+    /// declares under each set of type bindings, alike when its return is
+    /// inferred and when it lowers.
+    local_fn_names: std.HashMap(LocalFnSite, []const u8, LocalFnSite.Context, std.hash_map.default_max_load_percentage),
     body_local_structs: std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance),
     /// A body-local type declaration → the body that declares it first, typed
     /// or lowered, which declares its type from the written node.
@@ -1926,7 +1944,7 @@ pub const Lowering = struct {
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
             .local_fn_bindings = std.StringHashMap(?std.StringHashMap(TypeId)).init(module.alloc),
-            .local_fn_names = std.AutoHashMap(LocalFnSite, []const u8).init(module.alloc),
+            .local_fn_names = .init(module.alloc),
             .body_local_structs = std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance).init(module.alloc),
             .local_type_owners = std.AutoHashMap(*const Node, LambdaOwner).init(module.alloc),
             .local_type_copies = std.AutoHashMap(LocalTypeSite, *const Node).init(module.alloc),

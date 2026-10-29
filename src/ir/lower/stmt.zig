@@ -14,6 +14,7 @@ const Module = mod_mod.Module;
 const lower = @import("../lower.zig");
 const lower_expr = @import("expr.zig");
 const lower_closure = @import("closure.zig");
+const instances = @import("../instances.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const Binding = lower.Binding;
@@ -1197,16 +1198,20 @@ pub fn lowerLocalFnDecl(self: *Lowering, fd: *const ast.FnDecl) void {
 
 /// Declare the body-local function `fd` as `name` for the statements after it,
 /// under a name of its own for block-scoped shadowing; answers that name. Each
-/// body declaring it declares one function, alike when its return is inferred
-/// and when it lowers.
+/// body declaring it declares one function under each set of type bindings in
+/// force, alike when its return is inferred and when it lowers.
 pub fn declareBodyLocalFn(self: *Lowering, name: []const u8, fd: *const ast.FnDecl) []const u8 {
     const scope = self.scope orelse {
         recordBodyLocalFn(self, fd, self.captureLocalTypes());
         self.program_index.registerFunction(name, fd, self.functionEnvironment(fd));
         return name;
     };
-    const declared = self.local_fn_names.getOrPut(.{ .decl = fd, .owner = lower_closure.lambdaOwner(self) }) catch @panic("out of memory");
+    var bindings = std.ArrayList(instances.Argument).empty;
+    defer bindings.deinit(self.alloc);
+    if (self.type_bindings) |*in_force| instances.appendBindings(self.alloc, &bindings, in_force);
+    const declared = self.local_fn_names.getOrPut(.{ .decl = fd, .owner = lower_closure.lambdaOwner(self), .bindings = bindings.items }) catch @panic("out of memory");
     if (!declared.found_existing) {
+        declared.key_ptr.bindings = instances.ownArguments(self.alloc, bindings.items);
         recordBodyLocalFn(self, fd, self.captureLocalTypes());
         const mangled = std.fmt.allocPrint(self.alloc, "{s}__{d}", .{ name, self.local_fn_counter }) catch @panic("out of memory");
         self.local_fn_counter += 1;
