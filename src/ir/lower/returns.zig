@@ -487,7 +487,7 @@ pub const Locals = struct {
     /// Bind what `stmt` declares for the statements after it.
     pub fn bind(self: *Locals, stmt: *Node) void {
         switch (stmt.data) {
-            .fn_decl => |fd| self.alias(fd.name, stmt, .{}),
+            .fn_decl => |*fd| self.bindFn(fd.name, fd, stmt),
             .struct_decl, .enum_decl, .union_decl, .error_set_decl => self.bindType(stmt.data.declName().?, stmt),
             .var_decl => |vd| {
                 const of = self.annotated(stmt.span, vd.value, vd.type_annotation) orelse return;
@@ -495,7 +495,7 @@ pub const Locals = struct {
             },
             .const_decl => |cd| {
                 switch (cd.value.data) {
-                    .fn_decl => return self.alias(cd.name, cd.value, .{}),
+                    .fn_decl => return self.bindFn(cd.name, &cd.value.data.fn_decl, cd.value),
                     .struct_decl, .enum_decl, .union_decl, .error_set_decl => return self.bindType(cd.name, cd.value),
                     else => {},
                 }
@@ -514,18 +514,19 @@ pub const Locals = struct {
         }
     }
 
-    /// Bring the local type `decl` declares as `name` into view as the type the
-    /// function being built gave it once it lowered the declaration. Unlowered
-    /// before then, and in a return inference, which types a body apart from
-    /// any of its lowerings.
-    fn bindType(self: *Locals, name: []const u8, decl: *const Node) void {
-        const source = self.l.current_source_file orelse self.l.main_file orelse return;
-        const lowered = if (self.l.inferring_returns == null) lower_stmt.loweredLocalType(self.l, decl) else null;
-        self.push().type_names.put(name, .{
-            .source = source,
-            .decl = lowered orelse lower_stmt.localTypeDeclaration(decl).?,
-            .unlowered = lowered == null,
-        }) catch @panic("out of memory");
+    /// Bind the body-local function `fd` as `name`, typed as its signature, and
+    /// declare it for the body forming it, the function that body's lowering
+    /// declares, which a compile-time evaluation the inference runs calls.
+    fn bindFn(self: *Locals, name: []const u8, fd: *const ast.FnDecl, of: *Node) void {
+        self.alias(name, of, .{});
+        _ = lower_stmt.declareBodyLocalFn(self.l, name, fd);
+    }
+
+    /// Declare the local type `written` declares as `name` for the body
+    /// forming it, the type that body's lowering declares.
+    fn bindType(self: *Locals, name: []const u8, written: *const Node) void {
+        _ = self.push();
+        lower_stmt.declareBodyLocalType(self.l, name, written);
     }
 
     /// Bind `name` to the payload of the optional `of` (`if v := o`,

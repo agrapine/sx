@@ -381,7 +381,7 @@ pub fn handsBackTail(lam: *const ast.Lambda, sig_target: ?CallableSig) bool {
 }
 
 /// The body a literal formed here belongs to.
-fn lambdaOwner(self: *Lowering) lower.LambdaOwner {
+pub fn lambdaOwner(self: *Lowering) lower.LambdaOwner {
     if (self.forming_instance) |n| return .{ .instance = n };
     const func = self.builder.cursor.func orelse return .{ .function = null };
     return self.init_recipe_owners.get(func) orelse .{ .function = func };

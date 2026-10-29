@@ -39,18 +39,6 @@ pub fn settle(self: *Lowering, node: *const Node) void {
         fuse(self, node, jx);
 }
 
-/// Whether `node`'s head applies a local type in view that the function being
-/// built has not lowered. Its statement registers the template as it lowers,
-/// so the node settles there and has no type before then.
-pub fn appliesUnloweredLocalType(self: *const Lowering, node: *const Node) bool {
-    const head = node.data.juxtaposition.expr;
-    if (head.data != .call) return false;
-    const callee = head.data.call.callee;
-    if (callee.data != .identifier) return false;
-    const local = self.localTypeInView(callee.data.identifier.name) orelse return false;
-    return local.unlowered;
-}
-
 /// Whether the head names a type to construct. A call head is one only when it
 /// applies a generic type constructor or a `-> Type` function; every other
 /// designator shape (bare name, qualified name, type application, variant key)

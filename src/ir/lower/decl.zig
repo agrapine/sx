@@ -3251,7 +3251,6 @@ pub fn selectNominalLeaf(self: *Lowering, name: []const u8, environment: imports
     }
     // A local type in view hides every module author of its name.
     if (self.localTypeInView(name)) |local| if (std.mem.eql(u8, local.source, from)) {
-        if (local.unlowered) return .{ .resolved = .unresolved };
         if (table.type_decl_tids.get(local.decl)) |tid| return .{ .resolved = tid };
     };
     // Bare nominal name. A bare TYPE name is visible iff a flat-import-
@@ -4165,7 +4164,7 @@ pub fn lazyLowerFunction(self: *Lowering, name: []const u8) void {
         return;
     }
 
-    var reentry = FnBodyReentry.enter(self);
+    var reentry = FnBodyReentry.enterKept(self);
     defer reentry.restore();
     self.setFunctionContext(fd);
     self.lowerFunction(fd, name, false);

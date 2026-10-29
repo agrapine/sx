@@ -114,15 +114,16 @@ fn putAbsentLocalTypes(view: *LocalTypes, from: *const LocalTypes) void {
 pub const LocalType = struct {
     source: []const u8,
     decl: *const anyopaque,
-    /// Brought into view before the function being built lowers its
-    /// declaration, or by return inference: each function lowering the
-    /// declaration gives it a type of its own, so a name of it has none yet.
-    unlowered: bool = false,
 };
 
 pub const LocalTypeSite = struct {
     decl: *const Node,
-    func: FuncId,
+    owner: LambdaOwner,
+};
+
+pub const LocalFnSite = struct {
+    decl: *const ast.FnDecl,
+    owner: LambdaOwner,
 };
 
 /// The local types a type-name verdict sees: the live scopes above `floor`,
@@ -1084,12 +1085,15 @@ pub const Lowering = struct {
     /// that lowering of its enclosing body declares it. Each lowering of a
     /// generic body declares its functions under names of its own.
     local_fn_bindings: std.StringHashMap(?std.StringHashMap(TypeId)),
+    /// A body-local function → the name of the function each body declaring it
+    /// declares, alike when its return is inferred and when it lowers.
+    local_fn_names: std.AutoHashMap(LocalFnSite, []const u8),
     body_local_structs: std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance),
-    /// A body-local type declaration → the IR function that lowers it first,
-    /// which declares its type from the written node.
-    local_type_owners: std.AutoHashMap(*const Node, FuncId),
-    /// A body-local type declaration lowered by another function → the copy of
-    /// it that function declares its type from.
+    /// A body-local type declaration → the body that declares it first, typed
+    /// or lowered, which declares its type from the written node.
+    local_type_owners: std.AutoHashMap(*const Node, LambdaOwner),
+    /// A body-local type declaration declared by another body → the copy of it
+    /// that body declares its type from.
     local_type_copies: std.AutoHashMap(LocalTypeSite, *const Node),
     /// A body-local declaration, or a node lowered away from where it is
     /// written → the local types in view there.
@@ -1517,12 +1521,18 @@ pub const Lowering = struct {
             return g;
         }
 
-        /// A declared body is lowered once and shared by every caller, so no
-        /// caller's generic substitution or comptime parameter reaches it, and
-        /// it reports its errors under a caller's muted pass too.
-        pub fn enterCached(l: *Lowering) FnBodyReentry {
+        /// A body lowered once and kept for every later caller reports its
+        /// errors under a caller's muted pass too.
+        pub fn enterKept(l: *Lowering) FnBodyReentry {
             const g = enter(l);
             l.diagnostics = l.diagnostics orelse l.muted_diagnostics;
+            return g;
+        }
+
+        /// A declared body is lowered once and shared by every caller, so no
+        /// caller's generic substitution or comptime parameter reaches it.
+        pub fn enterCached(l: *Lowering) FnBodyReentry {
+            const g = enterKept(l);
             l.type_bindings = null;
             l.comptime_value_bindings = null;
             l.comptime_param_nodes = null;
@@ -1916,8 +1926,9 @@ pub const Lowering = struct {
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
             .local_fn_bindings = std.StringHashMap(?std.StringHashMap(TypeId)).init(module.alloc),
+            .local_fn_names = std.AutoHashMap(LocalFnSite, []const u8).init(module.alloc),
             .body_local_structs = std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance).init(module.alloc),
-            .local_type_owners = std.AutoHashMap(*const Node, FuncId).init(module.alloc),
+            .local_type_owners = std.AutoHashMap(*const Node, LambdaOwner).init(module.alloc),
             .local_type_copies = std.AutoHashMap(LocalTypeSite, *const Node).init(module.alloc),
             .writer_types = std.AutoHashMap(*const anyopaque, ?*const LocalTypes).init(module.alloc),
             .anon_default_views = std.AutoHashMap(TypeId, ?*const LocalTypes).init(module.alloc),
@@ -2921,7 +2932,6 @@ pub const Lowering = struct {
             // Settling is the shared routine's other caller: a type question
             // asked before the node lowers answers off the settled reading.
             .juxtaposition => blk: {
-                if (lower_juxtaposition.appliesUnloweredLocalType(self, node)) break :blk .unresolved;
                 self.settleJuxtaposition(node);
                 break :blk self.inferExprType(node);
             },
