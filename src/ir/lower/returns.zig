@@ -12,6 +12,7 @@ const instances = @import("../instances.zig");
 const lower = @import("../lower.zig");
 const lower_comptime = @import("comptime.zig");
 const lower_generic = @import("generic.zig");
+const lower_stmt = @import("stmt.zig");
 const program_index_mod = @import("../program_index.zig");
 
 const TypeId = types.TypeId;
@@ -272,6 +273,7 @@ pub const Locals = struct {
     pub fn bind(self: *Locals, stmt: *Node) void {
         switch (stmt.data) {
             .fn_decl => |fd| self.alias(fd.name, stmt, .{}),
+            .struct_decl, .enum_decl, .union_decl, .error_set_decl => self.bindType(stmt.data.declName().?, stmt),
             .var_decl => |vd| {
                 const of = self.annotated(stmt.span, vd.value, vd.type_annotation) orelse return;
                 self.alias(vd.name, of, .{});
@@ -279,7 +281,7 @@ pub const Locals = struct {
             .const_decl => |cd| {
                 switch (cd.value.data) {
                     .fn_decl => return self.alias(cd.name, cd.value, .{}),
-                    .struct_decl, .enum_decl, .union_decl, .error_set_decl => return,
+                    .struct_decl, .enum_decl, .union_decl, .error_set_decl => return self.bindType(cd.name, cd.value),
                     else => {},
                 }
                 const untyped = if (cd.type_annotation == null) program_index_mod.untypedConst(cd.value, self.l) else null;
@@ -295,6 +297,12 @@ pub const Locals = struct {
             },
             else => {},
         }
+    }
+
+    /// Bring the local type `decl` declares as `name` into view, unlowered.
+    fn bindType(self: *Locals, name: []const u8, decl: *const Node) void {
+        const source = self.l.current_source_file orelse self.l.main_file orelse return;
+        self.push().type_names.put(name, .{ .source = source, .decl = lower_stmt.localTypeDeclaration(decl).?, .unlowered = true }) catch @panic("out of memory");
     }
 
     /// Bind `name` to the payload of the optional `of` (`if v := o`,

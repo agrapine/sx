@@ -1133,7 +1133,7 @@ fn copyNode(self: *Lowering, node: *const Node) *Node {
     return copy;
 }
 
-fn localTypeDeclaration(decl: *const Node) ?*const anyopaque {
+pub fn localTypeDeclaration(decl: *const Node) ?*const anyopaque {
     return switch (decl.data) {
         .struct_decl => |*sd| sd,
         .enum_decl => |*ed| ed,

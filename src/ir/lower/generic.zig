@@ -1788,6 +1788,7 @@ pub fn selectHeadType(self: *Lowering, name: []const u8) HeadTypeGate {
     const from = self.current_source_file orelse return .proceed;
     // A local type in view hides every module author of its name.
     if (self.localTypeInView(name)) |local| if (std.mem.eql(u8, local.source, from)) {
+        if (local.unlowered) return .{ .resolved = .unresolved };
         if (self.module.types.type_decl_tids.get(local.decl)) |tid| return .{ .resolved = tid };
     };
     if (self.program_index.decl_table == null or self.program_index.flat_import_graph == null) return .proceed;

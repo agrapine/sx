@@ -114,6 +114,10 @@ fn putAbsentLocalTypes(view: *LocalTypes, from: *const LocalTypes) void {
 pub const LocalType = struct {
     source: []const u8,
     decl: *const anyopaque,
+    /// Brought into view by return inference before its declaration lowers:
+    /// each function lowering the declaration gives it a type of its own, so
+    /// a name of it has none yet.
+    unlowered: bool = false,
 };
 
 pub const LocalTypeSite = struct {
