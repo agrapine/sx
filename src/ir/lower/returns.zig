@@ -10,7 +10,9 @@ const types = @import("../types.zig");
 const inst_mod = @import("../inst.zig");
 const instances = @import("../instances.zig");
 const lower = @import("../lower.zig");
+const lower_closure = @import("closure.zig");
 const lower_comptime = @import("comptime.zig");
+const lower_decl = @import("decl.zig");
 const lower_generic = @import("generic.zig");
 const lower_stmt = @import("stmt.zig");
 const program_index_mod = @import("../program_index.zig");
@@ -43,7 +45,7 @@ pub const Frame = struct {
 /// no `return` value the body's tail is the value. Null while `body` is
 /// already being inferred. Under `key`, an answer that leans on no unfinished
 /// one is kept once the declared returns are being settled.
-pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope, key: ?instances.Key) ?Inferred {
+pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope, key: ?instances.Key, sig: ?lower_closure.CallableSig) ?Inferred {
     var at = self.inferring_returns;
     while (at) |frame| : (at = frame.outer) {
         if (frame.body == body) {
@@ -62,7 +64,7 @@ pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope,
     self.target_type = null;
     defer self.target_type = saved_target;
 
-    var walk = Walk{ .l = self };
+    var walk = Walk{ .l = self, .sig = sig };
     if (tail_value and body.data != .block) {
         walk.value(body);
     } else {
@@ -98,8 +100,32 @@ fn declarationKey(self: *Lowering, fd: *const ast.FnDecl, arguments: *std.ArrayL
     return .{ .declaration = declaration, .arguments = arguments.items };
 }
 
+/// The number the function instance `key` forms its literals under.
+pub fn instanceOwner(self: *Lowering, key: instances.Key) u32 {
+    if (self.instance_owners.get(key)) |n| return n;
+    const n: u32 = @intCast(self.instance_owners.count());
+    self.instance_owners.put(instances.ownKey(self.alloc, key), n) catch @panic("out of memory");
+    return n;
+}
+
+/// The instance `fd`'s body forms its literals under: its declaration and,
+/// for a generic or body-local one, the type bindings in force. A comptime
+/// value argument types nothing, so it does not tell instances apart. Null for
+/// a declaration the index does not hold.
+pub fn formingInstance(self: *Lowering, fd: *const ast.FnDecl) ?u32 {
+    const declaration = self.declIdOf(.{ .fn_decl = fd }) orelse return null;
+    var arguments = std.ArrayList(instances.Argument).empty;
+    defer arguments.deinit(self.alloc);
+    if (fd.type_params.len > 0 or self.body_local_fns.contains(fd)) {
+        if (self.type_bindings) |*bindings| instances.appendBindings(self.alloc, &arguments, bindings);
+    }
+    return instanceOwner(self, .{ .declaration = declaration, .arguments = arguments.items });
+}
+
 const Walk = struct {
     l: *Lowering,
+    /// The signature a return-position callable binder types each value under.
+    sig: ?lower_closure.CallableSig = null,
     values: usize = 0,
     /// The typed value the answer met last, and the type met so far.
     met: ?*const Node = null,
@@ -169,7 +195,10 @@ const Walk = struct {
             if (w.null_span == null) w.null_span = v.span;
             return;
         }
+        const saved_sig = w.l.lambda_sig_target;
+        w.l.lambda_sig_target = w.sig;
         const ty = w.l.inferExprType(v);
+        w.l.lambda_sig_target = saved_sig;
         if (ty == .noreturn) return;
         if (ty == .unresolved) {
             if (w.untyped_span == null) w.untyped_span = v.span;
@@ -408,6 +437,14 @@ fn declarationParent(self: *Lowering, fd: *const ast.FnDecl) ?*Scope {
 /// its declared type, a comptime value parameter at its annotation, a
 /// synthesized protocol default's receiver at the conformer registered for it.
 pub fn ofDeclaration(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
+    const answer = ofBody(self, fd) orelse return null;
+    // A return-position callable binder names a callable: a body handing back
+    // none answers nothing.
+    if (answer == .type and answer.type == .void and lower_decl.callableReturnBinder(self, fd) != null) return .{ .untyped = fd.body.span };
+    return answer;
+}
+
+fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     if (fd.body.data == .intrinsic_expr) return .{ .type = .void };
     var arguments = std.ArrayList(instances.Argument).empty;
     defer arguments.deinit(self.alloc);
@@ -437,7 +474,12 @@ pub fn ofDeclaration(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
         self.pack_param_count = saved_ppc;
         self.pack_arg_types = saved_pat;
     }
-    return infer(self, fd.body, fd.is_arrow, &root, key);
+    const saved_forming = self.forming_instance;
+    self.forming_instance = formingInstance(self, fd);
+    defer self.forming_instance = saved_forming;
+    const binder = lower_decl.callableReturnBinder(self, fd);
+    const sig = if (binder) |b| self.boundCallableSig(b) else null;
+    return infer(self, fd.body, fd.is_arrow or binder != null, &root, key, sig);
 }
 
 /// `fd`'s inferred return as a type: `.unresolved` while it is being
@@ -482,12 +524,14 @@ pub fn ofPackInstance(self: *Lowering, fd: *const ast.FnDecl, key: instances.Key
     for (element_names, element_types, 0..) |name, ty, i| {
         root.put(name, .{ .ref = Ref.fromIndex(@intCast(i)), .ty = ty, .is_alloca = false });
     }
-    return infer(self, fd.body, tail_value, &root, key);
+    return infer(self, fd.body, tail_value, &root, key, null);
 }
 
 /// A lambda's inferred return: its parameters and the fields of its env
-/// behind a lambda boundary over the enclosing scope.
-pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId, env_struct_ty: ?TypeId) ?Inferred {
+/// behind a lambda boundary over the enclosing scope. `tail_value` holds for an
+/// expression body and for a lambda that hands back a value its demand's
+/// binder leaves open.
+pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId, env_struct_ty: ?TypeId, tail_value: bool) ?Inferred {
     var root = Scope.init(self.alloc, self.scope, &self.next_binding_id);
     defer root.deinit();
     root.boundary = .lambda;
@@ -502,13 +546,13 @@ pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId,
         }
     }
     for (lam.params, params) |p, ty| root.put(p.name, .{ .ref = Ref.fromIndex(0), .ty = ty, .is_alloca = false });
-    return infer(self, lam.body, lam.body.data != .block, &root, null);
+    return infer(self, lam.body, tail_value, &root, null, null);
 }
 
 /// Refuse the value `fd`'s return could not be typed from, once its body has
 /// lowered and nothing else stops the build.
 pub fn refuseUntyped(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
-    if (fd.return_type != null) return;
+    if (fd.return_type != null and lower_decl.callableReturnBinder(self, fd) == null) return;
     const answer = ofDeclaration(self, fd) orelse return;
     switch (answer) {
         .type => {},

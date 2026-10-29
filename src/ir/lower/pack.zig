@@ -1204,6 +1204,7 @@ pub fn monomorphizePackFn(
     // caller's `narrowed`/`narrowed_refs` to avoid a false-positive unwrap gate.
     var nested_guard = Lowering.NestedBodyGuard.enterCached(self);
     defer nested_guard.restore();
+    self.forming_instance = lower_returns.instanceOwner(self, key);
 
     const pack_param_idx = for (fd.params, 0..) |p, i| {
         if (isPackParam(p)) break i;

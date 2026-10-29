@@ -339,7 +339,7 @@ pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId, 
             return;
         },
         .value => |val| {
-            if (fixCallableReturn(self, val)) |fixed| ret_ty = fixed;
+            checkCallableReturn(self, val);
             const val_ty = self.builder.getRefType(val);
             if (val_ty != .void) {
                 const span = bodyTailSpan(body);
@@ -1502,30 +1502,16 @@ fn rejectValuelessReturn(self: *Lowering, span: ast.Span) void {
     }
 }
 
-/// Fix a return-position callable binder to the type of the value handed back,
-/// returning that type. The binder names the callable this body produces, so the
-/// value IS the answer — a `_{ … }` literal stays its own env struct.
-///
-/// A body returns ONE type. The first exit fixes it and answers the bound; every
-/// later exit is measured against that, and the binder stays pending so each one
-/// still types its value from the bound's signature.
-fn fixCallableReturn(self: *Lowering, ret_val: Ref) ?TypeId {
-    const binder = self.pending_callable_return orelse return null;
+/// Measure a value a return-position callable binder's body hands back against
+/// the routine's answer for it: a body returns ONE type, so an exit of another
+/// is reported. The binder stays pending so each exit types its value from the
+/// bound's signature.
+fn checkCallableReturn(self: *Lowering, ret_val: Ref) void {
+    const binder = self.pending_callable_return orelse return;
+    const fixed = self.fixed_callable_ret orelse return;
     const ty = self.builder.getRefType(ret_val);
-    if (ty == .unresolved or ty == .void) return null;
-    if (self.fixed_callable_ret) |fixed| {
-        if (ty != fixed) reportSecondCallableReturn(self, binder, fixed, ty);
-        return fixed;
-    }
-    self.fixed_callable_ret = ty;
-    // While inlining, `currentFunc()` is the caller; the inlined exit is this body's.
-    if (self.inline_return_target) |*exit| {
-        exit.ret_ty = ty;
-        self.setMergeParamType(exit.dest.callable, ty);
-    } else self.builder.currentFunc().ret = ty;
-    const bound = Lowering.callableBound(binder) orelse return ty;
-    self.checkCallableBound(bound, binder.data.type_expr.name, ty);
-    return ty;
+    if (ty == .unresolved or ty == .void) return;
+    if (ty != fixed) reportSecondCallableReturn(self, binder, fixed, ty);
 }
 
 fn reportSecondCallableReturn(self: *Lowering, binder: *const Node, fixed: TypeId, got: TypeId) void {
@@ -1616,7 +1602,7 @@ pub fn lowerReturn(self: *Lowering, rs: *const ast.ReturnStmt, span: ast.Span) v
     }
     self.force_block_value = saved_fbv_ret;
     self.target_type = old_target;
-    if (ret_val) |rv| _ = fixCallableReturn(self, rv);
+    if (ret_val) |rv| checkCallableReturn(self, rv);
 
     // Emit ALL pending defers for THIS function in LIFO order before the exit.
     // An inlined body drains only to its own base, so a caller defer that

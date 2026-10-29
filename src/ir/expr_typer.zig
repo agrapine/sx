@@ -454,6 +454,8 @@ pub const ExprTyper = struct {
                 // binding, never the reserved type — so it never resolves here as a
                 // Type (it was found in scope above, or is genuinely unresolved).
                 if (!id.is_raw and self.l.isKnownTypeName(id.name)) return .type_value;
+                // A function named as a value is its signature.
+                if (self.l.bareFnNameSignature(node)) |sig| return sig;
                 return .unresolved;
             },
             .type_expr => |te| {
@@ -645,29 +647,41 @@ pub const ExprTyper = struct {
                 }
                 break :blk self.l.inferExprType(nc.rhs);
             },
-            // A lambda literal's type is the closure it denotes, recovered from
-            // its annotations. The generic-call binder types args from the raw
-            // AST (notably the UFCS path, before args are lowered), so without
-            // this a `Closure(..) -> $R` worker couldn't bind `$R` from the
-            // lambda's declared return type. An unannotated param /
-            // body-inferred return stays `.unresolved` here — that arg simply
-            // doesn't contribute a binding, exactly as before.
+            // A lambda literal's type is its value: a written-env literal is
+            // the env struct it names, any other the `Closure` it denotes. An
+            // unannotated parameter reads the callable demand's signature, and
+            // an unannotated return is the body's, typed under the parameters.
             .lambda => |*lam| blk: {
-                if (lower_closure.hasFormationParam(lam))
+                if (lam.has_env or lower_closure.hasFormationParam(lam))
                     break :blk self.l.lambdaEnvType(lam) orelse .unresolved;
+                const sig = self.l.lambda_sig_target;
                 var pbuf = std.ArrayList(TypeId).empty;
                 defer pbuf.deinit(self.l.alloc);
-                for (lam.params) |p| {
-                    const pty: TypeId = if (p.type_expr.data == .inferred_type)
-                        .unresolved
+                var typed = true;
+                for (lam.params, 0..) |p, i| {
+                    const pty: TypeId = if (p.type_expr.data != .inferred_type)
+                        self.l.resolveTypeWithBindings(p.type_expr)
+                    else if (sig != null and i < sig.?.params.len)
+                        sig.?.params[i]
                     else
-                        self.l.resolveTypeWithBindings(p.type_expr);
-                    pbuf.append(self.l.alloc, pty) catch {};
+                        .unresolved;
+                    if (pty == .unresolved) typed = false;
+                    pbuf.append(self.l.alloc, pty) catch @panic("out of memory");
                 }
                 const ret: TypeId = if (lam.return_type) |rt|
                     self.l.resolveTypeWithBindings(rt)
-                else
-                    .unresolved;
+                else if (sig != null and sig.?.ret != .unresolved)
+                    sig.?.ret
+                else if (typed) ret: {
+                    const saved_sig = self.l.lambda_sig_target;
+                    self.l.lambda_sig_target = null;
+                    defer self.l.lambda_sig_target = saved_sig;
+                    const answer = lower_returns.ofLambda(self.l, lam, pbuf.items, null, lower_closure.handsBackTail(lam, saved_sig)) orelse break :ret .unresolved;
+                    break :ret switch (answer) {
+                        .type => |ty| ty,
+                        .untyped => .unresolved,
+                    };
+                } else .unresolved;
                 break :blk self.l.module.types.closureType(pbuf.items, ret);
             },
             // Inline asm result type (0→void, 1→T, N→named tuple) — the single

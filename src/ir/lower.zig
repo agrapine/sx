@@ -616,8 +616,14 @@ fn dotCallable(info: imports_mod.DeclInfo) bool {
 
 // ── Lowering ────────────────────────────────────────────────────────────
 
-/// A literal belongs to its source function's specialization, including inside initializer thunks.
-pub const LambdaKey = struct { lam: *const ast.Lambda, func: ?FuncId };
+/// The body a written literal's env type is minted for: a function instance —
+/// a declared, generic, pack or inlined comptime body, numbered in
+/// `instance_owners` — which exists before its function does, or, outside any
+/// instance, the function being built.
+pub const LambdaOwner = union(enum) { instance: u32, function: ?FuncId };
+
+/// A literal belongs to the body forming it, including inside initializer thunks.
+pub const LambdaKey = struct { lam: *const ast.Lambda, owner: LambdaOwner };
 
 pub const Lowering = struct {
     module: *Module,
@@ -903,20 +909,29 @@ pub const Lowering = struct {
     /// A written lambda literal's env struct, interned once for the typer and
     /// the lowering alike, keyed by the literal.
     lambda_env_types: std.AutoHashMap(LambdaKey, TypeId),
-    init_recipe_owners: std.AutoHashMap(FuncId, ?FuncId),
+    /// The body an initializer recipe's function forms its literals for.
+    init_recipe_owners: std.AutoHashMap(FuncId, LambdaOwner),
+    /// Each function instance a literal is formed in, numbered for `LambdaOwner`.
+    instance_owners: instances.Cache(u32),
+    /// The instance whose body, its lambdas' bodies included, is being typed or
+    /// lowered; null outside any function instance.
+    forming_instance: ?u32 = null,
     /// The literal each such env type was named for.
     env_lambdas: std.AutoHashMap(TypeId, *const ast.Lambda),
+    /// The callable signature each such literal was formed against, which a
+    /// function materialized from its env type types its parameters from.
+    env_lambda_sigs: std.AutoHashMap(TypeId, lower_closure.CallableSig),
     /// The env type whose function is being materialized on demand.
     materializing_lambda: ?TypeId = null,
     current_runtime_class: ?*const ast.RuntimeClassDecl = null, // set while lowering a `main = true` (or any sx-defined `@JniClass`) bodied method — `super.method(args)` dispatch resolves the parent class against this fcd's `extends =`
     current_runtime_method: ?ast.RuntimeMethodDecl = null, // the specific method whose body is being lowered; `super.<same_name>(...)` reuses its signature
     current_fn_decl: ?*const ast.FnDecl = null, // the declaration whose body is being lowered; `@vaStart` reads its `...` tail from it
-    /// A RETURN-position callable binder (`-> $F/(i64) -> i64`), while the type
-    /// it names is still unknown. Nothing at a call decides that binder, so the
-    /// value the body hands back fixes the function's return type.
+    /// A RETURN-position callable binder (`-> $F/(i64) -> i64`) no call binds,
+    /// while its body lowers: each value the body hands back types under the
+    /// bound's signature.
     pending_callable_return: ?*const ast.Node = null,
-    /// The type a return-position callable binder is fixed to, once an exit has
-    /// handed one back. Every later exit answers to it: a body returns one type.
+    /// The return routine's answer for that binder. Every exit answers to it: a
+    /// body returns one type.
     fixed_callable_ret: ?TypeId = null,
     /// Parameter and return types an unannotated `|x|` reads when the expected
     /// type is a callable binder. The argument's type is its own shape; this is
@@ -1409,6 +1424,7 @@ pub const Lowering = struct {
         continue_target: ?BlockId,
         loop_defer_base: usize,
         build_scopes: std.ArrayList(lower_build_block.Scope),
+        forming_instance: ?u32,
 
         pub fn enter(l: *Lowering) FnBodyReentry {
             const g = FnBodyReentry{
@@ -1446,6 +1462,7 @@ pub const Lowering = struct {
                 .continue_target = l.continue_target,
                 .loop_defer_base = l.loop_defer_base,
                 .build_scopes = l.build_scopes,
+                .forming_instance = l.forming_instance,
             };
             l.narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(l.alloc);
             l.open_calls = .empty;
@@ -1456,6 +1473,7 @@ pub const Lowering = struct {
             l.continue_target = null;
             l.loop_defer_base = 0;
             l.build_scopes = .empty;
+            l.forming_instance = null;
             // The `context.jni` Ref stack is lexical to ONE function's instruction
             // stream; move the visible base to the current top. Pack-fn mono
             // state is likewise lexical to the pack-fn body — null it so a
@@ -1523,6 +1541,7 @@ pub const Lowering = struct {
             l.loop_defer_base = g.loop_defer_base;
             l.build_scopes.deinit(l.alloc);
             l.build_scopes = g.build_scopes;
+            l.forming_instance = g.forming_instance;
         }
     };
 
@@ -1570,6 +1589,7 @@ pub const Lowering = struct {
         comptime_value_bindings: ?std.StringHashMap(i64),
         range_cursor: ?*const RangeCursor,
         cast_operand: ?CastOperand,
+        forming_instance: ?u32,
 
         pub fn enter(l: *Lowering) NestedBodyGuard {
             const g = NestedBodyGuard{
@@ -1596,6 +1616,7 @@ pub const Lowering = struct {
                 .error_boundary = l.error_boundary,
                 .current_fn_decl = l.current_fn_decl,
                 .cast_operand = l.cast_operand,
+                .forming_instance = l.forming_instance,
             };
             l.narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(l.alloc);
             l.open_calls = .empty;
@@ -1656,6 +1677,7 @@ pub const Lowering = struct {
             g.l.comptime_value_bindings = g.comptime_value_bindings;
             g.l.range_cursor = g.range_cursor;
             g.l.cast_operand = g.cast_operand;
+            g.l.forming_instance = g.forming_instance;
         }
     };
 
@@ -1870,8 +1892,10 @@ pub const Lowering = struct {
             .narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(module.alloc),
             .diag_enclosing_seen = std.StringHashMap(void).init(module.alloc),
             .lambda_env_types = std.AutoHashMap(LambdaKey, TypeId).init(module.alloc),
-            .init_recipe_owners = std.AutoHashMap(FuncId, ?FuncId).init(module.alloc),
+            .init_recipe_owners = std.AutoHashMap(FuncId, LambdaOwner).init(module.alloc),
+            .instance_owners = instances.Cache(u32).init(module.alloc),
             .env_lambdas = std.AutoHashMap(TypeId, *const ast.Lambda).init(module.alloc),
+            .env_lambda_sigs = std.AutoHashMap(TypeId, lower_closure.CallableSig).init(module.alloc),
             .alias_cycle_diagnosed = std.AutoHashMap(usize, void).init(module.alloc),
             .resolving_type_aliases = std.AutoHashMap(imports_mod.DeclId, void).init(module.alloc),
             .comptime_global_names = std.StringHashMap(void).init(module.alloc),
@@ -1915,6 +1939,7 @@ pub const Lowering = struct {
     // ── Type-resolution delegators ──────────────────────────────────
 
     pub fn resolveReturnType(self: *Lowering, fd: *const ast.FnDecl) TypeId {
+        if (lower_decl.callableReturnBinder(self, fd) != null) return lower_returns.typeOfDeclaration(self, fd);
         if (fd.return_type) |rt| {
             // A bare-paren multi-return signature `(A, B)` is valid HERE (return
             // position); it resolves to its reused tuple TypeId. Misuse as a VALUE

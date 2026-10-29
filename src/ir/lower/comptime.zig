@@ -24,6 +24,7 @@ const lower_bound = @import("bound.zig");
 const lower_decl = @import("decl.zig");
 const lower_open_set = @import("open_set.zig");
 const lower_error = @import("error.zig");
+const lower_returns = @import("returns.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const ConstFoldFrame = lower.ConstFoldFrame;
@@ -2412,19 +2413,18 @@ fn lowerComptimeCallArgsMode(
     // a `return` it generates is invisible to any pre-scan of the AST — and a
     // body with no exit context of its own emits the CALLER's `ret`.
     const ret_ty = self.resolveReturnType(fd);
-    const binder = lower_decl.callableReturnBinder(fd, ret_ty);
+    const binder = lower_decl.callableReturnBinder(self, fd);
     const inline_exit = classifyInlineExit(self, ret_ty, binder != null);
     const saved_exit = self.inline_return_target;
     self.inline_return_target = inline_exit;
     defer self.inline_return_target = saved_exit;
 
     // A return-position callable binder belongs to the body that declares it:
-    // the callee's is fixed by the callee's exits, and an enclosing body's is
-    // not answered by them.
+    // the callee's exits answer the callee's, and an enclosing body's is not
+    // answered by them.
     const saved_pcr = self.pending_callable_return;
     const saved_fcr = self.fixed_callable_ret;
-    self.pending_callable_return = binder;
-    self.fixed_callable_ret = null;
+    lower_decl.installCallableReturn(self, fd, ret_ty);
     defer {
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
@@ -2460,7 +2460,10 @@ fn lowerComptimeCallArgsMode(
     defer self.scope = saved_body_scope;
     self.bindNamedReturnSlots(fd, ret_ty, &named_return_scope);
 
+    const saved_forming = self.forming_instance;
+    self.forming_instance = lower_returns.formingInstance(self, fd);
     self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
+    self.forming_instance = saved_forming;
     if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name);
 
     // The call's value is formed at the destination and nowhere else.

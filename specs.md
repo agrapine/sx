@@ -2419,7 +2419,12 @@ values hand back — nothing (`void`), one value, or the positional product of
 several — typed under its own parameters, never under its caller's names. An
 arrow body's value is its return. The values meet at one type as an `if`'s
 results do ([§If Expression](#if-expression)); a value no type can be given to
-(a lone `null`) is refused: annotate the return type.
+(a lone `null`) is refused: annotate the return type. A callable handed back
+keeps its own type: a lambda literal that writes its env is that env's unique
+type ([§Unique Lambda Types](#unique-lambda-types)), another literal its
+`Closure`, a function named as a value its signature. A return-position binder
+`$F/(…) -> R` no call binds is answered the same way, each value typed under
+the bound's signature.
 ```sx
 // type is (i32) -> i32
 compute :: (x: i32) -> i32 { x * x; }
@@ -5065,8 +5070,9 @@ reads the type `Pol.a`): write such a body as a block (`-> Pol { .a }`).
 
 A lambda's value is the env struct it named, and nothing
 else. That type is **unique** to the literal, is written only through a binder —
-`$F/(…) -> R` in a parameter or a return — and carries no pointer: an empty env
-is a zero-sized value, and a two-field env is those two fields.
+`$F/(…) -> R` in a parameter or a return — or returned by a function with no
+return annotation, and carries no pointer: an empty env is a zero-sized value,
+and a two-field env is those two fields.
 
 `Closure(…) -> R` is the **erased** form of a callable — a fat pointer
 `{ fnPtr, env }` (16 bytes), against a bare function pointer's 8. A unique
