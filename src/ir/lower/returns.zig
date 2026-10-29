@@ -107,8 +107,8 @@ fn declarationKey(self: *Lowering, fd: *const ast.FnDecl, arguments: *std.ArrayL
 pub const InlineCall = struct {
     fd: *const ast.FnDecl,
     arguments: []const instances.Argument,
-    /// The literal each of `arguments` is the value of.
-    values: []const *const Node,
+    /// What each of `arguments` binds its parameter to.
+    values: []const lower_comptime.ComptimeArgument,
 
     pub fn clone(call: InlineCall, alloc: std.mem.Allocator) InlineCall {
         const arguments = alloc.dupe(instances.Argument, call.arguments) catch @panic("out of memory");
@@ -116,7 +116,7 @@ pub const InlineCall = struct {
             .string, .tree => |*bytes| bytes.* = alloc.dupe(u8, bytes.*) catch @panic("out of memory"),
             else => {},
         };
-        return .{ .fd = call.fd, .arguments = arguments, .values = alloc.dupe(*const Node, call.values) catch @panic("out of memory") };
+        return .{ .fd = call.fd, .arguments = arguments, .values = alloc.dupe(lower_comptime.ComptimeArgument, call.values) catch @panic("out of memory") };
     }
 
     pub fn deinit(call: InlineCall, alloc: std.mem.Allocator) void {
@@ -130,30 +130,25 @@ pub const InlineCall = struct {
 };
 
 /// The inline call `args` makes to `fd` as its lowering binds it: each
-/// comptime parameter's value in `bound`, up to the first with none at compile
-/// time.
+/// comptime parameter's value in `bound`, up to the first `bound` lacks.
 pub fn boundInlineCall(self: *Lowering, fd: *const ast.FnDecl, args: []const *const Node, bound: std.StringHashMap(lower_comptime.ComptimeArgument)) InlineCall {
     var call = InlineCallBuilder{ .l = self, .fd = fd };
     var params = ComptimeParams.of(self, fd, args);
     while (params.next()) |at| {
-        const value = switch (bound.get(fd.params[at.param].name) orelse break) {
-            .node => |node| node,
-            .runtime => break,
-        };
-        if (!call.add(value)) break;
+        if (!call.add(bound.get(fd.params[at.param].name) orelse break)) break;
     }
     return call.finish();
 }
 
 /// The inline call `args` makes to `fd` as its call types: each comptime
 /// argument's value read in the caller's frame as its lowering reads it, up to
-/// the first with none here. `callee` holds the bindings `fd`'s binders take
-/// from the call.
+/// the first the lowering refuses. `callee` holds the bindings `fd`'s binders
+/// take from the call.
 pub fn typedInlineCall(self: *Lowering, fd: *const ast.FnDecl, args: []const *const Node, callee: std.StringHashMap(TypeId)) InlineCall {
     var call = InlineCallBuilder{ .l = self, .fd = fd };
     var params = ComptimeParams.of(self, fd, args);
     while (params.next()) |at| {
-        const value = lower_comptime.argumentLiteral(self, fd, &fd.params[at.param], args[at.arg], callee) orelse break;
+        const value = lower_comptime.argumentBinding(self, fd, &fd.params[at.param], args[at.arg], callee) orelse break;
         if (!call.add(value)) break;
     }
     return call.finish();
@@ -163,13 +158,18 @@ const InlineCallBuilder = struct {
     l: *Lowering,
     fd: *const ast.FnDecl,
     arguments: std.ArrayList(instances.Argument) = .empty,
-    values: std.ArrayList(*const Node) = .empty,
+    values: std.ArrayList(lower_comptime.ComptimeArgument) = .empty,
 
-    /// Append the value `literal` spells. False for one no argument spells.
-    fn add(b: *InlineCallBuilder, literal: *const Node) bool {
-        const argument = valueArgument(b.l, literal) orelse return false;
+    /// Append what `value` binds. A payload variant with no value at compile
+    /// time keys as `runtime`: the body cannot read it at compile time, so it
+    /// tells no two calls apart. False for a literal no argument spells.
+    fn add(b: *InlineCallBuilder, value: lower_comptime.ComptimeArgument) bool {
+        const argument: instances.Argument = switch (value) {
+            .node => |literal| valueArgument(b.l, literal) orelse return false,
+            .runtime => .runtime,
+        };
         b.arguments.append(b.l.alloc, argument) catch @panic("out of memory");
-        b.values.append(b.l.alloc, literal) catch @panic("out of memory");
+        b.values.append(b.l.alloc, value) catch @panic("out of memory");
         return true;
     }
 

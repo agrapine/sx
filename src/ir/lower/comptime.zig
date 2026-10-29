@@ -1905,11 +1905,11 @@ fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Pa
     };
 }
 
-/// The literal comptime parameter `param` of `fd` binds for the call argument
-/// `arg`, read as `comptimeArgument` reads it, with nothing reported. `callee`
-/// holds the bindings `fd`'s binders take from the call. Null when it has no
-/// value here.
-pub fn argumentLiteral(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node, callee: std.StringHashMap(TypeId)) ?*const Node {
+/// What comptime parameter `param` of `fd` binds for the call argument `arg`,
+/// read as `comptimeArgument` reads it, with nothing reported. `callee` holds
+/// the bindings `fd`'s binders take from the call. Null when the lowering
+/// refuses it.
+pub fn argumentBinding(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node, callee: std.StringHashMap(TypeId)) ?ComptimeArgument {
     const saved_diagnostics = self.diagnostics;
     self.diagnostics = null;
     defer self.diagnostics = saved_diagnostics;
@@ -1921,8 +1921,9 @@ pub fn argumentLiteral(self: *Lowering, fd: *const ast.FnDecl, param: *const ast
     const written = (if (self.inferring_returns != null) routineFrameNode(self, arg) else callerFrameNode(self, arg)) catch return null;
     const ty = if (param_ty == .unresolved) self.inferExprType(written) else param_ty;
     return switch (argumentValue(self, written, ty, param.name, false)) {
-        .literal => |node| node,
-        .runtime, .refused => null,
+        .literal => |node| .{ .node = node },
+        .runtime => .{ .runtime = arg },
+        .refused => null,
     };
 }
 
@@ -1937,7 +1938,7 @@ fn routineFrameNode(self: *Lowering, node: *const Node) error{ NoValue, OutOfMem
         var k: usize = 0;
         while (params.next()) |at| : (k += 1) {
             if (k >= call.values.len) break;
-            try frame.put(call.fd.params[at.param].name, .{ .node = call.values[k] });
+            try frame.put(call.fd.params[at.param].name, call.values[k]);
         }
     }
     const saved_cpn = self.comptime_param_nodes;

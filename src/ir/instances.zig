@@ -14,6 +14,8 @@ pub const Argument = union(enum) {
     tree: []const u8,
     pack: []const types.TypeId,
     binding: struct { name: []const u8, ty: types.TypeId },
+    /// A comptime argument with no value at compile time.
+    runtime,
 
     pub fn literal(node: *const ast.Node) ?Argument {
         return switch (node.data) {
@@ -48,6 +50,7 @@ pub const Key = struct {
                     .tree => |v| std.mem.eql(u8, v, y.tree),
                     .pack => |v| std.mem.eql(types.TypeId, v, y.pack),
                     .binding => |v| v.ty == y.binding.ty and std.mem.eql(u8, v.name, y.binding.name),
+                    .runtime => true,
                     inline else => |v, tag| v == @field(y, @tagName(tag)),
                 };
                 if (!equal) return false;

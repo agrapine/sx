@@ -411,7 +411,8 @@ pub const Scope = struct {
     /// What a value binding reached by crossing this scope is.
     boundary: Boundary = .none,
     /// For a `comptime_eval` boundary: the function the bindings above it
-    /// belong to.
+    /// belong to. Null for an evaluation no function is built around, as in a
+    /// return inference.
     owner: ?FuncId = null,
 
     pub const Boundary = enum {
@@ -431,7 +432,8 @@ pub const Scope = struct {
         /// A value binding above it belongs to `owner`, whose refs the
         /// evaluation's function cannot read: a local constant's value is
         /// emitted again, and any other binding is a runtime value, which has
-        /// none at compile time.
+        /// none at compile time. A return inference's local constant has no
+        /// ref, and reads as what it is declared from.
         comptime_eval,
     };
 
@@ -509,7 +511,7 @@ pub const Scope = struct {
         var s: ?*const Scope = self;
         var crossing = Crossing{};
         while (s) |sc| : (s = sc.parent) {
-            if (sc.map.get(name)) |b| return .{ .binding = b, .crossed = crossing.of(), .owner = crossing.owner };
+            if (sc.map.get(name)) |b| return .{ .binding = b, .crossed = crossing.of(b), .owner = crossing.owner };
             crossing.cross(sc);
         }
         return .{ .binding = null, .crossed = .none };
@@ -518,17 +520,20 @@ pub const Scope = struct {
     /// The boundaries a lookup has crossed so far.
     const Crossing = struct {
         first: Boundary = .none,
+        evaluation: bool = false,
         owner: ?FuncId = null,
 
         fn cross(c: *Crossing, sc: *const Scope) void {
             if (sc.boundary == .comptime_eval) {
+                c.evaluation = true;
                 c.owner = sc.owner;
             } else if (c.first == .none) c.first = sc.boundary;
         }
 
-        fn of(c: Crossing) Boundary {
+        fn of(c: Crossing, b: Binding) Boundary {
             if (c.first != .none) return c.first;
-            return if (c.owner != null) .comptime_eval else .none;
+            if (!c.evaluation or (b.ref == Ref.none and b.constant_of != null)) return .none;
+            return .comptime_eval;
         }
     };
 
@@ -576,7 +581,7 @@ pub const Scope = struct {
         var s: ?*const Scope = self;
         var crossing = Crossing{};
         while (s) |sc| : (s = sc.parent) {
-            if (sc.map.get(name)) |b| return .{ .near = .{ .binding = b }, .crossed = crossing.of(), .owner = crossing.owner };
+            if (sc.map.get(name)) |b| return .{ .near = .{ .binding = b }, .crossed = crossing.of(b), .owner = crossing.owner };
             if (sc.fn_names.get(name)) |m| return .{ .near = .{ .local_fn = m }, .crossed = crossing.first };
             crossing.cross(sc);
         }
@@ -3234,7 +3239,7 @@ pub const Lowering = struct {
     /// function as one of its own while the fold awaits, or after an error,
     /// which is its reason.
     pub fn crossedBinding(self: *Lowering, name: []const u8, span: ?ast.Span, sb: Scope.ScopedBinding, ty: TypeId) Ref {
-        if (sb.crossed == .comptime_eval) if (self.builder.refOpIn(sb.owner.?, sb.binding.?.ref)) |op| switch (op) {
+        if (sb.crossed == .comptime_eval) if (sb.owner) |owner| if (self.builder.refOpIn(owner, sb.binding.?.ref)) |op| switch (op) {
             .poison, .awaiting => if (self.expansion.awaiting() or (self.diagnostics != null and self.diagnostics.?.hasErrors())) {
                 self.crossed_recoveries += 1;
                 return if (op == .awaiting and self.expansion.awaiting()) self.awaiting(ty) else self.builder.poison(ty);
