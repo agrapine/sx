@@ -811,7 +811,7 @@ fn instanceSpelling(self: *Lowering, name: []const u8, arguments: []const instan
         .type_id => |t| parts.append(self.alloc, self.formatTypeName(t)) catch return name,
         .pack => |pack| for (pack) |t| parts.append(self.alloc, self.formatTypeName(t)) catch return name,
         .integer => |v| parts.append(self.alloc, std.fmt.allocPrint(self.alloc, "{d}", .{v}) catch return name) catch return name,
-        .character, .boolean, .float_bits, .string, .binding => unreachable,
+        .character, .boolean, .float_bits, .string, .tree, .binding => unreachable,
     };
     const joined = std.mem.join(self.alloc, ", ", parts.items) catch return name;
     return std.fmt.allocPrint(self.alloc, "{s}({s})", .{ name, joined }) catch name;

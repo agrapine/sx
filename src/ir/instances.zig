@@ -10,6 +10,8 @@ pub const Argument = union(enum) {
     boolean: bool,
     float_bits: u64,
     string: []const u8,
+    /// A literal tree other than a scalar or a string, as its rendering.
+    tree: []const u8,
     pack: []const types.TypeId,
     binding: struct { name: []const u8, ty: types.TypeId },
 
@@ -43,6 +45,7 @@ pub const Key = struct {
                 if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
                 const equal = switch (x) {
                     .string => |v| std.mem.eql(u8, v, y.string),
+                    .tree => |v| std.mem.eql(u8, v, y.tree),
                     .pack => |v| std.mem.eql(types.TypeId, v, y.pack),
                     .binding => |v| v.ty == y.binding.ty and std.mem.eql(u8, v.name, y.binding.name),
                     inline else => |v, tag| v == @field(y, @tagName(tag)),
@@ -75,6 +78,7 @@ pub fn ownKey(alloc: std.mem.Allocator, key: Key) Key {
     const args = alloc.dupe(Argument, key.arguments) catch @panic("out of memory");
     for (args) |*arg| switch (arg.*) {
         .string => |s| arg.string = alloc.dupe(u8, s) catch @panic("out of memory"),
+        .tree => |s| arg.tree = alloc.dupe(u8, s) catch @panic("out of memory"),
         .pack => |p| arg.pack = alloc.dupe(types.TypeId, p) catch @panic("out of memory"),
         .binding => |*b| b.name = alloc.dupe(u8, b.name) catch @panic("out of memory"),
         else => {},

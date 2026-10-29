@@ -102,53 +102,136 @@ fn declarationKey(self: *Lowering, fd: *const ast.FnDecl, arguments: *std.ArrayL
     return .{ .declaration = declaration, .arguments = arguments.items };
 }
 
-/// An inline call of a comptime function and the arguments its comptime
-/// parameters take there, which tell its instances apart.
+/// An inline call of a comptime function and the values its comptime
+/// parameters bind there, which tell its instances apart.
 pub const InlineCall = struct {
     fd: *const ast.FnDecl,
     arguments: []const instances.Argument,
+    /// The literal each of `arguments` is the value of.
+    values: []const *const Node,
+
+    pub fn deinit(call: InlineCall, alloc: std.mem.Allocator) void {
+        for (call.arguments) |argument| switch (argument) {
+            .string, .tree => |bytes| alloc.free(bytes),
+            else => {},
+        };
+        alloc.free(call.arguments);
+        alloc.free(call.values);
+    }
 };
 
-/// The inline call `args` makes to `fd`, read in the caller's frame: each
-/// comptime argument as `instances.Argument.literal` spells it or the value it
-/// names: a comptime parameter of the enclosing inline call, a module
-/// constant, a local string constant. An argument with no spelling ends them,
-/// as a pack instance's does. The caller frees `arguments`.
-pub fn inlineCall(self: *Lowering, fd: *const ast.FnDecl, args: []const *const Node) InlineCall {
-    var arguments = std.ArrayList(instances.Argument).empty;
+/// The inline call `args` makes to `fd` as its lowering binds it: each
+/// comptime parameter's value in `bound`, up to the first with none at compile
+/// time.
+pub fn boundInlineCall(self: *Lowering, fd: *const ast.FnDecl, args: []const *const Node, bound: std.StringHashMap(lower_comptime.ComptimeArgument)) InlineCall {
+    var call = InlineCallBuilder{ .l = self, .fd = fd };
     var params = ComptimeParams.of(self, fd, args);
     while (params.next()) |at| {
-        const argument = spelledArgument(self, args[at.arg]) orelse break;
-        arguments.append(self.alloc, argument) catch @panic("out of memory");
+        const value = switch (bound.get(fd.params[at.param].name) orelse break) {
+            .node => |node| node,
+            .runtime => break,
+        };
+        if (!call.add(value)) break;
     }
-    return .{ .fd = fd, .arguments = arguments.toOwnedSlice(self.alloc) catch @panic("out of memory") };
+    return call.finish();
 }
 
-fn spelledArgument(self: *Lowering, arg: *const Node) ?instances.Argument {
-    if (instances.Argument.literal(arg)) |argument| return argument;
-    if (arg.data != .identifier) return null;
-    const name = arg.data.identifier.name;
-    if (self.inline_call) |call| {
-        var params = ComptimeParams.of(self, call.fd, null);
-        var k: usize = 0;
-        while (params.next()) |at| : (k += 1) {
-            if (k >= call.arguments.len) break;
-            if (std.mem.eql(u8, call.fd.params[at.param].name, name)) return call.arguments[k];
-        }
+/// The inline call `args` makes to `fd` as its call types: each comptime
+/// argument's value read in the caller's frame as its lowering reads it, up to
+/// the first with none here. `callee` holds the bindings `fd`'s binders take
+/// from the call.
+pub fn typedInlineCall(self: *Lowering, fd: *const ast.FnDecl, args: []const *const Node, callee: std.StringHashMap(TypeId)) InlineCall {
+    var call = InlineCallBuilder{ .l = self, .fd = fd };
+    var params = ComptimeParams.of(self, fd, args);
+    while (params.next()) |at| {
+        const value = lower_comptime.argumentLiteral(self, fd, &fd.params[at.param], args[at.arg], callee) orelse break;
+        if (!call.add(value)) break;
     }
-    if (self.scope) |scope| if (scope.lookup(name)) |binding| {
-        const untyped = binding.untyped orelse return null;
-        return if (untyped == .string) .{ .string = untyped.string.raw } else null;
-    };
-    const constant = self.program_index.lookupInEnvironment(.module_const, self.lexicalContext().environment, name) orelse return null;
-    return instances.Argument.literal(constant.value);
+    return call.finish();
+}
+
+const InlineCallBuilder = struct {
+    l: *Lowering,
+    fd: *const ast.FnDecl,
+    arguments: std.ArrayList(instances.Argument) = .empty,
+    values: std.ArrayList(*const Node) = .empty,
+
+    /// Append the value `literal` spells. False for one no argument spells.
+    fn add(b: *InlineCallBuilder, literal: *const Node) bool {
+        const argument = valueArgument(b.l, literal) orelse return false;
+        b.arguments.append(b.l.alloc, argument) catch @panic("out of memory");
+        b.values.append(b.l.alloc, literal) catch @panic("out of memory");
+        return true;
+    }
+
+    fn finish(b: *InlineCallBuilder) InlineCall {
+        return .{
+            .fd = b.fd,
+            .arguments = b.arguments.toOwnedSlice(b.l.alloc) catch @panic("out of memory"),
+            .values = b.values.toOwnedSlice(b.l.alloc) catch @panic("out of memory"),
+        };
+    }
+};
+
+/// The argument the value the literal tree `literal` spells keys as: a string
+/// as its bytes, a scalar as `instances.Argument.literal` spells it, and any
+/// other tree as its rendering.
+fn valueArgument(self: *Lowering, literal: *const Node) ?instances.Argument {
+    if (literal.data == .string_literal)
+        return .{ .string = self.alloc.dupe(u8, self.stringLiteralBytes(literal.data.string_literal)) catch @panic("out of memory") };
+    if (instances.Argument.literal(literal)) |argument| return argument;
+    var text = std.ArrayList(u8).empty;
+    if (!renderLiteral(self, literal, &text)) {
+        text.deinit(self.alloc);
+        return null;
+    }
+    return .{ .tree = text.toOwnedSlice(self.alloc) catch @panic("out of memory") };
+}
+
+/// Write the literal tree `node` to `out`, each part delimited by its length
+/// or its kind. False for a node that is no literal tree.
+fn renderLiteral(self: *Lowering, node: *const Node, out: *std.ArrayList(u8)) bool {
+    switch (node.data) {
+        .string_literal => |lit| {
+            const bytes = self.stringLiteralBytes(lit);
+            out.print(self.alloc, "s{d}:{s}", .{ bytes.len, bytes }) catch @panic("out of memory");
+        },
+        .int_literal => |v| out.print(self.alloc, "i{d};", .{v.value}) catch @panic("out of memory"),
+        .char_literal => |v| out.print(self.alloc, "c{d};", .{v.value}) catch @panic("out of memory"),
+        .bool_literal => |v| out.print(self.alloc, "b{d};", .{@intFromBool(v.value)}) catch @panic("out of memory"),
+        .float_literal => |v| out.print(self.alloc, "f{x};", .{@as(u64, @bitCast(v.value))}) catch @panic("out of memory"),
+        .null_literal => out.appendSlice(self.alloc, "n;") catch @panic("out of memory"),
+        .enum_literal => |e| out.print(self.alloc, ".{d}:{s}", .{ e.name.len, e.name }) catch @panic("out of memory"),
+        .call => |call| {
+            if (call.callee.data != .enum_literal) return false;
+            const name = call.callee.data.enum_literal.name;
+            out.print(self.alloc, ".{d}:{s}({d}:", .{ name.len, name, call.args.len }) catch @panic("out of memory");
+            for (call.args) |arg| if (!renderLiteral(self, arg, out)) return false;
+        },
+        .struct_literal => |sl| {
+            if (sl.struct_name != null or sl.type_expr != null or sl.init_block != null) return false;
+            out.print(self.alloc, "{{{d}:", .{sl.field_inits.len}) catch @panic("out of memory");
+            for (sl.field_inits) |field| {
+                const name = field.name orelse "";
+                out.print(self.alloc, "{d}:{s}=", .{ name.len, name }) catch @panic("out of memory");
+                if (!renderLiteral(self, field.value, out)) return false;
+            }
+        },
+        .array_literal => |al| {
+            if (al.type_expr != null) return false;
+            out.print(self.alloc, "[{d}:", .{al.elements.len}) catch @panic("out of memory");
+            for (al.elements) |element| if (!renderLiteral(self, element, out)) return false;
+        },
+        else => return false,
+    }
+    return true;
 }
 
 /// `fd`'s comptime value parameters in order, each with the position of the
 /// call argument it takes: a type slot takes one only when the call spells its
 /// types, and a variadic parameter, or one the call leaves to its default,
 /// ends them.
-const ComptimeParams = struct {
+pub const ComptimeParams = struct {
     l: *Lowering,
     fd: *const ast.FnDecl,
     arg_count: ?usize,
@@ -156,7 +239,7 @@ const ComptimeParams = struct {
     param: usize = 0,
     arg: usize = 0,
 
-    fn of(l: *Lowering, fd: *const ast.FnDecl, args: ?[]const *const Node) ComptimeParams {
+    pub fn of(l: *Lowering, fd: *const ast.FnDecl, args: ?[]const *const Node) ComptimeParams {
         return .{
             .l = l,
             .fd = fd,
@@ -165,7 +248,7 @@ const ComptimeParams = struct {
         };
     }
 
-    fn next(it: *ComptimeParams) ?struct { param: usize, arg: usize } {
+    pub fn next(it: *ComptimeParams) ?struct { param: usize, arg: usize } {
         const resolver = it.l.genericResolver();
         while (it.param < it.fd.params.len) {
             const p = &it.fd.params[it.param];

@@ -1905,9 +1905,56 @@ fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Pa
     };
 }
 
+/// The literal comptime parameter `param` of `fd` binds for the call argument
+/// `arg`, read as `comptimeArgument` reads it, with nothing reported. `callee`
+/// holds the bindings `fd`'s binders take from the call. Null when it has no
+/// value here.
+pub fn argumentLiteral(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node, callee: std.StringHashMap(TypeId)) ?*const Node {
+    const saved_diagnostics = self.diagnostics;
+    self.diagnostics = null;
+    defer self.diagnostics = saved_diagnostics;
+    const param_ty = param_ty: {
+        var own = generics_mod.installTypeBindings(self, callee);
+        defer own.exit();
+        break :param_ty self.resolveParamTypeInEnvironment(self.functionEnvironment(fd), param);
+    };
+    const written = (if (self.inferring_returns != null) routineFrameNode(self, arg) else callerFrameNode(self, arg)) catch return null;
+    const ty = if (param_ty == .unresolved) self.inferExprType(written) else param_ty;
+    return switch (argumentValue(self, written, ty, param.name, false)) {
+        .literal => |node| node,
+        .runtime, .refused => null,
+    };
+}
+
+/// `node` with each name a return inference binds at compile time replaced by
+/// what it binds: a local constant, or a comptime parameter of the inline call
+/// whose body it infers.
+fn routineFrameNode(self: *Lowering, node: *const Node) error{ NoValue, OutOfMemory }!*const Node {
+    var frame = std.StringHashMap(ComptimeArgument).init(self.alloc);
+    defer frame.deinit();
+    if (self.inline_call) |call| {
+        var params = lower_returns.ComptimeParams.of(self, call.fd, null);
+        var k: usize = 0;
+        while (params.next()) |at| : (k += 1) {
+            if (k >= call.values.len) break;
+            try frame.put(call.fd.params[at.param].name, .{ .node = call.values[k] });
+        }
+    }
+    const saved_cpn = self.comptime_param_nodes;
+    const saved_cursor = self.range_cursor;
+    self.comptime_param_nodes = frame;
+    self.range_cursor = null;
+    defer {
+        self.comptime_param_nodes = saved_cpn;
+        self.range_cursor = saved_cursor;
+    }
+    return callerFrameNode(self, node);
+}
+
 /// `node` with each name the caller binds at compile time replaced by what
-/// it binds: a comptime parameter of the body the call is written in, or an
-/// `inline for` cursor. A comptime wrapper sees neither.
+/// it binds: a comptime parameter of the body the call is written in, an
+/// `inline for` cursor, or a local constant a return inference binds. A
+/// comptime wrapper sees none of them.
 fn callerFrameNode(self: *Lowering, node: *const Node) error{ NoValue, OutOfMemory }!*const Node {
     switch (node.data) {
         .identifier => |id| {
@@ -1916,6 +1963,14 @@ fn callerFrameNode(self: *Lowering, node: *const Node) error{ NoValue, OutOfMemo
                 .runtime => |at| noCompileTimeValue(self, at, id.name),
             };
             const binding = if (self.scope) |scope| scope.lookup(id.name) else null;
+            // A local constant a return inference binds stands for what it is
+            // declared from.
+            if (binding) |b| if (b.origin == .local_const) if (b.alias_node) |of| {
+                const saved_scope = self.scope;
+                defer self.scope = saved_scope;
+                if (b.alias_scope) |declared_in| self.scope = declared_in;
+                return callerFrameNode(self, of);
+            };
             if (binding == null or binding.?.origin == .range_index) if (self.rangeCursorValue(id.name)) |value| {
                 const literal = try self.alloc.create(Node);
                 literal.* = .{ .span = node.span, .source_file = node.source_file, .data = .{ .int_literal = .{ .value = value } } };
@@ -2161,8 +2216,6 @@ fn lowerComptimeCallArgsMode(
         return Ref.none;
 
     const caller_scope = self.scope;
-    const inline_call = lower_returns.inlineCall(self, fd, call_args);
-    defer self.alloc.free(inline_call.arguments);
     const at_entry = InlineArgFrame.capture(self, caller_scope);
     defer at_entry.install(self);
     var staging_scope = Scope.init(self.alloc, caller_scope, &self.next_binding_id);
@@ -2261,6 +2314,8 @@ fn lowerComptimeCallArgsMode(
         self.scope = &callee_scope;
         return unboundCallValue(self, fd, body_bindings);
     }
+    const inline_call = lower_returns.boundInlineCall(self, fd, call_args, cpn);
+    defer inline_call.deinit(self.alloc);
 
     // Runtime expressions above all saw caller bindings and no callee
     // formals. Now install the staged values in the hygienic body scope.

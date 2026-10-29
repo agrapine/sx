@@ -595,6 +595,13 @@ pub const GenericResolver = struct {
         return bound;
     }
 
+    /// Whether the routine answers the return of `fd` called under `bindings`.
+    fn answeredInline(self: GenericResolver, fd: *const ast.FnDecl, bindings: std.StringHashMap(TypeId)) bool {
+        var scope = installTypeBindings(self.l, bindings);
+        defer scope.exit();
+        return lower_returns.answersReturn(self.l, fd);
+    }
+
     /// Infer the return type of a generic function call by resolving type bindings.
     pub fn inferGenericReturnType(self: GenericResolver, fd: *const ast.FnDecl, c: *const ast.Call) TypeId {
         // ONE binding builder: the same `buildTypeBindings` the lowering /
@@ -605,10 +612,15 @@ pub const GenericResolver = struct {
         // is the `T` stub and print's Any boxing mis-tags the value.
         var tmp_bindings = self.buildTypeBindings(fd, c.args);
         defer tmp_bindings.deinit();
+        // An inline call's comptime arguments tell the instances the routine
+        // answers apart.
         const saved_inline_call = self.l.inline_call;
         defer self.l.inline_call = saved_inline_call;
-        const inline_call: ?lower_returns.InlineCall = if (Lowering.hasComptimeParams(fd) and !Lowering.isPackFn(fd)) lower_returns.inlineCall(self.l, fd, c.args) else null;
-        defer if (inline_call) |call| self.l.alloc.free(call.arguments);
+        const inline_call: ?lower_returns.InlineCall = if (Lowering.hasComptimeParams(fd) and !Lowering.isPackFn(fd) and self.answeredInline(fd, tmp_bindings))
+            lower_returns.typedInlineCall(self.l, fd, c.args, tmp_bindings)
+        else
+            null;
+        defer if (inline_call) |call| call.deinit(self.l.alloc);
         self.l.inline_call = inline_call;
 
         // A TYPE param the arguments leave unbound resolves as `.unresolved`:
