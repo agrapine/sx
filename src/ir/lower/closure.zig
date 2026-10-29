@@ -657,7 +657,7 @@ pub fn materializeLambdaFunction(self: *Lowering, env_ty: TypeId) ?UniqueLambda 
     const saved_target = self.target_type;
     self.target_type = null;
     defer self.target_type = saved_target;
-    var nested_guard = Lowering.NestedBodyGuard.enter(self);
+    var nested_guard = Lowering.NestedBodyGuard.enterKept(self);
     defer nested_guard.restore();
     const fnp = lowerLambdaFunction(self, lam, name, env_ty, self.env_lambda_sigs.get(env_ty), .literal);
     const u = UniqueLambda{ .func = .{ .lowered = fnp.func_id }, .params = fnp.user_params, .ret = fnp.ret_ty };
@@ -736,7 +736,9 @@ pub fn lowerLambdaTyped(self: *Lowering, lam: *const ast.Lambda, kind: LambdaKin
     // builds its own narrowing from scratch; the outer state is restored on
     // return (re-arming narrowing for the rest of the enclosing expression).
     const sig_target = self.lambda_sig_target;
-    var nested_guard = Lowering.NestedBodyGuard.enter(self);
+    // A written literal's function is kept in `unique_lambdas` for every later
+    // lowering of it.
+    var nested_guard = if (kind == .literal and lam.has_env) Lowering.NestedBodyGuard.enterKept(self) else Lowering.NestedBodyGuard.enter(self);
     defer nested_guard.restore();
 
     // Lower the lambda body as a new anonymous function

@@ -1672,9 +1672,16 @@ pub const Lowering = struct {
             return g;
         }
 
-        pub fn enterCached(l: *Lowering) NestedBodyGuard {
+        /// A body lowered once and kept for every later lowering reports its
+        /// errors under a caller's muted pass too.
+        pub fn enterKept(l: *Lowering) NestedBodyGuard {
             const g = enter(l);
             l.diagnostics = l.diagnostics orelse l.muted_diagnostics;
+            return g;
+        }
+
+        pub fn enterCached(l: *Lowering) NestedBodyGuard {
+            const g = enterKept(l);
             l.module_const_frame = null;
             l.struct_const_frame = null;
             l.type_bindings = null;

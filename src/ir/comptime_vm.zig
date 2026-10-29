@@ -533,8 +533,9 @@ pub const Vm = struct {
     /// tag name or a one-line explanation, so the host can surface a real message,
     /// not a bare error.
     detail: ?[]const u8 = null,
-    /// The last bail reached a recovery value, whose site reported its error or
-    /// awaits.
+    /// The last bail reached a recovery value. Every body an evaluation calls
+    /// reports its errors whichever pass lowers it first, so the value's site
+    /// reported its error or awaits.
     reached_recovery: bool = false,
     /// The instruction a `DivisionByZero` / `IntegerOverflow` bail failed at.
     arithmetic_fault: ?struct { source_file: ?[]const u8, span: inst_mod.Span } = null,

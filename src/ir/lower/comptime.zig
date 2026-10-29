@@ -2061,7 +2061,7 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
     const value = evaluation.completed() orelse {
         if (leaf) return .runtime;
         // A recovery value the evaluation reached has its reason reported, or
-        // awaits.
+        // awaits: every body it calls reports under a muted pass too.
         if (evaluation.reachedRecovery()) return .refused;
         if (self.diagnostics) |d|
             d.addFmt(.err, node.span, "this argument has no value at compile time, so comptime parameter '{s}' has none", .{param_name});
