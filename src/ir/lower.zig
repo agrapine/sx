@@ -670,8 +670,9 @@ pub const FoldBody = union(enum) {
     local: struct { func: FuncId, name: []const u8 },
     /// A generic or pack instance: it leaves `cache`.
     instance: struct { func: FuncId, cache: *instances.Cache(FuncId), key: instances.Key },
-    /// A lambda: it leaves `unique_lambdas`, or its formation's instances.
-    lambda: FuncId,
+    /// A lambda: it leaves `unique_lambdas`, or its formation's instances,
+    /// and the next lowering of its literal in the same body takes its slot.
+    lambda: struct { func: FuncId, key: LambdaKey },
     /// A compile-time evaluation's wrapper: its reader lowers a new one.
     wrapper: FuncId,
     /// A `@run` module constant: it leaves the program index, and its global
@@ -683,7 +684,8 @@ pub const FoldBody = union(enum) {
             .declared => |d| d.func,
             .local => |l| l.func,
             .instance => |i| i.func,
-            .lambda, .wrapper => |f| f,
+            .lambda => |l| l.func,
+            .wrapper => |f| f,
             .constant => |c| c.wrapper,
         };
     }
@@ -764,6 +766,9 @@ pub const Lowering = struct {
     /// The refusals of a return nothing typed that the fold attempts in
     /// progress reported before their first wait.
     fold_refusals: std.ArrayList(FoldRefusal) = .empty,
+    /// The slot of each lambda a fold attempt returned to its stub, by its
+    /// literal and the body forming it.
+    returned_lambdas: std.AutoHashMapUnmanaged(LambdaKey, FuncId) = .empty,
     /// The `impl (sig) for T` a nominal carries, by conformer TypeId. A nominal
     /// holds at most one, so the map is the coherence check as well as the
     /// dispatch table.
@@ -4202,14 +4207,15 @@ pub const Lowering = struct {
         _ = self.poisons_before_error.remove(fid);
     }
 
-    /// A lambda whose body ended. A fold attempt that ends awaiting lowers
-    /// again one that ended while it awaited, or one it finished before its
-    /// first wait that the attempt's end returns to its stub.
-    pub fn lambdaEnded(self: *Lowering, fid: FuncId) void {
+    /// A lambda whose body ended, the literal `key` names. A fold attempt that
+    /// ends awaiting lowers again one that ended while it awaited, or one it
+    /// finished before its first wait that the attempt's end returns to its
+    /// stub.
+    pub fn lambdaEnded(self: *Lowering, fid: FuncId, key: LambdaKey) void {
         if (self.expansion.awaiting()) {
             self.awaited_lambdas.append(self.alloc, fid) catch @panic("out of memory");
             _ = self.poisons_before_error.remove(fid);
-        } else if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .lambda = fid }) catch @panic("out of memory");
+        } else if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .lambda = .{ .func = fid, .key = key } }) catch @panic("out of memory");
     }
 
     /// A compile-time evaluation's wrapper whose body ended. The fold lowers
@@ -4375,10 +4381,11 @@ pub const Lowering = struct {
                 .declared => |b| self.restoreDeclared(b.func, b.stub, b.name),
                 .local => |b| self.restoreLocal(b.func, b.name),
                 .instance => |b| self.discardInstance(b.cache, b.key, b.func),
-                .lambda => |fid| {
-                    self.module.discardToStub(fid);
-                    _ = self.poisons_before_error.remove(fid);
-                    lambdas.append(self.alloc, fid) catch @panic("out of memory");
+                .lambda => |b| {
+                    self.module.discardToStub(b.func);
+                    _ = self.poisons_before_error.remove(b.func);
+                    lambdas.append(self.alloc, b.func) catch @panic("out of memory");
+                    self.returned_lambdas.put(self.alloc, b.key, b.func) catch @panic("out of memory");
                 },
                 .wrapper => |fid| {
                     self.module.discardToStub(fid);

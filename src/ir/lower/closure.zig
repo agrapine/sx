@@ -397,7 +397,8 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
     var signature = lambdaParams(self, lam, sig_target);
     const lambda_wants_ctx = signature.wants_ctx;
     const user_param_base: usize = if (lambda_wants_ctx) 2 else 1;
-    const name_id = self.module.types.internString(name);
+    const key = lower.LambdaKey{ .lam = lam, .owner = owner };
+    const name_id = if (self.returned_lambdas.fetchRemove(key)) |returned| self.module.getFunction(returned.value).name else self.module.types.internString(name);
     const func_id = self.builder.beginFunction(name_id, signature.params, .unresolved);
     if (kind == .init_recipe) self.init_recipe_owners.put(func_id, owner) catch unreachable;
     const answer = lambdaReturn(self, lam, signature, env_struct_ty, sig_target);
@@ -527,7 +528,7 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
     self.in_lambda_body = saved_in_lambda;
     self.ensureTerminator(ret_ty);
     self.builder.finalize();
-    self.lambdaEnded(func_id);
+    self.lambdaEnded(func_id, key);
 
     // Restore builder state
     self.scope = saved_scope;
