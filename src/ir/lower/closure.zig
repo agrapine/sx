@@ -892,16 +892,16 @@ pub fn callTrampolineOf(self: *Lowering, ty: TypeId) ?FuncId {
 
 /// Builder state around a synthesized function body, so emitting one from the
 /// middle of another body leaves the outer builder where it was.
-const BuilderState = struct {
+pub const BuilderState = struct {
     func: ?FuncId,
     block: ?inst_mod.BlockId,
     counter: u32,
 
-    fn save(self: *Lowering) BuilderState {
+    pub fn save(self: *Lowering) BuilderState {
         return .{ .func = self.builder.func, .block = self.builder.current_block, .counter = self.builder.inst_counter };
     }
 
-    fn restore(state: BuilderState, self: *Lowering) void {
+    pub fn restore(state: BuilderState, self: *Lowering) void {
         self.builder.func = state.func;
         self.builder.current_block = state.block;
         self.builder.inst_counter = state.counter;

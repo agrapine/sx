@@ -23,6 +23,7 @@ const Module = mod_mod.Module;
 
 const lower = @import("../lower.zig");
 const Lowering = lower.Lowering;
+const BuilderState = @import("closure.zig").BuilderState;
 const Scope = lower.Scope;
 const binOpSymbol = Lowering.binOpSymbol;
 const exprIsFailable = Lowering.exprIsFailable;
@@ -5785,7 +5786,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
                 });
                 return self.emitPlaceholder("distinct-optional-equality");
             }
-            const eq = self.lowerOptionalEquality(lhs, rhs, l_opt.?, lhs_span);
+            const eq = self.lowerOptionalEquality(lhs, rhs, l_opt.?, lhs_span) orelse return self.emitPlaceholder("uncomparable-optional-payload-eq");
             return if (op == .neq) self.builder.emit(.{ .bool_not = .{ .operand = eq } }, .bool) else eq;
         }
         if (l_opt != null or r_opt != null) {
@@ -5794,7 +5795,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
             var conc = if (l_opt != null) rhs else lhs;
             const conc_ty = if (l_opt != null) rhs_ty else l_actual;
             if (conc_ty != inner) conc = self.coerceToType(conc, conc_ty, inner);
-            const eq = self.lowerOptionalMixedEquality(opt_ref, conc, inner, lhs_span);
+            const eq = self.lowerOptionalMixedEquality(opt_ref, conc, inner, lhs_span) orelse return self.emitPlaceholder("uncomparable-optional-payload-eq");
             return if (op == .neq) self.builder.emit(.{ .bool_not = .{ .operand = eq } }, .bool) else eq;
         }
     }
@@ -5817,7 +5818,7 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
         const l_elem = sequenceElement(self, l_ty);
         const r_elem = sequenceElement(self, r_ty);
         if (l_elem != null and r_elem != null and self.module.types.sameType(l_elem.?, r_elem.?)) {
-            return lowerSequenceEquality(self, lhs, rhs, l_elem.?, op == .eq, lhs_span);
+            return lowerSequenceEquality(self, lhs, rhs, l_elem.?, op == .eq, lhs_span) orelse self.emitPlaceholder("uncomparable-sequence-element-eq");
         }
         if (l_elem != null or r_elem != null) {
             if (self.diagnostics) |d| d.addFmt(.err, rhs_span, "cannot compare values of distinct types '{s}' and '{s}'", .{
@@ -5842,24 +5843,13 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
         }
     }
 
-    // Struct value equality. A user `struct` `==` / `!=` is a
-    // recursive FIELD-WISE compare — the same element-wise policy the spec
-    // already mandates for tuples (which share struct layout), and the only
-    // shape that ignores padding bytes (a byte-wise compare would read the
-    // unspecified pad between an `i8` and an `i64`). Do it at LOWER time, where
-    // each field's TypeId + the operand span are available: emit a per-field
-    // `cmp_eq`/`cmp_ne` against the field's OWN type (so a float field gets
-    // fcmp, a string field str_eq, a nested struct recurses, a payload enum
-    // field compares tag and payload) and AND-reduce (`==`) / OR-reduce (`!=`). This keeps
-    // the `emit_llvm` struct arm (which handles only a 2-scalar-field shape,
-    // silently drops fields 2+, and mis-ICMPs non-int fields) from ever seeing
-    // a user struct — it sees only the string/slice/payload enum `{ptr,len}` /
-    // `{tag,payload}` reductions it is written for.
-    // Non-comparable sub-fields (union, fixed array) are rejected with
-    // a located diagnostic, consistent with rejecting those shapes bare.
+    // A struct (tuples share its layout) compares field-wise and a payload enum
+    // by tag and payload, each through its type's equality function, so the
+    // `emit_llvm` struct arm never sees a user struct.
     if ((op == .eq or op == .neq) and !ty.isBuiltin()) {
         const eq_info = self.module.types.get(ty);
-        if (eq_info == .@"struct" and !eq_info.@"struct".is_protocol) {
+        const is_struct = eq_info == .@"struct" and !eq_info.@"struct".is_protocol;
+        if (is_struct) {
             const other_ty = if (rhs_ty == .unresolved) self.builder.getRefType(rhs) else rhs_ty;
             if (!self.module.types.sameType(other_ty, ty)) {
                 if (self.diagnostics) |d| d.addFmt(.err, rhs_span, "cannot compare values of distinct types '{s}' and '{s}'", .{
@@ -5867,10 +5857,9 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
                 });
                 return self.emitPlaceholder("distinct-struct-equality");
             }
-            return self.lowerStructEquality(op, lhs, rhs, ty, lhs_span);
         }
-        if (eq_info == .@"enum" and eq_info.@"enum".hasPayload() and self.module.types.sameType(refTypeOr(self, rhs, rhs_ty), ty)) {
-            const eq = lowerEnumValueEquality(self, lhs, rhs, ty, lhs_span) orelse return self.emitPlaceholder("uncomparable-enum-payload-eq");
+        if (is_struct or (eq_info == .@"enum" and eq_info.@"enum".hasPayload() and self.module.types.sameType(refTypeOr(self, rhs, rhs_ty), ty))) {
+            const eq = self.lowerFieldEquality(lhs, rhs, ty, lhs_span) orelse return self.emitPlaceholder("uncomparable-value-eq");
             return if (op == .neq) self.builder.emit(.{ .bool_not = .{ .operand = eq } }, .bool) else eq;
         }
     }
@@ -5936,57 +5925,12 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
     };
 }
 
-/// Struct value equality: recursive field-wise `==` / `!=`.
-///
-/// Emits a per-field comparison against each field's OWN type, AND-reduces for
-/// `==` (OR-reduces for `!=`), matching the tuple element-wise policy and the
-/// natural "two structs are equal iff every field is equal" semantics. Padding
-/// bytes are never read (that is exactly why field-wise beats a byte-compare).
-///
-/// A field with no value-equality of its own — a `union` — is rejected with a
-/// located diagnostic, mirroring how that shape is rejected as a bare `==`
-/// operand. Every field comparison that DOES get built has its own valid
-/// lowering, so `emit_llvm`'s narrow struct arm never sees a user struct.
-pub fn lowerStructEquality(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, rhs: Ref, ty: TypeId, span: ast.Span) Ref {
-    const info = self.module.types.get(ty);
-    const fields = info.@"struct".fields;
-
-    // A zero-field struct compares equal to itself (vacuously — no fields to
-    // differ). `==` → true, `!=` → false.
-    if (fields.len == 0) return self.builder.constBool(op == .eq);
-
-    var result: ?Ref = null;
-    var rejected = false;
-    for (fields, 0..) |f, i| {
-        const lf = self.builder.structGet(lhs, @intCast(i), f.ty);
-        const rf = self.builder.structGet(rhs, @intCast(i), f.ty);
-        const field_eq = self.lowerFieldEquality(lf, rf, f.ty, span) orelse {
-            rejected = true;
-            continue; // keep scanning so every bad field is reported at once
-        };
-        result = if (result) |acc|
-            self.builder.emit(.{ .bool_and = .{ .lhs = acc, .rhs = field_eq } }, .bool)
-        else
-            field_eq;
-    }
-    // A non-comparable field already emitted a diagnostic; return a placeholder
-    // so IR stays well-formed (`hasErrors()` aborts before codegen).
-    if (rejected) return self.emitPlaceholder("uncomparable-struct-field-eq");
-
-    const eq_all = result.?; // fields.len > 0 and no rejection ⇒ result is set
-    return if (op == .neq)
-        self.builder.emit(.{ .bool_not = .{ .operand = eq_all } }, .bool)
-    else
-        eq_all;
-}
-
 /// Build a `bool` Ref for `?T == ?T`: equal iff both null, or both present
 /// with `==`-equal payloads (each payload compared by its own type's rule).
 /// The payload compare is branch-guarded so a null payload is never read
-/// (the interpreter errors on unwrapping null). A non-comparable payload
-/// type diagnoses via `lowerFieldEquality` and yields a typed placeholder —
-/// `hasErrors()` aborts before codegen, and the CFG stays well-formed.
-pub fn lowerOptionalEquality(self: *Lowering, l: Ref, r: Ref, inner_ty: TypeId, span: ast.Span) Ref {
+/// (the interpreter errors on unwrapping null). Null (after a located
+/// diagnostic) when the payload type has no value-equality.
+pub fn lowerOptionalEquality(self: *Lowering, l: Ref, r: Ref, inner_ty: TypeId, span: ast.Span) ?Ref {
     const ha = self.builder.emit(.{ .optional_has_value = .{ .operand = l } }, .bool);
     const hb = self.builder.emit(.{ .optional_has_value = .{ .operand = r } }, .bool);
     const both = self.builder.emit(.{ .bool_and = .{ .lhs = ha, .rhs = hb } }, .bool);
@@ -5997,20 +5941,22 @@ pub fn lowerOptionalEquality(self: *Lowering, l: Ref, r: Ref, inner_ty: TypeId, 
     self.builder.switchToBlock(both_bb);
     const pl = self.builder.optionalUnwrap(l, inner_ty);
     const pr = self.builder.optionalUnwrap(r, inner_ty);
-    const pe = self.lowerFieldEquality(pl, pr, inner_ty, span) orelse self.builder.constBool(false);
-    self.builder.br(merge_bb, &.{pe});
+    const pe = self.lowerFieldEquality(pl, pr, inner_ty, span);
+    self.builder.br(merge_bb, &.{pe orelse self.builder.constBool(false)});
     self.builder.switchToBlock(none_bb);
     // Not both present: equal only when both are null.
     const same = self.builder.cmpEq(ha, hb);
     self.builder.br(merge_bb, &.{same});
     self.builder.switchToBlock(merge_bb);
+    if (pe == null) return null;
     return self.builder.blockParam(merge_bb, 0, .bool);
 }
 
 /// Build a `bool` Ref for the mixed `?T == T`: a null optional is simply
 /// unequal; a present one compares its payload. `conc` must already carry
-/// the payload type (callers coerce first).
-pub fn lowerOptionalMixedEquality(self: *Lowering, opt: Ref, conc: Ref, inner_ty: TypeId, span: ast.Span) Ref {
+/// the payload type (callers coerce first). Null (after a located diagnostic)
+/// when the payload type has no value-equality.
+pub fn lowerOptionalMixedEquality(self: *Lowering, opt: Ref, conc: Ref, inner_ty: TypeId, span: ast.Span) ?Ref {
     const has = self.builder.emit(.{ .optional_has_value = .{ .operand = opt } }, .bool);
     const not_eq = self.builder.constBool(false);
     const has_bb = self.freshBlock("optmix.has");
@@ -6018,47 +5964,131 @@ pub fn lowerOptionalMixedEquality(self: *Lowering, opt: Ref, conc: Ref, inner_ty
     self.builder.condBr(has, has_bb, &.{}, merge_bb, &.{not_eq});
     self.builder.switchToBlock(has_bb);
     const pl = self.builder.optionalUnwrap(opt, inner_ty);
-    const pe = self.lowerFieldEquality(pl, conc, inner_ty, span) orelse self.builder.constBool(false);
-    self.builder.br(merge_bb, &.{pe});
+    const pe = self.lowerFieldEquality(pl, conc, inner_ty, span);
+    self.builder.br(merge_bb, &.{pe orelse self.builder.constBool(false)});
     self.builder.switchToBlock(merge_bb);
+    if (pe == null) return null;
     return self.builder.blockParam(merge_bb, 0, .bool);
 }
 
-/// Build a `bool` Ref for `lv == rv` over two values of the payload enum `ty`:
-/// the tags name one variant and that variant's payload compares by its own
-/// type's rule. Each payload read sits behind the tag test that proves its
-/// variant live. Null (after a located diagnostic) when a payload type has no
-/// value-equality.
-fn lowerEnumValueEquality(self: *Lowering, lv: Ref, rv: Ref, ty: TypeId, span: ast.Span) ?Ref {
-    const info = self.module.types.get(ty).@"enum";
-    const tag_l = self.builder.enumTag(lv, info.tag_type);
-    const tag_r = self.builder.enumTag(rv, info.tag_type);
-    const merge_bb = self.freshBlockWithParams("enumeq.merge", &.{.bool});
-    const same_bb = self.freshBlock("enumeq.same");
-    self.builder.condBr(self.builder.cmpEq(tag_l, tag_r), same_bb, &.{}, merge_bb, &.{self.builder.constBool(false)});
-    self.builder.switchToBlock(same_bb);
-    var rejected = false;
-    for (info.variants, 0..) |v, i| {
-        if (v.payload == .void) continue;
-        const live_bb = self.freshBlock("enumeq.variant");
-        const next_bb = self.freshBlock("enumeq.next");
-        const tag: i64 = if (info.values) |vals| vals[i] else @intCast(i);
-        self.builder.condBr(self.builder.cmpEq(tag_l, self.builder.constInt(tag, info.tag_type)), live_bb, &.{}, next_bb, &.{});
-        self.builder.switchToBlock(live_bb);
-        const pl = self.builder.emit(.{ .enum_payload = .{ .base = lv, .field_index = @intCast(i) } }, v.payload);
-        const pr = self.builder.emit(.{ .enum_payload = .{ .base = rv, .field_index = @intCast(i) } }, v.payload);
-        const eq = self.lowerFieldEquality(pl, pr, v.payload, span) orelse blk: {
-            rejected = true;
-            break :blk self.builder.constBool(false);
+/// `lf == rf` over two values of the struct or payload enum `ty`: a call to
+/// the type's equality function.
+fn callEquality(self: *Lowering, lf: Ref, rf: Ref, ty: TypeId, span: ast.Span) ?Ref {
+    const fid = equalityFunction(self, ty, span) orelse return null;
+    return self.builder.call(fid, &.{ lf, rf }, .bool);
+}
+
+/// The `(a: T, b: T) -> bool` function answering `a == b` for the struct or
+/// payload enum `ty`, built at its first use. A type that holds itself through
+/// a slice compares that element by calling its own function. Null (after a
+/// located diagnostic) when a field or payload type has no value-equality; a
+/// rejected type is built again at its next use, and so is every function
+/// built while its function was open, since each may call it.
+fn equalityFunction(self: *Lowering, ty: TypeId, span: ast.Span) ?FuncId {
+    if (self.equality_functions.get(ty)) |fid| return fid;
+    const opened = self.equality_functions.count();
+    const saved = BuilderState.save(self);
+    defer saved.restore(self);
+
+    const name = std.fmt.allocPrint(self.alloc, "__eq.{s}", .{self.module.types.typeName(ty)}) catch @panic("out of memory");
+    defer self.alloc.free(name);
+    const params = self.alloc.dupe(Function.Param, &.{
+        .{ .name = self.module.types.internString("a"), .ty = ty },
+        .{ .name = self.module.types.internString("b"), .ty = ty },
+    }) catch @panic("out of memory");
+    const fid = self.module.addFunction(Function.init(self.module.types.internString(name), params, .bool));
+    self.equality_functions.put(self.alloc, ty, fid) catch @panic("out of memory");
+    self.builder.func = fid;
+    self.builder.inst_counter = @intCast(params.len);
+    self.builder.switchToBlock(self.builder.appendBlock(self.module.types.internString("entry"), &.{}));
+
+    // A parameter arrives in its ABI form (a small struct packed into an
+    // integer); its slot reads back a value of `ty`'s own layout.
+    var operands: [2]Ref = undefined;
+    for (&operands, 0..) |*operand, i| {
+        const slot = self.builder.alloca(ty);
+        self.builder.store(slot, Ref.fromIndex(@intCast(i)));
+        operand.* = self.builder.load(slot, ty);
+    }
+    const a, const b = operands;
+    const comparable = switch (self.module.types.get(ty)) {
+        .@"struct" => |s| emitStructEquality(self, a, b, s.fields, span),
+        .@"enum" => |e| emitEnumEquality(self, a, b, e, span),
+        else => unreachable,
+    };
+    self.builder.finalize();
+    if (!comparable) {
+        self.equality_functions.shrinkRetainingCapacity(opened);
+        return null;
+    }
+    return fid;
+}
+
+/// A struct equality function's body: each field compares by its own type's
+/// rule, and the first unequal field answers false. The walk reads named
+/// fields, so padding bytes are never read. False (after a located diagnostic
+/// for every such field) when a field type has no value-equality.
+fn emitStructEquality(self: *Lowering, a: Ref, b: Ref, fields: []const types.TypeInfo.StructInfo.Field, span: ast.Span) bool {
+    const unequal_bb = self.freshBlock("structeq.unequal");
+    var comparable = true;
+    for (fields, 0..) |f, i| {
+        const fa = self.builder.structGet(a, @intCast(i), f.ty);
+        const fb = self.builder.structGet(b, @intCast(i), f.ty);
+        const eq = self.lowerFieldEquality(fa, fb, f.ty, span) orelse {
+            comparable = false;
+            continue;
         };
-        self.builder.br(merge_bb, &.{eq});
+        const next_bb = self.freshBlock("structeq.next");
+        self.builder.condBr(eq, next_bb, &.{}, unequal_bb, &.{});
         self.builder.switchToBlock(next_bb);
     }
-    // The live variant carries no payload, so the matching tags settle it.
-    self.builder.br(merge_bb, &.{self.builder.constBool(true)});
-    self.builder.switchToBlock(merge_bb);
-    if (rejected) return null;
-    return self.builder.blockParam(merge_bb, 0, .bool);
+    self.builder.ret(self.builder.constBool(true), .bool);
+    self.builder.switchToBlock(unequal_bb);
+    self.builder.ret(self.builder.constBool(false), .bool);
+    return comparable;
+}
+
+/// A payload enum equality function's body: the tags name one variant, and
+/// that variant's payload compares by its own type's rule. A payload is read
+/// only in the arm its tag selects. False (after a located diagnostic for
+/// every such payload) when a payload type has no value-equality.
+fn emitEnumEquality(self: *Lowering, a: Ref, b: Ref, info: types.TypeInfo.EnumInfo, span: ast.Span) bool {
+    const tag_a = self.builder.enumTag(a, info.tag_type);
+    const same_bb = self.freshBlock("enumeq.same");
+    const unequal_bb = self.freshBlock("enumeq.unequal");
+    self.builder.condBr(self.builder.cmpEq(tag_a, self.builder.enumTag(b, info.tag_type)), same_bb, &.{}, unequal_bb, &.{});
+    self.builder.switchToBlock(unequal_bb);
+    self.builder.ret(self.builder.constBool(false), .bool);
+
+    var cases = std.ArrayList(inst_mod.SwitchBranch.Case).empty;
+    defer cases.deinit(self.alloc);
+    for (info.variants, 0..) |v, i| {
+        if (v.payload == .void) continue;
+        const tag: i64 = if (info.values) |vals| vals[i] else @intCast(i);
+        cases.append(self.alloc, .{ .value = tag, .target = self.freshBlock("enumeq.variant"), .args = &.{} }) catch @panic("out of memory");
+    }
+    // A variant with no payload is settled by the matching tags.
+    const bare_bb = self.freshBlock("enumeq.bare");
+    self.builder.switchToBlock(same_bb);
+    self.builder.switchBr(tag_a, cases.items, bare_bb, &.{});
+    self.builder.switchToBlock(bare_bb);
+    self.builder.ret(self.builder.constBool(true), .bool);
+
+    var comparable = true;
+    var arms = cases.items;
+    for (info.variants, 0..) |v, i| {
+        if (v.payload == .void) continue;
+        self.builder.switchToBlock(arms[0].target);
+        arms = arms[1..];
+        const pa = self.builder.emit(.{ .enum_payload = .{ .base = a, .field_index = @intCast(i) } }, v.payload);
+        const pb = self.builder.emit(.{ .enum_payload = .{ .base = b, .field_index = @intCast(i) } }, v.payload);
+        const eq = self.lowerFieldEquality(pa, pb, v.payload, span) orelse blk: {
+            comparable = false;
+            break :blk self.builder.constBool(false);
+        };
+        self.builder.ret(eq, .bool);
+    }
+    return comparable;
 }
 
 /// The payload enum `ty` is, or holds as an optional's payload.
@@ -6133,8 +6163,9 @@ fn sequenceAsSlice(self: *Lowering, v: Ref, elem: TypeId) Ref {
 
 /// Build a `bool` Ref for `lhs == rhs` (or `!=`) over two sequences of `elem`:
 /// the lengths, then every element through `lowerFieldEquality`. `memcmp`
-/// stands in for the loop where an element's bytes are its value.
-fn lowerSequenceEquality(self: *Lowering, lhs: Ref, rhs: Ref, elem: TypeId, want_eq: bool, span: ast.Span) Ref {
+/// stands in for the loop where an element's bytes are its value. Null (after
+/// a located diagnostic) when the element type has no value-equality.
+fn lowerSequenceEquality(self: *Lowering, lhs: Ref, rhs: Ref, elem: TypeId, want_eq: bool, span: ast.Span) ?Ref {
     const l = sequenceAsSlice(self, lhs, elem);
     const r = sequenceAsSlice(self, rhs, elem);
     if (self.module.types.bytesAreValue(elem)) {
@@ -6164,20 +6195,19 @@ fn lowerSequenceEquality(self: *Lowering, lhs: Ref, rhs: Ref, elem: TypeId, want
     self.builder.switchToBlock(body_bb);
     const le = self.builder.emit(.{ .index_get = .{ .lhs = l, .rhs = i } }, elem);
     const re = self.builder.emit(.{ .index_get = .{ .lhs = r, .rhs = i } }, elem);
-    // A rejected element has diagnosed; closing the loop anyway keeps the CFG
-    // well-formed until `hasErrors()` aborts.
-    const elem_eq = self.lowerFieldEquality(le, re, elem, span) orelse self.builder.constBool(false);
+    const elem_eq = self.lowerFieldEquality(le, re, elem, span);
     const next = self.builder.add(i, self.builder.constInt(1, .i64), .i64);
-    self.builder.condBr(elem_eq, head_bb, &.{next}, merge_bb, &.{self.builder.constBool(false)});
+    self.builder.condBr(elem_eq orelse self.builder.constBool(false), head_bb, &.{next}, merge_bb, &.{self.builder.constBool(false)});
 
     self.builder.switchToBlock(merge_bb);
+    if (elem_eq == null) return null;
     const all_eq = self.builder.blockParam(merge_bb, 0, .bool);
     return if (want_eq) all_eq else self.builder.emit(.{ .bool_not = .{ .operand = all_eq } }, .bool);
 }
 
-/// Build a `bool` Ref for `lf == rf` where both are values of `field_ty`, the
-/// per-field step of `lowerStructEquality`. Returns null (after emitting a
-/// located diagnostic) for a field type that has no defined value-equality.
+/// Build a `bool` Ref for `lf == rf` where both are values of `field_ty`, each
+/// compared by its type's rule. Returns null (after emitting a located
+/// diagnostic) for a type that has no defined value-equality.
 pub fn lowerFieldEquality(self: *Lowering, lf: Ref, rf: Ref, field_ty: TypeId, span: ast.Span) ?Ref {
     if (sequenceElement(self, field_ty)) |elem| return lowerSequenceEquality(self, lf, rf, elem, true, span);
 
@@ -6189,27 +6219,15 @@ pub fn lowerFieldEquality(self: *Lowering, lf: Ref, rf: Ref, field_ty: TypeId, s
 
     const fi = self.module.types.get(field_ty);
     return switch (fi) {
-        // Nested aggregate: recurse field-wise. Tuples share struct layout, so
-        // the same per-index walk applies.
-        .@"struct" => blk: {
-            if (fi.@"struct".is_protocol) break :blk self.builder.cmpEq(lf, rf); // fat-ptr identity
-            const nested_fields = fi.@"struct".fields;
-            if (nested_fields.len == 0) break :blk self.builder.constBool(true);
-            var acc: ?Ref = null;
-            var bad = false;
-            for (nested_fields, 0..) |nf, j| {
-                const nlf = self.builder.structGet(lf, @intCast(j), nf.ty);
-                const nrf = self.builder.structGet(rf, @intCast(j), nf.ty);
-                const sub = self.lowerFieldEquality(nlf, nrf, nf.ty, span) orelse {
-                    bad = true;
-                    continue;
-                };
-                acc = if (acc) |a| self.builder.emit(.{ .bool_and = .{ .lhs = a, .rhs = sub } }, .bool) else sub;
-            }
-            if (bad) break :blk null;
-            break :blk acc.?;
-        },
-        .@"enum" => |e| if (e.hasPayload()) lowerEnumValueEquality(self, lf, rf, field_ty, span) else self.builder.cmpEq(lf, rf),
+        // A protocol value compares its fat pointer by identity; a struct with
+        // no fields to differ is equal to itself.
+        .@"struct" => |st| if (st.is_protocol)
+            self.builder.cmpEq(lf, rf)
+        else if (st.fields.len == 0)
+            self.builder.constBool(true)
+        else
+            callEquality(self, lf, rf, field_ty, span),
+        .@"enum" => |e| if (e.hasPayload()) callEquality(self, lf, rf, field_ty, span) else self.builder.cmpEq(lf, rf),
         .pointer, .many_pointer => self.builder.cmpEq(lf, rf),
         // Optional field: both-null equal, one-null unequal, both-present →
         // payload compare — the same rule as bare `?T == ?T`.
