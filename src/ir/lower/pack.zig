@@ -1490,6 +1490,7 @@ pub fn monomorphizePackFn(
     const returned = instanceReturn(self, fd, key, &frame);
     const ret_ty = returned.ty;
     const untyped = returned.untyped;
+    lower_returns.checkReturnBinderBounds(self, fd, ret_ty);
     self.target_type = ret_ty;
 
     // Param list: ctx (if needed) + fixed prefix + N pack params.

@@ -10,6 +10,7 @@ const types = @import("../types.zig");
 const inst_mod = @import("../inst.zig");
 const instances = @import("../instances.zig");
 const lower = @import("../lower.zig");
+const lower_bound = @import("bound.zig");
 const lower_closure = @import("closure.zig");
 const lower_comptime = @import("comptime.zig");
 const lower_decl = @import("decl.zig");
@@ -697,16 +698,31 @@ fn callReadBy(self: *Lowering, fd: *const ast.FnDecl) ?InlineCall {
     return null;
 }
 
-/// The bare return binder `-> $R` of `fd`: one no parameter introduces and the
-/// bindings in force leave unbound, so the value the body hands back types it.
+/// The bare return binder `-> $R` of `fd`, one with no function-type bound: a
+/// binder no parameter introduces and the bindings in force leave unbound, so
+/// the value the body hands back types it.
 pub fn bareReturnBinder(self: *Lowering, fd: *const ast.FnDecl) ?*const Node {
     const rtn = fd.return_type orelse return null;
     if (rtn.data != .type_expr) return null;
     const te = rtn.data.type_expr;
-    if (!te.is_generic or te.protocol_constraints.len > 0) return null;
+    if (!te.is_generic or Lowering.callableBound(rtn) != null) return null;
     for (fd.type_params) |tp| if (std.mem.eql(u8, tp.name, te.name)) return null;
     if (self.type_bindings) |bindings| if (bindings.get(te.name)) |ty| if (ty != .unresolved) return null;
     return rtn;
+}
+
+/// Check the bounds on `fd`'s bare return binder against `ret_ty`, the type
+/// the body hands back. A bound may name any of `fd`'s type parameters.
+pub fn checkReturnBinderBounds(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) void {
+    const binder = bareReturnBinder(self, fd) orelse return;
+    const te = binder.data.type_expr;
+    if (te.protocol_constraints.len == 0 or self.diagnostics == null) return;
+    var names = std.ArrayList([]const u8).empty;
+    defer names.deinit(self.alloc);
+    for (fd.type_params) |tp| names.append(self.alloc, tp.name) catch @panic("out of memory");
+    const none = std.StringHashMap(TypeId).init(self.alloc);
+    const bindings = if (self.type_bindings) |*tb| tb else &none;
+    lower_bound.checkBinder(self, te.name, te.protocol_constraints, ret_ty, names.items, bindings, self.current_source_file);
 }
 
 /// Whether `fd` returns the type of the value its body hands back: it has no

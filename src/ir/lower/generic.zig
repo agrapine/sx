@@ -248,7 +248,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
             self.pending_callable_return = saved_pcr;
             self.fixed_callable_ret = saved_fcr;
         }
-        lower_decl.installCallableReturn(self, fd, ret_ty);
+        lower_decl.installReturnBinder(self, fd, ret_ty);
         const saved_forming = self.forming_instance;
         defer self.forming_instance = saved_forming;
         self.forming_instance = lower_returns.formingInstance(self, fd);

@@ -2507,7 +2507,7 @@ fn lowerComptimeCallArgsMode(
     // answered by them.
     const saved_pcr = self.pending_callable_return;
     const saved_fcr = self.fixed_callable_ret;
-    lower_decl.installCallableReturn(self, fd, ret_ty);
+    lower_decl.installReturnBinder(self, fd, ret_ty);
     defer {
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
