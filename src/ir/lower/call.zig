@@ -1762,8 +1762,8 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         const inst_ty = self.instantiateGenericStruct(&t, inner_call.args);
                         const inst_name = self.module.types.formatTypeName(self.alloc, inst_ty, null);
                         if (self.genericInstanceMethod(inst_name, fa.field)) |gm| {
-                            // Binders of the method's own bind from this call's
-                            // arguments over the instance's, as a dot-call's do.
+                            // The method's own binders bind from this call's
+                            // arguments, the instance's bindings seeding the rest.
                             if (gm.declaresOwnBinders()) {
                                 const saved_seed = self.impl_binder_seed;
                                 defer self.impl_binder_seed = saved_seed;
