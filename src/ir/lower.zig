@@ -2036,14 +2036,13 @@ pub const Lowering = struct {
 
     pub fn resolveReturnType(self: *Lowering, fd: *const ast.FnDecl) TypeId {
         if (lower_returns.answersReturn(self, fd)) return lower_returns.typeOfDeclaration(self, fd);
-        const written = lower_returns.writtenReturn(self, fd) orelse return .unresolved;
         // A bare-paren multi-return signature `(A, B)` is valid HERE (return
         // position); it resolves to its reused tuple TypeId. Misuse as a VALUE
         // type (a param / field / var annotation) is rejected at those sites
         // (`resolveParamType` et al.), not in the common resolver — return
         // types are re-resolved in many places (call-result typing, protocol
         // impls) that a central reject would wrongly trip.
-        const resolved = self.resolveTypeWithBindings(written);
+        const resolved = self.resolveTypeWithBindings(fd.return_type.?);
         if (self.declIdOf(.{ .fn_decl = fd })) |id| {
             if (self.inferred_channels.get(id)) |chan| return self.withErrorChannel(resolved, chan);
         }

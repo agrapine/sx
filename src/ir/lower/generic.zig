@@ -152,15 +152,6 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
 
     // Create the monomorphized function
     const name_id = self.module.types.internString(owned_name);
-    if (lower_returns.refuseNestedReturnBinder(self, fd)) {
-        // The refused instance keeps its signature for its callers; its body is not lowered.
-        const stub = self.builder.declareExtern(name_id, params.items, ret_ty);
-        self.module.getFunctionMut(stub).has_implicit_ctx = wants_ctx;
-        self.function_instances.put(instances.ownKey(self.alloc, key), stub) catch @panic("out of memory");
-        self.discardSpeculativeInstance(&self.function_instances, key, stub);
-        self.func_defer_base = saved_defer_base;
-        return stub;
-    }
     const func_id = self.builder.beginFunction(name_id, params.items, ret_ty);
     self.function_instances.put(instances.ownKey(self.alloc, key), func_id) catch @panic("out of memory");
     self.builder.currentFunc().source_file = self.current_source_file;
@@ -1080,37 +1071,12 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
             break :blk null;
         },
         .spread_expr => |s| self.extractTypeParam(s.operand, arg_ty, tp_name),
-        .tuple_type_expr => |tt| blk: {
-            // A failable closure return `Closure() -> $R !E` folds to a `(T, !)`
-            // tuple_type_expr, so this arm is reached when inferring `$R` from a
-            // closure ARG's return type. Two arg shapes must both bind:
-            //   - failable arg (`() -> i64 !E`): its closure `ret` is a `.tuple`
-            //     `(i64, errset)` — match field-wise against the param tuple.
-            //   - non-failable arg (`() -> i64`) ∅-widened into the failable slot:
-            //     its `ret` is the bare value type `i64` — match the param's FIRST
-            //     value field against the whole arg type.
-            if (!arg_ty.isBuiltin()) {
-                const info = self.module.types.get(arg_ty);
-                if (info == .failable) {
-                    const n = self.module.types.failableValueSlotCount(info.failable);
-                    for (tt.field_types, 0..) |ft, i| {
-                        const aty = if (i < n) self.module.types.failableValueSlotType(info.failable, i) else info.failable.err;
-                        if (self.extractTypeParam(ft, aty, tp_name)) |ety| break :blk ety;
-                    }
-                    break :blk null;
-                }
-                if (info == .@"struct") {
-                    for (tt.field_types, 0..) |ft, i| {
-                        if (i >= info.@"struct".fields.len) break;
-                        if (self.extractTypeParam(ft, info.@"struct".fields[i].ty, tp_name)) |ety| break :blk ety;
-                    }
-                    break :blk null;
-                }
-            }
-            // arg is a bare value type: bind it to the first (value) field.
-            if (tt.field_types.len > 0) break :blk self.extractTypeParam(tt.field_types[0], arg_ty, tp_name);
-            break :blk null;
-        },
+        // A failable closure return `Closure() -> $R !E` folds to a `(T, !)`
+        // tuple_type_expr, so this arm is reached when inferring `$R` from a
+        // closure ARG's return type; a multi-return `(A, B)` from the value a
+        // body hands back.
+        .tuple_type_expr => |tt| extractFromFields(self, tt.field_types, arg_ty, tp_name),
+        .return_type_expr => |rt| extractFromFields(self, rt.field_types, arg_ty, tp_name),
         .parameterized_type_expr => |pt| blk: {
             // A generic-struct param head (`Box($T)`, also reached recursively
             // for a pointer-wrapped `*Box($T)`): the arg is a monomorphized
@@ -1140,6 +1106,34 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
         },
         else => null,
     };
+}
+
+/// Extract a type param from the fields of a result list. Two arg shapes bind:
+///   - a failable or product arg (`() -> i64 !E`, `(i64, string)`): match
+///     field-wise against the list.
+///   - a bare value (`() -> i64` ∅-widened into a failable slot): match the
+///     list's FIRST value field against the whole arg type.
+fn extractFromFields(self: *Lowering, field_types: []const *Node, arg_ty: TypeId, tp_name: []const u8) ?TypeId {
+    if (!arg_ty.isBuiltin()) {
+        const info = self.module.types.get(arg_ty);
+        if (info == .failable) {
+            const n = self.module.types.failableValueSlotCount(info.failable);
+            for (field_types, 0..) |ft, i| {
+                const aty = if (i < n) self.module.types.failableValueSlotType(info.failable, i) else info.failable.err;
+                if (self.extractTypeParam(ft, aty, tp_name)) |ety| return ety;
+            }
+            return null;
+        }
+        if (info == .@"struct") {
+            for (field_types, 0..) |ft, i| {
+                if (i >= info.@"struct".fields.len) break;
+                if (self.extractTypeParam(ft, info.@"struct".fields[i].ty, tp_name)) |ety| return ety;
+            }
+            return null;
+        }
+    }
+    if (field_types.len > 0) return self.extractTypeParam(field_types[0], arg_ty, tp_name);
+    return null;
 }
 
 /// Mangle a TypeId into its mono-key fragment. Thin delegation to the
@@ -2378,11 +2372,10 @@ pub fn genericInstanceMethodReturnType(self: *Lowering, gm: GenericStructMethod,
         self.inline_call = inline_call;
         return lower_returns.typeOfDeclaration(self, gm.fd);
     }
-    const written = lower_returns.writtenReturn(self, gm.fd) orelse return .unresolved;
     const saved_src = self.lexicalContext();
     defer self.restoreLexicalContext(saved_src);
     self.setFunctionContext(gm.fd);
-    return self.resolveTypeWithBindings(written);
+    return self.resolveTypeWithBindings(gm.fd.return_type.?);
 }
 
 /// THE single body-axis reader: select `method` of generic-struct instance

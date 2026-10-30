@@ -1273,9 +1273,8 @@ pub const PackFrame = struct {
     }
 };
 
-/// The return of a pack instance, and the value an inferred one could not be
-/// typed from.
-const InstanceReturn = struct { ty: TypeId, untyped: ?ast.Span = null };
+/// The return of a pack instance, and the routine's answer when it types none.
+const InstanceReturn = struct { ty: TypeId, refused: ?lower_returns.Answer = null };
 
 /// The return the pack instance `key` of `fd` lowers with, under the
 /// instance's bindings, `frame` and `fd`'s own context: a return the routine
@@ -1283,10 +1282,11 @@ const InstanceReturn = struct { ty: TypeId, untyped: ?ast.Span = null };
 /// body, whose tail is the value for an arrow body or a return binder.
 fn instanceReturn(self: *Lowering, fd: *const ast.FnDecl, key: instances.Key, frame: *const PackFrame) InstanceReturn {
     if (!lower_returns.answersReturn(self, fd)) return .{ .ty = self.resolveReturnType(fd) };
-    const answer = lower_returns.ofPackInstance(self, fd, key, packParamIndex(fd), frame.names, frame.elements, fd.return_type != null or fd.is_arrow) orelse return .{ .ty = .unresolved };
+    const raw = lower_returns.ofPackInstance(self, fd, key, packParamIndex(fd), frame.names, frame.elements, fd.return_type != null or fd.is_arrow) orelse return .{ .ty = .unresolved };
+    const answer = lower_returns.shapeAnswer(self, fd, raw);
     return switch (answer) {
         .type => |ty| .{ .ty = ty },
-        .untyped => |span| .{ .ty = .unresolved, .untyped = span },
+        .untyped, .unbound => .{ .ty = .unresolved, .refused = answer },
     };
 }
 
@@ -1325,9 +1325,9 @@ pub fn packCallReturn(self: *Lowering, fd: *const ast.FnDecl, call: *const ast.C
     var arguments = std.ArrayList(instances.Argument).empty;
     defer arguments.deinit(self.alloc);
     const key = instanceKey(self, fd, args, &bindings, element_types.items, &arguments);
-    if (self.inferred_returns.get(key)) |answer| return switch (answer) {
+    if (self.inferred_returns.get(key)) |answer| return switch (lower_returns.shapeAnswer(self, fd, answer)) {
         .type => |ty| ty,
-        .untyped => .unresolved,
+        .untyped, .unbound => .unresolved,
     };
 
     const saved_forming = self.forming_instance;
@@ -1489,7 +1489,7 @@ pub fn monomorphizePackFn(
 
     const returned = instanceReturn(self, fd, key, &frame);
     const ret_ty = returned.ty;
-    const untyped = returned.untyped;
+    const refused = returned.refused;
     lower_returns.checkReturnBinderBounds(self, fd, ret_ty);
     self.target_type = ret_ty;
 
@@ -1524,14 +1524,6 @@ pub fn monomorphizePackFn(
     self.restoreLexicalContext(saved_sig_src);
 
     const name_id = self.module.types.internString(owned_name);
-    if (lower_returns.refuseNestedReturnBinder(self, fd)) {
-        // The refused instance keeps its signature for its callers; its body is not lowered.
-        const stub = self.builder.declareExtern(name_id, params.items, ret_ty);
-        self.module.getFunctionMut(stub).has_implicit_ctx = wants_ctx;
-        self.pack_instances.put(instances.ownKey(self.alloc, key), stub) catch @panic("out of memory");
-        self.discardSpeculativeInstance(&self.pack_instances, key, stub);
-        return stub;
-    }
     const fid = self.builder.beginFunction(name_id, params.items, ret_ty);
     self.pack_instances.put(instances.ownKey(self.alloc, key), fid) catch @panic("out of memory");
     self.builder.currentFunc().has_implicit_ctx = wants_ctx;
@@ -1625,8 +1617,8 @@ pub fn monomorphizePackFn(
 
     // Delegate to the shared body owner (mirrors the decl + generic paths) so
     // this pack-fn instance can't drift from them.
-    self.lowerFunctionBody(fd.body, ret_ty, untyped != null);
-    if (untyped) |span| if (!self.expansion.awaiting()) lower_returns.refuseUntypedValue(self, span, fd.name);
+    self.lowerFunctionBody(fd.body, ret_ty, refused != null);
+    if (refused) |answer| if (!self.expansion.awaiting()) lower_returns.refuseAnswer(self, fd, fd.name, answer);
     self.builder.finalize();
     self.discardSpeculativeInstance(&self.pack_instances, key, fid);
     return fid;

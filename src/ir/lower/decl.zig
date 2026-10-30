@@ -3759,8 +3759,6 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     // so an unregistered or wrong-arity declaration is a diagnostic at its own
     // span rather than a call-site failure in some later pass.
     if (fd.body.data == .intrinsic_expr) validateIntrinsicDecl(self, fd, name);
-    // A nested return binder is refused at the declaration, template or not.
-    _ = lower_returns.refuseNestedReturnBinder(self, fd);
 
     // Skip generic templates — they're monomorphized on demand, not declared as
     // extern. An explicitly-spelled cursor is validated first: an
@@ -4326,9 +4324,8 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
         return;
     }
 
-    // An imported function, or one refused at its return type, is declared as
-    // an extern: its body is not lowered here.
-    if (is_imported or lower_returns.refuseNestedReturnBinder(self, fd)) {
+    // Imported functions: declare as extern (don't lower bodies from other files)
+    if (is_imported) {
         const fid = self.builder.declareExtern(name_id, params.items, ret_ty);
         self.module.getFunctionMut(fid).has_implicit_ctx = wants_ctx;
         return;

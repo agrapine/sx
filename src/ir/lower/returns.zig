@@ -15,6 +15,8 @@ const lower_closure = @import("closure.zig");
 const lower_comptime = @import("comptime.zig");
 const lower_decl = @import("decl.zig");
 const lower_generic = @import("generic.zig");
+const lower_error = @import("error.zig");
+const generics_mod = @import("../generics.zig");
 const lower_stmt = @import("stmt.zig");
 const program_index_mod = @import("../program_index.zig");
 
@@ -29,6 +31,28 @@ const Scope = lower.Scope;
 pub const Inferred = union(enum) {
     type: TypeId,
     untyped: ast.Span,
+};
+
+/// What a function's body answers for its return: the type, the value no type
+/// could be given to, or a binder in the written return no value binds.
+pub const Answer = union(enum) {
+    type: TypeId,
+    untyped: ast.Span,
+    unbound: Unbound,
+
+    fn of(raw: Inferred) Answer {
+        return switch (raw) {
+            .type => |ty| .{ .type = ty },
+            .untyped => |span| .{ .untyped = span },
+        };
+    }
+};
+
+/// A return binder no value binds, and what the body hands back: `void` for
+/// no value.
+pub const Unbound = struct {
+    binder: []const u8,
+    value: TypeId,
 };
 
 /// One inference in progress, linked to the one it runs inside. A call that
@@ -640,8 +664,8 @@ fn declarationParent(self: *Lowering, fd: *const ast.FnDecl) ?*Scope {
 /// `fd`'s inferred return, typed under its own root: each value parameter at
 /// its declared type, a comptime value parameter at its annotation, a
 /// synthesized protocol default's receiver at the conformer registered for it.
-pub fn ofDeclaration(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
-    const answer = ofBody(self, fd) orelse return null;
+pub fn ofDeclaration(self: *Lowering, fd: *const ast.FnDecl) ?Answer {
+    const answer = shapeAnswer(self, fd, ofBody(self, fd) orelse return null);
     // A return-position callable binder names a callable: a body handing back
     // none answers nothing.
     if (answer == .type and answer.type == .void and lower_decl.callableReturnBinder(self, fd) != null) return .{ .untyped = fd.body.span };
@@ -686,7 +710,7 @@ fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     defer self.forming_instance = saved_forming;
     const binder = lower_decl.callableReturnBinder(self, fd);
     const sig = if (binder) |b| self.boundCallableSig(b) else null;
-    return infer(self, fd.body, fd.is_arrow or binder != null or bareReturnBinder(self, fd) != null, &root, key, sig);
+    return infer(self, fd.body, fd.is_arrow or binder != null or openReturn(self, fd) != null, &root, key, sig);
 }
 
 /// The inline call whose comptime parameters `fd`'s body reads: a call to
@@ -698,86 +722,114 @@ fn callReadBy(self: *Lowering, fd: *const ast.FnDecl) ?InlineCall {
     return null;
 }
 
-/// The bare return binder `-> $R` of `fd`, one with no function-type bound: a
-/// binder no parameter introduces and the bindings in force leave unbound, so
-/// the value the body hands back types it.
-pub fn bareReturnBinder(self: *Lowering, fd: *const ast.FnDecl) ?*const Node {
+/// `fd`'s written return when it holds a binder no parameter introduces and
+/// the bindings in force leave unbound (`-> $R`, `-> ?$R`, `-> ($A, $B)`),
+/// other than a return-position callable binder: the value the body hands
+/// back binds it.
+pub fn openReturn(self: *Lowering, fd: *const ast.FnDecl) ?*const Node {
     const rtn = fd.return_type orelse return null;
-    if (rtn.data != .type_expr) return null;
-    const te = rtn.data.type_expr;
-    if (!te.is_generic or Lowering.callableBound(rtn) != null) return null;
-    for (fd.type_params) |tp| if (std.mem.eql(u8, tp.name, te.name)) return null;
-    if (self.type_bindings) |bindings| if (bindings.get(te.name)) |ty| if (ty != .unresolved) return null;
+    if (Lowering.callableBound(rtn) != null) return null;
+    _ = openBinder(self, fd, rtn, null) orelse return null;
     return rtn;
 }
 
-/// A binder nested in `fd`'s return type (`-> ?$R`, `-> []$R`) that no
-/// parameter introduces and the bindings in force leave unbound. No call binds
-/// it, and only a bare return binder takes the body's value.
-pub fn nestedReturnBinder(self: *Lowering, fd: *const ast.FnDecl) ?*const Node {
-    const rtn = fd.return_type orelse return null;
-    if (rtn.data == .type_expr) return null;
-    return unboundBinder(self, fd, rtn);
-}
-
-fn unboundBinder(self: *Lowering, fd: *const ast.FnDecl, node: *const Node) ?*const Node {
-    const inner: []const *Node = switch (node.data) {
+/// The first binder `node`, a return type of `fd`, holds that no parameter
+/// introduces and the bindings in force leave unbound; each of them is
+/// appended to `all` when it is given.
+fn openBinder(self: *Lowering, fd: *const ast.FnDecl, node: *const Node, all: ?*std.ArrayList(*const Node)) ?*const Node {
+    switch (node.data) {
         .type_expr => |te| {
             if (!te.is_generic) return null;
             for (fd.type_params) |tp| if (std.mem.eql(u8, tp.name, te.name)) return null;
             if (self.type_bindings) |bindings| if (bindings.get(te.name)) |ty| if (ty != .unresolved) return null;
+            if (all) |list| list.append(self.alloc, node) catch @panic("out of memory");
             return node;
         },
-        .pointer_type_expr => |pte| return unboundBinder(self, fd, pte.pointee_type),
-        .many_pointer_type_expr => |mpte| return unboundBinder(self, fd, mpte.element_type),
-        .slice_type_expr => |ste| return unboundBinder(self, fd, ste.element_type),
-        .array_type_expr => |ate| return unboundBinder(self, fd, ate.element_type),
-        .optional_type_expr => |ote| return unboundBinder(self, fd, ote.inner_type),
-        .parameterized_type_expr => |pte| pte.args,
-        .tuple_type_expr => |tte| tte.field_types,
-        .return_type_expr => |rte| rte.field_types,
-        .closure_type_expr => |cte| {
-            for (cte.param_types) |pt| if (unboundBinder(self, fd, pt)) |b| return b;
-            return if (cte.return_type) |rt| unboundBinder(self, fd, rt) else null;
-        },
-        .function_type_expr => |fte| {
-            for (fte.param_types) |pt| if (unboundBinder(self, fd, pt)) |b| return b;
-            return if (fte.return_type) |rt| unboundBinder(self, fd, rt) else null;
-        },
+        .pointer_type_expr => |pte| return openBinder(self, fd, pte.pointee_type, all),
+        .many_pointer_type_expr => |mpte| return openBinder(self, fd, mpte.element_type, all),
+        .slice_type_expr => |ste| return openBinder(self, fd, ste.element_type, all),
+        .array_type_expr => |ate| return openBinder(self, fd, ate.element_type, all),
+        .optional_type_expr => |ote| return openBinder(self, fd, ote.inner_type, all),
+        .parameterized_type_expr => |pte| return openBinderIn(self, fd, pte.args, all),
+        .tuple_type_expr => |tte| return openBinderIn(self, fd, tte.field_types, all),
+        .return_type_expr => |rte| return openBinderIn(self, fd, rte.field_types, all),
+        .closure_type_expr => |cte| return openBinderOfSignature(self, fd, cte.param_types, cte.return_type, all),
+        .function_type_expr => |fte| return openBinderOfSignature(self, fd, fte.param_types, fte.return_type, all),
         else => return null,
+    }
+}
+
+fn openBinderIn(self: *Lowering, fd: *const ast.FnDecl, nodes: []const *Node, all: ?*std.ArrayList(*const Node)) ?*const Node {
+    var first: ?*const Node = null;
+    for (nodes) |n| if (openBinder(self, fd, n, all)) |b| {
+        if (all == null) return b;
+        first = first orelse b;
     };
-    for (inner) |n| if (unboundBinder(self, fd, n)) |b| return b;
-    return null;
+    return first;
 }
 
-/// Refuse `fd` at its return type when it holds a nested binder nothing binds
-/// (`nestedReturnBinder`). True when refused; no body is lowered for `fd` then.
-pub fn refuseNestedReturnBinder(self: *Lowering, fd: *const ast.FnDecl) bool {
-    const binder = nestedReturnBinder(self, fd) orelse return false;
-    const name = binder.data.type_expr.name;
-    if (self.diagnostics) |d|
-        d.addFmt(.err, fd.return_type.?.span, "'${s}' in the return type is bound by no parameter; only a bare '${s}' return is inferred from the body", .{ name, name });
-    return true;
+fn openBinderOfSignature(self: *Lowering, fd: *const ast.FnDecl, params: []const *Node, ret: ?*Node, all: ?*std.ArrayList(*const Node)) ?*const Node {
+    const in_params = openBinderIn(self, fd, params, all);
+    if (in_params != null and all == null) return in_params;
+    const in_return = if (ret) |rt| openBinder(self, fd, rt, all) else null;
+    return in_params orelse in_return;
 }
 
-/// Check the bounds on `fd`'s bare return binder against `ret_ty`, the type
-/// the body hands back. A bound may name any of `fd`'s type parameters.
+/// `raw`, what `fd`'s body hands back, read through `fd`'s written return:
+/// each open binder takes what unifying the return with the value binds it to,
+/// so `-> ?$R` over an `i64` is `?i64`, and a bare `-> $R` is the value.
+pub fn shapeAnswer(self: *Lowering, fd: *const ast.FnDecl, raw: Inferred) Answer {
+    const rtn = openReturn(self, fd) orelse return .of(raw);
+    var binders = std.ArrayList(*const Node).empty;
+    defer binders.deinit(self.alloc);
+    _ = openBinder(self, fd, rtn, &binders);
+    if (rtn.data == .type_expr) return .of(raw);
+    const value = switch (raw) {
+        .type => |ty| ty,
+        .untyped => |span| return .{ .untyped = span },
+    };
+    var bindings = if (self.type_bindings) |in_force| in_force.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
+    defer bindings.deinit();
+    for (binders.items) |binder| {
+        const name = binder.data.type_expr.name;
+        const ty = self.extractTypeParam(rtn, value, name) orelse return .{ .unbound = .{ .binder = name, .value = value } };
+        bindings.put(name, ty) catch @panic("out of memory");
+    }
+    var scope = generics_mod.installTypeBindings(self, bindings);
+    defer scope.exit();
+    const resolved = self.resolveTypeWithBindings(rtn);
+    if (self.declIdOf(.{ .fn_decl = fd })) |id| {
+        if (self.inferred_channels.get(id)) |chan| return .{ .type = lower_error.withErrorChannel(self, resolved, chan) };
+    }
+    return .{ .type = resolved };
+}
+
+/// Check the bounds on each open binder of `fd`'s return against what
+/// `ret_ty`, the routine's answer, binds it to. A bound may name any of `fd`'s
+/// type parameters.
 pub fn checkReturnBinderBounds(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) void {
-    const binder = bareReturnBinder(self, fd) orelse return;
-    const te = binder.data.type_expr;
-    if (te.protocol_constraints.len == 0 or self.diagnostics == null) return;
+    if (self.diagnostics == null) return;
+    const rtn = openReturn(self, fd) orelse return;
+    var binders = std.ArrayList(*const Node).empty;
+    defer binders.deinit(self.alloc);
+    _ = openBinder(self, fd, rtn, &binders);
     var names = std.ArrayList([]const u8).empty;
     defer names.deinit(self.alloc);
     for (fd.type_params) |tp| names.append(self.alloc, tp.name) catch @panic("out of memory");
     const none = std.StringHashMap(TypeId).init(self.alloc);
     const bindings = if (self.type_bindings) |*tb| tb else &none;
-    lower_bound.checkBinder(self, te.name, te.protocol_constraints, ret_ty, names.items, bindings, self.current_source_file);
+    for (binders.items) |binder| {
+        const te = binder.data.type_expr;
+        if (te.protocol_constraints.len == 0) continue;
+        const bound_ty = if (binder == rtn) ret_ty else self.extractTypeParam(rtn, ret_ty, te.name) orelse continue;
+        lower_bound.checkBinder(self, te.name, te.protocol_constraints, bound_ty, names.items, bindings, self.current_source_file);
+    }
 }
 
 /// Whether `fd` returns the type of the value its body hands back: it has no
-/// annotation, or a bare return binder.
+/// annotation, or a return holding an open binder.
 pub fn valueAnswersReturn(self: *Lowering, fd: *const ast.FnDecl) bool {
-    return fd.return_type == null or bareReturnBinder(self, fd) != null;
+    return fd.return_type == null or openReturn(self, fd) != null;
 }
 
 /// Whether the routine answers `fd`'s return: the value its body hands back
@@ -788,9 +840,9 @@ pub fn answersReturn(self: *Lowering, fd: *const ast.FnDecl) bool {
 }
 
 /// The return type `fd` writes when it names the return: null when the
-/// routine answers it, or a nested binder nothing binds refuses it.
+/// routine answers it.
 pub fn writtenReturn(self: *Lowering, fd: *const ast.FnDecl) ?*const Node {
-    if (answersReturn(self, fd) or nestedReturnBinder(self, fd) != null) return null;
+    if (answersReturn(self, fd)) return null;
     return fd.return_type;
 }
 
@@ -800,7 +852,7 @@ pub fn typeOfDeclaration(self: *Lowering, fd: *const ast.FnDecl) TypeId {
     const answer = ofDeclaration(self, fd) orelse return .unresolved;
     return switch (answer) {
         .type => |ty| ty,
-        .untyped => .unresolved,
+        .untyped, .unbound => .unresolved,
     };
 }
 
@@ -864,15 +916,37 @@ pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId,
     return infer(self, lam.body, tail_value, &root, null, null);
 }
 
-/// Refuse the value `fd`'s return could not be typed from, once its body has
-/// lowered and nothing else stops the build.
+/// Refuse what types no return for `fd`, once its body has lowered: the
+/// value its return could not be typed from, or the binder no value binds.
 pub fn refuseUntyped(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
     if (!answersReturn(self, fd)) return;
-    const answer = ofDeclaration(self, fd) orelse return;
+    refuseAnswer(self, fd, name, ofDeclaration(self, fd) orelse return);
+}
+
+/// Refuse `answer` when it types no return for `fd`. An untyped value is
+/// refused only while nothing else stops the build.
+pub fn refuseAnswer(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, answer: Answer) void {
     switch (answer) {
         .type => {},
         .untyped => |span| refuseUntypedValue(self, span, name),
+        .unbound => |u| {
+            const d = self.diagnostics orelse return;
+            const span = fd.return_type.?.span;
+            if (u.value == .void) {
+                d.addFmt(.err, span, "cannot bind '${s}' in the return type of '{s}': its body hands back no value", .{ u.binder, name });
+            } else d.addFmt(.err, span, "cannot bind '${s}' in the return type of '{s}' from the '{s}' its body hands back", .{ u.binder, name, returnSpelling(self, u.value) });
+        },
     }
+}
+
+/// `ty` spelled as a return writes it: several values as their result list.
+fn returnSpelling(self: *Lowering, ty: TypeId) []const u8 {
+    if (!self.module.types.isAnonStruct(ty)) return self.formatTypeName(ty);
+    var parts = std.ArrayList([]const u8).empty;
+    defer parts.deinit(self.alloc);
+    for (self.module.types.get(ty).@"struct".fields) |field| parts.append(self.alloc, self.formatTypeName(field.ty)) catch @panic("out of memory");
+    const list = std.mem.join(self.alloc, ", ", parts.items) catch @panic("out of memory");
+    return std.fmt.allocPrint(self.alloc, "({s})", .{list}) catch @panic("out of memory");
 }
 
 /// Refuse `span`, the value a return could not be typed from, once its body
