@@ -794,7 +794,7 @@ pub fn shapeAnswer(self: *Lowering, fd: *const ast.FnDecl, raw: Inferred) Answer
     defer bindings.deinit();
     for (binders.items) |binder| {
         const name = binder.data.type_expr.name;
-        const ty = self.extractTypeParam(rtn, value, name) orelse return .{ .unbound = .{ .binder = name, .value = value } };
+        const ty = lower_generic.extractReturnBinder(self, rtn, value, name) orelse return .{ .unbound = .{ .binder = name, .value = value } };
         bindings.put(name, ty) catch @panic("out of memory");
     }
     var scope = generics_mod.installTypeBindings(self, bindings);
@@ -823,7 +823,7 @@ pub fn checkReturnBinderBounds(self: *Lowering, fd: *const ast.FnDecl, ret_ty: T
     for (binders.items) |binder| {
         const te = binder.data.type_expr;
         if (te.protocol_constraints.len == 0) continue;
-        const bound_ty = if (binder == rtn) ret_ty else self.extractTypeParam(rtn, ret_ty, te.name) orelse continue;
+        const bound_ty = if (binder == rtn) ret_ty else lower_generic.extractReturnBinder(self, rtn, ret_ty, te.name) orelse continue;
         lower_bound.checkBinder(self, te.name, te.protocol_constraints, bound_ty, names.items, bindings, self.current_source_file);
     }
 }

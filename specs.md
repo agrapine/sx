@@ -2513,6 +2513,7 @@ sum :: (a: $T, b: T) -> T {
   ([Function Types](#function-types)). A binder nested in the return type is what matching
   the return type against that value binds it to: `maybe :: () -> ?$R { 0 }` returns
   `?i64`, its `i64` wrapping, and `-> (i64, $R)` over `return 1, "s"` binds R to `string`.
+  A return takes no address of its value, so `-> *$R` matches only a pointer.
   Each binder must satisfy its bounds. A nested binder no value binds — the body hands
   back none, or one the return type cannot match — is refused at the return type, and so
   is any return binder on an `extern`, which has no body.
