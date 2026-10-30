@@ -527,7 +527,7 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
     self.in_lambda_body = saved_in_lambda;
     self.ensureTerminator(ret_ty);
     self.builder.finalize();
-    if (self.expansion.awaiting()) self.awaited_lambdas.append(self.alloc, func_id) catch @panic("out of memory");
+    self.lambdaEnded(func_id);
 
     // Restore builder state
     self.scope = saved_scope;

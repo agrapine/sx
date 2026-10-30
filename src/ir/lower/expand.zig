@@ -675,8 +675,8 @@ const Expansion = struct {
         const saved = ex.self.expansion.folding;
         ex.self.expansion.folding = true;
         defer ex.self.expansion.folding = saved;
-        defer ex.self.dropSpeculativeDiagnostics();
-        defer ex.self.dropAwaitedLambdas();
+        const mark = ex.self.foldMark();
+        defer ex.self.endFoldAttempt(mark, saved);
         return drive(ex, node, src, 0);
     }
 

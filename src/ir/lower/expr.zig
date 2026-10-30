@@ -2449,6 +2449,7 @@ fn lowerErrorViewField(self: *Lowering, obj: Ref, obj_ty: TypeId, field: []const
 }
 
 pub fn lowerFieldAccessOnType(self: *Lowering, obj: Ref, obj_ty: TypeId, field: []const u8, span: ast.Span) Ref {
+    if (self.isTypelessRecovery(obj)) return obj;
     if (lowerErrorViewField(self, obj, obj_ty, field)) |r| return r;
     const field_name_id = self.module.types.internString(field);
 

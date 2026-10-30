@@ -652,6 +652,56 @@ pub const LambdaOwner = union(enum) { instance: u32, function: ?FuncId };
 /// A literal belongs to the body forming it, including inside initializer thunks.
 pub const LambdaKey = struct { lam: *const ast.Lambda, owner: LambdaOwner };
 
+/// How many `poison`s a body holds that no reported error explains, and where
+/// the first one is.
+pub const PoisonSite = struct {
+    count: u32,
+    span: inst_mod.Span,
+    source_file: ?[]const u8,
+};
+
+/// A body a fold attempt finished before its first wait, with what returns it
+/// to its stub.
+pub const FoldBody = union(enum) {
+    /// A declared function or method: its slot takes back `stub`.
+    declared: struct { func: FuncId, stub: Function, name: []const u8 },
+    /// A function lowered under `name` with no declared slot, a body-local
+    /// one: it returns to an extern stub under that name.
+    local: struct { func: FuncId, name: []const u8 },
+    /// A generic or pack instance: it leaves `cache`.
+    instance: struct { func: FuncId, cache: *instances.Cache(FuncId), key: instances.Key },
+    /// A lambda: it leaves `unique_lambdas`, or its formation's instances.
+    lambda: FuncId,
+    /// A compile-time evaluation's wrapper: its reader lowers a new one.
+    wrapper: FuncId,
+    /// A `@run` module constant: it leaves the program index, and its global
+    /// no longer runs `wrapper`, which has a record of its own.
+    constant: struct { declaration: imports_mod.DeclId, global: inst_mod.GlobalId, wrapper: FuncId },
+
+    pub fn func(body: FoldBody) FuncId {
+        return switch (body) {
+            .declared => |d| d.func,
+            .local => |l| l.func,
+            .instance => |i| i.func,
+            .lambda, .wrapper => |f| f,
+            .constant => |c| c.wrapper,
+        };
+    }
+};
+
+/// A refusal of a return nothing typed: the diagnostic, and the body it is
+/// about.
+pub const FoldRefusal = struct {
+    diagnostic: usize,
+    func: FuncId,
+};
+
+/// Where a fold attempt's records begin.
+pub const FoldMark = struct {
+    bodies: usize,
+    refusals: usize,
+};
+
 pub const Lowering = struct {
     module: *Module,
     builder: Builder,
@@ -705,6 +755,15 @@ pub const Lowering = struct {
     unique_lambdas: std.AutoHashMap(TypeId, lower_closure.UniqueLambda),
     /// Lambdas whose body ended while the current fold attempt awaited.
     awaited_lambdas: std.ArrayList(FuncId) = .empty,
+    /// The `poison`s each function's body holds that were emitted while no
+    /// error stood.
+    poisons_before_error: std.AutoHashMapUnmanaged(FuncId, PoisonSite) = .empty,
+    /// The bodies and `@run` constants the fold attempts in progress finished
+    /// before their first wait.
+    fold_bodies: std.ArrayList(FoldBody) = .empty,
+    /// The refusals of a return nothing typed that the fold attempts in
+    /// progress reported before their first wait.
+    fold_refusals: std.ArrayList(FoldRefusal) = .empty,
     /// The `impl (sig) for T` a nominal carries, by conformer TypeId. A nominal
     /// holds at most one, so the map is the coherence check as well as the
     /// dispatch table.
@@ -3311,7 +3370,7 @@ pub const Lowering = struct {
         if (sb.crossed == .comptime_eval) if (sb.owner) |owner| if (self.builder.refOpIn(owner, sb.binding.?.ref)) |op| switch (op) {
             .poison, .awaiting => if (self.expansion.awaiting() or (self.diagnostics != null and self.diagnostics.?.hasErrors())) {
                 self.crossed_recoveries += 1;
-                return if (op == .awaiting and self.expansion.awaiting()) self.awaiting(ty) else self.builder.poison(ty);
+                return if (op == .awaiting and self.expansion.awaiting()) self.awaiting(ty) else self.poison(ty);
             },
             else => {},
         };
@@ -4084,21 +4143,132 @@ pub const Lowering = struct {
         self.expansion.awaitFact(fact);
     }
 
-    /// A monomorph lowered while the fold awaits leaves its cache, and its slot
-    /// returns to an extern stub under its name, keeping its signature, which
-    /// the next instantiation upgrades in place.
-    pub fn discardSpeculativeInstance(self: *Lowering, cache: *instances.Cache(FuncId), key: instances.Key, fid: FuncId) void {
-        if (!self.expansion.awaiting()) return;
+    /// A monomorph whose body ended. One lowered while the fold awaits leaves
+    /// its cache, and its slot returns to an extern stub under its name,
+    /// keeping its signature, which the next instantiation upgrades in place.
+    /// One a fold attempt finished before its first wait is kept for the
+    /// attempt's end.
+    pub fn instanceEnded(self: *Lowering, cache: *instances.Cache(FuncId), key: instances.Key, fid: FuncId) void {
+        if (self.expansion.awaiting()) return self.discardInstance(cache, key, fid);
+        if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .instance = .{
+            .func = fid,
+            .cache = cache,
+            .key = instances.ownKey(self.alloc, key),
+        } }) catch @panic("out of memory");
+    }
+
+    fn discardInstance(self: *Lowering, cache: *instances.Cache(FuncId), key: instances.Key, fid: FuncId) void {
         self.module.discardToStub(fid);
         _ = cache.remove(key);
         _ = self.instance_names.remove(self.module.types.getString(self.module.getFunction(fid).name));
+        _ = self.poisons_before_error.remove(fid);
+    }
+
+    /// A declared function or method whose body ended in the slot `fid`, which
+    /// was `stub` before. One that ended while the fold awaits takes back its
+    /// stub; one a fold attempt finished before its first wait is kept for the
+    /// attempt's end.
+    pub fn declaredBodyEnded(self: *Lowering, fid: FuncId, stub: Function, name: []const u8) void {
+        if (self.expansion.awaiting()) return self.restoreDeclared(fid, stub, name);
+        if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .declared = .{
+            .func = fid,
+            .stub = stub,
+            .name = name,
+        } }) catch @panic("out of memory");
+    }
+
+    fn restoreDeclared(self: *Lowering, fid: FuncId, stub: Function, name: []const u8) void {
+        self.module.restoreStub(fid, stub);
+        _ = self.lowered_fids.remove(fid);
+        _ = self.lowered_functions.remove(name);
+        _ = self.poisons_before_error.remove(fid);
+    }
+
+    /// A function lowered under `name` with no declared slot whose body ended.
+    /// One that ended while the fold awaits returns to an extern stub under
+    /// that name; one a fold attempt finished before its first wait is kept
+    /// for the attempt's end.
+    pub fn localBodyEnded(self: *Lowering, fid: FuncId, name: []const u8) void {
+        if (self.expansion.awaiting()) return self.restoreLocal(fid, name);
+        if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .local = .{
+            .func = fid,
+            .name = name,
+        } }) catch @panic("out of memory");
+    }
+
+    fn restoreLocal(self: *Lowering, fid: FuncId, name: []const u8) void {
+        self.module.discardToStub(fid);
+        _ = self.lowered_functions.remove(name);
+        _ = self.poisons_before_error.remove(fid);
+    }
+
+    /// A lambda whose body ended. A fold attempt that ends awaiting lowers
+    /// again one that ended while it awaited, or one it finished before its
+    /// first wait that the attempt's end returns to its stub.
+    pub fn lambdaEnded(self: *Lowering, fid: FuncId) void {
+        if (self.expansion.awaiting()) {
+            self.awaited_lambdas.append(self.alloc, fid) catch @panic("out of memory");
+            _ = self.poisons_before_error.remove(fid);
+        } else if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .lambda = fid }) catch @panic("out of memory");
+    }
+
+    /// A compile-time evaluation's wrapper whose body ended. The fold lowers
+    /// its reader again when the wrapper ended while it awaited, or when the
+    /// attempt's end returns a wrapper it finished before its first wait.
+    pub fn wrapperEnded(self: *Lowering, fid: FuncId) void {
+        if (self.expansion.awaiting()) {
+            _ = self.poisons_before_error.remove(fid);
+        } else if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .wrapper = fid }) catch @panic("out of memory");
+    }
+
+    /// A `@run` module constant registered as `global`, run by `wrapper`. One a
+    /// fold attempt registers is kept for the attempt's end.
+    pub fn constantRegistered(self: *Lowering, declaration: imports_mod.DeclId, global: inst_mod.GlobalId, wrapper: FuncId) void {
+        if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .constant = .{
+            .declaration = declaration,
+            .global = global,
+            .wrapper = wrapper,
+        } }) catch @panic("out of memory");
+    }
+
+    /// Report a refusal of a return nothing typed, about the body being built.
+    /// One a fold attempt reports before its first wait is taken back with
+    /// that body, when the attempt's end returns it to its stub.
+    pub fn refuseNothingTyped(self: *Lowering, d: *errors.DiagnosticList, span: ast.Span, comptime fmt: []const u8, args: anytype) void {
+        const before = d.items.items.len;
+        const id = d.addFmtId(.err, span, fmt, args);
+        if (id != before or !self.expansion.folding or self.expansion.awaiting()) return;
+        const func = self.builder.cursor.func orelse return;
+        self.fold_refusals.append(self.alloc, .{ .diagnostic = id, .func = func }) catch @panic("out of memory");
+    }
+
+    /// Whether an error stands for a `poison` emitted now to follow: one
+    /// reported, other than a refusal a fold attempt may take back.
+    fn errorStands(self: *Lowering, d: *const errors.DiagnosticList) bool {
+        if (self.fold_refusals.items.len == 0) return d.hasErrors();
+        return d.errorCount() > self.fold_refusals.items.len;
     }
 
     /// The value of a site that reported an error. Under muted diagnostics
     /// the pass suppressed that error, so it is counted here.
     pub fn poison(self: *Lowering, ty: TypeId) Ref {
-        if (self.diagnostics == null) self.muted_errors += 1;
+        self.countPoison();
         return self.builder.poison(ty);
+    }
+
+    /// Account for a `poison` about to be appended: the error a muted pass
+    /// suppressed, or, outside a wait and with no error standing, one against
+    /// the body that holds it.
+    fn countPoison(self: *Lowering) void {
+        const d = self.diagnostics orelse {
+            self.muted_errors += 1;
+            return;
+        };
+        if (self.expansion.awaiting() or self.errorStands(d)) return;
+        const entry = self.poisons_before_error.getOrPut(self.alloc, self.builder.cursor.func.?) catch @panic("out of memory");
+        if (entry.found_existing) {
+            entry.value_ptr.count += 1;
+        } else entry.value_ptr.* = .{ .count = 1, .span = self.builder.current_span, .source_file = self.current_source_file };
     }
 
     /// The value of a site the current fold awaits.
@@ -4117,7 +4287,7 @@ pub const Lowering = struct {
     /// when it already has that type.
     pub fn recoveryAt(self: *Lowering, recovery: Ref, ty: TypeId) Ref {
         if (self.builder.getRefType(recovery) == ty) return recovery;
-        return if (self.builder.getRefOp(recovery).? == .awaiting) self.awaiting(ty) else self.builder.poison(ty);
+        return if (self.builder.getRefOp(recovery).? == .awaiting) self.awaiting(ty) else self.poison(ty);
     }
 
     /// The recovery or wait value a bare name is bound to, when it is one.
@@ -4144,37 +4314,187 @@ pub const Lowering = struct {
     }
 
     /// The op `Builder.append` makes of an instruction typed `.unresolved`:
-    /// `awaiting` while the fold awaits, `poison` after a reported error, and
-    /// none (append it as it is) otherwise.
-    fn recoveryOp(ctx: *anyopaque) ?Builder.RecoveryOp {
+    /// `awaiting` while the fold awaits, a `poison` otherwise.
+    fn recoveryOp(ctx: *anyopaque) Builder.RecoveryOp {
         const self: *Lowering = @ptrCast(@alignCast(ctx));
         if (self.expansion.awaiting()) return .awaiting;
-        const d = self.diagnostics orelse return null;
-        return if (d.hasErrors()) .poison else null;
+        self.countPoison();
+        return .poison;
     }
 
     pub fn installRecovery(self: *Lowering) void {
         self.builder.recovery = .{ .ctx = self, .op = recoveryOp };
     }
 
-    /// A fold attempt that ends awaiting drops the memo entries and formation
-    /// instances of the lambdas whose body ended while it awaited, so its next
-    /// attempt lowers them again.
-    pub fn dropAwaitedLambdas(self: *Lowering) void {
+    /// Where the records of a fold attempt beginning now start.
+    pub fn foldMark(self: *const Lowering) FoldMark {
+        return .{ .bodies = self.fold_bodies.items.len, .refusals = self.fold_refusals.items.len };
+    }
+
+    /// End the fold attempt whose records start at `mark`; `outer` holds when
+    /// it runs inside another attempt, which keeps what this one finished.
+    ///
+    /// An attempt that ends awaiting drops what it reported from its first
+    /// wait on, and the memo entries and formation instances of the lambdas
+    /// whose body ended while it awaited. Of the bodies and `@run` constants it
+    /// finished before that wait, it returns to their stubs those that hold a
+    /// `poison` no error explains, and with them every one that names a body
+    /// or constant returned, until no more join. Its next attempt lowers each
+    /// again where it reaches it, and a refusal of a return nothing typed about
+    /// one leaves with it.
+    pub fn endFoldAttempt(self: *Lowering, mark: FoldMark, outer: bool) void {
         defer self.awaited_lambdas.clearRetainingCapacity();
-        if (!self.expansion.awaiting() or self.awaited_lambdas.items.len == 0) return;
-        const awaited = self.awaited_lambdas.items;
+        defer if (!outer or self.expansion.awaiting()) {
+            self.fold_bodies.shrinkRetainingCapacity(mark.bodies);
+            self.fold_refusals.shrinkRetainingCapacity(mark.refusals);
+        };
+        if (!self.expansion.awaiting()) return;
+        if (self.diagnostics) |d| if (self.speculation.diagnostics) |len| {
+            d.items.shrinkRetainingCapacity(len);
+            self.assignability_error_count = self.speculation.assignability_errors;
+        };
+        self.dropLambdaEntries(self.awaited_lambdas.items);
+
+        var set = ReturnSet.init(self, self.fold_bodies.items[mark.bodies..]);
+        defer set.deinit(self.alloc);
+        if (!set.any) return;
+        var joined = true;
+        while (joined) {
+            joined = false;
+            for (set.bodies, set.returned) |body, *r| {
+                if (r.* or !set.names(self, body.func())) continue;
+                r.* = true;
+                joined = true;
+            }
+        }
+        var lambdas = std.ArrayList(FuncId).empty;
+        defer lambdas.deinit(self.alloc);
+        for (set.bodies, set.returned) |body, r| {
+            if (!r) continue;
+            switch (body) {
+                .declared => |b| self.restoreDeclared(b.func, b.stub, b.name),
+                .local => |b| self.restoreLocal(b.func, b.name),
+                .instance => |b| self.discardInstance(b.cache, b.key, b.func),
+                .lambda => |fid| {
+                    self.module.discardToStub(fid);
+                    _ = self.poisons_before_error.remove(fid);
+                    lambdas.append(self.alloc, fid) catch @panic("out of memory");
+                },
+                .wrapper => |fid| {
+                    self.module.discardToStub(fid);
+                    _ = self.poisons_before_error.remove(fid);
+                },
+                .constant => |b| {
+                    self.program_index.dropFact(.global, b.declaration);
+                    self.module.globals.items[b.global.index()].comptime_func = null;
+                },
+            }
+        }
+        self.dropLambdaEntries(lambdas.items);
+
+        const refusals = self.fold_refusals.items[mark.refusals..];
+        var withdrawn = std.ArrayList(usize).empty;
+        defer withdrawn.deinit(self.alloc);
+        for (refusals) |refusal| if (set.by_func.get(refusal.func)) |i| if (set.returned[i]) {
+            withdrawn.append(self.alloc, refusal.diagnostic) catch @panic("out of memory");
+        };
+        std.mem.sort(usize, withdrawn.items, {}, std.sort.desc(usize));
+        if (self.diagnostics) |d| for (withdrawn.items) |id| d.withdraw(id);
+    }
+
+    /// The bodies a fold attempt finished before its first wait, and which of
+    /// them return to their stubs.
+    const ReturnSet = struct {
+        bodies: []const FoldBody,
+        returned: []bool,
+        by_func: std.AutoHashMapUnmanaged(FuncId, usize) = .empty,
+        by_global: std.AutoHashMapUnmanaged(inst_mod.GlobalId, usize) = .empty,
+        any: bool = false,
+
+        /// Each body that holds a `poison` no error explains returns.
+        fn init(l: *Lowering, bodies: []const FoldBody) ReturnSet {
+            var set = ReturnSet{ .bodies = bodies, .returned = l.alloc.alloc(bool, bodies.len) catch @panic("out of memory") };
+            for (bodies, set.returned, 0..) |body, *r, i| {
+                r.* = l.poisons_before_error.contains(body.func());
+                set.any = set.any or r.*;
+                set.by_func.put(l.alloc, body.func(), i) catch @panic("out of memory");
+                if (body == .constant) set.by_global.put(l.alloc, body.constant.global, i) catch @panic("out of memory");
+            }
+            return set;
+        }
+
+        fn deinit(set: *ReturnSet, alloc: Allocator) void {
+            alloc.free(set.returned);
+            set.by_func.deinit(alloc);
+            set.by_global.deinit(alloc);
+        }
+
+        /// Whether the function `fid` names a returned body or constant: by a
+        /// call, a closure, a function reference, or a read of a global that
+        /// is such a constant or whose initializer names such a body.
+        fn names(set: *const ReturnSet, l: *Lowering, fid: FuncId) bool {
+            for (l.module.getFunction(fid).blocks.items) |block| for (block.insts.items) |i| switch (i.op) {
+                .call => |c| if (set.reaches(l, c.callee)) return true,
+                .closure_create => |c| if (set.reaches(l, c.func)) return true,
+                .func_ref => |f| if (set.reaches(l, f)) return true,
+                .global_get, .global_addr => |g| if (set.globalNames(l, g)) return true,
+                else => {},
+            };
+            return false;
+        }
+
+        /// Whether calling or referring to `fid` reaches a returned body: it
+        /// is one, or it is a function no fold attempt recorded — a thunk, a
+        /// trampoline — that calls one.
+        fn reaches(set: *const ReturnSet, l: *Lowering, fid: FuncId) bool {
+            if (set.by_func.get(fid)) |i| return set.returned[i];
+            for (l.module.getFunction(fid).blocks.items) |block| for (block.insts.items) |i| {
+                const named: FuncId = switch (i.op) {
+                    .call => |c| c.callee,
+                    .closure_create => |c| c.func,
+                    .func_ref => |f| f,
+                    else => continue,
+                };
+                if (set.by_func.get(named)) |at| if (set.returned[at]) return true;
+            };
+            return false;
+        }
+
+        fn globalNames(set: *const ReturnSet, l: *Lowering, g: inst_mod.GlobalId) bool {
+            if (set.by_global.get(g)) |i| if (set.returned[i]) return true;
+            const init_val = l.module.globals.items[g.index()].init_val orelse return false;
+            return set.constantNames(l, init_val);
+        }
+
+        fn constantNames(set: *const ReturnSet, l: *Lowering, value: inst_mod.ConstantValue) bool {
+            return switch (value) {
+                .func_ref => |f| set.reaches(l, f),
+                .vtable => |ids| for (ids) |f| {
+                    if (set.reaches(l, f)) break true;
+                } else false,
+                .aggregate => |elems| for (elems) |e| {
+                    if (set.constantNames(l, e)) break true;
+                } else false,
+                .int, .float, .boolean, .string, .null_val, .undef, .zeroinit, .global_ref => false,
+            };
+        }
+    };
+
+    /// Drop the memo entries and formation instances that name one of `fids`,
+    /// so a later literal or call lowers the lambda again.
+    fn dropLambdaEntries(self: *Lowering, fids: []const FuncId) void {
+        if (fids.len == 0) return;
         var stale = std.ArrayList(TypeId).empty;
         defer stale.deinit(self.alloc);
         var it = self.unique_lambdas.iterator();
         while (it.next()) |entry| switch (entry.value_ptr.func) {
-            .lowered => |fid| if (std.mem.indexOfScalar(FuncId, awaited, fid) != null) {
+            .lowered => |fid| if (std.mem.indexOfScalar(FuncId, fids, fid) != null) {
                 stale.append(self.alloc, entry.key_ptr.*) catch @panic("out of memory");
             },
             .formation => |formation| {
                 var kept: usize = 0;
                 for (formation.instances.items) |instance| {
-                    if (std.mem.indexOfScalar(FuncId, awaited, instance.func.lowered) != null) continue;
+                    if (std.mem.indexOfScalar(FuncId, fids, instance.func.lowered) != null) continue;
                     formation.instances.items[kept] = instance;
                     kept += 1;
                 }
@@ -4184,11 +4504,20 @@ pub const Lowering = struct {
         for (stale.items) |ty| _ = self.unique_lambdas.remove(ty);
     }
 
-    pub fn dropSpeculativeDiagnostics(self: *Lowering) void {
-        if (!self.expansion.awaiting()) return;
-        const d = self.diagnostics orelse return;
-        d.items.shrinkRetainingCapacity(self.speculation.diagnostics orelse return);
-        self.assignability_error_count = self.speculation.assignability_errors;
+    /// Fail at the first `poison` a function holds that no reported error
+    /// explains: lowering ended with none reported, so none may stand.
+    pub fn assertNoPoisonBeforeError(self: *const Lowering, d: *const errors.DiagnosticList) void {
+        var it = self.poisons_before_error.iterator();
+        const entry = it.next() orelse return;
+        const site = entry.value_ptr.*;
+        const at = d.locate(site.source_file, site.span.start);
+        std.debug.panic("{d} poison(s) in '{s}', the first at {s}:{d}:{d}, follow no reported error", .{
+            site.count,
+            self.module.types.getString(self.module.getFunction(entry.key_ptr.*).name),
+            at.file,
+            at.line,
+            at.col,
+        });
     }
 
     pub fn namespaceMissPending(self: *Lowering, miss: MissingMember) bool {

@@ -251,6 +251,25 @@ pub const DiagnosticList = struct {
         return false;
     }
 
+    /// Remove the primary at `primary_id` with the notes and helps bundled
+    /// under it. Every later item moves down, and a bundled item's primary id
+    /// moves with its primary.
+    pub fn withdraw(self: *DiagnosticList, primary_id: usize) void {
+        const items = self.items.items;
+        const moved_to = self.allocator.alloc(usize, items.len) catch @panic("out of memory");
+        defer self.allocator.free(moved_to);
+        var kept: usize = 0;
+        for (items, 0..) |d, i| {
+            moved_to[i] = kept;
+            if (i == primary_id or d.primary == primary_id) continue;
+            var moved = d;
+            if (d.primary) |p| moved.primary = moved_to[p];
+            items[kept] = moved;
+            kept += 1;
+        }
+        self.items.shrinkRetainingCapacity(kept);
+    }
+
     pub fn hasErrors(self: *const DiagnosticList) bool {
         for (self.items.items) |d| {
             if (d.level == .err) return true;
