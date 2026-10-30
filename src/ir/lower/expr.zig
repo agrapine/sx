@@ -6079,7 +6079,8 @@ fn tryLowerVariantTest(self: *Lowering, bop: *const ast.BinaryOp) ?Ref {
         .{ bop.lhs.data.enum_literal.name, bop.rhs }
     else
         return null;
-    const operand_ty = self.inferExprType(operand);
+    const pointee = self.refCapturePointee(operand);
+    const operand_ty = pointee orelse self.inferExprType(operand);
     const enum_ty = payloadEnumOf(self, operand_ty) orelse return null;
     if (!self.hasVariant(enum_ty, spelled)) return null;
 
@@ -6087,7 +6088,7 @@ fn tryLowerVariantTest(self: *Lowering, bop: *const ast.BinaryOp) ?Ref {
     self.target_type = null;
     var v = self.lowerExpr(operand);
     saved.restore();
-    if (self.refCapturePointee(operand)) |p| v = self.builder.load(v, p);
+    if (pointee) |p| v = self.builder.load(v, p);
     const tag_ty = self.module.types.get(enum_ty).@"enum".tag_type;
     const tag = self.builder.constInt(self.resolveVariantValue(enum_ty, spelled), tag_ty);
     const is_variant = if (operand_ty == enum_ty)
