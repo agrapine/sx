@@ -2051,6 +2051,7 @@ pub const Lowering = struct {
 
     pub const refuseUntypedReturn = lower_returns.refuseUntyped;
     pub const returnOfCallee = lower_returns.returnOfCallee;
+    pub const writtenReturn = lower_returns.writtenReturn;
     pub const returnOfSlot = lower_returns.returnOfSlot;
     pub const bindingType = lower_returns.bindingType;
 

@@ -2425,8 +2425,9 @@ type ([§Unique Lambda Types](#unique-lambda-types)), another literal its
 `Closure`, a function named as a value its signature. A return binder no call
 binds is answered the same way: a `-> $R` with no function-type head is the
 type of the value the body hands back — with no `return` value, its tail — and
-`void` when it hands back none; a `-> $F/(…) -> R` takes each value typed under
-the bound's signature.
+`void` when it hands back none; a binder nested in the return type, `-> ?$R`,
+is what matching the return type against that value binds it to; a
+`-> $F/(…) -> R` takes each value typed under the bound's signature.
 ```sx
 // type is (i32) -> i32
 compute :: (x: i32) -> i32 { x * x; }
@@ -2506,9 +2507,16 @@ sum :: (a: $T, b: T) -> T {
 - A function-type bound written as the function's **return** type introduces the binder there:
   `makeAdder :: (n: i64) -> $F/(i64) -> i64`. The body fixes F — F is the returned value's
   type, which must satisfy the head. The call supplies no type argument for F.
-- Any other binder written only as the **return** type, `idr :: (v: $T) -> $R`, is fixed by
-  the body too: R is the type of the value the body hands back, which must satisfy R's
-  bounds, and `void` when it hands back none ([Function Types](#function-types)).
+- Any other binder written only in the **return** type is fixed by the body too, in a plain
+  function or a method as in a generic one. A bare `idr :: (v: $T) -> $R` is the type of the
+  value the body hands back, and `void` when it hands back none
+  ([Function Types](#function-types)). A binder nested in the return type is what matching
+  the return type against that value binds it to: `maybe :: () -> ?$R { 0 }` returns
+  `?i64`, its `i64` wrapping, and `-> (i64, $R)` over `return 1, "s"` binds R to `string`.
+  A return takes no address of its value, so `-> *$R` matches only a pointer.
+  Each binder must satisfy its bounds. A nested binder no value binds — the body hands
+  back none, or one the return type cannot match — is refused at the return type, and so
+  is any return binder on an `extern`, which has no body.
 - Each unique set of concrete types produces a **separate specialized function** (monomorphization)
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
 

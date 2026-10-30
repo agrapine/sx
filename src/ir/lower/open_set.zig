@@ -640,7 +640,7 @@ fn signatureFault(
         };
     }
     const want_ret: TypeId = if (declared.return_type) |rt| self.resolveDeclaredTypeSubSelf(rt, variant, set.source_file) else .void;
-    const got_ret: TypeId = if (impl.return_type) |rt| resolveMemberTypeIn(self, impl_env, rt, bindings != null) else self.returnOfCallee(impl);
+    const got_ret: TypeId = if (self.writtenReturn(impl)) |rt| resolveMemberTypeIn(self, impl_env, rt, bindings != null) else self.returnOfCallee(impl);
     if (self.typesClearlyDiffer(want_ret, got_ret)) {
         return .{
             .method = declared.name,

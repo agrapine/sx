@@ -1346,8 +1346,11 @@ fn productSlotNames(self: *Lowering, ret_ty: TypeId) ?[]const types.StringId {
     };
 }
 
+/// Check a returned value's arity against `ret_ty`'s slots. A return no type
+/// was found for has no slots to check against.
 pub fn validateMultiReturn(self: *Lowering, value_node: *const Node, ret_ty: TypeId) void {
     const diags = self.diagnostics orelse return;
+    if (ret_ty == .unresolved) return;
     const value_count = multiReturnValueCount(self, ret_ty) orelse {
         // A comma list / multi-element literal returned from a SINGLE-value
         // function would silently drop the extra values — reject it.

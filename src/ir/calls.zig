@@ -98,6 +98,9 @@ pub const CallPlan = struct {
     };
 };
 
+/// The substitution of a declaration written at module level: it binds nothing.
+const module_level: lower.DeclSubstitution = .{ .bindings = .{ .own = null }, .local_types = null };
+
 /// Call result typing for the call arm of expression typing. Discovers the
 /// IR type a call
 /// expression evaluates to — across builtins / reflection builtins, generic
@@ -288,7 +291,7 @@ pub const CallResolver = struct {
                     };
                     return .{
                         .kind = .direct_fn,
-                        .return_type = if (sf.decl.return_type) |rt| self.l.resolveType(rt) else self.l.returnOfCallee(sf.decl),
+                        .return_type = self.plainReturn(sf.decl, .caller),
                         .target = .{ .selected = sf },
                         .expands_defaults = defaultsFor(sf.decl, c.args.len),
                     };
@@ -331,7 +334,7 @@ pub const CallResolver = struct {
                 if (self.l.program_index.lookup(.function, name)) |fd| {
                     return .{
                         .kind = .direct_fn,
-                        .return_type = if (fd.return_type) |rt| self.l.resolveType(rt) else self.l.returnOfCallee(fd),
+                        .return_type = self.plainReturn(fd, .caller),
                         .target = .{ .named = name },
                         .expands_defaults = defaultsFor(fd, c.args.len),
                     };
@@ -591,7 +594,7 @@ pub const CallResolver = struct {
                 switch (self.selectedFreeAuthor(c)) {
                     .func => |sf| return .{
                         .kind = .free_fn_ufcs,
-                        .return_type = if (sf.decl.return_type) |rt| self.l.resolveType(rt) else self.l.returnOfCallee(sf.decl),
+                        .return_type = self.plainReturn(sf.decl, .caller),
                         .target = .{ .selected = sf },
                         .prepends_receiver = true,
                         .expands_defaults = defaultsFor(sf.decl, c.args.len + 1),
@@ -612,7 +615,7 @@ pub const CallResolver = struct {
                 if (ufcs_fd) |bfd| {
                     return .{
                         .kind = .free_fn_ufcs,
-                        .return_type = if (bfd.return_type) |rt| self.l.resolveType(rt) else self.l.returnOfCallee(bfd),
+                        .return_type = self.plainReturn(bfd, .caller),
                         .target = .{ .named = eff_field },
                         .prepends_receiver = true,
                         .expands_defaults = defaultsFor(bfd, c.args.len + 1),
@@ -692,7 +695,7 @@ pub const CallResolver = struct {
                     };
                     return .{
                         .kind = .namespace_fn,
-                        .return_type = if (qfd.return_type) |rt| self.l.resolveTypeInEnvironment(self.l.functionEnvironment(qfd), rt) else self.l.returnOfCallee(qfd),
+                        .return_type = self.plainReturn(qfd, .callee),
                         .target = .{ .named = qualified },
                         .expands_defaults = defaultsFor(qfd, c.args.len),
                     };
@@ -718,7 +721,7 @@ pub const CallResolver = struct {
                     // `bfd`'s own source.
                     return .{
                         .kind = .namespace_fn,
-                        .return_type = if (bfd.return_type) |rt| self.l.resolveTypeInEnvironment(self.l.functionEnvironment(bfd), rt) else self.l.returnOfCallee(bfd),
+                        .return_type = self.plainReturn(bfd, .callee),
                         .target = .{ .named = cfa.field },
                         .expands_defaults = defaultsFor(bfd, c.args.len),
                     };
@@ -990,6 +993,24 @@ pub const CallResolver = struct {
         return self.l.returnOfSlot(fd, ret);
     }
 
+    /// Where a callee's written return resolves: the call's context, or the
+    /// callee's own module.
+    const WrittenIn = enum { caller, callee };
+
+    /// The return a call to `fd`, a function with no type parameters written
+    /// at module level, types as before it lowers: its written return, or the
+    /// routine's answer. Both are read under `fd`'s own substitution, which
+    /// binds nothing, not under that of the instance the call is typed in.
+    fn plainReturn(self: CallResolver, fd: *const ast.FnDecl, written_in: WrittenIn) TypeId {
+        const pin = Lowering.SubstitutionPin.enter(self.l, module_level);
+        defer pin.restore();
+        const rt = self.l.writtenReturn(fd) orelse return self.l.returnOfCallee(fd);
+        return switch (written_in) {
+            .caller => self.l.resolveType(rt),
+            .callee => self.l.resolveTypeInEnvironment(self.l.functionEnvironment(fd), rt),
+        };
+    }
+
     /// Build a namespace-call plan exclusively from the selected declaration.
     /// No process-global name lookup is permitted here: the exact author drives
     /// result typing, implicit-context ABI and default availability.
@@ -999,10 +1020,8 @@ pub const CallResolver = struct {
             self.l.genericResolver().inferGenericReturnType(fd, c)
         else if (self.l.declFuncId(fd)) |fid|
             self.l.returnOfSlot(fd, self.l.module.functions.items[@intFromEnum(fid)].ret)
-        else if (fd.return_type) |rt|
-            self.l.resolveTypeInEnvironment(self.l.functionEnvironment(sf.decl), rt)
         else
-            self.l.returnOfCallee(fd);
+            self.plainReturn(fd, .callee);
         const has_ctx = if (self.l.declFuncId(fd)) |fid|
             self.l.module.functions.items[@intFromEnum(fid)].has_implicit_ctx
         else

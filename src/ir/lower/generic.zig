@@ -256,7 +256,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
         // can't drift from the decl path: it decides the demand from `ret_ty`
         // and owns every implicit exit.
         self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
-        if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name);
+        if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name, ret_ty);
         self.builder.finalize();
     }
     self.discardSpeculativeInstance(&self.function_instances, key, func_id);
@@ -944,9 +944,27 @@ pub fn matchTypeParamStatic(type_node: *const Node, tp_name: []const u8) bool {
     };
 }
 
+/// What a binder is matched against: an argument a call passes, or a value a
+/// body hands back.
+const Source = enum { argument, returned };
+
 /// Extract the concrete type that corresponds to a type param from an arg type.
 /// E.g., param type []$T with arg type []i64 → T = i64.
 pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId, tp_name: []const u8) ?TypeId {
+    return extractBinder(self, type_node, arg_ty, tp_name, .argument);
+}
+
+/// The type a return binder takes from `value`, what a body hands back, as
+/// for an argument except that a return takes no address of its value:
+/// `*$R` binds only from a pointer.
+pub fn extractReturnBinder(self: *Lowering, type_node: *const Node, value: TypeId, tp_name: []const u8) ?TypeId {
+    return extractBinder(self, type_node, value, tp_name, .returned);
+}
+
+fn extractBinder(self: *Lowering, type_node: *const Node, arg_ty: TypeId, tp_name: []const u8, from: Source) ?TypeId {
+    // A piece of a returned value nothing types matches any shape, and a
+    // binder the return writes there takes it as it is.
+    if (from == .returned and arg_ty == .unresolved) return if (matchTypeParamStatic(type_node, tp_name)) .unresolved else null;
     return switch (type_node.data) {
         .type_expr => |te| blk: {
             const init_target = init_plan.boundTargetNode(type_node);
@@ -966,13 +984,13 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
                 break :blk arg_ty;
             }
             for (te.protocol_constraints) |b| {
-                if (self.extractTypeParam(b, arg_ty, tp_name)) |ety| break :blk ety;
+                if (extractBinder(self, b, arg_ty, tp_name, from)) |ety| break :blk ety;
             }
             // The init's own type argument, inferred from the argument's
             // ordinary type — or, for a forwarded initializer, from its target.
             const target_node = init_target orelse break :blk null;
             const value_ty = self.module.types.initTarget(arg_ty) orelse arg_ty;
-            break :blk self.extractTypeParam(target_node, value_ty, tp_name);
+            break :blk extractBinder(self, target_node, value_ty, tp_name, from);
         },
         .identifier => |id| if (std.mem.eql(u8, id.name, tp_name)) arg_ty else null,
         .slice_type_expr => |st| blk: {
@@ -981,8 +999,8 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
             // concrete slice params perform), so it binds from its
             // element type too.
             break :blk switch (self.module.types.get(arg_ty)) {
-                .slice => |s| self.extractTypeParam(st.element_type, s.element, tp_name),
-                .array => |a| self.extractTypeParam(st.element_type, a.element, tp_name),
+                .slice => |s| extractBinder(self, st.element_type, s.element, tp_name, from),
+                .array => |a| extractBinder(self, st.element_type, a.element, tp_name, from),
                 else => null,
             };
         },
@@ -990,19 +1008,19 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
             if (arg_ty.isBuiltin()) break :blk null;
             const info = self.module.types.get(arg_ty);
             break :blk switch (info) {
-                .pointer => |p| self.extractTypeParam(pt.pointee_type, p.pointee, tp_name),
+                .pointer => |p| extractBinder(self, pt.pointee_type, p.pointee, tp_name, from),
                 // Auto-address-of: a `*Box($T)` param accepts a by-value
                 // `Box($T)` arg (the UFCS receiver `b.m()` / a value passed to a
                 // pointer param). Match the pointee against the value arg so the
                 // type-var still binds.
-                else => self.extractTypeParam(pt.pointee_type, arg_ty, tp_name),
+                else => if (from == .argument) extractBinder(self, pt.pointee_type, arg_ty, tp_name, from) else null,
             };
         },
         .many_pointer_type_expr => |mp| blk: {
             if (arg_ty.isBuiltin()) break :blk null;
             const info = self.module.types.get(arg_ty);
             break :blk switch (info) {
-                .many_pointer => |p| self.extractTypeParam(mp.element_type, p.element, tp_name),
+                .many_pointer => |p| extractBinder(self, mp.element_type, p.element, tp_name, from),
                 else => null,
             };
         },
@@ -1016,13 +1034,13 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
                 else
                     arg_ty,
             };
-            break :blk self.extractTypeParam(ot.inner_type, payload, tp_name);
+            break :blk extractBinder(self, ot.inner_type, payload, tp_name, from);
         },
         .array_type_expr => |at| blk: {
             if (arg_ty.isBuiltin()) break :blk null;
             const info = self.module.types.get(arg_ty);
             break :blk switch (info) {
-                .array => |a| self.extractTypeParam(at.element_type, a.element, tp_name),
+                .array => |a| extractBinder(self, at.element_type, a.element, tp_name, from),
                 else => null,
             };
         },
@@ -1036,11 +1054,11 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
             };
             // Prefer the return position (`Closure(...) -> $R`), then params.
             if (ct.return_type) |rt| {
-                if (self.extractTypeParam(rt, c_ret, tp_name)) |ety| break :blk ety;
+                if (extractBinder(self, rt, c_ret, tp_name, from)) |ety| break :blk ety;
             }
             for (ct.param_types, 0..) |pt, i| {
                 if (i >= c_params.len) break;
-                if (self.extractTypeParam(pt, c_params[i], tp_name)) |ety| break :blk ety;
+                if (extractBinder(self, pt, c_params[i], tp_name, from)) |ety| break :blk ety;
             }
             break :blk null;
         },
@@ -1062,46 +1080,21 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
                     continue;
                 }
                 if (i >= sig.params.len) break;
-                if (self.extractTypeParam(pt, sig.params[i], tp_name)) |ety| break :blk ety;
+                if (extractBinder(self, pt, sig.params[i], tp_name, from)) |ety| break :blk ety;
                 i += 1;
             }
             if (fte.return_type) |rt| {
-                if (self.extractTypeParam(rt, sig.ret, tp_name)) |ety| break :blk ety;
+                if (extractBinder(self, rt, sig.ret, tp_name, from)) |ety| break :blk ety;
             }
             break :blk null;
         },
-        .spread_expr => |s| self.extractTypeParam(s.operand, arg_ty, tp_name),
-        .tuple_type_expr => |tt| blk: {
-            // A failable closure return `Closure() -> $R !E` folds to a `(T, !)`
-            // tuple_type_expr, so this arm is reached when inferring `$R` from a
-            // closure ARG's return type. Two arg shapes must both bind:
-            //   - failable arg (`() -> i64 !E`): its closure `ret` is a `.tuple`
-            //     `(i64, errset)` — match field-wise against the param tuple.
-            //   - non-failable arg (`() -> i64`) ∅-widened into the failable slot:
-            //     its `ret` is the bare value type `i64` — match the param's FIRST
-            //     value field against the whole arg type.
-            if (!arg_ty.isBuiltin()) {
-                const info = self.module.types.get(arg_ty);
-                if (info == .failable) {
-                    const n = self.module.types.failableValueSlotCount(info.failable);
-                    for (tt.field_types, 0..) |ft, i| {
-                        const aty = if (i < n) self.module.types.failableValueSlotType(info.failable, i) else info.failable.err;
-                        if (self.extractTypeParam(ft, aty, tp_name)) |ety| break :blk ety;
-                    }
-                    break :blk null;
-                }
-                if (info == .@"struct") {
-                    for (tt.field_types, 0..) |ft, i| {
-                        if (i >= info.@"struct".fields.len) break;
-                        if (self.extractTypeParam(ft, info.@"struct".fields[i].ty, tp_name)) |ety| break :blk ety;
-                    }
-                    break :blk null;
-                }
-            }
-            // arg is a bare value type: bind it to the first (value) field.
-            if (tt.field_types.len > 0) break :blk self.extractTypeParam(tt.field_types[0], arg_ty, tp_name);
-            break :blk null;
-        },
+        .spread_expr => |s| extractBinder(self, s.operand, arg_ty, tp_name, from),
+        // A failable closure return `Closure() -> $R !E` folds to a `(T, !)`
+        // tuple_type_expr, so this arm is reached when inferring `$R` from a
+        // closure ARG's return type; a multi-return `(A, B)` from the value a
+        // body hands back.
+        .tuple_type_expr => |tt| extractFromFields(self, tt.field_types, arg_ty, tp_name, from),
+        .return_type_expr => |rt| extractFromFields(self, rt.field_types, arg_ty, tp_name, from),
         .parameterized_type_expr => |pt| blk: {
             // A generic-struct param head (`Box($T)`, also reached recursively
             // for a pointer-wrapped `*Box($T)`): the arg is a monomorphized
@@ -1125,12 +1118,40 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
                 if (i >= pt.args.len) break;
                 if (atp.is_variadic) break; // type-pack params not inferred here
                 const concrete = binds.get(atp.name) orelse continue;
-                if (self.extractTypeParam(pt.args[i], concrete, tp_name)) |ety| break :blk ety;
+                if (extractBinder(self, pt.args[i], concrete, tp_name, from)) |ety| break :blk ety;
             }
             break :blk null;
         },
         else => null,
     };
+}
+
+/// Extract a type param from the fields of a result list. Two arg shapes bind:
+///   - a failable or product arg (`() -> i64 !E`, `(i64, string)`): match
+///     field-wise against the list.
+///   - a bare value (`() -> i64` ∅-widened into a failable slot): match the
+///     list's FIRST value field against the whole arg type.
+fn extractFromFields(self: *Lowering, field_types: []const *Node, arg_ty: TypeId, tp_name: []const u8, from: Source) ?TypeId {
+    if (!arg_ty.isBuiltin()) {
+        const info = self.module.types.get(arg_ty);
+        if (info == .failable) {
+            const n = self.module.types.failableValueSlotCount(info.failable);
+            for (field_types, 0..) |ft, i| {
+                const aty = if (i < n) self.module.types.failableValueSlotType(info.failable, i) else info.failable.err;
+                if (extractBinder(self, ft, aty, tp_name, from)) |ety| return ety;
+            }
+            return null;
+        }
+        if (info == .@"struct") {
+            for (field_types, 0..) |ft, i| {
+                if (i >= info.@"struct".fields.len) break;
+                if (extractBinder(self, ft, info.@"struct".fields[i].ty, tp_name, from)) |ety| return ety;
+            }
+            return null;
+        }
+    }
+    if (field_types.len > 0) return extractBinder(self, field_types[0], arg_ty, tp_name, from);
+    return null;
 }
 
 /// Mangle a TypeId into its mono-key fragment. Thin delegation to the
