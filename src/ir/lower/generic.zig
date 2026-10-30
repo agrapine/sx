@@ -50,6 +50,11 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     var arguments = std.ArrayList(instances.Argument).empty;
     defer arguments.deinit(self.alloc);
     instances.appendBindings(self.alloc, &arguments, bindings);
+    // A body-local function is written inside its declaring body, so its
+    // instances read the comptime parameters of the inline call that body is
+    // lowered for, and each such call makes its own.
+    const body_local = self.body_local_fns.contains(fd);
+    if (body_local) if (self.inline_call) |call| arguments.appendSlice(self.alloc, call.arguments) catch @panic("out of memory");
     const key: instances.Key = .{
         .declaration = self.declId(.{ .fn_decl = fd }, fd.body.source_file),
         .arguments = arguments.items,
@@ -62,6 +67,10 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     // caller's `narrowed`/`narrowed_refs` to avoid a false-positive unwrap gate.
     var nested_guard = Lowering.NestedBodyGuard.enterCached(self);
     defer nested_guard.restore();
+    if (body_local) {
+        self.comptime_param_nodes = nested_guard.comptime_param_nodes;
+        self.inline_call = nested_guard.inline_call;
+    }
 
     // Save builder state
     const saved_cursor = self.builder.cursor;
@@ -230,17 +239,19 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
         }
         self.builder.finalize();
     } else {
-        // A `-> $H/(…) -> R` return binder is fixed by the value the body hands
-        // back, on this path as on the decl path — a function that also carries
-        // a parameter binder only ever reaches lowering through here.
+        // A `-> $H/(…) -> R` return binder is answered by the value the body
+        // hands back, on this path as on the decl path — a function that also
+        // carries a parameter binder only ever reaches lowering through here.
         const saved_pcr = self.pending_callable_return;
         const saved_fcr = self.fixed_callable_ret;
         defer {
             self.pending_callable_return = saved_pcr;
             self.fixed_callable_ret = saved_fcr;
         }
-        self.pending_callable_return = lower_decl.callableReturnBinder(fd, ret_ty);
-        self.fixed_callable_ret = null;
+        lower_decl.installCallableReturn(self, fd, ret_ty);
+        const saved_forming = self.forming_instance;
+        defer self.forming_instance = saved_forming;
+        self.forming_instance = lower_returns.formingInstance(self, fd);
         // Delegate to the shared body owner so the generic-instantiation path
         // can't drift from the decl path: it decides the demand from `ret_ty`
         // and owns every implicit exit.
@@ -809,7 +820,7 @@ fn instanceSpelling(self: *Lowering, name: []const u8, arguments: []const instan
         .type_id => |t| parts.append(self.alloc, self.formatTypeName(t)) catch return name,
         .pack => |pack| for (pack) |t| parts.append(self.alloc, self.formatTypeName(t)) catch return name,
         .integer => |v| parts.append(self.alloc, std.fmt.allocPrint(self.alloc, "{d}", .{v}) catch return name) catch return name,
-        .character, .boolean, .float_bits, .string, .binding => unreachable,
+        .character, .boolean, .float_bits, .string, .tree, .binding, .runtime => unreachable,
     };
     const joined = std.mem.join(self.alloc, ", ", parts.items) catch return name;
     return std.fmt.allocPrint(self.alloc, "{s}({s})", .{ name, joined }) catch name;
@@ -1409,7 +1420,7 @@ fn untypedValue(self: *Lowering, node: *const Node) ?program_index_mod.Untyped {
     if (node.data == .block) {
         const b = node.data.block;
         if (!b.produces_value or b.stmts.len == 0) return null;
-        var locals = lower_returns.Locals.open(self);
+        var locals = lower_returns.Locals.openBlock(self, b.stmts);
         defer locals.close();
         for (b.stmts[0 .. b.stmts.len - 1]) |s| locals.bind(s);
         return untypedValue(self, b.stmts[b.stmts.len - 1]);
@@ -1788,7 +1799,6 @@ pub fn selectHeadType(self: *Lowering, name: []const u8) HeadTypeGate {
     const from = self.current_source_file orelse return .proceed;
     // A local type in view hides every module author of its name.
     if (self.localTypeInView(name)) |local| if (std.mem.eql(u8, local.source, from)) {
-        if (local.unlowered) return .{ .resolved = .unresolved };
         if (self.module.types.type_decl_tids.get(local.decl)) |tid| return .{ .resolved = tid };
     };
     if (self.program_index.decl_table == null or self.program_index.flat_import_graph == null) return .proceed;
@@ -2314,11 +2324,11 @@ pub fn genericInstanceMethodReturnType(self: *Lowering, gm: GenericStructMethod)
     const saved = self.type_bindings;
     self.type_bindings = gm.bindings;
     defer self.type_bindings = saved;
-    const rt_node = gm.fd.return_type orelse return lower_returns.typeOfDeclaration(self, gm.fd);
+    if (lower_returns.answersReturn(self, gm.fd)) return lower_returns.typeOfDeclaration(self, gm.fd);
     const saved_src = self.lexicalContext();
     defer self.restoreLexicalContext(saved_src);
     self.setFunctionContext(gm.fd);
-    return self.resolveTypeWithBindings(rt_node);
+    return self.resolveTypeWithBindings(gm.fd.return_type.?);
 }
 
 /// THE single body-axis reader: select `method` of generic-struct instance
@@ -2361,9 +2371,8 @@ pub fn genericStaticHeadMethod(self: *Lowering, head: *const Node, method: []con
     if (head.data != .call) return null;
     const hc = head.data.call;
     const tmpl = blk: {
-        const saved = self.diagnostics;
-        self.diagnostics = null;
-        defer self.diagnostics = saved;
+        const mute = Lowering.Mute.enter(self);
+        defer mute.restore();
         break :blk switch (self.selectGenericStructCallee(hc.callee, null)) {
             .template => |t| t,
             .poisoned, .not_generic => return null,
@@ -2753,6 +2762,11 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
         .arguments = arguments.items,
     };
     if (self.type_function_instances.get(key)) |existing| return existing;
+    // The instance is remembered for every caller, so its body reports its
+    // errors under a caller's muted pass too.
+    const saved_diagnostics = self.diagnostics;
+    self.diagnostics = self.diagnostics orelse self.muted_diagnostics;
+    defer self.diagnostics = saved_diagnostics;
     const mangled_name = self.instanceName(name_parts.items);
     const mangled_name_id = table.internString(mangled_name);
 

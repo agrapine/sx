@@ -114,15 +114,33 @@ fn putAbsentLocalTypes(view: *LocalTypes, from: *const LocalTypes) void {
 pub const LocalType = struct {
     source: []const u8,
     decl: *const anyopaque,
-    /// Brought into view before the function being built lowers its
-    /// declaration, or by return inference: each function lowering the
-    /// declaration gives it a type of its own, so a name of it has none yet.
-    unlowered: bool = false,
 };
 
 pub const LocalTypeSite = struct {
     decl: *const Node,
-    func: FuncId,
+    owner: LambdaOwner,
+};
+
+pub const LocalFnSite = struct {
+    decl: *const ast.FnDecl,
+    owner: LambdaOwner,
+    /// The type bindings in force, as `instances.appendBindings` lists them:
+    /// an `inline for` over types declares the function once per type.
+    bindings: []const instances.Argument,
+
+    pub const Context = struct {
+        pub fn hash(_: Context, site: LocalFnSite) u64 {
+            var h = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&h, site.decl);
+            std.hash.autoHash(&h, site.owner);
+            std.hash.autoHashStrat(&h, site.bindings, .DeepRecursive);
+            return h.final();
+        }
+
+        pub fn eql(_: Context, a: LocalFnSite, b: LocalFnSite) bool {
+            return a.decl == b.decl and std.meta.eql(a.owner, b.owner) and instances.argumentsEql(a.bindings, b.bindings);
+        }
+    };
 };
 
 /// The local types a type-name verdict sees: the live scopes above `floor`,
@@ -374,6 +392,10 @@ pub const Binding = struct {
     /// A destructure target: the element at this position of the value
     /// `alias_node` names.
     alias_element: ?u32 = null,
+    /// A local constant a return inference binds: what it is declared from,
+    /// and the scope that reads it, kept once its type is known.
+    constant_of: ?*ast.Node = null,
+    constant_scope: ?*Scope = null,
     origin: Origin = .other,
     untyped: ?program_index_mod.Untyped = null,
     /// An untyped integer local constant's exact value, which each read folds
@@ -407,7 +429,8 @@ pub const Scope = struct {
     /// What a value binding reached by crossing this scope is.
     boundary: Boundary = .none,
     /// For a `comptime_eval` boundary: the function the bindings above it
-    /// belong to.
+    /// belong to. Null for an evaluation no function is built around, as in a
+    /// return inference.
     owner: ?FuncId = null,
 
     pub const Boundary = enum {
@@ -427,7 +450,8 @@ pub const Scope = struct {
         /// A value binding above it belongs to `owner`, whose refs the
         /// evaluation's function cannot read: a local constant's value is
         /// emitted again, and any other binding is a runtime value, which has
-        /// none at compile time.
+        /// none at compile time. A return inference's local constant has no
+        /// ref, and reads as what it is declared from.
         comptime_eval,
     };
 
@@ -505,7 +529,7 @@ pub const Scope = struct {
         var s: ?*const Scope = self;
         var crossing = Crossing{};
         while (s) |sc| : (s = sc.parent) {
-            if (sc.map.get(name)) |b| return .{ .binding = b, .crossed = crossing.of(), .owner = crossing.owner };
+            if (sc.map.get(name)) |b| return .{ .binding = b, .crossed = crossing.of(b), .owner = crossing.owner };
             crossing.cross(sc);
         }
         return .{ .binding = null, .crossed = .none };
@@ -514,17 +538,20 @@ pub const Scope = struct {
     /// The boundaries a lookup has crossed so far.
     const Crossing = struct {
         first: Boundary = .none,
+        evaluation: bool = false,
         owner: ?FuncId = null,
 
         fn cross(c: *Crossing, sc: *const Scope) void {
             if (sc.boundary == .comptime_eval) {
+                c.evaluation = true;
                 c.owner = sc.owner;
             } else if (c.first == .none) c.first = sc.boundary;
         }
 
-        fn of(c: Crossing) Boundary {
+        fn of(c: Crossing, b: Binding) Boundary {
             if (c.first != .none) return c.first;
-            return if (c.owner != null) .comptime_eval else .none;
+            if (!c.evaluation or b.constant_of != null) return .none;
+            return .comptime_eval;
         }
     };
 
@@ -572,7 +599,7 @@ pub const Scope = struct {
         var s: ?*const Scope = self;
         var crossing = Crossing{};
         while (s) |sc| : (s = sc.parent) {
-            if (sc.map.get(name)) |b| return .{ .near = .{ .binding = b }, .crossed = crossing.of(), .owner = crossing.owner };
+            if (sc.map.get(name)) |b| return .{ .near = .{ .binding = b }, .crossed = crossing.of(b), .owner = crossing.owner };
             if (sc.fn_names.get(name)) |m| return .{ .near = .{ .local_fn = m }, .crossed = crossing.first };
             crossing.cross(sc);
         }
@@ -616,8 +643,14 @@ fn dotCallable(info: imports_mod.DeclInfo) bool {
 
 // ── Lowering ────────────────────────────────────────────────────────────
 
-/// A literal belongs to its source function's specialization, including inside initializer thunks.
-pub const LambdaKey = struct { lam: *const ast.Lambda, func: ?FuncId };
+/// The body a written literal's env type is minted for: a function instance —
+/// a declared, generic, pack or inlined comptime body, numbered in
+/// `instance_owners` — which exists before its function does, or, outside any
+/// instance, the function being built.
+pub const LambdaOwner = union(enum) { instance: u32, function: ?FuncId };
+
+/// A literal belongs to the body forming it, including inside initializer thunks.
+pub const LambdaKey = struct { lam: *const ast.Lambda, owner: LambdaOwner };
 
 pub const Lowering = struct {
     module: *Module,
@@ -903,20 +936,31 @@ pub const Lowering = struct {
     /// A written lambda literal's env struct, interned once for the typer and
     /// the lowering alike, keyed by the literal.
     lambda_env_types: std.AutoHashMap(LambdaKey, TypeId),
-    init_recipe_owners: std.AutoHashMap(FuncId, ?FuncId),
+    /// The body an initializer recipe's function forms its literals for.
+    init_recipe_owners: std.AutoHashMap(FuncId, LambdaOwner),
+    /// Each function instance a literal is formed in, numbered for `LambdaOwner`.
+    instance_owners: instances.Cache(u32),
+    /// The instance whose body, its lambdas' bodies included, is being typed or
+    /// lowered; null outside any function instance.
+    forming_instance: ?u32 = null,
+    /// The inline call of a comptime function being typed or lowered.
+    inline_call: ?lower_returns.InlineCall = null,
     /// The literal each such env type was named for.
     env_lambdas: std.AutoHashMap(TypeId, *const ast.Lambda),
+    /// The callable signature each such literal was formed against, which a
+    /// function materialized from its env type types its parameters from.
+    env_lambda_sigs: std.AutoHashMap(TypeId, lower_closure.CallableSig),
     /// The env type whose function is being materialized on demand.
     materializing_lambda: ?TypeId = null,
     current_runtime_class: ?*const ast.RuntimeClassDecl = null, // set while lowering a `main = true` (or any sx-defined `@JniClass`) bodied method — `super.method(args)` dispatch resolves the parent class against this fcd's `extends =`
     current_runtime_method: ?ast.RuntimeMethodDecl = null, // the specific method whose body is being lowered; `super.<same_name>(...)` reuses its signature
     current_fn_decl: ?*const ast.FnDecl = null, // the declaration whose body is being lowered; `@vaStart` reads its `...` tail from it
-    /// A RETURN-position callable binder (`-> $F/(i64) -> i64`), while the type
-    /// it names is still unknown. Nothing at a call decides that binder, so the
-    /// value the body hands back fixes the function's return type.
+    /// A RETURN-position callable binder (`-> $F/(i64) -> i64`) no call binds,
+    /// while its body lowers: each value the body hands back types under the
+    /// bound's signature.
     pending_callable_return: ?*const ast.Node = null,
-    /// The type a return-position callable binder is fixed to, once an exit has
-    /// handed one back. Every later exit answers to it: a body returns one type.
+    /// The return routine's answer for that binder. Every exit answers to it: a
+    /// body returns one type.
     fixed_callable_ret: ?TypeId = null,
     /// Parameter and return types an unannotated `|x|` reads when the expected
     /// type is a callable binder. The argument's type is its own shape; this is
@@ -1058,12 +1102,16 @@ pub const Lowering = struct {
     /// that lowering of its enclosing body declares it. Each lowering of a
     /// generic body declares its functions under names of its own.
     local_fn_bindings: std.StringHashMap(?std.StringHashMap(TypeId)),
+    /// A body-local function → the name of the function each body declaring it
+    /// declares under each set of type bindings, alike when its return is
+    /// inferred and when it lowers.
+    local_fn_names: std.HashMap(LocalFnSite, []const u8, LocalFnSite.Context, std.hash_map.default_max_load_percentage),
     body_local_structs: std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance),
-    /// A body-local type declaration → the IR function that lowers it first,
-    /// which declares its type from the written node.
-    local_type_owners: std.AutoHashMap(*const Node, FuncId),
-    /// A body-local type declaration lowered by another function → the copy of
-    /// it that function declares its type from.
+    /// A body-local type declaration → the body that declares it first, typed
+    /// or lowered, which declares its type from the written node.
+    local_type_owners: std.AutoHashMap(*const Node, LambdaOwner),
+    /// A body-local type declaration declared by another body → the copy of it
+    /// that body declares its type from.
     local_type_copies: std.AutoHashMap(LocalTypeSite, *const Node),
     /// A body-local declaration, or a node lowered away from where it is
     /// written → the local types in view there.
@@ -1193,6 +1241,10 @@ pub const Lowering = struct {
     /// order does not matter.
     comptime_type_list_aliases: std.StringHashMap([]const u8),
     diagnostics: ?*errors.DiagnosticList = null, // error reporting with source locations
+    /// The list a pass with `diagnostics` null suppresses (`Mute`). A body
+    /// lowered once for every caller, and a type-function instance, report to
+    /// it whichever pass reaches them first.
+    muted_diagnostics: ?*errors.DiagnosticList = null,
     /// Errors a pass with `diagnostics` null suppressed, counted where a
     /// `poison` follows one.
     muted_errors: usize = 0,
@@ -1409,10 +1461,15 @@ pub const Lowering = struct {
         continue_target: ?BlockId,
         loop_defer_base: usize,
         build_scopes: std.ArrayList(lower_build_block.Scope),
+        forming_instance: ?u32,
+        inline_call: ?lower_returns.InlineCall,
+        comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument),
+        diagnostics: ?*errors.DiagnosticList,
 
         pub fn enter(l: *Lowering) FnBodyReentry {
             const g = FnBodyReentry{
                 .l = l,
+                .diagnostics = l.diagnostics,
                 .cursor = l.builder.cursor,
                 .scope = l.scope,
                 .defer_base = l.func_defer_base,
@@ -1446,6 +1503,9 @@ pub const Lowering = struct {
                 .continue_target = l.continue_target,
                 .loop_defer_base = l.loop_defer_base,
                 .build_scopes = l.build_scopes,
+                .forming_instance = l.forming_instance,
+                .inline_call = l.inline_call,
+                .comptime_param_nodes = l.comptime_param_nodes,
             };
             l.narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(l.alloc);
             l.open_calls = .empty;
@@ -1456,6 +1516,7 @@ pub const Lowering = struct {
             l.continue_target = null;
             l.loop_defer_base = 0;
             l.build_scopes = .empty;
+            l.forming_instance = null;
             // The `context.jni` Ref stack is lexical to ONE function's instruction
             // stream; move the visible base to the current top. Pack-fn mono
             // state is likewise lexical to the pack-fn body — null it so a
@@ -1478,17 +1539,28 @@ pub const Lowering = struct {
             return g;
         }
 
-        /// A declared body is lowered once and shared by every caller, so no
-        /// caller's generic substitution reaches it.
-        pub fn enterCached(l: *Lowering) FnBodyReentry {
+        /// A body lowered once and kept for every later caller reports its
+        /// errors under a caller's muted pass too.
+        pub fn enterKept(l: *Lowering) FnBodyReentry {
             const g = enter(l);
+            l.diagnostics = l.diagnostics orelse l.muted_diagnostics;
+            return g;
+        }
+
+        /// A declared body is lowered once and shared by every caller, so no
+        /// caller's generic substitution or comptime parameter reaches it.
+        pub fn enterCached(l: *Lowering) FnBodyReentry {
+            const g = enterKept(l);
             l.type_bindings = null;
             l.comptime_value_bindings = null;
+            l.comptime_param_nodes = null;
+            l.inline_call = null;
             return g;
         }
 
         pub fn restore(g: FnBodyReentry) void {
             const l = g.l;
+            l.diagnostics = g.diagnostics;
             l.restoreLexicalContext(g.context);
             l.module_const_frame = g.module_const_frame;
             l.struct_const_frame = g.struct_const_frame;
@@ -1523,6 +1595,9 @@ pub const Lowering = struct {
             l.loop_defer_base = g.loop_defer_base;
             l.build_scopes.deinit(l.alloc);
             l.build_scopes = g.build_scopes;
+            l.forming_instance = g.forming_instance;
+            l.inline_call = g.inline_call;
+            l.comptime_param_nodes = g.comptime_param_nodes;
         }
     };
 
@@ -1570,10 +1645,15 @@ pub const Lowering = struct {
         comptime_value_bindings: ?std.StringHashMap(i64),
         range_cursor: ?*const RangeCursor,
         cast_operand: ?CastOperand,
+        forming_instance: ?u32,
+        inline_call: ?lower_returns.InlineCall,
+        comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument),
+        diagnostics: ?*errors.DiagnosticList,
 
         pub fn enter(l: *Lowering) NestedBodyGuard {
             const g = NestedBodyGuard{
                 .l = l,
+                .diagnostics = l.diagnostics,
                 .pending_callable_return = l.pending_callable_return,
                 .fixed_callable_ret = l.fixed_callable_ret,
                 .lambda_sig_target = l.lambda_sig_target,
@@ -1596,6 +1676,9 @@ pub const Lowering = struct {
                 .error_boundary = l.error_boundary,
                 .current_fn_decl = l.current_fn_decl,
                 .cast_operand = l.cast_operand,
+                .forming_instance = l.forming_instance,
+                .inline_call = l.inline_call,
+                .comptime_param_nodes = l.comptime_param_nodes,
             };
             l.narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(l.alloc);
             l.open_calls = .empty;
@@ -1617,17 +1700,28 @@ pub const Lowering = struct {
             return g;
         }
 
-        pub fn enterCached(l: *Lowering) NestedBodyGuard {
+        /// A body lowered once and kept for every later lowering reports its
+        /// errors under a caller's muted pass too.
+        pub fn enterKept(l: *Lowering) NestedBodyGuard {
             const g = enter(l);
+            l.diagnostics = l.diagnostics orelse l.muted_diagnostics;
+            return g;
+        }
+
+        pub fn enterCached(l: *Lowering) NestedBodyGuard {
+            const g = enterKept(l);
             l.module_const_frame = null;
             l.struct_const_frame = null;
             l.type_bindings = null;
             l.comptime_value_bindings = null;
+            l.comptime_param_nodes = null;
+            l.inline_call = null;
             l.range_cursor = null;
             return g;
         }
 
         pub fn restore(g: NestedBodyGuard) void {
+            g.l.diagnostics = g.diagnostics;
             g.l.narrowed.deinit();
             g.l.narrowed = g.narrowed;
             g.l.open_calls.deinit(g.l.alloc);
@@ -1656,6 +1750,29 @@ pub const Lowering = struct {
             g.l.comptime_value_bindings = g.comptime_value_bindings;
             g.l.range_cursor = g.range_cursor;
             g.l.cast_operand = g.cast_operand;
+            g.l.forming_instance = g.forming_instance;
+            g.l.inline_call = g.inline_call;
+            g.l.comptime_param_nodes = g.comptime_param_nodes;
+        }
+    };
+
+    /// Diagnostics off until `restore`, the list they would reach kept as
+    /// `muted_diagnostics`.
+    pub const Mute = struct {
+        l: *Lowering,
+        diagnostics: ?*errors.DiagnosticList,
+        muted_diagnostics: ?*errors.DiagnosticList,
+
+        pub fn enter(l: *Lowering) Mute {
+            const m = Mute{ .l = l, .diagnostics = l.diagnostics, .muted_diagnostics = l.muted_diagnostics };
+            if (l.diagnostics) |d| l.muted_diagnostics = d;
+            l.diagnostics = null;
+            return m;
+        }
+
+        pub fn restore(m: Mute) void {
+            m.l.diagnostics = m.diagnostics;
+            m.l.muted_diagnostics = m.muted_diagnostics;
         }
     };
 
@@ -1827,8 +1944,9 @@ pub const Lowering = struct {
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
             .local_fn_bindings = std.StringHashMap(?std.StringHashMap(TypeId)).init(module.alloc),
+            .local_fn_names = .init(module.alloc),
             .body_local_structs = std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance).init(module.alloc),
-            .local_type_owners = std.AutoHashMap(*const Node, FuncId).init(module.alloc),
+            .local_type_owners = std.AutoHashMap(*const Node, LambdaOwner).init(module.alloc),
             .local_type_copies = std.AutoHashMap(LocalTypeSite, *const Node).init(module.alloc),
             .writer_types = std.AutoHashMap(*const anyopaque, ?*const LocalTypes).init(module.alloc),
             .anon_default_views = std.AutoHashMap(TypeId, ?*const LocalTypes).init(module.alloc),
@@ -1870,8 +1988,10 @@ pub const Lowering = struct {
             .narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(module.alloc),
             .diag_enclosing_seen = std.StringHashMap(void).init(module.alloc),
             .lambda_env_types = std.AutoHashMap(LambdaKey, TypeId).init(module.alloc),
-            .init_recipe_owners = std.AutoHashMap(FuncId, ?FuncId).init(module.alloc),
+            .init_recipe_owners = std.AutoHashMap(FuncId, LambdaOwner).init(module.alloc),
+            .instance_owners = instances.Cache(u32).init(module.alloc),
             .env_lambdas = std.AutoHashMap(TypeId, *const ast.Lambda).init(module.alloc),
+            .env_lambda_sigs = std.AutoHashMap(TypeId, lower_closure.CallableSig).init(module.alloc),
             .alias_cycle_diagnosed = std.AutoHashMap(usize, void).init(module.alloc),
             .resolving_type_aliases = std.AutoHashMap(imports_mod.DeclId, void).init(module.alloc),
             .comptime_global_names = std.StringHashMap(void).init(module.alloc),
@@ -1915,20 +2035,18 @@ pub const Lowering = struct {
     // ── Type-resolution delegators ──────────────────────────────────
 
     pub fn resolveReturnType(self: *Lowering, fd: *const ast.FnDecl) TypeId {
-        if (fd.return_type) |rt| {
-            // A bare-paren multi-return signature `(A, B)` is valid HERE (return
-            // position); it resolves to its reused tuple TypeId. Misuse as a VALUE
-            // type (a param / field / var annotation) is rejected at those sites
-            // (`resolveParamType` et al.), not in the common resolver — return
-            // types are re-resolved in many places (call-result typing, protocol
-            // impls) that a central reject would wrongly trip.
-            const resolved = self.resolveTypeWithBindings(rt);
-            if (self.declIdOf(.{ .fn_decl = fd })) |id| {
-                if (self.inferred_channels.get(id)) |chan| return self.withErrorChannel(resolved, chan);
-            }
-            return resolved;
+        if (lower_returns.answersReturn(self, fd)) return lower_returns.typeOfDeclaration(self, fd);
+        // A bare-paren multi-return signature `(A, B)` is valid HERE (return
+        // position); it resolves to its reused tuple TypeId. Misuse as a VALUE
+        // type (a param / field / var annotation) is rejected at those sites
+        // (`resolveParamType` et al.), not in the common resolver — return
+        // types are re-resolved in many places (call-result typing, protocol
+        // impls) that a central reject would wrongly trip.
+        const resolved = self.resolveTypeWithBindings(fd.return_type.?);
+        if (self.declIdOf(.{ .fn_decl = fd })) |id| {
+            if (self.inferred_channels.get(id)) |chan| return self.withErrorChannel(resolved, chan);
         }
-        return lower_returns.typeOfDeclaration(self, fd);
+        return resolved;
     }
 
     pub const refuseUntypedReturn = lower_returns.refuseUntyped;
@@ -2832,7 +2950,6 @@ pub const Lowering = struct {
             // Settling is the shared routine's other caller: a type question
             // asked before the node lowers answers off the settled reading.
             .juxtaposition => blk: {
-                if (lower_juxtaposition.appliesUnloweredLocalType(self, node)) break :blk .unresolved;
                 self.settleJuxtaposition(node);
                 break :blk self.inferExprType(node);
             },
@@ -3190,7 +3307,7 @@ pub const Lowering = struct {
     /// function as one of its own while the fold awaits, or after an error,
     /// which is its reason.
     pub fn crossedBinding(self: *Lowering, name: []const u8, span: ?ast.Span, sb: Scope.ScopedBinding, ty: TypeId) Ref {
-        if (sb.crossed == .comptime_eval) if (self.builder.refOpIn(sb.owner.?, sb.binding.?.ref)) |op| switch (op) {
+        if (sb.crossed == .comptime_eval) if (sb.owner) |owner| if (self.builder.refOpIn(owner, sb.binding.?.ref)) |op| switch (op) {
             .poison, .awaiting => if (self.expansion.awaiting() or (self.diagnostics != null and self.diagnostics.?.hasErrors())) {
                 self.crossed_recoveries += 1;
                 return if (op == .awaiting and self.expansion.awaiting()) self.awaiting(ty) else self.builder.poison(ty);
@@ -3216,6 +3333,19 @@ pub const Lowering = struct {
     pub fn crossedConstant(self: *Lowering, name: []const u8, span: ?ast.Span, binding: Binding, owner: FuncId) Ref {
         return self.constantAgain(owner, binding.ref, binding.ty) orelse
             self.crossedBinding(name, span, .{ .binding = binding, .crossed = .comptime_eval, .owner = owner }, binding.ty);
+    }
+
+    /// A local constant a return inference binds, read by a compile-time
+    /// evaluation: `of`, what it is declared from, lowered under `declared_in`,
+    /// the scope it was declared in, across the evaluation's boundary.
+    pub fn inferredConstant(self: *Lowering, of: *const ast.Node, declared_in: ?*Scope) Ref {
+        var evaluation = Scope.init(self.alloc, declared_in, &self.next_binding_id);
+        defer evaluation.deinit();
+        evaluation.boundary = .comptime_eval;
+        const saved = self.scope;
+        defer self.scope = saved;
+        self.scope = &evaluation;
+        return self.lowerExpr(of);
     }
 
     /// `ref` of `owner` emitted again at `ty` in the current function, when its

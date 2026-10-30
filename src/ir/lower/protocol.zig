@@ -929,9 +929,8 @@ pub fn emitDefaultContextGlobal(self: *Lowering) void {
 pub fn emitDefaultContextGlobalEarly(self: *Lowering) void {
     if (!self.context_assembled) return;
     if (self.program_index.contains(.global, "kDefaultContext")) return;
-    const saved_diags = self.diagnostics;
-    self.diagnostics = null;
-    defer self.diagnostics = saved_diags;
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
     self.registerBorrowedDefaultGlobals();
     emitDefaultContextGlobalImpl(self, .early);
 }

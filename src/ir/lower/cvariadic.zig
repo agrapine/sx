@@ -323,9 +323,8 @@ pub fn protocolTemplatePreflight(self: *Lowering, pd: *const ast.ProtocolDecl) v
 
 /// `node`'s type with diagnostics off, or null when it does not resolve.
 fn resolveQuiet(self: *Lowering, node: *const ast.Node) ?TypeId {
-    const saved = self.diagnostics;
-    self.diagnostics = null;
-    defer self.diagnostics = saved;
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
     const ty = self.resolveTypeWithBindings(node);
     return if (ty == .unresolved) null else ty;
 }

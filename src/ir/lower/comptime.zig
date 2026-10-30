@@ -24,6 +24,7 @@ const lower_bound = @import("bound.zig");
 const lower_decl = @import("decl.zig");
 const lower_open_set = @import("open_set.zig");
 const lower_error = @import("error.zig");
+const lower_returns = @import("returns.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const ConstFoldFrame = lower.ConstFoldFrame;
@@ -1904,9 +1905,56 @@ fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Pa
     };
 }
 
+/// What comptime parameter `param` of `fd` binds for the call argument `arg`,
+/// read as `comptimeArgument` reads it, with nothing reported. `callee` holds
+/// the bindings `fd`'s binders take from the call. Null when the lowering
+/// refuses it.
+pub fn argumentBinding(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node, callee: std.StringHashMap(TypeId)) ?ComptimeArgument {
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
+    const param_ty = param_ty: {
+        var own = generics_mod.installTypeBindings(self, callee);
+        defer own.exit();
+        break :param_ty self.resolveParamTypeInEnvironment(self.functionEnvironment(fd), param);
+    };
+    const written = (if (self.inferring_returns != null) routineFrameNode(self, arg) else callerFrameNode(self, arg)) catch return null;
+    const ty = if (param_ty == .unresolved) self.inferExprType(written) else param_ty;
+    return switch (argumentValue(self, written, ty, param.name, false)) {
+        .literal => |node| .{ .node = node },
+        .runtime => .{ .runtime = arg },
+        .refused => null,
+    };
+}
+
+/// `node` with each name a return inference binds at compile time replaced by
+/// what it binds: a local constant, or a comptime parameter of the inline call
+/// whose body it infers.
+fn routineFrameNode(self: *Lowering, node: *const Node) error{ NoValue, OutOfMemory }!*const Node {
+    var frame = std.StringHashMap(ComptimeArgument).init(self.alloc);
+    defer frame.deinit();
+    if (self.inline_call) |call| {
+        var params = lower_returns.ComptimeParams.of(self, call.fd, null);
+        var k: usize = 0;
+        while (params.next()) |at| : (k += 1) {
+            if (k >= call.values.len) break;
+            try frame.put(call.fd.params[at.param].name, call.values[k]);
+        }
+    }
+    const saved_cpn = self.comptime_param_nodes;
+    const saved_cursor = self.range_cursor;
+    self.comptime_param_nodes = frame;
+    self.range_cursor = null;
+    defer {
+        self.comptime_param_nodes = saved_cpn;
+        self.range_cursor = saved_cursor;
+    }
+    return callerFrameNode(self, node);
+}
+
 /// `node` with each name the caller binds at compile time replaced by what
-/// it binds: a comptime parameter of the body the call is written in, or an
-/// `inline for` cursor. A comptime wrapper sees neither.
+/// it binds: a comptime parameter of the body the call is written in, an
+/// `inline for` cursor, or a local constant a return inference binds. A
+/// comptime wrapper sees none of them.
 fn callerFrameNode(self: *Lowering, node: *const Node) error{ NoValue, OutOfMemory }!*const Node {
     switch (node.data) {
         .identifier => |id| {
@@ -1915,6 +1963,14 @@ fn callerFrameNode(self: *Lowering, node: *const Node) error{ NoValue, OutOfMemo
                 .runtime => |at| noCompileTimeValue(self, at, id.name),
             };
             const binding = if (self.scope) |scope| scope.lookup(id.name) else null;
+            // A local constant a return inference binds stands for what it is
+            // declared from.
+            if (binding) |b| if (b.constant_of) |of| {
+                const saved_scope = self.scope;
+                defer self.scope = saved_scope;
+                if (b.constant_scope) |declared_in| self.scope = declared_in;
+                return callerFrameNode(self, of);
+            };
             if (binding == null or binding.?.origin == .range_index) if (self.rangeCursorValue(id.name)) |value| {
                 const literal = try self.alloc.create(Node);
                 literal.* = .{ .span = node.span, .source_file = node.source_file, .data = .{ .int_literal = .{ .value = value } } };
@@ -1963,13 +2019,17 @@ fn noCompileTimeValue(self: *Lowering, at: *const Node, name: []const u8) error{
     return error.NoValue;
 }
 
-/// `node` read at `ty` in the caller's frame. A literal tree stands for itself;
-/// a payload variant folds each payload leaf; any other value of an enum with
-/// payloads has no literal, so it is refused; anything else folds on the VM.
-/// A `leaf` of a payload variant may have no value at compile time: the
-/// parameter's bound value still reads it at run time.
+/// `node` read at `ty` in the caller's frame. A literal tree stands for itself,
+/// a struct literal as the value it builds; a payload variant folds each payload
+/// leaf; any other value of an enum with payloads has no literal, so it is
+/// refused; anything else folds on the VM. A `leaf` of a payload variant may
+/// have no value at compile time: the parameter's bound value still reads it at
+/// run time.
 fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []const u8, leaf: bool) ArgumentValue {
-    if (isLiteralTree(node)) return .{ .literal = node };
+    if (isLiteralTree(node)) {
+        if (node.data == .struct_literal) if (builtStruct(self, node, ty)) |built| return .{ .literal = built };
+        return .{ .literal = node };
+    }
     const info: ?types.TypeInfo = if (ty.isBuiltin()) null else self.module.types.get(ty);
     if (info != null and info.? == .@"enum") {
         if (payloadVariant(self, node, info.?.@"enum")) |variant| return payloadValue(self, node, variant, param_name);
@@ -1982,12 +2042,11 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
     const errors = if (self.diagnostics) |d| d.errorCount() else 0;
     // A payload leaf's runtime value is no error here: the bound value reads
     // it at run time.
-    const saved_diagnostics = self.diagnostics;
-    if (leaf) self.diagnostics = null;
+    const mute: ?Lowering.Mute = if (leaf) Lowering.Mute.enter(self) else null;
     const muted = self.muted_errors;
     const crossed = self.crossed_recoveries;
     const func_id = self.createComptimeFunction("__ct", .expansion, node, ty);
-    self.diagnostics = saved_diagnostics;
+    if (mute) |m| m.restore();
     if (self.muted_errors != muted) return if (leaf) .runtime else .refused;
     if (self.diagnostics) |d| if (d.errorCount() != errors) return .refused;
     // A recovery value the enclosing function holds has its reason reported,
@@ -2001,6 +2060,9 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
     defer evaluation.destroy();
     const value = evaluation.completed() orelse {
         if (leaf) return .runtime;
+        // A recovery value the evaluation reached has its reason reported, or
+        // awaits: every body it calls reports under a muted pass too.
+        if (evaluation.reachedRecovery()) return .refused;
         if (self.diagnostics) |d|
             d.addFmt(.err, node.span, "this argument has no value at compile time, so comptime parameter '{s}' has none", .{param_name});
         return .refused;
@@ -2009,6 +2071,22 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
     if (self.diagnostics) |d|
         d.addFmt(.err, node.span, "comptime parameter '{s}' cannot bind a '{s}' computed at compile time; write it as a literal", .{ param_name, self.formatTypeName(ty) });
     return .refused;
+}
+
+/// The struct literal tree `node` spelled as the value it builds at the struct
+/// type `ty`: its fields in declared order, each default filled in. Null when
+/// it does not fold, or no literal spells what it builds.
+fn builtStruct(self: *Lowering, node: *const Node, ty: TypeId) ?*const Node {
+    if (ty.isBuiltin() or self.module.types.get(ty) != .@"struct") return null;
+    const mute = Lowering.Mute.enter(self);
+    const muted = self.muted_errors;
+    const func_id = self.createComptimeFunction("__ct", .expansion, node, ty);
+    mute.restore();
+    if (self.muted_errors != muted) return null;
+    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
+    defer evaluation.destroy();
+    if (evaluation.state == .parked) return null;
+    return valueLiteral(self, evaluation.completed() orelse return null, ty, node);
 }
 
 /// The payload variant `node` constructs with one written argument.
@@ -2258,6 +2336,8 @@ fn lowerComptimeCallArgsMode(
         self.scope = &callee_scope;
         return unboundCallValue(self, fd, body_bindings);
     }
+    const inline_call = lower_returns.boundInlineCall(self, fd, call_args, cpn);
+    defer inline_call.deinit(self.alloc);
 
     // Runtime expressions above all saw caller bindings and no callee
     // formals. Now install the staged values in the hygienic body scope.
@@ -2401,6 +2481,10 @@ fn lowerComptimeCallArgsMode(
     self.func_defer_base = self.defer_stack.items.len;
     defer self.func_defer_base = saved_func_defer_base;
 
+    const saved_inline_call = self.inline_call;
+    self.inline_call = inline_call;
+    defer self.inline_call = saved_inline_call;
+
     // The body is lowered by the SAME owner a real function's body goes
     // through, so the demand its declared return type carries, the tail's
     // destination, return position, failable assembly, named-return synthesis
@@ -2412,19 +2496,18 @@ fn lowerComptimeCallArgsMode(
     // a `return` it generates is invisible to any pre-scan of the AST — and a
     // body with no exit context of its own emits the CALLER's `ret`.
     const ret_ty = self.resolveReturnType(fd);
-    const binder = lower_decl.callableReturnBinder(fd, ret_ty);
+    const binder = lower_decl.callableReturnBinder(self, fd);
     const inline_exit = classifyInlineExit(self, ret_ty, binder != null);
     const saved_exit = self.inline_return_target;
     self.inline_return_target = inline_exit;
     defer self.inline_return_target = saved_exit;
 
     // A return-position callable binder belongs to the body that declares it:
-    // the callee's is fixed by the callee's exits, and an enclosing body's is
-    // not answered by them.
+    // the callee's exits answer the callee's, and an enclosing body's is not
+    // answered by them.
     const saved_pcr = self.pending_callable_return;
     const saved_fcr = self.fixed_callable_ret;
-    self.pending_callable_return = binder;
-    self.fixed_callable_ret = null;
+    lower_decl.installCallableReturn(self, fd, ret_ty);
     defer {
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
@@ -2460,7 +2543,10 @@ fn lowerComptimeCallArgsMode(
     defer self.scope = saved_body_scope;
     self.bindNamedReturnSlots(fd, ret_ty, &named_return_scope);
 
+    const saved_forming = self.forming_instance;
+    self.forming_instance = lower_returns.formingInstance(self, fd);
     self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
+    self.forming_instance = saved_forming;
     if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name);
 
     // The call's value is formed at the destination and nowhere else.

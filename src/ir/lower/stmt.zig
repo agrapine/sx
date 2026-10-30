@@ -13,6 +13,8 @@ const Module = mod_mod.Module;
 
 const lower = @import("../lower.zig");
 const lower_expr = @import("expr.zig");
+const lower_closure = @import("closure.zig");
+const instances = @import("../instances.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const Binding = lower.Binding;
@@ -339,7 +341,7 @@ pub fn lowerFunctionBody(self: *Lowering, body: *const Node, ret_ty_in: TypeId, 
             return;
         },
         .value => |val| {
-            if (fixCallableReturn(self, val)) |fixed| ret_ty = fixed;
+            checkCallableReturn(self, val);
             const val_ty = self.builder.getRefType(val);
             if (val_ty != .void) {
                 const span = bodyTailSpan(body);
@@ -694,21 +696,7 @@ pub fn lowerStmt(self: *Lowering, node: *const Node) void {
             _ = self.builder.emit(.{ .call = .{ .callee = fids.set, .args = restore_args } }, .void);
         },
         // Block-local type declarations
-        .struct_decl, .enum_decl, .union_decl, .error_set_decl => {
-            const decl = localTypeNode(self, node).?;
-            const saved_view = declareLocalType(self, node.data.declName().?, decl);
-            defer self.type_view = saved_view;
-            switch (decl.data) {
-                .struct_decl => |*sd| {
-                    recordBodyLocalStruct(self, sd);
-                    self.registerStructDecl(sd, decl.source_file orelse self.current_source_file);
-                    self.refuseTypeMembers(sd);
-                },
-                .enum_decl => |*ed| self.registerEnumDecl(ed),
-                .union_decl => |*ud| self.registerUnionDecl(ud),
-                else => self.registerErrorSetDecl(decl),
-            }
-        },
+        .struct_decl, .enum_decl, .union_decl, .error_set_decl => declareBodyLocalType(self, node.data.declName().?, node),
         .ufcs_alias => |ua| {
             self.program_index.put(.ufcs_alias, self.program_index.internDecl(node, self.environmentForSource(node.source_file)), ua.name, .{ .target = ua.target });
         },
@@ -1100,18 +1088,38 @@ pub fn declareLocalTypes(self: *Lowering, stmts: []const *const Node) void {
     }
 }
 
-/// The declaration a local type written at `written` lowers from in the current
-/// function; null when `written` declares no type. Each function lowering it,
-/// one per instance of a generic body, declares a type of its own.
+/// The declaration a local type written at `written` declares its type from in
+/// the body forming it; null when `written` declares no type. Each body
+/// declaring it, one per instance of a generic body, declares a type of its
+/// own, alike when its return is inferred and when it lowers.
 fn localTypeNode(self: *Lowering, written: *const Node) ?*const Node {
     if (localTypeDeclaration(written) == null) return null;
-    const func = self.builder.cursor.func orelse return written;
-    const owner = self.local_type_owners.getOrPut(written) catch @panic("out of memory");
-    if (!owner.found_existing) owner.value_ptr.* = func;
-    if (owner.value_ptr.* == func) return written;
-    const copy = self.local_type_copies.getOrPut(.{ .decl = written, .func = func }) catch @panic("out of memory");
+    const owner = lower_closure.lambdaOwner(self);
+    if (owner == .function and owner.function == null) return written;
+    const first = self.local_type_owners.getOrPut(written) catch @panic("out of memory");
+    if (!first.found_existing) first.value_ptr.* = owner;
+    if (std.meta.eql(first.value_ptr.*, owner)) return written;
+    const copy = self.local_type_copies.getOrPut(.{ .decl = written, .owner = owner }) catch @panic("out of memory");
     if (!copy.found_existing) copy.value_ptr.* = copyLocalType(self, written);
     return copy.value_ptr.*;
+}
+
+/// Declare the local type written at `written` as `name` for the statements
+/// after it.
+pub fn declareBodyLocalType(self: *Lowering, name: []const u8, written: *const Node) void {
+    const decl = localTypeNode(self, written).?;
+    const saved_view = declareLocalType(self, name, decl);
+    defer self.type_view = saved_view;
+    switch (decl.data) {
+        .struct_decl => |*sd| {
+            recordBodyLocalStruct(self, sd);
+            self.registerStructDecl(sd, decl.source_file orelse self.current_source_file);
+            self.refuseTypeMembers(sd);
+        },
+        .enum_decl => |*ed| self.registerEnumDecl(ed),
+        .union_decl => |*ud| self.registerUnionDecl(ud),
+        else => self.registerErrorSetDecl(decl),
+    }
 }
 
 /// A struct's methods are copied with it, so each is lowered in the view of
@@ -1131,17 +1139,6 @@ fn copyNode(self: *Lowering, node: *const Node) *Node {
     const copy = self.alloc.create(Node) catch @panic("out of memory");
     copy.* = node.*;
     return copy;
-}
-
-/// The declaration of the local type written at `written` that the function
-/// being built has given a type; null before it has.
-pub fn loweredLocalType(self: *Lowering, written: *const Node) ?*const anyopaque {
-    const func = self.builder.cursor.func orelse return null;
-    const owner = self.local_type_owners.get(written) orelse return null;
-    const node = if (owner == func) written else self.local_type_copies.get(.{ .decl = written, .func = func }) orelse return null;
-    const decl = localTypeDeclaration(node).?;
-    if (!self.module.types.type_decl_tids.contains(decl)) return null;
-    return decl;
 }
 
 pub fn localTypeDeclaration(decl: *const Node) ?*const anyopaque {
@@ -1196,38 +1193,40 @@ fn recordLocalFnBindings(self: *Lowering, mangled: []const u8) void {
 /// Handle a bare fn_decl node as a local function declaration.
 /// The parser produces `fn_decl` (not `const_decl`) for `name :: (params) -> T { body }`.
 pub fn lowerLocalFnDecl(self: *Lowering, fd: *const ast.FnDecl) void {
+    self.lazyLowerFunction(declareBodyLocalFn(self, fd.name, fd));
+}
+
+/// Declare the body-local function `fd` as `name` for the statements after it,
+/// under a name of its own for block-scoped shadowing; answers that name. Each
+/// body declaring it declares one function under each set of type bindings in
+/// force, alike when its return is inferred and when it lowers. The function
+/// lowers in the local types in view at its latest declaration.
+pub fn declareBodyLocalFn(self: *Lowering, name: []const u8, fd: *const ast.FnDecl) []const u8 {
     recordBodyLocalFn(self, fd, self.captureLocalTypes());
-    // Use mangled name for local functions to support block-scoped shadowing
-    const name = if (self.scope) |scope| blk: {
-        const mangled = std.fmt.allocPrint(self.alloc, "{s}__{d}", .{ fd.name, self.local_fn_counter }) catch fd.name;
+    const scope = self.scope orelse {
+        self.program_index.registerFunction(name, fd, self.functionEnvironment(fd));
+        return name;
+    };
+    var bindings = std.ArrayList(instances.Argument).empty;
+    defer bindings.deinit(self.alloc);
+    if (self.type_bindings) |*in_force| instances.appendBindings(self.alloc, &bindings, in_force);
+    const declared = self.local_fn_names.getOrPut(.{ .decl = fd, .owner = lower_closure.lambdaOwner(self), .bindings = bindings.items }) catch @panic("out of memory");
+    if (!declared.found_existing) {
+        declared.key_ptr.bindings = instances.ownArguments(self.alloc, bindings.items);
+        const mangled = std.fmt.allocPrint(self.alloc, "{s}__{d}", .{ name, self.local_fn_counter }) catch @panic("out of memory");
         self.local_fn_counter += 1;
-        scope.fn_names.put(fd.name, mangled) catch {};
         recordLocalFnBindings(self, mangled);
-        break :blk mangled;
-    } else fd.name;
-    self.program_index.registerFunction(name, fd, self.functionEnvironment(fd));
-    self.lazyLowerFunction(name);
+        self.program_index.registerFunction(mangled, fd, self.functionEnvironment(fd));
+        declared.value_ptr.* = mangled;
+    }
+    scope.fn_names.put(name, declared.value_ptr.*) catch @panic("out of memory");
+    return declared.value_ptr.*;
 }
 
 pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
     // Handle local function declarations: fx :: (s: i64) -> i64 { ... }
     if (cd.value.data == .fn_decl) {
-        const fd = &cd.value.data.fn_decl;
-        recordBodyLocalFn(self, fd, self.captureLocalTypes());
-        // Use mangled name for local functions to support block-scoped shadowing
-        const name = if (self.scope != null) blk: {
-            const mangled = std.fmt.allocPrint(self.alloc, "{s}__{d}", .{ cd.name, self.local_fn_counter }) catch cd.name;
-            self.local_fn_counter += 1;
-            // Register the bare→mangled mapping in the current scope
-            if (self.scope) |scope| {
-                scope.fn_names.put(cd.name, mangled) catch {};
-            }
-            recordLocalFnBindings(self, mangled);
-            break :blk mangled;
-        } else cd.name;
-        self.program_index.registerFunction(name, fd, self.functionEnvironment(fd));
-        // Lower the function body (saves/restores builder state)
-        self.lazyLowerFunction(name);
+        self.lazyLowerFunction(declareBodyLocalFn(self, cd.name, &cd.value.data.fn_decl));
         return;
     }
 
@@ -1502,30 +1501,16 @@ fn rejectValuelessReturn(self: *Lowering, span: ast.Span) void {
     }
 }
 
-/// Fix a return-position callable binder to the type of the value handed back,
-/// returning that type. The binder names the callable this body produces, so the
-/// value IS the answer — a `_{ … }` literal stays its own env struct.
-///
-/// A body returns ONE type. The first exit fixes it and answers the bound; every
-/// later exit is measured against that, and the binder stays pending so each one
-/// still types its value from the bound's signature.
-fn fixCallableReturn(self: *Lowering, ret_val: Ref) ?TypeId {
-    const binder = self.pending_callable_return orelse return null;
+/// Measure a value a return-position callable binder's body hands back against
+/// the routine's answer for it: a body returns ONE type, so an exit of another
+/// is reported. The binder stays pending so each exit types its value from the
+/// bound's signature.
+fn checkCallableReturn(self: *Lowering, ret_val: Ref) void {
+    const binder = self.pending_callable_return orelse return;
+    const fixed = self.fixed_callable_ret orelse return;
     const ty = self.builder.getRefType(ret_val);
-    if (ty == .unresolved or ty == .void) return null;
-    if (self.fixed_callable_ret) |fixed| {
-        if (ty != fixed) reportSecondCallableReturn(self, binder, fixed, ty);
-        return fixed;
-    }
-    self.fixed_callable_ret = ty;
-    // While inlining, `currentFunc()` is the caller; the inlined exit is this body's.
-    if (self.inline_return_target) |*exit| {
-        exit.ret_ty = ty;
-        self.setMergeParamType(exit.dest.callable, ty);
-    } else self.builder.currentFunc().ret = ty;
-    const bound = Lowering.callableBound(binder) orelse return ty;
-    self.checkCallableBound(bound, binder.data.type_expr.name, ty);
-    return ty;
+    if (ty == .unresolved or ty == .void) return;
+    if (ty != fixed) reportSecondCallableReturn(self, binder, fixed, ty);
 }
 
 fn reportSecondCallableReturn(self: *Lowering, binder: *const Node, fixed: TypeId, got: TypeId) void {
@@ -1616,7 +1601,7 @@ pub fn lowerReturn(self: *Lowering, rs: *const ast.ReturnStmt, span: ast.Span) v
     }
     self.force_block_value = saved_fbv_ret;
     self.target_type = old_target;
-    if (ret_val) |rv| _ = fixCallableReturn(self, rv);
+    if (ret_val) |rv| checkCallableReturn(self, rv);
 
     // Emit ALL pending defers for THIS function in LIFO order before the exit.
     // An inlined body drains only to its own base, so a caller defer that

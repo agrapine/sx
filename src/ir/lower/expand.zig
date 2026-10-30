@@ -573,13 +573,12 @@ const Expansion = struct {
         const self = ex.self;
         const space = ex.decidedList();
         self.adoptContextMode(space);
-        const saved_diags = self.diagnostics;
         const saved_src = self.lexicalContext();
         self.incremental_scan = true;
         defer self.restoreLexicalContext(saved_src);
-        self.diagnostics = null;
+        const mute = Lowering.Mute.enter(self);
         self.collectContextExtensions(space);
-        self.diagnostics = saved_diags;
+        mute.restore();
         self.scanDecls(space);
         self.scanned_namespaces.entered.clearRetainingCapacity();
     }

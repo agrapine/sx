@@ -31,6 +31,7 @@ const Function = inst_mod.Function;
 const Module = mod_mod.Module;
 
 const lower = @import("../lower.zig");
+const lower_returns = @import("returns.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const SelectedConst = Lowering.SelectedConst;
@@ -3250,7 +3251,6 @@ pub fn selectNominalLeaf(self: *Lowering, name: []const u8, environment: imports
     }
     // A local type in view hides every module author of its name.
     if (self.localTypeInView(name)) |local| if (std.mem.eql(u8, local.source, from)) {
-        if (local.unlowered) return .{ .resolved = .unresolved };
         if (table.type_decl_tids.get(local.decl)) |tid| return .{ .resolved = tid };
     };
     // Bare nominal name. A bare TYPE name is visible iff a flat-import-
@@ -3805,7 +3805,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
 
     // An inferred return is settled once every declaration, global type and
     // source site is registered (Pass 1h); a declaration made later infers at once.
-    const settles_later = fd.return_type == null and !self.returns_settled and
+    const settles_later = lower_returns.answersReturn(self, fd) and !self.returns_settled and
         fd.body.data != .intrinsic_expr and fd.extern_export != .extern_;
     const ret_ty: TypeId = if (settles_later) .unresolved else self.resolveReturnType(fd);
     defer if (settles_later) if (self.declFuncId(fd)) |fid| {
@@ -4164,7 +4164,7 @@ pub fn lazyLowerFunction(self: *Lowering, name: []const u8) void {
         return;
     }
 
-    var reentry = FnBodyReentry.enter(self);
+    var reentry = FnBodyReentry.enterKept(self);
     defer reentry.restore();
     self.setFunctionContext(fd);
     self.lowerFunction(fd, name, false);
@@ -4306,8 +4306,10 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
     }
-    self.pending_callable_return = callableReturnBinder(fd, ret_ty);
-    self.fixed_callable_ret = null;
+    installCallableReturn(self, fd, ret_ty);
+    const saved_forming = self.forming_instance;
+    defer self.forming_instance = saved_forming;
+    self.forming_instance = lower_returns.formingInstance(self, fd);
     self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
     if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, name);
 
@@ -4483,20 +4485,33 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
     }
-    self.pending_callable_return = callableReturnBinder(fd, ret_ty);
-    self.fixed_callable_ret = null;
+    installCallableReturn(self, fd, ret_ty);
+    const saved_forming = self.forming_instance;
+    defer self.forming_instance = saved_forming;
+    self.forming_instance = lower_returns.formingInstance(self, fd);
     self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
     if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, name);
 
     self.builder.finalize();
 }
 
-/// The return-position callable binder this body has to fix, or null. A resolved
-/// return type is already the answer, so only an unresolved one is pending.
-pub fn callableReturnBinder(fd: *const ast.FnDecl, ret_ty: TypeId) ?*const Node {
-    if (ret_ty != .unresolved) return null;
+/// The return-position callable binder `fd`'s body hands back a value for: a
+/// `-> $F/(…) -> R` the bindings in force leave unbound. The return routine
+/// answers it.
+pub fn callableReturnBinder(self: *Lowering, fd: *const ast.FnDecl) ?*const Node {
     const rtn = fd.return_type orelse return null;
-    return if (Lowering.callableBound(rtn) != null) rtn else null;
+    if (Lowering.callableBound(rtn) == null) return null;
+    if (self.type_bindings) |bindings| if (bindings.get(rtn.data.type_expr.name)) |ty| if (ty != .unresolved) return null;
+    return rtn;
+}
+
+/// Install `fd`'s return-position callable binder for its body, answered by
+/// `ret_ty`, the routine's answer, which the bound is checked against once.
+pub fn installCallableReturn(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) void {
+    const binder = callableReturnBinder(self, fd);
+    if (binder) |b| if (ret_ty != .unresolved) self.checkCallableBound(Lowering.callableBound(b).?, b.data.type_expr.name, ret_ty);
+    self.pending_callable_return = binder;
+    self.fixed_callable_ret = if (binder != null and ret_ty != .unresolved) ret_ty else null;
 }
 
 // ── Module-const emission ───────────────────────────────────────

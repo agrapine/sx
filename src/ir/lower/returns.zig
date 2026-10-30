@@ -10,7 +10,9 @@ const types = @import("../types.zig");
 const inst_mod = @import("../inst.zig");
 const instances = @import("../instances.zig");
 const lower = @import("../lower.zig");
+const lower_closure = @import("closure.zig");
 const lower_comptime = @import("comptime.zig");
+const lower_decl = @import("decl.zig");
 const lower_generic = @import("generic.zig");
 const lower_stmt = @import("stmt.zig");
 const program_index_mod = @import("../program_index.zig");
@@ -43,7 +45,7 @@ pub const Frame = struct {
 /// no `return` value the body's tail is the value. Null while `body` is
 /// already being inferred. Under `key`, an answer that leans on no unfinished
 /// one is kept once the declared returns are being settled.
-pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope, key: ?instances.Key) ?Inferred {
+pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope, key: ?instances.Key, sig: ?lower_closure.CallableSig) ?Inferred {
     var at = self.inferring_returns;
     while (at) |frame| : (at = frame.outer) {
         if (frame.body == body) {
@@ -62,7 +64,7 @@ pub fn infer(self: *Lowering, body: *const Node, tail_value: bool, root: *Scope,
     self.target_type = null;
     defer self.target_type = saved_target;
 
-    var walk = Walk{ .l = self };
+    var walk = Walk{ .l = self, .sig = sig };
     if (tail_value and body.data != .block) {
         walk.value(body);
     } else {
@@ -88,18 +90,226 @@ fn leanOn(self: *Lowering, in_progress: *const Frame) void {
     }
 }
 
-/// The identity `fd`'s answer is kept under: its declaration and the type
-/// bindings in force. None for a body-local function, whose root reaches its
-/// declaring scope, and under a runtime class, which `Self` resolves to.
+/// The identity `fd`'s answer is kept under: its declaration, the type
+/// bindings in force and an inline call's comptime arguments. None for a
+/// body-local function, whose root reaches its declaring scope, and under a
+/// runtime class, which `Self` resolves to.
 fn declarationKey(self: *Lowering, fd: *const ast.FnDecl, arguments: *std.ArrayList(instances.Argument)) ?instances.Key {
     if (self.body_local_fns.contains(fd) or self.current_runtime_class != null) return null;
     const declaration = self.declIdOf(.{ .fn_decl = fd }) orelse return null;
     if (self.type_bindings) |*bindings| instances.appendBindings(self.alloc, arguments, bindings);
+    appendInlineArguments(self, fd, arguments);
     return .{ .declaration = declaration, .arguments = arguments.items };
+}
+
+/// An inline call of a comptime function and the values its comptime
+/// parameters bind there, which tell its instances apart.
+pub const InlineCall = struct {
+    fd: *const ast.FnDecl,
+    arguments: []const instances.Argument,
+    /// What each of `arguments` binds its parameter to.
+    values: []const lower_comptime.ComptimeArgument,
+
+    pub fn clone(call: InlineCall, alloc: std.mem.Allocator) InlineCall {
+        const arguments = alloc.dupe(instances.Argument, call.arguments) catch @panic("out of memory");
+        for (arguments) |*argument| switch (argument.*) {
+            .string, .tree => |*bytes| bytes.* = alloc.dupe(u8, bytes.*) catch @panic("out of memory"),
+            else => {},
+        };
+        return .{ .fd = call.fd, .arguments = arguments, .values = alloc.dupe(lower_comptime.ComptimeArgument, call.values) catch @panic("out of memory") };
+    }
+
+    pub fn deinit(call: InlineCall, alloc: std.mem.Allocator) void {
+        for (call.arguments) |argument| switch (argument) {
+            .string, .tree => |bytes| alloc.free(bytes),
+            else => {},
+        };
+        alloc.free(call.arguments);
+        alloc.free(call.values);
+    }
+};
+
+/// The inline call `args` makes to `fd` as its lowering binds it: each
+/// comptime parameter's value in `bound`, up to the first `bound` lacks.
+pub fn boundInlineCall(self: *Lowering, fd: *const ast.FnDecl, args: []const *const Node, bound: std.StringHashMap(lower_comptime.ComptimeArgument)) InlineCall {
+    var call = InlineCallBuilder{ .l = self, .fd = fd };
+    var params = ComptimeParams.of(self, fd, args);
+    while (params.next()) |at| {
+        if (!call.add(bound.get(fd.params[at.param].name) orelse break)) break;
+    }
+    return call.finish();
+}
+
+/// The inline call `args` makes to `fd` as its call types: each comptime
+/// argument's value read in the caller's frame as its lowering reads it, up to
+/// the first the lowering refuses. `callee` holds the bindings `fd`'s binders
+/// take from the call.
+pub fn typedInlineCall(self: *Lowering, fd: *const ast.FnDecl, args: []const *const Node, callee: std.StringHashMap(TypeId)) InlineCall {
+    var call = InlineCallBuilder{ .l = self, .fd = fd };
+    var params = ComptimeParams.of(self, fd, args);
+    while (params.next()) |at| {
+        const value = lower_comptime.argumentBinding(self, fd, &fd.params[at.param], args[at.arg], callee) orelse break;
+        if (!call.add(value)) break;
+    }
+    return call.finish();
+}
+
+const InlineCallBuilder = struct {
+    l: *Lowering,
+    fd: *const ast.FnDecl,
+    arguments: std.ArrayList(instances.Argument) = .empty,
+    values: std.ArrayList(lower_comptime.ComptimeArgument) = .empty,
+
+    /// Append what `value` binds. A payload variant with no value at compile
+    /// time keys as `runtime`: the body cannot read it at compile time, so it
+    /// tells no two calls apart. False for a literal no argument spells.
+    fn add(b: *InlineCallBuilder, value: lower_comptime.ComptimeArgument) bool {
+        const argument: instances.Argument = switch (value) {
+            .node => |literal| valueArgument(b.l, literal) orelse return false,
+            .runtime => .runtime,
+        };
+        b.arguments.append(b.l.alloc, argument) catch @panic("out of memory");
+        b.values.append(b.l.alloc, value) catch @panic("out of memory");
+        return true;
+    }
+
+    fn finish(b: *InlineCallBuilder) InlineCall {
+        return .{
+            .fd = b.fd,
+            .arguments = b.arguments.toOwnedSlice(b.l.alloc) catch @panic("out of memory"),
+            .values = b.values.toOwnedSlice(b.l.alloc) catch @panic("out of memory"),
+        };
+    }
+};
+
+/// The argument the value the literal tree `literal` spells keys as: a string
+/// as its bytes, a scalar as `instances.Argument.literal` spells it, and any
+/// other tree as its rendering.
+fn valueArgument(self: *Lowering, literal: *const Node) ?instances.Argument {
+    if (literal.data == .string_literal)
+        return .{ .string = self.alloc.dupe(u8, self.stringLiteralBytes(literal.data.string_literal)) catch @panic("out of memory") };
+    if (instances.Argument.literal(literal)) |argument| return argument;
+    var text = std.ArrayList(u8).empty;
+    if (!renderLiteral(self, literal, &text)) {
+        text.deinit(self.alloc);
+        return null;
+    }
+    return .{ .tree = text.toOwnedSlice(self.alloc) catch @panic("out of memory") };
+}
+
+/// Write the literal tree `node` to `out`, each part delimited by its length
+/// or its kind. False for a node that is no literal tree.
+fn renderLiteral(self: *Lowering, node: *const Node, out: *std.ArrayList(u8)) bool {
+    switch (node.data) {
+        .string_literal => |lit| {
+            const bytes = self.stringLiteralBytes(lit);
+            out.print(self.alloc, "s{d}:{s}", .{ bytes.len, bytes }) catch @panic("out of memory");
+        },
+        .int_literal => |v| out.print(self.alloc, "i{d};", .{v.value}) catch @panic("out of memory"),
+        .char_literal => |v| out.print(self.alloc, "c{d};", .{v.value}) catch @panic("out of memory"),
+        .bool_literal => |v| out.print(self.alloc, "b{d};", .{@intFromBool(v.value)}) catch @panic("out of memory"),
+        .float_literal => |v| out.print(self.alloc, "f{x};", .{@as(u64, @bitCast(v.value))}) catch @panic("out of memory"),
+        .null_literal => out.appendSlice(self.alloc, "n;") catch @panic("out of memory"),
+        .enum_literal => |e| out.print(self.alloc, ".{d}:{s}", .{ e.name.len, e.name }) catch @panic("out of memory"),
+        .call => |call| {
+            if (call.callee.data != .enum_literal) return false;
+            const name = call.callee.data.enum_literal.name;
+            out.print(self.alloc, ".{d}:{s}({d}:", .{ name.len, name, call.args.len }) catch @panic("out of memory");
+            for (call.args) |arg| if (!renderLiteral(self, arg, out)) return false;
+        },
+        .struct_literal => |sl| {
+            if (sl.struct_name != null or sl.type_expr != null or sl.init_block != null) return false;
+            out.print(self.alloc, "{{{d}:", .{sl.field_inits.len}) catch @panic("out of memory");
+            for (sl.field_inits) |field| {
+                const name = field.name orelse "";
+                out.print(self.alloc, "{d}:{s}=", .{ name.len, name }) catch @panic("out of memory");
+                if (!renderLiteral(self, field.value, out)) return false;
+            }
+        },
+        .array_literal => |al| {
+            if (al.type_expr != null) return false;
+            out.print(self.alloc, "[{d}:", .{al.elements.len}) catch @panic("out of memory");
+            for (al.elements) |element| if (!renderLiteral(self, element, out)) return false;
+        },
+        else => return false,
+    }
+    return true;
+}
+
+/// `fd`'s comptime value parameters in order, each with the position of the
+/// call argument it takes: a type slot takes one only when the call spells its
+/// types, and a variadic parameter, or one the call leaves to its default,
+/// ends them.
+pub const ComptimeParams = struct {
+    l: *Lowering,
+    fd: *const ast.FnDecl,
+    arg_count: ?usize,
+    explicit: bool,
+    param: usize = 0,
+    arg: usize = 0,
+
+    pub fn of(l: *Lowering, fd: *const ast.FnDecl, args: ?[]const *const Node) ComptimeParams {
+        return .{
+            .l = l,
+            .fd = fd,
+            .arg_count = if (args) |a| a.len else null,
+            .explicit = if (args) |a| l.genericResolver().typesPassedExplicitly(fd, a) else false,
+        };
+    }
+
+    pub fn next(it: *ComptimeParams) ?struct { param: usize, arg: usize } {
+        const resolver = it.l.genericResolver();
+        while (it.param < it.fd.params.len) {
+            const p = &it.fd.params[it.param];
+            const index = it.param;
+            it.param += 1;
+            if (resolver.declaresTypeSlot(it.fd, p)) {
+                if (it.explicit) it.arg += 1;
+                continue;
+            }
+            if (p.is_variadic) return null;
+            if (it.arg_count) |n| if (it.arg >= n) return null;
+            const arg = it.arg;
+            it.arg += 1;
+            if (p.is_comptime) return .{ .param = index, .arg = arg };
+        }
+        return null;
+    }
+};
+
+fn appendInlineArguments(self: *Lowering, fd: *const ast.FnDecl, arguments: *std.ArrayList(instances.Argument)) void {
+    const call = self.inline_call orelse return;
+    if (call.fd != fd) return;
+    arguments.appendSlice(self.alloc, call.arguments) catch @panic("out of memory");
+}
+
+/// The number the function instance `key` forms its literals under.
+pub fn instanceOwner(self: *Lowering, key: instances.Key) u32 {
+    if (self.instance_owners.get(key)) |n| return n;
+    const n: u32 = @intCast(self.instance_owners.count());
+    self.instance_owners.put(instances.ownKey(self.alloc, key), n) catch @panic("out of memory");
+    return n;
+}
+
+/// The instance `fd`'s body forms its literals under: its declaration and,
+/// for a generic or body-local one, the type bindings in force, and for an
+/// inline call the comptime arguments it takes. Null for a declaration the
+/// index does not hold.
+pub fn formingInstance(self: *Lowering, fd: *const ast.FnDecl) ?u32 {
+    const declaration = self.declIdOf(.{ .fn_decl = fd }) orelse return null;
+    var arguments = std.ArrayList(instances.Argument).empty;
+    defer arguments.deinit(self.alloc);
+    if (fd.type_params.len > 0 or self.body_local_fns.contains(fd)) {
+        if (self.type_bindings) |*bindings| instances.appendBindings(self.alloc, &arguments, bindings);
+    }
+    appendInlineArguments(self, fd, &arguments);
+    return instanceOwner(self, .{ .declaration = declaration, .arguments = arguments.items });
 }
 
 const Walk = struct {
     l: *Lowering,
+    /// The signature a return-position callable binder types each value under.
+    sig: ?lower_closure.CallableSig = null,
     values: usize = 0,
     /// The typed value the answer met last, and the type met so far.
     met: ?*const Node = null,
@@ -113,7 +323,7 @@ const Walk = struct {
         switch (node.data) {
             .return_stmt => |rs| if (rs.value) |v| w.value(v),
             .block => |blk| {
-                var locals = Locals.open(w.l);
+                var locals = Locals.openBlock(w.l, blk.stmts);
                 defer locals.close();
                 for (blk.stmts) |s| {
                     w.visit(s);
@@ -157,7 +367,7 @@ const Walk = struct {
     /// Meet the last of `stmts` as the value, with the names the statements
     /// before it bind in scope.
     fn tail(w: *Walk, stmts: []const *Node) void {
-        var locals = Locals.open(w.l);
+        var locals = Locals.openBlock(w.l, stmts);
         defer locals.close();
         for (stmts[0 .. stmts.len - 1]) |s| locals.bind(s);
         w.value(stmts[stmts.len - 1]);
@@ -169,7 +379,10 @@ const Walk = struct {
             if (w.null_span == null) w.null_span = v.span;
             return;
         }
+        const saved_sig = w.l.lambda_sig_target;
+        w.l.lambda_sig_target = w.sig;
         const ty = w.l.inferExprType(v);
+        w.l.lambda_sig_target = saved_sig;
         if (ty == .noreturn) return;
         if (ty == .unresolved) {
             if (w.untyped_span == null) w.untyped_span = v.span;
@@ -206,9 +419,22 @@ pub const Locals = struct {
     scopes: std.ArrayList(*Scope) = .empty,
     /// The alias nodes the bindings own.
     nodes: std.ArrayList(*Node) = .empty,
+    /// The local types the block declares, which each of its type declarations
+    /// sees whether or not it is declared yet.
+    block_types: ?*const lower.LocalTypes = null,
 
     pub fn open(l: *Lowering) Locals {
         return .{ .l = l, .saved = l.scope };
+    }
+
+    /// Open the names a block's statements bind, its local types declared
+    /// before any statement as the block's lowering declares them.
+    pub fn openBlock(l: *Lowering, stmts: []const *Node) Locals {
+        var locals = open(l);
+        const s = locals.push();
+        lower_stmt.declareLocalTypes(l, stmts);
+        locals.block_types = &s.block_types;
+        return locals;
     }
 
     /// Restore the scope in force at `open` and free every scope and node
@@ -251,6 +477,8 @@ pub const Locals = struct {
             .is_ref_capture = extra.by_ref,
             .alias_node = of,
             .alias_scope = declared_in,
+            .constant_of = if (extra.origin == .local_const) of else null,
+            .constant_scope = if (extra.origin == .local_const) declared_in else null,
             .origin = extra.origin,
             .untyped = extra.untyped,
         });
@@ -272,7 +500,7 @@ pub const Locals = struct {
     /// Bind what `stmt` declares for the statements after it.
     pub fn bind(self: *Locals, stmt: *Node) void {
         switch (stmt.data) {
-            .fn_decl => |fd| self.alias(fd.name, stmt, .{}),
+            .fn_decl => |*fd| self.bindFn(fd.name, fd),
             .struct_decl, .enum_decl, .union_decl, .error_set_decl => self.bindType(stmt.data.declName().?, stmt),
             .var_decl => |vd| {
                 const of = self.annotated(stmt.span, vd.value, vd.type_annotation) orelse return;
@@ -280,7 +508,7 @@ pub const Locals = struct {
             },
             .const_decl => |cd| {
                 switch (cd.value.data) {
-                    .fn_decl => return self.alias(cd.name, cd.value, .{}),
+                    .fn_decl => return self.bindFn(cd.name, &cd.value.data.fn_decl),
                     .struct_decl, .enum_decl, .union_decl, .error_set_decl => return self.bindType(cd.name, cd.value),
                     else => {},
                 }
@@ -299,18 +527,23 @@ pub const Locals = struct {
         }
     }
 
-    /// Bring the local type `decl` declares as `name` into view as the type the
-    /// function being built gave it once it lowered the declaration. Unlowered
-    /// before then, and in a return inference, which types a body apart from
-    /// any of its lowerings.
-    fn bindType(self: *Locals, name: []const u8, decl: *const Node) void {
-        const source = self.l.current_source_file orelse self.l.main_file orelse return;
-        const lowered = if (self.l.inferring_returns == null) lower_stmt.loweredLocalType(self.l, decl) else null;
-        self.push().type_names.put(name, .{
-            .source = source,
-            .decl = lowered orelse lower_stmt.localTypeDeclaration(decl).?,
-            .unlowered = lowered == null,
-        }) catch @panic("out of memory");
+    /// Declare the body-local function `fd` as `name` for the body forming it,
+    /// the function that body's lowering declares, which a compile-time
+    /// evaluation the inference runs calls.
+    fn bindFn(self: *Locals, name: []const u8, fd: *const ast.FnDecl) void {
+        _ = self.push();
+        _ = lower_stmt.declareBodyLocalFn(self.l, name, fd);
+    }
+
+    /// Declare the local type `written` declares as `name` for the body
+    /// forming it, the type that body's lowering declares.
+    fn bindType(self: *Locals, name: []const u8, written: *const Node) void {
+        const s = self.push();
+        if (self.block_types) |declared| {
+            s.block_types.deinit();
+            s.block_types = declared.clone() catch @panic("out of memory");
+        }
+        lower_stmt.declareBodyLocalType(self.l, name, written);
     }
 
     /// Bind `name` to the payload of the optional `of` (`if v := o`,
@@ -344,16 +577,15 @@ pub const Locals = struct {
 };
 
 /// The type `binding` reads as. An aliasing binding types its node, under the
-/// scope it was declared in when it records one; a body-local function as its
-/// signature, a destructure target as its element, and a `*x` capture as a
-/// pointer to what it aliases. A binding that records its scope keeps the type
-/// it reads as, so each name types once.
+/// scope it was declared in when it records one; a destructure target as its
+/// element, and a `*x` capture as a pointer to what it aliases. A binding that
+/// records its scope keeps the type it reads as, so each name types once.
 pub fn bindingType(self: *Lowering, binding: *lower.Binding) TypeId {
     const of = binding.alias_node orelse return binding.ty;
     const declared_in = binding.alias_scope;
     const element = binding.alias_element;
     const by_ref = binding.is_ref_capture;
-    const ty = if (of.data == .fn_decl) self.declSignatureType(&of.data.fn_decl) else blk: {
+    const ty = blk: {
         const saved = self.scope;
         defer self.scope = saved;
         if (declared_in) |s| self.scope = s;
@@ -389,7 +621,7 @@ fn elementType(self: *Lowering, ty: TypeId, i: u32) TypeId {
 /// The type of the last of `stmts`, with the names the statements before it
 /// bind in scope.
 pub fn tailType(self: *Lowering, stmts: []const *Node) TypeId {
-    var locals = Locals.open(self);
+    var locals = Locals.openBlock(self, stmts);
     defer locals.close();
     for (stmts[0 .. stmts.len - 1]) |s| locals.bind(s);
     return self.inferExprType(stmts[stmts.len - 1]);
@@ -408,7 +640,18 @@ fn declarationParent(self: *Lowering, fd: *const ast.FnDecl) ?*Scope {
 /// its declared type, a comptime value parameter at its annotation, a
 /// synthesized protocol default's receiver at the conformer registered for it.
 pub fn ofDeclaration(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
+    const answer = ofBody(self, fd) orelse return null;
+    // A return-position callable binder names a callable: a body handing back
+    // none answers nothing.
+    if (answer == .type and answer.type == .void and lower_decl.callableReturnBinder(self, fd) != null) return .{ .untyped = fd.body.span };
+    return answer;
+}
+
+fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     if (fd.body.data == .intrinsic_expr) return .{ .type = .void };
+    const saved_call = self.inline_call;
+    self.inline_call = callReadBy(self, fd);
+    defer self.inline_call = saved_call;
     var arguments = std.ArrayList(instances.Argument).empty;
     defer arguments.deinit(self.alloc);
     const key = declarationKey(self, fd, &arguments);
@@ -437,7 +680,27 @@ pub fn ofDeclaration(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
         self.pack_param_count = saved_ppc;
         self.pack_arg_types = saved_pat;
     }
-    return infer(self, fd.body, fd.is_arrow, &root, key);
+    const saved_forming = self.forming_instance;
+    self.forming_instance = formingInstance(self, fd);
+    defer self.forming_instance = saved_forming;
+    const binder = lower_decl.callableReturnBinder(self, fd);
+    const sig = if (binder) |b| self.boundCallableSig(b) else null;
+    return infer(self, fd.body, fd.is_arrow or binder != null, &root, key, sig);
+}
+
+/// The inline call whose comptime parameters `fd`'s body reads: a call to
+/// `fd`, or the call a body-local `fd` is written in. Another function's body
+/// reads none.
+fn callReadBy(self: *Lowering, fd: *const ast.FnDecl) ?InlineCall {
+    const call = self.inline_call orelse return null;
+    if (call.fd == fd or self.body_local_fns.contains(fd)) return call;
+    return null;
+}
+
+/// Whether the routine answers `fd`'s return: it has no annotation, or its
+/// annotation is a callable binder the bindings in force leave open.
+pub fn answersReturn(self: *Lowering, fd: *const ast.FnDecl) bool {
+    return fd.return_type == null or lower_decl.callableReturnBinder(self, fd) != null;
 }
 
 /// `fd`'s inferred return as a type: `.unresolved` while it is being
@@ -471,6 +734,9 @@ pub fn returnOfSlot(self: *Lowering, fd: *const ast.FnDecl, ret: TypeId) TypeId 
 /// its synthesized name, with the pack maps the caller installed.
 pub fn ofPackInstance(self: *Lowering, fd: *const ast.FnDecl, key: instances.Key, pack_index: usize, element_names: []const []const u8, element_types: []const TypeId, tail_value: bool) ?Inferred {
     if (self.inferred_returns.get(key)) |answer| return answer;
+    const saved_call = self.inline_call;
+    self.inline_call = callReadBy(self, fd);
+    defer self.inline_call = saved_call;
     var root = Scope.init(self.alloc, null, &self.next_binding_id);
     defer root.deinit();
     for (fd.params, 0..) |p, i| {
@@ -482,12 +748,14 @@ pub fn ofPackInstance(self: *Lowering, fd: *const ast.FnDecl, key: instances.Key
     for (element_names, element_types, 0..) |name, ty, i| {
         root.put(name, .{ .ref = Ref.fromIndex(@intCast(i)), .ty = ty, .is_alloca = false });
     }
-    return infer(self, fd.body, tail_value, &root, key);
+    return infer(self, fd.body, tail_value, &root, key, null);
 }
 
 /// A lambda's inferred return: its parameters and the fields of its env
-/// behind a lambda boundary over the enclosing scope.
-pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId, env_struct_ty: ?TypeId) ?Inferred {
+/// behind a lambda boundary over the enclosing scope. `tail_value` holds for an
+/// expression body and for a lambda that hands back a value its demand's
+/// binder leaves open.
+pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId, env_struct_ty: ?TypeId, tail_value: bool) ?Inferred {
     var root = Scope.init(self.alloc, self.scope, &self.next_binding_id);
     defer root.deinit();
     root.boundary = .lambda;
@@ -502,13 +770,13 @@ pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId,
         }
     }
     for (lam.params, params) |p, ty| root.put(p.name, .{ .ref = Ref.fromIndex(0), .ty = ty, .is_alloca = false });
-    return infer(self, lam.body, lam.body.data != .block, &root, null);
+    return infer(self, lam.body, tail_value, &root, null, null);
 }
 
 /// Refuse the value `fd`'s return could not be typed from, once its body has
 /// lowered and nothing else stops the build.
 pub fn refuseUntyped(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
-    if (fd.return_type != null) return;
+    if (!answersReturn(self, fd)) return;
     const answer = ofDeclaration(self, fd) orelse return;
     switch (answer) {
         .type => {},
