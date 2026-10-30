@@ -13,6 +13,7 @@ const BlockId = inst_mod.BlockId;
 
 const lower = @import("../lower.zig");
 const lower_stmt = @import("stmt.zig");
+const lower_expr = @import("expr.zig");
 const lower_error = @import("error.zig");
 const lower_juxtaposition = @import("juxtaposition.zig");
 const Lowering = lower.Lowering;
@@ -711,7 +712,7 @@ pub fn matchContributesNull(self: *Lowering, me: *const ast.MatchExpr) bool {
 /// instruction must adopt it. The params slice is arena-owned (dup'd on create),
 /// so patching in place is safe.
 pub fn setMergeParamType(self: *Lowering, block: BlockId, ty: TypeId) void {
-    const func = self.builder.module.getFunctionMut(self.builder.func.?);
+    const func = self.builder.module.getFunctionMut(self.builder.cursor.func.?);
     const params = func.blocks.items[block.index()].params;
     if (params.len > 0) {
         const mut: []TypeId = @constCast(params);
@@ -794,14 +795,16 @@ fn bindConditionPayload(self: *Lowering, cond: LoweredCondition, name: []const u
     }
 }
 
-fn contextualArmType(self: *Lowering, inferred: TypeId) TypeId {
-    // A cast converts the merged value; its operand keeps its inferred type.
-    if (self.cast_operand != null) return inferred;
+/// The type the merge `node`, inferred as `inferred`, takes in its context.
+/// A merge a cast's destination reaches keeps its inferred type, which the cast
+/// converts; any other merge takes its target.
+fn contextualArmType(self: *Lowering, node: *const Node, inferred: TypeId) TypeId {
+    if (self.cast_reached == node) return inferred;
     const target = self.target_type orelse return inferred;
     // A `null` arm lifted the join to `?T`; the context decides `T`.
     if (!inferred.isBuiltin() and self.module.types.get(inferred) == .optional) {
         const child = self.module.types.get(inferred).optional.child;
-        const decided = contextualArmType(self, child);
+        const decided = contextualArmType(self, node, child);
         return if (decided == child) inferred else self.module.types.optionalOf(decided);
     }
     if (self.isIntEx(inferred)) if (self.integerContext(target)) |ty| return ty;
@@ -911,7 +914,7 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
         if (t == .unresolved and self.cast_reached != node) {
             if (self.target_type) |tt| t = tt;
         }
-        t = contextualArmType(self, t);
+        t = contextualArmType(self, node, t);
 
         // Optional lift: a value `if` must produce an OPTIONAL
         // when the arms demand it — otherwise a `null` arm is coerced in a
@@ -1113,11 +1116,10 @@ pub fn tryConstBoolCondition(self: *Lowering, node: *const Node) ?bool {
             // diagnostics stay quiet, and `.unresolved` on either side means
             // a runtime value, not a type — fall through to normal `if`
             // lowering instead of erroring or folding on two unresolved IDs.
-            const saved_diags = self.diagnostics;
-            self.diagnostics = null;
+            const mute = Lowering.Mute.enter(self);
             const lhs_ty = self.resolveTypeArg(b.lhs);
             const rhs_ty = self.resolveTypeArg(b.rhs);
-            self.diagnostics = saved_diags;
+            mute.restore();
             if (lhs_ty == .unresolved or rhs_ty == .unresolved) return null;
             const matched = self.module.types.sameType(lhs_ty, rhs_ty);
             return if (b.op == .eq) matched else !matched;
@@ -1286,6 +1288,7 @@ const IterPrep = struct {
     elem_ty: TypeId = .unresolved,
     is_array: bool = false,
     storage: ?Ref = null, // array's own alloca when addressable (not deref'd)
+    temporary: bool = false,
 };
 
 /// A written capture annotation names the ELEMENT type, whatever the capture
@@ -1361,13 +1364,13 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             self.target_type = .i64;
             defer self.target_type = saved_target;
 
-            var start_ref = self.lowerExpr(it.expr);
+            var start_ref = self.positionI64(self.lowerExpr(it.expr));
             if (it.start_exclusive) start_ref = self.builder.add(start_ref, self.builder.constInt(1, .i64), .i64);
             const slot = self.builder.alloca(.i64);
             self.builder.store(slot, start_ref);
             if (i == 0) {
                 // Parser guarantees the first iterable is bounded.
-                var end_ref = self.lowerExpr(it.range_end.?);
+                var end_ref = self.positionI64(self.lowerExpr(it.range_end.?));
                 if (it.end_inclusive) end_ref = self.builder.add(end_ref, self.builder.constInt(1, .i64), .i64);
                 limit = end_ref;
             }
@@ -1379,6 +1382,7 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             else
                 null;
             var data = if (narrowed_child) |child| self.lowerNarrowedContainer(it.expr, child) else self.lowerExpr(it.expr);
+            const typeless = self.isTypelessRecovery(data);
             var data_ty = narrowed_child orelse self.inferExprType(it.expr);
 
             // `*List` / `*[]T` etc. — deref to the collection value. Tracked
@@ -1405,13 +1409,13 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
 
             const elem_ty = self.getElementType(data_ty);
             if (elem_ty == .unresolved) {
-                if (self.diagnostics) |d| {
+                if (self.diagnostics) |d| if (!typeless) {
                     if (data_ty == .unresolved) {
                         d.addFmt(.err, it.expr.span, "cannot iterate this expression", .{});
                     } else {
                         d.addFmt(.err, it.expr.span, "cannot iterate a value of type '{s}'", .{self.formatTypeName(data_ty)});
                     }
-                }
+                };
                 return self.builder.constInt(0, .void);
             }
             const is_array = !data_ty.isBuiltin() and self.module.types.get(data_ty) == .array;
@@ -1432,6 +1436,7 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
                 .elem_ty = elem_ty,
                 .is_array = is_array,
                 .storage = storage,
+                .temporary = !lower_expr.elementNamesStorage(self, it.expr),
             }) catch unreachable;
         }
     }
@@ -1483,7 +1488,7 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             }
             break :blk self.builder.emit(.{ .index_get = .{ .lhs = prep.data, .rhs = cur } }, bind_ty);
         };
-        body_scope.put(cap.name, .{ .ref = elem, .ty = bind_ty, .is_alloca = false, .is_ref_capture = cap.by_ref, .origin = .for_element });
+        body_scope.put(cap.name, .{ .ref = elem, .ty = bind_ty, .is_alloca = false, .is_ref_capture = cap.by_ref, .origin = .for_element, .temporary = prep.temporary });
     }
 
     // Save and set loop targets
@@ -2013,7 +2018,7 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
         }
     }
     const is_value = if (error_only) false else if (is_type_match) self.force_block_value else (self.force_block_value or (inferred_result != .void and inferred_result != .unresolved));
-    var result_type: TypeId = if (is_value) contextualArmType(self, inferred_result) else .void;
+    var result_type: TypeId = if (is_value) contextualArmType(self, node, inferred_result) else .void;
     // A fully-diverging match (`result_type == .noreturn` — every arm
     // `return`s / `raise`s / etc.) produces no value, so it builds no
     // merge phi; its arms terminate and the merge block is unreachable.
@@ -2708,8 +2713,8 @@ pub fn freshBlockWithParams(self: *Lowering, prefix: []const u8, params: []const
 }
 
 pub fn currentBlockHasTerminator(self: *Lowering) bool {
-    const func = self.builder.module.getFunctionMut(self.builder.func.?);
-    const block_idx = self.builder.current_block orelse return true;
+    const func = self.builder.module.getFunctionMut(self.builder.cursor.func.?);
+    const block_idx = self.builder.cursor.block orelse return true;
     const block = &func.blocks.items[block_idx.index()];
     if (block.insts.items.len > 0) {
         const last_op = block.insts.items[block.insts.items.len - 1].op;

@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const program_index_mod = @import("program_index.zig");
 const lower = @import("lower.zig");
 const lower_closure = @import("lower/closure.zig");
+const lower_returns = @import("lower/returns.zig");
 
 const Node = ast.Node;
 const TypeId = types.TypeId;
@@ -34,6 +35,8 @@ pub const ExprTyper = struct {
         const next = Lowering.ConstValueFrame{ .value = info.value, .parent = self.l.struct_const_type_frame };
         self.l.struct_const_type_frame = &next;
         defer self.l.struct_const_type_frame = next.parent;
+        const pin = Lowering.SubstitutionPin.enter(self.l, self.l.memberSubstitution(info.owner));
+        defer pin.restore();
         return self.l.inferExprType(info.value);
     }
 
@@ -213,6 +216,14 @@ pub const ExprTyper = struct {
                     if (then_ty == .noreturn) return self.l.inferExprType(eb);
                     const else_ty = self.l.inferExprType(eb);
                     if (else_ty == .noreturn) return then_ty;
+                    // A `null` arm beside a `T` arm makes the value `?T`.
+                    const then_null = self.l.armContributesNull(ie.then_branch);
+                    if (then_null != self.l.armContributesNull(eb)) {
+                        const peer = if (then_null) else_ty else then_ty;
+                        if (peer == .void or peer == .unresolved) return peer;
+                        if (!peer.isBuiltin() and self.l.module.types.get(peer) == .optional) return peer;
+                        return self.l.module.types.optionalOf(peer);
+                    }
                     return self.l.meetValueArms(ie.then_branch, then_ty, eb, else_ty) orelse then_ty;
                 }
                 return .void;
@@ -225,11 +236,10 @@ pub const ExprTyper = struct {
             // success type.
             .return_stmt, .raise_stmt, .break_expr, .continue_expr => .noreturn,
             .block => |blk| {
-                // A block's type is its last statement's type when that
-                // statement is an expression; otherwise it is void.
-                if (blk.produces_value and blk.stmts.len > 0) {
-                    return self.l.inferExprType(blk.stmts[blk.stmts.len - 1]);
-                }
+                // A block's type is its last statement's type, with the
+                // block's names in scope, when that statement is an
+                // expression; otherwise it is void.
+                if (blk.produces_value and blk.stmts.len > 0) return lower_returns.tailType(self.l, blk.stmts);
                 return .void;
             },
             .field_access => |fa| {
@@ -397,12 +407,7 @@ pub const ExprTyper = struct {
             },
             .identifier => |id| {
                 if (self.l.scope) |scope| {
-                    if (scope.lookup(id.name)) |binding| {
-                        // An `inline for` element capture types as the
-                        // synthesized `<iterable>[<i>]` it aliases.
-                        if (binding.alias_node) |elem| return self.l.inferExprType(elem);
-                        return binding.ty;
-                    }
+                    if (scope.lookupPtr(id.name)) |binding| return self.l.bindingType(binding);
                 }
                 // `context` is the implicit-ctx identifier; type is Context
                 // when the program has registered it (i.e. std.sx imported).
@@ -449,6 +454,8 @@ pub const ExprTyper = struct {
                 // binding, never the reserved type — so it never resolves here as a
                 // Type (it was found in scope above, or is genuinely unresolved).
                 if (!id.is_raw and self.l.isKnownTypeName(id.name)) return .type_value;
+                // A function named as a value is its signature.
+                if (self.l.bareFnNameSignature(node)) |sig| return sig;
                 return .unresolved;
             },
             .type_expr => |te| {
@@ -480,9 +487,8 @@ pub const ExprTyper = struct {
                     if (leaf) |tid| if (self.l.hasPlainStructAuthor(tid)) return tid;
                     // A bare generic head is the instance its fields infer.
                     {
-                        const saved_diag = self.l.diagnostics;
-                        self.l.diagnostics = null;
-                        defer self.l.diagnostics = saved_diag;
+                        const mute = Lowering.Mute.enter(self.l);
+                        defer mute.restore();
                         switch (self.l.selectGenericStructHead(name, null, false, null)) {
                             .template => |tmpl| if (self.l.genericLiteralType(&sl, &tmpl)) |tid| return tid,
                             else => {},
@@ -492,7 +498,7 @@ pub const ExprTyper = struct {
                     if (self.l.bareNameMissWaits(name)) return .unresolved;
                     const name_id = self.l.module.types.internString(name);
                     return self.l.module.types.findByName(name_id) orelse
-                        self.l.module.types.intern(.{ .@"struct" = .{ .name = name_id, .fields = &.{} } });
+                        self.l.module.types.forwardStub(name_id);
                 }
                 // A qualified (`m.Cfg{…}`) or generic (`Pair(i32){…}`) prefix
                 // carries its type as a NODE — resolve it the same way lowering
@@ -585,6 +591,7 @@ pub const ExprTyper = struct {
                     }
                 }
                 if (self.l.packArgNodeAt(&ie)) |arg_node| {
+                    if (self.l.inline_arg_frame) |frame| return frame.argType(self.l, arg_node);
                     return self.l.inferExprType(arg_node);
                 }
                 // A guard-narrowed container local indexes its payload — the
@@ -639,29 +646,41 @@ pub const ExprTyper = struct {
                 }
                 break :blk self.l.inferExprType(nc.rhs);
             },
-            // A lambda literal's type is the closure it denotes, recovered from
-            // its annotations. The generic-call binder types args from the raw
-            // AST (notably the UFCS path, before args are lowered), so without
-            // this a `Closure(..) -> $R` worker couldn't bind `$R` from the
-            // lambda's declared return type. An unannotated param /
-            // body-inferred return stays `.unresolved` here — that arg simply
-            // doesn't contribute a binding, exactly as before.
+            // A lambda literal's type is its value: a written-env literal is
+            // the env struct it names, any other the `Closure` it denotes. An
+            // unannotated parameter reads the callable demand's signature, and
+            // an unannotated return is the body's, typed under the parameters.
             .lambda => |*lam| blk: {
-                if (lower_closure.hasFormationParam(lam))
+                if (lam.has_env or lower_closure.hasFormationParam(lam))
                     break :blk self.l.lambdaEnvType(lam) orelse .unresolved;
+                const sig = self.l.lambda_sig_target;
                 var pbuf = std.ArrayList(TypeId).empty;
                 defer pbuf.deinit(self.l.alloc);
-                for (lam.params) |p| {
-                    const pty: TypeId = if (p.type_expr.data == .inferred_type)
-                        .unresolved
+                var typed = true;
+                for (lam.params, 0..) |p, i| {
+                    const pty: TypeId = if (p.type_expr.data != .inferred_type)
+                        self.l.resolveTypeWithBindings(p.type_expr)
+                    else if (sig != null and i < sig.?.params.len)
+                        sig.?.params[i]
                     else
-                        self.l.resolveTypeWithBindings(p.type_expr);
-                    pbuf.append(self.l.alloc, pty) catch {};
+                        .unresolved;
+                    if (pty == .unresolved) typed = false;
+                    pbuf.append(self.l.alloc, pty) catch @panic("out of memory");
                 }
                 const ret: TypeId = if (lam.return_type) |rt|
                     self.l.resolveTypeWithBindings(rt)
-                else
-                    .unresolved;
+                else if (sig != null and sig.?.ret != .unresolved)
+                    sig.?.ret
+                else if (typed) ret: {
+                    const saved_sig = self.l.lambda_sig_target;
+                    self.l.lambda_sig_target = null;
+                    defer self.l.lambda_sig_target = saved_sig;
+                    const answer = lower_returns.ofLambda(self.l, lam, pbuf.items, null, lower_closure.handsBackTail(lam, saved_sig)) orelse break :ret .unresolved;
+                    break :ret switch (answer) {
+                        .type => |ty| ty,
+                        .untyped => .unresolved,
+                    };
+                } else .unresolved;
                 break :blk self.l.module.types.closureType(pbuf.items, ret);
             },
             // Inline asm result type (0→void, 1→T, N→named tuple) — the single

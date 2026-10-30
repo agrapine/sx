@@ -542,10 +542,22 @@ pub fn tryLowerErrorSetEquality(self: *Lowering, bop: *const ast.BinaryOp) ?Ref 
             }
         };
     }
+    // Two channel values compare as the channel that holds the other's members.
+    var lhs = lv;
+    var rhs = rv;
+    const lt = self.builder.getRefType(lv);
+    const rt = self.builder.getRefType(rv);
+    if (!self.module.types.sameType(lt, rt)) {
+        if (errorSetValueRetypeIsLegal(self, lt, rt)) {
+            lhs = self.coerceToType(lv, lt, rt);
+        } else if (errorSetValueRetypeIsLegal(self, rt, lt)) {
+            rhs = self.coerceToType(rv, rt, lt);
+        }
+    }
     return if (bop.op == .eq)
-        self.builder.cmpEq(lv, rv)
+        self.builder.cmpEq(lhs, rhs)
     else
-        self.builder.emit(.{ .cmp_ne = .{ .lhs = lv, .rhs = rv } }, .bool);
+        self.builder.emit(.{ .cmp_ne = .{ .lhs = lhs, .rhs = rhs } }, .bool);
 }
 
 /// The declared return type of the function currently being lowered (the
@@ -553,7 +565,7 @@ pub fn tryLowerErrorSetEquality(self: *Lowering, bop: *const ast.BinaryOp) ?Ref 
 /// there is no enclosing function.
 pub fn effectiveReturnType(self: *Lowering) ?TypeId {
     if (self.inline_return_target) |exit| return exit.ret_ty;
-    if (self.builder.func) |fid| return self.module.functions.items[@intFromEnum(fid)].ret;
+    if (self.builder.cursor.func) |fid| return self.module.functions.items[@intFromEnum(fid)].ret;
     return null;
 }
 
@@ -1254,7 +1266,7 @@ pub fn lowerCallerSite(self: *Lowering, node: *const Node) Ref {
     // place the caller's identity survives that. A marker that IS the whole
     // default was re-authored onto the call site and reads the same way.
     const call_site = if (self.active_default_call_site) |site|
-        if (site.caller_func == self.builder.func) site else null
+        if (site.caller_func == self.builder.cursor.func) site else null
     else
         null;
     const file = if (call_site) |site|
@@ -1340,7 +1352,7 @@ pub fn sourceForFile(self: *Lowering, file: []const u8) []const u8 {
 /// Name of the function currently being lowered (the caller, at a
 /// `@caller` site), or "" outside any function.
 pub fn currentFunctionName(self: *Lowering) []const u8 {
-    const fid = self.builder.func orelse return "";
+    const fid = self.builder.cursor.func orelse return "";
     return self.module.types.getString(self.module.functions.items[@intFromEnum(fid)].name);
 }
 
@@ -1436,16 +1448,26 @@ fn lowerTryBoundary(self: *Lowering, block: *const Node, span: ast.Span) Ref {
     return self.builder.blockParam(done_bb, 0, ret_ty);
 }
 
+/// An attempt's operand: its type and lowered value, or the recovery or wait
+/// value it lowered to, which the attempt yields without a check.
+const Attempt = struct { ty: TypeId, ref: ?Ref, recovery: ?Ref = null };
+
 /// The failable an attempt consumes, evaluated. A `try { … }` boundary is
 /// lowered here rather than typed first: its success type is the block's tail,
 /// which only the block's own lowering settles. A non-failable operand has
-/// no lowered ref; the caller diagnoses its type.
-fn lowerAttempt(self: *Lowering, a: Attempted, span: ast.Span, marked: bool) struct { ty: TypeId, ref: ?Ref } {
+/// no lowered ref; the caller diagnoses its type. An operand inferred
+/// `.unresolved` is lowered before it is checked, so a recovery value its own
+/// site reported passes through.
+fn lowerAttempt(self: *Lowering, a: Attempted, span: ast.Span, marked: bool) Attempt {
     if (a.boundary) {
         const ref = lowerTryBoundary(self, a.node, span);
         return .{ .ty = self.builder.getRefType(ref), .ref = ref };
     }
     const ty = self.inferExprType(a.node);
+    if (ty == .unresolved) {
+        const ref = if (marked) self.lowerMarkedExpr(a.node, false) else self.lowerExpr(a.node);
+        return .{ .ty = ty, .ref = null, .recovery = if (self.isRecovery(ref)) ref else null };
+    }
     if (self.errorChannelOf(ty) == null) return .{ .ty = ty, .ref = null };
     return .{ .ty = ty, .ref = if (marked) self.lowerMarkedExpr(a.node, false) else self.lowerExpr(a.node) };
 }
@@ -1490,19 +1512,20 @@ pub fn lowerTry(self: *Lowering, operand_in: *const Node, span: ast.Span) Ref {
     //     function, or a `try { … }` boundary.
     const exit = errorExit(self) orelse {
         self.diagTryNotFailable(span);
-        return self.builder.constInt(0, .void);
+        return self.poison(.unresolved);
     };
     const caller_set = exit.set;
 
     // (2) The operand must be failable. This is the sole failable-operand
     //     check (the parser imposes none).
     const attempt = lowerAttempt(self, attempted, span, true);
+    if (attempt.recovery) |value| return self.recoveryAt(value, .unresolved);
     const op_ty = attempt.ty;
     const callee_set = self.errorChannelOf(op_ty) orelse {
         if (self.diagnostics) |diags| {
             diags.addFmt(.err, span, "`try` requires a failable expression; operand has type '{s}'", .{self.formatTypeName(op_ty)});
         }
-        return self.builder.constInt(0, .void);
+        return self.poison(.unresolved);
     };
 
     // A value-carrying callee (`-> (T..., !)`) returns a tuple
@@ -1604,12 +1627,13 @@ pub fn lowerCatch(self: *Lowering, ce_in: *const ast.CatchExpr, span: ast.Span) 
     }
 
     const attempt = lowerAttempt(self, attempted, span, true);
+    if (attempt.recovery) |value| return self.recoveryAt(value, .unresolved);
     const op_ty = attempt.ty;
     const err_set = self.errorChannelOf(op_ty) orelse {
         if (self.diagnostics) |diags| {
             diags.addFmt(.err, span, "`catch` requires a failable expression; operand has type '{s}'", .{self.formatTypeName(op_ty)});
         }
-        return self.builder.constInt(0, .void);
+        return self.poison(.unresolved);
     };
     // Pure-failable LHS (`-> !`): no success value. Run the body on the
     // error path; both paths fall through to a value-less merge.
@@ -1741,7 +1765,13 @@ pub fn finishCatchHandler(self: *Lowering, body_val: ?Ref, succ_ty: TypeId, merg
     const bv: Ref = blk: {
         if (body_val) |v| {
             const vty = self.builder.getRefType(v);
-            if (vty != .void) break :blk self.coerceToType(v, vty, succ_ty);
+            if (vty != .void) {
+                const converted = self.coerceToType(v, vty, succ_ty);
+                // A value that did not convert beside errors reported elsewhere
+                // passes an undefined one.
+                if (self.module.types.sameType(self.builder.getRefType(converted), succ_ty)) break :blk converted;
+                break :blk self.builder.constUndef(succ_ty);
+            }
         }
         if (self.diagnostics) |diags| {
             diags.addFmt(.err, span, "`catch` body must produce a value of type '{s}' (or diverge with `return` / `raise`)", .{self.formatTypeName(succ_ty)});
@@ -2032,10 +2062,11 @@ pub fn lowerFailableCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
         const attempted = attemptedExpr(operand);
         const marked = !is_last or fail_target != null or operand.data == .try_expr;
         const attempt = lowerAttempt(self, attempted, operand.span, marked);
+        if (attempt.recovery) |value| return self.recoveryAt(value, .unresolved);
         const op_ty = attempt.ty;
         const op_set = self.errorChannelOf(op_ty) orelse {
             if (self.diagnostics) |d| d.addFmt(.err, operand.span, "operand of a failable `??` chain must be failable; got '{s}'", .{self.formatTypeName(op_ty)});
-            return self.builder.constInt(0, .void);
+            return self.poison(.unresolved);
         };
         const op_value_carrying = op_ty != op_set;
 

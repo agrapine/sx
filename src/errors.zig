@@ -203,6 +203,7 @@ pub const DiagnosticList = struct {
     /// Attach a `note:` block to the primary diagnostic at `primary_id`.
     /// Notes render after the primary, in insertion order, before any helps.
     pub fn addNote(self: *DiagnosticList, primary_id: usize, span: ?Span, message: []const u8) void {
+        if (self.attached(.note, primary_id, span, message)) return;
         self.items.append(self.allocator, .{
             .level = .note,
             .message = message,
@@ -221,6 +222,7 @@ pub const DiagnosticList = struct {
     /// When `fix_code` is non-null it is shown on the excerpt line in place of
     /// the original source as a fix-it suggestion.
     pub fn addHelp(self: *DiagnosticList, primary_id: usize, span: ?Span, message: []const u8, fix_code: ?[]const u8) void {
+        if (self.attached(.help, primary_id, span, message)) return;
         self.items.append(self.allocator, .{
             .level = .help,
             .message = message,
@@ -234,6 +236,38 @@ pub const DiagnosticList = struct {
     pub fn addHelpFmt(self: *DiagnosticList, primary_id: usize, span: ?Span, fix_code: ?[]const u8, comptime fmt: []const u8, args: anytype) void {
         const message = std.fmt.allocPrint(self.allocator, fmt, args) catch "diagnostic format error";
         self.addHelp(primary_id, span, message, fix_code);
+    }
+
+    /// Whether `primary_id` already carries a `level` item reading `message`
+    /// at `span`. A deduplicated primary hands back its id, so a site reported
+    /// again attaches its notes and helps again.
+    fn attached(self: *const DiagnosticList, level: Level, primary_id: usize, span: ?Span, message: []const u8) bool {
+        const file = self.current_source_file orelse self.file_name;
+        for (self.items.items) |d| {
+            if (d.level != level or d.primary != primary_id or !std.mem.eql(u8, d.message, message)) continue;
+            if (!std.mem.eql(u8, d.source_file orelse self.file_name, file)) continue;
+            if (std.meta.eql(d.span, span)) return true;
+        }
+        return false;
+    }
+
+    /// Remove the primary at `primary_id` with the notes and helps bundled
+    /// under it. Every later item moves down, and a bundled item's primary id
+    /// moves with its primary.
+    pub fn withdraw(self: *DiagnosticList, primary_id: usize) void {
+        const items = self.items.items;
+        const moved_to = self.allocator.alloc(usize, items.len) catch @panic("out of memory");
+        defer self.allocator.free(moved_to);
+        var kept: usize = 0;
+        for (items, 0..) |d, i| {
+            moved_to[i] = kept;
+            if (i == primary_id or d.primary == primary_id) continue;
+            var moved = d;
+            if (d.primary) |p| moved.primary = moved_to[p];
+            items[kept] = moved;
+            kept += 1;
+        }
+        self.items.shrinkRetainingCapacity(kept);
     }
 
     pub fn hasErrors(self: *const DiagnosticList) bool {

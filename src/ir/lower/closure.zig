@@ -11,6 +11,7 @@ const Function = inst_mod.Function;
 
 const lower = @import("../lower.zig");
 const lower_protocol = @import("protocol.zig");
+const lower_returns = @import("returns.zig");
 const lower_init_plan = @import("init_plan.zig");
 const lower_build_block = @import("build_block.zig");
 const Lowering = lower.Lowering;
@@ -50,6 +51,10 @@ const FormationLambda = struct {
     pack_arg_types: ?std.StringHashMap([]const TypeId),
     scope: Scope,
     context: Lowering.LexicalContext,
+    /// The comptime parameters of the inline call whose body forms it, and
+    /// that call.
+    comptime_param_nodes: @FieldType(Lowering, "comptime_param_nodes"),
+    inline_call: ?lower_returns.InlineCall,
     instances: std.ArrayList(UniqueLambda) = .empty,
 };
 
@@ -218,6 +223,8 @@ const LambdaSignature = struct {
     params: []const Function.Param,
     ret: TypeId,
     wants_ctx: bool,
+    /// The value an inferred return could not be typed from.
+    untyped: ?ast.Span = null,
 
     fn userParams(self: LambdaSignature, alloc: std.mem.Allocator) []const TypeId {
         const base: usize = if (self.wants_ctx) 2 else 1;
@@ -227,7 +234,18 @@ const LambdaSignature = struct {
     }
 };
 
-fn lambdaSignature(self: *Lowering, lam: *const ast.Lambda, sig_target: ?CallableSig) LambdaSignature {
+fn lambdaSignature(self: *Lowering, lam: *const ast.Lambda, env_ty: TypeId, sig_target: ?CallableSig) LambdaSignature {
+    var signature = lambdaParams(self, lam, sig_target);
+    const answer = lambdaReturn(self, lam, signature, env_ty, sig_target);
+    signature.ret = answer.ret;
+    signature.untyped = answer.untyped;
+    return signature;
+}
+
+/// A lambda's parameter list: the ctx and env slots, then each user parameter
+/// from its annotation, the target's shape, or `sig_target`. The return is
+/// left for `lambdaReturn`.
+fn lambdaParams(self: *Lowering, lam: *const ast.Lambda, sig_target: ?CallableSig) LambdaSignature {
     // Build param list. Convention when implicit_ctx is enabled:
     //   slot 0 = __sx_ctx: *void
     //   slot 1 = env: *void
@@ -265,8 +283,6 @@ fn lambdaSignature(self: *Lowering, lam: *const ast.Lambda, sig_target: ?Callabl
         if (sig_target) |s| break :blk s.params;
         break :blk null;
     };
-    // User params follow the ctx (optional) + env slots in `params`.
-    const user_param_base: usize = (if (lambda_wants_ctx) @as(usize, 1) else 0) + 1;
     for (lam.params, 0..) |p, pi| {
         const pty: TypeId = blk: {
             // Unannotated lambda params take their type positionally from
@@ -300,7 +316,14 @@ fn lambdaSignature(self: *Lowering, lam: *const ast.Lambda, sig_target: ?Callabl
             .ty = pty,
         }) catch unreachable;
     }
+    return .{ .params = params.items, .ret = .unresolved, .wants_ctx = lambda_wants_ctx };
+}
 
+/// A lambda's return: its annotation, the target's or `sig_target`'s resolved
+/// return, or the body's returns typed under its parameters and env fields.
+fn lambdaReturn(self: *Lowering, lam: *const ast.Lambda, signature: LambdaSignature, env_ty: TypeId, sig_target: ?CallableSig) struct { ret: TypeId, untyped: ?ast.Span } {
+    const user_param_base: usize = if (signature.wants_ctx) 2 else 1;
+    var untyped: ?ast.Span = null;
     const ret_ty = blk: {
         if (lam.return_type) |rt| {
             const errors_before = if (self.diagnostics) |d| d.errorCount() else 0;
@@ -331,57 +354,58 @@ fn lambdaSignature(self: *Lowering, lam: *const ast.Lambda, sig_target: ?Callabl
             }
         }
         if (sig_target) |s| if (s.ret != .unresolved) break :blk s.ret;
-        // Lambda without explicit return type — infer from the body.
-        // Temporarily bind params in scope so inference can resolve param types.
-        var temp_scope = Scope.init(self.alloc, self.scope, &self.next_binding_id);
-        const saved = self.scope;
-        self.scope = &temp_scope;
-        for (lam.params, 0..) |p, i| {
-            const pty = params.items[user_param_base + i].ty;
-            temp_scope.put(p.name, .{ .ref = @enumFromInt(0), .ty = pty, .is_alloca = false });
-        }
-        // Two body forms (parser.zig parseClosure), inferred exactly as a named
-        // fn (resolveReturnType in lower.zig):
-        //   |params| expr       — the body expression IS the value.
-        //   |params| { stmts }  — block: an explicit `return <val>` sets the
-        //                         type; with none the return is VOID (the
-        //                         block's tail is a discarded statement, not an
-        //                         implicit return — only an explicit `-> R`,
-        //                         handled above, makes the tail the value).
-        // A block body needs its own inference: plain `inferExprType(lam.body)`
-        // yields void/noreturn when the value comes only from early `return`s,
-        // or `.unresolved` when the tail references a block-local
-        // the temp scope never bound — both panic in LLVM.
-        const inferred = if (lam.body.data == .block)
-            self.findReturnValueType(lam.body) orelse .void
-        else
-            self.inferExprType(lam.body);
-        self.scope = saved;
-        temp_scope.deinit();
+        // Without an annotation the body's returns, typed under its parameters
+        // and env fields, give the return.
+        var param_types = std.ArrayList(TypeId).empty;
+        defer param_types.deinit(self.alloc);
+        for (signature.params[user_param_base..]) |p| param_types.append(self.alloc, p.ty) catch unreachable;
+        const answer = lower_returns.ofLambda(self, lam, param_types.items, env_ty, handsBackTail(lam, sig_target)) orelse break :blk .unresolved;
+        const inferred: TypeId = switch (answer) {
+            .type => |ty| ty,
+            .untyped => |span| value: {
+                untyped = span;
+                break :value .unresolved;
+            },
+        };
         break :blk inferred;
     };
-    return .{ .params = params.items, .ret = ret_ty, .wants_ctx = lambda_wants_ctx };
+    return .{ .ret = ret_ty, .untyped = untyped };
 }
 
-fn lambdaOwner(self: *Lowering) ?FuncId {
-    const func = self.builder.func orelse return null;
-    return self.init_recipe_owners.get(func) orelse func;
+/// Whether a lambda's tail is its value: an expression body, or a block formed
+/// against a callable demand whose return binder it leaves unbound.
+pub fn handsBackTail(lam: *const ast.Lambda, sig_target: ?CallableSig) bool {
+    if (lam.body.data != .block) return true;
+    const sig = sig_target orelse return false;
+    return sig.ret == .unresolved;
+}
+
+/// The body a literal formed here belongs to.
+pub fn lambdaOwner(self: *Lowering) lower.LambdaOwner {
+    if (self.forming_instance) |n| return .{ .instance = n };
+    const func = self.builder.cursor.func orelse return .{ .function = null };
+    return self.init_recipe_owners.get(func) orelse .{ .function = func };
 }
 
 fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8, env_struct_ty: TypeId, sig_target: ?CallableSig, kind: LambdaKind) LambdaFn {
-    const saved_func = self.builder.func;
+    const saved_cursor = self.builder.cursor;
     const owner = lambdaOwner(self);
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
     const saved_scope = self.scope;
 
-    const signature = lambdaSignature(self, lam, sig_target);
-    const ret_ty = signature.ret;
+    // The function exists before its return is inferred, so outside a function
+    // instance the body's literals form under it alike when typed and lowered.
+    var signature = lambdaParams(self, lam, sig_target);
     const lambda_wants_ctx = signature.wants_ctx;
     const user_param_base: usize = if (lambda_wants_ctx) 2 else 1;
-    const name_id = self.module.types.internString(name);
-    const func_id = self.builder.beginFunction(name_id, signature.params, ret_ty);
+    const key = lower.LambdaKey{ .lam = lam, .owner = owner };
+    const name_id = if (self.returned_lambdas.fetchRemove(key)) |returned| self.module.getFunction(returned.value).name else self.module.types.internString(name);
+    const func_id = self.builder.beginFunction(name_id, signature.params, .unresolved);
     if (kind == .init_recipe) self.init_recipe_owners.put(func_id, owner) catch unreachable;
+    const answer = lambdaReturn(self, lam, signature, env_struct_ty, sig_target);
+    signature.ret = answer.ret;
+    signature.untyped = answer.untyped;
+    const ret_ty = signature.ret;
+    self.builder.currentFunc().ret = ret_ty;
     self.builder.currentFunc().has_implicit_ctx = lambda_wants_ctx;
 
     // Param-slot layout: ctx at 0 (if present), env at ctx_slots,
@@ -499,10 +523,12 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
     // against `-> E`, and the enclosing expression's target — the closure type
     // itself when the literal sits in a call argument — does not leak in as the
     // body's destination.
-    self.lowerFunctionBody(lam.body, ret_ty);
+    self.lowerFunctionBody(lam.body, ret_ty, signature.untyped != null);
+    if (signature.untyped) |span| if (!self.expansion.awaiting()) lower_returns.refuseUntypedValue(self, span, null);
     self.in_lambda_body = saved_in_lambda;
     self.ensureTerminator(ret_ty);
     self.builder.finalize();
+    self.lambdaEnded(func_id, key);
 
     // Restore builder state
     self.scope = saved_scope;
@@ -511,9 +537,7 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
     self.pack_arg_types = saved_lam_pat;
     self.pack_constraint = saved_lam_pcon;
     lambda_scope.deinit();
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
     self.current_ctx_ref = saved_ctx_ref_lam;
 
     return .{ .func_id = func_id, .user_params = signature.userParams(self.alloc), .ret_ty = ret_ty, .wants_ctx = lambda_wants_ctx };
@@ -521,7 +545,7 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
 
 fn formationLambda(self: *Lowering, lam: *const ast.Lambda, env_ty: TypeId, sig_target: ?CallableSig) UniqueLambda {
     if (self.unique_lambdas.get(env_ty)) |u| return u;
-    const signature = lambdaSignature(self, lam, sig_target);
+    const signature = lambdaSignature(self, lam, env_ty, sig_target);
     const params = signature.userParams(self.alloc);
     const formation = self.alloc.create(FormationLambda) catch unreachable;
     formation.* = .{
@@ -532,6 +556,8 @@ fn formationLambda(self: *Lowering, lam: *const ast.Lambda, env_ty: TypeId, sig_
         .pack_arg_types = if (self.pack_arg_types) |b| b.clone() catch unreachable else null,
         .scope = Scope.init(self.alloc, null, &self.next_binding_id),
         .context = self.lexicalContext(),
+        .comptime_param_nodes = if (self.comptime_param_nodes) |nodes| nodes.clone() catch unreachable else null,
+        .inline_call = if (self.inline_call) |call| call.clone(self.alloc) else null,
     };
     formation.context.view = .{ .floor = null, .captured = self.captureLocalTypes() };
     var scope = self.scope;
@@ -573,6 +599,13 @@ pub fn specializeFormationLambda(self: *Lowering, u: UniqueLambda, arg_types: []
 
     var guard = Lowering.NestedBodyGuard.enterCached(self);
     defer guard.restore();
+    // A specialization is reached only by lowering it, so the literals its body
+    // forms belong to its own function whether typed or lowered. Its body reads
+    // the comptime parameters of the inline call that formed it, wherever it is
+    // called.
+    self.forming_instance = null;
+    self.comptime_param_nodes = formation.comptime_param_nodes;
+    self.inline_call = formation.inline_call;
     const saved_scope = self.scope;
     const saved_source = self.lexicalContext();
     const saved_bindings = self.type_bindings;
@@ -625,7 +658,9 @@ pub fn materializeLambdaFunction(self: *Lowering, env_ty: TypeId) ?UniqueLambda 
     const saved_target = self.target_type;
     self.target_type = null;
     defer self.target_type = saved_target;
-    const fnp = lowerLambdaFunction(self, lam, name, env_ty, null, .literal);
+    var nested_guard = Lowering.NestedBodyGuard.enterKept(self);
+    defer nested_guard.restore();
+    const fnp = lowerLambdaFunction(self, lam, name, env_ty, self.env_lambda_sigs.get(env_ty), .literal);
     const u = UniqueLambda{ .func = .{ .lowered = fnp.func_id }, .params = fnp.user_params, .ret = fnp.ret_ty };
     self.unique_lambdas.put(env_ty, u) catch {};
     return u;
@@ -636,7 +671,7 @@ pub fn materializeLambdaFunction(self: *Lowering, env_ty: TypeId) ?UniqueLambda 
 /// Null when an entry's type is not known before lowering; the literal then
 /// names its env struct as it lowers.
 pub fn lambdaEnvType(self: *Lowering, lam: *const ast.Lambda) ?TypeId {
-    const key = lower.LambdaKey{ .lam = lam, .func = lambdaOwner(self) };
+    const key = lower.LambdaKey{ .lam = lam, .owner = lambdaOwner(self) };
     if (self.lambda_env_types.get(key)) |ty| return ty;
     const fields = self.alloc.alloc(types.TypeInfo.StructInfo.Field, lam.env.len) catch unreachable;
     const saved_target = self.target_type;
@@ -656,6 +691,7 @@ pub fn lambdaEnvType(self: *Lowering, lam: *const ast.Lambda) ?TypeId {
     } });
     self.lambda_env_types.put(key, ty) catch {};
     self.env_lambdas.put(ty, lam) catch {};
+    if (self.lambda_sig_target) |sig| self.env_lambda_sigs.put(ty, sig) catch @panic("out of memory");
     return ty;
 }
 
@@ -668,7 +704,7 @@ pub fn lowerLambda(self: *Lowering, lam: *const ast.Lambda) Ref {
 /// carries. `result_ty` must have the same closure shape the lambda lowers to —
 /// it renames the value (`@Init(V)` instead of `Closure(*V)`), never reshapes it.
 pub fn lowerLambdaTyped(self: *Lowering, lam: *const ast.Lambda, kind: LambdaKind, result_ty: ?TypeId) Ref {
-    const memo_key = lower.LambdaKey{ .lam = lam, .func = lambdaOwner(self) };
+    const memo_key = lower.LambdaKey{ .lam = lam, .owner = lambdaOwner(self) };
     // A written `_{ … }` makes the literal's value its own env struct. Every
     // field is evaluated HERE, in the forming frame, before the guard below
     // retires the enclosing flow state.
@@ -701,7 +737,9 @@ pub fn lowerLambdaTyped(self: *Lowering, lam: *const ast.Lambda, kind: LambdaKin
     // builds its own narrowing from scratch; the outer state is restored on
     // return (re-arming narrowing for the rest of the enclosing expression).
     const sig_target = self.lambda_sig_target;
-    var nested_guard = Lowering.NestedBodyGuard.enter(self);
+    // A written literal's function is kept in `unique_lambdas` for every later
+    // lowering of it.
+    var nested_guard = if (kind == .literal and lam.has_env) Lowering.NestedBodyGuard.enterKept(self) else Lowering.NestedBodyGuard.enter(self);
     defer nested_guard.restore();
 
     // Lower the lambda body as a new anonymous function
@@ -772,6 +810,7 @@ pub fn lowerLambdaTyped(self: *Lowering, lam: *const ast.Lambda, kind: LambdaKin
         if (kind == .literal and (lam.has_env or hasFormationParam(lam))) {
             self.lambda_env_types.put(memo_key, env_struct_ty) catch {};
             self.env_lambdas.put(env_struct_ty, lam) catch {};
+            if (sig_target) |sig| self.env_lambda_sigs.put(env_struct_ty, sig) catch @panic("out of memory");
         }
     }
 
@@ -878,7 +917,13 @@ pub fn callTrampolineOf(self: *Lowering, ty: TypeId) ?FuncId {
         .lowered => |fid| fid,
         .formation => null,
     };
-    if (self.persist_trampolines.get(ty)) |fid| return fid;
+    if (self.persist_trampolines.get(ty)) |fid| {
+        // A hit outside a wait lowers again the `call` a fold returned to its stub.
+        if (!self.expansion.awaiting()) {
+            if (self.callable_nominals.get(ty)) |cn| _ = ensureNominalCall(self, cn);
+        }
+        return fid;
+    }
     const fid = blk: {
         if (self.callable_nominals.get(ty)) |cn| break :blk nominalTrampoline(self, cn) orelse return null;
         if (ty.isBuiltin()) return null;
@@ -889,24 +934,6 @@ pub fn callTrampolineOf(self: *Lowering, ty: TypeId) ?FuncId {
     self.persist_trampolines.put(ty, fid) catch {};
     return fid;
 }
-
-/// Builder state around a synthesized function body, so emitting one from the
-/// middle of another body leaves the outer builder where it was.
-pub const BuilderState = struct {
-    func: ?FuncId,
-    block: ?inst_mod.BlockId,
-    counter: u32,
-
-    pub fn save(self: *Lowering) BuilderState {
-        return .{ .func = self.builder.func, .block = self.builder.current_block, .counter = self.builder.inst_counter };
-    }
-
-    pub fn restore(state: BuilderState, self: *Lowering) void {
-        self.builder.func = state.func;
-        self.builder.current_block = state.block;
-        self.builder.inst_counter = state.counter;
-    }
-};
 
 /// Open a synthesized `([ctx?], env: *void, params…) -> ret` body and switch
 /// the builder into it. Returns the new function together with the ref index
@@ -932,8 +959,7 @@ fn beginTrampoline(
     var func = inst_mod.Function.init(self.module.types.internString(name), owned, ret);
     func.has_implicit_ctx = wants_ctx;
     const func_id = self.module.addFunction(func);
-    self.builder.func = func_id;
-    self.builder.inst_counter = @intCast(owned.len);
+    _ = self.builder.enterFunction(func_id);
     self.builder.switchToBlock(self.builder.appendBlock(self.module.types.internString("entry"), &.{}));
     return .{ .id = func_id, .first_arg = @intCast(owned.len - params.len) };
 }
@@ -951,7 +977,7 @@ fn endTrampoline(self: *Lowering, result: Ref, ret: TypeId) void {
 /// `@callPtr` for a bare function type: the env holds the pointer, and the
 /// trampoline loads it and calls through.
 fn fnPtrTrampoline(self: *Lowering, ty: TypeId, info: types.TypeInfo.FunctionInfo) FuncId {
-    const saved = BuilderState.save(self);
+    const saved = self.builder.cursor;
     const t = beginTrampoline(self, "__persist_fnptr", info.params, info.ret);
     const callee = self.builder.load(trampolineEnv(self), ty);
     var args = std.ArrayList(Ref).empty;
@@ -961,21 +987,27 @@ fn fnPtrTrampoline(self: *Lowering, ty: TypeId, info: types.TypeInfo.FunctionInf
     const owned = self.alloc.dupe(Ref, args.items) catch unreachable;
     const result = self.builder.emit(.{ .call_indirect = .{ .callee = callee, .args = owned } }, info.ret);
     endTrampoline(self, result, info.ret);
-    BuilderState.restore(saved, self);
+    self.builder.restoreCursor(saved);
     return t.id;
 }
 
-/// `@callPtr` for an `impl (sig) for T`: the env IS the receiver, so the
-/// trampoline hands it to `call` as `self`.
-fn nominalTrampoline(self: *Lowering, cn: lower_protocol.CallableNominal) ?FuncId {
+/// The `call` of a callable nominal, lowered.
+fn ensureNominalCall(self: *Lowering, cn: lower_protocol.CallableNominal) ?FuncId {
     const target = self.declFuncId(cn.fd) orelse return null;
     if (!self.lowered_fids.contains(target)) {
         self.lowered_fids.put(target, {}) catch @panic("out of memory");
         self.lowerFunctionBodyInto(cn.fd, target, cn.qualified);
     }
+    return target;
+}
+
+/// `@callPtr` for an `impl (sig) for T`: the env IS the receiver, so the
+/// trampoline hands it to `call` as `self`.
+fn nominalTrampoline(self: *Lowering, cn: lower_protocol.CallableNominal) ?FuncId {
+    const target = ensureNominalCall(self, cn) orelse return null;
     const ret_ty = self.module.functions.items[@intFromEnum(target)].ret;
     const target_wants_ctx = self.module.functions.items[@intFromEnum(target)].has_implicit_ctx;
-    const saved = BuilderState.save(self);
+    const saved = self.builder.cursor;
     const t = beginTrampoline(self, "__persist_call", cn.params, ret_ty);
     var args = std.ArrayList(Ref).empty;
     defer args.deinit(self.alloc);
@@ -985,7 +1017,7 @@ fn nominalTrampoline(self: *Lowering, cn: lower_protocol.CallableNominal) ?FuncI
     const owned = self.alloc.dupe(Ref, args.items) catch unreachable;
     const result = self.builder.call(target, owned, ret_ty);
     endTrampoline(self, result, ret_ty);
-    BuilderState.restore(saved, self);
+    self.builder.restoreCursor(saved);
     return t.id;
 }
 
@@ -1019,18 +1051,12 @@ pub fn createBareFnTrampoline(self: *Lowering, bare_func_id: FuncId, closure_inf
     const tramp_name = std.fmt.bufPrint(&name_buf, "__tramp_{s}", .{bare_name}) catch "__tramp";
     const tramp_name_id = self.module.types.internString(tramp_name);
 
-    // Save builder state
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
-
     // Create function
     const owned_params = self.alloc.dupe(inst_mod.Function.Param, params.items) catch unreachable;
     var func = inst_mod.Function.init(tramp_name_id, owned_params, closure_info.ret);
     func.has_implicit_ctx = wants_ctx;
     const func_id = self.module.addFunction(func);
-    self.builder.func = func_id;
-    self.builder.inst_counter = @intCast(owned_params.len); // params occupy refs 0..N-1
+    const saved_cursor = self.builder.enterFunction(func_id);
     const entry_name = self.module.types.internString("entry");
     const entry_block = self.builder.appendBlock(entry_name, &.{});
     self.builder.switchToBlock(entry_block);
@@ -1059,9 +1085,7 @@ pub fn createBareFnTrampoline(self: *Lowering, bare_func_id: FuncId, closure_inf
     self.builder.finalize();
 
     // Restore builder state
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
 
     return func_id;
 }
@@ -1099,16 +1123,11 @@ pub fn createClosureToBareFnAdapter(self: *Lowering, closure_func_id: FuncId, fn
     const adapter_name = std.fmt.bufPrint(&name_buf, "__cl2fn_{s}", .{closure_name}) catch "__cl2fn";
     const adapter_name_id = self.module.types.internString(adapter_name);
 
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
-
     const owned_params = self.alloc.dupe(inst_mod.Function.Param, params.items) catch unreachable;
     var func = inst_mod.Function.init(adapter_name_id, owned_params, fn_info.ret);
     func.has_implicit_ctx = wants_ctx;
     const func_id = self.module.addFunction(func);
-    self.builder.func = func_id;
-    self.builder.inst_counter = @intCast(owned_params.len);
+    const saved_cursor = self.builder.enterFunction(func_id);
     const entry_name = self.module.types.internString("entry");
     const entry_block = self.builder.appendBlock(entry_name, &.{});
     self.builder.switchToBlock(entry_block);
@@ -1137,9 +1156,7 @@ pub fn createClosureToBareFnAdapter(self: *Lowering, closure_func_id: FuncId, fn
     }
     self.builder.finalize();
 
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
     return func_id;
 }
 

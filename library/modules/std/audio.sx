@@ -1,0 +1,411 @@
+// std.audio — the platform's audio output, and Ogg Opus decoding.
+//
+// `audio.openOutput(rate, channels, fill)` opens the default output
+// device and calls `fill` from the device's own audio thread for each
+// buffer of interleaved `f32` frames. macOS drives it through a CoreAudio
+// output unit; on other targets it raises `.Unsupported`.
+//
+// `fill` runs on a real-time thread under the default context: it must
+// write every sample of `frames` and return without blocking, locking or
+// allocating. Whatever it shares with the opening thread is shared across
+// threads (std.atomic).
+//
+// `audio.opus.decode(bytes)` reads an Ogg Opus stream (RFC 7845) into a
+// `Clip` of interleaved `f32` frames at 48 kHz, the rate Opus decodes at,
+// trimmed by the stream's pre-skip and end granule.
+
+@framework "AudioToolbox";
+@framework "CoreAudio";
+
+audio :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/fs.sx";
+    @import "modules/std/list.sx";
+    libopus :: @import "vendors/opus/opus.sx";
+
+    Error :: error {
+        NoDevice;     // the host has no default output device
+        Device;       // the platform refused to open or start the output
+        Unsupported;  // the target has no audio output backend
+        Read;         // the file could not be read
+        Format;       // not an Ogg Opus stream, or a malformed one
+        Decode;       // libopus refused a packet
+    }
+
+    // `frames.len` is the buffer's frame count times `channels`.
+    Fill :: Closure([]f32, i32);
+
+    Output :: struct {
+        // What the device took: callbacks come at `rate`, with
+        // `channels` interleaved samples per frame, `bufferFrames` frames
+        // per device buffer (a callback's count can differ by a few
+        // frames when the device runs at another rate).
+        rate: i32;
+        channels: i32;
+        bufferFrames: i32;
+        fill: Fill;
+        unit: *void;
+        alloc: Allocator;
+
+        // Stops the device; no callback runs once `close` returns.
+        close :: (self: *Output) {
+            inline if @host.os == .macos {
+                AudioOutputUnitStop(self.unit);
+                AudioUnitUninitialize(self.unit);
+                AudioComponentInstanceDispose(self.unit);
+            }
+            mem.free(self.alloc, self);
+        }
+    }
+
+    // `bufferFrames` is the device buffer asked for, in frames at `rate`;
+    // the device can round it. `fill` is called until `close` returns.
+    openOutput :: (rate: i32, channels: i32, fill: Fill, bufferFrames: i32 = 256) -> (*Output, !Error) {
+        inline if @host.os == .macos {
+            return openCoreAudio(rate, channels, fill, bufferFrames);
+        } else {
+            raise .Unsupported;
+        }
+    }
+
+    // ── CoreAudio ────────────────────────────────────────────────────────
+
+    AudioObjectPropertyAddress :: struct { selector: u32; propertyScope: u32; element: u32; }
+
+    AudioComponentDescription :: struct {
+        componentType: u32;
+        componentSubType: u32;
+        componentManufacturer: u32;
+        componentFlags: u32;
+        componentFlagsMask: u32;
+    }
+
+    AudioStreamBasicDescription :: struct {
+        sampleRate: f64;
+        formatId: u32;
+        formatFlags: u32;
+        bytesPerPacket: u32;
+        framesPerPacket: u32;
+        bytesPerFrame: u32;
+        channelsPerFrame: u32;
+        bitsPerChannel: u32;
+        reserved: u32;
+    }
+
+    AudioBuffer :: struct { channels: u32; byteSize: u32; data: *void; }
+    AudioBufferList :: struct { count: u32; buffers: [1]AudioBuffer; }
+
+    RenderCallback :: (refCon: *void, flags: *u32, timeStamp: *void, bus: u32, frames: u32, data: *AudioBufferList) -> i32 abi(.c);
+    AURenderCallbackStruct :: struct { proc: RenderCallback; refCon: *void; }
+
+    AudioObjectGetPropertyData     :: (object: u32, address: *AudioObjectPropertyAddress, qualifierSize: u32, qualifier: *void, ioSize: *u32, out: *void) -> i32 extern;
+    AudioComponentFindNext         :: (after: ?*void, desc: *AudioComponentDescription) -> ?*void extern;
+    AudioComponentInstanceNew      :: (component: *void, outUnit: **void) -> i32 extern;
+    AudioComponentInstanceDispose  :: (unit: *void) -> i32 extern;
+    AudioUnitSetProperty           :: (unit: *void, id: u32, unitScope: u32, element: u32, data: *void, size: u32) -> i32 extern;
+    AudioUnitGetProperty           :: (unit: *void, id: u32, unitScope: u32, element: u32, data: *void, ioSize: *u32) -> i32 extern;
+    AudioUnitInitialize            :: (unit: *void) -> i32 extern;
+    AudioUnitUninitialize          :: (unit: *void) -> i32 extern;
+    AudioOutputUnitStart           :: (unit: *void) -> i32 extern;
+    AudioOutputUnitStop            :: (unit: *void) -> i32 extern;
+
+    kAudioObjectSystemObject                  :: 1;
+    kAudioHardwarePropertyDefaultOutputDevice :: 0x644f7574;  // 'dOut'
+    kAudioObjectPropertyScopeGlobal           :: 0x676c6f62;  // 'glob'
+    kAudioUnitType_Output                     :: 0x61756f75;  // 'auou'
+    kAudioUnitSubType_DefaultOutput           :: 0x64656620;  // 'def '
+    kAudioUnitManufacturer_Apple              :: 0x6170706c;  // 'appl'
+    kAudioFormatLinearPCM                     :: 0x6c70636d;  // 'lpcm'
+    kAudioFormatFlagsFloatPacked              :: 9;           // IsFloat | IsPacked
+    kAudioUnitProperty_StreamFormat           :: 8;
+    kAudioUnitProperty_SetRenderCallback      :: 23;
+    kAudioDevicePropertyBufferFrameSize       :: 0x6673697a;  // 'fsiz'
+    kAudioUnitScope_Global                    :: 0;
+    kAudioUnitScope_Input                     :: 1;
+    kAudioUnitScope_Output                    :: 2;
+
+    render :: (refCon: *void, flags: *u32, timeStamp: *void, bus: u32, frames: u32, data: *AudioBufferList) -> i32 abi(.c) {
+        out := refCon.(*Output);
+        samples : []f32 = ---;
+        samples.ptr = data.buffers[0].data;
+        samples.len = frames.(i64) * out.channels.(i64);
+        fill := out.fill;
+        fill(samples, out.channels);
+        return 0;
+    }
+
+    openCoreAudio :: (rate: i32, channels: i32, fill: Fill, bufferFrames: i32) -> (*Output, !Error) {
+        address := AudioObjectPropertyAddress{ selector = kAudioHardwarePropertyDefaultOutputDevice, propertyScope = kAudioObjectPropertyScopeGlobal, element = 0 };
+        device : u32 = 0;
+        size : u32 = 4;
+        if AudioObjectGetPropertyData(kAudioObjectSystemObject, *address, 0, null, *size, *device) != 0 or device == 0 { raise .NoDevice; }
+
+        desc := AudioComponentDescription{ componentType = kAudioUnitType_Output, componentSubType = kAudioUnitSubType_DefaultOutput, componentManufacturer = kAudioUnitManufacturer_Apple, componentFlags = 0, componentFlagsMask = 0 };
+        component := AudioComponentFindNext(null, *desc);
+        if component == null { raise .NoDevice; }
+        unit : *void = ---;
+        if AudioComponentInstanceNew(component, *unit) != 0 { raise .Device; }
+
+        out := mem.make(context.allocator, Output{ rate = rate, channels = channels, bufferFrames = 0, fill = fill, unit = unit, alloc = context.allocator });
+        startCoreAudio(out, bufferFrames) catch |e| {
+            AudioComponentInstanceDispose(unit);
+            mem.free(context.allocator, out);
+            raise e;
+        };
+        return out;
+    }
+
+    startCoreAudio :: (out: *Output, bufferFrames: i32) -> !Error {
+        unit := out.unit;
+        bytes := (4 * out.channels).(u32);
+        format := AudioStreamBasicDescription{
+            sampleRate = out.rate.(f64), formatId = kAudioFormatLinearPCM, formatFlags = kAudioFormatFlagsFloatPacked,
+            bytesPerPacket = bytes, framesPerPacket = 1, bytesPerFrame = bytes,
+            channelsPerFrame = out.channels.(u32), bitsPerChannel = 32, reserved = 0,
+        };
+        if AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, *format, @sizeOf(AudioStreamBasicDescription)) != 0 { raise .Device; }
+        callback := AURenderCallbackStruct{ proc = render, refCon = out };
+        if AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, *callback, @sizeOf(AURenderCallbackStruct)) != 0 { raise .Device; }
+
+        // The device buffer is counted in the device's frames, which the
+        // unit converts when the device runs at another rate.
+        hardware : AudioStreamBasicDescription = ---;
+        size := @sizeOf(AudioStreamBasicDescription).(u32);
+        if AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, *hardware, *size) != 0 { raise .Device; }
+        deviceFrames := (bufferFrames.(f64) * hardware.sampleRate / out.rate.(f64) + 0.5).(u32);
+        if AudioUnitSetProperty(unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, *deviceFrames, 4) != 0 { raise .Device; }
+
+        if AudioUnitInitialize(unit) != 0 { raise .Device; }
+        got : AudioStreamBasicDescription = ---;
+        size = @sizeOf(AudioStreamBasicDescription).(u32);
+        gotFrames : u32 = 0;
+        frameSize : u32 = 4;
+        if AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, *got, *size) != 0
+            or AudioUnitGetProperty(unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, *gotFrames, *frameSize) != 0 {
+            AudioUnitUninitialize(unit);
+            raise .Device;
+        }
+        out.rate = got.sampleRate.(i32);
+        out.channels = got.channelsPerFrame.(i32);
+        out.bufferFrames = (gotFrames.(f64) * got.sampleRate / hardware.sampleRate + 0.5).(i32);
+        if AudioOutputUnitStart(unit) != 0 {
+            AudioUnitUninitialize(unit);
+            raise .Device;
+        }
+    }
+
+    // ── Clips and Ogg Opus ───────────────────────────────────────────────
+
+    // Channels keep the stream's order: Vorbis order beyond two
+    // (RFC 7845 §5.1.1.2).
+    Clip :: struct {
+        samples: []f32;  // `frames * channels`, interleaved
+        frames: i64;
+        channels: i32;
+        rate: i32;
+        alloc: Allocator;
+
+        deinit :: (self: *Clip) {
+            if self.samples.len > 0 { mem.free(self.alloc, self.samples); }
+        }
+    }
+
+    opus :: scope {
+        decodeFile :: (path: string) -> (Clip, !Error) {
+            data := fs.readFile(path);
+            if data == null { raise .Read; }
+            bytes : string = data;
+            defer mem.free(context.allocator, bytes);
+            return decode(bytes);
+        }
+
+        // Decodes the first Opus stream in `data`; other logical streams
+        // of the file are skipped.
+        decode :: (data: string) -> (Clip, !Error) {
+            reader := OggReader{ data = data };
+            reader.crcTable();
+            defer reader.packet.deinit();
+
+            first := try reader.next();
+            if first == null { raise .Format; }
+            head : string = first;
+            if head.len < 19 or !hasPrefix(head, "OpusHead") or (head[8] & 0xf0) != 0 { raise .Format; }
+            channels := head[9].(i64);
+            preSkip := le16(head, 10);
+            gain := le16(head, 16);
+            if gain >= 0x8000 { gain -= 0x10000; }
+            streams : i64 = 1;
+            coupled := channels - 1;
+            mapping : [255]u8 = ---;
+            mapping[0] = 0;
+            mapping[1] = 1;
+            if head[18] == 0 {
+                if channels > 2 { raise .Format; }
+            } else {
+                if head.len < 21 + channels { raise .Format; }
+                streams = head[19].(i64);
+                coupled = head[20].(i64);
+                for i in 0..channels { mapping[i] = head[21 + i]; }
+            }
+            if channels < 1 or streams < 1 or coupled > streams { raise .Format; }
+
+            size := libopus.opus.opus_multistream_decoder_get_size(streams.(i32), coupled.(i32));
+            if size <= 0 { raise .Format; }
+            decoder := context.allocator.allocBytes(size.(i64));
+            defer context.allocator.deallocBytes(decoder);
+            if libopus.opus.opus_multistream_decoder_init(decoder, 48000, channels.(i32), streams.(i32), coupled.(i32), mapping) != libopus.opus.OPUS_OK { raise .Format; }
+            if gain != 0 { libopus.opus.opus_multistream_decoder_ctl(decoder, libopus.opus.OPUS_SET_GAIN_REQUEST, gain.(i32)); }
+
+            if (try reader.next()) == null { raise .Format; }  // OpusTags
+
+            // 120 ms at 48 kHz, the longest an Opus packet decodes to.
+            maxFrames :: 5760;
+            pcm := mem.alloc(context.allocator, f32, maxFrames * channels);
+            defer mem.free(context.allocator, pcm);
+            out : List(f32) = .{};
+            skip := preSkip;
+            while true {
+                next := reader.next() catch |e| {
+                    out.deinit();
+                    raise e;
+                };
+                if next == null { break; }
+                packet : string = next;
+                n := libopus.opus.opus_multistream_decode_float(decoder, packet.ptr, packet.len.(i32), pcm.ptr, maxFrames, 0).(i64);
+                if n < 0 { out.deinit(); raise .Decode; }
+                start := if skip < n then skip else n;
+                skip -= start;
+                count := (n - start) * channels;
+                out.ensureCapacity(out.items.len + count);
+                base := out.items.len;
+                out.items.len = base + count;
+                for i in 0..count { out.items[base + i] = pcm[start * channels + i]; }
+            }
+
+            frames := out.items.len / channels;
+            if reader.granule >= preSkip and reader.granule - preSkip < frames { frames = reader.granule - preSkip; }
+            if frames == 0 {
+                out.deinit();
+                return Clip{ samples = .[], frames = 0, channels = channels.(i32), rate = 48000, alloc = context.allocator };
+            }
+            out.items.len = frames * channels;
+            return Clip{ samples = out.items, frames = frames, channels = channels.(i32), rate = 48000, alloc = context.allocator };
+        }
+
+        // Walks the pages of `data` and hands out the packets of the
+        // first Opus stream (RFC 3533). A packet is a view into `packet`,
+        // valid until the next call.
+        OggReader :: struct {
+            data: string;
+            at: i64 = 0;
+            serial: ?u32 = null;
+            // The page being read: its body's offset, its lacing values,
+            // and the next lacing value to read.
+            body: i64 = 0;
+            lacing: i64 = 0;
+            segments: i64 = 0;
+            segment: i64 = 0;
+            granule: i64 = 0;
+            lastPage: bool = false;
+            packet: List(u8) = .{};
+            table: [256]u32 = ---;
+
+            crcTable :: (self: *OggReader) {
+                for i in 0..256 {
+                    r := (i << 24).(u32);
+                    for k in 0..8 {
+                        r = if (r & 0x80000000) != 0 then (r << 1) ^ 0x04c11db7 else r << 1;
+                    }
+                    self.table[i] = r;
+                }
+            }
+
+            // Null once the stream's packets are out, at its last page or
+            // at the end of `data`.
+            next :: (self: *OggReader) -> (?string, !Error) {
+                self.packet.items.len = 0;
+                while true {
+                    while self.segment < self.segments {
+                        size := self.data[self.lacing + self.segment].(i64);
+                        self.segment += 1;
+                        self.packet.ensureCapacity(self.packet.items.len + size);
+                        base := self.packet.items.len;
+                        self.packet.items.len = base + size;
+                        for i in 0..size { self.packet.items[base + i] = self.data[self.body + i]; }
+                        self.body += size;
+                        if size < 255 {
+                            p : string = ---;
+                            p.ptr = self.packet.items.ptr;
+                            p.len = self.packet.items.len;
+                            return p;
+                        }
+                    }
+                    if self.lastPage or !(try self.page()) { return null; }
+                }
+                return null;
+            }
+
+            // Moves to the next page of the stream, skipping other streams';
+            // false at the end of `data`.
+            page :: (self: *OggReader) -> (bool, !Error) {
+                d := self.data;
+                while self.at < d.len {
+                    o := self.at;
+                    if o + 27 > d.len or d[o] != 0x4f or d[o + 1] != 0x67 or d[o + 2] != 0x67 or d[o + 3] != 0x53 or d[o + 4] != 0 { raise .Format; }
+                    segments := d[o + 26].(i64);
+                    if o + 27 + segments > d.len { raise .Format; }
+                    length := 27 + segments;
+                    for i in 0..segments { length += d[o + 27 + i].(i64); }
+                    if o + length > d.len { raise .Format; }
+                    crc : u32 = 0;
+                    for i in 0..length {
+                        b := if i >= 22 and i < 26 then 0 else d[o + i].(u32);
+                        crc = (crc << 8) ^ self.table[(((crc >> 24) ^ b) & 0xff).(i64)];
+                    }
+                    if crc != le32(d, o + 22) { raise .Format; }
+                    self.at = o + length;
+
+                    flags := d[o + 5];
+                    serial := le32(d, o + 14);
+                    if chosen := self.serial {
+                        if serial != chosen { continue; }
+                    } else {
+                        isHead := (flags & 2) != 0 and length - 27 - segments >= 8 and hasPrefix(d[o + 27 + segments .. o + length], "OpusHead");
+                        if !isHead { continue; }
+                        self.serial = serial;
+                    }
+                    // A granule of all ones marks a page on which no packet ends.
+                    lo := le32(d, o + 6);
+                    hi := le32(d, o + 10);
+                    if lo != 0xffffffff or hi != 0xffffffff { self.granule = (hi.(i64) << 32) | lo.(i64); }
+                    self.lastPage = (flags & 4) != 0;
+                    self.lacing = o + 27;
+                    self.segments = segments;
+                    self.segment = 0;
+                    self.body = o + 27 + segments;
+                    // A continued packet with no start on an earlier page
+                    // of this stream is dropped.
+                    if (flags & 1) != 0 and self.packet.items.len == 0 {
+                        while self.segment < segments {
+                            size := d[self.lacing + self.segment].(i64);
+                            self.segment += 1;
+                            self.body += size;
+                            if size < 255 { break; }
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        hasPrefix :: (s: string, prefix: string) -> bool {
+            if s.len < prefix.len { return false; }
+            for i in 0..prefix.len { if s[i] != prefix[i] { return false; } }
+            return true;
+        }
+        le16 :: (s: string, at: i64) -> i64 { s[at].(i64) | (s[at + 1].(i64) << 8) }
+        le32 :: (s: string, at: i64) -> u32 { s[at].(u32) | (s[at + 1].(u32) << 8) | (s[at + 2].(u32) << 16) | (s[at + 3].(u32) << 24) }
+    }
+}

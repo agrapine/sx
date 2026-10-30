@@ -674,13 +674,39 @@ pub fn refuseValuelessProtocol(self: *Lowering, ty: TypeId, span: ast.Span, what
     return true;
 }
 
+/// The concrete method a thunk of `method_name` calls, lowered. The explicit
+/// impl registry is keyed by nominal TypeId; the display-name path remains
+/// only for generic-struct instances, whose mangled names are already unique.
+fn ensureDispatchedMethod(self: *Lowering, proto_ty: TypeId, proto_name: []const u8, concrete_type_name: []const u8, concrete_ty: TypeId, method_name: []const u8) ?FuncId {
+    const identity_ty: ?TypeId = if (self.protocol_ast_by_type.contains(proto_ty)) proto_ty else null;
+    if (self.protocolResolver().protocolDispatchMethod(identity_ty, proto_name, concrete_ty, method_name)) |impl_method|
+        return ensureProtocolImplMethodLowered(self, proto_ty, proto_name, concrete_type_name, impl_method);
+    // A stamped generic-struct instance is the sole binding-aware textual
+    // route: its author stamp and instance bindings prove which template
+    // owns the method. Concrete parameterized-protocol impls must already
+    // have matched `protocolDispatchMethod` by protocol-instance + TypeId;
+    // consulting a flat `Type.method` name here would let a distinct
+    // same-display-name nominal type borrow another type's impl.
+    const gm = self.genericInstanceMethod(concrete_type_name, method_name) orelse return null;
+    const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ concrete_type_name, method_name }) catch @panic("out of memory");
+    return self.monomorphizeFunction(gm.fd, qualified, &gm.bindings);
+}
+
 /// Get or create thunks for a (protocol, concrete_type) pair.
-/// Returns a slice of FuncIds, one per protocol method.
+/// Returns a slice of FuncIds, one per protocol method. A hit outside a wait
+/// lowers again each method a fold returned to its stub.
 pub fn getOrCreateThunks(self: *Lowering, proto_ty: TypeId, concrete_type_name: []const u8, concrete_ty: TypeId) []const FuncId {
     const pd = self.getProtocolInfo(proto_ty) orelse return &.{};
     const identity_ty: ?TypeId = if (self.protocol_ast_by_type.contains(proto_ty)) proto_ty else null;
     const key = self.protocolResolver().protocolConcreteKey(identity_ty, pd.name, concrete_ty);
-    if (self.protocol_thunk_map.get(key)) |thunks| return thunks;
+    if (self.protocol_thunk_map.get(key)) |thunks| {
+        if (!self.expansion.awaiting()) {
+            for (pd.methods) |method| {
+                if (method.dispatchable) _ = ensureDispatchedMethod(self, proto_ty, pd.name, concrete_type_name, concrete_ty, method.name);
+            }
+        }
+        return thunks;
+    }
 
     // PLANNING: which methods need a thunk (owned by the registry).
     const methods = pd.methods;
@@ -903,9 +929,8 @@ pub fn emitDefaultContextGlobal(self: *Lowering) void {
 pub fn emitDefaultContextGlobalEarly(self: *Lowering) void {
     if (!self.context_assembled) return;
     if (self.program_index.contains(.global, "kDefaultContext")) return;
-    const saved_diags = self.diagnostics;
-    self.diagnostics = null;
-    defer self.diagnostics = saved_diags;
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
     self.registerBorrowedDefaultGlobals();
     emitDefaultContextGlobalImpl(self, .early);
 }
@@ -988,10 +1013,6 @@ pub fn createProtocolThunk(self: *Lowering, proto_ty: TypeId, proto_name: []cons
     const thunk_name = std.fmt.allocPrint(self.alloc, "__thunk_{s}_{s}_{s}", .{ concrete_dispatch_name, protocol_dispatch_name, method.name }) catch @panic("out of memory");
     const thunk_name_id = self.module.types.internString(thunk_name);
 
-    // Save builder state
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
     const saved_ctx_ref_thunk = self.current_ctx_ref;
     defer self.current_ctx_ref = saved_ctx_ref_thunk;
 
@@ -999,29 +1020,12 @@ pub fn createProtocolThunk(self: *Lowering, proto_ty: TypeId, proto_name: []cons
     var func = inst_mod.Function.init(thunk_name_id, owned_params, method.ret_type);
     func.has_implicit_ctx = thunk_has_ctx;
     const func_id = self.module.addFunction(func);
-    self.builder.func = func_id;
-    self.builder.inst_counter = @intCast(owned_params.len);
+    const saved_cursor = self.builder.enterFunction(func_id);
     if (thunk_has_ctx) self.current_ctx_ref = Ref.fromIndex(0);
     const entry_block = self.builder.appendBlock(self.module.types.internString("entry"), &.{});
     self.builder.switchToBlock(entry_block);
 
-    // Ensure the exact protocol impl method is lowered. The explicit impl
-    // registry is keyed by nominal TypeId; the display-name path remains only
-    // for generic-struct instances, whose mangled names are already unique.
-    const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ concrete_type_name, method.name }) catch @panic("out of memory");
-    const identity_ty: ?TypeId = if (self.protocol_ast_by_type.contains(proto_ty)) proto_ty else null;
-    const selected_impl = self.protocolResolver().protocolDispatchMethod(identity_ty, proto_name, concrete_ty, method.name);
-    const selected_fid: ?FuncId = if (selected_impl) |impl_method|
-        ensureProtocolImplMethodLowered(self, proto_ty, proto_name, concrete_type_name, impl_method)
-    else if (self.genericInstanceMethod(concrete_type_name, method.name)) |gm| blk: {
-        // A stamped generic-struct instance is the sole binding-aware textual
-        // route: its author stamp and instance bindings prove which template
-        // owns the method. Concrete parameterized-protocol impls must already
-        // have matched `protocolDispatchMethod` by protocol-instance + TypeId;
-        // consulting a flat `Type.method` name here would let a distinct
-        // same-display-name nominal type borrow another type's impl.
-        break :blk self.monomorphizeFunction(gm.fd, qualified, &gm.bindings);
-    } else null;
+    const selected_fid = ensureDispatchedMethod(self, proto_ty, proto_name, concrete_type_name, concrete_ty, method.name);
 
     // Call the concrete method: ConcreteType.method(__sx_ctx?, ctx, args...).
     // The concrete method is itself an sx function that takes the
@@ -1097,9 +1101,7 @@ pub fn createProtocolThunk(self: *Lowering, proto_ty: TypeId, proto_name: []cons
     self.builder.finalize();
 
     // Restore builder state
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
 
     return func_id;
 }
@@ -1237,7 +1239,7 @@ pub fn firstUnimplementedMethod(self: *Lowering, proto_ty: TypeId, concrete_type
             // thunk and silently miscompiles.
             if (pd_ast) |pda| {
                 if (methodAst(pda, m.name)) |mast| {
-                    if (signatureMismatch(self, mast, m, fd, concrete_ty, pda.source_file)) |nc| return nc;
+                    if (signatureMismatch(self, mast, m, impl_method, concrete_ty, pda.source_file)) |nc| return nc;
                 }
             }
             continue;
@@ -1347,7 +1349,8 @@ pub fn resolveProtoTypeSubSelf(self: *Lowering, node: *const Node, concrete_ty: 
 /// BOTH sides resolve to concrete, fully-known types and their identities differ
 /// — conservative against false positives on any shape we cannot resolve.
 ///
-fn signatureMismatch(self: *Lowering, mast: ast.ProtocolMethodDecl, m: ProtocolMethodInfo, fd: *const ast.FnDecl, concrete_ty: TypeId, proto_src: ?[]const u8) ?NonConformance {
+fn signatureMismatch(self: *Lowering, mast: ast.ProtocolMethodDecl, m: ProtocolMethodInfo, impl_method: ProtocolImplMethod, concrete_ty: TypeId, proto_src: ?[]const u8) ?NonConformance {
+    const fd = impl_method.fd;
     // The concrete VALUE type (strip a single pointer): `*Self` substitutes to
     // `*T`, so `Self` itself must substitute to the value `T`.
     const value_ty: TypeId = blk: {
@@ -1372,13 +1375,19 @@ fn signatureMismatch(self: *Lowering, mast: ast.ProtocolMethodDecl, m: ProtocolM
 
     // Per-parameter type check. Protocol types resolve in the protocol's own
     // module (`proto_src`) with `Self → value_ty`; impl types resolve in the
-    // IMPL's own module (`fd.body.source_file`), so a module-local impl type
-    // resolves where it's visible rather than at the erasure site.
+    // IMPL's own module (`fd.body.source_file`) under the conformer's
+    // substitution, so a module-local impl type resolves where it's visible
+    // rather than at the erasure site, and its binders bind as the conformer's.
     // Canonical TypeIds remain equal when the same type resolves through either
     // source, and remain distinct for separate same-display-name nominals.
+    const conformer = self.memberSubstitution(value_ty);
     for (mast.params, impl_extra) |proto_pnode, impl_param| {
         const proto_pty = resolveProtoTypeSubSelf(self, proto_pnode, value_ty, proto_src);
-        const impl_pty = self.resolveTypeInEnvironment(self.functionEnvironment(fd), impl_param.type_expr);
+        const impl_pty = impl: {
+            const pin = Lowering.SubstitutionPin.enter(self, conformer);
+            defer pin.restore();
+            break :impl self.resolveTypeInEnvironment(self.functionEnvironment(fd), impl_param.type_expr);
+        };
         if (typesClearlyDiffer(self, proto_pty, impl_pty)) {
             const proto_name = self.formatTypeName(proto_pty);
             const impl_name = self.formatTypeName(impl_pty);
@@ -1394,7 +1403,18 @@ fn signatureMismatch(self: *Lowering, mast: ast.ProtocolMethodDecl, m: ProtocolM
 
     // Return type check.
     const proto_ret: TypeId = if (mast.return_type) |rt| resolveProtoTypeSubSelf(self, rt, value_ty, proto_src) else .void;
-    const impl_ret: TypeId = if (fd.return_type) |rt| self.resolveTypeInEnvironment(self.functionEnvironment(fd), rt) else .void;
+    // A synthesized default reads as its declaration does; a conformer's own
+    // method returns the type it writes, or what its body hands back.
+    const impl_ret: TypeId = impl: {
+        const pin = Lowering.SubstitutionPin.enter(self, conformer);
+        defer pin.restore();
+        break :impl if (self.writtenReturn(fd)) |rt|
+            self.resolveTypeInEnvironment(self.functionEnvironment(fd), rt)
+        else if (impl_method.is_synthesized_default)
+            .void
+        else
+            self.returnOfCallee(fd);
+    };
     if (typesClearlyDiffer(self, proto_ret, impl_ret)) {
         const proto_name = self.formatTypeName(proto_ret);
         const impl_name = self.formatTypeName(impl_ret);
@@ -1557,13 +1577,12 @@ pub fn buildProtocolValue(self: *Lowering, concrete_ptr: Ref, proto_name: []cons
     // Neither polarity of the multiplicity read is publishable while an
     // undecided driver could still write another `impl` into this protocol.
     if (implFactWaits(self, proto_ty, pd.name, concrete_ty, true))
-        return self.builder.emit(.{ .placeholder = self.module.types.internString("erasure-await") }, proto_ty);
+        return self.awaiting(proto_ty);
 
     if (refuseNonConformer(self, proto_ty, concrete_type_name, concrete_ty, null)) {
-        // Return a placeholder TYPED AS THE PROTOCOL so a downstream coercion
-        // doesn't re-attempt erasure (and re-report) on a mistyped result. The
-        // build already has `hasErrors()`, so the placeholder never ships.
-        return self.builder.emit(.{ .placeholder = self.module.types.internString("protocol-erasure") }, proto_ty);
+        // A recovery value typed as the protocol, so a downstream coercion
+        // does not attempt the erasure again and report it twice.
+        return self.poison(proto_ty);
     }
 
     const thunks = self.getOrCreateThunks(proto_ty, concrete_type_name, concrete_ty);

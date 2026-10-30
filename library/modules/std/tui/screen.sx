@@ -3,9 +3,11 @@
 // full-screen view is laid out with.
 @import "modules/std/core.sx";
 @import "modules/std/mem.sx";
+@import "modules/std/writer.sx";
 @import "modules/std/list.sx";
 @import "modules/std/c.sx";
 @import "modules/std/encoding.sx";
+@import "modules/std/json.sx";
 @import "modules/std/term.sx";
 @import "modules/std/tui/session.sx";
 
@@ -178,18 +180,35 @@ Canvas :: struct {
 // The window as a canvas. A frame is drawn on the back canvas and shown by
 // writing the cells in which it differs from the frame before, inside
 // synchronized output.
+//
+// A cells peer (Session.openPeer with cells) is sent each frame after
+// Neovim's ext_linegrid instead, as lines that each hold one JSON array:
+//
+//   ["size",rows,cols]          the grid's size; every row follows
+//   ["style",n,{...}]           style n, sent once before its first use
+//   ["row",row,col,[runs]]      row's cells from col, as runs of cells
+//   ["end"]                     the frame's end
+//
+// A run is [text,n]: its cells' characters in style n. A run of wide
+// characters is [text,n,2], each character covering two cells. Style 0 is
+// the terminal's default text and is never sent, and without color every
+// cell is in it. A style's object holds the fields set: "bold", "dim",
+// "underline" and "inverse" as true, and "fg" and "bg" as one of the 16
+// colours by name, a palette index, or "#rrggbb".
 Screen :: struct {
     front: Canvas;
     back: Canvas;
     // The next show writes every row: the terminal's text is unknown.
     whole: bool = true;
+    // A run's text, for a cells peer.
+    run: StringBuilder;
 
     // Takes the whole window: the alternate screen, with the caret hidden.
     open :: (s: *Session) -> Screen {
         s.enterFullScreen();
         rows := s.size.rows.(i64);
         cols := s.size.cols.(i64);
-        Screen{ front = Canvas.init(rows, cols), back = Canvas.init(rows, cols) }
+        Screen{ front = Canvas.init(rows, cols), back = Canvas.init(rows, cols), run = StringBuilder.init() }
     }
 
     // Gives the window back as it was.
@@ -197,6 +216,7 @@ Screen :: struct {
         s.leaveFullScreen();
         self.front.deinit();
         self.back.deinit();
+        mem.free(self.run.alloc, self.run.finish());
     }
 
     // The next show repaints every row.
@@ -220,10 +240,20 @@ Screen :: struct {
     }
 
     show :: (self: *Screen, s: *Session) {
-        s.write(term.SYNC_BEGIN);
-        if self.whole {
-            s.write(term.RESET);
-            s.write(term.CLEAR_SCREEN);
+        if s.cells {
+            if self.whole {
+                s.write("[\"size\",");
+                writeInt(s, self.back.rows);
+                s.write(",");
+                writeInt(s, self.back.cols);
+                s.write("]\n");
+            }
+        } else {
+            s.write(term.SYNC_BEGIN);
+            if self.whole {
+                s.write(term.RESET);
+                s.write(term.CLEAR_SCREEN);
+            }
         }
         cols := self.back.cols;
         row := 0;
@@ -238,12 +268,16 @@ Screen :: struct {
             }
             if first < last {
                 if now[first].half and first > 0 { first -= 1; }
-                term.caretTo(s, row, first);
-                writeCells(s, now[first .. last], s.color);
+                if s.cells {
+                    sendRow(s, *self.run, row, now, first, last);
+                } else {
+                    term.caretTo(s, row, first);
+                    writeCells(s, now[first .. last], s.color);
+                }
             }
             row += 1;
         }
-        s.write(term.SYNC_END);
+        s.write(if s.cells then "[\"end\"]\n" else term.SYNC_END);
         s.flush();
         c.memcpy(self.front.cells.ptr, self.back.cells.ptr, self.back.cells.len * @sizeOf(Cell));
         self.whole = false;
@@ -262,6 +296,125 @@ private writeCells :: (w: Writer, cells: []Cell, color: bool) {
         if seq := encoding.encodeUtf8(cell.cp, buf[0 ..]) { w.write(seq); }
     }
     if current != term.PLAIN { w.write(term.RESET); }
+}
+
+// Sends a cells peer cells[first .. last] of row: first each style they use
+// that it was not sent, then the row as runs of one style and one width.
+private sendRow :: (s: *Session, run: *StringBuilder, row: i64, cells: []Cell, first: i64, last: i64) {
+    for cell in cells[first .. last] {
+        if !cell.half { styleNumber(s, cell.style); }
+    }
+    s.write("[\"row\",");
+    writeInt(s, row);
+    s.write(",");
+    writeInt(s, first);
+    s.write(",[");
+    jw := json.Writer.init(s);
+    sep := "";
+    at := first;
+    while at < last {
+        if cells[at].half {
+            at += 1;
+            continue;
+        }
+        n := styleNumber(s, cells[at].style);
+        wide := isWide(cells, at);
+        run.bytes.len = 0;
+        while at < last {
+            if !cells[at].half {
+                if styleNumber(s, cells[at].style) != n or isWide(cells, at) != wide { break; }
+                buf : [4]u8 = ---;
+                if seq := encoding.encodeUtf8(cells[at].cp, buf[0 ..]) { run.write(seq); }
+            }
+            at += 1;
+        }
+        s.write(sep);
+        s.write("[");
+        jw.str(run.bytes);
+        s.write(",");
+        writeInt(s, n);
+        if wide { s.write(",2"); }
+        s.write("]");
+        sep = ",";
+    }
+    s.write("]]\n");
+}
+
+// Whether the character in cells[at] covers the cell after it too.
+private isWide :: (cells: []Cell, at: i64) -> bool {
+    at + 1 < cells.len and cells[at + 1].half
+}
+
+// The number a cells peer knows style by, sent to it first if it was not.
+private styleNumber :: (s: *Session, style: term.Style) -> i64 {
+    if !s.color or style == term.PLAIN { return 0; }
+    for known, i in s.styles.items, 0.. {
+        if known == style { return i + 1; }
+    }
+    s.styles.append(style, s.alloc);
+    n := s.styles.items.len;
+    s.write("[\"style\",");
+    writeInt(s, n);
+    s.write(",{");
+    sep := "";
+    if style.bold {
+        s.write("\"bold\":true");
+        sep = ",";
+    }
+    if style.dim {
+        s.write(sep);
+        s.write("\"dim\":true");
+        sep = ",";
+    }
+    if style.underline {
+        s.write(sep);
+        s.write("\"underline\":true");
+        sep = ",";
+    }
+    if style.inverse {
+        s.write(sep);
+        s.write("\"inverse\":true");
+        sep = ",";
+    }
+    if fg := style.fg {
+        s.write(sep);
+        s.write("\"fg\":");
+        sendColor(s, fg);
+        sep = ",";
+    }
+    if bg := style.bg {
+        s.write(sep);
+        s.write("\"bg\":");
+        sendColor(s, bg);
+    }
+    s.write("}]\n");
+    n
+}
+
+private COLOR_NAMES :: .[
+    "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+    "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite",
+];
+
+private sendColor :: (w: Writer, color: term.Color) {
+    match color {
+        case .index: |n| writeInt(w, n);
+        case .rgb: |v| {
+            hex : [9]u8 = .[
+                '"', '#',
+                encoding.hexDigit(v.r >> 4), encoding.hexDigit(v.r & 0xf),
+                encoding.hexDigit(v.g >> 4), encoding.hexDigit(v.g & 0xf),
+                encoding.hexDigit(v.b >> 4), encoding.hexDigit(v.b & 0xf),
+                '"',
+            ];
+            w.write(hex[0 ..]);
+        }
+        else: {
+            w.write("\"");
+            w.write(COLOR_NAMES[@tag(color).(i64)]);
+            w.write("\"");
+        }
+    }
 }
 
 // Lines kept as they come, shown in a rect: following the newest line, or

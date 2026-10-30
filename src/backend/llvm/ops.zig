@@ -58,7 +58,7 @@ const Ref = ir_inst.Ref;
 /// block-param, and misc ops. A backend `*LLVMEmitter` facade (field `e`):
 /// each method emits one opcode's LLVM IR via `self.e.*`. The shared infra
 /// these bodies call back into (`mapRef`/`resolveRef`/`advanceRefCounter`/
-/// `getBlock`/`matchBinOpTypes`/`emitCmp`/`emitCmpOrdered`/`emitStrCmp`/
+/// `getBlock`/`emitCmp`/`emitCmpOrdered`/`emitStrCmp`/
 /// `emitStringConstant`/`reflection`/`emitConversion`/`coerceArg`/
 /// `getRefIRType`/`loadJniFn`/`extractSlicePtr`/`emitJniConstructor`/
 /// `emitFailableMainRet`/`emitFieldValueGet`/`resolveAggregate`/
@@ -240,9 +240,8 @@ pub const Ops = struct {
 
     // ── Arithmetic ─────────────────────────────────────────
     pub fn emitAdd(self: Ops, instruction: *const Inst, bin: BinOp) void {
-        var lhs = self.e.resolveRef(bin.lhs);
-        var rhs = self.e.resolveRef(bin.rhs);
-        self.e.matchBinOpTypes(&lhs, &rhs, instruction.ty);
+        const lhs = self.e.resolveRef(bin.lhs);
+        const rhs = self.e.resolveRef(bin.rhs);
         const is_float = emit.isFloatOrVecFloat(instruction.ty, &self.e.ir_mod.types);
         const result = if (is_float)
             c.LLVMBuildFAdd(self.e.builder, lhs, rhs, "fadd")
@@ -252,9 +251,8 @@ pub const Ops = struct {
     }
 
     pub fn emitSub(self: Ops, instruction: *const Inst, bin: BinOp) void {
-        var lhs = self.e.resolveRef(bin.lhs);
-        var rhs = self.e.resolveRef(bin.rhs);
-        self.e.matchBinOpTypes(&lhs, &rhs, instruction.ty);
+        const lhs = self.e.resolveRef(bin.lhs);
+        const rhs = self.e.resolveRef(bin.rhs);
         const is_float = emit.isFloatOrVecFloat(instruction.ty, &self.e.ir_mod.types);
         const result = if (is_float)
             c.LLVMBuildFSub(self.e.builder, lhs, rhs, "fsub")
@@ -264,9 +262,8 @@ pub const Ops = struct {
     }
 
     pub fn emitMul(self: Ops, instruction: *const Inst, bin: BinOp) void {
-        var lhs = self.e.resolveRef(bin.lhs);
-        var rhs = self.e.resolveRef(bin.rhs);
-        self.e.matchBinOpTypes(&lhs, &rhs, instruction.ty);
+        const lhs = self.e.resolveRef(bin.lhs);
+        const rhs = self.e.resolveRef(bin.rhs);
         const is_float = emit.isFloatOrVecFloat(instruction.ty, &self.e.ir_mod.types);
         const result = if (is_float)
             c.LLVMBuildFMul(self.e.builder, lhs, rhs, "fmul")
@@ -276,9 +273,8 @@ pub const Ops = struct {
     }
 
     pub fn emitDiv(self: Ops, instruction: *const Inst, bin: BinOp) void {
-        var lhs = self.e.resolveRef(bin.lhs);
-        var rhs = self.e.resolveRef(bin.rhs);
-        self.e.matchBinOpTypes(&lhs, &rhs, instruction.ty);
+        const lhs = self.e.resolveRef(bin.lhs);
+        const rhs = self.e.resolveRef(bin.rhs);
         const is_float = emit.isFloatOrVecFloat(instruction.ty, &self.e.ir_mod.types);
         const result = if (is_float)
             c.LLVMBuildFDiv(self.e.builder, lhs, rhs, "fdiv")
@@ -290,9 +286,8 @@ pub const Ops = struct {
     }
 
     pub fn emitMod(self: Ops, instruction: *const Inst, bin: BinOp) void {
-        var lhs = self.e.resolveRef(bin.lhs);
-        var rhs = self.e.resolveRef(bin.rhs);
-        self.e.matchBinOpTypes(&lhs, &rhs, instruction.ty);
+        const lhs = self.e.resolveRef(bin.lhs);
+        const rhs = self.e.resolveRef(bin.rhs);
         const is_float = emit.isFloatOrVecFloat(instruction.ty, &self.e.ir_mod.types);
         const result = if (is_float)
             c.LLVMBuildFRem(self.e.builder, lhs, rhs, "fmod")
@@ -314,24 +309,21 @@ pub const Ops = struct {
     }
 
     // ── Bitwise ────────────────────────────────────────────
-    pub fn emitBitAnd(self: Ops, instruction: *const Inst, bin: BinOp) void {
-        var lhs = self.e.resolveRef(bin.lhs);
-        var rhs = self.e.resolveRef(bin.rhs);
-        self.e.matchBinOpTypes(&lhs, &rhs, instruction.ty);
+    pub fn emitBitAnd(self: Ops, bin: BinOp) void {
+        const lhs = self.e.resolveRef(bin.lhs);
+        const rhs = self.e.resolveRef(bin.rhs);
         self.e.mapRef(c.LLVMBuildAnd(self.e.builder, lhs, rhs, "and"));
     }
 
-    pub fn emitBitOr(self: Ops, instruction: *const Inst, bin: BinOp) void {
-        var lhs = self.e.resolveRef(bin.lhs);
-        var rhs = self.e.resolveRef(bin.rhs);
-        self.e.matchBinOpTypes(&lhs, &rhs, instruction.ty);
+    pub fn emitBitOr(self: Ops, bin: BinOp) void {
+        const lhs = self.e.resolveRef(bin.lhs);
+        const rhs = self.e.resolveRef(bin.rhs);
         self.e.mapRef(c.LLVMBuildOr(self.e.builder, lhs, rhs, "or"));
     }
 
-    pub fn emitBitXor(self: Ops, instruction: *const Inst, bin: BinOp) void {
-        var lhs = self.e.resolveRef(bin.lhs);
-        var rhs = self.e.resolveRef(bin.rhs);
-        self.e.matchBinOpTypes(&lhs, &rhs, instruction.ty);
+    pub fn emitBitXor(self: Ops, bin: BinOp) void {
+        const lhs = self.e.resolveRef(bin.lhs);
+        const rhs = self.e.resolveRef(bin.rhs);
         self.e.mapRef(c.LLVMBuildXor(self.e.builder, lhs, rhs, "xor"));
     }
 
@@ -340,17 +332,15 @@ pub const Ops = struct {
         self.e.mapRef(c.LLVMBuildNot(self.e.builder, operand, "not"));
     }
 
-    pub fn emitShl(self: Ops, instruction: *const Inst, bin: BinOp) void {
-        var lhs = self.e.resolveRef(bin.lhs);
-        var rhs = self.e.resolveRef(bin.rhs);
-        self.e.matchBinOpTypes(&lhs, &rhs, instruction.ty);
+    pub fn emitShl(self: Ops, bin: BinOp) void {
+        const lhs = self.e.resolveRef(bin.lhs);
+        const rhs = self.e.resolveRef(bin.rhs);
         self.e.mapRef(c.LLVMBuildShl(self.e.builder, lhs, rhs, "shl"));
     }
 
     pub fn emitShr(self: Ops, instruction: *const Inst, bin: BinOp) void {
-        var lhs = self.e.resolveRef(bin.lhs);
-        var rhs = self.e.resolveRef(bin.rhs);
-        self.e.matchBinOpTypes(&lhs, &rhs, instruction.ty);
+        const lhs = self.e.resolveRef(bin.lhs);
+        const rhs = self.e.resolveRef(bin.rhs);
         const layout = self.e.ir_mod.types.integerLaneLayout(instruction.ty);
         const result = if (layout != null and layout.?.signed)
             c.LLVMBuildAShr(self.e.builder, lhs, rhs, "ashr")
@@ -467,17 +457,10 @@ pub const Ops = struct {
 
     pub fn emitStore(self: Ops, st: Store) void {
         const ptr = self.e.resolveRef(st.ptr);
-        var val = self.e.resolveRef(st.val);
+        const val = self.e.resolveRef(st.val);
         const ptr_kind = c.LLVMGetTypeKind(c.LLVMTypeOf(ptr));
         const val_kind = c.LLVMGetTypeKind(c.LLVMTypeOf(val));
         if (ptr_kind == c.LLVMPointerTypeKind and val_kind != c.LLVMVoidTypeKind) {
-            // Coerce value to match the IR-declared pointer target type.
-            // E.g. storing i64 to *i8 (from index_gep on string) needs truncation.
-            //
-            // Only unwrap .pointer (from index_gep/alloca: *element → element).
-            // Never unwrap .many_pointer — it only appears as struct_gep field
-            // value types (e.g., [*]BigNode), where unwrapping to the element
-            // type gives a wrong store size (stores BigNode-sized instead of ptr).
             const pointee: ?TypeId = if (self.e.getRefIRType(st.ptr)) |ptr_ir_ty| switch (self.e.ir_mod.types.get(ptr_ir_ty)) {
                 .pointer => |p| p.pointee,
                 else => null,
@@ -490,7 +473,6 @@ pub const Ops = struct {
                 }
             }
             if (pointee) |ty| {
-                val = self.e.coerceArg(val, self.e.toLLVMType(ty));
                 _ = self.buildStore(ty, val, ptr);
             } else {
                 _ = c.LLVMBuildStore(self.e.builder, val, ptr);
@@ -3240,10 +3222,5 @@ pub const Ops = struct {
             .param_index = bp.param_index,
         }) catch unreachable;
         self.e.mapRef(phi);
-    }
-
-    // ── Misc ───────────────────────────────────────────────
-    pub fn emitPlaceholder(self: Ops, instruction: *const Inst) void {
-        self.e.mapRef(self.e.undefOf(instruction.ty));
     }
 };

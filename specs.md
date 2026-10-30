@@ -2424,7 +2424,20 @@ s := @sqrt(9.0);     // 3.0
 
 ### Function Types
 Expressed as `(param_types) -> return_type`.
-A function with no return type annotation returns void.
+A function with no return type annotation returns what its body's `return`
+values hand back — nothing (`void`), one value, or the positional product of
+several — typed under its own parameters, never under its caller's names. An
+arrow body's value is its return. The values meet at one type as an `if`'s
+results do ([§If Expression](#if-expression)); a value no type can be given to
+(a lone `null`) is refused: annotate the return type. A callable handed back
+keeps its own type: a lambda literal that writes its env is that env's unique
+type ([§Unique Lambda Types](#unique-lambda-types)), another literal its
+`Closure`, a function named as a value its signature. A return binder no call
+binds is answered the same way: a `-> $R` with no function-type head is the
+type of the value the body hands back — with no `return` value, its tail — and
+`void` when it hands back none; a binder nested in the return type, `-> ?$R`,
+is what matching the return type against that value binds it to; a
+`-> $F/(…) -> R` takes each value typed under the bound's signature.
 ```sx
 // type is (i32) -> i32
 compute :: (x: i32) -> i32 { x * x; }
@@ -2504,6 +2517,16 @@ sum :: (a: $T, b: T) -> T {
 - A function-type bound written as the function's **return** type introduces the binder there:
   `makeAdder :: (n: i64) -> $F/(i64) -> i64`. The body fixes F — F is the returned value's
   type, which must satisfy the head. The call supplies no type argument for F.
+- Any other binder written only in the **return** type is fixed by the body too, in a plain
+  function or a method as in a generic one. A bare `idr :: (v: $T) -> $R` is the type of the
+  value the body hands back, and `void` when it hands back none
+  ([Function Types](#function-types)). A binder nested in the return type is what matching
+  the return type against that value binds it to: `maybe :: () -> ?$R { 0 }` returns
+  `?i64`, its `i64` wrapping, and `-> (i64, $R)` over `return 1, "s"` binds R to `string`.
+  A return takes no address of its value, so `-> *$R` matches only a pointer.
+  Each binder must satisfy its bounds. A nested binder no value binds — the body hands
+  back none, or one the return type cannot match — is refused at the return type, and so
+  is any return binder on an `extern`, which has no body.
 - Each unique set of concrete types produces a **separate specialized function** (monomorphization)
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
 
@@ -3456,7 +3479,8 @@ name :: (params) -> return_type {
 ```
 
 - Parameters: `name: type` separated by commas
-- Return type: `-> type` (omit for void). A multi-value return is `-> (T1, T2)`.
+- Return type: `-> type`; omitted, the function returns what its `return`
+  values hand back ([Function Types](#function-types)). A multi-value return is `-> (T1, T2)`.
 - Body: a block whose **value** is its last statement when that statement is an
   expression (see [Block values](#block-values)). That value is the implicit
   return; an explicit `return` works too.
@@ -4666,9 +4690,11 @@ if i == 2 continue;
 y := x + if false { 7 } else { 12 };
 ```
 
-The results of an `if`, and the arms of a value `match`, meet at one type. An
-untyped result takes its typed peer's type, as an untyped operand does in
+The results of an `if`, the arms of a value `match`, and the values a body
+without a return annotation returns, meet at one type. An untyped result takes
+its typed peer's type, as an untyped operand does in
 [§Arithmetic](#arithmetic); with no typed result the untyped default applies.
+A `null` result beside a `T` result makes the value `?T`.
 With `v : u8`, `if c then v else 0` is `u8`, and `if c then 1 else 2` is `i64`.
 
 `then` is an optional delimiter between the condition and the result. It is
@@ -5067,8 +5093,9 @@ reads the type `Pol.a`): write such a body as a block (`-> Pol { .a }`).
 
 A lambda's value is the env struct it named, and nothing
 else. That type is **unique** to the literal, is written only through a binder —
-`$F/(…) -> R` in a parameter or a return — and carries no pointer: an empty env
-is a zero-sized value, and a two-field env is those two fields.
+`$F/(…) -> R` in a parameter or a return — or returned by a function with no
+return annotation, and carries no pointer: an empty env is a zero-sized value,
+and a two-field env is those two fields.
 
 `Closure(…) -> R` is the **erased** form of a callable — a fat pointer
 `{ fnPtr, env }` (16 bytes), against a bare function pointer's 8. A unique
@@ -6240,7 +6267,7 @@ modules/platform/     bundle.sx, uikit.sx, android.sx, sdl3.sx, ... —
                       windowing/bundling backends
 modules/gpu/, modules/ui/   GPU layer + retained UI toolkit
 vendors/              vendored C libraries; the bindings sqlite, mbedtls,
-                      stb_image, stb_truetype, kb_text_shape and file_utils
+                      opus, stb_image, stb_truetype, kb_text_shape and file_utils
                       (vendors/V/V.sx) are each self-scoped and imported
                       explicitly: @import "vendors/sqlite/sqlite.sx";
                       gives sqlite.Sqlite

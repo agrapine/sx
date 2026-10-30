@@ -189,31 +189,45 @@ pub fn checkBindings(
     for (type_params) |tp| names.append(self.alloc, tp.name) catch return;
 
     for (type_params) |tp| {
-        if (tp.protocol_constraints.len == 0) continue;
         const bound_ty = bindings.get(tp.name) orelse continue;
-        if (bound_ty == .unresolved) continue;
-        for (tp.protocol_constraints) |bound| {
-            switch (resolveHead(self, bound, source, names.items)) {
-                .formed => |name| checkFormed(self, bound, name, tp.name, bound_ty),
-                // The named parameter may be bound by this very
-                // monomorphization; when it is, the deferral has arrived and the
-                // question is asked here against that binding.
-                .type_param => |sibling| checkAgainstSibling(self, bound, sibling, tp.name, bound_ty, bindings),
-                .unknown => |name| reportUnknownHead(self, bound, name, tp.name),
-                .ambiguous_set => |name| {
-                    const d0 = self.diagnostics orelse return;
-                    const id = d0.addFmtId(.err, bound.span, "'{s}' is declared as an open set by more than one module here", .{name});
-                    d0.addHelpFmt(id, bound.span, null, "name the one this bound asks about through the module that declares it ('${s}/pkg.{s}')", .{ tp.name, name });
-                },
-                .not_visible_set => |name| {
-                    const d0 = self.diagnostics orelse return;
-                    const id = d0.addFmtId(.err, bound.span, "'{s}' is an open set, but not one this module can see", .{name});
-                    d0.addHelpFmt(id, bound.span, null, "import the module that declares it, or name it through one ('${s}/pkg.{s}')", .{ tp.name, name });
-                },
-                .fn_type => |fty| checkCallable(self, fty, tp.name, bound_ty),
-                .open_set => |set| checkMember(self, bound, set, tp.name, bound_ty),
-                .protocol => |p| checkOne(self, bound, p, tp.name, bound_ty),
-            }
+        checkBinder(self, tp.name, tp.protocol_constraints, bound_ty, names.items, bindings, source);
+    }
+}
+
+/// Check the bounds written on the binder `param` against `bound_ty`, its
+/// binding. A bound may name any of the binders `in_scope`, which `bindings`
+/// binds.
+pub fn checkBinder(
+    self: *Lowering,
+    param: []const u8,
+    bounds: []const *Node,
+    bound_ty: TypeId,
+    in_scope: []const []const u8,
+    bindings: *const std.StringHashMap(TypeId),
+    source: ?[]const u8,
+) void {
+    if (bound_ty == .unresolved) return;
+    for (bounds) |bound| {
+        switch (resolveHead(self, bound, source, in_scope)) {
+            .formed => |name| checkFormed(self, bound, name, param, bound_ty),
+            // The named parameter may be bound by this very
+            // monomorphization; when it is, the deferral has arrived and the
+            // question is asked here against that binding.
+            .type_param => |sibling| checkAgainstSibling(self, bound, sibling, param, bound_ty, bindings),
+            .unknown => |name| reportUnknownHead(self, bound, name, param),
+            .ambiguous_set => |name| {
+                const d0 = self.diagnostics orelse return;
+                const id = d0.addFmtId(.err, bound.span, "'{s}' is declared as an open set by more than one module here", .{name});
+                d0.addHelpFmt(id, bound.span, null, "name the one this bound asks about through the module that declares it ('${s}/pkg.{s}')", .{ param, name });
+            },
+            .not_visible_set => |name| {
+                const d0 = self.diagnostics orelse return;
+                const id = d0.addFmtId(.err, bound.span, "'{s}' is an open set, but not one this module can see", .{name});
+                d0.addHelpFmt(id, bound.span, null, "import the module that declares it, or name it through one ('${s}/pkg.{s}')", .{ param, name });
+            },
+            .fn_type => |fty| checkCallable(self, fty, param, bound_ty),
+            .open_set => |set| checkMember(self, bound, set, param, bound_ty),
+            .protocol => |p| checkOne(self, bound, p, param, bound_ty),
         }
     }
 }

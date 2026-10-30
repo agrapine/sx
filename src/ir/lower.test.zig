@@ -117,6 +117,109 @@ test "literal pack spread keeps diagnostics when argument metadata is shorter th
     try std.testing.expect(diagnostics.hasErrors());
 }
 
+test "an unknown name lowers to a poison typed .unresolved" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, "", "test.sx");
+    var lowering = Lowering.init(&module);
+    lowering.diagnostics = &diagnostics;
+    _ = lowering.builder.beginFunction(module.types.internString("probe"), &.{}, .void);
+    lowering.builder.switchToBlock(lowering.builder.appendBlock(module.types.internString("entry"), &.{}));
+
+    var nope = Node{ .span = .{ .start = 0, .end = 4 }, .data = .{ .identifier = .{ .name = "nope" } } };
+    const value = lowering.lowerExpr(&nope);
+    try std.testing.expect(diagnostics.hasErrors());
+    try std.testing.expectEqual(ir_mod.Op.poison, lowering.builder.getRefOp(value).?);
+    try std.testing.expectEqual(TypeId.unresolved, lowering.builder.getRefType(value));
+}
+
+test "a poison counts the error a pass with no diagnostics list suppressed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var lowering = Lowering.init(&module);
+    _ = lowering.builder.beginFunction(module.types.internString("muted"), &.{}, .void);
+    lowering.builder.switchToBlock(lowering.builder.appendBlock(module.types.internString("entry"), &.{}));
+    _ = lowering.poison(.i64);
+    try std.testing.expectEqual(@as(usize, 1), lowering.muted_errors);
+
+    var diagnostics = errors.DiagnosticList.init(alloc, "", "test.sx");
+    lowering.diagnostics = &diagnostics;
+    diagnostics.add(.err, "reported", .{ .start = 0, .end = 0 });
+    _ = lowering.poison(.i64);
+    try std.testing.expectEqual(@as(usize, 1), lowering.muted_errors);
+}
+
+test "a typeless instruction a pass with no diagnostics list appends is a poison that counts the suppressed error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var lowering = Lowering.init(&module);
+    lowering.installRecovery();
+    _ = lowering.builder.beginFunction(module.types.internString("muted"), &.{}, .void);
+    lowering.builder.switchToBlock(lowering.builder.appendBlock(module.types.internString("entry"), &.{}));
+    const value = lowering.builder.constUndef(.unresolved);
+    try std.testing.expectEqual(ir_mod.Op.poison, lowering.builder.getRefOp(value).?);
+    try std.testing.expectEqual(@as(usize, 1), lowering.muted_errors);
+    try std.testing.expectEqual(@as(usize, 0), lowering.poisons_before_error.count());
+}
+
+test "a poison emitted while no error stands counts against its body, and one after an error does not" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, "", "test.sx");
+    var lowering = Lowering.init(&module);
+    lowering.diagnostics = &diagnostics;
+    lowering.installRecovery();
+    const fid = lowering.builder.beginFunction(module.types.internString("early"), &.{}, .void);
+    lowering.builder.switchToBlock(lowering.builder.appendBlock(module.types.internString("entry"), &.{}));
+    _ = lowering.builder.constUndef(.unresolved);
+    try std.testing.expectEqual(@as(u32, 1), lowering.poisons_before_error.get(fid).?.count);
+
+    diagnostics.add(.err, "reported", .{ .start = 0, .end = 0 });
+    _ = lowering.poison(.i64);
+    _ = lowering.builder.constUndef(.unresolved);
+    try std.testing.expectEqual(@as(u32, 1), lowering.poisons_before_error.get(fid).?.count);
+    try std.testing.expectEqual(@as(usize, 0), lowering.muted_errors);
+}
+
+test "a poison's count leaves with its body when the body returns to its stub" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, "", "test.sx");
+    var lowering = Lowering.init(&module);
+    lowering.diagnostics = &diagnostics;
+    lowering.installRecovery();
+    const name = module.types.internString("waits");
+    const fid = lowering.builder.declareExtern(name, &.{}, .void);
+    const stub = module.getFunction(fid).*;
+    module.promoteStub(fid);
+    _ = lowering.builder.enterFunction(fid);
+    lowering.builder.switchToBlock(lowering.builder.appendBlock(module.types.internString("entry"), &.{}));
+    _ = lowering.poison(.i64);
+    try std.testing.expect(lowering.poisons_before_error.contains(fid));
+    lowering.builder.finalize();
+
+    lowering.expansion.folding = true;
+    lowering.expansion.awaited = "a name to be declared";
+    lowering.declaredBodyEnded(fid, stub, "waits");
+    try std.testing.expect(!lowering.poisons_before_error.contains(fid));
+    try std.testing.expect(module.getFunction(fid).is_extern);
+}
+
 test "lower: writable slice ptr keeps pointer type on wasm32" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2416,7 +2519,7 @@ test "a guard-narrowed method receiver addresses the optional payload with its d
     const bump_id = lowering.resolveFuncByName("Box.bump").?;
     const bump = module.getFunction(bump_id);
     const receiver_index: usize = if (bump.has_implicit_ctx) 1 else 0;
-    lowering.builder.func = main_id;
+    lowering.builder.restoreCursor(.{ .func = main_id });
     var found = false;
     for (module.getFunction(main_id).blocks.items) |block| {
         for (block.insts.items) |inst| {
@@ -2434,6 +2537,66 @@ test "a guard-narrowed method receiver addresses the optional payload with its d
         }
     }
     try std.testing.expect(found);
+}
+
+test "a function lowered again keeps its body, and each of its refs answers its own type and op" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const source = try alloc.dupeZ(u8,
+        \\pick :: (x: i64) -> i64 {
+        \\    if x > 2 { return x * 3; }
+        \\    y : f64 = 1.5;
+        \\    if y > 1.0 { return x + 1; }
+        \\    x
+        \\}
+        \\main :: () -> i64 { pick(4) }
+        \\
+    );
+    var p = try parser.Parser.init(alloc, source);
+    const root = try p.parse();
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, source, "test.sx");
+    var lowering = Lowering.init(&module);
+    lowering.diagnostics = &diagnostics;
+    lowering.lowerRoot(root);
+    try std.testing.expect(!diagnostics.hasErrors());
+
+    const pick_id = lowering.resolveFuncByName("pick").?;
+    const pick_fd = for (root.data.root.decls) |node| {
+        if (node.data == .fn_decl and std.mem.eql(u8, node.data.fn_decl.name, "pick")) break &node.data.fn_decl;
+    } else return error.TestUnexpectedResult;
+    const blocks = module.getFunction(pick_id).blocks.items.len;
+    try std.testing.expect(blocks > 1);
+
+    lowering.lowerFunctionBodyInto(pick_fd, pick_id, "pick");
+    const pick = module.getFunction(pick_id);
+    try std.testing.expectEqual(blocks, pick.blocks.items.len);
+
+    // Each block was entered once, so its `first_ref` still names its first
+    // instruction and the blocks' ranges cover every instruction ref once.
+    var refs = pick.params.len;
+    for (pick.blocks.items) |block| refs += block.insts.items.len;
+    var seen = try alloc.alloc(bool, refs);
+    @memset(seen, false);
+    for (pick.blocks.items) |block| {
+        for (0..block.insts.items.len) |i| {
+            const ref = block.first_ref + i;
+            try std.testing.expect(ref >= pick.params.len and !seen[ref]);
+            seen[ref] = true;
+        }
+    }
+    for (seen[pick.params.len..]) |s| try std.testing.expect(s);
+
+    lowering.builder.restoreCursor(.{ .func = pick_id });
+    for (pick.blocks.items) |block| {
+        for (block.insts.items, 0..) |instruction, i| {
+            const ref = Ref.fromIndex(block.first_ref + @as(u32, @intCast(i)));
+            try std.testing.expectEqual(instruction.ty, lowering.builder.getRefType(ref));
+            try std.testing.expect(std.meta.eql(instruction.op, lowering.builder.getRefOp(ref).?));
+        }
+    }
 }
 
 test "a dot-call to a by-address generic ufcs function never reads its receiver as a value" {

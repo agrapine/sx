@@ -28,6 +28,9 @@ pub const Module = struct {
     /// declaration owns — a monomorph instance, a thunk, a C symbol — is
     /// reached through here.
     first_func_by_name: std.AutoHashMap(StringId, FuncId),
+    /// Name → its extern stubs, in `FuncId` order. Only `Module` sets or
+    /// clears a function's `is_extern`, and it keeps this index as it does.
+    extern_stubs: std.AutoHashMap(StringId, std.ArrayList(FuncId)),
     globals: std.ArrayList(Global),
     /// Maps (protocol_ty, concrete_ty) → list of method FuncIds.
     impl_table: ImplTable,
@@ -127,6 +130,7 @@ pub const Module = struct {
             .types = TypeTable.init(alloc),
             .functions = std.ArrayList(Function).empty,
             .first_func_by_name = std.AutoHashMap(StringId, FuncId).init(alloc),
+            .extern_stubs = std.AutoHashMap(StringId, std.ArrayList(FuncId)).init(alloc),
             .globals = std.ArrayList(Global).empty,
             .impl_table = ImplTable.init(alloc),
             .objc_selector_cache = std.ArrayList(ObjcSelectorEntry).empty,
@@ -146,6 +150,9 @@ pub const Module = struct {
         }
         self.functions.deinit(self.alloc);
         self.first_func_by_name.deinit();
+        var stubs = self.extern_stubs.valueIterator();
+        while (stubs.next()) |list| list.deinit(self.alloc);
+        self.extern_stubs.deinit();
         self.globals.deinit(self.alloc);
         self.impl_table.deinit();
         self.objc_selector_cache.deinit(self.alloc);
@@ -258,7 +265,41 @@ pub const Module = struct {
         self.functions.append(self.alloc, func) catch unreachable;
         const gop = self.first_func_by_name.getOrPut(name) catch @panic("out of memory");
         if (!gop.found_existing) gop.value_ptr.* = id;
+        if (func.is_extern) self.indexStub(id);
         return id;
+    }
+
+    /// The lowest-index extern stub named `name`.
+    pub fn firstStub(self: *const Module, name: StringId) ?FuncId {
+        const stubs = self.extern_stubs.get(name) orelse return null;
+        return if (stubs.items.len > 0) stubs.items[0] else null;
+    }
+
+    /// Makes extern stub `fid` a function that takes a body.
+    pub fn promoteStub(self: *Module, fid: FuncId) void {
+        const func = self.getFunctionMut(fid);
+        std.debug.assert(func.is_extern);
+        const stubs = self.extern_stubs.getPtr(func.name).?;
+        const at = stubPlace(stubs.items, fid);
+        std.debug.assert(at < stubs.items.len and stubs.items[at] == fid);
+        _ = stubs.orderedRemove(at);
+        func.is_extern = false;
+    }
+
+    fn indexStub(self: *Module, fid: FuncId) void {
+        const gop = self.extern_stubs.getOrPut(self.getFunction(fid).name) catch unreachable;
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        const at = stubPlace(gop.value_ptr.items, fid);
+        std.debug.assert(at == gop.value_ptr.items.len or gop.value_ptr.items[at] != fid);
+        gop.value_ptr.insert(self.alloc, at, fid) catch unreachable;
+    }
+
+    fn stubPlace(stubs: []const FuncId, fid: FuncId) usize {
+        return std.sort.lowerBound(FuncId, stubs, fid, struct {
+            fn order(target: FuncId, item: FuncId) std.math.Order {
+                return std.math.order(target.index(), item.index());
+            }
+        }.order);
     }
 
     /// The function registered under `name`, or null when nothing carries it.
@@ -272,6 +313,27 @@ pub const Module = struct {
 
     pub fn getFunctionMut(self: *Module, id: FuncId) *Function {
         return &self.functions.items[id.index()];
+    }
+
+    /// Frees `fid`'s body and leaves it an extern stub with its signature.
+    pub fn discardToStub(self: *Module, fid: FuncId) void {
+        const func = self.getFunctionMut(fid);
+        func.deinit(self.alloc);
+        func.blocks = .empty;
+        func.refs = .empty;
+        func.is_extern = true;
+        func.linkage = .external;
+        self.indexStub(fid);
+    }
+
+    /// Frees `fid`'s body and puts back `stub`, a copy of the function taken
+    /// while it was an extern stub. The copy owns no blocks and no table.
+    pub fn restoreStub(self: *Module, fid: FuncId, stub: Function) void {
+        std.debug.assert(stub.is_extern and stub.blocks.capacity == 0 and stub.refs.capacity == 0);
+        const func = self.getFunctionMut(fid);
+        func.deinit(self.alloc);
+        func.* = stub;
+        self.indexStub(fid);
     }
 
     pub fn addGlobal(self: *Module, global: Global) GlobalId {
@@ -337,16 +399,35 @@ pub const ConstFloatInfo = struct {
 
 pub const Builder = struct {
     module: *Module,
-    func: ?FuncId = null,
-    current_block: ?BlockId = null,
-    /// Running instruction counter within the current function (for Ref assignment).
-    inst_counter: u32 = 0,
+    cursor: Cursor = .{},
     /// Source span stamped onto every instruction emitted via `emit`/`emitVoid`
     /// Lowering sets it (save/restore) at each AST node so the IR
     /// carries per-instruction locations for DWARF `.debug_line` + comptime
     /// frame resolution. Defaults empty for instructions emitted outside a
     /// node context (synthetic prologue/epilogue, etc.).
     current_span: Span = .{},
+    /// Answers what an instruction typed `.unresolved` is appended as; null
+    /// when no lowering drives this builder.
+    recovery: ?Recovery = null,
+
+    pub const RecoveryOp = enum { poison, awaiting };
+
+    /// The lowering's answer for an instruction typed `.unresolved` that is
+    /// not already a recovery value: the op it becomes.
+    pub const Recovery = struct {
+        ctx: *anyopaque,
+        op: *const fn (ctx: *anyopaque) RecoveryOp,
+    };
+
+    /// Where emission goes: a function, its current block, and the ref its
+    /// next instruction takes.
+    pub const Cursor = struct {
+        func: ?FuncId = null,
+        block: ?BlockId = null,
+        counter: u32 = 0,
+        /// The function holds a `poison` or an `awaiting`.
+        recovery: bool = false,
+    };
 
     pub fn init(module: *Module) Builder {
         return .{ .module = module };
@@ -355,27 +436,34 @@ pub const Builder = struct {
     // ── Function setup ──────────────────────────────────────────────
 
     pub fn beginFunction(self: *Builder, name: StringId, params: []const Function.Param, ret_ty: TypeId) FuncId {
-        // Check if there's an existing extern stub with this name — upgrade it in-place
-        for (self.module.functions.items, 0..) |*existing, i| {
-            if (existing.name == name and existing.is_extern) {
-                existing.is_extern = false;
-                existing.linkage = .internal;
-                existing.params = self.module.slice_arena.allocator().dupe(Function.Param, params) catch params;
-                existing.ret = ret_ty;
-                const id = FuncId.fromIndex(@intCast(i));
-                self.func = id;
-                self.inst_counter = @intCast(params.len);
-                self.current_block = null;
-                return id;
-            }
+        // An extern stub with this name is upgraded in place.
+        if (self.module.firstStub(name)) |id| {
+            self.module.promoteStub(id);
+            const existing = self.module.getFunctionMut(id);
+            existing.linkage = .internal;
+            existing.params = self.module.slice_arena.allocator().dupe(Function.Param, params) catch params;
+            existing.ret = ret_ty;
+            _ = self.enterFunction(id);
+            return id;
         }
-        const func = Function.init(name, params, ret_ty);
-        const id = self.module.addFunction(func);
-        self.func = id;
-        // Reserve refs 0..N-1 for function parameters; instructions start at ref N.
-        self.inst_counter = @intCast(params.len);
-        self.current_block = null;
+        const id = self.module.addFunction(Function.init(name, params, ret_ty));
+        _ = self.enterFunction(id);
         return id;
+    }
+
+    /// Starts `func`'s body: the cursor names `func`, with refs 0..N-1
+    /// reserved for its parameters and no block. Returns the cursor it
+    /// replaced.
+    pub fn enterFunction(self: *Builder, func: FuncId) Cursor {
+        const f = self.module.getFunction(func);
+        std.debug.assert(f.blocks.items.len == 0 and f.refs.items.len == 0);
+        const outer = self.cursor;
+        self.cursor = .{ .func = func, .counter = @intCast(f.params.len) };
+        return outer;
+    }
+
+    pub fn restoreCursor(self: *Builder, cursor: Cursor) void {
+        self.cursor = cursor;
     }
 
     /// Declare an extern function (no body, external linkage).
@@ -388,9 +476,7 @@ pub const Builder = struct {
     }
 
     pub fn finalize(self: *Builder) void {
-        self.func = null;
-        self.current_block = null;
-        self.inst_counter = 0;
+        self.cursor = .{};
     }
 
     // ── Blocks ──────────────────────────────────────────────────────
@@ -408,31 +494,40 @@ pub const Builder = struct {
     }
 
     pub fn switchToBlock(self: *Builder, block: BlockId) void {
-        self.current_block = block;
+        self.cursor.block = block;
         // Record the starting ref index for this block
         const func = self.currentFunc();
         const blk = &func.blocks.items[block.index()];
-        blk.first_ref = self.inst_counter;
+        blk.first_ref = self.cursor.counter;
+    }
+
+    /// The instruction that defined `ref` in the current function, or null
+    /// when there is no current function or `ref` names a parameter or no
+    /// instruction.
+    fn refInst(self: *Builder, ref: Ref) ?*const Inst {
+        return self.instIn(self.cursor.func orelse return null, ref);
+    }
+
+    fn instIn(self: *Builder, func_id: FuncId, ref: Ref) ?*const Inst {
+        const func = self.module.getFunction(func_id);
+        const ref_idx = @intFromEnum(ref);
+        if (ref_idx < func.params.len) return null;
+        const i = ref_idx - func.params.len;
+        if (i >= func.refs.items.len) return null;
+        const site = func.refs.items[i];
+        return &func.blocks.items[site.block.index()].insts.items[site.index];
     }
 
     /// Get the type of a previously emitted instruction Ref. A ref that can't
     /// be located (no active function, or an out-of-range ref) has no knowable
     /// type — return the `.unresolved` sentinel rather than a fabricated `.i64`.
     pub fn getRefType(self: *Builder, ref: Ref) TypeId {
-        if (self.func == null) return .unresolved;
-        const func = self.currentFunc();
+        const func_id = self.cursor.func orelse return .unresolved;
+        const params = self.module.getFunction(func_id).params;
         const ref_idx = @intFromEnum(ref);
-        // Check function parameters first (refs 0..N-1)
-        if (ref_idx < func.params.len) {
-            return func.params[ref_idx].ty;
-        }
-        for (func.blocks.items) |*block| {
-            const first = block.first_ref;
-            if (ref_idx >= first and ref_idx < first + @as(u32, @intCast(block.insts.items.len))) {
-                return block.insts.items[ref_idx - first].ty;
-            }
-        }
-        return .unresolved;
+        if (ref_idx < params.len) return params[ref_idx].ty;
+        const i = self.refInst(ref) orelse return .unresolved;
+        return i.ty;
     }
 
     /// The Op of the instruction that defined `ref`, or null when the ref is
@@ -441,17 +536,28 @@ pub const Builder = struct {
     /// inspect the defining shape (e.g. "was this value loaded from storage,
     /// and from which address?"), they don't mutate it.
     pub fn getRefOp(self: *Builder, ref: Ref) ?Op {
-        if (self.func == null) return null;
-        const func = self.currentFunc();
-        const ref_idx = @intFromEnum(ref);
-        if (ref_idx < func.params.len) return null;
-        for (func.blocks.items) |*block| {
-            const first = block.first_ref;
-            if (ref_idx >= first and ref_idx < first + @as(u32, @intCast(block.insts.items.len))) {
-                return block.insts.items[ref_idx - first].op;
-            }
-        }
-        return null;
+        const i = self.refInst(ref) orelse return null;
+        return i.op;
+    }
+
+    /// `getRefOp` of a ref of the function `func_id`.
+    pub fn refOpIn(self: *Builder, func_id: FuncId, ref: Ref) ?Op {
+        const i = self.instIn(func_id, ref) orelse return null;
+        return i.op;
+    }
+
+    /// The type of an instruction result of the function `func_id`.
+    pub fn refTypeIn(self: *Builder, func_id: FuncId, ref: Ref) ?TypeId {
+        const i = self.instIn(func_id, ref) orelse return null;
+        return i.ty;
+    }
+
+    /// Whether the function `func_id` holds a `poison` or an `awaiting`.
+    pub fn holdsRecovery(self: *Builder, func_id: FuncId) bool {
+        for (self.module.getFunction(func_id).blocks.items) |block| for (block.insts.items) |i| {
+            if (isRecovery(i.op)) return true;
+        };
+        return false;
     }
 
     /// If `ref` points at a compile-time `const_float` instruction, return its
@@ -459,21 +565,11 @@ pub const Builder = struct {
     /// float→int coercion rule reads this to fold an integral literal to its
     /// int (and to locate a non-integral one for its diagnostic).
     pub fn constFloatInfo(self: *Builder, ref: Ref) ?ConstFloatInfo {
-        if (self.func == null) return null;
-        const func = self.currentFunc();
-        const ref_idx = @intFromEnum(ref);
-        if (ref_idx < func.params.len) return null;
-        for (func.blocks.items) |*block| {
-            const first = block.first_ref;
-            if (ref_idx >= first and ref_idx < first + @as(u32, @intCast(block.insts.items.len))) {
-                const i = block.insts.items[ref_idx - first];
-                return switch (i.op) {
-                    .const_float => |v| .{ .value = v, .span = i.span },
-                    else => null,
-                };
-            }
-        }
-        return null;
+        const i = self.refInst(ref) orelse return null;
+        return switch (i.op) {
+            .const_float => |v| .{ .value = v, .span = i.span },
+            else => null,
+        };
     }
 
     // ── Emit helpers ────────────────────────────────────────────────
@@ -483,18 +579,93 @@ pub const Builder = struct {
     }
 
     fn emitSpan(self: *Builder, op: Op, ty: TypeId, span: Span) Ref {
-        const block = self.currentBlock();
-        const ref = Ref.fromIndex(self.inst_counter);
-        self.inst_counter += 1;
-        block.insts.append(self.module.alloc, .{ .op = op, .ty = ty, .span = span }) catch unreachable;
+        const ref = Ref.fromIndex(self.cursor.counter);
+        self.append(.{ .op = op, .ty = ty, .span = span });
         return ref;
     }
 
     /// Emit an instruction with no meaningful result (terminators, stores).
     pub fn emitVoid(self: *Builder, op: Op, ty: TypeId) void {
-        const block = self.currentBlock();
-        self.inst_counter += 1;
-        block.insts.append(self.module.alloc, .{ .op = op, .ty = ty, .span = self.current_span }) catch unreachable;
+        self.append(.{ .op = op, .ty = ty, .span = self.current_span });
+    }
+
+    /// An operation over a recovery value is a recovery value of its own
+    /// type: `awaiting` when an operand awaits, else `poison`. An instruction
+    /// typed `.unresolved` that is neither becomes one, or a `ret` of it
+    /// `unreachable`, as the lowering's `recovery` answers.
+    fn append(self: *Builder, given: Inst) void {
+        var instruction = given;
+        if (self.cursor.recovery and !isTerminator(given.op)) {
+            if (self.recoveryOperand(given.op)) |op| instruction = .{ .op = recoveryInst(op), .ty = given.ty, .span = given.span };
+        }
+        if (instruction.ty == .unresolved and !isRecovery(instruction.op)) {
+            const recovery = self.recovery.?;
+            const op = recovery.op(recovery.ctx);
+            instruction = switch (given.op) {
+                .ret => .{ .op = .@"unreachable", .ty = .void, .span = given.span },
+                else => .{ .op = recoveryInst(op), .ty = .unresolved, .span = given.span },
+            };
+        }
+        if (isRecovery(instruction.op)) self.cursor.recovery = true;
+        const func = self.currentFunc();
+        const block_id = self.cursor.block.?;
+        const block = &func.blocks.items[block_id.index()];
+        std.debug.assert(func.params.len + func.refs.items.len == self.cursor.counter);
+        func.refs.append(self.module.alloc, .{ .block = block_id, .index = @intCast(block.insts.items.len) }) catch unreachable;
+        block.insts.append(self.module.alloc, instruction) catch unreachable;
+        self.cursor.counter += 1;
+    }
+
+    fn isRecovery(op: Op) bool {
+        return op == .poison or op == .awaiting;
+    }
+
+    fn recoveryInst(op: RecoveryOp) Op {
+        return switch (op) {
+            .poison => .poison,
+            .awaiting => .awaiting,
+        };
+    }
+
+    fn isTerminator(op: Op) bool {
+        return switch (op) {
+            .br, .cond_br, .switch_br, .ret, .ret_void, .@"unreachable" => true,
+            else => false,
+        };
+    }
+
+    /// The kind of recovery value among `op`'s operands: `awaiting` when one
+    /// awaits, else `poison` when one is a poison.
+    fn recoveryOperand(self: *Builder, op: Op) ?RecoveryOp {
+        var found: ?RecoveryOp = null;
+        switch (op) {
+            inline else => |payload| self.scanRecovery(payload, &found),
+        }
+        return found;
+    }
+
+    fn scanRecovery(self: *Builder, value: anytype, found: *?RecoveryOp) void {
+        const T = @TypeOf(value);
+        if (T == Ref) {
+            if (value.isNone()) return;
+            const defining = self.refInst(value) orelse return;
+            switch (defining.op) {
+                .awaiting => found.* = .awaiting,
+                .poison => if (found.* == null) {
+                    found.* = .poison;
+                },
+                else => {},
+            }
+            return;
+        }
+        switch (@typeInfo(T)) {
+            .@"struct" => |s| inline for (s.fields) |f| self.scanRecovery(@field(value, f.name), found),
+            .optional => if (value) |v| self.scanRecovery(v, found),
+            .pointer => |p| if (p.size == .slice and (p.child == Ref or @typeInfo(p.child) == .@"struct")) {
+                for (value) |v| self.scanRecovery(v, found);
+            },
+            else => {},
+        }
     }
 
     // ── Constants ───────────────────────────────────────────────────
@@ -521,6 +692,14 @@ pub const Builder = struct {
 
     pub fn constUndef(self: *Builder, ty: TypeId) Ref {
         return self.emit(.const_undef, ty);
+    }
+
+    pub fn poison(self: *Builder, ty: TypeId) Ref {
+        return self.emit(.poison, ty);
+    }
+
+    pub fn awaiting(self: *Builder, ty: TypeId) Ref {
+        return self.emit(.awaiting, ty);
     }
 
     /// Comptime-only Type value. Produces a `Value.type_tag(tid)` in
@@ -743,11 +922,6 @@ pub const Builder = struct {
     // ── Internal helpers ────────────────────────────────────────────
 
     pub fn currentFunc(self: *Builder) *Function {
-        return self.module.getFunctionMut(self.func.?);
-    }
-
-    fn currentBlock(self: *Builder) *Block {
-        const f = self.currentFunc();
-        return &f.blocks.items[self.current_block.?.index()];
+        return self.module.getFunctionMut(self.cursor.func.?);
     }
 };

@@ -59,9 +59,8 @@ pub fn constructs(self: *Lowering, head: *const Node) bool {
 /// selector's visibility and ambiguity diagnostics stay with the real head
 /// site: a poisoned head still constructs, and reports there.
 fn namesTemplate(self: *Lowering, callee: *const Node) bool {
-    const saved = self.diagnostics;
-    self.diagnostics = null;
-    defer self.diagnostics = saved;
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
     return switch (lower_generic.selectGenericStructCallee(self, callee, null)) {
         .template, .poisoned => true,
         .not_generic => false,

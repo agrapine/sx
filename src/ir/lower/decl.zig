@@ -31,6 +31,7 @@ const Function = inst_mod.Function;
 const Module = mod_mod.Module;
 
 const lower = @import("../lower.zig");
+const lower_returns = @import("returns.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const SelectedConst = Lowering.SelectedConst;
@@ -222,6 +223,7 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
         .root => |r| r.decls,
         else => return,
     };
+    self.installRecovery();
     // Pass 0: pre-scan for `Context :: struct {...}`. If the program
     // imports `std.sx` it has Context, and every default-conv sx
     // function gets the implicit `__sx_ctx` param. Otherwise the
@@ -327,6 +329,9 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // Runs after every type is registered (source AND comptime-constructed) and
     // before body lowering, which is the first consumer of type sizes.
     self.checkInfiniteSize();
+    // Pass 1h: settle every inferred return a declaration left unsettled, now
+    // that every declaration, global type and source site is registered.
+    settleInferredReturns(self);
     // Pass 2: lower main (and comptime side-effects)
     self.lowerMainAndComptime(decls);
     // Pass 2b: force-lower the stdlib build driver `defaultPipeline` (in the
@@ -1269,8 +1274,15 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
                         if (fd.type_params.len == 0 and fnReturnsTypeValue(fd)) {
                             // The minted type's NAME comes from its `TypeInfo`
                             // (via `define`), not the binding LHS — no rename.
+                            // A declaration reached again through another import
+                            // edge keeps the type it already minted: evaluating
+                            // it twice would define that type a second time.
+                            const ref: imports.RawDeclRef = .{ .const_decl = &decl.data.const_decl };
+                            if (self.program_index.forRef(.type_alias, ref)) |minted| {
+                                if (minted != .unresolved) continue;
+                            }
                             const tid = self.evalComptimeType(cd.value) orelse TypeId.unresolved;
-                            self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, tid);
+                            self.putTypeAlias(self.declId(ref, decl.source_file), cd.name, tid);
                             continue;
                         }
                     }
@@ -3483,7 +3495,7 @@ pub fn recordLocalTypeName(self: *Lowering, name: []const u8, decl: *const anyop
     const src = self.current_source_file orelse self.main_file orelse return;
     if (self.scope) |scope| scope.type_names.put(name, .{ .source = src, .decl = decl }) catch @panic("out of memory");
     const gop = self.local_type_names.getOrPut(src) catch return;
-    if (!gop.found_existing) gop.value_ptr.* = std.StringHashMap(void).init(std.heap.page_allocator);
+    if (!gop.found_existing) gop.value_ptr.* = std.StringHashMap(void).init(self.alloc);
     gop.value_ptr.put(name, {}) catch {};
 }
 
@@ -3535,10 +3547,7 @@ pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResoluti
         // author (`.forward`) — keep the empty-struct stub the type adopts
         // when it registers. A raw or non-raw bare name both land the same
         // stub here.
-        .pending, .forward => self.module.types.intern(.{ .@"struct" = .{
-            .name = self.module.types.internString(name),
-            .fields = &.{},
-        } }),
+        .pending, .forward => self.module.types.forwardStub(self.module.types.internString(name)),
         // Genuinely undeclared: no type / alias / const author anywhere.
         .undeclared => {
             // The MAIN file is the `UnknownTypeChecker`'s domain — it emits
@@ -3549,10 +3558,7 @@ pub fn nominalLeafType(self: *Lowering, name: []const u8, leaf: TypeHeadResoluti
             // A NON-main (imported / library) module is checker-trusted, so
             // this leaf is the sole guard: emit + poison with `.unresolved`.
             const is_main = if (self.main_file) |mf| std.mem.eql(u8, from, mf) else true;
-            if (is_main) return self.module.types.intern(.{ .@"struct" = .{
-                .name = self.module.types.internString(name),
-                .fields = &.{},
-            } });
+            if (is_main) return self.module.types.forwardStub(self.module.types.internString(name));
             if (self.diagnostics) |d|
                 d.addFmt(.err, span, "unknown type '{s}'", .{name});
             return .unresolved;
@@ -3703,41 +3709,6 @@ pub fn bareAuthorFuncId(self: *Lowering, fd: *const ast.FnDecl, name: []const u8
     return fid;
 }
 
-/// Walk a return-type expression for a `$T` generic leaf, returning the
-/// first generic name found. The parser builds `fd.type_params` from
-/// PARAMS only (`collectTypeParams`), so a `$`-generic that appears ONLY
-/// in the return type makes the fn look non-generic while its return can
-/// never be bound — `declareFunction` rejects that shape loudly.
-fn returnGenericLeaf(node: *const Node) ?[]const u8 {
-    return switch (node.data) {
-        .type_expr => |te| if (te.is_generic) te.name else null,
-        .pointer_type_expr => |pte| returnGenericLeaf(pte.pointee_type),
-        .many_pointer_type_expr => |mpte| returnGenericLeaf(mpte.element_type),
-        .slice_type_expr => |ste| returnGenericLeaf(ste.element_type),
-        .array_type_expr => |ate| returnGenericLeaf(ate.element_type),
-        .optional_type_expr => |ote| returnGenericLeaf(ote.inner_type),
-        .parameterized_type_expr => |pte| {
-            for (pte.args) |arg| if (returnGenericLeaf(arg)) |n| return n;
-            return null;
-        },
-        .tuple_type_expr => |tte| {
-            for (tte.field_types) |ft| if (returnGenericLeaf(ft)) |n| return n;
-            return null;
-        },
-        .closure_type_expr => |cte| {
-            for (cte.param_types) |pt| if (returnGenericLeaf(pt)) |n| return n;
-            if (cte.return_type) |rt| return returnGenericLeaf(rt);
-            return null;
-        },
-        .function_type_expr => |fte| {
-            for (fte.param_types) |pt| if (returnGenericLeaf(pt)) |n| return n;
-            if (fte.return_type) |rt| return returnGenericLeaf(rt);
-            return null;
-        },
-        else => null,
-    };
-}
-
 /// Declare a function as an extern stub (signature only, no body).
 /// The same C SYMBOL declared more than once (two modules binding the same
 /// libc function, or a rename colliding with an existing binding) shares the
@@ -3797,33 +3768,19 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
         return;
     }
 
-    const ret_ty = self.resolveReturnType(fd);
+    // An inferred return is settled once every declaration, global type and
+    // source site is registered (Pass 1h); a declaration made later infers at once.
+    const settles_later = lower_returns.answersReturn(self, fd) and !self.returns_settled and
+        fd.body.data != .intrinsic_expr and fd.extern_export != .extern_;
+    const ret_ty: TypeId = if (settles_later) .unresolved else self.resolveReturnType(fd);
+    defer if (settles_later) if (self.declFuncId(fd)) |fid| {
+        self.unsettled_returns.append(self.alloc, .{ .fd = fd, .fid = fid, .name = name }) catch @panic("out of memory");
+    };
+    if (fd.extern_export == .extern_ and ret_ty == .unresolved) self.refuseUntypedReturn(fd, name, ret_ty);
     if (fd.return_type) |rtn| {
         _ = self.refuseValuelessProtocol(ret_ty, rtn.span, "declare a return of type");
         _ = self.refuseCursorEscape(ret_ty, rtn.span, "declare a return of type");
         _ = self.refuseCursorSignature(ret_ty, rtn.span);
-    }
-
-    // A `$T`-generic return with NO parameter mentioning `$T`: the fn isn't
-    // a template (the guard above runs on param-derived `type_params`) yet
-    // its return can never be bound by any call site. Declaring it would
-    // carry the `.unresolved` sentinel into LLVM emission and panic the
-    // tripwire — diagnose at the declaration instead. Named unknown types
-    // (`-> Bogus`) are covered by the semantic pass's "unknown type".
-    if (ret_ty == .unresolved) {
-        // A CALLABLE binder is the exception: `-> $F/(i64) -> i64` names the
-        // callable the body returns, so the body binds it and no call site has to.
-        if (fd.return_type) |rtn| {
-            const binds_from_body = Lowering.callableBound(rtn) != null;
-            if (!binds_from_body) {
-                if (returnGenericLeaf(rtn)) |gen_name| {
-                    if (self.diagnostics) |d| {
-                        d.addFmt(.err, rtn.span, "generic return type '${s}' cannot be bound — '{s}' has no parameter mentioning '${s}', so no call site can infer it", .{ gen_name, name, gen_name });
-                    }
-                    return;
-                }
-            }
-        }
     }
 
     // Extern declarations with a trailing variadic param map to the C
@@ -3947,6 +3904,28 @@ fn declaredParamType(self: *Lowering, fd: *const ast.FnDecl, i: usize) TypeId {
     // be invisible or select a different same-display-name declaration.
     if (i == 0) if (self.protocol_impl_receiver_types.get(fd)) |receiver| return receiver;
     return self.resolveParamType(&fd.params[i]);
+}
+
+/// Settle each queued declaration's inferred return under its own function
+/// context. A body that lowered before this pass carries its return already.
+fn settleInferredReturns(self: *Lowering) void {
+    self.returns_settled = true;
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    const saved_fc = self.current_runtime_class;
+    defer self.current_runtime_class = saved_fc;
+    var i: usize = 0;
+    while (i < self.unsettled_returns.items.len) : (i += 1) {
+        const unsettled = self.unsettled_returns.items[i];
+        const func = self.module.getFunction(unsettled.fid);
+        if (!func.is_extern or func.ret != .unresolved) continue;
+        self.current_runtime_class = self.lookupObjcDefinedClassForMethod(unsettled.name);
+        self.setFunctionContext(unsettled.fd);
+        const ret = self.resolveReturnType(unsettled.fd);
+        self.module.getFunctionMut(unsettled.fid).ret = ret;
+    }
+    self.unsettled_returns.deinit(self.alloc);
+    self.unsettled_returns = .empty;
 }
 
 /// Resolve again the signature `fid` took while a fold waited.
@@ -4129,7 +4108,7 @@ pub fn lazyLowerFunction(self: *Lowering, name: []const u8) void {
         return;
     }
 
-    var reentry = FnBodyReentry.enter(self);
+    var reentry = FnBodyReentry.enterKept(self);
     defer reentry.restore();
     self.setFunctionContext(fd);
     self.lowerFunction(fd, name, false);
@@ -4167,13 +4146,11 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     defer self.current_fn_decl = saved_fn_decl;
     self.current_fn_decl = fd;
 
-    // Re-use the existing function slot — switch builder to it. Pin the
-    // function's OWN source BEFORE resolving the return type, so a same-name
-    // shadowed type in the signature resolves against THIS
+    // Pin the function's OWN source BEFORE resolving the return type, so a
+    // same-name shadowed type in the signature resolves against THIS
     // function's module rather than the caller's (which, importing two
     // same-name authors, would be ambiguous). Param types below already
     // resolve after this point.
-    self.builder.func = fid;
     const func = &self.module.functions.items[@intFromEnum(fid)];
     self.setFunctionContext(fd);
 
@@ -4190,16 +4167,15 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
         return;
     }
     const stub = func.*;
+    self.module.promoteStub(fid);
     func.ret = ret_ty;
-    func.is_extern = false; // promote from extern stub to real function
     // `export` defines force external linkage + C ABI.
     func.linkage = if (isExportedEntryName(name) or fd.extern_export == .export_) .external else .internal;
     if (fd.abi == .c or fd.extern_export == .export_) func.call_conv = .c;
-    // Set inst_counter to param count (params occupy refs 0..N-1). IR params
-    // = AST params + 1 if the function carries `__sx_ctx` at slot 0.
+    // IR params = AST params + 1 if the function carries `__sx_ctx` at slot 0.
     const ctx_slots: usize = if (func.has_implicit_ctx) 1 else 0;
     std.debug.assert(func.params.len == fd.params.len + ctx_slots);
-    self.builder.inst_counter = @intCast(func.params.len);
+    _ = self.builder.enterFunction(fid);
 
     // Create entry block
     const entry_name = self.module.types.internString("entry");
@@ -4274,18 +4250,15 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
     }
-    self.pending_callable_return = callableReturnBinder(fd, ret_ty);
-    self.fixed_callable_ret = null;
-    self.lowerFunctionBody(fd.body, ret_ty);
+    installReturnBinder(self, fd, ret_ty);
+    const saved_forming = self.forming_instance;
+    defer self.forming_instance = saved_forming;
+    self.forming_instance = lower_returns.formingInstance(self, fd);
+    self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
+    if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, name, ret_ty);
 
     self.builder.finalize();
-    if (self.expansion.awaiting()) {
-        const lowered = &self.module.functions.items[@intFromEnum(fid)];
-        lowered.deinit(self.module.alloc);
-        lowered.* = stub;
-        _ = self.lowered_fids.remove(fid);
-        _ = self.lowered_functions.remove(name);
-    }
+    self.declaredBodyEnded(fid, stub, name);
 }
 
 /// Lower a single function declaration.
@@ -4360,7 +4333,6 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
         params.items,
         ret_ty,
     );
-    _ = func_id;
     self.builder.currentFunc().has_implicit_ctx = wants_ctx;
     // Record the declaring source so the function carries its own module
     // for diagnostics/emit and for any later `lazyLowerFunction` re-entry
@@ -4452,19 +4424,35 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
     }
-    self.pending_callable_return = callableReturnBinder(fd, ret_ty);
-    self.fixed_callable_ret = null;
-    self.lowerFunctionBody(fd.body, ret_ty);
+    installReturnBinder(self, fd, ret_ty);
+    const saved_forming = self.forming_instance;
+    defer self.forming_instance = saved_forming;
+    self.forming_instance = lower_returns.formingInstance(self, fd);
+    self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
+    if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, name, ret_ty);
 
     self.builder.finalize();
+    self.localBodyEnded(func_id, name);
 }
 
-/// The return-position callable binder this body has to fix, or null. A resolved
-/// return type is already the answer, so only an unresolved one is pending.
-pub fn callableReturnBinder(fd: *const ast.FnDecl, ret_ty: TypeId) ?*const Node {
-    if (ret_ty != .unresolved) return null;
+/// The return-position callable binder `fd`'s body hands back a value for: a
+/// `-> $F/(…) -> R` the bindings in force leave unbound. The return routine
+/// answers it.
+pub fn callableReturnBinder(self: *Lowering, fd: *const ast.FnDecl) ?*const Node {
     const rtn = fd.return_type orelse return null;
-    return if (Lowering.callableBound(rtn) != null) rtn else null;
+    if (Lowering.callableBound(rtn) == null) return null;
+    if (self.type_bindings) |bindings| if (bindings.get(rtn.data.type_expr.name)) |ty| if (ty != .unresolved) return null;
+    return rtn;
+}
+
+/// Check `fd`'s return binder against `ret_ty`, the routine's answer, once,
+/// and install a callable binder for its body.
+pub fn installReturnBinder(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) void {
+    lower_returns.checkReturnBinderBounds(self, fd, ret_ty);
+    const binder = callableReturnBinder(self, fd);
+    if (binder) |b| if (ret_ty != .unresolved) self.checkCallableBound(Lowering.callableBound(b).?, b.data.type_expr.name, ret_ty);
+    self.pending_callable_return = binder;
+    self.fixed_callable_ret = if (binder != null and ret_ty != .unresolved) ret_ty else null;
 }
 
 // ── Module-const emission ───────────────────────────────────────
@@ -4554,12 +4542,7 @@ pub fn emitModuleConst(self: *Lowering, name: []const u8, ci: ModuleConstInfo, e
             if (ci.value.data != .call or self.fieldCall(ci.value) != null or self.builder.getRefType(ref) != .void or errorCount(self) != errors_before) return ref;
             if (self.diagnostics) |d|
                 d.addFmt(.err, ci.value.span, "'{s}' cannot bind 'void' — this expression produces no value", .{name});
-            return self.emitPlaceholder(name);
+            return self.poison(.unresolved);
         },
     }
-}
-
-pub fn emitPlaceholder(self: *Lowering, name: []const u8) Ref {
-    const sid = self.module.types.internString(name);
-    return self.builder.emit(.{ .placeholder = sid }, .i64);
 }

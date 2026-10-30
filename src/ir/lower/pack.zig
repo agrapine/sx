@@ -7,6 +7,7 @@ const inst_mod = @import("../inst.zig");
 const generics_mod = @import("../generics.zig");
 const lower_bound = @import("bound.zig");
 const lower_init_plan = @import("init_plan.zig");
+const lower_comptime = @import("comptime.zig");
 
 const TypeId = types.TypeId;
 const Ref = inst_mod.Ref;
@@ -14,6 +15,7 @@ const FuncId = inst_mod.FuncId;
 const Function = inst_mod.Function;
 
 const lower = @import("../lower.zig");
+const lower_returns = @import("returns.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 
@@ -207,7 +209,7 @@ pub fn diagPackAsValue(self: *Lowering, name: []const u8, span: ast.Span, kind: 
             .generic => d.addHelpFmt(id, span, null, "to store runtime values, use a tuple or slice instead of a pack", .{}),
         }
     }
-    return self.emitPlaceholder(name);
+    return self.poison(.unresolved);
 }
 
 /// True when `name` is a pack parameter bound in the current mono body.
@@ -221,8 +223,8 @@ pub fn isPackName(self: *Lowering, name: []const u8) bool {
 /// `xx`-erasing (`[]P`) it into a stack `[N]elem`, then return the slice.
 /// This is the explicit pack→slice bridge.
 pub fn lowerPackToSlice(self: *Lowering, pack_name: []const u8, slice_ty: TypeId) Ref {
-    const arg_nodes = (self.pack_arg_nodes orelse return self.builder.constInt(0, .unresolved)).get(pack_name) orelse
-        return self.builder.constInt(0, .unresolved);
+    const arg_nodes = (self.pack_arg_nodes orelse return self.typelessRecovery()).get(pack_name) orelse
+        return self.typelessRecovery();
     const elem_ty = self.module.types.sliceInfoOf(slice_ty).?.element;
     const is_any = elem_ty == .any;
     const elem_is_protocol = blk: {
@@ -231,8 +233,8 @@ pub fn lowerPackToSlice(self: *Lowering, pack_name: []const u8, slice_ty: TypeId
         break :blk ei == .@"struct" and ei.@"struct".is_protocol;
     };
     const slice_slot = self.builder.alloca(slice_ty);
-    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(elem_ty), slice_ty);
-    const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, slice_ty);
+    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(self.module.types.ptrTo(elem_ty)), slice_ty);
+    const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), slice_ty);
     if (arg_nodes.len == 0) {
         self.builder.store(ptr_gep, self.builder.constNull(self.module.types.ptrTo(elem_ty)));
         self.builder.store(len_gep, self.builder.constInt(0, .i64));
@@ -248,6 +250,8 @@ pub fn lowerPackToSlice(self: *Lowering, pack_name: []const u8, slice_ty: TypeId
             if (source_ty != .any) val = self.boxAnyOf(val, source_ty, arg);
         } else if (elem_is_protocol) {
             if (source_ty != elem_ty) val = self.buildProtocolErasure(val, arg, source_ty, elem_ty);
+        } else if (source_ty != elem_ty) {
+            val = self.coerceExplicit(val, source_ty, elem_ty);
         }
         const ep = self.builder.emit(.{ .index_gep = .{ .lhs = array_slot, .rhs = self.builder.constInt(@intCast(i), .i64) } }, self.module.types.ptrTo(elem_ty));
         self.builder.store(ep, val);
@@ -270,9 +274,9 @@ pub fn lowerVariadicArgs(self: *Lowering, param_name: []const u8, call_args: []c
         const zero_len = self.builder.constInt(0, .i64);
         const slice_slot = self.builder.alloca(any_slice_ty);
         // Store ptr (field 0) and len (field 1) into the slice alloca
-        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(.any), any_slice_ty);
+        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(self.module.types.ptrTo(.any)), any_slice_ty);
         self.builder.store(ptr_gep, null_ptr);
-        const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, any_slice_ty);
+        const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), any_slice_ty);
         self.builder.store(len_gep, zero_len);
         if (self.scope) |scope| {
             scope.put(param_name, .{ .ref = slice_slot, .ty = any_slice_ty, .is_alloca = true });
@@ -334,9 +338,9 @@ pub fn lowerVariadicArgs(self: *Lowering, param_name: []const u8, call_args: []c
     const data_ptr = self.builder.emit(.{ .index_gep = .{ .lhs = array_slot, .rhs = zero } }, self.module.types.ptrTo(.any));
     const len_ref = self.builder.constInt(@intCast(n), .i64);
     // Store into slice fields
-    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(.any), any_slice_ty);
+    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(self.module.types.ptrTo(.any)), any_slice_ty);
     self.builder.store(ptr_gep, data_ptr);
-    const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, any_slice_ty);
+    const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), any_slice_ty);
     self.builder.store(len_gep, len_ref);
 
     if (self.scope) |scope| {
@@ -441,9 +445,9 @@ pub fn packVariadicCallArgs(self: *Lowering, fd: *const ast.FnDecl, c: *const as
                 const null_ptr = self.builder.constNull(self.module.types.ptrTo(elem_ty));
                 const zero_len = self.builder.constInt(0, len_ty);
                 const slice_slot = self.builder.alloca(slice_ty);
-                const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(elem_ty), slice_ty);
+                const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(self.module.types.ptrTo(elem_ty)), slice_ty);
                 self.builder.store(ptr_gep, null_ptr);
-                const len_gep = self.builder.structGepTyped(slice_slot, 1, len_ty, slice_ty);
+                const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(len_ty), slice_ty);
                 self.builder.store(len_gep, zero_len);
                 args.shrinkRetainingCapacity(fixed_count);
                 args.append(self.alloc, self.builder.load(slice_slot, slice_ty)) catch unreachable;
@@ -459,9 +463,9 @@ pub fn packVariadicCallArgs(self: *Lowering, fd: *const ast.FnDecl, c: *const as
         const null_ptr = self.builder.constNull(self.module.types.ptrTo(elem_ty));
         const zero_len = self.builder.constInt(0, len_ty);
         const slice_slot = self.builder.alloca(slice_ty);
-        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(elem_ty), slice_ty);
+        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(self.module.types.ptrTo(elem_ty)), slice_ty);
         self.builder.store(ptr_gep, null_ptr);
-        const len_gep = self.builder.structGepTyped(slice_slot, 1, len_ty, slice_ty);
+        const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(len_ty), slice_ty);
         self.builder.store(len_gep, zero_len);
         const slice_val = self.builder.load(slice_slot, slice_ty);
         // Replace args: keep fixed args, append slice
@@ -559,9 +563,9 @@ pub fn packVariadicCallArgs(self: *Lowering, fd: *const ast.FnDecl, c: *const as
     const zero = self.builder.constInt(0, .i64);
     const data_ptr = self.builder.emit(.{ .index_gep = .{ .lhs = array_slot, .rhs = zero } }, self.module.types.ptrTo(array_elem));
     const len_ref = self.builder.constInt(@intCast(variadic_count), len_ty);
-    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(array_elem), slice_ty);
+    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(self.module.types.ptrTo(array_elem)), slice_ty);
     self.builder.store(ptr_gep, data_ptr);
-    const len_gep = self.builder.structGepTyped(slice_slot, 1, len_ty, slice_ty);
+    const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(len_ty), slice_ty);
     self.builder.store(len_gep, len_ref);
     const slice_val = self.builder.load(slice_slot, slice_ty);
 
@@ -599,9 +603,9 @@ pub fn buildPackSliceValue(self: *Lowering, arg_types: []const TypeId) Ref {
         const null_ptr = self.builder.constNull(ty_ptr_ty);
         const zero_len = self.builder.constInt(0, .i64);
         const slice_slot = self.builder.alloca(ty_slice_ty);
-        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, ty_ptr_ty, ty_slice_ty);
+        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(ty_ptr_ty), ty_slice_ty);
         self.builder.store(ptr_gep, null_ptr);
-        const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, ty_slice_ty);
+        const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), ty_slice_ty);
         self.builder.store(len_gep, zero_len);
         return self.builder.load(slice_slot, ty_slice_ty);
     }
@@ -620,9 +624,9 @@ pub fn buildPackSliceValue(self: *Lowering, arg_types: []const TypeId) Ref {
     const zero = self.builder.constInt(0, .i64);
     const data_ptr = self.builder.emit(.{ .index_gep = .{ .lhs = array_slot, .rhs = zero } }, ty_ptr_ty);
     const len_ref = self.builder.constInt(@intCast(arg_types.len), .i64);
-    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, ty_ptr_ty, ty_slice_ty);
+    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(ty_ptr_ty), ty_slice_ty);
     self.builder.store(ptr_gep, data_ptr);
-    const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, ty_slice_ty);
+    const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), ty_slice_ty);
     self.builder.store(len_gep, len_ref);
     return self.builder.load(slice_slot, ty_slice_ty);
 }
@@ -641,9 +645,9 @@ pub fn materialisePackSlice(
         const null_ptr = self.builder.constNull(any_ptr_ty);
         const zero_len = self.builder.constInt(0, .i64);
         const slice_slot = self.builder.alloca(any_slice_ty);
-        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, any_ptr_ty, any_slice_ty);
+        const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(any_ptr_ty), any_slice_ty);
         self.builder.store(ptr_gep, null_ptr);
-        const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, any_slice_ty);
+        const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), any_slice_ty);
         self.builder.store(len_gep, zero_len);
         scope.put(pack_name, .{ .ref = slice_slot, .ty = any_slice_ty, .is_alloca = true });
         return;
@@ -664,32 +668,11 @@ pub fn materialisePackSlice(
     const zero = self.builder.constInt(0, .i64);
     const data_ptr = self.builder.emit(.{ .index_gep = .{ .lhs = array_slot, .rhs = zero } }, any_ptr_ty);
     const len_ref = self.builder.constInt(@intCast(arg_types.len), .i64);
-    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, any_ptr_ty, any_slice_ty);
+    const ptr_gep = self.builder.structGepTyped(slice_slot, 0, self.module.types.ptrTo(any_ptr_ty), any_slice_ty);
     self.builder.store(ptr_gep, data_ptr);
-    const len_gep = self.builder.structGepTyped(slice_slot, 1, .i64, any_slice_ty);
+    const len_gep = self.builder.structGepTyped(slice_slot, 1, self.module.types.ptrTo(.i64), any_slice_ty);
     self.builder.store(len_gep, len_ref);
     scope.put(pack_name, .{ .ref = slice_slot, .ty = any_slice_ty, .is_alloca = true });
-}
-
-/// Infer the return type of a pack-fn body for the generic-`$R`
-/// case. Walks the body looking for the first concrete return
-/// type: a `return X;` statement's value type, or — failing that —
-/// the tail expression of an arrow-form body. Caller must have
-/// `pack_arg_nodes` installed so `args[<lit>]` substitutes during
-/// inference. Falls back to `.i64` if nothing concrete is found
-/// (matches the broader "default to .i64" convention elsewhere).
-pub fn inferPackBodyReturnType(self: *Lowering, body: *const Node) TypeId {
-    // First try explicit `return X;` — walks past structured
-    // control flow but stops at nested fn / lambda bodies.
-    if (self.findReturnValueType(body)) |ty| return ty;
-    // Arrow-form / tail-expression body: the body IS the value.
-    // For block bodies whose last stmt is an expression, walk down.
-    if (body.data == .block) {
-        const stmts = body.data.block.stmts;
-        if (stmts.len == 0) return .void;
-        return self.inferExprType(stmts[stmts.len - 1]);
-    }
-    return self.inferExprType(body);
 }
 
 /// AST-level spread expansion for a pack-fn call's arg list: each `..x`
@@ -828,10 +811,7 @@ fn lowerPackPrefixArg(self: *Lowering, arg: *const Node, param_ty: TypeId, is_re
                 const name = arg.data.identifier.name;
                 const local = if (self.scope) |scope| scope.lookup(name) else null;
                 if (local) |binding| {
-                    if (binding.is_alloca and self.module.types.sameType(binding.ty, pointee)) {
-                        self.exposeAddress(binding);
-                        return self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, param_ty);
-                    }
+                    if (self.localArgAddress(arg, binding, param_ty)) |address| return address;
                 } else if (self.resolveGlobalRef(name, null)) |global| {
                     if (self.module.types.sameType(global.ty, pointee) and !self.rootIsConstant(name)) {
                         const place = self.lowerExprAsPtr(arg);
@@ -1076,13 +1056,7 @@ pub fn lowerPackFnCallNamed(
             const demand = lower_bound.paramDemand(self, fd, param_idx);
             var dem = self.enterDemand(demand);
             const arg_node = call_node.args[param_idx];
-            const declared = demand.coerceType() orelse .unresolved;
-            // An open `@Init` target (`$I/@Init($T)`) is the argument's own
-            // type, so its binder is known only from the argument.
-            const pty = if (declared == .unresolved and lower_init_plan.boundTargetNode(p.type_expr) != null)
-                self.initBinderType(p.type_expr, p.type_expr.data.type_expr.name, arg_node, self.inferExprType(arg_node)) orelse declared
-            else
-                declared;
+            const pty = prefixParamType(self, fd, param_idx, arg_node, demand);
             // Prefix arg is a value position (see the pack-arg
             // loop above): force block-form if/match to yield its value.
             const saved_prefix_fbv = self.force_block_value;
@@ -1186,6 +1160,258 @@ pub fn lowerPackFnCallNamed(
     return self.builder.call(fid, final_args, ret_ty);
 }
 
+/// Where the pack parameter sits among the pack function `fd`'s parameters.
+pub fn packParamIndex(fd: *const ast.FnDecl) usize {
+    for (fd.params, 0..) |p, i| {
+        if (isPackParam(p)) return i;
+    }
+    unreachable;
+}
+
+/// The instance of the pack function `fd` a call with `args` (in declaration
+/// order) selects: the declaration under `bindings`, each comptime prefix
+/// argument's literal up to the first that is none, and the pack's element
+/// types. The key's arguments are appended to `arguments`.
+fn instanceKey(
+    self: *Lowering,
+    fd: *const ast.FnDecl,
+    args: []const *const Node,
+    bindings: *const std.StringHashMap(TypeId),
+    element_types: []const TypeId,
+    arguments: *std.ArrayList(instances.Argument),
+) instances.Key {
+    instances.appendBindings(self.alloc, arguments, bindings);
+    for (fd.params, 0..) |p, i| {
+        if (isPackParam(p)) break;
+        if (i >= args.len) break;
+        if (p.is_comptime) {
+            const argument = instances.Argument.literal(args[i]) orelse break;
+            arguments.append(self.alloc, argument) catch @panic("out of memory");
+        }
+    }
+    arguments.append(self.alloc, .{ .pack = element_types }) catch @panic("out of memory");
+    return .{
+        .declaration = self.declId(.{ .fn_decl = fd }, fd.body.source_file),
+        .arguments = arguments.items,
+    };
+}
+
+/// A pack instance's elements as its body reads them: each under the name
+/// `__pack_<name>_<i>`, which the instance binds, and the maps that send
+/// `<name>[i]`, `<name>.len`, the element types and the pack's constraint
+/// there. The element types join the packs the bindings in force at `init`
+/// carry (`$F/(..$A)`).
+pub const PackFrame = struct {
+    l: *Lowering,
+    /// The name each element is bound under, in order.
+    names: []const []const u8,
+    /// An identifier node naming each of `names`.
+    idents: []const *const Node,
+    /// The type of each element.
+    elements: []const TypeId,
+    /// The pack's name to `idents`, which `<name>[i]` reads.
+    nodes: std.StringHashMap([]const *const Node),
+    /// The pack's name to its element count, which `<name>.len` reads.
+    counts: std.StringHashMap(u32),
+    /// Each pack's element types, this one's among them.
+    element_types: std.StringHashMap([]const TypeId),
+    /// The pack's constraint protocol, for a `..$xs/P` pack.
+    constraints: ?std.StringHashMap([]const u8),
+
+    pub fn init(l: *Lowering, fd: *const ast.FnDecl, element_types: []const TypeId) PackFrame {
+        const pack_param = fd.params[packParamIndex(fd)];
+        const names = l.alloc.alloc([]const u8, element_types.len) catch @panic("out of memory");
+        const idents = l.alloc.alloc(*const Node, element_types.len) catch @panic("out of memory");
+        for (names, idents, 0..) |*name, *ident, i| {
+            name.* = std.fmt.allocPrint(l.alloc, "__pack_{s}_{d}", .{ pack_param.name, i }) catch @panic("out of memory");
+            const node = l.alloc.create(Node) catch @panic("out of memory");
+            node.* = .{ .span = fd.body.span, .data = .{ .identifier = .{ .name = name.* } } };
+            ident.* = node;
+        }
+        var frame = PackFrame{
+            .l = l,
+            .names = names,
+            .idents = idents,
+            .elements = element_types,
+            .nodes = std.StringHashMap([]const *const Node).init(l.alloc),
+            .counts = std.StringHashMap(u32).init(l.alloc),
+            .element_types = std.StringHashMap([]const TypeId).init(l.alloc),
+            .constraints = null,
+        };
+        frame.nodes.put(pack_param.name, idents) catch @panic("out of memory");
+        frame.counts.put(pack_param.name, @intCast(element_types.len)) catch @panic("out of memory");
+        if (l.pack_arg_types) |installed| {
+            var it = installed.iterator();
+            while (it.next()) |e| frame.element_types.put(e.key_ptr.*, e.value_ptr.*) catch @panic("out of memory");
+        }
+        frame.element_types.put(pack_param.name, element_types) catch @panic("out of memory");
+        if (pack_param.is_pack and pack_param.type_expr.data == .type_expr) {
+            var constraints = std.StringHashMap([]const u8).init(l.alloc);
+            constraints.put(pack_param.name, pack_param.type_expr.data.type_expr.name) catch @panic("out of memory");
+            frame.constraints = constraints;
+        }
+        return frame;
+    }
+
+    /// Make the frame's maps the ones in force.
+    pub fn install(f: *const PackFrame) void {
+        f.l.pack_arg_nodes = f.nodes;
+        f.l.pack_param_count = f.counts;
+        f.l.pack_arg_types = f.element_types;
+        f.l.pack_constraint = f.constraints;
+    }
+
+    pub fn deinit(f: *PackFrame) void {
+        for (f.names) |name| f.l.alloc.free(name);
+        f.l.alloc.free(f.names);
+        for (f.idents) |ident| f.l.alloc.destroy(ident);
+        f.l.alloc.free(f.idents);
+        f.nodes.deinit();
+        f.counts.deinit();
+        f.element_types.deinit();
+        if (f.constraints) |*c| c.deinit();
+    }
+};
+
+/// The return of a pack instance, and the routine's answer when it types none.
+const InstanceReturn = struct { ty: TypeId, refused: ?lower_returns.Answer = null };
+
+/// The return the pack instance `key` of `fd` lowers with, under the
+/// instance's bindings, `frame` and `fd`'s own context: a return the routine
+/// does not answer resolves under them; otherwise the routine answers from the
+/// body, whose tail is the value for an arrow body or a return binder.
+fn instanceReturn(self: *Lowering, fd: *const ast.FnDecl, key: instances.Key, frame: *const PackFrame) InstanceReturn {
+    if (!lower_returns.answersReturn(self, fd)) return .{ .ty = self.resolveReturnType(fd) };
+    const raw = lower_returns.ofPackInstance(self, fd, key, packParamIndex(fd), frame.names, frame.elements, fd.return_type != null or fd.is_arrow) orelse return .{ .ty = .unresolved };
+    const answer = lower_returns.shapeAnswer(self, fd, raw);
+    return switch (answer) {
+        .type => |ty| .{ .ty = ty },
+        .recovered => |r| .{ .ty = r.type, .refused = answer },
+        .untyped, .unbound => .{ .ty = .unresolved, .refused = answer },
+    };
+}
+
+/// The return a call to the pack function `fd` types as before its instance
+/// lowers, when that instance's body answers it: the routine's answer for the
+/// instance the call's arguments select, as `monomorphizePackFn` keys and
+/// infers it — the elements typed by `inferExprType`, the prefix binders bound
+/// from their arguments, the comptime prefix arguments' literals. Null when the
+/// routine does not answer the instance's return, or an element has no type
+/// before it lowers.
+pub fn packCallReturn(self: *Lowering, fd: *const ast.FnDecl, call: *const ast.Call) ?TypeId {
+    const args = self.expandSpreadArgNodes(call.args) orelse call.args;
+    defer if (args.ptr != call.args.ptr) self.alloc.free(args);
+    const pack_index = packParamIndex(fd);
+    const pack_start = @min(pack_index, args.len);
+
+    var element_types = std.ArrayList(TypeId).empty;
+    defer element_types.deinit(self.alloc);
+    {
+        const saved_target = self.target_type;
+        defer self.target_type = saved_target;
+        self.target_type = null;
+        for (args[pack_start..]) |a| {
+            const ty = if (a.data == .spread_expr) .unresolved else self.inferExprType(a);
+            element_types.append(self.alloc, ty) catch @panic("out of memory");
+        }
+    }
+
+    var bindings = prefixBindings(self, fd, args[0..pack_start], element_types.items);
+    defer bindings.deinit();
+    var instance_bindings = generics_mod.installTypeBindings(self, bindings);
+    defer instance_bindings.exit();
+    if (!lower_returns.answersReturn(self, fd)) return null;
+    for (element_types.items) |ty| if (ty == .unresolved) return null;
+
+    var arguments = std.ArrayList(instances.Argument).empty;
+    defer arguments.deinit(self.alloc);
+    const key = instanceKey(self, fd, args, &bindings, element_types.items, &arguments);
+    if (self.inferred_returns.get(key)) |answer| return switch (lower_returns.shapeAnswer(self, fd, answer)) {
+        .type => |ty| ty,
+        .recovered => |r| r.type,
+        .untyped, .unbound => .unresolved,
+    };
+
+    const saved_forming = self.forming_instance;
+    defer self.forming_instance = saved_forming;
+    self.forming_instance = lower_returns.instanceOwner(self, key);
+    const saved_pan = self.pack_arg_nodes;
+    const saved_ppc = self.pack_param_count;
+    const saved_pat = self.pack_arg_types;
+    const saved_pcon = self.pack_constraint;
+    defer {
+        self.pack_arg_nodes = saved_pan;
+        self.pack_param_count = saved_ppc;
+        self.pack_arg_types = saved_pat;
+        self.pack_constraint = saved_pcon;
+    }
+    var frame = PackFrame.init(self, fd, element_types.items);
+    defer frame.deinit();
+    frame.install();
+    const saved_context = self.lexicalContext();
+    defer self.restoreLexicalContext(saved_context);
+    self.setFunctionContext(fd);
+    return instanceReturn(self, fd, key, &frame).ty;
+}
+
+/// The bindings the prefix arguments `args` of a call to the pack function `fd`
+/// give its binders, as `lowerPackFnCallNamed` extracts them from the lowered
+/// arguments: each runtime prefix argument typed under its parameter's demand,
+/// with the pack's `element_types` in force.
+fn prefixBindings(self: *Lowering, fd: *const ast.FnDecl, args: []const *const Node, element_types: []const TypeId) std.StringHashMap(TypeId) {
+    var bindings = std.StringHashMap(TypeId).init(self.alloc);
+    if (fd.type_params.len == 0) return bindings;
+    const pack_param = fd.params[packParamIndex(fd)];
+    var pat_map = std.StringHashMap([]const TypeId).init(self.alloc);
+    defer pat_map.deinit();
+    pat_map.put(pack_param.name, element_types) catch @panic("out of memory");
+    var pcon_map = std.StringHashMap([]const u8).init(self.alloc);
+    defer pcon_map.deinit();
+    if (pack_param.is_pack and pack_param.type_expr.data == .type_expr) pcon_map.put(pack_param.name, pack_param.type_expr.data.type_expr.name) catch @panic("out of memory");
+    const saved_pat = self.pack_arg_types;
+    const saved_pcon = self.pack_constraint;
+    defer {
+        self.pack_arg_types = saved_pat;
+        self.pack_constraint = saved_pcon;
+    }
+    self.pack_arg_types = pat_map;
+    if (pcon_map.count() > 0) self.pack_constraint = pcon_map;
+    for (args, 0..) |arg, i| {
+        const p = fd.params[i];
+        if (p.is_comptime) continue;
+        const arg_ty = prefixArgumentType(self, fd, i, arg);
+        for (fd.type_params) |tp| {
+            if (bindings.contains(tp.name)) continue;
+            if (self.extractTypeParam(p.type_expr, arg_ty, tp.name)) |ety| {
+                if (ety != .unresolved) bindings.put(tp.name, ety) catch @panic("out of memory");
+            }
+        }
+    }
+    return bindings;
+}
+
+/// The type the prefix argument `arg` of parameter `param_idx` lowers to: the
+/// initializer an open `@Init` target forms it into, else its own type under
+/// the parameter's demand.
+fn prefixArgumentType(self: *Lowering, fd: *const ast.FnDecl, param_idx: usize, arg: *const Node) TypeId {
+    const demand = lower_bound.paramDemand(self, fd, param_idx);
+    var dem = self.enterDemand(demand);
+    defer dem.restore();
+    const param_ty = prefixParamType(self, fd, param_idx, arg, demand);
+    if (self.initTargetOf(param_ty) != null) return param_ty;
+    return self.inferExprType(arg);
+}
+
+/// The type the prefix parameter `param_idx` takes `arg` at under `demand`:
+/// an open `@Init` target (`$I/@Init($T)`) is the argument's own initializer.
+fn prefixParamType(self: *Lowering, fd: *const ast.FnDecl, param_idx: usize, arg: *const Node, demand: Lowering.ParamDemand) TypeId {
+    const p = fd.params[param_idx];
+    const declared = demand.coerceType() orelse .unresolved;
+    if (declared == .unresolved and lower_init_plan.boundTargetNode(p.type_expr) != null)
+        return self.initBinderType(p.type_expr, p.type_expr.data.type_expr.name, arg, self.inferExprType(arg)) orelse declared;
+    return declared;
+}
+
 /// Build a single mono fn for the given pack-fn + concrete arg types.
 /// The mono carries N positional pack-params (synthesised names
 /// `__pack_<name>_<i>`) plus any fixed-prefix non-pack params from
@@ -1202,20 +1428,7 @@ pub fn monomorphizePackFn(
 ) ?FuncId {
     var arguments = std.ArrayList(instances.Argument).empty;
     defer arguments.deinit(self.alloc);
-    instances.appendBindings(self.alloc, &arguments, type_bindings);
-    for (fd.params, 0..) |p, i| {
-        if (isPackParam(p)) break;
-        if (i >= call_node.args.len) break;
-        if (p.is_comptime) {
-            const argument = instances.Argument.literal(call_node.args[i]) orelse break;
-            arguments.append(self.alloc, argument) catch @panic("out of memory");
-        }
-    }
-    arguments.append(self.alloc, .{ .pack = arg_types }) catch @panic("out of memory");
-    const key: instances.Key = .{
-        .declaration = self.declId(.{ .fn_decl = fd }, fd.body.source_file),
-        .arguments = arguments.items,
-    };
+    const key = instanceKey(self, fd, call_node.args, type_bindings, arg_types, &arguments);
     if (self.pack_instances.get(key)) |fid| return fid;
     const owned_name = self.instanceName(mangled_name);
 
@@ -1224,22 +1437,15 @@ pub fn monomorphizePackFn(
     // caller's `narrowed`/`narrowed_refs` to avoid a false-positive unwrap gate.
     var nested_guard = Lowering.NestedBodyGuard.enterCached(self);
     defer nested_guard.restore();
+    self.forming_instance = lower_returns.instanceOwner(self, key);
 
-    const pack_param_idx = for (fd.params, 0..) |p, i| {
-        if (isPackParam(p)) break i;
-    } else unreachable;
+    const pack_param_idx = packParamIndex(fd);
     const pack_param = fd.params[pack_param_idx];
     const pack_name = pack_param.name;
-    const pack_proto: ?[]const u8 = if (pack_param.is_pack and pack_param.type_expr.data == .type_expr)
-        pack_param.type_expr.data.type_expr.name
-    else
-        null;
 
     // Save state — mirrors monomorphizeFunction. The mono body's exit is
     // isolated by the guard above, which owns the inline-return target.
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     const saved_scope = self.scope;
     const saved_defer_base = self.func_defer_base;
     const saved_target = self.target_type;
@@ -1258,9 +1464,7 @@ pub fn monomorphizePackFn(
         self.pack_arg_types = saved_pat;
         self.pack_constraint = saved_pcon;
         self.current_ctx_ref = saved_ctx_ref;
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
+        self.builder.restoreCursor(saved_cursor);
     }
 
     // Generic type-params inferred at the call site (e.g. `$R` from the
@@ -1271,53 +1475,11 @@ pub fn monomorphizePackFn(
 
     const wants_ctx = self.funcWantsImplicitCtx(fd);
 
-    // Synthesise pack-param names + AST ident nodes used to bind
-    // `args[<lit>]` substitutions during body lowering. Built
-    // BEFORE return-type resolution so the generic-`$R` path can
-    // pre-install the binding for type inference.
-    var pack_synth_names = std.ArrayList([]const u8).empty;
-    defer pack_synth_names.deinit(self.alloc);
-    var pack_arg_idents = std.ArrayList(*const Node).empty;
-    defer pack_arg_idents.deinit(self.alloc);
-    for (arg_types, 0..) |_, i| {
-        const synth_name = std.fmt.allocPrint(self.alloc, "__pack_{s}_{d}", .{ pack_name, i }) catch return null;
-        pack_synth_names.append(self.alloc, synth_name) catch return null;
-        const ident_node = self.alloc.create(Node) catch return null;
-        ident_node.* = .{
-            .span = fd.body.span,
-            .data = .{ .identifier = .{ .name = synth_name } },
-        };
-        pack_arg_idents.append(self.alloc, ident_node) catch return null;
-    }
-
-    // Resolve return type. When the declared type is a generic
-    // name (e.g. `(..$args) -> $R`), `resolveReturnType` would
-    // return an opaque struct TypeId and the mono's signature
-    // would be wrong. Pre-install the pack bindings + infer the
-    // ret type from the body's tail expression / first explicit
-    // `return X;` instead.
-    var pre_pan = std.StringHashMap([]const *const Node).init(self.alloc);
-    defer pre_pan.deinit();
-    pre_pan.put(pack_name, pack_arg_idents.items) catch return null;
-    var pre_ppc = std.StringHashMap(u32).init(self.alloc);
-    defer pre_ppc.deinit();
-    pre_ppc.put(pack_name, @intCast(arg_types.len)) catch return null;
-    var pre_pat = std.StringHashMap([]const TypeId).init(self.alloc);
-    defer pre_pat.deinit();
-    // This call's pack param joins the packs the instance's own bindings carry
-    // (`$F/(..$A)`); the map is replaced wholesale below.
-    if (self.pack_arg_types) |installed| {
-        var it = installed.iterator();
-        while (it.next()) |e| pre_pat.put(e.key_ptr.*, e.value_ptr.*) catch return null;
-    }
-    pre_pat.put(pack_name, arg_types) catch return null;
-    var pre_pcon = std.StringHashMap([]const u8).init(self.alloc);
-    defer pre_pcon.deinit();
-    if (pack_proto) |proto| pre_pcon.put(pack_name, proto) catch return null;
-    self.pack_arg_nodes = pre_pan;
-    self.pack_param_count = pre_ppc;
-    self.pack_arg_types = pre_pat;
-    self.pack_constraint = if (pack_proto != null) pre_pcon else null;
+    // The pack's element names and maps, built before the return resolves so
+    // an inferred return reads the elements; they stay installed for the body.
+    var frame = PackFrame.init(self, fd, arg_types);
+    defer frame.deinit();
+    frame.install();
 
     // Resolve the declared return + fixed-prefix param types in the pack fn's
     // OWN module, so a 2-flat-hop library type named in the signature is
@@ -1327,15 +1489,10 @@ pub fn monomorphizePackFn(
     const saved_sig_src = self.lexicalContext();
     self.setFunctionContext(fd);
 
-    const declared_is_generic_ret = blk: {
-        const rt = fd.return_type orelse break :blk false;
-        if (rt.data != .type_expr) break :blk false;
-        break :blk rt.data.type_expr.is_generic;
-    };
-    const ret_ty: TypeId = if (declared_is_generic_ret)
-        self.inferPackBodyReturnType(fd.body)
-    else
-        self.resolveReturnType(fd);
+    const returned = instanceReturn(self, fd, key, &frame);
+    const ret_ty = returned.ty;
+    const refused = returned.refused;
+    lower_returns.checkReturnBinderBounds(self, fd, ret_ty);
     self.target_type = ret_ty;
 
     // Param list: ctx (if needed) + fixed prefix + N pack params.
@@ -1362,7 +1519,7 @@ pub fn monomorphizePackFn(
     }
     for (arg_types, 0..) |ty, i| {
         params.append(self.alloc, .{
-            .name = self.module.types.internString(pack_synth_names.items[i]),
+            .name = self.module.types.internString(frame.names[i]),
             .ty = ty,
         }) catch return null;
     }
@@ -1391,7 +1548,7 @@ pub fn monomorphizePackFn(
     // comptime_param_nodes entries (so `@insert` substitution
     // works). Non-comptime non-pack params consume IR param
     // slots in order.
-    var cpn = std.StringHashMap(*const Node).init(self.alloc);
+    var cpn = std.StringHashMap(lower_comptime.ComptimeArgument).init(self.alloc);
     defer cpn.deinit();
     var param_idx: u32 = if (wants_ctx) 1 else 0;
     var ct_arg_idx: usize = 0;
@@ -1401,7 +1558,7 @@ pub fn monomorphizePackFn(
             if (ct_arg_idx < call_node.args.len) {
                 const call_arg = call_node.args[ct_arg_idx];
                 self.stampCallerSource(call_arg);
-                cpn.put(p.name, call_arg) catch return null;
+                cpn.put(p.name, .{ .node = call_arg }) catch return null;
                 // Bind as a runtime local for bare-name access.
                 // Lower the call arg as a value, then alloca + store.
                 const val = self.lowerExpr(call_arg);
@@ -1427,7 +1584,7 @@ pub fn monomorphizePackFn(
     var pack_param_slots = std.ArrayList(Ref).empty;
     defer pack_param_slots.deinit(self.alloc);
     for (arg_types, 0..) |ty, i| {
-        const synth_name = pack_synth_names.items[i];
+        const synth_name = frame.names[i];
         const slot = self.builder.alloca(ty);
         self.builder.store(slot, Ref.fromIndex(param_idx));
         scope.put(synth_name, .{ .ref = slot, .ty = ty, .is_alloca = true });
@@ -1462,9 +1619,10 @@ pub fn monomorphizePackFn(
 
     // Delegate to the shared body owner (mirrors the decl + generic paths) so
     // this pack-fn instance can't drift from them.
-    self.lowerFunctionBody(fd.body, ret_ty);
+    self.lowerFunctionBody(fd.body, ret_ty, refused != null);
+    if (refused) |answer| if (!self.expansion.awaiting()) lower_returns.refuseAnswer(self, fd, fd.name, answer);
     self.builder.finalize();
-    self.discardSpeculativeInstance(&self.pack_instances, key, fid);
+    self.instanceEnded(&self.pack_instances, key, fid);
     return fid;
 }
 

@@ -296,7 +296,7 @@ pub const TypeResolver = struct {
         if (environment == null) if (facts) |index| {
             if (index.lookup(.type_alias, name)) |alias_ty| return alias_ty;
         };
-        return table.intern(.{ .@"struct" = .{ .name = name_id, .fields = &.{} } });
+        return table.forwardStub(name_id);
     }
 
     /// Resolve a bare type name through the declaration facts. `skip_builtin`

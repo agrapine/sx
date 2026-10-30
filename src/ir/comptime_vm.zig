@@ -236,11 +236,15 @@ pub const FactAnswer = union(enum) {
 };
 
 /// Resolves the fact a parked evaluation awaits, running whatever work that
-/// needs while the evaluation is suspended. Carried by the `Vm` that installed
-/// it, so two evaluations under different owners never share one.
+/// needs while the evaluation is suspended, and answers which type names the
+/// program declares. Carried by the `Vm` that installed it, so two evaluations
+/// under different owners never share one.
 pub const FactScheduler = struct {
     ctx: ?*anyopaque,
     resolve: *const fn (ctx: ?*anyopaque, request: FactRequest) FactAnswer,
+    /// True when the program's source declares a named type `name`, whether or
+    /// not that declaration has registered its slot yet.
+    declares_type: *const fn (ctx: ?*anyopaque, name: types.StringId) bool,
 };
 
 /// One OWNED comptime evaluation: the VM — its heap, globals, and VM-local
@@ -278,6 +282,11 @@ pub const Evaluation = struct {
             .completed => |v| v,
             .parked => unreachable,
         };
+    }
+
+    /// Whether a bail reached a recovery value.
+    pub fn reachedRecovery(e: *const Evaluation) bool {
+        return e.vm.reached_recovery;
     }
 
     /// Hand the awaited fact's answer to the parked evaluation and run it on.
@@ -524,6 +533,10 @@ pub const Vm = struct {
     /// tag name or a one-line explanation, so the host can surface a real message,
     /// not a bare error.
     detail: ?[]const u8 = null,
+    /// The last bail reached a recovery value. Every body an evaluation calls
+    /// reports its errors whichever pass lowers it first, so the value's site
+    /// reported its error or awaits.
+    reached_recovery: bool = false,
     /// The instruction a `DivisionByZero` / `IntegerOverflow` bail failed at.
     arithmetic_fault: ?struct { source_file: ?[]const u8, span: inst_mod.Span } = null,
     /// Per-global memo of comptime-evaluated globals: `global_get` caches a
@@ -685,6 +698,9 @@ pub const Vm = struct {
                         try self.layoutConst(table, fields[0], .usize, addr);
                         try self.layoutConst(table, fields[1], sl.len_type, addr + table.lenWordOf(ty).?.offset);
                     },
+                    // `{ tag, payload area }` of a payload-free variant: the
+                    // area is the zeroed destination.
+                    .@"enum" => |e| try self.layoutConst(table, fields[0], e.tag_type, addr),
                     else => return self.failMsg("comptime VM: const aggregate at an unsupported type"),
                 }
             },
@@ -1665,6 +1681,15 @@ pub const Vm = struct {
             // never writes back, so the store has nowhere to land.
             .global_set => return self.failMsg("comptime code cannot mutate a global"),
 
+            .poison => {
+                self.reached_recovery = true;
+                return self.failMsg("comptime VM: reached a recovery value ('poison') of a site that reported an error");
+            },
+            .awaiting => {
+                self.reached_recovery = true;
+                return self.failMsg("comptime VM: reached a value ('awaiting') its fold still awaits");
+            },
+
             // An IR op with no VM arm — never a silent default.
             else => return self.failMissingOp(@tagName(ins.op)),
         }
@@ -2343,12 +2368,9 @@ pub const Vm = struct {
         // (which carries `defined = false`).
 
         const tbl = @constCast(table);
-        // The slot's nominal identity — accept the forward enum placeholder from
-        // `declare_type` AND an already-completed nominal of the same name (so a
-        // re-fill via two import edges is idempotent). A non-nominal handle (not a
-        // `declare_type`'d slot) is rejected.
-        const ident = nominalIdentOf(table.get(handle)) orelse
-            return self.failMsg("comptime register_type: handle is not a declare_type'd nominal slot");
+        if (self.hasDefinition(table, handle))
+            return self.failFmt("comptime register_type: '{s}' already has a definition, and a type cannot be re-defined", .{table.formatTypeName(self.machine.arena.allocator(), handle, null)});
+        const ident = nominalIdentOf(table.get(handle)).?;
 
         switch (kind) {
             2 => { // enum — members are variants, `ty` the payload (`void` for none)
@@ -2369,7 +2391,24 @@ pub const Vm = struct {
             },
             else => return self.failMsg("comptime register_type: unknown kind code"),
         }
+        tbl.meta_defined.put(handle, {}) catch return self.failMsg("comptime register_type: out of memory");
         return @as(Reg, handle.index());
+    }
+
+    /// True unless `handle` is a slot nothing has defined yet — a `declare`
+    /// placeholder or a forward-reference stub — under a name no source
+    /// declaration claims. A declaration that registers later still defines
+    /// the name, so it counts before its slot exists. Any other empty struct
+    /// (a generic instance, a type function's result) is defined.
+    fn hasDefinition(self: *const Vm, table: *const types.TypeTable, handle: TypeId) bool {
+        if (table.meta_defined.contains(handle)) return true;
+        const name = switch (table.get(handle)) {
+            .@"enum" => |e| if (e.defined) return true else e.name,
+            .@"struct" => |s| if (s.fields.len > 0 or !table.forward_stubs.contains(handle) or table.isDeclSlot(handle)) return true else s.name,
+            else => return true,
+        };
+        const scheduler = self.fact_scheduler orelse return false;
+        return scheduler.declares_type(scheduler.ctx, name);
     }
 
     /// Mint (or find) a forward `declare`'d nominal slot named `text`: an empty

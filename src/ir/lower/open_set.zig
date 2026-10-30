@@ -640,7 +640,7 @@ fn signatureFault(
         };
     }
     const want_ret: TypeId = if (declared.return_type) |rt| self.resolveDeclaredTypeSubSelf(rt, variant, set.source_file) else .void;
-    const got_ret: TypeId = if (impl.return_type) |rt| resolveMemberTypeIn(self, impl_env, rt, bindings != null) else .void;
+    const got_ret: TypeId = if (self.writtenReturn(impl)) |rt| resolveMemberTypeIn(self, impl_env, rt, bindings != null) else self.returnOfCallee(impl);
     if (self.typesClearlyDiffer(want_ret, got_ret)) {
         return .{
             .method = declared.name,
@@ -914,7 +914,12 @@ pub fn resolveLayoutFact(self: *Lowering, measured: TypeId) comptime_vm.FactAnsw
 /// publishing it — and all of it happens while the evaluation stays suspended
 /// at the instruction that asked.
 pub fn factScheduler(self: *Lowering) comptime_vm.FactScheduler {
-    return .{ .ctx = self, .resolve = resolveFact };
+    return .{ .ctx = self, .resolve = resolveFact, .declares_type = declaresType };
+}
+
+fn declaresType(ctx: ?*anyopaque, name: types.StringId) bool {
+    const self: *Lowering = @ptrCast(@alignCast(ctx.?));
+    return self.nameHasTypeAuthor(self.module.types.getString(name));
 }
 
 fn resolveFact(ctx: ?*anyopaque, request: comptime_vm.FactRequest) comptime_vm.FactAnswer {
@@ -1694,21 +1699,12 @@ fn emitDispatchBody(self: *Lowering, job: PendingDispatch) void {
         refuseMemberlessDispatch(self, job);
         return;
     }
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
     const saved_ctx = self.current_ctx_ref;
-    defer {
-        self.builder.func = saved_func;
-        self.builder.current_block = saved_block;
-        self.builder.inst_counter = saved_counter;
-        self.current_ctx_ref = saved_ctx;
-    }
+    defer self.current_ctx_ref = saved_ctx;
 
     const has_ctx = self.implicit_ctx_enabled;
-    const nparams = self.module.functions.items[@intFromEnum(job.fid)].params.len;
-    self.builder.func = job.fid;
-    self.builder.inst_counter = @intCast(nparams);
+    const saved_cursor = self.builder.enterFunction(job.fid);
+    defer self.builder.restoreCursor(saved_cursor);
     if (has_ctx) self.current_ctx_ref = Ref.fromIndex(0);
     const entry = self.builder.appendBlock(self.module.types.internString("entry"), &.{});
     self.builder.switchToBlock(entry);

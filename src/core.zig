@@ -303,6 +303,7 @@ pub const Compilation = struct {
         // other.
         try c_import.validateExternRefs(self.allocator, root, &self.diagnostics);
         if (self.diagnostics.hasErrors()) return error.CompileError;
+        lowering.assertNoPoisonBeforeError(&self.diagnostics);
 
         // Auto-link the JNI env TL runtime when lowering used it. The .c file
         // ships with the sx library; we resolve it through stdlib_paths so

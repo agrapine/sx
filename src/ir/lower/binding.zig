@@ -12,10 +12,14 @@ const TypeId = types.TypeId;
 
 /// The function a runtime binding calls: `name`'s declaration in its owner
 /// module, lowered and resolved to its id. Null when the owner module is not
-/// in the program.
+/// in the program. A hit outside a wait lowers again a body a fold returned to
+/// its stub.
 pub fn runtimeBinding(self: *Lowering, name: []const u8) ?FuncId {
-    if (self.runtime_binding_fids.get(name)) |fid| return fid;
     const b = runtime_bindings.find(name) orelse return null;
+    if (self.runtime_binding_fids.get(name)) |fid| {
+        if (!self.expansion.awaiting()) _ = resolveBinding(self, b);
+        return fid;
+    }
     const fid = resolveBinding(self, b) orelse return null;
     self.runtime_binding_fids.put(name, fid) catch {};
     return fid;

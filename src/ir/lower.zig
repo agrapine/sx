@@ -52,6 +52,7 @@ const lower_call = @import("lower/call.zig");
 const lower_binding = @import("lower/binding.zig");
 const lower_cvariadic = @import("lower/cvariadic.zig");
 const lower_pack = @import("lower/pack.zig");
+const lower_returns = @import("lower/returns.zig");
 const lower_generic = @import("lower/generic.zig");
 const lower_expr = @import("lower/expr.zig");
 const lower_closure = @import("lower/closure.zig");
@@ -89,6 +90,13 @@ pub const DeclSubstitution = struct {
         ambient,
         /// The declaration's own type bindings; null when it binds none.
         own: ?std.StringHashMap(TypeId),
+        /// The bindings of the function instance whose body declares it.
+        instance: Instance,
+    };
+
+    pub const Instance = struct {
+        types: ?std.StringHashMap(TypeId),
+        values: ?std.StringHashMap(i64),
     };
 };
 
@@ -106,6 +114,33 @@ fn putAbsentLocalTypes(view: *LocalTypes, from: *const LocalTypes) void {
 pub const LocalType = struct {
     source: []const u8,
     decl: *const anyopaque,
+};
+
+pub const LocalTypeSite = struct {
+    decl: *const Node,
+    owner: LambdaOwner,
+};
+
+pub const LocalFnSite = struct {
+    decl: *const ast.FnDecl,
+    owner: LambdaOwner,
+    /// The type bindings in force, as `instances.appendBindings` lists them:
+    /// an `inline for` over types declares the function once per type.
+    bindings: []const instances.Argument,
+
+    pub const Context = struct {
+        pub fn hash(_: Context, site: LocalFnSite) u64 {
+            var h = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&h, site.decl);
+            std.hash.autoHash(&h, site.owner);
+            std.hash.autoHashStrat(&h, site.bindings, .DeepRecursive);
+            return h.final();
+        }
+
+        pub fn eql(_: Context, a: LocalFnSite, b: LocalFnSite) bool {
+            return a.decl == b.decl and std.meta.eql(a.owner, b.owner) and instances.argumentsEql(a.bindings, b.bindings);
+        }
+    };
 };
 
 /// The local types a type-name verdict sees: the live scopes above `floor`,
@@ -347,8 +382,20 @@ pub const Binding = struct {
     /// `<iterable>[<i>]` of the current unroll iteration (`ref` is `.none`).
     /// Identifier consumers substitute this node, so the capture inherits the
     /// element's full semantics — concrete-arg substitution, typing, and the
-    /// interface-only constraint check.
+    /// interface-only constraint check. A name return inference binds aliases
+    /// what it is declared from (`returns.Locals`).
     alias_node: ?*ast.Node = null,
+    /// The scope `alias_node` types under: the one in force where the name was
+    /// declared, which never holds the name itself. Null types it under the
+    /// name's use.
+    alias_scope: ?*Scope = null,
+    /// A destructure target: the element at this position of the value
+    /// `alias_node` names.
+    alias_element: ?u32 = null,
+    /// A local constant a return inference binds: what it is declared from,
+    /// and the scope that reads it, kept once its type is known.
+    constant_of: ?*ast.Node = null,
+    constant_scope: ?*Scope = null,
     origin: Origin = .other,
     untyped: ?program_index_mod.Untyped = null,
     /// An untyped integer local constant's exact value, which each read folds
@@ -356,6 +403,9 @@ pub const Binding = struct {
     untyped_integer: ?i128 = null,
     /// A `:=` local initialized from an untyped string constant: that initializer.
     literal_init: ?*const ast.Node = null,
+    /// A local `::` constant or a `for` element that names no storage a slice
+    /// can view, judged where it is bound.
+    temporary: bool = false,
     /// The binding names a C `va_list` this frame BORROWS — an incoming
     /// boundary parameter. Its caller opened it and ends it, so `@vaStart` /
     /// `@vaEnd` here would act on another frame's list.
@@ -378,6 +428,10 @@ pub const Scope = struct {
     next_binding_id: *u64,
     /// What a value binding reached by crossing this scope is.
     boundary: Boundary = .none,
+    /// For a `comptime_eval` boundary: the function the bindings above it
+    /// belong to. Null for an evaluation no function is built around, as in a
+    /// return inference.
+    owner: ?FuncId = null,
 
     pub const Boundary = enum {
         /// Ordinary nesting — a binding above is in scope.
@@ -392,6 +446,13 @@ pub const Scope = struct {
         /// own locals, and its `_{ … }` fields; the chain above is walked only
         /// by the boundary lookups, which name the env field to write.
         lambda,
+        /// The ROOT scope of a compile-time evaluation over an enclosing body.
+        /// A value binding above it belongs to `owner`, whose refs the
+        /// evaluation's function cannot read: a local constant's value is
+        /// emitted again, and any other binding is a runtime value, which has
+        /// none at compile time. A return inference's local constant has no
+        /// ref, and reads as what it is declared from.
+        comptime_eval,
     };
 
     pub fn init(alloc: Allocator, parent: ?*Scope, next_binding_id: *u64) Scope {
@@ -421,6 +482,14 @@ pub const Scope = struct {
         self.map.put(name, declared) catch unreachable;
     }
 
+    /// `lookup`'s binding in place, so a lazy binding is typed once.
+    pub fn lookupPtr(self: *Scope, name: []const u8) ?*Binding {
+        if (self.map.getPtr(name)) |b| return b;
+        if (self.boundary == .lambda) return null;
+        if (self.parent) |p| return p.lookupPtr(name);
+        return null;
+    }
+
     pub fn bindingId(self: *const Scope, name: []const u8) ?BindingId {
         const b = self.lookup(name) orelse return null;
         return b.id;
@@ -441,16 +510,50 @@ pub const Scope = struct {
     /// `binding` is null when the name is absent entirely (the ordinary
     /// unresolved path); non-null with `crossed == .none` is a normal in-scope
     /// hit.
-    pub const ScopedBinding = struct { binding: ?Binding, crossed: Boundary };
+    /// `owner` is the function a binding reached across a `comptime_eval`
+    /// boundary belongs to.
+    pub const ScopedBinding = struct {
+        binding: ?Binding,
+        crossed: Boundary,
+        owner: ?FuncId = null,
+
+        /// The function a local constant reached across a `comptime_eval`
+        /// boundary belongs to; its value, not its ref, is what the
+        /// evaluation reads.
+        pub fn constantOwner(sb: ScopedBinding) ?FuncId {
+            const b = sb.binding orelse return null;
+            return if (sb.crossed == .comptime_eval and b.origin == .local_const) sb.owner else null;
+        }
+    };
     pub fn lookupBoundary(self: *const Scope, name: []const u8) ScopedBinding {
         var s: ?*const Scope = self;
-        var crossed: Boundary = .none;
+        var crossing = Crossing{};
         while (s) |sc| : (s = sc.parent) {
-            if (sc.map.get(name)) |b| return .{ .binding = b, .crossed = crossed };
-            if (crossed == .none) crossed = sc.boundary;
+            if (sc.map.get(name)) |b| return .{ .binding = b, .crossed = crossing.of(b), .owner = crossing.owner };
+            crossing.cross(sc);
         }
         return .{ .binding = null, .crossed = .none };
     }
+
+    /// The boundaries a lookup has crossed so far.
+    const Crossing = struct {
+        first: Boundary = .none,
+        evaluation: bool = false,
+        owner: ?FuncId = null,
+
+        fn cross(c: *Crossing, sc: *const Scope) void {
+            if (sc.boundary == .comptime_eval) {
+                c.evaluation = true;
+                c.owner = sc.owner;
+            } else if (c.first == .none) c.first = sc.boundary;
+        }
+
+        fn of(c: Crossing, b: Binding) Boundary {
+            if (c.first != .none) return c.first;
+            if (!c.evaluation or b.constant_of != null) return .none;
+            return .comptime_eval;
+        }
+    };
 
     pub fn lookupFn(self: *const Scope, name: []const u8) ?[]const u8 {
         if (self.fn_names.get(name)) |mangled| return mangled;
@@ -491,14 +594,14 @@ pub const Scope = struct {
     /// legally callable. A `.binding` found across it is an enclosing local
     /// (closure value, fn pointer, anything) the body cannot reach — the call
     /// site diagnoses instead of dispatching through the dead Ref (Bus error).
-    pub const NearestBoundary = struct { near: NearestName, crossed: Boundary };
+    pub const NearestBoundary = struct { near: NearestName, crossed: Boundary, owner: ?FuncId = null };
     pub fn lookupNearestBoundary(self: *const Scope, name: []const u8) ?NearestBoundary {
         var s: ?*const Scope = self;
-        var crossed: Boundary = .none;
+        var crossing = Crossing{};
         while (s) |sc| : (s = sc.parent) {
-            if (sc.map.get(name)) |b| return .{ .near = .{ .binding = b }, .crossed = crossed };
-            if (sc.fn_names.get(name)) |m| return .{ .near = .{ .local_fn = m }, .crossed = crossed };
-            if (crossed == .none) crossed = sc.boundary;
+            if (sc.map.get(name)) |b| return .{ .near = .{ .binding = b }, .crossed = crossing.of(b), .owner = crossing.owner };
+            if (sc.fn_names.get(name)) |m| return .{ .near = .{ .local_fn = m }, .crossed = crossing.first };
+            crossing.cross(sc);
         }
         return null;
     }
@@ -540,8 +643,66 @@ fn dotCallable(info: imports_mod.DeclInfo) bool {
 
 // ── Lowering ────────────────────────────────────────────────────────────
 
-/// A literal belongs to its source function's specialization, including inside initializer thunks.
-pub const LambdaKey = struct { lam: *const ast.Lambda, func: ?FuncId };
+/// The body a written literal's env type is minted for: a function instance —
+/// a declared, generic, pack or inlined comptime body, numbered in
+/// `instance_owners` — which exists before its function does, or, outside any
+/// instance, the function being built.
+pub const LambdaOwner = union(enum) { instance: u32, function: ?FuncId };
+
+/// A literal belongs to the body forming it, including inside initializer thunks.
+pub const LambdaKey = struct { lam: *const ast.Lambda, owner: LambdaOwner };
+
+/// How many `poison`s a body holds that no reported error explains, and where
+/// the first one is.
+pub const PoisonSite = struct {
+    count: u32,
+    span: inst_mod.Span,
+    source_file: ?[]const u8,
+};
+
+/// A body a fold attempt finished before its first wait, with what returns it
+/// to its stub.
+pub const FoldBody = union(enum) {
+    /// A declared function or method: its slot takes back `stub`.
+    declared: struct { func: FuncId, stub: Function, name: []const u8 },
+    /// A function lowered under `name` with no declared slot, a body-local
+    /// one: it returns to an extern stub under that name.
+    local: struct { func: FuncId, name: []const u8 },
+    /// A generic or pack instance: it leaves `cache`.
+    instance: struct { func: FuncId, cache: *instances.Cache(FuncId), key: instances.Key },
+    /// A lambda: it leaves `unique_lambdas`, or its formation's instances,
+    /// and the next lowering of its literal in the same body takes its slot.
+    lambda: struct { func: FuncId, key: LambdaKey },
+    /// A compile-time evaluation's wrapper: its reader lowers a new one.
+    wrapper: FuncId,
+    /// A `@run` module constant: it leaves the program index, and its global
+    /// no longer runs `wrapper`, which has a record of its own.
+    constant: struct { declaration: imports_mod.DeclId, global: inst_mod.GlobalId, wrapper: FuncId },
+
+    pub fn func(body: FoldBody) FuncId {
+        return switch (body) {
+            .declared => |d| d.func,
+            .local => |l| l.func,
+            .instance => |i| i.func,
+            .lambda => |l| l.func,
+            .wrapper => |f| f,
+            .constant => |c| c.wrapper,
+        };
+    }
+};
+
+/// A refusal of a return nothing typed: the diagnostic, and the body it is
+/// about.
+pub const FoldRefusal = struct {
+    diagnostic: usize,
+    func: FuncId,
+};
+
+/// Where a fold attempt's records begin.
+pub const FoldMark = struct {
+    bodies: usize,
+    refusals: usize,
+};
 
 pub const Lowering = struct {
     module: *Module,
@@ -556,6 +717,9 @@ pub const Lowering = struct {
     /// operand, and each operand a reached node computes its value from at its
     /// own target (see `reachOperand`).
     cast_reached: ?*const Node = null,
+    /// The `==`/`!=` whose operands `lowerBinaryOp` is lowering. A bare `.X`
+    /// operand of it names the variant's tag alone, payload or not.
+    equality: ?*const ast.BinaryOp = null,
     /// The inferred type of the arithmetic, bitwise or shift operation
     /// `lowerBinaryOp` lowered last, which its parent operation reads in place
     /// of typing that operand's subtree.
@@ -581,7 +745,7 @@ pub const Lowering = struct {
     /// tell a canonical `@` declaration from a same-named file elsewhere.
     stdlib_paths: []const []const u8 = &.{},
     resolved_root: ?*const Node = null, // full AST root (for building comptime modules)
-    comptime_param_nodes: ?std.StringHashMap(*const Node) = null, // active comptime substitutions
+    comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument) = null, // active comptime substitutions
     /// Impl binders to seed a monomorphization with: a blanket impl's method
     /// signature spells the impl's own binders (`$T` in
     /// `impl @BuildSink($T) for Sink($T)`), and only the carrier's
@@ -591,6 +755,20 @@ pub const Lowering = struct {
     /// The env struct a `|…|_{ … }` literal IS, mapped to the function it calls.
     /// A type answers here exactly when it is some literal's own unique type.
     unique_lambdas: std.AutoHashMap(TypeId, lower_closure.UniqueLambda),
+    /// Lambdas whose body ended while the current fold attempt awaited.
+    awaited_lambdas: std.ArrayList(FuncId) = .empty,
+    /// The `poison`s each function's body holds that were emitted while no
+    /// error stood.
+    poisons_before_error: std.AutoHashMapUnmanaged(FuncId, PoisonSite) = .empty,
+    /// The bodies and `@run` constants the fold attempts in progress finished
+    /// before their first wait.
+    fold_bodies: std.ArrayList(FoldBody) = .empty,
+    /// The refusals of a return nothing typed that the fold attempts in
+    /// progress reported before their first wait.
+    fold_refusals: std.ArrayList(FoldRefusal) = .empty,
+    /// The slot of each lambda a fold attempt returned to its stub, by its
+    /// literal and the body forming it.
+    returned_lambdas: std.AutoHashMapUnmanaged(LambdaKey, FuncId) = .empty,
     /// The `impl (sig) for T` a nominal carries, by conformer TypeId. A nominal
     /// holds at most one, so the map is the coherence check as well as the
     /// dispatch table.
@@ -825,20 +1003,31 @@ pub const Lowering = struct {
     /// A written lambda literal's env struct, interned once for the typer and
     /// the lowering alike, keyed by the literal.
     lambda_env_types: std.AutoHashMap(LambdaKey, TypeId),
-    init_recipe_owners: std.AutoHashMap(FuncId, ?FuncId),
+    /// The body an initializer recipe's function forms its literals for.
+    init_recipe_owners: std.AutoHashMap(FuncId, LambdaOwner),
+    /// Each function instance a literal is formed in, numbered for `LambdaOwner`.
+    instance_owners: instances.Cache(u32),
+    /// The instance whose body, its lambdas' bodies included, is being typed or
+    /// lowered; null outside any function instance.
+    forming_instance: ?u32 = null,
+    /// The inline call of a comptime function being typed or lowered.
+    inline_call: ?lower_returns.InlineCall = null,
     /// The literal each such env type was named for.
     env_lambdas: std.AutoHashMap(TypeId, *const ast.Lambda),
+    /// The callable signature each such literal was formed against, which a
+    /// function materialized from its env type types its parameters from.
+    env_lambda_sigs: std.AutoHashMap(TypeId, lower_closure.CallableSig),
     /// The env type whose function is being materialized on demand.
     materializing_lambda: ?TypeId = null,
     current_runtime_class: ?*const ast.RuntimeClassDecl = null, // set while lowering a `main = true` (or any sx-defined `@JniClass`) bodied method — `super.method(args)` dispatch resolves the parent class against this fcd's `extends =`
     current_runtime_method: ?ast.RuntimeMethodDecl = null, // the specific method whose body is being lowered; `super.<same_name>(...)` reuses its signature
     current_fn_decl: ?*const ast.FnDecl = null, // the declaration whose body is being lowered; `@vaStart` reads its `...` tail from it
-    /// A RETURN-position callable binder (`-> $F/(i64) -> i64`), while the type
-    /// it names is still unknown. Nothing at a call decides that binder, so the
-    /// value the body hands back fixes the function's return type.
+    /// A RETURN-position callable binder (`-> $F/(i64) -> i64`) no call binds,
+    /// while its body lowers: each value the body hands back types under the
+    /// bound's signature.
     pending_callable_return: ?*const ast.Node = null,
-    /// The type a return-position callable binder is fixed to, once an exit has
-    /// handed one back. Every later exit answers to it: a body returns one type.
+    /// The return routine's answer for that binder. Every exit answers to it: a
+    /// body returns one type.
     fixed_callable_ret: ?TypeId = null,
     /// Parameter and return types an unannotated `|x|` reads when the expected
     /// type is a callable binder. The argument's type is its own shape; this is
@@ -877,7 +1066,7 @@ pub const Lowering = struct {
     /// report the same error two or three times as the speculative fast path
     /// diagnoses and its null-fallback re-lowers through the guarded
     /// identifier machinery. First site wins; later sites stay silent-but-
-    /// poisoned (they still return placeholders, and hasErrors() aborts).
+    /// poisoned (they still return a poison, and hasErrors() aborts).
     diag_enclosing_seen: std.StringHashMap(void) = undefined,
     /// Dedupe for the const-alias-cycle diagnostic, keyed by the identity of
     /// the cycle's head declaration: `followAliasChain` is probed
@@ -966,7 +1155,31 @@ pub const Lowering = struct {
     /// Functions and structs declared inside a function body, methods of such
     /// structs included.
     body_local_fns: std.AutoHashMap(*const ast.FnDecl, void),
-    body_local_structs: std.AutoHashMap(*const ast.StructDecl, void),
+    /// The innermost body whose return is being inferred.
+    inferring_returns: ?*lower_returns.Frame = null,
+    /// Settled inferred returns, by declaration and the substitution in force.
+    inferred_returns: instances.Cache(lower_returns.Inferred),
+    /// Declared functions whose return the routine settles once every
+    /// declaration, global type and source site is registered.
+    unsettled_returns: std.ArrayList(UnsettledReturn) = .empty,
+    /// Every queued declaration's return has been settled; a declaration made
+    /// later infers at once.
+    returns_settled: bool = false,
+    /// A body-local function's mangled name → the type bindings in force where
+    /// that lowering of its enclosing body declares it. Each lowering of a
+    /// generic body declares its functions under names of its own.
+    local_fn_bindings: std.StringHashMap(?std.StringHashMap(TypeId)),
+    /// A body-local function → the name of the function each body declaring it
+    /// declares under each set of type bindings, alike when its return is
+    /// inferred and when it lowers.
+    local_fn_names: std.HashMap(LocalFnSite, []const u8, LocalFnSite.Context, std.hash_map.default_max_load_percentage),
+    body_local_structs: std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance),
+    /// A body-local type declaration → the body that declares it first, typed
+    /// or lowered, which declares its type from the written node.
+    local_type_owners: std.AutoHashMap(*const Node, LambdaOwner),
+    /// A body-local type declaration declared by another body → the copy of it
+    /// that body declares its type from.
+    local_type_copies: std.AutoHashMap(LocalTypeSite, *const Node),
     /// A body-local declaration, or a node lowered away from where it is
     /// written → the local types in view there.
     writer_types: std.AutoHashMap(*const anyopaque, ?*const LocalTypes),
@@ -1047,6 +1260,10 @@ pub const Lowering = struct {
     /// and trips LLVM's "Terminator found in the middle of a basic
     /// block" verifier.
     inline_return_target: ?InlineExit = null,
+    /// The caller's side of the isolated inline call whose body is being
+    /// lowered, or null outside one. A pack argument (`args[i]`) is a node of
+    /// the call site, so it lowers and types in this frame, not in the body.
+    inline_arg_frame: ?*const lower_comptime.InlineArgFrame = null,
     /// The `try { … }` boundary in scope. A `raise` or a failing `try` under
     /// it exits there instead of propagating to the function.
     error_boundary: ?ErrorBoundary = null,
@@ -1091,6 +1308,16 @@ pub const Lowering = struct {
     /// order does not matter.
     comptime_type_list_aliases: std.StringHashMap([]const u8),
     diagnostics: ?*errors.DiagnosticList = null, // error reporting with source locations
+    /// The list a pass with `diagnostics` null suppresses (`Mute`). A body
+    /// lowered once for every caller, and a type-function instance, report to
+    /// it whichever pass reaches them first.
+    muted_diagnostics: ?*errors.DiagnosticList = null,
+    /// Errors a pass with `diagnostics` null suppressed, counted where a
+    /// `poison` follows one.
+    muted_errors: usize = 0,
+    /// Recovery values of an enclosing function that compile-time evaluations
+    /// have read.
+    crossed_recoveries: usize = 0,
     /// `(src, dst)` pairs an `Into` conversion is being lowered for: a `convert`
     /// body that re-enters the same pair is refused rather than monomorphized forever.
     convert_reentrancy: std.AutoHashMap(u64, void),
@@ -1150,6 +1377,9 @@ pub const Lowering = struct {
     pub const StructConstInfo = struct {
         value: *const Node,
         ty: ?TypeId, // null if no type annotation (inferred)
+        /// The struct declaring the constant; its value lowers under the
+        /// struct's member substitution.
+        owner: TypeId,
     };
 
     /// Identity key for a struct-level constant: the declaring struct's
@@ -1259,6 +1489,9 @@ pub const Lowering = struct {
         ret_var_name: ?[]const u8,
     };
 
+    /// A declared function whose inferred return Pass 1h settles.
+    pub const UnsettledReturn = struct { fd: *const ast.FnDecl, fid: FuncId, name: []const u8 };
+
     /// Caller-state protection for lowering a function body re-entrantly — a
     /// lazily lowered callee, a qualified `ns.fn` alias, or an out-of-line
     /// same-name author. `enter` snapshots the in-progress builder / scope /
@@ -1267,9 +1500,7 @@ pub const Lowering = struct {
     /// transparent to the caller's own lowering.
     pub const FnBodyReentry = struct {
         l: *Lowering,
-        func: ?FuncId,
-        block: ?BlockId,
-        counter: u32,
+        cursor: Builder.Cursor,
         scope: ?*Scope,
         defer_base: usize,
         force_block_value: bool,
@@ -1286,6 +1517,7 @@ pub const Lowering = struct {
         pack_param_count: ?std.StringHashMap(u32),
         pack_arg_types: ?std.StringHashMap([]const TypeId),
         inline_return_target: ?InlineExit,
+        inline_arg_frame: ?*const lower_comptime.InlineArgFrame,
         error_boundary: ?ErrorBoundary,
         narrowed: std.AutoHashMap(BindingId, []const CallArgument),
         open_calls: std.ArrayList(OpenCall),
@@ -1296,13 +1528,16 @@ pub const Lowering = struct {
         continue_target: ?BlockId,
         loop_defer_base: usize,
         build_scopes: std.ArrayList(lower_build_block.Scope),
+        forming_instance: ?u32,
+        inline_call: ?lower_returns.InlineCall,
+        comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument),
+        diagnostics: ?*errors.DiagnosticList,
 
         pub fn enter(l: *Lowering) FnBodyReentry {
             const g = FnBodyReentry{
                 .l = l,
-                .func = l.builder.func,
-                .block = l.builder.current_block,
-                .counter = l.builder.inst_counter,
+                .diagnostics = l.diagnostics,
+                .cursor = l.builder.cursor,
                 .scope = l.scope,
                 .defer_base = l.func_defer_base,
                 .force_block_value = l.force_block_value,
@@ -1319,6 +1554,7 @@ pub const Lowering = struct {
                 .pack_param_count = l.pack_param_count,
                 .pack_arg_types = l.pack_arg_types,
                 .inline_return_target = l.inline_return_target,
+                .inline_arg_frame = l.inline_arg_frame,
                 .error_boundary = l.error_boundary,
                 // Flow narrowing is lexical to one function body — a nested
                 // (closure / local-fn) lowering starts with a fresh, empty
@@ -1334,6 +1570,9 @@ pub const Lowering = struct {
                 .continue_target = l.continue_target,
                 .loop_defer_base = l.loop_defer_base,
                 .build_scopes = l.build_scopes,
+                .forming_instance = l.forming_instance,
+                .inline_call = l.inline_call,
+                .comptime_param_nodes = l.comptime_param_nodes,
             };
             l.narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(l.alloc);
             l.open_calls = .empty;
@@ -1344,6 +1583,7 @@ pub const Lowering = struct {
             l.continue_target = null;
             l.loop_defer_base = 0;
             l.build_scopes = .empty;
+            l.forming_instance = null;
             // The `context.jni` Ref stack is lexical to ONE function's instruction
             // stream; move the visible base to the current top. Pack-fn mono
             // state is likewise lexical to the pack-fn body — null it so a
@@ -1354,6 +1594,7 @@ pub const Lowering = struct {
             l.pack_param_count = null;
             l.pack_arg_types = null;
             l.inline_return_target = null;
+            l.inline_arg_frame = null;
             l.error_boundary = null;
             l.func_defer_base = l.defer_stack.items.len;
             l.force_block_value = false;
@@ -1365,17 +1606,28 @@ pub const Lowering = struct {
             return g;
         }
 
-        /// A declared body is lowered once and shared by every caller, so no
-        /// caller's generic substitution reaches it.
-        pub fn enterCached(l: *Lowering) FnBodyReentry {
+        /// A body lowered once and kept for every later caller reports its
+        /// errors under a caller's muted pass too.
+        pub fn enterKept(l: *Lowering) FnBodyReentry {
             const g = enter(l);
+            l.diagnostics = l.diagnostics orelse l.muted_diagnostics;
+            return g;
+        }
+
+        /// A declared body is lowered once and shared by every caller, so no
+        /// caller's generic substitution or comptime parameter reaches it.
+        pub fn enterCached(l: *Lowering) FnBodyReentry {
+            const g = enterKept(l);
             l.type_bindings = null;
             l.comptime_value_bindings = null;
+            l.comptime_param_nodes = null;
+            l.inline_call = null;
             return g;
         }
 
         pub fn restore(g: FnBodyReentry) void {
             const l = g.l;
+            l.diagnostics = g.diagnostics;
             l.restoreLexicalContext(g.context);
             l.module_const_frame = g.module_const_frame;
             l.struct_const_frame = g.struct_const_frame;
@@ -1387,14 +1639,13 @@ pub const Lowering = struct {
             l.scope = g.scope;
             l.func_defer_base = g.defer_base;
             l.force_block_value = g.force_block_value;
-            l.builder.func = g.func;
-            l.builder.current_block = g.block;
-            l.builder.inst_counter = g.counter;
+            l.builder.restoreCursor(g.cursor);
             l.jni_env_stack_base = g.jni_env_base;
             l.pack_arg_nodes = g.pack_arg_nodes;
             l.pack_param_count = g.pack_param_count;
             l.pack_arg_types = g.pack_arg_types;
             l.inline_return_target = g.inline_return_target;
+            l.inline_arg_frame = g.inline_arg_frame;
             l.error_boundary = g.error_boundary;
             l.narrowed.deinit();
             l.narrowed = g.narrowed;
@@ -1411,6 +1662,9 @@ pub const Lowering = struct {
             l.loop_defer_base = g.loop_defer_base;
             l.build_scopes.deinit(l.alloc);
             l.build_scopes = g.build_scopes;
+            l.forming_instance = g.forming_instance;
+            l.inline_call = g.inline_call;
+            l.comptime_param_nodes = g.comptime_param_nodes;
         }
     };
 
@@ -1432,7 +1686,8 @@ pub const Lowering = struct {
     ///   that replay happens to be on the stack;
     /// - the inlined-body exit: `inline_return_target` names a slot in the
     ///   ENCLOSING function's `Ref` space and a block of its CFG, so a `return`
-    ///   in the nested body would store and branch across a function boundary.
+    ///   in the nested body would store and branch across a function boundary;
+    ///   `inline_arg_frame` names a scope of the enclosing function the same way.
     pub const NestedBodyGuard = struct {
         l: *Lowering,
         narrowed: std.AutoHashMap(BindingId, []const CallArgument),
@@ -1445,6 +1700,7 @@ pub const Lowering = struct {
         loop_defer_base: usize,
         build_scopes: std.ArrayList(lower_build_block.Scope),
         inline_return_target: ?InlineExit,
+        inline_arg_frame: ?*const lower_comptime.InlineArgFrame,
         error_boundary: ?ErrorBoundary,
         current_fn_decl: ?*const ast.FnDecl,
         pending_callable_return: ?*const ast.Node,
@@ -1456,10 +1712,15 @@ pub const Lowering = struct {
         comptime_value_bindings: ?std.StringHashMap(i64),
         range_cursor: ?*const RangeCursor,
         cast_operand: ?CastOperand,
+        forming_instance: ?u32,
+        inline_call: ?lower_returns.InlineCall,
+        comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument),
+        diagnostics: ?*errors.DiagnosticList,
 
         pub fn enter(l: *Lowering) NestedBodyGuard {
             const g = NestedBodyGuard{
                 .l = l,
+                .diagnostics = l.diagnostics,
                 .pending_callable_return = l.pending_callable_return,
                 .fixed_callable_ret = l.fixed_callable_ret,
                 .lambda_sig_target = l.lambda_sig_target,
@@ -1478,9 +1739,13 @@ pub const Lowering = struct {
                 .loop_defer_base = l.loop_defer_base,
                 .build_scopes = l.build_scopes,
                 .inline_return_target = l.inline_return_target,
+                .inline_arg_frame = l.inline_arg_frame,
                 .error_boundary = l.error_boundary,
                 .current_fn_decl = l.current_fn_decl,
                 .cast_operand = l.cast_operand,
+                .forming_instance = l.forming_instance,
+                .inline_call = l.inline_call,
+                .comptime_param_nodes = l.comptime_param_nodes,
             };
             l.narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(l.alloc);
             l.open_calls = .empty;
@@ -1492,6 +1757,7 @@ pub const Lowering = struct {
             l.loop_defer_base = 0;
             l.build_scopes = .empty;
             l.inline_return_target = null;
+            l.inline_arg_frame = null;
             l.error_boundary = null;
             l.current_fn_decl = null;
             l.pending_callable_return = null;
@@ -1501,17 +1767,28 @@ pub const Lowering = struct {
             return g;
         }
 
-        pub fn enterCached(l: *Lowering) NestedBodyGuard {
+        /// A body lowered once and kept for every later lowering reports its
+        /// errors under a caller's muted pass too.
+        pub fn enterKept(l: *Lowering) NestedBodyGuard {
             const g = enter(l);
+            l.diagnostics = l.diagnostics orelse l.muted_diagnostics;
+            return g;
+        }
+
+        pub fn enterCached(l: *Lowering) NestedBodyGuard {
+            const g = enterKept(l);
             l.module_const_frame = null;
             l.struct_const_frame = null;
             l.type_bindings = null;
             l.comptime_value_bindings = null;
+            l.comptime_param_nodes = null;
+            l.inline_call = null;
             l.range_cursor = null;
             return g;
         }
 
         pub fn restore(g: NestedBodyGuard) void {
+            g.l.diagnostics = g.diagnostics;
             g.l.narrowed.deinit();
             g.l.narrowed = g.narrowed;
             g.l.open_calls.deinit(g.l.alloc);
@@ -1528,6 +1805,7 @@ pub const Lowering = struct {
             g.l.build_scopes.deinit(g.l.alloc);
             g.l.build_scopes = g.build_scopes;
             g.l.inline_return_target = g.inline_return_target;
+            g.l.inline_arg_frame = g.inline_arg_frame;
             g.l.error_boundary = g.error_boundary;
             g.l.current_fn_decl = g.current_fn_decl;
             g.l.pending_callable_return = g.pending_callable_return;
@@ -1539,6 +1817,29 @@ pub const Lowering = struct {
             g.l.comptime_value_bindings = g.comptime_value_bindings;
             g.l.range_cursor = g.range_cursor;
             g.l.cast_operand = g.cast_operand;
+            g.l.forming_instance = g.forming_instance;
+            g.l.inline_call = g.inline_call;
+            g.l.comptime_param_nodes = g.comptime_param_nodes;
+        }
+    };
+
+    /// Diagnostics off until `restore`, the list they would reach kept as
+    /// `muted_diagnostics`.
+    pub const Mute = struct {
+        l: *Lowering,
+        diagnostics: ?*errors.DiagnosticList,
+        muted_diagnostics: ?*errors.DiagnosticList,
+
+        pub fn enter(l: *Lowering) Mute {
+            const m = Mute{ .l = l, .diagnostics = l.diagnostics, .muted_diagnostics = l.muted_diagnostics };
+            if (l.diagnostics) |d| l.muted_diagnostics = d;
+            l.diagnostics = null;
+            return m;
+        }
+
+        pub fn restore(m: Mute) void {
+            m.l.diagnostics = m.diagnostics;
+            m.l.muted_diagnostics = m.muted_diagnostics;
         }
     };
 
@@ -1555,6 +1856,10 @@ pub const Lowering = struct {
                 .own => |bindings| {
                     l.type_bindings = bindings;
                     l.comptime_value_bindings = null;
+                },
+                .instance => |instance| {
+                    l.type_bindings = instance.types;
+                    l.comptime_value_bindings = instance.values;
                 },
             }
             l.enterTypeView(substitution.local_types);
@@ -1679,6 +1984,7 @@ pub const Lowering = struct {
             .type_function_mints = std.AutoHashMap(TypeId, instances.Key).init(module.alloc),
             .function_instances = instances.Cache(FuncId).init(module.alloc),
             .pack_instances = instances.Cache(FuncId).init(module.alloc),
+            .inferred_returns = instances.Cache(lower_returns.Inferred).init(module.alloc),
             .protocol_instances = instances.Cache(TypeId).init(module.alloc),
             .protocol_instance_names = instances.Cache([]const u8).init(module.alloc),
             .instance_names = std.StringHashMap(void).init(module.alloc),
@@ -1704,7 +2010,11 @@ pub const Lowering = struct {
             .runtime_class_namespaces = std.AutoHashMap(*const ast.NamespaceDecl, void).init(module.alloc),
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
-            .body_local_structs = std.AutoHashMap(*const ast.StructDecl, void).init(module.alloc),
+            .local_fn_bindings = std.StringHashMap(?std.StringHashMap(TypeId)).init(module.alloc),
+            .local_fn_names = .init(module.alloc),
+            .body_local_structs = std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance).init(module.alloc),
+            .local_type_owners = std.AutoHashMap(*const Node, LambdaOwner).init(module.alloc),
+            .local_type_copies = std.AutoHashMap(LocalTypeSite, *const Node).init(module.alloc),
             .writer_types = std.AutoHashMap(*const anyopaque, ?*const LocalTypes).init(module.alloc),
             .anon_default_views = std.AutoHashMap(TypeId, ?*const LocalTypes).init(module.alloc),
             .struct_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
@@ -1745,8 +2055,10 @@ pub const Lowering = struct {
             .narrowed = std.AutoHashMap(BindingId, []const CallArgument).init(module.alloc),
             .diag_enclosing_seen = std.StringHashMap(void).init(module.alloc),
             .lambda_env_types = std.AutoHashMap(LambdaKey, TypeId).init(module.alloc),
-            .init_recipe_owners = std.AutoHashMap(FuncId, ?FuncId).init(module.alloc),
+            .init_recipe_owners = std.AutoHashMap(FuncId, LambdaOwner).init(module.alloc),
+            .instance_owners = instances.Cache(u32).init(module.alloc),
             .env_lambdas = std.AutoHashMap(TypeId, *const ast.Lambda).init(module.alloc),
+            .env_lambda_sigs = std.AutoHashMap(TypeId, lower_closure.CallableSig).init(module.alloc),
             .alias_cycle_diagnosed = std.AutoHashMap(usize, void).init(module.alloc),
             .resolving_type_aliases = std.AutoHashMap(imports_mod.DeclId, void).init(module.alloc),
             .comptime_global_names = std.StringHashMap(void).init(module.alloc),
@@ -1790,94 +2102,25 @@ pub const Lowering = struct {
     // ── Type-resolution delegators ──────────────────────────────────
 
     pub fn resolveReturnType(self: *Lowering, fd: *const ast.FnDecl) TypeId {
-        if (fd.return_type) |rt| {
-            // A bare-paren multi-return signature `(A, B)` is valid HERE (return
-            // position); it resolves to its reused tuple TypeId. Misuse as a VALUE
-            // type (a param / field / var annotation) is rejected at those sites
-            // (`resolveParamType` et al.), not in the common resolver — return
-            // types are re-resolved in many places (call-result typing, protocol
-            // impls) that a central reject would wrongly trip.
-            const resolved = self.resolveTypeWithBindings(rt);
-            if (self.declIdOf(.{ .fn_decl = fd })) |id| {
-                if (self.inferred_channels.get(id)) |chan| return self.withErrorChannel(resolved, chan);
-            }
-            return resolved;
+        if (lower_returns.answersReturn(self, fd)) return lower_returns.typeOfDeclaration(self, fd);
+        // A bare-paren multi-return signature `(A, B)` is valid HERE (return
+        // position); it resolves to its reused tuple TypeId. Misuse as a VALUE
+        // type (a param / field / var annotation) is rejected at those sites
+        // (`resolveParamType` et al.), not in the common resolver — return
+        // types are re-resolved in many places (call-result typing, protocol
+        // impls) that a central reject would wrongly trip.
+        const resolved = self.resolveTypeWithBindings(fd.return_type.?);
+        if (self.declIdOf(.{ .fn_decl = fd })) |id| {
+            if (self.inferred_channels.get(id)) |chan| return self.withErrorChannel(resolved, chan);
         }
-        const saved_target = self.target_type;
-        self.target_type = null;
-        defer self.target_type = saved_target;
-        // No explicit annotation — the type is inferred from the body, which
-        // references the function's own parameters (`|x: i32| x * 2`). Those
-        // params aren't pushed into `self.scope` until body lowering, so bind
-        // them into a temporary scope here; otherwise `inferExprType` can't
-        // resolve `x`, the inference yields `.unresolved`, and that reaches LLVM
-        // emission as `func.ret`. Without the temporary scope, whether it slips
-        // through depends on a same-named binding lingering from earlier lowering.
-        // The body is fd's code, so it infers in fd's context.
-        const saved_context = self.lexicalContext();
-        defer self.restoreLexicalContext(saved_context);
-        self.setFunctionContext(fd);
-        var tmp_scope = Scope.init(self.alloc, self.scope, &self.next_binding_id);
-        defer tmp_scope.deinit();
-        const saved_scope = self.scope;
-        self.scope = &tmp_scope;
-        defer self.scope = saved_scope;
-        for (fd.params, 0..) |p, i| {
-            // Bind only plain annotated value params — that's all the body's
-            // return type can depend on by name. Skip variadic / pack / comptime
-            // params (their concrete types come from per-call substitution) and
-            // unannotated ones (no context here). Resolve the type directly via
-            // resolveTypeWithBindings rather than resolveParamType: the latter
-            // does variadic/pack bookkeeping that must run exactly once, at body
-            // lowering — calling it here too corrupts that state.
-            if (p.is_variadic or p.is_pack or p.is_comptime) continue;
-            if (p.type_expr.data == .inferred_type) continue;
-            const pty = self.resolveTypeWithBindings(p.type_expr);
-            tmp_scope.put(p.name, .{ .ref = Ref.fromIndex(@intCast(i)), .ty = pty, .is_alloca = false });
-        }
-        // A bodyless declaration is typed by the compiler at each call.
-        if (fd.body.data == .intrinsic_expr) return .unresolved;
-        // Arrow functions without explicit return type: infer from body expression.
-        if (fd.is_arrow) {
-            return self.inferExprType(fd.body);
-        }
-        // Not arrow: an explicit `return <value>` statement wins. Otherwise
-        // default to void — the body's tail expression is a side-effect
-        // statement, not an implicit return.
-        if (self.findReturnValueType(fd.body)) |ty| return ty;
-        return .void;
+        return resolved;
     }
 
-    /// Walk a function body and return the type of the first `return <value>;`
-    /// statement encountered. Does not descend into nested function or lambda
-    /// declarations (those have their own return types).
-    pub fn findReturnValueType(self: *Lowering, node: *const Node) ?TypeId {
-        return switch (node.data) {
-            .return_stmt => |rs| if (rs.value) |v| self.inferExprType(v) else null,
-            .block => |blk| blk: {
-                for (blk.stmts) |s| {
-                    if (self.findReturnValueType(s)) |t| break :blk t;
-                }
-                break :blk null;
-            },
-            .if_expr => |ie| blk: {
-                if (self.findReturnValueType(ie.then_branch)) |t| break :blk t;
-                if (ie.else_branch) |eb| {
-                    if (self.findReturnValueType(eb)) |t| break :blk t;
-                }
-                break :blk null;
-            },
-            .while_expr => |we| self.findReturnValueType(we.body),
-            .for_expr => |fe| self.findReturnValueType(fe.body),
-            .match_expr => |me| blk: {
-                for (me.arms) |arm| {
-                    if (self.findReturnValueType(arm.body)) |t| break :blk t;
-                }
-                break :blk null;
-            },
-            else => null,
-        };
-    }
+    pub const refuseUntypedReturn = lower_returns.refuseUntyped;
+    pub const returnOfCallee = lower_returns.returnOfCallee;
+    pub const writtenReturn = lower_returns.writtenReturn;
+    pub const returnOfSlot = lower_returns.returnOfSlot;
+    pub const bindingType = lower_returns.bindingType;
 
     /// A bare-paren `(A, B)` multi-return SIGNATURE is valid only as a
     /// function/closure return type — never as a VALUE type (a parameter /
@@ -2293,10 +2536,16 @@ pub const Lowering = struct {
     pub fn lookupFloatName(self: *Lowering, name: []const u8) ?f64 {
         if (self.scope) |scope| {
             const scoped = scope.lookupBoundary(name);
-            if (scoped.crossed != .none) return null;
+            const constant_owner = scoped.constantOwner();
+            if (scoped.crossed != .none and constant_owner == null) return null;
             if (scoped.binding) |binding| {
                 if (binding.origin != .local_const) return null;
                 if (binding.untyped_integer) |v| return @floatFromInt(v);
+                if (constant_owner) |owner| return switch (self.builder.refOpIn(owner, binding.ref) orelse return null) {
+                    .const_float => |v| v,
+                    .const_int => |v| @floatFromInt(v),
+                    else => null,
+                };
                 if (self.builder.constFloatInfo(binding.ref)) |info| return info.value;
                 if (self.foldedInt(binding.ref)) |v| return @floatFromInt(v);
                 return null;
@@ -2308,7 +2557,7 @@ pub const Lowering = struct {
     pub fn nameIsFloatTyped(self: *Lowering, name: []const u8) bool {
         if (self.scope) |scope| {
             const scoped = scope.lookupBoundary(name);
-            if (scoped.crossed != .none) return false;
+            if (scoped.crossed != .none and scoped.constantOwner() == null) return false;
             if (scoped.binding) |binding| return isFloat(binding.ty);
         }
         return self.sourceConstIsFloatTyped(name, null);
@@ -3066,7 +3315,7 @@ pub const Lowering = struct {
             // failed. Setting SX_TRACE_UNRESOLVED=1 also dumps a Zig stack
             // trace at the emit site to surface the calling lowering path.
             const sf = self.current_source_file orelse "<unknown>";
-            const fn_name: []const u8 = if (self.builder.func) |fid|
+            const fn_name: []const u8 = if (self.builder.cursor.func) |fid|
                 self.module.types.getString(self.module.functions.items[@intFromEnum(fid)].name)
             else
                 "<top-level>";
@@ -3076,20 +3325,20 @@ pub const Lowering = struct {
             }
             diags.addFmt(.err, span, "unresolved '{s}' (in {s} fn {s})", .{ name, sf, fn_name });
         }
-        return self.emitPlaceholder(name);
+        return self.poison(.unresolved);
     }
 
     /// A `name` nothing answers: the untaken branch that declares it, else
     /// the unresolved error.
     pub fn emitMiss(self: *Lowering, name: []const u8, span: ?ast.Span, read: NameRead) Ref {
-        if (self.diagnoseUntakenBranch(name, span, read)) return self.emitPlaceholder(name);
+        if (self.diagnoseUntakenBranch(name, span, read)) return self.poison(.unresolved);
         return self.emitError(name, span);
     }
 
     /// A bare `name` no declaration in the reader's view answers, though one
     /// outside it does: the import advice, then the unresolved error.
     pub fn emitNotVisible(self: *Lowering, name: []const u8, span: ?ast.Span) Ref {
-        if (self.diagnoseUntakenBranch(name, span, .bare)) return self.emitPlaceholder(name);
+        if (self.diagnoseUntakenBranch(name, span, .bare)) return self.poison(.unresolved);
         if (self.diagnostics) |d| d.addFmt(.err, span, "'{s}' is not visible; @import the module that declares it", .{name});
         return self.emitError(name, span);
     }
@@ -3098,14 +3347,14 @@ pub const Lowering = struct {
     /// `name` across a boundary that cannot reach it: a static nested `::`
     /// function, which has no environment at all, or a lambda, whose
     /// environment is exactly the `_{ … }` it wrote. Diagnose loudly and emit a
-    /// placeholder; `hasErrors()` aborts before codegen so the placeholder
+    /// poison; `hasErrors()` aborts before codegen so the poison
     /// never runs. Deduped per
     /// (function, name): the guard sits at every resolution layer and a
     /// speculative fast path's diagnostic would otherwise repeat when its
     /// null-fallback re-lowers the same identifier through another guard.
     pub fn diagEnclosingLocalRef(self: *Lowering, name: []const u8, span: ?ast.Span, crossed: Scope.Boundary) Ref {
         if (self.diagnostics) |diags| {
-            const fn_idx: u32 = if (self.builder.func) |fid| @intFromEnum(fid) else std.math.maxInt(u32);
+            const fn_idx: u32 = if (self.builder.cursor.func) |fid| @intFromEnum(fid) else std.math.maxInt(u32);
             const key = std.fmt.allocPrint(self.alloc, "{d}:{s}", .{ fn_idx, name }) catch name;
             const gop = self.diag_enclosing_seen.getOrPut(key) catch null;
             const first = if (gop) |g| !g.found_existing else true;
@@ -3115,9 +3364,104 @@ pub const Lowering = struct {
                     diags.addHelpFmt(id, span, null, "name it in the env: `|…|_{{ {s} }} …`, which is the copy `{s} = {s}`", .{ name, name, name });
                 },
                 .none, .nested_fn => diags.addFmt(.err, span, "a nested function cannot reference the enclosing local '{s}' — only a closure reaches it, by naming it in its env (`|…|_{{ {s} = {s} }} ...`)", .{ name, name, name }),
+                .comptime_eval => diags.addFmt(.err, span, "'{s}' has no value at compile time: it is a runtime value of the enclosing function", .{name}),
             };
         }
-        return self.emitPlaceholder(name);
+        return self.poison(.unresolved);
+    }
+
+    /// `sb`, a binding reached across a boundary that cannot reach it, read at
+    /// `ty`. A compile-time evaluation reads a recovery value of the enclosing
+    /// function as one of its own while the fold awaits, or after an error,
+    /// which is its reason.
+    pub fn crossedBinding(self: *Lowering, name: []const u8, span: ?ast.Span, sb: Scope.ScopedBinding, ty: TypeId) Ref {
+        if (sb.crossed == .comptime_eval) if (sb.owner) |owner| if (self.builder.refOpIn(owner, sb.binding.?.ref)) |op| switch (op) {
+            .poison, .awaiting => if (self.expansion.awaiting() or (self.diagnostics != null and self.diagnostics.?.hasErrors())) {
+                self.crossed_recoveries += 1;
+                return if (op == .awaiting and self.expansion.awaiting()) self.awaiting(ty) else self.poison(ty);
+            },
+            else => {},
+        };
+        return self.diagEnclosingLocalRef(name, span, sb.crossed);
+    }
+
+    /// Whether `sb` is a local constant reached across a `comptime_eval`
+    /// boundary whose value is no recovery value: a site that judges a binding
+    /// by its storage judges it as it would in scope.
+    pub fn constantAcross(self: *Lowering, sb: Scope.ScopedBinding) bool {
+        const owner = sb.constantOwner() orelse return false;
+        const op = self.builder.refOpIn(owner, sb.binding.?.ref) orelse return false;
+        return op != .poison and op != .awaiting;
+    }
+
+    /// `binding`, a local constant of `owner` that a compile-time evaluation
+    /// reads across its boundary. A constant value is emitted again in the
+    /// evaluation's own function; any other value is a runtime value of
+    /// `owner`.
+    pub fn crossedConstant(self: *Lowering, name: []const u8, span: ?ast.Span, binding: Binding, owner: FuncId) Ref {
+        return self.constantAgain(owner, binding.ref, binding.ty) orelse
+            self.crossedBinding(name, span, .{ .binding = binding, .crossed = .comptime_eval, .owner = owner }, binding.ty);
+    }
+
+    /// A local constant a return inference binds, read by a compile-time
+    /// evaluation: `of`, what it is declared from, lowered under `declared_in`,
+    /// the scope it was declared in, across the evaluation's boundary.
+    pub fn inferredConstant(self: *Lowering, of: *const ast.Node, declared_in: ?*Scope) Ref {
+        var evaluation = Scope.init(self.alloc, declared_in, &self.next_binding_id);
+        defer evaluation.deinit();
+        evaluation.boundary = .comptime_eval;
+        const saved = self.scope;
+        defer self.scope = saved;
+        self.scope = &evaluation;
+        return self.lowerExpr(of);
+    }
+
+    /// `ref` of `owner` emitted again at `ty` in the current function, when its
+    /// value is a constant: a constant op, a function, a lambda with no env, an
+    /// aggregate of constants, a module constant or a read through its address,
+    /// an operation that reads only the values of constants, or the call of the
+    /// `@run` wrapper that computes one.
+    pub fn constantAgain(self: *Lowering, owner: FuncId, ref: Ref, ty: TypeId) ?Ref {
+        const op = self.builder.refOpIn(owner, ref) orelse return null;
+        return switch (op) {
+            .struct_init => |si| {
+                const fields = self.alloc.alloc(Ref, si.fields.len) catch @panic("out of memory");
+                defer self.alloc.free(fields);
+                for (si.fields, fields) |field, *again| {
+                    const field_ty = self.builder.refTypeIn(owner, field) orelse return null;
+                    again.* = self.constantAgain(owner, field, field_ty) orelse return null;
+                }
+                return self.builder.structInit(fields, ty);
+            },
+            inline .enum_init, .optional_wrap, .array_to_slice, .add, .sub, .mul, .div, .mod, .neg, .bit_and, .bit_or, .bit_xor, .bit_not, .shl, .shr, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge, .str_eq, .str_ne, .bool_and, .bool_or, .bool_not, .widen, .narrow, .bitcast, .int_to_float, .float_to_int, .struct_get, .struct_gep, .index_gep, .enum_tag, .enum_payload, .union_get, .index_get, .length, .subslice, .optional_unwrap, .optional_has_value, .optional_coalesce => |operands, tag| {
+                var again = operands;
+                inline for (std.meta.fields(@TypeOf(operands))) |field| if (field.type == Ref) {
+                    const operand = @field(operands, field.name);
+                    if (!operand.isNone()) {
+                        const operand_ty = self.builder.refTypeIn(owner, operand) orelse return null;
+                        @field(again, field.name) = self.constantAgain(owner, operand, operand_ty) orelse return null;
+                    }
+                };
+                return self.builder.emit(@unionInit(inst_mod.Op, @tagName(tag), again), ty);
+            },
+            .const_int, .const_float, .const_bool, .const_string, .const_null, .const_type, .func_ref => self.builder.emit(op, ty),
+            .global_get, .global_addr => |g| if (self.module.globals.items[g.index()].is_const) self.builder.emit(op, ty) else null,
+            .closure_create => |cc| if (cc.env.isNone()) self.builder.emit(op, ty) else null,
+            .load => |l| {
+                // A `|…|_{ }` literal is its env struct, which has no fields.
+                if (self.uniqueLambdaOf(ty) != null and self.module.types.get(ty).@"struct".fields.len == 0)
+                    return self.builder.load(self.builder.alloca(ty), ty);
+                const ptr_ty = self.builder.refTypeIn(owner, l.operand) orelse return null;
+                return self.builder.load(self.constantAgain(owner, l.operand, ptr_ty) orelse return null, ty);
+            },
+            .call => |c| {
+                const callee = self.module.getFunction(c.callee);
+                if (callee.comptime_role != .run_wrapper) return null;
+                const args: []const Ref = if (callee.has_implicit_ctx) self.alloc.dupe(Ref, &.{self.current_ctx_ref}) catch @panic("out of memory") else &.{};
+                return self.builder.call(c.callee, args, ty);
+            },
+            else => null,
+        };
     }
 
     pub fn emitFieldError(self: *Lowering, obj_ty: TypeId, field: []const u8, span: ast.Span) Ref {
@@ -3146,7 +3490,7 @@ pub const Lowering = struct {
                 diags.addFmt(.err, span, "cannot access field '{s}': the object expression's type failed to resolve with no prior diagnostic — compiler inference gap; the access would lower to an undefined value (please reduce and file)", .{field});
             }
         }
-        return self.emitPlaceholder(field);
+        return self.poison(.unresolved);
     }
 
     /// Get the alloca Ref for an expression, if it's a simple variable reference.
@@ -3156,7 +3500,9 @@ pub const Lowering = struct {
     /// indexed-read fast path / lvalue helpers dereference it.
     /// Diagnose and return null; every caller's null path lowers the
     /// expression through the identifier machinery, which is boundary-guarded
-    /// (the duplicate diagnostic is suppressed via `diag_enclosing_seen`).
+    /// (the duplicate diagnostic is suppressed via `diag_enclosing_seen`). A
+    /// compile-time evaluation's read is left to that machinery, which reads a
+    /// recovery value as one.
     pub fn getExprAlloca(self: *Lowering, node: *const Node) ?Ref {
         const name = switch (node.data) {
             .identifier => |id| id.name,
@@ -3166,7 +3512,7 @@ pub const Lowering = struct {
         if (self.scope) |scope| {
             const sb = scope.lookupBoundary(name);
             if (sb.crossed != .none) {
-                _ = self.diagEnclosingLocalRef(name, node.span, sb.crossed);
+                if (sb.crossed != .comptime_eval) _ = self.diagEnclosingLocalRef(name, node.span, sb.crossed);
                 return null;
             }
             if (sb.binding) |binding| {
@@ -3265,6 +3611,16 @@ pub const Lowering = struct {
         const len_ty = self.builder.getRefType(len);
         if (len_ty == .i64) return len;
         return self.builder.emit(.{ .widen = .{ .operand = len, .from = len_ty, .to = .i64 } }, .i64);
+    }
+
+    /// An integer position (a range or slice bound, a part index) as the `i64`
+    /// its offset arithmetic runs in, extended by its own signedness. A
+    /// payload-less enum is its backing integer.
+    pub fn positionI64(self: *Lowering, pos: Ref) Ref {
+        const ty = self.builder.getRefType(pos);
+        if (self.enumBackingType(ty)) |backing| return self.positionI64(self.coerceExplicit(pos, ty, backing));
+        if (ty == .i64 or self.module.types.integerLayout(ty) == null) return pos;
+        return self.coerceExplicit(pos, ty, .i64);
     }
 
     /// The element type when `ty` is a POINTER TO AN ARRAY (`*[N]T` → T),
@@ -3795,25 +4151,383 @@ pub const Lowering = struct {
         self.expansion.awaitFact(fact);
     }
 
-    /// A monomorph lowered while the fold awaits leaves its cache, and its slot
-    /// returns to an extern stub under its name, keeping its signature, which
-    /// the next instantiation upgrades in place.
-    pub fn discardSpeculativeInstance(self: *Lowering, cache: *instances.Cache(FuncId), key: instances.Key, fid: FuncId) void {
-        if (!self.expansion.awaiting()) return;
-        const func = &self.module.functions.items[@intFromEnum(fid)];
-        func.deinit(self.module.alloc);
-        func.blocks = .empty;
-        func.is_extern = true;
-        func.linkage = .external;
-        _ = cache.remove(key);
-        _ = self.instance_names.remove(self.module.types.getString(func.name));
+    /// A monomorph whose body ended. One lowered while the fold awaits leaves
+    /// its cache, and its slot returns to an extern stub under its name,
+    /// keeping its signature, which the next instantiation upgrades in place.
+    /// One a fold attempt finished before its first wait is kept for the
+    /// attempt's end.
+    pub fn instanceEnded(self: *Lowering, cache: *instances.Cache(FuncId), key: instances.Key, fid: FuncId) void {
+        if (self.expansion.awaiting()) return self.discardInstance(cache, key, fid);
+        if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .instance = .{
+            .func = fid,
+            .cache = cache,
+            .key = instances.ownKey(self.alloc, key),
+        } }) catch @panic("out of memory");
     }
 
-    pub fn dropSpeculativeDiagnostics(self: *Lowering) void {
+    fn discardInstance(self: *Lowering, cache: *instances.Cache(FuncId), key: instances.Key, fid: FuncId) void {
+        self.module.discardToStub(fid);
+        _ = cache.remove(key);
+        _ = self.instance_names.remove(self.module.types.getString(self.module.getFunction(fid).name));
+        _ = self.poisons_before_error.remove(fid);
+    }
+
+    /// A declared function or method whose body ended in the slot `fid`, which
+    /// was `stub` before. One that ended while the fold awaits takes back its
+    /// stub; one a fold attempt finished before its first wait is kept for the
+    /// attempt's end.
+    pub fn declaredBodyEnded(self: *Lowering, fid: FuncId, stub: Function, name: []const u8) void {
+        if (self.expansion.awaiting()) return self.restoreDeclared(fid, stub, name);
+        if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .declared = .{
+            .func = fid,
+            .stub = stub,
+            .name = name,
+        } }) catch @panic("out of memory");
+    }
+
+    fn restoreDeclared(self: *Lowering, fid: FuncId, stub: Function, name: []const u8) void {
+        self.module.restoreStub(fid, stub);
+        _ = self.lowered_fids.remove(fid);
+        _ = self.lowered_functions.remove(name);
+        _ = self.poisons_before_error.remove(fid);
+    }
+
+    /// A function lowered under `name` with no declared slot whose body ended.
+    /// One that ended while the fold awaits returns to an extern stub under
+    /// that name; one a fold attempt finished before its first wait is kept
+    /// for the attempt's end.
+    pub fn localBodyEnded(self: *Lowering, fid: FuncId, name: []const u8) void {
+        if (self.expansion.awaiting()) return self.restoreLocal(fid, name);
+        if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .local = .{
+            .func = fid,
+            .name = name,
+        } }) catch @panic("out of memory");
+    }
+
+    fn restoreLocal(self: *Lowering, fid: FuncId, name: []const u8) void {
+        self.module.discardToStub(fid);
+        _ = self.lowered_functions.remove(name);
+        _ = self.poisons_before_error.remove(fid);
+    }
+
+    /// A lambda whose body ended, the literal `key` names. A fold attempt that
+    /// ends awaiting lowers again one that ended while it awaited, or one it
+    /// finished before its first wait that the attempt's end returns to its
+    /// stub.
+    pub fn lambdaEnded(self: *Lowering, fid: FuncId, key: LambdaKey) void {
+        if (self.expansion.awaiting()) {
+            self.awaited_lambdas.append(self.alloc, fid) catch @panic("out of memory");
+            _ = self.poisons_before_error.remove(fid);
+        } else if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .lambda = .{ .func = fid, .key = key } }) catch @panic("out of memory");
+    }
+
+    /// A compile-time evaluation's wrapper whose body ended. The fold lowers
+    /// its reader again when the wrapper ended while it awaited, or when the
+    /// attempt's end returns a wrapper it finished before its first wait.
+    pub fn wrapperEnded(self: *Lowering, fid: FuncId) void {
+        if (self.expansion.awaiting()) {
+            _ = self.poisons_before_error.remove(fid);
+        } else if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .wrapper = fid }) catch @panic("out of memory");
+    }
+
+    /// A `@run` module constant registered as `global`, run by `wrapper`. One a
+    /// fold attempt registers is kept for the attempt's end.
+    pub fn constantRegistered(self: *Lowering, declaration: imports_mod.DeclId, global: inst_mod.GlobalId, wrapper: FuncId) void {
+        if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .constant = .{
+            .declaration = declaration,
+            .global = global,
+            .wrapper = wrapper,
+        } }) catch @panic("out of memory");
+    }
+
+    /// Report a refusal of a return nothing typed, about the body being built.
+    /// One a fold attempt reports before its first wait is taken back with
+    /// that body, when the attempt's end returns it to its stub.
+    pub fn refuseNothingTyped(self: *Lowering, d: *errors.DiagnosticList, span: ast.Span, comptime fmt: []const u8, args: anytype) void {
+        const before = d.items.items.len;
+        const id = d.addFmtId(.err, span, fmt, args);
+        if (id != before or !self.expansion.folding or self.expansion.awaiting()) return;
+        const func = self.builder.cursor.func orelse return;
+        self.fold_refusals.append(self.alloc, .{ .diagnostic = id, .func = func }) catch @panic("out of memory");
+    }
+
+    /// Whether an error stands for a `poison` emitted now to follow: one
+    /// reported, other than a refusal a fold attempt may take back.
+    fn errorStands(self: *Lowering, d: *const errors.DiagnosticList) bool {
+        if (self.fold_refusals.items.len == 0) return d.hasErrors();
+        return d.errorCount() > self.fold_refusals.items.len;
+    }
+
+    /// The value of a site that reported an error. Under muted diagnostics
+    /// the pass suppressed that error, so it is counted here.
+    pub fn poison(self: *Lowering, ty: TypeId) Ref {
+        self.countPoison();
+        return self.builder.poison(ty);
+    }
+
+    /// Account for a `poison` about to be appended: the error a muted pass
+    /// suppressed, or, outside a wait and with no error standing, one against
+    /// the body that holds it.
+    fn countPoison(self: *Lowering) void {
+        const d = self.diagnostics orelse {
+            self.muted_errors += 1;
+            return;
+        };
+        if (self.expansion.awaiting() or self.errorStands(d)) return;
+        const entry = self.poisons_before_error.getOrPut(self.alloc, self.builder.cursor.func.?) catch @panic("out of memory");
+        if (entry.found_existing) {
+            entry.value_ptr.count += 1;
+        } else entry.value_ptr.* = .{ .count = 1, .span = self.builder.current_span, .source_file = self.current_source_file };
+    }
+
+    /// The value of a site the current fold awaits.
+    pub fn awaiting(self: *Lowering, ty: TypeId) Ref {
+        std.debug.assert(self.expansion.awaiting());
+        return self.builder.awaiting(ty);
+    }
+
+    /// The value of a site with no type to give it: `awaiting` while the
+    /// fold awaits, a `poison` otherwise.
+    pub fn typelessRecovery(self: *Lowering) Ref {
+        return if (self.expansion.awaiting()) self.awaiting(.unresolved) else self.poison(.unresolved);
+    }
+
+    /// The recovery or wait value `recovery` is, at `ty`: `recovery` itself
+    /// when it already has that type.
+    pub fn recoveryAt(self: *Lowering, recovery: Ref, ty: TypeId) Ref {
+        if (self.builder.getRefType(recovery) == ty) return recovery;
+        return if (self.builder.getRefOp(recovery).? == .awaiting) self.awaiting(ty) else self.poison(ty);
+    }
+
+    /// The recovery or wait value a bare name is bound to, when it is one.
+    pub fn recoveryBinding(self: *Lowering, node: *const Node) ?Ref {
+        if (node.data != .identifier) return null;
+        const scope = self.scope orelse return null;
+        const sb = scope.lookupBoundary(node.data.identifier.name);
+        if (sb.crossed != .none) return null;
+        const binding = sb.binding orelse return null;
+        if (binding.is_alloca or !self.isRecovery(binding.ref)) return null;
+        return binding.ref;
+    }
+
+    /// Whether `ref` is a recovery or wait value.
+    pub fn isRecovery(self: *Lowering, ref: Ref) bool {
+        const op = self.builder.getRefOp(ref) orelse return false;
+        return op == .poison or op == .awaiting;
+    }
+
+    /// Whether `ref` is a recovery or wait value with no type, so a check of
+    /// its type has nothing to test.
+    pub fn isTypelessRecovery(self: *Lowering, ref: Ref) bool {
+        return self.isRecovery(ref) and self.builder.getRefType(ref) == .unresolved;
+    }
+
+    /// The op `Builder.append` makes of an instruction typed `.unresolved`:
+    /// `awaiting` while the fold awaits, a `poison` otherwise.
+    fn recoveryOp(ctx: *anyopaque) Builder.RecoveryOp {
+        const self: *Lowering = @ptrCast(@alignCast(ctx));
+        if (self.expansion.awaiting()) return .awaiting;
+        self.countPoison();
+        return .poison;
+    }
+
+    pub fn installRecovery(self: *Lowering) void {
+        self.builder.recovery = .{ .ctx = self, .op = recoveryOp };
+    }
+
+    /// Where the records of a fold attempt beginning now start.
+    pub fn foldMark(self: *const Lowering) FoldMark {
+        return .{ .bodies = self.fold_bodies.items.len, .refusals = self.fold_refusals.items.len };
+    }
+
+    /// End the fold attempt whose records start at `mark`; `outer` holds when
+    /// it runs inside another attempt, which keeps what this one finished.
+    ///
+    /// An attempt that ends awaiting drops what it reported from its first
+    /// wait on, and the memo entries and formation instances of the lambdas
+    /// whose body ended while it awaited. Of the bodies and `@run` constants it
+    /// finished before that wait, it returns to their stubs those that hold a
+    /// `poison` no error explains, and with them every one that names a body
+    /// or constant returned, until no more join. Its next attempt lowers each
+    /// again where it reaches it, and a refusal of a return nothing typed about
+    /// one leaves with it.
+    pub fn endFoldAttempt(self: *Lowering, mark: FoldMark, outer: bool) void {
+        defer self.awaited_lambdas.clearRetainingCapacity();
+        defer if (!outer or self.expansion.awaiting()) {
+            self.fold_bodies.shrinkRetainingCapacity(mark.bodies);
+            self.fold_refusals.shrinkRetainingCapacity(mark.refusals);
+        };
         if (!self.expansion.awaiting()) return;
-        const d = self.diagnostics orelse return;
-        d.items.shrinkRetainingCapacity(self.speculation.diagnostics orelse return);
-        self.assignability_error_count = self.speculation.assignability_errors;
+        if (self.diagnostics) |d| if (self.speculation.diagnostics) |len| {
+            d.items.shrinkRetainingCapacity(len);
+            self.assignability_error_count = self.speculation.assignability_errors;
+        };
+        self.dropLambdaEntries(self.awaited_lambdas.items);
+
+        var set = ReturnSet.init(self, self.fold_bodies.items[mark.bodies..]);
+        defer set.deinit(self.alloc);
+        if (!set.any) return;
+        var joined = true;
+        while (joined) {
+            joined = false;
+            for (set.bodies, set.returned) |body, *r| {
+                if (r.* or !set.names(self, body.func())) continue;
+                r.* = true;
+                joined = true;
+            }
+        }
+        var lambdas = std.ArrayList(FuncId).empty;
+        defer lambdas.deinit(self.alloc);
+        for (set.bodies, set.returned) |body, r| {
+            if (!r) continue;
+            switch (body) {
+                .declared => |b| self.restoreDeclared(b.func, b.stub, b.name),
+                .local => |b| self.restoreLocal(b.func, b.name),
+                .instance => |b| self.discardInstance(b.cache, b.key, b.func),
+                .lambda => |b| {
+                    self.module.discardToStub(b.func);
+                    _ = self.poisons_before_error.remove(b.func);
+                    lambdas.append(self.alloc, b.func) catch @panic("out of memory");
+                    self.returned_lambdas.put(self.alloc, b.key, b.func) catch @panic("out of memory");
+                },
+                .wrapper => |fid| {
+                    self.module.discardToStub(fid);
+                    _ = self.poisons_before_error.remove(fid);
+                },
+                .constant => |b| {
+                    self.program_index.dropFact(.global, b.declaration);
+                    self.module.globals.items[b.global.index()].comptime_func = null;
+                },
+            }
+        }
+        self.dropLambdaEntries(lambdas.items);
+
+        const refusals = self.fold_refusals.items[mark.refusals..];
+        var withdrawn = std.ArrayList(usize).empty;
+        defer withdrawn.deinit(self.alloc);
+        for (refusals) |refusal| if (set.by_func.get(refusal.func)) |i| if (set.returned[i]) {
+            withdrawn.append(self.alloc, refusal.diagnostic) catch @panic("out of memory");
+        };
+        std.mem.sort(usize, withdrawn.items, {}, std.sort.desc(usize));
+        if (self.diagnostics) |d| for (withdrawn.items) |id| d.withdraw(id);
+    }
+
+    /// The bodies a fold attempt finished before its first wait, and which of
+    /// them return to their stubs.
+    const ReturnSet = struct {
+        bodies: []const FoldBody,
+        returned: []bool,
+        by_func: std.AutoHashMapUnmanaged(FuncId, usize) = .empty,
+        by_global: std.AutoHashMapUnmanaged(inst_mod.GlobalId, usize) = .empty,
+        any: bool = false,
+
+        /// Each body that holds a `poison` no error explains returns.
+        fn init(l: *Lowering, bodies: []const FoldBody) ReturnSet {
+            var set = ReturnSet{ .bodies = bodies, .returned = l.alloc.alloc(bool, bodies.len) catch @panic("out of memory") };
+            for (bodies, set.returned, 0..) |body, *r, i| {
+                r.* = l.poisons_before_error.contains(body.func());
+                set.any = set.any or r.*;
+                set.by_func.put(l.alloc, body.func(), i) catch @panic("out of memory");
+                if (body == .constant) set.by_global.put(l.alloc, body.constant.global, i) catch @panic("out of memory");
+            }
+            return set;
+        }
+
+        fn deinit(set: *ReturnSet, alloc: Allocator) void {
+            alloc.free(set.returned);
+            set.by_func.deinit(alloc);
+            set.by_global.deinit(alloc);
+        }
+
+        /// Whether the function `fid` names a returned body or constant: by a
+        /// call, a closure, a function reference, or a read of a global that
+        /// is such a constant or whose initializer names such a body.
+        fn names(set: *const ReturnSet, l: *Lowering, fid: FuncId) bool {
+            for (l.module.getFunction(fid).blocks.items) |block| for (block.insts.items) |i| switch (i.op) {
+                .call => |c| if (set.reaches(l, c.callee)) return true,
+                .closure_create => |c| if (set.reaches(l, c.func)) return true,
+                .func_ref => |f| if (set.reaches(l, f)) return true,
+                .global_get, .global_addr => |g| if (set.globalNames(l, g)) return true,
+                else => {},
+            };
+            return false;
+        }
+
+        /// Whether calling or referring to `fid` reaches a returned body: it
+        /// is one, or it is a function no fold attempt recorded — a thunk, a
+        /// trampoline — that calls one.
+        fn reaches(set: *const ReturnSet, l: *Lowering, fid: FuncId) bool {
+            if (set.by_func.get(fid)) |i| return set.returned[i];
+            for (l.module.getFunction(fid).blocks.items) |block| for (block.insts.items) |i| {
+                const named: FuncId = switch (i.op) {
+                    .call => |c| c.callee,
+                    .closure_create => |c| c.func,
+                    .func_ref => |f| f,
+                    else => continue,
+                };
+                if (set.by_func.get(named)) |at| if (set.returned[at]) return true;
+            };
+            return false;
+        }
+
+        fn globalNames(set: *const ReturnSet, l: *Lowering, g: inst_mod.GlobalId) bool {
+            if (set.by_global.get(g)) |i| if (set.returned[i]) return true;
+            const init_val = l.module.globals.items[g.index()].init_val orelse return false;
+            return set.constantNames(l, init_val);
+        }
+
+        fn constantNames(set: *const ReturnSet, l: *Lowering, value: inst_mod.ConstantValue) bool {
+            return switch (value) {
+                .func_ref => |f| set.reaches(l, f),
+                .vtable => |ids| for (ids) |f| {
+                    if (set.reaches(l, f)) break true;
+                } else false,
+                .aggregate => |elems| for (elems) |e| {
+                    if (set.constantNames(l, e)) break true;
+                } else false,
+                .int, .float, .boolean, .string, .null_val, .undef, .zeroinit, .global_ref => false,
+            };
+        }
+    };
+
+    /// Drop the memo entries and formation instances that name one of `fids`,
+    /// so a later literal or call lowers the lambda again.
+    fn dropLambdaEntries(self: *Lowering, fids: []const FuncId) void {
+        if (fids.len == 0) return;
+        var stale = std.ArrayList(TypeId).empty;
+        defer stale.deinit(self.alloc);
+        var it = self.unique_lambdas.iterator();
+        while (it.next()) |entry| switch (entry.value_ptr.func) {
+            .lowered => |fid| if (std.mem.indexOfScalar(FuncId, fids, fid) != null) {
+                stale.append(self.alloc, entry.key_ptr.*) catch @panic("out of memory");
+            },
+            .formation => |formation| {
+                var kept: usize = 0;
+                for (formation.instances.items) |instance| {
+                    if (std.mem.indexOfScalar(FuncId, fids, instance.func.lowered) != null) continue;
+                    formation.instances.items[kept] = instance;
+                    kept += 1;
+                }
+                formation.instances.shrinkRetainingCapacity(kept);
+            },
+        };
+        for (stale.items) |ty| _ = self.unique_lambdas.remove(ty);
+    }
+
+    /// Fail at the first `poison` a function holds that no reported error
+    /// explains: lowering ended with none reported, so none may stand.
+    pub fn assertNoPoisonBeforeError(self: *const Lowering, d: *const errors.DiagnosticList) void {
+        var it = self.poisons_before_error.iterator();
+        const entry = it.next() orelse return;
+        const site = entry.value_ptr.*;
+        const at = d.locate(site.source_file, site.span.start);
+        std.debug.panic("{d} poison(s) in '{s}', the first at {s}:{d}:{d}, follow no reported error", .{
+            site.count,
+            self.module.types.getString(self.module.getFunction(entry.key_ptr.*).name),
+            at.file,
+            at.line,
+            at.col,
+        });
     }
 
     pub fn namespaceMissPending(self: *Lowering, miss: MissingMember) bool {
@@ -4293,9 +5007,7 @@ pub const Lowering = struct {
     pub const runGlobalType = lower_comptime.runGlobalType;
     pub const lowerComptimeSideEffect = lower_comptime.lowerComptimeSideEffect;
     pub const lowerComptimeCall = lower_comptime.lowerComptimeCall;
-    pub const lowerComptimeCallArgs = lower_comptime.lowerComptimeCallArgs;
     pub const lowerComptimeMethodCallArgs = lower_comptime.lowerComptimeMethodCallArgs;
-    pub const lowerComptimeCallArgsSkip = lower_comptime.lowerComptimeCallArgsSkip;
     pub const bindComptimeValueParams = lower_comptime.bindComptimeValueParams;
     pub const recordComptimeTag = lower_comptime.recordComptimeTag;
     pub const recordComptimeValueRef = lower_comptime.recordComptimeValueRef;
@@ -4399,6 +5111,7 @@ pub const Lowering = struct {
     pub const diagConstRootWrite = lower_stmt.diagConstRootWrite;
     pub const diagContextRootWrite = lower_stmt.diagContextRootWrite;
     pub const diagNonstoreRootWrite = lower_stmt.diagNonstoreRootWrite;
+    pub const recoveryRoot = lower_stmt.recoveryRoot;
     pub const noteStorageWrite = lower_stmt.noteStorageWrite;
     pub const diagDecrementTarget = lower_stmt.diagDecrementTarget;
     pub const diagDecrementNonInteger = lower_stmt.diagDecrementNonInteger;
@@ -4539,7 +5252,6 @@ pub const Lowering = struct {
     pub const bindDeclFuncId = lower_decl.bindDeclFuncId;
     pub const numericConstValue = lower_decl.numericConstValue;
     pub const emitModuleConst = lower_decl.emitModuleConst;
-    pub const emitPlaceholder = lower_decl.emitPlaceholder;
 
     // --- lower/nominal.zig (lower_nominal) ---
     pub const registerErrorSetDecl = lower_nominal.registerErrorSetDecl;
@@ -4577,6 +5289,7 @@ pub const Lowering = struct {
     pub const adoptsForwardStructStub = lower_nominal.adoptsForwardStructStub;
     pub const shadowNominalId = lower_nominal.shadowNominalId;
     pub const declIdentityName = lower_nominal.declIdentityName;
+    pub const nameHasTypeAuthor = lower_nominal.nameHasTypeAuthor;
     pub const nameHasMultipleTypeAuthors = lower_nominal.nameHasMultipleTypeAuthors;
     pub const rawNamedTypePtr = lower_nominal.rawNamedTypePtr;
     pub const buildGenericStructTemplate = lower_nominal.buildGenericStructTemplate;
@@ -4668,7 +5381,7 @@ pub const Lowering = struct {
     pub const zeroValue = lower_coerce.zeroValue;
     pub const lowerCoercedDefault = lower_coerce.lowerCoercedDefault;
     pub const lowerDefaultWithBindings = lower_coerce.lowerDefaultWithBindings;
-    pub const fieldDefaultSubstitution = lower_coerce.fieldDefaultSubstitution;
+    pub const memberSubstitution = lower_coerce.memberSubstitution;
     pub const declSignatureType = lower_coerce.declSignatureType;
     pub const functionSignatureType = lower_coerce.functionSignatureType;
     pub const bareFnNameSignature = lower_coerce.bareFnNameSignature;
@@ -4771,6 +5484,7 @@ pub const Lowering = struct {
     pub const persistEnvType = lower_call.persistEnvType;
     pub const appendDefaultArgs = lower_call.appendDefaultArgs;
     pub const lowerDefaultArg = lower_call.lowerDefaultArg;
+    pub const localArgAddress = lower_call.localArgAddress;
     pub const checkCallArity = lower_call.checkCallArity;
     pub const expandCallDefaults = lower_call.expandCallDefaults;
     pub const userParamTypes = lower_call.userParamTypes;
@@ -4812,7 +5526,6 @@ pub const Lowering = struct {
     pub const packVariadicCallArgs = lower_pack.packVariadicCallArgs;
     pub const buildPackSliceValue = lower_pack.buildPackSliceValue;
     pub const materialisePackSlice = lower_pack.materialisePackSlice;
-    pub const inferPackBodyReturnType = lower_pack.inferPackBodyReturnType;
     pub const lowerPackFnCall = lower_pack.lowerPackFnCall;
     pub const lowerPackFnCallNamed = lower_pack.lowerPackFnCallNamed;
     pub const monomorphizePackFn = lower_pack.monomorphizePackFn;
@@ -4948,6 +5661,7 @@ pub const Lowering = struct {
     pub const isElseMember = lower_expr.isElseMember;
     pub const elseMemberCall = lower_expr.elseMemberCall;
     pub const refuseBareElseMember = lower_expr.refuseBareElseMember;
+    pub const refuseBarePayloadVariant = lower_expr.refuseBarePayloadVariant;
     pub const dedupeExternSymbol = lower_decl.dedupeExternSymbol;
     pub const resolveVariantValue = lower_expr.resolveVariantValue;
     pub const resolveVariantIndex = lower_expr.resolveVariantIndex;

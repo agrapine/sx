@@ -259,7 +259,7 @@ pub const CoercionResolver = struct {
                 if (dst_ty == .bool and child_ty != .bool) {
                     return .optional_to_bool_reject;
                 }
-                if (self.l.module.types.sameType(child_ty, dst_ty) or (dst_ty.isBuiltin() and child_ty.isBuiltin())) {
+                if (self.l.module.types.sameType(child_ty, dst_ty) or (dst_ty.isBuiltin() and dst_ty != .unresolved and child_ty.isBuiltin())) {
                     return .optional_unwrap;
                 }
                 // ?A → ?B: a presence-preserving payload coercion. Without a

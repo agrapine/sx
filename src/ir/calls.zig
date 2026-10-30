@@ -98,6 +98,9 @@ pub const CallPlan = struct {
     };
 };
 
+/// The substitution of a declaration written at module level: it binds nothing.
+const module_level: lower.DeclSubstitution = .{ .bindings = .{ .own = null }, .local_types = null };
+
 /// Call result typing for the call arm of expression typing. Discovers the
 /// IR type a call
 /// expression evaluates to — across builtins / reflection builtins, generic
@@ -174,8 +177,8 @@ pub const CallResolver = struct {
 
     fn localCallablePlan(self: CallResolver, name: []const u8, c: *const ast.Call) ?CallPlan {
         const scope = self.l.scope orelse return null;
-        const binding = scope.lookup(name) orelse return null;
-        return self.callableValuePlan(binding.ty, .{ .named = name }, c);
+        const binding = scope.lookupPtr(name) orelse return null;
+        return self.callableValuePlan(self.l.bindingType(binding), .{ .named = name }, c);
     }
 
     /// Classify a call: pick the dispatch kind / target / variant and derive
@@ -288,7 +291,7 @@ pub const CallResolver = struct {
                     };
                     return .{
                         .kind = .direct_fn,
-                        .return_type = if (sf.decl.return_type) |rt| self.l.resolveType(rt) else .void,
+                        .return_type = self.plainReturn(sf.decl, .caller),
                         .target = .{ .selected = sf },
                         .expands_defaults = defaultsFor(sf.decl, c.args.len),
                     };
@@ -319,7 +322,7 @@ pub const CallResolver = struct {
                     const func = &self.l.module.functions.items[@intFromEnum(fid)];
                     return .{
                         .kind = .direct_fn,
-                        .return_type = func.ret,
+                        .return_type = self.slotReturn(func.ret, name),
                         .target = .{ .func = fid },
                         .prepends_ctx = func.has_implicit_ctx,
                         .expands_defaults = if (self.l.program_index.lookup(.function, name)) |fd| defaultsFor(fd, c.args.len) else false,
@@ -331,7 +334,7 @@ pub const CallResolver = struct {
                 if (self.l.program_index.lookup(.function, name)) |fd| {
                     return .{
                         .kind = .direct_fn,
-                        .return_type = if (fd.return_type) |rt| self.l.resolveType(rt) else .void,
+                        .return_type = self.plainReturn(fd, .caller),
                         .target = .{ .named = name },
                         .expands_defaults = defaultsFor(fd, c.args.len),
                     };
@@ -356,7 +359,7 @@ pub const CallResolver = struct {
             if (self.l.genericStaticHeadMethod(cfa.object, cfa.field)) |gm| {
                 return .{
                     .kind = .namespace_fn,
-                    .return_type = self.l.genericInstanceMethodReturnType(gm),
+                    .return_type = self.l.genericInstanceMethodReturnType(gm, c.args),
                     .target = .{ .named = cfa.field },
                     .prepends_ctx = self.l.implicit_ctx_enabled,
                     .expands_defaults = defaultsFor(gm.fd, c.args.len),
@@ -495,9 +498,13 @@ pub const CallResolver = struct {
                         {
                             const inst_name = self.l.module.types.getString(oi.@"struct".name);
                             if (self.l.genericInstanceMethod(inst_name, cfa.field)) |gm| {
+                                const args = self.l.alloc.alloc(*const Node, c.args.len + 1) catch @panic("out of memory");
+                                defer self.l.alloc.free(args);
+                                args[0] = cfa.object;
+                                @memcpy(args[1..], c.args);
                                 return .{
                                     .kind = .struct_method,
-                                    .return_type = self.l.genericInstanceMethodReturnType(gm),
+                                    .return_type = self.l.genericInstanceMethodReturnType(gm, args),
                                     .target = .{ .named = cfa.field },
                                     .prepends_receiver = true,
                                     .prepends_ctx = self.l.implicit_ctx_enabled,
@@ -519,7 +526,7 @@ pub const CallResolver = struct {
                                 const func = &self.l.module.functions.items[@intFromEnum(fid)];
                                 return .{
                                     .kind = .struct_method,
-                                    .return_type = func.ret,
+                                    .return_type = self.slotReturn(func.ret, qualified),
                                     .target = .{ .func = fid },
                                     .prepends_receiver = true,
                                     .prepends_ctx = func.has_implicit_ctx,
@@ -587,7 +594,7 @@ pub const CallResolver = struct {
                 switch (self.selectedFreeAuthor(c)) {
                     .func => |sf| return .{
                         .kind = .free_fn_ufcs,
-                        .return_type = if (sf.decl.return_type) |rt| self.l.resolveType(rt) else .void,
+                        .return_type = self.plainReturn(sf.decl, .caller),
                         .target = .{ .selected = sf },
                         .prepends_receiver = true,
                         .expands_defaults = defaultsFor(sf.decl, c.args.len + 1),
@@ -598,7 +605,7 @@ pub const CallResolver = struct {
                     const func = &self.l.module.functions.items[@intFromEnum(fid)];
                     return .{
                         .kind = .free_fn_ufcs,
-                        .return_type = func.ret,
+                        .return_type = self.slotReturn(func.ret, eff_field),
                         .target = .{ .func = fid },
                         .prepends_receiver = true,
                         .prepends_ctx = func.has_implicit_ctx,
@@ -608,7 +615,7 @@ pub const CallResolver = struct {
                 if (ufcs_fd) |bfd| {
                     return .{
                         .kind = .free_fn_ufcs,
-                        .return_type = if (bfd.return_type) |rt| self.l.resolveType(rt) else .void,
+                        .return_type = self.plainReturn(bfd, .caller),
                         .target = .{ .named = eff_field },
                         .prepends_receiver = true,
                         .expands_defaults = defaultsFor(bfd, c.args.len + 1),
@@ -670,7 +677,7 @@ pub const CallResolver = struct {
                     const func = &self.l.module.functions.items[@intFromEnum(fid)];
                     return .{
                         .kind = .namespace_fn,
-                        .return_type = func.ret,
+                        .return_type = self.slotReturn(func.ret, qualified),
                         .target = .{ .func = fid },
                         .prepends_ctx = func.has_implicit_ctx,
                         .expands_defaults = if (self.l.program_index.lookup(.function, qualified)) |fd| defaultsFor(fd, c.args.len) else false,
@@ -688,7 +695,7 @@ pub const CallResolver = struct {
                     };
                     return .{
                         .kind = .namespace_fn,
-                        .return_type = if (qfd.return_type) |rt| self.l.resolveTypeInEnvironment(self.l.functionEnvironment(qfd), rt) else .void,
+                        .return_type = self.plainReturn(qfd, .callee),
                         .target = .{ .named = qualified },
                         .expands_defaults = defaultsFor(qfd, c.args.len),
                     };
@@ -714,7 +721,7 @@ pub const CallResolver = struct {
                     // `bfd`'s own source.
                     return .{
                         .kind = .namespace_fn,
-                        .return_type = if (bfd.return_type) |rt| self.l.resolveTypeInEnvironment(self.l.functionEnvironment(bfd), rt) else .void,
+                        .return_type = self.plainReturn(bfd, .callee),
                         .target = .{ .named = cfa.field },
                         .expands_defaults = defaultsFor(bfd, c.args.len),
                     };
@@ -979,6 +986,31 @@ pub const CallResolver = struct {
         return .{ .kind = .reflection, .return_type = rt, .target = .{ .named = name } };
     }
 
+    /// The return a call to the declared slot named `name` types as.
+    fn slotReturn(self: CallResolver, ret: TypeId, name: []const u8) TypeId {
+        if (ret != .unresolved) return ret;
+        const fd = self.l.program_index.lookup(.function, name) orelse return ret;
+        return self.l.returnOfSlot(fd, ret);
+    }
+
+    /// Where a callee's written return resolves: the call's context, or the
+    /// callee's own module.
+    const WrittenIn = enum { caller, callee };
+
+    /// The return a call to `fd`, a function with no type parameters written
+    /// at module level, types as before it lowers: its written return, or the
+    /// routine's answer. Both are read under `fd`'s own substitution, which
+    /// binds nothing, not under that of the instance the call is typed in.
+    fn plainReturn(self: CallResolver, fd: *const ast.FnDecl, written_in: WrittenIn) TypeId {
+        const pin = Lowering.SubstitutionPin.enter(self.l, module_level);
+        defer pin.restore();
+        const rt = self.l.writtenReturn(fd) orelse return self.l.returnOfCallee(fd);
+        return switch (written_in) {
+            .caller => self.l.resolveType(rt),
+            .callee => self.l.resolveTypeInEnvironment(self.l.functionEnvironment(fd), rt),
+        };
+    }
+
     /// Build a namespace-call plan exclusively from the selected declaration.
     /// No process-global name lookup is permitted here: the exact author drives
     /// result typing, implicit-context ABI and default availability.
@@ -987,11 +1019,9 @@ pub const CallResolver = struct {
         const ret_ty: TypeId = if (fd.type_params.len > 0)
             self.l.genericResolver().inferGenericReturnType(fd, c)
         else if (self.l.declFuncId(fd)) |fid|
-            self.l.module.functions.items[@intFromEnum(fid)].ret
-        else if (fd.return_type) |rt|
-            self.l.resolveTypeInEnvironment(self.l.functionEnvironment(sf.decl), rt)
+            self.l.returnOfSlot(fd, self.l.module.functions.items[@intFromEnum(fid)].ret)
         else
-            .void;
+            self.plainReturn(fd, .callee);
         const has_ctx = if (self.l.declFuncId(fd)) |fid|
             self.l.module.functions.items[@intFromEnum(fid)].has_implicit_ctx
         else
@@ -1028,7 +1058,7 @@ pub const CallResolver = struct {
                 break :infer self.l.genericResolver().inferGenericReturnType(fd, &c2);
             };
         } else if (self.l.declFuncId(fd)) |fid|
-            self.l.module.functions.items[@intFromEnum(fid)].ret
+            self.l.returnOfSlot(fd, self.l.module.functions.items[@intFromEnum(fid)].ret)
         else blk: {
             const saved = self.l.lexicalContext();
             self.l.setFunctionContext(fd);

@@ -7,9 +7,11 @@ const types = @import("../types.zig");
 const inst_mod = @import("../inst.zig");
 const parser_mod = @import("../../parser.zig");
 const comptime_vm = @import("../comptime_vm.zig");
+const comptime_value = @import("../comptime_value.zig");
 const program_index_mod = @import("../program_index.zig");
 const type_bridge = @import("../type_bridge.zig");
 const resolver_mod = @import("../resolver.zig");
+const generics_mod = @import("../generics.zig");
 const ModuleConstInfo = program_index_mod.ModuleConstInfo;
 
 const TypeId = types.TypeId;
@@ -22,6 +24,7 @@ const lower_bound = @import("bound.zig");
 const lower_decl = @import("decl.zig");
 const lower_open_set = @import("open_set.zig");
 const lower_error = @import("error.zig");
+const lower_returns = @import("returns.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const ConstFoldFrame = lower.ConstFoldFrame;
@@ -113,7 +116,7 @@ pub fn untypedLeaf(self: *Lowering, node: *const Node) ?program_index_mod.Untype
     if (name) |n| {
         if (self.scope) |scope| {
             const scoped = scope.lookupBoundary(n);
-            if (scoped.crossed != .none) return null;
+            if (scoped.crossed != .none and scoped.constantOwner() == null) return null;
             if (scoped.binding) |binding| return binding.untyped;
         }
     }
@@ -125,11 +128,22 @@ const ConstLeaf = struct {
     declared_type: ?TypeId,
     source: ?[]const u8,
     environment: ?@import("../../imports.zig").EnvironmentId,
+    /// The struct declaring a struct constant; null for any other constant.
+    owner: ?TypeId = null,
 
     fn fromSelected(sel: SelectedConst) ConstLeaf {
         return .{ .value = sel.info.value, .declared_type = sel.info.declared_type, .source = sel.source, .environment = sel.environment };
     }
 };
+
+/// A struct constant's value lowers under its struct's member substitution;
+/// any other constant's under its own (`pinConstValue`).
+fn pinConstLeaf(self: *Lowering, leaf: ConstLeaf) ConstEnvironmentPin {
+    const owner = leaf.owner orelse return self.pinConstValue(leaf.value, leaf.environment);
+    const pin = self.pinConstEnvironment(leaf.environment, self.memberSubstitution(owner));
+    if (leaf.value.lexical_block != null) self.setDeclarationContext(leaf.value);
+    return pin;
+}
 
 fn constLeaf(self: *Lowering, node: *const Node) ?ConstLeaf {
     const name = switch (node.data) {
@@ -160,7 +174,7 @@ fn constLeaf(self: *Lowering, node: *const Node) ?ConstLeaf {
         };
         const author = self.plain_struct_authors.get(ty) orelse return null;
         const info = self.struct_const_by_tid.get(.{ .ty = ty, .name = self.module.types.internString(fa.field) }) orelse return null;
-        return .{ .source = author.source, .environment = self.declarationEnvironment(.{ .struct_decl = author.decl }, author.source), .value = info.value, .declared_type = info.ty };
+        return .{ .source = author.source, .environment = self.declarationEnvironment(.{ .struct_decl = author.decl }, author.source), .value = info.value, .declared_type = info.ty, .owner = info.owner };
     }
     return null;
 }
@@ -174,7 +188,7 @@ fn untypedSelected(self: *Lowering, sel: ConstLeaf) ?program_index_mod.Untyped {
     const next = Lowering.ConstValueFrame{ .value = sel.value, .parent = self.untyped_const_frame };
     self.untyped_const_frame = &next;
     defer self.untyped_const_frame = next.parent;
-    const pin = self.pinConstValue(sel.value, sel.environment);
+    const pin = pinConstLeaf(self, sel);
     defer pin.unpin();
     return program_index_mod.untypedConst(sel.value, self);
 }
@@ -437,13 +451,12 @@ fn constSelectedValue(self: *Lowering, name: []const u8, sel: SelectedConst, exp
     return self.coerceConstant(value, sel.info.ty, expected_ty);
 }
 
-/// Serialize an enum-literal initializer (`.Variant`) into a static
-/// `ConstantValue.int` holding the variant's tag value, resolved against the
-/// destination enum type `ty`. The tag respects explicit variant values
-/// (`enum { a; b :: 5; }`); the enum's backing width is applied by the
-/// const emitters via the destination type's LLVM type. Plain enums only —
-/// a payload enum or non-enum destination is diagnosed loudly rather than
-/// silently zero-initialized.
+/// Serialize an enum-literal initializer (`.Variant`) into a static constant
+/// of the destination enum type `ty`, holding the variant's tag value. The tag
+/// respects explicit variant values (`enum { a; b :: 5; }`); the enum's
+/// backing width is applied by the const emitters via the destination type's
+/// LLVM type. A non-enum destination is diagnosed loudly rather than silently
+/// zero-initialized.
 pub fn constEnumLiteral(self: *Lowering, el: *const ast.EnumLiteral, ty: TypeId, span: ast.Span) ?inst_mod.ConstantValue {
     if (!ty.isBuiltin()) {
         const info = self.module.types.get(ty);
@@ -452,10 +465,14 @@ pub fn constEnumLiteral(self: *Lowering, el: *const ast.EnumLiteral, ty: TypeId,
             const name_id = self.module.types.internString(el.name);
             for (e.variants, 0..) |variant, i| {
                 if (variant.name != name_id) continue;
-                if (e.values) |vals| {
-                    if (i < vals.len) return .{ .int = vals[i] };
+                if (variant.payload != .void) {
+                    self.refuseBarePayloadVariant(el.name, variant.payload, span);
+                    return null;
                 }
-                return .{ .int = @intCast(i) };
+                if (e.values) |vals| {
+                    if (i < vals.len) return tagConstant(self, e, vals[i]);
+                }
+                return tagConstant(self, e, @intCast(i));
             }
             if (self.diagnostics) |d|
                 d.addFmt(.err, span, "'.{s}' is not a variant of enum '{s}'", .{ el.name, self.module.types.getString(e.name) });
@@ -465,6 +482,17 @@ pub fn constEnumLiteral(self: *Lowering, el: *const ast.EnumLiteral, ty: TypeId,
     if (self.diagnostics) |d|
         d.addFmt(.err, span, "enum-literal global initializer '.{s}' is only supported for a plain enum destination type", .{el.name});
     return null;
+}
+
+/// The constant of a payload-free value of enum `e` with tag `tag`. A
+/// payload-free enum is its tag; one laid out as `{ tag, payload area }` (it
+/// carries a payload or states its layout) holds the tag over a zeroed area.
+fn tagConstant(self: *Lowering, e: types.TypeInfo.EnumInfo, tag: i64) inst_mod.ConstantValue {
+    if (!e.hasPayload() and e.layout == null) return .{ .int = tag };
+    const fields = self.alloc.alloc(inst_mod.ConstantValue, 2) catch @panic("out of memory");
+    fields[0] = .{ .int = tag };
+    fields[1] = .zeroinit;
+    return .{ .aggregate = fields };
 }
 
 /// Try to convert a struct literal into a compile-time ConstantValue.aggregate of the
@@ -530,7 +558,7 @@ fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: Ty
         const resolved = value orelse blk: {
             if (i < field_defaults.len) {
                 if (field_defaults[i]) |e| {
-                    const pin = Lowering.SubstitutionPin.enter(self, self.fieldDefaultSubstitution(ty));
+                    const pin = Lowering.SubstitutionPin.enter(self, self.memberSubstitution(ty));
                     defer pin.restore();
                     break :blk constExprValueInner(self, e, sf.ty, frame) orelse return null;
                 }
@@ -944,9 +972,12 @@ pub fn evalComptimeInt(self: *Lowering, node: *const Node) ?i64 {
 /// Lower a `@run expr` that appears as a top-level constant binding:
 ///   NAME :: @run expr;
 /// Creates a comptime function wrapping the expression (for later
-/// interpretation), plus a global constant to hold the result.
+/// interpretation), plus a global constant to hold the result. While a fold
+/// awaits, no constant is made: its wrapper could call bodies the fold returns
+/// to their stubs, and the fold's next attempt reads the constant again.
 pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.zig").DeclId, name: []const u8, expr: *const Node, type_ann: ?*const Node) void {
     if (self.program_index.get(.global, declaration) != null) return;
+    if (self.expansion.awaiting()) return;
     // A cyclic reference reaches the constant while its initializer lowers and
     // reads no global.
     const lowering = self.lowering_comptime_globals.getOrPut(declaration) catch @panic("out of memory");
@@ -954,6 +985,7 @@ pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.
     defer _ = self.lowering_comptime_globals.remove(declaration);
     const declared: ?TypeId = if (type_ann) |n| self.resolveTypeWithBindings(n) else null;
     const func_id = createRunInitializer(self, name, expr, declared);
+    if (self.expansion.awaiting()) return;
     const global_ty = runGlobalType(self, self.module.getFunction(func_id).ret);
 
     // Add a global constant whose initializer will be filled by the interpreter.
@@ -968,12 +1000,12 @@ pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.
 
     // Register for runtime lookup: identifier resolution emits global_get
     self.putGlobal(declaration, name, .{ .id = gid, .ty = global_ty });
+    self.constantRegistered(declaration, gid, func_id);
 }
 
 /// The wrapper a global's `@run expr` initializer runs. It returns `declared`,
-/// else `expr`'s own type, settled from the lowered body when the AST cannot
-/// answer it. A failable `@run` (bare, no `catch`/`??`) keeps its error channel
-/// on the return so emit can halt on an escaping error; a handled
+/// else `expr`'s own type. A failable `@run` (bare, no `catch`/`??`) keeps its
+/// error channel on the return so emit can halt on an escaping error; a handled
 /// `@run … catch/?? …` arrives already non-failable.
 pub fn createRunInitializer(self: *Lowering, name: []const u8, expr: *const Node, declared: ?TypeId) FuncId {
     const expr_ty = self.inferExprType(expr);
@@ -1042,7 +1074,7 @@ pub fn lowerInsertExpr(self: *Lowering, expr: *const Node) void {
 pub fn lowerInsertExprValue(self: *Lowering, expr: *const Node) Ref {
     // Step 1: Substitute comptime param nodes (e.g., replace $fmt with its literal)
     const substituted = if (self.comptime_param_nodes) |cpn|
-        self.substituteComptimeNodes(expr, cpn) catch expr
+        self.substituteComptimeNodes(expr, cpn) catch return self.typelessRecovery()
     else
         expr;
 
@@ -1470,12 +1502,14 @@ pub fn lowerComptimeDeps(self: *Lowering, ct: *Lowering, expr: *const Node) void
 }
 
 /// Substitute comptime parameter identifiers with their actual AST nodes.
-pub fn substituteComptimeNodes(self: *Lowering, node: *const Node, cpn: std.StringHashMap(*const Node)) !*const Node {
+/// A parameter with no value at compile time is refused at its argument.
+pub fn substituteComptimeNodes(self: *Lowering, node: *const Node, cpn: std.StringHashMap(ComptimeArgument)) error{ NoValue, OutOfMemory }!*const Node {
     // Direct identifier match
     if (node.data == .identifier) {
-        if (cpn.get(node.data.identifier.name)) |replacement| {
-            return replacement;
-        }
+        if (cpn.get(node.data.identifier.name)) |bound| return switch (bound) {
+            .node => |replacement| replacement,
+            .runtime => |at| noCompileTimeValue(self, at, node.data.identifier.name),
+        };
     }
 
     // Recurse into call arguments
@@ -1507,19 +1541,36 @@ pub fn substituteComptimeNodes(self: *Lowering, node: *const Node, cpn: std.Stri
 /// Comptime params are substituted, `@insert` expressions are evaluated.
 /// `order` is the written order of a named call's argument positions.
 pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
-    const body_bindings: BodyBindings = if (self.body_local_fns.contains(fd)) .ambient else .none;
-    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, 0, false, false, body_bindings, call_node.callee.span);
+    var own = self.genericResolver().buildTypeBindings(fd, call_node.args);
+    defer own.deinit();
+    if (!self.body_local_fns.contains(fd))
+        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, false, .{ .own = own }, call_node.callee.span);
+    const site = declarationSite(self, fd);
+    const declared_at = if (site) |at| self.local_fn_bindings.get(at.mangled).? else null;
+    var declared = if (declared_at) |at| at.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
+    defer declared.deinit();
+    var it = own.iterator();
+    while (it.next()) |binding| declared.put(binding.key_ptr.*, binding.value_ptr.*) catch @panic("out of memory");
+    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = if (site) |at| at.scope else null }, false, .{ .own = declared }, call_node.callee.span);
 }
 
-/// Core of `lowerComptimeCall`, parameterized over the EFFECTIVE call-site arg
-/// nodes. A free call passes `call_node.args`; a generic-struct method passes
-/// the receiver node prepended ahead of `call_node.args`, so `fd.params[0]`
-/// (`self`) binds from the receiver and the method's `$o` / comptime params bind
-/// from the rest. The caller is responsible for installing any type bindings
-/// (e.g. `type_bindings` for a generic struct's `T`) before invoking this — the
-/// body lowers with whatever bindings are active.
-pub fn lowerComptimeCallArgs(self: *Lowering, fd: *const ast.FnDecl, call_args: []const *Node) Ref {
-    return lowerComptimeCallArgsMode(self, fd, call_args, null, 0, false, false, .ambient, fd.body.span);
+const DeclarationSite = struct { scope: *Scope, mangled: []const u8 };
+
+/// The scope on the current chain that declares the body-local function `fd`.
+pub fn declaringScope(self: *Lowering, fd: *const ast.FnDecl) ?*Scope {
+    const site = declarationSite(self, fd) orelse return null;
+    return site.scope;
+}
+
+/// The scope on the current chain that declares the body-local function `fd`,
+/// and the name it declares it under.
+fn declarationSite(self: *Lowering, fd: *const ast.FnDecl) ?DeclarationSite {
+    var at = self.scope;
+    while (at) |scope| : (at = scope.parent) {
+        const mangled = scope.fn_names.get(fd.name) orelse continue;
+        if (self.program_index.lookup(.function, mangled) == fd) return .{ .scope = scope, .mangled = mangled };
+    }
+    return null;
 }
 
 /// Inline a selected comptime METHOD with a hygienic call frame. `call_args`
@@ -1540,27 +1591,94 @@ pub fn lowerComptimeMethodCallArgs(
     first_arg_is_receiver: bool,
     call_span: ast.Span,
 ) Ref {
-    return lowerComptimeCallArgsMode(self, fd, call_args, order, 0, true, first_arg_is_receiver, .ambient, call_span);
+    return lowerComptimeCallArgsMode(self, fd, call_args, order, .module, first_arg_is_receiver, .ambient, call_span);
 }
 
-/// Generalization of `lowerComptimeCallArgs` that skips the FIRST `skip_params`
-/// formal params — they are PRE-BOUND in the current scope by the caller before
-/// invoking (the generic-struct-method path binds `self` via the normal
-/// receiver-fixup so a `self: *Box(T)` pointer param is correct, then routes the
-/// method's `$o`/comptime params through here). `call_args` corresponds to
-/// `fd.params[skip_params..]`. With `skip_params == 0` this is
-/// `lowerComptimeCallArgs`.
-pub fn lowerComptimeCallArgsSkip(self: *Lowering, fd: *const ast.FnDecl, call_args: []const *Node, skip_params: usize) Ref {
-    return lowerComptimeCallArgsMode(self, fd, call_args, null, skip_params, false, false, .ambient, fd.body.span);
-}
+/// The names an inlined comptime body sees besides its own.
+const CalleeScope = union(enum) {
+    /// None of the caller's: a module-level function or a method.
+    module,
+    /// A body-local function's declaring scope, across a nested function's
+    /// boundary: its siblings resolve, an enclosing runtime value does not.
+    declaring: ?*Scope,
+};
 
 /// The type substitution an inlined comptime body lowers under.
-const BodyBindings = enum {
+const BodyBindings = union(enum) {
     /// The one in effect at the call: the callee's own bindings the method
-    /// entry installs, or the enclosing body's for a function declared inside it.
+    /// entry installs.
     ambient,
-    /// A module-level free comptime function binds no type parameter of its own.
-    none,
+    /// A free comptime function's own binders, inferred from the call's
+    /// arguments, over the binders in force where a body-local one is
+    /// declared. They type its parameters and its body; its arguments lower
+    /// under the caller's.
+    own: std.StringHashMap(TypeId),
+};
+
+/// The caller's side of an isolated inline call: a scope over the caller's,
+/// and everything else the caller binds by name. The callee body sees none of
+/// it. A pack argument (`args[i]`) is a node of the call site, so it lowers and
+/// types here, under the frame the caller was itself inlined into.
+pub const InlineArgFrame = struct {
+    scope: ?*Scope,
+    type_bindings: ?std.StringHashMap(TypeId),
+    comptime_param_nodes: ?std.StringHashMap(ComptimeArgument),
+    comptime_value_bindings: ?std.StringHashMap(i64),
+    comptime_value_ref_bindings: ?std.StringHashMap(Ref),
+    pack_arg_nodes: ?std.StringHashMap([]const *const Node),
+    pack_param_count: ?std.StringHashMap(u32),
+    pack_arg_types: ?std.StringHashMap([]const TypeId),
+    pack_constraint: ?std.StringHashMap([]const u8),
+    pack_bindings: ?std.StringHashMap([]const TypeId),
+    range_cursor: ?*const lower.RangeCursor,
+    parent: ?*const InlineArgFrame,
+
+    /// The names in force now, with `scope` standing for the scope.
+    fn capture(l: *const Lowering, scope: ?*Scope) InlineArgFrame {
+        return .{
+            .scope = scope,
+            .type_bindings = l.type_bindings,
+            .comptime_param_nodes = l.comptime_param_nodes,
+            .comptime_value_bindings = l.comptime_value_bindings,
+            .comptime_value_ref_bindings = l.comptime_value_ref_bindings,
+            .pack_arg_nodes = l.pack_arg_nodes,
+            .pack_param_count = l.pack_param_count,
+            .pack_arg_types = l.pack_arg_types,
+            .pack_constraint = l.pack_constraint,
+            .pack_bindings = l.pack_bindings,
+            .range_cursor = l.range_cursor,
+            .parent = l.inline_arg_frame,
+        };
+    }
+
+    fn install(frame: *const InlineArgFrame, l: *Lowering) void {
+        l.scope = frame.scope;
+        l.type_bindings = frame.type_bindings;
+        l.comptime_param_nodes = frame.comptime_param_nodes;
+        l.comptime_value_bindings = frame.comptime_value_bindings;
+        l.comptime_value_ref_bindings = frame.comptime_value_ref_bindings;
+        l.pack_arg_nodes = frame.pack_arg_nodes;
+        l.pack_param_count = frame.pack_param_count;
+        l.pack_arg_types = frame.pack_arg_types;
+        l.pack_constraint = frame.pack_constraint;
+        l.pack_bindings = frame.pack_bindings;
+        l.range_cursor = frame.range_cursor;
+        l.inline_arg_frame = frame.parent;
+    }
+
+    pub fn lowerArg(frame: *const InlineArgFrame, l: *Lowering, arg: *const Node) Ref {
+        const body = capture(l, l.scope);
+        frame.install(l);
+        defer body.install(l);
+        return l.lowerExpr(arg);
+    }
+
+    pub fn argType(frame: *const InlineArgFrame, l: *Lowering, arg: *const Node) TypeId {
+        const body = capture(l, l.scope);
+        frame.install(l);
+        defer body.install(l);
+        return l.inferExprType(arg);
+    }
 };
 
 const StagedRuntimeArg = struct {
@@ -1568,19 +1686,6 @@ const StagedRuntimeArg = struct {
     ty: TypeId,
     value: Ref,
 };
-
-/// `isTypeParamDecl` includes every `$` parameter, including comptime VALUES
-/// such as `$o: Ord`. Only metatype/protocol-constrained params are argument
-/// slots that disappear in the inferred generic-call form.
-fn isComptimeTypeBindingParam(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param) bool {
-    for (fd.type_params) |tp| {
-        if (!std.mem.eql(u8, tp.name, param.name) or tp.constraint.data != .type_expr) continue;
-        const constraint = tp.constraint.data.type_expr.name;
-        return std.mem.eql(u8, constraint, "Type") or
-            self.isProtocolConstraint(constraint, fd.body.source_file);
-    }
-    return false;
-}
 
 /// Validate the source argument count using the same explicit-vs-inferred type
 /// parameter rule as the binder below. Comptime calls consume AST arguments
@@ -1591,16 +1696,15 @@ fn checkComptimeCallArity(
     self: *Lowering,
     fd: *const ast.FnDecl,
     supplied: usize,
-    skip_params: usize,
+    type_args_explicit: bool,
     first_arg_is_receiver: bool,
     span: ast.Span,
 ) bool {
-    const params = fd.params[skip_params..];
-    const type_args_explicit = supplied == params.len;
+    const params = fd.params;
     var min: usize = 0;
     var max: ?usize = 0;
     for (params) |*param| {
-        if (isComptimeTypeBindingParam(self, fd, param) and !type_args_explicit) continue;
+        if (self.genericResolver().declaresTypeSlot(fd, param) and !type_args_explicit) continue;
         if (param.is_variadic) {
             max = null;
             break;
@@ -1656,10 +1760,7 @@ fn lowerComptimeRuntimeArg(
                 const name = arg.data.identifier.name;
                 const local = if (self.scope) |scope| scope.lookup(name) else null;
                 if (local) |binding| {
-                    if (binding.is_alloca and self.module.types.sameType(binding.ty, pointee)) {
-                        self.exposeAddress(binding);
-                        return self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, param_ty);
-                    }
+                    if (self.localArgAddress(arg, binding, param_ty)) |address| return address;
                 } else if (self.resolveGlobalRef(name, null)) |global| {
                     if (self.module.types.sameType(global.ty, pointee) and !self.rootIsConstant(name)) {
                         const place = self.lowerExprAsPtr(arg);
@@ -1756,6 +1857,348 @@ fn lowerComptimeRuntimeArg(
     return value;
 }
 
+/// What a comptime parameter binds in the body that declares it.
+pub const ComptimeArgument = union(enum) {
+    /// The node each use of the parameter stands for: a literal of the
+    /// call-site argument's value, or a default argument, which is the
+    /// callee's own.
+    node: *const Node,
+    /// A payload variant written at the call site whose payload has no value
+    /// at compile time. The parameter's bound value lowers from it in the
+    /// caller's frame; a use that needs its value at compile time is refused
+    /// at it.
+    runtime: *const Node,
+};
+
+/// A call-site argument, or a part of one, read at a type in the caller's frame.
+const ArgumentValue = union(enum) {
+    /// A literal tree of its value, which reads the same in any scope.
+    literal: *const Node,
+    /// A payload leaf with no value at compile time.
+    runtime,
+    /// Its reason is reported, or the fold awaits it.
+    refused,
+};
+
+/// What a comptime parameter's call-site argument binds as. The caller's
+/// frame is current here, and the body substitutes the parameter under its
+/// own scope, where none of the caller's names resolve: so the argument binds
+/// a literal of its value. Each leaf of a payload variant folds on its own,
+/// and a leaf with no value at compile time leaves the parameter `runtime`.
+/// Null when the argument has no value at compile time: the reason is
+/// reported, or the fold awaits it.
+fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node, body_bindings: BodyBindings) ?ComptimeArgument {
+    const param_ty = param_ty: {
+        var own: ?generics_mod.TypeBindingScope = switch (body_bindings) {
+            .ambient => null,
+            .own => |own| generics_mod.installTypeBindings(self, own),
+        };
+        defer if (own) |*b| b.exit();
+        break :param_ty self.resolveParamTypeInEnvironment(self.functionEnvironment(fd), param);
+    };
+    const written = callerFrameNode(self, arg) catch return null;
+    // A type that names a binder of its own (`$v: $T`) is the argument's.
+    const ty = if (param_ty == .unresolved) self.inferExprType(written) else param_ty;
+    return switch (argumentValue(self, written, ty, param.name, false)) {
+        .literal => |node| .{ .node = node },
+        .runtime => .{ .runtime = arg },
+        .refused => null,
+    };
+}
+
+/// What comptime parameter `param` of `fd` binds for the call argument `arg`,
+/// read as `comptimeArgument` reads it, with nothing reported. `callee` holds
+/// the bindings `fd`'s binders take from the call. Null when the lowering
+/// refuses it.
+pub fn argumentBinding(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node, callee: std.StringHashMap(TypeId)) ?ComptimeArgument {
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
+    const param_ty = param_ty: {
+        var own = generics_mod.installTypeBindings(self, callee);
+        defer own.exit();
+        break :param_ty self.resolveParamTypeInEnvironment(self.functionEnvironment(fd), param);
+    };
+    const written = (if (self.inferring_returns != null) routineFrameNode(self, arg) else callerFrameNode(self, arg)) catch return null;
+    const ty = if (param_ty == .unresolved) self.inferExprType(written) else param_ty;
+    return switch (argumentValue(self, written, ty, param.name, false)) {
+        .literal => |node| .{ .node = node },
+        .runtime => .{ .runtime = arg },
+        .refused => null,
+    };
+}
+
+/// `node` with each name a return inference binds at compile time replaced by
+/// what it binds: a local constant, or a comptime parameter of the inline call
+/// whose body it infers.
+fn routineFrameNode(self: *Lowering, node: *const Node) error{ NoValue, OutOfMemory }!*const Node {
+    var frame = std.StringHashMap(ComptimeArgument).init(self.alloc);
+    defer frame.deinit();
+    if (self.inline_call) |call| {
+        var params = lower_returns.ComptimeParams.of(self, call.fd, null);
+        var k: usize = 0;
+        while (params.next()) |at| : (k += 1) {
+            if (k >= call.values.len) break;
+            try frame.put(call.fd.params[at.param].name, call.values[k]);
+        }
+    }
+    const saved_cpn = self.comptime_param_nodes;
+    const saved_cursor = self.range_cursor;
+    self.comptime_param_nodes = frame;
+    self.range_cursor = null;
+    defer {
+        self.comptime_param_nodes = saved_cpn;
+        self.range_cursor = saved_cursor;
+    }
+    return callerFrameNode(self, node);
+}
+
+/// `node` with each name the caller binds at compile time replaced by what
+/// it binds: a comptime parameter of the body the call is written in, an
+/// `inline for` cursor, or a local constant a return inference binds. A
+/// comptime wrapper sees none of them.
+fn callerFrameNode(self: *Lowering, node: *const Node) error{ NoValue, OutOfMemory }!*const Node {
+    switch (node.data) {
+        .identifier => |id| {
+            if (self.comptime_param_nodes) |cpn| if (cpn.get(id.name)) |bound| return switch (bound) {
+                .node => |replacement| replacement,
+                .runtime => |at| noCompileTimeValue(self, at, id.name),
+            };
+            const binding = if (self.scope) |scope| scope.lookup(id.name) else null;
+            // A local constant a return inference binds stands for what it is
+            // declared from.
+            if (binding) |b| if (b.constant_of) |of| {
+                const saved_scope = self.scope;
+                defer self.scope = saved_scope;
+                if (b.constant_scope) |declared_in| self.scope = declared_in;
+                return callerFrameNode(self, of);
+            };
+            if (binding == null or binding.?.origin == .range_index) if (self.rangeCursorValue(id.name)) |value| {
+                const literal = try self.alloc.create(Node);
+                literal.* = .{ .span = node.span, .source_file = node.source_file, .data = .{ .int_literal = .{ .value = value } } };
+                return literal;
+            };
+            return node;
+        },
+        .call => |call| {
+            var changed = false;
+            const args = try self.alloc.alloc(*Node, call.args.len);
+            for (call.args, 0..) |arg, i| {
+                const substituted = try callerFrameNode(self, arg);
+                args[i] = @constCast(substituted);
+                if (substituted != arg) changed = true;
+            }
+            if (!changed) return node;
+            const copy = try self.alloc.create(Node);
+            copy.* = node.*;
+            copy.data = .{ .call = .{ .callee = call.callee, .args = args } };
+            return copy;
+        },
+        .binary_op => |op| {
+            const lhs = try callerFrameNode(self, op.lhs);
+            const rhs = try callerFrameNode(self, op.rhs);
+            if (lhs == op.lhs and rhs == op.rhs) return node;
+            const copy = try self.alloc.create(Node);
+            copy.* = node.*;
+            copy.data = .{ .binary_op = .{ .op = op.op, .lhs = @constCast(lhs), .rhs = @constCast(rhs) } };
+            return copy;
+        },
+        .unary_op => |op| {
+            const operand = try callerFrameNode(self, op.operand);
+            if (operand == op.operand) return node;
+            const copy = try self.alloc.create(Node);
+            copy.* = node.*;
+            copy.data = .{ .unary_op = .{ .op = op.op, .operand = @constCast(operand) } };
+            return copy;
+        },
+        else => return node,
+    }
+}
+
+fn noCompileTimeValue(self: *Lowering, at: *const Node, name: []const u8) error{NoValue} {
+    if (self.diagnostics) |d|
+        d.addFmt(.err, at.span, "this argument has no value at compile time, so comptime parameter '{s}' has none", .{name});
+    return error.NoValue;
+}
+
+/// `node` read at `ty` in the caller's frame. A literal tree stands for itself,
+/// a struct literal as the value it builds; a payload variant folds each payload
+/// leaf; any other value of an enum with payloads has no literal, so it is
+/// refused; anything else folds on the VM. A `leaf` of a payload variant may
+/// have no value at compile time: the parameter's bound value still reads it at
+/// run time.
+fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []const u8, leaf: bool) ArgumentValue {
+    if (isLiteralTree(node)) {
+        if (node.data == .struct_literal) if (builtStruct(self, node, ty)) |built| return .{ .literal = built };
+        return .{ .literal = node };
+    }
+    const info: ?types.TypeInfo = if (ty.isBuiltin()) null else self.module.types.get(ty);
+    if (info != null and info.? == .@"enum") {
+        if (payloadVariant(self, node, info.?.@"enum")) |variant| return payloadValue(self, node, variant, param_name);
+        if (info.?.@"enum".hasPayload()) {
+            if (leaf) return .runtime;
+            diagVariantLiteral(self, param_name, ty, node.span);
+            return .refused;
+        }
+    }
+    const errors = if (self.diagnostics) |d| d.errorCount() else 0;
+    // A payload leaf's runtime value is no error here: the bound value reads
+    // it at run time.
+    const mute: ?Lowering.Mute = if (leaf) Lowering.Mute.enter(self) else null;
+    const muted = self.muted_errors;
+    const crossed = self.crossed_recoveries;
+    const func_id = self.createComptimeFunction("__ct", .expansion, node, ty);
+    if (mute) |m| m.restore();
+    if (self.muted_errors != muted) return if (leaf) .runtime else .refused;
+    if (self.diagnostics) |d| if (d.errorCount() != errors) return .refused;
+    // A recovery value the enclosing function holds has its reason reported,
+    // or awaited. Any other fails the evaluation, which reports below.
+    if (self.builder.holdsRecovery(func_id) and (self.expansion.awaiting() or self.crossed_recoveries != crossed)) return .refused;
+    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
+    if (evaluation.state == .parked) {
+        self.expansion.parkEvaluation(evaluation, "this comptime argument", lower_open_set.describeFact(self, evaluation.state.parked), node.span, self.current_source_file);
+        return .refused;
+    }
+    defer evaluation.destroy();
+    const value = evaluation.completed() orelse {
+        if (leaf) return .runtime;
+        // A recovery value the evaluation reached has its reason reported, or
+        // awaits: every body it calls reports under a muted pass too.
+        if (evaluation.reachedRecovery()) return .refused;
+        if (self.diagnostics) |d|
+            d.addFmt(.err, node.span, "this argument has no value at compile time, so comptime parameter '{s}' has none", .{param_name});
+        return .refused;
+    };
+    if (valueLiteral(self, value, ty, node)) |literal| return .{ .literal = literal };
+    if (self.diagnostics) |d|
+        d.addFmt(.err, node.span, "comptime parameter '{s}' cannot bind a '{s}' computed at compile time; write it as a literal", .{ param_name, self.formatTypeName(ty) });
+    return .refused;
+}
+
+/// The struct literal tree `node` spelled as the value it builds at the struct
+/// type `ty`: its fields in declared order, each default filled in. Null when
+/// it does not fold, or no literal spells what it builds.
+fn builtStruct(self: *Lowering, node: *const Node, ty: TypeId) ?*const Node {
+    if (ty.isBuiltin() or self.module.types.get(ty) != .@"struct") return null;
+    const mute = Lowering.Mute.enter(self);
+    const muted = self.muted_errors;
+    const func_id = self.createComptimeFunction("__ct", .expansion, node, ty);
+    mute.restore();
+    if (self.muted_errors != muted) return null;
+    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
+    defer evaluation.destroy();
+    if (evaluation.state == .parked) return null;
+    return valueLiteral(self, evaluation.completed() orelse return null, ty, node);
+}
+
+/// The payload variant `node` constructs with one written argument.
+fn payloadVariant(self: *Lowering, node: *const Node, info: types.TypeInfo.EnumInfo) ?types.TypeInfo.EnumInfo.Variant {
+    if (node.data != .call or node.data.call.callee.data != .enum_literal or node.data.call.args.len != 1) return null;
+    const index = self.findTaggedVariant(info, node.data.call.callee.data.enum_literal.name) orelse return null;
+    const variant = info.variants[index];
+    return if (variant.payload == .void) null else variant;
+}
+
+fn payloadValue(self: *Lowering, node: *const Node, variant: types.TypeInfo.EnumInfo.Variant, param_name: []const u8) ArgumentValue {
+    const call = node.data.call;
+    const payload = switch (argumentValue(self, call.args[0], variant.payload, param_name, true)) {
+        .literal => |literal| literal,
+        else => |other| return other,
+    };
+    const args = self.alloc.alloc(*Node, 1) catch @panic("out of memory");
+    args[0] = @constCast(payload);
+    const folded = self.alloc.create(Node) catch @panic("out of memory");
+    folded.* = node.*;
+    folded.data = .{ .call = .{ .callee = call.callee, .args = args } };
+    return .{ .literal = folded };
+}
+
+/// True when `node` names nothing: a literal, a variant literal, or an untyped
+/// aggregate literal of such.
+fn isLiteralTree(node: *const Node) bool {
+    return switch (node.data) {
+        .string_literal, .int_literal, .float_literal, .bool_literal, .char_literal, .enum_literal, .null_literal => true,
+        .call => |call| call.callee.data == .enum_literal and for (call.args) |arg| {
+            if (!isLiteralTree(arg)) break false;
+        } else true,
+        .struct_literal => |sl| sl.struct_name == null and sl.type_expr == null and sl.init_block == null and for (sl.field_inits) |field| {
+            if (!isLiteralTree(field.value)) break false;
+        } else true,
+        .array_literal => |al| al.type_expr == null and for (al.elements) |element| {
+            if (!isLiteralTree(element)) break false;
+        } else true,
+        else => false,
+    };
+}
+
+/// A literal tree of `value` at `ty`, spanning `at`. Null for a type no
+/// literal spells.
+fn valueLiteral(self: *Lowering, value: comptime_value.Value, ty: TypeId, at: *const Node) ?*const Node {
+    const data: Node.Data = data: {
+        if (ty == .string or ty == .string_z) switch (value) {
+            .string => |text| break :data .{ .string_literal = .{ .raw = self.alloc.dupe(u8, text) catch @panic("out of memory"), .form = .lines } },
+            else => return null,
+        };
+        if (ty == .bool) switch (value) {
+            .boolean => |b| break :data .{ .bool_literal = .{ .value = b } },
+            else => return null,
+        };
+        if (self.isIntEx(ty)) switch (value) {
+            .int => |v| break :data .{ .int_literal = .{ .value = v } },
+            else => return null,
+        };
+        if (Lowering.isFloat(ty)) switch (value) {
+            .float => |v| break :data .{ .float_literal = .{ .value = v } },
+            else => return null,
+        };
+        if (ty.isBuiltin()) return null;
+        switch (self.module.types.get(ty)) {
+            .@"enum" => |e| {
+                if (e.hasPayload() or value != .int) return null;
+                for (e.variants) |v| {
+                    const name = self.module.types.getString(v.name);
+                    if (self.resolveVariantValue(ty, name) == value.int) break :data .{ .enum_literal = .{ .name = name } };
+                }
+                return null;
+            },
+            .@"struct" => |s| {
+                if (s.is_protocol or value != .aggregate or value.aggregate.len != s.fields.len) return null;
+                const fields = self.alloc.alloc(ast.StructFieldInit, s.fields.len) catch @panic("out of memory");
+                for (s.fields, value.aggregate, 0..) |field, field_value, i| fields[i] = .{
+                    .name = self.module.types.getString(field.name),
+                    .value = @constCast(valueLiteral(self, field_value, field.ty, at) orelse return null),
+                };
+                break :data .{ .struct_literal = .{ .struct_name = null, .field_inits = fields } };
+            },
+            .array => |a| {
+                if (value != .aggregate or value.aggregate.len != a.length) return null;
+                const elements = self.alloc.alloc(*Node, a.length) catch @panic("out of memory");
+                for (value.aggregate, 0..) |element, i|
+                    elements[i] = @constCast(valueLiteral(self, element, a.element, at) orelse return null);
+                break :data .{ .array_literal = .{ .elements = elements } };
+            },
+            else => return null,
+        }
+    };
+    const literal = self.alloc.create(Node) catch @panic("out of memory");
+    literal.* = .{ .span = at.span, .source_file = at.source_file, .data = data };
+    return literal;
+}
+
+/// The value of an inlined call whose comptime parameter has no value: the
+/// body has nothing to specialize, so none of it lowers.
+fn unboundCallValue(self: *Lowering, fd: *const ast.FnDecl, body_bindings: BodyBindings) Ref {
+    const context = self.lexicalContext();
+    defer self.restoreLexicalContext(context);
+    self.setFunctionContext(fd);
+    var own_bindings: ?generics_mod.TypeBindingScope = switch (body_bindings) {
+        .ambient => null,
+        .own => |own| generics_mod.installTypeBindings(self, own),
+    };
+    defer if (own_bindings) |*b| b.exit();
+    const ret_ty = self.resolveReturnType(fd);
+    return if (self.expansion.awaiting()) self.awaiting(ret_ty) else self.poison(ret_ty);
+}
+
 /// Evaluates the runtime argument bound to `fd.params[param_idx]` and stages
 /// it for the callee's scope.
 fn stageRuntimeArg(
@@ -1764,9 +2207,17 @@ fn stageRuntimeArg(
     param_idx: usize,
     arg_node: *const Node,
     is_receiver: bool,
+    body_bindings: BodyBindings,
     runtime_args: *std.ArrayList(StagedRuntimeArg),
 ) void {
-    const demand = lower_bound.paramDemand(self, fd, param_idx);
+    const demand = switch (body_bindings) {
+        .ambient => lower_bound.paramDemand(self, fd, param_idx),
+        .own => |own| demand: {
+            var callee = generics_mod.installTypeBindings(self, own);
+            defer callee.exit();
+            break :demand lower_bound.paramDemand(self, fd, param_idx);
+        },
+    };
     const arg_val = lowerComptimeRuntimeArg(self, arg_node, demand, is_receiver);
     // A callable-binder parameter's local IS the value handed to it.
     const pty = demand.coerceType() orelse self.builder.getRefType(arg_val);
@@ -1778,25 +2229,33 @@ fn lowerComptimeCallArgsMode(
     fd: *const ast.FnDecl,
     call_args: []const *Node,
     order: ?[]const usize,
-    skip_params: usize,
-    isolate_callee: bool,
+    callee: CalleeScope,
     first_arg_is_receiver: bool,
     body_bindings: BodyBindings,
     call_span: ast.Span,
 ) Ref {
-    if (checkComptimeCallArity(self, fd, call_args.len, skip_params, first_arg_is_receiver, call_span))
+    const type_args_explicit = self.genericResolver().typesPassedExplicitly(fd, call_args);
+    if (checkComptimeCallArity(self, fd, call_args.len, type_args_explicit, first_arg_is_receiver, call_span))
         return Ref.none;
 
     const caller_scope = self.scope;
+    const at_entry = InlineArgFrame.capture(self, caller_scope);
+    defer at_entry.install(self);
     var staging_scope = Scope.init(self.alloc, caller_scope, &self.next_binding_id);
     defer staging_scope.deinit();
-    var callee_scope = Scope.init(self.alloc, null, &self.next_binding_id);
+    var callee_scope = Scope.init(self.alloc, if (callee == .declaring) callee.declaring else null, &self.next_binding_id);
+    if (callee == .declaring) callee_scope.boundary = .nested_fn;
     defer callee_scope.deinit();
-    if (isolate_callee) self.scope = &staging_scope;
-    defer self.scope = caller_scope;
+    // Pack arguments lower over the caller's scope, never over the staging
+    // scope, which the value params and a slice variadic bind into.
+    var pack_arg_scope = Scope.init(self.alloc, caller_scope, &self.next_binding_id);
+    defer pack_arg_scope.deinit();
+    var caller = at_entry;
+    caller.scope = &pack_arg_scope;
+    self.scope = &staging_scope;
 
-    // Build comptime param substitution map: param_name → call_site AST node
-    var cpn = std.StringHashMap(*const Node).init(self.alloc);
+    // Build comptime param substitution map: param_name → the node its argument binds as
+    var cpn = std.StringHashMap(ComptimeArgument).init(self.alloc);
     var call_arg_idx: usize = 0;
     var runtime_args = std.ArrayList(StagedRuntimeArg).empty;
     defer runtime_args.deinit(self.alloc);
@@ -1804,6 +2263,7 @@ fn lowerComptimeCallArgsMode(
     // named call to evaluate in `order` once every position is bound.
     const ordered_params = self.alloc.alloc(?usize, if (order != null) call_args.len else 0) catch unreachable;
     @memset(ordered_params, null);
+    var unbound = false;
     // When the fn declares a pack param, the slice of call-site arg nodes is
     // recorded under the pack name so the body's `args[$i]` lowering can
     // substitute the i-th arg with its concrete-typed value instead of the
@@ -1811,12 +2271,8 @@ fn lowerComptimeCallArgsMode(
     var pack_arg_name: ?[]const u8 = null;
     var pack_arg_slice: []const *const Node = &.{};
 
-    // A generic `$T: Type` declaration consumes a source argument only in the
-    // explicit form. In the inferred form it has no argument slot, matching
-    // GenericResolver.buildTypeBindings.
-    const type_args_explicit = call_args.len == fd.params.len - skip_params;
-    for (fd.params[skip_params..], skip_params..) |param, param_idx| {
-        if (isComptimeTypeBindingParam(self, fd, &param)) {
+    for (fd.params, 0..) |param, param_idx| {
+        if (self.genericResolver().declaresTypeSlot(fd, &param)) {
             if (type_args_explicit and call_arg_idx < call_args.len) call_arg_idx += 1;
             continue;
         }
@@ -1826,16 +2282,13 @@ fn lowerComptimeCallArgsMode(
             // Runtime slice-variadics are not pack functions, so a comptime
             // method can still reach this helper when another `$` param is
             // present. lowerVariadicArgs binds into the staging scope; carry
-            // its value into the parentless callee scope like every other
-            // runtime formal.
-            if (isolate_callee) {
-                if (staging_scope.map.get(param.name)) |binding| {
-                    const value = if (binding.is_alloca)
-                        self.builder.load(binding.ref, binding.ty)
-                    else
-                        binding.ref;
-                    runtime_args.append(self.alloc, .{ .name = param.name, .ty = binding.ty, .value = value }) catch unreachable;
-                }
+            // its value into the callee scope like every other runtime formal.
+            if (staging_scope.map.get(param.name)) |binding| {
+                const value = if (binding.is_alloca)
+                    self.builder.load(binding.ref, binding.ty)
+                else
+                    binding.ref;
+                runtime_args.append(self.alloc, .{ .name = param.name, .ty = binding.ty, .value = value }) catch unreachable;
             }
             // Only heterogeneous pack form `..$args` (is_comptime AND
             // is_variadic) registers for typed indexing. Plain
@@ -1865,21 +2318,31 @@ fn lowerComptimeCallArgsMode(
         } else param.default_expr orelse break;
         if (param.is_comptime) {
             self.stampCallerSource(@constCast(arg_node));
-            cpn.put(param.name, arg_node) catch {};
+            if (pos >= call_args.len) {
+                cpn.put(param.name, .{ .node = arg_node }) catch {};
+            } else if (comptimeArgument(self, fd, &param, arg_node, body_bindings)) |bound| {
+                cpn.put(param.name, bound) catch {};
+            } else unbound = true;
         } else if (order != null) {
             ordered_params[pos] = param_idx;
         } else {
-            stageRuntimeArg(self, fd, param_idx, arg_node, first_arg_is_receiver and param_idx == skip_params, &runtime_args);
+            stageRuntimeArg(self, fd, param_idx, arg_node, first_arg_is_receiver and param_idx == 0, body_bindings, &runtime_args);
         }
     }
     if (order) |o| for (o) |pos| {
         const param_idx = ordered_params[pos] orelse continue;
-        stageRuntimeArg(self, fd, param_idx, call_args[pos], first_arg_is_receiver and param_idx == skip_params, &runtime_args);
+        stageRuntimeArg(self, fd, param_idx, call_args[pos], first_arg_is_receiver and param_idx == 0, body_bindings, &runtime_args);
     };
+    if (unbound) {
+        self.scope = &callee_scope;
+        return unboundCallValue(self, fd, body_bindings);
+    }
+    const inline_call = lower_returns.boundInlineCall(self, fd, call_args, cpn);
+    defer inline_call.deinit(self.alloc);
 
     // Runtime expressions above all saw caller bindings and no callee
     // formals. Now install the staged values in the hygienic body scope.
-    if (isolate_callee) self.scope = &callee_scope;
+    self.scope = &callee_scope;
     for (runtime_args.items) |arg| {
         const slot = self.builder.alloca(arg.ty);
         self.builder.store(slot, arg.value);
@@ -1891,7 +2354,10 @@ fn lowerComptimeCallArgsMode(
     var cpn_iter = cpn.iterator();
     while (cpn_iter.next()) |entry| {
         const param_name = entry.key_ptr.*;
-        const param_node = entry.value_ptr.*;
+        const param_node = switch (entry.value_ptr.*) {
+            .node => |node| node,
+            .runtime => continue,
+        };
         if (param_node.data == .string_literal) {
             // Create a local string variable with the literal value
             const str_ref = self.lowerExpr(param_node);
@@ -1914,23 +2380,35 @@ fn lowerComptimeCallArgsMode(
     // default) per the value-param rules.
     const saved_value_bindings = self.comptime_value_bindings;
     const saved_value_ref_bindings = self.comptime_value_ref_bindings;
-    var value_bindings: ?std.StringHashMap(i64) = null;
-    var value_ref_bindings: ?std.StringHashMap(Ref) = null;
+    // The body's comptime values are its own: none of the caller's seed its
+    // maps.
+    var value_bindings: ?std.StringHashMap(i64) = std.StringHashMap(i64).init(self.alloc);
+    var value_ref_bindings: ?std.StringHashMap(Ref) = std.StringHashMap(Ref).init(self.alloc);
     // Payload enum payload expressions belong to the caller. Materialize them
     // in the staging scope (whose parent is the caller), then transfer only the
-    // resulting comptime formal bindings into the parentless callee scope.
-    // This keeps the body hygienic without making `.circle(caller_local)` lose
-    // its authored scope.
+    // resulting comptime formal bindings into the callee scope. This keeps the
+    // body hygienic without making `.circle(caller_local)` lose its authored
+    // scope.
     const body_scope = self.scope;
-    if (isolate_callee) self.scope = &staging_scope;
+    self.scope = &staging_scope;
     self.bindComptimeValueParams(fd, cpn, &value_bindings, &value_ref_bindings);
-    if (isolate_callee) {
-        self.scope = body_scope;
-        for (fd.params) |param| {
-            if (!param.is_comptime or param.is_variadic) continue;
-            if (staging_scope.map.get(param.name)) |binding|
-                callee_scope.put(param.name, binding);
-        }
+    self.scope = body_scope;
+    for (fd.params) |param| {
+        if (!param.is_comptime or param.is_variadic) continue;
+        if (staging_scope.map.get(param.name)) |binding|
+            callee_scope.put(param.name, binding);
+    }
+    self.comptime_value_bindings = value_bindings;
+    self.comptime_value_ref_bindings = value_ref_bindings;
+    self.pack_arg_nodes = null;
+    self.pack_param_count = null;
+    self.pack_constraint = null;
+    self.range_cursor = null;
+    self.inline_arg_frame = &caller;
+    // The pack types travel with the type substitution they belong to.
+    if (body_bindings == .own) {
+        self.pack_arg_types = null;
+        self.pack_bindings = null;
     }
     defer {
         if (value_bindings) |*vb| vb.deinit();
@@ -1938,6 +2416,12 @@ fn lowerComptimeCallArgsMode(
         self.comptime_value_bindings = saved_value_bindings;
         self.comptime_value_ref_bindings = saved_value_ref_bindings;
     }
+    // A payload left to run time that failed to lower has its reason reported.
+    var bound_values = cpn.iterator();
+    while (bound_values.next()) |entry| if (entry.value_ptr.* == .runtime) {
+        const value = value_ref_bindings.?.get(entry.key_ptr.*) orelse continue;
+        if (self.isRecovery(value)) return unboundCallValue(self, fd, body_bindings);
+    };
 
     // Install comptime param nodes and lower the function body inline
     const saved_cpn = self.comptime_param_nodes;
@@ -1985,9 +2469,11 @@ fn lowerComptimeCallArgsMode(
     const saved_source = self.lexicalContext();
     defer self.restoreLexicalContext(saved_source);
     self.setFunctionContext(fd);
-    const saved_type_bindings = self.type_bindings;
-    defer self.type_bindings = saved_type_bindings;
-    if (body_bindings == .none) self.type_bindings = null;
+    var own_bindings: ?generics_mod.TypeBindingScope = switch (body_bindings) {
+        .ambient => null,
+        .own => |own| generics_mod.installTypeBindings(self, own),
+    };
+    defer if (own_bindings) |*b| b.exit();
 
     // An inlined comptime body is still a function boundary for cleanup. Its
     // explicit `return` may emit defers declared inside the body, but must not
@@ -1995,6 +2481,10 @@ fn lowerComptimeCallArgsMode(
     const saved_func_defer_base = self.func_defer_base;
     self.func_defer_base = self.defer_stack.items.len;
     defer self.func_defer_base = saved_func_defer_base;
+
+    const saved_inline_call = self.inline_call;
+    self.inline_call = inline_call;
+    defer self.inline_call = saved_inline_call;
 
     // The body is lowered by the SAME owner a real function's body goes
     // through, so the demand its declared return type carries, the tail's
@@ -2007,19 +2497,18 @@ fn lowerComptimeCallArgsMode(
     // a `return` it generates is invisible to any pre-scan of the AST — and a
     // body with no exit context of its own emits the CALLER's `ret`.
     const ret_ty = self.resolveReturnType(fd);
-    const binder = lower_decl.callableReturnBinder(fd, ret_ty);
+    const binder = lower_decl.callableReturnBinder(self, fd);
     const inline_exit = classifyInlineExit(self, ret_ty, binder != null);
     const saved_exit = self.inline_return_target;
     self.inline_return_target = inline_exit;
     defer self.inline_return_target = saved_exit;
 
     // A return-position callable binder belongs to the body that declares it:
-    // the callee's is fixed by the callee's exits, and an enclosing body's is
-    // not answered by them.
+    // the callee's exits answer the callee's, and an enclosing body's is not
+    // answered by them.
     const saved_pcr = self.pending_callable_return;
     const saved_fcr = self.fixed_callable_ret;
-    self.pending_callable_return = binder;
-    self.fixed_callable_ret = null;
+    lower_decl.installReturnBinder(self, fd, ret_ty);
     defer {
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
@@ -2055,7 +2544,11 @@ fn lowerComptimeCallArgsMode(
     defer self.scope = saved_body_scope;
     self.bindNamedReturnSlots(fd, ret_ty, &named_return_scope);
 
-    self.lowerFunctionBody(fd.body, ret_ty);
+    const saved_forming = self.forming_instance;
+    self.forming_instance = lower_returns.formingInstance(self, fd);
+    self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
+    self.forming_instance = saved_forming;
+    if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name, ret_ty);
 
     // The call's value is formed at the destination and nowhere else.
     switch (inline_exit.dest) {
@@ -2065,7 +2558,7 @@ fn lowerComptimeCallArgsMode(
         },
         .callable => |join| {
             self.builder.switchToBlock(join);
-            const fixed = self.fixed_callable_ret orelse return self.builder.constUndef(.unresolved);
+            const fixed = self.fixed_callable_ret orelse return self.typelessRecovery();
             return self.builder.blockParam(join, 0, fixed);
         },
         .unit => |join| {
@@ -2074,7 +2567,7 @@ fn lowerComptimeCallArgsMode(
         },
         .poison => |join| {
             self.builder.switchToBlock(join);
-            return self.builder.constUndef(.unresolved);
+            return self.typelessRecovery();
         },
         // The body closed the position it was inlined into. There is no live
         // place left to hold a result, and nothing that could read one.
@@ -2124,13 +2617,15 @@ fn classifyInlineExit(self: *Lowering, ret_ty: TypeId, binds_from_body: bool) Lo
 pub fn bindComptimeValueParams(
     self: *Lowering,
     fd: *const ast.FnDecl,
-    cpn: std.StringHashMap(*const Node),
+    cpn: std.StringHashMap(ComptimeArgument),
     int_store: *?std.StringHashMap(i64),
     ref_store: *?std.StringHashMap(Ref),
 ) void {
     for (fd.params) |param| {
         if (!param.is_comptime or param.is_variadic) continue;
-        const arg_node = cpn.get(param.name) orelse continue;
+        const arg_node = switch (cpn.get(param.name) orelse continue) {
+            inline else => |node| node,
+        };
 
         // Resolve the param's declared constraint type in the function's own
         // defining module (the enum/union may be bare-visible only there).
@@ -2221,6 +2716,11 @@ pub fn bindEnumValueParam(
     }
 }
 
+fn diagVariantLiteral(self: *Lowering, name: []const u8, constraint_ty: TypeId, span: ast.Span) void {
+    if (self.diagnostics) |d|
+        d.addFmt(.err, span, "comptime enum value parameter '{s}' must be a constant variant literal of '{s}' (e.g. `.variant` or `.variant(payload)`)", .{ name, self.formatTypeName(constraint_ty) });
+}
+
 /// Bind a payload-carrying enum comptime value param. The arg is one of two
 /// constant forms:
 ///   - a bare variant literal `.point` (no payload), an `.enum_literal` node, or
@@ -2244,13 +2744,11 @@ pub fn bindPayloadEnumValueParam(
     const variant_name: []const u8 = switch (arg_node.data) {
         .enum_literal => |el| el.name,
         .call => |c| if (c.callee.data == .enum_literal) c.callee.data.enum_literal.name else {
-            if (self.diagnostics) |d|
-                d.addFmt(.err, arg_node.span, "comptime enum value parameter '{s}' must be a constant variant literal of '{s}' (e.g. `.variant` or `.variant(payload)`)", .{ name, self.formatTypeName(constraint_ty) });
+            diagVariantLiteral(self, name, constraint_ty, arg_node.span);
             return;
         },
         else => {
-            if (self.diagnostics) |d|
-                d.addFmt(.err, arg_node.span, "comptime enum value parameter '{s}' must be a constant variant literal of '{s}' (e.g. `.variant` or `.variant(payload)`)", .{ name, self.formatTypeName(constraint_ty) });
+            diagVariantLiteral(self, name, constraint_ty, arg_node.span);
             return;
         },
     };
@@ -2341,9 +2839,7 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     // saves, nested comptime calls leak outer state into the interp-executed
     // wrapper, producing garbage stores (a null `storeAtRawPtr`). The guard
     // above owns the inlined-body exit.
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     const saved_scope = self.scope;
     const saved_ctx_ref = self.current_ctx_ref;
     const saved_pan = self.pack_arg_nodes;
@@ -2409,9 +2905,11 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     self.builder.switchToBlock(entry);
     if (wants_ctx) self.current_ctx_ref = Ref.fromIndex(0);
 
-    // Create a scope that chains to the enclosing scope (so the
-    // expression can reference names visible at the @run site).
+    // Chain to the enclosing scope: the expression reads the local constants
+    // visible at the @run site, and none of its runtime values.
     var ct_scope = Scope.init(self.alloc, saved_scope, &self.next_binding_id);
+    ct_scope.boundary = .comptime_eval;
+    ct_scope.owner = saved_cursor.func;
     self.scope = &ct_scope;
 
     // Lower any prelude statements (type-fn body locals) so the result
@@ -2420,36 +2918,41 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     self.declareLocalTypes(prelude);
     for (prelude) |stmt| self.lowerStmt(stmt);
 
-    // An `.unresolved` request is a question the AST could not answer — a block
-    // body binds the locals its tail reads only as it lowers — so the lowered
-    // result's own type settles the wrapper's return.
     const result = if (ret_ty == .unresolved or self.errorChannelOf(ret_ty) != null)
         self.lowerMarkedExpr(expr, false)
     else if (ret_ty == .void)
         self.lowerExpr(expr)
     else
         lowerComptimeResult(self, expr, ret_ty);
-    const settled_ret: TypeId = if (ret_ty == .unresolved) self.builder.getRefType(result) else ret_ty;
-    self.module.getFunctionMut(func_id).ret = settled_ret;
-    if (settled_ret == .void) {
+    // A type the expression declares has none until the wrapper lowers it, so
+    // an `.unresolved` request is asked again once the expression has lowered,
+    // and the value converts to the answer.
+    const ret = if (ret_ty == .unresolved) self.inferExprType(expr) else ret_ty;
+    if (ret == .unresolved) {
+        if (self.diagnostics) |d| if (!d.hasErrors() and !self.isRecovery(result))
+            d.add(.err, "cannot infer the type of this comptime expression", expr.span);
+    }
+    self.module.getFunctionMut(func_id).ret = ret;
+    if (ret == .void) {
         self.builder.retVoid();
-    } else if (!settled_ret.isBuiltin() and self.module.types.get(settled_ret) == .failable) {
+    } else if (!ret.isBuiltin() and self.module.types.get(ret) == .failable) {
         const saved_span = self.builder.current_span;
         defer self.builder.current_span = saved_span;
         self.builder.current_span = .{ .start = expr.span.start, .end = expr.span.end };
-        self.lowerFailableSuccessReturn(result, settled_ret, expr.span);
+        self.lowerFailableSuccessReturn(result, ret, expr.span);
+    } else if (ret_ty == .unresolved and ret != .unresolved) {
+        self.builder.ret(convertComptimeResult(self, result, expr, ret), ret);
     } else {
-        self.builder.ret(result, settled_ret);
+        self.builder.ret(result, ret);
     }
 
     self.builder.finalize();
+    self.wrapperEnded(func_id);
 
     // Restore builder state
     self.scope = saved_scope;
     ct_scope.deinit();
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
 
     return func_id;
 }
@@ -2459,6 +2962,12 @@ fn lowerComptimeResult(self: *Lowering, expr: *const Node, ret_ty: TypeId) Ref {
     self.target_type = ret_ty;
     const value = self.lowerExpr(expr);
     self.target_type = null;
+    return convertComptimeResult(self, value, expr, ret_ty);
+}
+
+/// `value`, lowered from `expr`, converted to `ret_ty` as an initializer
+/// converts.
+fn convertComptimeResult(self: *Lowering, value: Ref, expr: *const Node, ret_ty: TypeId) Ref {
     const value_ty = self.builder.getRefType(value);
     if (value_ty == ret_ty or value_ty == .void) return value;
     const saved_span = self.builder.current_span;
@@ -2484,10 +2993,15 @@ pub fn comptimeIntNamed(self: *Lowering, name: []const u8) ?i128 {
     }
     if (self.scope) |scope| {
         const scoped = scope.lookupBoundary(name);
-        if (scoped.crossed != .none) return null;
+        const constant_owner = scoped.constantOwner();
+        if (scoped.crossed != .none and constant_owner == null) return null;
         if (scoped.binding) |binding| {
             if (binding.untyped_integer) |v| return v;
             if (binding.origin != .local_const or !self.isIntEx(binding.ty)) return null;
+            if (constant_owner) |owner| return switch (self.builder.refOpIn(owner, binding.ref) orelse return null) {
+                .const_int => |v| self.intConstantValue(v, binding.ty),
+                else => null,
+            };
             return self.intConstantValue(self.foldedInt(binding.ref) orelse return null, binding.ty);
         }
     }
@@ -2621,7 +3135,7 @@ pub fn foldQualifiedConstNodeFloat(self: *Lowering, node: *const Node, frame: ?*
     defer self.alloc.free(path);
     if (constFoldFrameContains(frame, path, sel.environment)) return null;
     const f = ConstFoldFrame{ .name = path, .environment = sel.environment, .parent = frame };
-    const restore = self.pinConstValue(sel.value, sel.environment);
+    const restore = pinConstLeaf(self, sel);
     defer restore.unpin();
     return program_index_mod.evalConstFloatInit(sel.value, SourceConstCtx{ .lowering = self, .frame = &f }, sel.declared_type orelse .f64);
 }
@@ -2633,7 +3147,7 @@ pub fn qualifiedConstNodeIsFloatTyped(self: *Lowering, node: *const Node, frame:
     defer self.alloc.free(path);
     if (constFoldFrameContains(frame, path, sel.environment)) return false;
     const f = ConstFoldFrame{ .name = path, .environment = sel.environment, .parent = frame };
-    const restore = self.pinConstValue(sel.value, sel.environment);
+    const restore = pinConstLeaf(self, sel);
     defer restore.unpin();
     return program_index_mod.isFloatValuedExpr(sel.value, SourceConstCtx{ .lowering = self, .frame = &f });
 }
@@ -2753,7 +3267,7 @@ fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
     // Each hop resolves from the PREVIOUS hop's author, so a chain whose middle
     // link is visible only inside its own module still follows. The pin is
     // restored on every exit path, including the terminal return.
-    const entry = self.pinConstEnvironment(self.current_environment, null);
+    const entry = self.pinConstEnvironment(self.current_environment, .{ .bindings = .{ .own = null }, .local_types = null });
     defer entry.unpin();
 
     var current = name;
@@ -2992,7 +3506,7 @@ const ConstEnvironmentPin = struct {
     const UseSiteValues = struct {
         scope: ?*Scope,
         range_cursor: ?*const lower.RangeCursor,
-        comptime_param_nodes: ?std.StringHashMap(*const Node),
+        comptime_param_nodes: ?std.StringHashMap(ComptimeArgument),
         comptime_value_ref_bindings: ?std.StringHashMap(Ref),
         pack_arg_nodes: ?std.StringHashMap([]const *const Node),
         pack_param_count: ?std.StringHashMap(u32),
@@ -3019,17 +3533,17 @@ const ConstEnvironmentPin = struct {
     }
 };
 
-/// A pinned constant sees its declaring environment, the local types where it
-/// is written, and none of the use site's values.
-pub fn pinConstEnvironment(self: *Lowering, environment: ?@import("../../imports.zig").EnvironmentId, local_types: ?*const lower.LocalTypes) ConstEnvironmentPin {
+/// A pinned constant sees its declaring environment, its writer's
+/// substitution, and none of the use site's values.
+pub fn pinConstEnvironment(self: *Lowering, environment: ?@import("../../imports.zig").EnvironmentId, substitution: lower.DeclSubstitution) ConstEnvironmentPin {
     const saved = self.lexicalContext();
     const use_site: ConstEnvironmentPin.UseSiteValues = .take(self);
     if (environment) |env| self.setCurrentEnvironment(env);
-    return .{ .lowering = self, .saved = saved, .use_site = use_site, .substitution = .enter(self, .{ .bindings = .{ .own = null }, .local_types = local_types }) };
+    return .{ .lowering = self, .saved = saved, .use_site = use_site, .substitution = .enter(self, substitution) };
 }
 
 pub fn pinConstValue(self: *Lowering, node: *const Node, environment: ?@import("../../imports.zig").EnvironmentId) ConstEnvironmentPin {
-    const pin = self.pinConstEnvironment(environment, self.writerTypes(node));
+    const pin = self.pinConstEnvironment(environment, .{ .bindings = .{ .own = null }, .local_types = self.writerTypes(node) });
     if (node.lexical_block != null) self.setDeclarationContext(node);
     return pin;
 }

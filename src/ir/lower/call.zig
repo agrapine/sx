@@ -466,14 +466,14 @@ fn nameAuthoredOnlyPrivately(self: *Lowering, name: []const u8) bool {
 pub fn callableLocalShadow(self: *Lowering, name: []const u8) bool {
     const scope = self.scope orelse return false;
     const near = scope.lookupNearest(name) orelse return false;
-    const binding = switch (near) {
+    var binding = switch (near) {
         // Nested local fn is nearest: the mangled-name direct-dispatch
         // path owns the call (innermost wins) — no value shadow.
         .local_fn => return false,
         .binding => |b| b,
     };
-    if (binding.alias_node != null) return false;
-    return self.callableSigOf(binding.ty) != null;
+    if (binding.alias_node != null and binding.alias_scope == null) return false;
+    return self.callableSigOf(self.bindingType(&binding)) != null;
 }
 
 /// Call the function a unique lambda's env `env_addr` belongs to. The value IS
@@ -576,17 +576,35 @@ fn calleeBeforeArgs(
         .identifier => |id| named: {
             if (resolveBuiltin(id.name) != null) return null;
             if (self.scope) |scope| if (scope.lookupNearestBoundary(id.name)) |nb| {
-                const binding = switch (nb.near) {
+                var binding = switch (nb.near) {
                     .binding => |b| b,
                     .local_fn => return null,
                 };
-                if (nb.crossed != .none) return null;
+                // A return inference's local constant has no ref: it is what it
+                // is declared from.
+                if (binding.constant_of) |of| {
+                    binding.ty = self.inferExprType(c.callee);
+                    if (self.callableShapeOf(binding.ty) == null) return null;
+                    break :named .{
+                        .ty = binding.ty,
+                        .ref = self.inferredConstant(of, binding.constant_scope),
+                        .node = c.callee,
+                        .name = id.name,
+                        .origin = .{ .local = binding },
+                    };
+                }
                 const shape = self.callableShapeOf(binding.ty) orelse return null;
                 // A fn-pointer pack-element alias dispatches through its substitution.
                 if (shape == .fn_ptr and binding.alias_node != null) return null;
+                const scoped: lower.Scope.ScopedBinding = .{ .binding = binding, .crossed = nb.crossed, .owner = nb.owner };
+                const ref = if (scoped.constantOwner()) |owner|
+                    self.constantAgain(owner, binding.ref, binding.ty) orelse return null
+                else if (nb.crossed != .none)
+                    return null
+                else if (binding.is_alloca) Ref.none else binding.ref;
                 break :named .{
                     .ty = binding.ty,
-                    .ref = if (binding.is_alloca) Ref.none else binding.ref,
+                    .ref = ref,
                     .addr = if (binding.is_alloca) binding.ref else null,
                     .node = c.callee,
                     .name = id.name,
@@ -964,7 +982,7 @@ fn typeFunctionCallValue(self: *Lowering, name: []const u8, fd: *const ast.FnDec
         if (resolver.bindsTypeArgument(tp, fd.body.source_file) and !resolver.argBindsType(c.args[i])) return null;
     }
     const ty = self.instantiateTypeFunction(name, name, fd, c.args) orelse return null;
-    if (ty == .unresolved) return self.emitPlaceholder(name);
+    if (ty == .unresolved) return self.poison(.unresolved);
     return self.builder.constType(ty);
 }
 
@@ -1045,22 +1063,22 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
         .missing => |m| {
             if (self.diagnostics) |d|
                 d.addFmt(.err, m.span, "namespace '{s}' has no member '{s}'", .{ m.namespace, m.member });
-            return Ref.none;
+            return self.poison(.unresolved);
         },
         .not_visible => |hidden| {
             if (self.diagnostics) |d|
                 d.addFmt(.err, hidden.span, "namespace '{s}' is not visible; @import the module that declares it", .{hidden.alias});
-            return Ref.none;
+            return self.poison(.unresolved);
         },
         .ambiguous => |amb| {
             if (self.diagnostics) |d|
                 amb.alias.diagnose(d, amb.span);
-            return Ref.none;
+            return self.poison(.unresolved);
         },
         .non_callable => |nc| {
             if (self.diagnostics) |d|
                 d.addFmt(.err, nc.span, "cannot call '{s}' — this namespace member is not callable", .{nc.member});
-            return Ref.none;
+            return self.poison(.unresolved);
         },
         .never_qualified, .value_receiver, .type_prefix, .func, .callable_value => {},
     }
@@ -1553,11 +1571,13 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             // reference. A NON-callable crossed binding falls
                             // through unused: the enclosing local is invisible
                             // to a static nested fn, so the name correctly
-                            // resolves to the module-scope callable below.
-                            if (nb.crossed != .none and (ty_info == .closure or ty_info == .function or
+                            // resolves to the module-scope callable below. A
+                            // compile-time evaluation calls a local constant
+                            // whose value `calleeBeforeArgs` emitted again.
+                            if (nb.crossed != .none and callee_value == null and (ty_info == .closure or ty_info == .function or
                                 self.uniqueLambdaThrough(binding.ty) != null or self.callableNominalThrough(binding.ty) != null))
                             {
-                                _ = self.diagEnclosingLocalRef(id.name, c.callee.span, nb.crossed);
+                                _ = self.crossedBinding(id.name, c.callee.span, .{ .binding = binding, .crossed = nb.crossed, .owner = nb.owner }, .unresolved);
                                 return Ref.none;
                             }
                         }
@@ -1667,9 +1687,9 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 // A binding reachable only across a nested-fn boundary is an
                 // enclosing local — never a valid indirect-call target here
                 // (mirrors the callable-binding gate above).
-                const crossed = scope.lookupBoundary(id.name).crossed;
-                if (crossed != .none) {
-                    _ = self.diagEnclosingLocalRef(id.name, c.callee.span, crossed);
+                const sb = scope.lookupBoundary(id.name);
+                if (sb.crossed != .none) {
+                    _ = self.crossedBinding(id.name, c.callee.span, sb, .unresolved);
                     return Ref.none;
                 }
                 if (scope.lookup(id.name)) |binding| {
@@ -1690,7 +1710,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 if (ty != .unresolved) return self.builder.constType(ty);
             }
             // Unresolved function call
-            if (self.bareNameMissWaits(id.name)) return self.emitPlaceholder(id.name);
+            if (self.bareNameMissWaits(id.name)) return self.awaiting(.unresolved);
             return self.emitMiss(id.name, c.callee.span, .bare);
         },
         .field_access => |fa| {
@@ -1742,6 +1762,24 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         const inst_ty = self.instantiateGenericStruct(&t, inner_call.args);
                         const inst_name = self.module.types.formatTypeName(self.alloc, inst_ty, null);
                         if (self.genericInstanceMethod(inst_name, fa.field)) |gm| {
+                            // The method's own binders bind from this call's
+                            // arguments, the instance's bindings seeding the rest.
+                            if (gm.declaresOwnBinders()) {
+                                const saved_seed = self.impl_binder_seed;
+                                defer self.impl_binder_seed = saved_seed;
+                                self.impl_binder_seed = &gm.bindings;
+                                var gbindings = callBindings(self, gm.fd, c.callee.span, c.args, args.items) orelse return Ref.none;
+                                defer gbindings.deinit();
+                                const base = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ gm.inst_name, self.accessorEffName(gm.fd) }) catch fa.field;
+                                const gmangled = self.genericResolver().mangleGenericName(base, gm.fd, &gbindings);
+                                if (self.monomorphizeFunction(gm.fd, gmangled, &gbindings)) |fid| {
+                                    const func = &self.module.functions.items[@intFromEnum(fid)];
+                                    self.appendDefaultArgs(gm.fd, &args, c.callee, gbindings);
+                                    const final_args = self.prependCtxIfNeeded(func, args.items);
+                                    self.coerceCallArgs(final_args, func.params);
+                                    return self.builder.call(fid, final_args, func.ret);
+                                }
+                            }
                             if (self.ensureGenericInstanceMethodLowered(gm)) |fid| {
                                 const func = &self.module.functions.items[@intFromEnum(fid)];
                                 self.appendDefaultArgs(gm.fd, &args, c.callee, gm.bindings);
@@ -1931,7 +1969,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             const fd = self.namespaceFnMember(&target, fa.field) orelse {
                                 if (self.diagnostics) |d|
                                     d.addFmt(.err, c.callee.span, "namespace '{s}' has no member '{s}'", .{ oname, fa.field });
-                                return Ref.none;
+                                return self.poison(.unresolved);
                             };
                             // Extern / builtin / #compiler bodies keep their
                             // literal global symbol — the existing bare-name
@@ -1955,13 +1993,13 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         .ambiguous => {
                             if (self.diagnostics) |d|
                                 d.addFmt(.err, fa.object.span, "namespace '{s}' is ambiguous: aliases from multiple flat-imported modules point at different targets; declare the alias locally", .{oname});
-                            return Ref.none;
+                            return self.poison(.unresolved);
                         },
                         .none => {
                             if (self.aliasDeclaredAnywhere(oname)) {
                                 if (self.diagnostics) |d|
                                     d.addFmt(.err, fa.object.span, "namespace '{s}' is not visible; @import the module that declares it", .{oname});
-                                return Ref.none;
+                                return self.poison(.unresolved);
                             }
                         },
                     }
@@ -2041,6 +2079,8 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             var obj = switch (receiver) {
                 .value, .place => |r| r,
             };
+            // A recovery receiver with no type has no method to look up.
+            if (self.isTypelessRecovery(obj)) return obj;
 
             // A guard-narrowed optional receiver dispatches through its
             // child implicitly — parity with field reads and the
@@ -2168,7 +2208,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                     // Binders of the method's own: monomorphize over the
                     // instance's bindings PLUS what this call's arguments bind,
                     // so one instance can answer at several argument types.
-                    if (instanceMethodNeedsArgBinding(gm)) {
+                    if (gm.declaresOwnBinders()) {
                         const saved_seed = self.impl_binder_seed;
                         defer self.impl_binder_seed = saved_seed;
                         self.impl_binder_seed = &gm.bindings;
@@ -2530,7 +2570,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 if (self.diagnostics) |diags| {
                     diags.addFmt(.err, c.callee.span, "cannot infer enum type for '.{s}' \u{2014} use an explicit type or assign to a typed variable", .{el.name});
                 }
-                return self.emitPlaceholder(el.name);
+                return self.poison(.unresolved);
             };
             // Validate the variant EXISTS before resolving its index —
             // `resolveVariantIndex` returns 0 for an unknown name, which would
@@ -2587,6 +2627,20 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
     }
 }
 
+/// What an identifier argument naming local storage of `T` passes to a `*T`
+/// parameter: that storage's address, so the callee's writes reach it. An
+/// enclosing function's storage, reached across a nested function's or a
+/// compile-time evaluation's boundary, has no address here. Null when
+/// `binding` is no storage of the pointee's type.
+pub fn localArgAddress(self: *Lowering, arg: *const Node, binding: lower.Binding, param_ty: TypeId) ?Ref {
+    if (!binding.is_alloca or !self.module.types.sameType(binding.ty, self.module.types.get(param_ty).pointer.pointee)) return null;
+    const name = arg.data.identifier.name;
+    const sb = self.scope.?.lookupBoundary(name);
+    if (sb.crossed != .none) return self.crossedBinding(name, arg.span, sb, param_ty);
+    self.exposeAddress(binding);
+    return self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, param_ty);
+}
+
 /// Lowers the argument bound to parameter slot `ai` under that parameter's
 /// demand: its value, or what a destination-first, build-block or cursor
 /// parameter takes in place of one.
@@ -2631,11 +2685,7 @@ fn lowerCallArg(self: *Lowering, arg: *const Node, ai: usize, param_types: []con
                 const nm = arg.data.identifier.name;
                 const local = if (self.scope) |scope| scope.lookup(nm) else null;
                 if (local) |binding| {
-                    if (binding.is_alloca and self.module.types.sameType(binding.ty, pti.pointer.pointee)) {
-                        self.exposeAddress(binding);
-                        const ptr_ty = self.module.types.ptrTo(binding.ty);
-                        return self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, ptr_ty);
-                    }
+                    if (self.localArgAddress(arg, binding, ptv)) |address| return address;
                 } else if (self.resolveGlobalRef(nm, null)) |gi| {
                     // MUTABLE global arg to a `*T` param: pass the global's
                     // LIVE address (`global_addr` via lowerExprAsPtr), not a
@@ -2757,7 +2807,7 @@ pub fn diagnoseMissingContext(self: *Lowering, what: []const u8) Ref {
         // program's context would have been, so the demand is traceable.
         self.noteRegisteredContextFields(id);
     }
-    return self.emitPlaceholder("missing-context");
+    return self.poison(.unresolved);
 }
 
 /// The `Allocator` value currently installed as `context.allocator`.
@@ -2933,7 +2983,7 @@ pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []con
         self.mono_sites.append(self.alloc, .{
             .source = call_node.callee.source_file orelse self.current_source_file,
             .span = call_node.callee.span,
-            .caller_func = self.builder.func,
+            .caller_func = self.builder.cursor.func,
         }) catch {};
         defer self.mono_sites.items.len -= 1;
         break :blk self.monomorphizeFunction(fd, mangled_name, &bindings);
@@ -4009,16 +4059,16 @@ fn integerValue(layout: types.IntLayout, raw: i64) i128 {
 fn lowerIntCastIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
     if (c.args.len != 2) {
         if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@intCast takes 2 arguments, got {d}", .{c.args.len});
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     }
     const dst = if (self.isStaticTypeArg(c.args[0])) self.resolveTypeArg(c.args[0]) else TypeId.unresolved;
     if (dst == .unresolved) {
         if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "@intCast expects a type known at compile time", .{});
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     }
     const dst_layout = self.module.types.integerLayout(dst) orelse {
         if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "@intCast expects an integer destination type, got '{s}'", .{self.formatTypeName(dst)});
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     };
     const saved_target = self.target_type;
     self.target_type = null;
@@ -4027,7 +4077,7 @@ fn lowerIntCastIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
     const src = self.builder.getRefType(val);
     const src_layout = self.module.types.integerLayout(src) orelse {
         if (self.diagnostics) |d| d.addFmt(.err, c.args[1].span, "@intCast expects an integer value, got '{s}'", .{self.formatTypeName(src)});
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     };
     const dst_min = integerValue(dst_layout, dst_layout.limit(false));
     const dst_max = integerValue(dst_layout, dst_layout.limit(true));
@@ -4039,7 +4089,7 @@ fn lowerIntCastIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
     }
     const set = self.intCastErrorSet() orelse {
         if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@intCast needs 'IntCastError' in scope — @import \"modules/std/core.sx\"", .{});
-        return self.builder.constUndef(.unresolved);
+        return self.typelessRecovery();
     };
     const result_ty = self.module.types.internFailable(dst, set);
     var fits = self.builder.constBool(true);
@@ -4159,7 +4209,7 @@ fn lowerBoxedViewIntrinsic(self: *Lowering, id: intrinsics.Id, c: *const ast.Cal
             },
             .out_of_bounds => |bad| {
                 diagFieldBounds(self, bad.object_ty, bad.index, c.args[1].span);
-                return self.builder.constUndef(.unresolved);
+                return self.typelessRecovery();
             },
             .dynamic => {},
         }
@@ -4184,7 +4234,7 @@ fn lowerBoxedViewIntrinsic(self: *Lowering, id: intrinsics.Id, c: *const ast.Cal
     // target does not leak into it.
     const saved_target = self.target_type;
     self.target_type = .i64;
-    const idx = self.lowerExpr(c.args[1]);
+    const idx = self.positionI64(self.lowerExpr(c.args[1]));
     self.target_type = saved_target;
 
     // A fat pointer's parts stride from the buffer its header names, off a
@@ -4508,7 +4558,7 @@ pub fn tryLowerReflectionCall(self: *Lowering, name: []const u8, c: *const ast.C
         // into an `xx` index argument.
         const saved_target = self.target_type;
         self.target_type = .i64;
-        const idx = self.lowerExpr(c.args[2]);
+        const idx = self.positionI64(self.lowerExpr(c.args[2]));
         self.target_type = saved_target;
         var tag: Ref = undefined;
         var elem_size: Ref = undefined;
@@ -4678,6 +4728,10 @@ pub fn reflectionTypeArgGuard(self: *Lowering, name: []const u8, c: *const ast.C
     } else {
         for (c.args) |a| {
             if (self.reflectionArgIsType(a)) continue;
+            if (self.recoveryBinding(a)) |value| if (self.isTypelessRecovery(value)) {
+                ok = false;
+                continue;
+            };
             if (self.diagnostics) |d| {
                 if (a.data == .comptime_pack_ref) {
                     d.addFmt(.err, a.span, "'$' introduces a generic parameter only in its declaration; write '{s}' here", .{a.data.comptime_pack_ref.pack_name});
@@ -4734,7 +4788,7 @@ fn defaultArgAtCall(
     const caller_site = lower.DefaultCallSite{
         .source = call_site.source_file orelse self.current_source_file,
         .span = call_site.span,
-        .caller_func = self.builder.func,
+        .caller_func = self.builder.cursor.func,
         .node = call_site,
     };
     if (dflt.data == .caller_site) {
@@ -5552,21 +5606,24 @@ pub fn expandCallDefaults(
             supplied += 1;
         }
     }
-    if (supplied >= fd.params.len) return null;
-    var end: usize = supplied;
-    while (end < fd.params.len) : (end += 1) {
-        if (fd.params[end].default_expr == null) break;
+    // A call that infers its type arguments writes none for a type
+    // parameter's declaration: its arguments bind the other parameters.
+    const resolver = self.genericResolver();
+    const skips_type_slots = fd.type_params.len > 0 and !resolver.typesPassedExplicitly(fd, c.args);
+    var defaults = std.ArrayList(*ast.Node).empty;
+    defer defaults.deinit(self.alloc);
+    var bound: usize = 0;
+    for (fd.params) |*p| {
+        if (skips_type_slots and resolver.declaresTypeSlot(fd, p)) continue;
+        if (bound < supplied) {
+            bound += 1;
+            continue;
+        }
+        const def = p.default_expr orelse break;
+        defaults.append(self.alloc, defaultArgAtCall(self, fd, def, c.callee, null) orelse return null) catch return null;
     }
-    if (end == supplied) return null;
-
-    const fill = end - supplied;
-    var new_args = self.alloc.alloc(*ast.Node, c.args.len + fill) catch return null;
-    for (c.args, 0..) |arg, i| new_args[i] = arg;
-    var i: usize = 0;
-    while (i < fill) : (i += 1) {
-        const def = fd.params[supplied + i].default_expr.?;
-        new_args[c.args.len + i] = defaultArgAtCall(self, fd, def, c.callee, null) orelse return null;
-    }
+    if (defaults.items.len == 0) return null;
+    const new_args = std.mem.concat(self.alloc, *ast.Node, &.{ c.args, defaults.items }) catch return null;
     const new_call = self.alloc.create(ast.Call) catch return null;
     new_call.* = .{ .callee = c.callee, .args = new_args };
     bindSplicedDefaults(self, fd, new_args);
@@ -5624,18 +5681,6 @@ fn coerceClosureCallArgs(self: *Lowering, args: []Ref, params: []const TypeId) v
         const at = self.builder.getRefType(args[i]);
         if (at != params[i]) args[i] = self.coerceToType(args[i], at, params[i]);
     }
-}
-
-/// Type parameters the method declares that the INSTANCE's bindings do not
-/// cover: a generic-instance method may spell binders of its own
-/// (`expression :: (self: *Sink($T), value: $I/@Init($V/T))`), and those bind
-/// from the call's arguments, not from the instantiation.
-fn instanceMethodNeedsArgBinding(gm: lower_generic.GenericStructMethod) bool {
-    for (gm.fd.type_params) |tp| {
-        if (tp.is_variadic) continue;
-        if (!gm.bindings.contains(tp.name)) return true;
-    }
-    return false;
 }
 
 fn astCalleeParamTypes(self: *Lowering, fd: *const ast.FnDecl, args: []const *const Node) []const ParamDemand {
@@ -5740,6 +5785,12 @@ pub fn resolveCallParamTypes(
             if (variantParamTypes(self, self.resolveTypeArg(fa.object), fa.field)) |params| return params;
         }
         if (self.genericStaticHeadMethod(fa.object, fa.field)) |method| {
+            if (method.declaresOwnBinders()) {
+                const saved_seed = self.impl_binder_seed;
+                defer self.impl_binder_seed = saved_seed;
+                self.impl_binder_seed = &method.bindings;
+                return astCalleeParamTypes(self, method.fd, c.args);
+            }
             var scope = generics_mod.installTypeBindings(self, method.bindings);
             defer scope.exit();
             var demands = std.ArrayList(ParamDemand).empty;
@@ -5916,7 +5967,7 @@ pub fn resolveCallParamTypes(
             // before the plain-struct path because that one cannot see a method
             // an impl block registered under the TEMPLATE's name.
             if (self.genericInstanceMethod(sname, fa.field)) |gm| {
-                if (instanceMethodNeedsArgBinding(gm)) {
+                if (gm.declaresOwnBinders()) {
                     const eff_args = self.alloc.alloc(*const Node, c.args.len + 1) catch return &.{};
                     eff_args[0] = fa.object;
                     for (c.args, 0..) |a, i| eff_args[i + 1] = a;

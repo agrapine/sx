@@ -17,6 +17,7 @@ const init_plan = @import("init_plan.zig");
 const build_block = @import("build_block.zig");
 const lower_decl = @import("decl.zig");
 const lower_error = @import("error.zig");
+const lower_returns = @import("returns.zig");
 
 const TypeId = types.TypeId;
 const Ref = inst_mod.Ref;
@@ -49,6 +50,11 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     var arguments = std.ArrayList(instances.Argument).empty;
     defer arguments.deinit(self.alloc);
     instances.appendBindings(self.alloc, &arguments, bindings);
+    // A body-local function is written inside its declaring body, so its
+    // instances read the comptime parameters of the inline call that body is
+    // lowered for, and each such call makes its own.
+    const body_local = self.body_local_fns.contains(fd);
+    if (body_local) if (self.inline_call) |call| arguments.appendSlice(self.alloc, call.arguments) catch @panic("out of memory");
     const key: instances.Key = .{
         .declaration = self.declId(.{ .fn_decl = fd }, fd.body.source_file),
         .arguments = arguments.items,
@@ -61,11 +67,13 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
     // caller's `narrowed`/`narrowed_refs` to avoid a false-positive unwrap gate.
     var nested_guard = Lowering.NestedBodyGuard.enterCached(self);
     defer nested_guard.restore();
+    if (body_local) {
+        self.comptime_param_nodes = nested_guard.comptime_param_nodes;
+        self.inline_call = nested_guard.inline_call;
+    }
 
     // Save builder state
-    const saved_func = self.builder.func;
-    const saved_block = self.builder.current_block;
-    const saved_counter = self.builder.inst_counter;
+    const saved_cursor = self.builder.cursor;
     const saved_scope = self.scope;
     const saved_defer_base = self.func_defer_base;
     const saved_target = self.target_type;
@@ -231,32 +239,33 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
         }
         self.builder.finalize();
     } else {
-        // A `-> $H/(…) -> R` return binder is fixed by the value the body hands
-        // back, on this path as on the decl path — a function that also carries
-        // a parameter binder only ever reaches lowering through here.
+        // A `-> $H/(…) -> R` return binder is answered by the value the body
+        // hands back, on this path as on the decl path — a function that also
+        // carries a parameter binder only ever reaches lowering through here.
         const saved_pcr = self.pending_callable_return;
         const saved_fcr = self.fixed_callable_ret;
         defer {
             self.pending_callable_return = saved_pcr;
             self.fixed_callable_ret = saved_fcr;
         }
-        self.pending_callable_return = lower_decl.callableReturnBinder(fd, ret_ty);
-        self.fixed_callable_ret = null;
+        lower_decl.installReturnBinder(self, fd, ret_ty);
+        const saved_forming = self.forming_instance;
+        defer self.forming_instance = saved_forming;
+        self.forming_instance = lower_returns.formingInstance(self, fd);
         // Delegate to the shared body owner so the generic-instantiation path
         // can't drift from the decl path: it decides the demand from `ret_ty`
         // and owns every implicit exit.
-        self.lowerFunctionBody(fd.body, ret_ty);
+        self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
+        if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name, ret_ty);
         self.builder.finalize();
     }
-    self.discardSpeculativeInstance(&self.function_instances, key, func_id);
+    self.instanceEnded(&self.function_instances, key, func_id);
 
     // Restore builder state
     self.scope = saved_scope;
     self.func_defer_base = saved_defer_base;
     self.target_type = saved_target;
-    self.builder.func = saved_func;
-    self.builder.current_block = saved_block;
-    self.builder.inst_counter = saved_counter;
+    self.builder.restoreCursor(saved_cursor);
     return func_id;
 }
 
@@ -811,7 +820,7 @@ fn instanceSpelling(self: *Lowering, name: []const u8, arguments: []const instan
         .type_id => |t| parts.append(self.alloc, self.formatTypeName(t)) catch return name,
         .pack => |pack| for (pack) |t| parts.append(self.alloc, self.formatTypeName(t)) catch return name,
         .integer => |v| parts.append(self.alloc, std.fmt.allocPrint(self.alloc, "{d}", .{v}) catch return name) catch return name,
-        .character, .boolean, .float_bits, .string, .binding => unreachable,
+        .character, .boolean, .float_bits, .string, .tree, .binding, .runtime => unreachable,
     };
     const joined = std.mem.join(self.alloc, ", ", parts.items) catch return name;
     return std.fmt.allocPrint(self.alloc, "{s}({s})", .{ name, joined }) catch name;
@@ -935,9 +944,27 @@ pub fn matchTypeParamStatic(type_node: *const Node, tp_name: []const u8) bool {
     };
 }
 
+/// What a binder is matched against: an argument a call passes, or a value a
+/// body hands back.
+const Source = enum { argument, returned };
+
 /// Extract the concrete type that corresponds to a type param from an arg type.
 /// E.g., param type []$T with arg type []i64 → T = i64.
 pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId, tp_name: []const u8) ?TypeId {
+    return extractBinder(self, type_node, arg_ty, tp_name, .argument);
+}
+
+/// The type a return binder takes from `value`, what a body hands back, as
+/// for an argument except that a return takes no address of its value:
+/// `*$R` binds only from a pointer.
+pub fn extractReturnBinder(self: *Lowering, type_node: *const Node, value: TypeId, tp_name: []const u8) ?TypeId {
+    return extractBinder(self, type_node, value, tp_name, .returned);
+}
+
+fn extractBinder(self: *Lowering, type_node: *const Node, arg_ty: TypeId, tp_name: []const u8, from: Source) ?TypeId {
+    // A piece of a returned value nothing types matches any shape, and a
+    // binder the return writes there takes it as it is.
+    if (from == .returned and arg_ty == .unresolved) return if (matchTypeParamStatic(type_node, tp_name)) .unresolved else null;
     return switch (type_node.data) {
         .type_expr => |te| blk: {
             const init_target = init_plan.boundTargetNode(type_node);
@@ -957,13 +984,13 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
                 break :blk arg_ty;
             }
             for (te.protocol_constraints) |b| {
-                if (self.extractTypeParam(b, arg_ty, tp_name)) |ety| break :blk ety;
+                if (extractBinder(self, b, arg_ty, tp_name, from)) |ety| break :blk ety;
             }
             // The init's own type argument, inferred from the argument's
             // ordinary type — or, for a forwarded initializer, from its target.
             const target_node = init_target orelse break :blk null;
             const value_ty = self.module.types.initTarget(arg_ty) orelse arg_ty;
-            break :blk self.extractTypeParam(target_node, value_ty, tp_name);
+            break :blk extractBinder(self, target_node, value_ty, tp_name, from);
         },
         .identifier => |id| if (std.mem.eql(u8, id.name, tp_name)) arg_ty else null,
         .slice_type_expr => |st| blk: {
@@ -972,8 +999,8 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
             // concrete slice params perform), so it binds from its
             // element type too.
             break :blk switch (self.module.types.get(arg_ty)) {
-                .slice => |s| self.extractTypeParam(st.element_type, s.element, tp_name),
-                .array => |a| self.extractTypeParam(st.element_type, a.element, tp_name),
+                .slice => |s| extractBinder(self, st.element_type, s.element, tp_name, from),
+                .array => |a| extractBinder(self, st.element_type, a.element, tp_name, from),
                 else => null,
             };
         },
@@ -981,19 +1008,19 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
             if (arg_ty.isBuiltin()) break :blk null;
             const info = self.module.types.get(arg_ty);
             break :blk switch (info) {
-                .pointer => |p| self.extractTypeParam(pt.pointee_type, p.pointee, tp_name),
+                .pointer => |p| extractBinder(self, pt.pointee_type, p.pointee, tp_name, from),
                 // Auto-address-of: a `*Box($T)` param accepts a by-value
                 // `Box($T)` arg (the UFCS receiver `b.m()` / a value passed to a
                 // pointer param). Match the pointee against the value arg so the
                 // type-var still binds.
-                else => self.extractTypeParam(pt.pointee_type, arg_ty, tp_name),
+                else => if (from == .argument) extractBinder(self, pt.pointee_type, arg_ty, tp_name, from) else null,
             };
         },
         .many_pointer_type_expr => |mp| blk: {
             if (arg_ty.isBuiltin()) break :blk null;
             const info = self.module.types.get(arg_ty);
             break :blk switch (info) {
-                .many_pointer => |p| self.extractTypeParam(mp.element_type, p.element, tp_name),
+                .many_pointer => |p| extractBinder(self, mp.element_type, p.element, tp_name, from),
                 else => null,
             };
         },
@@ -1007,13 +1034,13 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
                 else
                     arg_ty,
             };
-            break :blk self.extractTypeParam(ot.inner_type, payload, tp_name);
+            break :blk extractBinder(self, ot.inner_type, payload, tp_name, from);
         },
         .array_type_expr => |at| blk: {
             if (arg_ty.isBuiltin()) break :blk null;
             const info = self.module.types.get(arg_ty);
             break :blk switch (info) {
-                .array => |a| self.extractTypeParam(at.element_type, a.element, tp_name),
+                .array => |a| extractBinder(self, at.element_type, a.element, tp_name, from),
                 else => null,
             };
         },
@@ -1027,11 +1054,11 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
             };
             // Prefer the return position (`Closure(...) -> $R`), then params.
             if (ct.return_type) |rt| {
-                if (self.extractTypeParam(rt, c_ret, tp_name)) |ety| break :blk ety;
+                if (extractBinder(self, rt, c_ret, tp_name, from)) |ety| break :blk ety;
             }
             for (ct.param_types, 0..) |pt, i| {
                 if (i >= c_params.len) break;
-                if (self.extractTypeParam(pt, c_params[i], tp_name)) |ety| break :blk ety;
+                if (extractBinder(self, pt, c_params[i], tp_name, from)) |ety| break :blk ety;
             }
             break :blk null;
         },
@@ -1053,46 +1080,21 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
                     continue;
                 }
                 if (i >= sig.params.len) break;
-                if (self.extractTypeParam(pt, sig.params[i], tp_name)) |ety| break :blk ety;
+                if (extractBinder(self, pt, sig.params[i], tp_name, from)) |ety| break :blk ety;
                 i += 1;
             }
             if (fte.return_type) |rt| {
-                if (self.extractTypeParam(rt, sig.ret, tp_name)) |ety| break :blk ety;
+                if (extractBinder(self, rt, sig.ret, tp_name, from)) |ety| break :blk ety;
             }
             break :blk null;
         },
-        .spread_expr => |s| self.extractTypeParam(s.operand, arg_ty, tp_name),
-        .tuple_type_expr => |tt| blk: {
-            // A failable closure return `Closure() -> $R !E` folds to a `(T, !)`
-            // tuple_type_expr, so this arm is reached when inferring `$R` from a
-            // closure ARG's return type. Two arg shapes must both bind:
-            //   - failable arg (`() -> i64 !E`): its closure `ret` is a `.tuple`
-            //     `(i64, errset)` — match field-wise against the param tuple.
-            //   - non-failable arg (`() -> i64`) ∅-widened into the failable slot:
-            //     its `ret` is the bare value type `i64` — match the param's FIRST
-            //     value field against the whole arg type.
-            if (!arg_ty.isBuiltin()) {
-                const info = self.module.types.get(arg_ty);
-                if (info == .failable) {
-                    const n = self.module.types.failableValueSlotCount(info.failable);
-                    for (tt.field_types, 0..) |ft, i| {
-                        const aty = if (i < n) self.module.types.failableValueSlotType(info.failable, i) else info.failable.err;
-                        if (self.extractTypeParam(ft, aty, tp_name)) |ety| break :blk ety;
-                    }
-                    break :blk null;
-                }
-                if (info == .@"struct") {
-                    for (tt.field_types, 0..) |ft, i| {
-                        if (i >= info.@"struct".fields.len) break;
-                        if (self.extractTypeParam(ft, info.@"struct".fields[i].ty, tp_name)) |ety| break :blk ety;
-                    }
-                    break :blk null;
-                }
-            }
-            // arg is a bare value type: bind it to the first (value) field.
-            if (tt.field_types.len > 0) break :blk self.extractTypeParam(tt.field_types[0], arg_ty, tp_name);
-            break :blk null;
-        },
+        .spread_expr => |s| extractBinder(self, s.operand, arg_ty, tp_name, from),
+        // A failable closure return `Closure() -> $R !E` folds to a `(T, !)`
+        // tuple_type_expr, so this arm is reached when inferring `$R` from a
+        // closure ARG's return type; a multi-return `(A, B)` from the value a
+        // body hands back.
+        .tuple_type_expr => |tt| extractFromFields(self, tt.field_types, arg_ty, tp_name, from),
+        .return_type_expr => |rt| extractFromFields(self, rt.field_types, arg_ty, tp_name, from),
         .parameterized_type_expr => |pt| blk: {
             // A generic-struct param head (`Box($T)`, also reached recursively
             // for a pointer-wrapped `*Box($T)`): the arg is a monomorphized
@@ -1116,12 +1118,40 @@ pub fn extractTypeParam(self: *Lowering, type_node: *const Node, arg_ty: TypeId,
                 if (i >= pt.args.len) break;
                 if (atp.is_variadic) break; // type-pack params not inferred here
                 const concrete = binds.get(atp.name) orelse continue;
-                if (self.extractTypeParam(pt.args[i], concrete, tp_name)) |ety| break :blk ety;
+                if (extractBinder(self, pt.args[i], concrete, tp_name, from)) |ety| break :blk ety;
             }
             break :blk null;
         },
         else => null,
     };
+}
+
+/// Extract a type param from the fields of a result list. Two arg shapes bind:
+///   - a failable or product arg (`() -> i64 !E`, `(i64, string)`): match
+///     field-wise against the list.
+///   - a bare value (`() -> i64` ∅-widened into a failable slot): match the
+///     list's FIRST value field against the whole arg type.
+fn extractFromFields(self: *Lowering, field_types: []const *Node, arg_ty: TypeId, tp_name: []const u8, from: Source) ?TypeId {
+    if (!arg_ty.isBuiltin()) {
+        const info = self.module.types.get(arg_ty);
+        if (info == .failable) {
+            const n = self.module.types.failableValueSlotCount(info.failable);
+            for (field_types, 0..) |ft, i| {
+                const aty = if (i < n) self.module.types.failableValueSlotType(info.failable, i) else info.failable.err;
+                if (extractBinder(self, ft, aty, tp_name, from)) |ety| return ety;
+            }
+            return null;
+        }
+        if (info == .@"struct") {
+            for (field_types, 0..) |ft, i| {
+                if (i >= info.@"struct".fields.len) break;
+                if (extractBinder(self, ft, info.@"struct".fields[i].ty, tp_name, from)) |ety| return ety;
+            }
+            return null;
+        }
+    }
+    if (field_types.len > 0) return extractBinder(self, field_types[0], arg_ty, tp_name, from);
+    return null;
 }
 
 /// Mangle a TypeId into its mono-key fragment. Thin delegation to the
@@ -1227,21 +1257,23 @@ pub fn matchCaptureType(self: *Lowering, subject_ty: TypeId, pattern: ?*const No
     }
 }
 
-pub fn inferMatchResultType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
-    // Subject type for typing arm captures: payload types come from the
-    // subject's payload enum/optional info. A pointer subject auto-derefs in
-    // the lowering (`lowerMatch`), so normalize to the pointee here too —
-    // otherwise a `*PayloadEnum` subject types every capture-using arm
-    // `.unresolved` and a VALUE-position match leaks an unresolved result
-    // type to its consumer.
-    var subject_ty = self.inferExprType(me.subject);
+/// The type a match's arm captures read their payloads from: the subject's,
+/// a pointer to a payload enum read as the enum (`lowerMatch` auto-derefs
+/// it).
+pub fn matchSubjectType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
+    const subject_ty = self.inferExprType(me.subject);
     if (!subject_ty.isBuiltin()) {
         const sinfo = self.module.types.get(subject_ty);
         if (sinfo == .pointer and !sinfo.pointer.pointee.isBuiltin()) {
             const pinfo = self.module.types.get(sinfo.pointer.pointee);
-            if (pinfo == .@"enum") subject_ty = sinfo.pointer.pointee;
+            if (pinfo == .@"enum") return sinfo.pointer.pointee;
         }
     }
+    return subject_ty;
+}
+
+pub fn inferMatchResultType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
+    const subject_ty = matchSubjectType(self, me);
     // Unify the result type across ALL value-producing arms.
     // `null` arms contribute optionality (?T), diverging (`noreturn`) and
     // non-inferable (`.unresolved`) arms don't decide, and the remaining arm
@@ -1304,7 +1336,10 @@ pub fn inferMatchResultType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
         // An arm whose type isn't inferable from the AST alone (e.g. a bare
         // enum literal) doesn't decide — keep looking; the caller falls back
         // to the contextual target type if none of the arms resolve.
-        const arm_ty = self.inferExprType(last_node);
+        const arm_ty = if (arm.body.data == .block and arm.body.data.block.stmts.len > 0)
+            lower_returns.tailType(self, arm.body.data.block.stmts)
+        else
+            self.inferExprType(last_node);
         // A diverging arm (`noreturn` — `return` / `raise` / `break` /
         // `continue`) doesn't produce a value, so it doesn't decide the
         // result type; keep looking. The match is `noreturn` only if EVERY
@@ -1325,7 +1360,7 @@ pub fn inferMatchResultType(self: *Lowering, me: *const ast.MatchExpr) TypeId {
             // substitutes a zero/undef of the result type for a valueless arm.
             continue;
         }
-        if (untypedValue(self, last_node)) |kind| {
+        if (untypedValue(self, arm.body)) |kind| {
             untyped = if (kind == .float) kind else untyped orelse kind;
             untyped_node = untyped_node orelse last_node;
             continue;
@@ -1400,11 +1435,16 @@ pub fn meetValueArms(self: *Lowering, a: *const Node, a_ty: TypeId, b: *const No
     return unifyValueArmTypes(self, a_ty, b_ty);
 }
 
-/// The numeric untyped constant `node` yields, a block through its tail.
+/// The numeric untyped constant `node` yields, a block through its tail with
+/// the block's names in scope.
 fn untypedValue(self: *Lowering, node: *const Node) ?program_index_mod.Untyped {
     if (node.data == .block) {
         const b = node.data.block;
-        return if (b.produces_value and b.stmts.len > 0) untypedValue(self, b.stmts[b.stmts.len - 1]) else null;
+        if (!b.produces_value or b.stmts.len == 0) return null;
+        var locals = lower_returns.Locals.openBlock(self, b.stmts);
+        defer locals.close();
+        for (b.stmts[0 .. b.stmts.len - 1]) |s| locals.bind(s);
+        return untypedValue(self, b.stmts[b.stmts.len - 1]);
     }
     const kind = program_index_mod.untypedConst(node, self) orelse return null;
     return if (kind == .string) null else kind;
@@ -1777,8 +1817,12 @@ pub fn selectHeadType(self: *Lowering, name: []const u8) HeadTypeGate {
         const sid = self.module.types.internString(name);
         if (self.module.types.findByName(sid)) |tid| return .{ .resolved = tid };
     }
-    if (self.program_index.decl_table == null or self.program_index.flat_import_graph == null) return .proceed;
     const from = self.current_source_file orelse return .proceed;
+    // A local type in view hides every module author of its name.
+    if (self.localTypeInView(name)) |local| if (std.mem.eql(u8, local.source, from)) {
+        if (self.module.types.type_decl_tids.get(local.decl)) |tid| return .{ .resolved = tid };
+    };
+    if (self.program_index.decl_table == null or self.program_index.flat_import_graph == null) return .proceed;
 
     var res_walk = self.resolver();
     const author_set = res_walk.collectVisibleAuthors(name, self.environmentForSource(from).?, .user_bare_flat);
@@ -2290,23 +2334,66 @@ pub const GenericStructMethod = struct {
     /// moves its values.
     bindings: std.StringHashMap(TypeId),
     inst_name: []const u8,
+
+    /// Whether the method declares type parameters the instance's bindings do
+    /// not cover (`expression :: (self: *Sink($T), value: $I/@Init($V/T))`),
+    /// which bind from a call's arguments, not from the instantiation.
+    pub fn declaresOwnBinders(m: GenericStructMethod) bool {
+        for (m.fd.type_params) |tp| {
+            if (tp.is_variadic) continue;
+            if (!m.bindings.contains(tp.name)) return true;
+        }
+        return false;
+    }
 };
 
-/// The RETURN type of a selected generic-instance method, resolved under the
-/// instance's stored bindings in the method's defining module — the plan-side
-/// twin of `ensureGenericInstanceMethodLowered`, so call-result typing works
-/// BEFORE the method has ever monomorphized (with no plan arm the
-/// first use of `inst.method()` in a chain typed `.unresolved` and the chain
-/// lowered to a silent zero).
-pub fn genericInstanceMethodReturnType(self: *Lowering, gm: GenericStructMethod) TypeId {
-    const rt_node = gm.fd.return_type orelse return .void;
-    const saved = self.type_bindings;
-    self.type_bindings = gm.bindings;
-    defer self.type_bindings = saved;
+/// The bindings a call of `gm` with `args` (in declaration order, a dot-call's
+/// receiver first) instantiates the method on, as its lowering forms them: an
+/// inlined comptime method takes the instance's with those `args` bind over
+/// them; a method with binders of its own takes those `args` bind, the
+/// instance's seeding the rest; any other method, the instance's.
+fn instanceCallBindings(self: *Lowering, gm: GenericStructMethod, args: []const *const Node) std.StringHashMap(TypeId) {
+    if (Lowering.hasComptimeParams(gm.fd)) {
+        var combined = gm.bindings.clone() catch @panic("out of memory");
+        var own = self.genericResolver().buildTypeBindings(gm.fd, args);
+        defer own.deinit();
+        var it = own.iterator();
+        while (it.next()) |e| combined.put(e.key_ptr.*, e.value_ptr.*) catch @panic("out of memory");
+        return combined;
+    }
+    if (!gm.declaresOwnBinders()) return gm.bindings.clone() catch @panic("out of memory");
+    const saved_seed = self.impl_binder_seed;
+    defer self.impl_binder_seed = saved_seed;
+    self.impl_binder_seed = &gm.bindings;
+    return self.genericResolver().buildTypeBindings(gm.fd, args);
+}
+
+/// The RETURN type of a call of the selected generic-instance method with
+/// `args` (in declaration order, a dot-call's receiver first), resolved in the
+/// method's defining module under the bindings the call instantiates it on —
+/// the plan-side twin of the instance call's lowering, so a call types before
+/// the method has monomorphized. An unannotated method returns the routine's
+/// answer for that instance.
+pub fn genericInstanceMethodReturnType(self: *Lowering, gm: GenericStructMethod, args: []const *const Node) TypeId {
+    var bindings = instanceCallBindings(self, gm, args);
+    defer bindings.deinit();
+    var scope = generics_mod.installTypeBindings(self, bindings);
+    defer scope.exit();
+    if (lower_returns.answersReturn(self, gm.fd)) {
+        const saved_inline_call = self.inline_call;
+        defer self.inline_call = saved_inline_call;
+        const inline_call: ?lower_returns.InlineCall = if (Lowering.hasComptimeParams(gm.fd))
+            lower_returns.typedInlineCall(self, gm.fd, args, bindings)
+        else
+            null;
+        defer if (inline_call) |call| call.deinit(self.alloc);
+        self.inline_call = inline_call;
+        return lower_returns.typeOfDeclaration(self, gm.fd);
+    }
     const saved_src = self.lexicalContext();
     defer self.restoreLexicalContext(saved_src);
     self.setFunctionContext(gm.fd);
-    return self.resolveTypeWithBindings(rt_node);
+    return self.resolveTypeWithBindings(gm.fd.return_type.?);
 }
 
 /// THE single body-axis reader: select `method` of generic-struct instance
@@ -2349,9 +2436,8 @@ pub fn genericStaticHeadMethod(self: *Lowering, head: *const Node, method: []con
     if (head.data != .call) return null;
     const hc = head.data.call;
     const tmpl = blk: {
-        const saved = self.diagnostics;
-        self.diagnostics = null;
-        defer self.diagnostics = saved;
+        const mute = Lowering.Mute.enter(self);
+        defer mute.restore();
         break :blk switch (self.selectGenericStructCallee(hc.callee, null)) {
             .template => |t| t,
             .poisoned, .not_generic => return null,
@@ -2375,10 +2461,8 @@ pub fn ensureGenericInstanceMethodLowered(self: *Lowering, m: GenericStructMetho
 /// does — a plain `call` to a monomorphized FuncId would leave `$o` unresolved.
 ///
 /// Composition: install the struct's type bindings (so `T` / `*Box(T)` resolve
-/// in the body), pre-bind the receiver `self` in scope exactly as normal
-/// param-lowering does (alloca of the pointer param type, holding the receiver's
-/// address), then route the remaining (comptime) params through
-/// `lowerComptimeCallArgsSkip` with `skip_params = 1`. That reuses
+/// in the body), then inline the body through `lowerComptimeMethodCallArgs`
+/// with the receiver as the first argument, binding `self`. That reuses
 /// `bindComptimeValueParams` — so `comptimeIntNamed` / `comptimeValueRefNamed`
 /// resolve `$o` inside the body, identically to the free-function path.
 pub fn lowerComptimeGenericInstanceMethod(
@@ -2743,6 +2827,11 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
         .arguments = arguments.items,
     };
     if (self.type_function_instances.get(key)) |existing| return existing;
+    // The instance is remembered for every caller, so its body reports its
+    // errors under a caller's muted pass too.
+    const saved_diagnostics = self.diagnostics;
+    self.diagnostics = self.diagnostics orelse self.muted_diagnostics;
+    defer self.diagnostics = saved_diagnostics;
     const mangled_name = self.instanceName(name_parts.items);
     const mangled_name_id = table.internString(mangled_name);
 

@@ -586,7 +586,7 @@ pub const ProtocolResolver = struct {
             Lowering.nominalIdOf(table.get(existing))
         else
             self.l.shadowNominalId(name_id);
-        const protocol_ty = self.l.internNamedTypeDecl(decl_key, name_id, struct_info, nominal_id);
+        const protocol_ty = self.l.internNamedTypeDecl(.{ .protocol_decl = pd }, name_id, struct_info, nominal_id);
 
         // Build protocol method info for dispatch. Resolve each method's
         // param/return type NAMES in the protocol's OWN declaring module
@@ -846,7 +846,7 @@ pub const ProtocolResolver = struct {
 
         var params = std.ArrayList(TypeId).empty;
         for (fd.params[1..]) |p| params.append(self.l.alloc, self.l.resolveTypeInEnvironment(self.l.environmentForSource(sig_source), p.type_expr)) catch return;
-        const ret = if (fd.return_type) |rt| self.l.resolveTypeInEnvironment(self.l.environmentForSource(sig_source), rt) else TypeId.void;
+        const ret = if (self.l.writtenReturn(fd)) |rt| self.l.resolveTypeInEnvironment(self.l.environmentForSource(sig_source), rt) else self.l.returnOfCallee(fd);
 
         const fte = fn_ty.data.function_type_expr;
         var head_params = std.ArrayList(TypeId).empty;

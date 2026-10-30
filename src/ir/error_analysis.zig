@@ -593,7 +593,7 @@ pub const ErrorAnalysis = struct {
 
     fn declaredReturn(self: ErrorAnalysis, fd: *const ast.FnDecl) ?TypeId {
         if (fd.type_params.len != 0) return null;
-        return self.l.resolveTypeInEnvironment(self.l.functionEnvironment(fd), fd.return_type orelse return null);
+        return self.l.resolveTypeInEnvironment(self.l.functionEnvironment(fd), self.l.writtenReturn(fd) orelse return null);
     }
 
     fn successType(self: ErrorAnalysis, fd: ?*const ast.FnDecl, operand: *const Node) TypeId {
