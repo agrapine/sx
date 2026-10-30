@@ -3709,41 +3709,6 @@ pub fn bareAuthorFuncId(self: *Lowering, fd: *const ast.FnDecl, name: []const u8
     return fid;
 }
 
-/// Walk a return-type expression for a `$T` generic leaf, returning the
-/// first generic name found. The parser builds `fd.type_params` from
-/// PARAMS only (`collectTypeParams`), so a `$`-generic that appears ONLY
-/// in the return type makes the fn look non-generic while its return can
-/// never be bound — `declareFunction` rejects that shape loudly.
-fn returnGenericLeaf(node: *const Node) ?[]const u8 {
-    return switch (node.data) {
-        .type_expr => |te| if (te.is_generic) te.name else null,
-        .pointer_type_expr => |pte| returnGenericLeaf(pte.pointee_type),
-        .many_pointer_type_expr => |mpte| returnGenericLeaf(mpte.element_type),
-        .slice_type_expr => |ste| returnGenericLeaf(ste.element_type),
-        .array_type_expr => |ate| returnGenericLeaf(ate.element_type),
-        .optional_type_expr => |ote| returnGenericLeaf(ote.inner_type),
-        .parameterized_type_expr => |pte| {
-            for (pte.args) |arg| if (returnGenericLeaf(arg)) |n| return n;
-            return null;
-        },
-        .tuple_type_expr => |tte| {
-            for (tte.field_types) |ft| if (returnGenericLeaf(ft)) |n| return n;
-            return null;
-        },
-        .closure_type_expr => |cte| {
-            for (cte.param_types) |pt| if (returnGenericLeaf(pt)) |n| return n;
-            if (cte.return_type) |rt| return returnGenericLeaf(rt);
-            return null;
-        },
-        .function_type_expr => |fte| {
-            for (fte.param_types) |pt| if (returnGenericLeaf(pt)) |n| return n;
-            if (fte.return_type) |rt| return returnGenericLeaf(rt);
-            return null;
-        },
-        else => null,
-    };
-}
-
 /// Declare a function as an extern stub (signature only, no body).
 /// The same C SYMBOL declared more than once (two modules binding the same
 /// libc function, or a rename colliding with an existing binding) shares the
@@ -3794,6 +3759,8 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     // so an unregistered or wrong-arity declaration is a diagnostic at its own
     // span rather than a call-site failure in some later pass.
     if (fd.body.data == .intrinsic_expr) validateIntrinsicDecl(self, fd, name);
+    // A nested return binder is refused at the declaration, template or not.
+    _ = lower_returns.refuseNestedReturnBinder(self, fd);
 
     // Skip generic templates — they're monomorphized on demand, not declared as
     // extern. An explicitly-spelled cursor is validated first: an
@@ -3815,28 +3782,6 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
         _ = self.refuseValuelessProtocol(ret_ty, rtn.span, "declare a return of type");
         _ = self.refuseCursorEscape(ret_ty, rtn.span, "declare a return of type");
         _ = self.refuseCursorSignature(ret_ty, rtn.span);
-    }
-
-    // A `$T`-generic return with NO parameter mentioning `$T`: the fn isn't
-    // a template (the guard above runs on param-derived `type_params`) yet
-    // its return can never be bound by any call site. Declaring it would
-    // carry the `.unresolved` sentinel into LLVM emission and panic the
-    // tripwire — diagnose at the declaration instead. Named unknown types
-    // (`-> Bogus`) are covered by the semantic pass's "unknown type".
-    if (ret_ty == .unresolved) {
-        // A CALLABLE binder is the exception: `-> $F/(i64) -> i64` names the
-        // callable the body returns, so the body binds it and no call site has to.
-        if (fd.return_type) |rtn| {
-            const binds_from_body = Lowering.callableBound(rtn) != null;
-            if (!binds_from_body) {
-                if (returnGenericLeaf(rtn)) |gen_name| {
-                    if (self.diagnostics) |d| {
-                        d.addFmt(.err, rtn.span, "generic return type '${s}' cannot be bound — '{s}' has no parameter mentioning '${s}', so no call site can infer it", .{ gen_name, name, gen_name });
-                    }
-                    return;
-                }
-            }
-        }
     }
 
     // Extern declarations with a trailing variadic param map to the C
@@ -4381,8 +4326,9 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
         return;
     }
 
-    // Imported functions: declare as extern (don't lower bodies from other files)
-    if (is_imported) {
+    // An imported function, or one refused at its return type, is declared as
+    // an extern: its body is not lowered here.
+    if (is_imported or lower_returns.refuseNestedReturnBinder(self, fd)) {
         const fid = self.builder.declareExtern(name_id, params.items, ret_ty);
         self.module.getFunctionMut(fid).has_implicit_ctx = wants_ctx;
         return;

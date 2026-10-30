@@ -657,8 +657,8 @@ pub const GenericResolver = struct {
         const saved_src = self.l.lexicalContext();
         defer self.l.restoreLexicalContext(saved_src);
         self.l.setFunctionContext(fd);
-        if (lower_returns.answersReturn(self.l, fd)) return self.l.resolveReturnType(fd);
-        return self.l.resolveTypeWithBindings(fd.return_type.?);
+        const written = lower_returns.writtenReturn(self.l, fd) orelse return self.l.resolveReturnType(fd);
+        return self.l.resolveTypeWithBindings(written);
     }
 };
 

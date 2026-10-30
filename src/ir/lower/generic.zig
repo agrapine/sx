@@ -152,6 +152,15 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
 
     // Create the monomorphized function
     const name_id = self.module.types.internString(owned_name);
+    if (lower_returns.refuseNestedReturnBinder(self, fd)) {
+        // The refused instance keeps its signature for its callers; its body is not lowered.
+        const stub = self.builder.declareExtern(name_id, params.items, ret_ty);
+        self.module.getFunctionMut(stub).has_implicit_ctx = wants_ctx;
+        self.function_instances.put(instances.ownKey(self.alloc, key), stub) catch @panic("out of memory");
+        self.discardSpeculativeInstance(&self.function_instances, key, stub);
+        self.func_defer_base = saved_defer_base;
+        return stub;
+    }
     const func_id = self.builder.beginFunction(name_id, params.items, ret_ty);
     self.function_instances.put(instances.ownKey(self.alloc, key), func_id) catch @panic("out of memory");
     self.builder.currentFunc().source_file = self.current_source_file;
@@ -2369,10 +2378,11 @@ pub fn genericInstanceMethodReturnType(self: *Lowering, gm: GenericStructMethod,
         self.inline_call = inline_call;
         return lower_returns.typeOfDeclaration(self, gm.fd);
     }
+    const written = lower_returns.writtenReturn(self, gm.fd) orelse return .unresolved;
     const saved_src = self.lexicalContext();
     defer self.restoreLexicalContext(saved_src);
     self.setFunctionContext(gm.fd);
-    return self.resolveTypeWithBindings(gm.fd.return_type.?);
+    return self.resolveTypeWithBindings(written);
 }
 
 /// THE single body-axis reader: select `method` of generic-struct instance

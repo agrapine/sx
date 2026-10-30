@@ -2496,6 +2496,7 @@ fn lowerComptimeCallArgsMode(
     // a `return` it generates is invisible to any pre-scan of the AST — and a
     // body with no exit context of its own emits the CALLER's `ret`.
     const ret_ty = self.resolveReturnType(fd);
+    if (lower_returns.refuseNestedReturnBinder(self, fd)) return self.typelessRecovery();
     const binder = lower_decl.callableReturnBinder(self, fd);
     const inline_exit = classifyInlineExit(self, ret_ty, binder != null);
     const saved_exit = self.inline_return_target;

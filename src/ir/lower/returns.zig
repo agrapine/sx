@@ -711,6 +711,55 @@ pub fn bareReturnBinder(self: *Lowering, fd: *const ast.FnDecl) ?*const Node {
     return rtn;
 }
 
+/// A binder nested in `fd`'s return type (`-> ?$R`, `-> []$R`) that no
+/// parameter introduces and the bindings in force leave unbound. No call binds
+/// it, and only a bare return binder takes the body's value.
+pub fn nestedReturnBinder(self: *Lowering, fd: *const ast.FnDecl) ?*const Node {
+    const rtn = fd.return_type orelse return null;
+    if (rtn.data == .type_expr) return null;
+    return unboundBinder(self, fd, rtn);
+}
+
+fn unboundBinder(self: *Lowering, fd: *const ast.FnDecl, node: *const Node) ?*const Node {
+    const inner: []const *Node = switch (node.data) {
+        .type_expr => |te| {
+            if (!te.is_generic) return null;
+            for (fd.type_params) |tp| if (std.mem.eql(u8, tp.name, te.name)) return null;
+            if (self.type_bindings) |bindings| if (bindings.get(te.name)) |ty| if (ty != .unresolved) return null;
+            return node;
+        },
+        .pointer_type_expr => |pte| return unboundBinder(self, fd, pte.pointee_type),
+        .many_pointer_type_expr => |mpte| return unboundBinder(self, fd, mpte.element_type),
+        .slice_type_expr => |ste| return unboundBinder(self, fd, ste.element_type),
+        .array_type_expr => |ate| return unboundBinder(self, fd, ate.element_type),
+        .optional_type_expr => |ote| return unboundBinder(self, fd, ote.inner_type),
+        .parameterized_type_expr => |pte| pte.args,
+        .tuple_type_expr => |tte| tte.field_types,
+        .return_type_expr => |rte| rte.field_types,
+        .closure_type_expr => |cte| {
+            for (cte.param_types) |pt| if (unboundBinder(self, fd, pt)) |b| return b;
+            return if (cte.return_type) |rt| unboundBinder(self, fd, rt) else null;
+        },
+        .function_type_expr => |fte| {
+            for (fte.param_types) |pt| if (unboundBinder(self, fd, pt)) |b| return b;
+            return if (fte.return_type) |rt| unboundBinder(self, fd, rt) else null;
+        },
+        else => return null,
+    };
+    for (inner) |n| if (unboundBinder(self, fd, n)) |b| return b;
+    return null;
+}
+
+/// Refuse `fd` at its return type when it holds a nested binder nothing binds
+/// (`nestedReturnBinder`). True when refused; no body is lowered for `fd` then.
+pub fn refuseNestedReturnBinder(self: *Lowering, fd: *const ast.FnDecl) bool {
+    const binder = nestedReturnBinder(self, fd) orelse return false;
+    const name = binder.data.type_expr.name;
+    if (self.diagnostics) |d|
+        d.addFmt(.err, fd.return_type.?.span, "'${s}' in the return type is bound by no parameter; only a bare '${s}' return is inferred from the body", .{ name, name });
+    return true;
+}
+
 /// Check the bounds on `fd`'s bare return binder against `ret_ty`, the type
 /// the body hands back. A bound may name any of `fd`'s type parameters.
 pub fn checkReturnBinderBounds(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) void {
@@ -736,6 +785,13 @@ pub fn valueAnswersReturn(self: *Lowering, fd: *const ast.FnDecl) bool {
 /// open.
 pub fn answersReturn(self: *Lowering, fd: *const ast.FnDecl) bool {
     return valueAnswersReturn(self, fd) or lower_decl.callableReturnBinder(self, fd) != null;
+}
+
+/// The return type `fd` writes when it names the return: null when the
+/// routine answers it, or a nested binder nothing binds refuses it.
+pub fn writtenReturn(self: *Lowering, fd: *const ast.FnDecl) ?*const Node {
+    if (answersReturn(self, fd) or nestedReturnBinder(self, fd) != null) return null;
+    return fd.return_type;
 }
 
 /// `fd`'s inferred return as a type: `.unresolved` while it is being

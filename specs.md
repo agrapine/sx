@@ -2506,9 +2506,11 @@ sum :: (a: $T, b: T) -> T {
 - A function-type bound written as the function's **return** type introduces the binder there:
   `makeAdder :: (n: i64) -> $F/(i64) -> i64`. The body fixes F — F is the returned value's
   type, which must satisfy the head. The call supplies no type argument for F.
-- Any other binder written only as the **return** type, `idr :: (v: $T) -> $R`, is fixed by
-  the body too: R is the type of the value the body hands back, which must satisfy R's
-  bounds, and `void` when it hands back none ([Function Types](#function-types)).
+- Any other binder written as the whole **return** type, `idr :: (v: $T) -> $R`, is fixed by
+  the body too, in a plain function or a method as in a generic one: R is the type of the
+  value the body hands back, which must satisfy R's bounds, and `void` when it hands back
+  none ([Function Types](#function-types)). A binder no parameter introduces that is nested
+  in the return type, `-> ?$R` or `-> []$R`, is refused at the return type.
 - Each unique set of concrete types produces a **separate specialized function** (monomorphization)
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
 

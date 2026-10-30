@@ -1524,6 +1524,14 @@ pub fn monomorphizePackFn(
     self.restoreLexicalContext(saved_sig_src);
 
     const name_id = self.module.types.internString(owned_name);
+    if (lower_returns.refuseNestedReturnBinder(self, fd)) {
+        // The refused instance keeps its signature for its callers; its body is not lowered.
+        const stub = self.builder.declareExtern(name_id, params.items, ret_ty);
+        self.module.getFunctionMut(stub).has_implicit_ctx = wants_ctx;
+        self.pack_instances.put(instances.ownKey(self.alloc, key), stub) catch @panic("out of memory");
+        self.discardSpeculativeInstance(&self.pack_instances, key, stub);
+        return stub;
+    }
     const fid = self.builder.beginFunction(name_id, params.items, ret_ty);
     self.pack_instances.put(instances.ownKey(self.alloc, key), fid) catch @panic("out of memory");
     self.builder.currentFunc().has_implicit_ctx = wants_ctx;

@@ -288,7 +288,7 @@ pub const CallResolver = struct {
                     };
                     return .{
                         .kind = .direct_fn,
-                        .return_type = if (sf.decl.return_type) |rt| self.l.resolveType(rt) else self.l.returnOfCallee(sf.decl),
+                        .return_type = if (self.l.writtenReturn(sf.decl)) |rt| self.l.resolveType(rt) else self.l.returnOfCallee(sf.decl),
                         .target = .{ .selected = sf },
                         .expands_defaults = defaultsFor(sf.decl, c.args.len),
                     };
@@ -331,7 +331,7 @@ pub const CallResolver = struct {
                 if (self.l.program_index.lookup(.function, name)) |fd| {
                     return .{
                         .kind = .direct_fn,
-                        .return_type = if (fd.return_type) |rt| self.l.resolveType(rt) else self.l.returnOfCallee(fd),
+                        .return_type = if (self.l.writtenReturn(fd)) |rt| self.l.resolveType(rt) else self.l.returnOfCallee(fd),
                         .target = .{ .named = name },
                         .expands_defaults = defaultsFor(fd, c.args.len),
                     };
@@ -591,7 +591,7 @@ pub const CallResolver = struct {
                 switch (self.selectedFreeAuthor(c)) {
                     .func => |sf| return .{
                         .kind = .free_fn_ufcs,
-                        .return_type = if (sf.decl.return_type) |rt| self.l.resolveType(rt) else self.l.returnOfCallee(sf.decl),
+                        .return_type = if (self.l.writtenReturn(sf.decl)) |rt| self.l.resolveType(rt) else self.l.returnOfCallee(sf.decl),
                         .target = .{ .selected = sf },
                         .prepends_receiver = true,
                         .expands_defaults = defaultsFor(sf.decl, c.args.len + 1),
@@ -612,7 +612,7 @@ pub const CallResolver = struct {
                 if (ufcs_fd) |bfd| {
                     return .{
                         .kind = .free_fn_ufcs,
-                        .return_type = if (bfd.return_type) |rt| self.l.resolveType(rt) else self.l.returnOfCallee(bfd),
+                        .return_type = if (self.l.writtenReturn(bfd)) |rt| self.l.resolveType(rt) else self.l.returnOfCallee(bfd),
                         .target = .{ .named = eff_field },
                         .prepends_receiver = true,
                         .expands_defaults = defaultsFor(bfd, c.args.len + 1),
@@ -692,7 +692,7 @@ pub const CallResolver = struct {
                     };
                     return .{
                         .kind = .namespace_fn,
-                        .return_type = if (qfd.return_type) |rt| self.l.resolveTypeInEnvironment(self.l.functionEnvironment(qfd), rt) else self.l.returnOfCallee(qfd),
+                        .return_type = if (self.l.writtenReturn(qfd)) |rt| self.l.resolveTypeInEnvironment(self.l.functionEnvironment(qfd), rt) else self.l.returnOfCallee(qfd),
                         .target = .{ .named = qualified },
                         .expands_defaults = defaultsFor(qfd, c.args.len),
                     };
@@ -718,7 +718,7 @@ pub const CallResolver = struct {
                     // `bfd`'s own source.
                     return .{
                         .kind = .namespace_fn,
-                        .return_type = if (bfd.return_type) |rt| self.l.resolveTypeInEnvironment(self.l.functionEnvironment(bfd), rt) else self.l.returnOfCallee(bfd),
+                        .return_type = if (self.l.writtenReturn(bfd)) |rt| self.l.resolveTypeInEnvironment(self.l.functionEnvironment(bfd), rt) else self.l.returnOfCallee(bfd),
                         .target = .{ .named = cfa.field },
                         .expands_defaults = defaultsFor(bfd, c.args.len),
                     };
@@ -999,7 +999,7 @@ pub const CallResolver = struct {
             self.l.genericResolver().inferGenericReturnType(fd, c)
         else if (self.l.declFuncId(fd)) |fid|
             self.l.returnOfSlot(fd, self.l.module.functions.items[@intFromEnum(fid)].ret)
-        else if (fd.return_type) |rt|
+        else if (self.l.writtenReturn(fd)) |rt|
             self.l.resolveTypeInEnvironment(self.l.functionEnvironment(sf.decl), rt)
         else
             self.l.returnOfCallee(fd);

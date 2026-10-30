@@ -1398,8 +1398,8 @@ fn signatureMismatch(self: *Lowering, mast: ast.ProtocolMethodDecl, m: ProtocolM
     // Return type check.
     const proto_ret: TypeId = if (mast.return_type) |rt| resolveProtoTypeSubSelf(self, rt, value_ty, proto_src) else .void;
     // A synthesized default reads as its declaration does; a conformer's own
-    // unannotated method returns what its body hands back.
-    const impl_ret: TypeId = if (fd.return_type) |rt|
+    // method returns the type it writes, or what its body hands back.
+    const impl_ret: TypeId = if (self.writtenReturn(fd)) |rt|
         self.resolveTypeInEnvironment(self.functionEnvironment(fd), rt)
     else if (impl_method.is_synthesized_default)
         .void
