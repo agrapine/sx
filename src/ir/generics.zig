@@ -5,6 +5,7 @@ const type_bridge = @import("type_bridge.zig");
 const lower = @import("lower.zig");
 const init_plan = @import("lower/init_plan.zig");
 const lower_returns = @import("lower/returns.zig");
+const lower_pack = @import("lower/pack.zig");
 const program_index = @import("program_index.zig");
 
 const Node = ast.Node;
@@ -604,6 +605,7 @@ pub const GenericResolver = struct {
 
     /// Infer the return type of a generic function call by resolving type bindings.
     pub fn inferGenericReturnType(self: GenericResolver, fd: *const ast.FnDecl, c: *const ast.Call) TypeId {
+        if (Lowering.isPackFn(fd)) if (lower_pack.packCallReturn(self.l, fd, c)) |ty| return ty;
         // ONE binding builder: the same `buildTypeBindings` the lowering /
         // monomorphization path uses, so plan-side return typing can't
         // disagree with the instance actually dispatched. A builder that binds

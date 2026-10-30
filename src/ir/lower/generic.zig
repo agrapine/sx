@@ -2313,18 +2313,62 @@ pub const GenericStructMethod = struct {
     /// moves its values.
     bindings: std.StringHashMap(TypeId),
     inst_name: []const u8,
+
+    /// Whether the method declares type parameters the instance's bindings do
+    /// not cover (`expression :: (self: *Sink($T), value: $I/@Init($V/T))`),
+    /// which bind from a call's arguments, not from the instantiation.
+    pub fn declaresOwnBinders(m: GenericStructMethod) bool {
+        for (m.fd.type_params) |tp| {
+            if (tp.is_variadic) continue;
+            if (!m.bindings.contains(tp.name)) return true;
+        }
+        return false;
+    }
 };
 
-/// The RETURN type of a selected generic-instance method, resolved under the
-/// instance's stored bindings in the method's defining module — the plan-side
-/// twin of `ensureGenericInstanceMethodLowered`, so a call types before the
-/// method has monomorphized. An unannotated method returns the routine's
-/// answer for its body under those bindings.
-pub fn genericInstanceMethodReturnType(self: *Lowering, gm: GenericStructMethod) TypeId {
-    const saved = self.type_bindings;
-    self.type_bindings = gm.bindings;
-    defer self.type_bindings = saved;
-    if (lower_returns.answersReturn(self, gm.fd)) return lower_returns.typeOfDeclaration(self, gm.fd);
+/// The bindings a call of `gm` with `args` (in declaration order, a dot-call's
+/// receiver first) instantiates the method on, as its lowering forms them: an
+/// inlined comptime method takes the instance's with those `args` bind over
+/// them; a method with binders of its own takes those `args` bind, the
+/// instance's seeding the rest; any other method, the instance's.
+fn instanceCallBindings(self: *Lowering, gm: GenericStructMethod, args: []const *const Node) std.StringHashMap(TypeId) {
+    if (Lowering.hasComptimeParams(gm.fd)) {
+        var combined = gm.bindings.clone() catch @panic("out of memory");
+        var own = self.genericResolver().buildTypeBindings(gm.fd, args);
+        defer own.deinit();
+        var it = own.iterator();
+        while (it.next()) |e| combined.put(e.key_ptr.*, e.value_ptr.*) catch @panic("out of memory");
+        return combined;
+    }
+    if (!gm.declaresOwnBinders()) return gm.bindings.clone() catch @panic("out of memory");
+    const saved_seed = self.impl_binder_seed;
+    defer self.impl_binder_seed = saved_seed;
+    self.impl_binder_seed = &gm.bindings;
+    return self.genericResolver().buildTypeBindings(gm.fd, args);
+}
+
+/// The RETURN type of a call of the selected generic-instance method with
+/// `args` (in declaration order, a dot-call's receiver first), resolved in the
+/// method's defining module under the bindings the call instantiates it on —
+/// the plan-side twin of the instance call's lowering, so a call types before
+/// the method has monomorphized. An unannotated method returns the routine's
+/// answer for that instance.
+pub fn genericInstanceMethodReturnType(self: *Lowering, gm: GenericStructMethod, args: []const *const Node) TypeId {
+    var bindings = instanceCallBindings(self, gm, args);
+    defer bindings.deinit();
+    var scope = generics_mod.installTypeBindings(self, bindings);
+    defer scope.exit();
+    if (lower_returns.answersReturn(self, gm.fd)) {
+        const saved_inline_call = self.inline_call;
+        defer self.inline_call = saved_inline_call;
+        const inline_call: ?lower_returns.InlineCall = if (Lowering.hasComptimeParams(gm.fd))
+            lower_returns.typedInlineCall(self, gm.fd, args, bindings)
+        else
+            null;
+        defer if (inline_call) |call| call.deinit(self.alloc);
+        self.inline_call = inline_call;
+        return lower_returns.typeOfDeclaration(self, gm.fd);
+    }
     const saved_src = self.lexicalContext();
     defer self.restoreLexicalContext(saved_src);
     self.setFunctionContext(gm.fd);
