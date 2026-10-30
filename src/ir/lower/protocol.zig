@@ -1375,13 +1375,19 @@ fn signatureMismatch(self: *Lowering, mast: ast.ProtocolMethodDecl, m: ProtocolM
 
     // Per-parameter type check. Protocol types resolve in the protocol's own
     // module (`proto_src`) with `Self → value_ty`; impl types resolve in the
-    // IMPL's own module (`fd.body.source_file`), so a module-local impl type
-    // resolves where it's visible rather than at the erasure site.
+    // IMPL's own module (`fd.body.source_file`) under the conformer's
+    // substitution, so a module-local impl type resolves where it's visible
+    // rather than at the erasure site, and its binders bind as the conformer's.
     // Canonical TypeIds remain equal when the same type resolves through either
     // source, and remain distinct for separate same-display-name nominals.
+    const conformer = self.memberSubstitution(value_ty);
     for (mast.params, impl_extra) |proto_pnode, impl_param| {
         const proto_pty = resolveProtoTypeSubSelf(self, proto_pnode, value_ty, proto_src);
-        const impl_pty = self.resolveTypeInEnvironment(self.functionEnvironment(fd), impl_param.type_expr);
+        const impl_pty = impl: {
+            const pin = Lowering.SubstitutionPin.enter(self, conformer);
+            defer pin.restore();
+            break :impl self.resolveTypeInEnvironment(self.functionEnvironment(fd), impl_param.type_expr);
+        };
         if (typesClearlyDiffer(self, proto_pty, impl_pty)) {
             const proto_name = self.formatTypeName(proto_pty);
             const impl_name = self.formatTypeName(impl_pty);
@@ -1399,12 +1405,16 @@ fn signatureMismatch(self: *Lowering, mast: ast.ProtocolMethodDecl, m: ProtocolM
     const proto_ret: TypeId = if (mast.return_type) |rt| resolveProtoTypeSubSelf(self, rt, value_ty, proto_src) else .void;
     // A synthesized default reads as its declaration does; a conformer's own
     // method returns the type it writes, or what its body hands back.
-    const impl_ret: TypeId = if (self.writtenReturn(fd)) |rt|
-        self.resolveTypeInEnvironment(self.functionEnvironment(fd), rt)
-    else if (impl_method.is_synthesized_default)
-        .void
-    else
-        self.returnOfCallee(fd);
+    const impl_ret: TypeId = impl: {
+        const pin = Lowering.SubstitutionPin.enter(self, conformer);
+        defer pin.restore();
+        break :impl if (self.writtenReturn(fd)) |rt|
+            self.resolveTypeInEnvironment(self.functionEnvironment(fd), rt)
+        else if (impl_method.is_synthesized_default)
+            .void
+        else
+            self.returnOfCallee(fd);
+    };
     if (typesClearlyDiffer(self, proto_ret, impl_ret)) {
         const proto_name = self.formatTypeName(proto_ret);
         const impl_name = self.formatTypeName(impl_ret);
