@@ -777,12 +777,14 @@ fn openBinderOfSignature(self: *Lowering, fd: *const ast.FnDecl, params: []const
 
 /// `raw`, what `fd`'s body hands back, read through `fd`'s written return:
 /// each open binder takes what unifying the return with the value binds it to,
-/// so `-> ?$R` over an `i64` is `?i64`, and a bare `-> $R` is the value.
+/// so `-> ?$R` over an `i64` is `?i64`, and a bare `-> $R` is the value. An
+/// extern has no body, so nothing binds its binders.
 pub fn shapeAnswer(self: *Lowering, fd: *const ast.FnDecl, raw: Inferred) Answer {
     const rtn = openReturn(self, fd) orelse return .of(raw);
     var binders = std.ArrayList(*const Node).empty;
     defer binders.deinit(self.alloc);
-    _ = openBinder(self, fd, rtn, &binders);
+    const first = openBinder(self, fd, rtn, &binders).?;
+    if (fd.extern_export == .extern_) return .{ .unbound = .{ .binder = first.data.type_expr.name, .value = .void } };
     if (rtn.data == .type_expr) return .of(raw);
     const value = switch (raw) {
         .type => |ty| ty,
@@ -932,7 +934,9 @@ pub fn refuseAnswer(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, an
         .unbound => |u| {
             const d = self.diagnostics orelse return;
             const span = fd.return_type.?.span;
-            if (u.value == .void) {
+            if (fd.extern_export == .extern_) {
+                d.addFmt(.err, span, "cannot bind '${s}' in the return type of '{s}': an extern has no body to bind it", .{ u.binder, name });
+            } else if (u.value == .void) {
                 d.addFmt(.err, span, "cannot bind '${s}' in the return type of '{s}': its body hands back no value", .{ u.binder, name });
             } else d.addFmt(.err, span, "cannot bind '${s}' in the return type of '{s}' from the '{s}' its body hands back", .{ u.binder, name, returnSpelling(self, u.value) });
         },

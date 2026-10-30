@@ -2514,7 +2514,8 @@ sum :: (a: $T, b: T) -> T {
   the return type against that value binds it to: `maybe :: () -> ?$R { 0 }` returns
   `?i64`, its `i64` wrapping, and `-> (i64, $R)` over `return 1, "s"` binds R to `string`.
   Each binder must satisfy its bounds. A nested binder no value binds — the body hands
-  back none, or one the return type cannot match — is refused at the return type.
+  back none, or one the return type cannot match — is refused at the return type, and so
+  is any return binder on an `extern`, which has no body.
 - Each unique set of concrete types produces a **separate specialized function** (monomorphization)
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
 

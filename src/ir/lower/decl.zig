@@ -3776,6 +3776,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     defer if (settles_later) if (self.declFuncId(fd)) |fid| {
         self.unsettled_returns.append(self.alloc, .{ .fd = fd, .fid = fid, .name = name }) catch @panic("out of memory");
     };
+    if (fd.extern_export == .extern_ and ret_ty == .unresolved) self.refuseUntypedReturn(fd, name);
     if (fd.return_type) |rtn| {
         _ = self.refuseValuelessProtocol(ret_ty, rtn.span, "declare a return of type");
         _ = self.refuseCursorEscape(ret_ty, rtn.span, "declare a return of type");
