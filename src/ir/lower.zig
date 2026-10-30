@@ -776,6 +776,9 @@ pub const Lowering = struct {
     /// The `@callPtr` trampoline synthesized for a callable type, so one type
     /// persists through one trampoline however many times `closure` erases it.
     persist_trampolines: std.AutoHashMap(TypeId, inst_mod.FuncId),
+    /// The function `==` calls for a struct or payload enum, in the order the
+    /// functions were opened.
+    equality_functions: std.AutoArrayHashMapUnmanaged(TypeId, inst_mod.FuncId) = .empty,
     /// Declared open sets, by DECLARATION (spec: Open Sets). The declarations ARE
     /// the registry: there is no enrollment API, and which set a name means is a
     /// question about which declaration it reaches.
@@ -5692,7 +5695,6 @@ pub const Lowering = struct {
     pub const conformanceAsk = lower_expr.conformanceAsk;
     pub const lowerBoolCondition = lower_expr.lowerBoolCondition;
     pub const checkConditionType = lower_expr.checkConditionType;
-    pub const lowerStructEquality = lower_expr.lowerStructEquality;
     pub const lowerFieldEquality = lower_expr.lowerFieldEquality;
     pub const lowerOptionalEquality = lower_expr.lowerOptionalEquality;
     pub const lowerOptionalMixedEquality = lower_expr.lowerOptionalMixedEquality;
