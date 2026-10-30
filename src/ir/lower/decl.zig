@@ -4258,11 +4258,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, name, ret_ty);
 
     self.builder.finalize();
-    if (self.expansion.awaiting()) {
-        self.module.restoreStub(fid, stub);
-        _ = self.lowered_fids.remove(fid);
-        _ = self.lowered_functions.remove(name);
-    }
+    self.declaredBodyEnded(fid, stub, name);
 }
 
 /// Lower a single function declaration.
@@ -4337,7 +4333,6 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
         params.items,
         ret_ty,
     );
-    _ = func_id;
     self.builder.currentFunc().has_implicit_ctx = wants_ctx;
     // Record the declaring source so the function carries its own module
     // for diagnostics/emit and for any later `lazyLowerFunction` re-entry
@@ -4437,6 +4432,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, name, ret_ty);
 
     self.builder.finalize();
+    self.localBodyEnded(func_id, name);
 }
 
 /// The return-position callable binder `fd`'s body hands back a value for: a

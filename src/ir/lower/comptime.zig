@@ -1000,6 +1000,7 @@ pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.
 
     // Register for runtime lookup: identifier resolution emits global_get
     self.putGlobal(declaration, name, .{ .id = gid, .ty = global_ty });
+    self.constantRegistered(declaration, gid, func_id);
 }
 
 /// The wrapper a global's `@run expr` initializer runs. It returns `declared`,
@@ -2946,6 +2947,7 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     }
 
     self.builder.finalize();
+    self.wrapperEnded(func_id);
 
     // Restore builder state
     self.scope = saved_scope;

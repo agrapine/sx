@@ -952,7 +952,7 @@ pub fn refuseAnswer(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, an
         .recovered => |r| {
             const d = self.diagnostics orelse return;
             if (d.hasErrors()) return;
-            d.addFmt(.err, fd.return_type.?.span, "cannot bind '${s}' in the return type of '{s}': nothing types what its body hands back for it", .{ r.binder, name });
+            self.refuseNothingTyped(d, fd.return_type.?.span, "cannot bind '${s}' in the return type of '{s}': nothing types what its body hands back for it", .{ r.binder, name });
         },
         .unbound => |u| {
             const d = self.diagnostics orelse return;
@@ -982,6 +982,6 @@ pub fn refuseUntypedValue(self: *Lowering, span: ast.Span, name: ?[]const u8) vo
     const d = self.diagnostics orelse return;
     if (d.hasErrors()) return;
     if (name) |n| {
-        d.addFmt(.err, span, "cannot infer the return type of '{s}' from this value; annotate the return type", .{n});
-    } else d.addFmt(.err, span, "cannot infer the return type of this lambda from this value; annotate the return type", .{});
+        self.refuseNothingTyped(d, span, "cannot infer the return type of '{s}' from this value; annotate the return type", .{n});
+    } else self.refuseNothingTyped(d, span, "cannot infer the return type of this lambda from this value; annotate the return type", .{});
 }

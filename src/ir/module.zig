@@ -413,11 +413,10 @@ pub const Builder = struct {
     pub const RecoveryOp = enum { poison, awaiting };
 
     /// The lowering's answer for an instruction typed `.unresolved` that is
-    /// not already a recovery value: the op it becomes, or null to append it
-    /// as it is.
+    /// not already a recovery value: the op it becomes.
     pub const Recovery = struct {
         ctx: *anyopaque,
-        op: *const fn (ctx: *anyopaque) ?RecoveryOp,
+        op: *const fn (ctx: *anyopaque) RecoveryOp,
     };
 
     /// Where emission goes: a function, its current block, and the ref its
@@ -601,7 +600,8 @@ pub const Builder = struct {
         }
         if (instruction.ty == .unresolved and !isRecovery(instruction.op)) {
             const recovery = self.recovery.?;
-            if (recovery.op(recovery.ctx)) |op| instruction = switch (given.op) {
+            const op = recovery.op(recovery.ctx);
+            instruction = switch (given.op) {
                 .ret => .{ .op = .@"unreachable", .ty = .void, .span = given.span },
                 else => .{ .op = recoveryInst(op), .ty = .unresolved, .span = given.span },
             };

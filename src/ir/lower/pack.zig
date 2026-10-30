@@ -1622,7 +1622,7 @@ pub fn monomorphizePackFn(
     self.lowerFunctionBody(fd.body, ret_ty, refused != null);
     if (refused) |answer| if (!self.expansion.awaiting()) lower_returns.refuseAnswer(self, fd, fd.name, answer);
     self.builder.finalize();
-    self.discardSpeculativeInstance(&self.pack_instances, key, fid);
+    self.instanceEnded(&self.pack_instances, key, fid);
     return fid;
 }
 

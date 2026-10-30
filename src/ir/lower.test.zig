@@ -155,6 +155,71 @@ test "a poison counts the error a pass with no diagnostics list suppressed" {
     try std.testing.expectEqual(@as(usize, 1), lowering.muted_errors);
 }
 
+test "a typeless instruction a pass with no diagnostics list appends is a poison that counts the suppressed error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var lowering = Lowering.init(&module);
+    lowering.installRecovery();
+    _ = lowering.builder.beginFunction(module.types.internString("muted"), &.{}, .void);
+    lowering.builder.switchToBlock(lowering.builder.appendBlock(module.types.internString("entry"), &.{}));
+    const value = lowering.builder.constUndef(.unresolved);
+    try std.testing.expectEqual(ir_mod.Op.poison, lowering.builder.getRefOp(value).?);
+    try std.testing.expectEqual(@as(usize, 1), lowering.muted_errors);
+    try std.testing.expectEqual(@as(usize, 0), lowering.poisons_before_error.count());
+}
+
+test "a poison emitted while no error stands counts against its body, and one after an error does not" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, "", "test.sx");
+    var lowering = Lowering.init(&module);
+    lowering.diagnostics = &diagnostics;
+    lowering.installRecovery();
+    const fid = lowering.builder.beginFunction(module.types.internString("early"), &.{}, .void);
+    lowering.builder.switchToBlock(lowering.builder.appendBlock(module.types.internString("entry"), &.{}));
+    _ = lowering.builder.constUndef(.unresolved);
+    try std.testing.expectEqual(@as(u32, 1), lowering.poisons_before_error.get(fid).?.count);
+
+    diagnostics.add(.err, "reported", .{ .start = 0, .end = 0 });
+    _ = lowering.poison(.i64);
+    _ = lowering.builder.constUndef(.unresolved);
+    try std.testing.expectEqual(@as(u32, 1), lowering.poisons_before_error.get(fid).?.count);
+    try std.testing.expectEqual(@as(usize, 0), lowering.muted_errors);
+}
+
+test "a poison's count leaves with its body when the body returns to its stub" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var module = ir_mod.Module.init(alloc);
+    defer module.deinit();
+    var diagnostics = errors.DiagnosticList.init(alloc, "", "test.sx");
+    var lowering = Lowering.init(&module);
+    lowering.diagnostics = &diagnostics;
+    lowering.installRecovery();
+    const name = module.types.internString("waits");
+    const fid = lowering.builder.declareExtern(name, &.{}, .void);
+    const stub = module.getFunction(fid).*;
+    module.promoteStub(fid);
+    _ = lowering.builder.enterFunction(fid);
+    lowering.builder.switchToBlock(lowering.builder.appendBlock(module.types.internString("entry"), &.{}));
+    _ = lowering.poison(.i64);
+    try std.testing.expect(lowering.poisons_before_error.contains(fid));
+    lowering.builder.finalize();
+
+    lowering.expansion.folding = true;
+    lowering.expansion.awaited = "a name to be declared";
+    lowering.declaredBodyEnded(fid, stub, "waits");
+    try std.testing.expect(!lowering.poisons_before_error.contains(fid));
+    try std.testing.expect(module.getFunction(fid).is_extern);
+}
+
 test "lower: writable slice ptr keeps pointer type on wasm32" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
