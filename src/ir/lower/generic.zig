@@ -256,7 +256,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
         // can't drift from the decl path: it decides the demand from `ret_ty`
         // and owns every implicit exit.
         self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
-        if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name);
+        if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name, ret_ty);
         self.builder.finalize();
     }
     self.discardSpeculativeInstance(&self.function_instances, key, func_id);
@@ -962,6 +962,9 @@ pub fn extractReturnBinder(self: *Lowering, type_node: *const Node, value: TypeI
 }
 
 fn extractBinder(self: *Lowering, type_node: *const Node, arg_ty: TypeId, tp_name: []const u8, from: Source) ?TypeId {
+    // A piece of a returned value nothing types matches any shape, and a
+    // binder the return writes there takes it as it is.
+    if (from == .returned and arg_ty == .unresolved) return if (matchTypeParamStatic(type_node, tp_name)) .unresolved else null;
     return switch (type_node.data) {
         .type_expr => |te| blk: {
             const init_target = init_plan.boundTargetNode(type_node);

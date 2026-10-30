@@ -3776,7 +3776,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     defer if (settles_later) if (self.declFuncId(fd)) |fid| {
         self.unsettled_returns.append(self.alloc, .{ .fd = fd, .fid = fid, .name = name }) catch @panic("out of memory");
     };
-    if (fd.extern_export == .extern_ and ret_ty == .unresolved) self.refuseUntypedReturn(fd, name);
+    if (fd.extern_export == .extern_ and ret_ty == .unresolved) self.refuseUntypedReturn(fd, name, ret_ty);
     if (fd.return_type) |rtn| {
         _ = self.refuseValuelessProtocol(ret_ty, rtn.span, "declare a return of type");
         _ = self.refuseCursorEscape(ret_ty, rtn.span, "declare a return of type");
@@ -4255,7 +4255,7 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
     defer self.forming_instance = saved_forming;
     self.forming_instance = lower_returns.formingInstance(self, fd);
     self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
-    if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, name);
+    if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, name, ret_ty);
 
     self.builder.finalize();
     if (self.expansion.awaiting()) {
@@ -4434,7 +4434,7 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
     defer self.forming_instance = saved_forming;
     self.forming_instance = lower_returns.formingInstance(self, fd);
     self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
-    if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, name);
+    if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, name, ret_ty);
 
     self.builder.finalize();
 }

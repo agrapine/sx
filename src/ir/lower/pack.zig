@@ -1286,6 +1286,7 @@ fn instanceReturn(self: *Lowering, fd: *const ast.FnDecl, key: instances.Key, fr
     const answer = lower_returns.shapeAnswer(self, fd, raw);
     return switch (answer) {
         .type => |ty| .{ .ty = ty },
+        .recovered => |r| .{ .ty = r.type, .refused = answer },
         .untyped, .unbound => .{ .ty = .unresolved, .refused = answer },
     };
 }
@@ -1327,6 +1328,7 @@ pub fn packCallReturn(self: *Lowering, fd: *const ast.FnDecl, call: *const ast.C
     const key = instanceKey(self, fd, args, &bindings, element_types.items, &arguments);
     if (self.inferred_returns.get(key)) |answer| return switch (lower_returns.shapeAnswer(self, fd, answer)) {
         .type => |ty| ty,
+        .recovered => |r| r.type,
         .untyped, .unbound => .unresolved,
     };
 

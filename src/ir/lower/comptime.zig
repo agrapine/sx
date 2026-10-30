@@ -2547,7 +2547,7 @@ fn lowerComptimeCallArgsMode(
     self.forming_instance = lower_returns.formingInstance(self, fd);
     self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
     self.forming_instance = saved_forming;
-    if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name);
+    if (!self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name, ret_ty);
 
     // The call's value is formed at the destination and nowhere else.
     switch (inline_exit.dest) {

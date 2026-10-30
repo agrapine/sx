@@ -34,11 +34,13 @@ pub const Inferred = union(enum) {
 };
 
 /// What a function's body answers for its return: the type, the value no type
-/// could be given to, or a binder in the written return no value binds.
+/// could be given to, a binder in the written return no value binds, or the
+/// type a binder bound to a piece nothing types leaves.
 pub const Answer = union(enum) {
     type: TypeId,
     untyped: ast.Span,
     unbound: Unbound,
+    recovered: Recovered,
 
     fn of(raw: Inferred) Answer {
         return switch (raw) {
@@ -53,6 +55,13 @@ pub const Answer = union(enum) {
 pub const Unbound = struct {
     binder: []const u8,
     value: TypeId,
+};
+
+/// The return a binder bound to a piece of the value nothing types leaves:
+/// the written return with that piece in the binder's place.
+pub const Recovered = struct {
+    binder: []const u8,
+    type: TypeId,
 };
 
 /// One inference in progress, linked to the one it runs inside. A call that
@@ -777,8 +786,9 @@ fn openBinderOfSignature(self: *Lowering, fd: *const ast.FnDecl, params: []const
 
 /// `raw`, what `fd`'s body hands back, read through `fd`'s written return:
 /// each open binder takes what unifying the return with the value binds it to,
-/// so `-> ?$R` over an `i64` is `?i64`, and a bare `-> $R` is the value. An
-/// extern has no body, so nothing binds its binders.
+/// so `-> ?$R` over an `i64` is `?i64`, and a bare `-> $R` is the value. A
+/// binder that meets a piece nothing types takes it, and the answer is
+/// recovered. An extern has no body, so nothing binds its binders.
 pub fn shapeAnswer(self: *Lowering, fd: *const ast.FnDecl, raw: Inferred) Answer {
     const rtn = openReturn(self, fd) orelse return .of(raw);
     var binders = std.ArrayList(*const Node).empty;
@@ -792,18 +802,22 @@ pub fn shapeAnswer(self: *Lowering, fd: *const ast.FnDecl, raw: Inferred) Answer
     };
     var bindings = if (self.type_bindings) |in_force| in_force.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
     defer bindings.deinit();
+    var recovered: ?[]const u8 = null;
     for (binders.items) |binder| {
         const name = binder.data.type_expr.name;
         const ty = lower_generic.extractReturnBinder(self, rtn, value, name) orelse return .{ .unbound = .{ .binder = name, .value = value } };
+        if (ty == .unresolved) recovered = recovered orelse name;
         bindings.put(name, ty) catch @panic("out of memory");
     }
     var scope = generics_mod.installTypeBindings(self, bindings);
     defer scope.exit();
     const resolved = self.resolveTypeWithBindings(rtn);
+    var answered = resolved;
     if (self.declIdOf(.{ .fn_decl = fd })) |id| {
-        if (self.inferred_channels.get(id)) |chan| return .{ .type = lower_error.withErrorChannel(self, resolved, chan) };
+        if (self.inferred_channels.get(id)) |chan| answered = lower_error.withErrorChannel(self, resolved, chan);
     }
-    return .{ .type = resolved };
+    if (recovered) |name| return .{ .recovered = .{ .binder = name, .type = answered } };
+    return .{ .type = answered };
 }
 
 /// Check the bounds on each open binder of `fd`'s return against what
@@ -854,6 +868,7 @@ pub fn typeOfDeclaration(self: *Lowering, fd: *const ast.FnDecl) TypeId {
     const answer = ofDeclaration(self, fd) orelse return .unresolved;
     return switch (answer) {
         .type => |ty| ty,
+        .recovered => |r| r.type,
         .untyped, .unbound => .unresolved,
     };
 }
@@ -918,19 +933,27 @@ pub fn ofLambda(self: *Lowering, lam: *const ast.Lambda, params: []const TypeId,
     return infer(self, lam.body, tail_value, &root, null, null);
 }
 
-/// Refuse what types no return for `fd`, once its body has lowered: the
-/// value its return could not be typed from, or the binder no value binds.
-pub fn refuseUntyped(self: *Lowering, fd: *const ast.FnDecl, name: []const u8) void {
+/// Refuse what types no return for `fd` once its body has lowered with
+/// `ret_ty`: the value its return could not be typed from, the binder no value
+/// binds, or the binder only a piece nothing types binds.
+pub fn refuseUntyped(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, ret_ty: TypeId) void {
+    if (ret_ty != .unresolved and openReturn(self, fd) == null) return;
     if (!answersReturn(self, fd)) return;
     refuseAnswer(self, fd, name, ofDeclaration(self, fd) orelse return);
 }
 
-/// Refuse `answer` when it types no return for `fd`. An untyped value is
-/// refused only while nothing else stops the build.
+/// Refuse `answer` when it types no return for `fd`. An untyped value and a
+/// binder only a piece nothing types binds are refused only while nothing else
+/// stops the build.
 pub fn refuseAnswer(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, answer: Answer) void {
     switch (answer) {
         .type => {},
         .untyped => |span| refuseUntypedValue(self, span, name),
+        .recovered => |r| {
+            const d = self.diagnostics orelse return;
+            if (d.hasErrors()) return;
+            d.addFmt(.err, fd.return_type.?.span, "cannot bind '${s}' in the return type of '{s}': nothing types what its body hands back for it", .{ r.binder, name });
+        },
         .unbound => |u| {
             const d = self.diagnostics orelse return;
             const span = fd.return_type.?.span;
