@@ -1762,6 +1762,24 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         const inst_ty = self.instantiateGenericStruct(&t, inner_call.args);
                         const inst_name = self.module.types.formatTypeName(self.alloc, inst_ty, null);
                         if (self.genericInstanceMethod(inst_name, fa.field)) |gm| {
+                            // The method's own binders bind from this call's
+                            // arguments, the instance's bindings seeding the rest.
+                            if (gm.declaresOwnBinders()) {
+                                const saved_seed = self.impl_binder_seed;
+                                defer self.impl_binder_seed = saved_seed;
+                                self.impl_binder_seed = &gm.bindings;
+                                var gbindings = callBindings(self, gm.fd, c.callee.span, c.args, args.items) orelse return Ref.none;
+                                defer gbindings.deinit();
+                                const base = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ gm.inst_name, self.accessorEffName(gm.fd) }) catch fa.field;
+                                const gmangled = self.genericResolver().mangleGenericName(base, gm.fd, &gbindings);
+                                if (self.monomorphizeFunction(gm.fd, gmangled, &gbindings)) |fid| {
+                                    const func = &self.module.functions.items[@intFromEnum(fid)];
+                                    self.appendDefaultArgs(gm.fd, &args, c.callee, gbindings);
+                                    const final_args = self.prependCtxIfNeeded(func, args.items);
+                                    self.coerceCallArgs(final_args, func.params);
+                                    return self.builder.call(fid, final_args, func.ret);
+                                }
+                            }
                             if (self.ensureGenericInstanceMethodLowered(gm)) |fid| {
                                 const func = &self.module.functions.items[@intFromEnum(fid)];
                                 self.appendDefaultArgs(gm.fd, &args, c.callee, gm.bindings);
@@ -2190,7 +2208,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                     // Binders of the method's own: monomorphize over the
                     // instance's bindings PLUS what this call's arguments bind,
                     // so one instance can answer at several argument types.
-                    if (instanceMethodNeedsArgBinding(gm)) {
+                    if (gm.declaresOwnBinders()) {
                         const saved_seed = self.impl_binder_seed;
                         defer self.impl_binder_seed = saved_seed;
                         self.impl_binder_seed = &gm.bindings;
@@ -5665,18 +5683,6 @@ fn coerceClosureCallArgs(self: *Lowering, args: []Ref, params: []const TypeId) v
     }
 }
 
-/// Type parameters the method declares that the INSTANCE's bindings do not
-/// cover: a generic-instance method may spell binders of its own
-/// (`expression :: (self: *Sink($T), value: $I/@Init($V/T))`), and those bind
-/// from the call's arguments, not from the instantiation.
-fn instanceMethodNeedsArgBinding(gm: lower_generic.GenericStructMethod) bool {
-    for (gm.fd.type_params) |tp| {
-        if (tp.is_variadic) continue;
-        if (!gm.bindings.contains(tp.name)) return true;
-    }
-    return false;
-}
-
 fn astCalleeParamTypes(self: *Lowering, fd: *const ast.FnDecl, args: []const *const Node) []const ParamDemand {
     var gbindings: ?std.StringHashMap(TypeId) = null;
     defer if (gbindings) |*gb| gb.deinit();
@@ -5779,6 +5785,12 @@ pub fn resolveCallParamTypes(
             if (variantParamTypes(self, self.resolveTypeArg(fa.object), fa.field)) |params| return params;
         }
         if (self.genericStaticHeadMethod(fa.object, fa.field)) |method| {
+            if (method.declaresOwnBinders()) {
+                const saved_seed = self.impl_binder_seed;
+                defer self.impl_binder_seed = saved_seed;
+                self.impl_binder_seed = &method.bindings;
+                return astCalleeParamTypes(self, method.fd, c.args);
+            }
             var scope = generics_mod.installTypeBindings(self, method.bindings);
             defer scope.exit();
             var demands = std.ArrayList(ParamDemand).empty;
@@ -5955,7 +5967,7 @@ pub fn resolveCallParamTypes(
             // before the plain-struct path because that one cannot see a method
             // an impl block registered under the TEMPLATE's name.
             if (self.genericInstanceMethod(sname, fa.field)) |gm| {
-                if (instanceMethodNeedsArgBinding(gm)) {
+                if (gm.declaresOwnBinders()) {
                     const eff_args = self.alloc.alloc(*const Node, c.args.len + 1) catch return &.{};
                     eff_args[0] = fa.object;
                     for (c.args, 0..) |a, i| eff_args[i + 1] = a;

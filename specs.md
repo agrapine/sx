@@ -2422,8 +2422,10 @@ results do ([§If Expression](#if-expression)); a value no type can be given to
 (a lone `null`) is refused: annotate the return type. A callable handed back
 keeps its own type: a lambda literal that writes its env is that env's unique
 type ([§Unique Lambda Types](#unique-lambda-types)), another literal its
-`Closure`, a function named as a value its signature. A return-position binder
-`$F/(…) -> R` no call binds is answered the same way, each value typed under
+`Closure`, a function named as a value its signature. A return binder no call
+binds is answered the same way: a `-> $R` with no function-type head is the
+type of the value the body hands back — with no `return` value, its tail — and
+`void` when it hands back none; a `-> $F/(…) -> R` takes each value typed under
 the bound's signature.
 ```sx
 // type is (i32) -> i32
@@ -2504,6 +2506,9 @@ sum :: (a: $T, b: T) -> T {
 - A function-type bound written as the function's **return** type introduces the binder there:
   `makeAdder :: (n: i64) -> $F/(i64) -> i64`. The body fixes F — F is the returned value's
   type, which must satisfy the head. The call supplies no type argument for F.
+- Any other binder written only as the **return** type, `idr :: (v: $T) -> $R`, is fixed by
+  the body too: R is the type of the value the body hands back, which must satisfy R's
+  bounds, and `void` when it hands back none ([Function Types](#function-types)).
 - Each unique set of concrete types produces a **separate specialized function** (monomorphization)
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
 

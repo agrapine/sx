@@ -356,7 +356,7 @@ pub const CallResolver = struct {
             if (self.l.genericStaticHeadMethod(cfa.object, cfa.field)) |gm| {
                 return .{
                     .kind = .namespace_fn,
-                    .return_type = self.l.genericInstanceMethodReturnType(gm),
+                    .return_type = self.l.genericInstanceMethodReturnType(gm, c.args),
                     .target = .{ .named = cfa.field },
                     .prepends_ctx = self.l.implicit_ctx_enabled,
                     .expands_defaults = defaultsFor(gm.fd, c.args.len),
@@ -495,9 +495,13 @@ pub const CallResolver = struct {
                         {
                             const inst_name = self.l.module.types.getString(oi.@"struct".name);
                             if (self.l.genericInstanceMethod(inst_name, cfa.field)) |gm| {
+                                const args = self.l.alloc.alloc(*const Node, c.args.len + 1) catch @panic("out of memory");
+                                defer self.l.alloc.free(args);
+                                args[0] = cfa.object;
+                                @memcpy(args[1..], c.args);
                                 return .{
                                     .kind = .struct_method,
-                                    .return_type = self.l.genericInstanceMethodReturnType(gm),
+                                    .return_type = self.l.genericInstanceMethodReturnType(gm, args),
                                     .target = .{ .named = cfa.field },
                                     .prepends_receiver = true,
                                     .prepends_ctx = self.l.implicit_ctx_enabled,

@@ -4306,11 +4306,11 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
     }
-    installCallableReturn(self, fd, ret_ty);
+    installReturnBinder(self, fd, ret_ty);
     const saved_forming = self.forming_instance;
     defer self.forming_instance = saved_forming;
     self.forming_instance = lower_returns.formingInstance(self, fd);
-    self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
+    self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
     if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, name);
 
     self.builder.finalize();
@@ -4485,11 +4485,11 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
         self.pending_callable_return = saved_pcr;
         self.fixed_callable_ret = saved_fcr;
     }
-    installCallableReturn(self, fd, ret_ty);
+    installReturnBinder(self, fd, ret_ty);
     const saved_forming = self.forming_instance;
     defer self.forming_instance = saved_forming;
     self.forming_instance = lower_returns.formingInstance(self, fd);
-    self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
+    self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
     if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, name);
 
     self.builder.finalize();
@@ -4505,9 +4505,10 @@ pub fn callableReturnBinder(self: *Lowering, fd: *const ast.FnDecl) ?*const Node
     return rtn;
 }
 
-/// Install `fd`'s return-position callable binder for its body, answered by
-/// `ret_ty`, the routine's answer, which the bound is checked against once.
-pub fn installCallableReturn(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) void {
+/// Check `fd`'s return binder against `ret_ty`, the routine's answer, once,
+/// and install a callable binder for its body.
+pub fn installReturnBinder(self: *Lowering, fd: *const ast.FnDecl, ret_ty: TypeId) void {
+    lower_returns.checkReturnBinderBounds(self, fd, ret_ty);
     const binder = callableReturnBinder(self, fd);
     if (binder) |b| if (ret_ty != .unresolved) self.checkCallableBound(Lowering.callableBound(b).?, b.data.type_expr.name, ret_ty);
     self.pending_callable_return = binder;
