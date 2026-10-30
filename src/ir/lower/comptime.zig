@@ -2545,7 +2545,7 @@ fn lowerComptimeCallArgsMode(
 
     const saved_forming = self.forming_instance;
     self.forming_instance = lower_returns.formingInstance(self, fd);
-    self.lowerFunctionBody(fd.body, ret_ty, fd.return_type == null);
+    self.lowerFunctionBody(fd.body, ret_ty, lower_returns.valueAnswersReturn(self, fd));
     self.forming_instance = saved_forming;
     if (ret_ty == .unresolved and !self.expansion.awaiting()) self.refuseUntypedReturn(fd, fd.name);
 

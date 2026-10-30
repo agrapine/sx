@@ -14,6 +14,7 @@ const Module = mod_mod.Module;
 const lower = @import("../lower.zig");
 const lower_expr = @import("expr.zig");
 const lower_closure = @import("closure.zig");
+const lower_returns = @import("returns.zig");
 const instances = @import("../instances.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
@@ -290,7 +291,7 @@ fn returnDemand(self: *Lowering, ret_ty: TypeId) Lowering.ParamDemand {
     }
     if (ret_ty == .void or ret_ty == .noreturn) return .none;
     if (self.current_fn_decl) |fd| {
-        if (fd.return_type == null) return .{ .inferred = ret_ty };
+        if (lower_returns.valueAnswersReturn(self, fd)) return .{ .inferred = ret_ty };
     }
     return .{ .coerce = ret_ty };
 }
@@ -1559,7 +1560,7 @@ pub fn lowerReturn(self: *Lowering, rs: *const ast.ReturnStmt, span: ast.Span) v
     if (target_for_value != .void) self.target_type = target_for_value;
     // An inferred return preserves the value's shape; a callable binder supplies only its signature.
     const ret_demand: ?Lowering.DemandScope = if (self.pending_callable_return != null or
-        (self.current_fn_decl != null and self.current_fn_decl.?.return_type == null))
+        (self.current_fn_decl != null and lower_returns.valueAnswersReturn(self, self.current_fn_decl.?)))
         self.enterDemand(returnDemand(self, target_for_value))
     else
         null;

@@ -1277,21 +1277,12 @@ pub const PackFrame = struct {
 /// typed from.
 const InstanceReturn = struct { ty: TypeId, untyped: ?ast.Span = null };
 
-/// Whether the body of a pack instance under `bindings` answers its return:
-/// `fd` has no annotation, or a bare return binder `bindings` leave open.
-fn bodyAnswers(fd: *const ast.FnDecl, bindings: ?std.StringHashMap(TypeId)) bool {
-    const rt = fd.return_type orelse return true;
-    if (rt.data != .type_expr or !rt.data.type_expr.is_generic) return false;
-    const bound = bindings orelse return true;
-    return !bound.contains(rt.data.type_expr.name);
-}
-
 /// The return the pack instance `key` of `fd` lowers with, under the
-/// instance's bindings, `frame` and `fd`'s own context: a return binder the
-/// bindings bind resolves under them; otherwise the routine answers from the
-/// body, whose tail is the value for an arrow body or a bare binder.
+/// instance's bindings, `frame` and `fd`'s own context: a return the routine
+/// does not answer resolves under them; otherwise the routine answers from the
+/// body, whose tail is the value for an arrow body or a return binder.
 fn instanceReturn(self: *Lowering, fd: *const ast.FnDecl, key: instances.Key, frame: *const PackFrame) InstanceReturn {
-    if (!bodyAnswers(fd, self.type_bindings)) return .{ .ty = self.resolveReturnType(fd) };
+    if (!lower_returns.answersReturn(self, fd)) return .{ .ty = self.resolveReturnType(fd) };
     const answer = lower_returns.ofPackInstance(self, fd, key, packParamIndex(fd), frame.names, frame.elements, fd.return_type != null or fd.is_arrow) orelse return .{ .ty = .unresolved };
     return switch (answer) {
         .type => |ty| .{ .ty = ty },
@@ -1304,7 +1295,7 @@ fn instanceReturn(self: *Lowering, fd: *const ast.FnDecl, key: instances.Key, fr
 /// instance the call's arguments select, as `monomorphizePackFn` keys and
 /// infers it — the elements typed by `inferExprType`, the prefix binders bound
 /// from their arguments, the comptime prefix arguments' literals. Null when the
-/// return is written and the call's bindings bind it, or an element has no type
+/// routine does not answer the instance's return, or an element has no type
 /// before it lowers.
 pub fn packCallReturn(self: *Lowering, fd: *const ast.FnDecl, call: *const ast.Call) ?TypeId {
     const args = self.expandSpreadArgNodes(call.args) orelse call.args;
@@ -1326,7 +1317,9 @@ pub fn packCallReturn(self: *Lowering, fd: *const ast.FnDecl, call: *const ast.C
 
     var bindings = prefixBindings(self, fd, args[0..pack_start], element_types.items);
     defer bindings.deinit();
-    if (!bodyAnswers(fd, bindings)) return null;
+    var instance_bindings = generics_mod.installTypeBindings(self, bindings);
+    defer instance_bindings.exit();
+    if (!lower_returns.answersReturn(self, fd)) return null;
     for (element_types.items) |ty| if (ty == .unresolved) return null;
 
     var arguments = std.ArrayList(instances.Argument).empty;
@@ -1350,8 +1343,6 @@ pub fn packCallReturn(self: *Lowering, fd: *const ast.FnDecl, call: *const ast.C
         self.pack_arg_types = saved_pat;
         self.pack_constraint = saved_pcon;
     }
-    var instance_bindings = generics_mod.installTypeBindings(self, bindings);
-    defer instance_bindings.exit();
     var frame = PackFrame.init(self, fd, element_types.items);
     defer frame.deinit();
     frame.install();

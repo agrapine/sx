@@ -685,7 +685,7 @@ fn ofBody(self: *Lowering, fd: *const ast.FnDecl) ?Inferred {
     defer self.forming_instance = saved_forming;
     const binder = lower_decl.callableReturnBinder(self, fd);
     const sig = if (binder) |b| self.boundCallableSig(b) else null;
-    return infer(self, fd.body, fd.is_arrow or binder != null, &root, key, sig);
+    return infer(self, fd.body, fd.is_arrow or binder != null or bareReturnBinder(self, fd) != null, &root, key, sig);
 }
 
 /// The inline call whose comptime parameters `fd`'s body reads: a call to
@@ -697,10 +697,29 @@ fn callReadBy(self: *Lowering, fd: *const ast.FnDecl) ?InlineCall {
     return null;
 }
 
-/// Whether the routine answers `fd`'s return: it has no annotation, or its
-/// annotation is a callable binder the bindings in force leave open.
+/// The bare return binder `-> $R` of `fd`: one no parameter introduces and the
+/// bindings in force leave unbound, so the value the body hands back types it.
+pub fn bareReturnBinder(self: *Lowering, fd: *const ast.FnDecl) ?*const Node {
+    const rtn = fd.return_type orelse return null;
+    if (rtn.data != .type_expr) return null;
+    const te = rtn.data.type_expr;
+    if (!te.is_generic or te.protocol_constraints.len > 0) return null;
+    for (fd.type_params) |tp| if (std.mem.eql(u8, tp.name, te.name)) return null;
+    if (self.type_bindings) |bindings| if (bindings.get(te.name)) |ty| if (ty != .unresolved) return null;
+    return rtn;
+}
+
+/// Whether `fd` returns the type of the value its body hands back: it has no
+/// annotation, or a bare return binder.
+pub fn valueAnswersReturn(self: *Lowering, fd: *const ast.FnDecl) bool {
+    return fd.return_type == null or bareReturnBinder(self, fd) != null;
+}
+
+/// Whether the routine answers `fd`'s return: the value its body hands back
+/// does, or its annotation is a callable binder the bindings in force leave
+/// open.
 pub fn answersReturn(self: *Lowering, fd: *const ast.FnDecl) bool {
-    return fd.return_type == null or lower_decl.callableReturnBinder(self, fd) != null;
+    return valueAnswersReturn(self, fd) or lower_decl.callableReturnBinder(self, fd) != null;
 }
 
 /// `fd`'s inferred return as a type: `.unresolved` while it is being
