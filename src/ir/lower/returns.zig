@@ -870,7 +870,7 @@ pub fn returnOfCallee(self: *Lowering, fd: *const ast.FnDecl) TypeId {
 /// The return a call to the declared function `fd` types as: the slot's
 /// settled return, or the routine's while the slot is not settled yet.
 pub fn returnOfSlot(self: *Lowering, fd: *const ast.FnDecl, ret: TypeId) TypeId {
-    if (fd.return_type != null or ret != .unresolved) return ret;
+    if (writtenReturn(self, fd) != null or ret != .unresolved) return ret;
     return returnOfCallee(self, fd);
 }
 
