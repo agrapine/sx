@@ -23,6 +23,7 @@ const Module = mod_mod.Module;
 
 const lower = @import("../lower.zig");
 const CoerceMode = @import("coerce.zig").CoerceMode;
+const lower_error = @import("error.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const binOpSymbol = Lowering.binOpSymbol;
@@ -1503,17 +1504,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                     }
 
                     if (self.namespacedLeafType(object_path)) |ty| {
-                        if (self.module.types.get(ty) == .@"enum") {
-                            const synth = self.alloc.create(Node) catch null;
-                            if (synth) |n| {
-                                n.* = .{ .span = span, .data = .{ .enum_literal = .{ .name = fa.field } } };
-                                const saved_tt = self.target_type;
-                                self.target_type = ty;
-                                const ref = self.lowerExpr(n);
-                                self.target_type = saved_tt;
-                                return ref;
-                            }
-                        }
+                        if (self.module.types.get(ty) == .@"enum") return lowerQualifiedVariant(self, fa, ty, span);
                     }
 
                     const synth = self.alloc.create(Node) catch null;
@@ -1542,13 +1533,9 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
         }
     }
 
-    // Bare `Enum.variant` — a qualified enum literal. When the object is a type
-    // NAME resolving to an enum (not shadowed by a value binding /
-    // global value) and `field` is a PAYLOADLESS variant, construct it like the
-    // leading-dot `.variant` in a typed context. Mirrors the `alias.Enum.variant`
-    // namespace path above. Restricted to payloadless variants so a payload-
-    // carrying `Ev.a(5)` still flows through the call path (which supplies the
-    // payload) rather than being hijacked into a zero-arg `.a` here.
+    // Bare `Enum.variant` — a qualified enum literal: the object is a type NAME
+    // resolving to an enum (not shadowed by a value binding / global value)
+    // and `field` one of its variants.
     if (fa.object.data == .identifier) {
         const oname = fa.object.data.identifier.name;
         const shadowed = if (self.scope) |s| s.lookup(oname) != null else false;
@@ -1558,17 +1545,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                     self.refuseBareElseMember(ty, fa.field, span);
                     return self.builder.enumInit(0, Ref.none, ty);
                 }
-                if (!ty.isBuiltin() and self.isPayloadlessVariant(ty, fa.field)) {
-                    const synth = self.alloc.create(Node) catch null;
-                    if (synth) |n| {
-                        n.* = .{ .span = span, .data = .{ .enum_literal = .{ .name = fa.field } } };
-                        const saved_tt = self.target_type;
-                        self.target_type = ty;
-                        const ref = self.lowerExpr(n);
-                        self.target_type = saved_tt;
-                        return ref;
-                    }
-                }
+                if (self.hasVariant(ty, fa.field)) return lowerQualifiedVariant(self, fa, ty, span);
             }
         }
     }
@@ -2572,7 +2549,7 @@ pub fn lowerEnumLiteral(self: *Lowering, node: *const Node) Ref {
                 for (e.variants) |v| {
                     if (v.name == name_id) {
                         known_variant = true;
-                        if (v.payload != .void and !isEqualityOperand(self, node)) self.refuseBarePayloadVariant(el.name, v.payload, span);
+                        if (v.payload != .void and !isEqualityOperand(self, node)) self.refuseBarePayloadVariant("", el.name, v.payload, span);
                         break;
                     }
                 }
@@ -2602,6 +2579,36 @@ pub fn lowerEnumLiteral(self: *Lowering, node: *const Node) Ref {
 
     const tag = self.resolveVariantValue(target, el.name);
     return self.builder.enumInit(tag, Ref.none, target);
+}
+
+/// `E.X` read as a value, `ty` the enum `E` names: the variant `X` as `.X`
+/// reads against `ty`.
+fn lowerQualifiedVariant(self: *Lowering, fa: *const ast.FieldAccess, ty: TypeId, span: ast.Span) Ref {
+    const info = self.module.types.get(ty).@"enum";
+    if (self.findTaggedVariant(info, fa.field)) |i| {
+        const payload = info.variants[i].payload;
+        if (payload != .void) {
+            const prefix = self.qualifiedTypeName(fa.object).?;
+            defer self.alloc.free(prefix);
+            self.refuseBarePayloadVariant(prefix, fa.field, payload, span);
+            return self.builder.enumInit(self.resolveVariantValue(ty, fa.field), Ref.none, ty);
+        }
+    }
+    const n = self.alloc.create(Node) catch @panic("out of memory");
+    n.* = .{ .span = span, .data = .{ .enum_literal = .{ .name = fa.field } } };
+    const saved_tt = self.target_type;
+    defer self.target_type = saved_tt;
+    self.target_type = ty;
+    return self.lowerExpr(n);
+}
+
+/// The enum a qualified variant spelling `E.X` or `ns.E.X` names: its prefix
+/// denotes an enum that declares `X`.
+pub fn qualifiedVariantEnum(self: *Lowering, node: *const Node) ?TypeId {
+    if (node.data != .field_access) return null;
+    const fa = node.data.field_access;
+    const ty = lower_error.armPrefixType(self, fa.object) orelse return null;
+    return if (self.hasVariant(ty, fa.field)) ty else null;
 }
 
 fn isEqualityOperand(self: *Lowering, node: *const Node) bool {
@@ -2638,17 +2645,16 @@ pub fn refuseBareElseMember(self: *Lowering, ty: TypeId, name: []const u8, span:
 }
 
 /// A payload-carrying variant spelled without its payload where its enum's
-/// value is built.
-pub fn refuseBarePayloadVariant(self: *Lowering, name: []const u8, payload_ty: TypeId, span: ast.Span) void {
+/// value is built, `prefix` the enum path it is spelled under (empty for
+/// `.name`).
+pub fn refuseBarePayloadVariant(self: *Lowering, prefix: []const u8, name: []const u8, payload_ty: TypeId, span: ast.Span) void {
     const d = self.diagnostics orelse return;
     const id = d.addFmtId(.err, span, "'{s}' carries a payload of type '{s}', and this names it bare", .{ name, self.formatTypeName(payload_ty) });
-    d.addHelpFmt(id, span, null, "construct it — '.{s}{{ … }}'", .{name});
+    d.addHelpFmt(id, span, null, "construct it — '{s}.{s}{{ … }}'", .{ prefix, name });
 }
 
-/// Is `field` a variant of enum `ty` whose payload is `void`? Used by
-/// `lowerFieldAccess` to recognise a bare
-/// `Enum.variant` qualified literal (payload-carrying variants stay on the call
-/// path, which supplies the payload). False for any non-enum type / unknown field.
+/// Is `field` a variant of enum `ty` whose payload is `void`? False for any
+/// non-enum type / unknown field.
 pub fn isPayloadlessVariant(self: *Lowering, ty: TypeId, field: []const u8) bool {
     return switch (self.module.types.get(ty)) {
         .@"enum" => |e| blk: {
@@ -6208,28 +6214,20 @@ fn payloadEnumOf(self: *Lowering, ty: TypeId) ?TypeId {
 }
 
 /// `v == .X` / `v != .X` over a payload enum or an optional of one: a variant
-/// spelled without its payload names the tag alone. Null when neither operand
-/// is such a spelling of a variant `v`'s enum declares.
+/// spelled without its payload, `.X` or `E.X`, names the tag alone. Null when
+/// neither operand is such a spelling of a variant `v`'s enum declares.
 fn tryLowerVariantTest(self: *Lowering, bop: *const ast.BinaryOp) ?Ref {
-    const spelled, const operand = if (bop.rhs.data == .enum_literal)
-        .{ bop.rhs.data.enum_literal.name, bop.lhs }
-    else if (bop.lhs.data == .enum_literal)
-        .{ bop.lhs.data.enum_literal.name, bop.rhs }
-    else
-        return null;
-    const pointee = self.refCapturePointee(operand);
-    const operand_ty = pointee orelse self.inferExprType(operand);
-    const enum_ty = payloadEnumOf(self, operand_ty) orelse return null;
-    if (!self.hasVariant(enum_ty, spelled)) return null;
+    const t = variantTest(self, bop.rhs, bop.lhs) orelse variantTest(self, bop.lhs, bop.rhs) orelse return null;
+    const enum_ty = t.enum_ty;
 
     const saved = self.saveTarget();
     self.target_type = null;
-    var v = self.lowerExpr(operand);
+    var v = self.lowerExpr(t.operand);
     saved.restore();
-    if (pointee) |p| v = self.builder.load(v, p);
+    if (t.pointee) |p| v = self.builder.load(v, p);
     const tag_ty = self.module.types.get(enum_ty).@"enum".tag_type;
-    const tag = self.builder.constInt(self.resolveVariantValue(enum_ty, spelled), tag_ty);
-    const is_variant = if (operand_ty == enum_ty)
+    const tag = self.builder.constInt(self.resolveVariantValue(enum_ty, t.spelled), tag_ty);
+    const is_variant = if (t.operand_ty == enum_ty)
         self.builder.cmpEq(self.builder.enumTag(v, tag_ty), tag)
     else blk: {
         const has = self.builder.emit(.{ .optional_has_value = .{ .operand = v } }, .bool);
@@ -6243,6 +6241,30 @@ fn tryLowerVariantTest(self: *Lowering, bop: *const ast.BinaryOp) ?Ref {
         break :blk self.builder.blockParam(merge_bb, 0, .bool);
     };
     return if (bop.op == .eq) is_variant else self.builder.emit(.{ .bool_not = .{ .operand = is_variant } }, .bool);
+}
+
+const VariantTest = struct {
+    spelled: []const u8,
+    operand: *const Node,
+    operand_ty: TypeId,
+    pointee: ?TypeId,
+    enum_ty: TypeId,
+};
+
+/// `spelling` as a variant, spelled without its payload, of the payload enum
+/// `operand` holds.
+fn variantTest(self: *Lowering, spelling: *const Node, operand: *const Node) ?VariantTest {
+    const spelled: []const u8, const prefix: ?TypeId = switch (spelling.data) {
+        .enum_literal => |el| .{ el.name, null },
+        .field_access => |fa| .{ fa.field, self.qualifiedVariantEnum(spelling) orelse return null },
+        else => return null,
+    };
+    const pointee = self.refCapturePointee(operand);
+    const operand_ty = pointee orelse self.inferExprType(operand);
+    const enum_ty = payloadEnumOf(self, operand_ty) orelse return null;
+    if (prefix) |p| if (p != enum_ty) return null;
+    if (!self.hasVariant(enum_ty, spelled)) return null;
+    return .{ .spelled = spelled, .operand = operand, .operand_ty = operand_ty, .pointee = pointee, .enum_ty = enum_ty };
 }
 
 fn refTypeOr(self: *Lowering, r: Ref, fallback: TypeId) TypeId {

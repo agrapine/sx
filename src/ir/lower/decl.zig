@@ -2140,13 +2140,17 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
                 d.addFmt(.err, v.span, "global '{s}' must be initialized by a compile-time constant; '{s}' is not a usable constant here", .{ vd.name, id.name });
             break :blk null;
         },
-        // An enum-literal global (`chosen : Color = .green;`) serializes to
-        // the variant's tag value against the destination enum type.
+        // An enum-literal global (`chosen : Color = .green;`, or
+        // `Color.green`) serializes to the variant's tag value against the
+        // destination enum type.
         .enum_literal => |el| self.constEnumLiteral(&el, var_ty, v.span),
+        .field_access => if (self.qualifiedVariantEnum(v)) |ty|
+            self.constQualifiedVariant(v, ty, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before)
+        else
+            self.diagnoseNonConstGlobal(vd, v, errors_before),
         .call, .postfix_cast => self.constExprValue(v, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
-        // Any other initializer shape (`.field_access` on a const, an
-        // arithmetic expression, …) is not a static constant the compiler can
-        // evaluate here. Diagnose loudly rather than emit a null payload that
+        // Any other initializer shape (an arithmetic expression, …) is not a
+        // static constant the compiler can evaluate here. Diagnose loudly rather than emit a null payload that
         // silently zero-initializes the global.
         else => blk: {
             if (self.diagnostics) |d|

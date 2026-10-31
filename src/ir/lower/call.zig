@@ -2031,34 +2031,35 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                     return self.builder.call(fid, final_args, ret_ty);
                 }
                 // Check if this is Type.variant(payload) — qualified enum construction
-                if (ns_name) |type_name| {
-                    const type_name_id = self.module.types.internString(type_name);
-                    if (self.module.types.findByName(type_name_id)) |union_ty| {
-                        const type_info = self.module.types.get(union_ty);
-                        if (type_info == .@"enum") {
-                            if (self.elseMemberCall(union_ty, func_name, args.items, c.callee.span)) |ref| return ref;
-                            if (!self.hasVariant(union_ty, func_name)) {
-                                self.emitBadEnumVariant(union_ty, type_info.@"enum", func_name, c.callee.span);
-                                return self.builder.enumInit(0, Ref.none, union_ty);
-                            }
-                            // ORDINAL indexes `fields[]`; the EXPLICIT tag value
-                            // is stored at runtime.
-                            const ord = self.resolveVariantIndex(union_ty, func_name);
-                            const tag = self.resolveVariantValue(union_ty, func_name);
-                            var payload = if (args.items.len > 0) args.items[0] else Ref.none;
-                            // Coerce payload to match the variant's payload type
-                            if (!payload.isNone()) {
-                                const variants = type_info.@"enum".variants;
-                                if (ord < variants.len and variants[ord].payload != .void) {
-                                    const field_ty = variants[ord].payload;
-                                    const payload_ty = self.builder.getRefType(payload);
-                                    if (field_ty != payload_ty) {
-                                        payload = self.coerceToType(payload, payload_ty, field_ty);
-                                    }
+                const head_ty: ?TypeId = switch (static_head) {
+                    .resolved => |ty| ty,
+                    .ambiguous, .not_visible, .none => if (ns_name) |type_name| self.module.types.findByName(self.module.types.internString(type_name)) else null,
+                };
+                if (head_ty) |union_ty| {
+                    const type_info = self.module.types.get(union_ty);
+                    if (type_info == .@"enum") {
+                        if (self.elseMemberCall(union_ty, func_name, args.items, c.callee.span)) |ref| return ref;
+                        if (!self.hasVariant(union_ty, func_name)) {
+                            self.emitBadEnumVariant(union_ty, type_info.@"enum", func_name, c.callee.span);
+                            return self.builder.enumInit(0, Ref.none, union_ty);
+                        }
+                        // ORDINAL indexes `fields[]`; the EXPLICIT tag value
+                        // is stored at runtime.
+                        const ord = self.resolveVariantIndex(union_ty, func_name);
+                        const tag = self.resolveVariantValue(union_ty, func_name);
+                        var payload = if (args.items.len > 0) args.items[0] else Ref.none;
+                        // Coerce payload to match the variant's payload type
+                        if (!payload.isNone()) {
+                            const variants = type_info.@"enum".variants;
+                            if (ord < variants.len and variants[ord].payload != .void) {
+                                const field_ty = variants[ord].payload;
+                                const payload_ty = self.builder.getRefType(payload);
+                                if (field_ty != payload_ty) {
+                                    payload = self.coerceToType(payload, payload_ty, field_ty);
                                 }
                             }
-                            return self.builder.enumInit(tag, payload, union_ty);
                         }
+                        return self.builder.enumInit(tag, payload, union_ty);
                     }
                 }
                 return self.emitError(func_name, c.callee.span);

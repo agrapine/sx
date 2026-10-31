@@ -333,15 +333,13 @@ pub const ExprTyper = struct {
                 // (its type is the enum). Mirrors the `lowerFieldAccess`
                 // qualified-enum-literal path: object is a type NAME resolving to
                 // an enum (not shadowed by a value binding / global
-                // value) and `field` is a PAYLOADLESS variant. Without this, a
-                // direct `go(E.x)` generic-arg inference (and a `hash_val(E.A)`
-                // key) yielded `.unresolved` for the value's type.
+                // value) and `field` one of its variants.
                 if (fa.object.data == .identifier) {
                     const oname = fa.object.data.identifier.name;
                     const shadowed = if (self.l.scope) |s| s.lookup(oname) != null else false;
                     if (!shadowed and !self.l.program_index.contains(.global, oname)) {
                         if (self.l.typeNamedHere(oname)) |ty| {
-                            if (!ty.isBuiltin() and self.l.isPayloadlessVariant(ty, fa.field)) return ty;
+                            if (self.l.hasVariant(ty, fa.field)) return ty;
                         }
                     }
                 }
@@ -390,7 +388,7 @@ pub const ExprTyper = struct {
                                 self.l.restoreLexicalContext(saved_src);
                                 if (global_info) |gi| return self.l.resolveFieldType(gi.ty, fa.field);
                                 switch (self.l.selectNominalLeaf(sel.member, self.l.program_index.declaration(sel.author.id).environment.?, false)) {
-                                    .resolved => |ty| if (!ty.isBuiltin() and self.l.isPayloadlessVariant(ty, fa.field)) return ty,
+                                    .resolved => |ty| if (self.l.hasVariant(ty, fa.field)) return ty,
                                     else => {},
                                 }
                                 var head = Node{ .span = fa.object.span, .data = .{ .identifier = .{ .name = fa.object.data.field_access.field } } };
