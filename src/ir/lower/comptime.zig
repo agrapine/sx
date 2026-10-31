@@ -355,6 +355,7 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
                         if (constSelectedValue(self, fa.field, sel, expected_ty, frame)) |value| break :blk value;
                     }
                 }
+                if (self.qualifiedVariantEnum(expr)) |ty| break :blk constQualifiedVariant(self, expr, ty, expected_ty);
                 const object_ty = self.inferExprType(fa.object);
                 if (self.module.types.get(object_ty) == .@"struct") {
                     const index = switch (self.mentionField(object_ty, fa.field, expr.span)) {
@@ -462,18 +463,7 @@ pub fn constEnumLiteral(self: *Lowering, el: *const ast.EnumLiteral, ty: TypeId,
         const info = self.module.types.get(ty);
         if (info == .@"enum") {
             const e = info.@"enum";
-            const name_id = self.module.types.internString(el.name);
-            for (e.variants, 0..) |variant, i| {
-                if (variant.name != name_id) continue;
-                if (variant.payload != .void) {
-                    self.refuseBarePayloadVariant(el.name, variant.payload, span);
-                    return null;
-                }
-                if (e.values) |vals| {
-                    if (i < vals.len) return tagConstant(self, e, vals[i]);
-                }
-                return tagConstant(self, e, @intCast(i));
-            }
+            if (self.findVariantIndex(e.variants, el.name)) |i| return variantConstant(self, e, i, "", span);
             if (self.diagnostics) |d|
                 d.addFmt(.err, span, "'.{s}' is not a variant of enum '{s}'", .{ el.name, self.module.types.getString(e.name) });
             return null;
@@ -482,6 +472,31 @@ pub fn constEnumLiteral(self: *Lowering, el: *const ast.EnumLiteral, ty: TypeId,
     if (self.diagnostics) |d|
         d.addFmt(.err, span, "enum-literal global initializer '.{s}' is only supported for a plain enum destination type", .{el.name});
     return null;
+}
+
+/// A qualified variant spelling `E.X`, `ty` the enum `E` names, serialized
+/// against the destination type `expected_ty`.
+pub fn constQualifiedVariant(self: *Lowering, node: *const Node, ty: TypeId, expected_ty: TypeId) ?inst_mod.ConstantValue {
+    const fa = node.data.field_access;
+    const e = self.module.types.get(ty).@"enum";
+    const prefix = self.qualifiedTypeName(fa.object).?;
+    defer self.alloc.free(prefix);
+    const value = variantConstant(self, e, self.findVariantIndex(e.variants, fa.field).?, prefix, node.span) orelse return null;
+    return self.coerceConstant(value, ty, expected_ty);
+}
+
+/// The constant of the variant at `index` of enum `e`, spelled under `prefix`
+/// (empty for `.name`). A payload variant spelled so is refused.
+fn variantConstant(self: *Lowering, e: types.TypeInfo.EnumInfo, index: u32, prefix: []const u8, span: ast.Span) ?inst_mod.ConstantValue {
+    const variant = e.variants[index];
+    if (variant.payload != .void) {
+        self.refuseBarePayloadVariant(prefix, self.module.types.getString(variant.name), variant.payload, span);
+        return null;
+    }
+    if (e.values) |vals| {
+        if (index < vals.len) return tagConstant(self, e, vals[index]);
+    }
+    return tagConstant(self, e, index);
 }
 
 /// The constant of a payload-free value of enum `e` with tag `tag`. A

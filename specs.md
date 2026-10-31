@@ -614,7 +614,8 @@ Shape :: enum {
     none;           // void variant
 }
 ```
-Variants are referenced with dot-prefix syntax: `.variant1`
+A variant is named `.circle` where its enum is known from context, or
+`Shape.circle` anywhere; the two spellings mean one thing.
 
 #### Construction
 ```sx
