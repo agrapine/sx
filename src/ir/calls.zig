@@ -626,16 +626,17 @@ pub const CallResolver = struct {
             // Type.variant(args) — qualified construction; runtime static; or a
             // qualified namespace function. Reached for namespace / type
             // prefixes (and inert for value receivers handled above).
-            switch (self.l.staticStructHead(cfa.object)) {
-                .resolved => |owner_ty| {
+            const head_ty: ?TypeId = switch (self.l.staticStructHead(cfa.object)) {
+                .resolved => |owner_ty| head: {
                     if (self.l.plainStructMethod(owner_ty, cfa.field)) |method|
                         return self.plainStructMethodPlan(method, c, false);
                     if (self.l.hasPlainStructAuthor(owner_ty))
                         return .{ .kind = .unresolved, .return_type = .unresolved };
+                    break :head owner_ty;
                 },
                 .ambiguous, .not_visible => return .{ .kind = .unresolved, .return_type = .unresolved },
-                .none => {},
-            }
+                .none => null,
+            };
             const type_name = switch (cfa.object.data) {
                 .identifier => |id| id.name,
                 .type_expr => |te| te.name,
@@ -656,7 +657,7 @@ pub const CallResolver = struct {
                     };
                 }
                 const type_name_id = self.l.module.types.internString(tn);
-                if (self.l.module.types.findByName(type_name_id)) |ty| {
+                if (head_ty orelse self.l.module.types.findByName(type_name_id)) |ty| {
                     const ti = self.l.module.types.get(ty);
                     if (ti == .@"enum") return .{
                         .kind = .enum_construct,
