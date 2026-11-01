@@ -785,14 +785,14 @@ pub fn thenBranchType(self: *Lowering, ie: *const ast.IfExpr, cond_ty: TypeId) T
     return self.inferExprType(ie.then_branch);
 }
 
-fn bindConditionPayload(self: *Lowering, cond: LoweredCondition, name: []const u8) void {
+/// Bind `cond`'s payload as `name` in `scope`, the scope of the branch or loop
+/// body the binding guards.
+fn bindConditionPayload(self: *Lowering, scope: *Scope, cond: LoweredCondition, name: []const u8) void {
     const inner_ty = conditionPayloadType(self, cond.ty);
     const unwrapped = self.builder.emit(.{ .optional_unwrap = .{ .operand = cond.value } }, inner_ty);
     const slot = self.builder.alloca(inner_ty);
     self.builder.store(slot, unwrapped);
-    if (self.scope) |scope| {
-        scope.put(name, .{ .ref = slot, .ty = inner_ty, .is_alloca = true });
-    }
+    scope.put(name, .{ .ref = slot, .ty = inner_ty, .is_alloca = true });
 }
 
 /// The type the merge `node`, inferred as `inferred`, takes in its context.
@@ -984,7 +984,13 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
 
     // Then branch
     self.builder.switchToBlock(then_bb);
-    if (ie.binding_name) |bind_name| bindConditionPayload(self, cond_lowered, bind_name);
+    var then_scope = Scope.init(self.alloc, self.scope, &self.next_binding_id);
+    defer then_scope.deinit();
+    const outer_scope = self.scope;
+    if (ie.binding_name) |bind_name| {
+        bindConditionPayload(self, &then_scope, cond_lowered, bind_name);
+        self.scope = &then_scope;
+    }
     // Flow narrowing: which local bindings this condition proves
     // present in each arm. A binding `if v := opt` already unwraps `v`, so it
     // contributes nothing here.
@@ -1043,6 +1049,7 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
             self.builder.br(merge_bb, &.{});
         }
     }
+    self.scope = outer_scope;
     if (!then_diverged) joinNarrowEdge(self, &merged, self.narrowSnapshot());
     self.narrowSet(entry_snap.items);
 
@@ -1202,7 +1209,14 @@ pub fn lowerWhile(self: *Lowering, we: *const ast.WhileExpr) Ref {
     self.builder.switchToBlock(body_bb);
 
     // The header value dominates the loop body.
-    if (we.binding_name) |bind_name| bindConditionPayload(self, cond, bind_name);
+    var body_scope = Scope.init(self.alloc, self.scope, &self.next_binding_id);
+    defer body_scope.deinit();
+    const outer_scope = self.scope;
+    defer self.scope = outer_scope;
+    if (we.binding_name) |bind_name| {
+        bindConditionPayload(self, &body_scope, cond, bind_name);
+        self.scope = &body_scope;
+    }
 
     // Save and set loop targets
     const old_break = self.break_target;

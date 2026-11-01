@@ -2212,6 +2212,8 @@ if val := x {
     print("none\n");
 }
 ```
+`val` is in scope in the then-branch alone; the else-branch and the code after
+the `if` see what the name means outside it.
 
 #### While-Optional Binding
 ```sx
@@ -2219,6 +2221,7 @@ while val := getNext() {
     // val is the unwrapped value
 }
 ```
+`val` is in scope in the loop body alone.
 
 #### Pattern Matching
 Optionals support `.some` and `.none` virtual enum variants:
