@@ -1136,6 +1136,9 @@ pub const Parser = struct {
     /// The compiler-provided default-parameter value (spec: `@caller`).
     pub const caller_site_name = "@caller";
 
+    /// The default value of the destination's type (spec: `@default`).
+    pub const default_value_name = "@default";
+
     /// True for the `@` names the compiler FORMS — `contracts` is the single
     /// registry for both `@` classes, so the formed set and the declared set
     /// cannot drift apart.
@@ -3933,6 +3936,10 @@ pub const Parser = struct {
                 }
                 self.advance();
                 return try self.createNode(start, .{ .caller_site = {} });
+            }
+            if (std.mem.eql(u8, at_name, default_value_name)) {
+                self.advance();
+                return try self.createNode(start, .{ .default_value = {} });
             }
             if (std.mem.eql(u8, at_name, contracts.objc_call_head) or
                 std.mem.eql(u8, at_name, contracts.jni_call_head) or

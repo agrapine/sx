@@ -405,6 +405,7 @@ fn collectWrites(self: *Lowering, node: *const Node, out: *Writes) void {
         .enum_literal,
         .null_literal,
         .undef_literal,
+        .default_value,
         .caller_site,
         .break_expr,
         .continue_expr,

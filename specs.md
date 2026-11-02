@@ -198,6 +198,7 @@ hand-written sx code.
 | Boolean   | `true`, `false`     | `bool`  |
 | Enum      | `.variant1`         | inferred from context |
 | Undefined | `---`               | context-dependent |
+| Default   | `@default`          | context-dependent |
 
 **String literals.** A string literal is an untyped constant. It takes the
 shape its destination names — `string`, the `[:0]u8` view, a `[*:0]u8`
@@ -3473,6 +3474,32 @@ z : Foo = .variant2;  // Foo, mutable, explicit type
 a : Foo = .{};        // Foo, per-field defaults (a=0, b=42, c=undef)
 b : Foo = ---;        // Foo, entirely undefined
 ```
+
+#### `@default`
+
+`@default` is the default value of the type its destination names. It names
+no type of its own, so with no destination (`x := @default`) it is a compile
+error.
+
+| Type | `@default` |
+|---|---|
+| integer, float, `bool` | `0`, `0.0`, `false` |
+| `*T`, `[*]T`, `[*:X]T`, `?T` | `null` |
+| `[]T`, `[:X]T`, `string` | the empty view `{ ptr = null, len = 0 }` |
+| struct | its field defaults, as `T{}` |
+| `[N]T`, `[N:X]T` | `N` copies of `T`'s default, then `X` |
+| `@Vector(N, T)` | zero lanes |
+| every other type | the zero value a field without a default holds |
+
+```sx
+Pair :: struct { a: i64 = 5; b: i64 = 6; }
+Reader :: struct { bytes: [256]u8 = @default; len: i64 = 0; }  // zeroed bytes
+pairs : [2]Pair = @default;                                    // Pair{}, Pair{}
+```
+
+A non-optional interface handle, function, closure or open set has no default
+value: each of its values names what it refers to, and `?T`'s default is
+`null`. `@VaList` has none either: it has no value form.
 
 ### Function Definition
 

@@ -83,6 +83,7 @@ MAX : i32 : 100;
 x := 42;
 y : i32 = 0;
 z : i32 = ---;
+w : [4]u8 = @default;    // the type's default value
 
 m := 1_000_000;          // 0x / 0o / 0b; `_` is grouping
 c : u8 = 'A';            // code point; no `char` type

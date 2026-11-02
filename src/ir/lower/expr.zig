@@ -954,6 +954,22 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
     return result;
 }
 
+/// `@default` at the destination's type. A target left `.unresolved` beside
+/// no error was inferred silently, so it is reported as missing.
+fn lowerDefaultMarker(self: *Lowering, span: ast.Span) Ref {
+    const ty = self.target_type orelse .unresolved;
+    if (ty == .unresolved) {
+        if (self.diagnostics) |d| {
+            if (self.target_type == null or !d.hasErrors()) {
+                const id = d.addId(.err, "'@default' has no destination type to take the default of", span);
+                d.addHelp(id, null, "annotate the binding: `x : T = @default`", null);
+            }
+        }
+        return self.typelessRecovery();
+    }
+    return self.defaultValue(ty, span) orelse self.poison(ty);
+}
+
 pub fn lowerSelfBlock(self: *Lowering, sb: *const ast.SelfBlock) Ref {
     const ty = self.inferExprType(sb.operand);
     if (ty == .type_value) {
@@ -4118,6 +4134,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             break :blk self.builder.constNull(t);
         },
         .undef_literal => self.builder.constUndef(self.target_type orelse .void),
+        .default_value => lowerDefaultMarker(self, node.span),
 
         .identifier => |id| blk: {
             // A bare pack name in value position has no runtime

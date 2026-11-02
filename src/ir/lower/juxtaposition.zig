@@ -392,6 +392,7 @@ fn walk(self: *Lowering, node: *const Node) void {
         .break_expr,
         .continue_expr,
         .undef_literal,
+        .default_value,
         .inferred_type,
         .intrinsic_expr,
         => {},

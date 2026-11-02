@@ -1133,6 +1133,76 @@ pub fn zeroValue(self: *Lowering, ty: TypeId) Ref {
     };
 }
 
+/// The value `@default` stands for at `ty`: a struct's field defaults, an
+/// array's element default in every element plus its terminator, the zero
+/// value of every other type. Null once refused at `span`.
+pub fn defaultValue(self: *Lowering, ty: TypeId, span: ast.Span) ?Ref {
+    if (self.refuseCursorValue(ty, span, "default-initialize")) return null;
+    if (refuseDefaultless(self, ty, span)) return null;
+    return defaultValueOf(self, ty);
+}
+
+fn defaultValueOf(self: *Lowering, ty: TypeId) Ref {
+    if (ty.isBuiltin()) return self.zeroValue(ty);
+    return switch (self.module.types.get(ty)) {
+        .@"struct" => self.buildDefaultValue(ty),
+        .array => |a| {
+            if (!readsAuthoredDefault(self, a.element)) return self.zeroValue(ty);
+            const element = defaultValueOf(self, a.element);
+            const elems = self.alloc.alloc(Ref, a.storageLen()) catch unreachable;
+            defer self.alloc.free(elems);
+            @memset(elems[0..a.length], element);
+            if (a.sentinel) |x| elems[a.length] = self.sentinelValue(x, a.element);
+            return self.builder.structInit(elems, ty);
+        },
+        else => self.zeroValue(ty),
+    };
+}
+
+/// Whether `ty`'s default value holds a struct field default its author
+/// wrote, directly or in an array element. Every other default is the zero
+/// value.
+pub fn readsAuthoredDefault(self: *Lowering, ty: TypeId) bool {
+    if (ty.isBuiltin()) return false;
+    return switch (self.module.types.get(ty)) {
+        .array => |a| readsAuthoredDefault(self, a.element),
+        .@"struct" => for (self.struct_defaults_by_tid.get(ty) orelse &.{}) |field_default| {
+            if (field_default != null) break true;
+        } else false,
+        else => false,
+    };
+}
+
+/// A type that has no default value, or an array of one: every value of
+/// `leaf` names what it refers to, as `why` says.
+pub const Defaultless = struct { leaf: TypeId, why: []const u8 };
+
+pub fn defaultless(self: *Lowering, ty: TypeId) ?Defaultless {
+    var leaf = ty;
+    while (!leaf.isBuiltin() and self.module.types.get(leaf) == .array) leaf = self.module.types.get(leaf).array.element;
+    const why: []const u8 = if (self.isErasedProtocolType(leaf))
+        "an interface handle always views a value"
+    else if (self.isOpenSet(leaf))
+        "a set value always carries a member"
+    else if (!leaf.isBuiltin() and self.module.types.get(leaf) == .function)
+        "a function value always names a function"
+    else if (!leaf.isBuiltin() and self.module.types.get(leaf) == .closure)
+        "a closure always names a function"
+    else
+        return null;
+    return .{ .leaf = leaf, .why = why };
+}
+
+/// Refuse `@default` at a type that has no default value. True when refused.
+pub fn refuseDefaultless(self: *Lowering, ty: TypeId, span: ast.Span) bool {
+    const none = defaultless(self, ty) orelse return false;
+    if (self.diagnostics) |d| {
+        const id = d.addFmtId(.err, span, "'{s}' has no default value: {s}", .{ self.formatTypeName(ty), none.why });
+        d.addHelpFmt(id, span, null, "the default of '{s}' is 'null'", .{self.formatTypeName(self.module.types.optionalOf(none.leaf))});
+    }
+    return true;
+}
+
 fn terminatedArray(self: *Lowering, ty: TypeId, info: types.TypeInfo.ArrayInfo) Ref {
     var elems = std.ArrayList(Ref).empty;
     defer elems.deinit(self.alloc);
