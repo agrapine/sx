@@ -3939,6 +3939,9 @@ pub const Parser = struct {
             }
             if (std.mem.eql(u8, at_name, default_value_name)) {
                 self.advance();
+                if (self.tokens.tag(self.tok) == .l_paren) {
+                    return self.fail("'@default' takes no arguments: it is the default of its destination's type, `x : T = @default`");
+                }
                 return try self.createNode(start, .{ .default_value = {} });
             }
             if (std.mem.eql(u8, at_name, contracts.objc_call_head) or

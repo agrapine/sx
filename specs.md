@@ -3483,8 +3483,8 @@ b : Foo = ---;        // Foo, entirely undefined
 #### `@default`
 
 `@default` is the default value of the type its destination names. It names
-no type of its own, so with no destination (`x := @default`) it is a compile
-error.
+no type of its own and takes no argument naming one: `x := @default` and
+`@default(i64)` are compile errors.
 
 | Type | `@default` |
 |---|---|
