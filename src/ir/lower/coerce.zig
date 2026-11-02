@@ -1180,7 +1180,11 @@ pub const Defaultless = struct { leaf: TypeId, why: []const u8 };
 pub fn defaultless(self: *Lowering, ty: TypeId) ?Defaultless {
     var leaf = ty;
     while (!leaf.isBuiltin() and self.module.types.get(leaf) == .array) leaf = self.module.types.get(leaf).array.element;
-    const why: []const u8 = if (self.isErasedProtocolType(leaf))
+    const why: []const u8 = if (leaf == .any)
+        "an 'any' always views a value"
+    else if (leaf == .type_value)
+        "a type value always names a type"
+    else if (self.isErasedProtocolType(leaf))
         "an interface handle always views a value"
     else if (self.isOpenSet(leaf))
         "a set value always carries a member"

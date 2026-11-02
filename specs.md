@@ -3502,9 +3502,9 @@ Reader :: struct { bytes: [256]u8 = @default; len: i64 = 0; }  // zeroed bytes
 pairs : [2]Pair = @default;                                    // Pair{}, Pair{}
 ```
 
-A non-optional interface handle, function, closure or open set has no default
-value: each of its values names what it refers to, and `?T`'s default is
-`null`. `@VaList` has none either: it has no value form.
+A non-optional `any`, `Type`, interface handle, function, closure or open set
+has no default value: each of its values names what it refers to, and `?T`'s
+default is `null`. `@VaList` has none either: it has no value form.
 
 ### Function Definition
 
