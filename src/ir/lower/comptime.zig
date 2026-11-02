@@ -355,7 +355,10 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
             else => null,
         },
         .array_literal => |al| constArrayLiteralInner(self, al.elements, expected_ty, frame),
-        .struct_literal => |sl| constStructLiteralInner(self, &sl, expected_ty, frame, null, true),
+        .struct_literal => |sl| if (sl.field_inits.len == 0 and expected_ty != .unresolved and self.refuseEmptyLiteral(expected_ty, expr.span))
+            null
+        else
+            constStructLiteralInner(self, &sl, expected_ty, frame, null, true),
         // An enum tag as an aggregate leaf (`[2]Color = .[.green, .blue]`, or
         // an enum field inside a global struct) serializes to its tag int
         // against the leaf's declared enum type.

@@ -771,6 +771,11 @@ v5 := Vec4{x = 1.0,
 };
 ```
 
+`.{}` with no field builds a struct from its field defaults, or an undefined
+union (§Union Types). At any other type — an array, a slice, a string, a
+scalar — it is a compile error: [`@default`](#default) is the type's default
+value, `.[]` an empty array or slice, `""` an empty string.
+
 A named field must name a **declared field** of the struct. An explicit
 `name = expr` that names no field is a compile error (`field 'X' not found on
 type 'T'`) — it is never silently dropped, so a typo or a field removed by an
@@ -1878,8 +1883,8 @@ other element type, prints as a list of its elements.
 fields.
 
 A `.{ … }` literal against a slice target reads its field names: `ptr` and
-`len` write the fat pointer's own slots, and any other field list is a list of
-ELEMENTS, coerced to `T` over a backing array exactly as `.[ … ]` is.
+`len` write the fat pointer's own slots, and any other non-empty field list is
+a list of ELEMENTS, coerced to `T` over a backing array exactly as `.[ … ]` is.
 ```sx
 row  : []any = .{ a, t };                    // two elements, each boxed into `any`
 view : []i64 = .{ ptr = nums.ptr, len = 2 }; // the header itself

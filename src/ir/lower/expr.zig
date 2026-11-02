@@ -797,6 +797,8 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         return self.coerceToType(arr, self.builder.getRefType(arr), ty);
     }
 
+    if (sl.field_inits.len == 0 and refuseEmptyLiteral(self, ty, span)) return self.zeroValue(ty);
+
     const aggregate_ok = switch (self.module.types.get(ty)) {
         .@"struct", .array, .vector, .slice, .closure, .failable => true,
         else => false,
@@ -952,6 +954,31 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
     if (sl.init_block) |ib| return self.lowerInitBlock(result, ty, ib, sl.init_block_self.?);
 
     return result;
+}
+
+/// Refuse an empty struct literal at a type that is no struct: it has no
+/// field defaults to build from. True when refused.
+pub fn refuseEmptyLiteral(self: *Lowering, ty: TypeId, span: ast.Span) bool {
+    switch (self.module.types.get(ty)) {
+        .@"struct", .@"union", .failable => return false,
+        else => {},
+    }
+    const d = self.diagnostics orelse return true;
+    const shown = self.formatTypeName(ty);
+    const id = d.addFmtId(.err, span, "'.{{ }}' is a struct literal, and '{s}' is not a struct", .{shown});
+    if (self.defaultless(ty)) |none| {
+        d.addHelpFmt(id, span, null, "{s}; the default of '{s}' is 'null'", .{ none.why, self.formatTypeName(self.module.types.optionalOf(none.leaf)) });
+        return true;
+    }
+    const help: []const u8 = if (ty == .string or ty == .string_z)
+        "write '@default' or '\"\"' for an empty string"
+    else switch (self.module.types.get(ty)) {
+        .slice => "write '@default' or '.[]' for an empty slice",
+        .array, .vector => "write '@default' for its default value, or its elements as '.[ … ]'",
+        else => "write '@default' for its default value",
+    };
+    d.addHelp(id, span, help, null);
+    return true;
 }
 
 /// `@default` at the destination's type. A target left `.unresolved` beside
