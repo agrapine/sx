@@ -105,6 +105,8 @@ pub const Node = struct {
         break_expr: void,
         continue_expr: void,
         undef_literal: void,
+        /// `@default` — the default value of the type its destination names.
+        default_value: void,
         inferred_type: void,
         intrinsic_expr: void,
         library_decl: LibraryDecl,

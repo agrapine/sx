@@ -1742,7 +1742,7 @@ fn enterValueConst(self: *Lowering, decl: *const Node) ?*const ast.ConstDecl {
 pub fn registerTypedModuleConst(self: *Lowering, cd: *const ast.ConstDecl) void {
     const ta = cd.type_annotation orelse return;
     switch (cd.value.data) {
-        .int_literal, .float_literal, .bool_literal, .string_literal, .char_literal, .undef_literal, .null_literal, .enum_literal, .binary_op, .unary_op, .struct_literal, .postfix_cast, .identifier, .field_access, .index_expr => {},
+        .int_literal, .float_literal, .bool_literal, .string_literal, .char_literal, .undef_literal, .default_value, .null_literal, .enum_literal, .binary_op, .unary_op, .struct_literal, .postfix_cast, .identifier, .field_access, .index_expr => {},
         .call => if (Lowering.layoutQuery(cd.value) == null) return,
         else => return,
     }
@@ -1804,8 +1804,8 @@ pub fn typedConstInitFits(self: *Lowering, value: *const Node, dst_ty: TypeId) b
         }
     }
     return switch (value.data) {
-        // `---` zero-inits at any type.
-        .undef_literal => true,
+        // `---` zero-inits at any type; `@default` is judged where the constant lowers.
+        .undef_literal, .default_value => true,
         // Integer literal → any integer (incl. custom widths) or float
         // (`WIDTH : f32 : 800`).
         .int_literal => self.isIntEx(dst_ty) or isFloat(dst_ty),
@@ -2043,6 +2043,7 @@ pub fn globalInitValue(self: *Lowering, vd: *const ast.VarDecl, var_ty: TypeId) 
         switch (v.data) {
             .null_literal => return self.nullConstant(var_ty),
             .undef_literal => return .zeroinit,
+            .default_value => return self.constDefault(var_ty, v.span, null),
             else => {},
         }
         const init_ty = self.inferExprType(v);
@@ -2066,7 +2067,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
     // dispatch below, which would otherwise serialize an rvalue initializer
     // field-wise against the handle's layout.
     switch (v.data) {
-        .undef_literal, .null_literal => {},
+        .undef_literal, .null_literal, .default_value => {},
         else => switch (self.protocolGlobalInit(vd, v, var_ty)) {
             .not_applicable => {},
             .folded => |cv| return cv,
@@ -2074,7 +2075,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
         },
     }
     if (var_ty == .any) switch (v.data) {
-        .undef_literal, .null_literal => {},
+        .undef_literal, .null_literal, .default_value => {},
         else => return anyGlobalInit(self, vd, v),
     };
     if (isFloat(var_ty) and self.isAdaptableFloat(v)) return self.constExprValue(v, var_ty);
@@ -2083,6 +2084,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
         return self.constExprValue(v, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before);
     return switch (v.data) {
         .undef_literal => .zeroinit,
+        .default_value => self.constDefault(var_ty, v.span, null),
         .null_literal => .null_val,
         .float_literal => self.constExprValue(v, var_ty),
         .unary_op => blk: {
@@ -2107,7 +2109,10 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
         },
         .bool_literal => |bl| .{ .boolean = bl.value },
         .array_literal => |al| self.constArrayLiteral(al.elements, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
-        .struct_literal => |sl| self.constStructLiteral(&sl, var_ty, vd.type_annotation != null) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
+        .struct_literal => |sl| if (sl.field_inits.len == 0 and var_ty != .unresolved and self.refuseEmptyLiteral(var_ty, v.span))
+            null
+        else
+            self.constStructLiteral(&sl, var_ty, vd.type_annotation != null) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
         .identifier => |id| blk: {
             // A bare identifier at a PROTOCOL-typed global is an
             // identity erasure of the named global — the declared type states

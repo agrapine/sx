@@ -752,6 +752,7 @@ fn walk(b: *Builder, node: *const Node) anyerror!void {
         .break_expr,
         .continue_expr,
         .undef_literal,
+        .default_value,
         .inferred_type,
         .intrinsic_expr,
         => {},

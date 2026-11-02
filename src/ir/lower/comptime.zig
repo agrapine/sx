@@ -107,6 +107,35 @@ pub fn defaultConstant(self: *Lowering, ty: TypeId) ?inst_mod.ConstantValue {
     }
 }
 
+/// The constant `@default` stands for at `ty` — `defaultValue`'s value,
+/// folded. Null once refused at `span`, or when a field default does not fold.
+pub fn constDefault(self: *Lowering, ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
+    if (self.refuseCursorValue(ty, span, "default-initialize")) return null;
+    if (self.refuseDefaultless(ty, span)) return null;
+    return constDefaultOf(self, ty, frame);
+}
+
+fn constDefaultOf(self: *Lowering, ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
+    if (!self.readsAuthoredDefault(ty)) {
+        if (isOptional(self, ty)) return nullConstant(self, ty);
+        return self.defaultConstant(ty) orelse .zeroinit;
+    }
+    switch (self.module.types.get(ty)) {
+        .@"struct" => {
+            const empty = ast.StructLiteral{ .struct_name = null, .field_inits = &.{} };
+            return constStructLiteralInner(self, &empty, ty, frame, null, true);
+        },
+        .array => |a| {
+            const element = constDefaultOf(self, a.element, frame) orelse return null;
+            const vals = self.alloc.alloc(inst_mod.ConstantValue, a.storageLen()) catch return null;
+            @memset(vals[0..a.length], element);
+            if (a.sentinel) |x| vals[a.length] = sentinelConstant(x, a.element);
+            return .{ .aggregate = vals };
+        },
+        else => unreachable,
+    }
+}
+
 pub fn untypedLeaf(self: *Lowering, node: *const Node) ?program_index_mod.Untyped {
     const name = switch (node.data) {
         .identifier => |id| id.name,
@@ -271,6 +300,7 @@ pub fn constStringLiteral(self: *Lowering, lit: ast.StringLiteral, dst: TypeId, 
 fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
     const author = Lowering.AuthorScope.enter(self, expr);
     defer author.leave();
+    if (expr.data == .default_value) return constDefault(self, expected_ty, expr.span, frame);
     // An interface-typed leaf is a STATIC position (§6.6): the one operand that
     // coerces names a module-scope global, because a relocatable symbol is what
     // the image can hold. Serializing anything else here would lay the operand's
@@ -325,7 +355,10 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
             else => null,
         },
         .array_literal => |al| constArrayLiteralInner(self, al.elements, expected_ty, frame),
-        .struct_literal => |sl| constStructLiteralInner(self, &sl, expected_ty, frame, null, true),
+        .struct_literal => |sl| if (sl.field_inits.len == 0 and expected_ty != .unresolved and self.refuseEmptyLiteral(expected_ty, expr.span))
+            null
+        else
+            constStructLiteralInner(self, &sl, expected_ty, frame, null, true),
         // An enum tag as an aggregate leaf (`[2]Color = .[.green, .blue]`, or
         // an enum field inside a global struct) serializes to its tag int
         // against the leaf's declared enum type.

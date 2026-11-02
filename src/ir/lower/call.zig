@@ -650,6 +650,10 @@ fn calleeBeforeArgs(
         },
         .enum_literal => return null,
         else => expr: {
+            // The call's destination is its result's, never the callee's.
+            const saved_target = self.target_type;
+            self.target_type = null;
+            defer self.target_type = saved_target;
             // Unique-typed and nominal storage is written through its address,
             // so an lvalue callee is lowered as a place — ONCE. A `_{ … }` IIFE
             // infers as Closure and lowers as its env, so a Closure / fn-pointer

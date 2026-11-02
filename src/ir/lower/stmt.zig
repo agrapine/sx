@@ -2538,7 +2538,7 @@ fn tryLowerPropertyAssignment(self: *Lowering, asgn: *const ast.Assignment) bool
 fn rhsNeedsTargetType(self: *Lowering, value: *const ast.Node) bool {
     if (program_index_mod.untypedConst(value, self)) |kind| if (kind != .string) return true;
     return switch (value.data) {
-        .enum_literal, .struct_literal, .tuple_literal, .array_literal, .if_expr, .match_expr, .block, .unary_op, .binary_op, .null_literal, .undef_literal => true,
+        .enum_literal, .struct_literal, .tuple_literal, .array_literal, .if_expr, .match_expr, .block, .unary_op, .binary_op, .null_literal, .undef_literal, .default_value => true,
         .call => |vc| vc.callee.data == .enum_literal,
         else => false,
     };

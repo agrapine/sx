@@ -594,6 +594,7 @@ pub fn foldConstInt(node: *const Node, ctx: anytype) IntConstFault!?i128 {
     return switch (node.data) {
         .int_literal => |lit| @as(u64, @bitCast(lit.value)),
         .char_literal => |lit| lit.value,
+        .default_value => 0,
         // An integral float literal (`[4.0]T`) folds to its integer; `4.5` → null.
         .float_literal => |lit| floatToIntExact(lit.value),
         .identifier => |id| ctx.lookupDimName(id.name) orelse qualifiedDottedInt(id.name, ctx),

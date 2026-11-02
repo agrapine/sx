@@ -5030,6 +5030,7 @@ pub const Lowering = struct {
     pub const constantPayload = lower_comptime.constantPayload;
     pub const constArrayLiteral = lower_comptime.constArrayLiteral;
     pub const defaultConstant = lower_comptime.defaultConstant;
+    pub const constDefault = lower_comptime.constDefault;
     pub const constStructLiteral = lower_comptime.constStructLiteral;
     pub const constEnumLiteral = lower_comptime.constEnumLiteral;
     pub const constQualifiedVariant = lower_comptime.constQualifiedVariant;
@@ -5380,6 +5381,10 @@ pub const Lowering = struct {
     pub const buildDefaultValue = lower_coerce.buildDefaultValue;
     pub const optionalOfFlattened = lower_coerce.optionalOfFlattened;
     pub const zeroValue = lower_coerce.zeroValue;
+    pub const defaultValue = lower_coerce.defaultValue;
+    pub const readsAuthoredDefault = lower_coerce.readsAuthoredDefault;
+    pub const refuseDefaultless = lower_coerce.refuseDefaultless;
+    pub const defaultless = lower_coerce.defaultless;
     pub const lowerCoercedDefault = lower_coerce.lowerCoercedDefault;
     pub const lowerDefaultWithBindings = lower_coerce.lowerDefaultWithBindings;
     pub const memberSubstitution = lower_coerce.memberSubstitution;
@@ -5599,6 +5604,7 @@ pub const Lowering = struct {
 
     // --- lower/expr.zig (lower_expr) ---
     pub const lowerStructLiteral = lower_expr.lowerStructLiteral;
+    pub const refuseEmptyLiteral = lower_expr.refuseEmptyLiteral;
     pub const payloadEnumHead = lower_expr.payloadEnumHead;
     pub const StructLiteralIndices = lower_expr.StructLiteralIndices;
     pub const literalSpreadTypes = lower_expr.literalSpreadTypes;
