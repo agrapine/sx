@@ -2553,6 +2553,16 @@ sum :: (a: $T, b: T) -> T {
   is any return binder on an `extern`, which has no body.
 - Each unique set of concrete types produces a **separate specialized function** (monomorphization)
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
+- A type parameter declared as a parameter, `$T: Type`, takes the type argument written at
+  its position. It may carry a default, `$T: Type = D`. A call whose argument at that
+  position is not a type leaves the type argument out: its arguments fill the parameters
+  after it, and `T` binds to `D`, read where the function is declared, unless the arguments
+  bind it.
+  ```sx
+  parse :: ($T: Type = Value, src: string, alloc: Allocator = context.allocator) -> (T, !ParseError) { … }
+  parse(src)            // T = Value
+  parse(Config, src)    // T = Config
+  ```
 
 #### Generic bounds
 

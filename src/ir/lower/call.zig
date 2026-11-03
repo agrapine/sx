@@ -1223,13 +1223,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 // temp and borrows THAT instead of the local. An
                 // unresolvable param slot keeps a null target (the ambient
                 // target must still not leak into the arg).
-                const early_param_types = astCalleeParamTypes(self, fd, c.args);
-                var arg_demands = std.ArrayList(ParamDemand).empty;
-                defer arg_demands.deinit(self.alloc);
-                for (fd.params, 0..) |*p, pi| {
-                    if (!types_explicit and isTypeParamDecl(p, fd.type_params)) continue;
-                    arg_demands.append(self.alloc, if (pi < early_param_types.len) early_param_types[pi] else .none) catch unreachable;
-                }
+                const arg_demands = astCalleeParamTypes(self, fd, c.args);
                 var lowered_args = std.ArrayList(Ref).empty;
                 defer lowered_args.deinit(self.alloc);
                 lowered_args.appendNTimes(self.alloc, Ref.none, c.args.len) catch unreachable;
@@ -1238,7 +1232,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                     const arg = c.args[ai];
                     // Skip type param args only when types are passed explicitly
                     if (types_explicit and ai < fd.params.len and isTypeParamDecl(&fd.params[ai], fd.type_params)) continue;
-                    var dem = self.enterDemand(if (ai < arg_demands.items.len) arg_demands.items[ai] else .none);
+                    var dem = self.enterDemand(if (ai < arg_demands.len) arg_demands[ai] else .none);
                     defer dem.restore();
                     const tgt: ?TypeId = self.target_type;
                     lowered_args.items[ai] = blk: {
@@ -5697,8 +5691,12 @@ fn astCalleeParamTypes(self: *Lowering, fd: *const ast.FnDecl, args: []const *co
         gbindings = self.genericResolver().buildTypeBindings(fd, args);
         binding_scope = generics_mod.installTypeBindings(self, gbindings.?);
     }
+    // A call that infers its type arguments writes none for a type
+    // parameter's declaration, so the demands align to the arguments written.
+    const skips_type_slots = fd.type_params.len > 0 and !self.genericResolver().typesPassedExplicitly(fd, args);
     var demands = std.ArrayList(ParamDemand).empty;
-    for (fd.params, 0..) |_, param_idx| {
+    for (fd.params, 0..) |*p, param_idx| {
+        if (skips_type_slots and isTypeParamDecl(p, fd.type_params)) continue;
         demands.append(self.alloc, lower_bound.paramDemand(self, fd, param_idx)) catch unreachable;
     }
     // `..name: []U` asserts every tail argument is a `U`, so each tail slot
@@ -5707,7 +5705,7 @@ fn astCalleeParamTypes(self: *Lowering, fd: *const ast.FnDecl, args: []const *co
         const declared = self.resolveTypeWithBindings(fd.params[fd.params.len - 1].type_expr);
         if (self.module.types.sliceInfoOf(declared)) |slice| {
             const tail = ParamDemand{ .coerce = slice.element };
-            demands.items[fd.params.len - 1] = tail;
+            demands.items[demands.items.len - 1] = tail;
             while (demands.items.len < args.len) demands.append(self.alloc, tail) catch unreachable;
         }
     }

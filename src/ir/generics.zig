@@ -380,7 +380,13 @@ pub const GenericResolver = struct {
     /// prepend the receiver's node).
     pub fn typesPassedExplicitly(self: GenericResolver, fd: *const ast.FnDecl, args_ast: []const *const Node) bool {
         if (!fd.is_c_variadic) {
-            if (args_ast.len == fd.params.len) return true;
+            if (args_ast.len == fd.params.len) {
+                // A defaulted type slot may be the one the call omits.
+                for (fd.params, 0..) |*param, pi| {
+                    if (param.default_expr != null and self.declaresTypeSlot(fd, param) and !self.argIsType(args_ast[pi])) return false;
+                }
+                return true;
+            }
             if (args_ast.len > fd.params.len) return false;
         }
         for (fd.params, 0..) |*param, pi| {
@@ -519,10 +525,31 @@ pub const GenericResolver = struct {
             // A binder the arguments cannot speak for: a blanket impl's method
             // names the IMPL's binders, which the carrier's instantiation bound.
             if (self.l.impl_binder_seed) |seed| {
-                if (seed.get(tp.name)) |ty| bindings.put(tp.name, ty) catch {};
+                if (seed.get(tp.name)) |ty| {
+                    bindings.put(tp.name, ty) catch {};
+                    continue;
+                }
             }
+            if (self.typeParamDefault(fd, tp.name, &bindings)) |ty| bindings.put(tp.name, ty) catch {};
         };
         return bindings;
+    }
+
+    /// The type a `$T: Type = D` parameter's default `D` names, read where `fd`
+    /// is declared under the binders the call has bound so far.
+    fn typeParamDefault(self: GenericResolver, fd: *const ast.FnDecl, name: []const u8, bound: *const std.StringHashMap(TypeId)) ?TypeId {
+        const default_expr = for (fd.params) |*param| {
+            if (std.mem.eql(u8, param.name, name)) break param.default_expr orelse return null;
+        } else return null;
+        var in_scope = self.formationBindings(fd, bound);
+        defer in_scope.deinit();
+        var scope = installTypeBindings(self.l, in_scope);
+        defer scope.exit();
+        const saved = self.l.lexicalContext();
+        defer self.l.restoreLexicalContext(saved);
+        self.l.setFunctionContext(fd);
+        const ty = self.l.resolveTypeArg(default_expr);
+        return if (ty == .unresolved) null else ty;
     }
 
     /// An argument's type where its parameter is written: a parameter bounded
