@@ -642,6 +642,15 @@ pub const CallResolver = struct {
                 .ambiguous, .not_visible => return .{ .kind = .unresolved, .return_type = .unresolved },
                 .none => null,
             };
+            // A qualified head (`ns.Shape.circle(…)`) names its enum here alone.
+            if (head_ty) |ty| {
+                if (!ty.isBuiltin() and self.l.module.types.get(ty) == .@"enum") return .{
+                    .kind = .enum_construct,
+                    .return_type = ty,
+                    .target = .{ .constructed = ty },
+                    .variant = self.l.resolveVariantIndex(ty, cfa.field),
+                };
+            }
             const type_name = switch (cfa.object.data) {
                 .identifier => |id| id.name,
                 .type_expr => |te| te.name,
