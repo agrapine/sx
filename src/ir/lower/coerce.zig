@@ -1082,32 +1082,46 @@ pub fn widenAnyToF64(self: *Lowering, any_val: Ref, tags: []const u64) Ref {
     return self.builder.emit(.{ .unbox_any = .{ .operand = any_val } }, .f64);
 }
 
-/// Produce a default value for a type, applying struct field defaults.
-/// For structs with defaults (e.g., `b: i32 = 99`), creates a struct_literal with defaults applied.
-/// For other types, returns a zero value.
+/// The default value of `ty`: each struct field takes its declared default or
+/// the default of its type, an array's element default fills every element
+/// before its terminator, and every other type takes its zero value. A type
+/// that has no default value (`defaultless`) reads zeroed: the compiler seeds
+/// a slot through here, and `@default` and a struct literal refuse such a
+/// type before they build its value.
 pub fn buildDefaultValue(self: *Lowering, ty: TypeId) Ref {
-    if (ty.isBuiltin()) return self.zeroValue(ty);
-    const info = self.module.types.get(ty);
-    if (info != .@"struct") return self.zeroValue(ty);
-    const field_defaults = self.struct_defaults_by_tid.get(ty) orelse return self.zeroValue(ty);
-    const fields = info.@"struct".fields;
-    const substitution = memberSubstitution(self, ty);
-    var field_vals = std.ArrayList(Ref).empty;
-    defer field_vals.deinit(self.alloc);
-    for (fields, 0..) |f, i| {
-        if (i < field_defaults.len) {
-            if (field_defaults[i]) |default_expr| {
-                field_vals.append(self.alloc, self.lowerDefaultWithBindings(default_expr, f.ty, substitution)) catch unreachable;
-            } else {
-                field_vals.append(self.alloc, self.zeroValue(f.ty)) catch unreachable;
+    if (!readsAuthoredDefault(self, ty)) return self.zeroValue(ty);
+    switch (self.module.types.get(ty)) {
+        .@"struct" => |st| {
+            const field_defaults = self.struct_defaults_by_tid.get(ty) orelse &.{};
+            const substitution = memberSubstitution(self, ty);
+            const vals = self.alloc.alloc(Ref, st.fields.len) catch unreachable;
+            defer self.alloc.free(vals);
+            for (st.fields, vals, 0..) |f, *val, i| {
+                const declared = if (i < field_defaults.len) field_defaults[i] else null;
+                val.* = if (declared) |expr| self.lowerDefaultWithBindings(expr, f.ty, substitution) else buildDefaultValue(self, f.ty);
             }
-        } else {
-            field_vals.append(self.alloc, self.zeroValue(f.ty)) catch unreachable;
-        }
+            return self.builder.structInit(vals, ty);
+        },
+        .array => |a| {
+            const element = buildDefaultValue(self, a.element);
+            const elems = self.alloc.alloc(Ref, a.storageLen()) catch unreachable;
+            defer self.alloc.free(elems);
+            @memset(elems[0..a.length], element);
+            if (a.sentinel) |x| elems[a.length] = self.sentinelValue(x, a.element);
+            return self.builder.structInit(elems, ty);
+        },
+        else => unreachable,
     }
-    return self.builder.emit(.{
-        .struct_init = .{ .fields = self.alloc.dupe(Ref, field_vals.items) catch unreachable },
-    }, ty);
+}
+
+/// The value a struct literal gives field `index` of `struct_ty` when it
+/// leaves the field out: its `declared` default, or the default of its type,
+/// refused at `span` when that type has none.
+pub fn omittedFieldValue(self: *Lowering, struct_ty: TypeId, index: usize, declared: ?*const Node, substitution: lower.DeclSubstitution, span: ast.Span) Ref {
+    const field_ty = self.module.types.get(struct_ty).@"struct".fields[index].ty;
+    if (declared) |expr| return self.lowerDefaultWithBindings(expr, field_ty, substitution);
+    if (refuseOmittedField(self, struct_ty, index, span)) return self.zeroValue(field_ty);
+    return buildDefaultValue(self, field_ty);
 }
 
 /// Wrap ty in ?ty, but flatten: if ty is already ?U, return ?U (not ??U)
@@ -1147,74 +1161,120 @@ pub fn nullAny(self: *Lowering) Ref {
     return self.builder.boxAnyAt(self.builder.constNull(self.module.types.ptrTo(.void)), .void);
 }
 
-/// The value `@default` stands for at `ty`: a struct's field defaults, an
-/// array's element default in every element plus its terminator, the zero
-/// value of every other type. Null once refused at `span`.
+/// The value `@default` stands for at `ty`. Null once refused at `span`.
 pub fn defaultValue(self: *Lowering, ty: TypeId, span: ast.Span) ?Ref {
     if (self.refuseCursorValue(ty, span, "default-initialize")) return null;
     if (refuseDefaultless(self, ty, span)) return null;
-    return defaultValueOf(self, ty);
-}
-
-fn defaultValueOf(self: *Lowering, ty: TypeId) Ref {
-    if (ty.isBuiltin()) return self.zeroValue(ty);
-    return switch (self.module.types.get(ty)) {
-        .@"struct" => self.buildDefaultValue(ty),
-        .array => |a| {
-            if (!readsAuthoredDefault(self, a.element)) return self.zeroValue(ty);
-            const element = defaultValueOf(self, a.element);
-            const elems = self.alloc.alloc(Ref, a.storageLen()) catch unreachable;
-            defer self.alloc.free(elems);
-            @memset(elems[0..a.length], element);
-            if (a.sentinel) |x| elems[a.length] = self.sentinelValue(x, a.element);
-            return self.builder.structInit(elems, ty);
-        },
-        else => self.zeroValue(ty),
-    };
+    return buildDefaultValue(self, ty);
 }
 
 /// Whether `ty`'s default value holds a struct field default its author
-/// wrote, directly or in an array element. Every other default is the zero
-/// value.
+/// wrote, in a field, a field's field or an array element. Every other
+/// default is the zero value.
 pub fn readsAuthoredDefault(self: *Lowering, ty: TypeId) bool {
     if (ty.isBuiltin()) return false;
     return switch (self.module.types.get(ty)) {
         .array => |a| readsAuthoredDefault(self, a.element),
-        .@"struct" => for (self.struct_defaults_by_tid.get(ty) orelse &.{}) |field_default| {
-            if (field_default != null) break true;
-        } else false,
+        .@"struct" => |st| {
+            const field_defaults = self.struct_defaults_by_tid.get(ty) orelse &.{};
+            for (st.fields, 0..) |f, i| {
+                if (i < field_defaults.len and field_defaults[i] != null) return true;
+                if (readsAuthoredDefault(self, f.ty)) return true;
+            }
+            return false;
+        },
         else => false,
     };
 }
 
-/// A type that has no default value, or an array of one: every value of
-/// `leaf` names what it refers to, as `why` says.
-pub const Defaultless = struct { leaf: TypeId, why: []const u8 };
+/// A type that has no default value: `leaf`, an array of it, or a struct
+/// whose `field` declares no default and reaches it. Every value of `leaf`
+/// names what it refers to, as `why` says.
+pub const Defaultless = struct {
+    leaf: TypeId,
+    why: []const u8,
+    field: ?Field = null,
+
+    /// Field `index` of the struct `owner`.
+    pub const Field = struct { owner: TypeId, index: usize };
+};
 
 pub fn defaultless(self: *Lowering, ty: TypeId) ?Defaultless {
     var leaf = ty;
     while (!leaf.isBuiltin() and self.module.types.get(leaf) == .array) leaf = self.module.types.get(leaf).array.element;
-    const why: []const u8 = if (self.isErasedProtocolType(leaf))
-        "an interface handle always views a value"
-    else if (self.isOpenSet(leaf))
-        "a set value always carries a member"
-    else if (!leaf.isBuiltin() and self.module.types.get(leaf) == .function)
-        "a function value always names a function"
-    else if (!leaf.isBuiltin() and self.module.types.get(leaf) == .closure)
-        "a closure always names a function"
-    else
-        return null;
-    return .{ .leaf = leaf, .why = why };
+    if (defaultlessWhy(self, leaf)) |why| return .{ .leaf = leaf, .why = why };
+    if (leaf.isBuiltin() or self.module.types.get(leaf) != .@"struct") return null;
+    const field_defaults = self.struct_defaults_by_tid.get(leaf) orelse &.{};
+    for (self.module.types.get(leaf).@"struct".fields, 0..) |f, i| {
+        if (i < field_defaults.len and field_defaults[i] != null) continue;
+        const inner = defaultless(self, f.ty) orelse continue;
+        return .{ .leaf = inner.leaf, .why = inner.why, .field = .{ .owner = leaf, .index = i } };
+    }
+    return null;
+}
+
+fn defaultlessWhy(self: *Lowering, ty: TypeId) ?[]const u8 {
+    if (self.isErasedProtocolType(ty)) return "an interface handle always views a value";
+    if (self.isOpenSet(ty)) return "a set value always carries a member";
+    if (ty.isBuiltin()) return null;
+    return switch (self.module.types.get(ty)) {
+        .function => "a function value always names a function",
+        .closure => "a closure always names a function",
+        else => null,
+    };
 }
 
 /// Refuse `@default` at a type that has no default value. True when refused.
 pub fn refuseDefaultless(self: *Lowering, ty: TypeId, span: ast.Span) bool {
     const none = defaultless(self, ty) orelse return false;
+    if (none.field) |field| {
+        reportDefaultlessField(self, field, none, span, false);
+        return true;
+    }
     if (self.diagnostics) |d| {
         const id = d.addFmtId(.err, span, "'{s}' has no default value: {s}", .{ self.formatTypeName(ty), none.why });
         d.addHelpFmt(id, span, null, "the default of '{s}' is 'null'", .{self.formatTypeName(self.module.types.optionalOf(none.leaf))});
     }
     return true;
+}
+
+/// Refuse a struct literal at `span` that leaves out field `index` of
+/// `struct_ty`, which declares no default, when the field's type has no
+/// default value. True when refused.
+pub fn refuseOmittedField(self: *Lowering, struct_ty: TypeId, index: usize, span: ast.Span) bool {
+    const field_ty = self.module.types.get(struct_ty).@"struct".fields[index].ty;
+    const none = defaultless(self, field_ty) orelse return false;
+    reportDefaultlessField(self, .{ .owner = struct_ty, .index = index }, none, span, true);
+    return true;
+}
+
+/// Report the default of `first`'s struct reaching `none.leaf` through the
+/// fields that declare no default, from `first` down to the one whose type
+/// has no default value.
+fn reportDefaultlessField(self: *Lowering, first: Defaultless.Field, none: Defaultless, span: ast.Span, in_literal: bool) void {
+    const d = self.diagnostics orelse return;
+    var path = std.ArrayList(u8).empty;
+    defer path.deinit(self.alloc);
+    var last = first;
+    while (true) {
+        const field = self.module.types.get(last.owner).@"struct".fields[last.index];
+        if (path.items.len > 0) path.append(self.alloc, '.') catch unreachable;
+        path.appendSlice(self.alloc, self.module.types.getString(field.name)) catch unreachable;
+        last = (defaultless(self, field.ty) orelse unreachable).field orelse break;
+    }
+    const declared = self.module.types.get(last.owner).@"struct".fields[last.index];
+    const id = d.addFmtId(.err, span, "field '{s}' of '{s}' is typed '{s}', which has no default value: {s}", .{ path.items, self.formatTypeName(first.owner), self.formatTypeName(declared.ty), none.why });
+    const name = self.module.types.getString(declared.name);
+    const owner = self.formatTypeName(last.owner);
+    const optional = self.formatTypeName(self.module.types.optionalOf(none.leaf));
+    if (!in_literal) {
+        d.addHelpFmt(id, span, null, "give field '{s}' of '{s}' a default or '= ---'; the default of '{s}' is 'null'", .{ name, owner, optional });
+    } else if (std.meta.eql(first, last)) {
+        d.addHelpFmt(id, span, null, "supply '{s}' in the literal, or give it a default or '= ---'; the default of '{s}' is 'null'", .{ name, optional });
+    } else {
+        const supplied = self.module.types.getString(self.module.types.get(first.owner).@"struct".fields[first.index].name);
+        d.addHelpFmt(id, span, null, "supply '{s}' in the literal, or give field '{s}' of '{s}' a default or '= ---'; the default of '{s}' is 'null'", .{ supplied, name, owner, optional });
+    }
 }
 
 fn terminatedArray(self: *Lowering, ty: TypeId, info: types.TypeInfo.ArrayInfo) Ref {

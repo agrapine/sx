@@ -812,10 +812,9 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
     // Get struct field types for coercion and ordering
     const struct_fields = self.getStructFields(ty);
 
-    const field_defaults: []const ?*const Node = self.struct_defaults_by_tid.get(ty) orelse &.{};
-    const default_substitution = self.memberSubstitution(ty);
-
     if (self.module.types.get(ty) == .@"struct") {
+        const field_defaults: []const ?*const Node = self.struct_defaults_by_tid.get(ty) orelse &.{};
+        const default_substitution = self.memberSubstitution(ty);
         const selected = self.alloc.alloc(?Ref, struct_fields.len) catch unreachable;
         defer self.alloc.free(selected);
         @memset(selected, null);
@@ -850,15 +849,9 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
 
         var fields = std.ArrayList(Ref).empty;
         defer fields.deinit(self.alloc);
-        for (struct_fields, selected, 0..) |sf, value, i| {
-            const val = value orelse blk: {
-                if (i < field_defaults.len) {
-                    if (field_defaults[i]) |default_expr| {
-                        break :blk self.lowerDefaultWithBindings(default_expr, sf.ty, default_substitution);
-                    }
-                }
-                break :blk self.zeroValue(sf.ty);
-            };
+        for (selected, 0..) |value, i| {
+            const declared = if (i < field_defaults.len) field_defaults[i] else null;
+            const val = value orelse self.omittedFieldValue(ty, i, declared, default_substitution, span);
             fields.append(self.alloc, val) catch unreachable;
         }
         const result = self.builder.structInit(fields.items, ty);
@@ -935,19 +928,6 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         fields.append(self.alloc, val) catch unreachable;
     }
 
-    // Pad missing fields with defaults or zeroes
-    if (fields.items.len < struct_fields.len) {
-        for (struct_fields[fields.items.len..], fields.items.len..) |sf, fi| {
-            if (fi < field_defaults.len) {
-                if (field_defaults[fi]) |default_expr| {
-                    fields.append(self.alloc, self.lowerDefaultWithBindings(default_expr, sf.ty, default_substitution)) catch unreachable;
-                    continue;
-                }
-            }
-            fields.append(self.alloc, self.zeroValue(sf.ty)) catch unreachable;
-        }
-    }
-
     const result = self.builder.structInit(fields.items, ty);
 
     // The self-trailing block writes into the value just built.
@@ -966,10 +946,10 @@ pub fn refuseEmptyLiteral(self: *Lowering, ty: TypeId, span: ast.Span) bool {
     const d = self.diagnostics orelse return true;
     const shown = self.formatTypeName(ty);
     const id = d.addFmtId(.err, span, "'.{{ }}' is a struct literal, and '{s}' is not a struct", .{shown});
-    if (self.defaultless(ty)) |none| {
+    if (self.defaultless(ty)) |none| if (none.field == null) {
         d.addHelpFmt(id, span, null, "{s}; the default of '{s}' is 'null'", .{ none.why, self.formatTypeName(self.module.types.optionalOf(none.leaf)) });
         return true;
-    }
+    };
     const help: []const u8 = if (ty == .string or ty == .string_z)
         "write '@default' or '\"\"' for an empty string"
     else if (ty == .any)

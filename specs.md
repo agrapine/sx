@@ -738,13 +738,27 @@ Vec4 :: struct {
 Fields are declared as `name1, name2: type` (comma-separated names sharing a type; members are `;`-separated, trailing `;` optional).
 
 #### Field Defaults
-Fields may have default values. Fields without an explicit default have a zero-value default. `---` marks a field as explicitly undefined.
+Fields may have default values. A field without an explicit default takes
+[`@default`](#default) of its type. `---` marks a field as explicitly undefined.
 ```sx
 Foo :: struct {
   a : u32;         // default is 0
   b : u8 = 42;     // default is 42
   c : u8 = ---;    // default is undefined
 }
+Bar :: struct {
+  foo : Foo;       // default is Foo{}: a = 0, b = 42
+}
+```
+
+A field without an explicit default whose type has no default value has no
+default either: a literal that leaves it out, and `@default` of its struct, is
+a compile error; a literal that supplies it, and a field declared `= ---` or
+with a default, is not:
+```sx
+Store :: struct { gpa: Allocator; count: i64; }
+a := Store{ gpa = context.allocator };   // ok
+b := Store{};                            // error: field 'gpa' of 'Store' is typed 'Allocator', which has no default value
 ```
 
 #### Struct Literals
@@ -789,7 +803,7 @@ even if a later initializer overwrites it. Overlap involving a spread is
 last-wins. Two plain names for one field, or a plain name for a field
 initialized by a directly written unnamed value, are errors. Expressions
 and spread operands evaluate once, left to right. Uncovered fields take their
-ordinary default or zero value. A struct containing a private field cannot be
+default. A struct containing a private field cannot be
 spread, including in its declaring file.
 
 ```sx

@@ -117,15 +117,20 @@ pub fn constDefault(self: *Lowering, ty: TypeId, span: ast.Span, frame: ?*const 
     return constDefaultOf(self, ty, frame);
 }
 
+/// `buildDefaultValue`'s constant. Null when a field default does not fold.
 fn constDefaultOf(self: *Lowering, ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
     if (!self.readsAuthoredDefault(ty)) {
         if (isOptional(self, ty)) return nullConstant(self, ty);
         return self.defaultConstant(ty) orelse .zeroinit;
     }
     switch (self.module.types.get(ty)) {
-        .@"struct" => {
-            const empty = ast.StructLiteral{ .struct_name = null, .field_inits = &.{} };
-            return constStructLiteralInner(self, &empty, ty, frame, null, true);
+        .@"struct" => |st| {
+            const field_defaults = self.struct_defaults_by_tid.get(ty) orelse &.{};
+            const vals = self.alloc.alloc(inst_mod.ConstantValue, st.fields.len) catch return null;
+            for (st.fields, vals, 0..) |f, *val, i| {
+                val.* = constFieldDefault(self, ty, f.ty, if (i < field_defaults.len) field_defaults[i] else null, frame) orelse return null;
+            }
+            return .{ .aggregate = vals };
         },
         .array => |a| {
             const element = constDefaultOf(self, a.element, frame) orelse return null;
@@ -136,6 +141,15 @@ fn constDefaultOf(self: *Lowering, ty: TypeId, frame: ?*const ConstFoldFrame) ?i
         },
         else => unreachable,
     }
+}
+
+/// The constant a field of `owner` takes when nothing initializes it: its
+/// `declared` default, or the default of its type.
+fn constFieldDefault(self: *Lowering, owner: TypeId, field_ty: TypeId, declared: ?*const Node, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
+    const expr = declared orelse return constDefaultOf(self, field_ty, frame);
+    const pin = Lowering.SubstitutionPin.enter(self, self.memberSubstitution(owner));
+    defer pin.restore();
+    return constExprValueInner(self, expr, field_ty, frame);
 }
 
 /// `nullAny`'s constant: `{ data = null, typeId = void }`.
@@ -368,7 +382,7 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
         .struct_literal => |sl| if (sl.field_inits.len == 0 and expected_ty != .unresolved and self.refuseEmptyLiteral(expected_ty, expr.span))
             null
         else
-            constStructLiteralInner(self, &sl, expected_ty, frame, null, true),
+            constStructLiteralInner(self, &sl, expected_ty, expr.span, frame, null, true),
         // An enum tag as an aggregate leaf (`[2]Color = .[.green, .blue]`, or
         // an enum field inside a global struct) serializes to its tag int
         // against the leaf's declared enum type.
@@ -556,11 +570,11 @@ fn tagConstant(self: *Lowering, e: types.TypeInfo.EnumInfo, tag: i64) inst_mod.C
 /// Try to convert a struct literal into a compile-time ConstantValue.aggregate of the
 /// struct's fields in declaration order, filling missing fields from the struct's
 /// field defaults. Returns null if any value is not constant-foldable.
-pub fn constStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, contextual: bool) ?inst_mod.ConstantValue {
-    return constStructLiteralInner(self, sl, ty, null, null, contextual);
+pub fn constStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, contextual: bool) ?inst_mod.ConstantValue {
+    return constStructLiteralInner(self, sl, ty, span, null, null, contextual);
 }
 
-fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, frame: ?*const ConstFoldFrame, field_index: ?u32, contextual: bool) ?inst_mod.ConstantValue {
+fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame, field_index: ?u32, contextual: bool) ?inst_mod.ConstantValue {
     if (sl.init_block != null) return null;
     if (!contextual and sl.struct_name == null and sl.type_expr == null) {
         const value = constAnonLiteral(self, sl, frame) orelse return null;
@@ -614,14 +628,9 @@ fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: Ty
             if (i != wanted) continue;
         }
         const resolved = value orelse blk: {
-            if (i < field_defaults.len) {
-                if (field_defaults[i]) |e| {
-                    const pin = Lowering.SubstitutionPin.enter(self, self.memberSubstitution(ty));
-                    defer pin.restore();
-                    break :blk constExprValueInner(self, e, sf.ty, frame) orelse return null;
-                }
-            }
-            break :blk self.defaultConstant(sf.ty) orelse .zeroinit;
+            const declared = if (i < field_defaults.len) field_defaults[i] else null;
+            if (declared == null and self.refuseOmittedField(ty, i, span)) return null;
+            break :blk constFieldDefault(self, ty, sf.ty, declared, frame) orelse return null;
         };
         if (field_index != null) return resolved;
         vals.?[i] = resolved;
@@ -630,7 +639,7 @@ fn constStructLiteralInner(self: *Lowering, sl: *const ast.StructLiteral, ty: Ty
 }
 
 fn constNaturalValue(self: *Lowering, expr: *const Node, ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
-    if (expr.data == .struct_literal) return constStructLiteralInner(self, &expr.data.struct_literal, ty, frame, null, false);
+    if (expr.data == .struct_literal) return constStructLiteralInner(self, &expr.data.struct_literal, ty, expr.span, frame, null, false);
     return constExprValueInner(self, expr, ty, frame);
 }
 
@@ -3407,7 +3416,7 @@ pub fn foldConstStructField(self: *Lowering, name: []const u8, field: []const u8
     const f = ConstFoldFrame{ .name = name, .environment = sel.environment, .parent = frame };
     const restore = self.pinConstValue(sel.info.value, sel.environment);
     defer restore.unpin();
-    const value = constStructLiteralInner(self, sl, sel.info.ty, &f, index, sel.info.declared_type != null) orelse return null;
+    const value = constStructLiteralInner(self, sl, sel.info.ty, sel.info.value.span, &f, index, sel.info.declared_type != null) orelse return null;
     return switch (value) {
         .int => |v| self.intConstantValue(v, field_ty),
         .float => |v| program_index_mod.floatToIntExact(v),
