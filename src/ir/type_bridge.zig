@@ -642,6 +642,9 @@ pub fn buildEnumInfo(ed: *const ast.EnumDecl, table: *TypeTable, inner: anytype)
                                 field_ty = table.internNominal(sinfo, 0);
                                 table.updatePreservingKey(field_ty, sinfo);
                             }
+                            const defaults = alloc.alloc(?*const Node, sd.field_names.len) catch unreachable;
+                            for (defaults, 0..) |*slot, k| slot.* = if (k < sd.field_defaults.len) sd.field_defaults[k] else null;
+                            inner.recordStructDefaults(field_ty, defaults);
                         } else {
                             field_ty = inner.resolveInner(vt);
                         }

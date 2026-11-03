@@ -2797,83 +2797,41 @@ pub fn lowerTaggedEnumLiteral(
         }
     }
 
-    if (payload_ty == .void or sl.field_inits.len == 0) {
-        // No payload or no fields — just tag
-        return self.builder.enumInit(tag, Ref.none, union_ty);
-    }
+    if (payload_ty == .void) return self.builder.enumInit(tag, Ref.none, union_ty);
 
-    // Lower the payload as a struct init of the payload type
-    const saved_tt = self.target_type;
-    self.target_type = payload_ty;
-    const payload_fields = self.getStructFields(payload_ty);
-
-    // Scalar (non-aggregate) payload: `.key{ 42 }` where `key`'s payload is a
-    // plain i64 — the single field_init IS the payload value. There is no
-    // struct to insertvalue into, so wrapping it in a structInit builds an
-    // invalid `insertvalue i64 ...`. Emit the value directly.
-    if (payload_fields.len == 0) {
-        if (sl.field_inits.len > 1) {
-            if (self.diagnostics) |diags| {
-                diags.addFmt(.err, span, "variant '{s}' takes a single {s} payload, but {d} values were given", .{ variant_name, self.formatTypeName(payload_ty), sl.field_inits.len });
-            }
-        }
-        self.target_type = payload_ty;
-        var val = self.lowerExpr(sl.field_inits[0].value);
-        const src_ty = self.builder.getRefType(val);
-        if (refuseVoidElement(self, src_ty, payload_ty, null, 0, sl.field_inits[0].value.span)) {
-            val = self.zeroValue(payload_ty);
-        } else {
-            val = self.coerceToType(val, src_ty, payload_ty);
-        }
-        self.target_type = saved_tt;
-        return self.builder.enumInit(tag, val, union_ty);
-    }
-
-    // Named payload inits (`.key{ a = 1 }`) are a named struct literal of the
-    // payload type: reorder-by-name, defaults, and the visibility mention all
-    // live there. The head must be stripped — `lowerStructLiteral` routes a
-    // literal that still carries its variant spelling back into this function.
-    if (sl.field_inits[0].name != null) {
+    // A struct payload's brace group is a literal of the payload struct. The
+    // head is stripped, since a literal still carrying its variant spelling
+    // routes back into this function.
+    if (!payload_ty.isBuiltin() and self.module.types.get(payload_ty) == .@"struct") {
         var payload_sl = sl.*;
         payload_sl.type_expr = null;
         payload_sl.struct_name = null;
-        const payload_val = self.lowerStructLiteral(&payload_sl, span);
+        const saved_tt = self.target_type;
+        self.target_type = payload_ty;
+        const payload = self.lowerStructLiteral(&payload_sl, span);
         self.target_type = saved_tt;
-        return self.builder.enumInit(tag, payload_val, union_ty);
+        return self.builder.enumInit(tag, payload, union_ty);
     }
 
-    var fields = std.ArrayList(Ref).empty;
-    defer fields.deinit(self.alloc);
+    if (sl.field_inits.len == 0) return self.builder.enumInit(tag, Ref.none, union_ty);
 
-    for (sl.field_inits, 0..) |fi, i| {
-        if (i < payload_fields.len) {
-            const saved_inner = self.target_type;
-            self.target_type = payload_fields[i].ty;
-            var val = self.lowerExpr(fi.value);
-            self.target_type = saved_inner;
-            const src_ty = self.builder.getRefType(val);
-            if (refuseVoidElement(self, src_ty, payload_fields[i].ty, payload_fields[i].name, i, fi.value.span)) {
-                val = self.zeroValue(payload_fields[i].ty);
-            } else {
-                val = self.coerceToType(val, src_ty, payload_fields[i].ty);
-            }
-            fields.append(self.alloc, val) catch unreachable;
-        } else {
-            fields.append(self.alloc, self.lowerExpr(fi.value)) catch unreachable;
+    // Any other payload is the single value in the braces.
+    if (sl.field_inits.len > 1) {
+        if (self.diagnostics) |diags| {
+            diags.addFmt(.err, span, "variant '{s}' takes a single {s} payload, but {d} values were given", .{ variant_name, self.formatTypeName(payload_ty), sl.field_inits.len });
         }
     }
-
-    // Pad missing payload fields with zeroes
-    if (fields.items.len < payload_fields.len) {
-        for (payload_fields[fields.items.len..]) |sf| {
-            fields.append(self.alloc, self.zeroValue(sf.ty)) catch unreachable;
-        }
-    }
-
-    const payload = self.builder.structInit(fields.items, payload_ty);
+    const saved_tt = self.target_type;
+    self.target_type = payload_ty;
+    var val = self.lowerExpr(sl.field_inits[0].value);
     self.target_type = saved_tt;
-
-    return self.builder.enumInit(tag, payload, union_ty);
+    const src_ty = self.builder.getRefType(val);
+    if (refuseVoidElement(self, src_ty, payload_ty, null, 0, sl.field_inits[0].value.span)) {
+        val = self.zeroValue(payload_ty);
+    } else {
+        val = self.coerceToType(val, src_ty, payload_ty);
+    }
+    return self.builder.enumInit(tag, val, union_ty);
 }
 
 pub fn findTaggedVariant(

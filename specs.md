@@ -6742,8 +6742,9 @@ raise .C{};                  // struct payload — each field takes its default
 
 - `.Tag` without braces is illegal when the member carries a payload.
 - `.Tag{}` is illegal when the member is void or its payload is a scalar.
-- `.Tag{}` on a struct payload fills every field from that struct's own defaults
-  (zero, `=`, or `---`), exactly as `T{}` does.
+- A struct payload's brace group is a literal of that struct, so `.Tag{}`
+  fills every field from its default (`=` or `---`, else the default of the
+  field's type), exactly as `T{}` does.
 
 The brace group **juxtaposes** the member (§Trailing Blocks); no glue or
 adjacency rule applies. A payload travels as a by-value copy, and a static string
