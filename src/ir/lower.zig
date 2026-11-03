@@ -2508,7 +2508,7 @@ pub const Lowering = struct {
             .field_access => |f| f,
             else => return null,
         };
-        if (!std.mem.eql(u8, count.field, "len")) return null;
+        if (!std.mem.eql(u8, count.field, "len")) return self.reflectedMemberInt(node);
         const list = type_bridge.typeInfoFields(count.object) orelse return null;
         // A runtime Type arg is no compile-time integer, and `resolveTypeArg`
         // would emit a spurious "unresolved type" from this SPECULATIVE fold.
@@ -2519,6 +2519,30 @@ pub const Lowering = struct {
         const reflected = lower_generic.reflectedFields(&self.module.types, ty) orelse return null;
         if (!std.mem.eql(u8, list.kind, reflected.kind)) return null;
         return n;
+    }
+
+    /// A reflected member record's integer — the `.index` and `.offset` of
+    /// `@typeInfo(T).struct.fields[i]`, the `.value` of
+    /// `@typeInfo(T).enum.fields[i]` — spelled as the projection or through an
+    /// `inline for` cursor over the member list.
+    fn reflectedMemberInt(self: *Lowering, node: *const Node) ?i64 {
+        const p = type_bridge.typeInfoProjection(self.aliasedFieldAccess(node) orelse node) orelse return null;
+        if (!self.isStaticTypeArg(p.type_arg)) return null;
+        const ty = self.resolveTypeArg(p.type_arg);
+        if (ty == .unresolved) return null;
+        const reflected = lower_generic.reflectedFields(&self.module.types, ty) orelse return null;
+        if (!std.mem.eql(u8, p.kind, reflected.kind)) return null;
+        const idx = self.evalComptimeInt(p.index) orelse return null;
+        if (idx < 0 or idx >= (self.module.types.memberCount(ty) orelse 0)) return null;
+        if (std.mem.eql(u8, p.kind, "struct")) {
+            if (std.mem.eql(u8, p.member, "index")) return idx;
+            if (std.mem.eql(u8, p.member, "offset")) return @intCast(self.module.types.memberOffsetBytes(ty, idx) orelse return null);
+            return null;
+        }
+        if (!std.mem.eql(u8, p.member, "value")) return null;
+        const e = self.module.types.get(ty).@"enum";
+        if (e.values) |vals| return vals[@intCast(idx)];
+        return idx;
     }
 
     /// Pack-length leaf for the shared integer-expression evaluator: a pack
