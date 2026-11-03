@@ -124,10 +124,11 @@ pub fn hasPlainStructAuthor(self: *Lowering, ty: TypeId) bool {
 
 fn selectPlainStructMethod(self: *Lowering, ty: TypeId, method: []const u8, include_protocol_defaults: bool) ?PlainStructMethod {
     const owner_ty = plainStructOwnerType(self, ty);
-    const author = self.plain_struct_authors.get(owner_ty) orelse return null;
-    if (Lowering.structMethodFn(author.decl, method)) |fd| {
-        return .{ .fd = fd, .owner_ty = owner_ty, .source = author.source };
-    }
+    if (self.plain_struct_authors.get(owner_ty)) |author| {
+        if (Lowering.structMethodFn(author.decl, method)) |fd| {
+            return .{ .fd = fd, .owner_ty = owner_ty, .source = author.source };
+        }
+    } else if (!implsOnly(self, owner_ty)) return null;
 
     // `impl P for Thing` methods also live in the flat `Thing.method` name
     // map. Select them by concrete TypeId before consulting that lossy map,
@@ -153,6 +154,16 @@ fn selectPlainStructMethod(self: *Lowering, ty: TypeId, method: []const u8, incl
         }
     }
     return selected;
+}
+
+/// An enum or a union declares no methods in its body: its methods are the
+/// ones its `impl` blocks register.
+fn implsOnly(self: *Lowering, ty: TypeId) bool {
+    if (ty.isBuiltin()) return false;
+    return switch (self.module.types.get(ty)) {
+        .@"enum", .@"union" => true,
+        else => false,
+    };
 }
 
 pub fn plainStructMethod(self: *Lowering, ty: TypeId, method: []const u8) ?PlainStructMethod {
@@ -191,16 +202,19 @@ pub fn plainStructAdoptableMethod(self: *Lowering, ty: TypeId, method: []const u
 /// nominal id so independently monomorphized generic methods cannot collide;
 /// this key is compiler-internal and does not alter SX spelling.
 pub fn plainStructMethodName(self: *Lowering, method: PlainStructMethod) []const u8 {
-    const info = self.module.types.get(method.owner_ty);
-    if (info != .@"struct") return method.fd.name;
-    const s = info.@"struct";
-    const name = self.module.types.getString(s.name);
+    const name_id: types.StringId, const nominal_id: u32 = switch (self.module.types.get(method.owner_ty)) {
+        .@"struct" => |s| .{ s.name, s.nominal_id },
+        .@"enum" => |e| .{ e.name, e.nominal_id },
+        .@"union" => |u| .{ u.name, u.nominal_id },
+        else => return method.fd.name,
+    };
+    const name = self.module.types.getString(name_id);
     const eff = self.accessorEffName(method.fd);
-    if (s.nominal_id == 0)
+    if (nominal_id == 0)
         return std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ name, eff }) catch @panic("out of memory");
     // `$` is not legal inside a user identifier, so this internal segment
     // cannot collide with a real source-level struct such as `Thing__n1`.
-    return std.fmt.allocPrint(self.alloc, "{s}$nominal{d}.{s}", .{ name, s.nominal_id, eff }) catch @panic("out of memory");
+    return std.fmt.allocPrint(self.alloc, "{s}$nominal{d}.{s}", .{ name, nominal_id, eff }) catch @panic("out of memory");
 }
 
 /// Author source for signature/body resolution. A selected nominal method with

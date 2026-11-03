@@ -591,8 +591,8 @@ qn  := f64.nan;           // a quiet NaN
 - A float-only accessor on an integer type (`i32.epsilon`, `u8.inf`) is a
   compile error.
 
-A limit folds only when the receiver is a builtin numeric **type** — a name or
-the `@int` constructor. A backtick raw identifier binding a *value* under a
+A limit folds only when the receiver is a builtin numeric **type** — a name,
+the `@int` constructor, or a type parameter bound to one (`T.max` with `T = u16`). A backtick raw identifier binding a *value* under a
 type's spelling is an ordinary value: `` `f64.epsilon `` reads that value's
 `epsilon` field at runtime and never folds to the limit.
 
@@ -2553,6 +2553,18 @@ sum :: (a: $T, b: T) -> T {
   is any return binder on an `extern`, which has no body.
 - Each unique set of concrete types produces a **separate specialized function** (monomorphization)
 - Multiple type parameters are supported: `(a: $T, b: $U) -> T`
+- A type parameter declared as a parameter, `$T: Type`, takes the type argument written at
+  its position. It may carry a default, `$T: Type = D`. A call whose argument at that
+  position is not a type leaves the type argument out: its arguments fill the parameters
+  after it, and `T` binds to `D`, read where the function is declared, unless the arguments
+  bind it.
+  ```sx
+  parse :: ($T: Type = Value, src: string, opt: Options = .{}) -> (T, !ParseError) { … }
+  parse(src)            // T = Value
+  parse(Config, src)    // T = Config
+  ```
+- A binder written under `*` takes a `[*]U` argument as the `*U` it converts to: `p: *$T`
+  given `*xs[i]` binds `T` to the element type.
 
 #### Generic bounds
 
@@ -4885,7 +4897,8 @@ free :: ufcs (a: Allocator, x: $T) {
 }
 ```
 
-Arms select in order (a specific type name may precede its category);
+Arms select in order (a specific type — a name or a composite type expression,
+`case ?i64:` — may precede its category);
 `else:` matches when nothing else does; with no match and no `else:` the
 match lowers to nothing (the runtime form's skip-to-merge, statically). A
 `@error(…)` arm fires only when SELECTED — the un-selected case is
@@ -5786,6 +5799,7 @@ error: 'intern' runs only at compile time — it cannot be called from the
 - `@typeName($T: Type) -> string` — returns the name of type `T` as a string (e.g., `"Point"`)
 - `@typeInfo(T).struct.fields` / `@typeInfo(T).enum.fields` — a type's reflected members. `.struct` lists a struct's, tuple's, or union's fields as the prelude's `FieldInfo` (`.name` — `""` for a positional tuple element —, `.type`, `.offset`, `.index`); `.enum` lists an enum's variants as `VariantInfo` (`.name`, `.payload`, `.value`). The projected variant must be the one `@typeInfo` reflects `T` into. `.len` is the member count, and over a spelled type it is a compile-time integer.
 - `@typeInfo(T).struct.fields[i].type` / `@typeInfo(T).enum.fields[i].payload` — the reflected member's type, itself a type (`@typeInfo(@pointeeType(@typeInfo(T).struct.fields[i].type))`). A tagless variant's payload is `void`.
+- `@typeInfo(T).struct.fields[i].index` / `.offset` and `@typeInfo(T).enum.fields[i].value` — over a spelled type, compile-time integers, read off the projection or an `inline for` cursor over the list: `@field(v, f.index)` is the typed field.
 - `@typeInfo(T).slice.sentinel` / `.array.sentinel` / `.manyPointer.sentinel` — the terminator `X` of `[:X]T`, `[N:X]T` and `[*:X]T` as a `?i64`, null for an unterminated shape; a single pointer's `.pointer.sentinel` is null.
 - `@typeInfo(tp)` accepts a **runtime `Type` value**: it loads the type's constant record from `__sx_type_infos` (one record per type, bytes matching the `TypeInfo` layout), so kind-first dispatch (`match @typeInfo(tp) { case .struct: |si| { … } }`) and every member read answer identically on compile-time and runtime `Type`s.
 - `@anyElement(elem: Type, av: any, idx: i64) -> any` — element view into an array/vector held by `av`: pure stride math, `{elem, @rawAnyData(av) + idx * @sizeOf(elem)}`. `elem` may be a compile-time type (the size folds to a constant) or a runtime `Type` (the size reads the runtime table). Bounds are the caller's responsibility (same OOB rule as the member views); vector lanes are packed, so the same stride walks both arrays and vectors.
@@ -5813,6 +5827,7 @@ An `any` is accepted because it can hold either a value or a `Type`. `@typeName`
 - Conversions are implicit, or they name the type with `expr.(T)`. Dest-inferred `xx expr` is the same classifier for application code; the stdlib never writes `xx`. After the classifier's special arms, a remaining conversion lowers to `@coerce`. Runtime-typed data travels as `any` and comes back through the assertion forms.
 - `@as($T: Type, v: $S) -> T` — the compiler's conversions of `v` to `T`: every arm of the coercion ladder except `Into` and the unchecked unbox. A boxed `v` converts by its runtime type; a pairing with no conversion stops the program naming both types.
 - `@tag(v: $T)` — an enum value's tag: a typed enum's tag in its tag type; a boxed one as an `any` view typed by its tag type.
+- `@variant($E: Type, index: i64, payload: $P) -> E` — the `E` holding the variant `@typeInfo(E).enum.fields[index]` names, built as its construction `.name{payload}` builds it: the tag is the variant's value and `payload` converts to the variant's payload type. `index` is a compile-time integer, and a payload-free variant takes `{}` — so a variant chosen by reflection is built without spelling its name.
 - `variantIndex(av: any) -> ?i64` — the sequential ordinal of a boxed enum value's variant, null when its tag names none.
 - `@convert($T: Type, v: $S/Into(T), alloc: Allocator = context.allocator) -> T` — the `impl Into(T) for S` conversion, funded from `alloc`.
 - `@coerce($T: Type, v: $S) -> T` — the ladder `xx` and `.(T)` enter: `@as`, then `@convert` from the context allocator when the compiler's conversions make no progress.
@@ -6283,7 +6298,7 @@ When compiling from `project/`, both `main.sx` and `modules/math/vector3.sx` can
 ```sx
 // modules/std/json.sx
 json :: scope {
-    parse :: (src: string, alloc: Allocator) -> (Value, !ParseError) { ... }
+    parse :: ($T: Type = Value, src: string, opt: Options = .{}) -> (T, !ParseError) { ... }
 }
 
 // main.sx
@@ -6292,7 +6307,7 @@ std :: @import "modules/std.sx";
 
 main :: () -> i32 {
     std.print("hello there\n");
-    v, e := json.parse("{}", context.allocator);
+    v, e := json.parse("{}");
     0
 }
 ```
@@ -6358,6 +6373,45 @@ context.allocator.free(ys);
 `free` releases one item from `create` or `make` (a pointer), a slice, or a
 closure's environment. `allocStringZ :: (size: i64) -> [:0]u8` takes `size`
 zeroed bytes from `context.allocator`.
+
+`json` reads and writes JSON, either through the `json.Value` tree or
+straight between text and a typed value:
+
+```sx
+json :: scope {
+    UnknownFieldPolicy :: enum { ignore; fail; }
+    Options  :: struct { unknownFields: UnknownFieldPolicy = .ignore; }
+    ToJson   :: constraint { toJson :: (self: *Self, w: *Writer) -> !Error; }
+    FromJson :: constraint { fromJson :: (self: *Self, p: *Parser, opt: Options) -> !ParseError; }
+
+    parse     :: ($T: Type = Value, src: string, opt: Options = .{}) -> (T, !ParseError);
+    stringify :: (v: $T) -> (string, !Error);
+    // Writer.write   :: (self: *Writer, v: $T) -> !Error   — a document, then a flush
+    // Writer.value   :: (self: *Writer, v: $T) -> !Error   — one value
+    // Parser.readInto  :: (self: *Parser, out: *$T, opt: Options = .{}) -> !ParseError
+    // Parser.skipValue :: (self: *Parser) -> !ParseError
+}
+```
+
+A value is written by its type: `bool`; an integer or a float as a number (a
+NaN or an infinity raises `Error.NonFinite`); `string` and `[:0]u8` as a
+string; `?U` as `null` or the `U`; `[N]U`, `[]U` and `List(U)` as an array; a
+struct as an object of its fields in declaration order; a payload-free variant
+as its name, `"none"`, and a variant with a payload as `{"circle": 1.5}`; an
+`any` by the type its tag names; `json.Value` and `json.Object` as the tree. A
+type conforming to `ToJson` writes itself, and a type with no JSON form is a
+compile error at the instantiation. `json.parse(T, src)` reads the same
+mapping back. Its result starts as `@default` (uninitialized when `T` conforms
+to `FromJson`) and each member the document carries is read into its field in
+place, so a member the document leaves out keeps its default at any depth. A
+key no field names is skipped without allocating, or raises `UnknownField`
+under `.{ unknownFields = .fail }`. A well-formed document that does not fit
+`T` raises `TypeMismatch` (a fraction or an exponent read into an integer among
+them), `NumberOutOfRange`, `LengthMismatch` (an array of other than `[N]U`'s
+length) or `UnknownVariant`. Slices, lists and `[:0]u8` strings come from the
+parser's allocator, the `context.allocator` current at the call, as does the
+string `json.stringify` returns; an unescaped `string` is a view into `src`.
+`json.parse(src)` is `json.parse(json.Value, src)`.
 
 `modules/std/http.sx` is a scope facade:
 

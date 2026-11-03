@@ -1803,15 +1803,17 @@ pub fn resolveConcreteTypeName(self: *Lowering, ty: TypeId) ?[]const u8 {
         // *ConcreteType → resolve pointee
         const pointee = info.pointer.pointee;
         if (pointee.isBuiltin()) return self.module.types.typeName(pointee);
-        return nominalConformerName(self, self.module.types.get(pointee));
+        return nominalConformerName(self, pointee);
     }
-    return nominalConformerName(self, info);
+    return nominalConformerName(self, ty);
 }
 
-fn nominalConformerName(self: *Lowering, info: types.TypeInfo) ?[]const u8 {
-    return switch (info) {
+/// An open set's value is one of its members, so the set names no conformer.
+fn nominalConformerName(self: *Lowering, ty: TypeId) ?[]const u8 {
+    return switch (self.module.types.get(ty)) {
         .@"struct" => |s| self.module.types.getString(s.name),
         .@"union" => |u| self.module.types.getString(u.name),
+        .@"enum" => |e| if (self.isOpenSet(ty)) null else self.module.types.getString(e.name),
         else => null,
     };
 }

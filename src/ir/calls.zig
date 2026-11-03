@@ -214,8 +214,8 @@ pub const CallResolver = struct {
             if (std.mem.eql(u8, bare_name, "@inner")) {
                 return refl(bare_name, self.l.module.types.optionalOf(.any));
             }
-            if (std.mem.eql(u8, bare_name, "@unbox")) {
-                const target = if (c.args.len == 2 and self.l.isStaticTypeArg(c.args[0]))
+            if (std.mem.eql(u8, bare_name, "@unbox") or std.mem.eql(u8, bare_name, "@variant")) {
+                const target = if (c.args.len >= 2 and self.l.isStaticTypeArg(c.args[0]))
                     self.l.resolveTypeArg(c.args[0])
                 else
                     TypeId.unresolved;
@@ -487,6 +487,11 @@ pub const CallResolver = struct {
                 }
                 if (!obj_ty.isBuiltin()) {
                     const oi = self.l.module.types.get(obj_ty);
+                    // An enum's or a union's methods are its impls'.
+                    if (oi == .@"enum" or oi == .@"union") {
+                        if (self.l.plainStructMethod(obj_ty, cfa.field)) |method|
+                            return self.plainStructMethodPlan(method, c, true);
+                    }
                     if (oi == .@"struct") {
                         // Generic-struct INSTANCE method: resolve plan-side
                         // through the SAME stamped-author reader the dispatch
@@ -637,6 +642,15 @@ pub const CallResolver = struct {
                 .ambiguous, .not_visible => return .{ .kind = .unresolved, .return_type = .unresolved },
                 .none => null,
             };
+            // A qualified head (`ns.Shape.circle(…)`) names its enum here alone.
+            if (head_ty) |ty| {
+                if (!ty.isBuiltin() and self.l.module.types.get(ty) == .@"enum") return .{
+                    .kind = .enum_construct,
+                    .return_type = ty,
+                    .target = .{ .constructed = ty },
+                    .variant = self.l.resolveVariantIndex(ty, cfa.field),
+                };
+            }
             const type_name = switch (cfa.object.data) {
                 .identifier => |id| id.name,
                 .type_expr => |te| te.name,

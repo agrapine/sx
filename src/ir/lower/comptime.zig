@@ -847,7 +847,13 @@ pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMat
         const pname = switch (pat.data) {
             .identifier => |id| id.name,
             .type_expr => |te| te.name,
-            else => return null, // value patterns — not a type match
+            else => {
+                // A composite type expression (`case ?i64:`, `case [:0]u8:`)
+                // names one type; any other pattern is a value pattern.
+                if (!type_bridge.isTypeShapedAstNode(pat, &self.module.types)) return null;
+                if (self.module.types.sameType(self.resolveTypeArg(pat), subject_tid)) return .{ .body = arm.body };
+                continue;
+            },
         };
         if (self.staticTypeMatchesCategory(subject_tid, pname)) return .{ .body = arm.body };
     }
