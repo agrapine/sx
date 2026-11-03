@@ -1880,9 +1880,9 @@ pub fn identifierBindsValue(self: *Lowering, name: []const u8) bool {
 }
 
 /// The type a numeric-limit receiver denotes: a builtin type spelling (`i64`,
-/// `usize`) or a compiler-formed constructor (`@int(3, .signed)`). Null when
-/// the receiver is not a type spelling. A constructor that does not form a
-/// type is `.unresolved`.
+/// `usize`), a compiler-formed constructor (`@int(3, .signed)`), or a type
+/// parameter bound to a numeric type. Null when the receiver is not a type
+/// spelling. A constructor that does not form a type is `.unresolved`.
 ///
 /// A backtick raw identifier can bind a value whose spelling shadows a builtin
 /// type name (`` `f64 := … ``); field access on that value is an ordinary field
@@ -1898,14 +1898,20 @@ pub fn limitReceiverType(self: *Lowering, receiver: *const Node) ?TypeId {
     switch (receiver.data) {
         .identifier => |id| {
             if (id.is_raw or self.identifierBindsValue(id.name)) return null;
-            return TypeResolver.resolvePrimitive(id.name);
+            return TypeResolver.resolvePrimitive(id.name) orelse boundNumericType(self, id.name);
         },
         .type_expr => |te| {
             if (te.is_raw) return null;
-            return TypeResolver.resolvePrimitive(te.name);
+            return TypeResolver.resolvePrimitive(te.name) orelse boundNumericType(self, te.name);
         },
         else => return self.probeFormedType(receiver),
     }
+}
+
+/// The integer or float type the type parameter `name` is bound to.
+fn boundNumericType(self: *Lowering, name: []const u8) ?TypeId {
+    const bound = (self.type_bindings orelse return null).get(name) orelse return null;
+    return if (self.module.types.isIntegerType(bound) or bound == .f32 or bound == .f64) bound else null;
 }
 
 /// Numeric-limit accessor intercept (`<Type>.min`/`.max`/`.epsilon`/

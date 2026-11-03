@@ -591,8 +591,8 @@ qn  := f64.nan;           // a quiet NaN
 - A float-only accessor on an integer type (`i32.epsilon`, `u8.inf`) is a
   compile error.
 
-A limit folds only when the receiver is a builtin numeric **type** — a name or
-the `@int` constructor. A backtick raw identifier binding a *value* under a
+A limit folds only when the receiver is a builtin numeric **type** — a name,
+the `@int` constructor, or a type parameter bound to one (`T.max` with `T = u16`). A backtick raw identifier binding a *value* under a
 type's spelling is an ordinary value: `` `f64.epsilon `` reads that value's
 `epsilon` field at runtime and never folds to the limit.
 
