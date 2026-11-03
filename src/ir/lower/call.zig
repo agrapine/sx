@@ -2907,6 +2907,7 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
         .@"@typeEq",
         .@"@unbox",
         .@"@tag",
+        .@"@variant",
         .@"@as",
         .@"@convert",
         .@"@coerce",
@@ -3164,6 +3165,7 @@ fn isAtomicIntrinsic(name: []const u8) bool {
         .@"@typeEq",
         .@"@unbox",
         .@"@tag",
+        .@"@variant",
         .@"@as",
         .@"@convert",
         .@"@coerce",
@@ -3416,6 +3418,7 @@ fn isVolatileIntrinsic(name: []const u8) bool {
         .@"@typeEq",
         .@"@unbox",
         .@"@tag",
+        .@"@variant",
         .@"@as",
         .@"@convert",
         .@"@coerce",
@@ -3566,6 +3569,7 @@ fn isReflectionCall(name: []const u8) bool {
         .@"@typeEq",
         .@"@unbox",
         .@"@tag",
+        .@"@variant",
         .@"@as",
         .@"@convert",
         .@"@coerce",
@@ -3794,6 +3798,51 @@ fn lowerUnboxIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
         return Ref.none;
     }
     return self.builder.emit(.{ .unbox_any = .{ .operand = boxedReceiver(self, c.args[1]) } }, target);
+}
+
+/// `@variant(E, index, payload)` — the enum value holding the `index`-th
+/// variant `@typeInfo(E).enum.fields` lists, built as its construction
+/// `.name{payload}` builds it.
+fn lowerVariantIntrinsic(self: *Lowering, c: *const ast.Call) Ref {
+    if (c.args.len != 3) {
+        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "@variant takes 3 arguments, got {d}", .{c.args.len});
+        return Ref.none;
+    }
+    const ty = if (self.isStaticTypeArg(c.args[0])) self.resolveTypeArg(c.args[0]) else TypeId.unresolved;
+    if (ty == .unresolved) {
+        if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "@variant expects an enum type known at compile time", .{});
+        return Ref.none;
+    }
+    if (ty.isBuiltin() or self.module.types.get(ty) != .@"enum") {
+        if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "@variant builds an enum value, and '{s}' is not an enum", .{self.formatTypeName(ty)});
+        return self.builder.constUndef(ty);
+    }
+    const e = self.module.types.get(ty).@"enum";
+    const index = self.comptimeIndexOf(c.args[1]) orelse self.evalComptimeInt(c.args[1]) orelse {
+        if (self.diagnostics) |d| d.addFmt(.err, c.args[1].span, "@variant takes its variant index as a compile-time integer", .{});
+        return self.builder.constUndef(ty);
+    };
+    if (index < 0 or index >= e.variants.len) {
+        if (self.diagnostics) |d| d.addFmt(.err, c.args[1].span, "variant index {d} out of range ('{s}' has {d} variant{s})", .{
+            index, self.formatTypeName(ty), e.variants.len, if (e.variants.len == 1) @as([]const u8, "") else "s",
+        });
+        return self.builder.constUndef(ty);
+    }
+    const variant = e.variants[@intCast(index)];
+    const tag = self.resolveVariantValue(ty, self.module.types.getString(variant.name));
+    const saved_target = self.target_type;
+    self.target_type = if (variant.payload == .void) null else variant.payload;
+    const raw = self.lowerExpr(c.args[2]);
+    self.target_type = saved_target;
+    const src_ty = self.builder.getRefType(raw);
+    if (variant.payload == .void) {
+        if (src_ty != .void) {
+            if (self.diagnostics) |d| d.addFmt(.err, c.args[2].span, "variant '{s}' carries no payload — pass '{{}}', got '{s}'", .{ self.module.types.getString(variant.name), self.formatTypeName(src_ty) });
+        }
+        return self.builder.enumInit(tag, Ref.none, ty);
+    }
+    if (self.refuseVoidElement(src_ty, variant.payload, variant.name, 0, c.args[2].span)) return self.builder.enumInit(tag, self.zeroValue(variant.payload), ty);
+    return self.builder.enumInit(tag, self.coerceToType(raw, src_ty, variant.payload), ty);
 }
 
 /// `@tag(v)` — an enum value's tag. A typed enum yields the tag in its tag
@@ -4537,6 +4586,7 @@ pub fn tryLowerReflectionCall(self: *Lowering, name: []const u8, c: *const ast.C
         .@"@inner" => return lowerInnerIntrinsic(self, c),
         .@"@unbox" => return lowerUnboxIntrinsic(self, c),
         .@"@tag" => return lowerTagIntrinsic(self, c),
+        .@"@variant" => return lowerVariantIntrinsic(self, c),
         .@"@as" => return lowerAsIntrinsic(self, c),
         .@"@convert" => return lowerConvertIntrinsic(self, c),
         .@"@coerce" => return lowerCoerceIntrinsic(self, c),

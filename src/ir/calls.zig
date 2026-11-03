@@ -214,8 +214,8 @@ pub const CallResolver = struct {
             if (std.mem.eql(u8, bare_name, "@inner")) {
                 return refl(bare_name, self.l.module.types.optionalOf(.any));
             }
-            if (std.mem.eql(u8, bare_name, "@unbox")) {
-                const target = if (c.args.len == 2 and self.l.isStaticTypeArg(c.args[0]))
+            if (std.mem.eql(u8, bare_name, "@unbox") or std.mem.eql(u8, bare_name, "@variant")) {
+                const target = if (c.args.len >= 2 and self.l.isStaticTypeArg(c.args[0]))
                     self.l.resolveTypeArg(c.args[0])
                 else
                     TypeId.unresolved;

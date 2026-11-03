@@ -171,6 +171,7 @@ pub const entries = [_]Contract{
     .{ .name = "@typeEq", .module = "modules/std/core.sx" },
     .{ .name = "@unbox", .module = "modules/std/core.sx" },
     .{ .name = "@tag", .module = "modules/std/core.sx" },
+    .{ .name = "@variant", .module = "modules/std/core.sx" },
     .{ .name = "@as", .module = "modules/std/core.sx" },
     .{ .name = "@convert", .module = "modules/std/core.sx" },
     .{ .name = "@coerce", .module = "modules/std/core.sx" },
