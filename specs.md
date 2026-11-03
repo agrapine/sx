@@ -4895,7 +4895,8 @@ free :: ufcs (a: Allocator, x: $T) {
 }
 ```
 
-Arms select in order (a specific type name may precede its category);
+Arms select in order (a specific type — a name or a composite type expression,
+`case ?i64:` — may precede its category);
 `else:` matches when nothing else does; with no match and no `else:` the
 match lowers to nothing (the runtime form's skip-to-merge, statically). A
 `@error(…)` arm fires only when SELECTED — the un-selected case is
