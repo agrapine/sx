@@ -1305,7 +1305,9 @@ pub fn fixupMethodReceiver(self: *Lowering, method_args: *std.ArrayList(Ref), fu
     }
 }
 
-/// Get the name of a struct type (dereferencing pointers). Returns null for non-struct types.
+/// The name a type's methods are qualified under (dereferencing pointers): a
+/// builtin's, a struct's, or an enum's or a union's, whose methods are those
+/// its `impl` blocks register. Null for every other type.
 pub fn getStructTypeName(self: *Lowering, ty: TypeId) ?[]const u8 {
     if (ty.isBuiltin()) {
         // Map builtin types to their names for method resolution (e.g., i64.eq)
@@ -1320,6 +1322,8 @@ pub fn getStructTypeName(self: *Lowering, ty: TypeId) ?[]const u8 {
     const ri = self.module.types.get(resolved);
     return switch (ri) {
         .@"struct" => |s| self.module.types.getString(s.name),
+        .@"enum" => |e| self.module.types.getString(e.name),
+        .@"union" => |u| self.module.types.getString(u.name),
         else => null,
     };
 }

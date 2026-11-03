@@ -487,6 +487,11 @@ pub const CallResolver = struct {
                 }
                 if (!obj_ty.isBuiltin()) {
                     const oi = self.l.module.types.get(obj_ty);
+                    // An enum's or a union's methods are its impls'.
+                    if (oi == .@"enum" or oi == .@"union") {
+                        if (self.l.plainStructMethod(obj_ty, cfa.field)) |method|
+                            return self.plainStructMethodPlan(method, c, true);
+                    }
                     if (oi == .@"struct") {
                         // Generic-struct INSTANCE method: resolve plan-side
                         // through the SAME stamped-author reader the dispatch
