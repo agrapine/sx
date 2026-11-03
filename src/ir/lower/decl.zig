@@ -1814,8 +1814,8 @@ pub fn typedConstInitFits(self: *Lowering, value: *const Node, dst_ty: TypeId) b
         // Float literal → a float type only (the float arm emits `constFloat`).
         .float_literal => isFloat(dst_ty),
         .bool_literal => dst_ty == .bool,
-        // `null` → a pointer or optional.
-        .null_literal => !dst_ty.isBuiltin() and switch (self.module.types.get(dst_ty)) {
+        // `null` → a pointer, an optional or an `any`.
+        .null_literal => dst_ty == .any or !dst_ty.isBuiltin() and switch (self.module.types.get(dst_ty)) {
             .pointer, .many_pointer, .optional => true,
             else => false,
         },
@@ -2085,7 +2085,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
     return switch (v.data) {
         .undef_literal => .zeroinit,
         .default_value => self.constDefault(var_ty, v.span, null),
-        .null_literal => .null_val,
+        .null_literal => if (var_ty == .any) self.nullAnyConstant() else .null_val,
         .float_literal => self.constExprValue(v, var_ty),
         .unary_op => blk: {
             const u = v.data.unary_op;
@@ -4540,7 +4540,7 @@ pub fn emitModuleConst(self: *Lowering, name: []const u8, ci: ModuleConstInfo, e
         .undef_literal => return self.builder.constUndef(ci.ty),
         .null_literal => {
             if (self.refuseNullAtNonOptional(ci.ty, ci.value.span)) return self.builder.constUndef(ci.ty);
-            return self.builder.constNull(ci.ty);
+            return self.nullOf(ci.ty);
         },
         else => {
             // An untyped value takes the use's destination.

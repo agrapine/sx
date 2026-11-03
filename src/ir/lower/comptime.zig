@@ -85,11 +85,13 @@ fn sentinelConstant(sentinel: i64, elem_ty: TypeId) inst_mod.ConstantValue {
     return .{ .int = sentinel };
 }
 
-/// The constant a value left to its default carries: zeroed storage, plus the
-/// terminator of every `[N:X]T` and the null of every high-bit optional it
-/// holds. Null when zeroed storage already IS that value.
+/// `zeroValue`'s constant: zeroed storage, plus the `void` of every `any` and
+/// `Type`, the terminator of every `[N:X]T` and the null of every high-bit
+/// optional it holds. Null when zeroed storage already IS that value.
 pub fn defaultConstant(self: *Lowering, ty: TypeId) ?inst_mod.ConstantValue {
     if (!self.module.types.defaultIsNonZero(ty)) return null;
+    if (ty == .any) return nullAnyConstant(self);
+    if (ty == .type_value) return .{ .int = TypeId.void.index() };
     switch (self.module.types.get(ty)) {
         .array => |a| {
             const vals = self.alloc.alloc(inst_mod.ConstantValue, a.storageLen()) catch return null;
@@ -134,6 +136,14 @@ fn constDefaultOf(self: *Lowering, ty: TypeId, frame: ?*const ConstFoldFrame) ?i
         },
         else => unreachable,
     }
+}
+
+/// `nullAny`'s constant: `{ data = null, typeId = void }`.
+pub fn nullAnyConstant(self: *Lowering) inst_mod.ConstantValue {
+    const words = self.alloc.alloc(inst_mod.ConstantValue, 2) catch @panic("out of memory");
+    words[0] = .null_val;
+    words[1] = .{ .int = TypeId.void.index() };
+    return .{ .aggregate = words };
 }
 
 pub fn untypedLeaf(self: *Lowering, node: *const Node) ?program_index_mod.Untyped {
@@ -346,7 +356,7 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
         // A `null` in a pointer (or optional-pointer) field is a
         // compile-time constant: the zero pointer. Without this arm the
         // aggregate is wrongly rejected as non-constant.
-        .null_literal => .null_val,
+        .null_literal => if (expected_ty == .any) nullAnyConstant(self) else .null_val,
         .unary_op => |uo| switch (uo.op) {
             .negate => switch (uo.operand.data) {
                 .float_literal => |fl| constFloatLeaf(self, -fl.value, expected_ty, expr.span),

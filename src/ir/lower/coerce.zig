@@ -634,10 +634,7 @@ pub fn boxAnyOf(self: *Lowering, val: Ref, src_ty: TypeId, node: ?*const Node) R
     // Protocol and open-set views retain the concrete referent identity (§7.3).
     if (self.getProtocolInfo(src_ty) != null) return protocolToAnyView(self, val);
     if (self.isOpenSet(src_ty)) return self.openSetAnyView(src_ty, val, node);
-    if (src_ty == .void) {
-        // A void has no storage; the view is `{void, null}`.
-        return self.builder.boxAnyAt(self.builder.constNull(self.module.types.ptrTo(.void)), .void);
-    }
+    if (src_ty == .void) return nullAny(self);
     if (node) |n| {
         if (self.isLvalueExpr(n) and !self.isByValueBindingIdent(n)) {
             if (self.refStorageAddress(val)) |addr| {
@@ -950,11 +947,12 @@ pub fn refuseRvalueInterfaceErasure(self: *Lowering, proto_ty: TypeId, span: ast
     }
 }
 
-/// `null` is the absence of `?T` and the null pointer. It does not type at a
-/// non-optional value slot. Pointer-shaped slots (`*T`, `[*]T`, a function
-/// type) take `null` as the null address.
+/// `null` is the absence of `?T`, the null pointer and the `any` that views
+/// no value. It does not type at another non-optional value slot.
+/// Pointer-shaped slots (`*T`, `[*]T`, a function type) take `null` as the
+/// null address.
 pub fn refuseNullAtNonOptional(self: *Lowering, dst_ty: TypeId, span: ast.Span) bool {
-    if (dst_ty == .void or dst_ty == .unresolved) return false;
+    if (dst_ty == .void or dst_ty == .unresolved or dst_ty == .any) return false;
     if (!dst_ty.isBuiltin()) {
         switch (self.module.types.get(dst_ty)) {
             .optional, .pointer, .many_pointer, .function => return false,
@@ -1121,16 +1119,32 @@ pub fn optionalOfFlattened(self: *Lowering, ty: TypeId) TypeId {
     return self.module.types.optionalOf(ty);
 }
 
-/// A type's default value: zeroed storage, plus the terminator of every
-/// `[N:X]T` and the null of every high-bit optional it holds.
+/// A type's default value with no struct field default applied: zeroed
+/// storage, plus the `void` of every `any` and `Type`, the terminator of
+/// every `[N:X]T` and the null of every high-bit optional it holds.
 pub fn zeroValue(self: *Lowering, ty: TypeId) Ref {
     if (!self.module.types.defaultIsNonZero(ty)) return self.builder.constNull(ty);
+    if (ty == .any) return nullAny(self);
+    if (ty == .type_value) return self.builder.constType(.void);
     return switch (self.module.types.get(ty)) {
         .array => |a| terminatedArray(self, ty, a),
         .@"struct" => |st| terminatedStruct(self, ty, st),
         .optional => self.builder.constNull(ty),
         else => unreachable,
     };
+}
+
+/// The `null` at `ty`: the absence of `?T`, the null address, or the `any`
+/// that views no value.
+pub fn nullOf(self: *Lowering, ty: TypeId) Ref {
+    if (ty == .any) return nullAny(self);
+    return self.builder.constNull(ty);
+}
+
+/// The `any` that views no value, `{ data = null, typeId = void }`: `null`,
+/// `@default` and a boxed `void` alike.
+pub fn nullAny(self: *Lowering) Ref {
+    return self.builder.boxAnyAt(self.builder.constNull(self.module.types.ptrTo(.void)), .void);
 }
 
 /// The value `@default` stands for at `ty`: a struct's field defaults, an
@@ -1180,11 +1194,7 @@ pub const Defaultless = struct { leaf: TypeId, why: []const u8 };
 pub fn defaultless(self: *Lowering, ty: TypeId) ?Defaultless {
     var leaf = ty;
     while (!leaf.isBuiltin() and self.module.types.get(leaf) == .array) leaf = self.module.types.get(leaf).array.element;
-    const why: []const u8 = if (leaf == .any)
-        "an 'any' always views a value"
-    else if (leaf == .type_value)
-        "a type value always names a type"
-    else if (self.isErasedProtocolType(leaf))
+    const why: []const u8 = if (self.isErasedProtocolType(leaf))
         "an interface handle always views a value"
     else if (self.isOpenSet(leaf))
         "a set value always carries a member"

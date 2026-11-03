@@ -972,6 +972,8 @@ pub fn refuseEmptyLiteral(self: *Lowering, ty: TypeId, span: ast.Span) bool {
     }
     const help: []const u8 = if (ty == .string or ty == .string_z)
         "write '@default' or '\"\"' for an empty string"
+    else if (ty == .any)
+        "write '@default' or 'null' for the 'any' that views no value"
     else switch (self.module.types.get(ty)) {
         .slice => "write '@default' or '.[]' for an empty slice",
         .array, .vector => "write '@default' for its default value, or its elements as '.[ … ]'",
@@ -4158,7 +4160,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
         .null_literal => blk: {
             const t = self.target_type orelse .void;
             if (self.refuseNullAtNonOptional(t, node.span)) break :blk self.builder.constUndef(t);
-            break :blk self.builder.constNull(t);
+            break :blk self.nullOf(t);
         },
         .undef_literal => self.builder.constUndef(self.target_type orelse .void),
         .default_value => lowerDefaultMarker(self, node.span),
@@ -5723,7 +5725,8 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
     // `{tag, data-pointer}` — the only comparable words are the view
     // address (accidental pointer identity) — so there is no meaningful
     // language-level equality. Unbox to a typed value first, or compare
-    // `@typeOf(av)` for tag questions.
+    // `@typeOf(av)` for tag questions. `null`, typed `void`, is the one
+    // operand an `any` compares with, below.
     if (bop.op == .eq or bop.op == .neq) {
         const lhs_ty = self.inferExprType(bop.lhs);
         const rhs_ty = self.inferExprType(bop.rhs);
@@ -5745,6 +5748,13 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         if (lhs_is_null or rhs_is_null) {
             const opt_node = if (rhs_is_null) bop.lhs else bop.rhs;
             const opt_ty = self.inferExprType(opt_node);
+            // An `any` is null when it views no value: its type is `void`.
+            if (opt_ty == .any) {
+                const tag = self.builder.structGet(self.lowerExpr(opt_node), 1, .i64);
+                const void_tag = self.builder.constInt(TypeId.void.index(), .i64);
+                const cmp_op: inst_mod.Op = if (bop.op == .eq) .{ .cmp_eq = .{ .lhs = tag, .rhs = void_tag } } else .{ .cmp_ne = .{ .lhs = tag, .rhs = void_tag } };
+                return self.builder.emit(cmp_op, .bool);
+            }
             if (!opt_ty.isBuiltin()) {
                 const info = self.module.types.get(opt_ty);
                 if (info == .optional) {
