@@ -6298,7 +6298,7 @@ When compiling from `project/`, both `main.sx` and `modules/math/vector3.sx` can
 ```sx
 // modules/std/json.sx
 json :: scope {
-    parse :: (src: string, alloc: Allocator) -> (Value, !ParseError) { ... }
+    parse :: ($T: Type = Value, src: string, alloc: Allocator = context.allocator, opt: Options = .{}) -> (T, !ParseError) { ... }
 }
 
 // main.sx
@@ -6373,6 +6373,44 @@ context.allocator.free(ys);
 `free` releases one item from `create` or `make` (a pointer), a slice, or a
 closure's environment. `allocStringZ :: (size: i64) -> [:0]u8` takes `size`
 zeroed bytes from `context.allocator`.
+
+`json` reads and writes JSON, either through the `json.Value` tree or
+straight between text and a typed value:
+
+```sx
+json :: scope {
+    UnknownFieldPolicy :: enum { ignore; fail; }
+    Options  :: struct { unknownFields: UnknownFieldPolicy = .ignore; }
+    ToJson   :: constraint { toJson :: (self: *Self, w: *Writer) -> !Error; }
+    FromJson :: constraint { fromJson :: (self: *Self, p: *Parser, opt: Options) -> !ParseError; }
+
+    parse     :: ($T: Type = Value, src: string, alloc: Allocator = context.allocator, opt: Options = .{}) -> (T, !ParseError);
+    stringify :: (v: $T, alloc: Allocator = context.allocator) -> (string, !Error);
+    // Writer.write   :: (self: *Writer, v: $T) -> !Error   — a document, then a flush
+    // Writer.value   :: (self: *Writer, v: $T) -> !Error   — one value
+    // Parser.readInto  :: (self: *Parser, out: *$T, opt: Options = .{}) -> !ParseError
+    // Parser.skipValue :: (self: *Parser) -> !ParseError
+}
+```
+
+A value is written by its type: `bool`; an integer or a float as a number (a
+NaN or an infinity raises `Error.NonFinite`); `string` and `[:0]u8` as a
+string; `?U` as `null` or the `U`; `[N]U`, `[]U` and `List(U)` as an array; a
+struct as an object of its fields in declaration order; a payload-free variant
+as its name, `"none"`, and a variant with a payload as `{"circle": 1.5}`; an
+`any` by the type its tag names; `json.Value` and `json.Object` as the tree. A
+type conforming to `ToJson` writes itself, and a type with no JSON form is a
+compile error at the instantiation. `json.parse(T, src)` reads the same
+mapping back. Its result starts as `@default` (uninitialized when `T` conforms
+to `FromJson`) and each member the document carries is read into its field in
+place, so a member the document leaves out keeps its default at any depth. A
+key no field names is skipped without allocating, or raises `UnknownField`
+under `.{ unknownFields = .fail }`. A well-formed document that does not fit
+`T` raises `TypeMismatch` (a fraction or an exponent read into an integer among
+them), `NumberOutOfRange`, `LengthMismatch` (an array of other than `[N]U`'s
+length) or `UnknownVariant`. Slices, lists and `[:0]u8` strings are funded
+by `alloc`; an unescaped `string` is a view into `src`. `json.parse(src)` is
+`json.parse(json.Value, src)`.
 
 `modules/std/http.sx` is a scope facade:
 

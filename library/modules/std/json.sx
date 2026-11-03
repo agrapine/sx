@@ -1,8 +1,13 @@
 // =====================================================================
 // json.sx — JSON value model + writer + reader (stable key order), pure sx.
 //
-// This module delivers the JSON VALUE MODEL, the WRITER, and the READER
-// (parser). The model is built once and shared by both directions.
+// Two ways in and out of a document:
+//
+//   * The VALUE MODEL, `json.Value`: a tree built once and shared by both
+//     directions — `json.parse(src)` builds one, `Writer.write(v)` emits one.
+//   * TYPED: `Writer.write(v)` / `json.stringify(v)` stream any sx value
+//     straight to text, and `json.parse(T, src)` streams text straight into
+//     a `T`. Neither builds a `Value` on the way.
 //
 // A JSON value is one of: null, bool, integer, float, string, array,
 // object. NUMBERS SPLIT BY SYNTAX: a bare integer is an `int` (i64,
@@ -49,20 +54,78 @@
 //     jw := json.Writer.init(sb);
 //     try jw.write(root);
 //     if !writeFile("db.json", sb.finish()) { … }
+//
+// TYPED VALUES. `Writer.write(v)` and `Writer.value(v)` take a value of any
+// type and write it by its type:
+//
+//     bool                      true / false
+//     integers, floats          numbers (a NaN or an infinity raises NonFinite)
+//     string, [:0]u8            strings
+//     ?U                        null, or the U
+//     [N]U, []U, List(U)        arrays
+//     struct                    an object of its fields, in declaration order
+//     enum                      a payload-free variant as its name, "circle";
+//                               one with a payload as {"circle": payload}
+//     any                       by the type its tag names
+//     json.Value, json.Object   the tree
+//
+// A type that conforms to `json.ToJson` writes itself instead.
+//
+//     Config :: struct { name: string = "app"; port: u16 = 8080; tags: []string; }
+//     text := try json.stringify(cfg);   // {"name":"app","port":8080,"tags":[]}
+//     cfg2 := try json.parse(Config, text);
+//
+// `json.parse(T, src)` reads the same mapping back into a `T` that starts as
+// `@default` (an uninitialized `T` when `T` conforms to `json.FromJson`) and
+// is filled in place: a struct member updates its field, so a member the
+// document leaves out keeps its default, nested structs included. A key no
+// field names is skipped, or raises `UnknownField` under
+// `.{ unknownFields = .fail }`. A document whose shape is not `T`'s raises
+// `TypeMismatch`; a number outside `T`'s range `NumberOutOfRange`; an array
+// whose length is not `[N]U`'s `LengthMismatch`; an enum name no variant
+// carries `UnknownVariant`. A slice, a `List` or a `[:0]u8` is built
+// through the parser's allocator, under the same ownership as the value
+// model's composites. `json.parse(src)` is `json.parse(json.Value, src)`.
 // =====================================================================
 
 json :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/list.sx";
+    @import "modules/std/writer.sx";
     @import "modules/std/c.sx";
     @import "modules/std/mem.sx";
     @import "modules/std/internal/decimal.sx";
     @import "modules/std/encoding.sx";
     private core :: @import "modules/std/core.sx";
 
-    // The writer's only failure of its own making: a `float` that JSON cannot
-    // spell — a NaN or an infinity.
-    Error :: error { NonFinite }
+    // The writer's failures of its own making: a `float` that JSON cannot
+    // spell — a NaN or an infinity — and a value JSON has no form for — an
+    // enum tag no variant names, or an `any` holding a pointer, a function,
+    // a closure, a type or an error.
+    Error :: error { NonFinite; Unrepresentable }
+
+    // What the reader does with an object key no struct field names.
+    UnknownFieldPolicy :: enum { ignore; fail; }
+
+    // How a typed read treats the document.
+    Options :: struct {
+        unknownFields: UnknownFieldPolicy = .ignore;
+    }
+
+    // A type that writes its own JSON: `Writer.value` hands it the writer in
+    // place of walking its shape.
+    ToJson :: constraint {
+        toJson :: (self: *Self, w: *Writer) -> !Error;
+    }
+
+    // A type that reads its own JSON: `Parser.readInto` hands it the cursor,
+    // at the value, in place of walking its shape. `self` holds what its
+    // destination held, and is uninitialized where the parser makes the value
+    // — `json.parse`, an array element, an optional's or a variant's payload —
+    // so a type with a field that has no default can conform.
+    FromJson :: constraint {
+        fromJson :: (self: *Self, p: *Parser, opt: Options) -> !ParseError;
+    }
 
     // ── Value model ──────────────────────────────────────────────────────
     //
@@ -216,31 +279,152 @@ json :: scope {
         init :: (out: core.Writer) -> Writer => .{ out = out };
 
         // Serialize `v` as a complete document, then flush the sink.
-        write :: (self: *Writer, v: Value) -> !Error {
+        write :: (self: *Writer, v: $T) -> !Error {
             try self.value(v);
             self.out.flush();
             return;
         }
 
-        value :: (self: *Writer, v: Value) -> !Error {
-            match v {
-                case .null:   self.out.write("null");
-                case .bool:   self.out.write(if v.bool then "true" else "false");
-                case .int:    self.out.writeInt(v.int);
-                case .float:  try self.float(v.float);
-                case .str:    self.str(v.str);
-                case .array:  try self.array(v.array);
-                case .object: try self.object(v.object);
+        // Serialize `v` by its type, as the module header maps it: a `ToJson`
+        // conformer — `Value`, `Object` and `List(U)` among them — through its
+        // `toJson`, any other type by its shape.
+        value :: (self: *Writer, v: $T) -> !Error {
+            inline if T is ToJson {
+                conformer := v;
+                try conformer.toJson(self);
+            } else {
+                inline match T {
+                    case bool:     self.out.write(if v then "true" else "false");
+                    case signed:   self.out.writeInt(v.(i64));
+                    case unsigned: self.out.writeUint(v.(u64));
+                    case float:    try self.float(v.(f64));
+                    case string:   self.str(v);
+                    case [:0]u8:   self.str(v);
+                    case any:      try self.boxed(v);
+                    case optional: {
+                        if present := v { try self.value(present); } else { self.out.write("null"); }
+                    }
+                    case array:    try self.elements(v[..]);
+                    case slice:    try self.elements(v);
+                    case struct:   try self.fields(v);
+                    case enum:     try self.variant(v);
+                    else:          @error("json: this type has no JSON form; implement json.ToJson for it");
+                }
             }
             return;
         }
 
-        array :: (self: *Writer, arr: List(Value)) -> !Error {
+        // `[a,b,…]`.
+        elements :: (self: *Writer, items: []$U) -> !Error {
             self.out.write("[");
-            i := 0;
-            while i < arr.len {
+            for item, i in items, 0.. {
                 if i > 0 { self.out.write(","); }
-                try self.value(arr.items[i]);
+                try self.value(item);
+            }
+            self.out.write("]");
+            return;
+        }
+
+        // `{"field":value,…}`, in declaration order.
+        fields :: (self: *Writer, v: $T) -> !Error {
+            self.out.write("{");
+            inline for f in @typeInfo(T).struct.fields {
+                if f.index > 0 { self.out.write(","); }
+                self.str(f.name);
+                self.out.write(":");
+                try self.value(@field(v, f.index));
+            }
+            self.out.write("}");
+            return;
+        }
+
+        // A payload-free variant as its name, `"none"`; one with a payload as
+        // a single-member object, `{"circle":1.5}`.
+        variant :: (self: *Writer, v: $T) -> !Error {
+            inline if @isFlags(T) { @error("json: a flags enum has no JSON form; implement json.ToJson for it"); }
+            inline for i in 0..@typeInfo(T).enum.fields.len {
+                if @as(i64, @tag(v)) == @typeInfo(T).enum.fields[i].value {
+                    inline if @typeEq(@typeInfo(T).enum.fields[i].payload, void) {
+                        self.str(@typeInfo(T).enum.fields[i].name);
+                    } else {
+                        self.out.write("{");
+                        self.str(@typeInfo(T).enum.fields[i].name);
+                        self.out.write(":");
+                        try self.value(@unbox(@typeInfo(T).enum.fields[i].payload, @field(v, i)));
+                        self.out.write("}");
+                    }
+                    return;
+                }
+            }
+            raise .Unrepresentable;
+        }
+
+        // An `any` by the type its tag names, with the mapping `value` applies
+        // to that type statically. A `ToJson` conformer behind an `any` is
+        // written by its shape: a constraint has no runtime dispatch.
+        boxed :: (self: *Writer, av: any) -> !Error {
+            if av == null {
+                self.out.write("null");
+                return;
+            }
+            t := @typeOf(av);
+            match av {
+                case Value:    |jv| { try self.value(jv); }
+                case Object:   |o| { try self.object(o); }
+                case bool:     |b| { self.out.write(if b then "true" else "false"); }
+                case string:   |s| { self.str(s); }
+                case [:0]u8:   |s| { self.str(s); }
+                case unsigned: |n| { self.out.writeUint(n); }
+                case signed:   |n| { self.out.writeInt(n); }
+                case float:    |f| { try self.float(f); }
+                case optional: {
+                    if present := @inner(av) { try self.boxed(present); } else { self.out.write("null"); }
+                }
+                case array: { try self.boxedElements(av); }
+                case slice: { try self.boxedElements(av); }
+                case struct: {
+                    fs := @typeInfo(t).struct.fields;
+                    self.out.write("{");
+                    i := 0;
+                    while i < fs.len {
+                        if i > 0 { self.out.write(","); }
+                        self.str(fs[i].name);
+                        self.out.write(":");
+                        try self.boxed(@field(av, i));
+                        i += 1;
+                    }
+                    self.out.write("}");
+                }
+                case enum: {
+                    if @isFlags(t) { raise .Unrepresentable; }
+                    if idx := variantIndex(av) {
+                        live := @typeInfo(t).enum.fields[idx];
+                        if @typeEq(live.payload, void) {
+                            self.str(live.name);
+                        } else {
+                            self.out.write("{");
+                            self.str(live.name);
+                            self.out.write(":");
+                            try self.boxed(@field(av, idx));
+                            self.out.write("}");
+                        }
+                    } else {
+                        raise .Unrepresentable;
+                    }
+                }
+                else: { raise .Unrepresentable; }
+            }
+            return;
+        }
+
+        // The array or slice an `any` holds, element by element.
+        boxedElements :: (self: *Writer, av: any) -> !Error {
+            self.out.write("[");
+            n := @len(av);
+            i := 0;
+            while i < n {
+                if i > 0 { self.out.write(","); }
+                try self.boxed(@field(av, i));
                 i += 1;
             }
             self.out.write("]");
@@ -308,12 +492,24 @@ json :: scope {
         }
     }
 
+    // `v` as a JSON document, in a string `alloc` funds.
+    stringify :: (v: $T, alloc: Allocator = context.allocator) -> (string, !Error) {
+        sb := StringBuilder.init(alloc);
+        w := Writer.init(sb);
+        w.write(v) catch |e| {
+            if sb.cap > 0 { alloc.deallocBytes(sb.bytes.ptr); }
+            raise e;
+        };
+        return sb.finish();
+    }
+
     // ── Reader (parser) ───────────────────────────────────────────────────
     //
     // `parse(src, alloc)` turns a JSON document in `src` into the value model
     // above. It is the inverse of the writer: objects (in INSERTION ORDER),
     // arrays, strings (with full unescaping incl. \uXXXX and surrogate
-    // pairs), i64 integers, f64 floats, bool, null.
+    // pairs), i64 integers, f64 floats, bool, null. `parse(T, src, alloc)`
+    // reads the document into a `T` instead (see the module header).
     //
     // FAILURE SURFACING (hard contract): every malformed input raises on the
     // error channel (`!ParseError`) — never a bogus or default value.
@@ -348,8 +544,56 @@ json :: scope {
     //     root  := try json.parse(src, arena);   // composites + decoded strings in arena
 
     // The reader's failure contract. Meaningful variants so a caller can tell
-    // a truncated document from a bad escape from trailing junk.
-    ParseError :: error { UnexpectedToken; UnexpectedEnd; BadEscape; BadNumber; TrailingGarbage; BadControlChar }
+    // a truncated document from a bad escape from trailing junk, and a
+    // well-formed document that does not fit the typed target from either.
+    ParseError :: error {
+        UnexpectedToken;
+        UnexpectedEnd;
+        BadEscape;
+        BadNumber;
+        TrailingGarbage;
+        BadControlChar;
+        UnknownField;
+        TypeMismatch;
+        NumberOutOfRange;
+        LengthMismatch;
+        UnknownVariant;
+    }
+
+    // u64.max / 10, the magnitude past which one more digit leaves u64.
+    private U64_DIV10 : u64 : 1844674407370955161;
+
+    // What a number token spells: its sign, and the magnitude of its integer
+    // digits, `wide` when that magnitude passes u64. `float` is the nearest
+    // double, read for a token with a fraction or an exponent (`isFloat`) and
+    // for a wide one.
+    Number :: struct {
+        neg: bool = false;
+        mag: u64 = 0;
+        wide: bool = false;
+        isFloat: bool = false;
+        float: f64 = 0.0;
+
+        // The integer the token spells, as a `T`; null when it lies outside
+        // `T`. Read only off a token without a fraction or an exponent.
+        integer :: (self: Number, $T: Type) -> ?T {
+            if self.wide { return null; }
+            inline if T is unsigned {
+                if self.neg and self.mag != 0 { return null; }
+                if self.mag > T.max.(u64) { return null; }
+                return self.mag.(T);
+            } else {
+                limit := T.max.(u64);
+                if !self.neg {
+                    if self.mag > limit { return null; }
+                    return self.mag.(T);
+                }
+                if self.mag > limit + 1 { return null; }
+                if self.mag == limit + 1 { return T.min; }
+                return (0 - self.mag.(i64)).(T);
+            }
+        }
+    }
 
     // The cursor over the input. `src` is borrowed (never written); `pos` is
     // the running offset and doubles as the failure position; `alloc` funds
@@ -368,6 +612,13 @@ json :: scope {
             }
         }
 
+        // The byte that starts the next value, past whitespace.
+        peek :: (self: *Parser) -> (u8, !ParseError) {
+            self.skipWs();
+            if self.pos >= self.src.len { raise .UnexpectedEnd; }
+            return self.src[self.pos];
+        }
+
         // Consume an exact literal (`true` / `false` / `null`) or fail.
         expectLit :: (self: *Parser, lit: string) -> !ParseError {
             if self.pos + lit.len > self.src.len { raise .UnexpectedEnd; }
@@ -377,6 +628,42 @@ json :: scope {
                 i += 1;
             }
             self.pos += lit.len;
+            return;
+        }
+
+        // Past the `[` or `{` at `pos`: true, with the `close` consumed, when
+        // the container is empty.
+        opens :: (self: *Parser, close: u8) -> bool {
+            self.pos += 1;
+            self.skipWs();
+            if self.pos < self.src.len and self.src[self.pos] == close {
+                self.pos += 1;
+                return true;
+            }
+            false
+        }
+
+        // After a member or an element: true past a `,`, false past `close`.
+        more :: (self: *Parser, close: u8) -> (bool, !ParseError) {
+            c := try self.peek();
+            if c == ',' { self.pos += 1; return true; }
+            if c == close { self.pos += 1; return false; }
+            raise .UnexpectedToken;
+        }
+
+        // An object member's key, then its `:`, leaving `pos` at the value.
+        key :: (self: *Parser) -> (string, !ParseError) {
+            c := try self.peek();
+            if c != '"' { raise .UnexpectedToken; }   // key must be a string
+            k := try self.parseString();
+            try self.colon();
+            return k;
+        }
+
+        colon :: (self: *Parser) -> !ParseError {
+            c := try self.peek();
+            if c != ':' { raise .UnexpectedToken; }
+            self.pos += 1;
             return;
         }
 
@@ -393,44 +680,44 @@ json :: scope {
             return v;
         }
 
+        // The escape whose backslash sits just before `i`: the code point it
+        // spells and the offset past it. A `\u` high surrogate takes the `\u`
+        // low surrogate after it; the code point may still name no scalar (a
+        // lone low surrogate), which its encoding refuses.
+        escapeAt :: (self: *Parser, i: i64, end: i64) -> (cp: i64, next: i64, !ParseError) {
+            e := self.src[i];
+            if e == '"'  { return '"', i + 1; }
+            if e == '\\' { return '\\', i + 1; }
+            if e == '/'  { return '/', i + 1; }
+            if e == 'b'  { return 0x08, i + 1; }
+            if e == 'f'  { return 0x0C, i + 1; }
+            if e == 'n'  { return '\n', i + 1; }
+            if e == 'r'  { return '\r', i + 1; }
+            if e == 't'  { return '\t', i + 1; }
+            if e != 'u' { raise .BadEscape; }
+            hpos := i + 1;
+            u := try self.readHex4(hpos, end);
+            if u < 0xD800 or u > 0xDBFF { return u, hpos + 4; }
+            lpos := hpos + 4;
+            if lpos + 2 > end { raise .BadEscape; }
+            if self.src[lpos] != '\\' or self.src[lpos + 1] != 'u' { raise .BadEscape; }
+            lo := try self.readHex4(lpos + 2, end);
+            if lo < 0xDC00 or lo > 0xDFFF { raise .BadEscape; }
+            return 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00), lpos + 6;
+        }
+
         // Decode the escaped string body in [start, end) into `out`, returning
-        // the decoded byte length. Pass 1 (in parseString) guarantees there is
-        // no dangling backslash, so the byte after every `\` is in range.
+        // the decoded byte length. `stringSpan` guarantees there is no
+        // dangling backslash, so the byte after every `\` is in range.
         decodeInto :: (self: *Parser, start: i64, end: i64, out: []u8) -> (i64, !ParseError) {
             di := 0;
             i := start;
             while i < end {
                 c := self.src[i];
-                if c == '\\' {                       // backslash
-                    i += 1;
-                    e := self.src[i];
-                    if      e == '"'  { out[di] = '"'; di += 1; i += 1; }   // \"
-                    else if e == '\\' { out[di] = '\\'; di += 1; i += 1; }   // \\
-                    else if e == '/'  { out[di] = '/'; di += 1; i += 1; }   // \/
-                    else if e == 'b'  { out[di] = '\x08';  di += 1; i += 1; }   // \b
-                    else if e == 'f'  { out[di] = '\x0c'; di += 1; i += 1; }   // \f
-                    else if e == 'n'  { out[di] = '\n'; di += 1; i += 1; }   // \n
-                    else if e == 'r'  { out[di] = '\r'; di += 1; i += 1; }   // \r
-                    else if e == 't'  { out[di] = '\t';  di += 1; i += 1; }   // \t
-                    else if e == 'u' {                                    // \uXXXX
-                        hpos := i + 1;
-                        u := try self.readHex4(hpos, end);
-                        if u >= 0xD800 and u <= 0xDBFF {
-                            // high surrogate: require a following \uYYYY low surrogate
-                            lpos := hpos + 4;
-                            if lpos + 2 > end { raise .BadEscape; }
-                            if self.src[lpos] != '\\' or self.src[lpos + 1] != 'u' { raise .BadEscape; }
-                            lo := try self.readHex4(lpos + 2, end);
-                            if lo < 0xDC00 or lo > 0xDFFF { raise .BadEscape; }
-                            cp := 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
-                            if seq := encoding.encodeUtf8(cp, out[di..]) { di += seq.len; } else { raise .BadEscape; }
-                            i = lpos + 6;
-                        } else {
-                            if seq := encoding.encodeUtf8(u, out[di..]) { di += seq.len; } else { raise .BadEscape; }
-                            i = hpos + 4;
-                        }
-                    }
-                    else { raise .BadEscape; }
+                if c == '\\' {
+                    cp, next := try self.escapeAt(i + 1, end);
+                    if seq := encoding.encodeUtf8(cp, out[di..]) { di += seq.len; } else { raise .BadEscape; }
+                    i = next;
                 } else {
                     out[di] = c; di += 1; i += 1;
                 }
@@ -438,11 +725,10 @@ json :: scope {
             return di;
         }
 
-        // Parse a string starting at the opening quote (current `pos`). Returns
-        // a zero-copy VIEW into `src` when the body has no escapes; otherwise
-        // decodes into an `alloc`-ed buffer (bounded by the raw span). `pos`
-        // ends just past the closing quote.
-        parseString :: (self: *Parser) -> (string, !ParseError) {
+        // The body of the string whose opening quote is at `pos`, as the
+        // offsets [start, end) and whether it holds an escape. `pos` ends just
+        // past the closing quote.
+        stringSpan :: (self: *Parser) -> (start: i64, end: i64, escaped: bool, !ParseError) {
             self.pos += 1;                 // consume opening quote
             start := self.pos;
             hasEscape := false;
@@ -463,55 +749,67 @@ json :: scope {
                 i += 1;
             }
             if i >= self.src.len { raise .UnexpectedEnd; }   // unterminated
-            end := i;
-            if !hasEscape {
-                self.pos = end + 1;
-                return self.src[start..end];
-            }
-            rawLen := end - start;        // decoded length <= rawLen (escapes shrink)
-            out := mem.alloc(self.alloc, u8, rawLen);
+            self.pos = i + 1;
+            return start, i, hasEscape;
+        }
+
+        // Parse a string starting at the opening quote (current `pos`). Returns
+        // a zero-copy VIEW into `src` when the body has no escapes; otherwise
+        // decodes into an `alloc`-ed buffer (bounded by the raw span). `pos`
+        // ends just past the closing quote.
+        parseString :: (self: *Parser) -> (string, !ParseError) {
+            start, end, escaped := try self.stringSpan();
+            if !escaped { return self.src[start..end]; }
+            out := mem.alloc(self.alloc, u8, end - start);   // decoded length <= raw length
             dlen := try self.decodeInto(start, end, out);
-            self.pos = end + 1;
             return out[..dlen];
         }
 
-        // Parse an RFC 8259 number: `-`? int frac? exp?. A bare integer is an
-        // `int`; a fraction or an exponent makes it a `float`. The integer
-        // digits feed BOTH accumulators — which one survives is settled by
-        // the tail — so the token is read in a single pass.
-        parseNumber :: (self: *Parser) -> (Value, !ParseError) {
-            // i64 bounds, built positionally because |MIN| is not a
-            // representable positive i64 literal. `minDiv10` is `MIN / 10`
-            // truncated toward zero (remainder -8) — the int accumulator's
-            // overflow threshold, which runs in NEGATIVE space so MIN is
-            // exact.
-            i64Min := 0 - 9223372036854775807 - 1;
-            minDiv10 := 0 - 922337203685477580;
-            neg := false;
-            if self.src[self.pos] == '-' { neg = true; self.pos += 1; }
+        // Advance past the string at `pos`, its escapes checked as
+        // `parseString` checks them and nothing decoded.
+        skipString :: (self: *Parser) -> !ParseError {
+            start, end, escaped := try self.stringSpan();
+            if !escaped { return; }
+            i := start;
+            while i < end {
+                if self.src[i] == '\\' {
+                    cp, next := try self.escapeAt(i + 1, end);
+                    if encoding.utf8Len(cp) == null { raise .BadEscape; }
+                    i = next;
+                } else {
+                    i += 1;
+                }
+            }
+            return;
+        }
+
+        // Read an RFC 8259 number: `-`? int frac? exp?. The integer digits
+        // feed BOTH readings — the magnitude and the float significand — and
+        // the tail settles which one the token is, so it is read in a single
+        // pass.
+        scanNumber :: (self: *Parser) -> (Number, !ParseError) {
+            n : Number = .{};
+            if self.src[self.pos] == '-' { n.neg = true; self.pos += 1; }
             if self.pos >= self.src.len { raise .BadNumber; }       // '-' with no digit
             dstart := self.pos;
             c0 := self.src[self.pos];
             if c0 < '0' or c0 > '9' { raise .BadNumber; }
-            val : i64 = 0;            // the int form, in negative space
-            overflowed := false;      // fatal for the int form, irrelevant to the float form
             sig : Significand = .{};  // the float form's significand
             exp10 : i64 = 0;          // ... scaled by this power of ten
             digits := 0;
             while self.pos < self.src.len {
                 c := self.src[self.pos];
                 if c < '0' or c > '9' { break; }
-                d := (c.(i64)) - '0';
-                if overflowed or val < minDiv10 or (val == minDiv10 and d > 8) { overflowed = true; }
-                else { val = val * 10 - d; }
-                if !sig.push(d) { exp10 += 1; }   // past the cap: the digit only weighs the scale
+                d := (c - '0').(u64);
+                if n.wide or n.mag > U64_DIV10 or (n.mag == U64_DIV10 and d > 5) { n.wide = true; }
+                else { n.mag = n.mag * 10 + d; }
+                if !sig.push(d.(i64)) { exp10 += 1; }   // past the cap: the digit only weighs the scale
                 digits += 1;
                 self.pos += 1;
             }
             if self.src[dstart] == '0' and digits > 1 { raise .BadNumber; }   // no leading zeros
-            isFloat := false;
             if self.pos < self.src.len and self.src[self.pos] == '.' {
-                isFloat = true;
+                n.isFloat = true;
                 self.pos += 1;
                 fdigits := 0;
                 while self.pos < self.src.len {
@@ -524,7 +822,7 @@ json :: scope {
                 if fdigits == 0 { raise .BadNumber; }   // '.' with no digit after it
             }
             if self.pos < self.src.len and (self.src[self.pos] == 'e' or self.src[self.pos] == 'E') {
-                isFloat = true;
+                n.isFloat = true;
                 self.pos += 1;
                 eneg := false;
                 if self.pos < self.src.len {
@@ -545,39 +843,34 @@ json :: scope {
                 if eneg { ev = 0 - ev; }
                 exp10 += ev;
             }
-            if isFloat {
-                fv := toF64(*sig, exp10);
-                if isNonFinite(floatBits(fv)) { raise .BadNumber; }
-                if neg { fv = fv * (0.0 - 1.0); }   // scaled, not subtracted, so -0.0 keeps its sign
-                return Value.float(fv);
+            if n.isFloat or n.wide {
+                n.float = toF64(*sig, exp10);
+                if n.neg { n.float = n.float * (0.0 - 1.0); }   // scaled, not subtracted, so -0.0 keeps its sign
             }
-            if overflowed { raise .BadNumber; }
-            if !neg {
-                if val == i64Min { raise .BadNumber; }   // |MIN| not representable as +i64
-                val = 0 - val;
+            return n;
+        }
+
+        // A number as the value model reads it: an `int` for a bare integer
+        // within i64, a `float` for a finite fraction or exponent.
+        parseNumber :: (self: *Parser) -> (Value, !ParseError) {
+            n := try self.scanNumber();
+            if n.isFloat {
+                if isNonFinite(floatBits(n.float)) { raise .BadNumber; }
+                return Value.float(n.float);
             }
-            return Value.int(val);
+            if v := n.integer(i64) { return Value.int(v); }
+            raise .BadNumber;
         }
 
         // Parse an array starting at '['. Builds a `List(Value)` through `alloc`.
         parseArray :: (self: *Parser) -> (Value, !ParseError) {
-            self.pos += 1;                 // consume '['
             arr : List(Value) = .{};
-            self.skipWs();
-            if self.pos < self.src.len and self.src[self.pos] == ']' {   // empty ']'
-                self.pos += 1;
-                return Value.array(arr);
-            }
+            if self.opens(']') { return Value.array(arr); }
             loop := true;
             while loop {
                 v := try self.parseValue();
                 arr.append(v, self.alloc);
-                self.skipWs();
-                if self.pos >= self.src.len { raise .UnexpectedEnd; }
-                c := self.src[self.pos];
-                if c == ',' { self.pos += 1; }                          // more
-                else if c == ']' { self.pos += 1; loop = false; }       // done
-                else { raise .UnexpectedToken; }
+                loop = try self.more(']');
             }
             return Value.array(arr);
         }
@@ -585,40 +878,21 @@ json :: scope {
         // Parse an object starting at '{'. Keys must be strings; insertion
         // order is preserved (duplicate keys are kept, never merged).
         parseObject :: (self: *Parser) -> (Value, !ParseError) {
-            self.pos += 1;                 // consume '{'
             obj : Object = .{};
-            self.skipWs();
-            if self.pos < self.src.len and self.src[self.pos] == '}' {  // empty '}'
-                self.pos += 1;
-                return Value.object(obj);
-            }
+            if self.opens('}') { return Value.object(obj); }
             loop := true;
             while loop {
-                self.skipWs();
-                if self.pos >= self.src.len { raise .UnexpectedEnd; }
-                if self.src[self.pos] != '"' { raise .UnexpectedToken; }   // key must be a string
-                key := try self.parseString();
-                self.skipWs();
-                if self.pos >= self.src.len { raise .UnexpectedEnd; }
-                if self.src[self.pos] != ':' { raise .UnexpectedToken; }
-                self.pos += 1;
+                k := try self.key();
                 v := try self.parseValue();
-                obj.put(key, v, self.alloc);
-                self.skipWs();
-                if self.pos >= self.src.len { raise .UnexpectedEnd; }
-                c := self.src[self.pos];
-                if c == ',' { self.pos += 1; }                          // more
-                else if c == '}' { self.pos += 1; loop = false; }      // done
-                else { raise .UnexpectedToken; }
+                obj.put(k, v, self.alloc);
+                loop = try self.more('}');
             }
             return Value.object(obj);
         }
 
         // Parse any single value (after skipping leading whitespace).
         parseValue :: (self: *Parser) -> (Value, !ParseError) {
-            self.skipWs();
-            if self.pos >= self.src.len { raise .UnexpectedEnd; }
-            c := self.src[self.pos];
+            c := try self.peek();
             if c == '{' { return try self.parseObject(); }
             if c == '['  { return try self.parseArray(); }
             if c == '"'  { s := try self.parseString(); return Value.str(s); }
@@ -628,17 +902,275 @@ json :: scope {
             if c == '-' or (c >= '0' and c <= '9') { return try self.parseNumber(); }   // '-' / digit
             raise .UnexpectedToken;
         }
+
+        // Advance past one value without building it: strings are checked,
+        // not decoded, and nothing is allocated.
+        skipValue :: (self: *Parser) -> !ParseError {
+            c := try self.peek();
+            if c == '{' {
+                if self.opens('}') { return; }
+                loop := true;
+                while loop {
+                    k := try self.peek();
+                    if k != '"' { raise .UnexpectedToken; }   // key must be a string
+                    try self.skipString();
+                    try self.colon();
+                    try self.skipValue();
+                    loop = try self.more('}');
+                }
+                return;
+            }
+            if c == '[' {
+                if self.opens(']') { return; }
+                loop := true;
+                while loop {
+                    try self.skipValue();
+                    loop = try self.more(']');
+                }
+                return;
+            }
+            if c == '"' { try self.skipString(); return; }
+            if c == 't' { try self.expectLit("true"); return; }
+            if c == 'f' { try self.expectLit("false"); return; }
+            if c == 'n' { try self.expectLit("null"); return; }
+            if c == '-' or (c >= '0' and c <= '9') { _ = try self.scanNumber(); return; }
+            raise .UnexpectedToken;
+        }
+
+        // A `U` read off the cursor, made as `parse` makes its result:
+        // `@default`, or uninitialized for a `FromJson` conformer.
+        readNew :: (self: *Parser, $U: Type, opt: Options) -> (U, !ParseError) {
+            inline if U is FromJson {
+                made : U = ---;
+                try self.readInto(*made, opt);
+                return made;
+            } else {
+                made : U = @default;
+                try self.readInto(*made, opt);
+                return made;
+            }
+        }
+
+        // Read the next value into `out`, by `T` as the module header maps
+        // it: a `FromJson` conformer — `Value`, `Object` and `List(U)` among
+        // them — through its `fromJson`, any other type by its shape. Nothing
+        // is built on the way but what `T` holds.
+        readInto :: (self: *Parser, out: *$T, opt: Options = .{}) -> !ParseError {
+            inline if T is FromJson {
+                try out.fromJson(self, opt);
+            } else {
+                c := try self.peek();
+                inline match T {
+                    case bool: {
+                        if c == 't' { try self.expectLit("true"); out.* = true; }
+                        else if c == 'f' { try self.expectLit("false"); out.* = false; }
+                        else { raise .TypeMismatch; }
+                    }
+                    case int: {
+                        if c != '-' and (c < '0' or c > '9') { raise .TypeMismatch; }
+                        n := try self.scanNumber();
+                        if n.isFloat { raise .TypeMismatch; }
+                        if v := n.integer(T) { out.* = v; } else { raise .NumberOutOfRange; }
+                    }
+                    case float: {
+                        if c != '-' and (c < '0' or c > '9') { raise .TypeMismatch; }
+                        n := try self.scanNumber();
+                        f := n.float;
+                        if !n.isFloat and !n.wide {
+                            f = n.mag.(f64);
+                            if n.neg { f = f * (0.0 - 1.0); }
+                        }
+                        if isNonFinite(floatBits(f)) or isNonFinite(floatBits(f.(T).(f64))) { raise .NumberOutOfRange; }
+                        out.* = f.(T);
+                    }
+                    case string: {
+                        if c != '"' { raise .TypeMismatch; }
+                        out.* = try self.parseString();
+                    }
+                    case [:0]u8: {
+                        if c != '"' { raise .TypeMismatch; }
+                        out.* = mem.cloneZ(self.alloc, try self.parseString());
+                    }
+                    case optional: try self.readOptional(out, opt);
+                    case array: {
+                        if c != '[' { raise .TypeMismatch; }
+                        n := 0;
+                        if !self.opens(']') {
+                            loop := true;
+                            while loop {
+                                if n == out.len { raise .LengthMismatch; }
+                                try self.readInto(*out.*[n], opt);
+                                n += 1;
+                                loop = try self.more(']');
+                            }
+                        }
+                        if n != out.len { raise .LengthMismatch; }
+                    }
+                    case slice: try self.readSlice(out, opt);
+                    case struct: {
+                        if c != '{' { raise .TypeMismatch; }
+                        if self.opens('}') { return; }
+                        loop := true;
+                        while loop {
+                            k := try self.key();
+                            known := false;
+                            inline for f in @typeInfo(T).struct.fields {
+                                if !known and k == f.name {
+                                    known = true;
+                                    try self.readInto(*@field(out.*, f.index), opt);
+                                }
+                            }
+                            if !known {
+                                if opt.unknownFields == .fail { raise .UnknownField; }
+                                try self.skipValue();
+                            }
+                            loop = try self.more('}');
+                        }
+                    }
+                    case enum: try self.readVariant(out, c, opt);
+                    else: @error("json: this type has no JSON reading; implement json.FromJson for it");
+                }
+            }
+            return;
+        }
+
+        // `null`, or the `U` an optional holds, read into a fresh `U`.
+        readOptional :: (self: *Parser, out: *?$U, opt: Options) -> !ParseError {
+            c := try self.peek();
+            if c == 'n' {
+                try self.expectLit("null");
+                out.* = null;
+            } else {
+                out.* = try self.readNew(U, opt);
+            }
+            return;
+        }
+
+        // An array, element by element, into a slice the parser's allocator
+        // funds.
+        readSlice :: (self: *Parser, out: *[]$U, opt: Options) -> !ParseError {
+            list : List(U) = .{};
+            try list.fromJson(self, opt);
+            out.* = list.items;
+            return;
+        }
+
+        // A variant: a payload-free one as its name, `"none"` (or as
+        // `{"none":null}`), one with a payload as `{"circle":payload}`.
+        readVariant :: (self: *Parser, out: *$T, c: u8, opt: Options) -> !ParseError {
+            inline if @isFlags(T) { @error("json: a flags enum has no JSON reading; implement json.FromJson for it"); }
+            if c == '"' {
+                name := try self.parseString();
+                inline for i in 0..@typeInfo(T).enum.fields.len {
+                    if name == @typeInfo(T).enum.fields[i].name {
+                        inline if @typeEq(@typeInfo(T).enum.fields[i].payload, void) {
+                            out.* = @variant(T, i, {});
+                            return;
+                        } else {
+                            raise .TypeMismatch;
+                        }
+                    }
+                }
+                raise .UnknownVariant;
+            }
+            if c != '{' { raise .TypeMismatch; }
+            if self.opens('}') { raise .TypeMismatch; }
+            name := try self.key();
+            known := false;
+            inline for i in 0..@typeInfo(T).enum.fields.len {
+                if !known and name == @typeInfo(T).enum.fields[i].name {
+                    known = true;
+                    inline if @typeEq(@typeInfo(T).enum.fields[i].payload, void) {
+                        v := try self.peek();
+                        if v != 'n' { raise .TypeMismatch; }
+                        try self.expectLit("null");
+                        out.* = @variant(T, i, {});
+                    } else {
+                        out.* = @variant(T, i, try self.readNew(@typeInfo(T).enum.fields[i].payload, opt));
+                    }
+                }
+            }
+            if !known { raise .UnknownVariant; }
+            e := try self.peek();
+            if e != '}' { raise .TypeMismatch; }   // one member names one variant
+            self.pos += 1;
+            return;
+        }
     }
 
-    // Parse a complete JSON document from `src` into the value model, using
-    // `alloc` for composite nodes and decoded (escaped) strings. Un-escaped
-    // string values are VIEWS into `src` and are valid only while `src` lives.
-    // Trailing non-whitespace after the value raises `ParseError.TrailingGarbage`.
-    parse :: (src: string, alloc: Allocator) -> (Value, !ParseError) {
+    // The value model writes and reads its own tree.
+    impl ToJson for Value {
+        toJson :: (self: *Value, w: *Writer) -> !Error {
+            match self.* {
+                case .null:          w.out.write("null");
+                case .bool:   |b|    w.out.write(if b then "true" else "false");
+                case .int:    |n|    w.out.writeInt(n);
+                case .float:  |f|    try w.float(f);
+                case .str:    |s|    w.str(s);
+                case .array:  |arr|  try w.elements(arr.items);
+                case .object: |obj|  try w.object(obj);
+            }
+            return;
+        }
+    }
+
+    impl FromJson for Value {
+        fromJson :: (self: *Value, p: *Parser, opt: Options) -> !ParseError {
+            self.* = try p.parseValue();
+            return;
+        }
+    }
+
+    impl ToJson for Object {
+        toJson :: (self: *Object, w: *Writer) -> !Error {
+            try w.object(self.*);
+            return;
+        }
+    }
+
+    impl FromJson for Object {
+        fromJson :: (self: *Object, p: *Parser, opt: Options) -> !ParseError {
+            c := try p.peek();
+            if c != '{' { raise .TypeMismatch; }
+            v := try p.parseObject();
+            self.* = v.object;
+            return;
+        }
+    }
+
+    // A `List(U)` reads a JSON array, and writes as one.
+    impl ToJson for List($U) {
+        toJson :: (self: *List(U), w: *Writer) -> !Error {
+            try w.elements(self.items);
+            return;
+        }
+    }
+
+    impl FromJson for List($U) {
+        fromJson :: (self: *List(U), p: *Parser, opt: Options) -> !ParseError {
+            self.* = .{};
+            c := try p.peek();
+            if c != '[' { raise .TypeMismatch; }
+            if p.opens(']') { return; }
+            loop := true;
+            while loop {
+                self.append(try p.readNew(U, opt), p.alloc);
+                loop = try p.more(']');
+            }
+            return;
+        }
+    }
+
+    // Parse a complete JSON document from `src` into a `T` — the value model
+    // when `T` is left out — using `alloc` for composite nodes, slices, lists
+    // and decoded (escaped) strings. Un-escaped strings are VIEWS into `src`
+    // and are valid only while `src` lives. Trailing non-whitespace after the
+    // value raises `ParseError.TrailingGarbage`.
+    parse :: ($T: Type = Value, src: string, alloc: Allocator = context.allocator, opt: Options = .{}) -> (T, !ParseError) {
         p := Parser{ src = src, alloc = alloc };
-        v := try p.parseValue();
+        out := try p.readNew(T, opt);
         p.skipWs();
         if p.pos != p.src.len { raise .TrailingGarbage; }
-        return v;
+        return out;
     }
 }
