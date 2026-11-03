@@ -946,10 +946,18 @@ pub fn refuseEmptyLiteral(self: *Lowering, ty: TypeId, span: ast.Span) bool {
     const d = self.diagnostics orelse return true;
     const shown = self.formatTypeName(ty);
     const id = d.addFmtId(.err, span, "'.{{ }}' is a struct literal, and '{s}' is not a struct", .{shown});
-    if (self.defaultless(ty)) |none| if (none.field == null) {
-        d.addHelpFmt(id, span, null, "{s}; the default of '{s}' is 'null'", .{ none.why, self.formatTypeName(self.module.types.optionalOf(none.leaf)) });
+    if (self.defaultless(ty)) |none| {
+        if (none.field) |first| {
+            var path = std.ArrayList(u8).empty;
+            defer path.deinit(self.alloc);
+            const last = self.defaultlessFieldPath(first, &path);
+            const declared = self.module.types.get(last.owner).@"struct".fields[last.index];
+            d.addHelpFmt(id, span, null, "write its elements as '.[ … ]'; '{s}' has no default value: field '{s}' of '{s}' is typed '{s}', which has none", .{ shown, path.items, self.formatTypeName(first.owner), self.formatTypeName(declared.ty) });
+        } else {
+            d.addHelpFmt(id, span, null, "{s}; the default of '{s}' is 'null'", .{ none.why, self.formatTypeName(self.module.types.optionalOf(none.leaf)) });
+        }
         return true;
-    };
+    }
     const help: []const u8 = if (ty == .string or ty == .string_z)
         "write '@default' or '\"\"' for an empty string"
     else if (ty == .any)

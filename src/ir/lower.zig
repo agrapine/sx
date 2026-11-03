@@ -5390,6 +5390,7 @@ pub const Lowering = struct {
     pub const refuseDefaultless = lower_coerce.refuseDefaultless;
     pub const refuseOmittedField = lower_coerce.refuseOmittedField;
     pub const defaultless = lower_coerce.defaultless;
+    pub const defaultlessFieldPath = lower_coerce.defaultlessFieldPath;
     pub const lowerCoercedDefault = lower_coerce.lowerCoercedDefault;
     pub const lowerDefaultWithBindings = lower_coerce.lowerDefaultWithBindings;
     pub const memberSubstitution = lower_coerce.memberSubstitution;

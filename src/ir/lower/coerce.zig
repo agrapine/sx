@@ -1255,13 +1255,7 @@ fn reportDefaultlessField(self: *Lowering, first: Defaultless.Field, none: Defau
     const d = self.diagnostics orelse return;
     var path = std.ArrayList(u8).empty;
     defer path.deinit(self.alloc);
-    var last = first;
-    while (true) {
-        const field = self.module.types.get(last.owner).@"struct".fields[last.index];
-        if (path.items.len > 0) path.append(self.alloc, '.') catch unreachable;
-        path.appendSlice(self.alloc, self.module.types.getString(field.name)) catch unreachable;
-        last = (defaultless(self, field.ty) orelse unreachable).field orelse break;
-    }
+    const last = defaultlessFieldPath(self, first, &path);
     const declared = self.module.types.get(last.owner).@"struct".fields[last.index];
     const id = d.addFmtId(.err, span, "field '{s}' of '{s}' is typed '{s}', which has no default value: {s}", .{ path.items, self.formatTypeName(first.owner), self.formatTypeName(declared.ty), none.why });
     const name = self.module.types.getString(declared.name);
@@ -1274,6 +1268,19 @@ fn reportDefaultlessField(self: *Lowering, first: Defaultless.Field, none: Defau
     } else {
         const supplied = self.module.types.getString(self.module.types.get(first.owner).@"struct".fields[first.index].name);
         d.addHelpFmt(id, span, null, "supply '{s}' in the literal, or give field '{s}' of '{s}' a default or '= ---'; the default of '{s}' is 'null'", .{ supplied, name, owner, optional });
+    }
+}
+
+/// Append to `path` the dotted names of the fields that declare no default,
+/// from `first` down to the one whose type has no default value, and return
+/// that field.
+pub fn defaultlessFieldPath(self: *Lowering, first: Defaultless.Field, path: *std.ArrayList(u8)) Defaultless.Field {
+    var last = first;
+    while (true) {
+        const field = self.module.types.get(last.owner).@"struct".fields[last.index];
+        if (path.items.len > 0) path.append(self.alloc, '.') catch unreachable;
+        path.appendSlice(self.alloc, self.module.types.getString(field.name)) catch unreachable;
+        last = (defaultless(self, field.ty) orelse unreachable).field orelse return last;
     }
 }
 
