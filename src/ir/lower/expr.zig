@@ -812,10 +812,9 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
     // Get struct field types for coercion and ordering
     const struct_fields = self.getStructFields(ty);
 
-    const field_defaults: []const ?*const Node = self.struct_defaults_by_tid.get(ty) orelse &.{};
-    const default_substitution = self.memberSubstitution(ty);
-
     if (self.module.types.get(ty) == .@"struct") {
+        const field_defaults: []const ?*const Node = self.struct_defaults_by_tid.get(ty) orelse &.{};
+        const default_substitution = self.memberSubstitution(ty);
         const selected = self.alloc.alloc(?Ref, struct_fields.len) catch unreachable;
         defer self.alloc.free(selected);
         @memset(selected, null);
@@ -850,15 +849,9 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
 
         var fields = std.ArrayList(Ref).empty;
         defer fields.deinit(self.alloc);
-        for (struct_fields, selected, 0..) |sf, value, i| {
-            const val = value orelse blk: {
-                if (i < field_defaults.len) {
-                    if (field_defaults[i]) |default_expr| {
-                        break :blk self.lowerDefaultWithBindings(default_expr, sf.ty, default_substitution);
-                    }
-                }
-                break :blk self.zeroValue(sf.ty);
-            };
+        for (selected, 0..) |value, i| {
+            const declared = if (i < field_defaults.len) field_defaults[i] else null;
+            const val = value orelse self.omittedFieldValue(ty, i, declared, default_substitution, span);
             fields.append(self.alloc, val) catch unreachable;
         }
         const result = self.builder.structInit(fields.items, ty);
@@ -935,19 +928,6 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         fields.append(self.alloc, val) catch unreachable;
     }
 
-    // Pad missing fields with defaults or zeroes
-    if (fields.items.len < struct_fields.len) {
-        for (struct_fields[fields.items.len..], fields.items.len..) |sf, fi| {
-            if (fi < field_defaults.len) {
-                if (field_defaults[fi]) |default_expr| {
-                    fields.append(self.alloc, self.lowerDefaultWithBindings(default_expr, sf.ty, default_substitution)) catch unreachable;
-                    continue;
-                }
-            }
-            fields.append(self.alloc, self.zeroValue(sf.ty)) catch unreachable;
-        }
-    }
-
     const result = self.builder.structInit(fields.items, ty);
 
     // The self-trailing block writes into the value just built.
@@ -967,11 +947,21 @@ pub fn refuseEmptyLiteral(self: *Lowering, ty: TypeId, span: ast.Span) bool {
     const shown = self.formatTypeName(ty);
     const id = d.addFmtId(.err, span, "'.{{ }}' is a struct literal, and '{s}' is not a struct", .{shown});
     if (self.defaultless(ty)) |none| {
-        d.addHelpFmt(id, span, null, "{s}; the default of '{s}' is 'null'", .{ none.why, self.formatTypeName(self.module.types.optionalOf(none.leaf)) });
+        if (none.field) |first| {
+            var path = std.ArrayList(u8).empty;
+            defer path.deinit(self.alloc);
+            const last = self.defaultlessFieldPath(first, &path);
+            const declared = self.module.types.get(last.owner).@"struct".fields[last.index];
+            d.addHelpFmt(id, span, null, "write its elements as '.[ … ]'; '{s}' has no default value: field '{s}' of '{s}' is typed '{s}', which has none", .{ shown, path.items, self.formatTypeName(first.owner), self.formatTypeName(declared.ty) });
+        } else {
+            d.addHelpFmt(id, span, null, "{s}; the default of '{s}' is 'null'", .{ none.why, self.formatTypeName(self.module.types.optionalOf(none.leaf)) });
+        }
         return true;
     }
     const help: []const u8 = if (ty == .string or ty == .string_z)
         "write '@default' or '\"\"' for an empty string"
+    else if (ty == .any)
+        "write '@default' or 'null' for the 'any' that views no value"
     else switch (self.module.types.get(ty)) {
         .slice => "write '@default' or '.[]' for an empty slice",
         .array, .vector => "write '@default' for its default value, or its elements as '.[ … ]'",
@@ -2815,83 +2805,41 @@ pub fn lowerTaggedEnumLiteral(
         }
     }
 
-    if (payload_ty == .void or sl.field_inits.len == 0) {
-        // No payload or no fields — just tag
-        return self.builder.enumInit(tag, Ref.none, union_ty);
-    }
+    if (payload_ty == .void) return self.builder.enumInit(tag, Ref.none, union_ty);
 
-    // Lower the payload as a struct init of the payload type
-    const saved_tt = self.target_type;
-    self.target_type = payload_ty;
-    const payload_fields = self.getStructFields(payload_ty);
-
-    // Scalar (non-aggregate) payload: `.key{ 42 }` where `key`'s payload is a
-    // plain i64 — the single field_init IS the payload value. There is no
-    // struct to insertvalue into, so wrapping it in a structInit builds an
-    // invalid `insertvalue i64 ...`. Emit the value directly.
-    if (payload_fields.len == 0) {
-        if (sl.field_inits.len > 1) {
-            if (self.diagnostics) |diags| {
-                diags.addFmt(.err, span, "variant '{s}' takes a single {s} payload, but {d} values were given", .{ variant_name, self.formatTypeName(payload_ty), sl.field_inits.len });
-            }
-        }
-        self.target_type = payload_ty;
-        var val = self.lowerExpr(sl.field_inits[0].value);
-        const src_ty = self.builder.getRefType(val);
-        if (refuseVoidElement(self, src_ty, payload_ty, null, 0, sl.field_inits[0].value.span)) {
-            val = self.zeroValue(payload_ty);
-        } else {
-            val = self.coerceToType(val, src_ty, payload_ty);
-        }
-        self.target_type = saved_tt;
-        return self.builder.enumInit(tag, val, union_ty);
-    }
-
-    // Named payload inits (`.key{ a = 1 }`) are a named struct literal of the
-    // payload type: reorder-by-name, defaults, and the visibility mention all
-    // live there. The head must be stripped — `lowerStructLiteral` routes a
-    // literal that still carries its variant spelling back into this function.
-    if (sl.field_inits[0].name != null) {
+    // A struct payload's brace group is a literal of the payload struct. The
+    // head is stripped, since a literal still carrying its variant spelling
+    // routes back into this function.
+    if (!payload_ty.isBuiltin() and self.module.types.get(payload_ty) == .@"struct") {
         var payload_sl = sl.*;
         payload_sl.type_expr = null;
         payload_sl.struct_name = null;
-        const payload_val = self.lowerStructLiteral(&payload_sl, span);
+        const saved_tt = self.target_type;
+        self.target_type = payload_ty;
+        const payload = self.lowerStructLiteral(&payload_sl, span);
         self.target_type = saved_tt;
-        return self.builder.enumInit(tag, payload_val, union_ty);
+        return self.builder.enumInit(tag, payload, union_ty);
     }
 
-    var fields = std.ArrayList(Ref).empty;
-    defer fields.deinit(self.alloc);
+    if (sl.field_inits.len == 0) return self.builder.enumInit(tag, Ref.none, union_ty);
 
-    for (sl.field_inits, 0..) |fi, i| {
-        if (i < payload_fields.len) {
-            const saved_inner = self.target_type;
-            self.target_type = payload_fields[i].ty;
-            var val = self.lowerExpr(fi.value);
-            self.target_type = saved_inner;
-            const src_ty = self.builder.getRefType(val);
-            if (refuseVoidElement(self, src_ty, payload_fields[i].ty, payload_fields[i].name, i, fi.value.span)) {
-                val = self.zeroValue(payload_fields[i].ty);
-            } else {
-                val = self.coerceToType(val, src_ty, payload_fields[i].ty);
-            }
-            fields.append(self.alloc, val) catch unreachable;
-        } else {
-            fields.append(self.alloc, self.lowerExpr(fi.value)) catch unreachable;
+    // Any other payload is the single value in the braces.
+    if (sl.field_inits.len > 1) {
+        if (self.diagnostics) |diags| {
+            diags.addFmt(.err, span, "variant '{s}' takes a single {s} payload, but {d} values were given", .{ variant_name, self.formatTypeName(payload_ty), sl.field_inits.len });
         }
     }
-
-    // Pad missing payload fields with zeroes
-    if (fields.items.len < payload_fields.len) {
-        for (payload_fields[fields.items.len..]) |sf| {
-            fields.append(self.alloc, self.zeroValue(sf.ty)) catch unreachable;
-        }
-    }
-
-    const payload = self.builder.structInit(fields.items, payload_ty);
+    const saved_tt = self.target_type;
+    self.target_type = payload_ty;
+    var val = self.lowerExpr(sl.field_inits[0].value);
     self.target_type = saved_tt;
-
-    return self.builder.enumInit(tag, payload, union_ty);
+    const src_ty = self.builder.getRefType(val);
+    if (refuseVoidElement(self, src_ty, payload_ty, null, 0, sl.field_inits[0].value.span)) {
+        val = self.zeroValue(payload_ty);
+    } else {
+        val = self.coerceToType(val, src_ty, payload_ty);
+    }
+    return self.builder.enumInit(tag, val, union_ty);
 }
 
 pub fn findTaggedVariant(
@@ -4158,7 +4106,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
         .null_literal => blk: {
             const t = self.target_type orelse .void;
             if (self.refuseNullAtNonOptional(t, node.span)) break :blk self.builder.constUndef(t);
-            break :blk self.builder.constNull(t);
+            break :blk self.nullOf(t);
         },
         .undef_literal => self.builder.constUndef(self.target_type orelse .void),
         .default_value => lowerDefaultMarker(self, node.span),
@@ -5723,7 +5671,8 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
     // `{tag, data-pointer}` — the only comparable words are the view
     // address (accidental pointer identity) — so there is no meaningful
     // language-level equality. Unbox to a typed value first, or compare
-    // `@typeOf(av)` for tag questions.
+    // `@typeOf(av)` for tag questions. `null`, typed `void`, is the one
+    // operand an `any` compares with, below.
     if (bop.op == .eq or bop.op == .neq) {
         const lhs_ty = self.inferExprType(bop.lhs);
         const rhs_ty = self.inferExprType(bop.rhs);
@@ -5745,6 +5694,13 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         if (lhs_is_null or rhs_is_null) {
             const opt_node = if (rhs_is_null) bop.lhs else bop.rhs;
             const opt_ty = self.inferExprType(opt_node);
+            // An `any` is null when it views no value: its type is `void`.
+            if (opt_ty == .any) {
+                const tag = self.builder.structGet(self.lowerExpr(opt_node), 1, .i64);
+                const void_tag = self.builder.constInt(TypeId.void.index(), .i64);
+                const cmp_op: inst_mod.Op = if (bop.op == .eq) .{ .cmp_eq = .{ .lhs = tag, .rhs = void_tag } } else .{ .cmp_ne = .{ .lhs = tag, .rhs = void_tag } };
+                return self.builder.emit(cmp_op, .bool);
+            }
             if (!opt_ty.isBuiltin()) {
                 const info = self.module.types.get(opt_ty);
                 if (info == .optional) {

@@ -518,7 +518,7 @@ c := vstack(1.0) {
 - `f64` — 64-bit floating point
 - `bool` — boolean (`true` / `false`)
 - `string` — the text type: `[]u8`, under its name (§Slice Types)
-- `any` — type-erased BORROW, represented as `{ data: pointer, typeId: i64 }` — the data word (word 0) is the ADDRESS of the value, the typeId word (word 1) its runtime type tag (Odin `Raw_Any` `{data, id}`, same order; the `{pointer, typeId}` prefix is shared with interface handles — see Constraints and Interfaces), never a copy of its bits. Used for variadic arguments, runtime type dispatch, and reflection views. Boxing an addressable lvalue points at its storage (zero copy — mutations of the source stay visible through a live view); boxing an rvalue materializes a temporary scoped to the enclosing frame. An `any` is valid only while the referenced value lives: do not store an `any` beyond its referent. Unboxing via `xx` is an UNCHECKED typed load through the view — the target must be the boxed type (`data` covers exactly `@sizeOf(tag)` bytes; a wider target overreads); the checked forms are the postfix assertions (`av.(T)` / `try av.(T)` / `av.(?T)`). `==`/`!=` are NOT defined on `any` (compile error): unbox first, or compare `@typeOf(av)`.
+- `any` — type-erased BORROW, represented as `{ data: pointer, typeId: i64 }` — the data word (word 0) is the ADDRESS of the value, the typeId word (word 1) its runtime type tag (Odin `Raw_Any` `{data, id}`, same order; the `{pointer, typeId}` prefix is shared with interface handles — see Constraints and Interfaces), never a copy of its bits. Used for variadic arguments, runtime type dispatch, and reflection views. Boxing an addressable lvalue points at its storage (zero copy — mutations of the source stay visible through a live view); boxing an rvalue materializes a temporary scoped to the enclosing frame. An `any` is valid only while the referenced value lives: do not store an `any` beyond its referent. Unboxing via `xx` is an UNCHECKED typed load through the view — the target must be the boxed type (`data` covers exactly `@sizeOf(tag)` bytes; a wider target overreads); the checked forms are the postfix assertions (`av.(T)` / `try av.(T)` / `av.(?T)`). `==`/`!=` are NOT defined on `any` (compile error): unbox first, or compare `@typeOf(av)`. The one exception is `null`: `null` and `@default` at an `any` are the `any` that views no value, `{ data = null, typeId = void }`, the view a boxed `void` also is, and `av == null` / `av != null` test whether `@typeOf(av)` is `void`.
 - `Type` — compile-time type value. At runtime, represented as an `i64` type tag (same tag space as `any`).
 
 ### Char Literals
@@ -738,13 +738,27 @@ Vec4 :: struct {
 Fields are declared as `name1, name2: type` (comma-separated names sharing a type; members are `;`-separated, trailing `;` optional).
 
 #### Field Defaults
-Fields may have default values. Fields without an explicit default have a zero-value default. `---` marks a field as explicitly undefined.
+Fields may have default values. A field without an explicit default takes
+[`@default`](#default) of its type. `---` marks a field as explicitly undefined.
 ```sx
 Foo :: struct {
   a : u32;         // default is 0
   b : u8 = 42;     // default is 42
   c : u8 = ---;    // default is undefined
 }
+Bar :: struct {
+  foo : Foo;       // default is Foo{}: a = 0, b = 42
+}
+```
+
+A field without an explicit default whose type has no default value has no
+default either: a literal that leaves it out, and `@default` of its struct, is
+a compile error; a literal that supplies it, and a field declared `= ---` or
+with a default, is not:
+```sx
+Store :: struct { gpa: Allocator; count: i64; }
+a := Store{ gpa = context.allocator };   // ok
+b := Store{};                            // error: field 'gpa' of 'Store' is typed 'Allocator', which has no default value
 ```
 
 #### Struct Literals
@@ -789,7 +803,7 @@ even if a later initializer overwrites it. Overlap involving a spread is
 last-wins. Two plain names for one field, or a plain name for a field
 initialized by a directly written unnamed value, are errors. Expressions
 and spread operands evaluate once, left to right. Uncovered fields take their
-ordinary default or zero value. A struct containing a private field cannot be
+default. A struct containing a private field cannot be
 spread, including in its declaring file.
 
 ```sx
@@ -3348,8 +3362,8 @@ With an explicit annotation, the initializer must be compatible with the
 annotated type, or the declaration is a compile-time `type mismatch` error: an
 integer fits any integer or float type (`W : f32 : 800`), a float a float type, a
 boolean `bool`, a string literal or a constant bound to one any shape the
-literal takes (`T : [:0]u8 : X`), `null` a pointer or optional, and `---` any
-type. The check is type-based: `N : string : M + 2` (with `M :: 2`) is
+literal takes (`T : [:0]u8 : X`), `null` a pointer, an optional or an `any`,
+and `---` any type. The check is type-based: `N : string : M + 2` (with `M :: 2`) is
 rejected at the declaration and registers no usable constant. A constant expression's
 type is its promoted result type (see [Arithmetic](#arithmetic)): `C : i64 : M +
 0.5` is rejected and `F : f64 : M + 0.5` folds to `2.5`.
@@ -3491,10 +3505,12 @@ no type of its own and takes no argument naming one: `x := @default` and
 | integer, float, `bool` | `0`, `0.0`, `false` |
 | `*T`, `[*]T`, `[*:X]T`, `?T` | `null` |
 | `[]T`, `[:X]T`, `string` | the empty view `{ ptr = null, len = 0 }` |
+| `any` | `null` |
+| `Type` | `void` |
 | struct | its field defaults, as `T{}` |
 | `[N]T`, `[N:X]T` | `N` copies of `T`'s default, then `X` |
 | `@Vector(N, T)` | zero lanes |
-| every other type | the zero value a field without a default holds |
+| every other type | its zero value |
 
 ```sx
 Pair :: struct { a: i64 = 5; b: i64 = 6; }
@@ -3502,9 +3518,9 @@ Reader :: struct { bytes: [256]u8 = @default; len: i64 = 0; }  // zeroed bytes
 pairs : [2]Pair = @default;                                    // Pair{}, Pair{}
 ```
 
-A non-optional `any`, `Type`, interface handle, function, closure or open set
-has no default value: each of its values names what it refers to, and `?T`'s
-default is `null`. `@VaList` has none either: it has no value form.
+A non-optional interface handle, function, closure or open set has no default
+value: each of its values names what it refers to, and `?T`'s default is
+`null`. `@VaList` has none either: it has no value form.
 
 ### Function Definition
 
@@ -6726,8 +6742,9 @@ raise .C{};                  // struct payload — each field takes its default
 
 - `.Tag` without braces is illegal when the member carries a payload.
 - `.Tag{}` is illegal when the member is void or its payload is a scalar.
-- `.Tag{}` on a struct payload fills every field from that struct's own defaults
-  (zero, `=`, or `---`), exactly as `T{}` does.
+- A struct payload's brace group is a literal of that struct, so `.Tag{}`
+  fills every field from its default (`=` or `---`, else the default of the
+  field's type), exactly as `T{}` does.
 
 The brace group **juxtaposes** the member (§Trailing Blocks); no glue or
 adjacency rule applies. A payload travels as a by-value copy, and a static string

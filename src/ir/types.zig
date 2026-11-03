@@ -1975,11 +1975,12 @@ pub const TypeTable = struct {
         return self.errorSetType(self.internString(dyn_channel_spelling), &.{});
     }
 
-    /// Whether a default value of `id` holds a non-zero byte: the terminator
-    /// of a `[N:X]T` with a non-zero X, or the null of a `.high_bit` optional,
-    /// directly or under an element or a field. Zeroed storage IS the default
-    /// value of every other type.
+    /// Whether a default value of `id` holds a non-zero byte: the `void` an
+    /// `any` or a `Type` names, the terminator of a `[N:X]T` with a non-zero
+    /// X, or the null of a `.high_bit` optional, directly or under an element
+    /// or a field. Zeroed storage IS the default value of every other type.
     pub fn defaultIsNonZero(self: *const TypeTable, id: TypeId) bool {
+        if (id == .any or id == .type_value) return true;
         if (id.isBuiltin()) return false;
         return switch (self.get(id)) {
             .array => |a| (a.sentinel orelse 0) != 0 or self.defaultIsNonZero(a.element),
