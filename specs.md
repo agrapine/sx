@@ -2563,6 +2563,8 @@ sum :: (a: $T, b: T) -> T {
   parse(src)            // T = Value
   parse(Config, src)    // T = Config
   ```
+- A binder written under `*` takes a `[*]U` argument as the `*U` it converts to: `p: *$T`
+  given `*xs[i]` binds `T` to the element type.
 
 #### Generic bounds
 

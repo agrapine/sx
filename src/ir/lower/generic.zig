@@ -1009,6 +1009,9 @@ fn extractBinder(self: *Lowering, type_node: *const Node, arg_ty: TypeId, tp_nam
             const info = self.module.types.get(arg_ty);
             break :blk switch (info) {
                 .pointer => |p| extractBinder(self, pt.pointee_type, p.pointee, tp_name, from),
+                // A `[*]T` is a `*T` to its first element — an indexed element
+                // address `*buf[i]` among them.
+                .many_pointer => |p| extractBinder(self, pt.pointee_type, p.element, tp_name, from),
                 // Auto-address-of: a `*Box($T)` param accepts a by-value
                 // `Box($T)` arg (the UFCS receiver `b.m()` / a value passed to a
                 // pointer param). Match the pointee against the value arg so the
