@@ -2127,7 +2127,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
         return self.constExprValue(v, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before);
     return switch (v.data) {
         .undef_literal => .zeroinit,
-        .default_value => self.constDefault(var_ty, v.span, null),
+        .default_value => self.constDefault(var_ty, v.span, null) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
         .null_literal => if (var_ty == .any) self.nullAnyConstant() else .null_val,
         .float_literal => self.constExprValue(v, var_ty),
         .unary_op => blk: {

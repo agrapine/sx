@@ -3587,9 +3587,11 @@ The `:=` operator creates a mutable binding. The type is inferred unless explici
 
 `name : type;` is `name : type = @default;`, in a body and at module scope:
 the binding holds [`@default`](#default) of its type, and a type with no
-default value is refused as `@default` refuses it. A function parameter takes
-no such default: a call supplies its argument unless the parameter writes one
-([Default Parameter Values](#default-parameter-values)).
+default value is refused as `@default` refuses it. A module global's default
+is a compile-time constant, apart from what an `impl Default` sets: a field
+default it reaches that does not fold, such as a call, is a compile error. A
+function parameter takes no such default: a call supplies its argument unless
+the parameter writes one ([Default Parameter Values](#default-parameter-values)).
 
 `name : type = ---;` leaves the value undefined (uninitialized memory). Reading before writing is undefined behavior.
 
