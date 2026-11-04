@@ -555,9 +555,9 @@ fn resolveParameterizedType(pt: *const ast.ParameterizedTypeExpr, table: *TypeTa
 /// shares the body via `buildEnumInfo` but interns under its own nominal id.
 pub fn resolveInlineEnum(ed: *const ast.EnumDecl, table: *TypeTable, inner: anytype) TypeId {
     const name_id = table.internString(ed.name);
-    // Anonymous inline enums are shape-keyed, same as structs.
+    // Anonymous inline enums are keyed by shape and payload defaults, same as structs.
     if (std.mem.eql(u8, ed.name, "__anon")) {
-        const id = table.internAnonShape(buildEnumInfo(ed, table, inner));
+        const id = table.internAnonDefaults(buildEnumInfo(ed, table, inner), ed.variant_defaults);
         inner.recordVariantDefaults(id, ed.variant_defaults);
         return id;
     }
@@ -784,7 +784,7 @@ pub fn resolveInlineStruct(sd: *const ast.StructDecl, table: *TypeTable, inner: 
         .name = name_id,
         .fields = layout.fields,
     } };
-    const id = if (is_anon) table.internAnonStructDefaults(info, layout.defaults) else table.internNominal(info, 0);
+    const id = if (is_anon) table.internAnonDefaults(info, layout.defaults) else table.internNominal(info, 0);
     if (!is_anon) table.updatePreservingKey(id, info);
     inner.recordStructDefaults(id, layout.defaults);
     return id;

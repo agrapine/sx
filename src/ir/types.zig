@@ -874,7 +874,10 @@ pub const TypeTable = struct {
         self.canonical_types.put(id, canonical) catch unreachable;
     }
 
-    pub fn internAnonStructDefaults(self: *TypeTable, info: TypeInfo, defaults: []const ?*const ast.Node) TypeId {
+    /// Intern an anonymous struct or enum keyed by its shape and the defaults
+    /// its fields or payloads write: two written the same way but for their
+    /// defaults are two types, the same type under `sameType`.
+    pub fn internAnonDefaults(self: *TypeTable, info: TypeInfo, defaults: []const ?*const ast.Node) TypeId {
         const shape = self.internAnonShape(info);
         for (defaults) |value| {
             if (value != null) break;
