@@ -1835,10 +1835,10 @@ pub const Lowering = struct {
         }
     };
 
-    /// Diagnostics off until `restore`, the list they would reach kept as
-    /// `muted_diagnostics`.
     pub const ImplDefaultFold = struct { reached: bool = false };
 
+    /// Diagnostics off until `restore`, the list they would reach kept as
+    /// `muted_diagnostics`.
     pub const Mute = struct {
         l: *Lowering,
         diagnostics: ?*errors.DiagnosticList,
@@ -5545,6 +5545,7 @@ pub const Lowering = struct {
     pub const runtimeBinding = lower_binding.runtimeBinding;
     pub const traceFrameType = lower_binding.traceFrameType;
     pub const isMetaMember = lower_binding.isMetaMember;
+    pub const ownerAuthored = lower_binding.ownerAuthored;
     pub const reflectionArgIsType = lower_call.reflectionArgIsType;
     pub const reflectionTypeArgGuard = lower_call.reflectionTypeArgGuard;
     pub const reflectionErrorSentinel = lower_call.reflectionErrorSentinel;

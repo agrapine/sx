@@ -10,7 +10,6 @@ const ProtocolDeclInfo = program_index_mod.ProtocolDeclInfo;
 const ProtocolMethodInfo = program_index_mod.ProtocolMethodInfo;
 const ProtocolResolver = @import("../protocols.zig").ProtocolResolver;
 const resolver_mod = @import("../resolver.zig");
-const contracts = @import("../../contracts.zig");
 const imports = @import("../../imports.zig");
 
 const TypeId = types.TypeId;
@@ -559,7 +558,7 @@ fn findDefaultConstraint(self: *Lowering) ?TypeId {
     const table = self.program_index.decl_table orelse return null;
     for (table.environments.items) |env| {
         if (env.scope_path.len != 0 or !std.mem.endsWith(u8, env.source, default_module)) continue;
-        if (!declaredInStdlib(self, env.source)) continue;
+        if (!self.ownerAuthored(default_module, env.source)) continue;
         const id = env.names.get("Default") orelse return null;
         const raw = table.get(id).ref orelse return null;
         const ref = imports.innerDeclRef(raw) orelse raw;
@@ -571,15 +570,6 @@ fn findDefaultConstraint(self: *Lowering) ?TypeId {
         return self.namedRefTid(ref, ref.protocol_decl.name);
     }
     return null;
-}
-
-/// True when `file` is the stdlib's `default_module`, by identity on disk.
-fn declaredInStdlib(self: *Lowering, file: []const u8) bool {
-    for (self.stdlib_paths) |root| {
-        const candidate = contracts.candidatePath(self.alloc, root, default_module) catch continue;
-        if (imports.sameFileIdentity(self.alloc, file, candidate)) return true;
-    }
-    return false;
 }
 
 pub fn isDefaultConstraint(self: *Lowering, proto_ty: TypeId) bool {
