@@ -1314,10 +1314,10 @@ initialize, which arrives uninitialized — at run time, in a compile-time
 evaluation, and in a module global, which is built in its own storage, so a
 default that keeps `self` keeps the global's address. A struct, array or
 variant literal and `@default` that initialize a variable, a global, a field,
-an element or a variant's payload, as written or as a declared default, are
-built in it, so the defaults they reach run there. It gives a struct a
-default whatever its fields; `T{}` stays the literal, built from the field
-defaults:
+an element, or the payload of an optional or a variant, as written or as a
+declared default, are built in it, so the defaults they reach run there. It
+gives a struct a default whatever its fields; `T{}` stays the literal, built
+from the field defaults:
 
 ```sx
 Color :: enum { red; green; blue; }

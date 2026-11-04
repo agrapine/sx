@@ -54,9 +54,10 @@ pub const Value = union(enum) {
     };
 
     /// The part of `global` that `path` reaches, one member index per level
-    /// (`TypeTable.memberType`): a struct field or an array element. The last
-    /// index may be an array's length, the address just past its last
-    /// element.
+    /// (`TypeTable.memberType`): a struct field, an array element, the
+    /// payload of an enum's variant (the variant's index), or an optional's
+    /// payload (0). The last index may be an array's length, the address just
+    /// past its last element.
     pub const Member = struct {
         global: GlobalId,
         path: []const u32,
@@ -71,6 +72,7 @@ pub const Value = union(enum) {
                     offset += index * table.typeSizeBytes(a.element);
                     part = a.element;
                 },
+                .optional => |o| part = o.child,
                 else => {
                     offset += table.memberOffsetBytes(part, index).?;
                     part = table.memberType(part, index).?;

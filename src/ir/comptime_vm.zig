@@ -3274,6 +3274,8 @@ pub const Vm = struct {
                     return true;
                 }
             },
+            // The payload, at the optional's start.
+            .optional => |o| return self.enterMember(alloc, table, o.child, at, 0, addr, pointee, path),
             // The payload the tag selects, at the payload area.
             .@"enum" => |e| if (e.hasPayload() and e.layout == null) {
                 const tag: i64 = @bitCast(try self.readField(table, at, e.tag_type));

@@ -2367,6 +2367,17 @@ pub const Lowering = struct {
         return self.target_slot;
     }
 
+    /// Where `dest` holds a `ty`: the slot itself, or the payload of a `?ty`
+    /// slot that flags presence beside its payload, at the slot's start.
+    pub fn slotFor(self: *Lowering, dest: ?TargetSlot, ty: TypeId) ?Ref {
+        const d = dest orelse return null;
+        if (d.ty == ty) return d.ptr;
+        if (d.ty.isBuiltin()) return null;
+        const info = self.module.types.get(d.ty);
+        if (info != .optional or info.optional.child != ty or self.module.types.optionalShape(ty) != .flag) return null;
+        return self.builder.structGepTyped(d.ptr, 0, self.module.types.ptrTo(ty), d.ty);
+    }
+
     /// The storage a struct literal built `value` in, when `value` is the
     /// last such literal's, in the function being lowered.
     pub fn takeLiteralStorage(self: *Lowering, value: Ref) ?Ref {

@@ -660,9 +660,10 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         // then sees a loaded value, the same shape the working `T -> ?T` value
         // coercion wraps. Returning a fully-built `?T` makes EVERY caller
         // context correct, including array/struct-literal element slots that
-        // don't re-coerce.
+        // don't re-coerce. The `T` takes the `?T` slot, built in its payload.
         const saved_tt = self.target_type;
         self.target_type = child;
+        self.target_slot = dest;
         const inner = self.lowerStructLiteral(sl, span);
         self.target_type = saved_tt;
         const slot = self.builder.alloca(child);
@@ -828,7 +829,7 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         const in_storage = for (struct_fields) |f| {
             if (self.buildRunsImpl(f.ty)) break true;
         } else false;
-        const into = if (dest) |d| (if (d.ty == ty) d.ptr else null) else null;
+        const into: ?Ref = if (in_storage) self.slotFor(dest, ty) else null;
         const storage: ?Ref = if (!in_storage) null else into orelse self.builder.alloca(ty);
         const selected = self.alloc.alloc(?Ref, struct_fields.len) catch unreachable;
         defer self.alloc.free(selected);
@@ -2857,7 +2858,7 @@ pub fn lowerTaggedEnumLiteral(
         const payload = variantPayload(self, sl, variant_name, union_ty, index, null, span) orelse Ref.none;
         return self.builder.enumInit(tag, payload, union_ty);
     }
-    const into = if (dest) |d| (if (d.ty == union_ty) d.ptr else null) else null;
+    const into = self.slotFor(dest, union_ty);
     const storage = into orelse self.builder.alloca(union_ty);
     const payload_at = self.builder.emit(.{ .union_gep = .{ .base = storage, .field_index = @intCast(index), .base_type = union_ty } }, self.module.types.ptrTo(payload_ty));
     const payload = variantPayload(self, sl, variant_name, union_ty, index, payload_at, span) orelse
@@ -3023,11 +3024,9 @@ pub fn lowerArrayLiteral(self: *Lowering, al: *const ast.ArrayLiteral, span: ast
     // An array whose elements' building can run an `impl Default` is built
     // in storage, so that `default` runs on each element itself: the slot
     // the literal initializes, or storage of its own.
-    const into = if (dest) |d| (if (d.ty == result_ty) d.ptr else null) else null;
-    const storage: ?Ref = if (self.module.types.get(result_ty) != .array or !self.buildRunsImpl(elem_ty))
-        null
-    else
-        into orelse self.builder.alloca(result_ty);
+    const in_storage = self.module.types.get(result_ty) == .array and self.buildRunsImpl(elem_ty);
+    const into: ?Ref = if (in_storage) self.slotFor(dest, result_ty) else null;
+    const storage: ?Ref = if (!in_storage) null else into orelse self.builder.alloca(result_ty);
 
     for (al.elements, 0..) |elem, i| {
         const old_tt = self.target_type;
