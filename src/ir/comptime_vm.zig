@@ -3274,6 +3274,17 @@ pub const Vm = struct {
                     return true;
                 }
             },
+            // The payload the tag selects, at the payload area.
+            .@"enum" => |e| if (e.hasPayload() and e.layout == null) {
+                const tag: i64 = @bitCast(try self.readField(table, at, e.tag_type));
+                const index = for (0..e.variants.len) |i| {
+                    if (table.memberValue(ty, @intCast(i)) == tag) break i;
+                } else return false;
+                const payload_ty = e.variants[index].payload;
+                const start = at + table.payloadOffset(e);
+                if (payload_ty != .void and addr >= start and addr <= start + table.typeSizeBytes(payload_ty))
+                    return self.enterMember(alloc, table, payload_ty, start, @intCast(index), addr, pointee, path);
+            },
             else => {},
         }
         return false;

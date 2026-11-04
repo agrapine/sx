@@ -1244,8 +1244,8 @@ fn initElementDefaults(self: *Lowering, slot: Ref, a: types.TypeInfo.ArrayInfo) 
 
 /// Whether `ty`'s default runs the `default` of an `impl Default`: its own,
 /// or one a field or an array element reaches. A field that declares a
-/// default reaches one only through a struct literal or `@default`, which
-/// is built in the field.
+/// default reaches one only through a literal or `@default`, which is built
+/// in the field.
 pub fn defaultRunsImpl(self: *Lowering, ty: TypeId) bool {
     if (self.implementsDefault(ty)) return true;
     if (ty.isBuiltin()) return false;
@@ -1255,11 +1255,30 @@ pub fn defaultRunsImpl(self: *Lowering, ty: TypeId) bool {
             const field_defaults = self.struct_defaults_by_tid.get(ty) orelse &.{};
             for (st.fields, 0..) |f, i| {
                 const declared = if (i < field_defaults.len) field_defaults[i] else null;
-                if (declared) |expr| if (!Lowering.initializesInPlace(expr)) continue;
-                if (defaultRunsImpl(self, f.ty)) return true;
+                if (declared) |expr| {
+                    if (Lowering.initializesInPlace(expr) and buildRunsImpl(self, f.ty)) return true;
+                } else if (defaultRunsImpl(self, f.ty)) return true;
             }
             return false;
         },
+        else => false,
+    };
+}
+
+/// Whether building a `ty` (its default, a literal of it, or a variant
+/// literal) can run the `default` of an `impl Default`: its own, or one a
+/// field, an array element or a variant's payload reaches.
+pub fn buildRunsImpl(self: *Lowering, ty: TypeId) bool {
+    if (ty.isBuiltin()) return false;
+    if (self.implementsDefault(ty)) return true;
+    return switch (self.module.types.get(ty)) {
+        .array => |a| buildRunsImpl(self, a.element),
+        .@"struct" => |st| for (st.fields) |f| {
+            if (buildRunsImpl(self, f.ty)) break true;
+        } else false,
+        .@"enum" => |e| for (e.variants) |v| {
+            if (buildRunsImpl(self, v.payload)) break true;
+        } else false,
         else => false,
     };
 }

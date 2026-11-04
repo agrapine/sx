@@ -2356,9 +2356,9 @@ pub const Lowering = struct {
     }
 
     /// Whether initializer `node` builds its value in the slot it
-    /// initializes, as a struct literal and `@default` do.
+    /// initializes, as a struct literal, an array literal and `@default` do.
     pub fn initializesInPlace(node: *const Node) bool {
-        return node.data == .struct_literal or node.data == .default_value;
+        return node.data == .struct_literal or node.data == .array_literal or node.data == .default_value;
     }
 
     /// `target_slot`, cleared so nothing its taker lowers reads it.
@@ -5489,6 +5489,7 @@ pub const Lowering = struct {
     pub const initDefaultAt = lower_coerce.initDefaultAt;
     pub const initDeclaredDefaultAt = lower_coerce.initDeclaredDefaultAt;
     pub const defaultRunsImpl = lower_coerce.defaultRunsImpl;
+    pub const buildRunsImpl = lower_coerce.buildRunsImpl;
     pub const defaultlessHelp = lower_coerce.defaultlessHelp;
     pub const hasDefault = lower_coerce.hasDefault;
     pub const defaultless = lower_coerce.defaultless;
