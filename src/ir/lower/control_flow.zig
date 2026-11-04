@@ -1110,10 +1110,20 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
 
 /// Try to evaluate an AST condition as a compile-time constant bool.
 /// Returns true/false if the condition is known at compile time, null otherwise.
+/// `and` and `or` fold by their left operand alone where it decides them.
 pub fn tryConstBoolCondition(self: *Lowering, node: *const Node) ?bool {
     switch (node.data) {
         .bool_literal => |bl| return bl.value,
+        .unary_op => |u| {
+            if (u.op != .not) return null;
+            return !(tryConstBoolCondition(self, u.operand) orelse return null);
+        },
         .binary_op => |b| {
+            if (b.op == .and_op or b.op == .or_op) {
+                const lhs = tryConstBoolCondition(self, b.lhs) orelse return null;
+                if (lhs == (b.op == .or_op)) return lhs;
+                return tryConstBoolCondition(self, b.rhs);
+            }
             if (b.op == .is_op) return self.staticIsCondition(b.lhs, b.rhs);
             // Two static type references under `==` / `!=` compare as TypeIds,
             // so `inline if V == T` prunes the dead branch whole.

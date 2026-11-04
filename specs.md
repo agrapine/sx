@@ -6039,11 +6039,11 @@ A statically-dead `inline if` branch is dropped **whole**: its statements are
 not lowered and its type annotations are not resolved, so a type that exists
 only on another target (or behind a disabled feature const) never errors from
 a pruned branch (`inline if @host.os == .ios { u : *UIKitPlatform = …; }`
-compiles for every target). The condition folds for comparisons, `and` / `or`,
-`not`, bool literals, module consts with a bool-literal value
-(`ENABLED :: false`), and a field read of a comptime struct; an unfoldable
-condition falls back to a runtime `if`, where both branches are checked as
-usual.
+compiles for every target). The condition folds for comparisons, an `is`
+over a static type, `and` / `or`, `not`, bool literals, module consts with a
+bool-literal value (`ENABLED :: false`), and a field read of a comptime
+struct; an unfoldable condition falls back to a runtime `if`, where both
+branches are checked as usual.
 
 In value position a folded `inline if` produces its taken arm's value:
 
