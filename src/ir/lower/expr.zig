@@ -878,7 +878,7 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
                 if (value) |v| {
                     self.builder.store(field_at, v);
                 } else if (declared) |expr| {
-                    self.builder.store(field_at, self.lowerDefaultWithBindings(expr, struct_fields[i].ty, default_substitution));
+                    self.initDeclaredDefaultAt(field_at, expr, struct_fields[i].ty, default_substitution);
                 } else if (!self.refuseOmittedField(ty, i, span)) {
                     self.initDefaultAt(field_at, struct_fields[i].ty);
                 }

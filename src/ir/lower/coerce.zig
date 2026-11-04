@@ -1201,12 +1201,21 @@ pub fn initDefaultAt(self: *Lowering, slot: Ref, ty: TypeId) void {
             for (st.fields, 0..) |f, i| {
                 const at = self.builder.structGepTyped(slot, @intCast(i), self.module.types.ptrTo(f.ty), ty);
                 const declared = if (i < field_defaults.len) field_defaults[i] else null;
-                if (declared) |expr| self.builder.store(at, self.lowerDefaultWithBindings(expr, f.ty, substitution)) else initDefaultAt(self, at, f.ty);
+                if (declared) |expr| initDeclaredDefaultAt(self, at, expr, f.ty, substitution) else initDefaultAt(self, at, f.ty);
             }
         },
         .array => |a| initElementDefaults(self, slot, a),
         else => unreachable,
     }
+}
+
+/// Write the default `expr` a `ty` field declares into the field's `slot`:
+/// a struct literal or `@default` is built in the slot itself.
+pub fn initDeclaredDefaultAt(self: *Lowering, slot: Ref, expr: *const Node, ty: TypeId, substitution: lower.DeclSubstitution) void {
+    if (Lowering.initializesInPlace(expr)) self.target_slot = .{ .ptr = slot, .ty = ty };
+    const value = self.lowerDefaultWithBindings(expr, ty, substitution);
+    self.target_slot = null;
+    self.builder.store(slot, value);
 }
 
 /// Run each element's default on the element, in a loop over the array at
@@ -1234,7 +1243,9 @@ fn initElementDefaults(self: *Lowering, slot: Ref, a: types.TypeInfo.ArrayInfo) 
 }
 
 /// Whether `ty`'s default runs the `default` of an `impl Default`: its own,
-/// or one a field that declares no default or an array element reaches.
+/// or one a field or an array element reaches. A field that declares a
+/// default reaches one only through a struct literal or `@default`, which
+/// is built in the field.
 pub fn defaultRunsImpl(self: *Lowering, ty: TypeId) bool {
     if (self.implementsDefault(ty)) return true;
     if (ty.isBuiltin()) return false;
@@ -1243,7 +1254,8 @@ pub fn defaultRunsImpl(self: *Lowering, ty: TypeId) bool {
         .@"struct" => |st| {
             const field_defaults = self.struct_defaults_by_tid.get(ty) orelse &.{};
             for (st.fields, 0..) |f, i| {
-                if (i < field_defaults.len and field_defaults[i] != null) continue;
+                const declared = if (i < field_defaults.len) field_defaults[i] else null;
+                if (declared) |expr| if (!Lowering.initializesInPlace(expr)) continue;
                 if (defaultRunsImpl(self, f.ty)) return true;
             }
             return false;

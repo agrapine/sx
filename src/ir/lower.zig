@@ -5487,6 +5487,7 @@ pub const Lowering = struct {
     pub const refuseOmittedField = lower_coerce.refuseOmittedField;
     pub const refuseDefaultlessPayload = lower_coerce.refuseDefaultlessPayload;
     pub const initDefaultAt = lower_coerce.initDefaultAt;
+    pub const initDeclaredDefaultAt = lower_coerce.initDeclaredDefaultAt;
     pub const defaultRunsImpl = lower_coerce.defaultRunsImpl;
     pub const defaultlessHelp = lower_coerce.defaultlessHelp;
     pub const hasDefault = lower_coerce.hasDefault;

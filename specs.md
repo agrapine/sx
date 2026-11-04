@@ -1312,7 +1312,9 @@ default. `@default`, `x : T;`, a field of type `T` a struct literal leaves out
 and each element of a default `[N]T` call `T.default` on the slot they
 initialize, which arrives uninitialized — at run time, in a compile-time
 evaluation, and in a module global, which is built in its own storage, so a
-default that keeps `self` keeps the global's address. It gives a struct a
+default that keeps `self` keeps the global's address. A field default written
+as a struct literal or `@default` is built in the field, so the defaults it
+reaches run there. It gives a struct a
 default whatever its fields; `T{}` stays the literal, built from the field
 defaults:
 
