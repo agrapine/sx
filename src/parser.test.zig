@@ -826,11 +826,31 @@ test "parser: the end of the file ends the last declaration" {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    var p = try Parser.init(alloc, "TAU :: 6;\nseed : i64 = 1\n");
+    var p = try Parser.init(alloc, "TAU :: 6;\nseed : i64\n");
     const decls = (try p.parse()).data.root.decls;
     try std.testing.expectEqual(@as(usize, 2), decls.len);
     try std.testing.expect(decls[0].data == .const_decl);
-    try std.testing.expect(decls[1].data.var_decl.value.?.data == .int_literal);
+    try std.testing.expect(decls[1].data.var_decl.value.?.data == .default_value);
+}
+
+// `name : T;` is `name : T = @default;`.
+test "parser: a typed declaration without a value holds the type's default" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const body = try parseBody(alloc,
+        \\f :: () -> void {
+        \\    slot : i64;
+        \\    g(slot);
+        \\}
+    );
+    const stmts = body.data.block.stmts;
+    try std.testing.expectEqual(@as(usize, 2), stmts.len);
+    const vd = stmts[0].data.var_decl;
+    try std.testing.expect(vd.type_annotation != null);
+    try std.testing.expect(vd.value.?.data == .default_value);
+    try std.testing.expect(stmts[1].data == .call);
 }
 
 // ---- Linkage tails ----
@@ -1461,6 +1481,30 @@ test "enum variant name starts point at each variant" {
     const ed = root.data.root.decls[0].data.enum_decl;
     try std.testing.expectEqual(@as(usize, 3), ed.variant_names.len);
     try expectNameStarts(src, ed.variant_names, ed.variant_name_starts);
+}
+
+// An `=` before a variant's `:` is its tag; one after its payload type is the
+// payload's default.
+test "an enum variant's payload default follows its type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(),
+        \\Shape :: enum {
+        \\    circle: f32;
+        \\    square: f32 = 1.5;
+        \\    raw: [4]u8 = ---;
+        \\    fixed = 7 : i32 = 2;
+        \\    none;
+        \\}
+    );
+    const ed = (try parser.parse()).data.root.decls[0].data.enum_decl;
+    try std.testing.expectEqual(@as(usize, 5), ed.variant_defaults.len);
+    try std.testing.expect(ed.variant_defaults[0] == null);
+    try std.testing.expect(ed.variant_defaults[1].?.data == .float_literal);
+    try std.testing.expect(ed.variant_defaults[2].?.data == .undef_literal);
+    try std.testing.expectEqual(@as(i64, 2), ed.variant_defaults[3].?.data.int_literal.value);
+    try std.testing.expectEqual(@as(i64, 7), ed.variant_values[3].?.data.int_literal.value);
+    try std.testing.expect(ed.variant_defaults[4] == null);
 }
 
 test "error tag name starts point at each tag" {

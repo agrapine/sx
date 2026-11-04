@@ -1986,17 +1986,52 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     };
     if (gi.id.index() >= self.module.globals.items.len) return;
     if (runInitializer(self, vd, gi.ty) != null) return;
+    if (readsDefaultImpl(self, vd, gi.ty)) {
+        self.default_run_globals.put(self.alloc, vd, {}) catch @panic("out of memory");
+        return;
+    }
     // Folding can append to `module.globals`, moving its items.
     const init_val = self.globalInitValue(vd, gi.ty);
     self.module.globals.items[gi.id.index()].init_val = init_val;
 }
 
-/// The expression a global's `@run` initializer evaluates for the global's
-/// value. An interface handle global, bare or optional, is built from its
-/// written initializer, which refuses `@run`; a global of unresolved type has
-/// no type to evaluate against.
+/// Whether a global's initializer folds once each default an `impl Default`
+/// sets stands in as its zero value, and reads one: that default runs code,
+/// so the global's value is evaluated rather than folded.
+fn readsDefaultImpl(self: *Lowering, vd: *const ast.VarDecl, ty: TypeId) bool {
+    if (vd.is_extern or !reachesDefaultImpl(self, ty)) return false;
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
+    const saved = self.impl_default_fold;
+    defer self.impl_default_fold = saved;
+    self.impl_default_fold = .{};
+    const folded = self.globalInitValue(vd, ty) != null;
+    return folded and self.impl_default_fold.?.reached;
+}
+
+/// Whether a value of `ty` can hold a default an `impl Default` sets: in the
+/// type itself, a field, an array element or an optional's payload.
+fn reachesDefaultImpl(self: *Lowering, ty: TypeId) bool {
+    if (self.implementsDefault(ty)) return true;
+    if (ty.isBuiltin()) return false;
+    return switch (self.module.types.get(ty)) {
+        .array => |a| reachesDefaultImpl(self, a.element),
+        .optional => |o| reachesDefaultImpl(self, o.child),
+        .@"struct" => |st| for (st.fields) |f| {
+            if (reachesDefaultImpl(self, f.ty)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+/// The expression a global's run initializer evaluates for the global's
+/// value: a `@run` initializer's, or a whole initializer that reads a default
+/// an `impl Default` sets. An interface handle global, bare or optional, is
+/// built from its written initializer, which refuses `@run`; a global of
+/// unresolved type has no type to evaluate against.
 fn runInitializer(self: *Lowering, vd: *const ast.VarDecl, ty: TypeId) ?*const Node {
     const v = vd.value orelse return null;
+    if (self.default_run_globals.contains(vd)) return v;
     if (v.data != .comptime_expr or ty == .unresolved) return null;
     const handle_ty = if (!ty.isBuiltin() and self.module.types.get(ty) == .optional) self.module.types.get(ty).optional.child else ty;
     if (self.isErasedProtocolType(handle_ty)) return null;

@@ -954,7 +954,7 @@ pub fn refuseEmptyLiteral(self: *Lowering, ty: TypeId, span: ast.Span) bool {
             const declared = self.module.types.get(last.owner).@"struct".fields[last.index];
             d.addHelpFmt(id, span, null, "write its elements as '.[ … ]'; '{s}' has no default value: field '{s}' of '{s}' is typed '{s}', which has none", .{ shown, path.items, self.formatTypeName(first.owner), self.formatTypeName(declared.ty) });
         } else {
-            d.addHelpFmt(id, span, null, "{s}; the default of '{s}' is 'null'", .{ none.why, self.formatTypeName(self.module.types.optionalOf(none.leaf)) });
+            d.addHelpFmt(id, span, null, "{s}; {s}", .{ none.why, self.defaultlessHelp(none.leaf) });
         }
         return true;
     }
@@ -2798,24 +2798,25 @@ pub fn lowerTaggedEnumLiteral(
     union_info: types.TypeInfo.EnumInfo,
     span: ast.Span,
 ) Ref {
-    if (self.findTaggedVariant(union_info, variant_name) == null) {
+    const index = self.findTaggedVariant(union_info, variant_name) orelse {
         self.emitBadEnumVariant(union_ty, union_info, variant_name, span);
         return self.builder.enumInit(0, Ref.none, union_ty);
-    }
-
+    };
     const tag = self.resolveVariantValue(union_ty, variant_name);
-    const name_id = self.module.types.internString(variant_name);
+    const payload_ty = union_info.variants[index].payload;
 
-    // Find the payload type for this variant
-    var payload_ty: TypeId = .void;
-    for (union_info.variants) |v| {
-        if (v.name == name_id) {
-            payload_ty = v.payload;
-            break;
+    if (payload_ty == .void) {
+        if (self.diagnostics) |d| {
+            const id = d.addFmtId(.err, span, "'{s}' carries no payload, and a brace group holds one", .{variant_name});
+            d.addHelpFmt(id, span, null, "write '.{s}'", .{variant_name});
         }
+        return self.builder.enumInit(tag, Ref.none, union_ty);
     }
 
-    if (payload_ty == .void) return self.builder.enumInit(tag, Ref.none, union_ty);
+    if (sl.field_inits.len == 0) {
+        if (self.variantDefault(union_ty, index)) |declared|
+            return self.builder.enumInit(tag, self.lowerDefaultWithBindings(declared, payload_ty, self.memberSubstitution(union_ty)), union_ty);
+    }
 
     // A struct payload's brace group is a literal of the payload struct. The
     // head is stripped, since a literal still carrying its variant spelling
@@ -2831,7 +2832,10 @@ pub fn lowerTaggedEnumLiteral(
         return self.builder.enumInit(tag, payload, union_ty);
     }
 
-    if (sl.field_inits.len == 0) return self.builder.enumInit(tag, Ref.none, union_ty);
+    if (sl.field_inits.len == 0) {
+        if (self.refuseDefaultlessPayload(union_ty, variant_name, payload_ty, span)) return self.builder.enumInit(tag, Ref.none, union_ty);
+        return self.builder.enumInit(tag, self.buildDefaultValue(payload_ty), union_ty);
+    }
 
     // Any other payload is the single value in the braces.
     if (sl.field_inits.len > 1) {
@@ -2850,6 +2854,12 @@ pub fn lowerTaggedEnumLiteral(
         val = self.coerceToType(val, src_ty, payload_ty);
     }
     return self.builder.enumInit(tag, val, union_ty);
+}
+
+/// The payload default variant `index` of `enum_ty` writes (`expr` or `---`).
+pub fn variantDefault(self: *Lowering, enum_ty: TypeId, index: usize) ?*const Node {
+    const defaults = self.variant_defaults_by_tid.get(enum_ty) orelse return null;
+    return if (index < defaults.len) defaults[index] else null;
 }
 
 pub fn findTaggedVariant(

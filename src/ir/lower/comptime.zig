@@ -117,10 +117,17 @@ pub fn constDefault(self: *Lowering, ty: TypeId, span: ast.Span, frame: ?*const 
     return constDefaultOf(self, ty, frame);
 }
 
-/// `buildDefaultValue`'s constant. Null when a field default does not fold.
+/// `buildDefaultValue`'s constant. Null when a field default does not fold,
+/// or the default is one an `impl Default` sets, which runs code; under
+/// `impl_default_fold` such a default stands in as its zero value.
 fn constDefaultOf(self: *Lowering, ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
     if (!self.readsAuthoredDefault(ty)) {
         if (isOptional(self, ty)) return nullConstant(self, ty);
+        return self.defaultConstant(ty) orelse .zeroinit;
+    }
+    if (self.implementsDefault(ty)) {
+        const fold = if (self.impl_default_fold) |*f| f else return null;
+        fold.reached = true;
         return self.defaultConstant(ty) orelse .zeroinit;
     }
     switch (self.module.types.get(ty)) {

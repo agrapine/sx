@@ -10,6 +10,8 @@ const ProtocolDeclInfo = program_index_mod.ProtocolDeclInfo;
 const ProtocolMethodInfo = program_index_mod.ProtocolMethodInfo;
 const ProtocolResolver = @import("../protocols.zig").ProtocolResolver;
 const resolver_mod = @import("../resolver.zig");
+const contracts = @import("../../contracts.zig");
+const imports = @import("../../imports.zig");
 
 const TypeId = types.TypeId;
 const Ref = inst_mod.Ref;
@@ -49,6 +51,7 @@ fn plainHasImpl(self: *Lowering, proto_node: *const Node, ty: TypeId) bool {
             };
             const p = self.protocolResolver().resolveProtocol(name, self.current_source_file) orelse return false;
             const pty = p.ty orelse return false;
+            if (isDefaultConstraint(self, pty)) return self.hasDefault(ty);
             const cname = self.resolveConcreteTypeName(ty) orelse return false;
             return firstUnimplementedMethod(self, pty, cname, ty) == null;
         },
@@ -200,6 +203,14 @@ fn fillOneTable(self: *Lowering, contract: TypeId, gid: inst_mod.GlobalId) void 
     const n: u32 = @intCast(self.module.types.infos.items.len);
     const rows = self.alloc.alloc(inst_mod.ConstantValue, @max(n, 1)) catch return;
     for (rows) |*r| r.* = if (erased) .{ .null_val = {} } else .{ .boolean = false };
+
+    if (isDefaultConstraint(self, contract)) {
+        for (rows, 0..) |*r, i| r.* = .{ .boolean = self.hasDefault(TypeId.fromIndex(@intCast(i))) };
+        const table = &self.module.globals.items[@intFromEnum(gid)];
+        table.ty = self.module.types.arrayOf(row_ty, @max(n, 1));
+        table.init_val = .{ .aggregate = rows };
+        return;
+    }
 
     var sites = self.protocol_impl_sites.iterator();
     while (sites.next()) |site| {
@@ -532,9 +543,78 @@ pub fn staticIsAnswer(self: *Lowering, subject: TypeId, node: *const Node) ?bool
     }
 }
 
+/// The module that declares the `Default` constraint.
+const default_module = "modules/std/core.sx";
+
+/// The `Default` constraint `std/core.sx` declares, registered. Null when the
+/// program does not hold that module.
+pub fn defaultConstraint(self: *Lowering) ?TypeId {
+    if (self.default_constraint) |known| return known;
+    const found = findDefaultConstraint(self);
+    self.default_constraint = found;
+    return found;
+}
+
+fn findDefaultConstraint(self: *Lowering) ?TypeId {
+    const table = self.program_index.decl_table orelse return null;
+    for (table.environments.items) |env| {
+        if (env.scope_path.len != 0 or !std.mem.endsWith(u8, env.source, default_module)) continue;
+        if (!declaredInStdlib(self, env.source)) continue;
+        const id = env.names.get("Default") orelse return null;
+        const raw = table.get(id).ref orelse return null;
+        const ref = imports.innerDeclRef(raw) orelse raw;
+        if (ref != .protocol_decl) return null;
+        const saved = self.lexicalContext();
+        self.setAuthorContext(id);
+        self.registerProtocolDecl(ref.protocol_decl);
+        self.restoreLexicalContext(saved);
+        return self.namedRefTid(ref, ref.protocol_decl.name);
+    }
+    return null;
+}
+
+/// True when `file` is the stdlib's `default_module`, by identity on disk.
+fn declaredInStdlib(self: *Lowering, file: []const u8) bool {
+    for (self.stdlib_paths) |root| {
+        const candidate = contracts.candidatePath(self.alloc, root, default_module) catch continue;
+        if (imports.sameFileIdentity(self.alloc, file, candidate)) return true;
+    }
+    return false;
+}
+
+pub fn isDefaultConstraint(self: *Lowering, proto_ty: TypeId) bool {
+    const default_ty = defaultConstraint(self) orelse return false;
+    return proto_ty == default_ty;
+}
+
+/// Whether an `impl Default for ty` conforms.
+pub fn implementsDefault(self: *Lowering, ty: TypeId) bool {
+    const proto = defaultConstraint(self) orelse return false;
+    const name = defaultConformerName(self, ty) orelse return false;
+    return firstUnimplementedMethod(self, proto, name, ty) == null;
+}
+
+/// The `default` an `impl Default for ty` provides, lowered. Null when no
+/// such impl conforms, or its lowering failed where it reported.
+pub fn defaultImplMethod(self: *Lowering, ty: TypeId) ?FuncId {
+    const proto = defaultConstraint(self) orelse return null;
+    const name = defaultConformerName(self, ty) orelse return null;
+    if (firstUnimplementedMethod(self, proto, name, ty) != null) return null;
+    const pd = self.getProtocolInfo(proto) orelse return null;
+    return ensureDispatchedMethod(self, proto, pd.name, name, ty, "default");
+}
+
+/// The name `ty` conforms under: a builtin's, or a nominal type's own. A
+/// pointer conforms as itself, never as its pointee.
+fn defaultConformerName(self: *Lowering, ty: TypeId) ?[]const u8 {
+    if (ty.isBuiltin()) return self.module.types.typeName(ty);
+    return nominalConformerName(self, ty);
+}
+
 /// Does `concrete_ty` satisfy the contract `proto_ty` declares? Waits on the
 /// impl-contribution discipline in both polarities before publishing.
 pub fn conformanceAnswer(self: *Lowering, proto_ty: TypeId, concrete_ty: TypeId) ?bool {
+    if (isDefaultConstraint(self, proto_ty)) return self.hasDefault(concrete_ty);
     const pd = self.getProtocolInfo(proto_ty) orelse return null;
     const cname = self.resolveConcreteTypeName(concrete_ty) orelse {
         if (implFactWaits(self, proto_ty, pd.name, concrete_ty, false)) return null;

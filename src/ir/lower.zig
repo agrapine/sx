@@ -885,6 +885,12 @@ pub const Lowering = struct {
     /// Globals a context default borrows, registered ahead of their scan's
     /// global pass; the default context holds this slot's address.
     ahead_globals: std.AutoHashMap(*const ast.VarDecl, inst_mod.GlobalId),
+    /// Globals whose initializer reads a default an `impl Default` sets: the
+    /// value is evaluated by a run initializer, since that default runs code.
+    default_run_globals: std.AutoHashMapUnmanaged(*const ast.VarDecl, void) = .empty,
+    /// Set while a global's initializer is folded with each default an `impl
+    /// Default` sets standing in as its zero value; `reached` records one.
+    impl_default_fold: ?ImplDefaultFold = null,
     /// FuncId-keyed lowered tracking — the identity twin of `lowered_functions`
     /// (which keys by name). A shadowed same-name author shares the winner's name
     /// but not its FuncId, so name-keyed tracking can't tell them apart; this
@@ -941,6 +947,9 @@ pub const Lowering = struct {
     /// reached: an interface's `(typeId, Q) → vtable-or-null`, a constraint's
     /// conformer bits. Minted on first read, filled when the impls are final.
     conformance_tables: std.AutoArrayHashMapUnmanaged(TypeId, inst_mod.GlobalId) = .empty,
+    /// The `Default` constraint `std/core.sx` declares, once looked up: null
+    /// inside when the program holds no such declaration.
+    default_constraint: ??TypeId = null,
     /// Exact receiver type recorded when a nullary-protocol impl method is
     /// declared. Synthesized default methods are authored in the protocol's
     /// module, where re-resolving their synthetic `self: *Target` annotation
@@ -1188,6 +1197,9 @@ pub const Lowering = struct {
     anon_default_views: std.AutoHashMap(TypeId, ?*const LocalTypes),
     /// Construction-handle defaults follow the flattened layout; spread fields have none.
     struct_defaults_by_tid: std.AutoHashMap(TypeId, []const ?*const Node),
+    /// Enum → the payload default each variant writes (`expr` or `---`), null
+    /// where it writes none.
+    variant_defaults_by_tid: std.AutoHashMap(TypeId, []const ?*const Node),
     /// (concrete TypeId, const name) → struct-level constant. TypeId-keyed
     /// twin of `struct_const_map`: the `"Struct.CONST"` string key is
     /// last-wins across same-name authors. When the head type
@@ -1825,6 +1837,8 @@ pub const Lowering = struct {
 
     /// Diagnostics off until `restore`, the list they would reach kept as
     /// `muted_diagnostics`.
+    pub const ImplDefaultFold = struct { reached: bool = false };
+
     pub const Mute = struct {
         l: *Lowering,
         diagnostics: ?*errors.DiagnosticList,
@@ -2018,6 +2032,7 @@ pub const Lowering = struct {
             .writer_types = std.AutoHashMap(*const anyopaque, ?*const LocalTypes).init(module.alloc),
             .anon_default_views = std.AutoHashMap(TypeId, ?*const LocalTypes).init(module.alloc),
             .struct_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
+            .variant_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
             .struct_const_by_tid = std.AutoHashMap(StructConstTidKey, StructConstInfo).init(module.alloc),
             .unique_lambdas = std.AutoHashMap(TypeId, lower_closure.UniqueLambda).init(module.alloc),
             .callable_nominals = std.AutoHashMap(TypeId, lower_protocol.CallableNominal).init(module.alloc),
@@ -2309,6 +2324,16 @@ pub const Lowering = struct {
             if (!view.found_existing) view.value_ptr.* = self.captureLocalTypes();
         }
         self.struct_defaults_by_tid.put(ty, defaults) catch @panic("out of memory");
+    }
+
+    pub fn recordVariantDefaults(self: *Lowering, ty: TypeId, defaults: []const ?*const Node) void {
+        if (defaults.len == 0) return;
+        for (defaults) |default| {
+            if (default) |node| {
+                if (node.source_file == null) @constCast(node).source_file = self.current_source_file;
+            }
+        }
+        self.variant_defaults_by_tid.put(ty, defaults) catch @panic("out of memory");
     }
 
     /// TYPE-NAME twin of `resolveInner` for callers holding a name rather than
@@ -5369,6 +5394,10 @@ pub const Lowering = struct {
     pub const allocViaAllocatorValue = lower_protocol.allocViaAllocatorValue;
     pub const firstUnimplementedMethod = lower_protocol.firstUnimplementedMethod;
     pub const conformanceAnswer = lower_protocol.conformanceAnswer;
+    pub const defaultConstraint = lower_protocol.defaultConstraint;
+    pub const isDefaultConstraint = lower_protocol.isDefaultConstraint;
+    pub const implementsDefault = lower_protocol.implementsDefault;
+    pub const defaultImplMethod = lower_protocol.defaultImplMethod;
     pub const boundNonConformance = lower_protocol.boundNonConformance;
     pub const resolveConcreteTypeName = lower_protocol.resolveConcreteTypeName;
     pub const checkBoundBindings = lower_bound.checkBindings;
@@ -5413,6 +5442,9 @@ pub const Lowering = struct {
     pub const readsAuthoredDefault = lower_coerce.readsAuthoredDefault;
     pub const refuseDefaultless = lower_coerce.refuseDefaultless;
     pub const refuseOmittedField = lower_coerce.refuseOmittedField;
+    pub const refuseDefaultlessPayload = lower_coerce.refuseDefaultlessPayload;
+    pub const defaultlessHelp = lower_coerce.defaultlessHelp;
+    pub const hasDefault = lower_coerce.hasDefault;
     pub const defaultless = lower_coerce.defaultless;
     pub const defaultlessFieldPath = lower_coerce.defaultlessFieldPath;
     pub const lowerCoercedDefault = lower_coerce.lowerCoercedDefault;
@@ -5692,6 +5724,7 @@ pub const Lowering = struct {
     pub const lowerQualifiedErrorMember = lower_expr.lowerQualifiedErrorMember;
     pub const lowerTaggedEnumLiteral = lower_expr.lowerTaggedEnumLiteral;
     pub const findTaggedVariant = lower_expr.findTaggedVariant;
+    pub const variantDefault = lower_expr.variantDefault;
     pub const emitBadVariant = lower_expr.emitBadVariant;
     pub const emitBadEnumVariant = lower_expr.emitBadEnumVariant;
     pub const isPayloadlessVariant = lower_expr.isPayloadlessVariant;

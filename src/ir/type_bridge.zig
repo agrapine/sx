@@ -34,6 +34,7 @@ const StatelessInner = struct {
         return structSpreadFields(self.table, self.resolveInner(node.data.spread_expr.operand)) catch null;
     }
     pub fn recordStructDefaults(_: StatelessInner, _: TypeId, _: []const ?*const Node) void {}
+    pub fn recordVariantDefaults(_: StatelessInner, _: TypeId, _: []const ?*const Node) void {}
     /// Bare TYPE-NAME twin of `resolveInner`, for callers that hold a name
     /// rather than an AST node (an error-set reference `!Named`). Flat:
     /// registered name → alias → stub, no visibility scoping.
@@ -556,12 +557,15 @@ pub fn resolveInlineEnum(ed: *const ast.EnumDecl, table: *TypeTable, inner: anyt
     const name_id = table.internString(ed.name);
     // Anonymous inline enums are shape-keyed, same as structs.
     if (std.mem.eql(u8, ed.name, "__anon")) {
-        return table.internAnonShape(buildEnumInfo(ed, table, inner));
+        const id = table.internAnonShape(buildEnumInfo(ed, table, inner));
+        inner.recordVariantDefaults(id, ed.variant_defaults);
+        return id;
     }
     if (table.findByName(name_id)) |existing| return existing;
     const info = buildEnumInfo(ed, table, inner);
     const id = table.internNominal(info, 0);
     table.updatePreservingKey(id, info);
+    inner.recordVariantDefaults(id, ed.variant_defaults);
     return id;
 }
 

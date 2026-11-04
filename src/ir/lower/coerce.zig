@@ -1082,14 +1082,16 @@ pub fn widenAnyToF64(self: *Lowering, any_val: Ref, tags: []const u64) Ref {
     return self.builder.emit(.{ .unbox_any = .{ .operand = any_val } }, .f64);
 }
 
-/// The default value of `ty`: each struct field takes its declared default or
-/// the default of its type, an array's element default fills every element
+/// The default value of `ty`: a type with an `impl Default` takes the value
+/// its `default` sets, each struct field takes its declared default or the
+/// default of its type, an array's element default fills every element
 /// before its terminator, and every other type takes its zero value. A type
 /// that has no default value (`defaultless`) reads zeroed: the compiler seeds
 /// a slot through here, and `@default` and a struct literal refuse such a
 /// type before they build its value.
 pub fn buildDefaultValue(self: *Lowering, ty: TypeId) Ref {
     if (!readsAuthoredDefault(self, ty)) return self.zeroValue(ty);
+    if (self.implementsDefault(ty)) return implDefaultValue(self, ty);
     switch (self.module.types.get(ty)) {
         .@"struct" => |st| {
             const field_defaults = self.struct_defaults_by_tid.get(ty) orelse &.{};
@@ -1168,10 +1170,22 @@ pub fn defaultValue(self: *Lowering, ty: TypeId, span: ast.Span) ?Ref {
     return buildDefaultValue(self, ty);
 }
 
-/// Whether `ty`'s default value holds a struct field default its author
-/// wrote, in a field, a field's field or an array element. Every other
-/// default is the zero value.
+/// `ty`'s default as its `impl Default` sets it: `default` initializes a
+/// fresh slot, which is the value.
+fn implDefaultValue(self: *Lowering, ty: TypeId) Ref {
+    const fid = self.defaultImplMethod(ty) orelse return self.zeroValue(ty);
+    const slot = self.builder.alloca(ty);
+    const func = self.module.getFunction(fid);
+    const args = self.alloc.dupe(Ref, &.{slot}) catch @panic("out of memory");
+    _ = self.builder.call(fid, self.prependCtxIfNeeded(func, args), func.ret);
+    return self.builder.load(slot, ty);
+}
+
+/// Whether `ty`'s default value holds a default its author wrote — a struct
+/// field default or an `impl Default` — in the type itself, a field, a
+/// field's field or an array element. Every other default is the zero value.
 pub fn readsAuthoredDefault(self: *Lowering, ty: TypeId) bool {
+    if (self.implementsDefault(ty)) return true;
     if (ty.isBuiltin()) return false;
     return switch (self.module.types.get(ty)) {
         .array => |a| readsAuthoredDefault(self, a.element),
@@ -1201,7 +1215,11 @@ pub const Defaultless = struct {
 
 pub fn defaultless(self: *Lowering, ty: TypeId) ?Defaultless {
     var leaf = ty;
-    while (!leaf.isBuiltin() and self.module.types.get(leaf) == .array) leaf = self.module.types.get(leaf).array.element;
+    while (true) {
+        if (self.implementsDefault(leaf)) return null;
+        if (leaf.isBuiltin() or self.module.types.get(leaf) != .array) break;
+        leaf = self.module.types.get(leaf).array.element;
+    }
     if (defaultlessWhy(self, leaf)) |why| return .{ .leaf = leaf, .why = why };
     if (leaf.isBuiltin() or self.module.types.get(leaf) != .@"struct") return null;
     const field_defaults = self.struct_defaults_by_tid.get(leaf) orelse &.{};
@@ -1220,8 +1238,23 @@ fn defaultlessWhy(self: *Lowering, ty: TypeId) ?[]const u8 {
     return switch (self.module.types.get(ty)) {
         .function => "a function value always names a function",
         .closure => "a closure always names a function",
+        .@"enum" => |e| if (e.is_flags) null else "an enum's default is the value its 'impl Default' sets",
         else => null,
     };
+}
+
+/// Whether `ty` has a default value: what `Default` asks of a type.
+pub fn hasDefault(self: *Lowering, ty: TypeId) bool {
+    return self.module.types.cvariadicCursorReach(ty) != .owned and defaultless(self, ty) == null;
+}
+
+/// The help that names how `leaf` gets a default: an enum through `impl
+/// Default`, any other type through `?leaf`, whose default is `null`.
+pub fn defaultlessHelp(self: *Lowering, leaf: TypeId) []const u8 {
+    const optional = self.formatTypeName(self.module.types.optionalOf(leaf));
+    if (!leaf.isBuiltin() and self.module.types.get(leaf) == .@"enum")
+        return std.fmt.allocPrint(self.alloc, "implement 'Default' for '{s}', or use '{s}', whose default is 'null'", .{ self.formatTypeName(leaf), optional }) catch @panic("out of memory");
+    return std.fmt.allocPrint(self.alloc, "the default of '{s}' is 'null'", .{optional}) catch @panic("out of memory");
 }
 
 /// Refuse `@default` at a type that has no default value. True when refused.
@@ -1233,8 +1266,19 @@ pub fn refuseDefaultless(self: *Lowering, ty: TypeId, span: ast.Span) bool {
     }
     if (self.diagnostics) |d| {
         const id = d.addFmtId(.err, span, "'{s}' has no default value: {s}", .{ self.formatTypeName(ty), none.why });
-        d.addHelpFmt(id, span, null, "the default of '{s}' is 'null'", .{self.formatTypeName(self.module.types.optionalOf(none.leaf))});
+        d.addHelpFmt(id, span, null, "{s}; '= ---' leaves it uninitialized", .{defaultlessHelp(self, none.leaf)});
     }
+    return true;
+}
+
+/// Refuse `.variant{}` at a variant of `enum_ty` that writes no payload
+/// default when its payload type has no default value. True when refused.
+pub fn refuseDefaultlessPayload(self: *Lowering, enum_ty: TypeId, variant: []const u8, payload_ty: TypeId, span: ast.Span) bool {
+    const none = defaultless(self, payload_ty) orelse return false;
+    const d = self.diagnostics orelse return true;
+    const shown = self.formatTypeName(payload_ty);
+    const id = d.addFmtId(.err, span, "variant '{s}' of '{s}' writes no payload default, and '{s}' has no default value: {s}", .{ variant, self.formatTypeName(enum_ty), shown, none.why });
+    d.addHelpFmt(id, span, null, "write the payload in the braces ('.{s}{{ … }}'), or give the variant a default ('{s}: {s} = …;' or '= ---')", .{ variant, variant, shown });
     return true;
 }
 
@@ -1260,14 +1304,14 @@ fn reportDefaultlessField(self: *Lowering, first: Defaultless.Field, none: Defau
     const id = d.addFmtId(.err, span, "field '{s}' of '{s}' is typed '{s}', which has no default value: {s}", .{ path.items, self.formatTypeName(first.owner), self.formatTypeName(declared.ty), none.why });
     const name = self.module.types.getString(declared.name);
     const owner = self.formatTypeName(last.owner);
-    const optional = self.formatTypeName(self.module.types.optionalOf(none.leaf));
+    const help = defaultlessHelp(self, none.leaf);
     if (!in_literal) {
-        d.addHelpFmt(id, span, null, "give field '{s}' of '{s}' a default or '= ---'; the default of '{s}' is 'null'", .{ name, owner, optional });
+        d.addHelpFmt(id, span, null, "give field '{s}' of '{s}' a default or '= ---'; {s}", .{ name, owner, help });
     } else if (std.meta.eql(first, last)) {
-        d.addHelpFmt(id, span, null, "supply '{s}' in the literal, or give it a default or '= ---'; the default of '{s}' is 'null'", .{ name, optional });
+        d.addHelpFmt(id, span, null, "supply '{s}' in the literal, or give it a default or '= ---'; {s}", .{ name, help });
     } else {
         const supplied = self.module.types.getString(self.module.types.get(first.owner).@"struct".fields[first.index].name);
-        d.addHelpFmt(id, span, null, "supply '{s}' in the literal, or give field '{s}' of '{s}' a default or '= ---'; the default of '{s}' is 'null'", .{ supplied, name, owner, optional });
+        d.addHelpFmt(id, span, null, "supply '{s}' in the literal, or give field '{s}' of '{s}' a default or '= ---'; {s}", .{ supplied, name, owner, help });
     }
 }
 

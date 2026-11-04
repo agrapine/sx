@@ -83,7 +83,7 @@ MAX : i32 : 100;
 x := 42;
 y : i32 = 0;
 z : i32 = ---;
-w : [4]u8 = @default;    // the type's default value
+w : [4]u8;               // the type's default value, `= @default`
 
 m := 1_000_000;          // 0x / 0o / 0b; `_` is grouping
 c : u8 = 'A';            // code point; no `char` type
@@ -158,6 +158,8 @@ if n != null { takeI32(n); }    // narrowed; a bare `takeI32(n)` is an error
 ```
 
 `..Base` in a struct body splices Base’s fields. Methods live in the body.
+
+An enum has a default value only through `impl Default` (`default :: (self: *Mode) { self.* = .idle; }`). Empty braces carry a variant's payload default: `.circle{}` is `.circle{0.0}`, and a variant may write its own (`square: f32 = 1.0;`).
 
 ### Generics and closures
 

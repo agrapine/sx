@@ -544,6 +544,9 @@ pub const EnumDecl = struct {
     /// `variant_names`, same order; `no_source_start` when synthesized.
     variant_name_starts: []const u32,
     variant_types: []const ?*Node = &.{}, // null entries = no payload; empty = payload-less enum
+    /// The payload default per variant (`circle: f32 = 1.0;`, `raw: [64]u8 =
+    /// ---;`), null where none is written; empty when no variant writes one.
+    variant_defaults: []const ?*Node = &.{},
     is_flags: bool = false,
     variant_values: []const ?*Node = &.{}, // explicit value per variant (null = auto), empty = all auto
     backing_type: ?*Node = null, // optional backing type: enum u8 { ... }

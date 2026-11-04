@@ -254,6 +254,7 @@ fn walk(self: *Lowering, node: *const Node) void {
         .enum_decl => |ed| {
             for (ed.variant_types) |t| if (t) |tt| walk(self, tt);
             for (ed.variant_values) |v| if (v) |vv| walk(self, vv);
+            for (ed.variant_defaults) |d| if (d) |dd| walk(self, dd);
             if (ed.backing_type) |bt| walk(self, bt);
         },
         .union_decl => |ud| for (ud.field_types) |t| walk(self, t),

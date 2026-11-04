@@ -610,23 +610,42 @@ Color :: enum {
 
 // Enum with payloads
 Shape :: enum {
-    circle: f32;    // typed variant
-    rect: i32;      // typed variant
-    none;           // void variant
+    circle: f32;        // typed variant; payload default 0.0
+    square: f32 = 1.0;  // payload default 1.0
+    raw: [64]u8 = ---;  // payload default undefined
+    rect: Rect;         // payload default Rect{}
+    none;               // void variant
 }
 ```
 A variant is named `.circle` where its enum is known from context, or
 `Shape.circle` anywhere; the two spellings mean one thing.
+
+A payload variant's default is written as a struct field's is: `= expr` or
+`= ---` after its type, else the default of the payload type — for a struct
+payload, the literal `T{}`. An `=` before the `:` is the variant's tag
+([Enum Definition](#enum-definition)), never its payload default.
 
 #### Construction
 ```sx
 c := Color.red;                  // payload-less
 s : Shape = .circle{3.14};       // inferred from context
 s = .none;                       // void variant
-s = Shape.rect{42};              // explicit prefix
+s = Shape.square{2.0};           // explicit prefix
+s = .square{};                   // the payload default, 1.0
+s = .rect{ w = 3 };              // Rect{ w = 3 }
 ```
-A variant with a payload carries it in a brace group; a void variant takes none.
-The brace rules are those of [§12 Payloads](#payloads).
+A variant with a payload carries it in a brace group; a void variant takes
+none, so `.none{}` is a compile error. `.circle` without braces builds no
+value (§Equality). Empty braces carry the variant's
+payload default, whatever the payload type, and are a compile error where the
+variant writes no default and its payload type has none. A struct payload's
+non-empty brace group is a literal of that struct. An error member's braces
+follow [§12 Payloads](#payloads).
+
+#### Default value
+An enum other than a flags enum has no default value of its own: tag 0 names a
+variant like any other. It has one through
+[`impl Default`](#41-the-default-constraint), which picks the value.
 
 #### Payload Access
 ```sx
@@ -754,7 +773,9 @@ Bar :: struct {
 A field without an explicit default whose type has no default value has no
 default either: a literal that leaves it out, and `@default` of its struct, is
 a compile error; a literal that supplies it, and a field declared `= ---` or
-with a default, is not:
+with a default, is not. A struct that implements
+[`Default`](#41-the-default-constraint) has the default its impl sets
+whatever its fields, and a literal still builds from the field defaults:
 ```sx
 Store :: struct { gpa: Allocator; count: i64; }
 a := Store{ gpa = context.allocator };   // ok
@@ -1274,6 +1295,45 @@ instantiation compiles them against the concrete `Self`.
 
 A marker constraint (empty body) is legal; it partitions types for
 overload/bound purposes and costs nothing.
+
+##### 4.1 The `Default` constraint
+
+`std/core.sx` declares the constraint a type sets its own default value
+through:
+
+```sx
+Default :: constraint {
+    default :: (self: *Self);
+}
+```
+
+A type that implements it has the default its `default` sets. `@default`,
+`x : T;`, a field of type `T` a struct literal leaves out and each element of
+a default `[N]T` call `T.default` on the slot they initialize, which arrives
+uninitialized — at run time and in a global's or a compile-time evaluation
+alike. It gives a struct a default whatever its fields; `T{}` stays the
+literal, built from the field defaults:
+
+```sx
+Color :: enum { red; green; blue; }
+impl Default for Color {
+    default :: (self: *Color) { self.* = .red; }
+}
+
+Store :: struct { gpa: Allocator; count: i64; }
+impl Default for Store {
+    default :: (self: *Store) { self.* = .{ gpa = context.allocator }; }
+}
+
+c : Color;      // .red
+s : Store;      // gpa = context.allocator, count = 0
+```
+
+`$T/Default` and `T is Default` accept every type that has a default value
+(§[`@default`](#default)), an impl or not: `i64 is Default` is true, and so is
+a struct whose every field has a default. `Color is Default` is true only
+through the impl above. The method itself is an impl's: `T.default` names one
+only where `T` implements `Default`.
 
 #### 5. Interfaces
 
@@ -3489,11 +3549,20 @@ name := value;
 // explicit type
 name : type = value;
 
+// the type's default value (type required)
+name : type;
+
 // undefined (type required)
 name : type = ---;
 ```
 
-The `:=` operator creates a mutable binding. The type is inferred unless explicitly annotated. A binding sets a value or says `= ---`.
+The `:=` operator creates a mutable binding. The type is inferred unless explicitly annotated.
+
+`name : type;` is `name : type = @default;`, in a body and at module scope:
+the binding holds [`@default`](#default) of its type, and a type with no
+default value is refused as `@default` refuses it. A function parameter takes
+no such default: a call supplies its argument unless the parameter writes one
+([Default Parameter Values](#default-parameter-values)).
 
 `name : type = ---;` leaves the value undefined (uninitialized memory). Reading before writing is undefined behavior.
 
@@ -3502,7 +3571,7 @@ Examples:
 x := 42;              // i32, mutable
 x := if true then 1 else 2;
 z : Foo = .variant2;  // Foo, mutable, explicit type
-a : Foo = .{};        // Foo, per-field defaults (a=0, b=42, c=undef)
+a : Foo;              // Foo, per-field defaults (a=0, b=42, c=undef)
 b : Foo = ---;        // Foo, entirely undefined
 ```
 
@@ -3514,6 +3583,7 @@ no type of its own and takes no argument naming one: `x := @default` and
 
 | Type | `@default` |
 |---|---|
+| a type with an `impl Default` | what its `default` sets on the slot |
 | integer, float, `bool` | `0`, `0.0`, `false` |
 | `*T`, `[*]T`, `[*:X]T`, `?T` | `null` |
 | `[]T`, `[:X]T`, `string` | the empty view `{ ptr = null, len = 0 }` |
@@ -3521,6 +3591,7 @@ no type of its own and takes no argument naming one: `x := @default` and
 | `Type` | `void` |
 | struct | its field defaults, as `T{}` |
 | `[N]T`, `[N:X]T` | `N` copies of `T`'s default, then `X` |
+| flags enum | the empty set |
 | `@Vector(N, T)` | zero lanes |
 | every other type | its zero value |
 
@@ -3532,7 +3603,8 @@ pairs : [2]Pair = @default;                                    // Pair{}, Pair{}
 
 A non-optional interface handle, function, closure or open set has no default
 value: each of its values names what it refers to, and `?T`'s default is
-`null`. `@VaList` has none either: it has no value form.
+`null`. An enum has none of its own ([Enum Types](#default-value)).
+`@VaList` has none either: it has no value form.
 
 ### Function Definition
 
@@ -6802,7 +6874,9 @@ raise .C{};                  // struct payload — each field takes its default
 
 The brace group **juxtaposes** the member (§Trailing Blocks); no glue or
 adjacency rule applies. A payload travels as a by-value copy, and a static string
-inside one stays live. Enum variants construct the same way (§Enum Types).
+inside one stays live. Enum variants construct the same way, except that their
+empty braces carry the variant's payload default at any payload type (§Enum
+Types).
 
 ### `raise`
 
@@ -7212,7 +7286,8 @@ at_fn_decl      = AT_IDENT '::' '(' params? ')' ('->' ret_type)? end
                   // a compiler-implemented function; the sigil is the marker,
                   // so no keyword, body, ABI, or linkage follows
 var_decl        = IDENT ':=' expr end
-                | IDENT ':' type '=' expr end
+                | IDENT ':' type ('=' expr)? end
+                  // no `= expr` is `= @default`
                 | IDENT ':' type 'extern' linkage_tail end
 linkage_tail    = IDENT? STRING?    // `[LIB] ["csym"]`; the declaration's
                   // `end` closes the tail
@@ -7223,10 +7298,11 @@ chan            = set_ref
                 | '(' set_ref ('|' set_ref)+ ')'   // a composition is parenthesized under `!`
 enum_decl       = IDENT '::' 'enum' '{' set_members '}'
 set_members     = set_member (';' set_member)* ';'?
-set_member      = IDENT ('=' (expr | 'else'))? (':' type)?
-                  // the `=` part is an enum member's stated tag, or `else` for
-                  // the member the rest of the backing integer reaches; the
-                  // type is the member's payload
+set_member      = IDENT ('=' (expr | 'else'))? (':' type ('=' expr)?)?
+                  // the first `=` part is an enum member's stated tag, or
+                  // `else` for the member the rest of the backing integer
+                  // reaches; the type is the member's payload, and the `=`
+                  // after it an enum variant's payload default
 struct_decl     = IDENT '::' 'struct' '{' struct_members '}'
 struct_members  = (struct_member (';' struct_member)* ';'? )?
                   // members are `;`-separated; a trailing `;` before `}` is optional
