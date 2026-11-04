@@ -1312,12 +1312,12 @@ default. `@default`, `x : T;`, a field of type `T` a struct literal leaves out
 and each element of a default `[N]T` call `T.default` on the slot they
 initialize, which arrives uninitialized — at run time, in a compile-time
 evaluation, and in a module global, which is built in its own storage, so a
-default that keeps `self` keeps the global's address. A struct, array or
-variant literal and `@default` that initialize a variable, a global, a field,
-an element, or the payload of an optional or a variant, as written or as a
-declared default, are built in it, so the defaults they reach run there. It
-gives a struct a default whatever its fields; `T{}` stays the literal, built
-from the field defaults:
+default that keeps `self` keeps the global's address. A struct, union, array
+or variant literal and `@default` that initialize a variable, a global, a
+field, a union member, an element, or the payload of an optional or a
+variant, as written or as a declared default, are built in it, so the
+defaults they reach run there. It gives a struct a default whatever its
+fields; `T{}` stays the literal, built from the field defaults:
 
 ```sx
 Color :: enum { red; green; blue; }
@@ -1704,9 +1704,9 @@ the granted facility is per-pair facts — a probe, `T is C`, a conversion
 a `::` comptime constant, and at an interface-typed field inside an
 escaping comptime aggregate. A `:` global's own initializer is the
 static position of §6.6, and runs this path only where it holds a part
-no constant holds — a default an `impl Default` sets (§4.1) or a variant
-with a payload — when it is built in the global's own storage. The
-escape resolves per the referent:
+no constant holds — a default an `impl Default` sets (§4.1), a variant
+with a payload, or a union literal — when it is built in the global's own
+storage. The escape resolves per the referent:
 
 - a referent that *is* a declared global — a named instance, the object
   behind a context default — relocates `ctx` to that global's symbol:

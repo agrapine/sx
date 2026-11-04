@@ -381,7 +381,7 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
             else => null,
         },
         .array_literal => |al| constArrayLiteralInner(self, al.elements, expected_ty, frame),
-        .struct_literal => |sl| if (buildsVariant(self, &sl, expected_ty))
+        .struct_literal => |sl| if (buildsUnfoldable(self, &sl, expected_ty))
             unfoldablePart(self, expected_ty)
         else if (sl.field_inits.len == 0 and expected_ty != .unresolved and self.refuseEmptyLiteral(expected_ty, expr.span))
             null
@@ -571,9 +571,16 @@ fn tagConstant(self: *Lowering, e: types.TypeInfo.EnumInfo, tag: i64) inst_mod.C
     return .{ .aggregate = fields };
 }
 
+/// Whether struct literal `sl` builds a `ty` no constant holds: a union, or
+/// a variant of an enum with a payload.
+pub fn buildsUnfoldable(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId) bool {
+    if (!ty.isBuiltin() and self.module.types.get(ty) == .@"union") return true;
+    return buildsVariant(self, sl, ty);
+}
+
 /// Whether struct literal `sl` builds a variant of `ty`, an enum with a
 /// payload: `.name{ … }` or `E.name{ … }`.
-pub fn buildsVariant(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId) bool {
+fn buildsVariant(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId) bool {
     const te = sl.type_expr orelse return false;
     if (ty.isBuiltin() or self.module.types.get(ty) != .@"enum" or !self.module.types.get(ty).@"enum".hasPayload()) return false;
     return switch (te.data) {

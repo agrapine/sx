@@ -1997,8 +1997,8 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
 
 /// Whether a global's initializer folds once each part no constant holds
 /// stands in as a zero value, and holds one: a default an `impl Default`
-/// sets, which runs code, or a variant with a payload. Its value is
-/// evaluated rather than folded.
+/// sets, which runs code, a variant with a payload, or a union literal. Its
+/// value is evaluated rather than folded.
 fn holdsUnfoldablePart(self: *Lowering, vd: *const ast.VarDecl, ty: TypeId) bool {
     if (vd.is_extern or !reachesUnfoldable(self, ty)) return false;
     const mute = Lowering.Mute.enter(self);
@@ -2011,13 +2011,14 @@ fn holdsUnfoldablePart(self: *Lowering, vd: *const ast.VarDecl, ty: TypeId) bool
 }
 
 /// Whether a value of `ty` can hold a part no constant holds: a type with an
-/// `impl Default`, or an enum with a payload, as the type itself, a field, an
-/// array element or an optional's payload.
+/// `impl Default`, an enum with a payload, or a union, as the type itself, a
+/// field, an array element or an optional's payload.
 fn reachesUnfoldable(self: *Lowering, ty: TypeId) bool {
     if (self.implementsDefault(ty)) return true;
     if (ty.isBuiltin()) return false;
     return switch (self.module.types.get(ty)) {
         .@"enum" => |e| e.hasPayload(),
+        .@"union" => true,
         .array => |a| reachesUnfoldable(self, a.element),
         .optional => |o| reachesUnfoldable(self, o.child),
         .@"struct" => |st| for (st.fields) |f| {
@@ -2151,7 +2152,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
         },
         .bool_literal => |bl| .{ .boolean = bl.value },
         .array_literal => |al| self.constArrayLiteral(al.elements, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
-        .struct_literal => |sl| if (self.buildsVariant(&sl, var_ty))
+        .struct_literal => |sl| if (self.buildsUnfoldable(&sl, var_ty))
             self.unfoldablePart(var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before)
         else if (sl.field_inits.len == 0 and var_ty != .unresolved and self.refuseEmptyLiteral(var_ty, v.span))
             null

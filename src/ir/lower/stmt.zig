@@ -3358,7 +3358,7 @@ fn fieldLvaluePtrFrom(self: *Lowering, obj_ptr: Ref, obj_ty: TypeId, res: FieldR
 /// different arms, would silently let a later store clobber an earlier one —
 /// reject it loudly (no silent last-wins). Payload enums never reach here
 /// (handled earlier in `lowerStructLiteral`).
-pub fn lowerUnionLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span) Ref {
+pub fn lowerUnionLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, dest: ?Lowering.TargetSlot, span: ast.Span) Ref {
     // Empty `.{}` is an undefined union value — the spec's `--- ` form.
     if (sl.field_inits.len == 0) return self.builder.constUndef(ty);
 
@@ -3397,23 +3397,30 @@ pub fn lowerUnionLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: Type
         }
     }
 
-    // Construct: write each member at its lvalue into an undefined union slot.
-    const slot = self.builder.alloca(ty);
+    // Construct: write each member at its lvalue into the undefined union
+    // slot the literal initializes, or storage of its own. A member value
+    // built in place is built in the member.
+    const into = self.slotFor(dest, ty);
+    const slot = into orelse self.builder.alloca(ty);
     for (sl.field_inits) |fi| {
         const fname = fi.name.?; // validated above
-        const member_ty = (self.fieldLvalueResolve(ty, fname) orelse unreachable).valueType();
-        const saved_tt = self.target_type;
-        self.target_type = member_ty;
-        const val = self.lowerExpr(fi.value);
-        self.target_type = saved_tt;
         const fl = self.fieldLvaluePtr(slot, ty, fname) orelse unreachable;
+        const saved_tt = self.target_type;
+        self.target_type = fl.ty;
+        if (Lowering.initializesInPlace(fi.value)) self.target_slot = .{ .ptr = fl.ptr, .ty = fl.ty };
+        const val = self.lowerExpr(fi.value);
+        self.target_slot = null;
+        self.target_type = saved_tt;
         if (self.refuseVoidElement(self.builder.getRefType(val), fl.ty, self.module.types.internString(fname), 0, fi.value.span)) {
             self.builder.store(fl.ptr, self.zeroValue(fl.ty));
         } else {
             self.builder.store(fl.ptr, self.coerceToType(val, self.builder.getRefType(val), fl.ty));
         }
     }
-    return self.builder.load(slot, ty);
+    const result = self.builder.load(slot, ty);
+    if (into == null)
+        self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = slot };
+    return result;
 }
 
 /// True when `obj.field` names a DIRECT variant of a payload enum — a store

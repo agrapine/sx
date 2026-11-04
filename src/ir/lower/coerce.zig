@@ -1267,8 +1267,8 @@ pub fn defaultRunsImpl(self: *Lowering, ty: TypeId) bool {
 
 /// Whether building a `ty` (its default, a literal of it, or a variant
 /// literal) can run the `default` of an `impl Default`: its own, or one a
-/// field, an array element, an optional's payload or a variant's payload
-/// reaches.
+/// field, a union member, an array element, an optional's payload or a
+/// variant's payload reaches.
 pub fn buildRunsImpl(self: *Lowering, ty: TypeId) bool {
     if (ty.isBuiltin()) return false;
     if (self.implementsDefault(ty)) return true;
@@ -1276,6 +1276,9 @@ pub fn buildRunsImpl(self: *Lowering, ty: TypeId) bool {
         .array => |a| buildRunsImpl(self, a.element),
         .optional => |o| buildRunsImpl(self, o.child),
         .@"struct" => |st| for (st.fields) |f| {
+            if (buildRunsImpl(self, f.ty)) break true;
+        } else false,
+        .@"union" => |u| for (u.fields) |f| {
             if (buildRunsImpl(self, f.ty)) break true;
         } else false,
         .@"enum" => |e| for (e.variants) |v| {

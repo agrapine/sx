@@ -640,7 +640,7 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
     // overlapping zero-fill clobbers the named member. Tagged
     // unions were already handled above.
     if (!ty.isBuiltin() and self.module.types.get(ty) == .@"union") {
-        return self.lowerUnionLiteral(sl, ty, span);
+        return self.lowerUnionLiteral(sl, ty, dest, span);
     }
 
     // A bare struct literal against an optional target `?T` builds the INNER
