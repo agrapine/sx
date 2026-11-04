@@ -572,6 +572,10 @@ pub const Vm = struct {
     /// such a global with the instance's bytes, so an address inside it
     /// escapes as the same address inside the global.
     built_globals: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// The globals whose initializer this evaluation is running, innermost
+    /// last. Such a global has no value yet: its own initializer reaches the
+    /// instance it is building, any other initializer reaching it is a cycle.
+    initializing: std.ArrayList(inst_mod.GlobalId) = .empty,
     /// The image objects minted for comptime temporaries, keyed by the VM
     /// object they materialize. The map is per-evaluation, which is exactly the
     /// scope identity dedup has: two evaluations produce distinct objects.
@@ -609,6 +613,7 @@ pub const Vm = struct {
         self.global_addr_cache.deinit();
         self.global_instances.deinit(self.gpa);
         self.built_globals.deinit(self.gpa);
+        self.initializing.deinit(self.gpa);
         self.image_objects.deinit();
         self.call_stack.deinit(self.gpa);
         self.live_slots.deinit(self.gpa);
@@ -634,7 +639,11 @@ pub const Vm = struct {
     fn runEntryArgs(self: *Vm, func_id: FuncId, extra: []const Reg) Error!Reg {
         const module = self.module orelse return self.failMsg("comptime VM: entry run needs a module");
         const func = module.getFunction(func_id);
-        if (func.builds_global) |gid| self.built_globals.put(self.gpa, gid.index(), {}) catch @panic("comptime VM: out of memory (built globals)");
+        if (func.builds_global) |gid| {
+            self.enterInitializer(gid);
+            self.built_globals.put(self.gpa, gid.index(), {}) catch @panic("comptime VM: out of memory (built globals)");
+        }
+        defer if (func.builds_global != null) self.leaveInitializer();
         var argbuf: std.ArrayList(Reg) = .empty;
         defer argbuf.deinit(self.gpa);
         if (func.has_implicit_ctx) {
@@ -732,28 +741,72 @@ pub const Vm = struct {
 
     /// Evaluate comptime global `gid` to its Reg value — lazily running its
     /// `comptime_func` (with implicit-ctx bootstrap), or reading a scalar static
-    /// `init_val` — memoized in `global_cache`.
+    /// `init_val` — memoized in `global_cache`. An aggregate a run wrapper
+    /// built in the global's instance is that instance.
     fn evalGlobal(self: *Vm, gid: inst_mod.GlobalId) Error!Reg {
         const module = self.module orelse return self.failMsg("comptime VM: global_get needs a module");
         const idx = gid.index();
-        if (self.global_cache.get(idx)) |r| return r;
         if (idx >= module.globals.items.len) return self.failMsg("comptime VM: global_get index out of range");
         const global = &module.globals.items[idx];
+        const table = try self.requireTable();
+        if (self.isInitializing(gid)) {
+            const instance = try self.unfinishedInstance(gid);
+            return if (kindOf(table, global.ty) == .aggregate) instance else self.readField(table, instance, global.ty);
+        }
+        if (self.global_cache.get(idx)) |r| return r;
         if (self.global_addr_cache.get(idx)) |addr| {
-            const table = try self.requireTable();
             if (kindOf(table, global.ty) == .aggregate) {
                 self.global_cache.put(idx, addr) catch @panic("comptime VM: out of memory (global cache)");
                 return addr;
             }
         }
         const r: Reg = if (global.comptime_func) |fid|
-            try self.runSuccess(module, module.getFunction(fid).ret, global.name, try self.runEntry(fid))
+            try self.runGlobalInitializer(gid, fid)
         else if (global.init_val) |iv|
             try self.constToReg(iv, global.ty)
         else
             return self.failMsg("comptime VM: global_get of a global with no comptime_func / init_val");
-        self.global_cache.put(idx, r) catch @panic("comptime VM: out of memory (global cache)");
-        return r;
+        const value = if (kindOf(table, global.ty) == .aggregate) self.global_addr_cache.get(idx) orelse r else r;
+        self.global_cache.put(idx, value) catch @panic("comptime VM: out of memory (global cache)");
+        return value;
+    }
+
+    /// The value global `gid`'s run wrapper `fid` produces. A wrapper that
+    /// builds the global enters it itself (`runEntryArgs`).
+    fn runGlobalInitializer(self: *Vm, gid: inst_mod.GlobalId, fid: FuncId) Error!Reg {
+        const module = self.module orelse return self.failMsg("comptime VM: global initializer needs a module");
+        const func = module.getFunction(fid);
+        if (func.builds_global == null) self.enterInitializer(gid);
+        defer if (func.builds_global == null) self.leaveInitializer();
+        return self.runSuccess(module, func.ret, module.globals.items[gid.index()].name, try self.runEntry(fid));
+    }
+
+    fn enterInitializer(self: *Vm, gid: inst_mod.GlobalId) void {
+        self.initializing.append(self.gpa, gid) catch @panic("comptime VM: out of memory (initializing globals)");
+    }
+
+    fn leaveInitializer(self: *Vm) void {
+        _ = self.initializing.pop();
+    }
+
+    fn isInitializing(self: *const Vm, gid: inst_mod.GlobalId) bool {
+        for (self.initializing.items) |g| if (g == gid) return true;
+        return false;
+    }
+
+    /// The instance of global `gid`, whose initializer is running, as its own
+    /// initializer reaches it: the storage it is building. Reached from any
+    /// other initializer, or before its own one built it, it has no value.
+    fn unfinishedInstance(self: *Vm, gid: inst_mod.GlobalId) Error!Addr {
+        const module = self.module orelse return self.failMsg("comptime VM: global initializer needs a module");
+        const reaching = self.initializing.items[self.initializing.items.len - 1];
+        if (reaching == gid) {
+            if (self.global_addr_cache.get(gid.index())) |instance| return instance;
+        }
+        return self.failFmt("the initializer of '{s}' reaches '{s}', whose own initializer is still running", .{
+            module.types.getString(module.globals.items[reaching.index()].name),
+            module.types.getString(module.globals.items[gid.index()].name),
+        });
     }
 
     /// Convert a static `ConstantValue` (a global's `init_val`) to a Reg. An
@@ -776,22 +829,43 @@ pub const Vm = struct {
         };
     }
 
+    /// The address of global `gid`'s instance in this evaluation: the value
+    /// its initializer gives it, laid out once. The run wrapper that builds
+    /// the global gets fresh storage to build in.
     fn evalGlobalAddress(self: *Vm, gid: inst_mod.GlobalId) Error!Reg {
         const module = self.module orelse return self.failMsg("comptime VM: global address needs a module");
-        if (self.global_addr_cache.get(gid.index())) |cached| return cached;
-        if (gid.index() >= module.globals.items.len) return self.failMsg("comptime VM: global address out of range");
-        const g = &module.globals.items[gid.index()];
+        const idx = gid.index();
+        if (idx >= module.globals.items.len) return self.failMsg("comptime VM: global address out of range");
+        const g = &module.globals.items[idx];
         const table = try self.requireTable();
-        if (kindOf(table, g.ty) == .aggregate) {
-            if (self.global_cache.get(gid.index())) |cached| {
-                self.recordGlobalInstance(cached, table.typeSizeBytes(g.ty), gid);
-                return cached;
+        if (self.isInitializing(gid)) {
+            const builder = if (g.comptime_func) |fid| module.getFunction(fid).builds_global else null;
+            const building = builder != null and builder.? == gid and
+                self.initializing.items[self.initializing.items.len - 1] == gid and
+                !self.global_addr_cache.contains(idx);
+            if (!building) return self.unfinishedInstance(gid);
+        } else {
+            if (self.global_addr_cache.get(idx)) |cached| return cached;
+            if (g.init_val == null and g.comptime_func != null) {
+                _ = try self.evalGlobal(gid);
+                if (self.global_addr_cache.get(idx)) |built| return built;
+            }
+            if (kindOf(table, g.ty) == .aggregate) {
+                if (self.global_cache.get(idx)) |cached| {
+                    self.recordGlobalInstance(cached, table.typeSizeBytes(g.ty), gid);
+                    self.global_addr_cache.put(idx, cached) catch @panic("comptime VM: out of memory (global address cache)");
+                    return cached;
+                }
             }
         }
         const addr = self.machine.allocBytes(table.typeSizeBytes(g.ty), table.typeAlignBytes(g.ty));
         self.recordGlobalInstance(addr, table.typeSizeBytes(g.ty), gid);
-        if (g.init_val) |iv| try self.layoutConst(table, iv, g.ty, addr);
-        self.global_addr_cache.put(gid.index(), addr) catch @panic("comptime VM: out of memory (global address cache)");
+        if (g.init_val) |iv| {
+            try self.layoutConst(table, iv, g.ty, addr);
+        } else if (self.global_cache.get(idx)) |word| {
+            try self.writeField(table, addr, g.ty, word);
+        }
+        self.global_addr_cache.put(idx, addr) catch @panic("comptime VM: out of memory (global address cache)");
         return addr;
     }
 
@@ -1579,14 +1653,14 @@ pub const Vm = struct {
                 if (kindOf(table, ins.ty) != .aggregate) return .{ .value = value };
                 return .{ .value = try self.copyAggregate(table, value, ins.ty, self.slotFor(table, frame, ref, ins.ty)) };
             },
-            // `&global` — the global's declared initializer laid into comptime
-            // memory, once per evaluation. The instance is VM-LOCAL: a store
-            // through it lands on compile-time state that is discarded, and only
-            // an escape relocates the address back to the global's symbol —
-            // except in the run wrapper that builds the global, whose stores
-            // are the image's bytes. `kDefaultContext` keeps its own
-            // materialization (the implicit ctx that every entry frame is
-            // handed).
+            // `&global` — the value the global's initializer gives it, laid
+            // into comptime memory once per evaluation. The instance is
+            // VM-LOCAL: a store through it lands on compile-time state that is
+            // discarded, and only an escape relocates the address back to the
+            // global's symbol — except in the run wrapper that builds the
+            // global, whose stores are the image's bytes. `kDefaultContext`
+            // keeps its own materialization (the implicit ctx that every entry
+            // frame is handed).
             .global_addr => |gid| {
                 const module = self.module orelse return self.failMsg("comptime VM: global_addr needs a module");
                 if (gid.index() < module.globals.items.len and

@@ -1603,8 +1603,13 @@ completes — comptime code cannot mutate globals: the VM reads globals
 into VM-local copies and never writes back. A VM object **corresponds**
 to a declared global by provenance: it is the object the VM created to
 represent that global when first referenced (the context-default fold
-included); correspondence survives borrows, not copies — a struct copy
-is a new object and escapes through the temporary path.
+included), holding the value the global's initializer gives it;
+correspondence survives borrows, not copies — a struct copy is a new
+object and escapes through the temporary path. An initializer that runs
+at compile time — a `@run`, a default an `impl Default` sets (§4.1) —
+runs once in each evaluation that references its global, and one that
+reaches a global whose own initializer is still running is a compile
+error.
 
 **Scheduling.** Comptime entangled with conformance — the conditions and
 iterables of top-level `inline if`/`inline for`, any `@run` they
