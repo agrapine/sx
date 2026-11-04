@@ -1307,13 +1307,14 @@ Default :: constraint {
 }
 ```
 
-A type that implements it has the default its `default` sets. `@default`,
-`x : T;`, a field of type `T` a struct literal leaves out and each element of
-a default `[N]T` call `T.default` on the slot they initialize, which arrives
-uninitialized — at run time, in a compile-time evaluation, and in a module
-global, which is built in its own storage, so a default that keeps `self`
-keeps the global's address. It gives a struct a default whatever its fields;
-`T{}` stays the literal, built from the field defaults:
+A struct, enum or union the program declares implements it to set its own
+default. `@default`, `x : T;`, a field of type `T` a struct literal leaves out
+and each element of a default `[N]T` call `T.default` on the slot they
+initialize, which arrives uninitialized — at run time, in a compile-time
+evaluation, and in a module global, which is built in its own storage, so a
+default that keeps `self` keeps the global's address. It gives a struct a
+default whatever its fields; `T{}` stays the literal, built from the field
+defaults:
 
 ```sx
 Color :: enum { red; green; blue; }
@@ -1329,6 +1330,10 @@ impl Default for Store {
 c : Color;      // .red
 s : Store;      // gpa = context.allocator, count = 0
 ```
+
+No other type implements it: a primitive, pointer, slice, optional, array or
+vector keeps its built-in default — `impl Default for i64` is a compile error —
+and a type declared for the purpose gives another.
 
 `$T/Default` and `T is Default` accept every type that has a default value
 (§[`@default`](#default)), an impl or not: `i64 is Default` is true, and so is

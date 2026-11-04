@@ -594,10 +594,10 @@ pub fn defaultImplMethod(self: *Lowering, ty: TypeId) ?FuncId {
     return ensureDispatchedMethod(self, proto, pd.name, name, ty, "default");
 }
 
-/// The name `ty` conforms under: a builtin's, or a nominal type's own. A
-/// pointer conforms as itself, never as its pointee.
+/// The name a declared struct, enum or union conforms under; every other
+/// type has its default built in.
 fn defaultConformerName(self: *Lowering, ty: TypeId) ?[]const u8 {
-    if (ty.isBuiltin()) return self.module.types.typeName(ty);
+    if (ty.isBuiltin()) return null;
     return nominalConformerName(self, ty);
 }
 
