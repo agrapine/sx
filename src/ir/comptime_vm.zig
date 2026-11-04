@@ -1274,6 +1274,15 @@ pub const Vm = struct {
                 const sty = try self.aggType(table, fa, ref_types);
                 return .{ .value = frame.get(fa.base.index()) + fieldOffset(table, sty, fa.field_index) };
             },
+            .union_get => |fa| {
+                const table = try self.requireTable();
+                const at = frame.get(fa.base.index()) + try self.memberAreaOffset(table, try self.aggType(table, fa, ref_types));
+                return .{ .value = try self.loadValue(table, at, ins.ty, frame, ref) };
+            },
+            .union_gep => |fa| {
+                const table = try self.requireTable();
+                return .{ .value = frame.get(fa.base.index()) + try self.memberAreaOffset(table, try self.aggType(table, fa, ref_types)) };
+            },
 
             // ── Arrays (contiguous, elem-size stride) ───────────
             .index_get => |b| {
@@ -3110,6 +3119,16 @@ pub const Vm = struct {
                         try self.bridgeValue(alloc, table, try self.readField(table, reg + table.payloadOffset(e), payload_ty), payload_ty, mode);
                     return .{ .aggregate = out };
                 }
+                if (info == .@"union") {
+                    // Which member is live is not in the value, so a member
+                    // holding an address could not escape by its type.
+                    for (info.@"union".fields) |f| if (holdsAddress(table, f.ty))
+                        return self.failFmt("escape: a '{s}' value cannot leave compile time: its member '{s}' may hold an address, and the value does not say which member is live", .{ table.typeName(ty), table.getString(f.name) });
+                    const bytes = try self.machine.bytes(reg, table.typeSizeBytes(ty));
+                    const out = alloc.alloc(Value, bytes.len) catch return self.failMsg("reg→value: out of memory (union)");
+                    for (bytes, out) |b, *o| o.* = .{ .int = b };
+                    return .{ .aggregate = out };
+                }
                 return self.failMsg("reg→value: aggregate shape not bridged yet");
             },
             .unsupported => return self.failMsg("reg→value: unsupported type"),
@@ -3255,9 +3274,33 @@ pub const Vm = struct {
         return .{ .aggregate = out };
     }
 
+    /// Whether a `ty` value holds a compile-time address or function
+    /// reference: a word that means something in the image only when it
+    /// escapes by its type.
+    fn holdsAddress(table: *const types.TypeTable, ty: TypeId) bool {
+        if (ty == .string or ty == .string_z or ty == .any) return true;
+        if (ty.isBuiltin()) return false;
+        return switch (table.get(ty)) {
+            .pointer, .many_pointer, .slice, .function, .closure => true,
+            .@"struct" => |s| for (s.fields) |f| {
+                if (holdsAddress(table, f.ty)) break true;
+            } else false,
+            .@"union" => |u| for (u.fields) |f| {
+                if (holdsAddress(table, f.ty)) break true;
+            } else false,
+            .@"enum" => |e| for (e.variants) |v| {
+                if (holdsAddress(table, v.payload)) break true;
+            } else false,
+            .array => |a| holdsAddress(table, a.element),
+            .optional => |o| holdsAddress(table, o.child),
+            .failable => |f| holdsAddress(table, f.value),
+            else => false,
+        };
+    }
+
     /// How a value of type `ty` is held: a register word (scalar, pointer,
     /// func-ref, enum tag, error tag, pointer-child or high-bit optional) or
-    /// by-address in comptime memory (struct, array, tuple, slice, string,
+    /// by-address in comptime memory (struct, union, array, tuple, slice, string,
     /// `{fnPtr, env}` closure, `any`, payload enum, any other optional).
     /// Everything else — `void`, `noreturn`, `unresolved`, vectors — is
     /// `.unsupported`.
@@ -3288,7 +3331,7 @@ pub const Vm = struct {
             // a struct) — same as the `enum_init` write path.
             .@"enum" => |e| if (e.hasPayload()) .aggregate else .word,
             .@"error" => .word, // the error channel is a u32 tag id — a word
-            .@"struct", .array, .slice, .failable, .closure => .aggregate,
+            .@"struct", .@"union", .array, .slice, .failable, .closure => .aggregate,
             // `?T`: a one-word sentinel child is null-as-0 and a high-bit
             // optional is its storage word (word); else `{T, i1}` by-address.
             .optional => |o| if (optChildIsPtr(table, o.child) or table.optionalShape(o.child) == .high_bit) .word else .aggregate,
@@ -3537,6 +3580,20 @@ pub const Vm = struct {
         const raw = fa.base_type orelse (try self.refTy(ref_types, fa.base));
         if (!raw.isBuiltin() and table.get(raw) == .pointer) return table.get(raw).pointer.pointee;
         return raw;
+    }
+
+    /// Where the members of union or payload enum `ty` start in its value: a
+    /// union's at its own address, a payload enum's in its payload area.
+    fn memberAreaOffset(self: *Vm, table: *const types.TypeTable, ty: TypeId) Error!Addr {
+        if (!ty.isBuiltin()) switch (table.get(ty)) {
+            .@"union" => return 0,
+            .@"enum" => |e| {
+                if (e.layout != null) return self.failMsg("comptime VM: a payload member of an enum with a stated layout not yet ported (layout differs)");
+                return table.payloadOffset(e);
+            },
+            else => {},
+        };
+        return self.failMsg("comptime VM: a member access on a value that is neither a union nor a payload enum");
     }
 
     fn pointeeOf(table: *const types.TypeTable, ty: TypeId) TypeId {

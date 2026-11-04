@@ -1726,7 +1726,9 @@ escape resolves per the referent:
   referent's bytes are walked by its concrete layout; nested handles
   recurse (their referents materialize and all of their words resolve),
   interior pointers recurse, function references resolve to their
-  symbols; an escape whose carried value cannot be walked is refused;
+  symbols, and a union is its bytes, since its value does not say which
+  member is live — one with a member that may hold an address cannot be
+  walked; an escape whose carried value cannot be walked is refused;
 - the handle's third word resolves at link to the `(interface, type,
   impl)` vtable of the impl carried from its coercion site;
 - an escape is a **value use** of its instantiation (§6.6).

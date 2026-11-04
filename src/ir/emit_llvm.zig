@@ -1629,6 +1629,7 @@ pub const LLVMEmitter = struct {
                 return c.LLVMConstArray2(llvm_elem_ty, elem_vals.ptr, @intCast(elem_vals.len));
             }
             if (info == .@"enum" and info.@"enum".layout == null) return self.variantConst(info.@"enum", ty, fields, global_name);
+            if (info == .@"union") return self.unionConst(ty, fields, global_name);
             // Only a flag-shaped optional reaches here as an aggregate: the VM
             // bridges a pointer-word one as the child's own Value and a
             // high-bit one as its storage word. The `{ payload, i1 }`
@@ -1693,6 +1694,23 @@ pub const LLVMEmitter = struct {
         const parts = [_]c.LLVMValueRef{ tag_const, self.valueToLLVMConst(fields[1], payload_ty, global_name) };
         const offsets = [_]usize{ 0, self.ir_mod.types.payloadOffset(e) };
         return self.packedConst(&parts, &offsets, self.ir_mod.types.typeSizeBytes(ty));
+    }
+
+    /// A union's value, its bytes, as a packed constant of the union's size.
+    fn unionConst(self: *LLVMEmitter, ty: TypeId, fields: []const Value, global_name: []const u8) c.LLVMValueRef {
+        const size = self.ir_mod.types.typeSizeBytes(ty);
+        if (fields.len != size) {
+            std.debug.print(
+                "error: comptime init of '{s}' produced a '{s}' of {} bytes, and the target's is {} bytes\n",
+                .{ global_name, self.ir_mod.types.typeName(ty), fields.len, size },
+            );
+            return self.failGlobalInit(self.toLLVMType(ty));
+        }
+        const bytes = self.alloc.alloc(c.LLVMValueRef, size) catch unreachable;
+        defer self.alloc.free(bytes);
+        for (fields, bytes) |field, *byte| byte.* = c.LLVMConstInt(self.cached_i8, @bitCast(field.int), 0);
+        const parts = [_]c.LLVMValueRef{c.LLVMConstArray2(self.cached_i8, bytes.ptr, size)};
+        return self.packedConst(&parts, &.{0}, size);
     }
 
     /// A packed constant of `size` bytes holding each part at its offset,
