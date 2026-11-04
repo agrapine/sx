@@ -3565,6 +3565,11 @@ pub const Lowering = struct {
     }
 
     pub fn emitFieldError(self: *Lowering, obj_ty: TypeId, field: []const u8, span: ast.Span) Ref {
+        self.reportFieldNotFound(obj_ty, field, span);
+        return self.poison(.unresolved);
+    }
+
+    pub fn reportFieldNotFound(self: *Lowering, obj_ty: TypeId, field: []const u8, span: ast.Span) void {
         // A field access on an already-`.unresolved` object is USUALLY a
         // cascade from an upstream type-resolution failure that was already
         // diagnosed (e.g. an unresolvable / oversized array dimension) —
@@ -3590,7 +3595,6 @@ pub const Lowering = struct {
                 diags.addFmt(.err, span, "cannot access field '{s}': the object expression's type failed to resolve with no prior diagnostic — compiler inference gap; the access would lower to an undefined value (please reduce and file)", .{field});
             }
         }
-        return self.poison(.unresolved);
     }
 
     /// Get the alloca Ref for an expression, if it's a simple variable reference.
@@ -5136,6 +5140,7 @@ pub const Lowering = struct {
     pub const constStructLiteral = lower_comptime.constStructLiteral;
     pub const buildsUnfoldable = lower_comptime.buildsUnfoldable;
     pub const unfoldablePart = lower_comptime.unfoldablePart;
+    pub const constUnfoldableLiteral = lower_comptime.constUnfoldableLiteral;
     pub const constEnumLiteral = lower_comptime.constEnumLiteral;
     pub const constQualifiedVariant = lower_comptime.constQualifiedVariant;
     pub const foldSourceConstInt = lower_comptime.foldSourceConstInt;
@@ -5195,6 +5200,7 @@ pub const Lowering = struct {
     pub const FieldLvalueMention = lower_stmt.FieldLvalueMention;
     pub const storeSwizzle = lower_stmt.storeSwizzle;
     pub const lowerUnionLiteral = lower_stmt.lowerUnionLiteral;
+    pub const checkUnionLiteral = lower_stmt.checkUnionLiteral;
     pub const diagPayloadVariantWrite = lower_stmt.diagPayloadVariantWrite;
     pub const lowerExprAsPtr = lower_stmt.lowerExprAsPtr;
     pub const nonstoreAddress = lower_stmt.nonstoreAddress;
@@ -5786,6 +5792,8 @@ pub const Lowering = struct {
     pub const variantDefault = lower_expr.variantDefault;
     pub const emitBadVariant = lower_expr.emitBadVariant;
     pub const emitBadEnumVariant = lower_expr.emitBadEnumVariant;
+    pub const bracedVariant = lower_expr.bracedVariant;
+    pub const refuseExtraPayloadValues = lower_expr.refuseExtraPayloadValues;
     pub const isPayloadlessVariant = lower_expr.isPayloadlessVariant;
     pub const isElseMember = lower_expr.isElseMember;
     pub const elseMemberCall = lower_expr.elseMemberCall;

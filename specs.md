@@ -1707,7 +1707,9 @@ escaping comptime aggregate. A `:` global's own initializer is the
 static position of §6.6, and runs this path only where it holds a part
 no constant holds — a default an `impl Default` sets (§4.1), a variant
 with a payload, or a union literal — when it is built in the global's own
-storage. The escape resolves per the referent:
+storage. The values such a literal holds, a variant's payload and a union's
+member, are compile-time constants, as a struct literal's fields are. The
+escape resolves per the referent:
 
 - a referent that *is* a declared global — a named instance, the object
   behind a context default — relocates `ctx` to that global's symbol:

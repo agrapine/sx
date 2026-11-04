@@ -2153,7 +2153,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
         .bool_literal => |bl| .{ .boolean = bl.value },
         .array_literal => |al| self.constArrayLiteral(al.elements, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
         .struct_literal => |sl| if (self.buildsUnfoldable(&sl, var_ty))
-            self.unfoldablePart(var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before)
+            self.constUnfoldableLiteral(&sl, var_ty, v.span, null) orelse self.diagnoseNonConstGlobal(vd, v, errors_before)
         else if (sl.field_inits.len == 0 and var_ty != .unresolved and self.refuseEmptyLiteral(var_ty, v.span))
             null
         else

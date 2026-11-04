@@ -382,7 +382,7 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
         },
         .array_literal => |al| constArrayLiteralInner(self, al.elements, expected_ty, frame),
         .struct_literal => |sl| if (buildsUnfoldable(self, &sl, expected_ty))
-            unfoldablePart(self, expected_ty)
+            constUnfoldableLiteral(self, &sl, expected_ty, expr.span, frame)
         else if (sl.field_inits.len == 0 and expected_ty != .unresolved and self.refuseEmptyLiteral(expected_ty, expr.span))
             null
         else
@@ -588,6 +588,53 @@ fn buildsVariant(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId) bool
         .field_access => |fa| self.payloadEnumHead(fa) == ty,
         else => false,
     };
+}
+
+/// The constant of union or variant literal `sl` at `ty`: `unfoldablePart`'s,
+/// once each value the literal holds folds as a struct literal's field does.
+/// Null once refused, or when one does not fold.
+pub fn constUnfoldableLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
+    if (sl.init_block != null) return null;
+    if (self.module.types.get(ty) == .@"union") {
+        if (!self.checkUnionLiteral(sl, ty, span)) return null;
+        for (sl.field_inits) |fi| {
+            const member_ty = self.fieldLvalueResolve(ty, fi.name.?).?.valueType();
+            _ = constExprValueInner(self, fi.value, member_ty, frame) orelse return null;
+        }
+    } else {
+        _ = constVariantPayload(self, sl, ty, span, frame) orelse return null;
+    }
+    return unfoldablePart(self, ty);
+}
+
+/// The constant of the payload variant literal `sl` gives a `ty`: the
+/// variant's declared default for empty braces, a struct payload's literal,
+/// the payload type's default for other empty braces, or the single value.
+/// Null once refused, or when it does not fold.
+fn constVariantPayload(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
+    const name = switch (sl.type_expr.?.data) {
+        .enum_literal => |el| el.name,
+        .field_access => |fa| fa.field,
+        else => unreachable,
+    };
+    const e = self.module.types.get(ty).@"enum";
+    const index = self.bracedVariant(name, ty, e, span) orelse return null;
+    const payload_ty = e.variants[index].payload;
+    if (sl.field_inits.len == 0) {
+        if (self.variantDefault(ty, index)) |declared| return constFieldDefault(self, ty, payload_ty, declared, frame);
+    }
+    if (!payload_ty.isBuiltin() and self.module.types.get(payload_ty) == .@"struct") {
+        var payload_sl = sl.*;
+        payload_sl.type_expr = null;
+        payload_sl.struct_name = null;
+        return constStructLiteralInner(self, &payload_sl, payload_ty, span, frame, null, true);
+    }
+    if (sl.field_inits.len == 0) {
+        if (self.refuseDefaultlessPayload(ty, name, payload_ty, span)) return null;
+        return constDefaultOf(self, payload_ty, frame);
+    }
+    if (self.refuseExtraPayloadValues(name, payload_ty, sl.field_inits.len, span)) return null;
+    return constExprValueInner(self, sl.field_inits[0].value, payload_ty, frame);
 }
 
 /// The constant of a `ty` part no constant holds: a default an `impl

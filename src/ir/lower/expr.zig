@@ -2835,20 +2835,10 @@ pub fn lowerTaggedEnumLiteral(
     dest: ?Lowering.TargetSlot,
     span: ast.Span,
 ) Ref {
-    const index = self.findTaggedVariant(union_info, variant_name) orelse {
-        self.emitBadEnumVariant(union_ty, union_info, variant_name, span);
+    const index = bracedVariant(self, variant_name, union_ty, union_info, span) orelse
         return self.builder.enumInit(0, Ref.none, union_ty);
-    };
     const tag = self.resolveVariantValue(union_ty, variant_name);
     const payload_ty = union_info.variants[index].payload;
-
-    if (payload_ty == .void) {
-        if (self.diagnostics) |d| {
-            const id = d.addFmtId(.err, span, "'{s}' carries no payload, and a brace group holds one", .{variant_name});
-            d.addHelpFmt(id, span, null, "write '.{s}'", .{variant_name});
-        }
-        return self.builder.enumInit(tag, Ref.none, union_ty);
-    }
 
     // A payload whose building can run an `impl Default` is built in the
     // payload area of the slot the literal initializes, or of storage of its
@@ -2867,6 +2857,32 @@ pub fn lowerTaggedEnumLiteral(
     if (into == null)
         self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = storage };
     return result;
+}
+
+/// The index of the variant `variant_name` a brace group builds a value of
+/// `union_ty` as. Null once refused: no such variant, or one with no payload.
+pub fn bracedVariant(self: *Lowering, variant_name: []const u8, union_ty: TypeId, union_info: types.TypeInfo.EnumInfo, span: ast.Span) ?usize {
+    const index = self.findTaggedVariant(union_info, variant_name) orelse {
+        self.emitBadEnumVariant(union_ty, union_info, variant_name, span);
+        return null;
+    };
+    if (union_info.variants[index].payload == .void) {
+        if (self.diagnostics) |d| {
+            const id = d.addFmtId(.err, span, "'{s}' carries no payload, and a brace group holds one", .{variant_name});
+            d.addHelpFmt(id, span, null, "write '.{s}'", .{variant_name});
+        }
+        return null;
+    }
+    return index;
+}
+
+/// Refuse a brace group at `span` holding `count` values for variant
+/// `variant_name`, whose `payload_ty` is not a struct. True when refused.
+pub fn refuseExtraPayloadValues(self: *Lowering, variant_name: []const u8, payload_ty: TypeId, count: usize, span: ast.Span) bool {
+    if (count <= 1) return false;
+    if (self.diagnostics) |diags|
+        diags.addFmt(.err, span, "variant '{s}' takes a single {s} payload, but {d} values were given", .{ variant_name, self.formatTypeName(payload_ty), count });
+    return true;
 }
 
 /// The payload brace group `sl` gives variant `index` of `union_ty`, built in
@@ -2913,11 +2929,7 @@ fn variantPayload(
     }
 
     // Any other payload is the single value in the braces.
-    if (sl.field_inits.len > 1) {
-        if (self.diagnostics) |diags| {
-            diags.addFmt(.err, span, "variant '{s}' takes a single {s} payload, but {d} values were given", .{ variant_name, self.formatTypeName(payload_ty), sl.field_inits.len });
-        }
-    }
+    _ = refuseExtraPayloadValues(self, variant_name, payload_ty, sl.field_inits.len, span);
     const value = sl.field_inits[0].value;
     const saved_tt = self.target_type;
     self.target_type = payload_ty;

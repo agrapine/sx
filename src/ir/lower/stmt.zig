@@ -3174,7 +3174,7 @@ const FieldResolution = union(enum) {
 
     /// The field's value type — what the caller coerces the rhs to / sets as
     /// the RHS target type. Identical regardless of the GEP path taken.
-    fn valueType(self: FieldResolution) TypeId {
+    pub fn valueType(self: FieldResolution) TypeId {
         return switch (self) {
             .union_direct => |u| u.ty,
             .union_promoted => |u| u.ty,
@@ -3361,41 +3361,7 @@ fn fieldLvaluePtrFrom(self: *Lowering, obj_ptr: Ref, obj_ty: TypeId, res: FieldR
 pub fn lowerUnionLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, dest: ?Lowering.TargetSlot, span: ast.Span) Ref {
     // Empty `.{}` is an undefined union value — the spec's `--- ` form.
     if (sl.field_inits.len == 0) return self.builder.constUndef(ty);
-
-    // Validate every member is named and all share one arm.
-    const Arm = struct { promoted: bool, index: u32 };
-    var arm: ?Arm = null;
-    for (sl.field_inits) |fi| {
-        const fname = fi.name orelse {
-            if (self.diagnostics) |d|
-                d.addFmt(.err, span, "a union literal must name its member(s): `.{{ member = value }}` (positional union init is ambiguous)", .{});
-            return self.zeroValue(ty);
-        };
-        const res = self.fieldLvalueResolve(ty, fname) orelse {
-            _ = self.emitFieldError(ty, fname, span);
-            return self.zeroValue(ty);
-        };
-        const cur: Arm = switch (res) {
-            .union_direct => |u| .{ .promoted = false, .index = u.index },
-            .union_promoted => |u| .{ .promoted = true, .index = u.variant_index },
-            // A union name never resolves to `.indexed`, but be safe rather
-            // than silently mis-store.
-            .indexed, .swizzle => {
-                _ = self.emitFieldError(ty, fname, span);
-                return self.zeroValue(ty);
-            },
-        };
-        if (arm) |a| {
-            // Allowed only when BOTH are promoted members of the SAME variant.
-            if (!a.promoted or !cur.promoted or a.index != cur.index) {
-                if (self.diagnostics) |d|
-                    d.addFmt(.err, span, "a union literal may set only one member, or several members of the same anonymous-struct arm — '{s}'s members overlay the same storage", .{self.formatTypeName(ty)});
-                return self.zeroValue(ty);
-            }
-        } else {
-            arm = cur;
-        }
-    }
+    if (!checkUnionLiteral(self, sl, ty, span)) return self.zeroValue(ty);
 
     // Construct: write each member at its lvalue into the undefined union
     // slot the literal initializes, or storage of its own. A member value
@@ -3421,6 +3387,45 @@ pub fn lowerUnionLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: Type
     if (into == null)
         self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = slot };
     return result;
+}
+
+/// Whether union literal `sl` of `ty` names each member it sets, all of one
+/// arm. Reported at `span` when not.
+pub fn checkUnionLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span) bool {
+    const Arm = struct { promoted: bool, index: u32 };
+    var arm: ?Arm = null;
+    for (sl.field_inits) |fi| {
+        const fname = fi.name orelse {
+            if (self.diagnostics) |d|
+                d.addFmt(.err, span, "a union literal must name its member(s): `.{{ member = value }}` (positional union init is ambiguous)", .{});
+            return false;
+        };
+        const res = self.fieldLvalueResolve(ty, fname) orelse {
+            self.reportFieldNotFound(ty, fname, span);
+            return false;
+        };
+        const cur: Arm = switch (res) {
+            .union_direct => |u| .{ .promoted = false, .index = u.index },
+            .union_promoted => |u| .{ .promoted = true, .index = u.variant_index },
+            // A union name never resolves to `.indexed`, but be safe rather
+            // than silently mis-store.
+            .indexed, .swizzle => {
+                self.reportFieldNotFound(ty, fname, span);
+                return false;
+            },
+        };
+        if (arm) |a| {
+            // Allowed only when BOTH are promoted members of the SAME variant.
+            if (!a.promoted or !cur.promoted or a.index != cur.index) {
+                if (self.diagnostics) |d|
+                    d.addFmt(.err, span, "a union literal may set only one member, or several members of the same anonymous-struct arm — '{s}'s members overlay the same storage", .{self.formatTypeName(ty)});
+                return false;
+            }
+        } else {
+            arm = cur;
+        }
+    }
+    return true;
 }
 
 /// True when `obj.field` names a DIRECT variant of a payload enum — a store
