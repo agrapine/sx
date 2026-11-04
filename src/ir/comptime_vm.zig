@@ -394,6 +394,7 @@ fn startEvaluation(
         .state = .{ .completed = null },
     };
     e.vm.table = &module.types;
+    e.vm.target_pointer_size = module.types.pointer_size;
     e.vm.module = module;
     e.vm.build_config = build_config;
     e.vm.source_map = source_map;
@@ -575,6 +576,9 @@ pub const Vm = struct {
     /// last. Such a global has no value yet: only the run wrapper building it
     /// in place uses its instance.
     initializing: std.ArrayList(inst_mod.GlobalId) = .empty,
+    /// The pointer width of the target the image is built for. The VM lays
+    /// its values out at the host's (`TypeTable.pointer_size` while it runs).
+    target_pointer_size: u8 = @sizeOf(usize),
     /// The image objects minted for comptime temporaries, keyed by the VM
     /// object they materialize. The map is per-evaluation, which is exactly the
     /// scope identity dedup has: two evaluations produce distinct objects.
@@ -3169,10 +3173,16 @@ pub const Vm = struct {
                     return .{ .aggregate = out };
                 }
                 if (info == .@"union") {
-                    // Which member is live is not in the value, so a member
-                    // holding an address could not escape by its type.
-                    for (info.@"union".fields) |f| if (holdsAddress(table, f.ty))
-                        return self.failFmt("escape: a '{s}' value cannot leave compile time: its member '{s}' may hold an address, and the value does not say which member is live", .{ table.typeName(ty), table.getString(f.name) });
+                    // Which member is live is not in the value, so its bytes
+                    // escape as they are: a member holding an address could
+                    // not escape by its type, nor one the target lays out at
+                    // another pointer width.
+                    for (info.@"union".fields) |f| {
+                        if (holdsAddress(table, f.ty))
+                            return self.failFmt("escape: a '{s}' value cannot leave compile time: its member '{s}' may hold an address, and the value does not say which member is live", .{ table.typeName(ty), table.getString(f.name) });
+                        if (self.target_pointer_size != table.pointer_size and followsPointerWidth(table, f.ty))
+                            return self.failFmt("escape: a '{s}' value cannot leave compile time: its member '{s}' is laid out by the pointer width, which differs between the compiler and the target, and the value does not say which member is live", .{ table.typeName(ty), table.getString(f.name) });
+                    }
                     const bytes = try self.machine.bytes(reg, table.typeSizeBytes(ty));
                     const out = alloc.alloc(Value, bytes.len) catch return self.failMsg("reg→value: out of memory (union)");
                     for (bytes, out) |b, *o| o.* = .{ .int = b };
@@ -3321,6 +3331,30 @@ pub const Vm = struct {
                 .null_val;
         }
         return .{ .aggregate = out };
+    }
+
+    /// Whether a `ty` value's layout follows the pointer width: it holds a
+    /// `usize` or `isize` at some depth.
+    fn followsPointerWidth(table: *const types.TypeTable, ty: TypeId) bool {
+        if (ty == .usize or ty == .isize) return true;
+        if (ty.isBuiltin()) return false;
+        return switch (table.get(ty)) {
+            .usize, .isize => true,
+            .@"struct" => |s| for (s.fields) |f| {
+                if (followsPointerWidth(table, f.ty)) break true;
+            } else false,
+            .@"union" => |u| for (u.fields) |f| {
+                if (followsPointerWidth(table, f.ty)) break true;
+            } else false,
+            .@"enum" => |e| followsPointerWidth(table, e.tag_type) or for (e.variants) |v| {
+                if (followsPointerWidth(table, v.payload)) break true;
+            } else false,
+            .array => |a| followsPointerWidth(table, a.element),
+            .vector => |v| followsPointerWidth(table, v.element),
+            .optional => |o| followsPointerWidth(table, o.child),
+            .failable => |f| followsPointerWidth(table, f.value),
+            else => false,
+        };
     }
 
     /// Whether a `ty` value holds a compile-time address or function

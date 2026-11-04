@@ -1729,7 +1729,9 @@ escape resolves per the referent:
   interior pointers recurse, function references resolve to their
   symbols, and a union is its bytes, since its value does not say which
   member is live — one with a member that may hold an address cannot be
-  walked; an escape whose carried value cannot be walked is refused;
+  walked, nor, for a target whose pointer width is not the compiler's,
+  one with a member that width lays out (a `usize` or `isize` at any
+  depth); an escape whose carried value cannot be walked is refused;
 - the handle's third word resolves at link to the `(interface, type,
   impl)` vtable of the impl carried from its coercion site;
 - an escape is a **value use** of its instantiation (§6.6).
