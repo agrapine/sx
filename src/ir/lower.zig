@@ -848,6 +848,14 @@ pub const Lowering = struct {
     /// visibility gate must not fire on the spelling that replaces it.
     respelled_ufcs_callees: std.AutoHashMapUnmanaged(*const Node, void) = .empty,
     target_type: ?TypeId = null, // target type for struct/enum literals without explicit names
+    /// The slot the struct literal or `@default` being lowered initializes,
+    /// as a variable's initializer or a field of a literal built in place.
+    /// The expression it names takes it before lowering anything else.
+    target_slot: ?TargetSlot = null,
+    /// The storage the last struct literal built in storage of its own
+    /// allocated, beside the value it loaded from there: an unannotated
+    /// variable whose initializer is that value takes the storage as its slot.
+    literal_storage: ?LiteralStorage = null,
     /// Synthetic call-default roots keyed by node identity. Unlike caller-owned
     /// comptime substitutions (which also carry `Node.source_file`), a declared
     /// default has lexical/module authority at the function declaration and must
@@ -1837,6 +1845,12 @@ pub const Lowering = struct {
 
     pub const ImplDefaultFold = struct { reached: bool = false };
 
+    /// A `*ty` slot an initializer writes into.
+    pub const TargetSlot = struct { ptr: Ref, ty: TypeId };
+
+    /// Storage a struct literal allocated and built `value` in, in `func`.
+    pub const LiteralStorage = struct { func: ?FuncId, value: Ref, ptr: Ref };
+
     /// Diagnostics off until `restore`, the list they would reach kept as
     /// `muted_diagnostics`.
     pub const Mute = struct {
@@ -2334,6 +2348,27 @@ pub const Lowering = struct {
             }
         }
         self.variant_defaults_by_tid.put(ty, defaults) catch @panic("out of memory");
+    }
+
+    /// Whether initializer `node` builds its value in the slot it
+    /// initializes, as a struct literal and `@default` do.
+    pub fn initializesInPlace(node: *const Node) bool {
+        return node.data == .struct_literal or node.data == .default_value;
+    }
+
+    /// `target_slot`, cleared so nothing its taker lowers reads it.
+    pub fn takeTargetSlot(self: *Lowering) ?TargetSlot {
+        defer self.target_slot = null;
+        return self.target_slot;
+    }
+
+    /// The storage a struct literal built `value` in, when `value` is the
+    /// last such literal's, in the function being lowered.
+    pub fn takeLiteralStorage(self: *Lowering, value: Ref) ?Ref {
+        const built = self.literal_storage orelse return null;
+        self.literal_storage = null;
+        if (built.func != self.builder.cursor.func or built.value != value) return null;
+        return built.ptr;
     }
 
     /// TYPE-NAME twin of `resolveInner` for callers holding a name rather than
@@ -5443,6 +5478,8 @@ pub const Lowering = struct {
     pub const refuseDefaultless = lower_coerce.refuseDefaultless;
     pub const refuseOmittedField = lower_coerce.refuseOmittedField;
     pub const refuseDefaultlessPayload = lower_coerce.refuseDefaultlessPayload;
+    pub const initDefaultAt = lower_coerce.initDefaultAt;
+    pub const defaultRunsImpl = lower_coerce.defaultRunsImpl;
     pub const defaultlessHelp = lower_coerce.defaultlessHelp;
     pub const hasDefault = lower_coerce.hasDefault;
     pub const defaultless = lower_coerce.defaultless;

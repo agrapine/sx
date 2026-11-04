@@ -410,6 +410,12 @@ fn lowerLiteralSpread(self: *Lowering, spread: *const Node) ?[]LiteralSpreadFiel
     return fields.toOwnedSlice(self.alloc) catch unreachable;
 }
 
+/// The address of field `index` in `storage`, a `*struct_ty`.
+fn fieldSlot(self: *Lowering, storage: Ref, struct_ty: TypeId, index: usize) Ref {
+    const field_ty = self.module.types.get(struct_ty).@"struct".fields[index].ty;
+    return self.builder.structGepTyped(storage, @intCast(index), self.module.types.ptrTo(field_ty), struct_ty);
+}
+
 fn coerceStructInitializer(self: *Lowering, value: Ref, field: types.TypeInfo.StructInfo.Field, index: usize, node: *const Node, span: ast.Span) Ref {
     const saved_span = self.builder.current_span;
     self.builder.current_span = .{ .start = span.start, .end = span.end };
@@ -471,6 +477,7 @@ pub fn payloadEnumHead(self: *Lowering, fa: ast.FieldAccess) ?TypeId {
 }
 
 pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: ast.Span) Ref {
+    const dest = self.takeTargetSlot();
     // `.{ }` is a struct literal. It is not a handle and not `?I` absence.
     if (sl.type_expr == null and sl.field_inits.len == 0) {
         if (self.target_type) |t| {
@@ -815,6 +822,14 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
     if (self.module.types.get(ty) == .@"struct") {
         const field_defaults: []const ?*const Node = self.struct_defaults_by_tid.get(ty) orelse &.{};
         const default_substitution = self.memberSubstitution(ty);
+        // A literal holding a field whose default runs an `impl Default` is
+        // built in storage, so that `default` runs on the field itself: the
+        // slot it initializes, or storage of its own.
+        const in_storage = for (struct_fields) |f| {
+            if (self.defaultRunsImpl(f.ty)) break true;
+        } else false;
+        const into = if (dest) |d| (if (d.ty == ty) d.ptr else null) else null;
+        const storage: ?Ref = if (!in_storage) null else into orelse self.builder.alloca(ty);
         const selected = self.alloc.alloc(?Ref, struct_fields.len) catch unreachable;
         defer self.alloc.free(selected);
         @memset(selected, null);
@@ -835,12 +850,19 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
             const index = indices.plain(self, fi);
             const saved_tt = self.target_type;
             self.target_type = if (index) |idx| struct_fields[idx].ty else null;
+            if (storage) |at| {
+                if (index) |idx| {
+                    if (prelowered == null and Lowering.initializesInPlace(fi.value))
+                        self.target_slot = .{ .ptr = fieldSlot(self, at, ty, idx), .ty = struct_fields[idx].ty };
+                }
+            }
             const val = if (prelowered) |pl|
                 pl[k].value
             else if (index) |idx|
                 self.foldComptimeFloatInit(fi.value, struct_fields[idx].ty) orelse self.lowerExpr(fi.value)
             else
                 self.lowerExpr(fi.value);
+            self.target_slot = null;
             self.target_type = saved_tt;
             if (index) |idx| {
                 selected[idx] = coerceStructInitializer(self, val, struct_fields[idx], idx, fi.value, span);
@@ -851,10 +873,23 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         defer fields.deinit(self.alloc);
         for (selected, 0..) |value, i| {
             const declared = if (i < field_defaults.len) field_defaults[i] else null;
+            if (storage) |at| {
+                const field_at = fieldSlot(self, at, ty, i);
+                if (value) |v| {
+                    self.builder.store(field_at, v);
+                } else if (declared) |expr| {
+                    self.builder.store(field_at, self.lowerDefaultWithBindings(expr, struct_fields[i].ty, default_substitution));
+                } else if (!self.refuseOmittedField(ty, i, span)) {
+                    self.initDefaultAt(field_at, struct_fields[i].ty);
+                }
+                continue;
+            }
             const val = value orelse self.omittedFieldValue(ty, i, declared, default_substitution, span);
             fields.append(self.alloc, val) catch unreachable;
         }
-        const result = self.builder.structInit(fields.items, ty);
+        const result = if (storage) |at| self.builder.load(at, ty) else self.builder.structInit(fields.items, ty);
+        if (storage != null and into == null)
+            self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = storage.? };
         if (sl.init_block) |ib| return self.lowerInitBlock(result, ty, ib, sl.init_block_self.?);
         return result;
     }
@@ -974,6 +1009,7 @@ pub fn refuseEmptyLiteral(self: *Lowering, ty: TypeId, span: ast.Span) bool {
 /// `@default` at the destination's type. A target left `.unresolved` beside
 /// no error was inferred silently, so it is reported as missing.
 fn lowerDefaultMarker(self: *Lowering, span: ast.Span) Ref {
+    const dest = self.takeTargetSlot();
     const ty = self.target_type orelse .unresolved;
     if (ty == .unresolved) {
         if (self.diagnostics) |d| {
@@ -984,7 +1020,7 @@ fn lowerDefaultMarker(self: *Lowering, span: ast.Span) Ref {
         }
         return self.typelessRecovery();
     }
-    return self.defaultValue(ty, span) orelse self.poison(ty);
+    return self.defaultValue(ty, dest, span) orelse self.poison(ty);
 }
 
 pub fn lowerSelfBlock(self: *Lowering, sb: *const ast.SelfBlock) Ref {

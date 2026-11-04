@@ -3590,7 +3590,7 @@ no type of its own and takes no argument naming one: `x := @default` and
 | `any` | `null` |
 | `Type` | `void` |
 | struct | its field defaults, as `T{}` |
-| `[N]T`, `[N:X]T` | `N` copies of `T`'s default, then `X` |
+| `[N]T`, `[N:X]T` | `T`'s default in each of the `N` elements, then `X` |
 | flags enum | the empty set |
 | `@Vector(N, T)` | zero lanes |
 | every other type | its zero value |
