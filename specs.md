@@ -1611,9 +1611,9 @@ correspondence survives borrows, not copies — a struct copy is a new
 object and escapes through the temporary path. An initializer that runs
 at compile time — a `@run`, a default an `impl Default` sets (§4.1) —
 runs once in each evaluation that reads or writes its global; taking the
-global's address runs nothing. One that reads the value of a global
-whose own initializer is still running is a compile error, unless it is
-that global's default building the global in its own storage.
+global's address runs nothing. One that reads or writes a global whose
+own initializer is still running is a compile error, unless it is that
+global's default building the global in its own storage.
 
 **Scheduling.** Comptime entangled with conformance — the conditions and
 iterables of top-level `inline if`/`inline for`, any `@run` they
