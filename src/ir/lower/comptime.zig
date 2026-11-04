@@ -591,8 +591,9 @@ fn buildsVariant(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId) bool
 }
 
 /// The constant of a `ty` part no constant holds: a default an `impl
-/// Default` sets, which runs code, or a variant with a payload. Null, or a
-/// zero value standing in under `unfoldable_probe`, which records it.
+/// Default` sets, which runs code, a variant with a payload, or a union
+/// literal. Null, or a zero value standing in under `unfoldable_probe`,
+/// which records it.
 pub fn unfoldablePart(self: *Lowering, ty: TypeId) ?inst_mod.ConstantValue {
     const probe = if (self.unfoldable_probe) |*p| p else return null;
     probe.reached = true;

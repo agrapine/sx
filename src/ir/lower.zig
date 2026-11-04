@@ -894,8 +894,8 @@ pub const Lowering = struct {
     /// global pass; the default context holds this slot's address.
     ahead_globals: std.AutoHashMap(*const ast.VarDecl, inst_mod.GlobalId),
     /// Globals whose initializer holds a part no constant holds — a default
-    /// an `impl Default` sets, which runs code, or a variant with a payload —
-    /// and a run initializer evaluates.
+    /// an `impl Default` sets, which runs code, a variant with a payload, or a
+    /// union literal — and a run initializer evaluates.
     evaluated_globals: std.AutoHashMapUnmanaged(*const ast.VarDecl, void) = .empty,
     /// Set while a global's initializer is folded with each part no constant
     /// holds standing in as a zero value; `reached` records one.
