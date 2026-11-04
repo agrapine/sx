@@ -159,7 +159,7 @@ if n != null { takeI32(n); }    // narrowed; a bare `takeI32(n)` is an error
 
 `..Base` in a struct body splices Base’s fields. Methods live in the body.
 
-An enum has a default value only through `impl Default` (`default :: (self: *Mode) { self.* = .idle; }`). Empty braces carry a variant's payload default: `.circle{}` is `.circle{0.0}`, and a variant may write its own (`square: f32 = 1.0;`).
+An enum other than a flags enum has a default value only through `impl Default` (`default :: (self: *Mode) { self.* = .idle; }`). Empty braces carry a variant's payload default: `.circle{}` is `.circle{0.0}`, and a variant may write its own (`square: f32 = 1.0;`).
 
 ### Generics and closures
 
