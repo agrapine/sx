@@ -54,10 +54,30 @@ pub const Value = union(enum) {
     };
 
     /// The part of `global` that `path` reaches, one member index per level
-    /// (`TypeTable.memberType`): a struct field or an array element.
+    /// (`TypeTable.memberType`): a struct field or an array element. The last
+    /// index may be an array's length, the address just past its last
+    /// element.
     pub const Member = struct {
         global: GlobalId,
         path: []const u32,
+
+        /// The byte offset of the part from the start of the global, a `ty`,
+        /// in `table`'s layout.
+        pub fn offsetIn(self: Member, table: *const types.TypeTable, ty: TypeId) usize {
+            var offset: usize = 0;
+            var part = ty;
+            for (self.path) |index| switch (table.get(part)) {
+                .array => |a| {
+                    offset += index * table.typeSizeBytes(a.element);
+                    part = a.element;
+                },
+                else => {
+                    offset += table.memberOffsetBytes(part, index).?;
+                    part = table.memberType(part, index).?;
+                },
+            };
+            return offset;
+        }
     };
 
     /// One materialized comptime temporary. Identity is the record itself: the

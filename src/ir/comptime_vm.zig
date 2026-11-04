@@ -2995,6 +2995,16 @@ pub const Vm = struct {
                 return .{ .int = @bitCast(normalizeWord(table, ty, reg)) };
             },
             .aggregate => {
+                // A view into a global keeps pointing into that global.
+                if (mode == .escape) if (table.sliceInfoOf(ty)) |sl| {
+                    const data = try self.sliceData(table, reg);
+                    if (self.globalInstanceAt(data) != null) {
+                        const out = alloc.alloc(Value, 2) catch return self.failMsg("reg→value: out of memory (slice)");
+                        out[0] = try self.escapePointer(alloc, table, data, sl.element);
+                        out[1] = .{ .int = @intCast(try self.sliceLen(table, ty, reg)) };
+                        return .{ .aggregate = out };
+                    }
+                };
                 if (ty == .string or ty == .string_z) {
                     const src = try self.machine.bytes(try self.sliceData(table, reg), @intCast(try self.sliceLen(table, ty, reg)));
                     return .{ .string = alloc.dupe(u8, src) catch return self.failMsg("reg→value: out of memory (string)") };
@@ -3151,34 +3161,52 @@ pub const Vm = struct {
     /// `addr` inside it. Null when no part of type `pointee` starts there.
     fn memberPath(self: *Vm, alloc: std.mem.Allocator, table: *const types.TypeTable, gi: GlobalInstance, addr: Addr, pointee: TypeId) Error!?[]const u32 {
         const module = self.module orelse return self.failMsg("escape: a global member needs a module");
-        var ty = module.globals.items[gi.gid.index()].ty;
-        var at = gi.base;
         var path = std.ArrayList(u32).empty;
-        while (at != addr or !table.sameType(ty, pointee)) {
-            const index = memberAt(table, ty, at, addr) orelse return null;
-            path.append(alloc, index) catch return self.failMsg("escape: out of memory (global member)");
-            at += table.memberOffsetBytes(ty, index).?;
-            ty = table.memberType(ty, index).?;
-        }
+        if (!try self.findMember(alloc, table, module.globals.items[gi.gid.index()].ty, gi.base, addr, pointee, &path)) return null;
         return path.toOwnedSlice(alloc) catch return self.failMsg("escape: out of memory (global member)");
     }
 
-    /// The member of the `ty` value at `at` whose bytes hold `addr`: a struct
-    /// field or an array element.
-    fn memberAt(table: *const types.TypeTable, ty: TypeId, at: Addr, addr: Addr) ?u32 {
-        if (ty.isBuiltin()) return null;
+    /// Append to `path` the members of the `ty` value at `at` that lead to a
+    /// `pointee` at `addr`, true when some do: the member whose bytes hold
+    /// `addr`, else an array `addr` is just past the end of (`Value.Member`).
+    fn findMember(self: *Vm, alloc: std.mem.Allocator, table: *const types.TypeTable, ty: TypeId, at: Addr, addr: Addr, pointee: TypeId, path: *std.ArrayList(u32)) Error!bool {
+        if (at == addr and table.sameType(ty, pointee)) return true;
+        if (ty.isBuiltin() or addr < at) return false;
         switch (table.get(ty)) {
-            .@"struct" => |s| for (s.fields, 0..) |f, i| {
-                const start = at + table.memberOffsetBytes(ty, @intCast(i)).?;
-                if (addr >= start and addr < start + table.typeSizeBytes(f.ty)) return @intCast(i);
+            .@"struct" => |s| {
+                for (s.fields, 0..) |f, i| {
+                    const start = at + table.memberOffsetBytes(ty, @intCast(i)).?;
+                    if (addr >= start and addr < start + table.typeSizeBytes(f.ty))
+                        if (try self.enterMember(alloc, table, f.ty, start, @intCast(i), addr, pointee, path)) return true;
+                }
+                for (s.fields, 0..) |f, i| {
+                    const start = at + table.memberOffsetBytes(ty, @intCast(i)).?;
+                    if (addr == start + table.typeSizeBytes(f.ty))
+                        if (try self.enterMember(alloc, table, f.ty, start, @intCast(i), addr, pointee, path)) return true;
+                }
             },
             .array => |a| {
                 const stride = table.typeSizeBytes(a.element);
-                if (stride != 0 and (addr - at) / stride < a.length) return @intCast((addr - at) / stride);
+                if (stride == 0) return false;
+                const index = (addr - at) / stride;
+                if (index < a.length)
+                    return self.enterMember(alloc, table, a.element, at + index * stride, @intCast(index), addr, pointee, path);
+                if (index == a.length and (addr - at) % stride == 0 and table.sameType(a.element, pointee)) {
+                    path.append(alloc, @intCast(index)) catch return self.failMsg("escape: out of memory (global member)");
+                    return true;
+                }
             },
             else => {},
         }
-        return null;
+        return false;
+    }
+
+    /// `findMember` within member `index`, a `ty` at `at`.
+    fn enterMember(self: *Vm, alloc: std.mem.Allocator, table: *const types.TypeTable, ty: TypeId, at: Addr, index: u32, addr: Addr, pointee: TypeId, path: *std.ArrayList(u32)) Error!bool {
+        path.append(alloc, index) catch return self.failMsg("escape: out of memory (global member)");
+        if (try self.findMember(alloc, table, ty, at, addr, pointee, path)) return true;
+        _ = path.pop();
+        return false;
     }
 
     /// The image object for the VM object of type `ty` at `addr`, minted once.

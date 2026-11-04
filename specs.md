@@ -1710,7 +1710,8 @@ escape resolves per the referent:
   bytes are its declared initializer (comptime-era mutations were
   execution-local and vanish; two evaluations whose instances diverged
   both relocate to the one global, and neither state wins). An interior
-  pointer *into* such an instance's VM state refuses to escape ("points
+  pointer *into* such an instance's VM state, a slice's or string's data
+  included, refuses to escape ("points
   into a global's compile-time state, which is discarded"), except into
   a global the evaluation built in its own storage: its runtime bytes are
   the ones built, so the pointer lands at the same offset in the global;

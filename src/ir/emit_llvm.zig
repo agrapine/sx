@@ -1460,19 +1460,7 @@ pub const LLVMEmitter = struct {
                 );
                 break :blk self.failGlobalInit(llvm_ty);
             },
-            // An escaped referent: the declared global it relocates to, or the
-            // anonymous image global minted for a comptime temporary.
-            .image_ref => |ref| switch (ref) {
-                .global => |gid| self.global_map.get(gid.index()) orelse blk: {
-                    std.debug.print(
-                        "error: comptime init of '{s}' relocates to global '{s}', which is not emitted\n",
-                        .{ global_name, self.ir_mod.types.getString(self.ir_mod.globals.items[gid.index()].name) },
-                    );
-                    break :blk self.failGlobalInit(llvm_ty);
-                },
-                .member => |m| self.globalMemberAddress(m, global_name, llvm_ty),
-                .object => |obj| self.imageObjectGlobal(obj, global_name),
-            },
+            .image_ref => |ref| self.imageRefConst(ref, global_name, llvm_ty),
             .string => |s| self.constStringAt(llvm_ty, s),
             .aggregate => |fields| self.serializeAggregateValue(fields, ty, global_name),
             // The remaining Value variants cannot become static binary
@@ -1490,6 +1478,23 @@ pub const LLVMEmitter = struct {
         };
     }
 
+    /// An escaped referent: the declared global it relocates to, the part of
+    /// one it points into, or the anonymous image global minted for a
+    /// comptime temporary.
+    fn imageRefConst(self: *LLVMEmitter, ref: Value.ImageRef, global_name: []const u8, llvm_ty: c.LLVMTypeRef) c.LLVMValueRef {
+        return switch (ref) {
+            .global => |gid| self.global_map.get(gid.index()) orelse blk: {
+                std.debug.print(
+                    "error: comptime init of '{s}' relocates to global '{s}', which is not emitted\n",
+                    .{ global_name, self.ir_mod.types.getString(self.ir_mod.globals.items[gid.index()].name) },
+                );
+                break :blk self.failGlobalInit(llvm_ty);
+            },
+            .member => |m| self.globalMemberAddress(m, global_name, llvm_ty),
+            .object => |obj| self.imageObjectGlobal(obj, global_name),
+        };
+    }
+
     /// The address of the part of a global that `member.path` reaches: the
     /// global plus the offset its members add up to in the target's layout.
     fn globalMemberAddress(self: *LLVMEmitter, member: Value.Member, global_name: []const u8, llvm_ty: c.LLVMTypeRef) c.LLVMValueRef {
@@ -1500,13 +1505,7 @@ pub const LLVMEmitter = struct {
             );
             return self.failGlobalInit(llvm_ty);
         };
-        const table = &self.ir_mod.types;
-        var ty = self.ir_mod.globals.items[member.global.index()].ty;
-        var offset: usize = 0;
-        for (member.path) |index| {
-            offset += table.memberOffsetBytes(ty, index).?;
-            ty = table.memberType(ty, index).?;
-        }
+        const offset = member.offsetIn(&self.ir_mod.types, self.ir_mod.globals.items[member.global.index()].ty);
         var indices = [_]c.LLVMValueRef{c.LLVMConstInt(self.cached_i64, offset, 0)};
         return c.LLVMConstInBoundsGEP2(self.cached_i8, global, &indices, indices.len);
     }
@@ -1547,6 +1546,15 @@ pub const LLVMEmitter = struct {
                 return self.failGlobalInit(llvm_ty);
             };
             const len: usize = @intCast(len_i);
+            const len_ty = self.ir_mod.types.lenTypeOf(ty);
+
+            if (data == .image_ref) {
+                var flds = [_]c.LLVMValueRef{
+                    self.imageRefConst(data.image_ref, global_name, self.cached_ptr),
+                    c.LLVMConstInt(self.toLLVMType(len_ty), len, 0),
+                };
+                return c.LLVMConstStructInContext(self.context, &flds, 2, 0);
+            }
 
             const bytes_opt: ?[]const u8 = switch (data) {
                 .byte_ptr => |addr| readHostBytes(addr, len),
@@ -1569,7 +1577,6 @@ pub const LLVMEmitter = struct {
 
             // A narrow `Len` makes the header `{ptr, Len}`, not the shared
             // `{ptr, i64}` string layout.
-            const len_ty = self.ir_mod.types.lenTypeOf(ty);
             if (len_ty != .i64) {
                 var flds = [_]c.LLVMValueRef{
                     self.emitConstBytesGlobal(bytes),
