@@ -893,12 +893,13 @@ pub const Lowering = struct {
     /// Globals a context default borrows, registered ahead of their scan's
     /// global pass; the default context holds this slot's address.
     ahead_globals: std.AutoHashMap(*const ast.VarDecl, inst_mod.GlobalId),
-    /// Globals whose initializer reads a default an `impl Default` sets: the
-    /// value is evaluated by a run initializer, since that default runs code.
-    default_run_globals: std.AutoHashMapUnmanaged(*const ast.VarDecl, void) = .empty,
-    /// Set while a global's initializer is folded with each default an `impl
-    /// Default` sets standing in as its zero value; `reached` records one.
-    impl_default_fold: ?ImplDefaultFold = null,
+    /// Globals whose initializer holds a part no constant holds — a default
+    /// an `impl Default` sets, which runs code, or a variant with a payload —
+    /// and a run initializer evaluates.
+    evaluated_globals: std.AutoHashMapUnmanaged(*const ast.VarDecl, void) = .empty,
+    /// Set while a global's initializer is folded with each part no constant
+    /// holds standing in as a zero value; `reached` records one.
+    unfoldable_probe: ?UnfoldableProbe = null,
     /// FuncId-keyed lowered tracking — the identity twin of `lowered_functions`
     /// (which keys by name). A shadowed same-name author shares the winner's name
     /// but not its FuncId, so name-keyed tracking can't tell them apart; this
@@ -1843,7 +1844,7 @@ pub const Lowering = struct {
         }
     };
 
-    pub const ImplDefaultFold = struct { reached: bool = false };
+    pub const UnfoldableProbe = struct { reached: bool = false };
 
     /// A `*ty` slot an initializer writes into.
     pub const TargetSlot = struct { ptr: Ref, ty: TypeId };
@@ -5117,6 +5118,8 @@ pub const Lowering = struct {
     pub const nullAnyConstant = lower_comptime.nullAnyConstant;
     pub const constDefault = lower_comptime.constDefault;
     pub const constStructLiteral = lower_comptime.constStructLiteral;
+    pub const buildsVariant = lower_comptime.buildsVariant;
+    pub const unfoldablePart = lower_comptime.unfoldablePart;
     pub const constEnumLiteral = lower_comptime.constEnumLiteral;
     pub const constQualifiedVariant = lower_comptime.constQualifiedVariant;
     pub const foldSourceConstInt = lower_comptime.foldSourceConstInt;

@@ -118,18 +118,13 @@ pub fn constDefault(self: *Lowering, ty: TypeId, span: ast.Span, frame: ?*const 
 }
 
 /// `buildDefaultValue`'s constant. Null when a field default does not fold,
-/// or the default is one an `impl Default` sets, which runs code; under
-/// `impl_default_fold` such a default stands in as its zero value.
+/// or the default is one an `impl Default` sets, which runs code.
 fn constDefaultOf(self: *Lowering, ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
     if (!self.readsAuthoredDefault(ty)) {
         if (isOptional(self, ty)) return nullConstant(self, ty);
         return self.defaultConstant(ty) orelse .zeroinit;
     }
-    if (self.implementsDefault(ty)) {
-        const fold = if (self.impl_default_fold) |*f| f else return null;
-        fold.reached = true;
-        return self.defaultConstant(ty) orelse .zeroinit;
-    }
+    if (self.implementsDefault(ty)) return unfoldablePart(self, ty);
     switch (self.module.types.get(ty)) {
         .@"struct" => |st| {
             const field_defaults = self.struct_defaults_by_tid.get(ty) orelse &.{};
@@ -386,7 +381,9 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
             else => null,
         },
         .array_literal => |al| constArrayLiteralInner(self, al.elements, expected_ty, frame),
-        .struct_literal => |sl| if (sl.field_inits.len == 0 and expected_ty != .unresolved and self.refuseEmptyLiteral(expected_ty, expr.span))
+        .struct_literal => |sl| if (buildsVariant(self, &sl, expected_ty))
+            unfoldablePart(self, expected_ty)
+        else if (sl.field_inits.len == 0 and expected_ty != .unresolved and self.refuseEmptyLiteral(expected_ty, expr.span))
             null
         else
             constStructLiteralInner(self, &sl, expected_ty, expr.span, frame, null, true),
@@ -572,6 +569,27 @@ fn tagConstant(self: *Lowering, e: types.TypeInfo.EnumInfo, tag: i64) inst_mod.C
     fields[0] = .{ .int = tag };
     fields[1] = .zeroinit;
     return .{ .aggregate = fields };
+}
+
+/// Whether struct literal `sl` builds a variant of `ty`, an enum with a
+/// payload: `.name{ … }` or `E.name{ … }`.
+pub fn buildsVariant(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId) bool {
+    const te = sl.type_expr orelse return false;
+    if (ty.isBuiltin() or self.module.types.get(ty) != .@"enum" or !self.module.types.get(ty).@"enum".hasPayload()) return false;
+    return switch (te.data) {
+        .enum_literal => true,
+        .field_access => |fa| self.payloadEnumHead(fa) == ty,
+        else => false,
+    };
+}
+
+/// The constant of a `ty` part no constant holds: a default an `impl
+/// Default` sets, which runs code, or a variant with a payload. Null, or a
+/// zero value standing in under `unfoldable_probe`, which records it.
+pub fn unfoldablePart(self: *Lowering, ty: TypeId) ?inst_mod.ConstantValue {
+    const probe = if (self.unfoldable_probe) |*p| p else return null;
+    probe.reached = true;
+    return self.defaultConstant(ty) orelse .zeroinit;
 }
 
 /// Try to convert a struct literal into a compile-time ConstantValue.aggregate of the

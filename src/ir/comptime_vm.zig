@@ -2998,6 +2998,24 @@ pub const Vm = struct {
                     }
                     return .{ .aggregate = out };
                 }
+                if (info == .@"enum" and info.@"enum".layout == null) {
+                    // `{ tag@0, payload@tag_size }`, the payload read as the
+                    // variant the tag selects: `{ tag, payload }`, the payload
+                    // `void` for a variant that carries none.
+                    const e = info.@"enum";
+                    const tag: i64 = @bitCast(try self.readField(table, reg, e.tag_type));
+                    const index = for (0..e.variants.len) |i| {
+                        if (table.memberValue(ty, @intCast(i)) == tag) break i;
+                    } else return self.failFmt("reg→value: tag {d} names no variant of '{s}'", .{ tag, table.typeName(ty) });
+                    const payload_ty = e.variants[index].payload;
+                    const out = alloc.alloc(Value, 2) catch return self.failMsg("reg→value: out of memory (enum)");
+                    out[0] = .{ .int = tag };
+                    out[1] = if (payload_ty == .void)
+                        .void_val
+                    else
+                        try self.bridgeValue(alloc, table, try self.readField(table, reg + table.payloadOffset(e), payload_ty), payload_ty, mode);
+                    return .{ .aggregate = out };
+                }
                 return self.failMsg("reg→value: aggregate shape not bridged yet");
             },
             .unsupported => return self.failMsg("reg→value: unsupported type"),
