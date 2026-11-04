@@ -1316,8 +1316,9 @@ default that keeps `self` keeps the global's address. A struct, union, array
 or variant literal and `@default` that initialize a variable, a global, a
 field, a union member, an element, or the payload of an optional or a
 variant, as written or as a declared default, are built in it, so the
-defaults they reach run there. It gives a struct a default whatever its
-fields; `T{}` stays the literal, built from the field defaults:
+defaults they reach run there; a self block on a literal that reaches one
+runs there as well. It gives a struct a default whatever its fields; `T{}`
+stays the literal, built from the field defaults:
 
 ```sx
 Color :: enum { red; green; blue; }

@@ -888,10 +888,15 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
             const val = value orelse self.omittedFieldValue(ty, i, declared, default_substitution, span);
             fields.append(self.alloc, val) catch unreachable;
         }
-        const result = if (storage) |at| self.builder.load(at, ty) else self.builder.structInit(fields.items, ty);
-        if (storage != null and into == null)
-            self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = storage.? };
-        if (sl.init_block) |ib| return self.lowerInitBlock(result, ty, ib, sl.init_block_self.?);
+        const built = storage orelse {
+            const result = self.builder.structInit(fields.items, ty);
+            if (sl.init_block) |ib| return self.lowerInitBlock(result, ty, ib, sl.init_block_self.?);
+            return result;
+        };
+        if (sl.init_block) |ib| runInitBlock(self, built, ty, ib, sl.init_block_self.?);
+        const result = self.builder.load(built, ty);
+        if (into == null)
+            self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = built };
         return result;
     }
 
@@ -1040,28 +1045,22 @@ pub fn lowerSelfBlock(self: *Lowering, sb: *const ast.SelfBlock) Ref {
 /// Store the value to an alloca, bind `binder` to a pointer to it, run the
 /// block, reload.
 pub fn lowerInitBlock(self: *Lowering, struct_val: Ref, ty: TypeId, ib: *const Node, binder: []const u8) Ref {
-    // Store struct value to a temporary alloca
-    const ptr_ty = self.module.types.ptrTo(ty);
     const slot = self.builder.alloca(ty);
     self.builder.store(slot, struct_val);
+    runInitBlock(self, slot, ty, ib, binder);
+    return self.builder.load(slot, ty);
+}
 
-    // Create a nested scope with the binder bound to the alloca pointer
+/// Run block `ib` with `binder` bound to `slot`, a `*ty`.
+fn runInitBlock(self: *Lowering, slot: Ref, ty: TypeId, ib: *const Node, binder: []const u8) void {
     var init_scope = Scope.init(self.alloc, self.scope, &self.next_binding_id);
     defer init_scope.deinit();
     const saved_scope = self.scope;
     self.scope = &init_scope;
-
+    defer self.scope = saved_scope;
     // The binder IS the pointer value, not an alloca holding one.
-    init_scope.put(binder, .{ .ref = slot, .ty = ptr_ty, .is_alloca = false });
-
-    // Lower the init block body
+    init_scope.put(binder, .{ .ref = slot, .ty = self.module.types.ptrTo(ty), .is_alloca = false });
     self.lowerBlock(ib);
-
-    // Restore scope
-    self.scope = saved_scope;
-
-    // Load and return the (possibly modified) struct value
-    return self.builder.load(slot, ty);
 }
 
 /// The file that wrote `ty`'s declaration — its own, or the template a generic
