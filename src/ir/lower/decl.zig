@@ -2063,6 +2063,7 @@ fn lowerRunGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     else
         self.createRunInitializer(vd.name, expr, gi.ty);
     self.module.globals.items[gi.id.index()].comptime_func = func_id;
+    self.module.getFunctionMut(func_id).initializes = gi.id;
 }
 
 /// Serialize a top-level global's initializer into a static `ConstantValue`.

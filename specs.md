@@ -1607,9 +1607,10 @@ included), holding the value the global's initializer gives it;
 correspondence survives borrows, not copies — a struct copy is a new
 object and escapes through the temporary path. An initializer that runs
 at compile time — a `@run`, a default an `impl Default` sets (§4.1) —
-runs once in each evaluation that references its global, and one that
-reaches a global whose own initializer is still running is a compile
-error.
+runs once in each evaluation that reads or writes its global; taking the
+global's address runs nothing. One that reads the value of a global
+whose own initializer is still running is a compile error, unless it is
+that global's default building the global in its own storage.
 
 **Scheduling.** Comptime entangled with conformance — the conditions and
 iterables of top-level `inline if`/`inline for`, any `@run` they
@@ -1713,8 +1714,8 @@ escape resolves per the referent:
   pointer *into* such an instance's VM state, a slice's or string's data
   included, refuses to escape ("points
   into a global's compile-time state, which is discarded"), except into
-  a global the evaluation built in its own storage: its runtime bytes are
-  the ones built, so the pointer lands at the same offset in the global;
+  a global built in its own storage: its runtime bytes are the ones
+  built, so the pointer lands at the same offset in the global;
 - a comptime **temporary** referent materializes as an anonymous image
   global in writable data, deduplicated by comptime object identity
   *within the evaluation* (cross-evaluation temporaries are distinct

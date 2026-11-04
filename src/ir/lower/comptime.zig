@@ -1095,6 +1095,7 @@ pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.
         .is_const = true,
         .comptime_func = func_id,
     });
+    self.module.getFunctionMut(func_id).initializes = gid;
 
     // Register for runtime lookup: identifier resolution emits global_get
     self.putGlobal(declaration, name, .{ .id = gid, .ty = global_ty });
@@ -1129,7 +1130,7 @@ pub fn runGlobalType(self: *Lowering, ret: TypeId) TypeId {
 /// `impl Default` provides runs on the slot it initializes, and returns it.
 pub fn createGlobalBuilder(self: *Lowering, name: []const u8, expr: *const Node, global: inst_mod.GlobalId, ty: TypeId) FuncId {
     const func_id = buildComptimeWrapper(self, name, .ordinary, &.{}, expr, ty, global);
-    self.module.getFunctionMut(func_id).builds_global = global;
+    self.module.getFunctionMut(func_id).builds_in_place = true;
     return func_id;
 }
 
