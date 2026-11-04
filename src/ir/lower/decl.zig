@@ -2058,7 +2058,10 @@ fn lowerRunGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
         }
         return;
     }
-    const func_id = self.createRunInitializer(vd.name, expr, gi.ty);
+    const func_id = if (self.evaluated_globals.contains(vd))
+        self.createGlobalBuilder(vd.name, expr, gi.id, gi.ty)
+    else
+        self.createRunInitializer(vd.name, expr, gi.ty);
     self.module.globals.items[gi.id.index()].comptime_func = func_id;
 }
 

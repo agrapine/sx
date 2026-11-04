@@ -564,8 +564,14 @@ pub const Vm = struct {
     /// Every declared global this evaluation materialized, by the instance it
     /// got in comptime memory. An escaping pointer is resolved against these:
     /// an instance BASE is that global (relocate to its symbol), an address
-    /// inside one is compile-time state the image never sees.
+    /// inside one is compile-time state the image never sees, unless the
+    /// evaluation built that global (`built_globals`).
     global_instances: std.ArrayList(GlobalInstance) = .empty,
+    /// The globals whose run wrapper this evaluation ran to build them in
+    /// their own instance (`Function.builds_global`). The image initializes
+    /// such a global with the instance's bytes, so an address inside it
+    /// escapes as the same address inside the global.
+    built_globals: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// The image objects minted for comptime temporaries, keyed by the VM
     /// object they materialize. The map is per-evaluation, which is exactly the
     /// scope identity dedup has: two evaluations produce distinct objects.
@@ -602,6 +608,7 @@ pub const Vm = struct {
         self.global_cache.deinit();
         self.global_addr_cache.deinit();
         self.global_instances.deinit(self.gpa);
+        self.built_globals.deinit(self.gpa);
         self.image_objects.deinit();
         self.call_stack.deinit(self.gpa);
         self.live_slots.deinit(self.gpa);
@@ -627,6 +634,7 @@ pub const Vm = struct {
     fn runEntryArgs(self: *Vm, func_id: FuncId, extra: []const Reg) Error!Reg {
         const module = self.module orelse return self.failMsg("comptime VM: entry run needs a module");
         const func = module.getFunction(func_id);
+        if (func.builds_global) |gid| self.built_globals.put(self.gpa, gid.index(), {}) catch @panic("comptime VM: out of memory (built globals)");
         var argbuf: std.ArrayList(Reg) = .empty;
         defer argbuf.deinit(self.gpa);
         if (func.has_implicit_ctx) {
@@ -1574,9 +1582,11 @@ pub const Vm = struct {
             // `&global` — the global's declared initializer laid into comptime
             // memory, once per evaluation. The instance is VM-LOCAL: a store
             // through it lands on compile-time state that is discarded, and only
-            // an escape relocates the address back to the global's symbol.
-            // `kDefaultContext` keeps its own materialization (the implicit
-            // ctx that every entry frame is handed).
+            // an escape relocates the address back to the global's symbol —
+            // except in the run wrapper that builds the global, whose stores
+            // are the image's bytes. `kDefaultContext` keeps its own
+            // materialization (the implicit ctx that every entry frame is
+            // handed).
             .global_addr => |gid| {
                 const module = self.module orelse return self.failMsg("comptime VM: global_addr needs a module");
                 if (gid.index() < module.globals.items.len and
@@ -3053,11 +3063,48 @@ pub const Vm = struct {
     fn escapePointer(self: *Vm, alloc: std.mem.Allocator, table: *const types.TypeTable, addr: Addr, pointee: TypeId) Error!Value {
         if (addr == null_addr) return .null_val;
         if (self.globalInstanceAt(addr)) |gi| {
-            if (addr != gi.base)
-                return self.failMsg("escape: the value points into a global's compile-time state, which is discarded");
-            return .{ .image_ref = .{ .global = gi.gid } };
+            if (addr == gi.base) return .{ .image_ref = .{ .global = gi.gid } };
+            if (self.built_globals.contains(gi.gid.index())) {
+                if (try self.memberPath(alloc, table, gi, addr, pointee)) |path|
+                    return .{ .image_ref = .{ .member = .{ .global = gi.gid, .path = path } } };
+            }
+            return self.failMsg("escape: the value points into a global's compile-time state, which is discarded");
         }
         return .{ .image_ref = .{ .object = try self.imageObject(alloc, table, addr, pointee) } };
+    }
+
+    /// The members leading from global instance `gi` to the `pointee` at
+    /// `addr` inside it. Null when no part of type `pointee` starts there.
+    fn memberPath(self: *Vm, alloc: std.mem.Allocator, table: *const types.TypeTable, gi: GlobalInstance, addr: Addr, pointee: TypeId) Error!?[]const u32 {
+        const module = self.module orelse return self.failMsg("escape: a global member needs a module");
+        var ty = module.globals.items[gi.gid.index()].ty;
+        var at = gi.base;
+        var path = std.ArrayList(u32).empty;
+        while (at != addr or !table.sameType(ty, pointee)) {
+            const index = memberAt(table, ty, at, addr) orelse return null;
+            path.append(alloc, index) catch return self.failMsg("escape: out of memory (global member)");
+            at += table.memberOffsetBytes(ty, index).?;
+            ty = table.memberType(ty, index).?;
+        }
+        return path.toOwnedSlice(alloc) catch return self.failMsg("escape: out of memory (global member)");
+    }
+
+    /// The member of the `ty` value at `at` whose bytes hold `addr`: a struct
+    /// field or an array element.
+    fn memberAt(table: *const types.TypeTable, ty: TypeId, at: Addr, addr: Addr) ?u32 {
+        if (ty.isBuiltin()) return null;
+        switch (table.get(ty)) {
+            .@"struct" => |s| for (s.fields, 0..) |f, i| {
+                const start = at + table.memberOffsetBytes(ty, @intCast(i)).?;
+                if (addr >= start and addr < start + table.typeSizeBytes(f.ty)) return @intCast(i);
+            },
+            .array => |a| {
+                const stride = table.typeSizeBytes(a.element);
+                if (stride != 0 and (addr - at) / stride < a.length) return @intCast((addr - at) / stride);
+            },
+            else => {},
+        }
+        return null;
     }
 
     /// The image object for the VM object of type `ty` at `addr`, minted once.

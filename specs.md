@@ -1310,9 +1310,10 @@ Default :: constraint {
 A type that implements it has the default its `default` sets. `@default`,
 `x : T;`, a field of type `T` a struct literal leaves out and each element of
 a default `[N]T` call `T.default` on the slot they initialize, which arrives
-uninitialized — at run time and in a global's or a compile-time evaluation
-alike. It gives a struct a default whatever its fields; `T{}` stays the
-literal, built from the field defaults:
+uninitialized — at run time, in a compile-time evaluation, and in a module
+global, which is built in its own storage, so a default that keeps `self`
+keeps the global's address. It gives a struct a default whatever its fields;
+`T{}` stays the literal, built from the field defaults:
 
 ```sx
 Color :: enum { red; green; blue; }
@@ -1688,8 +1689,10 @@ the granted facility is per-pair facts — a probe, `T is C`, a conversion
 **Escape.** A comptime result carries a handle into the runtime image at
 a `::` comptime constant, and at an interface-typed field inside an
 escaping comptime aggregate. A `:` global's own initializer is the
-static position of §6.6 and never runs this path. The escape resolves
-per the referent:
+static position of §6.6, and runs this path only where it holds a part
+no constant holds — a default an `impl Default` sets (§4.1) or a variant
+with a payload — when it is built in the global's own storage. The
+escape resolves per the referent:
 
 - a referent that *is* a declared global — a named instance, the object
   behind a context default — relocates `ctx` to that global's symbol:
@@ -1698,7 +1701,9 @@ per the referent:
   execution-local and vanish; two evaluations whose instances diverged
   both relocate to the one global, and neither state wins). An interior
   pointer *into* such an instance's VM state refuses to escape ("points
-  into a global's compile-time state, which is discarded");
+  into a global's compile-time state, which is discarded"), except into
+  a global the evaluation built in its own storage: its runtime bytes are
+  the ones built, so the pointer lands at the same offset in the global;
 - a comptime **temporary** referent materializes as an anonymous image
   global in writable data, deduplicated by comptime object identity
   *within the evaluation* (cross-evaluation temporaries are distinct

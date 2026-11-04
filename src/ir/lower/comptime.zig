@@ -1124,6 +1124,15 @@ pub fn runGlobalType(self: *Lowering, ret: TypeId) TypeId {
     return if (ret == ch) .void else self.failableSuccessType(ret);
 }
 
+/// The wrapper of a global whose initializer holds a part no constant holds:
+/// it builds the value in the global's own storage, where a `default` an
+/// `impl Default` provides runs on the slot it initializes, and returns it.
+pub fn createGlobalBuilder(self: *Lowering, name: []const u8, expr: *const Node, global: inst_mod.GlobalId, ty: TypeId) FuncId {
+    const func_id = buildComptimeWrapper(self, name, .ordinary, &.{}, expr, ty, global);
+    self.module.getFunctionMut(func_id).builds_global = global;
+    return func_id;
+}
+
 /// Lower a standalone `@run expr;` at the top level (side-effect only).
 /// Creates a comptime function that the interpreter should execute.
 pub fn lowerComptimeSideEffect(self: *Lowering, expr: *const Node) void {
@@ -2910,6 +2919,11 @@ pub fn createComptimeFunction(self: *Lowering, prefix: []const u8, phase: Compti
 /// comptime-evaluate a generic type-fn body that has locals before its `return`
 /// (the non-prelude path only sees the return expression).
 pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, phase: ComptimePhase, prelude: []const *const Node, expr: *const Node, ret_ty: TypeId) FuncId {
+    return buildComptimeWrapper(self, prefix, phase, prelude, expr, ret_ty, null);
+}
+
+/// A comptime wrapper returning `expr`, built in global `into` when given.
+fn buildComptimeWrapper(self: *Lowering, prefix: []const u8, phase: ComptimePhase, prelude: []const *const Node, expr: *const Node, ret_ty: TypeId, into: ?inst_mod.GlobalId) FuncId {
     // EVERY comptime wrapper body (type-fn, @run-at-scan, @insert, …) lowers
     // through here — and it (or a lazily-lowered callee) may read
     // `context.allocator`, which only exists once the Context is ASSEMBLED
@@ -3020,6 +3034,8 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
         self.lowerMarkedExpr(expr, false)
     else if (ret_ty == .void)
         self.lowerExpr(expr)
+    else if (into) |global|
+        lowerIntoGlobal(self, expr, ret_ty, global)
     else
         lowerComptimeResult(self, expr, ret_ty);
     // A type the expression declares has none until the wrapper lowers it, so
@@ -3053,6 +3069,16 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     self.builder.restoreCursor(saved_cursor);
 
     return func_id;
+}
+
+/// `expr` built in `global`, a `ty`, and read back.
+fn lowerIntoGlobal(self: *Lowering, expr: *const Node, ty: TypeId, global: inst_mod.GlobalId) Ref {
+    const slot = self.builder.emit(.{ .global_addr = global }, self.module.types.ptrTo(ty));
+    if (Lowering.initializesInPlace(expr)) self.target_slot = .{ .ptr = slot, .ty = ty };
+    const value = lowerComptimeResult(self, expr, ty);
+    self.target_slot = null;
+    self.builder.store(slot, value);
+    return self.builder.load(slot, ty);
 }
 
 /// `expr` lowered at `ret_ty` and converted to it as an initializer converts.

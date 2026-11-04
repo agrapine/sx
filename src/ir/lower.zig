@@ -5093,6 +5093,7 @@ pub const Lowering = struct {
     pub const renameNominalType = lower_comptime.renameNominalType;
     pub const lowerComptimeGlobal = lower_comptime.lowerComptimeGlobal;
     pub const createRunInitializer = lower_comptime.createRunInitializer;
+    pub const createGlobalBuilder = lower_comptime.createGlobalBuilder;
     pub const runGlobalType = lower_comptime.runGlobalType;
     pub const lowerComptimeSideEffect = lower_comptime.lowerComptimeSideEffect;
     pub const lowerComptimeCall = lower_comptime.lowerComptimeCall;

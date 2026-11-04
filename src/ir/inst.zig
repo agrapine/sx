@@ -803,6 +803,11 @@ pub const Function = struct {
     /// is not bound to a named const (a bare inline `@run`).
     comptime_display_name: ?StringId = null,
 
+    /// For a global's run wrapper that builds the value in the global's own
+    /// storage: that global. An evaluation's instance of it holds the bytes
+    /// the image initializes it with.
+    builds_global: ?GlobalId = null,
+
     /// True for an `abi(.naked)` function — no calling-convention
     /// prologue/epilogue/frame, no implicit `__sx_ctx`. Its body is a single
     /// inline-asm block that reads args from ABI registers and emits its own

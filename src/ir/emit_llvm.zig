@@ -1470,6 +1470,7 @@ pub const LLVMEmitter = struct {
                     );
                     break :blk self.failGlobalInit(llvm_ty);
                 },
+                .member => |m| self.globalMemberAddress(m, global_name, llvm_ty),
                 .object => |obj| self.imageObjectGlobal(obj, global_name),
             },
             .string => |s| self.constStringAt(llvm_ty, s),
@@ -1487,6 +1488,27 @@ pub const LLVMEmitter = struct {
                 break :blk self.failGlobalInit(llvm_ty);
             },
         };
+    }
+
+    /// The address of the part of a global that `member.path` reaches: the
+    /// global plus the offset its members add up to in the target's layout.
+    fn globalMemberAddress(self: *LLVMEmitter, member: Value.Member, global_name: []const u8, llvm_ty: c.LLVMTypeRef) c.LLVMValueRef {
+        const global = self.global_map.get(member.global.index()) orelse {
+            std.debug.print(
+                "error: comptime init of '{s}' relocates into global '{s}', which is not emitted\n",
+                .{ global_name, self.ir_mod.types.getString(self.ir_mod.globals.items[member.global.index()].name) },
+            );
+            return self.failGlobalInit(llvm_ty);
+        };
+        const table = &self.ir_mod.types;
+        var ty = self.ir_mod.globals.items[member.global.index()].ty;
+        var offset: usize = 0;
+        for (member.path) |index| {
+            offset += table.memberOffsetBytes(ty, index).?;
+            ty = table.memberType(ty, index).?;
+        }
+        var indices = [_]c.LLVMValueRef{c.LLVMConstInt(self.cached_i64, offset, 0)};
+        return c.LLVMConstInBoundsGEP2(self.cached_i8, global, &indices, indices.len);
     }
 
     /// Serializes an aggregate value against an IR TypeId for
