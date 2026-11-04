@@ -620,6 +620,7 @@ fn walk(b: *Builder, node: *const Node) anyerror!void {
         .enum_decl => |ed| {
             for (ed.variant_types) |t| if (t) |tt| try walk(b, tt);
             for (ed.variant_values) |v| if (v) |vv| try walk(b, vv);
+            for (ed.variant_defaults) |d| if (d) |dd| try walk(b, dd);
             if (ed.backing_type) |bt| try walk(b, bt);
         },
         .union_decl => |ud| for (ud.field_types) |t| try walk(b, t),

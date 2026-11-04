@@ -610,23 +610,42 @@ Color :: enum {
 
 // Enum with payloads
 Shape :: enum {
-    circle: f32;    // typed variant
-    rect: i32;      // typed variant
-    none;           // void variant
+    circle: f32;        // typed variant; payload default 0.0
+    square: f32 = 1.0;  // payload default 1.0
+    raw: [64]u8 = ---;  // payload default undefined
+    rect: Rect;         // payload default Rect{}
+    none;               // void variant
 }
 ```
 A variant is named `.circle` where its enum is known from context, or
 `Shape.circle` anywhere; the two spellings mean one thing.
+
+A payload variant's default is written as a struct field's is: `= expr` or
+`= ---` after its type, else the default of the payload type — for a struct
+payload, the literal `T{}`. An `=` before the `:` is the variant's tag
+([Enum Definition](#enum-definition)), never its payload default.
 
 #### Construction
 ```sx
 c := Color.red;                  // payload-less
 s : Shape = .circle{3.14};       // inferred from context
 s = .none;                       // void variant
-s = Shape.rect{42};              // explicit prefix
+s = Shape.square{2.0};           // explicit prefix
+s = .square{};                   // the payload default, 1.0
+s = .rect{ w = 3 };              // Rect{ w = 3 }
 ```
-A variant with a payload carries it in a brace group; a void variant takes none.
-The brace rules are those of [§12 Payloads](#payloads).
+A variant with a payload carries it in a brace group; a void variant takes
+none, so `.none{}` is a compile error. `.circle` without braces builds no
+value (§Equality). Empty braces carry the variant's
+payload default, whatever the payload type, and are a compile error where the
+variant writes no default and its payload type has none. A struct payload's
+non-empty brace group is a literal of that struct. An error member's braces
+follow [§12 Payloads](#payloads).
+
+#### Default value
+An enum other than a flags enum has no default value of its own: tag 0 names a
+variant like any other. It has one through
+[`impl Default`](#41-the-default-constraint), which picks the value.
 
 #### Payload Access
 ```sx
@@ -754,7 +773,9 @@ Bar :: struct {
 A field without an explicit default whose type has no default value has no
 default either: a literal that leaves it out, and `@default` of its struct, is
 a compile error; a literal that supplies it, and a field declared `= ---` or
-with a default, is not:
+with a default, is not. A struct that implements
+[`Default`](#41-the-default-constraint) has the default its impl sets
+whatever its fields, and a literal still builds from the field defaults:
 ```sx
 Store :: struct { gpa: Allocator; count: i64; }
 a := Store{ gpa = context.allocator };   // ok
@@ -1275,6 +1296,55 @@ instantiation compiles them against the concrete `Self`.
 A marker constraint (empty body) is legal; it partitions types for
 overload/bound purposes and costs nothing.
 
+##### 4.1 The `Default` constraint
+
+`std/core.sx` declares the constraint a type sets its own default value
+through:
+
+```sx
+Default :: constraint {
+    default :: (self: *Self);
+}
+```
+
+A struct, enum or union the program declares implements it to set its own
+default. `@default`, `x : T;`, a field of type `T` a struct literal leaves out
+and each element of a default `[N]T` call `T.default` on the slot they
+initialize, which arrives uninitialized — at run time, in a compile-time
+evaluation, and in a module global, which is built in its own storage, so a
+default that keeps `self` keeps the global's address. A struct, union, array
+or variant literal and `@default` that initialize a variable, a global, a
+field, a union member, an element, or the payload of an optional or a
+variant, as written or as a declared default, are built in it, so the
+defaults they reach run there; a self block on a literal that reaches one
+runs there as well. It gives a struct a default whatever its fields; `T{}`
+stays the literal, built from the field defaults:
+
+```sx
+Color :: enum { red; green; blue; }
+impl Default for Color {
+    default :: (self: *Color) { self.* = .red; }
+}
+
+Store :: struct { gpa: Allocator; count: i64; }
+impl Default for Store {
+    default :: (self: *Store) { self.* = .{ gpa = context.allocator }; }
+}
+
+c : Color;      // .red
+s : Store;      // gpa = context.allocator, count = 0
+```
+
+No other type implements it: a primitive, pointer, slice, optional, array or
+vector keeps its built-in default — `impl Default for i64` is a compile error —
+and a type declared for the purpose gives another.
+
+`$T/Default` and `T is Default` accept every type that has a default value
+(§[`@default`](#default)), an impl or not: `i64 is Default` is true, and so is
+a struct whose every field has a default. `Color is Default` is true only
+through the impl above. The method itself is an impl's: `T.default` names one
+only where `T` implements `Default`.
+
 #### 5. Interfaces
 
 ##### 5.1 Handle layout
@@ -1537,8 +1607,14 @@ completes — comptime code cannot mutate globals: the VM reads globals
 into VM-local copies and never writes back. A VM object **corresponds**
 to a declared global by provenance: it is the object the VM created to
 represent that global when first referenced (the context-default fold
-included); correspondence survives borrows, not copies — a struct copy
-is a new object and escapes through the temporary path.
+included), holding the value the global's initializer gives it;
+correspondence survives borrows, not copies — a struct copy is a new
+object and escapes through the temporary path. An initializer that runs
+at compile time — a `@run`, a default an `impl Default` sets (§4.1) —
+runs once in each evaluation that reads or writes its global; taking the
+global's address runs nothing. One that reads or writes a global whose
+own initializer is still running is a compile error, unless it is that
+global's default building the global in its own storage.
 
 **Scheduling.** Comptime entangled with conformance — the conditions and
 iterables of top-level `inline if`/`inline for`, any `@run` they
@@ -1628,8 +1704,12 @@ the granted facility is per-pair facts — a probe, `T is C`, a conversion
 **Escape.** A comptime result carries a handle into the runtime image at
 a `::` comptime constant, and at an interface-typed field inside an
 escaping comptime aggregate. A `:` global's own initializer is the
-static position of §6.6 and never runs this path. The escape resolves
-per the referent:
+static position of §6.6, and runs this path only where it holds a part
+no constant holds — a default an `impl Default` sets (§4.1), a variant
+with a payload, or a union literal — when it is built in the global's own
+storage. The values such a literal holds, a variant's payload and a union's
+member, are compile-time constants, as a struct literal's fields are. The
+escape resolves per the referent:
 
 - a referent that *is* a declared global — a named instance, the object
   behind a context default — relocates `ctx` to that global's symbol:
@@ -1637,8 +1717,11 @@ per the referent:
   bytes are its declared initializer (comptime-era mutations were
   execution-local and vanish; two evaluations whose instances diverged
   both relocate to the one global, and neither state wins). An interior
-  pointer *into* such an instance's VM state refuses to escape ("points
-  into a global's compile-time state, which is discarded");
+  pointer *into* such an instance's VM state, a slice's or string's data
+  included, refuses to escape ("points
+  into a global's compile-time state, which is discarded"), except into
+  a global built in its own storage: its runtime bytes are the ones
+  built, so the pointer lands at the same offset in the global;
 - a comptime **temporary** referent materializes as an anonymous image
   global in writable data, deduplicated by comptime object identity
   *within the evaluation* (cross-evaluation temporaries are distinct
@@ -1650,7 +1733,11 @@ per the referent:
   referent's bytes are walked by its concrete layout; nested handles
   recurse (their referents materialize and all of their words resolve),
   interior pointers recurse, function references resolve to their
-  symbols; an escape whose carried value cannot be walked is refused;
+  symbols, and a union is its bytes, since its value does not say which
+  member is live — one with a member that may hold an address cannot be
+  walked, nor, for a target whose pointer width is not the compiler's,
+  one with a member that width lays out (a `usize` or `isize` at any
+  depth); an escape whose carried value cannot be walked is refused;
 - the handle's third word resolves at link to the `(interface, type,
   impl)` vtable of the impl carried from its coercion site;
 - an escape is a **value use** of its instantiation (§6.6).
@@ -3489,11 +3576,22 @@ name := value;
 // explicit type
 name : type = value;
 
+// the type's default value (type required)
+name : type;
+
 // undefined (type required)
 name : type = ---;
 ```
 
-The `:=` operator creates a mutable binding. The type is inferred unless explicitly annotated. A binding sets a value or says `= ---`.
+The `:=` operator creates a mutable binding. The type is inferred unless explicitly annotated.
+
+`name : type;` is `name : type = @default;`, in a body and at module scope:
+the binding holds [`@default`](#default) of its type, and a type with no
+default value is refused as `@default` refuses it. A module global's default
+is a compile-time constant, apart from what an `impl Default` sets: a field
+default it reaches that does not fold, such as a call, is a compile error. A
+function parameter takes no such default: a call supplies its argument unless
+the parameter writes one ([Default Parameter Values](#default-parameter-values)).
 
 `name : type = ---;` leaves the value undefined (uninitialized memory). Reading before writing is undefined behavior.
 
@@ -3502,7 +3600,7 @@ Examples:
 x := 42;              // i32, mutable
 x := if true then 1 else 2;
 z : Foo = .variant2;  // Foo, mutable, explicit type
-a : Foo = .{};        // Foo, per-field defaults (a=0, b=42, c=undef)
+a : Foo;              // Foo, per-field defaults (a=0, b=42, c=undef)
 b : Foo = ---;        // Foo, entirely undefined
 ```
 
@@ -3514,13 +3612,15 @@ no type of its own and takes no argument naming one: `x := @default` and
 
 | Type | `@default` |
 |---|---|
+| a type with an `impl Default` | what its `default` sets on the slot |
 | integer, float, `bool` | `0`, `0.0`, `false` |
 | `*T`, `[*]T`, `[*:X]T`, `?T` | `null` |
 | `[]T`, `[:X]T`, `string` | the empty view `{ ptr = null, len = 0 }` |
 | `any` | `null` |
 | `Type` | `void` |
 | struct | its field defaults, as `T{}` |
-| `[N]T`, `[N:X]T` | `N` copies of `T`'s default, then `X` |
+| `[N]T`, `[N:X]T` | `T`'s default in each of the `N` elements, then `X` |
+| flags enum | the empty set |
 | `@Vector(N, T)` | zero lanes |
 | every other type | its zero value |
 
@@ -3532,7 +3632,8 @@ pairs : [2]Pair = @default;                                    // Pair{}, Pair{}
 
 A non-optional interface handle, function, closure or open set has no default
 value: each of its values names what it refers to, and `?T`'s default is
-`null`. `@VaList` has none either: it has no value form.
+`null`. An enum has none of its own ([Enum Types](#default-value)).
+`@VaList` has none either: it has no value form.
 
 ### Function Definition
 
@@ -6039,11 +6140,11 @@ A statically-dead `inline if` branch is dropped **whole**: its statements are
 not lowered and its type annotations are not resolved, so a type that exists
 only on another target (or behind a disabled feature const) never errors from
 a pruned branch (`inline if @host.os == .ios { u : *UIKitPlatform = …; }`
-compiles for every target). The condition folds for comparisons, `and` / `or`,
-`not`, bool literals, module consts with a bool-literal value
-(`ENABLED :: false`), and a field read of a comptime struct; an unfoldable
-condition falls back to a runtime `if`, where both branches are checked as
-usual.
+compiles for every target). The condition folds for comparisons, an `is`
+over a static type, `and` / `or`, `not`, bool literals, module consts with a
+bool-literal value (`ENABLED :: false`), and a field read of a comptime
+struct; an unfoldable condition falls back to a runtime `if`, where both
+branches are checked as usual.
 
 In value position a folded `inline if` produces its taken arm's value:
 
@@ -6802,7 +6903,9 @@ raise .C{};                  // struct payload — each field takes its default
 
 The brace group **juxtaposes** the member (§Trailing Blocks); no glue or
 adjacency rule applies. A payload travels as a by-value copy, and a static string
-inside one stays live. Enum variants construct the same way (§Enum Types).
+inside one stays live. Enum variants construct the same way, except that their
+empty braces carry the variant's payload default at any payload type (§Enum
+Types).
 
 ### `raise`
 
@@ -7212,7 +7315,8 @@ at_fn_decl      = AT_IDENT '::' '(' params? ')' ('->' ret_type)? end
                   // a compiler-implemented function; the sigil is the marker,
                   // so no keyword, body, ABI, or linkage follows
 var_decl        = IDENT ':=' expr end
-                | IDENT ':' type '=' expr end
+                | IDENT ':' type ('=' expr)? end
+                  // no `= expr` is `= @default`
                 | IDENT ':' type 'extern' linkage_tail end
 linkage_tail    = IDENT? STRING?    // `[LIB] ["csym"]`; the declaration's
                   // `end` closes the tail
@@ -7223,10 +7327,11 @@ chan            = set_ref
                 | '(' set_ref ('|' set_ref)+ ')'   // a composition is parenthesized under `!`
 enum_decl       = IDENT '::' 'enum' '{' set_members '}'
 set_members     = set_member (';' set_member)* ';'?
-set_member      = IDENT ('=' (expr | 'else'))? (':' type)?
-                  // the `=` part is an enum member's stated tag, or `else` for
-                  // the member the rest of the backing integer reaches; the
-                  // type is the member's payload
+set_member      = IDENT ('=' (expr | 'else'))? (':' type ('=' expr)?)?
+                  // the first `=` part is an enum member's stated tag, or
+                  // `else` for the member the rest of the backing integer
+                  // reaches; the type is the member's payload, and the `=`
+                  // after it an enum variant's payload default
 struct_decl     = IDENT '::' 'struct' '{' struct_members '}'
 struct_members  = (struct_member (';' struct_member)* ';'? )?
                   // members are `;`-separated; a trailing `;` before `}` is optional

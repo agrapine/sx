@@ -34,6 +34,7 @@ const StatelessInner = struct {
         return structSpreadFields(self.table, self.resolveInner(node.data.spread_expr.operand)) catch null;
     }
     pub fn recordStructDefaults(_: StatelessInner, _: TypeId, _: []const ?*const Node) void {}
+    pub fn recordVariantDefaults(_: StatelessInner, _: TypeId, _: []const ?*const Node) void {}
     /// Bare TYPE-NAME twin of `resolveInner`, for callers that hold a name
     /// rather than an AST node (an error-set reference `!Named`). Flat:
     /// registered name → alias → stub, no visibility scoping.
@@ -554,14 +555,17 @@ fn resolveParameterizedType(pt: *const ast.ParameterizedTypeExpr, table: *TypeTa
 /// shares the body via `buildEnumInfo` but interns under its own nominal id.
 pub fn resolveInlineEnum(ed: *const ast.EnumDecl, table: *TypeTable, inner: anytype) TypeId {
     const name_id = table.internString(ed.name);
-    // Anonymous inline enums are shape-keyed, same as structs.
+    // Anonymous inline enums are keyed by shape and payload defaults, same as structs.
     if (std.mem.eql(u8, ed.name, "__anon")) {
-        return table.internAnonShape(buildEnumInfo(ed, table, inner));
+        const id = table.internAnonDefaults(buildEnumInfo(ed, table, inner), ed.variant_defaults);
+        inner.recordVariantDefaults(id, ed.variant_defaults);
+        return id;
     }
     if (table.findByName(name_id)) |existing| return existing;
     const info = buildEnumInfo(ed, table, inner);
     const id = table.internNominal(info, 0);
     table.updatePreservingKey(id, info);
+    inner.recordVariantDefaults(id, ed.variant_defaults);
     return id;
 }
 
@@ -780,7 +784,7 @@ pub fn resolveInlineStruct(sd: *const ast.StructDecl, table: *TypeTable, inner: 
         .name = name_id,
         .fields = layout.fields,
     } };
-    const id = if (is_anon) table.internAnonStructDefaults(info, layout.defaults) else table.internNominal(info, 0);
+    const id = if (is_anon) table.internAnonDefaults(info, layout.defaults) else table.internNominal(info, 0);
     if (!is_anon) table.updatePreservingKey(id, info);
     inner.recordStructDefaults(id, layout.defaults);
     return id;

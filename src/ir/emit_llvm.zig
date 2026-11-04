@@ -1375,7 +1375,8 @@ pub const LLVMEmitter = struct {
     fn initComptimeGlobals(self: *LLVMEmitter) void {
         for (self.pending_comptime_inits.items) |pending| {
             const llvm_global = self.global_map.get(pending.global_index) orelse continue;
-            c.LLVMSetInitializer(llvm_global, self.valueToLLVMConst(pending.value, pending.ty, pending.name));
+            const value = self.valueToLLVMConst(pending.value, pending.ty, pending.name);
+            self.global_map.put(pending.global_index, self.initializeGlobal(llvm_global, value, pending.ty)) catch {};
         }
     }
 
@@ -1395,8 +1396,10 @@ pub const LLVMEmitter = struct {
         const llvm_global = c.LLVMAddGlobal(self.llvm_module, llvm_ty, name.ptr);
         c.LLVMSetLinkage(llvm_global, c.LLVMInternalLinkage);
         self.image_globals.put(key, llvm_global) catch {};
-        c.LLVMSetInitializer(llvm_global, self.valueToLLVMConst(obj.value, obj.ty, global_name));
-        return llvm_global;
+        const value = self.valueToLLVMConst(obj.value, obj.ty, global_name);
+        const initialized = self.initializeGlobal(llvm_global, value, obj.ty);
+        self.image_globals.put(key, initialized) catch {};
+        return initialized;
     }
 
     /// Read `len` bytes from `addr` in the current process. Used to lift
@@ -1457,18 +1460,7 @@ pub const LLVMEmitter = struct {
                 );
                 break :blk self.failGlobalInit(llvm_ty);
             },
-            // An escaped referent: the declared global it relocates to, or the
-            // anonymous image global minted for a comptime temporary.
-            .image_ref => |ref| switch (ref) {
-                .global => |gid| self.global_map.get(gid.index()) orelse blk: {
-                    std.debug.print(
-                        "error: comptime init of '{s}' relocates to global '{s}', which is not emitted\n",
-                        .{ global_name, self.ir_mod.types.getString(self.ir_mod.globals.items[gid.index()].name) },
-                    );
-                    break :blk self.failGlobalInit(llvm_ty);
-                },
-                .object => |obj| self.imageObjectGlobal(obj, global_name),
-            },
+            .image_ref => |ref| self.imageRefConst(ref, global_name, llvm_ty),
             .string => |s| self.constStringAt(llvm_ty, s),
             .aggregate => |fields| self.serializeAggregateValue(fields, ty, global_name),
             // The remaining Value variants cannot become static binary
@@ -1484,6 +1476,38 @@ pub const LLVMEmitter = struct {
                 break :blk self.failGlobalInit(llvm_ty);
             },
         };
+    }
+
+    /// An escaped referent: the declared global it relocates to, the part of
+    /// one it points into, or the anonymous image global minted for a
+    /// comptime temporary.
+    fn imageRefConst(self: *LLVMEmitter, ref: Value.ImageRef, global_name: []const u8, llvm_ty: c.LLVMTypeRef) c.LLVMValueRef {
+        return switch (ref) {
+            .global => |gid| self.global_map.get(gid.index()) orelse blk: {
+                std.debug.print(
+                    "error: comptime init of '{s}' relocates to global '{s}', which is not emitted\n",
+                    .{ global_name, self.ir_mod.types.getString(self.ir_mod.globals.items[gid.index()].name) },
+                );
+                break :blk self.failGlobalInit(llvm_ty);
+            },
+            .member => |m| self.globalMemberAddress(m, global_name, llvm_ty),
+            .object => |obj| self.imageObjectGlobal(obj, global_name),
+        };
+    }
+
+    /// The address of the part of a global that `member.path` reaches: the
+    /// global plus the offset its members add up to in the target's layout.
+    fn globalMemberAddress(self: *LLVMEmitter, member: Value.Member, global_name: []const u8, llvm_ty: c.LLVMTypeRef) c.LLVMValueRef {
+        const global = self.global_map.get(member.global.index()) orelse {
+            std.debug.print(
+                "error: comptime init of '{s}' relocates into global '{s}', which is not emitted\n",
+                .{ global_name, self.ir_mod.types.getString(self.ir_mod.globals.items[member.global.index()].name) },
+            );
+            return self.failGlobalInit(llvm_ty);
+        };
+        const offset = member.offsetIn(&self.ir_mod.types, self.ir_mod.globals.items[member.global.index()].ty);
+        var indices = [_]c.LLVMValueRef{c.LLVMConstInt(self.cached_i64, offset, 0)};
+        return c.LLVMConstInBoundsGEP2(self.cached_i8, global, &indices, indices.len);
     }
 
     /// Serializes an aggregate value against an IR TypeId for
@@ -1522,6 +1546,15 @@ pub const LLVMEmitter = struct {
                 return self.failGlobalInit(llvm_ty);
             };
             const len: usize = @intCast(len_i);
+            const len_ty = self.ir_mod.types.lenTypeOf(ty);
+
+            if (data == .image_ref) {
+                var flds = [_]c.LLVMValueRef{
+                    self.imageRefConst(data.image_ref, global_name, self.cached_ptr),
+                    c.LLVMConstInt(self.toLLVMType(len_ty), len, 0),
+                };
+                return c.LLVMConstStructInContext(self.context, &flds, 2, 0);
+            }
 
             const bytes_opt: ?[]const u8 = switch (data) {
                 .byte_ptr => |addr| readHostBytes(addr, len),
@@ -1544,7 +1577,6 @@ pub const LLVMEmitter = struct {
 
             // A narrow `Len` makes the header `{ptr, Len}`, not the shared
             // `{ptr, i64}` string layout.
-            const len_ty = self.ir_mod.types.lenTypeOf(ty);
             if (len_ty != .i64) {
                 var flds = [_]c.LLVMValueRef{
                     self.emitConstBytesGlobal(bytes),
@@ -1567,23 +1599,37 @@ pub const LLVMEmitter = struct {
                     );
                     return self.failGlobalInit(llvm_ty);
                 }
-                var field_vals = std.ArrayList(c.LLVMValueRef).empty;
-                defer field_vals.deinit(self.alloc);
-                for (ir_fields, fields) |ir_field, fv| {
-                    field_vals.append(self.alloc, self.valueToLLVMConst(fv, ir_field.ty, global_name)) catch unreachable;
+                const field_vals = self.alloc.alloc(c.LLVMValueRef, fields.len) catch unreachable;
+                defer self.alloc.free(field_vals);
+                const offsets = self.alloc.alloc(usize, fields.len) catch unreachable;
+                defer self.alloc.free(offsets);
+                var exact = true;
+                for (ir_fields, fields, field_vals, offsets, 0..) |ir_field, fv, *out, *offset, i| {
+                    out.* = self.valueToLLVMConst(fv, ir_field.ty, global_name);
+                    offset.* = self.ir_mod.types.memberOffsetBytes(ty, @intCast(i)).?;
+                    if (c.LLVMTypeOf(out.*) != c.LLVMStructGetTypeAtIndex(llvm_ty, @intCast(i))) exact = false;
                 }
-                return c.LLVMConstNamedStruct(llvm_ty, field_vals.items.ptr, @intCast(field_vals.items.len));
+                if (!exact) return self.packedConst(field_vals, offsets, self.ir_mod.types.typeSizeBytes(ty));
+                return c.LLVMConstNamedStruct(llvm_ty, field_vals.ptr, @intCast(field_vals.len));
             }
             if (info == .array) {
                 const elem_ty = info.array.element;
                 const llvm_elem_ty = self.toLLVMType(elem_ty);
-                var elem_vals = std.ArrayList(c.LLVMValueRef).empty;
-                defer elem_vals.deinit(self.alloc);
-                for (fields) |fv| {
-                    elem_vals.append(self.alloc, self.valueToLLVMConst(fv, elem_ty, global_name)) catch unreachable;
+                const elem_vals = self.alloc.alloc(c.LLVMValueRef, fields.len) catch unreachable;
+                defer self.alloc.free(elem_vals);
+                const offsets = self.alloc.alloc(usize, fields.len) catch unreachable;
+                defer self.alloc.free(offsets);
+                var exact = true;
+                for (fields, elem_vals, offsets, 0..) |fv, *out, *offset, i| {
+                    out.* = self.valueToLLVMConst(fv, elem_ty, global_name);
+                    offset.* = i * self.ir_mod.types.typeSizeBytes(elem_ty);
+                    if (c.LLVMTypeOf(out.*) != llvm_elem_ty) exact = false;
                 }
-                return c.LLVMConstArray2(llvm_elem_ty, elem_vals.items.ptr, @intCast(elem_vals.items.len));
+                if (!exact) return self.packedConst(elem_vals, offsets, self.ir_mod.types.typeSizeBytes(ty));
+                return c.LLVMConstArray2(llvm_elem_ty, elem_vals.ptr, @intCast(elem_vals.len));
             }
+            if (info == .@"enum" and info.@"enum".layout == null) return self.variantConst(info.@"enum", ty, fields, global_name);
+            if (info == .@"union") return self.unionConst(ty, fields, global_name);
             // Only a flag-shaped optional reaches here as an aggregate: the VM
             // bridges a pointer-word one as the child's own Value and a
             // high-bit one as its storage word. The `{ payload, i1 }`
@@ -1599,6 +1645,10 @@ pub const LLVMEmitter = struct {
                 const payload = self.valueToLLVMConst(fields[0], info.optional.child, global_name);
                 const has = self.valueToLLVMConst(fields[1], .bool, global_name);
                 var ofields = [_]c.LLVMValueRef{ payload, has };
+                if (c.LLVMTypeOf(payload) != self.toLLVMType(info.optional.child)) {
+                    const offsets = [_]usize{ 0, self.ir_mod.types.typeSizeBytes(info.optional.child) };
+                    return self.packedConst(&ofields, &offsets, self.ir_mod.types.typeSizeBytes(ty));
+                }
                 return c.LLVMConstStructInContext(self.context, &ofields, 2, 0);
             }
             if (info == .failable) {
@@ -1616,6 +1666,98 @@ pub const LLVMEmitter = struct {
             .{ global_name, self.ir_mod.types.typeName(ty) },
         );
         return self.failGlobalInit(llvm_ty);
+    }
+
+    /// A payload-carrying enum's `{ tag, payload }` value as a constant: the
+    /// tag word, the payload of the variant it selects at the payload offset,
+    /// and zero bytes to the enum's size. A variant with a payload is a
+    /// packed struct of those parts, not the enum's `{ header, [N x i8] }`.
+    fn variantConst(self: *LLVMEmitter, e: TypeInfo.EnumInfo, ty: TypeId, fields: []const Value, global_name: []const u8) c.LLVMValueRef {
+        const llvm_ty = self.toLLVMType(ty);
+        const tag = if (fields.len == 2) fields[0].asInt() else null;
+        const index = if (tag) |t| for (0..e.variants.len) |i| {
+            if (self.ir_mod.types.memberValue(ty, @intCast(i)) == t) break i;
+        } else null else null;
+        const variant = index orelse {
+            std.debug.print(
+                "error: comptime init of '{s}' produced a '{s}' value whose tag names no variant\n",
+                .{ global_name, self.ir_mod.types.typeName(ty) },
+            );
+            return self.failGlobalInit(llvm_ty);
+        };
+        const tag_const = c.LLVMConstInt(c.LLVMStructGetTypeAtIndex(llvm_ty, 0), @bitCast(tag.?), 1);
+        const payload_ty = e.variants[variant].payload;
+        if (payload_ty == .void) {
+            var parts = [_]c.LLVMValueRef{ tag_const, c.LLVMConstNull(c.LLVMStructGetTypeAtIndex(llvm_ty, 1)) };
+            return c.LLVMConstStructInContext(self.context, &parts, 2, 0);
+        }
+        const parts = [_]c.LLVMValueRef{ tag_const, self.valueToLLVMConst(fields[1], payload_ty, global_name) };
+        const offsets = [_]usize{ 0, self.ir_mod.types.payloadOffset(e) };
+        return self.packedConst(&parts, &offsets, self.ir_mod.types.typeSizeBytes(ty));
+    }
+
+    /// A union's value, its bytes, as a packed constant of the union's size.
+    fn unionConst(self: *LLVMEmitter, ty: TypeId, fields: []const Value, global_name: []const u8) c.LLVMValueRef {
+        const size = self.ir_mod.types.typeSizeBytes(ty);
+        if (fields.len != size) {
+            std.debug.print(
+                "error: comptime init of '{s}' produced a '{s}' of {} bytes, and the target's is {} bytes\n",
+                .{ global_name, self.ir_mod.types.typeName(ty), fields.len, size },
+            );
+            return self.failGlobalInit(self.toLLVMType(ty));
+        }
+        const bytes = self.alloc.alloc(c.LLVMValueRef, size) catch unreachable;
+        defer self.alloc.free(bytes);
+        for (fields, bytes) |field, *byte| byte.* = c.LLVMConstInt(self.cached_i8, @bitCast(field.int), 0);
+        const parts = [_]c.LLVMValueRef{c.LLVMConstArray2(self.cached_i8, bytes.ptr, size)};
+        return self.packedConst(&parts, &.{0}, size);
+    }
+
+    /// A packed constant of `size` bytes holding each part at its offset,
+    /// zero bytes between: the constant of a value one of whose parts has a
+    /// type other than the part type its own LLVM type states.
+    fn packedConst(self: *LLVMEmitter, parts: []const c.LLVMValueRef, offsets: []const usize, size: usize) c.LLVMValueRef {
+        const dl = c.LLVMGetModuleDataLayout(self.llvm_module);
+        var elems = std.ArrayList(c.LLVMValueRef).empty;
+        defer elems.deinit(self.alloc);
+        var at: usize = 0;
+        for (parts, offsets) |part, offset| {
+            if (offset > at) elems.append(self.alloc, self.zeroBytes(offset - at)) catch unreachable;
+            elems.append(self.alloc, part) catch unreachable;
+            at = offset + c.LLVMABISizeOfType(dl, c.LLVMTypeOf(part));
+        }
+        if (size > at) elems.append(self.alloc, self.zeroBytes(size - at)) catch unreachable;
+        return c.LLVMConstStructInContext(self.context, elems.items.ptr, @intCast(elems.items.len), 1);
+    }
+
+    fn zeroBytes(self: *LLVMEmitter, n: usize) c.LLVMValueRef {
+        return c.LLVMConstNull(c.LLVMArrayType2(self.cached_i8, n));
+    }
+
+    /// Give `global` the initializer `value`. A value whose type is not the
+    /// global's own, a packed struct of the same layout, moves the global to
+    /// one of the value's type, which takes over its name, attributes and
+    /// uses at the alignment of `ty`.
+    fn initializeGlobal(self: *LLVMEmitter, global: c.LLVMValueRef, value: c.LLVMValueRef, ty: TypeId) c.LLVMValueRef {
+        if (c.LLVMTypeOf(value) == c.LLVMGlobalGetValueType(global)) {
+            c.LLVMSetInitializer(global, value);
+            return global;
+        }
+        const moved = c.LLVMAddGlobal(self.llvm_module, c.LLVMTypeOf(value), "");
+        c.LLVMSetLinkage(moved, c.LLVMGetLinkage(global));
+        c.LLVMSetThreadLocal(moved, c.LLVMIsThreadLocal(global));
+        c.LLVMSetGlobalConstant(moved, c.LLVMIsGlobalConstant(global));
+        const dl = c.LLVMGetModuleDataLayout(self.llvm_module);
+        const alignment: c_uint = @intCast(@max(self.ir_mod.types.typeAlignBytes(ty), c.LLVMABIAlignmentOfType(dl, c.LLVMGlobalGetValueType(global))));
+        c.LLVMSetAlignment(moved, @max(alignment, c.LLVMGetAlignment(global)));
+        c.LLVMSetInitializer(moved, value);
+        c.LLVMReplaceAllUsesWith(global, moved);
+        var len: usize = 0;
+        const name = self.alloc.dupe(u8, c.LLVMGetValueName2(global, &len)[0..len]) catch unreachable;
+        defer self.alloc.free(name);
+        c.LLVMDeleteGlobal(global);
+        c.LLVMSetValueName2(moved, name.ptr, name.len);
+        return moved;
     }
 
     // ── Function declaration ────────────────────────────────────────
@@ -2467,7 +2609,12 @@ pub const LLVMEmitter = struct {
 
     /// `value`, a constant of type `ty`, as the value an IR ref of `ty` maps to.
     pub fn constantOf(self: *LLVMEmitter, ty: TypeId, value: c.LLVMValueRef) c.LLVMValueRef {
-        return if (self.isMemoryResident(ty)) self.residentConstant(ty, value) else value;
+        if (self.isMemoryResident(ty)) return self.residentConstant(ty, value);
+        // A packed constant of `ty`'s layout is read back at `ty`.
+        const value_ty = c.LLVMTypeOf(value);
+        if (value_ty != self.toLLVMType(ty) and c.LLVMGetTypeKind(value_ty) == c.LLVMStructTypeKind and c.LLVMIsPackedStruct(value_ty) != 0)
+            return self.ops().buildLoad(ty, self.residentConstant(ty, value), "const", false);
+        return value;
     }
 
     /// An undefined `ty` value: fresh storage when `ty` is memory-resident.

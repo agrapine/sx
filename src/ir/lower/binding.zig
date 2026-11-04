@@ -71,7 +71,7 @@ pub fn isMetaMember(self: *Lowering, id: imports.DeclId, name: []const u8) bool 
 
 /// Whether `file` IS the owner module, resolved from a library root and
 /// compared by identity on disk.
-fn ownerAuthored(self: *Lowering, module: []const u8, file: ?[]const u8) bool {
+pub fn ownerAuthored(self: *Lowering, module: []const u8, file: ?[]const u8) bool {
     const f = file orelse return false;
     for (self.stdlib_paths) |root| {
         const candidate = contracts.candidatePath(self.alloc, root, module) catch continue;

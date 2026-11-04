@@ -926,6 +926,10 @@ pub const ProtocolResolver = struct {
                     return;
                 }
             }
+            if (proto.ty) |pty| if (std.mem.eql(u8, proto.decl.name, "Default") and self.l.isDefaultConstraint(pty) and self.refuseDefaultImpl(cty, decl.span)) {
+                self.l.registered_protocol_impls.put(ib, {}) catch @panic("out of memory");
+                return;
+            };
             const key = self.protocolConcreteKey(proto.ty, proto_name, cty);
             if (self.recordConcreteImplSite(key, proto_name, cty, decl.span, source)) {
                 self.l.registered_protocol_impls.put(ib, {}) catch @panic("out of memory");
@@ -985,6 +989,29 @@ pub const ProtocolResolver = struct {
             }
         }
         self.l.registered_protocol_impls.put(ib, {}) catch @panic("out of memory");
+    }
+
+    /// Refuse an `impl Default` for a type other than a struct, enum or
+    /// union the program declares: a primitive, pointer, slice, optional,
+    /// array or vector has its default built in, and a type is declared to
+    /// give it another.
+    fn refuseDefaultImpl(self: ProtocolResolver, ty: TypeId, span: ast.Span) bool {
+        const declared = !ty.isBuiltin() and switch (self.l.module.types.get(ty)) {
+            .@"struct" => |st| !st.is_protocol and !self.l.module.types.isAnonStruct(ty),
+            .@"enum", .@"union" => true,
+            else => false,
+        };
+        if (declared) return false;
+        const d = self.l.diagnostics orelse return true;
+        const name = self.l.formatTypeName(ty);
+        if (self.l.hasDefault(ty)) {
+            const id = d.addFmtId(.err, span, "'{s}' has its default value built in, and no impl changes it", .{name});
+            d.addHelp(id, null, "declare a type of your own to give it another default", null);
+        } else {
+            const id = d.addFmtId(.err, span, "'{s}' has no default value, and only a struct, enum or union the program declares implements 'Default'", .{name});
+            d.addHelp(id, null, "declare a type of your own to give it a default", null);
+        }
+        return true;
     }
 
     /// An impl block still unregistered after every registration

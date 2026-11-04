@@ -596,7 +596,7 @@ pub fn bindNamedReturnSlots(self: *Lowering, fd: *const ast.FnDecl, ret_ty: Type
                 self.builder.store(slot, self.coerceToType(dval, dval_ty, fty));
             }
         } else {
-            self.builder.store(slot, self.buildDefaultValue(fty));
+            self.initDefaultAt(slot, fty);
         }
         scope.put(nm, .{ .ref = slot, .ty = fty, .is_alloca = true });
     }
@@ -777,8 +777,10 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
             const saved_fbv = self.force_block_value;
             self.target_type = ty;
             self.force_block_value = true;
+            if (Lowering.initializesInPlace(val)) self.target_slot = .{ .ptr = slot, .ty = ty };
             const errs_before: usize = if (self.diagnostics) |d| d.errorCount() else 0;
             var ref = self.lowerMarkedExpr(val, true);
+            self.target_slot = null;
             self.target_type = saved_target;
             self.force_block_value = saved_fbv;
             if (bindRecovery(self, vd.name, ref, ty)) return;
@@ -958,9 +960,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
             // leaves the slot unwritten.
             if (self.module.types.sameType(self.builder.getRefType(ref), ty)) self.builder.store(slot, ref);
         } else {
-            // No value: zero-initialize or apply struct defaults
-            const zero = self.buildDefaultValue(ty);
-            self.builder.store(slot, zero);
+            self.initDefaultAt(slot, ty);
         }
         if (self.scope) |scope| {
             scope.put(vd.name, .{ .ref = slot, .ty = ty, .is_alloca = true });
@@ -979,6 +979,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
         const errs_before: usize = if (self.diagnostics) |d| d.errorCount() else 0;
         const init = if (val.data == .force_unwrap and self.diagProvenUnwrap(val, .warn)) val.data.force_unwrap.operand else val;
         const narrowed = init.data == .identifier and self.provenPresent(init.data.identifier.name);
+        self.literal_storage = null;
         var ref = self.lowerMarkedExpr(init, true);
         self.force_block_value = saved_fbv;
         self.target_type = saved_target;
@@ -990,7 +991,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
         // is covered — a bare name, an `if` that yields one, anything.
         if (self.rejectBlockBinding(val, vd.name, ty)) return;
         if (rejectVoidInitializer(self, val, vd.name, ty, errs_before)) return;
-        const slot = self.builder.alloca(ty);
+        const slot = self.takeLiteralStorage(ref) orelse self.builder.alloca(ty);
         // An initializer that reported an error and yielded no value leaves its
         // slot unwritten.
         if (!ref.isNone()) self.builder.store(slot, ref);
@@ -3173,7 +3174,7 @@ const FieldResolution = union(enum) {
 
     /// The field's value type — what the caller coerces the rhs to / sets as
     /// the RHS target type. Identical regardless of the GEP path taken.
-    fn valueType(self: FieldResolution) TypeId {
+    pub fn valueType(self: FieldResolution) TypeId {
         return switch (self) {
             .union_direct => |u| u.ty,
             .union_promoted => |u| u.ty,
@@ -3357,22 +3358,51 @@ fn fieldLvaluePtrFrom(self: *Lowering, obj_ptr: Ref, obj_ty: TypeId, res: FieldR
 /// different arms, would silently let a later store clobber an earlier one —
 /// reject it loudly (no silent last-wins). Payload enums never reach here
 /// (handled earlier in `lowerStructLiteral`).
-pub fn lowerUnionLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span) Ref {
+pub fn lowerUnionLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, dest: ?Lowering.TargetSlot, span: ast.Span) Ref {
     // Empty `.{}` is an undefined union value — the spec's `--- ` form.
     if (sl.field_inits.len == 0) return self.builder.constUndef(ty);
+    if (!checkUnionLiteral(self, sl, ty, span)) return self.zeroValue(ty);
 
-    // Validate every member is named and all share one arm.
+    // Construct: write each member at its lvalue into the undefined union
+    // slot the literal initializes, or storage of its own. A member value
+    // built in place is built in the member.
+    const into = self.slotFor(dest, ty);
+    const slot = into orelse self.builder.alloca(ty);
+    for (sl.field_inits) |fi| {
+        const fname = fi.name.?; // validated above
+        const fl = self.fieldLvaluePtr(slot, ty, fname) orelse unreachable;
+        const saved_tt = self.target_type;
+        self.target_type = fl.ty;
+        if (Lowering.initializesInPlace(fi.value)) self.target_slot = .{ .ptr = fl.ptr, .ty = fl.ty };
+        const val = self.lowerExpr(fi.value);
+        self.target_slot = null;
+        self.target_type = saved_tt;
+        if (self.refuseVoidElement(self.builder.getRefType(val), fl.ty, self.module.types.internString(fname), 0, fi.value.span)) {
+            self.builder.store(fl.ptr, self.zeroValue(fl.ty));
+        } else {
+            self.builder.store(fl.ptr, self.coerceToType(val, self.builder.getRefType(val), fl.ty));
+        }
+    }
+    const result = self.builder.load(slot, ty);
+    if (into == null)
+        self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = slot };
+    return result;
+}
+
+/// Whether union literal `sl` of `ty` names each member it sets, all of one
+/// arm. Reported at `span` when not.
+pub fn checkUnionLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span) bool {
     const Arm = struct { promoted: bool, index: u32 };
     var arm: ?Arm = null;
     for (sl.field_inits) |fi| {
         const fname = fi.name orelse {
             if (self.diagnostics) |d|
                 d.addFmt(.err, span, "a union literal must name its member(s): `.{{ member = value }}` (positional union init is ambiguous)", .{});
-            return self.zeroValue(ty);
+            return false;
         };
         const res = self.fieldLvalueResolve(ty, fname) orelse {
-            _ = self.emitFieldError(ty, fname, span);
-            return self.zeroValue(ty);
+            self.reportFieldNotFound(ty, fname, span);
+            return false;
         };
         const cur: Arm = switch (res) {
             .union_direct => |u| .{ .promoted = false, .index = u.index },
@@ -3380,8 +3410,8 @@ pub fn lowerUnionLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: Type
             // A union name never resolves to `.indexed`, but be safe rather
             // than silently mis-store.
             .indexed, .swizzle => {
-                _ = self.emitFieldError(ty, fname, span);
-                return self.zeroValue(ty);
+                self.reportFieldNotFound(ty, fname, span);
+                return false;
             },
         };
         if (arm) |a| {
@@ -3389,30 +3419,13 @@ pub fn lowerUnionLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: Type
             if (!a.promoted or !cur.promoted or a.index != cur.index) {
                 if (self.diagnostics) |d|
                     d.addFmt(.err, span, "a union literal may set only one member, or several members of the same anonymous-struct arm — '{s}'s members overlay the same storage", .{self.formatTypeName(ty)});
-                return self.zeroValue(ty);
+                return false;
             }
         } else {
             arm = cur;
         }
     }
-
-    // Construct: write each member at its lvalue into an undefined union slot.
-    const slot = self.builder.alloca(ty);
-    for (sl.field_inits) |fi| {
-        const fname = fi.name.?; // validated above
-        const member_ty = (self.fieldLvalueResolve(ty, fname) orelse unreachable).valueType();
-        const saved_tt = self.target_type;
-        self.target_type = member_ty;
-        const val = self.lowerExpr(fi.value);
-        self.target_type = saved_tt;
-        const fl = self.fieldLvaluePtr(slot, ty, fname) orelse unreachable;
-        if (self.refuseVoidElement(self.builder.getRefType(val), fl.ty, self.module.types.internString(fname), 0, fi.value.span)) {
-            self.builder.store(fl.ptr, self.zeroValue(fl.ty));
-        } else {
-            self.builder.store(fl.ptr, self.coerceToType(val, self.builder.getRefType(val), fl.ty));
-        }
-    }
-    return self.builder.load(slot, ty);
+    return true;
 }
 
 /// True when `obj.field` names a DIRECT variant of a payload enum — a store

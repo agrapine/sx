@@ -1082,14 +1082,20 @@ pub fn widenAnyToF64(self: *Lowering, any_val: Ref, tags: []const u64) Ref {
     return self.builder.emit(.{ .unbox_any = .{ .operand = any_val } }, .f64);
 }
 
-/// The default value of `ty`: each struct field takes its declared default or
-/// the default of its type, an array's element default fills every element
-/// before its terminator, and every other type takes its zero value. A type
-/// that has no default value (`defaultless`) reads zeroed: the compiler seeds
-/// a slot through here, and `@default` and a struct literal refuse such a
-/// type before they build its value.
+/// The default value of `ty`: a default that runs an `impl Default` is
+/// written into a slot by `initDefaultAt`, each struct field takes its
+/// declared default or the default of its type, an array's element default
+/// fills every element before its terminator, and every other type takes its
+/// zero value. A type that has no default value (`defaultless`) reads zeroed:
+/// the compiler seeds a slot through here, and `@default` and a struct
+/// literal refuse such a type before they build its value.
 pub fn buildDefaultValue(self: *Lowering, ty: TypeId) Ref {
     if (!readsAuthoredDefault(self, ty)) return self.zeroValue(ty);
+    if (defaultRunsImpl(self, ty)) {
+        const slot = self.builder.alloca(ty);
+        initDefaultAt(self, slot, ty);
+        return self.builder.load(slot, ty);
+    }
     switch (self.module.types.get(ty)) {
         .@"struct" => |st| {
             const field_defaults = self.struct_defaults_by_tid.get(ty) orelse &.{};
@@ -1161,17 +1167,132 @@ pub fn nullAny(self: *Lowering) Ref {
     return self.builder.boxAnyAt(self.builder.constNull(self.module.types.ptrTo(.void)), .void);
 }
 
-/// The value `@default` stands for at `ty`. Null once refused at `span`.
-pub fn defaultValue(self: *Lowering, ty: TypeId, span: ast.Span) ?Ref {
+/// The value `@default` stands for at `ty`, written into `dest` when that
+/// is a `*ty` slot and the default runs an `impl Default`. Null once refused
+/// at `span`.
+pub fn defaultValue(self: *Lowering, ty: TypeId, dest: ?Lowering.TargetSlot, span: ast.Span) ?Ref {
     if (self.refuseCursorValue(ty, span, "default-initialize")) return null;
     if (refuseDefaultless(self, ty, span)) return null;
+    if (dest) |slot| {
+        if (slot.ty == ty and defaultRunsImpl(self, ty)) {
+            initDefaultAt(self, slot.ptr, ty);
+            return self.builder.load(slot.ptr, ty);
+        }
+    }
     return buildDefaultValue(self, ty);
 }
 
-/// Whether `ty`'s default value holds a struct field default its author
-/// wrote, in a field, a field's field or an array element. Every other
-/// default is the zero value.
+/// Write `ty`'s default into `slot`, a `*ty`. Each `default` an `impl
+/// Default` provides runs on the slot it initializes: the type's own, a
+/// field's, or each array element's, once per element.
+pub fn initDefaultAt(self: *Lowering, slot: Ref, ty: TypeId) void {
+    if (!defaultRunsImpl(self, ty)) return self.builder.store(slot, buildDefaultValue(self, ty));
+    if (self.implementsDefault(ty)) {
+        const fid = self.defaultImplMethod(ty) orelse return self.builder.store(slot, self.zeroValue(ty));
+        const func = self.module.getFunction(fid);
+        const args = self.alloc.dupe(Ref, &.{slot}) catch @panic("out of memory");
+        _ = self.builder.call(fid, self.prependCtxIfNeeded(func, args), func.ret);
+        return;
+    }
+    switch (self.module.types.get(ty)) {
+        .@"struct" => |st| {
+            const field_defaults = self.struct_defaults_by_tid.get(ty) orelse &.{};
+            const substitution = memberSubstitution(self, ty);
+            for (st.fields, 0..) |f, i| {
+                const at = self.builder.structGepTyped(slot, @intCast(i), self.module.types.ptrTo(f.ty), ty);
+                const declared = if (i < field_defaults.len) field_defaults[i] else null;
+                if (declared) |expr| initDeclaredDefaultAt(self, at, expr, f.ty, substitution) else initDefaultAt(self, at, f.ty);
+            }
+        },
+        .array => |a| initElementDefaults(self, slot, a),
+        else => unreachable,
+    }
+}
+
+/// Write the default `expr` a `ty` field declares into the field's `slot`:
+/// a struct literal or `@default` is built in the slot itself.
+pub fn initDeclaredDefaultAt(self: *Lowering, slot: Ref, expr: *const Node, ty: TypeId, substitution: lower.DeclSubstitution) void {
+    if (Lowering.initializesInPlace(expr)) self.target_slot = .{ .ptr = slot, .ty = ty };
+    const value = self.lowerDefaultWithBindings(expr, ty, substitution);
+    self.target_slot = null;
+    self.builder.store(slot, value);
+}
+
+/// Run each element's default on the element, in a loop over the array at
+/// `slot`, then write its terminator.
+fn initElementDefaults(self: *Lowering, slot: Ref, a: types.TypeInfo.ArrayInfo) void {
+    const element_ptr = self.module.types.ptrTo(a.element);
+    const cursor = self.builder.alloca(.i64);
+    self.builder.store(cursor, self.builder.constInt(0, .i64));
+    const header = self.freshBlock("default.each");
+    const body = self.freshBlock("default.each.body");
+    const exit = self.freshBlock("default.each.exit");
+    self.builder.br(header, &.{});
+    self.builder.switchToBlock(header);
+    const index = self.builder.load(cursor, .i64);
+    self.builder.condBr(self.builder.cmpLt(index, self.builder.constInt(a.length, .i64)), body, &.{}, exit, &.{});
+    self.builder.switchToBlock(body);
+    initDefaultAt(self, self.builder.emit(.{ .index_gep = .{ .lhs = slot, .rhs = index } }, element_ptr), a.element);
+    self.builder.store(cursor, self.builder.add(index, self.builder.constInt(1, .i64), .i64));
+    self.builder.br(header, &.{});
+    self.builder.switchToBlock(exit);
+    if (a.sentinel) |x| {
+        const end = self.builder.emit(.{ .index_gep = .{ .lhs = slot, .rhs = self.builder.constInt(a.length, .i64) } }, element_ptr);
+        self.builder.store(end, self.sentinelValue(x, a.element));
+    }
+}
+
+/// Whether `ty`'s default runs the `default` of an `impl Default`: its own,
+/// or one a field or an array element reaches. A field that declares a
+/// default reaches one only through a literal or `@default`, which is built
+/// in the field.
+pub fn defaultRunsImpl(self: *Lowering, ty: TypeId) bool {
+    if (self.implementsDefault(ty)) return true;
+    if (ty.isBuiltin()) return false;
+    return switch (self.module.types.get(ty)) {
+        .array => |a| defaultRunsImpl(self, a.element),
+        .@"struct" => |st| {
+            const field_defaults = self.struct_defaults_by_tid.get(ty) orelse &.{};
+            for (st.fields, 0..) |f, i| {
+                const declared = if (i < field_defaults.len) field_defaults[i] else null;
+                if (declared) |expr| {
+                    if (Lowering.initializesInPlace(expr) and buildRunsImpl(self, f.ty)) return true;
+                } else if (defaultRunsImpl(self, f.ty)) return true;
+            }
+            return false;
+        },
+        else => false,
+    };
+}
+
+/// Whether building a `ty` (its default, a literal of it, or a variant
+/// literal) can run the `default` of an `impl Default`: its own, or one a
+/// field, a union member, an array element, an optional's payload or a
+/// variant's payload reaches.
+pub fn buildRunsImpl(self: *Lowering, ty: TypeId) bool {
+    if (ty.isBuiltin()) return false;
+    if (self.implementsDefault(ty)) return true;
+    return switch (self.module.types.get(ty)) {
+        .array => |a| buildRunsImpl(self, a.element),
+        .optional => |o| buildRunsImpl(self, o.child),
+        .@"struct" => |st| for (st.fields) |f| {
+            if (buildRunsImpl(self, f.ty)) break true;
+        } else false,
+        .@"union" => |u| for (u.fields) |f| {
+            if (buildRunsImpl(self, f.ty)) break true;
+        } else false,
+        .@"enum" => |e| for (e.variants) |v| {
+            if (buildRunsImpl(self, v.payload)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+/// Whether `ty`'s default value holds a default its author wrote — a struct
+/// field default or an `impl Default` — in the type itself, a field, a
+/// field's field or an array element. Every other default is the zero value.
 pub fn readsAuthoredDefault(self: *Lowering, ty: TypeId) bool {
+    if (self.implementsDefault(ty)) return true;
     if (ty.isBuiltin()) return false;
     return switch (self.module.types.get(ty)) {
         .array => |a| readsAuthoredDefault(self, a.element),
@@ -1201,7 +1322,11 @@ pub const Defaultless = struct {
 
 pub fn defaultless(self: *Lowering, ty: TypeId) ?Defaultless {
     var leaf = ty;
-    while (!leaf.isBuiltin() and self.module.types.get(leaf) == .array) leaf = self.module.types.get(leaf).array.element;
+    while (true) {
+        if (self.implementsDefault(leaf)) return null;
+        if (leaf.isBuiltin() or self.module.types.get(leaf) != .array) break;
+        leaf = self.module.types.get(leaf).array.element;
+    }
     if (defaultlessWhy(self, leaf)) |why| return .{ .leaf = leaf, .why = why };
     if (leaf.isBuiltin() or self.module.types.get(leaf) != .@"struct") return null;
     const field_defaults = self.struct_defaults_by_tid.get(leaf) orelse &.{};
@@ -1220,8 +1345,23 @@ fn defaultlessWhy(self: *Lowering, ty: TypeId) ?[]const u8 {
     return switch (self.module.types.get(ty)) {
         .function => "a function value always names a function",
         .closure => "a closure always names a function",
+        .@"enum" => |e| if (e.is_flags) null else "an enum's default is the value its 'impl Default' sets",
         else => null,
     };
+}
+
+/// Whether `ty` has a default value: what `Default` asks of a type.
+pub fn hasDefault(self: *Lowering, ty: TypeId) bool {
+    return self.module.types.cvariadicCursorReach(ty) != .owned and defaultless(self, ty) == null;
+}
+
+/// The help that names how `leaf` gets a default: an enum through `impl
+/// Default`, any other type through `?leaf`, whose default is `null`.
+pub fn defaultlessHelp(self: *Lowering, leaf: TypeId) []const u8 {
+    const optional = self.formatTypeName(self.module.types.optionalOf(leaf));
+    if (!leaf.isBuiltin() and self.module.types.get(leaf) == .@"enum")
+        return std.fmt.allocPrint(self.alloc, "implement 'Default' for '{s}', or use '{s}', whose default is 'null'", .{ self.formatTypeName(leaf), optional }) catch @panic("out of memory");
+    return std.fmt.allocPrint(self.alloc, "the default of '{s}' is 'null'", .{optional}) catch @panic("out of memory");
 }
 
 /// Refuse `@default` at a type that has no default value. True when refused.
@@ -1233,8 +1373,19 @@ pub fn refuseDefaultless(self: *Lowering, ty: TypeId, span: ast.Span) bool {
     }
     if (self.diagnostics) |d| {
         const id = d.addFmtId(.err, span, "'{s}' has no default value: {s}", .{ self.formatTypeName(ty), none.why });
-        d.addHelpFmt(id, span, null, "the default of '{s}' is 'null'", .{self.formatTypeName(self.module.types.optionalOf(none.leaf))});
+        d.addHelpFmt(id, span, null, "{s}; '= ---' leaves it uninitialized", .{defaultlessHelp(self, none.leaf)});
     }
+    return true;
+}
+
+/// Refuse `.variant{}` at a variant of `enum_ty` that writes no payload
+/// default when its payload type has no default value. True when refused.
+pub fn refuseDefaultlessPayload(self: *Lowering, enum_ty: TypeId, variant: []const u8, payload_ty: TypeId, span: ast.Span) bool {
+    const none = defaultless(self, payload_ty) orelse return false;
+    const d = self.diagnostics orelse return true;
+    const shown = self.formatTypeName(payload_ty);
+    const id = d.addFmtId(.err, span, "variant '{s}' of '{s}' writes no payload default, and '{s}' has no default value: {s}", .{ variant, self.formatTypeName(enum_ty), shown, none.why });
+    d.addHelpFmt(id, span, null, "write the payload in the braces ('.{s}{{ … }}'), or give the variant a default ('{s}: {s} = …;' or '= ---')", .{ variant, variant, shown });
     return true;
 }
 
@@ -1260,14 +1411,14 @@ fn reportDefaultlessField(self: *Lowering, first: Defaultless.Field, none: Defau
     const id = d.addFmtId(.err, span, "field '{s}' of '{s}' is typed '{s}', which has no default value: {s}", .{ path.items, self.formatTypeName(first.owner), self.formatTypeName(declared.ty), none.why });
     const name = self.module.types.getString(declared.name);
     const owner = self.formatTypeName(last.owner);
-    const optional = self.formatTypeName(self.module.types.optionalOf(none.leaf));
+    const help = defaultlessHelp(self, none.leaf);
     if (!in_literal) {
-        d.addHelpFmt(id, span, null, "give field '{s}' of '{s}' a default or '= ---'; the default of '{s}' is 'null'", .{ name, owner, optional });
+        d.addHelpFmt(id, span, null, "give field '{s}' of '{s}' a default or '= ---'; {s}", .{ name, owner, help });
     } else if (std.meta.eql(first, last)) {
-        d.addHelpFmt(id, span, null, "supply '{s}' in the literal, or give it a default or '= ---'; the default of '{s}' is 'null'", .{ name, optional });
+        d.addHelpFmt(id, span, null, "supply '{s}' in the literal, or give it a default or '= ---'; {s}", .{ name, help });
     } else {
         const supplied = self.module.types.getString(self.module.types.get(first.owner).@"struct".fields[first.index].name);
-        d.addHelpFmt(id, span, null, "supply '{s}' in the literal, or give field '{s}' of '{s}' a default or '= ---'; the default of '{s}' is 'null'", .{ supplied, name, owner, optional });
+        d.addHelpFmt(id, span, null, "supply '{s}' in the literal, or give field '{s}' of '{s}' a default or '= ---'; {s}", .{ supplied, name, owner, help });
     }
 }
 
@@ -1351,12 +1502,17 @@ pub fn lowerCoercedDefault(self: *Lowering, default_expr: *const Node, field_ty:
 /// mirrored bindings) — so a member that references a type param, e.g.
 /// `sz: i64 = @sizeOf(T)`, monomorphizes to THIS instantiation's concrete arg.
 /// A struct declared inside a function body reads the bindings of the function
-/// instance declaring it; any other binds none. The members see the local
+/// instance declaring it, and a type-function enum the bindings it was
+/// instantiated under; any other binds none. The members see the local
 /// types where the struct is written.
 pub fn memberSubstitution(self: *Lowering, ty: TypeId) lower.DeclSubstitution {
     const none: lower.DeclSubstitution = .{ .bindings = .{ .own = null }, .local_types = null };
     if (ty.isBuiltin()) return none;
     const info = self.module.types.get(ty);
+    if (info == .@"enum") {
+        const instance = self.enum_instance_bindings.get(ty) orelse return none;
+        return .{ .bindings = .{ .instance = instance }, .local_types = null };
+    }
     if (info != .@"struct") return none;
     const name = self.module.types.getString(info.@"struct".name);
     if (self.struct_instance_bindings.get(name)) |bindings| {

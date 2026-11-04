@@ -94,7 +94,7 @@ test "comptime Type comparisons ignore annotation defaults" {
     const value = ast.Node{ .span = .{ .start = 0, .end = 1 }, .data = .{ .int_literal = .{ .value = 5 } } };
     const fields = [_]types.TypeInfo.StructInfo.Field{.{ .name = table.internString("p"), .ty = .i32 }};
     const shape: types.TypeInfo = .{ .@"struct" = .{ .name = table.internString("__anon"), .fields = &fields } };
-    const annotated = table.internAnonStructDefaults(shape, &.{&value});
+    const annotated = table.internAnonDefaults(shape, &.{&value});
     const plain = table.internAnonShape(shape);
     try std.testing.expect(annotated != plain);
 

@@ -427,6 +427,12 @@ fn checkProtocolBinding(
     // identity case, and asking whether `View` implements `View` would ask the
     // protocol to impl itself.
     if (bound_ty == proto_ty) return;
+    if (self.isDefaultConstraint(proto_ty)) {
+        if (self.hasDefault(bound_ty)) return;
+        const why = if (self.defaultless(bound_ty)) |none| none.why else "it has no value form";
+        reportViolation(self, bound, proto_name, param, bound_ty, "'{s}' has no default value: {s}", .{ self.formatTypeName(bound_ty), why });
+        return;
+    }
     // Only a NOMINAL type can carry an impl. A structural binding — slice,
     // closure, tuple, function — has nowhere to hang one, so it fails the bound
     // rather than escaping the check for want of a name to look up.

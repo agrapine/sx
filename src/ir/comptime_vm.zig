@@ -394,6 +394,7 @@ fn startEvaluation(
         .state = .{ .completed = null },
     };
     e.vm.table = &module.types;
+    e.vm.target_pointer_size = module.types.pointer_size;
     e.vm.module = module;
     e.vm.build_config = build_config;
     e.vm.source_map = source_map;
@@ -564,8 +565,20 @@ pub const Vm = struct {
     /// Every declared global this evaluation materialized, by the instance it
     /// got in comptime memory. An escaping pointer is resolved against these:
     /// an instance BASE is that global (relocate to its symbol), an address
-    /// inside one is compile-time state the image never sees.
+    /// inside one is compile-time state the image never sees, unless the
+    /// global's run wrapper builds it in place (`Function.builds_in_place`):
+    /// the image holds the bytes that wrapper builds, so such an address is
+    /// the same address inside the global.
     global_instances: std.ArrayList(GlobalInstance) = .empty,
+    /// How many of `global_instances` are not `.settled`.
+    open_instances: usize = 0,
+    /// The globals whose initializer this evaluation is running, innermost
+    /// last. Such a global has no value yet: only the run wrapper building it
+    /// in place uses its instance.
+    initializing: std.ArrayList(inst_mod.GlobalId) = .empty,
+    /// The pointer width of the target the image is built for. The VM lays
+    /// its values out at the host's (`TypeTable.pointer_size` while it runs).
+    target_pointer_size: u8 = @sizeOf(usize),
     /// The image objects minted for comptime temporaries, keyed by the VM
     /// object they materialize. The map is per-evaluation, which is exactly the
     /// scope identity dedup has: two evaluations produce distinct objects.
@@ -582,6 +595,16 @@ pub const Vm = struct {
         base: Addr,
         size: u64,
         gid: inst_mod.GlobalId,
+        state: State,
+
+        pub const State = enum {
+            /// Holds the global's value.
+            settled,
+            /// Handed out before the global's initializer gave it a value.
+            unset,
+            /// The storage the global's run wrapper builds its value in.
+            building,
+        };
     };
 
     const ObjectKey = struct { addr: Addr, ty: TypeId };
@@ -602,6 +625,7 @@ pub const Vm = struct {
         self.global_cache.deinit();
         self.global_addr_cache.deinit();
         self.global_instances.deinit(self.gpa);
+        self.initializing.deinit(self.gpa);
         self.image_objects.deinit();
         self.call_stack.deinit(self.gpa);
         self.live_slots.deinit(self.gpa);
@@ -627,6 +651,8 @@ pub const Vm = struct {
     fn runEntryArgs(self: *Vm, func_id: FuncId, extra: []const Reg) Error!Reg {
         const module = self.module orelse return self.failMsg("comptime VM: entry run needs a module");
         const func = module.getFunction(func_id);
+        if (func.initializes) |gid| self.initializing.append(self.gpa, gid) catch @panic("comptime VM: out of memory (initializing globals)");
+        defer if (func.initializes) |gid| self.finishInitializer(gid);
         var argbuf: std.ArrayList(Reg) = .empty;
         defer argbuf.deinit(self.gpa);
         if (func.has_implicit_ctx) {
@@ -649,7 +675,7 @@ pub const Vm = struct {
         for (module.globals.items, 0..) |*g, i| {
             if (!std.mem.eql(u8, module.types.getString(g.name), "kDefaultContext")) continue;
             const addr = self.machine.allocBytes(table.typeSizeBytes(g.ty), table.typeAlignBytes(g.ty)); // zeroed
-            self.recordGlobalInstance(addr, table.typeSizeBytes(g.ty), inst_mod.GlobalId.fromIndex(@intCast(i)));
+            self.recordGlobalInstance(addr, table.typeSizeBytes(g.ty), inst_mod.GlobalId.fromIndex(@intCast(i)), .settled);
             if (g.init_val) |iv| try self.layoutConst(table, iv, g.ty, addr);
             return addr;
         }
@@ -724,28 +750,93 @@ pub const Vm = struct {
 
     /// Evaluate comptime global `gid` to its Reg value — lazily running its
     /// `comptime_func` (with implicit-ctx bootstrap), or reading a scalar static
-    /// `init_val` — memoized in `global_cache`.
+    /// `init_val` — memoized in `global_cache`. A global with a settled
+    /// instance is that instance's value; an instance handed out before the
+    /// initializer ran takes the value it gives.
     fn evalGlobal(self: *Vm, gid: inst_mod.GlobalId) Error!Reg {
         const module = self.module orelse return self.failMsg("comptime VM: global_get needs a module");
         const idx = gid.index();
-        if (self.global_cache.get(idx)) |r| return r;
         if (idx >= module.globals.items.len) return self.failMsg("comptime VM: global_get index out of range");
         const global = &module.globals.items[idx];
-        if (self.global_addr_cache.get(idx)) |addr| {
-            const table = try self.requireTable();
-            if (kindOf(table, global.ty) == .aggregate) {
-                self.global_cache.put(idx, addr) catch @panic("comptime VM: out of memory (global cache)");
-                return addr;
-            }
+        const table = try self.requireTable();
+        const aggregate = kindOf(table, global.ty) == .aggregate;
+        if (self.instanceOf(gid)) |gi| {
+            if (gi.state == .settled or (gi.state == .building and self.isBuilding(gid)))
+                return if (aggregate) gi.base else self.readField(table, gi.base, global.ty);
         }
+        if (self.isInitializing(gid)) return self.failUnfinished(gid, .read);
+        if (self.global_cache.get(idx)) |r| return r;
         const r: Reg = if (global.comptime_func) |fid|
             try self.runSuccess(module, module.getFunction(fid).ret, global.name, try self.runEntry(fid))
         else if (global.init_val) |iv|
             try self.constToReg(iv, global.ty)
         else
             return self.failMsg("comptime VM: global_get of a global with no comptime_func / init_val");
-        self.global_cache.put(idx, r) catch @panic("comptime VM: out of memory (global cache)");
-        return r;
+        const instance = self.instanceOf(gid) orelse {
+            self.global_cache.put(idx, r) catch @panic("comptime VM: out of memory (global cache)");
+            return r;
+        };
+        if (aggregate) _ = try self.copyAggregate(table, r, global.ty, instance.base) else try self.writeField(table, instance.base, global.ty, r);
+        self.settle(instance);
+        return if (aggregate) instance.base else r;
+    }
+
+    /// Leave global `gid`'s initializer: the instance it built in place, if
+    /// any, holds its value.
+    fn finishInitializer(self: *Vm, gid: inst_mod.GlobalId) void {
+        _ = self.initializing.pop();
+        if (self.instanceOf(gid)) |gi| if (gi.state == .building) self.settle(gi);
+    }
+
+    fn isInitializing(self: *const Vm, gid: inst_mod.GlobalId) bool {
+        for (self.initializing.items) |g| if (g == gid) return true;
+        return false;
+    }
+
+    /// Whether the innermost initializer running is global `gid`'s run
+    /// wrapper building it in place.
+    fn isBuilding(self: *const Vm, gid: inst_mod.GlobalId) bool {
+        const innermost = self.initializing.getLastOrNull() orelse return false;
+        if (innermost != gid) return false;
+        return buildsInPlace(self.module.?, gid);
+    }
+
+    fn buildsInPlace(module: *const Module, gid: inst_mod.GlobalId) bool {
+        const fid = module.globals.items[gid.index()].comptime_func orelse return false;
+        return module.getFunction(fid).builds_in_place;
+    }
+
+    const Access = enum { read, write };
+
+    /// The innermost initializer running uses global `gid`, whose own
+    /// initializer is still running: a cycle.
+    fn failUnfinished(self: *Vm, gid: inst_mod.GlobalId, access: Access) error{Unsupported} {
+        const module = self.module.?;
+        const user = module.types.getString(module.globals.items[self.initializing.getLast().index()].name);
+        const used = module.types.getString(module.globals.items[gid.index()].name);
+        return switch (access) {
+            .read => self.failFmt("the initializer of '{s}' reads the value of '{s}', whose own initializer is still running", .{ user, used }),
+            .write => self.failFmt("the initializer of '{s}' writes to '{s}', whose own initializer is still running", .{ user, used }),
+        };
+    }
+
+    /// Before `len` bytes at `addr` are read or written: an unset instance
+    /// they reach takes its global's value. An instance whose global's
+    /// initializer is still running is used only by the run wrapper building
+    /// it in place.
+    fn touch(self: *Vm, addr: Addr, len: usize, access: Access) Error!void {
+        if (self.open_instances == 0) return;
+        var i: usize = 0;
+        while (i < self.global_instances.items.len) : (i += 1) {
+            const gi = self.global_instances.items[i];
+            if (gi.state == .settled) continue;
+            if (addr + @max(len, 1) <= gi.base or addr >= gi.base + @max(gi.size, 1)) continue;
+            if (self.isInitializing(gi.gid)) {
+                if (gi.state == .building and self.isBuilding(gi.gid)) continue;
+                return self.failUnfinished(gi.gid, access);
+            }
+            _ = try self.evalGlobal(gi.gid);
+        }
     }
 
     /// Convert a static `ConstantValue` (a global's `init_val`) to a Reg. An
@@ -768,31 +859,63 @@ pub const Vm = struct {
         };
     }
 
+    /// The address of global `gid`'s instance in this evaluation, laid out
+    /// once. Taking it runs no initializer: a global whose value an
+    /// initializer gives gets an unset instance, which takes the value on its
+    /// first use (`touch`). The run wrapper building the global in place
+    /// builds in its instance.
     fn evalGlobalAddress(self: *Vm, gid: inst_mod.GlobalId) Error!Reg {
         const module = self.module orelse return self.failMsg("comptime VM: global address needs a module");
-        if (self.global_addr_cache.get(gid.index())) |cached| return cached;
-        if (gid.index() >= module.globals.items.len) return self.failMsg("comptime VM: global address out of range");
-        const g = &module.globals.items[gid.index()];
+        const idx = gid.index();
+        if (idx >= module.globals.items.len) return self.failMsg("comptime VM: global address out of range");
+        const g = &module.globals.items[idx];
         const table = try self.requireTable();
-        if (kindOf(table, g.ty) == .aggregate) {
-            if (self.global_cache.get(gid.index())) |cached| {
-                self.recordGlobalInstance(cached, table.typeSizeBytes(g.ty), gid);
-                return cached;
+        const builds = self.isBuilding(gid);
+        if (self.instanceOf(gid)) |gi| {
+            if (builds and gi.state == .unset) gi.state = .building;
+            return gi.base;
+        }
+        const size = table.typeSizeBytes(g.ty);
+        if (!builds and kindOf(table, g.ty) == .aggregate) {
+            if (self.global_cache.get(idx)) |value| {
+                self.recordGlobalInstance(value, size, gid, .settled);
+                self.global_addr_cache.put(idx, value) catch @panic("comptime VM: out of memory (global address cache)");
+                return value;
             }
         }
-        const addr = self.machine.allocBytes(table.typeSizeBytes(g.ty), table.typeAlignBytes(g.ty));
-        self.recordGlobalInstance(addr, table.typeSizeBytes(g.ty), gid);
-        if (g.init_val) |iv| try self.layoutConst(table, iv, g.ty, addr);
-        self.global_addr_cache.put(gid.index(), addr) catch @panic("comptime VM: out of memory (global address cache)");
+        const addr = self.machine.allocBytes(size, table.typeAlignBytes(g.ty));
+        const state: GlobalInstance.State = if (builds) .building else if (g.init_val) |iv| blk: {
+            try self.layoutConst(table, iv, g.ty, addr);
+            break :blk .settled;
+        } else if (self.global_cache.get(idx)) |word| blk: {
+            try self.writeField(table, addr, g.ty, word);
+            break :blk .settled;
+        } else if (g.comptime_func != null) .unset else .settled;
+        self.recordGlobalInstance(addr, size, gid, state);
+        self.global_addr_cache.put(idx, addr) catch @panic("comptime VM: out of memory (global address cache)");
         return addr;
     }
 
     /// Note that `size` bytes at `base` ARE declared global `gid`'s comptime
     /// instance, so an escaping pointer to them relocates instead of copying.
-    fn recordGlobalInstance(self: *Vm, base: Addr, size: usize, gid: inst_mod.GlobalId) void {
+    fn recordGlobalInstance(self: *Vm, base: Addr, size: usize, gid: inst_mod.GlobalId, state: GlobalInstance.State) void {
         for (self.global_instances.items) |gi| if (gi.base == base) return;
-        self.global_instances.append(self.gpa, .{ .base = base, .size = size, .gid = gid }) catch
+        self.global_instances.append(self.gpa, .{ .base = base, .size = size, .gid = gid, .state = state }) catch
             @panic("comptime VM: out of memory (global instances)");
+        if (state != .settled) self.open_instances += 1;
+    }
+
+    /// Global `gid`'s instance in this evaluation, if it has one.
+    fn instanceOf(self: *Vm, gid: inst_mod.GlobalId) ?*GlobalInstance {
+        const base = self.global_addr_cache.get(gid.index()) orelse return null;
+        for (self.global_instances.items) |*gi| if (gi.base == base) return gi;
+        return null;
+    }
+
+    fn settle(self: *Vm, gi: *GlobalInstance) void {
+        if (gi.state == .settled) return;
+        gi.state = .settled;
+        self.open_instances -= 1;
     }
 
     /// The declared global whose instance `addr` falls in, if any.
@@ -1037,7 +1160,7 @@ pub const Vm = struct {
             .store => |s| {
                 const table = try self.requireTable();
                 const vty = if (s.val_ty != .void) s.val_ty else (try self.refTy(ref_types, s.val));
-                try self.writeField(table, frame.get(s.ptr.index()), vty, frame.get(s.val.index()));
+                try self.storeAt(table, frame.get(s.ptr.index()), vty, frame.get(s.val.index()));
                 return .{ .value = 0 }; // store has a void result but still occupies a Ref slot
             },
             // Volatile constrains the OPTIMIZER, and the interp runs the ops it
@@ -1049,7 +1172,7 @@ pub const Vm = struct {
             .volatile_store => |s| {
                 const table = try self.requireTable();
                 const vty = if (s.val_ty != .void) s.val_ty else (try self.refTy(ref_types, s.val));
-                try self.writeField(table, frame.get(s.ptr.index()), vty, frame.get(s.val.index()));
+                try self.storeAt(table, frame.get(s.ptr.index()), vty, frame.get(s.val.index()));
                 return .{ .value = 0 };
             },
             // Comptime is single-threaded, so seq_cst is trivially satisfied —
@@ -1063,7 +1186,7 @@ pub const Vm = struct {
             .atomic_store => |a| {
                 const table = try self.requireTable();
                 const vty = if (a.val_ty != .void) a.val_ty else (try self.refTy(ref_types, a.val));
-                try self.writeField(table, frame.get(a.ptr.index()), vty, frame.get(a.val.index()));
+                try self.storeAt(table, frame.get(a.ptr.index()), vty, frame.get(a.val.index()));
                 return .{ .value = 0 };
             },
             // RMW at comptime (single-thread): load old, compute new, store new,
@@ -1072,6 +1195,7 @@ pub const Vm = struct {
             .atomic_rmw => |a| {
                 const table = try self.requireTable();
                 const vty = if (a.val_ty != .void) a.val_ty else ins.ty;
+                try self.touch(frame.get(a.ptr.index()), table.typeSizeBytes(vty), .read);
                 const old = try self.readField(table, frame.get(a.ptr.index()), ins.ty);
                 const operand = frame.get(a.operand.index());
                 const new_val: Reg = switch (a.kind) {
@@ -1109,6 +1233,7 @@ pub const Vm = struct {
                 const table = try self.requireTable();
                 const elem_ty = if (a.val_ty != .void) a.val_ty else return self.failMsg("comptime compare_exchange: missing element type");
                 const ptr = frame.get(a.ptr.index());
+                try self.touch(ptr, table.typeSizeBytes(elem_ty), .read);
                 const actual = try self.readField(table, ptr, elem_ty);
                 const cmp_val = frame.get(a.cmp.index());
                 const success = actual == cmp_val;
@@ -1191,6 +1316,15 @@ pub const Vm = struct {
                 const table = try self.requireTable();
                 const sty = try self.aggType(table, fa, ref_types);
                 return .{ .value = frame.get(fa.base.index()) + fieldOffset(table, sty, fa.field_index) };
+            },
+            .union_get => |fa| {
+                const table = try self.requireTable();
+                const at = frame.get(fa.base.index()) + try self.memberAreaOffset(table, try self.aggType(table, fa, ref_types));
+                return .{ .value = try self.loadValue(table, at, ins.ty, frame, ref) };
+            },
+            .union_gep => |fa| {
+                const table = try self.requireTable();
+                return .{ .value = frame.get(fa.base.index()) + try self.memberAreaOffset(table, try self.aggType(table, fa, ref_types)) };
             },
 
             // ── Arrays (contiguous, elem-size stride) ───────────
@@ -1283,6 +1417,8 @@ pub const Vm = struct {
                 const rty = try self.refTy(ref_types, sc.rhs);
                 const ln: usize = @intCast(try self.sliceLen(table, lty, lb) * sc.elem_size);
                 const rn: usize = @intCast(try self.sliceLen(table, rty, rb) * sc.elem_size);
+                try self.touch(try self.sliceData(table, lb), ln, .read);
+                try self.touch(try self.sliceData(table, rb), rn, .read);
                 const ls = try self.machine.bytes(try self.sliceData(table, lb), ln);
                 const rs = try self.machine.bytes(try self.sliceData(table, rb), rn);
                 const eq = std.mem.eql(u8, ls, rs);
@@ -1571,12 +1707,15 @@ pub const Vm = struct {
                 if (kindOf(table, ins.ty) != .aggregate) return .{ .value = value };
                 return .{ .value = try self.copyAggregate(table, value, ins.ty, self.slotFor(table, frame, ref, ins.ty)) };
             },
-            // `&global` — the global's declared initializer laid into comptime
-            // memory, once per evaluation. The instance is VM-LOCAL: a store
-            // through it lands on compile-time state that is discarded, and only
-            // an escape relocates the address back to the global's symbol.
-            // `kDefaultContext` keeps its own materialization (the implicit
-            // ctx that every entry frame is handed).
+            // `&global` — the global's instance in this evaluation, laid into
+            // comptime memory once, holding the value the global's
+            // initializer gives it from its first use. The instance is
+            // VM-LOCAL: a store through it lands on compile-time state that is
+            // discarded, and only an escape relocates the address back to the
+            // global's symbol — except in the run wrapper that builds the
+            // global, whose stores are the image's bytes. `kDefaultContext`
+            // keeps its own materialization (the implicit ctx that every entry
+            // frame is handed).
             .global_addr => |gid| {
                 const module = self.module orelse return self.failMsg("comptime VM: global_addr needs a module");
                 if (gid.index() < module.globals.items.len and
@@ -2053,6 +2192,7 @@ pub const Vm = struct {
             .word => {
                 if (isFloat(aty))
                     return self.failMsg("comptime extern call: float arg not supported (host_ffi has no float trampoline)");
+                if (isPointerish(table, aty)) try self.touch(reg, 1, .read);
                 return @intCast(reg); // scalar bits OR host pointer
             },
             .aggregate => {
@@ -2064,6 +2204,7 @@ pub const Vm = struct {
                 }
                 const n: usize = @intCast(try self.sliceLen(table, aty, reg));
                 const data = try self.sliceData(table, reg);
+                try self.touch(data, n, .read);
                 const buf = self.machine.allocBytes(n + 1, 1); // zeroed → NUL at [n]
                 if (n > 0) @memcpy(try self.machine.bytes(buf, n), try self.machine.bytes(data, n));
                 return @intCast(buf);
@@ -2126,6 +2267,8 @@ pub const Vm = struct {
             const src = frame.get(args[1].index());
             const n = try self.argLen(args, frame, 2);
             if (n > 0) {
+                try self.touch(src, n, .read);
+                try self.touch(dst, n, .write);
                 const d = try self.machine.bytes(dst, n);
                 const s = try self.machine.bytes(src, n);
                 // Overlap-safe (memmove semantics; correct for memcpy's too).
@@ -2138,7 +2281,10 @@ pub const Vm = struct {
             const dst = frame.get(args[0].index());
             const byte: u8 = @truncate(frame.get(args[1].index()));
             const n = try self.argLen(args, frame, 2);
-            if (n > 0) @memset(try self.machine.bytes(dst, n), byte);
+            if (n > 0) {
+                try self.touch(dst, n, .write);
+                @memset(try self.machine.bytes(dst, n), byte);
+            }
             return dst; // libc returns dst
         }
         return null; // not a modeled builtin → caller bails
@@ -2911,6 +3057,16 @@ pub const Vm = struct {
                 return .{ .int = @bitCast(normalizeWord(table, ty, reg)) };
             },
             .aggregate => {
+                // A view into a global keeps pointing into that global.
+                if (mode == .escape) if (table.sliceInfoOf(ty)) |sl| {
+                    const data = try self.sliceData(table, reg);
+                    if (self.globalInstanceAt(data) != null) {
+                        const out = alloc.alloc(Value, 2) catch return self.failMsg("reg→value: out of memory (slice)");
+                        out[0] = try self.escapePointer(alloc, table, data, sl.element);
+                        out[1] = .{ .int = @intCast(try self.sliceLen(table, ty, reg)) };
+                        return .{ .aggregate = out };
+                    }
+                };
                 if (ty == .string or ty == .string_z) {
                     const src = try self.machine.bytes(try self.sliceData(table, reg), @intCast(try self.sliceLen(table, ty, reg)));
                     return .{ .string = alloc.dupe(u8, src) catch return self.failMsg("reg→value: out of memory (string)") };
@@ -2998,6 +3154,40 @@ pub const Vm = struct {
                     }
                     return .{ .aggregate = out };
                 }
+                if (info == .@"enum" and info.@"enum".layout == null) {
+                    // `{ tag@0, payload@tag_size }`, the payload read as the
+                    // variant the tag selects: `{ tag, payload }`, the payload
+                    // `void` for a variant that carries none.
+                    const e = info.@"enum";
+                    const tag: i64 = @bitCast(try self.readField(table, reg, e.tag_type));
+                    const index = for (0..e.variants.len) |i| {
+                        if (table.memberValue(ty, @intCast(i)) == tag) break i;
+                    } else return self.failFmt("reg→value: tag {d} names no variant of '{s}'", .{ tag, table.typeName(ty) });
+                    const payload_ty = e.variants[index].payload;
+                    const out = alloc.alloc(Value, 2) catch return self.failMsg("reg→value: out of memory (enum)");
+                    out[0] = .{ .int = tag };
+                    out[1] = if (payload_ty == .void)
+                        .void_val
+                    else
+                        try self.bridgeValue(alloc, table, try self.readField(table, reg + table.payloadOffset(e), payload_ty), payload_ty, mode);
+                    return .{ .aggregate = out };
+                }
+                if (info == .@"union") {
+                    // Which member is live is not in the value, so its bytes
+                    // escape as they are: a member holding an address could
+                    // not escape by its type, nor one the target lays out at
+                    // another pointer width.
+                    for (info.@"union".fields) |f| {
+                        if (holdsAddress(table, f.ty))
+                            return self.failFmt("escape: a '{s}' value cannot leave compile time: its member '{s}' may hold an address, and the value does not say which member is live", .{ table.typeName(ty), table.getString(f.name) });
+                        if (self.target_pointer_size != table.pointer_size and followsPointerWidth(table, f.ty))
+                            return self.failFmt("escape: a '{s}' value cannot leave compile time: its member '{s}' is laid out by the pointer width, which differs between the compiler and the target, and the value does not say which member is live", .{ table.typeName(ty), table.getString(f.name) });
+                    }
+                    const bytes = try self.machine.bytes(reg, table.typeSizeBytes(ty));
+                    const out = alloc.alloc(Value, bytes.len) catch return self.failMsg("reg→value: out of memory (union)");
+                    for (bytes, out) |b, *o| o.* = .{ .int = b };
+                    return .{ .aggregate = out };
+                }
                 return self.failMsg("reg→value: aggregate shape not bridged yet");
             },
             .unsupported => return self.failMsg("reg→value: unsupported type"),
@@ -3035,11 +3225,79 @@ pub const Vm = struct {
     fn escapePointer(self: *Vm, alloc: std.mem.Allocator, table: *const types.TypeTable, addr: Addr, pointee: TypeId) Error!Value {
         if (addr == null_addr) return .null_val;
         if (self.globalInstanceAt(addr)) |gi| {
-            if (addr != gi.base)
-                return self.failMsg("escape: the value points into a global's compile-time state, which is discarded");
-            return .{ .image_ref = .{ .global = gi.gid } };
+            if (addr == gi.base) return .{ .image_ref = .{ .global = gi.gid } };
+            if (buildsInPlace(self.module.?, gi.gid)) {
+                if (try self.memberPath(alloc, table, gi, addr, pointee)) |path|
+                    return .{ .image_ref = .{ .member = .{ .global = gi.gid, .path = path } } };
+            }
+            return self.failMsg("escape: the value points into a global's compile-time state, which is discarded");
         }
         return .{ .image_ref = .{ .object = try self.imageObject(alloc, table, addr, pointee) } };
+    }
+
+    /// The members leading from global instance `gi` to the `pointee` at
+    /// `addr` inside it. Null when no part of type `pointee` starts there.
+    fn memberPath(self: *Vm, alloc: std.mem.Allocator, table: *const types.TypeTable, gi: GlobalInstance, addr: Addr, pointee: TypeId) Error!?[]const u32 {
+        const module = self.module orelse return self.failMsg("escape: a global member needs a module");
+        var path = std.ArrayList(u32).empty;
+        if (!try self.findMember(alloc, table, module.globals.items[gi.gid.index()].ty, gi.base, addr, pointee, &path)) return null;
+        return path.toOwnedSlice(alloc) catch return self.failMsg("escape: out of memory (global member)");
+    }
+
+    /// Append to `path` the members of the `ty` value at `at` that lead to a
+    /// `pointee` at `addr`, true when some do: the member whose bytes hold
+    /// `addr`, else an array `addr` is just past the end of (`Value.Member`).
+    fn findMember(self: *Vm, alloc: std.mem.Allocator, table: *const types.TypeTable, ty: TypeId, at: Addr, addr: Addr, pointee: TypeId, path: *std.ArrayList(u32)) Error!bool {
+        if (at == addr and table.sameType(ty, pointee)) return true;
+        if (ty.isBuiltin() or addr < at) return false;
+        switch (table.get(ty)) {
+            .@"struct" => |s| {
+                for (s.fields, 0..) |f, i| {
+                    const start = at + table.memberOffsetBytes(ty, @intCast(i)).?;
+                    if (addr >= start and addr < start + table.typeSizeBytes(f.ty))
+                        if (try self.enterMember(alloc, table, f.ty, start, @intCast(i), addr, pointee, path)) return true;
+                }
+                for (s.fields, 0..) |f, i| {
+                    const start = at + table.memberOffsetBytes(ty, @intCast(i)).?;
+                    if (addr == start + table.typeSizeBytes(f.ty))
+                        if (try self.enterMember(alloc, table, f.ty, start, @intCast(i), addr, pointee, path)) return true;
+                }
+            },
+            .array => |a| {
+                const stride = table.typeSizeBytes(a.element);
+                if (stride == 0) return false;
+                const index = (addr - at) / stride;
+                if (index < a.length)
+                    return self.enterMember(alloc, table, a.element, at + index * stride, @intCast(index), addr, pointee, path);
+                if (index == a.length and (addr - at) % stride == 0 and table.sameType(a.element, pointee)) {
+                    path.append(alloc, @intCast(index)) catch return self.failMsg("escape: out of memory (global member)");
+                    return true;
+                }
+            },
+            // The payload, at the optional's start.
+            .optional => |o| return self.enterMember(alloc, table, o.child, at, 0, addr, pointee, path),
+            // The payload the tag selects, at the payload area.
+            .@"enum" => |e| if (e.hasPayload() and e.layout == null) {
+                const tag: i64 = @bitCast(try self.readField(table, at, e.tag_type));
+                const index = for (0..e.variants.len) |i| {
+                    if (table.memberValue(ty, @intCast(i)) == tag) break i;
+                } else return false;
+                const payload_ty = e.variants[index].payload;
+                const start = at + table.payloadOffset(e);
+                if (payload_ty != .void and addr >= start and addr <= start + table.typeSizeBytes(payload_ty))
+                    return self.enterMember(alloc, table, payload_ty, start, @intCast(index), addr, pointee, path);
+            },
+            else => {},
+        }
+        return false;
+    }
+
+    /// `findMember` within member `index`, a `ty` at `at`.
+    fn enterMember(self: *Vm, alloc: std.mem.Allocator, table: *const types.TypeTable, ty: TypeId, at: Addr, index: u32, addr: Addr, pointee: TypeId, path: *std.ArrayList(u32)) Error!bool {
+        path.append(alloc, index) catch return self.failMsg("escape: out of memory (global member)");
+        if (try self.findMember(alloc, table, ty, at, addr, pointee, path)) return true;
+        _ = path.pop();
+        return false;
     }
 
     /// The image object for the VM object of type `ty` at `addr`, minted once.
@@ -3088,9 +3346,57 @@ pub const Vm = struct {
         return .{ .aggregate = out };
     }
 
+    /// Whether a `ty` value's layout follows the pointer width: it holds a
+    /// `usize` or `isize` at some depth.
+    fn followsPointerWidth(table: *const types.TypeTable, ty: TypeId) bool {
+        if (ty == .usize or ty == .isize) return true;
+        if (ty.isBuiltin()) return false;
+        return switch (table.get(ty)) {
+            .usize, .isize => true,
+            .@"struct" => |s| for (s.fields) |f| {
+                if (followsPointerWidth(table, f.ty)) break true;
+            } else false,
+            .@"union" => |u| for (u.fields) |f| {
+                if (followsPointerWidth(table, f.ty)) break true;
+            } else false,
+            .@"enum" => |e| followsPointerWidth(table, e.tag_type) or for (e.variants) |v| {
+                if (followsPointerWidth(table, v.payload)) break true;
+            } else false,
+            .array => |a| followsPointerWidth(table, a.element),
+            .vector => |v| followsPointerWidth(table, v.element),
+            .optional => |o| followsPointerWidth(table, o.child),
+            .failable => |f| followsPointerWidth(table, f.value),
+            else => false,
+        };
+    }
+
+    /// Whether a `ty` value holds a compile-time address or function
+    /// reference: a word that means something in the image only when it
+    /// escapes by its type.
+    fn holdsAddress(table: *const types.TypeTable, ty: TypeId) bool {
+        if (ty == .string or ty == .string_z or ty == .any) return true;
+        if (ty.isBuiltin()) return false;
+        return switch (table.get(ty)) {
+            .pointer, .many_pointer, .slice, .function, .closure => true,
+            .@"struct" => |s| for (s.fields) |f| {
+                if (holdsAddress(table, f.ty)) break true;
+            } else false,
+            .@"union" => |u| for (u.fields) |f| {
+                if (holdsAddress(table, f.ty)) break true;
+            } else false,
+            .@"enum" => |e| for (e.variants) |v| {
+                if (holdsAddress(table, v.payload)) break true;
+            } else false,
+            .array => |a| holdsAddress(table, a.element),
+            .optional => |o| holdsAddress(table, o.child),
+            .failable => |f| holdsAddress(table, f.value),
+            else => false,
+        };
+    }
+
     /// How a value of type `ty` is held: a register word (scalar, pointer,
     /// func-ref, enum tag, error tag, pointer-child or high-bit optional) or
-    /// by-address in comptime memory (struct, array, tuple, slice, string,
+    /// by-address in comptime memory (struct, union, array, tuple, slice, string,
     /// `{fnPtr, env}` closure, `any`, payload enum, any other optional).
     /// Everything else — `void`, `noreturn`, `unresolved`, vectors — is
     /// `.unsupported`.
@@ -3121,7 +3427,7 @@ pub const Vm = struct {
             // a struct) — same as the `enum_init` write path.
             .@"enum" => |e| if (e.hasPayload()) .aggregate else .word,
             .@"error" => .word, // the error channel is a u32 tag id — a word
-            .@"struct", .array, .slice, .failable, .closure => .aggregate,
+            .@"struct", .@"union", .array, .slice, .failable, .closure => .aggregate,
             // `?T`: a one-word sentinel child is null-as-0 and a high-bit
             // optional is its storage word (word); else `{T, i1}` by-address.
             .optional => |o| if (optChildIsPtr(table, o.child) or table.optionalShape(o.child) == .high_bit) .word else .aggregate,
@@ -3235,11 +3541,18 @@ pub const Vm = struct {
     /// the instruction's slot, so a later store to `addr` leaves the loaded value
     /// unchanged.
     fn loadValue(self: *Vm, table: *const types.TypeTable, addr: Addr, ty: TypeId, frame: *Frame, ref: usize) Error!Reg {
+        try self.touch(addr, table.typeSizeBytes(ty), .read);
         if (kindOf(table, ty) != .aggregate) return self.readField(table, addr, ty);
         const n = table.typeSizeBytes(ty);
         const dest = self.slotFor(table, frame, ref, ty);
         @memcpy(try self.machine.bytes(dest, n), try self.machine.bytes(addr, n));
         return dest;
+    }
+
+    /// Store `val`, a `ty`, through pointer `ptr`.
+    fn storeAt(self: *Vm, table: *const types.TypeTable, ptr: Addr, ty: TypeId, val: Reg) Error!void {
+        try self.touch(ptr, table.typeSizeBytes(ty), .write);
+        try self.writeField(table, ptr, ty, val);
     }
 
     /// Copy aggregate value `val` of type `ty` into `dest`; a `null_addr` value
@@ -3370,6 +3683,20 @@ pub const Vm = struct {
         const raw = fa.base_type orelse (try self.refTy(ref_types, fa.base));
         if (!raw.isBuiltin() and table.get(raw) == .pointer) return table.get(raw).pointer.pointee;
         return raw;
+    }
+
+    /// Where the members of union or payload enum `ty` start in its value: a
+    /// union's at its own address, a payload enum's in its payload area.
+    fn memberAreaOffset(self: *Vm, table: *const types.TypeTable, ty: TypeId) Error!Addr {
+        if (!ty.isBuiltin()) switch (table.get(ty)) {
+            .@"union" => return 0,
+            .@"enum" => |e| {
+                if (e.layout != null) return self.failMsg("comptime VM: a payload member of an enum with a stated layout not yet ported (layout differs)");
+                return table.payloadOffset(e);
+            },
+            else => {},
+        };
+        return self.failMsg("comptime VM: a member access on a value that is neither a union nor a payload enum");
     }
 
     fn pointeeOf(table: *const types.TypeTable, ty: TypeId) TypeId {

@@ -848,6 +848,14 @@ pub const Lowering = struct {
     /// visibility gate must not fire on the spelling that replaces it.
     respelled_ufcs_callees: std.AutoHashMapUnmanaged(*const Node, void) = .empty,
     target_type: ?TypeId = null, // target type for struct/enum literals without explicit names
+    /// The slot the struct literal or `@default` being lowered initializes,
+    /// as a variable's initializer or a field of a literal built in place.
+    /// The expression it names takes it before lowering anything else.
+    target_slot: ?TargetSlot = null,
+    /// The storage the last struct literal built in storage of its own
+    /// allocated, beside the value it loaded from there: an unannotated
+    /// variable whose initializer is that value takes the storage as its slot.
+    literal_storage: ?LiteralStorage = null,
     /// Synthetic call-default roots keyed by node identity. Unlike caller-owned
     /// comptime substitutions (which also carry `Node.source_file`), a declared
     /// default has lexical/module authority at the function declaration and must
@@ -885,6 +893,13 @@ pub const Lowering = struct {
     /// Globals a context default borrows, registered ahead of their scan's
     /// global pass; the default context holds this slot's address.
     ahead_globals: std.AutoHashMap(*const ast.VarDecl, inst_mod.GlobalId),
+    /// Globals whose initializer holds a part no constant holds — a default
+    /// an `impl Default` sets, which runs code, a variant with a payload, or a
+    /// union literal — and a run initializer evaluates.
+    evaluated_globals: std.AutoHashMapUnmanaged(*const ast.VarDecl, void) = .empty,
+    /// Set while a global's initializer is folded with each part no constant
+    /// holds standing in as a zero value; `reached` records one.
+    unfoldable_probe: ?UnfoldableProbe = null,
     /// FuncId-keyed lowered tracking — the identity twin of `lowered_functions`
     /// (which keys by name). A shadowed same-name author shares the winner's name
     /// but not its FuncId, so name-keyed tracking can't tell them apart; this
@@ -941,6 +956,9 @@ pub const Lowering = struct {
     /// reached: an interface's `(typeId, Q) → vtable-or-null`, a constraint's
     /// conformer bits. Minted on first read, filled when the impls are final.
     conformance_tables: std.AutoArrayHashMapUnmanaged(TypeId, inst_mod.GlobalId) = .empty,
+    /// The `Default` constraint `std/core.sx` declares, once looked up: null
+    /// inside when the program holds no such declaration.
+    default_constraint: ??TypeId = null,
     /// Exact receiver type recorded when a nullary-protocol impl method is
     /// declared. Synthesized default methods are authored in the protocol's
     /// module, where re-resolving their synthetic `self: *Target` annotation
@@ -1188,6 +1206,12 @@ pub const Lowering = struct {
     anon_default_views: std.AutoHashMap(TypeId, ?*const LocalTypes),
     /// Construction-handle defaults follow the flattened layout; spread fields have none.
     struct_defaults_by_tid: std.AutoHashMap(TypeId, []const ?*const Node),
+    /// Enum → the payload default each variant writes (`expr` or `---`), null
+    /// where it writes none.
+    variant_defaults_by_tid: std.AutoHashMap(TypeId, []const ?*const Node),
+    /// A type-function enum instance → the bindings it was instantiated
+    /// under, which its payload defaults lower under.
+    enum_instance_bindings: std.AutoHashMap(TypeId, DeclSubstitution.Instance),
     /// (concrete TypeId, const name) → struct-level constant. TypeId-keyed
     /// twin of `struct_const_map`: the `"Struct.CONST"` string key is
     /// last-wins across same-name authors. When the head type
@@ -1823,6 +1847,14 @@ pub const Lowering = struct {
         }
     };
 
+    pub const UnfoldableProbe = struct { reached: bool = false };
+
+    /// A `*ty` slot an initializer writes into.
+    pub const TargetSlot = struct { ptr: Ref, ty: TypeId };
+
+    /// Storage a struct literal allocated and built `value` in, in `func`.
+    pub const LiteralStorage = struct { func: ?FuncId, value: Ref, ptr: Ref };
+
     /// Diagnostics off until `restore`, the list they would reach kept as
     /// `muted_diagnostics`.
     pub const Mute = struct {
@@ -2018,6 +2050,8 @@ pub const Lowering = struct {
             .writer_types = std.AutoHashMap(*const anyopaque, ?*const LocalTypes).init(module.alloc),
             .anon_default_views = std.AutoHashMap(TypeId, ?*const LocalTypes).init(module.alloc),
             .struct_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
+            .variant_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
+            .enum_instance_bindings = std.AutoHashMap(TypeId, DeclSubstitution.Instance).init(module.alloc),
             .struct_const_by_tid = std.AutoHashMap(StructConstTidKey, StructConstInfo).init(module.alloc),
             .unique_lambdas = std.AutoHashMap(TypeId, lower_closure.UniqueLambda).init(module.alloc),
             .callable_nominals = std.AutoHashMap(TypeId, lower_protocol.CallableNominal).init(module.alloc),
@@ -2309,6 +2343,48 @@ pub const Lowering = struct {
             if (!view.found_existing) view.value_ptr.* = self.captureLocalTypes();
         }
         self.struct_defaults_by_tid.put(ty, defaults) catch @panic("out of memory");
+    }
+
+    pub fn recordVariantDefaults(self: *Lowering, ty: TypeId, defaults: []const ?*const Node) void {
+        if (defaults.len == 0) return;
+        for (defaults) |default| {
+            if (default) |node| {
+                if (node.source_file == null) @constCast(node).source_file = self.current_source_file;
+            }
+        }
+        self.variant_defaults_by_tid.put(ty, defaults) catch @panic("out of memory");
+    }
+
+    /// Whether initializer `node` builds its value in the slot it
+    /// initializes, as a struct literal, an array literal and `@default` do.
+    pub fn initializesInPlace(node: *const Node) bool {
+        return node.data == .struct_literal or node.data == .array_literal or node.data == .default_value;
+    }
+
+    /// `target_slot`, cleared so nothing its taker lowers reads it.
+    pub fn takeTargetSlot(self: *Lowering) ?TargetSlot {
+        defer self.target_slot = null;
+        return self.target_slot;
+    }
+
+    /// Where `dest` holds a `ty`: the slot itself, or the payload of a `?ty`
+    /// slot that flags presence beside its payload, at the slot's start.
+    pub fn slotFor(self: *Lowering, dest: ?TargetSlot, ty: TypeId) ?Ref {
+        const d = dest orelse return null;
+        if (d.ty == ty) return d.ptr;
+        if (d.ty.isBuiltin()) return null;
+        const info = self.module.types.get(d.ty);
+        if (info != .optional or info.optional.child != ty or self.module.types.optionalShape(ty) != .flag) return null;
+        return self.builder.structGepTyped(d.ptr, 0, self.module.types.ptrTo(ty), d.ty);
+    }
+
+    /// The storage a struct literal built `value` in, when `value` is the
+    /// last such literal's, in the function being lowered.
+    pub fn takeLiteralStorage(self: *Lowering, value: Ref) ?Ref {
+        const built = self.literal_storage orelse return null;
+        self.literal_storage = null;
+        if (built.func != self.builder.cursor.func or built.value != value) return null;
+        return built.ptr;
     }
 
     /// TYPE-NAME twin of `resolveInner` for callers holding a name rather than
@@ -3489,6 +3565,11 @@ pub const Lowering = struct {
     }
 
     pub fn emitFieldError(self: *Lowering, obj_ty: TypeId, field: []const u8, span: ast.Span) Ref {
+        self.reportFieldNotFound(obj_ty, field, span);
+        return self.poison(.unresolved);
+    }
+
+    pub fn reportFieldNotFound(self: *Lowering, obj_ty: TypeId, field: []const u8, span: ast.Span) void {
         // A field access on an already-`.unresolved` object is USUALLY a
         // cascade from an upstream type-resolution failure that was already
         // diagnosed (e.g. an unresolvable / oversized array dimension) —
@@ -3514,7 +3595,6 @@ pub const Lowering = struct {
                 diags.addFmt(.err, span, "cannot access field '{s}': the object expression's type failed to resolve with no prior diagnostic — compiler inference gap; the access would lower to an undefined value (please reduce and file)", .{field});
             }
         }
-        return self.poison(.unresolved);
     }
 
     /// Get the alloca Ref for an expression, if it's a simple variable reference.
@@ -5028,6 +5108,7 @@ pub const Lowering = struct {
     pub const renameNominalType = lower_comptime.renameNominalType;
     pub const lowerComptimeGlobal = lower_comptime.lowerComptimeGlobal;
     pub const createRunInitializer = lower_comptime.createRunInitializer;
+    pub const createGlobalBuilder = lower_comptime.createGlobalBuilder;
     pub const runGlobalType = lower_comptime.runGlobalType;
     pub const lowerComptimeSideEffect = lower_comptime.lowerComptimeSideEffect;
     pub const lowerComptimeCall = lower_comptime.lowerComptimeCall;
@@ -5057,6 +5138,9 @@ pub const Lowering = struct {
     pub const nullAnyConstant = lower_comptime.nullAnyConstant;
     pub const constDefault = lower_comptime.constDefault;
     pub const constStructLiteral = lower_comptime.constStructLiteral;
+    pub const buildsUnfoldable = lower_comptime.buildsUnfoldable;
+    pub const unfoldablePart = lower_comptime.unfoldablePart;
+    pub const constUnfoldableLiteral = lower_comptime.constUnfoldableLiteral;
     pub const constEnumLiteral = lower_comptime.constEnumLiteral;
     pub const constQualifiedVariant = lower_comptime.constQualifiedVariant;
     pub const foldSourceConstInt = lower_comptime.foldSourceConstInt;
@@ -5116,6 +5200,7 @@ pub const Lowering = struct {
     pub const FieldLvalueMention = lower_stmt.FieldLvalueMention;
     pub const storeSwizzle = lower_stmt.storeSwizzle;
     pub const lowerUnionLiteral = lower_stmt.lowerUnionLiteral;
+    pub const checkUnionLiteral = lower_stmt.checkUnionLiteral;
     pub const diagPayloadVariantWrite = lower_stmt.diagPayloadVariantWrite;
     pub const lowerExprAsPtr = lower_stmt.lowerExprAsPtr;
     pub const nonstoreAddress = lower_stmt.nonstoreAddress;
@@ -5369,6 +5454,10 @@ pub const Lowering = struct {
     pub const allocViaAllocatorValue = lower_protocol.allocViaAllocatorValue;
     pub const firstUnimplementedMethod = lower_protocol.firstUnimplementedMethod;
     pub const conformanceAnswer = lower_protocol.conformanceAnswer;
+    pub const defaultConstraint = lower_protocol.defaultConstraint;
+    pub const isDefaultConstraint = lower_protocol.isDefaultConstraint;
+    pub const implementsDefault = lower_protocol.implementsDefault;
+    pub const defaultImplMethod = lower_protocol.defaultImplMethod;
     pub const boundNonConformance = lower_protocol.boundNonConformance;
     pub const resolveConcreteTypeName = lower_protocol.resolveConcreteTypeName;
     pub const checkBoundBindings = lower_bound.checkBindings;
@@ -5413,6 +5502,13 @@ pub const Lowering = struct {
     pub const readsAuthoredDefault = lower_coerce.readsAuthoredDefault;
     pub const refuseDefaultless = lower_coerce.refuseDefaultless;
     pub const refuseOmittedField = lower_coerce.refuseOmittedField;
+    pub const refuseDefaultlessPayload = lower_coerce.refuseDefaultlessPayload;
+    pub const initDefaultAt = lower_coerce.initDefaultAt;
+    pub const initDeclaredDefaultAt = lower_coerce.initDeclaredDefaultAt;
+    pub const defaultRunsImpl = lower_coerce.defaultRunsImpl;
+    pub const buildRunsImpl = lower_coerce.buildRunsImpl;
+    pub const defaultlessHelp = lower_coerce.defaultlessHelp;
+    pub const hasDefault = lower_coerce.hasDefault;
     pub const defaultless = lower_coerce.defaultless;
     pub const defaultlessFieldPath = lower_coerce.defaultlessFieldPath;
     pub const lowerCoercedDefault = lower_coerce.lowerCoercedDefault;
@@ -5513,6 +5609,7 @@ pub const Lowering = struct {
     pub const runtimeBinding = lower_binding.runtimeBinding;
     pub const traceFrameType = lower_binding.traceFrameType;
     pub const isMetaMember = lower_binding.isMetaMember;
+    pub const ownerAuthored = lower_binding.ownerAuthored;
     pub const reflectionArgIsType = lower_call.reflectionArgIsType;
     pub const reflectionTypeArgGuard = lower_call.reflectionTypeArgGuard;
     pub const reflectionErrorSentinel = lower_call.reflectionErrorSentinel;
@@ -5692,8 +5789,11 @@ pub const Lowering = struct {
     pub const lowerQualifiedErrorMember = lower_expr.lowerQualifiedErrorMember;
     pub const lowerTaggedEnumLiteral = lower_expr.lowerTaggedEnumLiteral;
     pub const findTaggedVariant = lower_expr.findTaggedVariant;
+    pub const variantDefault = lower_expr.variantDefault;
     pub const emitBadVariant = lower_expr.emitBadVariant;
     pub const emitBadEnumVariant = lower_expr.emitBadEnumVariant;
+    pub const bracedVariant = lower_expr.bracedVariant;
+    pub const refuseExtraPayloadValues = lower_expr.refuseExtraPayloadValues;
     pub const isPayloadlessVariant = lower_expr.isPayloadlessVariant;
     pub const isElseMember = lower_expr.isElseMember;
     pub const elseMemberCall = lower_expr.elseMemberCall;

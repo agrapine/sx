@@ -42,11 +42,11 @@ test "annotation construction handles preserve defaults beneath structural equal
     const second = ast.Node{ .span = .{ .start = 2, .end = 3 }, .data = .{ .int_literal = .{ .value = 5 } } };
     const fields = [_]TypeInfo.StructInfo.Field{.{ .name = table.internString("p"), .ty = .i32 }};
     const info: TypeInfo = .{ .@"struct" = .{ .name = table.internString("__anon"), .fields = &fields } };
-    const a = table.internAnonStructDefaults(info, &.{&first});
-    const b = table.internAnonStructDefaults(info, &.{&second});
-    const plain = table.internAnonStructDefaults(info, &.{null});
+    const a = table.internAnonDefaults(info, &.{&first});
+    const b = table.internAnonDefaults(info, &.{&second});
+    const plain = table.internAnonDefaults(info, &.{null});
     try std.testing.expect(a != b and a != plain and b != plain);
-    try std.testing.expectEqual(a, table.internAnonStructDefaults(info, &.{&first}));
+    try std.testing.expectEqual(a, table.internAnonDefaults(info, &.{&first}));
     try std.testing.expect(table.sameType(a, b) and table.sameType(a, plain));
 
     const nested_a = table.internAnonStruct(&.{.{ .name = fields[0].name, .ty = a }});

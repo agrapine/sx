@@ -117,12 +117,14 @@ pub fn constDefault(self: *Lowering, ty: TypeId, span: ast.Span, frame: ?*const 
     return constDefaultOf(self, ty, frame);
 }
 
-/// `buildDefaultValue`'s constant. Null when a field default does not fold.
+/// `buildDefaultValue`'s constant. Null when a field default does not fold,
+/// or the default is one an `impl Default` sets, which runs code.
 fn constDefaultOf(self: *Lowering, ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
     if (!self.readsAuthoredDefault(ty)) {
         if (isOptional(self, ty)) return nullConstant(self, ty);
         return self.defaultConstant(ty) orelse .zeroinit;
     }
+    if (self.implementsDefault(ty)) return unfoldablePart(self, ty);
     switch (self.module.types.get(ty)) {
         .@"struct" => |st| {
             const field_defaults = self.struct_defaults_by_tid.get(ty) orelse &.{};
@@ -379,7 +381,9 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
             else => null,
         },
         .array_literal => |al| constArrayLiteralInner(self, al.elements, expected_ty, frame),
-        .struct_literal => |sl| if (sl.field_inits.len == 0 and expected_ty != .unresolved and self.refuseEmptyLiteral(expected_ty, expr.span))
+        .struct_literal => |sl| if (buildsUnfoldable(self, &sl, expected_ty))
+            constUnfoldableLiteral(self, &sl, expected_ty, expr.span, frame)
+        else if (sl.field_inits.len == 0 and expected_ty != .unresolved and self.refuseEmptyLiteral(expected_ty, expr.span))
             null
         else
             constStructLiteralInner(self, &sl, expected_ty, expr.span, frame, null, true),
@@ -565,6 +569,82 @@ fn tagConstant(self: *Lowering, e: types.TypeInfo.EnumInfo, tag: i64) inst_mod.C
     fields[0] = .{ .int = tag };
     fields[1] = .zeroinit;
     return .{ .aggregate = fields };
+}
+
+/// Whether struct literal `sl` builds a `ty` no constant holds: a union, or
+/// a variant of an enum with a payload.
+pub fn buildsUnfoldable(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId) bool {
+    if (!ty.isBuiltin() and self.module.types.get(ty) == .@"union") return true;
+    return buildsVariant(self, sl, ty);
+}
+
+/// Whether struct literal `sl` builds a variant of `ty`, an enum with a
+/// payload: `.name{ … }` or `E.name{ … }`.
+fn buildsVariant(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId) bool {
+    const te = sl.type_expr orelse return false;
+    if (ty.isBuiltin() or self.module.types.get(ty) != .@"enum" or !self.module.types.get(ty).@"enum".hasPayload()) return false;
+    return switch (te.data) {
+        .enum_literal => true,
+        .field_access => |fa| self.payloadEnumHead(fa) == ty,
+        else => false,
+    };
+}
+
+/// The constant of union or variant literal `sl` at `ty`: `unfoldablePart`'s,
+/// once each value the literal holds folds as a struct literal's field does.
+/// Null once refused, or when one does not fold.
+pub fn constUnfoldableLiteral(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
+    if (sl.init_block != null) return null;
+    if (self.module.types.get(ty) == .@"union") {
+        if (!self.checkUnionLiteral(sl, ty, span)) return null;
+        for (sl.field_inits) |fi| {
+            const member_ty = self.fieldLvalueResolve(ty, fi.name.?).?.valueType();
+            _ = constExprValueInner(self, fi.value, member_ty, frame) orelse return null;
+        }
+    } else {
+        _ = constVariantPayload(self, sl, ty, span, frame) orelse return null;
+    }
+    return unfoldablePart(self, ty);
+}
+
+/// The constant of the payload variant literal `sl` gives a `ty`: the
+/// variant's declared default for empty braces, a struct payload's literal,
+/// the payload type's default for other empty braces, or the single value.
+/// Null once refused, or when it does not fold.
+fn constVariantPayload(self: *Lowering, sl: *const ast.StructLiteral, ty: TypeId, span: ast.Span, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
+    const name = switch (sl.type_expr.?.data) {
+        .enum_literal => |el| el.name,
+        .field_access => |fa| fa.field,
+        else => unreachable,
+    };
+    const e = self.module.types.get(ty).@"enum";
+    const index = self.bracedVariant(name, ty, e, span) orelse return null;
+    const payload_ty = e.variants[index].payload;
+    if (sl.field_inits.len == 0) {
+        if (self.variantDefault(ty, index)) |declared| return constFieldDefault(self, ty, payload_ty, declared, frame);
+    }
+    if (!payload_ty.isBuiltin() and self.module.types.get(payload_ty) == .@"struct") {
+        var payload_sl = sl.*;
+        payload_sl.type_expr = null;
+        payload_sl.struct_name = null;
+        return constStructLiteralInner(self, &payload_sl, payload_ty, span, frame, null, true);
+    }
+    if (sl.field_inits.len == 0) {
+        if (self.refuseDefaultlessPayload(ty, name, payload_ty, span)) return null;
+        return constDefaultOf(self, payload_ty, frame);
+    }
+    if (self.refuseExtraPayloadValues(name, payload_ty, sl.field_inits.len, span)) return null;
+    return constExprValueInner(self, sl.field_inits[0].value, payload_ty, frame);
+}
+
+/// The constant of a `ty` part no constant holds: a default an `impl
+/// Default` sets, which runs code, a variant with a payload, or a union
+/// literal. Null, or a zero value standing in under `unfoldable_probe`,
+/// which records it.
+pub fn unfoldablePart(self: *Lowering, ty: TypeId) ?inst_mod.ConstantValue {
+    const probe = if (self.unfoldable_probe) |*p| p else return null;
+    probe.reached = true;
+    return self.defaultConstant(ty) orelse .zeroinit;
 }
 
 /// Try to convert a struct literal into a compile-time ConstantValue.aggregate of the
@@ -1070,6 +1150,7 @@ pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.
         .is_const = true,
         .comptime_func = func_id,
     });
+    self.module.getFunctionMut(func_id).initializes = gid;
 
     // Register for runtime lookup: identifier resolution emits global_get
     self.putGlobal(declaration, name, .{ .id = gid, .ty = global_ty });
@@ -1097,6 +1178,15 @@ pub fn createRunInitializer(self: *Lowering, name: []const u8, expr: *const Node
 pub fn runGlobalType(self: *Lowering, ret: TypeId) TypeId {
     const ch = self.errorChannelOf(ret) orelse return ret;
     return if (ret == ch) .void else self.failableSuccessType(ret);
+}
+
+/// The wrapper of a global whose initializer holds a part no constant holds:
+/// it builds the value in the global's own storage, where a `default` an
+/// `impl Default` provides runs on the slot it initializes, and returns it.
+pub fn createGlobalBuilder(self: *Lowering, name: []const u8, expr: *const Node, global: inst_mod.GlobalId, ty: TypeId) FuncId {
+    const func_id = buildComptimeWrapper(self, name, .ordinary, &.{}, expr, ty, global);
+    self.module.getFunctionMut(func_id).builds_in_place = true;
+    return func_id;
 }
 
 /// Lower a standalone `@run expr;` at the top level (side-effect only).
@@ -2885,6 +2975,11 @@ pub fn createComptimeFunction(self: *Lowering, prefix: []const u8, phase: Compti
 /// comptime-evaluate a generic type-fn body that has locals before its `return`
 /// (the non-prelude path only sees the return expression).
 pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, phase: ComptimePhase, prelude: []const *const Node, expr: *const Node, ret_ty: TypeId) FuncId {
+    return buildComptimeWrapper(self, prefix, phase, prelude, expr, ret_ty, null);
+}
+
+/// A comptime wrapper returning `expr`, built in global `into` when given.
+fn buildComptimeWrapper(self: *Lowering, prefix: []const u8, phase: ComptimePhase, prelude: []const *const Node, expr: *const Node, ret_ty: TypeId, into: ?inst_mod.GlobalId) FuncId {
     // EVERY comptime wrapper body (type-fn, @run-at-scan, @insert, …) lowers
     // through here — and it (or a lazily-lowered callee) may read
     // `context.allocator`, which only exists once the Context is ASSEMBLED
@@ -2995,6 +3090,8 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
         self.lowerMarkedExpr(expr, false)
     else if (ret_ty == .void)
         self.lowerExpr(expr)
+    else if (into) |global|
+        lowerIntoGlobal(self, expr, ret_ty, global)
     else
         lowerComptimeResult(self, expr, ret_ty);
     // A type the expression declares has none until the wrapper lowers it, so
@@ -3028,6 +3125,16 @@ pub fn createComptimeFunctionWithPrelude(self: *Lowering, prefix: []const u8, ph
     self.builder.restoreCursor(saved_cursor);
 
     return func_id;
+}
+
+/// `expr` built in `global`, a `ty`, and read back.
+fn lowerIntoGlobal(self: *Lowering, expr: *const Node, ty: TypeId, global: inst_mod.GlobalId) Ref {
+    const slot = self.builder.emit(.{ .global_addr = global }, self.module.types.ptrTo(ty));
+    if (Lowering.initializesInPlace(expr)) self.target_slot = .{ .ptr = slot, .ty = ty };
+    const value = lowerComptimeResult(self, expr, ty);
+    self.target_slot = null;
+    self.builder.store(slot, value);
+    return self.builder.load(slot, ty);
 }
 
 /// `expr` lowered at `ret_ty` and converted to it as an initializer converts.

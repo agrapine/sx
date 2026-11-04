@@ -539,6 +539,14 @@ pub const Parser = struct {
         // Parse type
         const type_node = try self.parseTypeExpr();
 
+        if (self.atStatementEnd()) {
+            // name : type; is name : type = @default;
+            const value = try self.allocator.create(Node);
+            value.* = .{ .span = type_node.span, .data = .{ .default_value = {} } };
+            try self.expectStatementEnd();
+            return try self.createNode(start_pos, .{ .var_decl = .{ .name = name, .name_span = name_span, .type_annotation = type_node, .value = value, .is_raw = name_is_raw } });
+        }
+
         if (self.tokens.tag(self.tok) == .colon) {
             // name : type : value; (typed constant)
             self.advance();
@@ -573,7 +581,7 @@ pub const Parser = struct {
             } });
         }
 
-        return self.fail("expected ':', '=', or 'extern' after type annotation");
+        return self.fail("expected ':', '=', ';', or 'extern' after type annotation");
     }
 
     /// Parse a function/method/lambda/closure/fn-pointer return type.
@@ -1308,20 +1316,26 @@ pub const Parser = struct {
         payloads: []const ?*Node,
         /// Explicit discriminant per member, or null; empty when none is written.
         values: []const ?*Node,
+        /// Payload default per member (`expr` or `---`), or null; empty when
+        /// none is written. Enum variants only.
+        payload_defaults: []const ?*Node,
     };
 
     /// `set_members = set_member (';' set_member)* ';'?`, where a member is
-    /// `IDENT ('=' (expr | 'else'))? (':' type)?` — the grammar an enum's
-    /// variants and an error set's members share; the `=` part (the stated
-    /// tag, or `else` for the member the rest of the backing integer reaches)
-    /// is the enum's alone. Stops at the closing `}`, which the caller consumes.
+    /// `IDENT ('=' (expr | 'else'))? (':' type ('=' expr)?)?` — the grammar an
+    /// enum's variants and an error set's members share; the `=` parts (the
+    /// stated tag, or `else` for the member the rest of the backing integer
+    /// reaches, and the payload's default after its type) are the enum's
+    /// alone. Stops at the closing `}`, which the caller consumes.
     fn parseSetMembers(self: *Parser, kind: SetKind) anyerror!SetMembers {
         var names = std.ArrayList([]const u8).empty;
         var name_starts = std.ArrayList(u32).empty;
         var payloads = std.ArrayList(?*Node).empty;
         var values = std.ArrayList(?*Node).empty;
+        var payload_defaults = std.ArrayList(?*Node).empty;
         var has_payload = false;
         var has_value = false;
+        var has_payload_default = false;
         var else_name: ?[]const u8 = null;
         var else_name_start: u32 = 0;
         while (self.tokens.tag(self.tok) != .r_brace and self.tokens.tag(self.tok) != .eof) {
@@ -1355,6 +1369,7 @@ pub const Parser = struct {
                 has_value = true;
             }
             var payload: ?*Node = null;
+            var payload_default: ?*Node = null;
             if (self.tokens.tag(self.tok) == .colon) {
                 if (kind == .enum_flag) {
                     return self.fail("flags enum variants cannot have payloads");
@@ -1362,11 +1377,17 @@ pub const Parser = struct {
                 self.advance();
                 payload = try self.parseTypeExpr();
                 has_payload = true;
+                if (kind == .enum_variant and self.tokens.tag(self.tok) == .equal) {
+                    self.advance();
+                    payload_default = try self.parseExpr();
+                    has_payload_default = true;
+                }
             }
             try names.append(self.allocator, name);
             try name_starts.append(self.allocator, name_start);
             try values.append(self.allocator, value);
             try payloads.append(self.allocator, payload);
+            try payload_defaults.append(self.allocator, payload_default);
             try self.expectMemberSemicolon();
         }
         return .{
@@ -1376,6 +1397,7 @@ pub const Parser = struct {
             .else_name_start = else_name_start,
             .payloads = if (has_payload) try payloads.toOwnedSlice(self.allocator) else &.{},
             .values = if (has_value) try values.toOwnedSlice(self.allocator) else &.{},
+            .payload_defaults = if (has_payload_default) try payload_defaults.toOwnedSlice(self.allocator) else &.{},
         };
     }
 
@@ -1407,6 +1429,7 @@ pub const Parser = struct {
             .variant_names = members.names,
             .variant_name_starts = members.name_starts,
             .variant_types = members.payloads,
+            .variant_defaults = members.payload_defaults,
             .is_flags = is_flags,
             .variant_values = members.values,
             .else_name = members.else_name,

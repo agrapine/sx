@@ -2892,7 +2892,7 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
 
     // Try payload enum/union
     if (findUnionInBody(fd.body)) |enum_decl| {
-        const ty = self.instantiateTypeUnion(if (has_alias) self.instanceName(alias_name) else mangled_name, mangled_name, &enum_decl);
+        const ty = self.instantiateTypeUnion(if (has_alias) self.instanceName(alias_name) else mangled_name, mangled_name, &enum_decl, .{ .types = tb, .values = cvb });
         if (ty == .unresolved) return ty;
         return rememberTypeFunction(self, key, ty, !has_alias);
     }
@@ -2977,8 +2977,9 @@ pub fn returnExprMintsType(self: *Lowering, ret: *const Node) bool {
     return lower_decl.fnReturnsTypeValue(fd);
 }
 
-/// Instantiate an enum from a type function body.
-pub fn instantiateTypeUnion(self: *Lowering, alias_name: []const u8, mangled_name: []const u8, ed: *const ast.EnumDecl) TypeId {
+/// Instantiate an enum from a type function body under `bindings`, which its
+/// payload defaults lower under.
+pub fn instantiateTypeUnion(self: *Lowering, alias_name: []const u8, mangled_name: []const u8, ed: *const ast.EnumDecl, bindings: lower.DeclSubstitution.Instance) TypeId {
     const table = &self.module.types;
 
     var variant_fields = std.ArrayList(types.TypeInfo.EnumInfo.Variant).empty;
@@ -3000,6 +3001,7 @@ pub fn instantiateTypeUnion(self: *Lowering, alias_name: []const u8, mangled_nam
         .variants = variant_fields.items,
     } };
     const id = table.intern(info);
+    recordInstanceVariantDefaults(self, id, ed, bindings);
 
     // Also register under mangled name
     if (!std.mem.eql(u8, alias_name, mangled_name)) {
@@ -3008,10 +3010,15 @@ pub fn instantiateTypeUnion(self: *Lowering, alias_name: []const u8, mangled_nam
             .name = mangled_name_id,
             .variants = variant_fields.items,
         } };
-        _ = table.intern(mangled_info);
+        recordInstanceVariantDefaults(self, table.intern(mangled_info), ed, bindings);
     }
 
     return id;
+}
+
+fn recordInstanceVariantDefaults(self: *Lowering, id: TypeId, ed: *const ast.EnumDecl, bindings: lower.DeclSubstitution.Instance) void {
+    self.recordVariantDefaults(id, ed.variant_defaults);
+    self.enum_instance_bindings.put(id, bindings) catch @panic("out of memory");
 }
 
 /// Walk an AST body to find a struct declaration (from `return struct { ... }` or bare struct expr).

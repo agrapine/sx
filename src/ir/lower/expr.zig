@@ -410,6 +410,12 @@ fn lowerLiteralSpread(self: *Lowering, spread: *const Node) ?[]LiteralSpreadFiel
     return fields.toOwnedSlice(self.alloc) catch unreachable;
 }
 
+/// The address of field `index` in `storage`, a `*struct_ty`.
+fn fieldSlot(self: *Lowering, storage: Ref, struct_ty: TypeId, index: usize) Ref {
+    const field_ty = self.module.types.get(struct_ty).@"struct".fields[index].ty;
+    return self.builder.structGepTyped(storage, @intCast(index), self.module.types.ptrTo(field_ty), struct_ty);
+}
+
 fn coerceStructInitializer(self: *Lowering, value: Ref, field: types.TypeInfo.StructInfo.Field, index: usize, node: *const Node, span: ast.Span) Ref {
     const saved_span = self.builder.current_span;
     self.builder.current_span = .{ .start = span.start, .end = span.end };
@@ -471,6 +477,7 @@ pub fn payloadEnumHead(self: *Lowering, fa: ast.FieldAccess) ?TypeId {
 }
 
 pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: ast.Span) Ref {
+    const dest = self.takeTargetSlot();
     // `.{ }` is a struct literal. It is not a handle and not `?I` absence.
     if (sl.type_expr == null and sl.field_inits.len == 0) {
         if (self.target_type) |t| {
@@ -508,7 +515,7 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
             if (!target.isBuiltin()) {
                 switch (self.module.types.get(target)) {
                     .@"error" => return self.lowerErrorMemberConstruction(sl, target, variant_name, span),
-                    .@"enum" => |e| if (e.hasPayload()) return self.lowerTaggedEnumLiteral(sl, variant_name, target, e, span),
+                    .@"enum" => |e| if (e.hasPayload()) return self.lowerTaggedEnumLiteral(sl, variant_name, target, e, dest, span),
                     else => {},
                 }
             }
@@ -522,7 +529,7 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         if (te.data == .field_access) {
             const fa = te.data.field_access;
             if (payloadEnumHead(self, fa)) |resolved|
-                return self.lowerTaggedEnumLiteral(sl, fa.field, resolved, self.module.types.get(resolved).@"enum", span);
+                return self.lowerTaggedEnumLiteral(sl, fa.field, resolved, self.module.types.get(resolved).@"enum", dest, span);
         }
     }
 
@@ -633,7 +640,7 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
     // overlapping zero-fill clobbers the named member. Tagged
     // unions were already handled above.
     if (!ty.isBuiltin() and self.module.types.get(ty) == .@"union") {
-        return self.lowerUnionLiteral(sl, ty, span);
+        return self.lowerUnionLiteral(sl, ty, dest, span);
     }
 
     // A bare struct literal against an optional target `?T` builds the INNER
@@ -653,9 +660,10 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         // then sees a loaded value, the same shape the working `T -> ?T` value
         // coercion wraps. Returning a fully-built `?T` makes EVERY caller
         // context correct, including array/struct-literal element slots that
-        // don't re-coerce.
+        // don't re-coerce. The `T` takes the `?T` slot, built in its payload.
         const saved_tt = self.target_type;
         self.target_type = child;
+        self.target_slot = dest;
         const inner = self.lowerStructLiteral(sl, span);
         self.target_type = saved_tt;
         const slot = self.builder.alloca(child);
@@ -815,6 +823,14 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
     if (self.module.types.get(ty) == .@"struct") {
         const field_defaults: []const ?*const Node = self.struct_defaults_by_tid.get(ty) orelse &.{};
         const default_substitution = self.memberSubstitution(ty);
+        // A literal holding a field whose building can run an `impl Default`
+        // is built in storage, so that `default` runs on the field itself:
+        // the slot it initializes, or storage of its own.
+        const in_storage = for (struct_fields) |f| {
+            if (self.buildRunsImpl(f.ty)) break true;
+        } else false;
+        const into: ?Ref = if (in_storage) self.slotFor(dest, ty) else null;
+        const storage: ?Ref = if (!in_storage) null else into orelse self.builder.alloca(ty);
         const selected = self.alloc.alloc(?Ref, struct_fields.len) catch unreachable;
         defer self.alloc.free(selected);
         @memset(selected, null);
@@ -835,12 +851,19 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
             const index = indices.plain(self, fi);
             const saved_tt = self.target_type;
             self.target_type = if (index) |idx| struct_fields[idx].ty else null;
+            if (storage) |at| {
+                if (index) |idx| {
+                    if (prelowered == null and Lowering.initializesInPlace(fi.value))
+                        self.target_slot = .{ .ptr = fieldSlot(self, at, ty, idx), .ty = struct_fields[idx].ty };
+                }
+            }
             const val = if (prelowered) |pl|
                 pl[k].value
             else if (index) |idx|
                 self.foldComptimeFloatInit(fi.value, struct_fields[idx].ty) orelse self.lowerExpr(fi.value)
             else
                 self.lowerExpr(fi.value);
+            self.target_slot = null;
             self.target_type = saved_tt;
             if (index) |idx| {
                 selected[idx] = coerceStructInitializer(self, val, struct_fields[idx], idx, fi.value, span);
@@ -851,11 +874,29 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         defer fields.deinit(self.alloc);
         for (selected, 0..) |value, i| {
             const declared = if (i < field_defaults.len) field_defaults[i] else null;
+            if (storage) |at| {
+                const field_at = fieldSlot(self, at, ty, i);
+                if (value) |v| {
+                    self.builder.store(field_at, v);
+                } else if (declared) |expr| {
+                    self.initDeclaredDefaultAt(field_at, expr, struct_fields[i].ty, default_substitution);
+                } else if (!self.refuseOmittedField(ty, i, span)) {
+                    self.initDefaultAt(field_at, struct_fields[i].ty);
+                }
+                continue;
+            }
             const val = value orelse self.omittedFieldValue(ty, i, declared, default_substitution, span);
             fields.append(self.alloc, val) catch unreachable;
         }
-        const result = self.builder.structInit(fields.items, ty);
-        if (sl.init_block) |ib| return self.lowerInitBlock(result, ty, ib, sl.init_block_self.?);
+        const built = storage orelse {
+            const result = self.builder.structInit(fields.items, ty);
+            if (sl.init_block) |ib| return self.lowerInitBlock(result, ty, ib, sl.init_block_self.?);
+            return result;
+        };
+        if (sl.init_block) |ib| runInitBlock(self, built, ty, ib, sl.init_block_self.?);
+        const result = self.builder.load(built, ty);
+        if (into == null)
+            self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = built };
         return result;
     }
 
@@ -954,7 +995,7 @@ pub fn refuseEmptyLiteral(self: *Lowering, ty: TypeId, span: ast.Span) bool {
             const declared = self.module.types.get(last.owner).@"struct".fields[last.index];
             d.addHelpFmt(id, span, null, "write its elements as '.[ … ]'; '{s}' has no default value: field '{s}' of '{s}' is typed '{s}', which has none", .{ shown, path.items, self.formatTypeName(first.owner), self.formatTypeName(declared.ty) });
         } else {
-            d.addHelpFmt(id, span, null, "{s}; the default of '{s}' is 'null'", .{ none.why, self.formatTypeName(self.module.types.optionalOf(none.leaf)) });
+            d.addHelpFmt(id, span, null, "{s}; {s}", .{ none.why, self.defaultlessHelp(none.leaf) });
         }
         return true;
     }
@@ -974,6 +1015,7 @@ pub fn refuseEmptyLiteral(self: *Lowering, ty: TypeId, span: ast.Span) bool {
 /// `@default` at the destination's type. A target left `.unresolved` beside
 /// no error was inferred silently, so it is reported as missing.
 fn lowerDefaultMarker(self: *Lowering, span: ast.Span) Ref {
+    const dest = self.takeTargetSlot();
     const ty = self.target_type orelse .unresolved;
     if (ty == .unresolved) {
         if (self.diagnostics) |d| {
@@ -984,7 +1026,7 @@ fn lowerDefaultMarker(self: *Lowering, span: ast.Span) Ref {
         }
         return self.typelessRecovery();
     }
-    return self.defaultValue(ty, span) orelse self.poison(ty);
+    return self.defaultValue(ty, dest, span) orelse self.poison(ty);
 }
 
 pub fn lowerSelfBlock(self: *Lowering, sb: *const ast.SelfBlock) Ref {
@@ -1003,28 +1045,22 @@ pub fn lowerSelfBlock(self: *Lowering, sb: *const ast.SelfBlock) Ref {
 /// Store the value to an alloca, bind `binder` to a pointer to it, run the
 /// block, reload.
 pub fn lowerInitBlock(self: *Lowering, struct_val: Ref, ty: TypeId, ib: *const Node, binder: []const u8) Ref {
-    // Store struct value to a temporary alloca
-    const ptr_ty = self.module.types.ptrTo(ty);
     const slot = self.builder.alloca(ty);
     self.builder.store(slot, struct_val);
+    runInitBlock(self, slot, ty, ib, binder);
+    return self.builder.load(slot, ty);
+}
 
-    // Create a nested scope with the binder bound to the alloca pointer
+/// Run block `ib` with `binder` bound to `slot`, a `*ty`.
+fn runInitBlock(self: *Lowering, slot: Ref, ty: TypeId, ib: *const Node, binder: []const u8) void {
     var init_scope = Scope.init(self.alloc, self.scope, &self.next_binding_id);
     defer init_scope.deinit();
     const saved_scope = self.scope;
     self.scope = &init_scope;
-
+    defer self.scope = saved_scope;
     // The binder IS the pointer value, not an alloca holding one.
-    init_scope.put(binder, .{ .ref = slot, .ty = ptr_ty, .is_alloca = false });
-
-    // Lower the init block body
+    init_scope.put(binder, .{ .ref = slot, .ty = self.module.types.ptrTo(ty), .is_alloca = false });
     self.lowerBlock(ib);
-
-    // Restore scope
-    self.scope = saved_scope;
-
-    // Load and return the (possibly modified) struct value
-    return self.builder.load(slot, ty);
 }
 
 /// The file that wrote `ty`'s declaration — its own, or the template a generic
@@ -2796,60 +2832,126 @@ pub fn lowerTaggedEnumLiteral(
     variant_name: []const u8,
     union_ty: TypeId,
     union_info: types.TypeInfo.EnumInfo,
+    dest: ?Lowering.TargetSlot,
     span: ast.Span,
 ) Ref {
-    if (self.findTaggedVariant(union_info, variant_name) == null) {
-        self.emitBadEnumVariant(union_ty, union_info, variant_name, span);
+    const index = bracedVariant(self, variant_name, union_ty, union_info, span) orelse
         return self.builder.enumInit(0, Ref.none, union_ty);
-    }
-
     const tag = self.resolveVariantValue(union_ty, variant_name);
-    const name_id = self.module.types.internString(variant_name);
+    const payload_ty = union_info.variants[index].payload;
 
-    // Find the payload type for this variant
-    var payload_ty: TypeId = .void;
-    for (union_info.variants) |v| {
-        if (v.name == name_id) {
-            payload_ty = v.payload;
-            break;
+    // A payload whose building can run an `impl Default` is built in the
+    // payload area of the slot the literal initializes, or of storage of its
+    // own, so that `default` runs on the payload itself.
+    if (!self.buildRunsImpl(payload_ty)) {
+        const payload = variantPayload(self, sl, variant_name, union_ty, index, null, span) orelse Ref.none;
+        return self.builder.enumInit(tag, payload, union_ty);
+    }
+    const into = self.slotFor(dest, union_ty);
+    const storage = into orelse self.builder.alloca(union_ty);
+    const payload_at = self.builder.emit(.{ .union_gep = .{ .base = storage, .field_index = @intCast(index), .base_type = union_ty } }, self.module.types.ptrTo(payload_ty));
+    const payload = variantPayload(self, sl, variant_name, union_ty, index, payload_at, span) orelse
+        return self.builder.enumInit(tag, Ref.none, union_ty);
+    self.builder.store(storage, self.builder.enumInit(tag, payload, union_ty));
+    const result = self.builder.load(storage, union_ty);
+    if (into == null)
+        self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = storage };
+    return result;
+}
+
+/// The index of the variant `variant_name` a brace group builds a value of
+/// `union_ty` as. Null once refused: no such variant, or one with no payload.
+pub fn bracedVariant(self: *Lowering, variant_name: []const u8, union_ty: TypeId, union_info: types.TypeInfo.EnumInfo, span: ast.Span) ?usize {
+    const index = self.findTaggedVariant(union_info, variant_name) orelse {
+        self.emitBadEnumVariant(union_ty, union_info, variant_name, span);
+        return null;
+    };
+    if (union_info.variants[index].payload == .void) {
+        if (self.diagnostics) |d| {
+            const id = d.addFmtId(.err, span, "'{s}' carries no payload, and a brace group holds one", .{variant_name});
+            d.addHelpFmt(id, span, null, "write '.{s}'", .{variant_name});
+        }
+        return null;
+    }
+    return index;
+}
+
+/// Refuse a brace group at `span` holding `count` values for variant
+/// `variant_name`, whose `payload_ty` is not a struct. True when refused.
+pub fn refuseExtraPayloadValues(self: *Lowering, variant_name: []const u8, payload_ty: TypeId, count: usize, span: ast.Span) bool {
+    if (count <= 1) return false;
+    if (self.diagnostics) |diags|
+        diags.addFmt(.err, span, "variant '{s}' takes a single {s} payload, but {d} values were given", .{ variant_name, self.formatTypeName(payload_ty), count });
+    return true;
+}
+
+/// The payload brace group `sl` gives variant `index` of `union_ty`, built in
+/// `at` when that is the payload's slot. Null once refused.
+fn variantPayload(
+    self: *Lowering,
+    sl: *const ast.StructLiteral,
+    variant_name: []const u8,
+    union_ty: TypeId,
+    index: usize,
+    at: ?Ref,
+    span: ast.Span,
+) ?Ref {
+    const payload_ty = self.module.types.get(union_ty).@"enum".variants[index].payload;
+    if (sl.field_inits.len == 0) {
+        if (self.variantDefault(union_ty, index)) |declared| {
+            const substitution = self.memberSubstitution(union_ty);
+            const slot = at orelse return self.lowerDefaultWithBindings(declared, payload_ty, substitution);
+            self.initDeclaredDefaultAt(slot, declared, payload_ty, substitution);
+            return self.builder.load(slot, payload_ty);
         }
     }
 
-    if (payload_ty == .void) return self.builder.enumInit(tag, Ref.none, union_ty);
-
     // A struct payload's brace group is a literal of the payload struct. The
     // head is stripped, since a literal still carrying its variant spelling
-    // routes back into this function.
+    // routes back into `lowerTaggedEnumLiteral`.
     if (!payload_ty.isBuiltin() and self.module.types.get(payload_ty) == .@"struct") {
         var payload_sl = sl.*;
         payload_sl.type_expr = null;
         payload_sl.struct_name = null;
         const saved_tt = self.target_type;
         self.target_type = payload_ty;
+        if (at) |slot| self.target_slot = .{ .ptr = slot, .ty = payload_ty };
         const payload = self.lowerStructLiteral(&payload_sl, span);
         self.target_type = saved_tt;
-        return self.builder.enumInit(tag, payload, union_ty);
+        return payload;
     }
 
-    if (sl.field_inits.len == 0) return self.builder.enumInit(tag, Ref.none, union_ty);
+    if (sl.field_inits.len == 0) {
+        if (self.refuseDefaultlessPayload(union_ty, variant_name, payload_ty, span)) return null;
+        const slot = at orelse return self.buildDefaultValue(payload_ty);
+        self.initDefaultAt(slot, payload_ty);
+        return self.builder.load(slot, payload_ty);
+    }
 
     // Any other payload is the single value in the braces.
-    if (sl.field_inits.len > 1) {
-        if (self.diagnostics) |diags| {
-            diags.addFmt(.err, span, "variant '{s}' takes a single {s} payload, but {d} values were given", .{ variant_name, self.formatTypeName(payload_ty), sl.field_inits.len });
-        }
-    }
+    _ = refuseExtraPayloadValues(self, variant_name, payload_ty, sl.field_inits.len, span);
+    const value = sl.field_inits[0].value;
     const saved_tt = self.target_type;
     self.target_type = payload_ty;
-    var val = self.lowerExpr(sl.field_inits[0].value);
+    if (at) |slot| {
+        if (Lowering.initializesInPlace(value)) self.target_slot = .{ .ptr = slot, .ty = payload_ty };
+    }
+    var val = self.lowerExpr(value);
+    self.target_slot = null;
     self.target_type = saved_tt;
     const src_ty = self.builder.getRefType(val);
-    if (refuseVoidElement(self, src_ty, payload_ty, null, 0, sl.field_inits[0].value.span)) {
+    if (refuseVoidElement(self, src_ty, payload_ty, null, 0, value.span)) {
         val = self.zeroValue(payload_ty);
     } else {
         val = self.coerceToType(val, src_ty, payload_ty);
     }
-    return self.builder.enumInit(tag, val, union_ty);
+    return val;
+}
+
+/// The payload default variant `index` of `enum_ty` writes (`expr` or `---`).
+pub fn variantDefault(self: *Lowering, enum_ty: TypeId, index: usize) ?*const Node {
+    const defaults = self.variant_defaults_by_tid.get(enum_ty) orelse return null;
+    return if (index < defaults.len) defaults[index] else null;
 }
 
 pub fn findTaggedVariant(
@@ -2920,6 +3022,7 @@ pub fn resolveVariantIndex(self: *Lowering, ty: TypeId, variant_name: []const u8
 }
 
 pub fn lowerArrayLiteral(self: *Lowering, al: *const ast.ArrayLiteral, span: ast.Span) Ref {
+    const dest = self.takeTargetSlot();
     var elems = std.ArrayList(Ref).empty;
     defer elems.deinit(self.alloc);
 
@@ -2929,11 +3032,22 @@ pub fn lowerArrayLiteral(self: *Lowering, al: *const ast.ArrayLiteral, span: ast
         .vector => |v| .{ v.element, null },
         else => unreachable,
     };
+    // An array whose elements' building can run an `impl Default` is built
+    // in storage, so that `default` runs on each element itself: the slot
+    // the literal initializes, or storage of its own.
+    const in_storage = self.module.types.get(result_ty) == .array and self.buildRunsImpl(elem_ty);
+    const into: ?Ref = if (in_storage) self.slotFor(dest, result_ty) else null;
+    const storage: ?Ref = if (!in_storage) null else into orelse self.builder.alloca(result_ty);
 
-    for (al.elements) |elem| {
+    for (al.elements, 0..) |elem, i| {
         const old_tt = self.target_type;
         self.target_type = elem_ty;
+        const elem_at: ?Ref = if (storage) |at| elementSlot(self, at, elem_ty, i) else null;
+        if (elem_at) |at| {
+            if (Lowering.initializesInPlace(elem)) self.target_slot = .{ .ptr = at, .ty = elem_ty };
+        }
         var val = self.lowerExpr(elem);
+        self.target_slot = null;
         self.target_type = old_tt;
         // Coerce each element to the declared element type. Setting
         // `target_type` above steers literal lowering, but the actual
@@ -2954,12 +3068,22 @@ pub fn lowerArrayLiteral(self: *Lowering, al: *const ast.ArrayLiteral, span: ast
                 val = self.coerceToType(val, val_ty, elem_ty);
             }
         }
-        elems.append(self.alloc, val) catch unreachable;
+        if (elem_at) |at| self.builder.store(at, val) else elems.append(self.alloc, val) catch unreachable;
     }
 
-    if (sentinel) |x| elems.append(self.alloc, self.sentinelValue(x, elem_ty)) catch unreachable;
+    const at = storage orelse {
+        if (sentinel) |x| elems.append(self.alloc, self.sentinelValue(x, elem_ty)) catch unreachable;
+        return self.builder.structInit(elems.items, result_ty);
+    };
+    if (sentinel) |x| self.builder.store(elementSlot(self, at, elem_ty, al.elements.len), self.sentinelValue(x, elem_ty));
+    const result = self.builder.load(at, result_ty);
+    if (into == null)
+        self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = at };
+    return result;
+}
 
-    return self.builder.structInit(elems.items, result_ty);
+fn elementSlot(self: *Lowering, storage: Ref, elem_ty: TypeId, index: usize) Ref {
+    return self.builder.emit(.{ .index_gep = .{ .lhs = storage, .rhs = self.builder.constInt(@intCast(index), .i64) } }, self.module.types.ptrTo(elem_ty));
 }
 
 /// The array or vector a `.[…]` literal builds, shaped by its type prefix,

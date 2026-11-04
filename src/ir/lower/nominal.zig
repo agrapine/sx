@@ -1196,7 +1196,8 @@ pub fn registerEnumDecl(self: *Lowering, ed: *const ast.EnumDecl) void {
     const info = type_bridge.buildEnumInfo(ed, table, self);
     self.refuseIllegalElseMember(ed, info.@"enum");
     self.refuseIllegalTags(ed, info.@"enum");
-    _ = self.internNamedTypeDecl(.{ .enum_decl = ed }, name_id, info, nominal_id);
+    const id = self.internNamedTypeDecl(.{ .enum_decl = ed }, name_id, info, nominal_id);
+    self.recordVariantDefaults(id, ed.variant_defaults);
 }
 
 /// The declared `else` member the bridge recorded nowhere: the enum carries

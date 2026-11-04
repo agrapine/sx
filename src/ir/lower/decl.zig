@@ -1986,17 +1986,56 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     };
     if (gi.id.index() >= self.module.globals.items.len) return;
     if (runInitializer(self, vd, gi.ty) != null) return;
+    if (holdsUnfoldablePart(self, vd, gi.ty)) {
+        self.evaluated_globals.put(self.alloc, vd, {}) catch @panic("out of memory");
+        return;
+    }
     // Folding can append to `module.globals`, moving its items.
     const init_val = self.globalInitValue(vd, gi.ty);
     self.module.globals.items[gi.id.index()].init_val = init_val;
 }
 
-/// The expression a global's `@run` initializer evaluates for the global's
-/// value. An interface handle global, bare or optional, is built from its
-/// written initializer, which refuses `@run`; a global of unresolved type has
-/// no type to evaluate against.
+/// Whether a global's initializer folds once each part no constant holds
+/// stands in as a zero value, and holds one: a default an `impl Default`
+/// sets, which runs code, a variant with a payload, or a union literal. Its
+/// value is evaluated rather than folded.
+fn holdsUnfoldablePart(self: *Lowering, vd: *const ast.VarDecl, ty: TypeId) bool {
+    if (vd.is_extern or !reachesUnfoldable(self, ty)) return false;
+    const mute = Lowering.Mute.enter(self);
+    defer mute.restore();
+    const saved = self.unfoldable_probe;
+    defer self.unfoldable_probe = saved;
+    self.unfoldable_probe = .{};
+    const folded = self.globalInitValue(vd, ty) != null;
+    return folded and self.unfoldable_probe.?.reached;
+}
+
+/// Whether a value of `ty` can hold a part no constant holds: a type with an
+/// `impl Default`, an enum with a payload, or a union, as the type itself, a
+/// field, an array element or an optional's payload.
+fn reachesUnfoldable(self: *Lowering, ty: TypeId) bool {
+    if (self.implementsDefault(ty)) return true;
+    if (ty.isBuiltin()) return false;
+    return switch (self.module.types.get(ty)) {
+        .@"enum" => |e| e.hasPayload(),
+        .@"union" => true,
+        .array => |a| reachesUnfoldable(self, a.element),
+        .optional => |o| reachesUnfoldable(self, o.child),
+        .@"struct" => |st| for (st.fields) |f| {
+            if (reachesUnfoldable(self, f.ty)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+/// The expression a global's run initializer evaluates for the global's
+/// value: a `@run` initializer's, or a whole initializer that holds a part no
+/// constant holds. An interface handle global, bare or optional, is built
+/// from its written initializer, which refuses `@run`; a global of
+/// unresolved type has no type to evaluate against.
 fn runInitializer(self: *Lowering, vd: *const ast.VarDecl, ty: TypeId) ?*const Node {
     const v = vd.value orelse return null;
+    if (self.evaluated_globals.contains(vd)) return v;
     if (v.data != .comptime_expr or ty == .unresolved) return null;
     const handle_ty = if (!ty.isBuiltin() and self.module.types.get(ty) == .optional) self.module.types.get(ty).optional.child else ty;
     if (self.isErasedProtocolType(handle_ty)) return null;
@@ -2020,8 +2059,12 @@ fn lowerRunGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
         }
         return;
     }
-    const func_id = self.createRunInitializer(vd.name, expr, gi.ty);
+    const func_id = if (self.evaluated_globals.contains(vd))
+        self.createGlobalBuilder(vd.name, expr, gi.id, gi.ty)
+    else
+        self.createRunInitializer(vd.name, expr, gi.ty);
     self.module.globals.items[gi.id.index()].comptime_func = func_id;
+    self.module.getFunctionMut(func_id).initializes = gi.id;
 }
 
 /// Serialize a top-level global's initializer into a static `ConstantValue`.
@@ -2084,7 +2127,7 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
         return self.constExprValue(v, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before);
     return switch (v.data) {
         .undef_literal => .zeroinit,
-        .default_value => self.constDefault(var_ty, v.span, null),
+        .default_value => self.constDefault(var_ty, v.span, null) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
         .null_literal => if (var_ty == .any) self.nullAnyConstant() else .null_val,
         .float_literal => self.constExprValue(v, var_ty),
         .unary_op => blk: {
@@ -2109,7 +2152,9 @@ pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const
         },
         .bool_literal => |bl| .{ .boolean = bl.value },
         .array_literal => |al| self.constArrayLiteral(al.elements, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
-        .struct_literal => |sl| if (sl.field_inits.len == 0 and var_ty != .unresolved and self.refuseEmptyLiteral(var_ty, v.span))
+        .struct_literal => |sl| if (self.buildsUnfoldable(&sl, var_ty))
+            self.constUnfoldableLiteral(&sl, var_ty, v.span, null) orelse self.diagnoseNonConstGlobal(vd, v, errors_before)
+        else if (sl.field_inits.len == 0 and var_ty != .unresolved and self.refuseEmptyLiteral(var_ty, v.span))
             null
         else
             self.constStructLiteral(&sl, var_ty, v.span, vd.type_annotation != null) orelse self.diagnoseNonConstGlobal(vd, v, errors_before),
