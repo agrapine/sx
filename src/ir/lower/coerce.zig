@@ -1466,12 +1466,17 @@ pub fn lowerCoercedDefault(self: *Lowering, default_expr: *const Node, field_ty:
 /// mirrored bindings) — so a member that references a type param, e.g.
 /// `sz: i64 = @sizeOf(T)`, monomorphizes to THIS instantiation's concrete arg.
 /// A struct declared inside a function body reads the bindings of the function
-/// instance declaring it; any other binds none. The members see the local
+/// instance declaring it, and a type-function enum the bindings it was
+/// instantiated under; any other binds none. The members see the local
 /// types where the struct is written.
 pub fn memberSubstitution(self: *Lowering, ty: TypeId) lower.DeclSubstitution {
     const none: lower.DeclSubstitution = .{ .bindings = .{ .own = null }, .local_types = null };
     if (ty.isBuiltin()) return none;
     const info = self.module.types.get(ty);
+    if (info == .@"enum") {
+        const instance = self.enum_instance_bindings.get(ty) orelse return none;
+        return .{ .bindings = .{ .instance = instance }, .local_types = null };
+    }
     if (info != .@"struct") return none;
     const name = self.module.types.getString(info.@"struct".name);
     if (self.struct_instance_bindings.get(name)) |bindings| {

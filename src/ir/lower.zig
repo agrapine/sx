@@ -1209,6 +1209,9 @@ pub const Lowering = struct {
     /// Enum → the payload default each variant writes (`expr` or `---`), null
     /// where it writes none.
     variant_defaults_by_tid: std.AutoHashMap(TypeId, []const ?*const Node),
+    /// A type-function enum instance → the bindings it was instantiated
+    /// under, which its payload defaults lower under.
+    enum_instance_bindings: std.AutoHashMap(TypeId, DeclSubstitution.Instance),
     /// (concrete TypeId, const name) → struct-level constant. TypeId-keyed
     /// twin of `struct_const_map`: the `"Struct.CONST"` string key is
     /// last-wins across same-name authors. When the head type
@@ -2048,6 +2051,7 @@ pub const Lowering = struct {
             .anon_default_views = std.AutoHashMap(TypeId, ?*const LocalTypes).init(module.alloc),
             .struct_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
             .variant_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
+            .enum_instance_bindings = std.AutoHashMap(TypeId, DeclSubstitution.Instance).init(module.alloc),
             .struct_const_by_tid = std.AutoHashMap(StructConstTidKey, StructConstInfo).init(module.alloc),
             .unique_lambdas = std.AutoHashMap(TypeId, lower_closure.UniqueLambda).init(module.alloc),
             .callable_nominals = std.AutoHashMap(TypeId, lower_protocol.CallableNominal).init(module.alloc),
