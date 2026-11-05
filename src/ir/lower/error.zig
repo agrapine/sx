@@ -1237,15 +1237,6 @@ pub fn diagRaiseNotFailable(self: *Lowering, span: ast.Span) void {
     }
 }
 
-/// True if `node`'s value is failable — a `try` (the result is its
-/// operand's success value, but the expression itself routes an error) or
-/// any expression whose type carries an error channel (a bare failable
-/// call). Used to detect failable `??` chains.
-pub fn exprIsFailable(self: *Lowering, node: *const Node) bool {
-    if (node.data == .try_expr) return true;
-    return self.errorChannelOf(self.inferExprType(node)) != null;
-}
-
 /// Build the `@SourceSite` a `@caller` marker stands for.
 ///
 /// `file` / `declaration` / `ordinal` / `id` come from the source-site index,
@@ -1699,10 +1690,17 @@ pub fn lowerCatchOverChain(self: *Lowering, ce: *const ast.CatchExpr, span: ast.
 
     // The error tag reaching the handler is the final operand's. A
     // value-terminator last operand means the chain can't fail — nothing for
-    // `catch` to absorb.
-    const last_ty = attemptType(self, attemptedExpr(operands.items[operands.items.len - 1]));
-    const err_set = self.errorChannelOf(last_ty) orelse {
-        if (self.diagnostics) |d| d.addFmt(.err, span, "`catch` here is redundant — the `??` chain already absorbs every failure via its value terminator", .{});
+    // `catch` to absorb. A parenthesized `try` is such a terminator, and its
+    // own failure leaves past the `catch`.
+    const last = operands.items[operands.items.len - 1];
+    const last_ty = attemptType(self, attemptedExpr(last));
+    const err_set = (if (self.operandIsFailableLike(last)) self.errorChannelOf(last_ty) else null) orelse {
+        if (self.diagnostics) |d| {
+            if (last.data == .try_expr and last.data.try_expr.parenthesized)
+                d.addFmt(.err, span, "`catch` here is redundant — the `??` chain ends in a parenthesized `try`, whose failure propagates past the `catch`; drop its parentheses for the `catch` to take it", .{})
+            else
+                d.addFmt(.err, span, "`catch` here is redundant — the `??` chain already absorbs every failure via its value terminator", .{});
+        }
         return self.builder.constInt(0, .void);
     };
 
@@ -1837,16 +1835,17 @@ pub fn checkEscapeWidening(self: *Lowering, callee_node: *const Node, callee_set
 
 /// Structural test: does this `??` default a FAILABLE left operand (a value
 /// terminator or a chain), rather than an optional? True when the left
-/// operand is failable-like — a `try`, an error-channel-typed expression, or
-/// itself a nested failable `??` chain. Kept separate from `inferExprType`:
-/// a `try`-chain's *value* type is its success type `T` (non-failable), so
-/// the chain-ness is structural, not type-derived.
+/// operand is failable-like — a `try` not written in its own parentheses, an
+/// error-channel-typed expression, or itself a nested failable `??` chain.
+/// Kept separate from `inferExprType`: a `try`-chain's *value* type is its
+/// success type `T` (non-failable), so the chain-ness is structural, not
+/// type-derived.
 pub fn coalesceIsFailable(self: *Lowering, nc: *const ast.NullCoalesce) bool {
     return self.operandIsFailableLike(nc.lhs);
 }
 
 pub fn operandIsFailableLike(self: *Lowering, node: *const Node) bool {
-    if (node.data == .try_expr) return true;
+    if (node.data == .try_expr) return !node.data.try_expr.parenthesized;
     if (node.data == .null_coalesce) {
         return self.coalesceIsFailable(&node.data.null_coalesce);
     }
@@ -2054,6 +2053,7 @@ pub fn lowerFailableCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
             self.target_type = succ_ty;
             const v = self.lowerExpr(operand);
             self.target_type = saved;
+            if (self.expressionDiverged(v)) break;
             const vc = self.coerceToType(v, self.builder.getRefType(v), succ_ty);
             self.builder.br(merge_bb, &.{vc});
             break;
