@@ -2054,6 +2054,7 @@ pub fn lowerFailableCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
             self.target_type = succ_ty;
             const v = self.lowerExpr(operand);
             self.target_type = saved;
+            if (self.currentBlockHasTerminator()) break;
             const vc = self.coerceToType(v, self.builder.getRefType(v), succ_ty);
             self.builder.br(merge_bb, &.{vc});
             break;
