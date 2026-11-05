@@ -93,27 +93,71 @@ pub const ErrorAnalysis = struct {
         };
     }
 
-    /// The declarations a callee spelling selects, or null when it selects none.
-    fn calleeDecls(self: ErrorAnalysis, callee: *const Node, enclosing_fd: ?*const ast.FnDecl) ?Callees {
+    /// What a callee spelling selects: the declarations a call may reach, or
+    /// an enum variant, which the call constructs and so reaches none.
+    const Selection = union(enum) {
+        callees: Callees,
+        variant,
+
+        fn of(callees: ?Callees) ?Selection {
+            return .{ .callees = callees orelse return null };
+        }
+    };
+
+    /// What a callee spelling selects, or null when it selects nothing.
+    /// `target` is the type the site gives a `.name(…)` callee.
+    fn calleeSelection(self: ErrorAnalysis, callee: *const Node, target: ?TypeId, enclosing_fd: ?*const ast.FnDecl) ?Selection {
         switch (callee.data) {
-            .identifier => |id| return Callees.of(self.l.edgeCalleeDecl(id.name, self.l.current_source_file)),
+            .identifier => |id| return Selection.of(Callees.of(self.l.edgeCalleeDecl(id.name, self.l.current_source_file))),
+            .enum_literal => |el| {
+                // A `?E` target builds its payload.
+                var ty = target orelse return null;
+                while (self.optionalPayload(ty)) |payload| ty = payload;
+                return self.memberSelection(ty, el.name);
+            },
             .field_access => |fa| {
                 if (!self.headIsBinding(enclosing_fd, fa.object)) switch (self.l.staticStructHead(fa.object)) {
-                    .resolved => |owner_ty| if (self.l.hasPlainStructAuthor(owner_ty))
-                        return if (self.l.plainStructMethod(owner_ty, fa.field)) |method| .{ .decl = method.fd } else null,
+                    .resolved => |owner_ty| if (self.l.hasPlainStructAuthor(owner_ty) or self.isVariant(owner_ty, fa.field))
+                        return self.memberSelection(owner_ty, fa.field),
                     .ambiguous, .not_visible => return null,
                     .none => {},
                 };
                 if (fa.object.data == .identifier) {
                     const obj = fa.object.data.identifier.name;
-                    if (self.bindingType(enclosing_fd, obj)) |ty| return self.receiverCallees(ty, fa.field);
-                    if (self.qualifiedDecl(obj, fa.field)) |q| return .{ .decl = q };
-                    return Callees.of(self.ufcsDecl(fa.field));
+                    if (self.bindingType(enclosing_fd, obj)) |ty| return Selection.of(self.receiverCallees(ty, fa.field));
+                    if (self.qualifiedDecl(obj, fa.field)) |q| return .{ .callees = .{ .decl = q } };
+                    return Selection.of(Callees.of(self.ufcsDecl(fa.field)));
                 }
-                return self.receiverCallees(self.receiverType(enclosing_fd, fa.object), fa.field);
+                return Selection.of(self.receiverCallees(self.receiverType(enclosing_fd, fa.object), fa.field));
             },
             else => return null,
         }
+    }
+
+    /// What `ty.name(…)` selects: `ty`'s method `name`, else the variant
+    /// `name` of an enum `ty`.
+    fn memberSelection(self: ErrorAnalysis, ty: TypeId, name: []const u8) ?Selection {
+        if (self.l.plainStructMethod(ty, name)) |method| return .{ .callees = .{ .decl = method.fd } };
+        return if (self.isVariant(ty, name)) .variant else null;
+    }
+
+    fn isVariant(self: ErrorAnalysis, ty: TypeId, name: []const u8) bool {
+        if (ty.isBuiltin()) return false;
+        return switch (self.l.module.types.get(ty)) {
+            .@"enum" => |e| self.l.findVariantIndex(e.variants, name) != null,
+            else => false,
+        };
+    }
+
+    /// The value part of the return written on the body under collection: its
+    /// closure literal's, else `fd`'s.
+    fn resultType(self: ErrorAnalysis, fd: ?*const ast.FnDecl) ?TypeId {
+        var scope = self.locals;
+        while (scope) |current| : (scope = current.parent) {
+            const lambda = current.lambda orelse continue;
+            return self.l.returnValuePart(self.l.resolveType(lambda.return_type orelse return null));
+        }
+        return self.l.returnValuePart(self.declaredReturn(fd orelse return null) orelse return null);
     }
 
     /// A head rooted at a bound value is never a type or namespace.
@@ -131,13 +175,16 @@ pub const ErrorAnalysis = struct {
     /// The escape a `try`ed or `return`ed call contributes: an EDGE naming each
     /// declaration the callee may reach, the members of a callable binding's
     /// closed channel, or `dyn` when the callee names neither. A non-failable
-    /// callee contributes no member.
-    fn contributeCallee(self: ErrorAnalysis, callee: *const Node, enclosing_fd: ?*const ast.FnDecl, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool) void {
-        if (self.calleeDecls(callee, enclosing_fd)) |callees| {
-            edges.append(self.l.alloc, callees.decl) catch {};
-            if (callees.unnarrowed) |ufcs| edges.append(self.l.alloc, ufcs) catch {};
-            return;
-        }
+    /// callee and a variant construction contribute no member.
+    fn contributeCallee(self: ErrorAnalysis, callee: *const Node, target: ?TypeId, enclosing_fd: ?*const ast.FnDecl, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool) void {
+        if (self.calleeSelection(callee, target, enclosing_fd)) |selection| switch (selection) {
+            .callees => |callees| {
+                edges.append(self.l.alloc, callees.decl) catch {};
+                if (callees.unnarrowed) |ufcs| edges.append(self.l.alloc, ufcs) catch {};
+                return;
+            },
+            .variant => return,
+        };
         if (callee.data == .identifier) {
             if (self.slotReturn(enclosing_fd, callee.data.identifier.name)) |ret| {
                 const channel = self.l.errorChannelOf(ret) orelse return;
@@ -217,7 +264,7 @@ pub const ErrorAnalysis = struct {
     /// What an attempted failable fails with.
     fn contributeAttempt(self: ErrorAnalysis, node: *const Node, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
         switch (node.data) {
-            .call => |c| self.contributeCallee(c.callee, enclosing_fd, tags, edges, dyn),
+            .call => |c| self.contributeCallee(c.callee, null, enclosing_fd, tags, edges, dyn),
             .try_expr => |te| self.contributeAttempt(te.operand, tags, edges, dyn, enclosing_fd),
             // A `try { … }` boundary fails with the escapes inside it.
             .block => self.collectErrorSites(node, tags, edges, dyn, enclosing_fd),
@@ -256,17 +303,19 @@ pub const ErrorAnalysis = struct {
         }
     }
 
-    /// The call a failable body hands back with no `return` keyword.
-    fn contributeTailCall(self: ErrorAnalysis, node: *const Node, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
+    /// The call a failable body hands back with no `return` keyword, into a
+    /// result of type `target`.
+    fn contributeTailCall(self: ErrorAnalysis, node: *const Node, target: ?TypeId, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
         var visitor = struct {
+            target: ?TypeId,
             tags: *std.ArrayList(u32),
             edges: *std.ArrayList(*const ast.FnDecl),
             dyn: *bool,
             fd: ?*const ast.FnDecl,
             fn visit(v: *@This(), analysis: ErrorAnalysis, callee: *const Node) void {
-                analysis.contributeCallee(callee, v.fd, v.tags, v.edges, v.dyn);
+                analysis.contributeCallee(callee, v.target, v.fd, v.tags, v.edges, v.dyn);
             }
-        }{ .tags = tags, .edges = edges, .dyn = dyn, .fd = enclosing_fd };
+        }{ .target = target, .tags = tags, .edges = edges, .dyn = dyn, .fd = enclosing_fd };
         self.eachTailCallee(node, &visitor);
     }
 
@@ -301,10 +350,13 @@ pub const ErrorAnalysis = struct {
     fn calleeIsFailable(self: ErrorAnalysis, callee: *const Node, enclosing_fd: ?*const ast.FnDecl) bool {
         if (callee.data == .lambda)
             return Lowering.astChannelNode(callee.data.lambda.return_type) != null;
-        if (self.calleeDecls(callee, enclosing_fd)) |callees| {
-            if (callees.unnarrowed) |ufcs| if (Lowering.astChannelNode(ufcs.return_type) != null) return true;
-            return Lowering.astChannelNode(callees.decl.return_type) != null;
-        }
+        if (self.calleeSelection(callee, null, enclosing_fd)) |selection| switch (selection) {
+            .callees => |callees| {
+                if (callees.unnarrowed) |ufcs| if (Lowering.astChannelNode(ufcs.return_type) != null) return true;
+                return Lowering.astChannelNode(callees.decl.return_type) != null;
+            },
+            .variant => return false,
+        };
         if (callee.data == .identifier) {
             if (self.slotReturn(enclosing_fd, callee.data.identifier.name)) |ret| return self.l.errorChannelOf(ret) != null;
         }
@@ -602,6 +654,13 @@ pub const ErrorAnalysis = struct {
         return if (ty == channel) .void else self.l.failableSuccessType(ty);
     }
 
+    /// The value a `??` with left operand `lhs` hands back: what `lhs`
+    /// succeeds with, which a `try` already reads as.
+    fn chainValue(self: ErrorAnalysis, lhs: *const Node, fd: ?*const ast.FnDecl) TypeId {
+        if (lhs.data == .try_expr) return self.receiverType(fd, lhs);
+        return self.successType(fd, lhs);
+    }
+
     /// Collect the error TAGS raised + the call EDGES of a function body, for
     /// the inferred-set fix-point. Stops at nested function boundaries.
     pub fn collectErrorSites(self: ErrorAnalysis, node: *const Node, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
@@ -627,7 +686,7 @@ pub const ErrorAnalysis = struct {
             },
             .try_expr => |te| {
                 if (te.operand.data == .call) {
-                    self.contributeCallee(te.operand.data.call.callee, enclosing_fd, tags, edges, dyn);
+                    self.contributeCallee(te.operand.data.call.callee, null, enclosing_fd, tags, edges, dyn);
                 } else if (te.operand.data != .block) {
                     // A `try` on a non-call — a closure / fn-pointer value, a
                     // checked assertion (`av.(T)`) — escapes through a channel
@@ -682,7 +741,7 @@ pub const ErrorAnalysis = struct {
             .return_stmt => |r| if (r.value) |v| {
                 // `return callee(...)` FORWARDS the callee's error channel, so
                 // it contributes the callee's set exactly like a `try` edge.
-                if (v.data == .call) self.contributeCallee(v.data.call.callee, enclosing_fd, tags, edges, dyn);
+                if (v.data == .call) self.contributeCallee(v.data.call.callee, self.resultType(enclosing_fd), enclosing_fd, tags, edges, dyn);
                 self.collectErrorSites(v, tags, edges, dyn, enclosing_fd);
             },
             .var_decl => |v| if (v.value) |val| self.collectErrorSites(val, tags, edges, dyn, enclosing_fd),
@@ -754,7 +813,7 @@ pub const ErrorAnalysis = struct {
         // escape with or without a `try` marker. An optional `??` routes no
         // failure, and a value terminator ends the chain, so neither adds one.
         if (self.operandFails(nc.lhs, enclosing_fd) and self.operandFails(nc.rhs, enclosing_fd))
-            self.contributeTailCall(nc.rhs, tags, edges, dyn, enclosing_fd);
+            self.contributeTailCall(nc.rhs, self.chainValue(nc.lhs, enclosing_fd), tags, edges, dyn, enclosing_fd);
     }
 
     /// An operand whose failure a fallback absorbs: its own attempt goes
@@ -773,7 +832,7 @@ pub const ErrorAnalysis = struct {
     /// the calls whose failure leaves it.
     pub fn collectEscapes(self: ErrorAnalysis, body: *const Node, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
         self.collectErrorSites(body, tags, edges, dyn, enclosing_fd);
-        self.contributeTailCall(body, tags, edges, dyn, enclosing_fd);
+        self.contributeTailCall(body, self.resultType(enclosing_fd), tags, edges, dyn, enclosing_fd);
     }
 
     /// Every escape of a closure literal's body, which binds its params and env.
