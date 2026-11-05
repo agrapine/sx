@@ -265,6 +265,17 @@ v := try fetchLocal(key) ?? try fetchRemote(key) ?? defaultValue;
 > `??` is the same operator sx uses for an optional's default. It binds
 > looser than `try`, and attempts operands left-to-right.
 
+### Default the optional a `try` succeeds with
+
+```sx
+s := (try findSkill(db, name)) ?? { continue; };
+// a failure propagates; a missing skill skips to the next iteration
+```
+
+In its own parentheses a `try` is a value rather than an attempt of a
+chain: its failure propagates, and `??` defaults the optional it succeeds
+with.
+
 ---
 
 ## Handling with `catch`

@@ -324,7 +324,7 @@ pub const ErrorAnalysis = struct {
     /// before body lowering, so no local carries a type yet.
     fn operandFails(self: ErrorAnalysis, node: *const Node, enclosing_fd: ?*const ast.FnDecl) bool {
         switch (node.data) {
-            .try_expr => return true,
+            .try_expr => |te| return !te.parenthesized,
             .null_coalesce => |inner| return self.operandFails(inner.lhs, enclosing_fd),
             // A checked assertion is failable by shape; `.(?T)` is the soft
             // form, a plain optional value.
@@ -798,14 +798,14 @@ pub const ErrorAnalysis = struct {
     /// so every operand but the last is absorbed. The last one propagates,
     /// unless `absorbed` — a `catch` over the chain takes its total failure.
     fn collectCoalesce(self: ErrorAnalysis, nc: *const ast.NullCoalesce, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl, absorbed: bool) void {
-        self.collectAbsorbed(nc.lhs, tags, edges, dyn, enclosing_fd);
+        self.collectLink(nc.lhs, tags, edges, dyn, enclosing_fd);
         // `??` is right-associative, so the chain continues down the rhs.
         if (nc.rhs.data == .null_coalesce) {
             self.collectCoalesce(&nc.rhs.data.null_coalesce, tags, edges, dyn, enclosing_fd, absorbed);
             return;
         }
         if (absorbed) {
-            self.collectAbsorbed(nc.rhs, tags, edges, dyn, enclosing_fd);
+            self.collectLink(nc.rhs, tags, edges, dyn, enclosing_fd);
             return;
         }
         self.collectErrorSites(nc.rhs, tags, edges, dyn, enclosing_fd);
@@ -814,6 +814,15 @@ pub const ErrorAnalysis = struct {
         // failure, and a value terminator ends the chain, so neither adds one.
         if (self.operandFails(nc.lhs, enclosing_fd) and self.operandFails(nc.rhs, enclosing_fd))
             self.contributeTailCall(nc.rhs, self.chainValue(nc.lhs, enclosing_fd), tags, edges, dyn, enclosing_fd);
+    }
+
+    /// A `??` operand whose failure the chain routes onward. A parenthesized
+    /// `try` is a value, not a link, so its failure escapes.
+    fn collectLink(self: ErrorAnalysis, node: *const Node, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
+        if (node.data == .try_expr and node.data.try_expr.parenthesized)
+            self.collectErrorSites(node, tags, edges, dyn, enclosing_fd)
+        else
+            self.collectAbsorbed(node, tags, edges, dyn, enclosing_fd);
     }
 
     /// An operand whose failure a fallback absorbs: its own attempt goes

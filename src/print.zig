@@ -93,8 +93,10 @@ pub fn printExpr(node: *const Node, writer: Writer) anyerror!void {
             try printExpr(b.rhs, writer);
         },
         .try_expr => |t| {
+            if (t.parenthesized) try writer.writeByte('(');
             try writer.writeAll("try ");
             try printExpr(t.operand, writer);
+            if (t.parenthesized) try writer.writeByte(')');
         },
         .catch_expr => |c| {
             try printExpr(c.operand, writer);

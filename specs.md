@@ -4667,8 +4667,8 @@ Everything in `sx` is expression-oriented where possible.
 `try` is a unary prefix in the same tier as `xx` / `*` / `-` / `!` / `~`
 (tighter than every binary operator, including `??`); `?!` is postfix
 force-unwrap and `catch` is a postfix attached to a failable expression. So
-`try foo() ?? try boo()` parses as `(try foo()) ?? (try boo())`. See
-[§12 Error Handling](#12-error-handling).
+in `try foo() ?? try boo()` each `try` takes one call, and the two are links
+of one `??` chain. See [§12 Error Handling](#12-error-handling).
 
 ### Arithmetic
 Standard infix: `+`, `-`, `*`, `/` with usual precedence (`*`/`/` before `+`/`-`).
@@ -7050,6 +7050,14 @@ v, n := parsePair(s) ?? .{0, 0};                 // tuple terminator (multi-valu
 A **void** failable (`-> !`) rejects a plain-value RHS (no success type to
 fall back to); `mustInit() ?? try mustOther()` (chain) and `mustInit() catch {}`
 (absorb) are the legal forms.
+
+A `try` in its own parentheses is a value, not a link of a chain: its failure
+goes to the enclosing target, and `??` defaults the optional it succeeds with.
+
+```sx
+s := (try find(db, name)) ?? { continue; };   // find fails → propagate; null → continue
+s := try find(db, name) ?? { continue; };     // find fails → continue; s is the ?T
+```
 
 `or` / `and` are logical operators over booleans; a failable operand is a type
 error there (`parse(s) or 0` names no bool).

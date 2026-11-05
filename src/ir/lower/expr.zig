@@ -27,7 +27,6 @@ const lower_error = @import("error.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const binOpSymbol = Lowering.binOpSymbol;
-const exprIsFailable = Lowering.exprIsFailable;
 const headNameOfCallee = Lowering.headNameOfCallee;
 const StructConstInfo = Lowering.StructConstInfo;
 
@@ -3906,7 +3905,7 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
     // A failable left operand (value-terminator or chain) routes to the
     // error-handling lowering, not the optional unwrap below. Detected
     // structurally (a `try`-chain's value type is non-failable `T`, so a
-    // type-only `exprIsFailable` would miss nested chains).
+    // type-only check would miss nested chains).
     if (self.coalesceIsFailable(nc)) return self.lowerFailableCoalesce(nc);
 
     const lhs = self.lowerExpr(nc.lhs);

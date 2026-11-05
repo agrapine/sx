@@ -1237,15 +1237,6 @@ pub fn diagRaiseNotFailable(self: *Lowering, span: ast.Span) void {
     }
 }
 
-/// True if `node`'s value is failable — a `try` (the result is its
-/// operand's success value, but the expression itself routes an error) or
-/// any expression whose type carries an error channel (a bare failable
-/// call). Used to detect failable `??` chains.
-pub fn exprIsFailable(self: *Lowering, node: *const Node) bool {
-    if (node.data == .try_expr) return true;
-    return self.errorChannelOf(self.inferExprType(node)) != null;
-}
-
 /// Build the `@SourceSite` a `@caller` marker stands for.
 ///
 /// `file` / `declaration` / `ordinal` / `id` come from the source-site index,
@@ -1837,16 +1828,17 @@ pub fn checkEscapeWidening(self: *Lowering, callee_node: *const Node, callee_set
 
 /// Structural test: does this `??` default a FAILABLE left operand (a value
 /// terminator or a chain), rather than an optional? True when the left
-/// operand is failable-like — a `try`, an error-channel-typed expression, or
-/// itself a nested failable `??` chain. Kept separate from `inferExprType`:
-/// a `try`-chain's *value* type is its success type `T` (non-failable), so
-/// the chain-ness is structural, not type-derived.
+/// operand is failable-like — a `try` not written in its own parentheses, an
+/// error-channel-typed expression, or itself a nested failable `??` chain.
+/// Kept separate from `inferExprType`: a `try`-chain's *value* type is its
+/// success type `T` (non-failable), so the chain-ness is structural, not
+/// type-derived.
 pub fn coalesceIsFailable(self: *Lowering, nc: *const ast.NullCoalesce) bool {
     return self.operandIsFailableLike(nc.lhs);
 }
 
 pub fn operandIsFailableLike(self: *Lowering, node: *const Node) bool {
-    if (node.data == .try_expr) return true;
+    if (node.data == .try_expr) return !node.data.try_expr.parenthesized;
     if (node.data == .null_coalesce) {
         return self.coalesceIsFailable(&node.data.null_coalesce);
     }

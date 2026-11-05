@@ -5044,7 +5044,6 @@ pub const Lowering = struct {
     pub const extractErrorSlot = lower_error.extractErrorSlot;
     pub const emitTupleRet = lower_error.emitTupleRet;
     pub const diagRaiseNotFailable = lower_error.diagRaiseNotFailable;
-    pub const exprIsFailable = lower_error.exprIsFailable;
     pub const lowerCallerSite = lower_error.lowerCallerSite;
     pub const sourceSiteType = lower_error.sourceSiteType;
     pub const sourceSiteValue = lower_error.sourceSiteValue;
