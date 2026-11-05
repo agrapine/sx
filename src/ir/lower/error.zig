@@ -1690,10 +1690,17 @@ pub fn lowerCatchOverChain(self: *Lowering, ce: *const ast.CatchExpr, span: ast.
 
     // The error tag reaching the handler is the final operand's. A
     // value-terminator last operand means the chain can't fail — nothing for
-    // `catch` to absorb.
-    const last_ty = attemptType(self, attemptedExpr(operands.items[operands.items.len - 1]));
-    const err_set = self.errorChannelOf(last_ty) orelse {
-        if (self.diagnostics) |d| d.addFmt(.err, span, "`catch` here is redundant — the `??` chain already absorbs every failure via its value terminator", .{});
+    // `catch` to absorb. A parenthesized `try` is such a terminator, and its
+    // own failure leaves past the `catch`.
+    const last = operands.items[operands.items.len - 1];
+    const last_ty = attemptType(self, attemptedExpr(last));
+    const err_set = (if (self.operandIsFailableLike(last)) self.errorChannelOf(last_ty) else null) orelse {
+        if (self.diagnostics) |d| {
+            if (last.data == .try_expr and last.data.try_expr.parenthesized)
+                d.addFmt(.err, span, "`catch` here is redundant — the `??` chain ends in a parenthesized `try`, whose failure propagates past the `catch`; drop its parentheses for the `catch` to take it", .{})
+            else
+                d.addFmt(.err, span, "`catch` here is redundant — the `??` chain already absorbs every failure via its value terminator", .{});
+        }
         return self.builder.constInt(0, .void);
     };
 
