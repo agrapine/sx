@@ -55,8 +55,7 @@ call-scoped `[N]I`; the array does not invent referents.
 `.{ }` is a struct literal. It never forms a handle and is never `?T`
 absence. `?T` none is `null`. `null` does not type at a non-optional slot
 (`x : I = null`, `x : i64 = null`). `---` is uninit (LLVM undef, no handle);
-`parentAllocator: Allocator = ---` is the GPU dummy. A statically-constructed
-struct cannot take `---` at an I field.
+`parentAllocator: Allocator = ---` is the GPU dummy.
 
 ## Static positions
 
@@ -67,7 +66,8 @@ operand that coerces there names a module-scope global — a bare or
 module-qualified path whose root is a module namespace, `xx` recursing into it.
 A path rooted at a global value (`g.field`) is refused, and so is every other
 operand, `@run` included: the position is judged on the written shape, because a
-relocatable symbol is what the image can hold.
+relocatable symbol is what the image can hold. `---` leaves the handle
+undefined, as it leaves any value.
 
 `push .{ allocator = arena }` is an ordinary interface-typed field initializer
 over a frame-scoped Context, not a static position.
