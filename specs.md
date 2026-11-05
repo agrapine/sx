@@ -2306,7 +2306,8 @@ y: ?i32 = null;
 a := x ?? 0;           // 42
 b := y ?? 99;          // 99
 ```
-The same operator defaults a failable LHS — see
+A default may diverge (`y ?? { return; }`, `y ?? @panic("no y")`); the
+result is then the payload. The same operator defaults a failable LHS — see
 [§12 Error Handling](#12-error-handling).
 
 #### Safe Unwrap (`if val := expr`)

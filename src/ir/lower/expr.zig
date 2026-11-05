@@ -3965,7 +3965,7 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
     self.target_type = inner_ty;
     var rhs = self.lowerExpr(nc.rhs);
     self.target_type = saved_tt;
-    if (self.currentBlockHasTerminator()) {
+    if (self.expressionDiverged(rhs)) {
         self.builder.switchToBlock(merge_bb);
         return self.builder.blockParam(merge_bb, 0, inner_ty);
     }
