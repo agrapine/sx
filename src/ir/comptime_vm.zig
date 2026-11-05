@@ -45,6 +45,7 @@ const comptime_async = @import("comptime_async.zig");
 const types = @import("types.zig");
 const intrinsics = @import("intrinsics.zig");
 const mod_mod = @import("module.zig");
+const verify = @import("verify.zig");
 const comptime_value = @import("comptime_value.zig");
 const compiler_hooks = @import("compiler_hooks.zig");
 const host_ffi = @import("host_ffi.zig");
@@ -371,7 +372,9 @@ pub const Evaluation = struct {
 };
 
 /// Begin an owned evaluation of `func_id`; `pass_options` hands it the
-/// `@BuildOptions` instance as its explicit arg.
+/// `@BuildOptions` instance as its explicit arg. `func_id` and every function
+/// it reaches are verified first, with `allowed` the recovery values they may
+/// hold: a violation is an internal compiler error.
 fn startEvaluation(
     gpa: std.mem.Allocator,
     module: *const Module,
@@ -380,7 +383,11 @@ fn startEvaluation(
     source_map: ?*const std.StringHashMap([:0]const u8),
     pass_options: bool,
     scheduler: ?FactScheduler,
+    allowed: verify.Allowed,
 ) *Evaluation {
+    var found = verify.verifyReachable(module, func_id, allowed);
+    defer found.deinit();
+    verify.require(module, found);
     last_bail_reason = null;
     last_bail_was_bridge = false;
     const e = gpa.create(Evaluation) catch @panic("comptime VM: out of memory (evaluation)");
@@ -443,8 +450,8 @@ fn evaluationTask(vm: *Vm, func_id: FuncId, extra: []const Reg) Error!Reg {
 /// `@run` wrapper is nullary in user args, so the implicit ctx is its sole
 /// param) as a zeroed Context in its own comptime memory — VM-local, never
 /// shared with another evaluation, and alive for as long as this one is.
-pub fn tryEval(gpa: std.mem.Allocator, module: *const Module, func_id: inst_mod.FuncId, build_config: ?*compiler_hooks.BuildConfig, source_map: ?*const std.StringHashMap([:0]const u8), scheduler: ?FactScheduler) *Evaluation {
-    return startEvaluation(gpa, module, func_id, build_config, source_map, false, scheduler);
+pub fn tryEval(gpa: std.mem.Allocator, module: *const Module, func_id: inst_mod.FuncId, build_config: ?*compiler_hooks.BuildConfig, source_map: ?*const std.StringHashMap([:0]const u8), scheduler: ?FactScheduler, allowed: verify.Allowed) *Evaluation {
+    return startEvaluation(gpa, module, func_id, build_config, source_map, false, scheduler, allowed);
 }
 
 /// Run a post-link build callback on the VM (the post-codegen build driver — see
@@ -453,8 +460,8 @@ pub fn tryEval(gpa: std.mem.Allocator, module: *const Module, func_id: inst_mod.
 /// `cb: (opt: *@BuildOptions) -> bool`): when `pass_options` is set, the
 /// instance is materialized from the build config's snapshot and its address
 /// is passed after the implicit ctx.
-pub fn runBuildCallback(gpa: std.mem.Allocator, module: *const Module, func_id: inst_mod.FuncId, build_config: ?*compiler_hooks.BuildConfig, source_map: ?*const std.StringHashMap([:0]const u8), pass_options: bool, scheduler: ?FactScheduler) *Evaluation {
-    return startEvaluation(gpa, module, func_id, build_config, source_map, pass_options, scheduler);
+pub fn runBuildCallback(gpa: std.mem.Allocator, module: *const Module, func_id: inst_mod.FuncId, build_config: ?*compiler_hooks.BuildConfig, source_map: ?*const std.StringHashMap([:0]const u8), pass_options: bool, scheduler: ?FactScheduler, allowed: verify.Allowed) *Evaluation {
+    return startEvaluation(gpa, module, func_id, build_config, source_map, pass_options, scheduler, allowed);
 }
 
 // ── Executor ────────────────────────────────────────────────────────────────

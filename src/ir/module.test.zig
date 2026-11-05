@@ -137,6 +137,7 @@ test "Builder.constFloatInfo reads a const_float back, null for non-floats" {
     const iref = b.constInt(7, .i64);
     try std.testing.expect(b.constFloatInfo(iref) == null);
 
+    b.retVoid();
     b.finalize();
 }
 
@@ -167,6 +168,7 @@ test "Builder.getRefOp returns the defining op, null for params/out-of-range" {
     // An out-of-range ref has none either.
     try std.testing.expect(b.getRefOp(Ref.fromIndex(9999)) == null);
 
+    b.retVoid();
     b.finalize();
 }
 
@@ -266,7 +268,6 @@ test "a ref answers its type and op after its block is left and entered again" {
     try std.testing.expectEqual(@as(i64, 1), b.getRefOp(a).?.const_int);
     try std.testing.expectEqual(TypeId.bool, b.getRefType(c));
     try std.testing.expectEqual(@as(f64, 2.5), b.constFloatInfo(d).?.value);
-    b.finalize();
 }
 
 test "a parameter answers its declared type, and a block parameter its own type and op" {
@@ -293,6 +294,7 @@ test "a parameter answers its declared type, and a block parameter its own type 
     const op = b.getRefOp(bp).?.block_param;
     try std.testing.expectEqual(join, op.block);
     try std.testing.expectEqual(@as(u32, 0), op.param_index);
+    b.ret(b.constInt(0, .i32), .i32);
     b.finalize();
 }
 

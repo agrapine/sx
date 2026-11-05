@@ -756,6 +756,8 @@ pub const Function = struct {
     /// The block and index of every instruction, by ref: entry `i` is ref
     /// `params.len + i`.
     refs: std.ArrayList(RefSite) = .empty,
+    /// The builder has entered the body and not yet finalized it.
+    under_construction: bool = false,
     is_extern: bool = false,
     /// WHY this function is compiler-only, when it is. Three unrelated facts used
     /// to share one `is_comptime` bool, which is why `runComptimeSideEffects` had

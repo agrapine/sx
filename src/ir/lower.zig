@@ -5,6 +5,7 @@ const Node = ast.Node;
 const types = @import("types.zig");
 const inst_mod = @import("inst.zig");
 const mod_mod = @import("module.zig");
+const verify = @import("verify.zig");
 const type_bridge = @import("type_bridge.zig");
 const unescape = @import("../unescape.zig");
 const parser_mod = @import("../parser.zig");
@@ -4438,8 +4439,25 @@ pub const Lowering = struct {
         return .poison;
     }
 
+    /// The recovery values the lowering's state lets a function hold: a
+    /// `poison` once an error has been reported or a muted pass counted one,
+    /// an `awaiting` while the fold awaits.
+    pub fn allowedRecovery(self: *const Lowering) verify.Allowed {
+        const reported = if (self.diagnostics orelse self.muted_diagnostics) |d| d.hasErrors() else false;
+        return .{ .poison = reported or self.muted_errors > 0, .awaiting = self.expansion.awaiting() };
+    }
+
+    /// The recovery values `func` may hold where its body ends: those
+    /// `allowedRecovery` allows, and a `poison` counted against the body,
+    /// pending the error that explains it.
+    fn allowedAtEnd(ctx: *anyopaque, func: FuncId) verify.Allowed {
+        const self: *Lowering = @ptrCast(@alignCast(ctx));
+        const allowed = self.allowedRecovery();
+        return .{ .poison = allowed.poison or self.poisons_before_error.contains(func), .awaiting = allowed.awaiting };
+    }
+
     pub fn installRecovery(self: *Lowering) void {
-        self.builder.recovery = .{ .ctx = self, .op = recoveryOp };
+        self.builder.recovery = .{ .ctx = self, .op = recoveryOp, .allowed = allowedAtEnd };
     }
 
     /// Where the records of a fold attempt beginning now start.

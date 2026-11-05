@@ -11,20 +11,20 @@ const Module = mod_mod.Module;
 const Builder = mod_mod.Builder;
 const Check = verify.Check;
 
-const Expected = struct { block: u32, inst: ?u32, check: Check };
+const Expected = struct { block: ?u32, inst: ?u32, check: Check };
 
 fn expectViolations(found: verify.Violations, func: FuncId, expected: []const Expected) !void {
     try std.testing.expectEqual(expected.len, found.items.items.len);
     for (expected, found.items.items) |want, got| {
         try std.testing.expectEqual(func, got.func);
-        try std.testing.expectEqual(want.block, got.block.index());
+        try std.testing.expectEqual(want.block, if (got.block) |b| b.index() else null);
         try std.testing.expectEqual(want.inst, got.inst);
         try std.testing.expectEqual(want.check, got.check);
     }
 }
 
-fn expectFunction(mod: *const Module, func: FuncId, expected: []const Expected) !void {
-    var found = verify.verifyFunction(mod, func);
+fn expectFunction(mod: *const Module, func: FuncId, allowed: verify.Allowed, expected: []const Expected) !void {
+    var found = verify.verifyFunction(mod, func, allowed);
     defer found.deinit();
     try expectViolations(found, func, expected);
 }
@@ -76,6 +76,14 @@ fn beginVoid(b: *Builder, name: []const u8) FuncId {
     return func;
 }
 
+/// Ends the current body as `finalize` does but unverified: `finalize` stops
+/// the compilation at a malformed function.
+fn endUnverified(b: *Builder) void {
+    const func = b.cursor.func.?;
+    b.restoreCursor(.{});
+    b.module.getFunctionMut(func).under_construction = false;
+}
+
 test "verifyModule reports nothing for well-formed functions and extern declarations" {
     var mod = Module.init(std.testing.allocator);
     defer mod.deinit();
@@ -83,7 +91,7 @@ test "verifyModule reports nothing for well-formed functions and extern declarat
     _ = b.declareExtern(mod.types.internString("puts"), &.{}, .i32);
     _ = buildWellFormed(&b);
 
-    var found = verify.verifyModule(&mod);
+    var found = verify.verifyModule(&mod, .{});
     defer found.deinit();
     try std.testing.expectEqual(@as(usize, 0), found.items.items.len);
 }
@@ -95,11 +103,23 @@ test "verifyModule names the function each violation is in" {
     _ = buildWellFormed(&b);
     const bad = beginVoid(&b, "bad");
     _ = b.constInt(1, .i64);
-    b.finalize();
+    endUnverified(&b);
 
-    var found = verify.verifyModule(&mod);
+    var found = verify.verifyModule(&mod, .{});
     defer found.deinit();
     try expectViolations(found, bad, &.{.{ .block = 0, .inst = 0, .check = .unterminated }});
+}
+
+test "verifyModule reports a function still under construction" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const open = beginVoid(&b, "open");
+    b.retVoid();
+
+    var found = verify.verifyModule(&mod, .{});
+    defer found.deinit();
+    try expectViolations(found, open, &.{.{ .block = null, .inst = null, .check = .under_construction }});
 }
 
 test "a block that does not end in a terminator, or is empty, is unterminated" {
@@ -109,9 +129,9 @@ test "a block that does not end in a terminator, or is empty, is unterminated" {
     const func = beginVoid(&b, "f");
     _ = b.constInt(1, .i64);
     _ = b.appendBlock(mod.types.internString("empty"), &.{});
-    b.finalize();
+    endUnverified(&b);
 
-    try expectFunction(&mod, func, &.{
+    try expectFunction(&mod, func, .{}, &.{
         .{ .block = 0, .inst = 0, .check = .unterminated },
         .{ .block = 1, .inst = null, .check = .unterminated },
     });
@@ -125,9 +145,9 @@ test "a terminator before a block's last instruction is reported" {
     b.retVoid();
     _ = b.constInt(1, .i64);
     b.retVoid();
-    b.finalize();
+    endUnverified(&b);
 
-    try expectFunction(&mod, func, &.{.{ .block = 0, .inst = 0, .check = .terminator_before_end }});
+    try expectFunction(&mod, func, .{}, &.{.{ .block = 0, .inst = 0, .check = .terminator_before_end }});
 }
 
 test "a block entered again after another block's instructions breaks the ref ranges" {
@@ -143,11 +163,11 @@ test "a block entered again after another block's instructions breaks the ref ra
     b.retVoid();
     b.switchToBlock(entry);
     b.br(next, &.{});
-    b.finalize();
+    endUnverified(&b);
 
     // `next` holds refs 1-2, leaving ref 0 to no range; `entry` now claims
     // refs 3-4 though the function's last ref is 3.
-    try expectFunction(&mod, func, &.{
+    try expectFunction(&mod, func, .{}, &.{
         .{ .block = 1, .inst = 0, .check = .ref_ranges },
         .{ .block = 0, .inst = 0, .check = .ref_ranges },
     });
@@ -170,9 +190,9 @@ test "a branch whose arguments differ from its target's parameters in type or co
     b.br(none, &.{});
     b.switchToBlock(none);
     b.switchBr(inst_mod.Ref.fromIndex(0), &.{.{ .value = 0, .target = wide, .args = &.{} }}, none, &.{});
-    b.finalize();
+    endUnverified(&b);
 
-    try expectFunction(&mod, func, &.{
+    try expectFunction(&mod, func, .{}, &.{
         .{ .block = 0, .inst = 2, .check = .branch_args },
         .{ .block = 2, .inst = 0, .check = .branch_args },
     });
@@ -186,9 +206,9 @@ test "a store whose value is not of its pointer's pointee type is reported" {
     const slot = b.alloca(.i64);
     b.store(slot, b.constInt(1, .i32));
     b.retVoid();
-    b.finalize();
+    endUnverified(&b);
 
-    try expectFunction(&mod, func, &.{.{ .block = 0, .inst = 2, .check = .store_pointee }});
+    try expectFunction(&mod, func, .{}, &.{.{ .block = 0, .inst = 2, .check = .store_pointee }});
 }
 
 test "an arithmetic op whose operands differ in type is reported" {
@@ -198,9 +218,9 @@ test "an arithmetic op whose operands differ in type is reported" {
     const func = beginVoid(&b, "f");
     _ = b.add(b.constInt(1, .i64), b.constInt(2, .i32), .i64);
     b.retVoid();
-    b.finalize();
+    endUnverified(&b);
 
-    try expectFunction(&mod, func, &.{.{ .block = 0, .inst = 2, .check = .operand_types }});
+    try expectFunction(&mod, func, .{}, &.{.{ .block = 0, .inst = 2, .check = .operand_types }});
 }
 
 test "an instruction typed .unresolved is reported" {
@@ -213,18 +233,62 @@ test "an instruction typed .unresolved is reported" {
     b.finalize();
     mod.getFunctionMut(func).blocks.items[0].insts.items[0].ty = .unresolved;
 
-    try expectFunction(&mod, func, &.{.{ .block = 0, .inst = 0, .check = .unresolved }});
+    try expectFunction(&mod, func, .{}, &.{.{ .block = 0, .inst = 0, .check = .unresolved }});
 }
 
-test "a poison or an awaiting typed .unresolved is not reported" {
+test "a poison where no error has been reported or counted is a violation" {
     var mod = Module.init(std.testing.allocator);
     defer mod.deinit();
     var b = Builder.init(&mod);
     const func = beginVoid(&b, "f");
     _ = b.poison(.unresolved);
+    b.retVoid();
+    endUnverified(&b);
+
+    try expectFunction(&mod, func, .{}, &.{.{ .block = 0, .inst = 0, .check = .poison }});
+    try expectFunction(&mod, func, .{ .poison = true }, &.{});
+}
+
+test "an awaiting where the fold does not await is a violation" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const func = beginVoid(&b, "f");
     _ = b.awaiting(.unresolved);
     b.retVoid();
-    b.finalize();
+    endUnverified(&b);
 
-    try expectFunction(&mod, func, &.{});
+    try expectFunction(&mod, func, .{ .poison = true }, &.{.{ .block = 0, .inst = 0, .check = .awaiting }});
+    try expectFunction(&mod, func, .{ .awaiting = true }, &.{});
+}
+
+test "an evaluation's entry is verified with the functions it reaches, each one under construction a violation" {
+    var mod = Module.init(std.testing.allocator);
+    defer mod.deinit();
+    var b = Builder.init(&mod);
+    const t = &mod.types;
+    _ = beginVoid(&b, "unreached");
+    _ = b.constInt(1, .i64);
+    endUnverified(&b);
+
+    const init = beginVoid(&b, "init");
+    _ = b.constInt(1, .i64);
+    endUnverified(&b);
+    const global = mod.addGlobal(.{ .name = t.internString("G"), .ty = .i64, .comptime_func = init });
+
+    const outer = beginVoid(&b, "outer");
+    const run = mod.addFunction(Function.init(t.internString("run"), &.{}, .void));
+    const outer_cursor = b.enterFunction(run);
+    b.switchToBlock(b.appendBlock(t.internString("entry"), &.{}));
+    _ = b.call(outer, &.{}, .void);
+    _ = b.emit(.{ .global_get = global }, .i64);
+    b.retVoid();
+    b.finalize();
+    b.restoreCursor(outer_cursor);
+
+    var found = verify.verifyReachable(&mod, run, .{});
+    defer found.deinit();
+    try std.testing.expectEqual(@as(usize, 2), found.items.items.len);
+    try std.testing.expectEqual(verify.Violation{ .func = init, .block = inst_mod.BlockId.fromIndex(0), .inst = 0, .check = .unterminated }, found.items.items[0]);
+    try std.testing.expectEqual(verify.Violation{ .func = outer, .block = null, .inst = null, .check = .under_construction }, found.items.items[1]);
 }

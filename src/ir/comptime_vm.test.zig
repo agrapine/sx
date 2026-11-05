@@ -1556,7 +1556,7 @@ test "comptime_vm tryEval: pure function → Value; unsupported → null" {
     _ = fb.add(b0, inst(.{ .ret = .{ .operand = ref(m) } }, .void));
     const ok_id = module.addFunction(fb.func);
 
-    const ok_eval = vm.tryEval(alloc, &module, ok_id, null, null, null);
+    const ok_eval = vm.tryEval(alloc, &module, ok_id, null, null, null, .{});
     defer ok_eval.destroy();
     const v = ok_eval.completed() orelse return error.VmShouldHaveHandledIt;
     try std.testing.expectEqual(@as(i64, 42), v.int);
@@ -1570,7 +1570,7 @@ test "comptime_vm tryEval: pure function → Value; unsupported → null" {
     _ = fb2.add(c0, inst(.ret_void, .void));
     const bad_id = module.addFunction(fb2.func);
 
-    const bad_eval = vm.tryEval(alloc, &module, bad_id, null, null, null);
+    const bad_eval = vm.tryEval(alloc, &module, bad_id, null, null, null, .{});
     defer bad_eval.destroy();
     try std.testing.expect(bad_eval.completed() == null);
     try std.testing.expectEqualStrings(
@@ -1591,7 +1591,7 @@ test "comptime_vm tryEval: wasm32 target keeps host pointers intact and restores
     _ = fb.add(b0, inst(.{ .ret = .{ .operand = ref(text_ref) } }, .void));
     const fid = module.addFunction(fb.func);
 
-    const wasm_eval = vm.tryEval(alloc, &module, fid, null, null, null);
+    const wasm_eval = vm.tryEval(alloc, &module, fid, null, null, null, .{});
     defer wasm_eval.destroy();
     const result = wasm_eval.completed() orelse return error.VmShouldHaveHandledIt;
     defer alloc.free(result.string);
@@ -1786,7 +1786,7 @@ test "comptime_vm tryEval: deref of a null pointer bails (null, not a crash)" {
 
     // The hardened accessors turn the null deref into error.OutOfBounds → run
     // bails → the evaluation completes with null, NOT a panic.
-    const evaluation = vm.tryEval(alloc, &module, bad_id, null, null, null);
+    const evaluation = vm.tryEval(alloc, &module, bad_id, null, null, null, .{});
     defer evaluation.destroy();
     try std.testing.expect(evaluation.completed() == null);
 }
@@ -1893,7 +1893,7 @@ test "comptime_vm: an evaluation parks inside a nested invocation and resumes th
 
     // With no scheduler the evaluation never parks: the unsettled measurement
     // fails through the ordinary staged path.
-    const unscheduled = vm.tryEval(alloc, &module, outer_id, null, null, null);
+    const unscheduled = vm.tryEval(alloc, &module, outer_id, null, null, null, .{});
     defer unscheduled.destroy();
     try std.testing.expect(unscheduled.completed() == null);
     const bail = vm.last_bail_reason.?;
@@ -1911,7 +1911,7 @@ test "comptime_vm: an evaluation parks inside a nested invocation and resumes th
         .size = 7,
         .defer_first = true,
     };
-    const owned = vm.tryEval(alloc, &module, outer_id, null, null, deferring.scheduler());
+    const owned = vm.tryEval(alloc, &module, outer_id, null, null, deferring.scheduler(), .{});
     defer owned.destroy();
     try std.testing.expect(owned.state == .parked);
     try std.testing.expectEqual(set_ty, owned.state.parked.measured);
@@ -1932,7 +1932,7 @@ test "comptime_vm: an evaluation parks inside a nested invocation and resumes th
         .measured = set_ty,
         .size = 7,
     };
-    const scheduled = vm.tryEval(alloc, &module, outer_id, null, null, publisher.scheduler());
+    const scheduled = vm.tryEval(alloc, &module, outer_id, null, null, publisher.scheduler(), .{});
     defer scheduled.destroy();
     const result = scheduled.completed() orelse return error.VmShouldHaveHandledIt;
 

@@ -9,6 +9,8 @@ const TypeTable = types.TypeTable;
 const Ref = inst.Ref;
 const BlockId = inst.BlockId;
 const FuncId = inst.FuncId;
+const GlobalId = inst.GlobalId;
+const ConstantValue = inst.ConstantValue;
 const Op = inst.Op;
 const Block = inst.Block;
 const Function = inst.Function;
@@ -36,12 +38,28 @@ pub const Check = enum {
     /// The instruction is typed `.unresolved` and is neither a `poison` nor
     /// an `awaiting`.
     unresolved,
+    /// A `poison` stands, and no error has been reported or counted.
+    poison,
+    /// An `awaiting` stands, and the fold does not await.
+    awaiting,
+    /// The function's body is still being built.
+    under_construction,
+};
+
+/// The recovery values the lowering's state lets a function hold.
+pub const Allowed = struct {
+    /// An error has been reported, or a pass with muted diagnostics counted one.
+    poison: bool = false,
+    /// The fold awaits a fact.
+    awaiting: bool = false,
 };
 
 pub const Violation = struct {
     func: FuncId,
-    block: BlockId,
-    /// The instruction's index in its block; null for an empty block.
+    /// Null for a check of the whole function.
+    block: ?BlockId,
+    /// The instruction's index in its block; null for an empty block or a
+    /// check of the whole function.
     inst: ?u32,
     check: Check,
 };
@@ -55,24 +73,115 @@ pub const Violations = struct {
         self.items.deinit(self.alloc);
     }
 
-    fn add(self: *Violations, func: FuncId, block: BlockId, at: ?u32, check: Check) void {
+    fn add(self: *Violations, func: FuncId, block: ?BlockId, at: ?u32, check: Check) void {
         self.items.append(self.alloc, .{ .func = func, .block = block, .inst = at, .check = check }) catch unreachable;
     }
 };
 
-pub fn verifyFunction(module: *const Module, func: FuncId) Violations {
+pub fn verifyFunction(module: *const Module, func: FuncId, allowed: Allowed) Violations {
     var out: Violations = .{ .alloc = module.alloc };
-    verifyInto(&out, module, func);
+    verifyInto(&out, module, func, allowed);
     return out;
 }
 
-pub fn verifyModule(module: *const Module) Violations {
+/// Every function, each one still under construction a violation.
+pub fn verifyModule(module: *const Module, allowed: Allowed) Violations {
     var out: Violations = .{ .alloc = module.alloc };
-    for (0..module.functions.items.len) |i| verifyInto(&out, module, FuncId.fromIndex(@intCast(i)));
+    for (0..module.functions.items.len) |i| verifyBuilt(&out, module, FuncId.fromIndex(@intCast(i)), allowed);
     return out;
 }
 
-fn verifyInto(out: *Violations, module: *const Module, fid: FuncId) void {
+/// `entry` and every function the comptime VM can reach from it: through a
+/// call, a closure, a function reference, or a global an instruction names,
+/// whose initializer refers to a function or whose run wrapper the VM runs.
+/// Each one still under construction is a violation.
+pub fn verifyReachable(module: *const Module, entry: FuncId, allowed: Allowed) Violations {
+    var out: Violations = .{ .alloc = module.alloc };
+    var reach = Reach.init(module);
+    defer reach.deinit();
+    reach.func(entry);
+    while (reach.pending.pop()) |fid| {
+        verifyBuilt(&out, module, fid, allowed);
+        if (module.getFunction(fid).under_construction) continue;
+        for (module.getFunction(fid).blocks.items) |block| for (block.insts.items) |instruction| switch (instruction.op) {
+            .call => |c| reach.func(c.callee),
+            .closure_create => |c| reach.func(c.func),
+            .func_ref => |f| reach.func(f),
+            .global_get, .global_addr => |g| reach.global(g),
+            .global_set => |g| reach.global(g.global),
+            .conformance_lookup => |c| reach.global(c.table),
+            else => {},
+        };
+    }
+    return out;
+}
+
+/// Ends the compilation at the first of `found`'s violations, an internal
+/// compiler error naming its function and check.
+pub fn require(module: *const Module, found: Violations) void {
+    const v = if (found.items.items.len > 0) found.items.items[0] else return;
+    const name = module.types.getString(module.getFunction(v.func).name);
+    if (v.block) |block| {
+        if (v.inst) |at| std.debug.panic("internal compiler error: SX-IR function '{s}' fails the verifier's '{s}' check at instruction {d} of block {d}", .{ name, @tagName(v.check), at, block.index() });
+        std.debug.panic("internal compiler error: SX-IR function '{s}' fails the verifier's '{s}' check at block {d}", .{ name, @tagName(v.check), block.index() });
+    }
+    std.debug.panic("internal compiler error: SX-IR function '{s}' fails the verifier's '{s}' check", .{ name, @tagName(v.check) });
+}
+
+/// The functions and globals a walk has reached, and the functions it has yet
+/// to verify.
+const Reach = struct {
+    module: *const Module,
+    funcs: std.DynamicBitSetUnmanaged,
+    globals: std.DynamicBitSetUnmanaged,
+    pending: std.ArrayList(FuncId) = .empty,
+
+    fn init(module: *const Module) Reach {
+        return .{
+            .module = module,
+            .funcs = std.DynamicBitSetUnmanaged.initEmpty(module.alloc, module.functions.items.len) catch unreachable,
+            .globals = std.DynamicBitSetUnmanaged.initEmpty(module.alloc, module.globals.items.len) catch unreachable,
+        };
+    }
+
+    fn deinit(self: *Reach) void {
+        self.funcs.deinit(self.module.alloc);
+        self.globals.deinit(self.module.alloc);
+        self.pending.deinit(self.module.alloc);
+    }
+
+    fn func(self: *Reach, fid: FuncId) void {
+        if (self.funcs.isSet(fid.index())) return;
+        self.funcs.set(fid.index());
+        self.pending.append(self.module.alloc, fid) catch unreachable;
+    }
+
+    fn global(self: *Reach, gid: GlobalId) void {
+        if (self.globals.isSet(gid.index())) return;
+        self.globals.set(gid.index());
+        const g = self.module.globals.items[gid.index()];
+        if (g.comptime_func) |fid| self.func(fid);
+        if (g.init_val) |value| self.constant(value);
+    }
+
+    fn constant(self: *Reach, value: ConstantValue) void {
+        switch (value) {
+            .func_ref => |fid| self.func(fid),
+            .vtable => |fids| for (fids) |fid| self.func(fid),
+            .aggregate => |elems| for (elems) |e| self.constant(e),
+            .global_ref => |gid| self.global(gid),
+            .int, .float, .boolean, .string, .null_val, .undef, .zeroinit => {},
+        }
+    }
+};
+
+/// `fid`'s checks, and a violation when it is still under construction.
+fn verifyBuilt(out: *Violations, module: *const Module, fid: FuncId, allowed: Allowed) void {
+    if (module.getFunction(fid).under_construction) return out.add(fid, null, null, .under_construction);
+    verifyInto(out, module, fid, allowed);
+}
+
+fn verifyInto(out: *Violations, module: *const Module, fid: FuncId, allowed: Allowed) void {
     const func = module.getFunction(fid);
     if (func.blocks.items.len == 0) return;
     const alloc = module.alloc;
@@ -111,7 +220,11 @@ fn verifyInto(out: *Violations, module: *const Module, fid: FuncId) void {
             if (!view.branchArgsFit(instruction.op)) out.add(fid, block_id, at, .branch_args);
             if (!view.storeFits(instruction.op)) out.add(fid, block_id, at, .store_pointee);
             if (!view.operandsAgree(instruction.op)) out.add(fid, block_id, at, .operand_types);
-            if (instruction.ty == .unresolved and instruction.op != .poison and instruction.op != .awaiting) out.add(fid, block_id, at, .unresolved);
+            switch (instruction.op) {
+                .poison => if (!allowed.poison) out.add(fid, block_id, at, .poison),
+                .awaiting => if (!allowed.awaiting) out.add(fid, block_id, at, .awaiting),
+                else => if (instruction.ty == .unresolved) out.add(fid, block_id, at, .unresolved),
+            }
         }
     }
 

@@ -1162,7 +1162,7 @@ pub const LLVMEmitter = struct {
             // The comptime VM is the SOLE evaluator. A `@run` side-effect writes
             // its `print` output directly to fd 1 via host-FFI. A bail is a
             // build-gating error naming the reason.
-            const evaluation = comptime_vm.tryEval(self.alloc, self.ir_mod, func_id, &self.build_config, self.import_sources, null);
+            const evaluation = comptime_vm.tryEval(self.alloc, self.ir_mod, func_id, &self.build_config, self.import_sources, null, .{});
             defer evaluation.destroy();
             const result = evaluation.completed() orelse {
                 self.reportComptimeFailure(evaluation, "comptime `@run` ({s}) failed: {s}", .{ fname, comptime_vm.last_bail_reason orelse "<unknown>" });
@@ -1282,7 +1282,7 @@ pub const LLVMEmitter = struct {
         // The comptime VM is the SOLE evaluator. A bail is ALWAYS a
         // build-gating error naming the reason.
         sx_trace_clear();
-        const evaluation = comptime_vm.tryEval(self.alloc, self.ir_mod, func_id, &self.build_config, self.import_sources, null);
+        const evaluation = comptime_vm.tryEval(self.alloc, self.ir_mod, func_id, &self.build_config, self.import_sources, null, .{});
         defer evaluation.destroy();
         const gname = self.ir_mod.types.getString(global_name);
         const result = evaluation.completed() orelse {

@@ -211,6 +211,7 @@ test "a poison's count leaves with its body when the body returns to its stub" {
     lowering.builder.switchToBlock(lowering.builder.appendBlock(module.types.internString("entry"), &.{}));
     _ = lowering.poison(.i64);
     try std.testing.expect(lowering.poisons_before_error.contains(fid));
+    lowering.builder.retVoid();
     lowering.builder.finalize();
 
     lowering.expansion.folding = true;
@@ -1393,6 +1394,7 @@ test "lower: assigning to a missing struct field emits field-not-found, no panic
 
     var lowering = Lowering.init(&module);
     lowering.diagnostics = &diags;
+    lowering.installRecovery();
     // An unresolved field target bails with the read path's field-not-found
     // diagnostic rather than storing through a pointer-to-`.unresolved`, which
     // panics at LLVM emission.
@@ -1756,6 +1758,7 @@ test "lower: multi-assign to a missing struct field emits field-not-found, no co
 
     var lowering = Lowering.init(&module);
     lowering.diagnostics = &diags;
+    lowering.installRecovery();
     // A field miss resolves the target via the shared fieldLvaluePtr and bails
     // with field-not-found, never defaulting to field_idx 0 / field_ty
     // .unresolved and storing into field 0 with no diagnostic.
