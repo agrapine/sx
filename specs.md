@@ -1550,8 +1550,9 @@ fallback : Allocator = mem.cAllocator;                // module-qualified
 The initializer is a bare or module-qualified path whose **root** is a
 module namespace, with `xx` recursing into it. A path rooted at a global
 *value* (`g.field`) is refused — the coercion needs the global's own
-symbol. Every other operand refuses, `@run` and `---` included: the
-position is judged on the written shape.
+symbol. Every other operand refuses, `@run` included: the position is
+judged on the written shape. `---` leaves the handle undefined, as it
+leaves any value.
 
 `push .{ allocator = arena }` is not a static position: a `push` field
 is an ordinary interface-typed target over a frame-scoped Context.
