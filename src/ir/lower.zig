@@ -755,8 +755,9 @@ pub const Lowering = struct {
     /// The env struct a `|…|_{ … }` literal IS, mapped to the function it calls.
     /// A type answers here exactly when it is some literal's own unique type.
     unique_lambdas: std.AutoHashMap(TypeId, lower_closure.UniqueLambda),
-    /// Lambdas whose body ended while the current fold attempt awaited.
-    awaited_lambdas: std.ArrayList(FuncId) = .empty,
+    /// Lambdas and compile-time evaluation wrappers whose body ended while
+    /// the current fold attempt awaited.
+    awaited_bodies: std.ArrayList(FuncId) = .empty,
     /// The `poison`s each function's body holds that were emitted while no
     /// error stood.
     poisons_before_error: std.AutoHashMapUnmanaged(FuncId, PoisonSite) = .empty,
@@ -4315,21 +4316,23 @@ pub const Lowering = struct {
     }
 
     /// A lambda whose body ended, the literal `key` names. A fold attempt that
-    /// ends awaiting lowers again one that ended while it awaited, or one it
-    /// finished before its first wait that the attempt's end returns to its
-    /// stub.
+    /// ends awaiting returns to its stub, and lowers again, one that ended
+    /// while it awaited, or one it finished before its first wait that the
+    /// attempt's end returns.
     pub fn lambdaEnded(self: *Lowering, fid: FuncId, key: LambdaKey) void {
         if (self.expansion.awaiting()) {
-            self.awaited_lambdas.append(self.alloc, fid) catch @panic("out of memory");
+            self.awaited_bodies.append(self.alloc, fid) catch @panic("out of memory");
             _ = self.poisons_before_error.remove(fid);
         } else if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .lambda = .{ .func = fid, .key = key } }) catch @panic("out of memory");
     }
 
-    /// A compile-time evaluation's wrapper whose body ended. The fold lowers
-    /// its reader again when the wrapper ended while it awaited, or when the
-    /// attempt's end returns a wrapper it finished before its first wait.
+    /// A compile-time evaluation's wrapper whose body ended. A fold attempt
+    /// that ends awaiting returns to its stub one that ended while it awaited,
+    /// or one it finished before its first wait that the attempt's end
+    /// returns, and the fold lowers its reader again.
     pub fn wrapperEnded(self: *Lowering, fid: FuncId) void {
         if (self.expansion.awaiting()) {
+            self.awaited_bodies.append(self.alloc, fid) catch @panic("out of memory");
             _ = self.poisons_before_error.remove(fid);
         } else if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .wrapper = fid }) catch @panic("out of memory");
     }
@@ -4448,15 +4451,16 @@ pub const Lowering = struct {
     /// it runs inside another attempt, which keeps what this one finished.
     ///
     /// An attempt that ends awaiting drops what it reported from its first
-    /// wait on, and the memo entries and formation instances of the lambdas
-    /// whose body ended while it awaited. Of the bodies and `@run` constants it
+    /// wait on. It returns to their stubs the lambdas and wrappers whose body
+    /// ended while it awaited, and drops the memo entries and formation
+    /// instances of those lambdas. Of the bodies and `@run` constants it
     /// finished before that wait, it returns to their stubs those that hold a
     /// `poison` no error explains, and with them every one that names a body
     /// or constant returned, until no more join. Its next attempt lowers each
     /// again where it reaches it, and a refusal of a return nothing typed about
     /// one leaves with it.
     pub fn endFoldAttempt(self: *Lowering, mark: FoldMark, outer: bool) void {
-        defer self.awaited_lambdas.clearRetainingCapacity();
+        defer self.awaited_bodies.clearRetainingCapacity();
         defer if (!outer or self.expansion.awaiting()) {
             self.fold_bodies.shrinkRetainingCapacity(mark.bodies);
             self.fold_refusals.shrinkRetainingCapacity(mark.refusals);
@@ -4466,7 +4470,8 @@ pub const Lowering = struct {
             d.items.shrinkRetainingCapacity(len);
             self.assignability_error_count = self.speculation.assignability_errors;
         };
-        self.dropLambdaEntries(self.awaited_lambdas.items);
+        for (self.awaited_bodies.items) |fid| self.module.discardToStub(fid);
+        self.dropLambdaEntries(self.awaited_bodies.items);
 
         var set = ReturnSet.init(self, self.fold_bodies.items[mark.bodies..]);
         defer set.deinit(self.alloc);
