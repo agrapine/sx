@@ -327,6 +327,7 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
     const author = Lowering.AuthorScope.enter(self, expr);
     defer author.leave();
     if (expr.data == .default_value) return constDefault(self, expected_ty, expr.span, frame);
+    if (expr.data == .undef_literal) return .zeroinit;
     // An interface-typed leaf is a STATIC position (§6.6): the one operand that
     // coerces names a module-scope global, because a relocatable symbol is what
     // the image can hold. Serializing anything else here would lay the operand's
@@ -335,7 +336,6 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
     if (isOptional(self, expected_ty)) {
         switch (expr.data) {
             .null_literal => return nullConstant(self, expected_ty),
-            .undef_literal => return .zeroinit,
             else => {},
         }
         if (!isOptional(self, self.inferExprType(expr))) {
@@ -368,7 +368,6 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
         },
         .bool_literal => |bl| .{ .boolean = bl.value },
         .float_literal => |fl| constFloatLeaf(self, fl.value, expected_ty, expr.span),
-        .undef_literal => .zeroinit,
         // A `null` in a pointer (or optional-pointer) field is a
         // compile-time constant: the zero pointer. Without this arm the
         // aggregate is wrongly rejected as non-constant.
