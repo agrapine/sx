@@ -5668,7 +5668,7 @@ its terminator.
 - **Declaration**: `name :: value;` / `name := value;`
 - **Assignment**: `name = value;` / `name += value;` (and other compound assignments). Also supports field targets: `obj.field = value;`. A compound assignment `x op= v` converts `v` to `x`'s type as `x = v` does, a scalar `v` to a vector `x`'s lane type, then applies `op`: with `x : i64`, `x += 2.0` adds `2` and `x += 2.5` is refused.
 - **Multi-target assignment**: `a, b = b, a;` — all RHS values are evaluated before any stores, enabling swaps without temporaries. Target count must equal value count. Only plain `=` is supported (no compound operators). Each target must be a valid lvalue (variable, field, index, dereference).
-- **Expression statement**: `expr;` — evaluates the expression (last in a block = return value)
+- **Expression statement**: `expr;` — evaluates the expression (last in a block = return value). A value that goes nowhere has no target: the type the enclosing block hands back types nothing in it.
 - **Return**: `return expr;` — returns from the enclosing function with the given value. `return;` returns void.
 - **Break**: `break;` — exits a match arm or while loop
 - **Continue**: `continue;` — skips to the next iteration of a while loop
