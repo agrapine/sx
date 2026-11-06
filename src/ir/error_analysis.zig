@@ -1,6 +1,8 @@
 const std = @import("std");
 const ast = @import("../ast.zig");
 const lower = @import("lower.zig");
+const lower_decl = @import("lower/decl.zig");
+const lower_juxtaposition = @import("lower/juxtaposition.zig");
 const imports = @import("../imports.zig");
 
 const Node = ast.Node;
@@ -245,7 +247,96 @@ pub const ErrorAnalysis = struct {
                 }
                 return;
             },
-            else => {},
+            // Every other form raises its value's static channel.
+            .root,
+            .fn_decl,
+            .int_literal,
+            .float_literal,
+            .bool_literal,
+            .string_literal,
+            .char_literal,
+            .enum_literal,
+            .binary_op,
+            .chained_comparison,
+            .unary_op,
+            .field_access,
+            .match_arm,
+            .const_decl,
+            .var_decl,
+            .assignment,
+            .multi_assign,
+            .destructure_decl,
+            .enum_decl,
+            .struct_decl,
+            .struct_literal,
+            .union_decl,
+            .error_set_decl,
+            .lambda,
+            .type_expr,
+            .param,
+            .defer_stmt,
+            .push_stmt,
+            .comptime_expr,
+            .error_directive,
+            .insert_expr,
+            .return_stmt,
+            .import_decl,
+            .namespace_decl,
+            .scope_decl,
+            .spread_decl,
+            .array_type_expr,
+            .slice_type_expr,
+            .array_literal,
+            .parameterized_type_expr,
+            .index_expr,
+            .slice_expr,
+            .pointer_type_expr,
+            .many_pointer_type_expr,
+            .optional_type_expr,
+            .error_type_expr,
+            .raise_stmt,
+            .try_expr,
+            .catch_expr,
+            .caller_site,
+            .pack_index_type_expr,
+            .comptime_pack_ref,
+            .force_unwrap,
+            .null_coalesce,
+            .deref_expr,
+            .postfix_cast,
+            .null_literal,
+            .while_expr,
+            .for_expr,
+            .spread_expr,
+            .named_arg,
+            .trailing_block,
+            .juxtaposition,
+            .self_block,
+            .break_expr,
+            .continue_expr,
+            .undef_literal,
+            .default_value,
+            .inferred_type,
+            .intrinsic_expr,
+            .library_decl,
+            .framework_decl,
+            .function_type_expr,
+            .closure_type_expr,
+            .tuple_type_expr,
+            .return_type_expr,
+            .tuple_literal,
+            .ufcs_alias,
+            .c_import_decl,
+            .protocol_decl,
+            .open_set_decl,
+            .impl_block,
+            .ffi_intrinsic_call,
+            .runtime_class_decl,
+            .jni_env_block,
+            .asm_expr,
+            .asm_global,
+            .context_extend_decl,
+            => {},
         }
         self.contributeChannel(self.receiverType(enclosing_fd, value), tags, dyn);
     }
@@ -263,8 +354,8 @@ pub const ErrorAnalysis = struct {
 
     /// What an attempted failable fails with.
     fn contributeAttempt(self: ErrorAnalysis, node: *const Node, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
+        if (self.calledCallee(node)) |callee| return self.contributeCallee(callee, null, enclosing_fd, tags, edges, dyn);
         switch (node.data) {
-            .call => |c| self.contributeCallee(c.callee, null, enclosing_fd, tags, edges, dyn),
             .try_expr => |te| self.contributeAttempt(te.operand, tags, edges, dyn, enclosing_fd),
             // A `try { … }` boundary fails with the escapes inside it.
             .block => self.collectErrorSites(node, tags, edges, dyn, enclosing_fd),
@@ -274,32 +365,168 @@ pub const ErrorAnalysis = struct {
         }
     }
 
+    /// The callee `node` calls: a call's own, or that of the head call its
+    /// brace group fuses onto.
+    fn calledCallee(self: ErrorAnalysis, node: *const Node) ?*const Node {
+        return switch (node.data) {
+            .call => |c| c.callee,
+            .juxtaposition => |jx| if (self.fusedCall(jx)) |c| c.callee else null,
+            else => null,
+        };
+    }
+
+    /// The head call an unsettled `expr { … }` fuses its block onto, as
+    /// `settle` reads the group. Null when the head names a type the group
+    /// constructs.
+    fn fusedCall(self: ErrorAnalysis, jx: ast.Juxtaposition) ?ast.Call {
+        if (jx.expr.data != .call) return null;
+        const head = jx.expr.data.call;
+        if (lower_juxtaposition.constructs(self.l, jx.expr) or self.namesBodyTypeConstructor(head.callee)) return null;
+        return head;
+    }
+
+    /// Whether `callee` names a generic struct or a generic `-> Type` function
+    /// that the body declares before the site. Lowering registers one only
+    /// once its statement lowers, so `constructs` does not see it here.
+    fn namesBodyTypeConstructor(self: ErrorAnalysis, callee: *const Node) bool {
+        if (callee.data != .identifier) return false;
+        var scope = self.locals;
+        while (scope) |current| : (scope = current.parent) {
+            var i = current.preceding.len;
+            while (i > 0) {
+                i -= 1;
+                const stmt = current.preceding[i];
+                if (!std.mem.eql(u8, stmt.data.declName() orelse continue, callee.data.identifier.name)) continue;
+                const decl = if (stmt.data == .const_decl) stmt.data.const_decl.value else stmt;
+                return switch (decl.data) {
+                    .struct_decl => |sd| sd.type_params.len > 0,
+                    .fn_decl => |*fd| fd.type_params.len > 0 and lower_decl.fnReturnsTypeValue(fd),
+                    else => false,
+                };
+            }
+        }
+        return false;
+    }
+
     /// Visit the callee of every call `node` hands back with no `return`
-    /// keyword. A `while` or `for` body is not that position.
-    fn eachTailCallee(self: ErrorAnalysis, node: *const Node, visitor: anytype) void {
+    /// keyword, into a result of type `target`. A `while` or `for` body is not
+    /// that position.
+    fn eachTailCallee(self: ErrorAnalysis, node: *const Node, target: ?TypeId, enclosing_fd: ?*const ast.FnDecl, visitor: anytype) void {
         switch (node.data) {
             .block => |b| {
                 if (!b.produces_value or b.stmts.len == 0) return;
                 const scope = LocalScope{ .preceding = b.stmts[0 .. b.stmts.len - 1], .parent = self.locals };
                 var nested = self;
                 nested.locals = &scope;
-                nested.eachTailCallee(b.stmts[b.stmts.len - 1], visitor);
+                nested.eachTailCallee(b.stmts[b.stmts.len - 1], target, enclosing_fd, visitor);
             },
             .if_expr => |ie| {
                 const scope = payloadScope(ie.binding_name, ie.condition, self.locals);
                 var nested = self;
                 nested.locals = &scope;
-                nested.eachTailCallee(ie.then_branch, visitor);
-                if (ie.else_branch) |eb| self.eachTailCallee(eb, visitor);
+                nested.eachTailCallee(ie.then_branch, target, enclosing_fd, visitor);
+                if (ie.else_branch) |eb| self.eachTailCallee(eb, target, enclosing_fd, visitor);
             },
             .match_expr => |me| for (me.arms) |arm| {
                 const scope = armScope(arm, me.subject, self.locals);
                 var nested = self;
                 nested.locals = &scope;
-                nested.eachTailCallee(arm.body, visitor);
+                nested.eachTailCallee(arm.body, target, enclosing_fd, visitor);
             },
-            .call => |c| visitor.visit(self, c.callee),
-            else => {},
+            .call => |c| visitor.visit(self, c.callee, target, enclosing_fd),
+            .juxtaposition => |jx| if (self.fusedCall(jx)) |c| visitor.visit(self, c.callee, target, enclosing_fd),
+            // The env scope's value is its body's.
+            .jni_env_block => |eb| self.eachTailCallee(eb.body, target, enclosing_fd, visitor),
+            // Every other form hands back no call's failure: a `try`, a
+            // `catch` and a `??` route it where they are collected.
+            .root,
+            .fn_decl,
+            .int_literal,
+            .float_literal,
+            .bool_literal,
+            .string_literal,
+            .char_literal,
+            .identifier,
+            .enum_literal,
+            .binary_op,
+            .chained_comparison,
+            .unary_op,
+            .field_access,
+            .match_arm,
+            .const_decl,
+            .var_decl,
+            .assignment,
+            .multi_assign,
+            .destructure_decl,
+            .enum_decl,
+            .struct_decl,
+            .struct_literal,
+            .union_decl,
+            .error_set_decl,
+            .lambda,
+            .type_expr,
+            .param,
+            .defer_stmt,
+            .push_stmt,
+            .comptime_expr,
+            .error_directive,
+            .insert_expr,
+            .return_stmt,
+            .import_decl,
+            .namespace_decl,
+            .scope_decl,
+            .spread_decl,
+            .array_type_expr,
+            .slice_type_expr,
+            .array_literal,
+            .parameterized_type_expr,
+            .index_expr,
+            .slice_expr,
+            .pointer_type_expr,
+            .many_pointer_type_expr,
+            .optional_type_expr,
+            .error_type_expr,
+            .raise_stmt,
+            .try_expr,
+            .catch_expr,
+            .caller_site,
+            .pack_index_type_expr,
+            .comptime_pack_ref,
+            .force_unwrap,
+            .null_coalesce,
+            .deref_expr,
+            .postfix_cast,
+            .null_literal,
+            .while_expr,
+            .for_expr,
+            .spread_expr,
+            .named_arg,
+            .trailing_block,
+            .self_block,
+            .break_expr,
+            .continue_expr,
+            .undef_literal,
+            .default_value,
+            .inferred_type,
+            .intrinsic_expr,
+            .library_decl,
+            .framework_decl,
+            .function_type_expr,
+            .closure_type_expr,
+            .tuple_type_expr,
+            .return_type_expr,
+            .tuple_literal,
+            .ufcs_alias,
+            .c_import_decl,
+            .protocol_decl,
+            .open_set_decl,
+            .impl_block,
+            .ffi_intrinsic_call,
+            .runtime_class_decl,
+            .asm_expr,
+            .asm_global,
+            .context_extend_decl,
+            => {},
         }
     }
 
@@ -307,16 +534,14 @@ pub const ErrorAnalysis = struct {
     /// result of type `target`.
     fn contributeTailCall(self: ErrorAnalysis, node: *const Node, target: ?TypeId, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
         var visitor = struct {
-            target: ?TypeId,
             tags: *std.ArrayList(u32),
             edges: *std.ArrayList(*const ast.FnDecl),
             dyn: *bool,
-            fd: ?*const ast.FnDecl,
-            fn visit(v: *@This(), analysis: ErrorAnalysis, callee: *const Node) void {
-                analysis.contributeCallee(callee, v.target, v.fd, v.tags, v.edges, v.dyn);
+            fn visit(v: *@This(), analysis: ErrorAnalysis, callee: *const Node, site_target: ?TypeId, fd: ?*const ast.FnDecl) void {
+                analysis.contributeCallee(callee, site_target, fd, v.tags, v.edges, v.dyn);
             }
-        }{ .target = target, .tags = tags, .edges = edges, .dyn = dyn, .fd = enclosing_fd };
-        self.eachTailCallee(node, &visitor);
+        }{ .tags = tags, .edges = edges, .dyn = dyn };
+        self.eachTailCallee(node, target, enclosing_fd, &visitor);
     }
 
     /// Does this `??` operand hand back a failure rather than an optional?
@@ -329,16 +554,106 @@ pub const ErrorAnalysis = struct {
             // A checked assertion is failable by shape; `.(?T)` is the soft
             // form, a plain optional value.
             .postfix_cast => |pc| return pc.type_expr.data != .optional_type_expr,
-            else => {},
+            // Every other form fails when a call it hands back does.
+            .root,
+            .fn_decl,
+            .block,
+            .int_literal,
+            .float_literal,
+            .bool_literal,
+            .string_literal,
+            .char_literal,
+            .identifier,
+            .enum_literal,
+            .binary_op,
+            .chained_comparison,
+            .unary_op,
+            .call,
+            .field_access,
+            .if_expr,
+            .match_expr,
+            .match_arm,
+            .const_decl,
+            .var_decl,
+            .assignment,
+            .multi_assign,
+            .destructure_decl,
+            .enum_decl,
+            .struct_decl,
+            .struct_literal,
+            .union_decl,
+            .error_set_decl,
+            .lambda,
+            .type_expr,
+            .param,
+            .defer_stmt,
+            .push_stmt,
+            .comptime_expr,
+            .error_directive,
+            .insert_expr,
+            .return_stmt,
+            .import_decl,
+            .namespace_decl,
+            .scope_decl,
+            .spread_decl,
+            .array_type_expr,
+            .slice_type_expr,
+            .array_literal,
+            .parameterized_type_expr,
+            .index_expr,
+            .slice_expr,
+            .pointer_type_expr,
+            .many_pointer_type_expr,
+            .optional_type_expr,
+            .error_type_expr,
+            .raise_stmt,
+            .catch_expr,
+            .caller_site,
+            .pack_index_type_expr,
+            .comptime_pack_ref,
+            .force_unwrap,
+            .deref_expr,
+            .null_literal,
+            .while_expr,
+            .for_expr,
+            .spread_expr,
+            .named_arg,
+            .trailing_block,
+            .juxtaposition,
+            .self_block,
+            .break_expr,
+            .continue_expr,
+            .undef_literal,
+            .default_value,
+            .inferred_type,
+            .intrinsic_expr,
+            .library_decl,
+            .framework_decl,
+            .function_type_expr,
+            .closure_type_expr,
+            .tuple_type_expr,
+            .return_type_expr,
+            .tuple_literal,
+            .ufcs_alias,
+            .c_import_decl,
+            .protocol_decl,
+            .open_set_decl,
+            .impl_block,
+            .ffi_intrinsic_call,
+            .runtime_class_decl,
+            .jni_env_block,
+            .asm_expr,
+            .asm_global,
+            .context_extend_decl,
+            => {},
         }
         var visitor = struct {
-            fd: ?*const ast.FnDecl,
             fails: bool,
-            fn visit(v: *@This(), analysis: ErrorAnalysis, callee: *const Node) void {
-                if (analysis.calleeIsFailable(callee, v.fd)) v.fails = true;
+            fn visit(v: *@This(), analysis: ErrorAnalysis, callee: *const Node, _: ?TypeId, fd: ?*const ast.FnDecl) void {
+                if (analysis.calleeIsFailable(callee, fd)) v.fails = true;
             }
-        }{ .fd = enclosing_fd, .fails = false };
-        self.eachTailCallee(node, &visitor);
+        }{ .fails = false };
+        self.eachTailCallee(node, null, enclosing_fd, &visitor);
         return visitor.fails;
     }
 
@@ -685,8 +1000,8 @@ pub const ErrorAnalysis = struct {
                 self.collectErrorSites(rs.tag, tags, edges, dyn, enclosing_fd);
             },
             .try_expr => |te| {
-                if (te.operand.data == .call) {
-                    self.contributeCallee(te.operand.data.call.callee, null, enclosing_fd, tags, edges, dyn);
+                if (self.calledCallee(te.operand)) |callee| {
+                    self.contributeCallee(callee, null, enclosing_fd, tags, edges, dyn);
                 } else if (te.operand.data != .block) {
                     // A `try` on a non-call — a closure / fn-pointer value, a
                     // checked assertion (`av.(T)`) — escapes through a channel
@@ -741,7 +1056,10 @@ pub const ErrorAnalysis = struct {
             .return_stmt => |r| if (r.value) |v| {
                 // `return callee(...)` FORWARDS the callee's error channel, so
                 // it contributes the callee's set exactly like a `try` edge.
-                if (v.data == .call) self.contributeCallee(v.data.call.callee, self.resultType(enclosing_fd), enclosing_fd, tags, edges, dyn);
+                if (v.data == .call or v.data == .juxtaposition) {
+                    const target = self.resultType(enclosing_fd);
+                    if (self.calledCallee(v)) |callee| self.contributeCallee(callee, target, enclosing_fd, tags, edges, dyn);
+                }
                 self.collectErrorSites(v, tags, edges, dyn, enclosing_fd);
             },
             .var_decl => |v| if (v.value) |val| self.collectErrorSites(val, tags, edges, dyn, enclosing_fd),
@@ -789,8 +1107,98 @@ pub const ErrorAnalysis = struct {
             },
             .array_literal => |al| for (al.elements) |el| self.collectErrorSites(el, tags, edges, dyn, enclosing_fd),
             .tuple_literal => |tl| for (tl.elements) |el| self.collectErrorSites(el.value, tags, edges, dyn, enclosing_fd),
-            // Stop at nested function boundaries; leaves contribute nothing.
-            else => {},
+            .chained_comparison => |cc| for (cc.operands) |o| self.collectErrorSites(o, tags, edges, dyn, enclosing_fd),
+            .slice_expr => |se| {
+                self.collectErrorSites(se.object, tags, edges, dyn, enclosing_fd);
+                if (se.start) |s| self.collectErrorSites(s, tags, edges, dyn, enclosing_fd);
+                if (se.end) |e| self.collectErrorSites(e, tags, edges, dyn, enclosing_fd);
+            },
+            .postfix_cast => |pc| self.collectErrorSites(pc.operand, tags, edges, dyn, enclosing_fd),
+            .named_arg => |na| self.collectErrorSites(na.value, tags, edges, dyn, enclosing_fd),
+            .struct_literal => |sl| {
+                for (sl.field_inits) |fi| self.collectErrorSites(fi.value, tags, edges, dyn, enclosing_fd);
+                if (sl.init_block) |ib| self.collectErrorSites(ib, tags, edges, dyn, enclosing_fd);
+            },
+            // Unsettled: read as `settle` will. A construction's items are
+            // field values; a call's brace group is its trailing closure's
+            // body, which escapes through the closure.
+            .juxtaposition => |jx| {
+                self.collectErrorSites(jx.expr, tags, edges, dyn, enclosing_fd);
+                for (jx.env) |field| self.collectErrorSites(field.value, tags, edges, dyn, enclosing_fd);
+                if (self.fusedCall(jx) == null) {
+                    for (jx.block.data.block.stmts) |item| self.collectErrorSites(item, tags, edges, dyn, enclosing_fd);
+                    if (jx.init_block) |ib| self.collectErrorSites(ib, tags, edges, dyn, enclosing_fd);
+                }
+            },
+            .self_block => |sb| {
+                self.collectErrorSites(sb.operand, tags, edges, dyn, enclosing_fd);
+                self.collectErrorSites(sb.block, tags, edges, dyn, enclosing_fd);
+            },
+            .ffi_intrinsic_call => |fc| for (fc.args) |a| self.collectErrorSites(a, tags, edges, dyn, enclosing_fd),
+            .jni_env_block => |eb| {
+                self.collectErrorSites(eb.env, tags, edges, dyn, enclosing_fd);
+                self.collectErrorSites(eb.body, tags, edges, dyn, enclosing_fd);
+            },
+            .asm_expr => |ae| for (ae.operands) |op| self.collectErrorSites(op.payload, tags, edges, dyn, enclosing_fd),
+            // A nested function's body escapes through its own channel; a
+            // closure's env values are formed here.
+            .fn_decl => {},
+            .lambda => |lam| for (lam.env) |field| self.collectErrorSites(field.value, tags, edges, dyn, enclosing_fd),
+            .trailing_block => |tb| self.collectErrorSites(tb.lambda, tags, edges, dyn, enclosing_fd),
+            // A compile-time evaluation's failure halts the build.
+            .comptime_expr, .insert_expr => {},
+            .root,
+            .match_arm,
+            .param,
+            .enum_decl,
+            .struct_decl,
+            .union_decl,
+            .error_set_decl,
+            .error_directive,
+            .import_decl,
+            .namespace_decl,
+            .scope_decl,
+            .spread_decl,
+            .library_decl,
+            .framework_decl,
+            .ufcs_alias,
+            .c_import_decl,
+            .protocol_decl,
+            .open_set_decl,
+            .impl_block,
+            .runtime_class_decl,
+            .asm_global,
+            .context_extend_decl,
+            .type_expr,
+            .array_type_expr,
+            .slice_type_expr,
+            .parameterized_type_expr,
+            .pointer_type_expr,
+            .many_pointer_type_expr,
+            .optional_type_expr,
+            .error_type_expr,
+            .pack_index_type_expr,
+            .function_type_expr,
+            .closure_type_expr,
+            .tuple_type_expr,
+            .return_type_expr,
+            .inferred_type,
+            .int_literal,
+            .float_literal,
+            .bool_literal,
+            .string_literal,
+            .char_literal,
+            .identifier,
+            .enum_literal,
+            .null_literal,
+            .undef_literal,
+            .default_value,
+            .caller_site,
+            .comptime_pack_ref,
+            .intrinsic_expr,
+            .break_expr,
+            .continue_expr,
+            => {},
         }
     }
 
@@ -833,7 +1241,100 @@ pub const ErrorAnalysis = struct {
         switch (node.data) {
             .null_coalesce => |nc| self.collectCoalesce(&nc, tags, edges, dyn, enclosing_fd, true),
             .try_expr => |te| if (te.operand.data != .block) self.collectAbsorbed(te.operand, tags, edges, dyn, enclosing_fd),
-            else => self.collectErrorSites(node, tags, edges, dyn, enclosing_fd),
+            // Every other form's own attempt is absorbed, and what it holds
+            // escapes.
+            .root,
+            .fn_decl,
+            .block,
+            .int_literal,
+            .float_literal,
+            .bool_literal,
+            .string_literal,
+            .char_literal,
+            .identifier,
+            .enum_literal,
+            .binary_op,
+            .chained_comparison,
+            .unary_op,
+            .call,
+            .field_access,
+            .if_expr,
+            .match_expr,
+            .match_arm,
+            .const_decl,
+            .var_decl,
+            .assignment,
+            .multi_assign,
+            .destructure_decl,
+            .enum_decl,
+            .struct_decl,
+            .struct_literal,
+            .union_decl,
+            .error_set_decl,
+            .lambda,
+            .type_expr,
+            .param,
+            .defer_stmt,
+            .push_stmt,
+            .comptime_expr,
+            .error_directive,
+            .insert_expr,
+            .return_stmt,
+            .import_decl,
+            .namespace_decl,
+            .scope_decl,
+            .spread_decl,
+            .array_type_expr,
+            .slice_type_expr,
+            .array_literal,
+            .parameterized_type_expr,
+            .index_expr,
+            .slice_expr,
+            .pointer_type_expr,
+            .many_pointer_type_expr,
+            .optional_type_expr,
+            .error_type_expr,
+            .raise_stmt,
+            .catch_expr,
+            .caller_site,
+            .pack_index_type_expr,
+            .comptime_pack_ref,
+            .force_unwrap,
+            .deref_expr,
+            .postfix_cast,
+            .null_literal,
+            .while_expr,
+            .for_expr,
+            .spread_expr,
+            .named_arg,
+            .trailing_block,
+            .juxtaposition,
+            .self_block,
+            .break_expr,
+            .continue_expr,
+            .undef_literal,
+            .default_value,
+            .inferred_type,
+            .intrinsic_expr,
+            .library_decl,
+            .framework_decl,
+            .function_type_expr,
+            .closure_type_expr,
+            .tuple_type_expr,
+            .return_type_expr,
+            .tuple_literal,
+            .ufcs_alias,
+            .c_import_decl,
+            .protocol_decl,
+            .open_set_decl,
+            .impl_block,
+            .ffi_intrinsic_call,
+            .runtime_class_decl,
+            .jni_env_block,
+            .asm_expr,
+            .asm_global,
+            .context_extend_decl,
+            => self.collectErrorSites(node, tags, edges, dyn, enclosing_fd),
         }
     }
 
@@ -1012,15 +1513,21 @@ pub const ErrorAnalysis = struct {
     }
 
     /// Recurse the AST collecting closure-literal shape contributions. Unlike
-    /// `collectErrorSites`, this descends THROUGH lambda boundaries (a nested
+    /// `collectErrorSites`, this descends THROUGH function boundaries (a nested
     /// closure is its own shape, and may itself contain closures). The
     /// per-literal recording (`recordClosureShape`) stays in `Lowering`.
     fn collectClosureShapes(self: ErrorAnalysis, node: *const Node) void {
         switch (node.data) {
             .lambda => |lam| {
                 self.l.recordClosureShape(&lam);
+                for (lam.env) |field| self.collectClosureShapes(field.value);
                 self.collectClosureShapes(lam.body);
             },
+            .trailing_block => |tb| self.collectClosureShapes(tb.lambda),
+            // A function a body declares, a method included, registers only
+            // when the body lowers, so no author walk of its own reaches it.
+            .fn_decl => |fd| self.collectClosureShapes(fd.body),
+            .struct_decl => |sd| for (sd.methods) |m| self.collectClosureShapes(m),
             .block => |b| for (b.stmts) |s| self.collectClosureShapes(s),
             .if_expr => |ie| {
                 self.collectClosureShapes(ie.condition);
@@ -1084,7 +1591,91 @@ pub const ErrorAnalysis = struct {
             },
             .array_literal => |al| for (al.elements) |el| self.collectClosureShapes(el),
             .tuple_literal => |tl| for (tl.elements) |el| self.collectClosureShapes(el.value),
-            else => {},
+            .match_expr => |me| {
+                self.collectClosureShapes(me.subject);
+                for (me.arms) |arm| self.collectClosureShapes(arm.body);
+            },
+            .chained_comparison => |cc| for (cc.operands) |o| self.collectClosureShapes(o),
+            .slice_expr => |se| {
+                self.collectClosureShapes(se.object);
+                if (se.start) |s| self.collectClosureShapes(s);
+                if (se.end) |e| self.collectClosureShapes(e);
+            },
+            .postfix_cast => |pc| self.collectClosureShapes(pc.operand),
+            .named_arg => |na| self.collectClosureShapes(na.value),
+            .struct_literal => |sl| {
+                for (sl.field_inits) |fi| self.collectClosureShapes(fi.value);
+                if (sl.init_block) |ib| self.collectClosureShapes(ib);
+            },
+            .juxtaposition => |jx| {
+                self.collectClosureShapes(jx.expr);
+                for (jx.env) |field| self.collectClosureShapes(field.value);
+                self.collectClosureShapes(jx.block);
+                if (jx.init_block) |ib| self.collectClosureShapes(ib);
+            },
+            .self_block => |sb| {
+                self.collectClosureShapes(sb.operand);
+                self.collectClosureShapes(sb.block);
+            },
+            .ffi_intrinsic_call => |fc| for (fc.args) |a| self.collectClosureShapes(a),
+            .jni_env_block => |eb| {
+                self.collectClosureShapes(eb.env);
+                self.collectClosureShapes(eb.body);
+            },
+            .asm_expr => |ae| for (ae.operands) |op| self.collectClosureShapes(op.payload),
+            .comptime_expr => |ce| self.collectClosureShapes(ce.expr),
+            .insert_expr => |ie| self.collectClosureShapes(ie.expr),
+            .root,
+            .match_arm,
+            .param,
+            .enum_decl,
+            .union_decl,
+            .error_set_decl,
+            .error_directive,
+            .import_decl,
+            .namespace_decl,
+            .scope_decl,
+            .spread_decl,
+            .library_decl,
+            .framework_decl,
+            .ufcs_alias,
+            .c_import_decl,
+            .protocol_decl,
+            .open_set_decl,
+            .impl_block,
+            .runtime_class_decl,
+            .asm_global,
+            .context_extend_decl,
+            .type_expr,
+            .array_type_expr,
+            .slice_type_expr,
+            .parameterized_type_expr,
+            .pointer_type_expr,
+            .many_pointer_type_expr,
+            .optional_type_expr,
+            .error_type_expr,
+            .pack_index_type_expr,
+            .function_type_expr,
+            .closure_type_expr,
+            .tuple_type_expr,
+            .return_type_expr,
+            .inferred_type,
+            .int_literal,
+            .float_literal,
+            .bool_literal,
+            .string_literal,
+            .char_literal,
+            .identifier,
+            .enum_literal,
+            .null_literal,
+            .undef_literal,
+            .default_value,
+            .caller_site,
+            .comptime_pack_ref,
+            .intrinsic_expr,
+            .break_expr,
+            .continue_expr,
+            => {},
         }
     }
 };
