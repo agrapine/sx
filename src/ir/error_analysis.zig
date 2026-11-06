@@ -1,6 +1,8 @@
 const std = @import("std");
 const ast = @import("../ast.zig");
 const lower = @import("lower.zig");
+const lower_decl = @import("lower/decl.zig");
+const lower_juxtaposition = @import("lower/juxtaposition.zig");
 const imports = @import("../imports.zig");
 
 const Node = ast.Node;
@@ -352,7 +354,7 @@ pub const ErrorAnalysis = struct {
 
     /// What an attempted failable fails with.
     fn contributeAttempt(self: ErrorAnalysis, node: *const Node, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
-        if (self.calledCallee(node, null, enclosing_fd)) |callee| return self.contributeCallee(callee, null, enclosing_fd, tags, edges, dyn);
+        if (self.calledCallee(node)) |callee| return self.contributeCallee(callee, null, enclosing_fd, tags, edges, dyn);
         switch (node.data) {
             .try_expr => |te| self.contributeAttempt(te.operand, tags, edges, dyn, enclosing_fd),
             // A `try { … }` boundary fails with the escapes inside it.
@@ -364,24 +366,46 @@ pub const ErrorAnalysis = struct {
     }
 
     /// The callee `node` calls: a call's own, or that of the head call its
-    /// brace group fuses onto. `target` is the type the site gives a
-    /// `.name(…)` callee.
-    fn calledCallee(self: ErrorAnalysis, node: *const Node, target: ?TypeId, enclosing_fd: ?*const ast.FnDecl) ?*const Node {
+    /// brace group fuses onto.
+    fn calledCallee(self: ErrorAnalysis, node: *const Node) ?*const Node {
         return switch (node.data) {
             .call => |c| c.callee,
-            .juxtaposition => |jx| self.fusedCallee(jx, target, enclosing_fd),
+            .juxtaposition => |jx| if (self.fusedCall(jx)) |c| c.callee else null,
             else => null,
         };
     }
 
-    /// The callee of the head call an unsettled `expr { … }` fuses its block
-    /// onto: a head call whose callee selects a declaration. Null for any other
-    /// head, which names a type the group constructs.
-    fn fusedCallee(self: ErrorAnalysis, jx: ast.Juxtaposition, target: ?TypeId, enclosing_fd: ?*const ast.FnDecl) ?*const Node {
+    /// The head call an unsettled `expr { … }` fuses its block onto, as
+    /// `settle` reads the group. Null when the head names a type the group
+    /// constructs.
+    fn fusedCall(self: ErrorAnalysis, jx: ast.Juxtaposition) ?ast.Call {
         if (jx.expr.data != .call) return null;
-        const callee = jx.expr.data.call.callee;
-        const selection = self.calleeSelection(callee, target, enclosing_fd) orelse return null;
-        return if (selection == .callees) callee else null;
+        const head = jx.expr.data.call;
+        if (lower_juxtaposition.constructs(self.l, jx.expr) or self.namesBodyTypeConstructor(head.callee)) return null;
+        return head;
+    }
+
+    /// Whether `callee` names a generic struct or a generic `-> Type` function
+    /// that the body declares before the site. Lowering registers one only
+    /// once its statement lowers, so `constructs` does not see it here.
+    fn namesBodyTypeConstructor(self: ErrorAnalysis, callee: *const Node) bool {
+        if (callee.data != .identifier) return false;
+        var scope = self.locals;
+        while (scope) |current| : (scope = current.parent) {
+            var i = current.preceding.len;
+            while (i > 0) {
+                i -= 1;
+                const stmt = current.preceding[i];
+                if (!std.mem.eql(u8, stmt.data.declName() orelse continue, callee.data.identifier.name)) continue;
+                const decl = if (stmt.data == .const_decl) stmt.data.const_decl.value else stmt;
+                return switch (decl.data) {
+                    .struct_decl => |sd| sd.type_params.len > 0,
+                    .fn_decl => |*fd| fd.type_params.len > 0 and lower_decl.fnReturnsTypeValue(fd),
+                    else => false,
+                };
+            }
+        }
+        return false;
     }
 
     /// Visit the callee of every call `node` hands back with no `return`
@@ -410,7 +434,7 @@ pub const ErrorAnalysis = struct {
                 nested.eachTailCallee(arm.body, target, enclosing_fd, visitor);
             },
             .call => |c| visitor.visit(self, c.callee, target, enclosing_fd),
-            .juxtaposition => |jx| if (self.fusedCallee(jx, target, enclosing_fd)) |callee| visitor.visit(self, callee, target, enclosing_fd),
+            .juxtaposition => |jx| if (self.fusedCall(jx)) |c| visitor.visit(self, c.callee, target, enclosing_fd),
             // The env scope's value is its body's.
             .jni_env_block => |eb| self.eachTailCallee(eb.body, target, enclosing_fd, visitor),
             // Every other form hands back no call's failure: a `try`, a
@@ -976,7 +1000,7 @@ pub const ErrorAnalysis = struct {
                 self.collectErrorSites(rs.tag, tags, edges, dyn, enclosing_fd);
             },
             .try_expr => |te| {
-                if (self.calledCallee(te.operand, null, enclosing_fd)) |callee| {
+                if (self.calledCallee(te.operand)) |callee| {
                     self.contributeCallee(callee, null, enclosing_fd, tags, edges, dyn);
                 } else if (te.operand.data != .block) {
                     // A `try` on a non-call — a closure / fn-pointer value, a
@@ -1034,7 +1058,7 @@ pub const ErrorAnalysis = struct {
                 // it contributes the callee's set exactly like a `try` edge.
                 if (v.data == .call or v.data == .juxtaposition) {
                     const target = self.resultType(enclosing_fd);
-                    if (self.calledCallee(v, target, enclosing_fd)) |callee| self.contributeCallee(callee, target, enclosing_fd, tags, edges, dyn);
+                    if (self.calledCallee(v)) |callee| self.contributeCallee(callee, target, enclosing_fd, tags, edges, dyn);
                 }
                 self.collectErrorSites(v, tags, edges, dyn, enclosing_fd);
             },
@@ -1095,13 +1119,16 @@ pub const ErrorAnalysis = struct {
                 for (sl.field_inits) |fi| self.collectErrorSites(fi.value, tags, edges, dyn, enclosing_fd);
                 if (sl.init_block) |ib| self.collectErrorSites(ib, tags, edges, dyn, enclosing_fd);
             },
-            // Before it settles, the group holds either field values or a
-            // trailing block's body.
+            // Unsettled: read as `settle` will. A construction's items are
+            // field values; a call's brace group is its trailing closure's
+            // body, which escapes through the closure.
             .juxtaposition => |jx| {
                 self.collectErrorSites(jx.expr, tags, edges, dyn, enclosing_fd);
                 for (jx.env) |field| self.collectErrorSites(field.value, tags, edges, dyn, enclosing_fd);
-                self.collectErrorSites(jx.block, tags, edges, dyn, enclosing_fd);
-                if (jx.init_block) |ib| self.collectErrorSites(ib, tags, edges, dyn, enclosing_fd);
+                if (self.fusedCall(jx) == null) {
+                    for (jx.block.data.block.stmts) |item| self.collectErrorSites(item, tags, edges, dyn, enclosing_fd);
+                    if (jx.init_block) |ib| self.collectErrorSites(ib, tags, edges, dyn, enclosing_fd);
+                }
             },
             .self_block => |sb| {
                 self.collectErrorSites(sb.operand, tags, edges, dyn, enclosing_fd);
