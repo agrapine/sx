@@ -756,6 +756,11 @@ pub const Function = struct {
     /// The block and index of every instruction, by ref: entry `i` is ref
     /// `params.len + i`.
     refs: std.ArrayList(RefSite) = .empty,
+    /// The builder has entered the body and not yet finalized it.
+    under_construction: bool = false,
+    /// What `Builder.finalize` recorded of the body; empty for a body never
+    /// finalized.
+    summary: Summary = .{},
     is_extern: bool = false,
     /// WHY this function is compiler-only, when it is. Three unrelated facts used
     /// to share one `is_comptime` bool, which is why `runComptimeSideEffects` had
@@ -842,6 +847,30 @@ pub const Function = struct {
         index: u32,
     };
 
+    /// The facts of a finalized body that the check before a comptime
+    /// evaluation reads.
+    pub const Summary = struct {
+        /// The functions and globals the body's instructions name, each once,
+        /// in the order the body first names them.
+        names: []const Name = &.{},
+        /// The body's `poison` and `awaiting` instructions, in body order.
+        recovery: []const RefSite = &.{},
+
+        pub const Name = union(enum) {
+            func: FuncId,
+            global: GlobalId,
+        };
+
+        pub fn isEmpty(self: Summary) bool {
+            return self.names.len == 0 and self.recovery.len == 0;
+        }
+
+        pub fn deinit(self: Summary, alloc: std.mem.Allocator) void {
+            alloc.free(self.names);
+            alloc.free(self.recovery);
+        }
+    };
+
     pub const Linkage = enum {
         internal,
         external,
@@ -870,6 +899,7 @@ pub const Function = struct {
         }
         self.blocks.deinit(alloc);
         self.refs.deinit(alloc);
+        self.summary.deinit(alloc);
     }
 };
 

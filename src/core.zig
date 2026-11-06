@@ -191,7 +191,7 @@ pub const Compilation = struct {
         // hard build error. The bail reason is in
         // `comptime_vm.last_bail_reason` (surfaced by `main.printInterpBailDiag`).
         const build_config = if (self.ir_emitter) |*e| &e.build_config else null;
-        const evaluation = ir.comptime_vm.runBuildCallback(self.allocator, mod, id, build_config, &self.import_sources, pass_options, null);
+        const evaluation = ir.comptime_vm.runBuildCallback(self.allocator, mod, id, build_config, &self.import_sources, pass_options, null, .{});
         defer evaluation.destroy();
         return evaluation.completed() orelse error.ComptimeVmBail;
     }
@@ -295,6 +295,9 @@ pub const Compilation = struct {
         lowering.program_index.decl_table = &self.module_cache.declarations;
         lowering.program_index.module_cache = &self.module_cache;
         lowering.lowerRoot(root);
+        var violations = ir.verify.verifyModule(&module, lowering.allowedRecovery());
+        defer violations.deinit();
+        ir.verify.require(&module, violations);
         // Every `extern <ref>` must name a @library constant or a named
         // `@import c` unit — a typo'd ref otherwise resolves silently through
         // whatever image happens to carry the symbol. Runs after `lowerRoot`,

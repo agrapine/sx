@@ -328,9 +328,8 @@ test "volatile store uses its declared value type" {
     // An i64 slot reached through a `*i32` view: the store width must follow
     // `val_ty`, not the pointee the address expression happens to carry.
     const slot = b.alloca(.i64);
-    const view_slot = b.alloca(module.types.ptrTo(.i32));
-    b.store(view_slot, slot);
-    const view = b.load(view_slot, module.types.ptrTo(.i32));
+    const view_ty = module.types.ptrTo(.i32);
+    const view = b.emit(.{ .bitcast = .{ .operand = slot, .from = module.types.ptrTo(.i64), .to = view_ty } }, view_ty);
     b.emitVoid(.{ .volatile_store = .{ .ptr = view, .val = b.constInt(-1, .i64), .val_ty = .i64 } }, .void);
     b.retVoid();
     b.finalize();

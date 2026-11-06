@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const inst = @import("inst.zig");
 const ast = @import("../ast.zig");
+const verify = @import("verify.zig");
 
 const TypeId = types.TypeId;
 const TypeInfo = types.TypeInfo;
@@ -321,15 +322,17 @@ pub const Module = struct {
         func.deinit(self.alloc);
         func.blocks = .empty;
         func.refs = .empty;
+        func.summary = .{};
         func.is_extern = true;
         func.linkage = .external;
         self.indexStub(fid);
     }
 
     /// Frees `fid`'s body and puts back `stub`, a copy of the function taken
-    /// while it was an extern stub. The copy owns no blocks and no table.
+    /// while it was an extern stub. The copy owns no blocks, no table and no
+    /// summary.
     pub fn restoreStub(self: *Module, fid: FuncId, stub: Function) void {
-        std.debug.assert(stub.is_extern and stub.blocks.capacity == 0 and stub.refs.capacity == 0);
+        std.debug.assert(stub.is_extern and stub.blocks.capacity == 0 and stub.refs.capacity == 0 and stub.summary.isEmpty());
         const func = self.getFunctionMut(fid);
         func.deinit(self.alloc);
         func.* = stub;
@@ -406,17 +409,21 @@ pub const Builder = struct {
     /// frame resolution. Defaults empty for instructions emitted outside a
     /// node context (synthetic prologue/epilogue, etc.).
     current_span: Span = .{},
-    /// Answers what an instruction typed `.unresolved` is appended as; null
-    /// when no lowering drives this builder.
+    /// Answers what an instruction typed `.unresolved` is appended as, and
+    /// which recovery values a function may hold; null when no lowering
+    /// drives this builder.
     recovery: ?Recovery = null,
 
     pub const RecoveryOp = enum { poison, awaiting };
 
-    /// The lowering's answer for an instruction typed `.unresolved` that is
-    /// not already a recovery value: the op it becomes.
     pub const Recovery = struct {
         ctx: *anyopaque,
+        /// The op an instruction typed `.unresolved` that is not already a
+        /// recovery value becomes.
         op: *const fn (ctx: *anyopaque) RecoveryOp,
+        /// The recovery values the lowering's state lets a function hold
+        /// where its body ends.
+        allowed: *const fn (ctx: *anyopaque, func: FuncId) verify.Allowed,
     };
 
     /// Where emission goes: a function, its current block, and the ref its
@@ -455,8 +462,9 @@ pub const Builder = struct {
     /// reserved for its parameters and no block. Returns the cursor it
     /// replaced.
     pub fn enterFunction(self: *Builder, func: FuncId) Cursor {
-        const f = self.module.getFunction(func);
-        std.debug.assert(f.blocks.items.len == 0 and f.refs.items.len == 0);
+        const f = self.module.getFunctionMut(func);
+        std.debug.assert(f.blocks.items.len == 0 and f.refs.items.len == 0 and f.summary.isEmpty());
+        f.under_construction = true;
         const outer = self.cursor;
         self.cursor = .{ .func = func, .counter = @intCast(f.params.len) };
         return outer;
@@ -475,8 +483,17 @@ pub const Builder = struct {
         return id;
     }
 
+    /// Ends the current function's body, verifies it, and records its
+    /// summary: a violation is an internal compiler error.
     pub fn finalize(self: *Builder) void {
+        const func = self.cursor.func.?;
         self.cursor = .{};
+        self.module.getFunctionMut(func).under_construction = false;
+        const allowed: verify.Allowed = if (self.recovery) |recovery| recovery.allowed(recovery.ctx, func) else .{};
+        var found = verify.verifyFunction(self.module, func, allowed);
+        defer found.deinit();
+        verify.require(self.module, found);
+        self.module.getFunctionMut(func).summary = verify.summarize(self.module, func);
     }
 
     // ── Blocks ──────────────────────────────────────────────────────

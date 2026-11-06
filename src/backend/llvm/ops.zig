@@ -1551,7 +1551,7 @@ pub const Ops = struct {
                 self.e.ir_mod.types.getString(dn)
             else
                 self.e.ir_mod.types.getString(callee_func.name);
-            const evaluation = comptime_vm.tryEval(self.e.alloc, self.e.ir_mod, call_op.callee, &self.e.build_config, self.e.import_sources, null);
+            const evaluation = comptime_vm.tryEval(self.e.alloc, self.e.ir_mod, call_op.callee, &self.e.build_config, self.e.import_sources, null, .{});
             defer evaluation.destroy();
             if (evaluation.completed()) |result| {
                 if (self.e.checkComptimeFailable(result, callee_func.ret, fname) == null) {

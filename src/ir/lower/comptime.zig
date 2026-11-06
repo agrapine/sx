@@ -1408,7 +1408,7 @@ pub fn runComptimeTypeFunc(self: *Lowering, func_id: FuncId, span: ast.Span) ?Ty
     // fallback. The VM is hardened against malformed lowering-time IR (it BAILS,
     // never panics; see `comptime_vm.refTy`/`badRef`), and bails BEFORE any table
     // mutation, so a failed mint never leaves a partial type.
-    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
+    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler(), self.allowedRecovery());
     if (evaluation.state == .parked) {
         self.expansion.parkEvaluation(evaluation, "this compile-time type construction", lower_open_set.describeFact(self, evaluation.state.parked), span, self.current_source_file);
         return null;
@@ -1622,7 +1622,7 @@ pub fn evalComptimeString(self: *Lowering, expr: *const Node) ?[:0]const u8 {
     // expression. `regToValue` dupes the result string into `self.alloc`, so it
     // outlives the VM's arena.
     const ct_func_id = self.createComptimeFunction("__insert", .expansion, expr, .string);
-    const evaluation = comptime_vm.tryEval(self.alloc, self.module, ct_func_id, null, null, self.factScheduler());
+    const evaluation = comptime_vm.tryEval(self.alloc, self.module, ct_func_id, null, null, self.factScheduler(), self.allowedRecovery());
     if (evaluation.state == .parked) {
         self.expansion.parkEvaluation(evaluation, "this `@insert`", lower_open_set.describeFact(self, evaluation.state.parked), expr.span, self.current_source_file);
         return null;
@@ -2215,7 +2215,7 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
     // A recovery value the enclosing function holds has its reason reported,
     // or awaited. Any other fails the evaluation, which reports below.
     if (self.builder.holdsRecovery(func_id) and (self.expansion.awaiting() or self.crossed_recoveries != crossed)) return .refused;
-    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
+    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler(), self.allowedRecovery());
     if (evaluation.state == .parked) {
         self.expansion.parkEvaluation(evaluation, "this comptime argument", lower_open_set.describeFact(self, evaluation.state.parked), node.span, self.current_source_file);
         return .refused;
@@ -2246,7 +2246,7 @@ fn builtStruct(self: *Lowering, node: *const Node, ty: TypeId) ?*const Node {
     const func_id = self.createComptimeFunction("__ct", .expansion, node, ty);
     mute.restore();
     if (self.muted_errors != muted) return null;
-    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler());
+    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler(), self.allowedRecovery());
     defer evaluation.destroy();
     if (evaluation.state == .parked) return null;
     return valueLiteral(self, evaluation.completed() orelse return null, ty, node);
