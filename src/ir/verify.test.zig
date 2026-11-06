@@ -3,6 +3,8 @@ const types = @import("types.zig");
 const inst_mod = @import("inst.zig");
 const mod_mod = @import("module.zig");
 const verify = @import("verify.zig");
+const errors = @import("../errors.zig");
+const Lowering = @import("lower.zig").Lowering;
 
 const TypeId = types.TypeId;
 const FuncId = inst_mod.FuncId;
@@ -236,30 +238,39 @@ test "an instruction typed .unresolved is reported" {
     try expectFunction(&mod, func, .{}, &.{.{ .block = 0, .inst = 0, .check = .unresolved }});
 }
 
-test "a poison where no error has been reported or counted is a violation" {
-    var mod = Module.init(std.testing.allocator);
+test "a poison in a lowering that has reported no error is a violation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var mod = Module.init(arena.allocator());
     defer mod.deinit();
-    var b = Builder.init(&mod);
-    const func = beginVoid(&b, "f");
-    _ = b.poison(.unresolved);
-    b.retVoid();
-    endUnverified(&b);
+    var diagnostics = errors.DiagnosticList.init(arena.allocator(), "", "test.sx");
+    var lowering = Lowering.init(&mod);
+    lowering.diagnostics = &diagnostics;
+    const func = beginVoid(&lowering.builder, "f");
+    _ = lowering.builder.poison(.unresolved);
+    lowering.builder.retVoid();
+    endUnverified(&lowering.builder);
 
-    try expectFunction(&mod, func, .{}, &.{.{ .block = 0, .inst = 0, .check = .poison }});
-    try expectFunction(&mod, func, .{ .poison = true }, &.{});
+    try expectFunction(&mod, func, lowering.allowedRecovery(), &.{.{ .block = 0, .inst = 0, .check = .poison }});
+    diagnostics.add(.err, "reported", .{ .start = 0, .end = 0 });
+    try expectFunction(&mod, func, lowering.allowedRecovery(), &.{});
 }
 
-test "an awaiting where the fold does not await is a violation" {
-    var mod = Module.init(std.testing.allocator);
+test "an awaiting in a lowering whose fold does not await is a violation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var mod = Module.init(arena.allocator());
     defer mod.deinit();
-    var b = Builder.init(&mod);
-    const func = beginVoid(&b, "f");
-    _ = b.awaiting(.unresolved);
-    b.retVoid();
-    endUnverified(&b);
+    var lowering = Lowering.init(&mod);
+    const func = beginVoid(&lowering.builder, "f");
+    _ = lowering.builder.awaiting(.unresolved);
+    lowering.builder.retVoid();
+    endUnverified(&lowering.builder);
 
-    try expectFunction(&mod, func, .{ .poison = true }, &.{.{ .block = 0, .inst = 0, .check = .awaiting }});
-    try expectFunction(&mod, func, .{ .awaiting = true }, &.{});
+    lowering.expansion.folding = true;
+    try expectFunction(&mod, func, lowering.allowedRecovery(), &.{.{ .block = 0, .inst = 0, .check = .awaiting }});
+    lowering.expansion.awaited = "a name to be declared";
+    try expectFunction(&mod, func, lowering.allowedRecovery(), &.{});
 }
 
 test "an evaluation's entry is verified with the functions it reaches, each one under construction a violation" {
