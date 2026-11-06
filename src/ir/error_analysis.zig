@@ -352,8 +352,8 @@ pub const ErrorAnalysis = struct {
 
     /// What an attempted failable fails with.
     fn contributeAttempt(self: ErrorAnalysis, node: *const Node, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
+        if (self.calledCallee(node, null, enclosing_fd)) |callee| return self.contributeCallee(callee, null, enclosing_fd, tags, edges, dyn);
         switch (node.data) {
-            .call => |c| self.contributeCallee(c.callee, null, enclosing_fd, tags, edges, dyn),
             .try_expr => |te| self.contributeAttempt(te.operand, tags, edges, dyn, enclosing_fd),
             // A `try { … }` boundary fails with the escapes inside it.
             .block => self.collectErrorSites(node, tags, edges, dyn, enclosing_fd),
@@ -363,33 +363,56 @@ pub const ErrorAnalysis = struct {
         }
     }
 
+    /// The callee `node` calls: a call's own, or that of the head call its
+    /// brace group fuses onto. `target` is the type the site gives a
+    /// `.name(…)` callee.
+    fn calledCallee(self: ErrorAnalysis, node: *const Node, target: ?TypeId, enclosing_fd: ?*const ast.FnDecl) ?*const Node {
+        return switch (node.data) {
+            .call => |c| c.callee,
+            .juxtaposition => |jx| self.fusedCallee(jx, target, enclosing_fd),
+            else => null,
+        };
+    }
+
+    /// The callee of the head call an unsettled `expr { … }` fuses its block
+    /// onto: a head call whose callee selects a declaration. Null for any other
+    /// head, which names a type the group constructs.
+    fn fusedCallee(self: ErrorAnalysis, jx: ast.Juxtaposition, target: ?TypeId, enclosing_fd: ?*const ast.FnDecl) ?*const Node {
+        if (jx.expr.data != .call) return null;
+        const callee = jx.expr.data.call.callee;
+        const selection = self.calleeSelection(callee, target, enclosing_fd) orelse return null;
+        return if (selection == .callees) callee else null;
+    }
+
     /// Visit the callee of every call `node` hands back with no `return`
-    /// keyword. A `while` or `for` body is not that position.
-    fn eachTailCallee(self: ErrorAnalysis, node: *const Node, visitor: anytype) void {
+    /// keyword, into a result of type `target`. A `while` or `for` body is not
+    /// that position.
+    fn eachTailCallee(self: ErrorAnalysis, node: *const Node, target: ?TypeId, enclosing_fd: ?*const ast.FnDecl, visitor: anytype) void {
         switch (node.data) {
             .block => |b| {
                 if (!b.produces_value or b.stmts.len == 0) return;
                 const scope = LocalScope{ .preceding = b.stmts[0 .. b.stmts.len - 1], .parent = self.locals };
                 var nested = self;
                 nested.locals = &scope;
-                nested.eachTailCallee(b.stmts[b.stmts.len - 1], visitor);
+                nested.eachTailCallee(b.stmts[b.stmts.len - 1], target, enclosing_fd, visitor);
             },
             .if_expr => |ie| {
                 const scope = payloadScope(ie.binding_name, ie.condition, self.locals);
                 var nested = self;
                 nested.locals = &scope;
-                nested.eachTailCallee(ie.then_branch, visitor);
-                if (ie.else_branch) |eb| self.eachTailCallee(eb, visitor);
+                nested.eachTailCallee(ie.then_branch, target, enclosing_fd, visitor);
+                if (ie.else_branch) |eb| self.eachTailCallee(eb, target, enclosing_fd, visitor);
             },
             .match_expr => |me| for (me.arms) |arm| {
                 const scope = armScope(arm, me.subject, self.locals);
                 var nested = self;
                 nested.locals = &scope;
-                nested.eachTailCallee(arm.body, visitor);
+                nested.eachTailCallee(arm.body, target, enclosing_fd, visitor);
             },
-            .call => |c| visitor.visit(self, c.callee),
+            .call => |c| visitor.visit(self, c.callee, target, enclosing_fd),
+            .juxtaposition => |jx| if (self.fusedCallee(jx, target, enclosing_fd)) |callee| visitor.visit(self, callee, target, enclosing_fd),
             // The env scope's value is its body's.
-            .jni_env_block => |eb| self.eachTailCallee(eb.body, visitor),
+            .jni_env_block => |eb| self.eachTailCallee(eb.body, target, enclosing_fd, visitor),
             // Every other form hands back no call's failure: a `try`, a
             // `catch` and a `??` route it where they are collected.
             .root,
@@ -455,7 +478,6 @@ pub const ErrorAnalysis = struct {
             .spread_expr,
             .named_arg,
             .trailing_block,
-            .juxtaposition,
             .self_block,
             .break_expr,
             .continue_expr,
@@ -488,16 +510,14 @@ pub const ErrorAnalysis = struct {
     /// result of type `target`.
     fn contributeTailCall(self: ErrorAnalysis, node: *const Node, target: ?TypeId, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
         var visitor = struct {
-            target: ?TypeId,
             tags: *std.ArrayList(u32),
             edges: *std.ArrayList(*const ast.FnDecl),
             dyn: *bool,
-            fd: ?*const ast.FnDecl,
-            fn visit(v: *@This(), analysis: ErrorAnalysis, callee: *const Node) void {
-                analysis.contributeCallee(callee, v.target, v.fd, v.tags, v.edges, v.dyn);
+            fn visit(v: *@This(), analysis: ErrorAnalysis, callee: *const Node, site_target: ?TypeId, fd: ?*const ast.FnDecl) void {
+                analysis.contributeCallee(callee, site_target, fd, v.tags, v.edges, v.dyn);
             }
-        }{ .target = target, .tags = tags, .edges = edges, .dyn = dyn, .fd = enclosing_fd };
-        self.eachTailCallee(node, &visitor);
+        }{ .tags = tags, .edges = edges, .dyn = dyn };
+        self.eachTailCallee(node, target, enclosing_fd, &visitor);
     }
 
     /// Does this `??` operand hand back a failure rather than an optional?
@@ -604,13 +624,12 @@ pub const ErrorAnalysis = struct {
             => {},
         }
         var visitor = struct {
-            fd: ?*const ast.FnDecl,
             fails: bool,
-            fn visit(v: *@This(), analysis: ErrorAnalysis, callee: *const Node) void {
-                if (analysis.calleeIsFailable(callee, v.fd)) v.fails = true;
+            fn visit(v: *@This(), analysis: ErrorAnalysis, callee: *const Node, _: ?TypeId, fd: ?*const ast.FnDecl) void {
+                if (analysis.calleeIsFailable(callee, fd)) v.fails = true;
             }
-        }{ .fd = enclosing_fd, .fails = false };
-        self.eachTailCallee(node, &visitor);
+        }{ .fails = false };
+        self.eachTailCallee(node, null, enclosing_fd, &visitor);
         return visitor.fails;
     }
 
@@ -957,8 +976,8 @@ pub const ErrorAnalysis = struct {
                 self.collectErrorSites(rs.tag, tags, edges, dyn, enclosing_fd);
             },
             .try_expr => |te| {
-                if (te.operand.data == .call) {
-                    self.contributeCallee(te.operand.data.call.callee, null, enclosing_fd, tags, edges, dyn);
+                if (self.calledCallee(te.operand, null, enclosing_fd)) |callee| {
+                    self.contributeCallee(callee, null, enclosing_fd, tags, edges, dyn);
                 } else if (te.operand.data != .block) {
                     // A `try` on a non-call — a closure / fn-pointer value, a
                     // checked assertion (`av.(T)`) — escapes through a channel
@@ -1013,7 +1032,10 @@ pub const ErrorAnalysis = struct {
             .return_stmt => |r| if (r.value) |v| {
                 // `return callee(...)` FORWARDS the callee's error channel, so
                 // it contributes the callee's set exactly like a `try` edge.
-                if (v.data == .call) self.contributeCallee(v.data.call.callee, self.resultType(enclosing_fd), enclosing_fd, tags, edges, dyn);
+                if (v.data == .call or v.data == .juxtaposition) {
+                    const target = self.resultType(enclosing_fd);
+                    if (self.calledCallee(v, target, enclosing_fd)) |callee| self.contributeCallee(callee, target, enclosing_fd, tags, edges, dyn);
+                }
                 self.collectErrorSites(v, tags, edges, dyn, enclosing_fd);
             },
             .var_decl => |v| if (v.value) |val| self.collectErrorSites(val, tags, edges, dyn, enclosing_fd),
