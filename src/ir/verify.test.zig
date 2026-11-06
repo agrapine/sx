@@ -273,21 +273,31 @@ test "an awaiting in a lowering whose fold does not await is a violation" {
     try expectFunction(&mod, func, lowering.allowedRecovery(), &.{});
 }
 
-test "an evaluation's entry is verified with the functions it reaches, each one under construction a violation" {
-    var mod = Module.init(std.testing.allocator);
+test "an evaluation reaches a body under construction, and a recovery value it does not admit, as violations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var mod = Module.init(arena.allocator());
     defer mod.deinit();
-    var b = Builder.init(&mod);
+    var diagnostics = errors.DiagnosticList.init(arena.allocator(), "", "test.sx");
+    diagnostics.add(.err, "reported", .{ .start = 0, .end = 0 });
+    var lowering = Lowering.init(&mod);
+    lowering.diagnostics = &diagnostics;
+    lowering.installRecovery();
+    const b = &lowering.builder;
     const t = &mod.types;
-    _ = beginVoid(&b, "unreached");
-    _ = b.constInt(1, .i64);
-    endUnverified(&b);
 
-    const init = beginVoid(&b, "init");
-    _ = b.constInt(1, .i64);
-    endUnverified(&b);
+    _ = beginVoid(b, "unreached");
+    _ = b.poison(.unresolved);
+    b.retVoid();
+    b.finalize();
+
+    const init = beginVoid(b, "init");
+    _ = b.poison(.unresolved);
+    b.retVoid();
+    b.finalize();
     const global = mod.addGlobal(.{ .name = t.internString("G"), .ty = .i64, .comptime_func = init });
 
-    const outer = beginVoid(&b, "outer");
+    const outer = beginVoid(b, "outer");
     const run = mod.addFunction(Function.init(t.internString("run"), &.{}, .void));
     const outer_cursor = b.enterFunction(run);
     b.switchToBlock(b.appendBlock(t.internString("entry"), &.{}));
@@ -297,9 +307,15 @@ test "an evaluation's entry is verified with the functions it reaches, each one 
     b.finalize();
     b.restoreCursor(outer_cursor);
 
-    var found = verify.verifyReachable(&mod, run, .{});
-    defer found.deinit();
-    try std.testing.expectEqual(@as(usize, 2), found.items.items.len);
-    try std.testing.expectEqual(verify.Violation{ .func = init, .block = inst_mod.BlockId.fromIndex(0), .inst = 0, .check = .unterminated }, found.items.items[0]);
-    try std.testing.expectEqual(verify.Violation{ .func = outer, .block = null, .inst = null, .check = .under_construction }, found.items.items[1]);
+    const under_construction: verify.Violation = .{ .func = outer, .block = null, .inst = null, .check = .under_construction };
+    var admitted = verify.verifyReachable(&mod, run, lowering.allowedRecovery());
+    defer admitted.deinit();
+    try std.testing.expectEqualSlices(verify.Violation, &.{under_construction}, admitted.items.items);
+
+    var refused = verify.verifyReachable(&mod, run, .{});
+    defer refused.deinit();
+    try std.testing.expectEqualSlices(verify.Violation, &.{
+        .{ .func = init, .block = inst_mod.BlockId.fromIndex(0), .inst = 0, .check = .poison },
+        under_construction,
+    }, refused.items.items);
 }

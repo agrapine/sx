@@ -87,33 +87,70 @@ pub fn verifyFunction(module: *const Module, func: FuncId, allowed: Allowed) Vio
 /// Every function, each one still under construction a violation.
 pub fn verifyModule(module: *const Module, allowed: Allowed) Violations {
     var out: Violations = .{ .alloc = module.alloc };
-    for (0..module.functions.items.len) |i| verifyBuilt(&out, module, FuncId.fromIndex(@intCast(i)), allowed);
+    for (module.functions.items, 0..) |func, i| {
+        const fid = FuncId.fromIndex(@intCast(i));
+        if (func.under_construction) out.add(fid, null, null, .under_construction) else verifyInto(&out, module, fid, allowed);
+    }
     return out;
 }
 
 /// `entry` and every function the comptime VM can reach from it: through a
 /// call, a closure, a function reference, or a global an instruction names,
 /// whose initializer refers to a function or whose run wrapper the VM runs.
-/// Each one still under construction is a violation.
+/// It runs the checks whose answer can change after `Builder.finalize`,
+/// which runs the others: each function still under construction, and each
+/// recovery value `allowed` does not admit, is a violation. It reads each
+/// body through its `summary`.
 pub fn verifyReachable(module: *const Module, entry: FuncId, allowed: Allowed) Violations {
     var out: Violations = .{ .alloc = module.alloc };
     var reach = Reach.init(module);
     defer reach.deinit();
     reach.func(entry);
     while (reach.pending.pop()) |fid| {
-        verifyBuilt(&out, module, fid, allowed);
-        if (module.getFunction(fid).under_construction) continue;
-        for (module.getFunction(fid).blocks.items) |block| for (block.insts.items) |instruction| switch (instruction.op) {
-            .call => |c| reach.func(c.callee),
-            .closure_create => |c| reach.func(c.func),
-            .func_ref => |f| reach.func(f),
-            .global_get, .global_addr => |g| reach.global(g),
-            .global_set => |g| reach.global(g.global),
-            .conformance_lookup => |c| reach.global(c.table),
-            else => {},
+        const func = module.getFunction(fid);
+        if (func.under_construction) {
+            out.add(fid, null, null, .under_construction);
+            continue;
+        }
+        for (func.summary.recovery) |site| {
+            const op = func.blocks.items[site.block.index()].insts.items[site.index].op;
+            if (recoveryCheck(op, allowed)) |check| out.add(fid, site.block, site.index, check);
+        }
+        for (func.summary.names) |name| switch (name) {
+            .func => |callee| reach.func(callee),
+            .global => |gid| reach.global(gid),
         };
     }
     return out;
+}
+
+/// `fid`'s summary, owned by the module's allocator.
+pub fn summarize(module: *const Module, fid: FuncId) Function.Summary {
+    const alloc = module.alloc;
+    var names: std.ArrayList(Function.Summary.Name) = .empty;
+    var named: std.AutoHashMapUnmanaged(Function.Summary.Name, void) = .empty;
+    defer named.deinit(alloc);
+    var recovery: std.ArrayList(Function.RefSite) = .empty;
+    for (module.getFunction(fid).blocks.items, 0..) |block, b| for (block.insts.items, 0..) |instruction, i| {
+        const name: Function.Summary.Name = switch (instruction.op) {
+            .call => |c| .{ .func = c.callee },
+            .closure_create => |c| .{ .func = c.func },
+            .func_ref => |f| .{ .func = f },
+            .global_get, .global_addr => |g| .{ .global = g },
+            .global_set => |g| .{ .global = g.global },
+            .conformance_lookup => |c| .{ .global = c.table },
+            .poison, .awaiting => {
+                recovery.append(alloc, .{ .block = BlockId.fromIndex(@intCast(b)), .index = @intCast(i) }) catch unreachable;
+                continue;
+            },
+            else => continue,
+        };
+        if (!(named.getOrPut(alloc, name) catch unreachable).found_existing) names.append(alloc, name) catch unreachable;
+    };
+    return .{
+        .names = names.toOwnedSlice(alloc) catch unreachable,
+        .recovery = recovery.toOwnedSlice(alloc) catch unreachable,
+    };
 }
 
 /// Ends the compilation at the first of `found`'s violations, an internal
@@ -175,12 +212,6 @@ const Reach = struct {
     }
 };
 
-/// `fid`'s checks, and a violation when it is still under construction.
-fn verifyBuilt(out: *Violations, module: *const Module, fid: FuncId, allowed: Allowed) void {
-    if (module.getFunction(fid).under_construction) return out.add(fid, null, null, .under_construction);
-    verifyInto(out, module, fid, allowed);
-}
-
 fn verifyInto(out: *Violations, module: *const Module, fid: FuncId, allowed: Allowed) void {
     const func = module.getFunction(fid);
     if (func.blocks.items.len == 0) return;
@@ -221,8 +252,7 @@ fn verifyInto(out: *Violations, module: *const Module, fid: FuncId, allowed: All
             if (!view.storeFits(instruction.op)) out.add(fid, block_id, at, .store_pointee);
             if (!view.operandsAgree(instruction.op)) out.add(fid, block_id, at, .operand_types);
             switch (instruction.op) {
-                .poison => if (!allowed.poison) out.add(fid, block_id, at, .poison),
-                .awaiting => if (!allowed.awaiting) out.add(fid, block_id, at, .awaiting),
+                .poison, .awaiting => if (recoveryCheck(instruction.op, allowed)) |check| out.add(fid, block_id, at, check),
                 else => if (instruction.ty == .unresolved) out.add(fid, block_id, at, .unresolved),
             }
         }
@@ -254,6 +284,15 @@ fn verifyRefRanges(out: *Violations, alloc: Allocator, fid: FuncId, func: *const
         }
         next = @max(next, @as(usize, block.first_ref) + block.insts.items.len);
     }
+}
+
+/// The check recovery value `op` fails when `allowed` does not admit it.
+fn recoveryCheck(op: Op, allowed: Allowed) ?Check {
+    return switch (op) {
+        .poison => if (allowed.poison) null else .poison,
+        .awaiting => if (allowed.awaiting) null else .awaiting,
+        else => unreachable,
+    };
 }
 
 fn isTerminator(op: Op) bool {

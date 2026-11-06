@@ -322,15 +322,17 @@ pub const Module = struct {
         func.deinit(self.alloc);
         func.blocks = .empty;
         func.refs = .empty;
+        func.summary = .{};
         func.is_extern = true;
         func.linkage = .external;
         self.indexStub(fid);
     }
 
     /// Frees `fid`'s body and puts back `stub`, a copy of the function taken
-    /// while it was an extern stub. The copy owns no blocks and no table.
+    /// while it was an extern stub. The copy owns no blocks, no table and no
+    /// summary.
     pub fn restoreStub(self: *Module, fid: FuncId, stub: Function) void {
-        std.debug.assert(stub.is_extern and stub.blocks.capacity == 0 and stub.refs.capacity == 0);
+        std.debug.assert(stub.is_extern and stub.blocks.capacity == 0 and stub.refs.capacity == 0 and stub.summary.isEmpty());
         const func = self.getFunctionMut(fid);
         func.deinit(self.alloc);
         func.* = stub;
@@ -461,7 +463,7 @@ pub const Builder = struct {
     /// replaced.
     pub fn enterFunction(self: *Builder, func: FuncId) Cursor {
         const f = self.module.getFunctionMut(func);
-        std.debug.assert(f.blocks.items.len == 0 and f.refs.items.len == 0);
+        std.debug.assert(f.blocks.items.len == 0 and f.refs.items.len == 0 and f.summary.isEmpty());
         f.under_construction = true;
         const outer = self.cursor;
         self.cursor = .{ .func = func, .counter = @intCast(f.params.len) };
@@ -481,8 +483,8 @@ pub const Builder = struct {
         return id;
     }
 
-    /// Ends the current function's body and verifies it: a violation is an
-    /// internal compiler error.
+    /// Ends the current function's body, verifies it, and records its
+    /// summary: a violation is an internal compiler error.
     pub fn finalize(self: *Builder) void {
         const func = self.cursor.func.?;
         self.cursor = .{};
@@ -491,6 +493,7 @@ pub const Builder = struct {
         var found = verify.verifyFunction(self.module, func, allowed);
         defer found.deinit();
         verify.require(self.module, found);
+        self.module.getFunctionMut(func).summary = verify.summarize(self.module, func);
     }
 
     // ── Blocks ──────────────────────────────────────────────────────
