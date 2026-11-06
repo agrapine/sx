@@ -552,13 +552,12 @@ pub const GenericResolver = struct {
         return if (ty == .unresolved) null else ty;
     }
 
-    /// An argument's type where its parameter is written: a parameter bounded
-    /// by a callable types the argument under the bound's signature, as it
-    /// lowers. The bound reads `fd`'s binders as the call has bound them so far.
+    /// An argument's type where its parameter is written: under the signature
+    /// a callable bound spells, as it lowers, and otherwise under no target,
+    /// since what it binds is the argument's own type. The bound reads `fd`'s
+    /// binders as the call has bound them so far.
     fn argumentType(self: GenericResolver, fd: *const ast.FnDecl, bound: *const std.StringHashMap(TypeId), param_type: *const Node, arg: *const Node) TypeId {
-        const saved = self.l.lambda_sig_target;
-        defer self.l.lambda_sig_target = saved;
-        self.l.lambda_sig_target = if (Lowering.callableBound(param_type) != null) sig: {
+        const sig = if (Lowering.callableBound(param_type) != null) sig: {
             var in_scope = self.formationBindings(fd, bound);
             defer in_scope.deinit();
             // A binder the call has not bound yet types nothing in the bound.
@@ -567,6 +566,8 @@ pub const GenericResolver = struct {
             defer scope.exit();
             break :sig self.l.boundCallableSig(param_type);
         } else null;
+        var demand = self.l.enterDemand(if (sig) |s| .{ .callable = s } else .none);
+        defer demand.restore();
         return self.l.inferExprType(arg);
     }
 

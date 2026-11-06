@@ -2616,6 +2616,8 @@ sum :: (a: $T, b: T) -> T {
   sum(40, 2)       // T = i64
   sum(1.5, 2.5)    // T = f64
   ```
+- An argument at a binder is typed with no target: where the call's result goes is not
+  the argument's type, so `show(.{ x = 1 })` binds `T` to `struct { x: i64; }`.
 - An untyped argument carries no type of its own: a literal, an unannotated
   `::` constant, arithmetic over them, or a bare `.[…]` of them. The arguments
   that do have a type bind the binder first, whichever order they are written
