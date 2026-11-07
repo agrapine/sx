@@ -2697,8 +2697,6 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
     // frame to reach: a bare store silently no-ops, and an indexed / member
     // store Bus-errors through the enclosing frame's dead alloca.
     if (diagEnclosingRootWrite(self, asgn.target)) return;
-    // A value that reported an error and yielded nothing writes nothing.
-    if (val.isNone()) return;
     if (qualified_store_target) |target| {
         lowerSelectedQualifiedGlobalStore(self, target, asgn.op, val, asgn.value.span);
         return;
