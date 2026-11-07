@@ -477,6 +477,9 @@ pub const GenericResolver = struct {
                     if (matched) {
                         if (s2_arg_idx < args_ast.len) {
                             const arg_node = args_ast[s2_arg_idx];
+                            // `xx e` has no type but its target's, and an
+                            // argument at a binder has none, so it binds nothing.
+                            if (arg_node.data == .unary_op and arg_node.data.unary_op.op == .xx) continue;
                             if (isContextualArgument(self.l, arg_node) != literal_round) continue;
                             if (literal_round and inferred_ty != null and contextualParamFits(self.l, arg_node, param.type_expr, inferred_ty.?)) continue;
                             // A written lambda literal IS its env struct; the
