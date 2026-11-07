@@ -1479,20 +1479,6 @@ fn reorderNamedReturn(self: *Lowering, value_node: *const Node, ret_ty: TypeId) 
     return node;
 }
 
-fn failableTupleForm(self: *Lowering, node: *const Node, ret_ty: TypeId) *const Node {
-    if (node.data != .struct_literal) return node;
-    const sl = node.data.struct_literal;
-    if (sl.struct_name != null or sl.type_expr != null or sl.init_block != null) return node;
-    if (ret_ty.isBuiltin()) return node;
-    const rinfo = self.module.types.get(ret_ty);
-    if (rinfo != .failable) return node;
-    const elems = self.alloc.alloc(ast.TupleElement, sl.field_inits.len) catch return node;
-    for (sl.field_inits, 0..) |fi, i| elems[i] = .{ .name = fi.name, .value = fi.value };
-    const n = self.alloc.create(Node) catch return node;
-    n.* = .{ .span = node.span, .data = .{ .tuple_literal = .{ .elements = elems } } };
-    return n;
-}
-
 /// Diagnose a value-less `return` (`return;`, or a bare `return` a line break
 /// ended) in a function whose return type demands a value. Two shapes legitimately
 /// return nothing: a `-> void` body, and a PURE failable (`-> !` / `-> !Named`,
@@ -1532,9 +1518,7 @@ fn reportSecondCallableReturn(self: *Lowering, binder: *const Node, fixed: TypeI
 
 pub fn lowerReturn(self: *Lowering, rs: *const ast.ReturnStmt, span: ast.Span) void {
     if (rs.value == null) rejectValuelessReturn(self, span);
-    const norm_ret_ty: TypeId = self.effectiveReturnType() orelse .i64;
-    const rs_value: ?*const Node = if (rs.value) |val| failableTupleForm(self, val, norm_ret_ty) else null;
-    if (rs_value) |val| {
+    if (rs.value) |val| {
         if (val.data == .identifier and self.isPackName(val.data.identifier.name)) {
             _ = self.diagPackAsValue(val.data.identifier.name, val.span, .return_value);
             return;
@@ -1559,11 +1543,11 @@ pub fn lowerReturn(self: *Lowering, rs: *const ast.ReturnStmt, span: ast.Span) v
     // `target_type`, and against the tuple it matches no variant (tag 0) and
     // is stamped with the tuple type — which the success-return path then
     // mistakes for a forwarded full tuple, dropping the appended `0` slot.
-    // An explicit full failable tuple return (`return (v..., e)`) keeps the
+    // An explicit full failable tuple return (`return v..., e`) keeps the
     // full-tuple target so its trailing error element resolves against the
     // error set; it is then forwarded as-is. Applies to the inlined
     // comptime-body return path too (iri.ret_ty is the failable tuple there).
-    const target_for_value = self.failableReturnTarget(ret_ty_for_target, rs_value);
+    const target_for_value = self.failableReturnTarget(ret_ty_for_target, rs.value);
     if (target_for_value != .void) self.target_type = target_for_value;
     // An inferred return preserves the value's shape; a callable binder supplies only its signature.
     const ret_demand: ?Lowering.DemandScope = if (self.pending_callable_return != null or
@@ -1583,13 +1567,13 @@ pub fn lowerReturn(self: *Lowering, rs: *const ast.ReturnStmt, span: ast.Span) v
     // no-`else` guard-`if` in a `-> void`/`-> !` body must stay a statement).
     const saved_fbv_ret = self.force_block_value;
     const ret_is_void = ret_ty_for_target == .void;
-    if (rs_value != null and !ret_is_void) self.force_block_value = true;
+    if (rs.value != null and !ret_is_void) self.force_block_value = true;
     // Evaluate return value first (before defers). A fully-named multi-return
     // list is permuted to slot order by name (`return b = …, a = …`) before
     // lowering — `reorderNamedReturn` is a no-op for positional / non-tuple
     // returns and for the inline-comptime case (ret_ty_for_target carries the
     // right tuple either way).
-    const ret_val = if (rs_value) |val| blk: {
+    const ret_val = if (rs.value) |val| blk: {
         const ordered = reorderNamedReturn(self, val, ret_ty_for_target);
         break :blk if (self.errorChannelOf(ret_ty_for_target) != null)
             self.lowerMarkedExpr(ordered, false)
@@ -1605,7 +1589,7 @@ pub fn lowerReturn(self: *Lowering, rs: *const ast.ReturnStmt, span: ast.Span) v
             self.target_type = old_target;
             return;
         }
-        if (self.rejectBlockReturn(self.builder.getRefType(rv), (rs_value orelse rs.value.?).span)) return;
+        if (self.rejectBlockReturn(self.builder.getRefType(rv), rs.value.?.span)) return;
     }
     self.force_block_value = saved_fbv_ret;
     self.target_type = old_target;
