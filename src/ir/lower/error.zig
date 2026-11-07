@@ -1180,7 +1180,7 @@ pub fn failableSuccessType(self: *Lowering, op_ty: TypeId) TypeId {
 /// The `target_type` to lower a returned expression against. For a
 /// value-carrying failable (`-> (T..., !)`) a BARE returned value resolves
 /// against the success value type (so a bare enum literal gets its real
-/// ordinal); an EXPLICIT full failable tuple literal (`return (v..., e)`,
+/// ordinal); an EXPLICIT full failable tuple literal (`return v..., e`,
 /// arity == full-tuple field count) keeps the failable-tuple target so its
 /// trailing error element resolves against the error set and is forwarded
 /// as-is. Every other return type passes through unchanged.
