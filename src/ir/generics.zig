@@ -519,8 +519,9 @@ pub const GenericResolver = struct {
                             const inferred = self.l.narrowedContainerChild(args_ast[s2_arg_idx]) orelse
                                 self.argumentType(fd, &bindings, param.type_expr, args_ast[s2_arg_idx]);
                             // An argument at a binder has no target, so one a
-                            // target-typed value leaves untyped binds nothing.
-                            if (inferred == .unresolved and holdsTargetTypedValue(arg_node)) continue;
+                            // target-typed value leaves untyped binds nothing;
+                            // with no target a `null` types as void.
+                            if ((inferred == .unresolved or inferred == .void) and holdsTargetTypedValue(arg_node)) continue;
                             // A bare fn NAME has no inferable expression type — it
                             // is a value whose type lives in its declaration. Bind
                             // `$F` to that signature so the instance's param is a
