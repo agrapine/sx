@@ -23,6 +23,32 @@ fn isContextualArgument(l: *Lowering, node: *const Node) bool {
     };
 }
 
+/// Whether `node`'s value holds an `xx`, whose type is its target's: the cast
+/// itself, or an operation, branch or literal with one as an operand, arm or
+/// field.
+fn carriesTargetCast(node: *const Node) bool {
+    return switch (node.data) {
+        .unary_op => |u| switch (u.op) {
+            .xx => true,
+            .negate, .bit_not => carriesTargetCast(u.operand),
+            else => false,
+        },
+        .binary_op => |b| switch (b.op) {
+            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shl, .shr => carriesTargetCast(b.lhs) or carriesTargetCast(b.rhs),
+            else => false,
+        },
+        .if_expr => |ie| carriesTargetCast(ie.then_branch) or if (ie.else_branch) |eb| carriesTargetCast(eb) else false,
+        .match_expr => |me| for (me.arms) |arm| {
+            if (carriesTargetCast(arm.body)) break true;
+        } else false,
+        .block => |blk| blk.produces_value and blk.stmts.len > 0 and carriesTargetCast(blk.stmts[blk.stmts.len - 1]),
+        .struct_literal => |sl| for (sl.field_inits) |fi| {
+            if (carriesTargetCast(fi.value)) break true;
+        } else false,
+        else => false,
+    };
+}
+
 fn contextualArgumentFits(l: *Lowering, node: *const Node, ty: TypeId) bool {
     if (node.data == .array_literal) {
         const elements = node.data.array_literal.elements;
@@ -477,9 +503,6 @@ pub const GenericResolver = struct {
                     if (matched) {
                         if (s2_arg_idx < args_ast.len) {
                             const arg_node = args_ast[s2_arg_idx];
-                            // `xx e` has no type but its target's, and an
-                            // argument at a binder has none, so it binds nothing.
-                            if (arg_node.data == .unary_op and arg_node.data.unary_op.op == .xx) continue;
                             if (isContextualArgument(self.l, arg_node) != literal_round) continue;
                             if (literal_round and inferred_ty != null and contextualParamFits(self.l, arg_node, param.type_expr, inferred_ty.?)) continue;
                             // A written lambda literal IS its env struct; the
@@ -494,6 +517,9 @@ pub const GenericResolver = struct {
                             // payload — `[]$T` against `[]i64`, not `?[]i64`.
                             const inferred = self.l.narrowedContainerChild(args_ast[s2_arg_idx]) orelse
                                 self.argumentType(fd, &bindings, param.type_expr, args_ast[s2_arg_idx]);
+                            // An argument at a binder has no target, so one an
+                            // `xx` leaves untyped has no type and binds nothing.
+                            if (inferred == .unresolved and carriesTargetCast(arg_node)) continue;
                             // A bare fn NAME has no inferable expression type — it
                             // is a value whose type lives in its declaration. Bind
                             // `$F` to that signature so the instance's param is a
