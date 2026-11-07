@@ -23,27 +23,28 @@ fn isContextualArgument(l: *Lowering, node: *const Node) bool {
     };
 }
 
-/// Whether `node`'s value holds an `xx`, whose type is its target's: the cast
-/// itself, or an operation, branch or literal with one as an operand, arm or
-/// field.
-fn carriesTargetCast(node: *const Node) bool {
+/// Whether `node`'s value holds a value whose type is its target's (`xx v`,
+/// `null`, `---`): that value itself, or an operation, branch or literal with
+/// one as an operand, arm or field.
+fn holdsTargetTypedValue(node: *const Node) bool {
     return switch (node.data) {
+        .null_literal, .undef_literal => true,
         .unary_op => |u| switch (u.op) {
             .xx => true,
-            .negate, .bit_not => carriesTargetCast(u.operand),
+            .negate, .bit_not => holdsTargetTypedValue(u.operand),
             else => false,
         },
         .binary_op => |b| switch (b.op) {
-            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shl, .shr => carriesTargetCast(b.lhs) or carriesTargetCast(b.rhs),
+            .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .shl, .shr => holdsTargetTypedValue(b.lhs) or holdsTargetTypedValue(b.rhs),
             else => false,
         },
-        .if_expr => |ie| carriesTargetCast(ie.then_branch) or if (ie.else_branch) |eb| carriesTargetCast(eb) else false,
+        .if_expr => |ie| holdsTargetTypedValue(ie.then_branch) or if (ie.else_branch) |eb| holdsTargetTypedValue(eb) else false,
         .match_expr => |me| for (me.arms) |arm| {
-            if (carriesTargetCast(arm.body)) break true;
+            if (holdsTargetTypedValue(arm.body)) break true;
         } else false,
-        .block => |blk| blk.produces_value and blk.stmts.len > 0 and carriesTargetCast(blk.stmts[blk.stmts.len - 1]),
+        .block => |blk| blk.produces_value and blk.stmts.len > 0 and holdsTargetTypedValue(blk.stmts[blk.stmts.len - 1]),
         .struct_literal => |sl| for (sl.field_inits) |fi| {
-            if (carriesTargetCast(fi.value)) break true;
+            if (holdsTargetTypedValue(fi.value)) break true;
         } else false,
         else => false,
     };
@@ -517,9 +518,9 @@ pub const GenericResolver = struct {
                             // payload — `[]$T` against `[]i64`, not `?[]i64`.
                             const inferred = self.l.narrowedContainerChild(args_ast[s2_arg_idx]) orelse
                                 self.argumentType(fd, &bindings, param.type_expr, args_ast[s2_arg_idx]);
-                            // An argument at a binder has no target, so one an
-                            // `xx` leaves untyped has no type and binds nothing.
-                            if (inferred == .unresolved and carriesTargetCast(arg_node)) continue;
+                            // An argument at a binder has no target, so one a
+                            // target-typed value leaves untyped binds nothing.
+                            if (inferred == .unresolved and holdsTargetTypedValue(arg_node)) continue;
                             // A bare fn NAME has no inferable expression type — it
                             // is a value whose type lives in its declaration. Bind
                             // `$F` to that signature so the instance's param is a
