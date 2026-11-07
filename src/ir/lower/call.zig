@@ -1766,7 +1766,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                                 const saved_seed = self.impl_binder_seed;
                                 defer self.impl_binder_seed = saved_seed;
                                 self.impl_binder_seed = &gm.bindings;
-                                var gbindings = callBindings(self, gm.fd, c.callee.span, c.args, args.items) orelse return Ref.none;
+                                var gbindings = callBindings(self, gm.fd, c.callee.span, c.args, args.items) orelse return self.poison(.unresolved);
                                 defer gbindings.deinit();
                                 const base = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ gm.inst_name, self.accessorEffName(gm.fd) }) catch fa.field;
                                 const gmangled = self.genericResolver().mangleGenericName(base, gm.fd, &gbindings);
@@ -2215,7 +2215,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         defer eff_args.deinit(self.alloc);
                         eff_args.append(self.alloc, effective_obj_node) catch unreachable;
                         for (c.args) |a| eff_args.append(self.alloc, a) catch unreachable;
-                        var gbindings = callBindings(self, gm.fd, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
+                        var gbindings = callBindings(self, gm.fd, c.callee.span, eff_args.items, method_args.items) orelse return self.poison(.unresolved);
                         defer gbindings.deinit();
                         const base = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ gm.inst_name, self.accessorEffName(gm.fd) }) catch fa.field;
                         const gmangled = self.genericResolver().mangleGenericName(base, gm.fd, &gbindings);
@@ -2257,7 +2257,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         eff_args.append(self.alloc, effective_obj_node) catch unreachable;
                         for (c.args) |a| eff_args.append(self.alloc, a) catch unreachable;
 
-                        var gbindings = callBindings(self, gen_fd, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
+                        var gbindings = callBindings(self, gen_fd, c.callee.span, eff_args.items, method_args.items) orelse return self.poison(.unresolved);
                         defer gbindings.deinit();
 
                         const generic_base = if (nominal_method) |m| self.plainStructMethodName(m) else qualified;
@@ -2424,7 +2424,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         // Nothing more specific applies now: a receiver already
                         // lowered cannot reach a destination-first parameter.
                         if (refuseDestinationFirstDispatch(self, fd, fa.field, obj_ty, c.callee.span)) return Ref.none;
-                        var gbindings = callBindings(self, fd, c.callee.span, eff_args.items, method_args.items) orelse return Ref.none;
+                        var gbindings = callBindings(self, fd, c.callee.span, eff_args.items, method_args.items) orelse return self.poison(.unresolved);
                         defer gbindings.deinit();
                         const gmangled = self.genericResolver().mangleGenericName(eff_field, fd, &gbindings);
                         if (self.monomorphizeFunction(fd, gmangled, &gbindings)) |gfid| {
@@ -2973,7 +2973,7 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
 /// Caller owns the returned map and must call `.deinit()`.
 /// Lower a call to a generic function by monomorphizing it with inferred type arguments.
 pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []const u8, call_node: *const ast.Call, lowered_args: []Ref) Ref {
-    var bindings = callBindings(self, fd, call_node.callee.span, call_node.args, lowered_args) orelse return Ref.none;
+    var bindings = callBindings(self, fd, call_node.callee.span, call_node.args, lowered_args) orelse return self.poison(.unresolved);
     defer bindings.deinit();
 
     const types_passed_explicitly = self.genericResolver().typesPassedExplicitly(fd, call_node.args);

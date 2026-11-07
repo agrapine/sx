@@ -710,6 +710,9 @@ pub fn lowerStmt(self: *Lowering, node: *const Node) void {
             // exactly why a declaration, an assignment (`_ = e` included), and a
             // `return` are never intercepted — their value belongs to them.
             if (self.interceptBuildExpression(node)) return;
+            // The value goes nowhere, so the enclosing body's demand is not its.
+            var demand = self.enterDemand(.none);
+            defer demand.restore();
             // A statement-position expression that DIVERGES — a call to a
             // `-> noreturn` fn such as `process.exit` — ends the basic block. A
             // bare `.call` op is NOT a terminator (see currentBlockHasTerminator),
@@ -3773,6 +3776,8 @@ pub fn lowerCleanupBody(self: *Lowering, body: *const Node) void {
     const saved_fbv = self.force_block_value;
     self.force_block_value = false;
     defer self.force_block_value = saved_fbv;
+    var demand = self.enterDemand(.none);
+    defer demand.restore();
     if (body.data == .block) self.lowerBlock(body) else _ = self.lowerExpr(body);
 }
 
