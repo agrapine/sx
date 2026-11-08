@@ -60,7 +60,7 @@ pub const CoercionResolver = struct {
         single_to_many,
         array_ptr_to_many_ptr,
         many_drop_terminator,
-        objc_upcast,
+        runtime_upcast, // *Child → *Ancestor along a runtime class's `extends =` chain
         void_to_c_function,
         widen, // same kind, dst wider
         narrow, // same kind, dst narrower
@@ -95,7 +95,7 @@ pub const CoercionResolver = struct {
 
         pub fn implicitPointer(self: CoercionPlan) bool {
             return switch (self) {
-                .ptr_to_void, .void_to_ptr, .many_to_single, .array_ptr_to_many_ptr, .many_drop_terminator, .objc_upcast => true,
+                .ptr_to_void, .void_to_ptr, .many_to_single, .array_ptr_to_many_ptr, .many_drop_terminator, .runtime_upcast => true,
                 else => false,
             };
         }
@@ -364,19 +364,21 @@ pub const CoercionResolver = struct {
                     (dst.many_pointer.sentinel == null or dst.many_pointer.sentinel == pointee.array.sentinel)) return .array_ptr_to_many_ptr;
                 if (dst.many_pointer.sentinel == null and tt.sameType(src.pointer.pointee, dst.many_pointer.element)) return .single_to_many;
             }
-            if (dst == .pointer and self.objcAncestor(src.pointer.pointee, dst.pointer.pointee)) return .objc_upcast;
+            if (dst == .pointer and self.runtimeAncestor(src.pointer.pointee, dst.pointer.pointee)) return .runtime_upcast;
         }
         return null;
     }
 
-    fn objcAncestor(self: CoercionResolver, src_ty: TypeId, dst_ty: TypeId) bool {
+    /// `dst_ty` is an Obj-C or JNI class `src_ty`'s `extends =` chain reaches.
+    fn runtimeAncestor(self: CoercionResolver, src_ty: TypeId, dst_ty: TypeId) bool {
         const tt = &self.l.module.types;
         const src = tt.get(src_ty);
         const dst = tt.get(dst_ty);
         if (src != .@"struct" or dst != .@"struct") return false;
         var current = self.l.program_index.lookup(.runtime_class, tt.getString(src.@"struct".name)) orelse return false;
         const target = self.l.program_index.lookup(.runtime_class, tt.getString(dst.@"struct".name)) orelse return false;
-        if (current.runtime != .objc_class or target.runtime != .objc_class) return false;
+        if (current.runtime != target.runtime) return false;
+        if (current.runtime != .objc_class and current.runtime != .jni_class) return false;
         while (true) {
             const parent = for (current.members) |member| {
                 if (member == .extends) break member.extends;
