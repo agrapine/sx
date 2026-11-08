@@ -311,8 +311,10 @@ pub fn lowerRuntimeMethodCall(
         return Ref.none;
     }
 
+    // The method's Java signature and its ID belong to the class that
+    // declares it, whichever subclass the receiver is.
     const desc_str = jni_descriptor.deriveMethod(self.alloc, .{
-        .enclosing_path = fcd.runtime_path,
+        .enclosing_path = found.fcd.runtime_path,
         .classes = &registry,
     }, method) catch |err| {
         if (self.diagnostics) |d| {
@@ -327,7 +329,7 @@ pub fn lowerRuntimeMethodCall(
     const sig_ref = self.builder.constString(sig_sid);
 
     const cache_key: inst_mod.CacheKey = .{
-        .class_path = fcd.runtime_path,
+        .class_path = found.fcd.runtime_path,
         .name_str = method_name,
         .sig_str = desc_str,
     };

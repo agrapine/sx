@@ -952,7 +952,8 @@ pub const Ops = struct {
     pub fn emitJniMsgSend(self: Ops, instruction: *const Inst, msg: JniMsgSend) void {
         // JNI vtable indirection:
         //   ifs = *env                                   // JNINativeInterface*
-        //   instance:  cls = ifs[GetObjectClass](env, target)
+        //   instance:  cls = ifs[GetObjectClass](env, target), or the
+        //                    declaring class on the cached path
         //              mid = ifs[GetMethodID](env, cls, name, sig)
         //              ifs[Call<T>Method](env, target, mid, args...)
         //   static:    target IS the jclass — skip GetObjectClass
@@ -1027,14 +1028,28 @@ pub const Ops = struct {
             _ = c.LLVMBuildCondBr(self.e.builder, is_cached, cont_bb, miss_bb);
 
             // Miss path:
-            //   instance: GetObjectClass → NewGlobalRef → GetMethodID
+            //   instance: FindClass(declaring class) → NewGlobalRef → GetMethodID;
+            //             GetObjectClass for a `@JniCall`, which names no class
             //   static:   target IS class → NewGlobalRef(target) → GetStaticMethodID
+            // The slot serves every receiver of the site, so its method ID
+            // comes from the class the method is declared on: one resolved
+            // against the first receiver's own class is that class's override,
+            // which a receiver of a sibling class is no instance of.
             // Racing missers each build a GlobalRef; the cmpxchg elects the
             // one the slot keeps and the losers delete theirs. The method ID
             // publishes with release once the class is in the slot, so the
             // acquire load above never yields an ID over an unpublished class.
             c.LLVMPositionBuilderAtEnd(self.e.builder, miss_bb);
-            const local_cls = if (msg.is_static) target else inst_cls: {
+            const local_cls = if (msg.is_static) target else if (ck.class_path.len > 0) decl_cls: {
+                const path_global = self.e.emitCStringGlobal(ck.class_path, "jni.decl.path");
+                const find_class = self.e.loadJniFn(ifs, emit.Jni.FindClass, "jni.FindClass");
+                var fc_params = [_]c.LLVMTypeRef{ self.e.cached_ptr, self.e.cached_ptr };
+                const fc_ty = c.LLVMFunctionType(self.e.cached_ptr, &fc_params, 2, 0);
+                var fc_args = [_]c.LLVMValueRef{ env, path_global };
+                const found = c.LLVMBuildCall2(self.e.builder, fc_ty, find_class, &fc_args, 2, "jni.decl.cls");
+                chain.require(found, null, "jni.decl.cls.ok");
+                break :decl_cls found;
+            } else inst_cls: {
                 const get_obj_cls = self.e.loadJniFn(ifs, emit.Jni.GetObjectClass, "jni.GetObjectClass");
                 var gocls_params = [_]c.LLVMTypeRef{ self.e.cached_ptr, self.e.cached_ptr };
                 const gocls_ty = c.LLVMFunctionType(self.e.cached_ptr, &gocls_params, 2, 0);
