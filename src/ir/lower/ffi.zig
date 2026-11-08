@@ -1307,14 +1307,6 @@ pub fn synthesizeJniClassStub(self: *Lowering, fcd: *const ast.RuntimeClassDecl,
     // valid for the calling thread.
     const env_slot = scope.lookup("env").?.ref;
     const env_loaded = self.builder.load(env_slot, ptr_void);
-    if (self.implicit_ctx_enabled and self.current_ctx_ref != Ref.none) {
-        const ctx_name = self.module.types.internString("Context");
-        if (self.module.types.findByName(ctx_name)) |ctx_ty| {
-            if (self.fieldLvaluePtr(self.current_ctx_ref, ctx_ty, "jni")) |fl| {
-                self.builder.store(fl.ptr, env_loaded);
-            }
-        }
-    }
     const env_stack_base = self.jni_env_stack_base;
     self.jni_env_stack_base = self.jni_env_stack.items.len;
     self.jni_env_stack.append(self.alloc, env_loaded) catch {};
@@ -1335,15 +1327,21 @@ pub fn synthesizeJniClassStub(self: *Lowering, fcd: *const ast.RuntimeClassDecl,
         self.current_runtime_method = saved_method;
     }
 
-    // JNI native methods are C-callable entry points — install the
-    // static default Context so `context.X` reads in the method body
-    // resolve through `current_ctx_ref`. Mirror the same binding
-    // `lowerFunction` does for abi(.c) / isExportedEntryName.
+    // The JVM calls a native method with no sx context: the body runs on a
+    // stack copy of the constant default Context, its `jni` this call's env.
     const saved_ctx_ref_jni = self.current_ctx_ref;
     defer self.current_ctx_ref = saved_ctx_ref_jni;
     if (self.implicit_ctx_enabled) {
         if (self.program_index.lookup(.global, "kDefaultContext")) |dctx_gi| {
-            self.current_ctx_ref = self.builder.emit(.{ .global_addr = dctx_gi.id }, ptr_void);
+            if (self.module.types.findByName(self.module.types.internString("Context"))) |ctx_ty| {
+                const default_ctx = self.builder.emit(.{ .global_addr = dctx_gi.id }, ptr_void);
+                const ctx_slot = self.builder.alloca(ctx_ty);
+                self.builder.store(ctx_slot, self.builder.load(default_ctx, ctx_ty));
+                if (self.fieldLvaluePtr(ctx_slot, ctx_ty, "jni")) |fl| {
+                    self.builder.store(fl.ptr, env_loaded);
+                }
+                self.current_ctx_ref = ctx_slot;
+            }
         }
     }
 
