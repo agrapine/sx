@@ -6426,13 +6426,13 @@ main :: () -> i32 {
 modules/std.sx        the prelude — print/format, string ops (concat,
                       pathJoin, ...), List(T), Context + push, the Allocator
                       interface; spreads c / mem / io / fs / process / encoding /
-                      json / xml / cli / hash / log / test / time / posix /
-                      thread / socket / event / compress / deflate / zlib /
-                      gzip / png / zip scopes and names the remaining module
-                      imports
+                      json / xml / cli / hash / random / log / test / time /
+                      posix / thread / socket / event / compress / deflate /
+                      zlib / gzip / png / zip scopes and names the remaining
+                      module imports
 modules/std/          mem.sx (CAllocator, GPA, Arena, TrackingAllocator),
                       fs.sx, process.sx, socket.sx, json.sx, cli.sx, hash.sx,
-                      xml.sx, log.sx, trace.sx, test.sx
+                      random.sx, xml.sx, log.sx, trace.sx, test.sx
 modules/ffi/          objc.sx, objc_block.sx, opengl.sx, quartzcore.sx,
                       raylib.sx, sdl3.sx
 modules/math/         scalar.sx, vector2.sx, matrix44.sx — import the
