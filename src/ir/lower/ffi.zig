@@ -280,12 +280,6 @@ pub fn lowerRuntimeMethodCall(
     if (fcd.runtime == .objc_class or fcd.runtime == .objc_protocol) {
         return self.lowerObjcMethodCall(fcd, method, target, method_args, span);
     }
-    if (!fcd.is_extern) {
-        if (self.diagnostics) |d| {
-            d.addFmt(.err, span, "sx-defined classes on non-Obj-C runtimes can't yet be dispatched into (class '{s}', runtime '{s}')", .{ fcd.name, @tagName(fcd.runtime) });
-        }
-        return Ref.none;
-    }
     if (fcd.runtime != .jni_class and fcd.runtime != .jni_interface) {
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "method calls on '{s}' runtime not yet supported (Phase 3/4)", .{@tagName(fcd.runtime)});
@@ -688,9 +682,10 @@ pub fn lowerRuntimeStaticCall(
     }, ret_ty);
 }
 
-/// Lower `super.method(args)` inside a `main = true` / sx-defined
-/// `@JniClass` bodied method. Resolves the parent class from the
-/// enclosing fcd's `extends =` clause (default `android.app.Activity`)
+/// Lower `super.method(args)` inside a sx-defined `@JniClass` bodied
+/// method. Resolves the parent class from the enclosing fcd's
+/// `extends =` clause (default `android.app.Activity` for a `main = true`
+/// class, `java.lang.Object` otherwise)
 /// and emits a `JniMsgSend` with `is_nonvirtual=true`, which
 /// emit_llvm expands into a `FindClass(parent) + GetMethodID +
 /// CallNonvirtual<T>Method` chain.
@@ -712,9 +707,9 @@ pub fn lowerSuperCall(
         return Ref.none;
     };
 
-    // Resolve parent runtime_path from the fcd's `extends =`. Default to
-    // android.app.Activity to match the jni_java_emit default.
-    var parent_path: []const u8 = "android/app/Activity";
+    // Resolve parent runtime_path from the fcd's `extends =`, defaulting the
+    // way jni_java_emit does.
+    var parent_path: []const u8 = if (fcd.is_main) "android/app/Activity" else "java/lang/Object";
     for (fcd.members) |m| switch (m) {
         .extends => |alias| {
             if (self.program_index.lookup(.runtime_class, alias)) |parent_fcd| {
@@ -779,7 +774,7 @@ pub fn lowerSuperCall(
     };
 
     // `self` is the first param of the synthesized `Java_*` fn. Bound
-    // in scope as `self` by synthesizeJniMainStub.
+    // in scope as `self` by synthesizeJniClassStub.
     const self_binding = if (self.scope) |s| s.lookup("self") else null;
     const self_ref = if (self_binding) |b| (if (b.is_alloca) self.builder.load(b.ref, b.ty) else b.ref) else Ref.none;
 
@@ -1210,16 +1205,15 @@ pub fn registerNamespacedRuntimeClasses(self: *Lowering, ns: *const ast.Namespac
     }
 }
 
-// ── JNI main stubs ─────────────────────────────────────────────
+// ── JNI class stubs ────────────────────────────────────────────
 
-pub fn synthesizeJniMainStubs(self: *Lowering) void {
+pub fn synthesizeJniClassStubs(self: *Lowering) void {
     var seen = std.StringHashMap(void).init(self.alloc);
     defer seen.deinit();
 
     var it = self.program_index.iterator(.runtime_class);
     while (it.next()) |entry| {
         const fcd = entry.value;
-        if (!fcd.is_main) continue;
         if (fcd.is_extern) continue;
         if (fcd.runtime != .jni_class) continue;
         if (seen.contains(fcd.runtime_path)) continue;
@@ -1229,14 +1223,14 @@ pub fn synthesizeJniMainStubs(self: *Lowering) void {
             .method => |md| {
                 if (md.body == null) continue;
                 if (md.is_static) continue; // future: emit static native ABI without `self`
-                self.synthesizeJniMainStub(fcd, md);
+                self.synthesizeJniClassStub(fcd, md);
             },
             else => {},
         };
     }
 }
 
-pub fn synthesizeJniMainStub(self: *Lowering, fcd: *const ast.RuntimeClassDecl, md: ast.RuntimeMethodDecl) void {
+pub fn synthesizeJniClassStub(self: *Lowering, fcd: *const ast.RuntimeClassDecl, md: ast.RuntimeMethodDecl) void {
     // Flow narrowing is per-function: each native-method stub body
     // gets its own `Ref` space (reset by `beginFunction` below) that OVERLAPS
     // both the enclosing pass and a sibling method's stub. Without isolation the

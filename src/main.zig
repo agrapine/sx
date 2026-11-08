@@ -831,7 +831,9 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
         .allocator = allocator,
         .io = io,
         .base_config = merged_config,
-        .has_jni_main = comp.getJniMainEmissions().len > 0,
+        .has_jni_main = for (comp.getJniClassEmissions()) |em| {
+            if (em.is_main) break true;
+        } else false,
     };
     var build_hooks = sx.ir.compiler_hooks.BuildHooks{
         .ctx = &build_ctx,
@@ -875,14 +877,14 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
         bc.merged_link_flags = merged_config.extra_link_flags;
         try bc.setStringIfUnset(allocator, table, "manifestPath", merged_config.manifest_path);
         try bc.setStringIfUnset(allocator, table, "keystorePath", merged_config.keystore_path);
-        // `main = true` decls flow from the compiler's lowering pass —
-        // pre-rendered Java sources + the runtime_path for each.
-        const jni_decls = comp.getJniMainEmissions();
+        // sx-defined `@JniClass` decls flow from the compiler's lowering
+        // pass — pre-rendered Java sources + the runtime_path for each.
+        const jni_decls = comp.getJniClassEmissions();
         if (jni_decls.len > 0) {
             // If the output path was set via `opts.outputPath` in `@run`
-            // (not CLI -o), the Java sources were
+            // (not CLI -o), the Activity's Java source was
             // rendered during lowering before we knew the .so basename and
-            // they're missing the `static { System.loadLibrary(...); }`
+            // it's missing the `static { System.loadLibrary(...); }`
             // block. Inject it now using the final resolved output.
             const lib_name: ?[]const u8 = blk: {
                 const base = std.fs.path.basename(final_output);
@@ -892,15 +894,17 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
             };
             const fps = try allocator.alloc([]const u8, jni_decls.len);
             const srcs = try allocator.alloc([]const u8, jni_decls.len);
+            var mains: std.ArrayList([]const u8) = .empty;
             for (jni_decls, 0..) |em, idx| {
                 fps[idx] = em.runtime_path;
-                srcs[idx] = if (lib_name) |ln|
-                    try sx.ir.jni_java_emit.injectLoadLibrary(allocator, em.java_source, ln)
-                else
-                    em.java_source;
+                srcs[idx] = em.java_source;
+                if (!em.is_main) continue;
+                try mains.append(allocator, em.runtime_path);
+                if (lib_name) |ln| srcs[idx] = try sx.ir.jni_java_emit.injectLoadLibrary(allocator, em.java_source, ln);
             }
-            try bc.setStrings(allocator, table, "jniMainRuntimePaths", fps);
-            try bc.setStrings(allocator, table, "jniMainJavaSources", srcs);
+            try bc.setStrings(allocator, table, "jniClassRuntimePaths", fps);
+            try bc.setStrings(allocator, table, "jniClassJavaSources", srcs);
+            try bc.setStrings(allocator, table, "jniMainRuntimePaths", mains.items);
         }
     }
 

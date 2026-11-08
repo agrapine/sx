@@ -1,21 +1,24 @@
-// Java source emission for `main = true @JniClass("...") { ... }` decls.
+// Java source emission for sx-defined `@JniClass("...") { ... }` decls.
 //
-// Given a `RuntimeClassDecl` whose `is_main` flag is set, emit a `.java`
-// source file that:
+// Given a `RuntimeClassDecl` that is not `extern`, emit a `.java` source
+// file that:
 //
 //   - declares a `public class` at the runtime_path's package + simple
 //     name (e.g. `co/swipelab/Test/SxTestActivity` →
 //     `package co.swipelab.Test; public class SxTestActivity`);
-//   - extends the parent specified by `extends = Alias` (or
-//     `android.app.NativeActivity` by default for a main = true class);
+//   - extends the parent specified by `extends = Alias`; without one a
+//     `main = true` class extends `android.app.Activity` and any other
+//     class extends `java.lang.Object`;
+//   - for each body-less `new` member, emits a constructor that passes its
+//     arguments to `super`;
 //   - for each method with a body, emits an `@Override` Java method
-//     that calls `super` then a private native delegate `sx_<method>`;
+//     that calls a private native delegate `sx_<method>`;
 //   - emits the matching `private native ... sx_<method>(...)` decls.
 //
 // The downstream pipeline feeds this through `javac` + `d8`, bundles the
 // resulting `.dex` into the APK, and points the synthesized manifest's
-// `<activity android:name="...">` at this class. Each `private native
-// sx_<method>` binds by name to the .so's mangled
+// `<activity android:name="...">` at the `main = true` class. Each
+// `private native sx_<method>` binds by name to the .so's mangled
 // `Java_<pkg>_<Class>_sx_1<method>` export (`jni_descriptor.zig`).
 //
 // Type matrix covered:
@@ -23,7 +26,7 @@
 //     f32/f64)
 //   - `(self: *Self)` plus primitive params
 //   - cross-class refs (`*Foo` where Foo is another declared
-//     `@JniClass(…) extern`) lower to Foo's runtime path → Java
+//     `@JniClass(…)`) lower to Foo's runtime path → Java
 //     fully-qualified type
 //   - `*void` → `Object` (opaque jobject)
 
@@ -34,18 +37,17 @@ const Allocator = std.mem.Allocator;
 pub const EmitError = error{
     OutOfMemory,
     UnsupportedType,
-    NotAJniMainClass,
 };
 
 pub const Options = struct {
     /// Map from sx alias → runtime path of declared `@JniClass` decls.
     /// Used to resolve `*Foo` cross-class refs in method signatures.
     classes: ?*const std.StringHashMap([]const u8) = null,
-    /// Default superclass when the user doesn't write `extends = ...;`.
-    /// `android.app.Activity` is the standard base for Java-driven
-    /// Activities — `NativeActivity` is the legacy NDK path that
+    /// Superclass of a `main = true` class that doesn't write
+    /// `extends = ...;`. `android.app.Activity` is the standard base for
+    /// Java-driven Activities — `NativeActivity` is the legacy NDK path that
     /// requires native_app_glue's `ANativeActivity_onCreate`.
-    default_extends: []const u8 = "android.app.Activity",
+    main_extends: []const u8 = "android.app.Activity",
     /// `System.loadLibrary(...)` argument for the emitted static init
     /// block. When set, the emitter inserts `static { System.loadLibrary
     /// (lib_name); }` so JNI native delegates can resolve at runtime.
@@ -56,7 +58,7 @@ pub const Options = struct {
 
 /// Inject a `static { System.loadLibrary("<lib>"); }` block into an already-
 /// rendered Java source. Used when the output path isn't known until after
-/// `@run` blocks execute — `collectJniMainEmissions` runs during lowering,
+/// `@run` blocks execute — `collectJniClassEmissions` runs during lowering,
 /// before `opts.outputPath` has been set in `@run`.
 /// Returns a newly-allocated string; caller owns it.
 pub fn injectLoadLibrary(allocator: Allocator, java_source: []const u8, lib_name: []const u8) ![]u8 {
@@ -85,8 +87,6 @@ pub fn emitJavaSource(
     fcd: *const ast.RuntimeClassDecl,
     opts: Options,
 ) EmitError![]u8 {
-    if (!fcd.is_main) return EmitError.NotAJniMainClass;
-
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
 
@@ -97,7 +97,7 @@ pub fn emitJavaSource(
         try buf.appendSlice(allocator, ";\n\n");
     }
 
-    var parent: []const u8 = opts.default_extends;
+    var parent: ?[]const u8 = if (fcd.is_main) opts.main_extends else null;
     var parent_owned = false;
     for (fcd.members) |m| switch (m) {
         .extends => |alias| {
@@ -113,12 +113,14 @@ pub fn emitJavaSource(
         },
         else => {},
     };
-    defer if (parent_owned) allocator.free(parent);
+    defer if (parent_owned) allocator.free(parent.?);
 
     try buf.appendSlice(allocator, "public class ");
     try buf.appendSlice(allocator, parts.cls);
-    try buf.appendSlice(allocator, " extends ");
-    try buf.appendSlice(allocator, parent);
+    if (parent) |p| {
+        try buf.appendSlice(allocator, " extends ");
+        try buf.appendSlice(allocator, p);
+    }
 
     // Named `implements = .[…]` on `@JniClass` becomes Java `implements`
     // clauses on the class header. Aliases resolve through the class registry
@@ -159,6 +161,15 @@ pub fn emitJavaSource(
             try buf.append(allocator, ' ');
             try buf.appendSlice(allocator, fd.name);
             try buf.appendSlice(allocator, ";\n");
+        },
+        else => {},
+    };
+
+    for (fcd.members) |m| switch (m) {
+        .method => |md| {
+            if (md.body != null) continue;
+            if (!md.is_static or !std.mem.eql(u8, md.name, "new")) continue;
+            try emitConstructor(allocator, &buf, parts.cls, md, opts);
         },
         else => {},
     };
@@ -216,6 +227,22 @@ fn runtimePathToJavaName(allocator: Allocator, slash_path: []const u8) EmitError
     var buf: std.ArrayList(u8) = .empty;
     try appendDotted(allocator, &buf, slash_path);
     return buf.toOwnedSlice(allocator);
+}
+
+fn emitConstructor(
+    allocator: Allocator,
+    buf: *std.ArrayList(u8),
+    cls: []const u8,
+    md: ast.RuntimeMethodDecl,
+    opts: Options,
+) EmitError!void {
+    try buf.appendSlice(allocator, "    public ");
+    try buf.appendSlice(allocator, cls);
+    try buf.append(allocator, '(');
+    try emitJavaParamList(allocator, buf, md, opts);
+    try buf.appendSlice(allocator, ") {\n        super(");
+    try emitJavaArgList(allocator, buf, md);
+    try buf.appendSlice(allocator, ");\n    }\n");
 }
 
 fn emitOverride(
