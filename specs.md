@@ -6432,6 +6432,7 @@ modules/std.sx        the prelude — print/format, string ops (concat,
                       module imports
 modules/std/          mem.sx (CAllocator, GPA, Arena, TrackingAllocator),
                       fs.sx, process.sx, socket.sx, json.sx, cli.sx, hash.sx,
+                      password.sx (a second block of the hash scope),
                       random.sx, xml.sx, log.sx, trace.sx, test.sx
 modules/ffi/          objc.sx, objc_block.sx, opengl.sx, quartzcore.sx,
                       raylib.sx, sdl3.sx
