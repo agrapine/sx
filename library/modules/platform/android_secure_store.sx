@@ -1,0 +1,240 @@
+// The Android backend of secureStore: secrets sealed under a key the Android
+// Keystore holds, from API 23.
+//
+// The first put makes the store's key, an AES-256-GCM key in AndroidKeyStore,
+// which never leaves the Keystore. Each secret is sealed under it with its
+// name as associated data, and kept in
+// `noBackupFilesDir/sx-secure-store/<SHA-256 of the name in hex>` as the IV's
+// length in one byte, the IV, then the ciphertext and its tag. A new seal is
+// written beside the file and renamed over it. The directory belongs to the
+// app's own user, and backups and device transfers leave it out, so a sealed
+// secret never reaches a device without its key. A file the key does not open
+// reads as absent.
+//
+// The Activity's onCreate calls `sxAndroidAttachSecureStore` before the store
+// is first used. Any thread may then call it: a thread without a JNIEnv is
+// attached to the JVM for the call. Calls run one at a time, so the first put
+// makes the key once.
+
+@import "modules/std.sx";
+@import "modules/platform/android.sx";
+@import "modules/platform/jni_env.sx";
+@import "modules/platform/secure_store.sx";
+
+private KeyStore :: @JniClass("java/security/KeyStore") extern {
+    load        :: (self: *Self, param: *KeyStoreLoadParameter);
+    getKey      :: (self: *Self, alias: *JString, password: *JObject) -> *JKey @JniMethod(descriptor = "(Ljava/lang/String;[C)Ljava/security/Key;");
+}
+private KeyStoreLoadParameter :: @JniClass("java/security/KeyStore$LoadStoreParameter") extern { }
+private JKey :: @JniClass("java/security/Key") extern { }
+private KeyGenParameterSpec :: @JniClass("android/security/keystore/KeyGenParameterSpec") extern { }
+private KeyGenParameterSpecBuilder :: @JniClass("android/security/keystore/KeyGenParameterSpec$Builder") extern {
+    new                   :: (alias: *JString, purposes: i32) -> *Self;
+    setBlockModes         :: (self: *Self, modes: *JObject) -> *KeyGenParameterSpecBuilder @JniMethod(descriptor = "([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;");
+    setEncryptionPaddings :: (self: *Self, paddings: *JObject) -> *KeyGenParameterSpecBuilder @JniMethod(descriptor = "([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;");
+    setKeySize            :: (self: *Self, bits: i32) -> *KeyGenParameterSpecBuilder;
+    build                 :: (self: *Self) -> *KeyGenParameterSpec;
+}
+private KeyGenerator :: @JniClass("javax/crypto/KeyGenerator") extern {
+    init        :: (self: *Self, spec: *KeyGenParameterSpec) @JniMethod(descriptor = "(Ljava/security/spec/AlgorithmParameterSpec;)V");
+    generateKey :: (self: *Self) -> *JKey @JniMethod(descriptor = "()Ljavax/crypto/SecretKey;");
+}
+private Cipher :: @JniClass("javax/crypto/Cipher") extern {
+    // A null spec encrypts under an IV the Keystore draws.
+    init        :: (self: *Self, mode: i32, key: *JKey, spec: *GCMParameterSpec) @JniMethod(descriptor = "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V");
+    updateAAD   :: (self: *Self, aad: *JObject) @JniMethod(descriptor = "([B)V");
+    doFinal     :: (self: *Self, input: *JObject) -> *JObject @JniMethod(descriptor = "([B)[B");
+    getIV       :: (self: *Self) -> *JObject @JniMethod(descriptor = "()[B");
+}
+private GCMParameterSpec :: @JniClass("javax/crypto/spec/GCMParameterSpec") extern {
+    new :: (tagBits: i32, iv: *JObject) -> *Self @JniMethod(descriptor = "(I[B)V");
+}
+
+// The store's key in AndroidKeyStore, whose aliases are the app's own.
+private KEY_ALIAS :: "sx.secureStore";
+private TRANSFORMATION :: "AES/GCM/NoPadding";
+// android.security.keystore.KeyProperties, javax.crypto.Cipher.
+private PURPOSE_ENCRYPT :i32: 1;
+private PURPOSE_DECRYPT :i32: 2;
+private ENCRYPT_MODE :i32: 1;
+private DECRYPT_MODE :i32: 2;
+private KEY_BITS :i32: 256;
+private TAG_BITS :i32: 128;
+// The local references one call makes stay well under this.
+private FRAME_CAPACITY :i32: 32;
+
+private AndroidSecureStore :: struct {
+    vm: *void;
+    // noBackupFilesDir/sx-secure-store.
+    dir: string;
+    lock: c.MutexBuf = .{};
+}
+
+private androidSecureStore : ?*AndroidSecureStore = null;
+
+// Call from the Activity's onCreate. An Activity made again in the same
+// process finds the store attached.
+sxAndroidAttachSecureStore :: (env: *void, activity: *JContext) {
+    if androidSecureStore != null { return; }
+    dir : string = "";
+    push .{ jni = env } {
+        root := jniStringUtf8(env, activity.getNoBackupFilesDir().getAbsolutePath());
+        dir = format("{}/sx-secure-store", root);
+        context.allocator.free(root);
+    }
+    store := mem.make(context.allocator, AndroidSecureStore{ vm = jniJavaVm(env), dir = dir });
+    c.pthread_mutex_init(*store.lock, null);
+    androidSecureStore = store;
+}
+
+sxAndroidSecretPut :: (name: string, value: string) -> !secureStore.Error {
+    store := attachedStore();
+    c.pthread_mutex_lock(*store.lock);
+    defer c.pthread_mutex_unlock(*store.lock);
+    env, attached := threadEnv(store.vm);
+    defer { if attached { jniDetachThread(store.vm); } }
+    jniPushLocalFrame(env, FRAME_CAPACITY);
+    defer jniPopLocalFrame(env);
+
+    sealed := try sealSecret(env, name, value);
+    defer context.allocator.free(sealed);
+    path := secretPath(store, name);
+    defer context.allocator.free(path);
+    staged := format("{}.new", path);
+    defer context.allocator.free(staged);
+    if !fs.createDirAll(store.dir) or !fs.writeFile(staged, sealed) or !fs.move(staged, path) {
+        fs.deleteFile(staged);
+        raise .Io;
+    }
+}
+
+sxAndroidSecretGet :: (name: string) -> (?string, !secureStore.Error) {
+    store := attachedStore();
+    c.pthread_mutex_lock(*store.lock);
+    defer c.pthread_mutex_unlock(*store.lock);
+    path := secretPath(store, name);
+    defer context.allocator.free(path);
+    blob := fs.readFile(path) ?? { return null; };
+    defer context.allocator.free(blob);
+
+    env, attached := threadEnv(store.vm);
+    defer { if attached { jniDetachThread(store.vm); } }
+    jniPushLocalFrame(env, FRAME_CAPACITY);
+    defer jniPopLocalFrame(env);
+    key := (try storeKey(env)) ?? { return null; };
+    return try openSecret(env, key, name, blob);
+}
+
+sxAndroidSecretDelete :: (name: string) -> !secureStore.Error {
+    store := attachedStore();
+    c.pthread_mutex_lock(*store.lock);
+    defer c.pthread_mutex_unlock(*store.lock);
+    path := secretPath(store, name);
+    defer context.allocator.free(path);
+    if !fs.deleteFile(path) and fs.exists(path) { raise .Io; }
+}
+
+private attachedStore :: () -> *AndroidSecureStore {
+    androidSecureStore ?? { @panic("secureStore: the Activity's onCreate calls sxAndroidAttachSecureStore before the store is used"); }
+}
+
+// The calling thread's JNIEnv, and whether the call attached the thread.
+private threadEnv :: (vm: *void) -> (*void, bool) {
+    if env := jniThreadEnv(vm) { return env, false; }
+    return jniAttachThread(vm), true;
+}
+
+private secretPath :: (store: *AndroidSecureStore, name: string) -> string {
+    digest := hash.sha256Hex(name);
+    format("{}/{}", store.dir, digest[..])
+}
+
+// The store's key; null until the first put makes it.
+private storeKey :: (env: *void) -> (?*JKey, !secureStore.Error) {
+    keyStores := jniFindClass(env, "java/security/KeyStore");
+    provider := jniString(env, "AndroidKeyStore");
+    alias := jniString(env, KEY_ALIAS);
+    key : *JKey = null;
+    push .{ jni = env } {
+        keys := @JniStaticCall(*KeyStore, env, keyStores, "getInstance", "(Ljava/lang/String;)Ljava/security/KeyStore;", provider);
+        keys.load(null);
+        key = keys.getKey(alias.(*JString), null);
+    }
+    if jniTakeException(env) != null { raise .Keystore; }
+    if key == null { return null; }
+    key
+}
+
+private makeKey :: (env: *void) -> (*JKey, !secureStore.Error) {
+    generators := jniFindClass(env, "javax/crypto/KeyGenerator");
+    algorithm := jniString(env, "AES");
+    provider := jniString(env, "AndroidKeyStore");
+    alias := jniString(env, KEY_ALIAS);
+    modes := jniStringArray(env, .["GCM"]);
+    paddings := jniStringArray(env, .["NoPadding"]);
+    key : *JKey = null;
+    push .{ jni = env } {
+        spec := KeyGenParameterSpecBuilder.new(alias.(*JString), PURPOSE_ENCRYPT | PURPOSE_DECRYPT)
+            .setBlockModes(modes.(*JObject))
+            .setEncryptionPaddings(paddings.(*JObject))
+            .setKeySize(KEY_BITS)
+            .build();
+        generator := @JniStaticCall(*KeyGenerator, env, generators, "getInstance", "(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;", algorithm, provider);
+        generator.init(spec);
+        key = generator.generateKey();
+    }
+    if jniTakeException(env) != null { raise .Keystore; }
+    key
+}
+
+// `value` sealed under the store's key, which the first seal makes.
+private sealSecret :: (env: *void, name: string, value: string) -> (string, !secureStore.Error) {
+    key : *JKey = null;
+    if k := try storeKey(env) { key = k; } else { key = try makeKey(env); }
+    ciphers := jniFindClass(env, "javax/crypto/Cipher");
+    transformation := jniString(env, TRANSFORMATION);
+    aad := jniByteArray(env, name);
+    plain := jniByteArray(env, value);
+    iv : *JObject = null;
+    sealed : *JObject = null;
+    push .{ jni = env } {
+        cipher := @JniStaticCall(*Cipher, env, ciphers, "getInstance", "(Ljava/lang/String;)Ljavax/crypto/Cipher;", transformation);
+        cipher.init(ENCRYPT_MODE, key, null);
+        cipher.updateAAD(aad.(*JObject));
+        sealed = cipher.doFinal(plain.(*JObject));
+        iv = cipher.getIV();
+    }
+    if jniTakeException(env) != null { raise .Keystore; }
+    ivBytes := jniByteArrayBytes(env, iv);
+    defer context.allocator.free(ivBytes);
+    body := jniByteArrayBytes(env, sealed);
+    defer context.allocator.free(body);
+    out := context.allocator.alloc(u8, 1 + ivBytes.len + body.len);
+    out[0] = ivBytes.len.(u8);
+    c.memcpy(out[1 ..].ptr, ivBytes.ptr, ivBytes.len);
+    c.memcpy(out[1 + ivBytes.len ..].ptr, body.ptr, body.len);
+    out
+}
+
+// The secret `blob` seals under `name`; null when the key does not open it.
+private openSecret :: (env: *void, key: *JKey, name: string, blob: string) -> (?string, !secureStore.Error) {
+    if blob.len == 0 or blob.len < 1 + blob[0].(i64) { return null; }
+    ivEnd := 1 + blob[0].(i64);
+    ciphers := jniFindClass(env, "javax/crypto/Cipher");
+    transformation := jniString(env, TRANSFORMATION);
+    iv := jniByteArray(env, blob[1 .. ivEnd]);
+    aad := jniByteArray(env, name);
+    sealed := jniByteArray(env, blob[ivEnd ..]);
+    plain : *JObject = null;
+    push .{ jni = env } {
+        cipher := @JniStaticCall(*Cipher, env, ciphers, "getInstance", "(Ljava/lang/String;)Ljavax/crypto/Cipher;", transformation);
+        cipher.init(DECRYPT_MODE, key, GCMParameterSpec.new(TAG_BITS, iv.(*JObject)));
+        cipher.updateAAD(aad.(*JObject));
+        plain = cipher.doFinal(sealed.(*JObject));
+    }
+    if thrown := jniTakeException(env) {
+        if jniIsInstanceOf(env, thrown, "javax/crypto/AEADBadTagException") { return null; }
+        raise .Keystore;
+    }
+    jniByteArrayBytes(env, plain)
+}

@@ -366,6 +366,8 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Audio** — `@import "modules/std/audio.sx"`. `audio.openOutput(rate, channels, fill)` opens the default output (CoreAudio on macOS) and calls `fill` for interleaved `f32` frames on the device's thread; `audio.opus.decode(bytes)` reads Ogg Opus into an `audio.Clip`.
 
+**Secure store** — `@import "modules/platform/secure_store.sx"`. `secureStore.put(name, value)`, `secureStore.get(name)` (`?string`, null when absent) and `secureStore.delete(name)` keep named secrets in the Keychain on iOS and macOS and under an Android Keystore key on Android, whose Activity calls `sxAndroidAttachSecureStore(context.jni, activity)` in `onCreate`.
+
 **Volatile** — `@volatileLoad(T, addr)` / `@volatileStore(T, addr, v)` from `core.sx`. Not atomic.
 
 **C-variadic** — a trailing `..` on an `abi(.c)` / `extern` / `export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.
