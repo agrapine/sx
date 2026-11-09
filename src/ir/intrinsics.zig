@@ -101,6 +101,7 @@ pub const Id = enum(u16) {
     @"@sin",
     @"@cos",
     @"@floor",
+    @"@exp",
     // ── std/atomic.sx ───────────────────────────────────────────────────────
     @"@atomicLoad",
     @"@atomicStore",
@@ -223,11 +224,12 @@ pub const entries = [_]Entry{
 
     // ── math: lowered to a `call_builtin` the LLVM backend maps to an
     // intrinsic / libm call. The VM evaluates the same ops (`@sqrt` / `@sin` /
-    // `@cos` / `@floor`), so `@run @sqrt(x)` is a compile-time constant.
+    // `@cos` / `@floor` / `@exp`), so `@run @sqrt(x)` is a compile-time constant.
     .{ .id = .@"@sqrt", .module = scalar, .name = "@sqrt", .mode = .lower, .arity = 1 },
     .{ .id = .@"@sin", .module = scalar, .name = "@sin", .mode = .lower, .arity = 1 },
     .{ .id = .@"@cos", .module = scalar, .name = "@cos", .mode = .lower, .arity = 1 },
     .{ .id = .@"@floor", .module = scalar, .name = "@floor", .mode = .lower, .arity = 1 },
+    .{ .id = .@"@exp", .module = scalar, .name = "@exp", .mode = .lower, .arity = 1 },
 
     // ── atomics: lowered to dedicated atomic IR ops. `.lower`, yet they DO
     // evaluate at comptime — the VM interprets the ops they lower to.

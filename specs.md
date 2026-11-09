@@ -102,7 +102,7 @@ the import can stand in for the canonical declaration:
 A contract need not be a type: an `@` name also declares a function, under the
 same (module, name) identity rule. Most are a signature with no body, which the
 compiler implements — `@volatileLoad` and `@volatileStore` (§Intrinsics,
-Memory), `@sqrt` / `@sin` / `@cos` / `@floor`, `@isComptime`
+Memory), `@sqrt` / `@sin` / `@cos` / `@floor` / `@exp`, `@isComptime`
 (§Compile-time Evaluation, `@isComptime()`).
 `@panic` is ordinary sx: a body written in the owning module, over the stderr
 writer and `@isComptime`. So is the postfix assertion's spelled form, `@cast`
@@ -5891,6 +5891,7 @@ error: 'intern' runs only at compile time — it cannot be called from the
 - `@sin(x: $T) -> T` — sine (maps to LLVM intrinsic)
 - `@cos(x: $T) -> T` — cosine (maps to LLVM intrinsic)
 - `@floor(x: $T) -> T` — floor (maps to LLVM intrinsic)
+- `@exp(x: $T) -> T` — e raised to `x` (maps to libm `exp` / `expf`)
 
 ### Memory
 - `malloc(size: i64) -> *void` — allocate `size` bytes of heap memory

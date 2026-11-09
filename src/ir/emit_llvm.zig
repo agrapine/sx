@@ -3040,6 +3040,7 @@ pub const LLVMEmitter = struct {
             .sin => "sin",
             .cos => "cos",
             .floor => "floor",
+            .exp => "exp",
             else => unreachable,
         };
         return self.cFunction(name, self.getMathF64Type());
@@ -3056,6 +3057,7 @@ pub const LLVMEmitter = struct {
             .sin => "sinf",
             .cos => "cosf",
             .floor => "floorf",
+            .exp => "expf",
             else => unreachable,
         };
         return self.cFunction(name, self.getMathF32Type());

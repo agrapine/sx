@@ -1532,7 +1532,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             if (resolveBuiltin(id.name)) |bid| {
                 const ret_ty: TypeId = switch (bid) {
                     .@"@sizeOf", .@"@alignOf" => .i64,
-                    .sqrt, .sin, .cos, .floor => blk: {
+                    .sqrt, .sin, .cos, .floor, .exp => blk: {
                         // Math builtins: return type matches argument type ($T -> T)
                         if (c.args.len > 0) {
                             const arg_ty = self.inferExprType(c.args[0]);
@@ -2886,6 +2886,7 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
         .@"@sin" => .sin,
         .@"@cos" => .cos,
         .@"@floor" => .floor,
+        .@"@exp" => .exp,
         .@"@sizeOf" => .@"@sizeOf",
         .@"@alignOf" => .@"@alignOf",
 
@@ -3179,6 +3180,7 @@ fn isAtomicIntrinsic(name: []const u8) bool {
         .@"@sin",
         .@"@cos",
         .@"@floor",
+        .@"@exp",
         .@"@volatileLoad",
         .@"@volatileStore",
         .@"@isComptime",
@@ -3432,6 +3434,7 @@ fn isVolatileIntrinsic(name: []const u8) bool {
         .@"@sin",
         .@"@cos",
         .@"@floor",
+        .@"@exp",
         .@"@atomicLoad",
         .@"@atomicStore",
         .@"@atomicFetchAdd",
@@ -3592,6 +3595,7 @@ fn isReflectionCall(name: []const u8) bool {
         .@"@sin",
         .@"@cos",
         .@"@floor",
+        .@"@exp",
         .@"@atomicLoad",
         .@"@atomicStore",
         .@"@atomicFetchAdd",

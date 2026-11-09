@@ -1903,7 +1903,7 @@ pub const Ops = struct {
     pub fn emitCallBuiltin(self: Ops, instruction: *const Inst, bi: BuiltinCall) void {
         // Builtins that map to libc functions or LLVM intrinsics
         switch (bi.builtin) {
-            .sqrt, .sin, .cos, .floor => {
+            .sqrt, .sin, .cos, .floor, .exp => {
                 const val = self.e.resolveRef(bi.args[0]);
                 const val_ty = c.LLVMTypeOf(val);
                 const val_kind = c.LLVMGetTypeKind(val_ty);

@@ -732,6 +732,7 @@ pub const Server = struct {
             .{ .label = "@sin", .detail = "(x: $T) -> T" },
             .{ .label = "@cos", .detail = "(x: $T) -> T" },
             .{ .label = "@floor", .detail = "(x: $T) -> T" },
+            .{ .label = "@exp", .detail = "(x: $T) -> T" },
         };
         for (&keywords) |kw| {
             try items.append(self.allocator, .{
@@ -1254,6 +1255,7 @@ pub const Server = struct {
             .{ .name = "@sin", .label = "@sin(x: $T) -> T", .params = &.{"x: $T"} },
             .{ .name = "@cos", .label = "@cos(x: $T) -> T", .params = &.{"x: $T"} },
             .{ .name = "@floor", .label = "@floor(x: $T) -> T", .params = &.{"x: $T"} },
+            .{ .name = "@exp", .label = "@exp(x: $T) -> T", .params = &.{"x: $T"} },
             .{ .name = "print", .label = "print(fmt: string, args: ..any)", .params = &.{ "fmt: string", "args: ..any" } },
         };
         for (&builtin_sigs) |b| {
