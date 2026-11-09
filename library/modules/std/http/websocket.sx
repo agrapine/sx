@@ -54,7 +54,8 @@ websocket :: scope {
         onText: (c: *Conn, msg: string, ctx: *void) -> void = null;
         // `code` is the peer's close code (1005 when its close frame carried
         // none), the code this side failed the connection with, or 1006 when
-        // the connection ended without a close frame.
+        // the connection ended without a close frame. Every accept that
+        // answers 101 ends in exactly one onClose.
         onClose: (c: *Conn, code: i64, ctx: *void) -> void = null;
         ctx: *void = null;
         // A longer inbound message fails the connection with 1009.
@@ -70,11 +71,17 @@ websocket :: scope {
     // One upgraded connection, valid from onOpen until onClose returns.
     // sendText and close may be called from any thread in that span; a caller
     // that shares a Conn across threads drops it in onClose under the lock its
-    // callers hold, so no call outlasts onClose.
+    // callers hold, so no call outlasts onClose. A connection that never
+    // opened (the server dropped its 101 before the switch, or its thread
+    // could not start) reaches onClose alone, with 1006, on the thread that
+    // gave it up; its Conn's sendText and close raise Closed.
     Conn :: struct {
         private t: Transport;
         private a: Allocator;
         private opts: Opts;
+        // False for a connection that never opened: its transport, locks
+        // and wait loop never stood.
+        private opened: bool = false;
         private r: Reader = .{};
         // One transport call at a time: a TLS session is single-threaded.
         private io: thread.Mutex = .{};
@@ -90,6 +97,7 @@ websocket :: scope {
         // Send one text message.
         sendText :: (self: *Conn, text: string) -> !Error {
             if !utf8Valid(text) { raise .Utf8; }
+            if !self.opened { raise .Closed; }
             self.wmu.lock();
             defer self.wmu.unlock();
             if self.ended or self.closeAt != null { raise .Closed; }
@@ -104,6 +112,7 @@ websocket :: scope {
         // Start the closing handshake with `code`. The peer's answer, or the
         // connection ending without one, reaches onClose.
         close :: (self: *Conn, code: i64) -> !Error {
+            if !self.opened { raise .Closed; }
             self.wmu.lock();
             defer self.wmu.unlock();
             if self.ended or self.closeAt != null { raise .Closed; }
@@ -146,7 +155,7 @@ websocket :: scope {
         resp.addHeader("Sec-WebSocket-Accept", string{ ptr = *answer[0], len = 28 });
         state := mem.create(context.allocator, Opts);
         state.* = opts;
-        resp.upgrade = .{ take = takeLink, state = state };
+        resp.upgrade = .{ take = takeLink, drop = dropLink, state = state };
     }
 
     MessageKind :: enum {
@@ -649,12 +658,26 @@ websocket :: scope {
         opts : *Opts = state;
         a := context.allocator;
         c := mem.create(a, Conn);
-        c.* = Conn{ t = .{ fd = link.fd, tls = link.tls }, a = a, opts = opts.* };
+        c.* = Conn{ t = .{ fd = link.fd, tls = link.tls }, a = a, opts = opts.*, opened = true };
         c.r.in.append(a, link.pending);
         if !startConn(c) {
             c.t.close();
             c.r.free(a);
             mem.free(a, c);
+            dropLink(state);
+        }
+    }
+
+    // Upgrade.drop, and a taken connection whose thread could not start:
+    // onClose with 1006 on a Conn that never opened.
+    private dropLink :: (state: *void) {
+        opts : *Opts = state;
+        closed := opts.onClose;
+        if closed == null { return; }
+        c := Conn{ t = ---, a = ---, opts = opts.* };
+        gpa := mem.GPA.init();
+        push .{ allocator = gpa } {
+            closed(*c, CLOSE_ABNORMAL, opts.ctx);
         }
     }
 

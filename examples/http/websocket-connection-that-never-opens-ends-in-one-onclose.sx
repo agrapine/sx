@@ -1,0 +1,139 @@
+// A WebSocket accept that answers 101 ends in exactly one onClose even when
+// the connection never opens: a client that resets while its handler runs
+// makes the server drop the 101 before Upgrade.take, and a taken connection
+// whose wait loop finds no free descriptor cannot start its thread. Each ends
+// in onClose with 1006 and no onOpen, on a Conn whose sendText raises Closed.
+// Built AOT: the descriptor limit is the process's own.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/http/websocket.sx";
+@import "modules/std/atomic.sx";
+
+libc :: @library "c";
+Rlimit :: struct { cur: u64; max: u64; }
+getrlimit :: (resource: i32, r: *Rlimit) -> i32 extern libc;
+setrlimit :: (resource: i32, r: *Rlimit) -> i32 extern libc;
+dup :: (fd: i32) -> i32 extern libc;
+
+FILLERS :: 64;
+
+Seen :: struct {
+    inHandler: i64 = 0;
+    go: i64 = 0;
+    opened: i64 = 0;
+    closed: i64 = 0;
+    code: i64 = 0;
+    sendClosed: i64 = 0;
+}
+
+seen : Seen = .{};
+
+onOpen :: (c: *websocket.Conn, ctx: *void) { @atomicFetchAdd(i64, *seen.opened, 1, .acqRel); }
+
+onClose :: (c: *websocket.Conn, code: i64, ctx: *void) {
+    c.sendText("late") catch |e| { if e == .Closed { @atomicStore(i64, *seen.sendClosed, 1, .release); } };
+    @atomicStore(i64, *seen.code, code, .release);
+    @atomicFetchAdd(i64, *seen.closed, 1, .acqRel);
+}
+
+hWs :: (rc: *http.RouteCtx) {
+    @atomicStore(i64, *seen.inHandler, 1, .release);
+    while @atomicLoad(i64, *seen.go, .acquire) == 0 { c.usleep(1000); }
+    websocket.accept(rc, .{ onOpen = onOpen, onClose = onClose });
+}
+
+srvEntry :: (arg: *void) -> *void abi(.c) {
+    srv : *http.Server = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } { srv.run(); }
+    return null;
+}
+
+awaitCount :: (p: *i64, want: i64) {
+    waited := 0;
+    while @atomicLoad(i64, p, .acquire) < want and waited < 300 { c.usleep(10000); waited += 1; }
+}
+
+// Send an upgrade request and wait until its handler holds it.
+dialUpgrade :: (port: i64) -> i32 {
+    fd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    addr := socket.sockaddrIn(port, 0x0100007F);
+    if socket.connect(fd, *addr, 16) != 0 { print("connect failed\n"); }
+    req := "GET /ws HTTP/1.1\r\nHost: t\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    if c.write(fd, req.ptr, req.len) != req.len { print("request write failed\n"); }
+    awaitCount(*seen.inHandler, 1);
+    fd
+}
+
+// SO_LINGER on with a zero timeout: the close sends a reset.
+resetClose :: (fd: i32) {
+    lg : [2]i32 = .[1, 0];
+    inline if @host.os == .linux {
+        socket.setsockopt(fd, socket.SOL_SOCKET, 13, *lg[0], 8);
+    } else {
+        socket.setsockopt(fd, socket.SOL_SOCKET, 0x80, *lg[0], 8);
+    }
+    c.close(fd);
+}
+
+rlimitNofile :: () -> i32 {
+    inline if @host.os == .linux { return 7; }
+    return 8;
+}
+
+// Upgrade through a fresh pooled server; `cut` acts on the client's socket
+// while the handler holds the request, and `heal` once onClose has run.
+runCase :: (label: string, cut: (fd: i32) -> void, heal: (fd: i32) -> void) {
+    seen = .{};
+    router := http.Router.init(0);
+    router.get("/ws", hWs);
+    srv, se := http.Server.init(.{ port = 0, threadPoolCount = 2 }, http.dispatch, @reinterpret(usize, *router));
+    if se { print("init failed\n"); return; }
+    t, te := thread.Thread.spawn(srvEntry, *srv);
+    if te { print("spawn failed\n"); return; }
+    fd := dialUpgrade(srv.cfg.port);
+    cut(fd);
+    @atomicStore(i64, *seen.go, 1, .release);
+    awaitCount(*seen.closed, 1);
+    heal(fd);
+    srv.stop();
+    t.join();
+    srv.close();
+    router.deinit();
+    print("{}: onOpen {}, onClose {} as {}, sendText Closed {}\n", label,
+        @atomicLoad(i64, *seen.opened, .acquire), @atomicLoad(i64, *seen.closed, .acquire),
+        @atomicLoad(i64, *seen.code, .acquire), @atomicLoad(i64, *seen.sendClosed, .acquire) == 1);
+}
+
+healNone :: (fd: i32) {}
+
+saved : Rlimit = .{ cur = 0, max = 0 };
+held : [FILLERS]i32 = ---;
+
+// Lower the descriptor limit and take every descriptor under it.
+cutDescriptors :: (fd: i32) {
+    getrlimit(rlimitNofile(), *saved);
+    low : Rlimit = .{ cur = FILLERS, max = saved.max };
+    setrlimit(rlimitNofile(), *low);
+    i := 0;
+    while i < FILLERS {
+        held[i] = dup(0);
+        i += 1;
+    }
+}
+
+healDescriptors :: (fd: i32) {
+    i := 0;
+    while i < FILLERS {
+        if held[i] >= 0 { c.close(held[i]); }
+        i += 1;
+    }
+    setrlimit(rlimitNofile(), *saved);
+    c.close(fd);
+}
+
+main :: () -> i32 {
+    runCase("reset before the switch", resetClose, healNone);
+    runCase("no descriptor for its thread", cutDescriptors, healDescriptors);
+    0
+}

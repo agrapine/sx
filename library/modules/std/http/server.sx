@@ -584,16 +584,21 @@ private Conn :: struct {
 }
 
 // A handler's protocol switch on its way to Upgrade.take: the handler's
-// request scope outlives the handler until take returns, so `upgrade.state`
-// stays valid while the 101 head drains.
+// request scope outlives the handler until take or drop returns, so
+// `upgrade.state` stays valid while the 101 head drains.
 private Switch :: struct {
     upgrade: Upgrade;
     arena: mem.Arena;
 }
 
+// Let go of a switch before take: Upgrade.drop, then the request scope ends.
 private dropSwitch :: (sw: ?Switch) {
     if s := sw {
         arena := s.arena;
+        drop := s.upgrade.drop;
+        push .{ allocator = arena.parent } {
+            drop(s.upgrade.state);
+        }
         arena.deinit();
     }
 }
@@ -1023,6 +1028,7 @@ private runHandlerJob :: (arg: usize) {
     // the reader never drained cannot keep the connection (the wire still
     // carries request bytes), so the serialized header must say close.
     keep := job.keep;
+    refused : ?Upgrade = null;
     push .{ allocator = arena } {
         h := job.handler;
         // wire the streaming reader into the request the handler sees.
@@ -1040,7 +1046,10 @@ private runHandlerJob :: (arg: usize) {
         if job.chan != null and !job.chan.wasDrained() {
             keep = false;
             // Unread body bytes would reach the switched protocol.
-            if resp.upgrade != null { resp = Response{ status = 500, body = reasonFor(500), allowCompression = false }; }
+            if resp.upgrade != null {
+                refused = resp.upgrade;
+                resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
+            }
         }
         encoding := Encoding.identity;
         if resp.upgrade == null {
@@ -1149,6 +1158,7 @@ private runHandlerJob :: (arg: usize) {
     }
     switched : ?Switch = null;
     if up := resp.upgrade { switched = Switch{ upgrade = up, arena = arena }; }
+    else if up := refused { dropSwitch(Switch{ upgrade = up, arena = arena }); }
     else { arena.deinit(); }
     // the handler is done reading — drop the job's channel reference
     // (the conn side still holds one until completion/close).
@@ -1175,6 +1185,7 @@ private runFiberJob :: (arg: usize) {
     arena := mem.Arena.init(job.alloc, 65536);
     keep := job.keep;
     attached := false;
+    refused : ?Upgrade = null;
     push .{ allocator = arena } {
         h := job.handler;
         if job.chan != null {
@@ -1185,7 +1196,10 @@ private runFiberJob :: (arg: usize) {
         h(*job.req, *resp, job.appCtx);
         if job.chan != null and !job.chan.wasDrained() {
             keep = false;
-            if resp.upgrade != null { resp = Response{ status = 500, body = reasonFor(500), allowCompression = false }; }
+            if resp.upgrade != null {
+                refused = resp.upgrade;
+                resp = Response{ status = 500, body = reasonFor(500), allowCompression = false };
+            }
         }
         encoding := Encoding.identity;
         if resp.upgrade == null {
@@ -1230,9 +1244,15 @@ private runFiberJob :: (arg: usize) {
             attached = true;
         }
     }
-    up := resp.upgrade;
-    if attached and up != null { srv.conns[job.slot].switched = Switch{ upgrade = up, arena = arena }; }
-    else { arena.deinit(); }
+    if up := resp.upgrade {
+        sw := Switch{ upgrade = up, arena = arena };
+        if attached { srv.conns[job.slot].switched = sw; }
+        else { dropSwitch(sw); }
+    } else if up := refused {
+        dropSwitch(Switch{ upgrade = up, arena = arena });
+    } else {
+        arena.deinit();
+    }
     if job.chan != null { job.chan.release(); }   // the job's ref; the conn's is released at finalize/close
     a := job.alloc;
     a.deallocBytes(job);
@@ -4052,7 +4072,8 @@ Server :: struct {
     // freed with the request scope once take returns.
     handOver :: (self: *Server, slot: i64) {
         c: *Conn = *self.conns[slot];
-        up := c.switched?!.upgrade;
+        sw := c.switched?!;
+        c.switched = null;
         self.tlsWantDrop(slot);
         self.loop.delRead(c.fd);
         link : Link = .{ fd = c.fd, tls = c.tls, pending = string{ ptr = c.readBuf, len = c.readLen } };
@@ -4060,11 +4081,13 @@ Server :: struct {
         c.tls = null;
         self.stClosed += 1;
         self.emit(EventKind.UPGRADE, slot, 0);
-        take := up.take;
+        take := sw.upgrade.take;
         push .{ allocator = self.ownAlloc } {
-            take(up.state, link);
+            take(sw.upgrade.state, link);
         }
         self.connClose(slot);
+        arena := sw.arena;
+        arena.deinit();
     }
 
     // ── lingering close ─────────────────────────────────────────

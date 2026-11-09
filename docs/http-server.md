@@ -253,12 +253,18 @@ hWs :: (rc: *http.RouteCtx) {
   the acceptor outlives every upgraded connection until its `onClose`
   returns. The mechanism is `Response.upgrade`, open to any protocol switch:
   the server calls `Upgrade.take` with the socket, its TLS session and the
-  bytes read past the request.
+  bytes read past the request, or `Upgrade.drop` for a switch it lets go of
+  before then — exactly one of the two.
 - The callbacks run on that thread, one at a time, each receiving `ctx` as
   `*void`. `onText` gets whole messages — fragments reassembled, a message
   past `maxMessage` failing the connection with 1009. `onClose` gets the
   peer's close code, the code a protocol fault failed the connection with,
   or 1006 when it ended without a close frame.
+- Every `accept` that answers 101 ends in exactly one `onClose`. A
+  connection that never opens — the client left before the 101 drained, or
+  its thread could not start — gets `onClose` with 1006 and no `onOpen`, on
+  the server's thread that gave it up; that Conn's `sendText` and `close`
+  return `Closed`.
 - A `*websocket.Conn` is valid from `onOpen` until `onClose` returns.
   `sendText` and `close` are safe from any thread in that span and return
   `Closed` once the peer is gone — never SIGPIPE. Share a Conn across
