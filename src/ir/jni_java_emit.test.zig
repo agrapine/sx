@@ -37,16 +37,110 @@ fn makeBodyMarker(allocator: std.mem.Allocator) !*Node {
     return node;
 }
 
-test "rejects non-main decl" {
+test "a View subclass declares its constructor and its overrides" {
     const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const self_ty = try makePointer(aa, try makeTypeExpr(aa, "Self"));
+    const ctx_ty = try makePointer(aa, try makeTypeExpr(aa, "Context"));
+    const info_ty = try makePointer(aa, try makeTypeExpr(aa, "EditorInfo"));
+    const conn_ty = try makePointer(aa, try makeTypeExpr(aa, "InputConnection"));
+    const bool_ty = try makeTypeExpr(aa, "bool");
+    const body = try makeBodyMarker(aa);
+
+    var registry = std.StringHashMap([]const u8).init(a);
+    defer registry.deinit();
+    try registry.put("SurfaceView", "android/view/SurfaceView");
+    try registry.put("Context", "android/content/Context");
+    try registry.put("EditorInfo", "android/view/inputmethod/EditorInfo");
+    try registry.put("InputConnection", "android/view/inputmethod/InputConnection");
+
     const fcd: ast.RuntimeClassDecl = .{
-        .name = "Foo",
-        .runtime_path = "co/example/Foo",
+        .name = "SxTextView",
+        .runtime_path = "co/example/sxtext/SxTextView",
         .runtime = .jni_class,
-        .is_main = false, // ← not main
+        .members = &.{
+            .{ .extends = "SurfaceView" },
+            .{ .method = .{
+                .name = "new",
+                .params = &.{ctx_ty},
+                .param_names = &.{"ctx"},
+                .return_type = self_ty,
+                .is_static = true,
+            } },
+            .{ .method = .{
+                .name = "onCheckIsTextEditor",
+                .params = &.{self_ty},
+                .param_names = &.{"self"},
+                .return_type = bool_ty,
+                .body = body,
+            } },
+            .{ .method = .{
+                .name = "onCreateInputConnection",
+                .params = &.{ self_ty, info_ty },
+                .param_names = &.{ "self", "info" },
+                .return_type = conn_ty,
+                .body = body,
+            } },
+        },
     };
-    const result = emit.emitJavaSource(a, &fcd, .{});
-    try std.testing.expectError(emit.EmitError.NotAJniMainClass, result);
+
+    const out = try emit.emitJavaSource(a, &fcd, .{ .classes = &registry });
+    defer a.free(out);
+
+    const expected =
+        \\package co.example.sxtext;
+        \\
+        \\public class SxTextView extends android.view.SurfaceView {
+        \\    public SxTextView(android.content.Context ctx) {
+        \\        super(ctx);
+        \\    }
+        \\    @Override
+        \\    public boolean onCheckIsTextEditor() {
+        \\        return sx_onCheckIsTextEditor();
+        \\    }
+        \\    @Override
+        \\    public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo info) {
+        \\        return sx_onCreateInputConnection(info);
+        \\    }
+        \\    private native boolean sx_onCheckIsTextEditor();
+        \\    private native android.view.inputmethod.InputConnection sx_onCreateInputConnection(android.view.inputmethod.EditorInfo info);
+        \\}
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+}
+
+test "a class neither main nor extending anything extends Object" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const self_ty = try makePointer(aa, try makeTypeExpr(aa, "Self"));
+    const body = try makeBodyMarker(aa);
+
+    const fcd: ast.RuntimeClassDecl = .{
+        .name = "SxTask",
+        .runtime_path = "co/example/SxTask",
+        .runtime = .jni_class,
+        .members = &.{
+            .{ .implements = "java.lang.Runnable" },
+            .{ .method = .{
+                .name = "run",
+                .params = &.{self_ty},
+                .param_names = &.{"self"},
+                .return_type = null,
+                .body = body,
+            } },
+        },
+    };
+    const out = try emit.emitJavaSource(a, &fcd, .{});
+    defer a.free(out);
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "public class SxTask implements java.lang.Runnable {") != null);
 }
 
 test "void onCreate(Bundle) with default Activity superclass" {

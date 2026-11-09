@@ -18,6 +18,11 @@
 //   5. Java `onTouchEvent` → native `sx_onTouchEvent`: push the
 //      (action,x,y) tuple onto a mutex-guarded queue. `pollEvents`
 //      drains the queue into the platform's standard event shape.
+//   6. Text input (`sxAndroidAttachTextInput`, from onCreate): the IME
+//      edits through the view's input connection on the UI thread, which
+//      queues each edit; `pollEvents` applies the queue to the published
+//      session on the render thread. `showKeyboard` / `hideKeyboard` post
+//      the request back to the UI thread through its looper.
 //
 // State model: every piece of mutable Android-backend state lives on
 // `AndroidPlatform` (the EGL handles, the ANativeWindow, the render
@@ -35,21 +40,30 @@
 @import "modules/platform/types.sx";
 @import "modules/platform/api.sx";
 @import "modules/platform/jni.sx";
+@import "modules/platform/jni_env.sx";
+@import "modules/platform/android_ime.sx";
 
 // ── Runtime Java types ──────────────────────────────────────────────────
 
 Bundle :: @JniClass("android/os/Bundle") extern { }
+JObject :: @JniClass("java/lang/Object") extern { }
+JString :: @JniClass("java/lang/String") extern { }
+CharSequence :: @JniClass("java/lang/CharSequence") extern {
+    toString :: (self: *Self) -> *JString;
+}
 JContext :: @JniClass("android/content/Context") extern {
-    getAssets :: (self: *Self) -> *AssetManagerJ;
+    getAssets        :: (self: *Self) -> *AssetManagerJ;
+    getSystemService :: (self: *Self, name: *JString) -> *JObject;
 }
 AssetManagerJ :: @JniClass("android/content/res/AssetManager") extern { }
+IBinder :: @JniClass("android/os/IBinder") extern { }
 
 Surface :: @JniClass("android/view/Surface") extern { }
 SurfaceHolder :: @JniClass("android/view/SurfaceHolder") extern {
     getSurface  :: (self: *Self) -> *Surface;
     addCallback :: (self: *Self, cb: *SurfaceHolderCallback);
 }
-SurfaceView :: @JniClass("android/view/SurfaceView") extern {
+SurfaceView :: @JniClass("android/view/SurfaceView", extends = JView) extern {
     new        :: (ctx: *JContext) -> *Self;  // no `self: *Self` → class method
     getHolder  :: (self: *Self) -> *SurfaceHolder;
 }
@@ -61,9 +75,33 @@ MotionEvent :: @JniClass("android/view/MotionEvent") extern {
     getY      :: (self: *Self) -> f32;
 }
 
-JView :: @JniClass("android/view/View") extern { }
+KeyEvent :: @JniClass("android/view/KeyEvent") extern {
+    getAction      :: (self: *Self) -> i32;
+    getKeyCode     :: (self: *Self) -> i32;
+    getUnicodeChar :: (self: *Self) -> i32;
+}
+
+WindowInsets :: @JniClass("android/view/WindowInsets") extern {
+    getSystemWindowInsetTop    :: (self: *Self) -> i32;
+    getSystemWindowInsetLeft   :: (self: *Self) -> i32;
+    getSystemWindowInsetBottom :: (self: *Self) -> i32;
+    getSystemWindowInsetRight  :: (self: *Self) -> i32;
+    getStableInsetBottom       :: (self: *Self) -> i32;
+}
+
+JView :: @JniClass("android/view/View") extern {
+    setFocusable            :: (self: *Self, focusable: bool);
+    setFocusableInTouchMode :: (self: *Self, focusable: bool);
+    requestFocus            :: (self: *Self) -> bool;
+    getWindowToken          :: (self: *Self) -> *IBinder;
+    getSystemUiVisibility   :: (self: *Self) -> i32;
+    setSystemUiVisibility   :: (self: *Self, visibility: i32);
+}
 JWindow :: @JniClass("android/view/Window") extern {
-    getWindowManager :: (self: *Self) -> *JWindowManager;
+    getWindowManager          :: (self: *Self) -> *JWindowManager;
+    getDecorView              :: (self: *Self) -> *JView;
+    setSoftInputMode          :: (self: *Self, mode: i32);
+    setDecorFitsSystemWindows :: (self: *Self, fits: bool);
 }
 JWindowManager :: @JniClass("android/view/WindowManager") extern {
     getDefaultDisplay :: (self: *Self) -> *JDisplay;
@@ -71,10 +109,35 @@ JWindowManager :: @JniClass("android/view/WindowManager") extern {
 JDisplay :: @JniClass("android/view/Display") extern {
     getRefreshRate :: (self: *Self) -> f32;
 }
-ActivityClass :: @JniClass("android/app/Activity") extern {
+ActivityClass :: @JniClass("android/app/Activity", extends = JContext) extern {
     setContentView :: (self: *Self, v: *JView);
     getWindow :: (self: *Self) -> *JWindow;
 }
+
+EditorInfo :: @JniClass("android/view/inputmethod/EditorInfo") extern { }
+BaseInputConnection :: @JniClass("android/view/inputmethod/BaseInputConnection") extern { }
+InputMethodManager :: @JniClass("android/view/inputmethod/InputMethodManager") extern {
+    showSoftInput           :: (self: *Self, view: *JView, flags: i32) -> bool;
+    hideSoftInputFromWindow :: (self: *Self, token: *IBinder, flags: i32) -> bool;
+    restartInput            :: (self: *Self, view: *JView);
+}
+
+// android.text.InputType / android.view.inputmethod.EditorInfo.
+ANDROID_TYPE_CLASS_TEXT        :i32: 1;
+ANDROID_IME_FLAG_NO_FULLSCREEN :i32: 0x02000000;
+ANDROID_IME_FLAG_NO_EXTRACT_UI :i32: 0x10000000;
+// android.view.KeyEvent.
+ANDROID_KEY_ACTION_DOWN     :i32: 0;
+ANDROID_KEYCODE_ENTER       :i32: 66;
+ANDROID_KEYCODE_DEL         :i32: 67;
+ANDROID_KEYCODE_FORWARD_DEL :i32: 112;
+// android.view.WindowManager.LayoutParams.
+ANDROID_SOFT_INPUT_STATE_ALWAYS_HIDDEN :i32: 0x03;
+ANDROID_SOFT_INPUT_ADJUST_RESIZE       :i32: 0x10;
+// android.view.View.
+ANDROID_SYSTEM_UI_FLAG_LAYOUT_STABLE          :i32: 0x100;
+ANDROID_SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION :i32: 0x200;
+ANDROID_SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN      :i32: 0x400;
 
 // ── Extern C/NDK decls ─────────────────────────────────────────────────
 
@@ -92,6 +155,19 @@ ANativeWindow_getHeight   :: (window: *void) -> i32 extern;
 ANativeWindow_setBuffersGeometry :: (w: *void, width: i32, height: i32, fmt: i32) -> i32 extern;
 
 AAssetManager_fromJava :: (env: *void, mgr: *void) -> *void extern;
+
+// The UI thread's looper runs a callback when an fd it watches turns
+// readable; the render thread wakes it through an eventfd.
+ALOOPER_POLL_CALLBACK :i32: -2;
+ALOOPER_EVENT_INPUT   :i32: 1;
+ALooper_forThread :: () -> *void extern;
+ALooper_addFd     :: (looper: *void, fd: i32, ident: i32, events: i32, callback: (i32, i32, *void) -> i32 abi(.c), data: *void) -> i32 extern;
+
+ANDROID_EFD_NONBLOCK :i32: 0x800;
+ANDROID_EFD_CLOEXEC  :i32: 0x80000;
+sxAndroidEventfd      :: (initval: u32, flags: i32) -> i32 extern c.libc "eventfd";
+sxAndroidEventfdRead  :: (fd: i32, value: *u64) -> i32 extern c.libc "eventfd_read";
+sxAndroidEventfdWrite :: (fd: i32, value: u64) -> i32 extern c.libc "eventfd_write";
 
 // EGL. Constants from <EGL/egl.h>. The context is ES3 with a 24-bit RGB
 // framebuffer + 24-bit depth.
@@ -133,6 +209,23 @@ TouchEvent :: struct {
     action: i32;
     x: f32;
     y: f32;
+}
+
+// A soft-keyboard request the render thread posts for the UI thread.
+KeyboardFlip :: enum {
+    show;
+    hide;
+}
+
+// The UI thread's handles for text input, set once by
+// `sxAndroidAttachTextInput` before the render thread starts: its JNIEnv,
+// global references to the text view and the InputMethodManager, and the
+// eventfd the render thread wakes its looper through.
+AndroidTextInput :: struct {
+    env: *void;
+    view: *void;
+    inputMethods: *void;
+    wakeFd: i32;
 }
 
 // ── AndroidPlatform ─────────────────────────────────────────────────────
@@ -202,6 +295,30 @@ AndroidPlatform :: struct {
     // Where the drained contact last was, in points: a move's delta is
     // measured from it.
     lastTouch:            Point = .{ x = 0.0, y = 0.0 };
+
+    // `pollEvents` composes the batch out of `events` and `imeQueue`.
+    // `session` is borrowed from whoever owns the focused field, and the
+    // frame republishes it; it is read and edited on the render thread
+    // alone.
+    batch:    List(PlatformEvent) = .{};
+    imeQueue: InputQueue = .{ gpa = context.allocator };
+    session:  ?*TextInputSession = null;
+
+    textInput: ?AndroidTextInput = null;
+
+    // What crosses between the UI thread and the render thread, under
+    // `uiMutex`: the IME's edits, whose text and storage come from
+    // `imeQueue.gpa` on both threads; the keyboard request; and the
+    // window insets in pixels, the keyboard's overlap apart. A zeroed
+    // bionic pthread_mutex_t is PTHREAD_MUTEX_INITIALIZER.
+    uiMutex:         c.MutexBuf = .{};
+    imeEdits:        List(ImeEdit) = .{};
+    keyboardFlip:    ?KeyboardFlip = null;
+    insetTopPx:      i32 = 0;
+    insetLeftPx:     i32 = 0;
+    insetBottomPx:   i32 = 0;
+    insetRightPx:    i32 = 0;
+    keyboardPx:      i32 = 0;
 }
 
 // ── User-facing helpers for the consumer's `main = true` Activity ────────
@@ -265,11 +382,10 @@ sxAndroidSetViewport :: (plat: *AndroidPlatform, w: i32, h: i32) {
 // → getDefaultDisplay → getRefreshRate) so runFrameLoop can pace to
 // real vsync (60/90/120) instead of a hardcoded 60. Call from the
 // Activity's onCreate (env available); 60.0 on any failure.
-sxAndroidRefreshRate :: (env: *void, activity: *JContext) -> f32 {
+sxAndroidRefreshRate :: (env: *void, activity: *ActivityClass) -> f32 {
     rate : f32 = 60.0;
     push .{ jni = env } {
-        a : *ActivityClass = activity.(*ActivityClass);
-        r := a.getWindow().getWindowManager().getDefaultDisplay().getRefreshRate();
+        r := activity.getWindow().getWindowManager().getDefaultDisplay().getRefreshRate();
         if r > 0.0 { rate = r; }
     }
     rate
@@ -413,6 +529,181 @@ sxAndroidEnsureTouchMutex :: (plat: *AndroidPlatform) {
     plat.touchMutexInited = true;
 }
 
+// ── Text input ──────────────────────────────────────────────────────────
+//
+// The IME talks to the view's input connection on the UI thread; the frame,
+// and with it the focused field's session, runs on the render thread. The
+// connection queues each edit and `pollEvents` applies the queue to the
+// published session through its ops, so the session's reports leave in the
+// same batch. A keyboard request goes the other way: the render thread
+// parks it and wakes the UI thread's looper, whose callback runs it
+// against the InputMethodManager.
+
+// Call from the Activity's `onCreate` with the view the IME edits through,
+// before the render thread starts. The view takes the window's first focus,
+// so the keyboard stays down until a field asks for it. The decor stops
+// fitting the window and the window resizes for the IME, so the surface
+// keeps its size and the system bars and the keyboard reach the view as
+// insets.
+sxAndroidAttachTextInput :: (plat: *AndroidPlatform, env: *void, activity: *ActivityClass, view: *JView) {
+    push .{ jni = env } {
+        view.setFocusable(true);
+        view.setFocusableInTouchMode(true);
+        window := activity.getWindow();
+        window.setSoftInputMode(ANDROID_SOFT_INPUT_STATE_ALWAYS_HIDDEN | ANDROID_SOFT_INPUT_ADJUST_RESIZE);
+        sxAndroidStopDecorFitting(window);
+        name := jniString(env, "input_method");
+        inputMethods := activity.getSystemService(name.(*JString));
+        jniDeleteLocalRef(env, name);
+        wakeFd := sxAndroidEventfd(0, ANDROID_EFD_NONBLOCK | ANDROID_EFD_CLOEXEC);
+        ALooper_addFd(ALooper_forThread(), wakeFd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, sxAndroidUiWake, plat);
+        plat.textInput = AndroidTextInput{
+            env = env,
+            view = jniNewGlobalRef(env, view),
+            inputMethods = jniNewGlobalRef(env, inputMethods),
+            wakeFd = wakeFd,
+        };
+    }
+}
+
+// The decor stops fitting the window: from API 30 through
+// `setDecorFitsSystemWindows`, below it through the layout-stable,
+// hide-navigation and fullscreen system-UI flags.
+sxAndroidStopDecorFitting :: (window: *JWindow) {
+    if jniStaticIntField(context.jni, "android/os/Build$VERSION", "SDK_INT") >= 30 {
+        window.setDecorFitsSystemWindows(false);
+    } else {
+        decor := window.getDecorView();
+        decor.setSystemUiVisibility(decor.getSystemUiVisibility() | ANDROID_SYSTEM_UI_FLAG_LAYOUT_STABLE | ANDROID_SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | ANDROID_SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+    }
+}
+
+// The editor the view's input connection serves: plain text, and the IME
+// stays a keyboard — no fullscreen extract UI over the field.
+sxAndroidConfigureEditor :: (env: *void, info: *EditorInfo) {
+    jniSetIntField(env, info, "inputType", ANDROID_TYPE_CLASS_TEXT);
+    jniSetIntField(env, info, "imeOptions", ANDROID_IME_FLAG_NO_FULLSCREEN | ANDROID_IME_FLAG_NO_EXTRACT_UI);
+}
+
+// UI thread: queue an edit for the render thread.
+sxAndroidQueueImeEdit :: (plat: *AndroidPlatform, edit: ImeEdit) {
+    c.pthread_mutex_lock(*plat.uiMutex);
+    plat.imeEdits.append(edit, plat.imeQueue.gpa);
+    c.pthread_mutex_unlock(*plat.uiMutex);
+}
+
+// UI thread: the text of an IME CharSequence, owned by the edit queue.
+sxAndroidImeText :: (plat: *AndroidPlatform, text: *CharSequence) -> string {
+    s : string = "";
+    push .{ allocator = plat.imeQueue.gpa } {
+        str := text.toString();
+        s = jniStringUtf8(context.jni, str);
+        jniDeleteLocalRef(context.jni, str);
+    }
+    s
+}
+
+// UI thread: a key the IME sends as an event. DEL and forward DEL delete,
+// and a key that types a character commits it — Enter its line break, as
+// the UIKit return key does. False for a key the session takes nothing from.
+sxAndroidQueueImeKey :: (plat: *AndroidPlatform, event: *KeyEvent) -> bool {
+    code := event.getKeyCode();
+    ch : i64 = if code == ANDROID_KEYCODE_ENTER then 10 else event.getUnicodeChar();
+    if code != ANDROID_KEYCODE_DEL and code != ANDROID_KEYCODE_FORWARD_DEL and ch <= 0 { return false; }
+    if event.getAction() != ANDROID_KEY_ACTION_DOWN { return true; }
+    if code == ANDROID_KEYCODE_DEL {
+        sxAndroidQueueImeEdit(plat, .deleteBackward);
+    } else if code == ANDROID_KEYCODE_FORWARD_DEL {
+        sxAndroidQueueImeEdit(plat, .deleteForward);
+    } else {
+        buf : [4]u8 = ---;
+        if typed := encoding.encodeUtf8(ch, buf[..]) {
+            sxAndroidQueueImeEdit(plat, .commit(plat.imeQueue.gpa.clone(typed)));
+        }
+    }
+    true
+}
+
+// UI thread: the insets the view receives. With the window resizing for
+// the IME, the system-window bottom inset is the keyboard's top edge
+// whenever it rises above the stable bottom inset, the system bar's.
+sxAndroidApplyInsets :: (plat: *AndroidPlatform, insets: *WindowInsets) {
+    top := insets.getSystemWindowInsetTop();
+    left := insets.getSystemWindowInsetLeft();
+    right := insets.getSystemWindowInsetRight();
+    bottom := insets.getSystemWindowInsetBottom();
+    stable := insets.getStableInsetBottom();
+    c.pthread_mutex_lock(*plat.uiMutex);
+    plat.insetTopPx = top;
+    plat.insetLeftPx = left;
+    plat.insetRightPx = right;
+    plat.insetBottomPx = stable;
+    plat.keyboardPx = if bottom > stable then bottom else 0;
+    c.pthread_mutex_unlock(*plat.uiMutex);
+}
+
+// Render thread: apply the queued edits to the published session. With no
+// session published the edits are dropped.
+sxAndroidApplyImeEdits :: (plat: *AndroidPlatform) {
+    c.pthread_mutex_lock(*plat.uiMutex);
+    for e in plat.imeEdits.items {
+        if session := plat.session { imeApply(session, e); }
+        match e {
+            case .commit: |t| { plat.imeQueue.gpa.free(t); }
+            case .compose: |t| { plat.imeQueue.gpa.free(t); }
+            else: {}
+        }
+    }
+    plat.imeEdits.len = 0;
+    c.pthread_mutex_unlock(*plat.uiMutex);
+}
+
+// Render thread: park a keyboard request and wake the UI thread's looper.
+sxAndroidPostKeyboard :: (plat: *AndroidPlatform, flip: KeyboardFlip) {
+    if t := plat.textInput {
+        c.pthread_mutex_lock(*plat.uiMutex);
+        plat.keyboardFlip = flip;
+        c.pthread_mutex_unlock(*plat.uiMutex);
+        sxAndroidEventfdWrite(t.wakeFd, 1);
+    }
+}
+
+// The UI thread's looper callback for the wake eventfd. The callback runs
+// outside any native method the JVM called, so its local references live
+// in a frame of its own, and an exception a call leaves is cleared here
+// rather than thrown at the looper.
+sxAndroidUiWake :: (fd: i32, events: i32, data: *void) -> i32 abi(.c) {
+    plat : *AndroidPlatform = data.(*AndroidPlatform);
+    count : u64 = 0;
+    sxAndroidEventfdRead(fd, *count);
+    c.pthread_mutex_lock(*plat.uiMutex);
+    flip := plat.keyboardFlip;
+    plat.keyboardFlip = null;
+    c.pthread_mutex_unlock(*plat.uiMutex);
+
+    if f := flip {
+        if t := plat.textInput {
+            if jniPushLocalFrame(t.env, 16) {
+                push .{ jni = t.env } {
+                    view := t.view.(*JView);
+                    inputMethods := t.inputMethods.(*InputMethodManager);
+                    if f == .show {
+                        view.requestFocus();
+                        inputMethods.restartInput(view);
+                        inputMethods.showSoftInput(view, 0);
+                    } else {
+                        inputMethods.hideSoftInputFromWindow(view.getWindowToken(), 0);
+                        inputMethods.restartInput(view);
+                    }
+                }
+                if jniExceptionCheck(t.env) { jniExceptionClear(t.env); }
+                jniPopLocalFrame(t.env);
+            }
+        }
+    }
+    1
+}
+
 // ── Platform impl ───────────────────────────────────────────────────────
 
 impl Platform for AndroidPlatform {
@@ -453,12 +744,9 @@ impl Platform for AndroidPlatform {
     }
 
     pollEvents :: (self: *AndroidPlatform) -> []PlatformEvent {
-        self.events.len = 0;
         sxAndroidDrainTouches(self, *self.events);
-        result : []PlatformEvent = ---;
-        result.ptr = self.events.items.ptr;
-        result.len = self.events.len;
-        result
+        sxAndroidApplyImeEdits(self);
+        composeEventBatch(*self.batch, *self.events, *self.imeQueue)
     }
 
     beginFrame :: (self: *AndroidPlatform) -> FrameContext {
@@ -483,15 +771,39 @@ impl Platform for AndroidPlatform {
         }
     }
 
+    // The bottom edge is the keyboard's overlap while it rises above the
+    // system bar.
     safeInsets :: (self: *AndroidPlatform) -> EdgeInsets {
-        EdgeInsets{}
+        inv : f32 = if self.dpiScale > 0.0 then 1.0 / self.dpiScale else 1.0;
+        c.pthread_mutex_lock(*self.uiMutex);
+        bottom := if self.keyboardPx > self.insetBottomPx then self.keyboardPx else self.insetBottomPx;
+        insets := EdgeInsets{
+            top = self.insetTopPx * inv,
+            left = self.insetLeftPx * inv,
+            bottom = bottom * inv,
+            right = self.insetRightPx * inv,
+        };
+        c.pthread_mutex_unlock(*self.uiMutex);
+        insets
     }
 
     keyboard :: (self: *AndroidPlatform) -> KeyboardState {
-        KeyboardState.zero()
+        inv : f32 = if self.dpiScale > 0.0 then 1.0 / self.dpiScale else 1.0;
+        c.pthread_mutex_lock(*self.uiMutex);
+        px := self.keyboardPx;
+        c.pthread_mutex_unlock(*self.uiMutex);
+        KeyboardState{ visible = px > 0, height = px * inv }
     }
-    showKeyboard :: (self: *AndroidPlatform) { }
-    hideKeyboard :: (self: *AndroidPlatform) { }
+
+    showKeyboard :: (self: *AndroidPlatform) {
+        sxAndroidPostKeyboard(self, .show);
+    }
+
+    // The marked run goes with the keyboard, as on UIKit.
+    hideKeyboard :: (self: *AndroidPlatform) {
+        if session := self.session { session.abandon(); }
+        sxAndroidPostKeyboard(self, .hide);
+    }
 
     stop :: (self: *AndroidPlatform) {
         self.shouldStop = true;

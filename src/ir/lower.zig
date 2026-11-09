@@ -5583,8 +5583,8 @@ pub const Lowering = struct {
     pub const lookupObjcDefinedClassForMethod = lower_ffi.lookupObjcDefinedClassForMethod;
     pub const getJniEnvTlFids = lower_ffi.getJniEnvTlFids;
     pub const registerNamespacedRuntimeClasses = lower_ffi.registerNamespacedRuntimeClasses;
-    pub const synthesizeJniMainStubs = lower_ffi.synthesizeJniMainStubs;
-    pub const synthesizeJniMainStub = lower_ffi.synthesizeJniMainStub;
+    pub const synthesizeJniClassStubs = lower_ffi.synthesizeJniClassStubs;
+    pub const synthesizeJniClassStub = lower_ffi.synthesizeJniClassStub;
 
     // --- lower/objc_class.zig (lower_objc_class) ---
     pub const lowerObjcDefinedClassMethods = lower_objc_class.lowerObjcDefinedClassMethods;
