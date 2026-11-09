@@ -10,9 +10,10 @@
 // row's start edge to the viewport's start edge. Scrolling moves the offset;
 // layout normalizes it back into the anchor row — forward past rows the
 // viewport has left, backward into rows it has entered — and clamps at both
-// ends. Content space runs from item 0; a reversed list lays it from the
-// bottom edge up, so item 0 at offset 0 is the newest message at the bottom
-// and a prepend leaves a scrolled-up reader where they were.
+// ends, so the position always reads within bounds. Content space runs from
+// item 0; a reversed list lays it from the bottom edge up, so item 0 at
+// offset 0 is the newest message at the bottom and a prepend leaves a
+// scrolled-up reader where they were.
 //
 // A row in the window is measured every frame, so its cached height is
 // current; a row outside it is estimated from the cache, else from
@@ -21,6 +22,12 @@
 // A drag leaves a velocity behind it, and each layout carries the offset on
 // by it, decaying it millisecond by millisecond on the frame clock until it
 // falls under the floor or the content meets an end.
+//
+// Past an end the list is pulled by `overscroll`, which its edge shows. The
+// pointer's travel past an end goes into the pull; once no finger holds the
+// list, the edge's spring brings the pull back, and a fling that meets an
+// end hands its velocity to that spring. Under reduced motion every edge
+// clamps.
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
 @import "modules/ui/types.sx";
@@ -34,12 +41,65 @@ private ESTIMATED_ROW_HEIGHT :: 44.0;
 private WHEEL_STEP :: 40.0;
 // What a fling keeps of its velocity per millisecond.
 private FLING_DECAY :: 0.998;
-// Points per second under which a fling has come to rest.
+// Points per second under which a fling or a spring has come to rest.
 private FLING_FLOOR :: 20.0;
 // A release this long after the last move flings nothing.
 private FLING_HOLD_NS :: 100_000_000;
-// A frame this late advances a fling as if it were this late.
+// A frame this late advances the list's motion as if it were this late.
 private FLING_STEP_CAP_NS :: 250_000_000;
+// Points of pull under which a spring has come to rest.
+private SPRING_REST :: 0.5;
+// UIScrollView's rubber band: a pull `x` past an end of a viewport `d` long
+// moves the rows (1 − 1/(x·c/d + 1))·d, and a critically damped spring
+// brings the pull back.
+private RUBBER_BAND :: 0.55;
+private RUBBER_BAND_OMEGA :: 10.0;
+// Android's EdgeEffect stretch: a pull of `p` viewports stretches the rows
+// 0.016·p + 0.016·(1 − e^(−p·e/0.33)), a pull goes no further than one
+// viewport, and its spring meets a fling at 13 times the fling's velocity.
+private STRETCH_INTENSITY :: 0.016;
+private STRETCH_EXP_SCALE :: 8.2372;
+private STRETCH_OMEGA :: 24.657;
+private STRETCH_DAMPING :: 0.98;
+private STRETCH_ABSORB :: 13.0;
+
+private exp :: (x: f64) -> f64 extern;
+
+// How a list's ends answer a pull past them.
+ListEdge :: enum {
+    // The content stops at an end.
+    clamp;
+    // The rows follow a pull past an end against a rubber band and spring
+    // back: iOS's bounce, and macOS's elastic scrolling, where a wheel's
+    // travel gives too.
+    rubberBand;
+    // The rows stretch away from the end pulled and settle back: Android's
+    // stretch.
+    stretch;
+}
+
+// The edge of the platform the build targets.
+nativeListEdge :: () -> ListEdge {
+    inline if @host.os == .ios or @host.os == .macos { return .rubberBand; }
+    inline if @host.os == .android { return .stretch; }
+    .clamp
+}
+
+// The spring that brings an edge's pull back: its natural frequency in
+// radians per second, its damping ratio, and how many times a fling's
+// velocity the pull takes on where the fling meets the end. A rubber band
+// moves the rows by 0.55 of a short pull, so its pull takes on 1/0.55 of
+// the fling's velocity and the rows keep their speed on screen.
+private EdgeSpring :: struct {
+    omega: f32;
+    damping: f32;
+    absorb: f32;
+}
+
+private edgeSpring :: (edge: ListEdge) -> EdgeSpring {
+    if edge == .stretch { return EdgeSpring{ omega = STRETCH_OMEGA, damping = STRETCH_DAMPING, absorb = STRETCH_ABSORB }; }
+    EdgeSpring{ omega = RUBBER_BAND_OMEGA, damping = 1.0, absorb = 1.0 / RUBBER_BAND }
+}
 
 ListState :: struct {
     gpa: Allocator;
@@ -48,16 +108,27 @@ ListState :: struct {
     reversed: bool = false;
     estimatedRowHeight: f32 = ESTIMATED_ROW_HEIGHT;
     wheelStep: f32 = WHEEL_STEP;
+    edge: ListEdge = nativeListEdge();
     // Measured heights by item key, at `heightsWidth`.
     heights: HashMap(u64, f32) = .{};
     heightsWidth: f32 = 0.0;
+    // The viewport's length along the axis at the last layout.
+    extent: f32 = 0.0;
     // The window the last layout built: `first`..`last` inclusive, and how
     // many rows that layout built.
     first: i64 = 0;
     last: i64 = -1;
     built: i64 = 0;
-    // Points per second along the axis, and the clock readings the velocity
-    // and the fling were last advanced at.
+    // How far the list is pulled past an end, in the pointer's points:
+    // negative before the first row, positive past the last.
+    overscroll: f32 = 0.0;
+    // The pointer's travel since the last layout, which an end gives to.
+    pull: f32 = 0.0;
+    // A finger holds the list, so only the finger moves it.
+    held: bool = false;
+    // Points per second along the axis — of the content within bounds, of
+    // the pull past an end — and the clock readings the velocity and the
+    // motion were last advanced at.
     velocity: f32 = 0.0;
     lastMoveNs: i64 = 0;
     lastFrameNs: ?i64 = null;
@@ -69,60 +140,150 @@ ListState :: struct {
     }
 
     // Moves the content along the list's axis: a positive amount brings
-    // later rows in.
+    // later rows in. An end stops it.
     scrollBy :: (self: *ListState, dy: f32) {
         self.offset += dy;
     }
 
     // A pointer's movement on screen: the content follows a drag, and a
     // wheel unit is `wheelStep`. Down the screen is toward earlier rows,
-    // which a reversed list puts above. A drag's moves set the velocity its
-    // release keeps, unless the finger rested first; a wheel or a cancel
-    // stops any fling.
+    // which a reversed list puts above. A drag holds the list from its start
+    // to its end, and its moves set the velocity its release keeps, unless
+    // the finger rested first; a wheel or a cancel stops any fling. An end
+    // gives to a drag, and to a wheel only on a rubber band.
     gesture :: (self: *ListState, g: *ScrollGesture) {
         dir : f32 = if self.reversed then 1.0 else -1.0;
         match g.phase {
             case .wheel: {
-                self.offset += dir * g.delta.y * self.wheelStep;
+                dy := dir * g.delta.y * self.wheelStep;
+                if self.edge == .rubberBand { self.pull += dy; } else { self.offset += dy; }
                 self.velocity = 0.0;
             }
             case .dragStart: {
-                self.offset += dir * g.delta.y;
+                self.pull += dir * g.delta.y;
+                self.held = true;
                 self.velocity = 0.0;
                 self.lastMoveNs = g.timeNs;
             }
             case .dragMove: {
                 dy := dir * g.delta.y;
-                self.offset += dy;
+                self.pull += dy;
                 if g.timeNs > self.lastMoveNs {
                     self.velocity = dy / ((g.timeNs - self.lastMoveNs).(f32) / 1_000_000_000.0);
                 }
                 self.lastMoveNs = g.timeNs;
             }
             case .dragEnd: {
-                self.offset += dir * g.delta.y;
+                self.pull += dir * g.delta.y;
+                self.held = false;
                 if g.timeNs > self.lastMoveNs + FLING_HOLD_NS { self.velocity = 0.0; }
             }
-            case .cancel: { self.velocity = 0.0; }
+            case .cancel: {
+                self.held = false;
+                self.velocity = 0.0;
+            }
         }
     }
 
-    // Carries a fling on to the frame clock's reading.
-    advance :: (self: *ListState, nowNs: i64) {
+    // The pointer's travel `d` at an end: what runs past the end goes into
+    // the pull, and what is left once the pull is spent moves the content.
+    // A clamp takes no pull, and a stretch none past one viewport.
+    give :: (self: *ListState, d: f32, edge: ListEdge) -> f32 {
+        if edge == .clamp { return 0.0; }
+        side := if self.overscroll != 0.0 then self.overscroll else d;
+        x := self.overscroll + d;
+        if x * side <= 0.0 {
+            self.overscroll = 0.0;
+            return x;
+        }
+        if edge == .stretch {
+            if x > self.extent { x = self.extent; }
+            if x < -self.extent { x = -self.extent; }
+        }
+        self.overscroll = x;
+        0.0
+    }
+
+    // What the pull shows, unsigned: the points a rubber band moves the rows
+    // by, the fraction a stretch lengthens them by.
+    shown :: (self: *ListState, edge: ListEdge) -> f32 {
+        a := if self.overscroll < 0.0 then -self.overscroll else self.overscroll;
+        if edge == .rubberBand { return (1.0 - 1.0 / (a * RUBBER_BAND / self.extent + 1.0)) * self.extent; }
+        p := a / self.extent;
+        STRETCH_INTENSITY * p + STRETCH_INTENSITY * (1.0 - exp((0.0 - p * STRETCH_EXP_SCALE).(f64)).(f32))
+    }
+
+    // The frame clock's step from the last advance to `nowNs`, capped; none
+    // before the first frame.
+    step :: (self: *ListState, nowNs: i64) -> ?i64 {
         if last := self.lastFrameNs {
-            if self.velocity != 0.0 {
-                step := nowNs - last;
-                if step > FLING_STEP_CAP_NS { step = FLING_STEP_CAP_NS; }
-                ms := step / 1_000_000;
-                while ms > 0 {
-                    self.offset += self.velocity * 0.001;
-                    self.velocity *= FLING_DECAY;
-                    ms -= 1;
+            s := nowNs - last;
+            if s > FLING_STEP_CAP_NS { s = FLING_STEP_CAP_NS; }
+            return s;
+        }
+        null
+    }
+
+    // Carries the list on to the frame clock's reading, a millisecond at a
+    // time. Within bounds a fling decays; `end` is the offset at which it
+    // meets an end, when it meets one by then, and that end takes the fling
+    // into its spring. Past an end the spring pulls the list back, and a list
+    // the spring throws back within bounds flings on from the next frame.
+    advance :: (self: *ListState, nowNs: i64, end: ?f32, edge: ListEdge) {
+        step := self.step(nowNs);
+        self.lastFrameNs = nowNs;
+        if self.held { return; }
+        ms : i64 = 0;
+        if s := step { ms = s / 1_000_000; }
+        spring := edgeSpring(edge);
+        while ms > 0 {
+            ms -= 1;
+            if self.overscroll == 0.0 {
+                if self.velocity == 0.0 { break; }
+                to := self.offset + self.velocity * 0.001;
+                if e := end {
+                    if (self.velocity > 0.0 and to >= e) or (self.velocity < 0.0 and to <= e) {
+                        self.offset = e;
+                        if edge == .clamp {
+                            self.velocity = 0.0;
+                            break;
+                        }
+                        self.velocity *= spring.absorb;
+                        self.springStep(edge, spring);
+                        continue;
+                    }
                 }
-                if self.velocity < FLING_FLOOR and self.velocity > -FLING_FLOOR { self.velocity = 0.0; }
+                self.offset = to;
+                self.velocity *= FLING_DECAY;
+            } else {
+                was := self.overscroll;
+                self.springStep(edge, spring);
+                if self.overscroll * was <= 0.0 {
+                    self.overscroll = 0.0;
+                    self.velocity /= spring.absorb;
+                    break;
+                }
             }
         }
-        self.lastFrameNs = nowNs;
+        if self.velocity < FLING_FLOOR and self.velocity > -FLING_FLOOR {
+            if self.overscroll == 0.0 {
+                self.velocity = 0.0;
+            } else if self.overscroll < SPRING_REST and self.overscroll > -SPRING_REST {
+                self.overscroll = 0.0;
+                self.velocity = 0.0;
+            }
+        }
+    }
+
+    // One millisecond of the edge's spring on the pull.
+    springStep :: (self: *ListState, edge: ListEdge, spring: EdgeSpring) {
+        accel := 0.0 - spring.omega * spring.omega * self.overscroll - 2.0 * spring.damping * spring.omega * self.velocity;
+        self.velocity += accel * 0.001;
+        self.overscroll += self.velocity * 0.001;
+        if edge == .stretch and (self.overscroll > self.extent or self.overscroll < -self.extent) {
+            self.overscroll = if self.overscroll > 0.0 then self.extent else -self.extent;
+            self.velocity = 0.0;
+        }
     }
 
     // The index space changed: rows inserted at or before the anchor push it
@@ -205,6 +366,7 @@ LazyList :: @OpenVariant(View) {
         h := bounds.size.height;
         self.rows.len = 0;
         st.built = 0;
+        st.extent = h;
         if w != st.heightsWidth {
             st.heights.clear();
             st.heightsWidth = w;
@@ -212,6 +374,9 @@ LazyList :: @OpenVariant(View) {
         if self.count == 0 {
             st.anchor = 0;
             st.offset = 0.0;
+            st.overscroll = 0.0;
+            st.pull = 0.0;
+            st.velocity = 0.0;
             st.first = 0;
             st.last = -1;
             return;
@@ -221,41 +386,58 @@ LazyList :: @OpenVariant(View) {
             st.offset = 0.0;
         }
         if st.anchor < 0 { st.anchor = 0; }
-        st.advance(context.fluentFrameNs);
+        edge := if context.fluentReduceMotion then ListEdge.clamp else st.edge;
+        if edge == .clamp { st.overscroll = 0.0; }
 
-        // Forward: rows the viewport has left are estimated. Backward: a row
-        // the viewport has entered is measured.
-        while st.anchor + 1 < self.count and st.offset >= self.estimate(st.anchor) {
-            st.offset -= self.estimate(st.anchor);
-            st.anchor += 1;
+        // The pointer's travel spends the pull before it moves the content,
+        // and an end gives to the travel it carries past it.
+        if st.pull != 0.0 {
+            travel := st.pull;
+            st.pull = 0.0;
+            if st.overscroll != 0.0 { travel = st.give(travel, edge); }
+            if travel != 0.0 {
+                st.offset += travel;
+                excess := self.normalize(w, h);
+                if excess != 0.0 { st.give(excess, edge); }
+            }
         }
-        self.pullBack();
 
-        // Content shorter than the viewport past the anchor pulls the window
-        // back so the last row ends at the viewport's end.
+        end : ?f32 = null;
+        if !st.held and st.overscroll == 0.0 and st.velocity != 0.0 {
+            if step := st.step(context.fluentFrameNs) {
+                speed := if st.velocity < 0.0 then -st.velocity else st.velocity;
+                end = self.end(st.velocity > 0.0, speed * step.(f32) / 1_000_000_000.0, w, h);
+            }
+        }
+        st.advance(context.fluentFrameNs, end, edge);
+        self.normalize(w, h);
+
+        // The rows the viewport reaches within bounds, framed where the pull
+        // shows them: moved by a rubber band, lengthened away from the end a
+        // stretch pulls.
+        pivot := if st.overscroll > 0.0 then h else 0.0;
+        scale : f32 = 1.0;
+        shift : f32 = 0.0;
+        if st.overscroll != 0.0 {
+            shown := st.shown(edge);
+            if edge == .stretch {
+                scale = 1.0 + shown;
+            } else {
+                shift = if st.overscroll > 0.0 then -shown else shown;
+            }
+        }
         y := -st.offset;
         i := st.anchor;
-        while y < h and i < self.count {
-            y += self.measure(i, w);
-            i += 1;
-        }
-        if y < h {
-            st.offset -= h - y;
-            st.velocity = 0.0;
-            self.pullBack();
-        }
-
-        // The rows the viewport reaches, framed.
-        y = -st.offset;
-        i = st.anchor;
         st.first = st.anchor;
         st.last = st.anchor - 1;
         while y < h and i < self.count {
             rh := self.measure(i, w);
-            top := if st.reversed then bounds.maxY() - (y + rh) else bounds.origin.y + y;
+            at := pivot + (y - pivot) * scale + shift;
+            tall := rh * scale;
+            top := if st.reversed then bounds.maxY() - (at + tall) else bounds.origin.y + at;
             for *r in self.rows {
                 if r.index == i {
-                    r.frame = Frame.make(bounds.origin.x, top, w, rh);
+                    r.frame = Frame.make(bounds.origin.x, top, w, tall);
                     r.view.layout(r.frame);
                 }
             }
@@ -265,19 +447,74 @@ LazyList :: @OpenVariant(View) {
         }
     }
 
+    // Brings the offset into the anchor row and the position within bounds:
+    // forward, rows the viewport has left are estimated; backward, a row the
+    // viewport has entered is measured; and content shorter than the
+    // viewport past the anchor pulls the window back so the last row ends at
+    // the viewport's end. Answers how far past an end the position stood,
+    // negative before the first row.
+    normalize :: (self: *LazyList, w: f32, h: f32) -> f32 {
+        st := self.state;
+        while st.anchor + 1 < self.count and st.offset >= self.estimate(st.anchor) {
+            st.offset -= self.estimate(st.anchor);
+            st.anchor += 1;
+        }
+        excess := self.pullBack();
+        y := -st.offset;
+        i := st.anchor;
+        while y < h and i < self.count {
+            y += self.measure(i, w);
+            i += 1;
+        }
+        if y < h {
+            st.offset -= h - y;
+            excess += h - y + self.pullBack();
+        }
+        excess
+    }
+
     // A negative offset steps the anchor back into the row above, whose
-    // height is measured; the first row clamps at zero.
-    pullBack :: (self: *LazyList) {
+    // height is measured; the first row clamps at zero, and answers by how
+    // much.
+    pullBack :: (self: *LazyList) -> f32 {
         st := self.state;
         while st.offset < 0.0 {
             if st.anchor == 0 {
+                excess := st.offset;
                 st.offset = 0.0;
-                st.velocity = 0.0;
-                return;
+                return excess;
             }
             st.anchor -= 1;
             st.offset += self.measure(st.anchor, st.heightsWidth);
         }
+        0.0
+    }
+
+    // The offset from the anchor row at which the content travelling toward
+    // later rows, or back toward earlier ones, meets the end; none when that
+    // end lies further than `reach`. The rows on the way are built, as the
+    // travel brings them in.
+    end :: (self: *LazyList, forward: bool, reach: f32, w: f32, h: f32) -> ?f32 {
+        st := self.state;
+        if forward {
+            last := -h;
+            i := st.anchor;
+            while i < self.count {
+                last += self.measure(i, w);
+                if last - st.offset > reach { return null; }
+                i += 1;
+            }
+            return if last > st.offset then last else st.offset;
+        }
+        first : f32 = 0.0;
+        i := st.anchor;
+        while i > 0 {
+            if st.offset - first > reach { return null; }
+            i -= 1;
+            first -= self.measure(i, w);
+        }
+        if st.offset - first > reach { return null; }
+        first
     }
 
     // The scroll region is declared before the rows, so a row's own regions

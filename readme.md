@@ -372,6 +372,8 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Reduced motion** — `reduceMotion()` on a `Platform` answers whether the user asked for less motion: Reduce Motion on iOS and macOS, Remove animations on Android (read when the view attaches and each time its window gains focus), `prefers-reduced-motion` in a browser. An app hands it to `fluent.UiRoot.reduceMotion` each frame, as it does the viewport.
 
+**Fluent list ends** — a `fluent.ListState`'s `edge` decides how its ends answer a pull past them, the build target's own by default: `.rubberBand` on iOS and macOS moves the rows against UIScrollView's rubber band and springs them back, `.stretch` on Android lengthens them away from the end pulled as EdgeEffect's stretch does, `.clamp` elsewhere stops them. A fling that meets an end carries into the edge's spring, and on a rubber band a wheel's travel gives too. `overscroll` is the pull past an end; the anchor, offset and window stay within bounds. Under reduced motion every edge clamps.
+
 **Volatile** — `@volatileLoad(T, addr)` / `@volatileStore(T, addr, v)` from `core.sx`. Not atomic.
 
 **C-variadic** — a trailing `..` on an `abi(.c)` / `extern` / `export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.
