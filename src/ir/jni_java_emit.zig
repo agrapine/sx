@@ -97,29 +97,13 @@ pub fn emitJavaSource(
         try buf.appendSlice(allocator, ";\n\n");
     }
 
-    var parent: ?[]const u8 = if (fcd.is_main) opts.main_extends else null;
-    var parent_owned = false;
-    for (fcd.members) |m| switch (m) {
-        .extends => |alias| {
-            if (opts.classes) |reg| {
-                if (reg.get(alias)) |path| {
-                    parent = try runtimePathToJavaName(allocator, path);
-                    parent_owned = true;
-                    break;
-                }
-            }
-            parent = alias;
-            break;
-        },
-        else => {},
-    };
-    defer if (parent_owned) allocator.free(parent.?);
-
     try buf.appendSlice(allocator, "public class ");
     try buf.appendSlice(allocator, parts.cls);
-    if (parent) |p| {
+    if (namesSuperclass(fcd)) {
+        const parent = try javaSuperclass(allocator, fcd, opts);
+        defer allocator.free(parent);
         try buf.appendSlice(allocator, " extends ");
-        try buf.appendSlice(allocator, p);
+        try buf.appendSlice(allocator, parent);
     }
 
     // Named `implements = .[…]` on `@JniClass` becomes Java `implements`
@@ -196,6 +180,31 @@ pub fn emitJavaSource(
 
     try buf.appendSlice(allocator, "}\n");
     return buf.toOwnedSlice(allocator);
+}
+
+/// The Java superclass of the class `fcd` declares, fully qualified and owned
+/// by the caller: its `extends = Alias`, resolved through the class registry
+/// (an unmapped alias passes verbatim); else `opts.main_extends` for a
+/// `main = true` class; else `java.lang.Object`.
+pub fn javaSuperclass(allocator: Allocator, fcd: *const ast.RuntimeClassDecl, opts: Options) EmitError![]u8 {
+    for (fcd.members) |m| switch (m) {
+        .extends => |alias| {
+            if (opts.classes) |reg| {
+                if (reg.get(alias)) |path| return runtimePathToJavaName(allocator, path);
+            }
+            return allocator.dupe(u8, alias);
+        },
+        else => {},
+    };
+    return allocator.dupe(u8, if (fcd.is_main) opts.main_extends else "java.lang.Object");
+}
+
+/// The class header names its superclass: a `main = true` class or one that
+/// writes `extends = Alias`.
+fn namesSuperclass(fcd: *const ast.RuntimeClassDecl) bool {
+    if (fcd.is_main) return true;
+    for (fcd.members) |m| if (m == .extends) return true;
+    return false;
 }
 
 const PathParts = struct { pkg: []const u8, cls: []const u8 };

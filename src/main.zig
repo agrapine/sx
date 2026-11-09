@@ -882,10 +882,10 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
         const jni_decls = comp.getJniClassEmissions();
         if (jni_decls.len > 0) {
             // If the output path was set via `opts.outputPath` in `@run`
-            // (not CLI -o), the Activity's Java source was
-            // rendered during lowering before we knew the .so basename and
-            // it's missing the `static { System.loadLibrary(...); }`
-            // block. Inject it now using the final resolved output.
+            // (not CLI -o), the Java sources were rendered during lowering
+            // before we knew the .so basename and they're missing the
+            // `static { System.loadLibrary(...); }` block. Inject it now
+            // using the final resolved output.
             const lib_name: ?[]const u8 = blk: {
                 const base = std.fs.path.basename(final_output);
                 if (!std.mem.startsWith(u8, base, "lib")) break :blk null;
@@ -894,16 +894,18 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
             };
             const fps = try allocator.alloc([]const u8, jni_decls.len);
             const srcs = try allocator.alloc([]const u8, jni_decls.len);
+            const supers = try allocator.alloc([]const u8, jni_decls.len);
             var mains: std.ArrayList([]const u8) = .empty;
             for (jni_decls, 0..) |em, idx| {
                 fps[idx] = em.runtime_path;
                 srcs[idx] = em.java_source;
-                if (!em.is_main) continue;
-                try mains.append(allocator, em.runtime_path);
+                supers[idx] = em.superclass;
                 if (lib_name) |ln| srcs[idx] = try sx.ir.jni_java_emit.injectLoadLibrary(allocator, em.java_source, ln);
+                if (em.is_main) try mains.append(allocator, em.runtime_path);
             }
             try bc.setStrings(allocator, table, "jniClassRuntimePaths", fps);
             try bc.setStrings(allocator, table, "jniClassJavaSources", srcs);
+            try bc.setStrings(allocator, table, "jniClassSuperclasses", supers);
             try bc.setStrings(allocator, table, "jniMainRuntimePaths", mains.items);
         }
     }

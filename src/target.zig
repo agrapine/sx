@@ -17,6 +17,9 @@ pub const JniClassEmission = struct {
     runtime_path: []const u8,
     /// Pre-rendered Java source bytes (from `jni_java_emit.emitJavaSource`).
     java_source: []const u8,
+    /// The fully-qualified Java superclass (`android.app.job.JobService`), by
+    /// which the manifest declares the class's component.
+    superclass: []const u8,
     /// The decl is the `main = true` Activity the manifest launches.
     is_main: bool,
 };
