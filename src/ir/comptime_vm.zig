@@ -2722,7 +2722,7 @@ pub const Vm = struct {
                 const tid = try self.reflectArgTypeId(try self.refTy(ref_types, bi.args[0]), frame.get(bi.args[0].index()));
                 return try self.buildTypeInfo(table, ins_ty, tid);
             },
-            .sqrt, .sin, .cos, .floor => {
+            .sqrt, .sin, .cos, .floor, .exp => {
                 if (bi.args.len < 1) return self.failMsg("comptime math: missing argument");
                 const x: f64 = @bitCast(frame.get(bi.args[0].index()));
                 const y: f64 = switch (bi.builtin) {
@@ -2730,6 +2730,7 @@ pub const Vm = struct {
                     .sin => @sin(x),
                     .cos => @cos(x),
                     .floor => @floor(x),
+                    .exp => @exp(x),
                     else => unreachable,
                 };
                 return floatWord(ins_ty, y);

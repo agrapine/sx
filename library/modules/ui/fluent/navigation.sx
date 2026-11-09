@@ -1,0 +1,258 @@
+// The fluent library's navigation stack.
+//
+// Navigation is app state. The app owns a `RouteStack`, its routes with the
+// top last, and changes it the way it changes any of its state: a push from a
+// tap, a pop from a back button. `navStack` is the chrome that shows it: it
+// reads the stack through the pointer it is handed, builds the top route, and
+// writes the stack once, when a back pan commits.
+//
+// Each route the stack takes gets a key of its own and its screen is built
+// under that key, so a screen's ids and state follow its entry: a route pushed
+// twice is two screens. A screen the top covers is not built, so its state
+// goes at the end of the frame it was covered in; what a screen must find
+// again when it is uncovered belongs to the app.
+//
+// The chrome animates what changed since the build before. A push slides the
+// new top in from the right over the entry below it. A pop slides the leaving
+// top out, and the chrome keeps a copy of its route until it is gone. While
+// either runs both screens build: the lower one trails the top at a fraction
+// of its speed under a shade that lifts as it is uncovered, and taps on either
+// are held.
+//
+// A pan from the left edge drags the top off. How far it has gone is the
+// chrome's own state, and the stack is untouched while the finger moves. A
+// release past half way, or flung, pops the route and the top settles out from
+// where it was at the speed it was going. Any other release, or a cancel,
+// settles it back and writes nothing.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/source_site.sx";
+@import "modules/math";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/animation.sx";
+@import "modules/ui/fluent/view.sx";
+@import "modules/ui/fluent/identity.sx";
+@import "modules/ui/fluent/state.sx";
+@import "modules/ui/fluent/keyed.sx";
+@import "modules/ui/fluent/loop.sx";
+
+// How wide the strip along the left edge is that a back pan starts in.
+private EDGE_REACH :: 24.0;
+// How far the lower screen trails the top, as a share of the width.
+private PARALLAX :: 0.3;
+// The alpha, out of 255, of the shade over a fully covered lower screen.
+private SHADE_ALPHA :: 26.0;
+// A release commits when where it would be this long on, at the speed it
+// left, is past half way.
+private PROJECTION_S :: 0.2;
+// Progress runs from 0, in place, to 1, a width to the right.
+private NAV_SPRING :: Spring{ stiffness = 576.0, damping = 48.0, restDelta = 0.001, restSpeed = 0.01 };
+
+RouteEntry :: struct ($R: Type) {
+    route: R;
+    key: u64;
+}
+
+// The app's navigation state. A stack starts at its root route, which no pop
+// takes; every push draws a key no entry of this stack has had.
+RouteStack :: struct ($R: Type) {
+    entries: List(RouteEntry(R)) = .{};
+    nextKey: u64 = 0;
+    gpa: Allocator;
+
+    init :: (root: R) -> RouteStack(R) {
+        s := RouteStack(R){ gpa = context.allocator };
+        s.push(root);
+        s
+    }
+
+    push :: (self: *RouteStack(R), route: R) {
+        self.entries.append(.{ route = route, key = self.nextKey }, self.gpa);
+        self.nextKey += 1;
+    }
+
+    pop :: (self: *RouteStack(R)) {
+        if self.entries.len > 1 { self.entries.pop(); }
+    }
+
+    top :: (self: *RouteStack(R)) -> R => self.topEntry().route;
+
+    depth :: (self: *RouteStack(R)) -> i64 => self.entries.len;
+
+    topEntry :: (self: *RouteStack(R)) -> RouteEntry(R) => self.entries.items[self.entries.len - 1];
+
+    belowEntry :: (self: *RouteStack(R)) -> ?RouteEntry(R) {
+        if self.entries.len < 2 then return null;
+        self.entries.items[self.entries.len - 2]
+    }
+
+    deinit :: (self: *RouteStack(R)) {
+        self.entries.deinit(self.gpa)
+    }
+}
+
+// The chrome's own state, kept at the `navStack` call site.
+private NavMotion :: struct ($R: Type) {
+    // The top the last build showed, and the key of the entry under it.
+    shown: ?RouteEntry(R) = null;
+    shownBelow: ?u64 = null;
+    // The entry a pop took off, built until it has settled out.
+    leaving: ?RouteEntry(R) = null;
+    // How far the moving screen is from its place.
+    progress: f32 = 0.0;
+    settle: ?SpringSettle = null;
+    panning: bool = false;
+    // The velocity a release left, for the settle the next build starts.
+    released: ?f32 = null;
+
+    // Catches up with what the stack did since the last build, and carries any
+    // settle on to the frame clock's reading.
+    follow :: (self: *NavMotion(R), routes: *RouteStack(R), nowNs: i64) {
+        top := routes.topEntry();
+        below := routes.belowEntry();
+        velocity := self.released ?? 0.0;
+        if s := self.shown {
+            if s.key != top.key {
+                self.panning = false;
+                self.released = null;
+                pushed := false;
+                if b := below { pushed = b.key == s.key; }
+                popped := false;
+                if sb := self.shownBelow { popped = sb == top.key; }
+                if pushed {
+                    self.leaving = null;
+                    self.settle = NAV_SPRING.settle(1.0, 0.0, 0.0, nowNs);
+                } else if popped {
+                    self.leaving = s;
+                    self.settle = NAV_SPRING.settle(self.progress, velocity, 1.0, nowNs);
+                } else {
+                    self.leaving = null;
+                    self.settle = null;
+                    self.progress = 0.0;
+                }
+            }
+        }
+        if self.released != null {
+            self.released = null;
+            self.settle = NAV_SPRING.settle(self.progress, velocity, 0.0, nowNs);
+        }
+        self.shown = top;
+        self.shownBelow = null;
+        if b := below { self.shownBelow = b.key; }
+        if st := self.settle {
+            self.progress = clamp(st.at(nowNs).value, 0.0, 1.0);
+            if st.restsAt(nowNs) {
+                self.settle = null;
+                self.leaving = null;
+                self.progress = 0.0;
+            }
+        }
+    }
+
+    // A pan starts only on a top at rest with an entry under it, and its
+    // release pops only the top it started on.
+    pan :: (self: *NavMotion(R), routes: *RouteStack(R), g: *PanGesture, width: f32) {
+        self.progress = clamp(g.translation.x / width, 0.0, 1.0);
+        match g.phase {
+            case .began: { self.panning = true; }
+            case .changed: {}
+            case .ended: {
+                self.panning = false;
+                v := g.velocity.x / width;
+                self.released = v;
+                if self.progress + v * PROJECTION_S > 0.5 and routes.topEntry().key == self.shown?!.key {
+                    routes.pop();
+                }
+            }
+            case .cancelled: {
+                self.panning = false;
+                self.released = 0.0;
+            }
+        }
+    }
+
+    moving :: (self: *NavMotion(R)) -> bool => self.panning or self.settle != null;
+}
+
+// The chrome over a `RouteStack`. It fills what it is offered and gives every
+// screen the whole of it.
+NavStack :: @OpenVariant(View) ($R: Type) {
+    id: ElementId = .{};
+    routes: *RouteStack(R);
+    motion: *NavMotion(R);
+    // The screen in place, or the one moving; and while one moves, the one it
+    // uncovers.
+    top: Keyed;
+    under: ?Keyed = null;
+    progress: f32 = 0.0;
+
+    fit :: (self: *NavStack(R), proposal: ProposedSize) -> Size {
+        Size{ width = proposal.width ?? 0.0, height = proposal.height ?? 0.0 }
+    }
+
+    topFrame :: (self: *NavStack(R), bounds: Frame) -> Frame {
+        Frame.make(bounds.origin.x + bounds.size.width * self.progress, bounds.origin.y, bounds.size.width, bounds.size.height)
+    }
+
+    underFrame :: (self: *NavStack(R), bounds: Frame) -> Frame {
+        x := bounds.origin.x - bounds.size.width * PARALLAX * (1.0 - self.progress);
+        Frame.make(x, bounds.origin.y, bounds.size.width, bounds.size.height)
+    }
+
+    layout :: (self: *NavStack(R), bounds: Frame) {
+        if u := self.under { u.layout(self.underFrame(bounds)); }
+        self.top.layout(self.topFrame(bounds));
+    }
+
+    // The edge strip is declared while a pan may start or is running, and a
+    // hold over everything while two screens show.
+    render :: (self: *NavStack(R), rc: *RenderContext, frame: Frame) {
+        rc.pushClip(frame);
+        if u := self.under {
+            u.render(rc, self.underFrame(frame));
+            rc.addRect(frame, Color{ r = 0, g = 0, b = 0, a = (SHADE_ALPHA * (1.0 - self.progress)).(u8) });
+        }
+        self.top.render(rc, self.topFrame(frame));
+        rc.popClip();
+        if self.motion.panning or (self.under == null and self.routes.depth() > 1) {
+            motion := self.motion;
+            routes := self.routes;
+            width := frame.size.width;
+            rc.edgeRegion(self.id.value, Frame.make(frame.origin.x, frame.origin.y, EDGE_REACH, frame.size.height), .left,
+                mem.closure(|g: *PanGesture|_{ motion, routes, width } { motion.pan(routes, g, width) }));
+        }
+        if self.under != null {
+            rc.hitRegion(self.id.value, frame, mem.closure(|p: Point| -> HitPolicy { .hold }));
+        }
+    }
+}
+
+// The one way a route stack becomes a view. The id and the chrome's state are
+// this call site's, and each screen is `build` of its route under its entry's
+// key.
+navStack :: (routes: *RouteStack($R), build: Closure(R) -> View, site: SiteId = siteOf(@caller)) -> NavStack(R) {
+    id := elementId(site);
+    motion := useState(NavMotion(R), .{}, site).ptr;
+    motion.follow(routes, context.fluentFrameNs);
+    top := routes.topEntry();
+    if l := motion.leaving {
+        return NavStack(R){ id = id, routes = routes, motion = motion, progress = motion.progress,
+            top = screen(id, l, build), under = screen(id, top, build) };
+    }
+    if motion.moving() {
+        return NavStack(R){ id = id, routes = routes, motion = motion, progress = motion.progress,
+            top = screen(id, top, build), under = screen(id, routes.belowEntry()?!, build) };
+    }
+    NavStack(R){ id = id, routes = routes, motion = motion, top = screen(id, top, build) }
+}
+
+// A screen's scope folds the chrome's id with its entry's key, so two stacks
+// on screen at once never share one.
+private screen :: (nav: ElementId, entry: RouteEntry($R), build: Closure(R) -> View) -> Keyed {
+    hasher := source_site.Hasher{ state = nav.value };
+    hasher.writeU64Le(entry.key);
+    keyed(hasher.state) {
+        build(entry.route);
+    }
+}

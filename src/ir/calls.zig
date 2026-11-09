@@ -197,7 +197,7 @@ pub const CallResolver = struct {
             };
             if (Lowering.resolveBuiltin(bare_name)) |bid| {
                 const rt: TypeId = switch (bid) {
-                    .sqrt, .sin, .cos, .floor => blk: {
+                    .sqrt, .sin, .cos, .floor, .exp => blk: {
                         if (c.args.len > 0) {
                             const arg_ty = self.l.inferExprType(c.args[0]);
                             if (arg_ty == .f32) break :blk TypeId.f32;

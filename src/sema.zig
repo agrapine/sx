@@ -936,11 +936,12 @@ pub const Analyzer = struct {
                 if (call_node.callee.data == .field_access) {
                     if (self.fn_signatures.get(call_node.callee.data.field_access.field)) |sig| return sig.return_type;
                 }
-                // Built-in: sqrt/sin/cos returns same type as argument
+                // Built-in: sqrt/sin/cos/exp returns same type as argument
                 const base = baseName(callee_name);
                 if (std.mem.eql(u8, base, "@sqrt") or
                     std.mem.eql(u8, base, "@sin") or
-                    std.mem.eql(u8, base, "@cos"))
+                    std.mem.eql(u8, base, "@cos") or
+                    std.mem.eql(u8, base, "@exp"))
                 {
                     if (call_node.args.len > 0) return self.inferExprType(call_node.args[0]);
                     return .f64;

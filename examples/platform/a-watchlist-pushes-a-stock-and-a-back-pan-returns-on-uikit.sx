@@ -1,0 +1,245 @@
+// iOS-only: a watchlist app on a UIKitPlatform in Metal mode. The app's state
+// is a tab and one route stack per tab. A tap on a watchlist row pushes that
+// stock; the stock screen's back button pops it, and so does a pan from the
+// left edge, which can be let go short of half way to stay. The tab bar
+// switches tabs, each built under its tab's key, so a tab's stack and its
+// screens' state never pass to the other.
+//
+// Build + run:
+//   sx build --target ios-sim examples/platform/a-watchlist-pushes-a-stock-and-a-back-pan-returns-on-uikit.sx \
+//     -o /tmp/SxWatchlist --bundle /tmp/SxWatchlist.app \
+//     --bundle-id co.swipelab.sxwatchlist
+//   codesign --force --sign - --timestamp=none /tmp/SxWatchlist.app
+//   xcrun simctl install booted /tmp/SxWatchlist.app
+//   xcrun simctl launch --terminate-running-process booted co.swipelab.sxwatchlist
+
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/build.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/metal.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/uikit.sx";
+@import "modules/platform/uikit_app.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/renderer.sx";
+@import "modules/ui/fluent.sx";
+
+@framework "UIKit";
+@framework "QuartzCore";
+@framework "OpenGLES";
+
+HOST_FACE :: "/System/Library/Fonts/Supplemental/Arial.ttf";
+STAGE_DIR :: ".sx-tmp/watchlist";
+STAGE_FACE :: ".sx-tmp/watchlist/Arial.ttf";
+BUNDLE_FACE :: "assets/Arial.ttf";
+
+// A host without the face builds an app without one; the runtime answers
+// that with a non-zero exit.
+configure :: () {
+    opts := @buildOptions();
+    opts.addAssetDir(STAGE_DIR, "assets");
+    if !fs.exists(HOST_FACE) { return; }
+    if !fs.createDirAll(STAGE_DIR) { return; }
+    fs.copyFile(HOST_FACE, STAGE_FACE);
+}
+@run configure();
+
+FONT_SIZE :: 17.0;
+TAB_BAR :: 56.0;
+
+SYMBOLS :: .["AAPL", "MSFT", "NVDA", "AMZN", "GOOG", "META", "TSLA", "ASML", "SAP", "TSM", "AVGO", "ORCL"];
+
+Tab :: enum {
+    watchlist;
+    markets;
+}
+
+Route :: enum {
+    list;
+    stock: string;
+}
+
+// Where a list is scrolled is the app's, so a list a pushed stock covered is
+// where it was when the stock goes.
+App :: struct {
+    tab: Tab = .watchlist;
+    watchlist: fluent.RouteStack(Route);
+    markets: fluent.RouteStack(Route);
+    watchlistRows: fluent.ListState;
+    marketsRows: fluent.ListState;
+}
+
+gPlat     : *UIKitPlatform = null;
+gGpu      : *MetalGPU      = null;
+gRenderer : *UIRenderer    = null;
+gGlyphs   : *GlyphCache    = null;
+gRoot     : *fluent.UiRoot = null;
+gLoop     : *fluent.FrameLoop = null;
+gApp      : *App = null;
+
+BACKDROP :: fluent.Color{ r = 18, g = 23, b = 33, a = 255 };
+ROW :: fluent.Color{ r = 34, g = 41, b = 56, a = 255 };
+ACCENT :: fluent.Color{ r = 48, g = 120, b = 210, a = 255 };
+MUTED :: fluent.Color{ r = 140, g = 150, b = 170, a = 255 };
+
+stackOf :: (tab: Tab) -> *fluent.RouteStack(Route) =>
+    if tab == .watchlist then *gApp.watchlist else *gApp.markets;
+
+rowsOf :: (tab: Tab) -> *fluent.ListState =>
+    if tab == .watchlist then *gApp.watchlistRows else *gApp.marketsRows;
+
+title :: (tab: Tab) -> string => if tab == .watchlist then "Watchlist" else "Markets";
+
+// A row that pushes its stock onto the stack it was built for.
+row :: (stack: *fluent.RouteStack(Route), symbol: string) -> fluent.View {
+    v : fluent.View = fluent.tappable(
+        fluent.place(fluent.Label{ text = symbol, fontSize = FONT_SIZE },
+            fluent.Mod{ bg = ROW, corner = 10.0, padding = fluent.EdgeInsets.symmetric(16.0, 14.0),
+                margin = fluent.EdgeInsets.symmetric(12.0, 4.0) }),
+        mem.closure(||_{ stack, symbol } { stack.push(.stock(symbol)) }));
+    v
+}
+
+listScreen :: (tab: Tab) -> fluent.View {
+    stack := stackOf(tab);
+    insets := gPlat.safeInsets();
+    v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+        fluent.Rect{ fill = BACKDROP };
+        fluent.place(fluent.vstack(8.0) {
+            fluent.place(fluent.Label{ text = title(tab), fontSize = 28.0 },
+                fluent.Mod{ padding = fluent.EdgeInsets.symmetric(16.0, 8.0) });
+            fluent.lazyList(rowsOf(tab), SYMBOLS.len,
+                mem.closure(|i: i64| -> u64 { i.(u64) }),
+                mem.closure(|i: i64|_{ stack } -> fluent.View { row(stack, SYMBOLS[i]) }));
+        }, fluent.Mod{ margin = fluent.EdgeInsets{ top = insets.top, left = 0.0, bottom = 0.0, right = 0.0 } });
+    };
+    v
+}
+
+// The stock screen keeps a count of its taps in state of its own: two
+// stocks, or one stock pushed twice, count apart.
+stockScreen :: (tab: Tab, symbol: string) -> fluent.View {
+    stack := stackOf(tab);
+    taps := fluent.useState(i64, 0);
+    insets := gPlat.safeInsets();
+    v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+        fluent.Rect{ fill = BACKDROP };
+        fluent.place(fluent.vstack(12.0) {
+            fluent.tappable(fluent.place(fluent.Label{ text = "< Back", fontSize = FONT_SIZE, color = ACCENT },
+                fluent.Mod{ padding = fluent.EdgeInsets.symmetric(16.0, 10.0) }),
+                mem.closure(||_{ stack } { stack.pop() }));
+            fluent.place(fluent.Label{ text = symbol, fontSize = 34.0 },
+                fluent.Mod{ padding = fluent.EdgeInsets.symmetric(16.0, 0.0) });
+            fluent.tappable(fluent.place(fluent.Label{ text = concat("tapped ", intToString(taps.get())), fontSize = FONT_SIZE, color = MUTED },
+                fluent.Mod{ padding = fluent.EdgeInsets.symmetric(16.0, 10.0) }),
+                mem.closure(||_{ taps } { taps.set(taps.get() + 1) }));
+        }, fluent.Mod{ margin = fluent.EdgeInsets{ top = insets.top, left = 0.0, bottom = 0.0, right = 0.0 } });
+    };
+    v
+}
+
+screen :: (tab: Tab, r: Route) -> fluent.View {
+    match r {
+        case .list: listScreen(tab);
+        case .stock: |s| stockScreen(tab, s);
+    }
+}
+
+tabButton :: (tab: Tab) -> fluent.View {
+    color := if gApp.tab == tab then ACCENT else MUTED;
+    v : fluent.View = fluent.tappable(
+        fluent.place(fluent.Label{ text = title(tab), fontSize = FONT_SIZE, color = color },
+            fluent.Mod{ padding = fluent.EdgeInsets.symmetric(24.0, 16.0) }),
+        mem.closure(||_{ tab } { gApp.tab = tab; }));
+    v
+}
+
+build :: () -> fluent.View {
+    insets := gPlat.safeInsets();
+    tab := gApp.tab;
+    v : fluent.View = fluent.vstack(0.0) {
+        fluent.place(fluent.keyed(xx tab) {
+            fluent.navStack(stackOf(tab), mem.closure(|r: Route|_{ tab } -> fluent.View { screen(tab, r) }));
+        }, fluent.Mod{ height = gRoot.viewport.height - TAB_BAR - insets.bottom });
+        fluent.place(fluent.hstack(0.0) {
+            fluent.Spacer{};
+            tabButton(.watchlist);
+            fluent.Spacer{};
+            tabButton(.markets);
+            fluent.Spacer{};
+        }, fluent.Mod{ height = TAB_BAR + insets.bottom, bg = ROW });
+    };
+    v
+}
+
+frame :: () {
+    fc := gPlat.beginFrame();
+
+    // The layer is created during the scene connect, which fires after
+    // main() has returned into UIApplicationMain.
+    if gGpu.layer == null {
+        glLayer := gPlat.glLayer;
+        if glLayer == null { return; }
+        if !gGpu.init(glLayer, gPlat.pixelW, gPlat.pixelH) { return; }
+        gGlyphs.setDpiScale(fc.dpiScale);
+        gRenderer.dpiScale = fc.dpiScale;
+    }
+
+    events := gPlat.pollEvents();
+    i : i64 = 0;
+    while i < events.len {
+        match events.ptr[i] {
+            case .input: |ie| { gRoot.queue.push(ie); }
+            else: {}
+        }
+        i += 1;
+    }
+
+    bg : ClearColor = .{ r = 0.07, g = 0.09, b = 0.13, a = 1.0 };
+    if !gGpu.beginFrame(bg) { return; }
+    gRoot.viewport = fluent.Size{ width = fc.viewportW, height = fc.viewportH };
+    gLoop.frame(time.monoNs());
+
+    gRenderer.begin(fc.viewportW, fc.viewportH, gGlyphs.textureId);
+    gRenderer.process(*gRoot.snapshot.scene);
+    gGlyphs.uploadAtlasToGpu();
+    gRenderer.flush();
+    gGpu.endFrame(0);
+    gPlat.endFrame();
+}
+
+main :: () -> i32 {
+    inline if @host.os != .ios { return 0; }
+
+    plat := mem.make(context.allocator, UIKitPlatform{ gpuMode = .metal });
+    if !plat.init("Sx Watchlist", 0, 0) { return 1; }
+    gPlat = plat;
+
+    gGpu = mem.make(context.allocator, MetalGPU{});
+    if !gGpu.init(null, 0, 0) { return 1; }
+
+    gRenderer = mem.make(context.allocator, UIRenderer{});
+    gRenderer.gpu = gGpu.(GPU);
+    gRenderer.init();
+
+    gGlyphs = mem.make(context.allocator, GlyphCache{});
+    gGlyphs.gpu = gGpu.(GPU);
+    if !gGlyphs.init(BUNDLE_FACE, FONT_SIZE) { return 1; }
+    fluent.setGlobalFont(gGlyphs);
+
+    gApp = mem.make(context.allocator, App{
+        watchlist = fluent.RouteStack(Route).init(.list),
+        markets = fluent.RouteStack(Route).init(.list),
+        watchlistRows = fluent.ListState.init(context.allocator),
+        marketsRows = fluent.ListState.init(context.allocator),
+    });
+
+    gRoot = mem.make(context.allocator, fluent.UiRoot.init(fluent.Size{ width = 0.0, height = 0.0 }, context.allocator));
+    gLoop = mem.make(context.allocator, fluent.FrameLoop.init(gRoot, mem.closure(|| -> fluent.View { build() }), context.allocator));
+
+    uikitAppRun(plat, frame);
+    plat.shutdown();
+    0
+}
