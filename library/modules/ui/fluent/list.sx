@@ -25,9 +25,11 @@
 //
 // Past an end the list is pulled by `overscroll`, which its edge shows. The
 // pointer's travel past an end goes into the pull; once no finger holds the
-// list, the edge's spring brings the pull back, and a fling that meets an
-// end hands its velocity to that spring. Under reduced motion every edge
-// clamps.
+// list, the edge's spring brings the pull back. A fling that meets an end
+// hands its velocity to that spring, and so does a release past an end,
+// unless it heads for the content and carries further than the pull: that
+// release spends the pull and flings the content on. Under reduced motion
+// every edge clamps.
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
 @import "modules/ui/types.sx";
@@ -56,12 +58,14 @@ private RUBBER_BAND :: 0.55;
 private RUBBER_BAND_OMEGA :: 10.0;
 // Android's EdgeEffect stretch: a pull of `p` viewports stretches the rows
 // 0.016·p + 0.016·(1 − e^(−p·e/0.33)), a pull goes no further than one
-// viewport, and its spring meets a fling at 13 times the fling's velocity.
+// viewport, its spring meets a fling or a release at 13 times its velocity,
+// and a fling out of it spends 4 points of pull per point of travel.
 private STRETCH_INTENSITY :: 0.016;
 private STRETCH_EXP_SCALE :: 8.2372;
 private STRETCH_OMEGA :: 24.657;
 private STRETCH_DAMPING :: 0.98;
 private STRETCH_ABSORB :: 13.0;
+private STRETCH_FLING_SPEND :: 4.0;
 
 private exp :: (x: f64) -> f64 extern;
 
@@ -85,20 +89,35 @@ nativeListEdge :: () -> ListEdge {
     .clamp
 }
 
-// The spring that brings an edge's pull back: its natural frequency in
-// radians per second, its damping ratio, and how many times a fling's
-// velocity the pull takes on where the fling meets the end. A rubber band
-// moves the rows by 0.55 of a short pull, so its pull takes on 1/0.55 of
-// the fling's velocity and the rows keep their speed on screen.
-private EdgeSpring :: struct {
+// How an edge's pull moves once no finger holds the list: the natural
+// frequency in radians per second and the damping ratio of the spring that
+// brings it back; how many times a fling's velocity the pull takes on where
+// the fling meets the end, and gives back where it leaves; how many times a
+// release's velocity it takes on; and the points of pull a fling out of it
+// spends per point of travel. A rubber band moves the rows by 0.55 of a
+// short pull, so its pull takes on 1/0.55 of a fling's velocity and the
+// rows keep their speed on screen; a release past an end is already the
+// pull's velocity.
+private EdgeMotion :: struct {
     omega: f32;
     damping: f32;
     absorb: f32;
+    release: f32;
+    spend: f32;
 }
 
-private edgeSpring :: (edge: ListEdge) -> EdgeSpring {
-    if edge == .stretch { return EdgeSpring{ omega = STRETCH_OMEGA, damping = STRETCH_DAMPING, absorb = STRETCH_ABSORB }; }
-    EdgeSpring{ omega = RUBBER_BAND_OMEGA, damping = 1.0, absorb = 1.0 / RUBBER_BAND }
+private edgeMotion :: (edge: ListEdge) -> EdgeMotion {
+    if edge == .stretch {
+        return EdgeMotion{ omega = STRETCH_OMEGA, damping = STRETCH_DAMPING, absorb = STRETCH_ABSORB, release = STRETCH_ABSORB, spend = STRETCH_FLING_SPEND };
+    }
+    EdgeMotion{ omega = RUBBER_BAND_OMEGA, damping = 1.0, absorb = 1.0 / RUBBER_BAND, release = 1.0, spend = 1.0 }
+}
+
+// How far a fling at `v` points per second carries before it falls under
+// the floor.
+private flingTravel :: (v: f32) -> f32 {
+    speed := if v < 0.0 then -v else v;
+    (speed - FLING_FLOOR) * 0.001 / (1.0 - FLING_DECAY)
 }
 
 ListState :: struct {
@@ -126,9 +145,12 @@ ListState :: struct {
     travel: f32 = 0.0;
     // A finger holds the list, so only the finger moves it.
     held: bool = false;
-    // Points per second along the axis — of the content within bounds, of
-    // the pull past an end — and the clock readings the velocity and the
-    // motion were last advanced at.
+    // Past an end, the edge's spring holds the pull, rather than a fling
+    // that spends the pull before it moves the content.
+    springing: bool = false;
+    // Points per second along the axis — of the pull while `springing`, else
+    // of the content — and the clock readings the velocity and the motion
+    // were last advanced at.
     velocity: f32 = 0.0;
     lastMoveNs: i64 = 0;
     lastFrameNs: ?i64 = null;
@@ -162,6 +184,7 @@ ListState :: struct {
             case .dragStart: {
                 self.travel += dir * g.delta.y;
                 self.held = true;
+                self.springing = false;
                 self.velocity = 0.0;
                 self.lastMoveNs = g.timeNs;
             }
@@ -227,8 +250,11 @@ ListState :: struct {
     // Carries the list on to the frame clock's reading, a millisecond at a
     // time. Within bounds a fling decays; `end` is the offset at which it
     // meets an end, when it meets one by then, and that end takes the fling
-    // into its spring. Past an end the spring pulls the list back, and a list
-    // the spring throws back within bounds flings on from the next frame.
+    // into its spring. Past an end a fling that heads for the content and
+    // carries further than the pull spends the pull before it moves the
+    // content; any other velocity there goes to the spring, which pulls the
+    // list back, and a list the spring throws back within bounds flings on
+    // from the next frame.
     advance :: (self: *ListState, nowNs: i64, end: ?f32, edge: ListEdge) {
         step := self.step(nowNs);
         ms : i64 = 0;
@@ -240,7 +266,7 @@ ListState :: struct {
             self.lastFrameNs = nowNs - s % 1_000_000;
         }
         if self.held { return; }
-        spring := edgeSpring(edge);
+        motion := edgeMotion(edge);
         while ms > 0 {
             ms -= 1;
             if self.overscroll == 0.0 {
@@ -253,21 +279,34 @@ ListState :: struct {
                             self.velocity = 0.0;
                             break;
                         }
-                        self.velocity *= spring.absorb;
-                        self.springStep(edge, spring);
+                        self.springing = true;
+                        self.velocity *= motion.absorb;
+                        self.springStep(edge, motion);
                         continue;
                     }
                 }
                 self.offset = to;
                 self.velocity *= FLING_DECAY;
-            } else {
-                was := self.overscroll;
-                self.springStep(edge, spring);
-                if self.overscroll * was <= 0.0 {
-                    self.overscroll = 0.0;
-                    self.velocity /= spring.absorb;
-                    break;
-                }
+                continue;
+            }
+            pulled := if self.overscroll < 0.0 then -self.overscroll else self.overscroll;
+            if !self.springing and self.velocity * self.overscroll < 0.0 and flingTravel(self.velocity) > pulled {
+                x := self.overscroll + self.velocity * 0.001 * motion.spend;
+                self.overscroll = if x * self.overscroll <= 0.0 then 0.0 else x;
+                self.velocity *= FLING_DECAY;
+                continue;
+            }
+            if !self.springing {
+                self.springing = true;
+                self.velocity *= motion.release;
+            }
+            was := self.overscroll;
+            self.springStep(edge, motion);
+            if self.overscroll * was <= 0.0 {
+                self.overscroll = 0.0;
+                self.springing = false;
+                self.velocity /= motion.absorb;
+                break;
             }
         }
         if self.velocity < FLING_FLOOR and self.velocity > -FLING_FLOOR {
@@ -281,8 +320,8 @@ ListState :: struct {
     }
 
     // One millisecond of the edge's spring on the pull.
-    springStep :: (self: *ListState, edge: ListEdge, spring: EdgeSpring) {
-        accel := 0.0 - spring.omega * spring.omega * self.overscroll - 2.0 * spring.damping * spring.omega * self.velocity;
+    springStep :: (self: *ListState, edge: ListEdge, motion: EdgeMotion) {
+        accel := 0.0 - motion.omega * motion.omega * self.overscroll - 2.0 * motion.damping * motion.omega * self.velocity;
         self.velocity += accel * 0.001;
         self.overscroll += self.velocity * 0.001;
         if edge == .stretch and (self.overscroll > self.extent or self.overscroll < -self.extent) {
@@ -408,7 +447,7 @@ LazyList :: @OpenVariant(View) {
         }
 
         end : ?f32 = null;
-        if !st.held and st.overscroll == 0.0 and st.velocity != 0.0 {
+        if !st.held and st.velocity != 0.0 and (st.overscroll == 0.0 or !st.springing) {
             if step := st.step(context.fluentFrameNs) {
                 speed := if st.velocity < 0.0 then -st.velocity else st.velocity;
                 end = self.end(st.velocity > 0.0, speed * step.(f32) / 1_000_000_000.0, w, h);
