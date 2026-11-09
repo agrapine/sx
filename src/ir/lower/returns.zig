@@ -811,11 +811,7 @@ pub fn shapeAnswer(self: *Lowering, fd: *const ast.FnDecl, raw: Inferred) Answer
     }
     var scope = generics_mod.installTypeBindings(self, bindings);
     defer scope.exit();
-    const resolved = self.resolveTypeWithBindings(rtn);
-    var answered = resolved;
-    if (self.declIdOf(.{ .fn_decl = fd })) |id| {
-        if (self.inferred_channels.get(id)) |chan| answered = lower_error.withErrorChannel(self, resolved, chan);
-    }
+    const answered = lower_error.withInferredChannel(self, fd, self.resolveTypeWithBindings(rtn));
     if (recovered) |name| return .{ .recovered = .{ .binder = name, .type = answered } };
     return .{ .type = answered };
 }

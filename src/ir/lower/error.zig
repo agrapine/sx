@@ -2164,6 +2164,13 @@ pub fn withErrorChannel(self: *Lowering, ret: TypeId, chan: TypeId) TypeId {
     };
 }
 
+/// `ret`, a resolution of `fd`'s written return, with the channel `fd`'s bare
+/// `!` converged to, once it has converged.
+pub fn withInferredChannel(self: *Lowering, fd: *const ast.FnDecl, ret: TypeId) TypeId {
+    const id = self.declIdOf(.{ .fn_decl = fd }) orelse return ret;
+    return withErrorChannel(self, ret, self.inferred_channels.get(id) orelse return ret);
+}
+
 /// Give a bare-`!` declaration the channel its body converged to: the interned
 /// flatten-merge of `members` becomes the declaration's channel TypeId, on the
 /// already-declared signature and on every later re-resolution of it.

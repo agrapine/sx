@@ -2145,11 +2145,7 @@ pub const Lowering = struct {
         // (`resolveParamType` et al.), not in the common resolver — return
         // types are re-resolved in many places (call-result typing, protocol
         // impls) that a central reject would wrongly trip.
-        const resolved = self.resolveTypeWithBindings(fd.return_type.?);
-        if (self.declIdOf(.{ .fn_decl = fd })) |id| {
-            if (self.inferred_channels.get(id)) |chan| return self.withErrorChannel(resolved, chan);
-        }
-        return resolved;
+        return self.withInferredChannel(fd, self.resolveTypeWithBindings(fd.return_type.?));
     }
 
     pub const refuseUntypedReturn = lower_returns.refuseUntyped;
@@ -5094,7 +5090,7 @@ pub const Lowering = struct {
     pub const astChannelIsInferred = lower_error.astChannelIsInferred;
     pub const declaredChannelTags = lower_error.declaredChannelTags;
     pub const edgeCalleeDecl = lower_error.edgeCalleeDecl;
-    pub const withErrorChannel = lower_error.withErrorChannel;
+    pub const withInferredChannel = lower_error.withInferredChannel;
     pub const materialiseInferredChannel = lower_error.materialiseInferredChannel;
     pub const materialiseDynChannel = lower_error.materialiseDynChannel;
     pub const inferredErrorSet = lower_error.inferredErrorSet;

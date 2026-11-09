@@ -1013,17 +1013,18 @@ pub const CallResolver = struct {
     const WrittenIn = enum { caller, callee };
 
     /// The return a call to `fd`, a function with no type parameters written
-    /// at module level, types as before it lowers: its written return, or the
-    /// routine's answer. Both are read under `fd`'s own substitution, which
-    /// binds nothing, not under that of the instance the call is typed in.
+    /// at module level, types as before it lowers: its written return with the
+    /// channel a bare `!` converged to, or the routine's answer. Both are read
+    /// under `fd`'s own substitution, which binds nothing, not under that of
+    /// the instance the call is typed in.
     fn plainReturn(self: CallResolver, fd: *const ast.FnDecl, written_in: WrittenIn) TypeId {
         const pin = Lowering.SubstitutionPin.enter(self.l, module_level);
         defer pin.restore();
         const rt = self.l.writtenReturn(fd) orelse return self.l.returnOfCallee(fd);
-        return switch (written_in) {
+        return self.l.withInferredChannel(fd, switch (written_in) {
             .caller => self.l.resolveType(rt),
             .callee => self.l.resolveTypeInEnvironment(self.l.functionEnvironment(fd), rt),
-        };
+        });
     }
 
     /// Build a namespace-call plan exclusively from the selected declaration.
