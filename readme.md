@@ -368,6 +368,8 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Secure store** — `@import "modules/platform/secure_store.sx"`. `secureStore.put(name, value)`, `secureStore.get(name)` (`?string`, null when absent) and `secureStore.delete(name)` keep named secrets in the Keychain on iOS and macOS and under an Android Keystore key on Android, whose Activity calls `secureStore.attach(context.jni, activity)` in `onCreate`.
 
+**Share, links, badges, background fetch** — on a `Platform` (`modules/platform/api.sx`). `share(items, anchor)` hands `ShareItem`s (`.text`, `.url`) to the system share sheet. `setBadge(count)` badges the app icon: iOS asks for notification permission at the first count above 0, and Android launchers badge from notifications alone. A link the app is opened with arrives as `PlatformEvent.openUrl`, for the schemes and domains `@BuildOptions.addUrlScheme` / `addLinkDomain` claim; an Android Activity hands `onNewIntent` to `sxAndroidOpenIntent`. `scheduleBackgroundFetch(interval)` has the system run the app's fetch in the background: `UIKitPlatform.backgroundFetch` with `@BuildOptions.backgroundFetch` on iOS, and on Android the app's `JobService` class, named in `AndroidPlatform.backgroundFetchService`, whose `onStartJob` calls `sxAndroidStartBackgroundFetch`.
+
 **Volatile** — `@volatileLoad(T, addr)` / `@volatileStore(T, addr, v)` from `core.sx`. Not atomic.
 
 **C-variadic** — a trailing `..` on an `abi(.c)` / `extern` / `export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.

@@ -35,6 +35,7 @@
 // without changing the lifecycle.
 
 @import "modules/std.sx";
+@import "modules/std/thread.sx";
 @import "modules/build.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/input.sx";
@@ -56,6 +57,38 @@ JContext :: @JniClass("android/content/Context") extern {
     getAssets           :: (self: *Self) -> *AssetManagerJ;
     getSystemService    :: (self: *Self, name: *JString) -> *JObject;
     getNoBackupFilesDir :: (self: *Self) -> *JFile;
+    getPackageName      :: (self: *Self) -> *JString;
+    startActivity       :: (self: *Self, intent: *Intent);
+}
+Intent :: @JniClass("android/content/Intent") extern {
+    new       :: (action: *JString) -> *Self;
+    // Null for an intent that names no action, or no data.
+    getAction :: (self: *Self) -> *JString;
+    getData   :: (self: *Self) -> *Uri;
+    getFlags  :: (self: *Self) -> i32;
+    setType   :: (self: *Self, mimeType: *JString) -> *Intent;
+    putExtra  :: (self: *Self, name: *JString, value: *JString) -> *Intent;
+}
+Uri :: @JniClass("android/net/Uri") extern {
+    toString :: (self: *Self) -> *JString;
+}
+ComponentName :: @JniClass("android/content/ComponentName") extern {
+    new :: (pkg: *JString, cls: *JString) -> *Self;
+}
+JobService :: @JniClass("android/app/job/JobService", extends = JContext) extern {
+    jobFinished :: (self: *Self, params: *JobParameters, wantsReschedule: bool);
+}
+JobParameters :: @JniClass("android/app/job/JobParameters") extern { }
+JobInfo :: @JniClass("android/app/job/JobInfo") extern { }
+JobInfoBuilder :: @JniClass("android/app/job/JobInfo$Builder") extern {
+    new                    :: (jobId: i32, service: *ComponentName) -> *Self;
+    setPeriodic            :: (self: *Self, intervalMillis: i64) -> *JobInfoBuilder;
+    setRequiredNetworkType :: (self: *Self, networkType: i32) -> *JobInfoBuilder;
+    setPersisted           :: (self: *Self, persisted: bool) -> *JobInfoBuilder;
+    build                  :: (self: *Self) -> *JobInfo;
+}
+JobScheduler :: @JniClass("android/app/job/JobScheduler") extern {
+    schedule :: (self: *Self, job: *JobInfo) -> i32;
 }
 JFile :: @JniClass("java/io/File") extern {
     getAbsolutePath :: (self: *Self) -> *JString;
@@ -103,6 +136,7 @@ JView :: @JniClass("android/view/View") extern {
     setSystemUiVisibility   :: (self: *Self, visibility: i32);
     setImportantForAutofill :: (self: *Self, mode: i32);
     getLocationOnScreen     :: (self: *Self, location: *JObject) @JniMethod(descriptor = "([I)V");
+    getContext              :: (self: *Self) -> *JContext;
 }
 JWindow :: @JniClass("android/view/Window") extern {
     getWindowManager          :: (self: *Self) -> *JWindowManager;
@@ -119,6 +153,7 @@ JDisplay :: @JniClass("android/view/Display") extern {
 ActivityClass :: @JniClass("android/app/Activity", extends = JContext) extern {
     setContentView :: (self: *Self, v: *JView);
     getWindow :: (self: *Self) -> *JWindow;
+    getIntent :: (self: *Self) -> *Intent;
 }
 
 EditorInfo :: @JniClass("android/view/inputmethod/EditorInfo") extern { }
@@ -181,6 +216,15 @@ ANDROID_KEYCODE_FORWARD_DEL :i32: 112;
 // android.view.WindowManager.LayoutParams.
 ANDROID_SOFT_INPUT_STATE_ALWAYS_HIDDEN :i32: 0x03;
 ANDROID_SOFT_INPUT_ADJUST_RESIZE       :i32: 0x10;
+// android.content.Intent: a launch from Recents hands the Activity the
+// intent it started with, link and all.
+ANDROID_ACTION_VIEW                          :: "android.intent.action.VIEW";
+ANDROID_ACTION_SEND                          :: "android.intent.action.SEND";
+ANDROID_EXTRA_TEXT                           :: "android.intent.extra.TEXT";
+ANDROID_FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY :i32: 0x00100000;
+// android.app.job.JobInfo. The app's background fetch is its one job.
+ANDROID_FETCH_JOB_ID      :i32: 0x5358;
+ANDROID_NETWORK_TYPE_ANY  :i32: 1;
 // android.view.View.
 ANDROID_SYSTEM_UI_FLAG_LAYOUT_STABLE          :i32: 0x100;
 ANDROID_SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION :i32: 0x200;
@@ -394,6 +438,16 @@ AndroidPlatform :: struct {
     insetBottomPx:   i32 = 0;
     insetRightPx:    i32 = 0;
     keyboardPx:      i32 = 0;
+    // The text the share sheet is to offer and the interval the background
+    // fetch is to run at, for the UI thread; and the links the Activity was
+    // opened with, for the next batch. The text is `imeQueue.gpa`'s.
+    shareWanted:     ?string = null;
+    fetchWanted:     ?f64 = null;
+    links:           List(string) = .{};
+
+    // The runtime path of the app's JobService class, which runs its
+    // background fetch: `co/example/app/SxFetch`. Unset, the app has none.
+    backgroundFetchService: ?string = null;
 }
 
 // ── User-facing helpers for the consumer's `main = true` Activity ────────
@@ -648,9 +702,9 @@ sxAndroidAttachTextInput :: (plat: *AndroidPlatform, env: *void, activity: *Acti
     }
 }
 
-sxAndroidSystemService :: (activity: *ActivityClass, name: string) -> *JObject {
+sxAndroidSystemService :: (ctx: *JContext, name: string) -> *JObject {
     s := jniString(context.jni, name);
-    service := activity.getSystemService(s.(*JString));
+    service := ctx.getSystemService(s.(*JString));
     jniDeleteLocalRef(context.jni, s);
     service
 }
@@ -796,6 +850,102 @@ sxAndroidPostAutofill :: (plat: *AndroidPlatform, field: ?AndroidAutofillField) 
     }
 }
 
+// Render thread: the items for the share sheet, one a line as an
+// ACTION_SEND's text carries them, parked for the UI thread in place of any
+// it has not offered yet.
+sxAndroidPostShare :: (plat: *AndroidPlatform, items: []ShareItem) {
+    if t := plat.textInput {
+        text := StringBuilder.init(plat.imeQueue.gpa);
+        for item, i in items, 0.. {
+            if i > 0 { text.write("\n"); }
+            match item {
+                case .text: |s| { text.write(s); }
+                case .url: |s| { text.write(s); }
+            }
+        }
+        c.pthread_mutex_lock(*plat.uiMutex);
+        if parked := plat.shareWanted { plat.imeQueue.gpa.free(parked); }
+        plat.shareWanted = text.finish();
+        c.pthread_mutex_unlock(*plat.uiMutex);
+        sxAndroidEventfdWrite(t.wakeFd, 1);
+    }
+}
+
+// Render thread: the background fetch's interval, for the UI thread.
+sxAndroidPostFetch :: (plat: *AndroidPlatform, interval: f64) {
+    if t := plat.textInput {
+        c.pthread_mutex_lock(*plat.uiMutex);
+        plat.fetchWanted = interval;
+        c.pthread_mutex_unlock(*plat.uiMutex);
+        sxAndroidEventfdWrite(t.wakeFd, 1);
+    }
+}
+
+// UI thread: the link a VIEW intent carries goes out as an `openUrl` in the
+// next batch. Call from the Activity's `onNewIntent`; `androidAppAttach`
+// takes the intent the Activity started with.
+sxAndroidOpenIntent :: (plat: *AndroidPlatform, env: *void, intent: *Intent) {
+    url : ?string = null;
+    push .{ jni = env, allocator = plat.imeQueue.gpa } { url = sxAndroidIntentLink(intent); }
+    if u := url {
+        c.pthread_mutex_lock(*plat.uiMutex);
+        plat.links.append(u, plat.imeQueue.gpa);
+        c.pthread_mutex_unlock(*plat.uiMutex);
+    }
+}
+
+// The link a VIEW intent carries, from context.allocator; null for any other
+// intent, and for one Recents hands back, whose link the app opened before.
+sxAndroidIntentLink :: (intent: *Intent) -> ?string {
+    if (intent.getFlags() & ANDROID_FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0 { return null; }
+    action := intent.getAction();
+    if action == null { return null; }
+    name := jniStringUtf8(context.jni, action);
+    defer context.allocator.free(name);
+    if name != ANDROID_ACTION_VIEW { return null; }
+    data := intent.getData();
+    if data == null { return null; }
+    jniStringUtf8(context.jni, data.toString())
+}
+
+// Render thread: the links that arrived go out in the batch.
+sxAndroidDrainLinks :: (plat: *AndroidPlatform) {
+    c.pthread_mutex_lock(*plat.uiMutex);
+    for url in plat.links.items { plat.events.append(.openUrl(url)); }
+    plat.links.len = 0;
+    c.pthread_mutex_unlock(*plat.uiMutex);
+}
+
+// UI thread: the share sheet over the view's Activity.
+sxAndroidShare :: (view: *JView, text: string) {
+    env := context.jni;
+    send := Intent.new(jniString(env, ANDROID_ACTION_SEND).(*JString));
+    send.setType(jniString(env, "text/plain").(*JString));
+    send.putExtra(jniString(env, ANDROID_EXTRA_TEXT).(*JString), jniString(env, text).(*JString));
+    intents := jniFindClass(env, "android/content/Intent");
+    chooser := @JniStaticCall(*Intent, env, intents, "createChooser", "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;", send, null);
+    view.getContext().startActivity(chooser);
+}
+
+// UI thread: the app's JobService runs as a periodic job, kept across
+// reboots and run when the device has a network. A job scheduled again
+// replaces the one before it.
+sxAndroidScheduleFetch :: (plat: *AndroidPlatform, view: *JView, interval: f64) {
+    env := context.jni;
+    ctx := view.getContext();
+    path := plat.backgroundFetchService?!;
+    dotted := context.allocator.clone(path);
+    defer context.allocator.free(dotted);
+    for b, i in dotted, 0.. { if b == '/' { dotted[i] = '.'; } }
+    component := ComponentName.new(ctx.getPackageName(), jniString(env, dotted).(*JString));
+    job := JobInfoBuilder.new(ANDROID_FETCH_JOB_ID, component)
+        .setPeriodic((interval * 1000.0).(i64))
+        .setRequiredNetworkType(ANDROID_NETWORK_TYPE_ANY)
+        .setPersisted(true)
+        .build();
+    sxAndroidSystemService(ctx, "jobscheduler").(*void).(*JobScheduler).schedule(job);
+}
+
 // The field autofill serves while `session` is focused: one that holds a
 // username or a password, at its box in the view's pixels.
 sxAndroidAutofillField :: (plat: *AndroidPlatform, session: ?*TextInputSession) -> ?AndroidAutofillField {
@@ -831,10 +981,14 @@ sxAndroidUiWake :: (fd: i32, events: i32, data: *void) -> i32 abi(.c) {
     restart := plat.inputRestart;
     plat.inputRestart = false;
     wanted := plat.autofillWanted;
+    share := plat.shareWanted;
+    plat.shareWanted = null;
+    fetch := plat.fetchWanted;
+    plat.fetchWanted = null;
     c.pthread_mutex_unlock(*plat.uiMutex);
 
     if t := plat.textInput {
-        if jniPushLocalFrame(t.env, 16) {
+        if jniPushLocalFrame(t.env, 32) {
             push .{ jni = t.env } {
                 view := t.view.(*JView);
                 inputMethods := t.inputMethods.(*InputMethodManager);
@@ -857,11 +1011,14 @@ sxAndroidUiWake :: (fd: i32, events: i32, data: *void) -> i32 abi(.c) {
                 if manager := t.autofill {
                     sxAndroidServeAutofill(plat, manager.(*AutofillManager), view, wanted);
                 }
+                if text := share { sxAndroidShare(view, text); }
+                if interval := fetch { sxAndroidScheduleFetch(plat, view, interval); }
             }
             if jniExceptionCheck(t.env) { jniExceptionClear(t.env); }
             jniPopLocalFrame(t.env);
         }
     }
+    if text := share { plat.imeQueue.gpa.free(text); }
     1
 }
 
@@ -935,6 +1092,61 @@ sxAndroidAutofill :: (plat: *AndroidPlatform, values: *SparseArray) {
     }
 }
 
+// ── Background fetch ────────────────────────────────────────────────────
+//
+// The app's JobService class runs its fetch: the system starts it in the
+// app's process, or in one of its own when the app's is gone, where no
+// Activity has run. Its `onStartJob` calls `sxAndroidStartBackgroundFetch`;
+// its `onStopJob` answers false, and a fetch it stops runs to its end.
+
+// A fetch's run: the JavaVM, global references to the service and its job's
+// parameters, and the allocator the run came from.
+AndroidFetchRun :: struct {
+    vm: *void;
+    service: *void;
+    params: *void;
+    fetch: BackgroundFetch;
+    allocator: Allocator;
+}
+
+// From the service's `onStartJob`: `fetch` runs on a thread of its own, which
+// finishes the job with its answer, and a fetch that did not get what it
+// went for is retried sooner. Answers whether the job runs on past the call.
+sxAndroidStartBackgroundFetch :: (service: *JobService, params: *JobParameters, fetch: BackgroundFetch) -> bool {
+    env := context.jni;
+    run := mem.make(context.allocator, AndroidFetchRun{
+        vm = jniJavaVm(env),
+        service = jniNewGlobalRef(env, service),
+        params = jniNewGlobalRef(env, params),
+        fetch = fetch,
+        allocator = context.allocator,
+    });
+    worker := thread.Thread.spawn(sxAndroidFetchThread, run) catch {
+        jniDeleteGlobalRef(env, run.service);
+        jniDeleteGlobalRef(env, run.params);
+        context.allocator.free(run);
+        return false;
+    };
+    worker.detach();
+    true
+}
+
+sxAndroidFetchThread :: (arg: *void) -> *void abi(.c) {
+    run := arg.(*AndroidFetchRun);
+    vm := run.vm;
+    env := jniAttachThread(vm);
+    push .{ jni = env, allocator = run.allocator } {
+        fetch := run.fetch;
+        fetched := fetch();
+        run.service.(*JobService).jobFinished(run.params.(*JobParameters), !fetched);
+        jniDeleteGlobalRef(env, run.service);
+        jniDeleteGlobalRef(env, run.params);
+        context.allocator.free(run);
+    }
+    jniDetachThread(vm);
+    null
+}
+
 // ── Platform impl ───────────────────────────────────────────────────────
 
 impl Platform for AndroidPlatform {
@@ -976,6 +1188,7 @@ impl Platform for AndroidPlatform {
 
     pollEvents :: (self: *AndroidPlatform) -> []PlatformEvent {
         sxAndroidDrainTouches(self, *self.events);
+        sxAndroidDrainLinks(self);
         sxAndroidApplyImeEdits(self);
         composeEventBatch(*self.batch, *self.events, *self.imeQueue)
     }
@@ -1035,6 +1248,22 @@ impl Platform for AndroidPlatform {
     hideKeyboard :: (self: *AndroidPlatform) {
         if session := self.session { session.abandon(); }
         sxAndroidPostKeyboard(self, .hide);
+    }
+
+    // The ACTION_SEND chooser, a sheet that points at nothing.
+    share :: (self: *AndroidPlatform, items: []ShareItem, anchor: Frame) {
+        sxAndroidPostShare(self, items);
+    }
+
+    // Launchers badge the icon from the app's notifications: Android has no
+    // count to set.
+    setBadge :: (self: *AndroidPlatform, count: i64) { }
+
+    // A periodic job for `backgroundFetchService`. Android runs a periodic
+    // job at most every 15 minutes.
+    scheduleBackgroundFetch :: (self: *AndroidPlatform, interval: f64) {
+        if self.backgroundFetchService == null { @panic("AndroidPlatform.scheduleBackgroundFetch: name the app's JobService in backgroundFetchService"); }
+        sxAndroidPostFetch(self, interval);
     }
 
     stop :: (self: *AndroidPlatform) {
