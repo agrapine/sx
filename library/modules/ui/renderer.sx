@@ -8,11 +8,17 @@
 @import "modules/ui/render.sx";
 @import "modules/ui/glyph_cache.sx";
 @import "modules/ui/font.sx";
+@import "modules/ui/path.sx";
+@import "modules/ui/tessellator.sx";
 
 // Vertex: pos(2) + uv(2) + color(4) + params(4) + stroke(4) = 16 floats
 UI_VERTEX_FLOATS :i64: 16;
 UI_VERTEX_BYTES  :i64: 64;
 MAX_UI_VERTICES  :i64: 16384;
+
+// `params.x` of a path triangle's vertices, which the fragment stage covers
+// from `uv` and the rest of `params`; see ui/tessellator.sx.
+private PATH_MODE :f32: -3.0;
 
 UIRenderer :: struct {
     // GL-side handles. Used when `gpu == null`.
@@ -67,6 +73,9 @@ UIRenderer :: struct {
     // drawing through the UI pipeline.
     uiProj: Mat4 = .{};
 
+    // Tessellates path nodes at `dpiScale`; `init` makes it.
+    paths: Tessellator = ---;
+
     init :: (self: *UIRenderer) {
         // Allocate vertex scratch (CPU side) — same for both backends.
         bufSize := MAX_UI_VERTICES * UI_VERTEX_BYTES;
@@ -74,6 +83,7 @@ UIRenderer :: struct {
         c.memset(self.vertices, 0, bufSize);
         self.vertexCount = 0;
         self.dpiScale = 1.0;
+        self.paths = Tessellator.init();
 
         if self.gpu != null {
             // ── Metal backend (via GPU protocol) ───────────────────────
@@ -363,6 +373,21 @@ UIRenderer :: struct {
                 case .skinnedMesh: {
                     self.drawSkinnedMesh(node);
                 }
+                case .fillPath: {
+                    self.paths.fill(tree.verbsOf(node.path), tree.pointsOf(node.path), node.fillRule, self.dpiScale);
+                    self.drawPath(node.fillColor, node.opacity);
+                }
+                case .strokePath: {
+                    self.paths.stroke(tree.verbsOf(node.path), tree.pointsOf(node.path), StrokeStyle{
+                        width = node.strokeWidth,
+                        cap = node.lineCap,
+                        join = node.lineJoin,
+                        miterLimit = node.miterLimit,
+                        dash = tree.dashesOf(node.path),
+                        dashPhase = node.dashPhase,
+                    }, self.dpiScale);
+                    self.drawPath(node.strokeColor, node.opacity);
+                }
                 case .clipPush: {
                     self.flush();
                     dpi := self.dpiScale;
@@ -507,6 +532,45 @@ UIRenderer :: struct {
         self.gpu.setTexture(0, self.currentTexture);
     }
 
+    // The triangles `paths` holds, batched with the rest of the 2D pass.
+    drawPath :: (self: *UIRenderer, color: Color, opacity: f32) {
+        r := color.rf();
+        g := color.gf();
+        b := color.bf();
+        a := color.af() * opacity * self.paths.alpha;
+        reach := self.paths.reach;
+        k := self.dpiScale;
+        tri := self.paths.triangles.items;
+        i : i64 = 0;
+        while i < tri.len {
+            if self.vertexCount + 3 > MAX_UI_VERTICES {
+                self.flush();
+            }
+            for j in i..i + 3 {
+                v := tri[j];
+                off := self.vertexCount * UI_VERTEX_FLOATS;
+                self.vertices[off + 0] = v.pos.x;
+                self.vertices[off + 1] = v.pos.y;
+                self.vertices[off + 2] = v.dist.x;
+                self.vertices[off + 3] = v.dist.y;
+                self.vertices[off + 4] = r;
+                self.vertices[off + 5] = g;
+                self.vertices[off + 6] = b;
+                self.vertices[off + 7] = a;
+                self.vertices[off + 8] = PATH_MODE;
+                self.vertices[off + 9] = reach;
+                self.vertices[off + 10] = k;
+                self.vertices[off + 11] = v.cap;
+                self.vertices[off + 12] = 0.0;
+                self.vertices[off + 13] = 0.0;
+                self.vertices[off + 14] = 0.0;
+                self.vertices[off + 15] = 0.0;
+                self.vertexCount += 1;
+            }
+            i += 3;
+        }
+    }
+
     renderText :: (self: *UIRenderer, node: RenderNode) {
         font := gFont;
         if font == null { return; }
@@ -614,7 +678,14 @@ void main() {
     float border = vParams.y;
     vec2 rectSize = vParams.zw;
 
-    if (mode < -1.5) {
+    if (mode < -2.5) {
+        // Path mode (mode == -3.0): coverage from the distances in vUV and
+        // vParams.w, vParams.y the reach and vParams.z pixels per unit.
+        float k = vParams.z;
+        float cover = clamp((border - length(vUV)) * k + 0.5, 0.0, 1.0)
+            * clamp(vParams.w * k + 0.5, 0.0, 1.0);
+        FragColor = vec4(vColor.rgb, vColor.a * cover);
+    } else if (mode < -1.5) {
         // Image mode (mode == -2.0): sample texture
         FragColor = texture(uTex, vUV) * vColor;
     } else if (mode < 0.0) {
@@ -700,7 +771,14 @@ void main() {
     float border = vParams.y;
     vec2 rectSize = vParams.zw;
 
-    if (mode < -1.5) {
+    if (mode < -2.5) {
+        // Path mode (mode == -3.0): coverage from the distances in vUV and
+        // vParams.w, vParams.y the reach and vParams.z pixels per unit.
+        float k = vParams.z;
+        float cover = clamp((border - length(vUV)) * k + 0.5, 0.0, 1.0)
+            * clamp(vParams.w * k + 0.5, 0.0, 1.0);
+        FragColor = vec4(vColor.rgb, vColor.a * cover);
+    } else if (mode < -1.5) {
         // Image mode (mode == -2.0): sample texture
         FragColor = texture(uTex, vUV) * vColor;
     } else if (mode < 0.0) {
@@ -796,7 +874,14 @@ fragment float4 fmain(VOut in [[stage_in]],
     float border = in.params.y;
     float2 rectSize = in.params.zw;
 
-    if (mode < -1.5) {
+    if (mode < -2.5) {
+        // Path mode (mode == -3.0): coverage from the distances in uv and
+        // params.w, params.y the reach and params.z pixels per unit.
+        float k = in.params.z;
+        float cover = clamp((border - length(in.uv)) * k + 0.5, 0.0, 1.0)
+            * clamp(in.params.w * k + 0.5, 0.0, 1.0);
+        return float4(in.color.rgb, in.color.a * cover);
+    } else if (mode < -1.5) {
         // Image mode (mode == -2.0): sample texture
         return tex.sample(s, in.uv) * in.color;
     } else if (mode < 0.0) {
