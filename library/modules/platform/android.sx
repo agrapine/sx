@@ -20,9 +20,10 @@
 //      drains the queue into the platform's standard event shape.
 //   6. Text input (`sxAndroidAttachTextInput`, from onCreate): the IME
 //      edits through the view's input connection on the UI thread, which
-//      queues each edit; `pollEvents` applies the queue to the published
-//      session on the render thread. `showKeyboard` / `hideKeyboard` post
-//      the request back to the UI thread through its looper.
+//      queues each edit; `pollEvents` applies the queue to the focused
+//      session on the render thread. `showKeyboard` / `hideKeyboard` and
+//      `focusSession` post the keyboard's traits, the focus and the field
+//      autofill serves back to the UI thread through its looper.
 //
 // State model: every piece of mutable Android-backend state lives on
 // `AndroidPlatform` (the EGL handles, the ANativeWindow, the render
@@ -96,6 +97,8 @@ JView :: @JniClass("android/view/View") extern {
     getWindowToken          :: (self: *Self) -> *IBinder;
     getSystemUiVisibility   :: (self: *Self) -> i32;
     setSystemUiVisibility   :: (self: *Self, visibility: i32);
+    setImportantForAutofill :: (self: *Self, mode: i32);
+    getLocationOnScreen     :: (self: *Self, location: *JObject) @JniMethod(descriptor = "([I)V");
 }
 JWindow :: @JniClass("android/view/Window") extern {
     getWindowManager          :: (self: *Self) -> *JWindowManager;
@@ -122,10 +125,50 @@ InputMethodManager :: @JniClass("android/view/inputmethod/InputMethodManager") e
     restartInput            :: (self: *Self, view: *JView);
 }
 
+JRect :: @JniClass("android/graphics/Rect") extern {
+    new :: (left: i32, top: i32, right: i32, bottom: i32) -> *Self;
+}
+SparseArray :: @JniClass("android/util/SparseArray") extern {
+    size    :: (self: *Self) -> i32;
+    keyAt   :: (self: *Self, index: i32) -> i32;
+    valueAt :: (self: *Self, index: i32) -> *JObject;
+}
+ViewStructure :: @JniClass("android/view/ViewStructure") extern {
+    getAutofillId    :: (self: *Self) -> *AutofillId;
+    addChildCount    :: (self: *Self, count: i32) -> i32;
+    newChild         :: (self: *Self, index: i32) -> *ViewStructure;
+    setAutofillId    :: (self: *Self, parent: *AutofillId, virtualId: i32);
+    setAutofillType  :: (self: *Self, kind: i32);
+    setAutofillHints :: (self: *Self, hints: *JObject) @JniMethod(descriptor = "([Ljava/lang/String;)V");
+    setInputType     :: (self: *Self, inputType: i32);
+    setClassName     :: (self: *Self, className: *JString);
+    setDimens        :: (self: *Self, left: i32, top: i32, scrollX: i32, scrollY: i32, width: i32, height: i32);
+    setVisibility    :: (self: *Self, visibility: i32);
+    setFocused       :: (self: *Self, focused: bool);
+}
+AutofillId :: @JniClass("android/view/autofill/AutofillId") extern { }
+AutofillValue :: @JniClass("android/view/autofill/AutofillValue") extern {
+    isText       :: (self: *Self) -> bool;
+    getTextValue :: (self: *Self) -> *CharSequence;
+}
+AutofillManager :: @JniClass("android/view/autofill/AutofillManager") extern {
+    notifyViewEntered :: (self: *Self, view: *JView, virtualId: i32, absBounds: *JRect);
+    notifyViewExited  :: (self: *Self, view: *JView, virtualId: i32);
+}
+
 // android.text.InputType / android.view.inputmethod.EditorInfo.
-ANDROID_TYPE_CLASS_TEXT        :i32: 1;
-ANDROID_IME_FLAG_NO_FULLSCREEN :i32: 0x02000000;
-ANDROID_IME_FLAG_NO_EXTRACT_UI :i32: 0x10000000;
+ANDROID_TYPE_CLASS_TEXT                   :i32: 1;
+ANDROID_TYPE_TEXT_VARIATION_EMAIL_ADDRESS :i32: 0x20;
+ANDROID_TYPE_TEXT_VARIATION_PASSWORD      :i32: 0x80;
+ANDROID_TYPE_TEXT_FLAG_NO_SUGGESTIONS     :i32: 0x80000;
+ANDROID_IME_FLAG_NO_PERSONALIZED_LEARNING :i32: 0x01000000;
+ANDROID_IME_FLAG_NO_FULLSCREEN            :i32: 0x02000000;
+ANDROID_IME_FLAG_NO_EXTRACT_UI            :i32: 0x10000000;
+// android.view.View autofill, from API 26.
+ANDROID_AUTOFILL_API                :i32: 26;
+ANDROID_AUTOFILL_TYPE_TEXT          :i32: 1;
+ANDROID_IMPORTANT_FOR_AUTOFILL_YES  :i32: 1;
+ANDROID_VIEW_VISIBLE                :i32: 0;
 // android.view.KeyEvent.
 ANDROID_KEY_ACTION_DOWN     :i32: 0;
 ANDROID_KEYCODE_ENTER       :i32: 66;
@@ -211,21 +254,37 @@ TouchEvent :: struct {
     y: f32;
 }
 
-// A soft-keyboard request the render thread posts for the UI thread.
+// A soft-keyboard request the render thread posts for the UI thread: up,
+// laid out for the traits, or down.
 KeyboardFlip :: enum {
-    show;
+    show: TextInputTraits;
     hide;
 }
 
 // The UI thread's handles for text input, set once by
 // `sxAndroidAttachTextInput` before the render thread starts: its JNIEnv,
-// global references to the text view and the InputMethodManager, and the
-// eventfd the render thread wakes its looper through.
+// global references to the text view, the InputMethodManager and, from API
+// 26, the AutofillManager, and the eventfd the render thread wakes its
+// looper through.
 AndroidTextInput :: struct {
     env: *void;
     view: *void;
     inputMethods: *void;
+    autofill: ?*void;
     wakeFd: i32;
+}
+
+// The field autofill serves: the view's one virtual child. `id` is the
+// serial of the focus that brought the field in, so a field focused again is
+// a field autofill has not seen; the box is in the view's pixels.
+AndroidAutofillField :: struct {
+    id: i32;
+    contentType: TextContentType;
+    inputType: i32;
+    left: i32;
+    top: i32;
+    width: i32;
+    height: i32;
 }
 
 // ── AndroidPlatform ─────────────────────────────────────────────────────
@@ -298,22 +357,34 @@ AndroidPlatform :: struct {
 
     // `pollEvents` composes the batch out of `events` and `imeQueue`.
     // `session` is borrowed from whoever owns the focused field, and the
-    // frame republishes it; it is read and edited on the render thread
-    // alone.
-    batch:    List(PlatformEvent) = .{};
-    imeQueue: InputQueue = .{ gpa = context.allocator };
-    session:  ?*TextInputSession = null;
+    // frame republishes it through `focusSession`; it is read and edited on
+    // the render thread alone, as are the traits the keyboard was last shown
+    // for and the serial of the latest focus.
+    batch:       List(PlatformEvent) = .{};
+    imeQueue:    InputQueue = .{ gpa = context.allocator };
+    session:     ?*TextInputSession = null;
+    traits:      TextInputTraits = .{};
+    focusSerial: i32 = 0;
 
     textInput: ?AndroidTextInput = null;
 
+    // The UI thread's own: the traits the view's editor is configured with,
+    // and the field autofill was last told it entered.
+    editorTraits:    TextInputTraits = .{};
+    autofillEntered: ?AndroidAutofillField = null;
+
     // What crosses between the UI thread and the render thread, under
     // `uiMutex`: the IME's edits, whose text and storage come from
-    // `imeQueue.gpa` on both threads; the keyboard request; and the
-    // window insets in pixels, the keyboard's overlap apart. A zeroed
-    // bionic pthread_mutex_t is PTHREAD_MUTEX_INITIALIZER.
+    // `imeQueue.gpa` on both threads; the keyboard request; a focus that
+    // moved to another session, which the IME starts over on; the field
+    // autofill is to serve; and the window insets in pixels, the keyboard's
+    // overlap apart. A zeroed bionic pthread_mutex_t is
+    // PTHREAD_MUTEX_INITIALIZER.
     uiMutex:         c.MutexBuf = .{};
     imeEdits:        List(ImeEdit) = .{};
     keyboardFlip:    ?KeyboardFlip = null;
+    inputRestart:    bool = false;
+    autofillWanted:  ?AndroidAutofillField = null;
     insetTopPx:      i32 = 0;
     insetLeftPx:     i32 = 0;
     insetBottomPx:   i32 = 0;
@@ -544,7 +615,8 @@ sxAndroidEnsureTouchMutex :: (plat: *AndroidPlatform) {
 // so the keyboard stays down until a field asks for it. The decor stops
 // fitting the window and the window resizes for the IME, so the surface
 // keeps its size and the system bars and the keyboard reach the view as
-// insets.
+// insets. From API 26 the view is important for autofill, which reaches the
+// fields it draws as virtual children.
 sxAndroidAttachTextInput :: (plat: *AndroidPlatform, env: *void, activity: *ActivityClass, view: *JView) {
     push .{ jni = env } {
         view.setFocusable(true);
@@ -552,18 +624,31 @@ sxAndroidAttachTextInput :: (plat: *AndroidPlatform, env: *void, activity: *Acti
         window := activity.getWindow();
         window.setSoftInputMode(ANDROID_SOFT_INPUT_STATE_ALWAYS_HIDDEN | ANDROID_SOFT_INPUT_ADJUST_RESIZE);
         sxAndroidStopDecorFitting(window);
-        name := jniString(env, "input_method");
-        inputMethods := activity.getSystemService(name.(*JString));
-        jniDeleteLocalRef(env, name);
+        inputMethods := sxAndroidSystemService(activity, "input_method");
+        autofill : ?*void = null;
+        if jniStaticIntField(env, "android/os/Build$VERSION", "SDK_INT") >= ANDROID_AUTOFILL_API {
+            view.setImportantForAutofill(ANDROID_IMPORTANT_FOR_AUTOFILL_YES);
+            // Null where the device has no autofill.
+            manager := sxAndroidSystemService(activity, "autofill");
+            if manager != null { autofill = jniNewGlobalRef(env, manager); }
+        }
         wakeFd := sxAndroidEventfd(0, ANDROID_EFD_NONBLOCK | ANDROID_EFD_CLOEXEC);
         ALooper_addFd(ALooper_forThread(), wakeFd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, sxAndroidUiWake, plat);
         plat.textInput = AndroidTextInput{
             env = env,
             view = jniNewGlobalRef(env, view),
             inputMethods = jniNewGlobalRef(env, inputMethods),
+            autofill = autofill,
             wakeFd = wakeFd,
         };
     }
+}
+
+sxAndroidSystemService :: (activity: *ActivityClass, name: string) -> *JObject {
+    s := jniString(context.jni, name);
+    service := activity.getSystemService(s.(*JString));
+    jniDeleteLocalRef(context.jni, s);
+    service
 }
 
 // The decor stops fitting the window: from API 30 through
@@ -578,11 +663,28 @@ sxAndroidStopDecorFitting :: (window: *JWindow) {
     }
 }
 
-// The editor the view's input connection serves: plain text, and the IME
-// stays a keyboard — no fullscreen extract UI over the field.
-sxAndroidConfigureEditor :: (env: *void, info: *EditorInfo) {
-    jniSetIntField(env, info, "inputType", ANDROID_TYPE_CLASS_TEXT);
-    jniSetIntField(env, info, "imeOptions", ANDROID_IME_FLAG_NO_FULLSCREEN | ANDROID_IME_FLAG_NO_EXTRACT_UI);
+// The editor the view's input connection serves, laid out for `traits`, and
+// the IME stays a keyboard — no fullscreen extract UI over the field. A
+// secure field's IME learns nothing from what is typed.
+sxAndroidConfigureEditor :: (env: *void, info: *EditorInfo, traits: TextInputTraits) {
+    options := ANDROID_IME_FLAG_NO_FULLSCREEN | ANDROID_IME_FLAG_NO_EXTRACT_UI;
+    if traits.secure { options |= ANDROID_IME_FLAG_NO_PERSONALIZED_LEARNING; }
+    jniSetIntField(env, info, "inputType", sxAndroidInputType(traits));
+    jniSetIntField(env, info, "imeOptions", options);
+}
+
+// The input type the IME lays its keyboard out for. A secure field's is the
+// password one, whatever layout it asks for: the variations do not combine.
+// Text that is not prose takes no suggestions, and with them no correction.
+sxAndroidInputType :: (traits: TextInputTraits) -> i32 {
+    t := ANDROID_TYPE_CLASS_TEXT;
+    if traits.secure {
+        t |= ANDROID_TYPE_TEXT_VARIATION_PASSWORD;
+    } else if traits.keyboardType == .email {
+        t |= ANDROID_TYPE_TEXT_VARIATION_EMAIL_ADDRESS;
+    }
+    if !traits.isProse() { t |= ANDROID_TYPE_TEXT_FLAG_NO_SUGGESTIONS; }
+    t
 }
 
 // UI thread: queue an edit for the render thread.
@@ -651,6 +753,7 @@ sxAndroidApplyImeEdits :: (plat: *AndroidPlatform) {
         match e {
             case .commit: |t| { plat.imeQueue.gpa.free(t); }
             case .compose: |t| { plat.imeQueue.gpa.free(t); }
+            case .fill: |t| { plat.imeQueue.gpa.free(t); }
             else: {}
         }
     }
@@ -668,10 +771,52 @@ sxAndroidPostKeyboard :: (plat: *AndroidPlatform, flip: KeyboardFlip) {
     }
 }
 
+// Render thread: the IME starts over on the session the focus moved to.
+sxAndroidPostRestart :: (plat: *AndroidPlatform) {
+    if t := plat.textInput {
+        c.pthread_mutex_lock(*plat.uiMutex);
+        plat.inputRestart = true;
+        c.pthread_mutex_unlock(*plat.uiMutex);
+        sxAndroidEventfdWrite(t.wakeFd, 1);
+    }
+}
+
+// Render thread: the field autofill is to serve, posted when it changes.
+sxAndroidPostAutofill :: (plat: *AndroidPlatform, field: ?AndroidAutofillField) {
+    if t := plat.textInput {
+        c.pthread_mutex_lock(*plat.uiMutex);
+        changed := plat.autofillWanted != field;
+        plat.autofillWanted = field;
+        c.pthread_mutex_unlock(*plat.uiMutex);
+        if changed { sxAndroidEventfdWrite(t.wakeFd, 1); }
+    }
+}
+
+// The field autofill serves while `session` is focused: one that holds a
+// username or a password, at its box in the view's pixels.
+sxAndroidAutofillField :: (plat: *AndroidPlatform, session: ?*TextInputSession) -> ?AndroidAutofillField {
+    if s := session {
+        if contentType := plat.traits.contentType {
+            f := s.fieldFrame;
+            return AndroidAutofillField{
+                id = plat.focusSerial,
+                contentType = contentType,
+                inputType = sxAndroidInputType(plat.traits),
+                left = (f.origin.x * plat.dpiScale).(i32),
+                top = (f.origin.y * plat.dpiScale).(i32),
+                width = (f.size.width * plat.dpiScale).(i32),
+                height = (f.size.height * plat.dpiScale).(i32),
+            };
+        }
+    }
+    null
+}
+
 // The UI thread's looper callback for the wake eventfd. The callback runs
 // outside any native method the JVM called, so its local references live
 // in a frame of its own, and an exception a call leaves is cleared here
-// rather than thrown at the looper.
+// rather than thrown at the looper. A keyboard shown or hidden restarts the
+// input itself.
 sxAndroidUiWake :: (fd: i32, events: i32, data: *void) -> i32 abi(.c) {
     plat : *AndroidPlatform = data.(*AndroidPlatform);
     count : u64 = 0;
@@ -679,29 +824,111 @@ sxAndroidUiWake :: (fd: i32, events: i32, data: *void) -> i32 abi(.c) {
     c.pthread_mutex_lock(*plat.uiMutex);
     flip := plat.keyboardFlip;
     plat.keyboardFlip = null;
+    restart := plat.inputRestart;
+    plat.inputRestart = false;
+    wanted := plat.autofillWanted;
     c.pthread_mutex_unlock(*plat.uiMutex);
 
-    if f := flip {
-        if t := plat.textInput {
-            if jniPushLocalFrame(t.env, 16) {
-                push .{ jni = t.env } {
-                    view := t.view.(*JView);
-                    inputMethods := t.inputMethods.(*InputMethodManager);
-                    if f == .show {
-                        view.requestFocus();
-                        inputMethods.restartInput(view);
-                        inputMethods.showSoftInput(view, 0);
-                    } else {
-                        inputMethods.hideSoftInputFromWindow(view.getWindowToken(), 0);
-                        inputMethods.restartInput(view);
+    if t := plat.textInput {
+        if jniPushLocalFrame(t.env, 16) {
+            push .{ jni = t.env } {
+                view := t.view.(*JView);
+                inputMethods := t.inputMethods.(*InputMethodManager);
+                if f := flip {
+                    match f {
+                        case .show: |traits| {
+                            plat.editorTraits = traits;
+                            view.requestFocus();
+                            inputMethods.restartInput(view);
+                            inputMethods.showSoftInput(view, 0);
+                        }
+                        case .hide: {
+                            inputMethods.hideSoftInputFromWindow(view.getWindowToken(), 0);
+                            inputMethods.restartInput(view);
+                        }
                     }
+                } else if restart {
+                    inputMethods.restartInput(view);
                 }
-                if jniExceptionCheck(t.env) { jniExceptionClear(t.env); }
-                jniPopLocalFrame(t.env);
+                if manager := t.autofill {
+                    sxAndroidServeAutofill(plat, manager.(*AutofillManager), view, wanted);
+                }
             }
+            if jniExceptionCheck(t.env) { jniExceptionClear(t.env); }
+            jniPopLocalFrame(t.env);
         }
     }
     1
+}
+
+// UI thread: autofill hears the field it served leave and the wanted one
+// enter, at its box on screen. A field that moved enters again at its new
+// box.
+sxAndroidServeAutofill :: (plat: *AndroidPlatform, manager: *AutofillManager, view: *JView, wanted: ?AndroidAutofillField) {
+    if wanted == plat.autofillEntered { return; }
+    if entered := plat.autofillEntered {
+        moved := false;
+        if w := wanted { moved = w.id == entered.id; }
+        if !moved { manager.notifyViewExited(view, entered.id); }
+    }
+    plat.autofillEntered = wanted;
+    if w := wanted {
+        location := jniNewIntArray(context.jni, 2);
+        view.getLocationOnScreen(location.(*JObject));
+        origin : [2]i32 = .{ 0, 0 };
+        jniIntArrayRegion(context.jni, location, origin[..]);
+        left := origin[0] + w.left;
+        top := origin[1] + w.top;
+        manager.notifyViewEntered(view, w.id, JRect.new(left, top, left + w.width, top + w.height));
+    }
+}
+
+// UI thread, from the view's onProvideAutofillVirtualStructure: the field
+// autofill serves is the view's one virtual child, an EditText to the
+// autofill service.
+sxAndroidProvideAutofill :: (plat: *AndroidPlatform, structure: *ViewStructure) {
+    if f := plat.autofillEntered {
+        child := structure.newChild(structure.addChildCount(1));
+        child.setAutofillId(structure.getAutofillId(), f.id);
+        child.setAutofillType(ANDROID_AUTOFILL_TYPE_TEXT);
+        hint := match f.contentType {
+            case .username: "username";
+            case .password: "password";
+        };
+        hints := jniStringArray(context.jni, .[hint]);
+        child.setAutofillHints(hints.(*JObject));
+        jniDeleteLocalRef(context.jni, hints);
+        child.setInputType(f.inputType);
+        className := jniString(context.jni, "android.widget.EditText");
+        child.setClassName(className.(*JString));
+        jniDeleteLocalRef(context.jni, className);
+        child.setDimens(f.left, f.top, 0, 0, f.width, f.height);
+        child.setVisibility(ANDROID_VIEW_VISIBLE);
+        child.setFocused(true);
+    }
+}
+
+// UI thread, from the view's autofill(SparseArray): the text autofill fills
+// the served field with replaces the field's own, and the IME starts over
+// on it.
+sxAndroidAutofill :: (plat: *AndroidPlatform, values: *SparseArray) {
+    if f := plat.autofillEntered {
+        filled := false;
+        i : i32 = 0;
+        while i < values.size() {
+            if values.keyAt(i) == f.id {
+                value := values.valueAt(i).(*void).(*AutofillValue);
+                if value.isText() {
+                    sxAndroidQueueImeEdit(plat, .fill(sxAndroidImeText(plat, value.getTextValue())));
+                    filled = true;
+                }
+            }
+            i += 1;
+        }
+        if filled {
+            if t := plat.textInput { t.inputMethods.(*InputMethodManager).restartInput(t.view.(*JView)); }
+        }
+    }
 }
 
 // ── Platform impl ───────────────────────────────────────────────────────
@@ -796,7 +1023,8 @@ impl Platform for AndroidPlatform {
     }
 
     showKeyboard :: (self: *AndroidPlatform, traits: TextInputTraits) {
-        sxAndroidPostKeyboard(self, .show);
+        self.traits = traits;
+        sxAndroidPostKeyboard(self, .show(traits));
     }
 
     // The marked run goes with the keyboard, as on UIKit.
@@ -817,5 +1045,21 @@ impl Platform for AndroidPlatform {
             eglTerminate(self.eglDisplay);
             self.eglDisplay = null;
         }
+    }
+
+    // Points the IME's edits at the focused field's session, once a frame.
+    // The outgoing session lets its marked run go, the IME starts over on
+    // the new one, and the field autofill serves follows the focus and the
+    // field's box.
+    focusSession :: (self: *AndroidPlatform, session: ?*TextInputSession) {
+        if session != self.session {
+            if outgoing := self.session {
+                if outgoing.isComposing() { outgoing.abandon(); }
+            }
+            self.session = session;
+            self.focusSerial += 1;
+            sxAndroidPostRestart(self);
+        }
+        sxAndroidPostAutofill(self, sxAndroidAutofillField(self, session));
     }
 }
