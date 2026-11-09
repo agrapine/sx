@@ -346,8 +346,8 @@ pub const Compilation = struct {
     /// Walk `lowering.program_index`'s `.runtime_class` facet and render Java
     /// sources for every sx-defined `@JniClass("...")` declaration. Renders
     /// happen here so the AST + class-registry snapshot stay confined to the
-    /// lowering pass; the downstream APK pipeline only needs
-    /// `{runtime_path, java_source, is_main}` triples.
+    /// lowering pass; the downstream APK pipeline only needs each class's
+    /// `{runtime_path, java_source, superclass, is_main}`.
     fn collectJniClassEmissions(self: *Compilation, lowering: *ir.Lowering) !void {
         // The `.runtime_class` facet selects each decl under both its bare and
         // its qualified name — dedupe by runtime_path so a single decl emits
@@ -378,15 +378,16 @@ pub const Compilation = struct {
             if (seen.contains(fcd.runtime_path)) continue;
             try seen.put(fcd.runtime_path, {});
 
-            // The Activity loads the library before any other class of the
-            // program is instantiated.
-            const java_source = try ir.jni_java_emit.emitJavaSource(self.allocator, fcd, .{
+            // Every class loads the library: the system starts a service in a
+            // process no Activity of the app has run in.
+            const emit_opts: ir.jni_java_emit.Options = .{
                 .classes = &registry,
-                .lib_name = if (fcd.is_main) lib_name else null,
-            });
+                .lib_name = lib_name,
+            };
             try self.lowering_jni_class_decls.append(self.allocator, .{
                 .runtime_path = try self.allocator.dupe(u8, fcd.runtime_path),
-                .java_source = java_source,
+                .java_source = try ir.jni_java_emit.emitJavaSource(self.allocator, fcd, emit_opts),
+                .superclass = try ir.jni_java_emit.javaSuperclass(self.allocator, fcd, emit_opts),
                 .is_main = fcd.is_main,
             });
         }
