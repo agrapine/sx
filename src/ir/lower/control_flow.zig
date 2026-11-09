@@ -2613,7 +2613,10 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
             // already terminated its block; emitting the fallback const
             // here would land AFTER the terminator .
             if (!self.currentBlockHasTerminator()) {
-                var v = maybe_v orelse if (!result_type.isBuiltin() or self.module.types.sliceInfoOf(result_type) != null)
+                // An arm whose tail is a void call yields no value, as an arm
+                // without a tail does.
+                const arm_v: ?Ref = if (maybe_v) |mv| (if (self.builder.getRefType(mv) == .void) null else mv) else null;
+                var v = arm_v orelse if (!result_type.isBuiltin() or self.module.types.sliceInfoOf(result_type) != null)
                     self.builder.constUndef(result_type)
                 else
                     self.builder.constInt(0, result_type);
