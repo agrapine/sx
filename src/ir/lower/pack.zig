@@ -552,6 +552,18 @@ pub fn packVariadicCallArgs(self: *Lowering, fd: *const ast.FnDecl, c: *const as
             if (source_ty != elem_ty) {
                 val = self.buildProtocolErasure(val, arg_node, source_ty, elem_ty);
             }
+        } else {
+            // Each argument takes the implicit conversion to the element
+            // type; a refused one is replaced by the element so the array
+            // stays well-typed.
+            const src_ty = self.builder.getRefType(val);
+            if (src_ty != elem_ty) {
+                const saved_span = self.builder.current_span;
+                defer self.builder.current_span = saved_span;
+                if (src_node) |n| self.builder.current_span = .{ .start = n.span.start, .end = n.span.end };
+                const checked = self.coerceChecked(val, src_ty, elem_ty);
+                val = if (checked.refused) self.builder.constUndef(elem_ty) else checked.ref;
+            }
         }
         const idx_ref = self.builder.constInt(@intCast(i), .i64);
         const elem_ptr = self.builder.emit(.{ .index_gep = .{ .lhs = array_slot, .rhs = idx_ref } }, self.module.types.ptrTo(array_elem));
