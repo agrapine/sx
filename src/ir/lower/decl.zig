@@ -352,15 +352,15 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // lowering, so we trigger it here. Mirrors the JNI eager-lower
     // pattern in Pass 5.
     self.lowerObjcDefinedClassMethods();
-    // Pass 5: synthesize JNI-mangled exports for `main = true` bodied methods.
-    // Android's JNI runtime resolves `private native sx_<m>(...)` declared in
-    // the bundled classes.dex by looking up the symbol
+    // Pass 5: synthesize JNI-mangled exports for sx-defined `@JniClass`
+    // bodied methods. Android's JNI runtime resolves `private native
+    // sx_<m>(...)` declared in the bundled classes.dex by looking up the symbol
     // `Java_<pkg-mangled>_<Class>_sx_1<m-mangled>` in the loaded .so. Each
-    // bodied method on a `main = true @JniClass` decl becomes an exported
-    // C-ABI fn with that name; the JNIEnv* / jobject params are prepended,
-    // then the user-declared params (with type-erased pointers since JNI
-    // doesn't carry sx-side types across the binding).
-    self.synthesizeJniMainStubs();
+    // bodied method becomes an exported C-ABI fn with that name; the
+    // JNIEnv* / jobject params are prepended, then the user-declared params
+    // (with type-erased pointers since JNI doesn't carry sx-side types across
+    // the binding).
+    self.synthesizeJniClassStubs();
     // Pass 5a: converge the program's open sets, then freeze them — number
     // every member, write each set's type-id table, and emit its dispatch
     // bodies. Runs after every body is lowered — an arm's implementation

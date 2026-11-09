@@ -9,7 +9,7 @@ const target_mod = @import("target.zig");
 const Node = ast.Node;
 
 pub const TargetConfig = target_mod.TargetConfig;
-pub const JniMainEmission = target_mod.JniMainEmission;
+pub const JniClassEmission = target_mod.JniClassEmission;
 
 pub const Compilation = struct {
     allocator: std.mem.Allocator,
@@ -42,12 +42,12 @@ pub const Compilation = struct {
     /// E.g. the JNI env TL runtime when `context.jni` is used. Merged with
     /// AST sources in `collectCImportSources`.
     lowering_extra_c_sources: std.ArrayList(c_import.CImportInfo) = .empty,
-    /// `main = true @JniClass("...")` declarations whose Java sources were
-    /// rendered during lowering. Surfaced to the sx Android bundler
-    /// (`library/modules/platform/bundle.sx`) via `BuildConfig.jni_main_*`
-    /// in `compiler_hooks.zig`; the bundler writes `.java` files + runs
-    /// `javac` + `d8` + bundles `classes.dex` into the APK.
-    lowering_jni_main_decls: std.ArrayList(JniMainEmission) = .empty,
+    /// sx-defined `@JniClass("...")` declarations whose Java sources were
+    /// rendered during lowering, ordered by runtime path. Surfaced to the sx
+    /// Android bundler (`library/modules/platform/bundle.sx`) through the
+    /// `jniClass*` / `jniMainRuntimePaths` build options; the bundler writes
+    /// `.java` files + runs `javac` + `d8` + bundles `classes.dex` into the APK.
+    lowering_jni_class_decls: std.ArrayList(JniClassEmission) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, source: [:0]const u8, target_config: TargetConfig, stdlib_paths: []const []const u8) Compilation {
         return .{
@@ -338,17 +338,17 @@ pub const Compilation = struct {
             }
         }
 
-        try self.collectJniMainEmissions(&lowering);
+        try self.collectJniClassEmissions(&lowering);
 
         return module;
     }
 
     /// Walk `lowering.program_index`'s `.runtime_class` facet and render Java
-    /// sources for every `main = true @JniClass("...")` declaration. Renders
+    /// sources for every sx-defined `@JniClass("...")` declaration. Renders
     /// happen here so the AST + class-registry snapshot stay confined to the
     /// lowering pass; the downstream APK pipeline only needs
-    /// `{runtime_path, java_source}` pairs.
-    fn collectJniMainEmissions(self: *Compilation, lowering: *ir.Lowering) !void {
+    /// `{runtime_path, java_source, is_main}` triples.
+    fn collectJniClassEmissions(self: *Compilation, lowering: *ir.Lowering) !void {
         // The `.runtime_class` facet selects each decl under both its bare and
         // its qualified name — dedupe by runtime_path so a single decl emits
         // one .java.
@@ -373,21 +373,28 @@ pub const Compilation = struct {
         var it = lowering.program_index.iterator(.runtime_class);
         while (it.next()) |entry| {
             const fcd = entry.value;
-            if (!fcd.is_main) continue;
             if (fcd.is_extern) continue;
             if (fcd.runtime != .jni_class) continue;
             if (seen.contains(fcd.runtime_path)) continue;
             try seen.put(fcd.runtime_path, {});
 
+            // The Activity loads the library before any other class of the
+            // program is instantiated.
             const java_source = try ir.jni_java_emit.emitJavaSource(self.allocator, fcd, .{
                 .classes = &registry,
-                .lib_name = lib_name,
+                .lib_name = if (fcd.is_main) lib_name else null,
             });
-            try self.lowering_jni_main_decls.append(self.allocator, .{
+            try self.lowering_jni_class_decls.append(self.allocator, .{
                 .runtime_path = try self.allocator.dupe(u8, fcd.runtime_path),
                 .java_source = java_source,
+                .is_main = fcd.is_main,
             });
         }
+        std.mem.sort(JniClassEmission, self.lowering_jni_class_decls.items, {}, struct {
+            fn lessThan(_: void, l: JniClassEmission, r: JniClassEmission) bool {
+                return std.mem.lessThan(u8, l.runtime_path, r.runtime_path);
+            }
+        }.lessThan);
     }
 
     /// `/path/to/libfoo.so` → `foo`. Anything else → null (caller skips
@@ -400,10 +407,10 @@ pub const Compilation = struct {
         return basename[3 .. basename.len - 3];
     }
 
-    /// Java sources rendered from `main = true @JniClass("...")` decls during
+    /// Java sources rendered from sx-defined `@JniClass("...")` decls during
     /// lowering. Empty unless `lowerToIR` has run.
-    pub fn getJniMainEmissions(self: *const Compilation) []const JniMainEmission {
-        return self.lowering_jni_main_decls.items;
+    pub fn getJniClassEmissions(self: *const Compilation) []const JniClassEmission {
+        return self.lowering_jni_class_decls.items;
     }
 
     /// Render every collected diagnostic to stderr. Called once per pipeline:

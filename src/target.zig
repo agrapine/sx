@@ -5,18 +5,20 @@ const c = llvm.c;
 const zig_backend = @import("zig_backend.zig");
 const jit_emutls = @import("jit_emutls.zig");
 
-/// One `main = true @JniClass("...")` declaration's Java-source emission.
+/// One sx-defined `@JniClass("...")` declaration's Java-source emission.
 /// Populated by lowering and surfaced to the sx Android bundler in
-/// `library/modules/platform/bundle.sx` via `BuildConfig.jni_main_*`,
+/// `library/modules/platform/bundle.sx` via `BuildConfig.jniClass*`,
 /// which writes a `.java` file under `<stage>/java/<pkg>/<Cls>.java`,
 /// compiles via `javac`, dexes via `d8`, and bundles the resulting
 /// `classes.dex` into the APK.
-pub const JniMainEmission = struct {
+pub const JniClassEmission = struct {
     /// runtime_path of the source decl (e.g. "co/swipelab/sxmain/SxApp").
     /// Splits into package + class name for `<stage>/java/<pkg>/<Class>.java`.
     runtime_path: []const u8,
     /// Pre-rendered Java source bytes (from `jni_java_emit.emitJavaSource`).
     java_source: []const u8,
+    /// The decl is the `main = true` Activity the manifest launches.
+    is_main: bool,
 };
 
 pub const TargetConfig = struct {
@@ -508,8 +510,8 @@ fn finalizeJIT() callconv(.c) void {
     }
 }
 
-// Android APK bundling (createApk, compileJniMainSources,
-// buildAndroidManifest, buildJniMainManifest, ensureDebugKeystore,
+// Android APK bundling (createApk, compileJniClassSources,
+// buildAndroidManifest, ensureDebugKeystore,
 // libNameFromSoBasename + helpers) lives in
 // `library/modules/platform/bundle.sx`. `src/main.zig` invokes it
 // post-link via the BuildOptions callback registered from sx code.

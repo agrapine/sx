@@ -2166,7 +2166,8 @@ val := mp[2];             // 30
 - `*T` / `[*]T` → `*void`
 - `*void` → `*T` or unterminated `[*]T`
 - `[*:X]T` → `[*]T` (drop the terminator guarantee)
-- An ObjC class pointer → a pointer to a declared ancestor
+- An ObjC or JNI class pointer → a pointer to a class its `extends =` chain
+  reaches
 
 `*T` → `[*]T` requires `.([*]T)`. Recovering a C-convention function
 from `*void` requires `.((Args) -> Result abi(.c))`. Other code-pointer
@@ -6646,7 +6647,8 @@ binary because no runtime root reaches it.
 | `targetTriple: string` | compiler | canonicalized target triple |
 | `targetFrameworks`, `targetFrameworkPaths: List(string)` | compiler | linker `-framework` names and `-F` search paths (for `Frameworks/` embed) |
 | `manifestPath: string`, `keystorePath: string` | `@run` or CLI | Android AndroidManifest.xml and keystore overrides |
-| `jniMainRuntimePaths`, `jniMainJavaSources: List(string)` | compiler | `main = true` emissions for the APK bundler |
+| `jniClassRuntimePaths`, `jniClassJavaSources: List(string)` | compiler | every sx-defined `@JniClass`'s Java source for the APK bundler, by runtime path |
+| `jniMainRuntimePaths: List(string)` | compiler | the `main = true` classes among them; the manifest launches the first |
 
 `isMacos()`, `isIos()`, `isIosDevice()`, `isIosSimulator()` and `isAndroid()`
 are the per-target predicates over `targetTriple`. Strings are `""` when unset.
@@ -6725,7 +6727,7 @@ The Android branch:
 4. **Manifest** — user-supplied via `opts.manifestPath`, or synthesized:
    - `NativeActivity` shape when no `main = true` is declared.
    - `main = true` Activity shape with `android:name="<runtime_path_with_dots>"` + `android:hasCode="true"` otherwise.
-5. **Compile `main = true` Java sources** — write each entry's `javaSource` to `<stage>/java/<pkg>/<Cls>.java`, run `javac --release 11 -classpath <android.jar>` to `<stage>/classes/`, run `d8 --release --lib <android.jar> --output <stage>` to produce `<stage>/classes.dex`. `javac` discovered via `$JAVA_HOME/bin/javac` then `command -v javac`.
+5. **Compile the sx-defined classes' Java sources** — write each entry's `javaSource` to `<stage>/java/<pkg>/<Cls>.java`, run `javac --release 11 -classpath <android.jar>` to `<stage>/classes/`, run `d8 --release --lib <android.jar> --output <stage>` to produce `<stage>/classes.dex`. `javac` discovered via `$JAVA_HOME/bin/javac` then `command -v javac`.
 6. **`aapt2 link -I <android.jar> --manifest <m> -o <unaligned>`**.
 7. **Append archives** — `zip -q -r <unaligned> lib/`, then `zip -q <unaligned> classes.dex` (if dex was produced), then `zip` each registered asset dir at its `dest` path.
 8. **`zipalign -f 4 <unaligned> <aligned>`**.

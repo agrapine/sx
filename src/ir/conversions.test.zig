@@ -280,9 +280,29 @@ test "conversions: ObjC upcasts follow declared ancestors" {
     const layer_ty = tt.intern(.{ .@"struct" = .{ .name = tt.internString(layer.name), .fields = &.{} } });
     const child_ty = tt.intern(.{ .@"struct" = .{ .name = tt.internString(child.name), .fields = &.{} } });
     const cr = CoercionResolver{ .l = &l };
-    try std.testing.expectEqual(Plan.objc_upcast, cr.classify(tt.ptrTo(child_ty), tt.ptrTo(root_ty)));
+    try std.testing.expectEqual(Plan.runtime_upcast, cr.classify(tt.ptrTo(child_ty), tt.ptrTo(root_ty)));
     try std.testing.expectEqual(Plan.none, cr.classify(tt.ptrTo(layer_ty), tt.ptrTo(child_ty)));
     try std.testing.expect(!l.conversionAvailable(tt.ptrTo(layer_ty), tt.ptrTo(child_ty), .implicit));
+}
+
+test "conversions: a JNI class upcasts to the classes it extends" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var module = ir_mod.Module.init(arena.allocator());
+    defer module.deinit();
+    var l = Lowering.init(&module);
+    const tt = &module.types;
+    const view = ast.RuntimeClassDecl{ .name = "View", .runtime_path = "android/view/View", .runtime = .jni_class, .is_extern = true };
+    const surface = ast.RuntimeClassDecl{ .name = "SurfaceView", .runtime_path = "android/view/SurfaceView", .runtime = .jni_class, .is_extern = true, .members = &.{.{ .extends = "View" }} };
+    const editor = ast.RuntimeClassDecl{ .name = "SxTextView", .runtime_path = "co/example/SxTextView", .runtime = .jni_class, .members = &.{.{ .extends = "SurfaceView" }} };
+    l.registerRuntimeClassDecl(&view);
+    l.registerRuntimeClassDecl(&surface);
+    l.registerRuntimeClassDecl(&editor);
+    const view_ty = tt.intern(.{ .@"struct" = .{ .name = tt.internString(view.name), .fields = &.{} } });
+    const editor_ty = tt.intern(.{ .@"struct" = .{ .name = tt.internString(editor.name), .fields = &.{} } });
+    const cr = CoercionResolver{ .l = &l };
+    try std.testing.expectEqual(Plan.runtime_upcast, cr.classify(tt.ptrTo(editor_ty), tt.ptrTo(view_ty)));
+    try std.testing.expectEqual(Plan.none, cr.classify(tt.ptrTo(view_ty), tt.ptrTo(editor_ty)));
 }
 
 test "conversions: a failable welds only into a channel holding its members" {

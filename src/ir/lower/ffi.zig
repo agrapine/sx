@@ -280,12 +280,6 @@ pub fn lowerRuntimeMethodCall(
     if (fcd.runtime == .objc_class or fcd.runtime == .objc_protocol) {
         return self.lowerObjcMethodCall(fcd, method, target, method_args, span);
     }
-    if (!fcd.is_extern) {
-        if (self.diagnostics) |d| {
-            d.addFmt(.err, span, "sx-defined classes on non-Obj-C runtimes can't yet be dispatched into (class '{s}', runtime '{s}')", .{ fcd.name, @tagName(fcd.runtime) });
-        }
-        return Ref.none;
-    }
     if (fcd.runtime != .jni_class and fcd.runtime != .jni_interface) {
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "method calls on '{s}' runtime not yet supported (Phase 3/4)", .{@tagName(fcd.runtime)});
@@ -317,8 +311,10 @@ pub fn lowerRuntimeMethodCall(
         return Ref.none;
     }
 
+    // The method's Java signature and its ID belong to the class that
+    // declares it, whichever subclass the receiver is.
     const desc_str = jni_descriptor.deriveMethod(self.alloc, .{
-        .enclosing_path = fcd.runtime_path,
+        .enclosing_path = found.fcd.runtime_path,
         .classes = &registry,
     }, method) catch |err| {
         if (self.diagnostics) |d| {
@@ -333,7 +329,7 @@ pub fn lowerRuntimeMethodCall(
     const sig_ref = self.builder.constString(sig_sid);
 
     const cache_key: inst_mod.CacheKey = .{
-        .class_path = fcd.runtime_path,
+        .class_path = found.fcd.runtime_path,
         .name_str = method_name,
         .sig_str = desc_str,
     };
@@ -688,9 +684,10 @@ pub fn lowerRuntimeStaticCall(
     }, ret_ty);
 }
 
-/// Lower `super.method(args)` inside a `main = true` / sx-defined
-/// `@JniClass` bodied method. Resolves the parent class from the
-/// enclosing fcd's `extends =` clause (default `android.app.Activity`)
+/// Lower `super.method(args)` inside a sx-defined `@JniClass` bodied
+/// method. Resolves the parent class from the enclosing fcd's
+/// `extends =` clause (default `android.app.Activity` for a `main = true`
+/// class, `java.lang.Object` otherwise)
 /// and emits a `JniMsgSend` with `is_nonvirtual=true`, which
 /// emit_llvm expands into a `FindClass(parent) + GetMethodID +
 /// CallNonvirtual<T>Method` chain.
@@ -712,9 +709,9 @@ pub fn lowerSuperCall(
         return Ref.none;
     };
 
-    // Resolve parent runtime_path from the fcd's `extends =`. Default to
-    // android.app.Activity to match the jni_java_emit default.
-    var parent_path: []const u8 = "android/app/Activity";
+    // Resolve parent runtime_path from the fcd's `extends =`, defaulting the
+    // way jni_java_emit does.
+    var parent_path: []const u8 = if (fcd.is_main) "android/app/Activity" else "java/lang/Object";
     for (fcd.members) |m| switch (m) {
         .extends => |alias| {
             if (self.program_index.lookup(.runtime_class, alias)) |parent_fcd| {
@@ -779,7 +776,7 @@ pub fn lowerSuperCall(
     };
 
     // `self` is the first param of the synthesized `Java_*` fn. Bound
-    // in scope as `self` by synthesizeJniMainStub.
+    // in scope as `self` by synthesizeJniClassStub.
     const self_binding = if (self.scope) |s| s.lookup("self") else null;
     const self_ref = if (self_binding) |b| (if (b.is_alloca) self.builder.load(b.ref, b.ty) else b.ref) else Ref.none;
 
@@ -1210,16 +1207,15 @@ pub fn registerNamespacedRuntimeClasses(self: *Lowering, ns: *const ast.Namespac
     }
 }
 
-// ── JNI main stubs ─────────────────────────────────────────────
+// ── JNI class stubs ────────────────────────────────────────────
 
-pub fn synthesizeJniMainStubs(self: *Lowering) void {
+pub fn synthesizeJniClassStubs(self: *Lowering) void {
     var seen = std.StringHashMap(void).init(self.alloc);
     defer seen.deinit();
 
     var it = self.program_index.iterator(.runtime_class);
     while (it.next()) |entry| {
         const fcd = entry.value;
-        if (!fcd.is_main) continue;
         if (fcd.is_extern) continue;
         if (fcd.runtime != .jni_class) continue;
         if (seen.contains(fcd.runtime_path)) continue;
@@ -1229,14 +1225,14 @@ pub fn synthesizeJniMainStubs(self: *Lowering) void {
             .method => |md| {
                 if (md.body == null) continue;
                 if (md.is_static) continue; // future: emit static native ABI without `self`
-                self.synthesizeJniMainStub(fcd, md);
+                self.synthesizeJniClassStub(fcd, md);
             },
             else => {},
         };
     }
 }
 
-pub fn synthesizeJniMainStub(self: *Lowering, fcd: *const ast.RuntimeClassDecl, md: ast.RuntimeMethodDecl) void {
+pub fn synthesizeJniClassStub(self: *Lowering, fcd: *const ast.RuntimeClassDecl, md: ast.RuntimeMethodDecl) void {
     // Flow narrowing is per-function: each native-method stub body
     // gets its own `Ref` space (reset by `beginFunction` below) that OVERLAPS
     // both the enclosing pass and a sibling method's stub. Without isolation the
@@ -1311,14 +1307,6 @@ pub fn synthesizeJniMainStub(self: *Lowering, fcd: *const ast.RuntimeClassDecl, 
     // valid for the calling thread.
     const env_slot = scope.lookup("env").?.ref;
     const env_loaded = self.builder.load(env_slot, ptr_void);
-    if (self.implicit_ctx_enabled and self.current_ctx_ref != Ref.none) {
-        const ctx_name = self.module.types.internString("Context");
-        if (self.module.types.findByName(ctx_name)) |ctx_ty| {
-            if (self.fieldLvaluePtr(self.current_ctx_ref, ctx_ty, "jni")) |fl| {
-                self.builder.store(fl.ptr, env_loaded);
-            }
-        }
-    }
     const env_stack_base = self.jni_env_stack_base;
     self.jni_env_stack_base = self.jni_env_stack.items.len;
     self.jni_env_stack.append(self.alloc, env_loaded) catch {};
@@ -1339,15 +1327,21 @@ pub fn synthesizeJniMainStub(self: *Lowering, fcd: *const ast.RuntimeClassDecl, 
         self.current_runtime_method = saved_method;
     }
 
-    // JNI native methods are C-callable entry points — install the
-    // static default Context so `context.X` reads in the method body
-    // resolve through `current_ctx_ref`. Mirror the same binding
-    // `lowerFunction` does for abi(.c) / isExportedEntryName.
+    // The JVM calls a native method with no sx context: the body runs on a
+    // stack copy of the constant default Context, its `jni` this call's env.
     const saved_ctx_ref_jni = self.current_ctx_ref;
     defer self.current_ctx_ref = saved_ctx_ref_jni;
     if (self.implicit_ctx_enabled) {
         if (self.program_index.lookup(.global, "kDefaultContext")) |dctx_gi| {
-            self.current_ctx_ref = self.builder.emit(.{ .global_addr = dctx_gi.id }, ptr_void);
+            if (self.module.types.findByName(self.module.types.internString("Context"))) |ctx_ty| {
+                const default_ctx = self.builder.emit(.{ .global_addr = dctx_gi.id }, ptr_void);
+                const ctx_slot = self.builder.alloca(ctx_ty);
+                self.builder.store(ctx_slot, self.builder.load(default_ctx, ctx_ty));
+                if (self.fieldLvaluePtr(ctx_slot, ctx_ty, "jni")) |fl| {
+                    self.builder.store(fl.ptr, env_loaded);
+                }
+                self.current_ctx_ref = ctx_slot;
+            }
         }
     }
 
