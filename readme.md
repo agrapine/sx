@@ -370,6 +370,8 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Share, links, badges, background fetch** — on a `Platform` (`modules/platform/api.sx`). `share(items, anchor)` hands `ShareItem`s (`.text`, `.url`) to the system share sheet. `setBadge(count)` badges the app icon: iOS asks for notification permission at the first count above 0, and Android launchers badge from notifications alone. A link the app is opened with arrives as `PlatformEvent.openUrl`, for the schemes and domains `@BuildOptions.addUrlScheme` / `addLinkDomain` claim; an Android Activity hands `onNewIntent` to `sxAndroidOpenIntent`. `scheduleBackgroundFetch(interval)` has the system run the app's fetch in the background: `UIKitPlatform.backgroundFetch` with `@BuildOptions.backgroundFetch` on iOS, and on Android the app's `JobService` class, named in `AndroidPlatform.backgroundFetchService`, whose `onStartJob` calls `sxAndroidStartBackgroundFetch`.
 
+**Reduced motion** — `reduceMotion()` on a `Platform` answers whether the user asked for less motion: Reduce Motion on iOS and macOS, Remove animations on Android (read when the view attaches and each time its window gains focus), `prefers-reduced-motion` in a browser. An app hands it to `fluent.UiRoot.reduceMotion` each frame, as it does the viewport.
+
 **Volatile** — `@volatileLoad(T, addr)` / `@volatileStore(T, addr, v)` from `core.sx`. Not atomic.
 
 **C-variadic** — a trailing `..` on an `abi(.c)` / `extern` / `export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.
