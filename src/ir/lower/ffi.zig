@@ -220,10 +220,16 @@ pub fn lowerJniCall(self: *Lowering, fic: *const ast.FfiIntrinsicCall, span: ast
     else
         null;
 
+    // A bare `null` method argument is a null object reference, whatever the
+    // call's own target is.
     var extra = std.ArrayList(Ref).empty;
     var ai: usize = first_method_arg_idx;
     while (ai < fic.args.len) : (ai += 1) {
-        extra.append(self.alloc, self.lowerExpr(fic.args[ai])) catch unreachable;
+        const arg = fic.args[ai];
+        const saved_tt = self.target_type;
+        if (arg.data == .null_literal) self.target_type = self.module.types.ptrTo(.void);
+        extra.append(self.alloc, self.lowerExpr(arg)) catch unreachable;
+        self.target_type = saved_tt;
     }
     const extra_owned = extra.toOwnedSlice(self.alloc) catch unreachable;
 
