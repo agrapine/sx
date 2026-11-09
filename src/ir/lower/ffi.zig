@@ -108,6 +108,20 @@ pub fn getSelRegisterNameFid(self: *Lowering) FuncId {
     return fid;
 }
 
+/// An FFI intrinsic's operand takes the expectation its own slot names,
+/// never the one the call's result is bound under.
+fn lowerFfiOperand(self: *Lowering, node: *const Node, expect: ?TypeId) Ref {
+    const saved_tt = self.target_type;
+    defer self.target_type = saved_tt;
+    self.target_type = expect;
+    return self.lowerExpr(node);
+}
+
+/// A message argument takes its own type; a bare `null` is a null pointer.
+fn lowerFfiArgument(self: *Lowering, node: *const Node) Ref {
+    return lowerFfiOperand(self, node, if (node.data == .null_literal) self.module.types.ptrTo(.void) else null);
+}
+
 /// Lower `@ObjcCall(T)(recv, "sel:", args...)` to:
 ///   %sel = call ptr @sel_registerName(<"sel:">)
 ///   %ret = call <ABI(T)> @objc_msgSend(recv, %sel, args...)
@@ -135,10 +149,7 @@ pub fn lowerFfiIntrinsicCall(self: *Lowering, fic: *const ast.FfiIntrinsicCall, 
     }
 
     // Receiver is a pointer; `null` is nil.
-    const saved_recv_tt = self.target_type;
-    self.target_type = self.module.types.ptrTo(.void);
-    const recv = self.lowerExpr(fic.args[0]);
-    self.target_type = saved_recv_tt;
+    const recv = lowerFfiOperand(self, fic.args[0], self.module.types.ptrTo(.void));
 
     // Selector. Literal selectors get interned into a module-
     // scoped `SEL*` slot — emit_llvm.zig tags the slot into
@@ -155,7 +166,7 @@ pub fn lowerFfiIntrinsicCall(self: *Lowering, fic: *const ast.FfiIntrinsicCall, 
             const slot_ptr = self.builder.emit(.{ .global_addr = slot_gid }, self.module.types.ptrTo(vptr_ty));
             break :blk self.builder.emit(.{ .load = .{ .operand = slot_ptr } }, vptr_ty);
         }
-        const sel_ref = self.lowerExpr(sel_arg_node);
+        const sel_ref = lowerFfiOperand(self, sel_arg_node, null);
         const sel_fid = self.getSelRegisterNameFid();
         var sel_args = std.ArrayList(Ref).empty;
         sel_args.append(self.alloc, sel_ref) catch unreachable;
@@ -167,7 +178,7 @@ pub fn lowerFfiIntrinsicCall(self: *Lowering, fic: *const ast.FfiIntrinsicCall, 
     var extra = std.ArrayList(Ref).empty;
     var ai: usize = 2;
     while (ai < fic.args.len) : (ai += 1) {
-        extra.append(self.alloc, self.lowerExpr(fic.args[ai])) catch unreachable;
+        extra.append(self.alloc, lowerFfiArgument(self, fic.args[ai])) catch unreachable;
     }
     const extra_owned = extra.toOwnedSlice(self.alloc) catch unreachable;
 
@@ -195,18 +206,18 @@ pub fn lowerJniCall(self: *Lowering, fic: *const ast.FfiIntrinsicCall, span: ast
         return Ref.none;
     }
 
-    const env_ref = self.lowerExpr(fic.args[0]);
+    const env_ref = lowerFfiOperand(self, fic.args[0], self.module.types.ptrTo(.void));
 
     const target_idx: usize = 1;
     const name_idx: usize = 2;
     const sig_idx: usize = 3;
     const first_method_arg_idx: usize = 4;
 
-    const target_ref = self.lowerExpr(fic.args[target_idx]);
+    const target_ref = lowerFfiOperand(self, fic.args[target_idx], self.module.types.ptrTo(.void));
     const name_node = fic.args[name_idx];
     const sig_node = fic.args[sig_idx];
-    const name_ref = self.lowerExpr(name_node);
-    const sig_ref = self.lowerExpr(sig_node);
+    const name_ref = lowerFfiOperand(self, name_node, null);
+    const sig_ref = lowerFfiOperand(self, sig_node, null);
 
     // Capture the (name, sig) literal content when both args are
     // string literals — emit_llvm uses this as the intern key for
@@ -220,16 +231,10 @@ pub fn lowerJniCall(self: *Lowering, fic: *const ast.FfiIntrinsicCall, span: ast
     else
         null;
 
-    // A bare `null` method argument is a null object reference, whatever the
-    // call's own target is.
     var extra = std.ArrayList(Ref).empty;
     var ai: usize = first_method_arg_idx;
     while (ai < fic.args.len) : (ai += 1) {
-        const arg = fic.args[ai];
-        const saved_tt = self.target_type;
-        if (arg.data == .null_literal) self.target_type = self.module.types.ptrTo(.void);
-        extra.append(self.alloc, self.lowerExpr(arg)) catch unreachable;
-        self.target_type = saved_tt;
+        extra.append(self.alloc, lowerFfiArgument(self, fic.args[ai])) catch unreachable;
     }
     const extra_owned = extra.toOwnedSlice(self.alloc) catch unreachable;
 
