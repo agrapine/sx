@@ -1,0 +1,1371 @@
+// Paths as triangles the UI renderer draws with a coverage it works out per
+// fragment:
+//
+//     coverage = clamp((reach - |dist|)·scale + 0.5) · clamp(cap·scale + 0.5)
+//
+// `dist` and `cap` are interpolated over each triangle in logical units,
+// `reach` belongs to the whole draw and `scale` is device pixels per logical
+// unit. Each triangle is built so that `reach - |dist|` and `cap` are its
+// distances inside an edge — a fill's boundary, a stroke's side, a round join's
+// rim, a cap's end — so a fragment is covered by how many pixels it lies
+// inside, plus half: an edge through a pixel's centre half covers it.
+//
+// A fill is the region its contours enclose under its fill rule. A sweep down
+// the contours settles self-intersections, holes and contours that overlap,
+// and traces the boundary of that region into loops. They draw as a ring a
+// pixel wide straddling it, and the loops moved half a pixel inward are swept
+// again, into regions monotone in y that triangulate whole, for the interior.
+// No point lies under two of a fill's triangles, so a translucent fill has no
+// darker rim, and shapes that share an edge in one path show no seam along it.
+// A part of a fill narrower than a pixel lies under both sides' rings and
+// draws denser.
+//
+// A stroke is a strip along each contour. Where the strip folds over itself —
+// a turn tighter than the stroke is wide, or a contour that crosses itself —
+// its triangles overlap, and a translucent stroke draws denser there.
+@import "modules/std.sx";
+@import "modules/math";
+@import "modules/ui/types.sx";
+@import "modules/ui/path.sx";
+
+// One corner of a path triangle; see the top of this file for what `dist` and
+// `cap` are.
+PathVertex :: struct {
+    pos: Point;
+    dist: Point;
+    cap: f32;
+}
+
+// Curves flatten to within this many device pixels.
+private FLATNESS :f32: 0.2;
+
+// How many segments a curve flattens to at most.
+private MAX_CURVE_SEGMENTS :: 512;
+
+// How far a fill's ring reaches past a corner at most, in ring widths: a
+// sharper corner draws its ring cut short.
+private RING_MITER_LIMIT :f32: 4.0;
+
+// A dash pattern that would cut a contour into more dashes than this draws it
+// whole.
+private MAX_DASHES :f32: 65536.0;
+
+private Contour :: struct {
+    first: i64;
+    count: i64;
+    closed: bool;
+}
+
+// A point of the sweep, in the sheared f64 coordinates it runs in.
+private Vec :: struct {
+    x: f64;
+    y: f64;
+}
+
+// An edge of the sweep, top end first; `dir` is +1 where its contour runs down
+// it and -1 where it runs up.
+private Edge :: struct {
+    xt: f64;
+    yt: f64;
+    xb: f64;
+    yb: f64;
+    dxdy: f64;
+    dir: i64;
+}
+
+// An edge the sweep line crosses, in order along it, with the winding number
+// right of it, the region open right of it and the boundary piece open along
+// it.
+private Active :: struct {
+    edge: i64;
+    w: i64;
+    region: ?i64 = null;
+    piece: ?i64 = null;
+}
+
+// Neighbours `left` and `right` crossing at (x, y).
+private Crossing :: struct {
+    y: f64;
+    x: f64;
+    left: i64;
+    right: i64;
+}
+
+// A part of the inside monotone in y, its sides chains of points down from
+// its top, open while the sweep line crosses it.
+private Region :: struct {
+    leftFirst: i64;
+    leftLast: i64;
+    rightFirst: i64;
+    rightLast: i64;
+}
+
+private ChainLink :: struct {
+    p: Vec;
+    next: ?i64 = null;
+}
+
+// A stretch of a fill's boundary, run with the fill on its left as drawn on
+// screen: down the left side of the inside, up its right side. The fill lies
+// toward (d.y, -d.x) from a piece running along d.
+private Piece :: struct {
+    a: Point;
+    b: Point;
+    down: bool;
+}
+
+// A boundary piece arriving at the point of an event or leaving it, and the
+// direction it runs off in from there as a stand-in angle.
+private Touch :: struct {
+    piece: i64;
+    arrives: bool;
+    angle: f64;
+    taken: bool = false;
+}
+
+private Winding :: enum {
+    nonZero;
+    evenOdd;
+    positive;
+}
+
+// Where a stroke's strip crosses its centre line: the point on the side the
+// segment's normal points to, and the point on the other side.
+private Section :: struct {
+    p: Point;
+    m: Point;
+}
+
+// Where the strip of a segment arriving at a corner ends, and where the strip
+// of the one leaving it starts.
+private Corner :: struct {
+    ending: Section;
+    starting: Section;
+}
+
+// A cap's line through `origin`, across `dir`, which points into the stroke.
+private CapLine :: struct {
+    origin: Point;
+    dir: Point;
+}
+
+private StrokeGeometry :: struct {
+    hw: f32;
+    // Half the strip's width: the stroke's half width and a pixel past it.
+    w: f32;
+    px: f32;
+    // Points closer than this are one point.
+    near: f32;
+    cap: LineCap;
+    join: LineJoin;
+    miterLimit: f32;
+}
+
+// Holds the triangles of the last fill or stroke, and lists it reuses between
+// them, grown through the allocator current at `init`, which `deinit` returns.
+Tessellator :: struct {
+    // Three vertices a triangle.
+    triangles: List(PathVertex) = .{};
+    // How far the coverage reaches from `dist`, in logical units.
+    reach: f32 = 0.0;
+    // What the draw's alpha scales by: a stroke thinner than a pixel draws a
+    // pixel wide at its share of the alpha.
+    alpha: f32 = 1.0;
+    a: Allocator;
+    private pts: List(Point) = .{};
+    private contours: List(Contour) = .{};
+    private edges: List(Edge) = .{};
+    private bottoms: List(i64) = .{};
+    private active: List(Active) = .{};
+    // Where each edge stands in `active` while it is there.
+    private posOf: List(i64) = .{};
+    private fresh: List(Active) = .{};
+    private following: List(i64) = .{};
+    private crossings: List(Crossing) = .{};
+    private regions: List(Region) = .{};
+    private chain: List(ChainLink) = .{};
+    private pieces: List(Piece) = .{};
+    // The piece each piece runs on into.
+    private links: List(?i64) = .{};
+    private touches: List(Touch) = .{};
+    private used: List(bool) = .{};
+    private loops: List(Contour) = .{};
+    private loopPts: List(Point) = .{};
+    private inner: List(Point) = .{};
+    private outer: List(Point) = .{};
+    private leftSide: List(Vec) = .{};
+    private rightSide: List(Vec) = .{};
+    private corners: List(Vec) = .{};
+    private cornerOnRight: List(bool) = .{};
+    private stack: List(i64) = .{};
+    private line: List(Point) = .{};
+    private dashLine: List(Point) = .{};
+    private firstDash: List(Point) = .{};
+    private sections: List(Section) = .{};
+
+    init :: () -> Tessellator => .{ a = context.allocator };
+
+    deinit :: (self: *Tessellator) {
+        self.triangles.deinit(self.a);
+        self.pts.deinit(self.a);
+        self.contours.deinit(self.a);
+        self.edges.deinit(self.a);
+        self.bottoms.deinit(self.a);
+        self.active.deinit(self.a);
+        self.posOf.deinit(self.a);
+        self.fresh.deinit(self.a);
+        self.following.deinit(self.a);
+        self.crossings.deinit(self.a);
+        self.regions.deinit(self.a);
+        self.chain.deinit(self.a);
+        self.pieces.deinit(self.a);
+        self.links.deinit(self.a);
+        self.touches.deinit(self.a);
+        self.used.deinit(self.a);
+        self.loops.deinit(self.a);
+        self.loopPts.deinit(self.a);
+        self.inner.deinit(self.a);
+        self.outer.deinit(self.a);
+        self.leftSide.deinit(self.a);
+        self.rightSide.deinit(self.a);
+        self.corners.deinit(self.a);
+        self.cornerOnRight.deinit(self.a);
+        self.stack.deinit(self.a);
+        self.line.deinit(self.a);
+        self.dashLine.deinit(self.a);
+        self.firstDash.deinit(self.a);
+        self.sections.deinit(self.a);
+    }
+
+    // Every contour of a fill is closed, whether or not it was.
+    fill :: (self: *Tessellator, verbs: []PathVerb, points: []Point, rule: FillRule, scale: f32) {
+        self.triangles.len = 0;
+        half := 0.5 / scale;
+        self.reach = half;
+        self.alpha = 1.0;
+        flatten(self, verbs, points, FLATNESS / scale);
+
+        self.edges.len = 0;
+        for c in self.contours {
+            for i in 0..c.count {
+                j := if i + 1 == c.count then 0 else i + 1;
+                addEdge(self, self.pts.items[c.first + i], self.pts.items[c.first + j]);
+            }
+        }
+        sweep(self, if rule == .nonZero then .nonZero else .evenOdd, true, half);
+        // Crossings a hair apart leave pieces a hair long, whose direction is
+        // noise.
+        linkLoops(self, 0.01 / scale);
+
+        self.edges.len = 0;
+        for lp in self.loops {
+            ring(self, lp, half);
+        }
+        sweep(self, .positive, false, half);
+    }
+
+    stroke :: (self: *Tessellator, verbs: []PathVerb, points: []Point, style: StrokeStyle, scale: f32) {
+        self.triangles.len = 0;
+        px := 1.0 / scale;
+        hw := style.width * 0.5;
+        self.alpha = 1.0;
+        if style.width * scale < 1.0 {
+            self.alpha = style.width * scale;
+            hw = px * 0.5;
+        }
+        self.reach = hw;
+        if !(self.alpha > 0.0) { return; }
+        flatten(self, verbs, points, FLATNESS / scale);
+
+        g := StrokeGeometry{
+            hw = hw, w = hw + px, px = px, near = px * 0.001,
+            cap = style.cap, join = style.join, miterLimit = style.miterLimit,
+        };
+        pattern : f32 = 0.0;
+        for d in style.dash { pattern += max(d, 0.0); }
+        for c in self.contours {
+            self.line.len = 0;
+            for i in c.first..c.first + c.count {
+                addPoint(self, *self.line, self.pts.items[i], g.near);
+            }
+            closed := c.closed and self.line.len > 1;
+            if closed and self.line.items[0].distance(self.line.items[self.line.len - 1]) <= g.near {
+                self.line.len -= 1;
+            }
+            if pattern > 0.0 and contourLength(self.line.items, closed) / pattern * style.dash.len.(f32) <= MAX_DASHES {
+                dashContour(self, *g, style, pattern, closed);
+            } else if closed {
+                strokeClosed(self, *g, self.line.items);
+            } else {
+                strokeOpen(self, *g, self.line.items);
+            }
+        }
+    }
+}
+
+// --- Flattening ---
+
+private flatten :: (t: *Tessellator, verbs: []PathVerb, points: []Point, tol: f32) {
+    t.pts.len = 0;
+    t.contours.len = 0;
+    first : i64 = 0;
+    k : i64 = 0;
+    for v in verbs {
+        match v {
+            case .move: {
+                endContour(t, first, false);
+                first = t.pts.len;
+                t.pts.append(points[k], t.a);
+                k += 1;
+            }
+            case .line: {
+                t.pts.append(points[k], t.a);
+                k += 1;
+            }
+            case .quad: {
+                flattenQuad(t, t.pts.items[t.pts.len - 1], points[k], points[k + 1], tol);
+                k += 2;
+            }
+            case .cubic: {
+                flattenCubic(t, t.pts.items[t.pts.len - 1], points[k], points[k + 1], points[k + 2], tol);
+                k += 3;
+            }
+            case .close: {
+                endContour(t, first, true);
+                first = t.pts.len;
+            }
+        }
+    }
+    endContour(t, first, false);
+}
+
+private endContour :: (t: *Tessellator, first: i64, closed: bool) {
+    if t.pts.len > first {
+        t.contours.append(Contour{ first = first, count = t.pts.len - first, closed = closed }, t.a);
+    }
+}
+
+// The fewest segments n with n² at least `squared`.
+private segmentsFor :: (squared: f32) -> i64 {
+    r := @sqrt(squared);
+    if !(r > 1.0) { return 1; }
+    if r >= MAX_CURVE_SEGMENTS.(f32) { return MAX_CURVE_SEGMENTS; }
+    n := r.(i64);
+    if n.(f32) < r { n += 1; }
+    n
+}
+
+// A curve of degree d cut into n equal steps of its parameter strays at most
+// d(d-1)/8 · |second difference| / n² from it.
+private flattenQuad :: (t: *Tessellator, p0: Point, p1: Point, p2: Point, tol: f32) {
+    dx := p0.x - 2.0 * p1.x + p2.x;
+    dy := p0.y - 2.0 * p1.y + p2.y;
+    n := segmentsFor(@sqrt(dx * dx + dy * dy) / (4.0 * tol));
+    for i in 1..n + 1 {
+        s := i.(f32) / n.(f32);
+        u := 1.0 - s;
+        t.pts.append(.{
+            x = u * u * p0.x + 2.0 * u * s * p1.x + s * s * p2.x,
+            y = u * u * p0.y + 2.0 * u * s * p1.y + s * s * p2.y,
+        }, t.a);
+    }
+}
+
+private flattenCubic :: (t: *Tessellator, p0: Point, p1: Point, p2: Point, p3: Point, tol: f32) {
+    ax := p0.x - 2.0 * p1.x + p2.x;
+    ay := p0.y - 2.0 * p1.y + p2.y;
+    bx := p1.x - 2.0 * p2.x + p3.x;
+    by := p1.y - 2.0 * p2.y + p3.y;
+    dd := max(@sqrt(ax * ax + ay * ay), @sqrt(bx * bx + by * by));
+    n := segmentsFor(0.75 * dd / tol);
+    for i in 1..n + 1 {
+        s := i.(f32) / n.(f32);
+        u := 1.0 - s;
+        b0 := u * u * u;
+        b1 := 3.0 * u * u * s;
+        b2 := 3.0 * u * s * s;
+        b3 := s * s * s;
+        t.pts.append(.{
+            x = b0 * p0.x + b1 * p1.x + b2 * p2.x + b3 * p3.x,
+            y = b0 * p0.y + b1 * p1.y + b2 * p2.y + b3 * p3.y,
+        }, t.a);
+    }
+}
+
+// --- The sweep ---
+//
+// The sweep runs down the contours sheared by y' = y + SHEAR·x, which gives
+// every corner a height of its own and leaves no edge level, and in f64, where
+// the heights at which nearly level edges cross keep their order. Unshearing
+// is exact; the shear keeps which side of a line a point lies on and the order
+// of directions around a point.
+
+private SHEAR :f64: 0.00000095367431640625;
+
+private sheared :: (p: Point) -> Vec => .{ x = p.x.(f64), y = p.y.(f64) + p.x.(f64) * SHEAR };
+
+private unsheared :: (v: Vec) -> Point => .{ x = v.x.(f32), y = (v.y - v.x * SHEAR).(f32) };
+
+private addEdge :: (t: *Tessellator, p: Point, q: Point) {
+    a := sheared(p);
+    b := sheared(q);
+    if a.y < b.y {
+        t.edges.append(Edge{ xt = a.x, yt = a.y, xb = b.x, yb = b.y, dxdy = (b.x - a.x) / (b.y - a.y), dir = 1 }, t.a);
+    } else if b.y < a.y {
+        t.edges.append(Edge{ xt = b.x, yt = b.y, xb = a.x, yb = a.y, dxdy = (a.x - b.x) / (a.y - b.y), dir = -1 }, t.a);
+    }
+}
+
+private xAt :: (e: Edge, y: f64) -> f64 {
+    if y >= e.yb { return e.xb; }
+    if y <= e.yt { return e.xt; }
+    e.xt + (y - e.yt) * e.dxdy
+}
+
+private inside :: (rule: Winding, w: i64) -> bool {
+    match rule {
+        case .nonZero: w != 0;
+        case .evenOdd: (w & 1) != 0;
+        case .positive: w > 0;
+    }
+}
+
+private above :: (y0: f64, x0: f64, y1: f64, x1: f64) -> bool => y0 < y1 or (y0 == y1 and x0 < x1);
+
+// Sweeps the edges down, either tracing the boundary of what is inside under
+// `rule` into pieces or triangulating it.
+private sweep :: (t: *Tessellator, rule: Winding, trace: bool, half: f32) {
+    t.active.len = 0;
+    t.crossings.len = 0;
+    t.regions.len = 0;
+    t.chain.len = 0;
+    t.pieces.len = 0;
+    t.links.len = 0;
+    edges := t.edges.items;
+    n := edges.len;
+    if n == 0 { return; }
+    quickSort(edges, |p: Edge, q: Edge| -> bool { above(p.yt, p.xt, q.yt, q.xt) });
+    t.bottoms.len = 0;
+    t.posOf.len = 0;
+    for i in 0..n {
+        t.bottoms.append(i, t.a);
+        t.posOf.append(0, t.a);
+    }
+    quickSort(t.bottoms.items, |i: i64, j: i64|_{ edges } -> bool { above(edges[i].yb, edges[i].xb, edges[j].yb, edges[j].xb) });
+
+    nextTop : i64 = 0;
+    nextBottom : i64 = 0;
+    // Every crossing lies above both its edges' bottoms, so the sweep is done
+    // when the last edge ends.
+    while nextBottom < n {
+        b := edges[t.bottoms.items[nextBottom]];
+        v := Vec{ x = b.xb, y = b.yb };
+        if nextTop < n and above(edges[nextTop].yt, edges[nextTop].xt, v.y, v.x) {
+            v = Vec{ x = edges[nextTop].xt, y = edges[nextTop].yt };
+        }
+        if t.crossings.len > 0 {
+            c := t.crossings.items[0];
+            if !above(v.y, v.x, c.y, c.x) {
+                popCrossing(t);
+                crossingAt(t, rule, c, trace, half);
+                continue;
+            }
+        }
+
+        // The edges ending at v span the run of the line they stand in, with
+        // any that pass through v between them.
+        lo := t.active.len;
+        hi : i64 = 0;
+        while nextBottom < n {
+            e := t.bottoms.items[nextBottom];
+            if edges[e].xb != v.x or edges[e].yb != v.y { break; }
+            lo = min(lo, t.posOf.items[e]);
+            hi = max(hi, t.posOf.items[e] + 1);
+            nextBottom += 1;
+        }
+        if hi <= lo {
+            lo = insertionPoint(t, v);
+            hi = lo;
+        }
+        // Edges passing through v, as where contours touch or run along one
+        // another, meet there too.
+        while lo > 0 and through(t, t.active.items[lo - 1].edge, v) { lo -= 1; }
+        while hi < t.active.len and through(t, t.active.items[hi].edge, v) { hi += 1; }
+        t.following.len = 0;
+        for i in lo..hi {
+            e := t.active.items[i].edge;
+            if edges[e].yb != v.y or edges[e].xb != v.x { t.following.append(e, t.a); }
+        }
+        while nextTop < n and edges[nextTop].xt == v.x and edges[nextTop].yt == v.y {
+            t.following.append(nextTop, t.a);
+            nextTop += 1;
+        }
+        insertionSort(t.following.items, |i: i64, j: i64|_{ edges } -> bool { edges[i].dxdy < edges[j].dxdy });
+        event(t, rule, v, lo, hi, trace, half);
+    }
+}
+
+private through :: (t: *Tessellator, e: i64, v: Vec) -> bool =>
+    abs(xAt(t.edges.items[e], v.y) - v.x) <= 1e-9 * max(1.0, abs(v.x));
+
+// Leaving one point along one line, two edges run as one.
+private alongside :: (t: *Tessellator, e: i64, f: i64) -> bool {
+    a := t.edges.items[e].dxdy;
+    b := t.edges.items[f].dxdy;
+    abs(a - b) <= 1e-9 * max(1.0, abs(a))
+}
+
+// Where an edge starting at `v` goes in the line.
+private insertionPoint :: (t: *Tessellator, v: Vec) -> i64 {
+    lo : i64 = 0;
+    hi := t.active.len;
+    while lo < hi {
+        mid := (lo + hi) / 2;
+        if xAt(t.edges.items[t.active.items[mid].edge], v.y) <= v.x { lo = mid + 1; } else { hi = mid; }
+    }
+    lo
+}
+
+private crossingAt :: (t: *Tessellator, rule: Winding, c: Crossing, trace: bool, half: f32) {
+    act := t.active.items;
+    i := t.posOf.items[c.left];
+    if i + 1 >= act.len or act[i].edge != c.left or act[i + 1].edge != c.right { return; }
+    t.following.len = 0;
+    t.following.append(c.right, t.a);
+    t.following.append(c.left, t.a);
+    event(t, rule, Vec{ x = c.x, y = c.y }, i, i + 2, trace, half);
+}
+
+// The line passes `v`: the edges in [lo, hi) meet there from above, and
+// `t.following` leave it below, left to right. The regions between the edges
+// meeting close at `v`, and those between the edges leaving open there; the
+// regions either side carry on with `v` on their sides, unless the inside
+// beside the point is cut in two or joined, where they close level with `v`
+// and open again below.
+private event :: (t: *Tessellator, rule: Winding, v: Vec, lo: i64, hi: i64, trace: bool, half: f32) {
+    edges := t.edges.items;
+    nf := t.following.len;
+    wl : i64 = if lo > 0 then t.active.items[lo - 1].w else 0;
+
+    t.fresh.len = 0;
+    w := wl;
+    for e in t.following {
+        w += edges[e].dir;
+        t.fresh.append(Active{ edge = e, w = w }, t.a);
+    }
+
+    if trace {
+        t.touches.len = 0;
+        for i in lo..hi {
+            if p := t.active.items[i].piece {
+                e := edges[t.active.items[i].edge];
+                if t.pieces.items[p].down { t.pieces.items[p].b = unsheared(v); } else { t.pieces.items[p].a = unsheared(v); }
+                t.touches.append(Touch{ piece = p, arrives = t.pieces.items[p].down, angle = diamondAngle(e.xt - v.x, e.yt - v.y) }, t.a);
+            }
+        }
+        // Edges running as one bound the inside as one, along the last.
+        wk := wl;
+        for k in 0..nf {
+            f := t.fresh.items[k];
+            if k + 1 < nf and alongside(t, f.edge, t.fresh.items[k + 1].edge) { continue; }
+            if inside(rule, wk) != inside(rule, f.w) {
+                e := edges[f.edge];
+                down := inside(rule, f.w);
+                t.fresh.items[k].piece = t.pieces.len;
+                t.pieces.append(Piece{ a = unsheared(v), b = unsheared(v), down = down }, t.a);
+                t.links.append(null, t.a);
+                t.touches.append(Touch{ piece = t.pieces.len - 1, arrives = !down, angle = diamondAngle(e.xb - v.x, e.yb - v.y) }, t.a);
+            }
+            wk = f.w;
+        }
+        linkTouches(t);
+    } else {
+        leftR : ?i64 = if lo > 0 then t.active.items[lo - 1].region else null;
+        rightR : ?i64 = if hi > lo then t.active.items[hi - 1].region else null;
+        if hi - lo > 1 {
+            for i in lo..hi - 1 {
+                if r := t.active.items[i].region { closeRegion(t, r, v, v, half); }
+            }
+        }
+        if hi > lo and nf > 0 {
+            if r := leftR { extendRight(t, r, v); }
+            if r := rightR {
+                extendLeft(t, r, v);
+                t.fresh.items[nf - 1].region = r;
+            }
+        } else if hi > lo {
+            if l := leftR {
+                if r := rightR {
+                    sl := Vec{ x = xAt(edges[t.active.items[lo - 1].edge], v.y), y = v.y };
+                    sr := Vec{ x = xAt(edges[t.active.items[hi].edge], v.y), y = v.y };
+                    closeRegion(t, l, sl, v, half);
+                    closeRegion(t, r, v, sr, half);
+                    t.active.items[lo - 1].region = openRegion(t, sl, sr);
+                }
+            }
+        } else if l := leftR {
+            sl := Vec{ x = xAt(edges[t.active.items[lo - 1].edge], v.y), y = v.y };
+            sr := Vec{ x = xAt(edges[t.active.items[lo].edge], v.y), y = v.y };
+            closeRegion(t, l, sl, sr, half);
+            t.active.items[lo - 1].region = openRegion(t, sl, v);
+            t.fresh.items[nf - 1].region = openRegion(t, v, sr);
+        }
+        if nf > 1 {
+            for k in 0..nf - 1 {
+                f := t.fresh.items[k];
+                if inside(rule, f.w) and !alongside(t, f.edge, t.fresh.items[k + 1].edge) {
+                    t.fresh.items[k].region = openRegion(t, v, v);
+                }
+            }
+        }
+    }
+
+    replaceRun(t, lo, hi);
+    checkPair(t, lo - 1, v.y);
+    if nf > 0 { checkPair(t, lo + nf - 1, v.y); }
+}
+
+// Puts `t.fresh` in place of the active edges in [lo, hi).
+private replaceRun :: (t: *Tessellator, lo: i64, hi: i64) {
+    nf := t.fresh.len;
+    old := t.active.len;
+    shift := nf - (hi - lo);
+    if shift > 0 {
+        for k in 0..shift { t.active.append(Active{ edge = 0, w = 0 }, t.a); }
+        i := old - 1;
+        while i >= hi {
+            t.active.items[i + shift] = t.active.items[i];
+            i -= 1;
+        }
+    } else if shift < 0 {
+        for i in hi..old { t.active.items[i + shift] = t.active.items[i]; }
+        t.active.len = old + shift;
+    }
+    for k in 0..nf { t.active.items[lo + k] = t.fresh.items[k]; }
+    to := if shift == 0 then lo + nf else t.active.len;
+    for i in lo..to { t.posOf.items[t.active.items[i].edge] = i; }
+}
+
+// Queues the crossing of the neighbours at `i` and `i + 1` if they close on
+// each other; neighbours already past each other cross where the line is.
+private checkPair :: (t: *Tessellator, i: i64, y: f64) {
+    if i < 0 or i + 1 >= t.active.len { return; }
+    l := t.active.items[i].edge;
+    r := t.active.items[i + 1].edge;
+    el := t.edges.items[l];
+    er := t.edges.items[r];
+    if !(el.dxdy > er.dxdy) { return; }
+    yc := y + max(xAt(er, y) - xAt(el, y), 0.0) / (el.dxdy - er.dxdy);
+    if yc < min(el.yb, er.yb) {
+        pushCrossing(t, Crossing{ y = yc, x = xAt(el, yc), left = l, right = r });
+    }
+}
+
+private openRegion :: (t: *Tessellator, left: Vec, right: Vec) -> i64 {
+    t.chain.append(ChainLink{ p = left }, t.a);
+    t.chain.append(ChainLink{ p = right }, t.a);
+    k := t.chain.len;
+    t.regions.append(Region{ leftFirst = k - 2, leftLast = k - 2, rightFirst = k - 1, rightLast = k - 1 }, t.a);
+    t.regions.len - 1
+}
+
+private extendLeft :: (t: *Tessellator, r: i64, p: Vec) {
+    t.chain.append(ChainLink{ p = p }, t.a);
+    t.chain.items[t.regions.items[r].leftLast].next = t.chain.len - 1;
+    t.regions.items[r].leftLast = t.chain.len - 1;
+}
+
+private extendRight :: (t: *Tessellator, r: i64, p: Vec) {
+    t.chain.append(ChainLink{ p = p }, t.a);
+    t.chain.items[t.regions.items[r].rightLast].next = t.chain.len - 1;
+    t.regions.items[r].rightLast = t.chain.len - 1;
+}
+
+private closeRegion :: (t: *Tessellator, r: i64, left: Vec, right: Vec, half: f32) {
+    extendLeft(t, r, left);
+    extendRight(t, r, right);
+    reg := t.regions.items[r];
+    t.leftSide.len = 0;
+    t.rightSide.len = 0;
+    gather(t, reg.leftFirst, *t.leftSide);
+    gather(t, reg.rightFirst, *t.rightSide);
+    monotone(t, t.leftSide.items, t.rightSide.items, half);
+}
+
+private gather :: (t: *Tessellator, first: i64, into: *List(Vec)) {
+    k := first;
+    while true {
+        link := t.chain.items[k];
+        into.append(link.p, t.a);
+        if nx := link.next { k = nx; } else { break; }
+    }
+}
+
+private pushCrossing :: (t: *Tessellator, c: Crossing) {
+    t.crossings.append(c, t.a);
+    h := t.crossings.items;
+    i := h.len - 1;
+    while i > 0 {
+        parent := (i - 1) / 2;
+        if !above(h[i].y, h[i].x, h[parent].y, h[parent].x) { break; }
+        swap(h, i, parent);
+        i = parent;
+    }
+}
+
+private popCrossing :: (t: *Tessellator) {
+    h := t.crossings.items;
+    last := h.len - 1;
+    h[0] = h[last];
+    t.crossings.len = last;
+    h = t.crossings.items;
+    i : i64 = 0;
+    while true {
+        l := 2 * i + 1;
+        r := l + 1;
+        m := i;
+        if l < h.len and above(h[l].y, h[l].x, h[m].y, h[m].x) { m = l; }
+        if r < h.len and above(h[r].y, h[r].x, h[m].y, h[m].x) { m = r; }
+        if m == i { break; }
+        swap(h, i, m);
+        i = m;
+    }
+}
+
+// Triangulates the polygon whose left side runs down `left` and right side
+// down `right`, both from its top to its bottom. A stack holds the corners not
+// yet cut off, a chain that bends away from the polygon's inside.
+private monotone :: (t: *Tessellator, left: []Vec, right: []Vec, half: f32) {
+    // Merged top to bottom; a top or bottom both sides share is taken once.
+    t.corners.len = 0;
+    t.cornerOnRight.len = 0;
+    i : i64 = 0;
+    j : i64 = if right[0].x == left[0].x and right[0].y == left[0].y then 1 else 0;
+    lTo := left.len;
+    rTo := right.len;
+    lb := left[lTo - 1];
+    rb := right[rTo - 1];
+    if lb.x == rb.x and lb.y == rb.y and rTo > j { rTo -= 1; }
+    while i < lTo or j < rTo {
+        takeLeft := j >= rTo or (i < lTo and !above(right[j].y, right[j].x, left[i].y, left[i].x));
+        if takeLeft {
+            t.corners.append(left[i], t.a);
+            t.cornerOnRight.append(false, t.a);
+            i += 1;
+        } else {
+            t.corners.append(right[j], t.a);
+            t.cornerOnRight.append(true, t.a);
+            j += 1;
+        }
+    }
+    u := t.corners.items;
+    onRight := t.cornerOnRight.items;
+    n := u.len;
+    if n < 3 { return; }
+    t.stack.len = 0;
+    t.stack.append(0, t.a);
+    t.stack.append(1, t.a);
+    for k in 2..n - 1 {
+        st := t.stack.items;
+        top := st[st.len - 1];
+        if onRight[k] != onRight[top] {
+            for m in 0..st.len - 1 {
+                triangle(t, unsheared(u[k]), unsheared(u[st[m]]), unsheared(u[st[m + 1]]), half);
+            }
+            t.stack.len = 0;
+            t.stack.append(k - 1, t.a);
+            t.stack.append(k, t.a);
+        } else {
+            last := top;
+            t.stack.len -= 1;
+            while t.stack.len > 0 {
+                s := t.stack.items[t.stack.len - 1];
+                c := (u[k].x - u[s].x) * (u[last].y - u[s].y) - (u[k].y - u[s].y) * (u[last].x - u[s].x);
+                inner := if onRight[k] then c < 0.0 else c > 0.0;
+                if !inner { break; }
+                triangle(t, unsheared(u[k]), unsheared(u[last]), unsheared(u[s]), half);
+                last = s;
+                t.stack.len -= 1;
+            }
+            t.stack.append(last, t.a);
+            t.stack.append(k, t.a);
+        }
+    }
+    st := t.stack.items;
+    for m in 0..st.len - 1 {
+        triangle(t, unsheared(u[n - 1]), unsheared(u[st[m]]), unsheared(u[st[m + 1]]), half);
+    }
+}
+
+// --- The boundary ---
+
+// Joins the pieces meeting at an event's point. Where several meet, each
+// arriving one is joined to the first leaving one met turning from it toward
+// the fill, so the loops through a point where shapes touch keep to their own
+// shapes.
+private linkTouches :: (t: *Tessellator) {
+    tc := t.touches.items;
+    n := tc.len;
+    if n == 2 and tc[0].arrives != tc[1].arrives {
+        if tc[0].arrives {
+            t.links.items[tc[0].piece] = tc[1].piece;
+        } else {
+            t.links.items[tc[1].piece] = tc[0].piece;
+        }
+        return;
+    }
+    insertionSort(tc, |p: Touch, q: Touch| -> bool { p.angle < q.angle });
+    for i in 0..n {
+        if !tc[i].arrives { continue; }
+        for k in 1..n {
+            j := (i + k) % n;
+            if !tc[j].arrives and !tc[j].taken {
+                t.links.items[tc[i].piece] = tc[j].piece;
+                tc[j].taken = true;
+                break;
+            }
+        }
+    }
+}
+
+// A stand-in for the angle of (dx, dy) from +x toward +y, in [0, 4), that
+// orders directions as their angles do.
+private diamondAngle :: (x: f64, y: f64) -> f64 {
+    if y >= 0.0 {
+        return if x >= 0.0 then y / (x + y) else 1.0 - x / (y - x);
+    }
+    if x < 0.0 then 2.0 - y / (-x - y) else 3.0 + x / (x - y)
+}
+
+// Follows the joins from piece to piece into loops.
+private linkLoops :: (t: *Tessellator, near: f32) {
+    n := t.pieces.len;
+    t.used.len = 0;
+    for i in 0..n { t.used.append(false, t.a); }
+    t.loops.len = 0;
+    t.loopPts.len = 0;
+    for i in 0..n {
+        if t.used.items[i] { continue; }
+        first := t.loopPts.len;
+        cur := i;
+        while !t.used.items[cur] {
+            t.used.items[cur] = true;
+            appendLoopPoint(t, first, t.pieces.items[cur].a, near);
+            if next := t.links.items[cur] { cur = next; } else { break; }
+        }
+        while t.loopPts.len - first > 1 and t.loopPts.items[t.loopPts.len - 1].distance(t.loopPts.items[first]) <= near {
+            t.loopPts.len -= 1;
+        }
+        if t.loopPts.len - first >= 3 {
+            t.loops.append(Contour{ first = first, count = t.loopPts.len - first, closed = true }, t.a);
+        } else {
+            t.loopPts.len = first;
+        }
+    }
+}
+
+// A point `near` the one before it is that point, and the point before it
+// goes where it lies within `near` of the line on to the new one.
+private appendLoopPoint :: (t: *Tessellator, first: i64, p: Point, near: f32) {
+    n := t.loopPts.len;
+    if n > first and p.distance(t.loopPts.items[n - 1]) <= near { return; }
+    if n - first >= 2 {
+        a := t.loopPts.items[n - 2];
+        b := t.loopPts.items[n - 1];
+        u := b.sub(a);
+        v := p.sub(b);
+        w := p.sub(a);
+        if dot(u, v) > 0.0 and abs(cross(u, w)) <= near * @sqrt(dot(w, w)) {
+            t.loopPts.items[n - 1] = p;
+            return;
+        }
+    }
+    t.loopPts.append(p, t.a);
+}
+
+// The ring a pixel wide over one boundary loop, half inside it and half out,
+// and the loop moved inward under it as edges of the interior's sweep.
+private ring :: (t: *Tessellator, lp: Contour, half: f32) {
+    pts := t.loopPts.items[lp.first..lp.first + lp.count];
+    m := pts.len;
+    t.inner.len = 0;
+    t.outer.len = 0;
+    for i in 0..m {
+        prev := pts[if i == 0 then m - 1 else i - 1];
+        v := pts[i];
+        next := pts[if i + 1 == m then 0 else i + 1];
+        a := unit(v.sub(prev));
+        b := unit(next.sub(v));
+        // The sum of the edges' normals toward the fill.
+        nx := a.y + b.y;
+        ny := -a.x - b.x;
+        ll := nx * nx + ny * ny;
+        k : f32 = 0.0;
+        if ll * RING_MITER_LIMIT * RING_MITER_LIMIT >= 4.0 {
+            k = 2.0 * half / ll;
+        } else if ll > 0.0 {
+            k = RING_MITER_LIMIT * half / @sqrt(ll);
+        } else {
+            nx = -a.x;
+            ny = -a.y;
+            k = RING_MITER_LIMIT * half;
+        }
+        t.inner.append(.{ x = v.x + nx * k, y = v.y + ny * k }, t.a);
+        t.outer.append(.{ x = v.x - nx * k, y = v.y - ny * k }, t.a);
+    }
+    for i in 0..m {
+        j := if i + 1 == m then 0 else i + 1;
+        oi := t.outer.items[i];
+        oj := t.outer.items[j];
+        ii := t.inner.items[i];
+        ij := t.inner.items[j];
+        // `half - |dist|` is how far inside the loop: `half` at the inner
+        // edge, -`half` at the outer.
+        out := Point{ x = 0.0, y = 2.0 * half };
+        inn := Point{ x = 0.0, y = 0.0 };
+        vertex(t, oi, out, half);
+        vertex(t, oj, out, half);
+        vertex(t, ij, inn, half);
+        vertex(t, oi, out, half);
+        vertex(t, ij, inn, half);
+        vertex(t, ii, inn, half);
+        addEdge(t, ii, ij);
+    }
+}
+
+private triangle :: (t: *Tessellator, p: Point, q: Point, r: Point, half: f32) {
+    zero := Point{ x = 0.0, y = 0.0 };
+    vertex(t, p, zero, half);
+    vertex(t, q, zero, half);
+    vertex(t, r, zero, half);
+}
+
+private vertex :: (t: *Tessellator, p: Point, dist: Point, cap: f32) {
+    t.triangles.append(PathVertex{ pos = p, dist = dist, cap = cap }, t.a);
+}
+
+// --- Strokes ---
+
+private unit :: (v: Point) -> Point {
+    l := @sqrt(v.x * v.x + v.y * v.y);
+    Point{ x = v.x / l, y = v.y / l }
+}
+
+// The segment direction turned a quarter toward +y.
+private normal :: (d: Point) -> Point => .{ x = -d.y, y = d.x };
+
+private dot :: (u: Point, v: Point) -> f32 => u.x * v.x + u.y * v.y;
+
+private cross :: (u: Point, v: Point) -> f32 => u.x * v.y - u.y * v.x;
+
+private offset :: (p: Point, d: Point, s: f32) -> Point => .{ x = p.x + d.x * s, y = p.y + d.y * s };
+
+// Appends `p` unless it is `near` the last point.
+private addPoint :: (t: *Tessellator, line: *List(Point), p: Point, near: f32) {
+    if line.len == 0 or p.distance(line.items[line.len - 1]) > near { line.append(p, t.a); }
+}
+
+private contourLength :: (pts: []Point, closed: bool) -> f32 {
+    total : f32 = 0.0;
+    for i in 1..pts.len { total += pts[i].distance(pts[i - 1]); }
+    if closed and pts.len > 1 { total += pts[0].distance(pts[pts.len - 1]); }
+    total
+}
+
+// The unsigned angle between two unit vectors.
+private angleBetween :: (u: Point, v: Point) -> f32 {
+    dx := u.x - v.x;
+    dy := u.y - v.y;
+    sx := u.x + v.x;
+    sy := u.y + v.y;
+    num := @sqrt(dx * dx + dy * dy);
+    den := @sqrt(sx * sx + sy * sy);
+    if den == 0.0 { return PI; }
+    2.0 * arctan(num / den)
+}
+
+// atan of x ≥ 0, to within 1e-5.
+private arctan :: (x: f32) -> f32 {
+    if x > 1.0 { return PI * 0.5 - arctan(1.0 / x); }
+    z := x * x;
+    x * (0.99997726 + z * (-0.33262347 + z * (0.19354346 + z * (-0.11643287 + z * (0.05265332 + z * -0.01172120)))))
+}
+
+private strokeOpen :: (t: *Tessellator, g: *StrokeGeometry, pts: []Point) {
+    n := pts.len;
+    if n == 0 { return; }
+    if n == 1 {
+        if g.cap != .butt { strokeSegments(t, g, pts, Point{ x = 1.0, y = 0.0 }); }
+        return;
+    }
+    strokeSegments(t, g, pts, unit(pts[1].sub(pts[0])));
+}
+
+// An open polyline; one point draws its caps around it facing `d0`.
+private strokeSegments :: (t: *Tessellator, g: *StrokeGeometry, pts: []Point, d0: Point) {
+    n := pts.len;
+    segs := if n == 1 then 1 else n - 1;
+    p0 := pts[0];
+    n0 := normal(d0);
+    start : ?CapLine = null;
+    cur := Section{ p = offset(p0, n0, g.w), m = offset(p0, n0, -g.w) };
+    match g.cap {
+        case .butt: {
+            s := offset(p0, d0, -g.px);
+            cur = Section{ p = offset(s, n0, g.w), m = offset(s, n0, -g.w) };
+            start = CapLine{ origin = p0, dir = d0 };
+        }
+        case .square: {
+            s := offset(p0, d0, -(g.hw + g.px));
+            cur = Section{ p = offset(s, n0, g.w), m = offset(s, n0, -g.w) };
+            start = CapLine{ origin = offset(p0, d0, -g.hw), dir = d0 };
+        }
+        case .round: {
+            fan(t, g, p0, n0, Point{ x = -n0.x, y = -n0.y }, PI, Point{ x = -d0.x, y = -d0.y });
+        }
+    }
+    for i in 0..segs {
+        pa := pts[i];
+        pb := if n == 1 then pts[0] else pts[i + 1];
+        d := if n == 1 then d0 else unit(pb.sub(pa));
+        nrm := normal(d);
+        if i + 1 < segs {
+            db := unit(pts[i + 2].sub(pb));
+            ends := join(t, g, pb, d, db, pa.distance(pb), pb.distance(pts[i + 2]));
+            segment(t, g, pa, d, cur, ends.ending, if i == 0 then start else null, null);
+            cur = ends.starting;
+            continue;
+        }
+        endCap : ?CapLine = null;
+        end := Section{ p = offset(pb, nrm, g.w), m = offset(pb, nrm, -g.w) };
+        back := Point{ x = -d.x, y = -d.y };
+        match g.cap {
+            case .butt: {
+                e := offset(pb, d, g.px);
+                end = Section{ p = offset(e, nrm, g.w), m = offset(e, nrm, -g.w) };
+                endCap = CapLine{ origin = pb, dir = back };
+            }
+            case .square: {
+                e := offset(pb, d, g.hw + g.px);
+                end = Section{ p = offset(e, nrm, g.w), m = offset(e, nrm, -g.w) };
+                endCap = CapLine{ origin = offset(pb, d, g.hw), dir = back };
+            }
+            case .round: {
+                fan(t, g, pb, Point{ x = -nrm.x, y = -nrm.y }, nrm, PI, d);
+            }
+        }
+        if n > 1 or g.cap != .round {
+            segment(t, g, pa, d, cur, end, if i == 0 then start else null, endCap);
+        }
+    }
+}
+
+private strokeClosed :: (t: *Tessellator, g: *StrokeGeometry, pts: []Point) {
+    n := pts.len;
+    t.sections.len = 0;
+    for i in 0..n {
+        prev := pts[if i == 0 then n - 1 else i - 1];
+        v := pts[i];
+        next := pts[if i + 1 == n then 0 else i + 1];
+        ends := join(t, g, v, unit(v.sub(prev)), unit(next.sub(v)), prev.distance(v), v.distance(next));
+        t.sections.append(ends.ending, t.a);
+        t.sections.append(ends.starting, t.a);
+    }
+    for i in 0..n {
+        j := if i + 1 == n then 0 else i + 1;
+        segment(t, g, pts[i], unit(pts[j].sub(pts[i])), t.sections.items[i * 2 + 1], t.sections.items[j * 2], null, null);
+    }
+}
+
+private dashContour :: (t: *Tessellator, g: *StrokeGeometry, style: StrokeStyle, pattern: f32, closed: bool) {
+    pts := t.line.items;
+    n := pts.len;
+    if n == 0 { return; }
+    count := style.dash.len;
+    phase := style.dashPhase - @floor(style.dashPhase / pattern) * pattern;
+    idx : i64 = 0;
+    while phase > max(style.dash[idx], 0.0) {
+        phase -= max(style.dash[idx], 0.0);
+        idx = (idx + 1) % count;
+    }
+    remaining := max(style.dash[idx], 0.0) - phase;
+    on := idx % 2 == 0;
+    startedOn := on;
+    // The dash running through a closed contour's start joins the one that
+    // runs back into it.
+    holdFirst := closed and on;
+    t.dashLine.len = 0;
+    t.firstDash.len = 0;
+    if on { addPoint(t, *t.dashLine, pts[0], g.near); }
+    segs := if closed then n else n - 1;
+    for i in 0..segs {
+        p := pts[i];
+        q := pts[if i + 1 == n then 0 else i + 1];
+        len := p.distance(q);
+        pos : f32 = 0.0;
+        while len - pos > remaining {
+            pos += remaining;
+            x := Point{ x = p.x + (q.x - p.x) * (pos / len), y = p.y + (q.y - p.y) * (pos / len) };
+            addPoint(t, *t.dashLine, x, g.near);
+            if on {
+                if holdFirst {
+                    for dp in t.dashLine { t.firstDash.append(dp, t.a); }
+                    holdFirst = false;
+                } else {
+                    strokeOpen(t, g, t.dashLine.items);
+                }
+                t.dashLine.len = 0;
+            } else {
+                t.dashLine.len = 0;
+                addPoint(t, *t.dashLine, x, g.near);
+            }
+            on = !on;
+            idx = (idx + 1) % count;
+            remaining = max(style.dash[idx], 0.0);
+        }
+        remaining -= len - pos;
+        if on { addPoint(t, *t.dashLine, q, g.near); }
+    }
+    if closed and startedOn and t.firstDash.len > 0 {
+        if on {
+            for dp in t.firstDash { addPoint(t, *t.dashLine, dp, g.near); }
+            strokeOpen(t, g, t.dashLine.items);
+        } else {
+            strokeOpen(t, g, t.firstDash.items);
+        }
+        return;
+    }
+    if on {
+        if holdFirst {
+            // The pattern stayed on all the way round.
+            strokeClosed(t, g, pts);
+        } else {
+            strokeOpen(t, g, t.dashLine.items);
+        }
+    }
+}
+
+// The corner at `v` between a segment of length `la` arriving along `da` and
+// one of length `lb` leaving along `db`; what it draws between the two strips
+// is emitted here.
+private join :: (t: *Tessellator, g: *StrokeGeometry, v: Point, da: Point, db: Point, la: f32, lb: f32) -> Corner {
+    na := normal(da);
+    nb := normal(db);
+    cr := cross(da, db);
+    dt := dot(da, db);
+    // The inner side is where the turn goes: the normals' side when `cr` is
+    // positive.
+    si : f32 = if cr > 0.0 then 1.0 else -1.0;
+    so := -si;
+    mx := na.x + nb.x;
+    my := na.y + nb.y;
+    mm := mx * mx + my * my;
+    w := g.w;
+    // Each corner may take half of either segment for the point where the
+    // inner sides meet.
+    innerOk := 1.0 + dt > 0.0 and w * abs(cr) / (1.0 + dt) <= 0.5 * min(la, lb);
+    inMiter := Point{ x = v.x + mx * si * 2.0 * w / mm, y = v.y + my * si * 2.0 * w / mm };
+    outMiter := Point{ x = v.x + mx * so * 2.0 * w / mm, y = v.y + my * so * 2.0 * w / mm };
+    ia := offset(v, na, si * w);
+    ib := offset(v, nb, si * w);
+    oa := offset(v, na, so * w);
+    ob := offset(v, nb, so * w);
+    miter := g.join == .miter and mm > 0.0 and mm * g.miterLimit * g.miterLimit >= 4.0;
+
+    endIn := if innerOk then inMiter else ia;
+    startIn := if innerOk then inMiter else ib;
+    endOut := oa;
+    startOut := ob;
+    if miter {
+        if innerOk {
+            endOut = outMiter;
+            startOut = outMiter;
+        } else {
+            linear(t, g, v, na, v, oa, outMiter);
+            linear(t, g, v, nb, v, outMiter, ob);
+        }
+    } else {
+        if innerOk {
+            linear(t, g, v, na, inMiter, oa, v);
+            linear(t, g, v, nb, inMiter, v, ob);
+        }
+        if g.join == .round {
+            // The outside of the corner, a half turn included, lies ahead.
+            fan(t, g, v, Point{ x = na.x * so, y = na.y * so }, Point{ x = nb.x * so, y = nb.y * so }, angleBetween(da, db), da);
+        } else {
+            bevel(t, g, v, na, nb, so, da);
+        }
+    }
+    if si > 0.0 {
+        return Corner{ ending = .{ p = endIn, m = endOut }, starting = .{ p = startIn, m = startOut } };
+    }
+    Corner{ ending = .{ p = endOut, m = endIn }, starting = .{ p = startOut, m = startIn } }
+}
+
+// A triangle whose coverage is its distance from the line through `o` across
+// `nrm`.
+private linear :: (t: *Tessellator, g: *StrokeGeometry, o: Point, nrm: Point, p: Point, q: Point, r: Point) {
+    vertex(t, p, .{ x = 0.0, y = dot(p.sub(o), nrm) }, g.px);
+    vertex(t, q, .{ x = 0.0, y = dot(q.sub(o), nrm) }, g.px);
+    vertex(t, r, .{ x = 0.0, y = dot(r.sub(o), nrm) }, g.px);
+}
+
+// The flat corner between the strips' outer sides, a pixel of fringe past it.
+private bevel :: (t: *Tessellator, g: *StrokeGeometry, v: Point, na: Point, nb: Point, so: f32, da: Point) {
+    a := offset(v, na, so * g.hw);
+    oa := offset(v, na, so * g.w);
+    ob := offset(v, nb, so * g.w);
+    mx := na.x + nb.x;
+    my := na.y + nb.y;
+    ml := @sqrt(mx * mx + my * my);
+    // The bevel's normal, toward `v`.
+    nv := if ml > 0.0 then Point{ x = -so * mx / ml, y = -so * my / ml } else Point{ x = -da.x, y = -da.y };
+    ea := offset(oa, nv, -g.px);
+    eb := offset(ob, nv, -g.px);
+    bevelVertex(t, g, v, a, nv);
+    bevelVertex(t, g, oa, a, nv);
+    bevelVertex(t, g, ob, a, nv);
+    bevelVertex(t, g, oa, a, nv);
+    bevelVertex(t, g, ea, a, nv);
+    bevelVertex(t, g, eb, a, nv);
+    bevelVertex(t, g, oa, a, nv);
+    bevelVertex(t, g, eb, a, nv);
+    bevelVertex(t, g, ob, a, nv);
+}
+
+private bevelVertex :: (t: *Tessellator, g: *StrokeGeometry, p: Point, a: Point, nv: Point) {
+    vertex(t, p, .{ x = 0.0, y = g.hw - dot(p.sub(a), nv) }, g.px);
+}
+
+// A disk's sector around `c` from `u0` to `u1`, unit vectors `angle` apart,
+// turning from `u0` toward `toward`.
+private fan :: (t: *Tessellator, g: *StrokeGeometry, c: Point, u0: Point, u1: Point, angle: f32, toward: Point) {
+    // Steps short enough that each chord stays outside the disk the coverage
+    // reaches.
+    step := 2.0 * @sqrt(g.px / g.w);
+    count := 1;
+    while count < 1024 and count.(f32) * step < angle { count += 1; }
+    sweep := angle / count.(f32);
+    if dot(normal(u0), toward) < 0.0 { sweep = -sweep; }
+    cs := @cos(sweep);
+    sn := @sin(sweep);
+    u := u0;
+    for k in 0..count {
+        nu := if k + 1 == count then u1 else Point{ x = u.x * cs - u.y * sn, y = u.x * sn + u.y * cs };
+        p := offset(c, u, g.w);
+        q := offset(c, nu, g.w);
+        vertex(t, c, .{ x = 0.0, y = 0.0 }, g.px);
+        vertex(t, p, p.sub(c), g.px);
+        vertex(t, q, q.sub(c), g.px);
+        u = nu;
+    }
+}
+
+// The strip of the segment from `o` along `d` between two sections. A capped
+// end takes its distance to the cap line over the pixel next to the cap, and
+// the rest of the strip takes none.
+private segment :: (t: *Tessellator, g: *StrokeGeometry, o: Point, d: Point, s: Section, e: Section, sc: ?CapLine, ec: ?CapLine) {
+    nrm := normal(d);
+    lo := max(dot(s.p.sub(o), d), dot(s.m.sub(o), d));
+    hi := min(dot(e.p.sub(o), d), dot(e.m.sub(o), d));
+    cur := s;
+    from := lo;
+    mid := (lo + hi) * 0.5;
+    if c := sc {
+        cut := dot(c.origin.sub(o), d) + g.px;
+        if ec != null { cut = min(cut, mid); }
+        if cut >= hi {
+            strip(t, g, o, nrm, cur, e, sc);
+            return;
+        }
+        if cut > lo {
+            cs := Section{ p = offset(o, d, cut).add(nrm.scale(g.w)), m = offset(o, d, cut).sub(nrm.scale(g.w)) };
+            strip(t, g, o, nrm, cur, cs, sc);
+            cur = cs;
+            from = cut;
+        }
+    }
+    if c := ec {
+        cut := dot(c.origin.sub(o), d) - g.px;
+        if sc != null { cut = max(cut, mid); }
+        if cut > from {
+            cs := Section{ p = offset(o, d, cut).add(nrm.scale(g.w)), m = offset(o, d, cut).sub(nrm.scale(g.w)) };
+            strip(t, g, o, nrm, cur, cs, null);
+            cur = cs;
+        }
+        strip(t, g, o, nrm, cur, e, ec);
+        return;
+    }
+    strip(t, g, o, nrm, cur, e, null);
+}
+
+private strip :: (t: *Tessellator, g: *StrokeGeometry, o: Point, nrm: Point, s: Section, e: Section, c: ?CapLine) {
+    stripVertex(t, g, o, nrm, s.p, c);
+    stripVertex(t, g, o, nrm, e.p, c);
+    stripVertex(t, g, o, nrm, e.m, c);
+    stripVertex(t, g, o, nrm, s.p, c);
+    stripVertex(t, g, o, nrm, e.m, c);
+    stripVertex(t, g, o, nrm, s.m, c);
+}
+
+private stripVertex :: (t: *Tessellator, g: *StrokeGeometry, o: Point, nrm: Point, p: Point, c: ?CapLine) {
+    cap := g.px;
+    if cl := c { cap = dot(p.sub(cl.origin), cl.dir); }
+    vertex(t, p, .{ x = 0.0, y = dot(p.sub(o), nrm) }, cap);
+}
+
+// --- Sorting ---
+
+private insertionSort :: (items: []$T, before: $F/(T, T) -> bool) {
+    i : i64 = 1;
+    while i < items.len {
+        v := items[i];
+        j := i;
+        while j > 0 and before(v, items[j - 1]) {
+            items[j] = items[j - 1];
+            j -= 1;
+        }
+        items[j] = v;
+        i += 1;
+    }
+}
+
+private quickSort :: (items: []$T, before: $F/(T, T) -> bool) {
+    lo : i64 = 0;
+    hi := items.len;
+    while hi - lo > 16 {
+        mid := lo + (hi - lo) / 2;
+        // The median of three stands at `mid`.
+        if before(items[mid], items[lo]) { swap(items, mid, lo); }
+        if before(items[hi - 1], items[lo]) { swap(items, hi - 1, lo); }
+        if before(items[hi - 1], items[mid]) { swap(items, hi - 1, mid); }
+        pivot := items[mid];
+        i := lo;
+        j := hi - 1;
+        while i <= j {
+            while before(items[i], pivot) { i += 1; }
+            while before(pivot, items[j]) { j -= 1; }
+            if i <= j {
+                swap(items, i, j);
+                i += 1;
+                j -= 1;
+            }
+        }
+        // The smaller side recurses and the larger one loops, so the stack
+        // stays logarithmic.
+        if j + 1 - lo < hi - i {
+            quickSort(items[lo..j + 1], before);
+            lo = i;
+        } else {
+            quickSort(items[i..hi], before);
+            hi = j + 1;
+        }
+    }
+    insertionSort(items[lo..hi], before);
+}
+
+private swap :: (items: []$T, i: i64, j: i64) {
+    v := items[i];
+    items[i] = items[j];
+    items[j] = v;
+}
