@@ -194,6 +194,11 @@ const Expansion = struct {
     /// Named imports taken groups spliced. A parked driver's group splices
     /// after `expandNamespaces` has run, so the drain expands their views.
     spliced_namespaces: std.ArrayList(SplicedNamespace) = .empty,
+    /// The scopes whose lists are being expanded, outermost first. A flat
+    /// import inside one can bring them back through the file that holds
+    /// them; every ledger made meanwhile counts them as present, so none is
+    /// merged into its own list.
+    scope_walk: std.ArrayList(*const Node) = .empty,
 
     fn deinit(ex: *Expansion) void {
         ex.expanded.deinit();
@@ -218,6 +223,7 @@ const Expansion = struct {
         ex.for_bodies.deinit();
         ex.namespaces.deinit();
         ex.spliced_namespaces.deinit(ex.self.alloc);
+        ex.scope_walk.deinit(ex.self.alloc);
     }
 
     fn decided(ex: *Expansion, decl: *Node) void {
@@ -337,6 +343,8 @@ const Expansion = struct {
     fn expandNamespaceNodes(ex: *Expansion, list: []const *Node, seen: *std.AutoHashMap(*const Node, void)) void {
         for (list) |decl| {
             if (decl.data == .scope_decl) {
+                ex.scope_walk.append(ex.self.alloc, decl) catch @panic("out of memory");
+                defer _ = ex.scope_walk.pop();
                 const scope = &decl.data.scope_decl;
                 ex.expandListInto(scope.decls, .transitive, .{ .slot = &scope.decls });
                 ex.expandNamespaceNodes(scope.decls, seen);
@@ -386,6 +394,7 @@ const Expansion = struct {
             .nodes = std.AutoHashMap(*const Node, void).init(ex.self.alloc),
         };
         ex.ledgers.append(ex.self.alloc, ledger) catch {};
+        for (ex.scope_walk.items) |scope| ledger.nodes.put(scope, {}) catch {};
         for (list) |decl| {
             ledger.nodes.put(decl, {}) catch {};
             if (decl.data.declName()) |name| ledger.names.put(name, {}) catch {};
@@ -1278,10 +1287,13 @@ const Group = struct {
                 (table.addScopeBlock(stmt.lexical_block.?, stmt) catch @panic("out of memory"));
             for (stmt.data.scope_decl.decls) |decl| ast.stampLexicalBlock(decl, child, &table.signature_writers) catch @panic("out of memory");
             g.ex.registerDrivers(stmt.data.scope_decl.decls);
+            g.ex.scope_walk.append(self.alloc, stmt) catch @panic("out of memory");
+            defer _ = g.ex.scope_walk.pop();
             var out: std.ArrayList(*Node) = .empty;
             const ledger = self.alloc.create(Ledger) catch @panic("out of memory");
             ledger.* = .{ .kind = .transitive, .names = .init(self.alloc), .nodes = .init(self.alloc) };
             g.ex.ledgers.append(self.alloc, ledger) catch @panic("out of memory");
+            for (g.ex.scope_walk.items) |scope| ledger.nodes.put(scope, {}) catch @panic("out of memory");
             var child_group = Group{ .ex = g.ex, .out = &out, .ledger = ledger, .defer_import_drivers = true };
             for (stmt.data.scope_decl.decls) |decl| {
                 if (imports.isModuleDriver(decl)) {

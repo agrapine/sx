@@ -1,0 +1,210 @@
+// secureStore — named secrets in the platform's secure store: the Keychain on
+// iOS and macOS, a key the Keystore holds on Android.
+//
+//     try secureStore.put("session", token);
+//     token := try secureStore.get("session");    // ?string, null when absent
+//     try secureStore.delete("session");
+//
+// A secret is bytes under a UTF-8 name. It stays across restarts, for the app
+// that stored it, until it is deleted or the app is removed. `get` answers
+// null for a name that holds no secret, and the string it returns is the
+// caller's, from context.allocator. Deleting a name that holds nothing
+// succeeds.
+//
+// iOS and macOS: a secret is a generic-password item whose account is its name
+// and whose service is the main bundle's identifier, or outside a bundle the
+// executable's path. On iOS the item opens once the device has been unlocked
+// after it started, never leaves the device, and sits in the app's own keychain
+// access group. macOS keeps it in the login keychain, where the item's access
+// list trusts the app that made it: the data-protection keychain refuses a
+// binary without a keychain entitlement.
+//
+// Android: android_secure_store.sx. The Activity's onCreate calls
+// `secureStore.attach(context.jni, activity)` once, before the store is used.
+//
+// Any other target has no secure store, and a call is a compile error.
+
+@framework "Security";
+@framework "CoreFoundation";
+
+secureStore :: scope {
+    @import "modules/std.sx";
+
+    inline if @host.os == .android {
+        @import "modules/platform/android_secure_store.sx";
+
+        attach :: sxAndroidAttachSecureStore;
+    }
+
+    Error :: error {
+        // The device has not been unlocked since it started, or the macOS
+        // keychain is locked and the app may not ask the user to unlock it.
+        Locked;
+        // The Keychain failed with this OSStatus.
+        Keychain: i32;
+        // Android: the Keystore threw.
+        Keystore;
+        // Android: the sealed secret's file could not be written or removed.
+        Io;
+    }
+
+    // Stores `value` under `name`, in place of what `name` held.
+    put :: (name: string, value: string) -> !Error {
+        inline match @host.os {
+            case .macos:   try keychainPut(name, value);
+            case .ios:     try keychainPut(name, value);
+            case .android: try sxAndroidSecretPut(name, value);
+            else:          @error("secureStore: this target has no secure store");
+        }
+    }
+
+    // The secret `name` holds, owned by the caller; null when it holds none.
+    get :: (name: string) -> (?string, !Error) {
+        inline match @host.os {
+            case .macos:   return try keychainGet(name);
+            case .ios:     return try keychainGet(name);
+            case .android: return try sxAndroidSecretGet(name);
+            else:          @error("secureStore: this target has no secure store");
+        }
+    }
+
+    delete :: (name: string) -> !Error {
+        inline match @host.os {
+            case .macos:   try keychainDelete(name);
+            case .ios:     try keychainDelete(name);
+            case .android: try sxAndroidSecretDelete(name);
+            else:          @error("secureStore: this target has no secure store");
+        }
+    }
+
+    // ── Keychain ────────────────────────────────────────────────────────
+
+    private CFDictionaryKeyCallBacks :: struct {
+        version: i64;
+        retain, release, copyDescription, equal, hash: *void;
+    }
+    private CFDictionaryValueCallBacks :: struct {
+        version: i64;
+        retain, release, copyDescription, equal: *void;
+    }
+
+    private kCFTypeDictionaryKeyCallBacks : CFDictionaryKeyCallBacks extern;
+    private kCFTypeDictionaryValueCallBacks : CFDictionaryValueCallBacks extern;
+    private kCFBooleanTrue : *void extern;
+
+    private kSecClass : *void extern;
+    private kSecClassGenericPassword : *void extern;
+    private kSecAttrService : *void extern;
+    private kSecAttrAccount : *void extern;
+    private kSecAttrAccessible : *void extern;
+    private kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly : *void extern;
+    private kSecValueData : *void extern;
+    private kSecReturnData : *void extern;
+    private kSecMatchLimit : *void extern;
+    private kSecMatchLimitOne : *void extern;
+
+    private CFRetain :: (cf: *void) -> *void extern;
+    private CFRelease :: (cf: *void) extern;
+    private CFDictionaryCreate :: (allocator: ?*void, keys: [*]*void, values: [*]*void, count: i64, keyCallBacks: *CFDictionaryKeyCallBacks, valueCallBacks: *CFDictionaryValueCallBacks) -> *void extern;
+    private CFDictionaryCreateMutableCopy :: (allocator: ?*void, capacity: i64, dict: *void) -> *void extern;
+    private CFDictionarySetValue :: (dict: *void, key: *void, value: *void) extern;
+    private CFStringCreateWithBytes :: (allocator: ?*void, bytes: [*]u8, count: i64, encoding: u32, isExternalRepresentation: u8) -> ?*void extern;
+    private CFDataCreate :: (allocator: ?*void, bytes: [*]u8, count: i64) -> *void extern;
+    private CFDataGetLength :: (data: *void) -> i64 extern;
+    private CFDataGetBytePtr :: (data: *void) -> [*]u8 extern;
+    private CFBundleGetMainBundle :: () -> *void extern;
+    private CFBundleGetIdentifier :: (bundle: *void) -> ?*void extern;
+    private CFBundleCopyExecutableURL :: (bundle: *void) -> *void extern;
+    private CFURLCopyFileSystemPath :: (url: *void, pathStyle: i64) -> *void extern;
+
+    private SecItemAdd :: (attributes: *void, result: ?*?*void) -> i32 extern;
+    private SecItemUpdate :: (query: *void, attributes: *void) -> i32 extern;
+    private SecItemCopyMatching :: (query: *void, result: *?*void) -> i32 extern;
+    private SecItemDelete :: (query: *void) -> i32 extern;
+
+    private kCFStringEncodingUTF8 :u32: 0x08000100;
+    private kCFURLPOSIXPathStyle :i64: 0;
+    private errSecSuccess :i32: 0;
+    private errSecDuplicateItem :i32: -25299;
+    private errSecItemNotFound :i32: -25300;
+    private errSecInteractionNotAllowed :i32: -25308;
+
+    // The item `name` is, owned by the caller: this app's generic password
+    // whose account is `name`.
+    private keychainQuery :: (name: string) -> *void {
+        service := keychainService();
+        defer CFRelease(service);
+        account := CFStringCreateWithBytes(null, name.ptr, name.len, kCFStringEncodingUTF8, 0) ?? {
+            @panic("secureStore: a secret's name is UTF-8 text");
+        };
+        defer CFRelease(account);
+        keys : [3]*void = .{ kSecClass, kSecAttrService, kSecAttrAccount };
+        values : [3]*void = .{ kSecClassGenericPassword, service, account };
+        CFDictionaryCreate(null, keys[..].ptr, values[..].ptr, 3, *kCFTypeDictionaryKeyCallBacks, *kCFTypeDictionaryValueCallBacks)
+    }
+
+    // The app an item belongs to: the main bundle's identifier, or outside a
+    // bundle the executable's path. Owned by the caller.
+    private keychainService :: () -> *void {
+        bundle := CFBundleGetMainBundle();
+        if id := CFBundleGetIdentifier(bundle) { return CFRetain(id); }
+        url := CFBundleCopyExecutableURL(bundle);
+        defer CFRelease(url);
+        CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle)
+    }
+
+    private keychainCheck :: (status: i32) -> !Error {
+        if status == errSecSuccess { return; }
+        if status == errSecInteractionNotAllowed { raise .Locked; }
+        raise .Keychain{status};
+    }
+
+    private keychainPut :: (name: string, value: string) -> !Error {
+        query := keychainQuery(name);
+        defer CFRelease(query);
+        data := CFDataCreate(null, value.ptr, value.len);
+        defer CFRelease(data);
+        item := CFDictionaryCreateMutableCopy(null, 0, query);
+        defer CFRelease(item);
+        CFDictionarySetValue(item, kSecValueData, data);
+        inline if @host.os == .ios {
+            CFDictionarySetValue(item, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+        }
+        keys : [1]*void = .{ kSecValueData };
+        values : [1]*void = .{ data };
+        update := CFDictionaryCreate(null, keys[..].ptr, values[..].ptr, 1, *kCFTypeDictionaryKeyCallBacks, *kCFTypeDictionaryValueCallBacks);
+        defer CFRelease(update);
+        // An item another thread deletes between the add and the update is
+        // added again.
+        status := SecItemAdd(item, null);
+        while status == errSecDuplicateItem {
+            status = SecItemUpdate(query, update);
+            if status == errSecItemNotFound { status = SecItemAdd(item, null); }
+        }
+        try keychainCheck(status);
+    }
+
+    private keychainGet :: (name: string) -> (?string, !Error) {
+        query := keychainQuery(name);
+        defer CFRelease(query);
+        search := CFDictionaryCreateMutableCopy(null, 0, query);
+        defer CFRelease(search);
+        CFDictionarySetValue(search, kSecReturnData, kCFBooleanTrue);
+        CFDictionarySetValue(search, kSecMatchLimit, kSecMatchLimitOne);
+        found : ?*void = null;
+        status := SecItemCopyMatching(search, *found);
+        if status == errSecItemNotFound { return null; }
+        try keychainCheck(status);
+        data := found?!;
+        defer CFRelease(data);
+        context.allocator.clone(CFDataGetBytePtr(data)[0 .. CFDataGetLength(data)])
+    }
+
+    private keychainDelete :: (name: string) -> !Error {
+        query := keychainQuery(name);
+        defer CFRelease(query);
+        status := SecItemDelete(query);
+        if status == errSecItemNotFound { return; }
+        try keychainCheck(status);
+    }
+}
