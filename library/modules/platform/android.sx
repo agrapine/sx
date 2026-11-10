@@ -47,7 +47,14 @@
 
 // ── Runtime Java types ──────────────────────────────────────────────────
 
-Bundle :: @JniClass("android/os/Bundle") extern { }
+Bundle :: @JniClass("android/os/Bundle") extern {
+    new        :: () -> *Self;
+    putString  :: (self: *Self, key: *JString, value: *JString);
+    putBundle  :: (self: *Self, key: *JString, value: *Bundle);
+    // Null where the bundle holds no such entry.
+    getString  :: (self: *Self, key: *JString) -> *JString;
+    getBundle  :: (self: *Self, key: *JString) -> *Bundle;
+}
 JObject :: @JniClass("java/lang/Object") extern { }
 JString :: @JniClass("java/lang/String") extern { }
 CharSequence :: @JniClass("java/lang/CharSequence") extern {
@@ -63,6 +70,9 @@ JContext :: @JniClass("android/content/Context") extern {
     getPackageManager   :: (self: *Self) -> *PackageManager;
     getApplicationInfo  :: (self: *Self) -> *ApplicationInfo;
     getClassLoader      :: (self: *Self) -> *ClassLoader;
+    getApplicationContext :: (self: *Self) -> *JContext;
+    bindService         :: (self: *Self, service: *Intent, connection: *ServiceConnection, flags: i32) -> bool;
+    unbindService       :: (self: *Self, connection: *ServiceConnection);
     // From API 23.
     checkSelfPermission :: (self: *Self, permission: *JString) -> i32;
 }
@@ -76,6 +86,7 @@ Intent :: @JniClass("android/content/Intent") extern {
     setType   :: (self: *Self, mimeType: *JString) -> *Intent;
     putExtra  :: (self: *Self, name: *JString, value: *JString) -> *Intent;
     setClassName :: (self: *Self, pkg: *JString, cls: *JString) -> *Intent;
+    setPackage   :: (self: *Self, pkg: *JString) -> *Intent;
     setData      :: (self: *Self, data: *Uri) -> *Intent;
     // Null where the intent carries no such extra.
     getStringExtra :: (self: *Self, name: *JString) -> *JString;
@@ -108,15 +119,23 @@ AssetManagerJ :: @JniClass("android/content/res/AssetManager") extern { }
 PackageManager :: @JniClass("android/content/pm/PackageManager") extern {
     // Null for a package with no launcher activity.
     getLaunchIntentForPackage :: (self: *Self, pkg: *JString) -> *Intent;
+    getPackageInfo :: (self: *Self, pkg: *JString, flags: i32) -> *PackageInfo;
 }
+PackageInfo :: @JniClass("android/content/pm/PackageInfo") extern { }
 ApplicationInfo :: @JniClass("android/content/pm/ApplicationInfo") extern { }
 ClassLoader :: @JniClass("java/lang/ClassLoader") extern {
-    loadClass :: (self: *Self, name: *JString) -> *JObject;
+    loadClass :: (self: *Self, name: *JString) -> *JClass;
+}
+JClass :: @JniClass("java/lang/Class") extern {
+    newInstance :: (self: *Self) -> *JObject;
 }
 JThrowable :: @JniClass("java/lang/Throwable") extern {
     toString :: (self: *Self) -> *JString;
 }
-BroadcastReceiver :: @JniClass("android/content/BroadcastReceiver") extern { }
+BroadcastReceiver :: @JniClass("android/content/BroadcastReceiver") extern {
+    isOrderedBroadcast :: (self: *Self) -> bool;
+    setResultCode      :: (self: *Self, code: i32);
+}
 NotificationManager :: @JniClass("android/app/NotificationManager") extern {
     notify :: (self: *Self, tag: *JString, id: i32, notification: *JNotification);
     cancel :: (self: *Self, tag: *JString, id: i32);
@@ -150,10 +169,8 @@ AlarmManager :: @JniClass("android/app/AlarmManager") extern {
     setAndAllowWhileIdle :: (self: *Self, kind: i32, triggerAtMillis: i64, operation: *PendingIntent);
     cancel :: (self: *Self, operation: *PendingIntent);
 }
-FirebaseMessaging :: @JniClass("com/google/firebase/messaging/FirebaseMessaging") extern {
-    getToken :: (self: *Self) -> *JObject;
-}
 IBinder :: @JniClass("android/os/IBinder") extern { }
+ServiceConnection :: @JniClass("android/content/ServiceConnection") extern { }
 
 Surface :: @JniClass("android/view/Surface") extern { }
 SurfaceHolder :: @JniClass("android/view/SurfaceHolder") extern {
@@ -538,6 +555,12 @@ AndroidPlatform :: struct {
     // that wait for their answer.
     notifyPermission: NotificationPermission = .unasked;
     notesHeld:        List(Notification) = .{};
+
+    // What gets the app its push token: `registerForPush` calls it on the UI
+    // thread with the Activity, and it answers once, from any thread, through
+    // `sxAndroidPushToken` or `sxAndroidPushFailed`. Unset, the app has no
+    // push service.
+    pushRegistrar: ?Closure(*AndroidPlatform, *JContext) = null;
 
     // The name the system's settings give the app's notification channel.
     notificationChannelName: string = "Notifications";
@@ -1464,77 +1487,31 @@ sxAndroidReceiveNotification :: (ctx: *JContext, intent: *Intent) {
 
 // ── Pushes ──────────────────────────────────────────────────────────────
 //
-// The token comes from FirebaseMessaging, so the APK must carry Firebase's
-// classes and Google Play services'. JNI finds a class through the method on
-// the stack, and neither the UI thread's looper callback nor a thread the
-// platform starts runs one of the app's own, so the classes load through the
-// app's class loader. Tasks.await, which the token waits on, may not run on
-// the UI thread, so a thread of its own waits.
+// The push service is the app's `pushRegistrar`; the platform asks the user
+// to let the app notify and makes the channel a push shows under.
 
-// A registration's wait for its token: the JavaVM, global references to
-// the token's task and the Tasks class, and the platform the answer goes to.
-AndroidPushRun :: struct {
-    vm: *void;
-    task: *void;
-    tasks: *void;
-    plat: *AndroidPlatform;
-}
+ANDROID_NO_PUSH_SERVICE :: "the app names no push service in AndroidPlatform.pushRegistrar";
 
 // UI thread: the user is asked to let the app notify, as for a
-// notification, and FirebaseMessaging asked for the token.
+// notification, and the registrar asked for the token.
 sxAndroidRegisterForPush :: (plat: *AndroidPlatform, ctx: *JContext) {
-    env := context.jni;
     sxAndroidEnsureChannel(plat, ctx);
     sxAndroidNotifyLeave(plat, ctx);
-    loader := ctx.getClassLoader();
-    messagingClass := loader.loadClass(jniString(env, "com.google.firebase.messaging.FirebaseMessaging").(*JString));
-    if sxAndroidPushFailed(plat, env) { return; }
-    tasksClass := loader.loadClass(jniString(env, "com.google.android.gms.tasks.Tasks").(*JString));
-    if sxAndroidPushFailed(plat, env) { return; }
-    messaging := @JniStaticCall(*FirebaseMessaging, env, messagingClass, "getInstance", "()Lcom/google/firebase/messaging/FirebaseMessaging;");
-    if sxAndroidPushFailed(plat, env) { return; }
-    task := messaging.getToken();
-    if sxAndroidPushFailed(plat, env) { return; }
-    run := mem.make(plat.imeQueue.gpa, AndroidPushRun{
-        vm = jniJavaVm(env),
-        task = jniNewGlobalRef(env, task),
-        tasks = jniNewGlobalRef(env, tasksClass),
-        plat = plat,
-    });
-    waiter := thread.Thread.spawn(sxAndroidPushThread, run) catch {
-        jniDeleteGlobalRef(env, run.task);
-        jniDeleteGlobalRef(env, run.tasks);
-        plat.imeQueue.gpa.free(run);
-        sxAndroidPushAnswer(plat, .pushTokenFailed(plat.imeQueue.gpa.clone("no thread could wait for the token")));
-        return;
-    };
-    waiter.detach();
-}
-
-sxAndroidPushThread :: (arg: *void) -> *void abi(.c) {
-    run := arg.(*AndroidPushRun);
-    vm := run.vm;
-    plat := run.plat;
-    env := jniAttachThread(vm);
-    push .{ jni = env, allocator = plat.imeQueue.gpa } {
-        token := @JniStaticCall(*JString, env, run.tasks, "await", "(Lcom/google/android/gms/tasks/Task;)Ljava/lang/Object;", run.task);
-        if !sxAndroidPushFailed(plat, env) { sxAndroidPushAnswer(plat, .pushToken(jniStringUtf8(env, token))); }
-        jniDeleteGlobalRef(env, run.task);
-        jniDeleteGlobalRef(env, run.tasks);
-        context.allocator.free(run);
+    if registrar := plat.pushRegistrar {
+        registrar(plat, ctx);
+    } else {
+        sxAndroidPushFailed(plat, ANDROID_NO_PUSH_SERVICE);
     }
-    jniDetachThread(vm);
-    null
 }
 
-// Whether the last call threw: the exception, as Java describes it, goes out
-// as the registration's failure.
-private sxAndroidPushFailed :: (plat: *AndroidPlatform, env: *void) -> bool {
-    thrown := jniTakeException(env) ?? { return false; };
-    reason : string = "";
-    push .{ jni = env, allocator = plat.imeQueue.gpa } { reason = jniStringUtf8(env, thrown.(*JThrowable).toString()); }
-    sxAndroidPushAnswer(plat, .pushTokenFailed(reason));
-    true
+// Any thread: the registration's token, for the next batch.
+sxAndroidPushToken :: (plat: *AndroidPlatform, token: string) {
+    sxAndroidPushAnswer(plat, .pushToken(plat.imeQueue.gpa.clone(token)));
+}
+
+// Any thread: the registration failed for `reason`, for the next batch.
+sxAndroidPushFailed :: (plat: *AndroidPlatform, reason: string) {
+    sxAndroidPushAnswer(plat, .pushTokenFailed(plat.imeQueue.gpa.clone(reason)));
 }
 
 private sxAndroidPushAnswer :: (plat: *AndroidPlatform, answer: PlatformEvent) {
@@ -1719,7 +1696,6 @@ impl Platform for AndroidPlatform {
         sxAndroidPostCancelNotification(self, id);
     }
 
-    // FirebaseMessaging gives the token; its SDK has to be in the APK.
     registerForPush :: (self: *AndroidPlatform) {
         sxAndroidPostPushRegistration(self);
     }

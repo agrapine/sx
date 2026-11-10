@@ -6,13 +6,13 @@
 // notification, the shell's receiver turns into it; cancelling takes away
 // the notification and its alarm.
 //
-// Registering for pushes loads FirebaseMessaging through the app's class
-// loader and asks it for the token, which a thread of its own waits for and
-// the next batch carries. An APK without Firebase fails the registration with
-// the exception that says so.
+// Registering for pushes asks the user as a notification does, makes the
+// channel a push shows under, and hands the Activity to the app's push
+// registrar, whose token the next batch carries. An app that names no
+// registrar fails the registration.
 //
-// The JNIEnv and the JavaVM are fakes whose function tables log each Java
-// call, and the test runs the UI thread's wake itself.
+// The JNIEnv is a fake whose function table logs each Java call, and the
+// test runs the UI thread's wake itself.
 
 @import "modules/std.sx";
 @import "modules/ui/types.sx";
@@ -24,16 +24,14 @@ Fake :: struct { kind: string; text: string = ""; }
 
 gActivity := Fake{ kind = "activity" };
 gView := Fake{ kind = "view" };
-gLoader := Fake{ kind = "classLoader" };
 gManager := Fake{ kind = "notificationManager" };
 gAlarms := Fake{ kind = "alarmManager" };
 gPackages := Fake{ kind = "packageManager" };
 gAppInfo := Fake{ kind = "applicationInfo" };
 
-// What the fake JVM answers: whether the user let the app notify, whether the
-// APK carries Firebase, and the exception pending.
+// What the fake JVM answers: whether the user let the app notify, and the
+// exception pending.
 gGranted := false;
-gFirebase := true;
 gPending : ?*Fake = null;
 
 keep :: (value: Fake) -> *Fake { mem.make(context.allocator, value) }
@@ -90,7 +88,6 @@ fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, a: i64, b: i64, c: 
     name := mid.(*Fake).text;
     self := obj.(*Fake);
     if name == "getContext" { return *gActivity; }
-    if name == "getClassLoader" { return *gLoader; }
     if name == "getPackageManager" { return *gPackages; }
     if name == "getApplicationInfo" { return *gAppInfo; }
     if name == "getPackageName" { return keep(Fake{ kind = "string", text = "co.example.app" }); }
@@ -100,15 +97,6 @@ fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, a: i64, b: i64, c: 
         return *gAlarms;
     }
     if name == "getLaunchIntentForPackage" { return keep(Fake{ kind = "launchIntent" }); }
-    if name == "loadClass" {
-        print("  classLoader.loadClass({})\n", textOf(a));
-        if !gFirebase {
-            gPending = keep(Fake{ kind = "throwable", text = format("java.lang.ClassNotFoundException: {}", textOf(a)) });
-            return null;
-        }
-        return keep(Fake{ kind = "class", text = textOf(a) });
-    }
-    if name == "getToken" { print("  firebaseMessaging.getToken()\n"); return keep(Fake{ kind = "task" }); }
     if name == "toString" { return keep(Fake{ kind = "string", text = self.text }); }
     if name == "getStringExtra" {
         extra := textOf(a);
@@ -141,12 +129,8 @@ fakeCallStaticObjectMethod :: (env: *void, cls: *void, mid: *void, a: i64, b: i6
     if name == "fromParts" {
         return keep(Fake{ kind = "string", text = format("{}:{}", textOf(a), textOf(b)) });
     }
-    if name == "getInstance" {
-        print("  FirebaseMessaging.getInstance() through {}\n", cls.(*Fake).text);
-        return keep(Fake{ kind = "firebaseMessaging" });
-    }
-    print("  Tasks.await({}) through {}\n", textOf(a), cls.(*Fake).text);
-    keep(Fake{ kind = "string", text = "fcm-token-1" })
+    print("  {}.{}()\n", cls.(*Fake).text, name);
+    null
 }
 
 fakeCallStaticLongMethod :: (env: *void, cls: *void, mid: *void) -> i64 abi(.c) { 1700000000000 }
@@ -199,21 +183,6 @@ fakeIntArrayRegion :: (env: *void, array: *void, start: i32, len: i32, out: [*]i
 
 gTable : [229]*void = ---;
 gTablePtr : *void = null;
-gVmTable : [8]*void = ---;
-gVmTablePtr : *void = null;
-
-fakeGetJavaVM :: (env: *void, vm: **void) -> i32 abi(.c) {
-    vm.* = (*gVmTablePtr).(*void);
-    0
-}
-
-fakeAttachCurrentThread :: (vm: *void, env: **void, args: *void) -> i32 abi(.c) {
-    print("  the JVM attaches the token's thread\n");
-    env.* = (*gTablePtr).(*void);
-    0
-}
-
-fakeDetachCurrentThread :: (vm: *void) -> i32 abi(.c) { 0 }
 
 hexOf :: (v: i64) -> string {
     digits : [8]u8 = ---;
@@ -227,14 +196,20 @@ fakeEventfdRead :: (fd: i32, value: *u64) -> i32 export "eventfd_read" { 0 }
 
 WAKE_FD :i32: 7;
 
-platform :: (env: *void) -> AndroidPlatform {
-    plat := AndroidPlatform{};
+platform :: (env: *void, registrar: ?Closure(*AndroidPlatform, *JContext) = null) -> AndroidPlatform {
+    plat := AndroidPlatform{ pushRegistrar = registrar };
     c.pthread_mutex_init(*plat.uiMutex, null);
     plat.textInput = AndroidTextInput{ env = env, view = *gView, inputMethods = env, autofill = null, wakeFd = WAKE_FD };
     plat
 }
 
-// Polls until the token's thread answers.
+// The app's push service: it is handed the Activity and answers at once.
+registrar :: (plat: *AndroidPlatform, ctx: *JContext) {
+    print("  the registrar asks for the token from the {}\n", ctx.(*void).(*Fake).kind);
+    sxAndroidPushToken(plat, "fcm-token-1");
+}
+
+// Polls until the registration answers.
 pushAnswer :: (plat: *AndroidPlatform) {
     while true {
         for e in plat.pollEvents() {
@@ -276,16 +251,12 @@ main :: () -> i32 {
     gTable[172] = @reinterpret(*void, fakeNewObjectArray);
     gTable[174] = @reinterpret(*void, fakeSetObjectArrayElement);
     gTable[203] = @reinterpret(*void, fakeIntArrayRegion);
-    gTable[219] = @reinterpret(*void, fakeGetJavaVM);
     gTable[220] = @reinterpret(*void, fakeGetStringRegion);
     gTable[228] = @reinterpret(*void, fakeExceptionCheck);
     gTablePtr = (*gTable[0]).(*void);
-    gVmTable[4] = @reinterpret(*void, fakeAttachCurrentThread);
-    gVmTable[5] = @reinterpret(*void, fakeDetachCurrentThread);
-    gVmTablePtr = (*gVmTable[0]).(*void);
     env := (*gTablePtr).(*void);
 
-    plat := platform(env);
+    plat := platform(env, registrar);
 
     print("the first notification asks and waits:\n");
     plat.notify(.{ id = "match-42", title = "Your move", body = "Ana played e4" });
@@ -307,11 +278,11 @@ main :: () -> i32 {
     plat.registerForPush();
     sxAndroidUiWake(WAKE_FD, 1, *plat);
     pushAnswer(*plat);
-    print("an APK without Firebase:\n");
-    gFirebase = false;
-    plat.registerForPush();
-    sxAndroidUiWake(WAKE_FD, 1, *plat);
-    pushAnswer(*plat);
+    print("an app with no push service:\n");
+    serviceless := platform(env);
+    serviceless.registerForPush();
+    sxAndroidUiWake(WAKE_FD, 1, *serviceless);
+    pushAnswer(*serviceless);
 
     print("a user who refuses:\n");
     gGranted = false;

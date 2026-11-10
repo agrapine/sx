@@ -154,6 +154,8 @@ pub const entries = [_]Contract{
             .{ .name = "linkDomains", .type_name = "List(string)" },
             .{ .name = "backgroundFetch", .type_name = "bool" },
             .{ .name = "pushNotifications", .type_name = "bool" },
+            .{ .name = "androidPermissions", .type_name = "List(string)" },
+            .{ .name = "androidReceivers", .type_name = "List(AndroidReceiver)" },
             .{ .name = "jniClassRuntimePaths", .type_name = "List(string)" },
             .{ .name = "jniClassJavaSources", .type_name = "List(string)" },
             .{ .name = "jniClassSuperclasses", .type_name = "List(string)" },
