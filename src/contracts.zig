@@ -153,6 +153,7 @@ pub const entries = [_]Contract{
             .{ .name = "urlSchemes", .type_name = "List(string)" },
             .{ .name = "linkDomains", .type_name = "List(string)" },
             .{ .name = "backgroundFetch", .type_name = "bool" },
+            .{ .name = "pushNotifications", .type_name = "bool" },
             .{ .name = "jniClassRuntimePaths", .type_name = "List(string)" },
             .{ .name = "jniClassJavaSources", .type_name = "List(string)" },
             .{ .name = "jniClassSuperclasses", .type_name = "List(string)" },
