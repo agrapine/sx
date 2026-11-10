@@ -703,6 +703,15 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   `ClientPool` adds single-threaded keep-alive reuse with a one-shot
   fresh-dial retry for the stale-keep-alive race. System trust roots are
   not discovered — pass a CA explicitly.
+- **Blocking HTTP/2 client** (`http.H2Conn`) — one TLS connection to one
+  origin that agreed on `h2` through ALPN (`TlsClientConfig.setup(trust,
+  alpn = .["h2"])` offers it; `TlsConn.alpn()` answers what the handshake
+  agreed on), carrying one request at a time: HPACK heads with Huffman
+  strings and the dynamic table, CONTINUATION, padding, SETTINGS and PING
+  answered, flow control in both directions, and `H2Err.Closed` for a
+  request a GOAWAY or REFUSED_STREAM left out, which can go again on a new
+  connection. End-to-end example:
+  `examples/http/an-h2-connection-carries-requests-one-after-another.sx`.
 
 **Not covered:**
 
