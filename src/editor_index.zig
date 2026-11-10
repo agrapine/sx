@@ -56,9 +56,13 @@ pub const Selection = struct {
     file: ?*Selection = null,
     blocks: std.AutoHashMap(imports.LexicalBlockId, *Selection),
     spread_modules: std.StringHashMap(*Selection),
+    /// The file of each other table this file reaches through its imports and
+    /// theirs, copied from an import as it is added: an import has all of its
+    /// own by then.
+    reached: std.AutoHashMap(*const imports.DeclTable, *const Selection),
 
     pub fn init(alloc: std.mem.Allocator) Selection {
-        return .{ .alloc = alloc, .own = .init(alloc), .namespaces = .init(alloc), .blocks = .init(alloc), .spread_modules = .init(alloc) };
+        return .{ .alloc = alloc, .own = .init(alloc), .namespaces = .init(alloc), .blocks = .init(alloc), .spread_modules = .init(alloc), .reached = .init(alloc) };
     }
 
     pub fn register(self: *Selection, nodes: []const *ast.Node) !void {
@@ -104,11 +108,29 @@ pub const Selection = struct {
     }
 
     pub fn addImport(self: *Selection, alias: ?[]const u8, imported: *Selection) !void {
+        try (self.file orelse self).reach(imported);
         if (alias) |name| {
             const entry = try self.namespaces.getOrPut(name);
             if (!entry.found_existing) entry.value_ptr.* = .empty;
             try entry.value_ptr.append(self.alloc, imported);
         } else try self.flat.append(self.alloc, imported);
+    }
+
+    pub fn addSpread(self: *Selection, path: []const u8, module: *Selection) !void {
+        try (self.file orelse self).reach(module);
+        try self.spread_modules.put(path, module);
+    }
+
+    fn reach(self: *Selection, imported: *const Selection) !void {
+        if (imported.context) |context| try self.reachFile(context.table, imported.file orelse imported);
+        var files = imported.reached.iterator();
+        while (files.next()) |entry| try self.reachFile(entry.key_ptr.*, entry.value_ptr.*);
+    }
+
+    fn reachFile(self: *Selection, table: *const imports.DeclTable, file: *const Selection) !void {
+        if (self.context) |context| if (context.table == table) return;
+        const entry = try self.reached.getOrPut(table);
+        if (!entry.found_existing) entry.value_ptr.* = file;
     }
 
     fn publicOwn(self: *const Selection, name: []const u8) ?Declaration {
@@ -288,16 +310,7 @@ pub const Selection = struct {
 
     fn findFile(self: *const Selection, table: *const imports.DeclTable) ?*const Selection {
         if (self.context) |context| if (context.table == table) return self.file orelse self;
-        for (self.flat.items) |imported| if (imported.findFile(table)) |found| return found;
-        var spread_modules = self.spread_modules.valueIterator();
-        while (spread_modules.next()) |module| if (module.*.findFile(table)) |found| return found;
-        var namespaces = self.namespaces.valueIterator();
-        while (namespaces.next()) |targets| for (targets.items) |target| {
-            if (target.findFile(table)) |found| return found;
-        };
-        var blocks = self.blocks.valueIterator();
-        while (blocks.next()) |block| if (block.*.findFile(table)) |found| return found;
-        return null;
+        return self.reached.get(table);
     }
 
     fn owner(self: *const Selection, declaration: Declaration) *const Selection {
