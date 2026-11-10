@@ -3525,8 +3525,8 @@ pub fn lowerSliceExpr(self: *Lowering, se: *const ast.SliceExpr) Ref {
     if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .array) {
         // A narrowed payload's storage is the optional's own slot; the
         // unwrapped VALUE has no address to walk back to.
-        const storage: ?Ref = if (narrowed_child) |child|
-            self.narrowedContainerPtr(se.object, child)
+        const storage: ?Ref = if (narrowed_child != null)
+            self.narrowedContainerPtr(se.object)
         else
             self.refStorageAddress(obj);
         if (storage) |addr| {
@@ -3886,7 +3886,24 @@ pub fn lowerForceUnwrap(self: *Lowering, node: *const Node) Ref {
     const fu = &node.data.force_unwrap;
     _ = self.diagProvenUnwrap(node, .err);
     const val = self.lowerExpr(fu.operand);
-    const inner_ty = self.resolveOptionalInner(self.inferExprType(fu.operand));
+    stopUnlessPresent(self, val);
+    return self.builder.optionalUnwrap(val, self.resolveOptionalInner(self.inferExprType(fu.operand)));
+}
+
+/// The storage of the payload of `node`, a `?!` whose operand is an optional
+/// place, past the same stop on null.
+pub fn forceUnwrapPlace(self: *Lowering, node: *const Node) Ref {
+    const fu = &node.data.force_unwrap;
+    _ = self.diagProvenUnwrap(node, .err);
+    const opt_ty = self.inferExprType(fu.operand);
+    const slot = self.lowerExprAsPtr(fu.operand);
+    stopUnlessPresent(self, self.builder.load(slot, opt_ty));
+    return self.optionalPayloadAddress(slot, opt_ty);
+}
+
+/// Stops the program unless the optional `val` is present; the present path
+/// continues in the current block.
+fn stopUnlessPresent(self: *Lowering, val: Ref) void {
     const present_bb = self.freshBlock("unwrap.present");
     const null_bb = self.freshBlock("unwrap.null");
     self.builder.condBr(self.builder.optionalHasValue(val), present_bb, &.{}, null_bb, &.{});
@@ -3898,7 +3915,6 @@ pub fn lowerForceUnwrap(self: *Lowering, node: *const Node) Ref {
     const args = self.alloc.dupe(*Node, &.{msg}) catch @panic("out of memory");
     _ = self.expressionDiverged(self.lowerCall(&.{ .callee = callee, .args = args }));
     self.builder.switchToBlock(present_bb);
-    return self.builder.optionalUnwrap(val, inner_ty);
 }
 
 pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
@@ -4652,6 +4668,21 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 if (addrOfTypeOperand(self, uop.operand)) |ptid| {
                     break :blk self.builder.emit(.{ .const_type = ptid }, .type_value);
                 }
+            }
+            // A dereference or a force-unwrapped optional place is addressed
+            // where it is stored. A value that names no storage has no address:
+            // the arm below would hand out the value's own bits as one.
+            if (uop.op == .address_of and uop.operand.data != .identifier) {
+                const ptr_ty = self.module.types.ptrTo(self.inferExprType(uop.operand));
+                if (!self.exprHasAddressableStorage(uop.operand)) {
+                    const value = self.lowerExpr(uop.operand);
+                    if (self.isRecovery(value)) break :blk self.recoveryAt(value, ptr_ty);
+                    if (self.diagnostics) |d|
+                        d.add(.err, "cannot take the address of a value that names no storage; bind it to a variable first", uop.operand.span);
+                    break :blk self.poison(ptr_ty);
+                }
+                self.exposeAddressOf(uop.operand);
+                break :blk self.builder.emit(.{ .addr_of = .{ .operand = self.lowerExprAsPtr(uop.operand) } }, ptr_ty);
             }
             // `--x` writes the place its operand names. Must run before the
             // operand is lowered: lowering it as a value would evaluate the
