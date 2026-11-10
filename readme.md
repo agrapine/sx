@@ -374,7 +374,7 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Fluent list ends** — a `fluent.ListState`'s `edge` decides how its ends answer a pull past them, the build target's own by default: `.rubberBand` on iOS and macOS moves the rows against UIScrollView's rubber band and springs them back, `.stretch` on Android lengthens them away from the end pulled as EdgeEffect's stretch does, `.clamp` elsewhere stops them. A fling that meets an end carries into the edge's spring, and so does a release past an end, unless it heads for the content and carries further than the pull: then it spends the pull and flings the content on. On a rubber band a wheel's travel gives too. `overscroll` is the pull past an end; the anchor, offset and window stay within bounds. Under reduced motion every edge clamps.
 
-**Fluent environment** — what a fluent view is built in is a set of context fields: `fluentTheme`, a `fluent.Theme` of color roles (`background`, `surface`, `text`, `mutedText`, `accent`, `onAccent`); `fluentFontSize`, the size text is set in where a component names none; `fluentLocale`, a BCP 47 tag; `fluentSafeInsets`, the edges of the viewport the system draws over; and `fluentReduceMotion`. A component reads them where it is built, so a subtree takes values of its own by being built under a `push`, and a lazy list builds its rows under the context it was built under:
+**Fluent environment** — what a fluent view is built in is a set of context fields: `fluentTheme`, a `fluent.Theme` of color roles (`background`, `surface`, `text`, `mutedText`, `accent`, `onAccent`, and `track`, a control's unfilled part); `fluentFontSize`, the size text is set in where a component names none; `fluentLocale`, a BCP 47 tag; `fluentSafeInsets`, the edges of the viewport the system draws over; and `fluentReduceMotion`. A component reads them where it is built, so a subtree takes values of its own by being built under a `push`, and a lazy list builds its rows under the context it was built under:
 
 ```sx
 push .{ fluentTheme = .{ ..context.fluentTheme, accent = fluent.COLOR_RED } } {
@@ -383,6 +383,19 @@ push .{ fluentTheme = .{ ..context.fluentTheme, accent = fluent.COLOR_RED } } {
 ```
 
 An app pushes its theme and font size around the frame, and hands the safe insets and the locale to its `fluent.UiRoot` each frame, as it does the viewport.
+
+**Fluent controls** — plain views drawn in the theme. A control over a value the app owns takes a pointer to it, and writes it from its input:
+
+```sx
+fluent.toggle(*settings.sound);              // a tap flips it; the thumb springs over
+fluent.checkbox(*item.done);                 // a tap ticks it
+fluent.slider(*settings.volume, 0.0, 100.0); // a drag across it moves it
+fluent.ProgressBar{ progress = done / total };
+fluent.ActivitySpinner{};                    // its spokes light in turn on the frame clock
+fluent.codeField(*code);                     // a cell per scalar the session's limit holds
+```
+
+A slider declares a `.horizontal` pan region, and a nav stack's back strip a `.right` one: a pointer that leaves the slop goes to the top pan region under its down point whose `PanDirection` it moved in, more along that way than across it, so a drag down a slider in a list scrolls the list. A code field's session is made with its length, `fluent.TextInputSession.init(*queue, 6)`: a session with a `limit` keeps the leading scalars an insert has room for, whether the text comes through the queue or from the platform's own text input. The field asks for a number pad (`KeyboardType.number`) and for the code a message brought (`TextContentType.oneTimeCode`).
 
 **Volatile** — `@volatileLoad(T, addr)` / `@volatileStore(T, addr, v)` from `core.sx`. Not atomic.
 
