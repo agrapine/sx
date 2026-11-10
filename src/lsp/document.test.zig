@@ -558,26 +558,31 @@ test "analyzeDocument: an importer keeps the import analysis it read after the i
     try std.testing.expectEqualStrings("Point", main.sema.?.selection.select("Point").?.info().name);
 }
 
+/// Analyzes `diamond0.sx`, which reaches `diamond{depth}.sx` holding `leaf`
+/// through `depth` nested diamonds of `import` declarations: 2^depth paths.
+fn analyzeDiamonds(store: *doc_mod.DocumentStore, alloc: std.mem.Allocator, comptime import: []const u8, depth: usize, leaf: []const u8) !void {
+    try store.analyzeDocument(try store.openOrUpdate(try std.fmt.allocPrint(alloc, "diamond{d}.sx", .{depth}), leaf, 1));
+    var level = depth;
+    while (level > 0) {
+        level -= 1;
+        for ([_][]const u8{ "left", "right" }) |side| {
+            const path = try std.fmt.allocPrint(alloc, "diamond{d}{s}.sx", .{ level, side });
+            const source = try std.fmt.allocPrint(alloc, import ++ " \"diamond{d}.sx\";", .{level + 1});
+            try store.analyzeDocument(try store.openOrUpdate(path, source, 1));
+        }
+        const path = try std.fmt.allocPrint(alloc, "diamond{d}.sx", .{level});
+        const source = try std.fmt.allocPrint(alloc, import ++ " \"diamond{d}left.sx\";\n" ++ import ++ " \"diamond{d}right.sx\";", .{ level, level });
+        try store.analyzeDocument(try store.openOrUpdate(path, source, 1));
+    }
+}
+
 test "analyzeDocument: a module behind 2^64 import paths resolves without walking each path" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
     var store = doc_mod.DocumentStore.init(alloc, test_io(), &.{}, alloc);
-    const depth = 64;
-    try store.analyzeDocument(try store.openOrUpdate(try std.fmt.allocPrint(alloc, "diamond{d}.sx", .{depth}), "", 1));
-    var level: usize = depth;
-    while (level > 0) {
-        level -= 1;
-        for ([_][]const u8{ "left", "right" }) |side| {
-            const path = try std.fmt.allocPrint(alloc, "diamond{d}{s}.sx", .{ level, side });
-            const source = try std.fmt.allocPrint(alloc, "@import \"diamond{d}.sx\";", .{level + 1});
-            try store.analyzeDocument(try store.openOrUpdate(path, source, 1));
-        }
-        const path = try std.fmt.allocPrint(alloc, "diamond{d}.sx", .{level});
-        const source = try std.fmt.allocPrint(alloc, "@import \"diamond{d}left.sx\";\n@import \"diamond{d}right.sx\";", .{ level, level });
-        try store.analyzeDocument(try store.openOrUpdate(path, source, 1));
-    }
+    try analyzeDiamonds(&store, alloc, "@import", 64, "");
     try store.analyzeDocument(try store.openOrUpdate("target.sx", "Point :: struct { x: i64; }", 1));
     const main = try store.openOrUpdate("main.sx",
         \\@import "diamond0.sx";
@@ -587,6 +592,22 @@ test "analyzeDocument: a module behind 2^64 import paths resolves without walkin
     try store.analyzeDocument(main);
 
     try std.testing.expectEqualStrings("Point", main.sema.?.selection.select("Point").?.info().name);
+}
+
+test "analyzeDocument: a scope behind 2^64 spread paths resolves without walking each path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var store = doc_mod.DocumentStore.init(alloc, test_io(), &.{}, alloc);
+    try analyzeDiamonds(&store, alloc, "..@import", 64, "s :: scope { Point :: struct { x: i64; } }");
+    const main = try store.openOrUpdate("main.sx",
+        \\@import "diamond0.sx";
+        \\length :: (p: s.Point) -> i64 { p.x }
+    , 1);
+    try store.analyzeDocument(main);
+
+    try std.testing.expectEqualStrings("Point", main.sema.?.selection.select("s.Point").?.info().name);
 }
 
 fn hasSymbol(sema: sx.sema.SemaResult, name: []const u8) bool {

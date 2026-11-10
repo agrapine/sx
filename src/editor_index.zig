@@ -59,6 +59,8 @@ pub const Selection = struct {
     /// On a file selection: every other file selection its imports reach, its
     /// blocks' imports included, by declaration table.
     reached_files: std.AutoHashMap(*const imports.DeclTable, *Selection),
+    /// On a finished file selection, once a lookup from another file walks it.
+    memo: ?lookup.FileMemo = null,
 
     pub fn init(alloc: std.mem.Allocator) Selection {
         return .{ .alloc = alloc, .own = .init(alloc), .namespaces = .init(alloc), .blocks = .init(alloc), .spread_modules = .init(alloc), .reached_files = .init(alloc) };
@@ -332,6 +334,22 @@ pub const Selection = struct {
     pub fn moduleContext(self: *const Selection, context: DeclarationContext, path: []const u8) ?DeclarationContext {
         const file = self.findFile(context.table).?;
         return (file.spread_modules.get(path) orelse return null).context;
+    }
+
+    /// The looking file may still be in analysis; every other file it reaches
+    /// is finished.
+    pub fn fileMemo(self: *const Selection, context: DeclarationContext) !?*lookup.FileMemo {
+        const looking = (self.file orelse self).context orelse return null;
+        if (context.table == looking.table) return null;
+        const file = @constCast(self.findFile(context.table).?);
+        if (file.memo == null) {
+            var memo = lookup.FileMemo.init(file.alloc);
+            try memo.addTable(context.table);
+            var tables = file.reached_files.keyIterator();
+            while (tables.next()) |table| try memo.addTable(table.*);
+            file.memo = memo;
+        }
+        return &file.memo.?;
     }
 
     pub fn namespaceContext(self: *const Selection, decl: Declaration) ?DeclarationContext {

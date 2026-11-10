@@ -342,6 +342,10 @@ pub const Resolver = struct {
         return .{ .table = context.table, .environment = context.table.fileEnvironment(path) orelse return null };
     }
 
+    pub fn fileMemo(_: *Resolver, _: LookupContext) std.mem.Allocator.Error!?*lookup.FileMemo {
+        return null;
+    }
+
     pub fn namespaceContext(_: *Resolver, decl: lookup.Declaration) ?LookupContext {
         const info = decl.info();
         const target = decl.table.environment(info.environment.?).namespaces.get(info.name) orelse return null;

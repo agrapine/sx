@@ -101,6 +101,55 @@ pub const Candidates = struct {
     }
 };
 
+/// The walks over a finished file's table that the file keeps. Such a walk
+/// depends on nothing but its arguments while no lookup in progress involves
+/// one of `tables`, and on its requester only when that is one of `sources`.
+pub const FileMemo = struct {
+    allocator: std.mem.Allocator,
+    tables: std.AutoHashMapUnmanaged(*const imports.DeclTable, void) = .empty,
+    sources: std.StringHashMapUnmanaged(void) = .empty,
+    surfaces: std.HashMapUnmanaged(Key, Candidates, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
+    carried: std.HashMapUnmanaged(Key, []const Context, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
+
+    const Key = struct {
+        environment: imports.EnvironmentId,
+        block: ?imports.LexicalBlockId,
+        path: []const []const u8,
+    };
+
+    const KeyContext = struct {
+        pub fn hash(_: KeyContext, key: Key) u64 {
+            var h = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&h, key.environment);
+            std.hash.autoHash(&h, key.block);
+            for (key.path) |part| {
+                std.hash.autoHash(&h, part.len);
+                h.update(part);
+            }
+            return h.final();
+        }
+
+        pub fn eql(_: KeyContext, a: Key, b: Key) bool {
+            return a.environment == b.environment and a.block == b.block and samePath(a.path, b.path);
+        }
+    };
+
+    pub fn init(allocator: std.mem.Allocator) FileMemo {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn addTable(self: *FileMemo, table: *const imports.DeclTable) !void {
+        try self.tables.put(self.allocator, table, {});
+        for (table.environments.items) |environment| try self.sources.put(self.allocator, environment.source, {});
+    }
+
+    fn keep(self: *FileMemo, key: Key) !Key {
+        const path = try self.allocator.alloc([]const u8, key.path.len);
+        for (path, key.path) |*kept, part| kept.* = try self.allocator.dupe(u8, part);
+        return .{ .environment = key.environment, .block = key.block, .path = path };
+    }
+};
+
 pub fn own(context: Context, name: []const u8, requester: []const u8) ?Declaration {
     const id = context.table.environment(context.environment).names.get(name) orelse return null;
     const decl = Declaration{ .table = context.table, .id = id };
@@ -142,13 +191,14 @@ pub fn Query(comptime Backend: type) type {
         contributions: ?Contributions = null,
         alloc: std.mem.Allocator,
         surfaces: std.ArrayList(Surface) = .empty,
-        targets: std.ArrayList(*const ast.Node) = .empty,
+        targets: std.ArrayList(Target) = .empty,
         aliases: std.ArrayList(Declaration) = .empty,
         carriers: std.ArrayList(Carrier) = .empty,
 
         const Self = @This();
         const Error = std.mem.Allocator.Error;
         const Surface = struct { target: Qualifier, name: []const u8 };
+        const Target = struct { table: *const imports.DeclTable, node: *const ast.Node };
         const Carrier = struct { context: Context, path: []const []const u8 };
 
         pub fn init(backend: Backend, alloc: std.mem.Allocator) Self {
@@ -198,19 +248,26 @@ pub fn Query(comptime Backend: type) type {
 
         fn append(self: *Self, list: *std.ArrayList(Selected), candidates: Candidates) Error!void {
             defer self.alloc.free(candidates.imported);
-            if (candidates.own) |decl| try list.append(self.alloc, decl);
-            try list.appendSlice(self.alloc, candidates.imported);
+            if (candidates.own) |selected| try self.appendSelected(list, selected);
+            for (candidates.imported) |selected| try self.appendSelected(list, selected);
         }
 
         fn appendCarried(self: *Self, list: *std.ArrayList(Selected), candidates: Candidates, view: Context, pinned: bool) Error!void {
-            const start = list.items.len;
-            try self.append(list, candidates);
-            for (list.items[start..]) |*candidate| {
-                if (candidate.declaration.info().scope != null) {
-                    candidate.view = view;
-                    candidate.pinned_view = pinned;
-                }
-            }
+            defer self.alloc.free(candidates.imported);
+            if (candidates.own) |selected| try self.appendSelected(list, carried(selected, view, pinned));
+            for (candidates.imported) |selected| try self.appendSelected(list, carried(selected, view, pinned));
+        }
+
+        fn carried(selected: Selected, view: Context, pinned: bool) Selected {
+            if (selected.declaration.info().scope == null) return selected;
+            return .{ .declaration = selected.declaration, .view = view, .pinned_view = pinned };
+        }
+
+        /// A declaration that spreads reach along several paths arrives once per
+        /// path; every reader of a candidate list takes the first of equal ones.
+        fn appendSelected(self: *Self, list: *std.ArrayList(Selected), selected: Selected) Error!void {
+            for (list.items) |existing| if (std.meta.eql(existing, selected)) return;
+            try list.append(self.alloc, selected);
         }
 
         fn finalDeclaration(self: *Self, decl: Declaration) Error!?Declaration {
@@ -371,8 +428,8 @@ pub fn Query(comptime Backend: type) type {
         }
 
         fn spreadTargetInView(self: *Self, context: Context, node: *const ast.Node, view: Context) Error!SpreadTarget {
-            for (self.targets.items) |previous| if (previous == node) return .missing;
-            try self.targets.append(self.alloc, node);
+            for (self.targets.items) |previous| if (previous.node == node) return .missing;
+            try self.targets.append(self.alloc, .{ .table = context.table, .node = node });
             defer _ = self.targets.pop();
             const written = context.table.written_targets.get(node).?;
             switch (context.table.spread_sources.get(node).?) {
@@ -458,8 +515,8 @@ pub fn Query(comptime Backend: type) type {
             errdefer result.deinit(self.alloc);
             const source = context.table.spread_sources.get(node).?;
             if (self.contributions != null and source == .path) {
-                for (self.targets.items) |previous| if (previous == node) return &.{};
-                try self.targets.append(self.alloc, node);
+                for (self.targets.items) |previous| if (previous.node == node) return &.{};
+                try self.targets.append(self.alloc, .{ .table = context.table, .node = node });
                 defer _ = self.targets.pop();
                 const written = context.table.written_targets.get(node).?;
                 const path = imports.aliasPath(self.alloc, source.path).?;
@@ -530,11 +587,44 @@ pub fn Query(comptime Backend: type) type {
         fn addEnvironment(self: *Self, list: *std.ArrayList(Context), context: Context, path: []const []const u8) Error!void {
             const env = context.table.findEnvironment(context.source(), path) orelse return;
             if (context.table.environment(env).scope == null) return;
-            for (list.items) |existing| if (existing.table == context.table and existing.environment == env) return;
-            try list.append(self.alloc, .{ .table = context.table, .environment = env, .order = context.order });
+            try self.appendEnvironment(list, .{ .table = context.table, .environment = env, .order = context.order });
+        }
+
+        fn appendEnvironment(self: *Self, list: *std.ArrayList(Context), context: Context) Error!void {
+            for (list.items) |existing| if (existing.table == context.table and existing.environment == context.environment) return;
+            try list.append(self.alloc, context);
+        }
+
+        /// The memo of the finished file `context` belongs to, when no lookup in
+        /// progress involves a table that file reaches.
+        fn memo(self: *Self, context: Context) Error!?*FileMemo {
+            if (self.contributions != null or context.order != null) return null;
+            const kept = try self.backend.fileMemo(context) orelse return null;
+            for (self.surfaces.items) |entry| if (kept.tables.contains(switch (entry.target) {
+                .namespace => |ctx| ctx.table,
+                .scope => |scope| scope.context.table,
+            })) return null;
+            for (self.targets.items) |entry| if (kept.tables.contains(entry.table)) return null;
+            for (self.aliases.items) |decl| if (kept.tables.contains(decl.table)) return null;
+            for (self.carriers.items) |entry| if (kept.tables.contains(entry.context.table)) return null;
+            return kept;
         }
 
         fn carriedEnvironments(self: *Self, list: *std.ArrayList(Context), context: Context, path: []const []const u8) Error!void {
+            const kept = try self.memo(context) orelse return self.walkCarried(list, context, path);
+            const key = FileMemo.Key{ .environment = context.environment, .block = context.block, .path = path };
+            const environments = kept.carried.get(key) orelse blk: {
+                var walked = std.ArrayList(Context).empty;
+                defer walked.deinit(self.alloc);
+                try self.walkCarried(&walked, context, path);
+                const stored = try kept.allocator.dupe(Context, walked.items);
+                try kept.carried.put(kept.allocator, try kept.keep(key), stored);
+                break :blk stored;
+            };
+            for (environments) |environment| try self.appendEnvironment(list, environment);
+        }
+
+        fn walkCarried(self: *Self, list: *std.ArrayList(Context), context: Context, path: []const []const u8) Error!void {
             for (self.carriers.items) |previous| {
                 if (sameContext(previous.context, context) and samePath(previous.path, path)) return;
             }
@@ -608,6 +698,21 @@ pub fn Query(comptime Backend: type) type {
         }
 
         pub fn surface(self: *Self, target: Qualifier, name: []const u8, requester: []const u8) Error!Candidates {
+            if (target == .namespace) if (try self.memo(target.namespace)) |kept| if (!kept.sources.contains(requester)) {
+                const key = FileMemo.Key{ .environment = target.namespace.environment, .block = target.namespace.block, .path = &.{name} };
+                const candidates = kept.surfaces.get(key) orelse blk: {
+                    const walked = try self.walkSurface(target, name, requester);
+                    defer self.alloc.free(walked.imported);
+                    const stored = Candidates{ .own = walked.own, .imported = try kept.allocator.dupe(Selected, walked.imported) };
+                    try kept.surfaces.put(kept.allocator, try kept.keep(key), stored);
+                    break :blk stored;
+                };
+                return .{ .own = candidates.own, .imported = try self.alloc.dupe(Selected, candidates.imported) };
+            };
+            return self.walkSurface(target, name, requester);
+        }
+
+        fn walkSurface(self: *Self, target: Qualifier, name: []const u8, requester: []const u8) Error!Candidates {
             for (self.surfaces.items) |previous| {
                 if (std.mem.eql(u8, previous.name, name) and sameQualifier(previous.target, target)) return .{};
             }
