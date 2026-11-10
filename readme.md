@@ -374,6 +374,16 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Fluent list ends** — a `fluent.ListState`'s `edge` decides how its ends answer a pull past them, the build target's own by default: `.rubberBand` on iOS and macOS moves the rows against UIScrollView's rubber band and springs them back, `.stretch` on Android lengthens them away from the end pulled as EdgeEffect's stretch does, `.clamp` elsewhere stops them. A fling that meets an end carries into the edge's spring, and so does a release past an end, unless it heads for the content and carries further than the pull: then it spends the pull and flings the content on. On a rubber band a wheel's travel gives too. `overscroll` is the pull past an end; the anchor, offset and window stay within bounds. Under reduced motion every edge clamps.
 
+**Fluent environment** — what a fluent view is built in is a set of context fields: `fluentTheme`, a `fluent.Theme` of color roles (`background`, `surface`, `text`, `mutedText`, `accent`, `onAccent`); `fluentFontSize`, the size text is set in where a component names none; `fluentLocale`, a BCP 47 tag; `fluentSafeInsets`, the edges of the viewport the system draws over; and `fluentReduceMotion`. A component reads them where it is built, so a subtree takes values of its own by being built under a `push`, and a lazy list builds its rows under the context it was built under:
+
+```sx
+push .{ fluentTheme = .{ ..context.fluentTheme, accent = fluent.COLOR_RED } } {
+    fluent.Button{ label = "Delete" };
+}
+```
+
+An app pushes its theme and font size around the frame, and hands the safe insets and the locale to its `fluent.UiRoot` each frame, as it does the viewport.
+
 **Volatile** — `@volatileLoad(T, addr)` / `@volatileStore(T, addr, v)` from `core.sx`. Not atomic.
 
 **C-variadic** — a trailing `..` on an `abi(.c)` / `extern` / `export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.
