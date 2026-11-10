@@ -263,9 +263,11 @@ pub const Op = union(enum) {
     /// `@JniCall(ReturnT)(env, target, name, sig, args...)`,
     /// `@JniStaticCall(ReturnT)(env, class, name, sig, args...)` and the
     /// calls a `@JniClass` declaration types. emit_llvm.zig expands this
-    /// into the JNI vtable indirection: `(*env)->GetObjectClass` or
-    /// `FindClass` → `GetMethodID` / `GetStaticMethodID` →
-    /// `Call<Type>Method` / `CallStatic<Type>Method`.
+    /// into the JNI vtable indirection: `(*env)->GetObjectClass` or the
+    /// class at a path → `GetMethodID` / `GetStaticMethodID` →
+    /// `Call<Type>Method` / `CallStatic<Type>Method`. A class at a path is
+    /// found with `FindClass`, or is the reference `JNI_OnLoad` holds when
+    /// the program defines it.
     jni_msg_send: JniMsgSend,
 
     /// `asm volatile? { "tmpl", operands…, clobbers(.…) }` — inline assembly
@@ -574,16 +576,16 @@ pub const JniMsgSend = struct {
         /// (`@JniStaticCall`).
         static: struct { class: Ref, cache_key: ?CacheKey },
         /// `CallStatic<T>Method` on the class the key's `class_path` names
-        /// (`Alias.method(args)`), found with `FindClass` when the slot
-        /// pair is first filled.
+        /// (`Alias.method(args)`), looked up when the slot pair is first
+        /// filled.
         class_static: CacheKey,
         /// `super.method(args)`: `CallNonvirtual<T>Method` on the receiver,
         /// bound to the class at `class_path` (e.g. `android/app/Activity`),
-        /// found with `FindClass` on every call.
+        /// looked up on every call.
         nonvirtual: struct { receiver: Ref, class_path: []const u8 },
-        /// `Alias.new(args)`: `FindClass(path) + GetMethodID("<init>", sig) +
-        /// NewObject(env, clazz, mid, args...)` on every call, yielding a
-        /// fresh jobject.
+        /// `Alias.new(args)`: the class at the path + `GetMethodID("<init>",
+        /// sig) + NewObject(env, clazz, mid, args...)` on every call,
+        /// yielding a fresh jobject.
         constructor: []const u8,
 
         pub fn cacheKey(d: Dispatch) ?CacheKey {

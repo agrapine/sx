@@ -631,8 +631,8 @@ pub fn lowerRuntimeStaticCall(
 }
 
 /// Lower `Alias.new(args)` with `new :: (...) -> *Self;` — JNI constructor
-/// dispatch: `FindClass + GetMethodID("<init>", "(args)V") + NewObject(env,
-/// clazz, mid, args...)`. Returns the new jobject.
+/// dispatch: the alias's class + `GetMethodID("<init>", "(args)V") +
+/// NewObject(env, clazz, mid, args...)`. Returns the new jobject.
 fn lowerJniConstructorCall(
     self: *Lowering,
     fcd: *const ast.RuntimeClassDecl,
@@ -747,7 +747,7 @@ fn lowerJniClassMethodCall(
 /// `extends =` clause (default `android.app.Activity` for a `main = true`
 /// class, `java.lang.Object` otherwise)
 /// and emits a `JniMsgSend` with `is_nonvirtual=true`, which
-/// emit_llvm expands into a `FindClass(parent) + GetMethodID +
+/// emit_llvm expands into a parent class + `GetMethodID +
 /// CallNonvirtual<T>Method` chain.
 ///
 /// Signature derivation: when `method_name` matches the enclosing
@@ -871,6 +871,9 @@ pub fn lowerSuperCall(
 pub fn registerRuntimeClassDecl(self: *Lowering, fcd: *const ast.RuntimeClassDecl) void {
     upsertRuntimeClass(self, fcd.name, fcd);
     if (self.program_index.lookup(.runtime_class, fcd.name) == null) return;
+    if (!fcd.is_extern and fcd.runtime == .jni_class) {
+        self.module.jni_defined_classes.put(fcd.runtime_path, {}) catch @panic("out of memory");
+    }
     if (!fcd.is_extern and fcd.runtime == .objc_class) {
         if (self.module.lookupObjcDefinedClass(fcd.name) == null) {
             self.module.appendObjcDefinedClass(fcd.name, fcd);

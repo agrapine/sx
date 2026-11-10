@@ -960,13 +960,15 @@ pub const Ops = struct {
         //              mid = ifs[GetStaticMethodID](env, target, name, sig)
         //              ifs[CallStatic<T>Method](env, target, mid, args...)
         //   class static: cls = the cached path's GlobalRef, which its miss
-        //              finds with FindClass(class_path)
+        //              takes from the class at class_path
         //              ifs[CallStatic<T>Method](env, cls, mid, args...)
-        //   ctor:      cls = ifs[FindClass](env, class_path)
+        //   ctor:      cls = the class at class_path
         //              mid = ifs[GetMethodID](env, cls, "<init>", sig)
         //              ifs[NewObject](env, cls, mid, args...) → jobject
-        //   nonvirt:   handled below via FindClass + GetMethodID +
-        //              CallNonvirtual<T>Method.
+        //   nonvirt:   handled below via the class at class_path +
+        //              GetMethodID + CallNonvirtual<T>Method.
+        // A class at a path is `emitJniClass`'s: FindClass, or the held
+        // reference of a class the program defines.
         // The cached path (a dispatch with a cache key) shares one
         // (jclass GlobalRef, jmethodID) pair per
         // (is_static, class_path, name, sig) tuple.
@@ -1030,10 +1032,10 @@ pub const Ops = struct {
             _ = c.LLVMBuildCondBr(self.e.builder, is_cached, cont_bb, miss_bb);
 
             // Miss path:
-            //   instance: FindClass(declaring class) → NewGlobalRef → GetMethodID;
+            //   instance: declaring class → NewGlobalRef → GetMethodID;
             //             GetObjectClass for a `@JniCall`, which names no class
             //   static:   target IS class → NewGlobalRef(target) → GetStaticMethodID
-            //   class static: FindClass(declaring class) → NewGlobalRef → GetStaticMethodID
+            //   class static: declaring class → NewGlobalRef → GetStaticMethodID
             // The slot serves every receiver of the site, so its method ID
             // comes from the class the method is declared on: one resolved
             // against the first receiver's own class is that class's override,
@@ -1104,14 +1106,9 @@ pub const Ops = struct {
                 .static => |s| self.e.resolveRef(s.class),
                 .nonvirtual => |n| nonvirt_cls: {
                     // `super.method(args)` binds to the parent class, not
-                    // to a subclass override: FindClass(class_path) on
-                    // every call.
-                    const path_global = self.e.emitCStringGlobal(n.class_path, "jni.parent.path");
-                    const find_class = self.e.loadJniFn(ifs, emit.Jni.FindClass, "jni.FindClass");
-                    var fc_params = [_]c.LLVMTypeRef{ self.e.cached_ptr, self.e.cached_ptr };
-                    const fc_ty = c.LLVMFunctionType(self.e.cached_ptr, &fc_params, 2, 0);
-                    var fc_args = [_]c.LLVMValueRef{ env, path_global };
-                    const found = c.LLVMBuildCall2(self.e.builder, fc_ty, find_class, &fc_args, 2, "jni.parent.cls");
+                    // to a subclass override: the class at `class_path`,
+                    // looked up on every call.
+                    const found = self.e.emitJniClass(ifs, env, n.class_path, "jni.parent.path", "jni.parent.cls");
                     chain.require(found, null, "jni.parent.cls.ok");
                     bound_cls = found;
                     break :nonvirt_cls found;
@@ -1178,15 +1175,10 @@ pub const Ops = struct {
         self.e.mapRef(chain.close(result, if (ret_ty_id == .void) null else raw_ret));
     }
 
-    /// `FindClass` on the class a cached site's method is declared on: a
-    /// local reference the chain carries on with only if it resolved.
+    /// The class a cached site's method is declared on: a local reference
+    /// the chain carries on with only if it resolved.
     fn emitJniDeclaringClass(self: Ops, chain: emit.JniChain, ifs: c.LLVMValueRef, env: c.LLVMValueRef, class_path: []const u8) c.LLVMValueRef {
-        const path_global = self.e.emitCStringGlobal(class_path, "jni.decl.path");
-        const find_class = self.e.loadJniFn(ifs, emit.Jni.FindClass, "jni.FindClass");
-        var fc_params = [_]c.LLVMTypeRef{ self.e.cached_ptr, self.e.cached_ptr };
-        const fc_ty = c.LLVMFunctionType(self.e.cached_ptr, &fc_params, 2, 0);
-        var fc_args = [_]c.LLVMValueRef{ env, path_global };
-        const found = c.LLVMBuildCall2(self.e.builder, fc_ty, find_class, &fc_args, 2, "jni.decl.cls");
+        const found = self.e.emitJniClass(ifs, env, class_path, "jni.decl.path", "jni.decl.cls");
         chain.require(found, null, "jni.decl.cls.ok");
         return found;
     }

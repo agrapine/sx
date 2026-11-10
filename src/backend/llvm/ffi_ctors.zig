@@ -526,4 +526,104 @@ pub const FfiCtors = struct {
         self.e.jni_slots.put(key, pair) catch unreachable;
         return pair;
     }
+
+    /// The global holding the `jclass` GlobalRef of the class at
+    /// `class_path`, created on its first lookup; null for a class the
+    /// program does not define.
+    pub fn jniClassSlot(self: FfiCtors, class_path: []const u8) ?c.LLVMValueRef {
+        const defined = self.e.ir_mod.jni_defined_classes.getKey(class_path) orelse return null;
+        const gop = self.e.jni_class_slots.getOrPut(self.e.alloc, defined) catch unreachable;
+        if (gop.found_existing) return gop.value_ptr.*;
+        var mangled = std.ArrayList(u8).empty;
+        defer mangled.deinit(self.e.alloc);
+        mangled.appendSlice(self.e.alloc, "SX_JNI_CLASS_") catch unreachable;
+        for (defined) |b| mangled.append(self.e.alloc, if (std.ascii.isAlphanumeric(b) or b == '_') b else '_') catch unreachable;
+        const name = self.e.alloc.dupeZ(u8, mangled.items) catch unreachable;
+        defer self.e.alloc.free(name);
+        const slot = c.LLVMAddGlobal(self.e.llvm_module, self.e.cached_ptr, name.ptr);
+        c.LLVMSetLinkage(slot, c.LLVMInternalLinkage);
+        c.LLVMSetInitializer(slot, c.LLVMConstNull(self.e.cached_ptr));
+        gop.value_ptr.* = slot;
+        return slot;
+    }
+
+    /// Take a global reference to every sx-defined class the module looks
+    /// up, in `JNI_OnLoad`: the JVM runs it on the thread that loads the
+    /// library, where `FindClass` searches the loader of the class that
+    /// called `System.loadLibrary`. A class that does not load there leaves
+    /// its slot null and no exception pending. A program's own `JNI_OnLoad`
+    /// takes them as it is entered.
+    pub fn emitJniClassBinding(self: FfiCtors) void {
+        const e = self.e;
+        if (e.jni_class_slots.count() == 0) return;
+
+        var bind_params = [_]c.LLVMTypeRef{e.cached_ptr};
+        const bind_ty = c.LLVMFunctionType(e.cached_void, &bind_params, 1, 0);
+        const bind = c.LLVMAddFunction(e.llvm_module, "__sx_jni_bind_classes", bind_ty);
+        c.LLVMSetLinkage(bind, c.LLVMInternalLinkage);
+        c.LLVMPositionBuilderAtEnd(e.builder, c.LLVMAppendBasicBlockInContext(e.context, bind, "entry"));
+
+        const vm = c.LLVMGetParam(bind, 0);
+        const env_slot = c.LLVMBuildAlloca(e.builder, e.cached_ptr, "jni.env.slot");
+        const vm_ifs = c.LLVMBuildLoad2(e.builder, e.cached_ptr, vm, "jni.vm.ifs");
+        const get_env = e.loadJniFn(vm_ifs, emit.Jni.VmGetEnv, "jni.GetEnv");
+        var get_env_params = [_]c.LLVMTypeRef{ e.cached_ptr, e.cached_ptr, e.cached_i32 };
+        const get_env_ty = c.LLVMFunctionType(e.cached_i32, &get_env_params, 3, 0);
+        var get_env_args = [_]c.LLVMValueRef{ vm, env_slot, c.LLVMConstInt(e.cached_i32, emit.Jni.VERSION_1_6, 0) };
+        _ = c.LLVMBuildCall2(e.builder, get_env_ty, get_env, &get_env_args, 3, "");
+        const env = c.LLVMBuildLoad2(e.builder, e.cached_ptr, env_slot, "jni.env");
+        const ifs = c.LLVMBuildLoad2(e.builder, e.cached_ptr, env, "jni.ifs");
+
+        var ref_params = [_]c.LLVMTypeRef{ e.cached_ptr, e.cached_ptr };
+        const ref_ty = c.LLVMFunctionType(e.cached_ptr, &ref_params, 2, 0);
+        var env_params = [_]c.LLVMTypeRef{e.cached_ptr};
+        const clear_ty = c.LLVMFunctionType(e.cached_void, &env_params, 1, 0);
+
+        var it = e.jni_class_slots.iterator();
+        while (it.next()) |entry| {
+            const cls = e.emitJniFindClass(ifs, env, entry.key_ptr.*, "jni.bind.path", "jni.bind.cls");
+            const loaded = c.LLVMBuildICmp(e.builder, c.LLVMIntNE, cls, c.LLVMConstNull(e.cached_ptr), "jni.bind.loaded");
+            const hold_bb = c.LLVMAppendBasicBlockInContext(e.context, bind, "jni.bind.hold");
+            const clear_bb = c.LLVMAppendBasicBlockInContext(e.context, bind, "jni.bind.clear");
+            const next_bb = c.LLVMAppendBasicBlockInContext(e.context, bind, "jni.bind.next");
+            _ = c.LLVMBuildCondBr(e.builder, loaded, hold_bb, clear_bb);
+
+            c.LLVMPositionBuilderAtEnd(e.builder, hold_bb);
+            const new_global_ref = e.loadJniFn(ifs, emit.Jni.NewGlobalRef, "jni.NewGlobalRef");
+            var hold_args = [_]c.LLVMValueRef{ env, cls };
+            const held = c.LLVMBuildCall2(e.builder, ref_ty, new_global_ref, &hold_args, 2, "jni.bind.held");
+            const publish = c.LLVMBuildStore(e.builder, held, entry.value_ptr.*);
+            c.LLVMSetOrdering(publish, c.LLVMAtomicOrderingRelease);
+            c.LLVMSetAlignment(publish, e.ir_mod.types.pointer_size);
+            e.emitJniDeleteLocalRef(ifs, env, cls);
+            _ = c.LLVMBuildBr(e.builder, next_bb);
+
+            c.LLVMPositionBuilderAtEnd(e.builder, clear_bb);
+            const exception_clear = e.loadJniFn(ifs, emit.Jni.ExceptionClear, "jni.ExceptionClear");
+            var clear_args = [_]c.LLVMValueRef{env};
+            _ = c.LLVMBuildCall2(e.builder, clear_ty, exception_clear, &clear_args, 1, "");
+            _ = c.LLVMBuildBr(e.builder, next_bb);
+
+            c.LLVMPositionBuilderAtEnd(e.builder, next_bb);
+        }
+        _ = c.LLVMBuildRetVoid(e.builder);
+
+        var on_load_params = [_]c.LLVMTypeRef{ e.cached_ptr, e.cached_ptr };
+        const on_load = e.cFunction("JNI_OnLoad", c.LLVMFunctionType(e.cached_i32, &on_load_params, 2, 0));
+        if (c.LLVMCountBasicBlocks(on_load) != 0) {
+            var first = c.LLVMGetFirstInstruction(c.LLVMGetEntryBasicBlock(on_load));
+            while (c.LLVMGetInstructionOpcode(first) == c.LLVMAlloca) first = c.LLVMGetNextInstruction(first);
+            c.LLVMPositionBuilderBefore(e.builder, first);
+            var own_args = [_]c.LLVMValueRef{c.LLVMGetParam(on_load, 0)};
+            _ = c.LLVMBuildCall2(e.builder, bind_ty, bind, &own_args, 1, "");
+            // Positioning before `first` took its debug location, which
+            // belongs to no function emitted after this one.
+            c.LLVMSetCurrentDebugLocation2(e.builder, null);
+            return;
+        }
+        c.LLVMPositionBuilderAtEnd(e.builder, c.LLVMAppendBasicBlockInContext(e.context, on_load, "entry"));
+        var load_args = [_]c.LLVMValueRef{c.LLVMGetParam(on_load, 0)};
+        _ = c.LLVMBuildCall2(e.builder, bind_ty, bind, &load_args, 1, "");
+        _ = c.LLVMBuildRet(e.builder, c.LLVMConstInt(e.cached_i32, emit.Jni.VERSION_1_6, 0));
+    }
 };

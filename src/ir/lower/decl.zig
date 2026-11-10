@@ -344,8 +344,9 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     self.lowerDeferredTypeFns();
     // Pass 4: target-specific entry-point sanity checks
     self.checkRequiredEntryPoints();
-    // Pass 4a: validate main's signature.
+    // Pass 4a: validate the signatures of the entry points the OS calls.
     self.validateMainSignature();
+    self.validateJniOnLoadSignature();
     // Pass 4b: eagerly lower bodied methods on sx-defined `@ObjcClass`
     // declarations. The Obj-C runtime calls these via IMP pointers
     // registered there — no sx-side call path drives lazy
@@ -434,6 +435,20 @@ pub fn validateMainSignature(self: *Lowering) void {
 
     if (self.diagnostics) |diags| {
         diags.addFmt(.err, if (fd.return_type) |rtn| rtn.span else null, "main: return type must be void, an integer, or `!`; got '{s}'", .{self.formatTypeName(rt)});
+    }
+}
+
+/// The JVM calls `JNI_OnLoad(JavaVM*, void*) -> jint`, and the class binding
+/// emitted at its entry reads the JavaVM from its first parameter.
+pub fn validateJniOnLoadSignature(self: *Lowering) void {
+    const fd = self.program_index.lookup(.function, "JNI_OnLoad") orelse return;
+    const takes_two_pointers = fd.params.len == 2 and for (fd.params) |p| {
+        const ty = self.resolveType(p.type_expr);
+        if (ty.isBuiltin() or self.module.types.get(ty) != .pointer) break false;
+    } else true;
+    if (takes_two_pointers and self.resolveReturnType(fd) == .i32) return;
+    if (self.diagnostics) |diags| {
+        diags.addFmt(.err, fd.name_span, "JNI_OnLoad: the JVM calls it as `(vm: *void, reserved: *void) -> i32`", .{});
     }
 }
 
