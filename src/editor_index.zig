@@ -60,9 +60,18 @@ pub const Selection = struct {
     /// theirs, copied from an import as it is added: an import has all of its
     /// own by then.
     reached: std.AutoHashMap(*const imports.DeclTable, *const Selection),
+    /// What lookups from this file resolve the same way each time, kept from
+    /// its first lookup on: its imports and their tables are complete by then.
+    memo: lookup.Memo,
 
     pub fn init(alloc: std.mem.Allocator) Selection {
-        return .{ .alloc = alloc, .own = .init(alloc), .namespaces = .init(alloc), .blocks = .init(alloc), .spread_modules = .init(alloc), .reached = .init(alloc) };
+        return .{ .alloc = alloc, .own = .init(alloc), .namespaces = .init(alloc), .blocks = .init(alloc), .spread_modules = .init(alloc), .reached = .init(alloc), .memo = .init(alloc) };
+    }
+
+    fn lookups(self: *const Selection) lookup.Query(*const Selection) {
+        var query = lookup.Query(*const Selection).init(self, self.alloc);
+        query.memo = &@constCast(self.file orelse self).memo;
+        return query;
     }
 
     pub fn register(self: *Selection, nodes: []const *ast.Node) !void {
@@ -352,20 +361,20 @@ pub const Selection = struct {
     pub const Qualifier = lookup.Qualifier;
 
     fn qualifier(located: Located, _: *std.ArrayList(Declaration)) ?Qualifier {
-        var query = lookup.Query(*const Selection).init(located.selection, located.selection.alloc);
+        var query = located.selection.lookups();
         defer query.deinit();
         return query.qualifier(.{ .declaration = located.declaration, .view = located.view orelse located.selection.context orelse return null, .pinned_view = located.pinned_view }) catch @panic("out of memory");
     }
 
     fn locateContext(self: *const Selection, name: []const u8, context: DeclarationContext, requester: []const u8, _: *std.ArrayList(Declaration)) ?Located {
-        var query = lookup.Query(*const Selection).init(self, self.alloc);
+        var query = self.lookups();
         defer query.deinit();
         const result = query.select(name, context, requester) catch @panic("out of memory");
         return if (result == .selected) .{ .selection = self.owner(result.selected.declaration), .declaration = result.selected.declaration, .view = result.selected.view, .pinned_view = result.selected.pinned_view } else null;
     }
 
     pub fn spreadTarget(self: *const Selection, node: *const ast.Node) lookup.SpreadTarget {
-        var query = lookup.Query(*const Selection).init(self, self.alloc);
+        var query = self.lookups();
         defer query.deinit();
         return query.spreadTarget(self.context.?, node) catch @panic("out of memory");
     }
@@ -398,14 +407,14 @@ pub const Selection = struct {
     }
 
     pub fn selectPath(self: *const Selection, name: []const u8) lookup.Selection {
-        var query = lookup.Query(*const Selection).init(self, self.alloc);
+        var query = self.lookups();
         defer query.deinit();
         const context = self.context orelse return .missing;
         return query.select(name, context, context.source()) catch @panic("out of memory");
     }
 
     pub fn members(self: *const Selection, name: []const u8) !?[]const lookup.Selected {
-        var query = lookup.Query(*const Selection).init(self, self.alloc);
+        var query = self.lookups();
         defer query.deinit();
         const context = self.context orelse return null;
         const selected = try query.select(name, context, context.source());

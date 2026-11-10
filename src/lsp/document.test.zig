@@ -1566,6 +1566,51 @@ test "self and parent spreads retain declaration identity and editor navigation"
     try std.testing.expectEqual(@as(usize, 0), sema.diagnostics.len);
 }
 
+test "a lookup cut short by the spread it resolves through is not kept for later lookups" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var store = doc_mod.DocumentStore.init(alloc, test_io(), &.{}, alloc);
+    const source =
+        \\a :: scope {
+        \\    ..a;
+        \\    b :: scope { ..a; read :: () -> i64 { 1 } }
+        \\}
+        \\..a;
+        \\..b;
+        \\Reader :: read;
+    ;
+    const doc = try store.openOrUpdate("spread-cut.sx", source, 1);
+    try store.analyzeDocument(doc);
+    const sema = doc.sema.?;
+    try std.testing.expectEqualDeep(sema.selection.select("a.b.read").?, sema.selection.select("read").?);
+    try std.testing.expectEqual(@as(usize, 0), sema.diagnostics.len);
+}
+
+test "spreads unfolding nested scopes one at a time reuse the targets resolved before them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var store = doc_mod.DocumentStore.init(alloc, test_io(), &.{}, alloc);
+
+    // Each spread's target is looked up through the spreads before it, so
+    // resolving them anew for each lookup takes time exponential in their
+    // count.
+    const depth = 10;
+    var source: std.ArrayList(u8) = .empty;
+    for (0..depth) |i| try source.print(alloc, "s{d} :: scope {{ ", .{i});
+    try source.appendSlice(alloc, "x :: 1;" ++ " }" ** depth ++ "\n");
+    for (0..depth) |i| try source.print(alloc, "..s{d};\n", .{i});
+    try source.appendSlice(alloc, "main :: () { y := x; }");
+    try source.append(alloc, 0);
+
+    const doc = try store.openOrUpdate("spread-unfold.sx", source.items[0 .. source.items.len - 1 :0], 1);
+    try store.analyzeDocument(doc);
+    const sema = doc.sema.?;
+    try std.testing.expectEqualDeep(sema.selection.select("s0.s1.s2.s3.s4.s5.s6.s7.s8.s9.x").?, sema.selection.select("x").?);
+    try std.testing.expectEqual(@as(usize, 0), sema.diagnostics.len);
+}
+
 test "a scope spread uses the looking file's blocks while a scope alias keeps its author view" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

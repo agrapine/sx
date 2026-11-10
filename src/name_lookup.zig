@@ -136,23 +136,108 @@ fn sameQualifier(a: Qualifier, b: Qualifier) bool {
     };
 }
 
+const Carrier = struct {
+    context: Context,
+    path: []const []const u8,
+
+    const HashContext = struct {
+        pub fn hash(_: HashContext, key: Carrier) u64 {
+            var h = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&h, key.context.table);
+            std.hash.autoHash(&h, key.context.environment);
+            if (key.context.block) |block| std.hash.autoHash(&h, block);
+            if (key.context.order) |order| {
+                std.hash.autoHash(&h, order.source.ptr);
+                std.hash.autoHash(&h, order.source.len);
+                std.hash.autoHash(&h, order.position);
+            }
+            for (key.path) |part| {
+                std.hash.autoHash(&h, part.len);
+                h.update(part);
+            }
+            return h.final();
+        }
+
+        pub fn eql(_: HashContext, a: Carrier, b: Carrier) bool {
+            return sameContext(a.context, b.context) and samePath(a.path, b.path);
+        }
+    };
+};
+
+/// What lookups resolve the same way each time they are asked, kept for a
+/// backend whose tables and imports no longer change. It keeps the tables'
+/// paths, nodes and ids without copying them: the tables outlive it.
+pub const Memo = struct {
+    alloc: std.mem.Allocator,
+    /// Each spread's target before it takes the view it is spread into.
+    targets: std.AutoHashMapUnmanaged(Spread, SpreadTarget) = .empty,
+    /// The environments a context and what it spreads carry for a scope's path.
+    carried: std.HashMapUnmanaged(Carrier, []const Context, Carrier.HashContext, std.hash_map.default_max_load_percentage) = .empty,
+
+    const Spread = struct { table: *const imports.DeclTable, node: *const ast.Node };
+
+    pub fn init(alloc: std.mem.Allocator) Memo {
+        return .{ .alloc = alloc };
+    }
+};
+
 pub fn Query(comptime Backend: type) type {
     return struct {
         backend: Backend,
         contributions: ?Contributions = null,
+        memo: ?*Memo = null,
         alloc: std.mem.Allocator,
         surfaces: std.ArrayList(Surface) = .empty,
         targets: std.ArrayList(*const ast.Node) = .empty,
         aliases: std.ArrayList(Declaration) = .empty,
         carriers: std.ArrayList(Carrier) = .empty,
+        /// The lowest entry of each guard a cycle stopped at since the
+        /// innermost memoized lookup began.
+        cuts: Guards(?usize) = .initFill(null),
 
         const Self = @This();
         const Error = std.mem.Allocator.Error;
         const Surface = struct { target: Qualifier, name: []const u8 };
-        const Carrier = struct { context: Context, path: []const []const u8 };
+        const Guard = enum { surfaces, targets, aliases, carriers };
+        fn Guards(comptime T: type) type {
+            return std.EnumArray(Guard, T);
+        }
+        const Frame = struct { outer: Guards(?usize), heights: Guards(usize) };
 
         pub fn init(backend: Backend, alloc: std.mem.Allocator) Self {
             return .{ .backend = backend, .alloc = alloc };
+        }
+
+        fn stopped(self: *Self, guard: Guard, entry: usize) void {
+            const cut = self.cuts.getPtr(guard);
+            cut.* = @min(cut.* orelse entry, entry);
+        }
+
+        fn begin(self: *Self) Frame {
+            const frame = Frame{ .outer = self.cuts, .heights = .init(.{
+                .surfaces = self.surfaces.items.len,
+                .targets = self.targets.items.len,
+                .aliases = self.aliases.items.len,
+                .carriers = self.carriers.items.len,
+            }) };
+            self.cuts = .initFill(null);
+            return frame;
+        }
+
+        /// Whether what ran since `frame` began stopped at no guard entry
+        /// pushed before it, so that it resolves the same way wherever it is
+        /// asked.
+        fn end(self: *Self, frame: Frame) bool {
+            var whole = true;
+            for (std.enums.values(Guard)) |guard| {
+                const cut = self.cuts.get(guard) orelse {
+                    self.cuts.set(guard, frame.outer.get(guard));
+                    continue;
+                };
+                if (cut < frame.heights.get(guard)) whole = false;
+                self.cuts.set(guard, @min(frame.outer.get(guard) orelse cut, cut));
+            }
+            return whole;
         }
 
         pub fn deinit(self: *Self) void {
@@ -160,6 +245,24 @@ pub fn Query(comptime Backend: type) type {
             self.targets.deinit(self.alloc);
             self.aliases.deinit(self.alloc);
             self.carriers.deinit(self.alloc);
+        }
+
+        /// Whether `decl` is an alias already being followed.
+        fn following(self: *Self, decl: Declaration) bool {
+            for (self.aliases.items, 0..) |previous, i| if (std.meta.eql(previous, decl)) {
+                self.stopped(.aliases, i);
+                return true;
+            };
+            return false;
+        }
+
+        /// Whether the spread `node` is already being resolved.
+        fn spreading(self: *Self, node: *const ast.Node) bool {
+            for (self.targets.items, 0..) |previous, i| if (previous == node) {
+                self.stopped(.targets, i);
+                return true;
+            };
+            return false;
         }
 
         fn local(self: *Self, context: Context, name: []const u8, requester: []const u8) Error!Candidates {
@@ -214,7 +317,7 @@ pub fn Query(comptime Backend: type) type {
         }
 
         fn finalDeclaration(self: *Self, decl: Declaration) Error!?Declaration {
-            for (self.aliases.items) |previous| if (std.meta.eql(previous, decl)) return null;
+            if (self.following(decl)) return null;
             const ref = decl.info().ref orelse return decl;
             if (ref != .const_decl) return decl;
             const path = imports.aliasPath(self.alloc, ref.const_decl.value) orelse return decl;
@@ -267,7 +370,7 @@ pub fn Query(comptime Backend: type) type {
                 };
                 return .{ .namespace = context };
             }
-            for (self.aliases.items) |previous| if (std.meta.eql(previous, decl)) return null;
+            if (self.following(decl)) return null;
             const ref = info.ref orelse return null;
             if (ref != .const_decl) return null;
             const path = imports.aliasPath(self.alloc, ref.const_decl.value) orelse return null;
@@ -371,7 +474,30 @@ pub fn Query(comptime Backend: type) type {
         }
 
         fn spreadTargetInView(self: *Self, context: Context, node: *const ast.Node, view: Context) Error!SpreadTarget {
-            for (self.targets.items) |previous| if (previous == node) return .missing;
+            var result = try self.unviewedSpreadTarget(context, node);
+            if (result == .target) switch (result.target) {
+                .scope => |*scope| {
+                    if (!scope.pinned) scope.context = view;
+                    scope.context.order = null;
+                },
+                .namespace => |*namespace| namespace.order = null,
+            };
+            return result;
+        }
+
+        /// A spread's target before it takes the view it is spread into.
+        fn unviewedSpreadTarget(self: *Self, context: Context, node: *const ast.Node) Error!SpreadTarget {
+            if (self.spreading(node)) return .missing;
+            const memo = self.memo orelse return self.resolveSpread(context, node);
+            const key = Memo.Spread{ .table = context.table, .node = node };
+            if (memo.targets.get(key)) |found| return found;
+            const frame = self.begin();
+            const found = try self.resolveSpread(context, node);
+            if (self.end(frame)) try memo.targets.put(memo.alloc, key, found);
+            return found;
+        }
+
+        fn resolveSpread(self: *Self, context: Context, node: *const ast.Node) Error!SpreadTarget {
             try self.targets.append(self.alloc, node);
             defer _ = self.targets.pop();
             const written = context.table.written_targets.get(node).?;
@@ -383,18 +509,10 @@ pub fn Query(comptime Backend: type) type {
                     const path = imports.aliasPath(self.alloc, operand).?;
                     defer self.alloc.free(path);
                     const author_context = Context{ .table = context.table, .environment = context.table.block(written.block).environment, .block = written.block, .order = .{ .source = written.source, .position = written.position } };
-                    const result = try self.select(path, author_context, written.source);
-                    return switch (result) {
+                    return switch (try self.select(path, author_context, written.source)) {
                         .missing => .missing,
                         .ambiguous => .ambiguous,
-                        .selected => |selected| blk: {
-                            var target = try self.qualifier(selected) orelse break :blk .not_namespace;
-                            if (target == .scope) {
-                                if (!target.scope.pinned) target.scope.context = view;
-                                target.scope.context.order = null;
-                            } else target.namespace.order = null;
-                            break :blk .{ .target = target };
-                        },
+                        .selected => |selected| if (try self.qualifier(selected)) |target| .{ .target = target } else .not_namespace,
                     };
                 },
             }
@@ -407,7 +525,7 @@ pub fn Query(comptime Backend: type) type {
                 if (try self.qualifier(selected)) |target| try result.append(self.alloc, target);
                 return;
             }
-            for (self.aliases.items) |previous| if (std.meta.eql(previous, decl)) return;
+            if (self.following(decl)) return;
             const ref = info.ref orelse return;
             if (ref != .const_decl) return;
             const path = imports.aliasPath(self.alloc, ref.const_decl.value) orelse return;
@@ -458,7 +576,7 @@ pub fn Query(comptime Backend: type) type {
             errdefer result.deinit(self.alloc);
             const source = context.table.spread_sources.get(node).?;
             if (self.contributions != null and source == .path) {
-                for (self.targets.items) |previous| if (previous == node) return &.{};
+                if (self.spreading(node)) return &.{};
                 try self.targets.append(self.alloc, node);
                 defer _ = self.targets.pop();
                 const written = context.table.written_targets.get(node).?;
@@ -530,14 +648,36 @@ pub fn Query(comptime Backend: type) type {
         fn addEnvironment(self: *Self, list: *std.ArrayList(Context), context: Context, path: []const []const u8) Error!void {
             const env = context.table.findEnvironment(context.source(), path) orelse return;
             if (context.table.environment(env).scope == null) return;
-            for (list.items) |existing| if (existing.table == context.table and existing.environment == env) return;
-            try list.append(self.alloc, .{ .table = context.table, .environment = env, .order = context.order });
+            try self.include(list, .{ .table = context.table, .environment = env, .order = context.order });
+        }
+
+        fn include(self: *Self, list: *std.ArrayList(Context), env: Context) Error!void {
+            for (list.items) |existing| if (existing.table == env.table and existing.environment == env.environment) return;
+            try list.append(self.alloc, env);
         }
 
         fn carriedEnvironments(self: *Self, list: *std.ArrayList(Context), context: Context, path: []const []const u8) Error!void {
-            for (self.carriers.items) |previous| {
-                if (sameContext(previous.context, context) and samePath(previous.path, path)) return;
+            for (self.carriers.items, 0..) |previous, i| {
+                if (sameContext(previous.context, context) and samePath(previous.path, path)) return self.stopped(.carriers, i);
             }
+            const memo = self.memo orelse return self.carry(list, context, path);
+            const key = Carrier{ .context = context, .path = path };
+            const found = memo.carried.get(key) orelse found: {
+                var carried = std.ArrayList(Context).empty;
+                defer carried.deinit(self.alloc);
+                const frame = self.begin();
+                try self.carry(&carried, context, path);
+                const kept = if (self.end(frame)) try memo.alloc.dupe(Context, carried.items) else {
+                    for (carried.items) |env| try self.include(list, env);
+                    return;
+                };
+                try memo.carried.put(memo.alloc, key, kept);
+                break :found kept;
+            };
+            for (found) |env| try self.include(list, env);
+        }
+
+        fn carry(self: *Self, list: *std.ArrayList(Context), context: Context, path: []const []const u8) Error!void {
             try self.carriers.append(self.alloc, .{ .context = context, .path = path });
             defer _ = self.carriers.pop();
             const owner_path = context.table.environment(context.environment).scope_path;
@@ -608,8 +748,11 @@ pub fn Query(comptime Backend: type) type {
         }
 
         pub fn surface(self: *Self, target: Qualifier, name: []const u8, requester: []const u8) Error!Candidates {
-            for (self.surfaces.items) |previous| {
-                if (std.mem.eql(u8, previous.name, name) and sameQualifier(previous.target, target)) return .{};
+            for (self.surfaces.items, 0..) |previous, i| {
+                if (std.mem.eql(u8, previous.name, name) and sameQualifier(previous.target, target)) {
+                    self.stopped(.surfaces, i);
+                    return .{};
+                }
             }
             try self.surfaces.append(self.alloc, .{ .target = target, .name = name });
             defer _ = self.surfaces.pop();
