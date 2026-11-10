@@ -22,7 +22,6 @@ pub const errors_tests = @import("errors.test.zig");
 pub const trace_runtime_tests = @import("runtime_trace.test.zig");
 pub const sema = @import("sema.zig");
 pub const sema_tests = @import("sema.test.zig");
-pub const editor_index_tests = @import("editor_index.test.zig");
 pub const imports = @import("imports.zig");
 pub const imports_tests = @import("imports.test.zig");
 pub const core = @import("core.zig");

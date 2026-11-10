@@ -509,7 +509,7 @@ pub const DocumentStore = struct {
             const imp_sema = imp_doc.sema orelse continue;
             try analysis.hold(imp_doc.analysis.?);
             if (imp.exposure == .spread) {
-                try analyzer.selection.addSpread(imp.path, imp_sema.selection);
+                try analyzer.selection.addSpreadModule(imp.path, imp_sema.selection);
             } else try (try analyzer.selection.inBlock(imp.block)).addImport(imp.ns, imp_sema.selection);
             try analyzer.mergeMetadata(imp_sema);
 

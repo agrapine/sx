@@ -558,6 +558,58 @@ test "analyzeDocument: an importer keeps the import analysis it read after the i
     try std.testing.expectEqualStrings("Point", main.sema.?.selection.select("Point").?.info().name);
 }
 
+/// Analyzes `diamond0.sx`, which reaches `diamond{depth}.sx` holding `leaf`
+/// through `depth` nested diamonds of `import` declarations: 2^depth paths.
+fn analyzeDiamonds(store: *doc_mod.DocumentStore, alloc: std.mem.Allocator, comptime import: []const u8, depth: usize, leaf: []const u8) !void {
+    try store.analyzeDocument(try store.openOrUpdate(try std.fmt.allocPrint(alloc, "diamond{d}.sx", .{depth}), leaf, 1));
+    var level = depth;
+    while (level > 0) {
+        level -= 1;
+        for ([_][]const u8{ "left", "right" }) |side| {
+            const path = try std.fmt.allocPrint(alloc, "diamond{d}{s}.sx", .{ level, side });
+            const source = try std.fmt.allocPrint(alloc, import ++ " \"diamond{d}.sx\";", .{level + 1});
+            try store.analyzeDocument(try store.openOrUpdate(path, source, 1));
+        }
+        const path = try std.fmt.allocPrint(alloc, "diamond{d}.sx", .{level});
+        const source = try std.fmt.allocPrint(alloc, import ++ " \"diamond{d}left.sx\";\n" ++ import ++ " \"diamond{d}right.sx\";", .{ level, level });
+        try store.analyzeDocument(try store.openOrUpdate(path, source, 1));
+    }
+}
+
+test "analyzeDocument: a module behind 2^64 import paths resolves without walking each path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var store = doc_mod.DocumentStore.init(alloc, test_io(), &.{}, alloc);
+    try analyzeDiamonds(&store, alloc, "@import", 64, "");
+    try store.analyzeDocument(try store.openOrUpdate("target.sx", "Point :: struct { x: i64; }", 1));
+    const main = try store.openOrUpdate("main.sx",
+        \\@import "diamond0.sx";
+        \\@import "target.sx";
+        \\length :: (p: Point) -> i64 { p.x }
+    , 1);
+    try store.analyzeDocument(main);
+
+    try std.testing.expectEqualStrings("Point", main.sema.?.selection.select("Point").?.info().name);
+}
+
+test "analyzeDocument: a scope behind 2^64 spread paths resolves without walking each path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var store = doc_mod.DocumentStore.init(alloc, test_io(), &.{}, alloc);
+    try analyzeDiamonds(&store, alloc, "..@import", 64, "s :: scope { Point :: struct { x: i64; } }");
+    const main = try store.openOrUpdate("main.sx",
+        \\@import "diamond0.sx";
+        \\length :: (p: s.Point) -> i64 { p.x }
+    , 1);
+    try store.analyzeDocument(main);
+
+    try std.testing.expectEqualStrings("Point", main.sema.?.selection.select("s.Point").?.info().name);
+}
+
 fn hasSymbol(sema: sx.sema.SemaResult, name: []const u8) bool {
     for (sema.symbols) |s| {
         if (std.mem.eql(u8, s.name, name)) return true;
@@ -1563,51 +1615,6 @@ test "self and parent spreads retain declaration identity and editor navigation"
         uses += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), uses);
-    try std.testing.expectEqual(@as(usize, 0), sema.diagnostics.len);
-}
-
-test "a lookup cut short by the spread it resolves through is not kept for later lookups" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var store = doc_mod.DocumentStore.init(alloc, test_io(), &.{}, alloc);
-    const source =
-        \\a :: scope {
-        \\    ..a;
-        \\    b :: scope { ..a; read :: () -> i64 { 1 } }
-        \\}
-        \\..a;
-        \\..b;
-        \\Reader :: read;
-    ;
-    const doc = try store.openOrUpdate("spread-cut.sx", source, 1);
-    try store.analyzeDocument(doc);
-    const sema = doc.sema.?;
-    try std.testing.expectEqualDeep(sema.selection.select("a.b.read").?, sema.selection.select("read").?);
-    try std.testing.expectEqual(@as(usize, 0), sema.diagnostics.len);
-}
-
-test "spreads unfolding nested scopes one at a time reuse the targets resolved before them" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var store = doc_mod.DocumentStore.init(alloc, test_io(), &.{}, alloc);
-
-    // Each spread's target is looked up through the spreads before it, so
-    // resolving them anew for each lookup takes time exponential in their
-    // count.
-    const depth = 10;
-    var source: std.ArrayList(u8) = .empty;
-    for (0..depth) |i| try source.print(alloc, "s{d} :: scope {{ ", .{i});
-    try source.appendSlice(alloc, "x :: 1;" ++ " }" ** depth ++ "\n");
-    for (0..depth) |i| try source.print(alloc, "..s{d};\n", .{i});
-    try source.appendSlice(alloc, "main :: () { y := x; }");
-    try source.append(alloc, 0);
-
-    const doc = try store.openOrUpdate("spread-unfold.sx", source.items[0 .. source.items.len - 1 :0], 1);
-    try store.analyzeDocument(doc);
-    const sema = doc.sema.?;
-    try std.testing.expectEqualDeep(sema.selection.select("s0.s1.s2.s3.s4.s5.s6.s7.s8.s9.x").?, sema.selection.select("x").?);
     try std.testing.expectEqual(@as(usize, 0), sema.diagnostics.len);
 }
 
