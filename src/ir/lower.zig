@@ -899,6 +899,9 @@ pub const Lowering = struct {
     /// an `impl Default` sets, which runs code, a variant with a payload, or a
     /// union literal — and a run initializer evaluates.
     evaluated_globals: std.AutoHashMapUnmanaged(*const ast.VarDecl, void) = .empty,
+    /// Array constants whose initializer holds such a part, by the global a
+    /// builder evaluates it into.
+    evaluated_constants: std.AutoHashMapUnmanaged(*const ast.ConstDecl, inst_mod.GlobalId) = .empty,
     /// Set while a global's initializer is folded with each part no constant
     /// holds standing in as a zero value; `reached` records one.
     unfoldable_probe: ?UnfoldableProbe = null,

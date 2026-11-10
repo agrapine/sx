@@ -1704,11 +1704,11 @@ the granted facility is per-pair facts — a probe, `T is C`, a conversion
 
 **Escape.** A comptime result carries a handle into the runtime image at
 a `::` comptime constant, and at an interface-typed field inside an
-escaping comptime aggregate. A `:` global's own initializer is the
-static position of §6.6, and runs this path only where it holds a part
-no constant holds — a default an `impl Default` sets (§4.1), a variant
-with a payload, or a union literal — when it is built in the global's own
-storage. The values such a literal holds, a variant's payload and a union's
+escaping comptime aggregate. A `:` global's own initializer, and an array
+constant's, is the static position of §6.6, and runs this path only where
+it holds a part no constant holds — a default an `impl Default` sets
+(§4.1), a variant with a payload, or a union literal — when it is built in
+its own storage. The values such a literal holds, a variant's payload and a union's
 member, are compile-time constants, as a struct literal's fields are. The
 escape resolves per the referent:
 
@@ -3498,6 +3498,16 @@ An untyped array constant has the type its literal has written inline
 ([Array Types](#array-types)): with `A : i32 : 5`, `.[1, A]` is `[2]i32`.
 Element shapes may nest (array-of-structs, array-of-arrays,
 struct-containing-array). The length comes from the element count.
+
+An element may hold a part no constant holds — a variant with a payload, a
+union literal, or a default an `impl Default` sets — when the values it holds
+are compile-time constants: the constant is then built at compile time in its
+own storage, as such a `:` global is (§6.9), and stays immutable.
+
+```sx
+Kind :: enum { flag; count: i64; }
+KINDS : [2]Kind : .[.flag, .count{2}];
+```
 
 Diagnostics (each rejects the declaration):
 - A runtime element (a call, a variable read):

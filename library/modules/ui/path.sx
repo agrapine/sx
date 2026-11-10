@@ -1,0 +1,259 @@
+// Vector paths: contours of straight lines and Bézier curves, and the styles a
+// fill or a stroke draws one with. Coordinates are y-down like every frame, so
+// an angle turns from +x toward +y.
+@import "modules/std.sx";
+@import "modules/math";
+@import "modules/ui/types.sx";
+
+PathVerb :: enum {
+    move;    // one point, which starts a contour
+    line;    // the end point
+    quad;    // the control point, then the end point
+    cubic;   // both control points, then the end point
+    close;   // no point: the contour runs back to where it started
+}
+
+// The verbs and points live in lists grown through the allocator current at
+// `init`, which `deinit` returns.
+Path :: struct {
+    verbs: List(PathVerb) = .{};
+    points: List(Point) = .{};
+    a: Allocator;
+    // Where the open contour started, and where the pen is.
+    private start: ?Point = null;
+    private pen: ?Point = null;
+
+    init :: () -> Path => .{ a = context.allocator };
+
+    deinit :: (self: *Path) {
+        self.verbs.deinit(self.a);
+        self.points.deinit(self.a);
+    }
+
+    // Empties the path and keeps its storage.
+    reset :: (self: *Path) {
+        self.verbs.len = 0;
+        self.points.len = 0;
+        self.start = null;
+        self.pen = null;
+    }
+
+    moveTo :: (self: *Path, x: f32, y: f32) {
+        p := Point{ x = x, y = y };
+        self.verbs.append(.move, self.a);
+        self.points.append(p, self.a);
+        self.start = p;
+        self.pen = p;
+    }
+
+    // On an empty path, a line only starts a contour at its end.
+    lineTo :: (self: *Path, x: f32, y: f32) {
+        if self.pen == null {
+            self.moveTo(x, y);
+            return;
+        }
+        openAt(self, x, y);
+        segment(self, .line, .{ x = x, y = y });
+    }
+
+    quadTo :: (self: *Path, cx: f32, cy: f32, x: f32, y: f32) {
+        openAt(self, cx, cy);
+        self.points.append(.{ x = cx, y = cy }, self.a);
+        segment(self, .quad, .{ x = x, y = y });
+    }
+
+    cubicTo :: (self: *Path, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        openAt(self, c1x, c1y);
+        self.points.append(.{ x = c1x, y = c1y }, self.a);
+        self.points.append(.{ x = c2x, y = c2y }, self.a);
+        segment(self, .cubic, .{ x = x, y = y });
+    }
+
+    close :: (self: *Path) {
+        if s := self.start {
+            self.verbs.append(.close, self.a);
+            self.pen = s;
+            self.start = null;
+        }
+    }
+
+    // An arc of the circle around (cx, cy) from the angle `from` through
+    // `sweep` radians, a whole turn at most. An open contour runs a line to
+    // the arc's first point; otherwise the arc starts a contour there.
+    arc :: (self: *Path, cx: f32, cy: f32, radius: f32, from: f32, sweep: f32) {
+        turn := sweep;
+        if turn > TAU { turn = TAU; }
+        if turn < -TAU { turn = -TAU; }
+        x0 := cx + radius * @cos(from);
+        y0 := cy + radius * @sin(from);
+        if self.start == null { self.moveTo(x0, y0); } else { self.lineTo(x0, y0); }
+        // One cubic per quarter turn at most.
+        n := 1;
+        while n < 4 and n.(f32) * PI * 0.5 < abs(turn) { n += 1; }
+        step := turn / n.(f32);
+        k := 4.0 / 3.0 * @sin(step * 0.25) / @cos(step * 0.25) * radius;
+        a0 := from;
+        for i in 0..n {
+            a1 := a0 + step;
+            c0 := @cos(a0);
+            s0 := @sin(a0);
+            c1 := @cos(a1);
+            s1 := @sin(a1);
+            self.cubicTo(
+                cx + radius * c0 - k * s0, cy + radius * s0 + k * c0,
+                cx + radius * c1 + k * s1, cy + radius * s1 - k * c1,
+                cx + radius * c1, cy + radius * s1);
+            a0 = a1;
+        }
+    }
+
+    addRect :: (self: *Path, frame: Frame) {
+        x0 := frame.origin.x;
+        y0 := frame.origin.y;
+        x1 := frame.maxX();
+        y1 := frame.maxY();
+        self.moveTo(x0, y0);
+        self.lineTo(x1, y0);
+        self.lineTo(x1, y1);
+        self.lineTo(x0, y1);
+        self.close();
+    }
+
+    // The ellipse inscribed in `frame`.
+    addOval :: (self: *Path, frame: Frame) {
+        rx := frame.size.width * 0.5;
+        ry := frame.size.height * 0.5;
+        cx := frame.origin.x + rx;
+        cy := frame.origin.y + ry;
+        kx := rx * CIRCLE_KAPPA;
+        ky := ry * CIRCLE_KAPPA;
+        self.moveTo(cx + rx, cy);
+        self.cubicTo(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
+        self.cubicTo(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
+        self.cubicTo(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
+        self.cubicTo(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+        self.close();
+    }
+
+    addCircle :: (self: *Path, cx: f32, cy: f32, radius: f32) {
+        self.addOval(Frame.make(cx - radius, cy - radius, radius * 2.0, radius * 2.0));
+    }
+
+    // A radius past half the shorter side is that half.
+    addRoundedRect :: (self: *Path, frame: Frame, radius: f32) {
+        x0 := frame.origin.x;
+        y0 := frame.origin.y;
+        x1 := frame.maxX();
+        y1 := frame.maxY();
+        r := min(radius, min(frame.size.width, frame.size.height) * 0.5);
+        if r <= 0.0 {
+            self.addRect(frame);
+            return;
+        }
+        k := r * (1.0 - CIRCLE_KAPPA);
+        self.moveTo(x0 + r, y0);
+        self.lineTo(x1 - r, y0);
+        self.cubicTo(x1 - k, y0, x1, y0 + k, x1, y0 + r);
+        self.lineTo(x1, y1 - r);
+        self.cubicTo(x1, y1 - k, x1 - k, y1, x1 - r, y1);
+        self.lineTo(x0 + r, y1);
+        self.cubicTo(x0 + k, y1, x0, y1 - k, x0, y1 - r);
+        self.lineTo(x0, y0 + r);
+        self.cubicTo(x0, y0 + k, x0 + k, y0, x0 + r, y0);
+        self.close();
+    }
+}
+
+// A segment with no contour open starts one where the last contour closed,
+// and a curve on an empty path starts one at its first control point.
+private openAt :: (path: *Path, x: f32, y: f32) {
+    if path.start == null {
+        p := path.pen ?? Point{ x = x, y = y };
+        path.moveTo(p.x, p.y);
+    }
+}
+
+private segment :: (path: *Path, verb: PathVerb, p: Point) {
+    path.verbs.append(verb, path.a);
+    path.points.append(p, path.a);
+    path.pen = p;
+}
+
+// The control-point offset, as a share of the radius, of the cubic closest to
+// a quarter circle.
+private CIRCLE_KAPPA :f32: 0.5522847;
+
+// Which points a fill covers: those a ray from them crosses the contours a
+// non-zero net number of times, counting each crossing by its direction, or
+// an odd number of times.
+FillRule :: enum {
+    nonZero;
+    evenOdd;
+}
+
+// What a stroke draws past each end of an open contour: nothing, a half disk,
+// or half a square.
+LineCap :: enum {
+    butt;
+    round;
+    square;
+}
+
+// What a stroke draws around the outside of a corner. A miter longer than
+// `miterLimit` stroke widths is drawn as a bevel.
+LineJoin :: enum {
+    miter;
+    round;
+    bevel;
+}
+
+// `dash` alternates the lengths drawn and skipped along each contour, starting
+// `dashPhase` into the pattern; a pattern adding up to nothing draws the
+// stroke whole, and a length below zero counts as zero.
+StrokeStyle :: struct {
+    width: f32 = 1.0;
+    cap: LineCap = .butt;
+    join: LineJoin = .miter;
+    miterLimit: f32 = 4.0;
+    dash: []f32 = .[];
+    dashPhase: f32 = 0.0;
+}
+
+// The map (x, y) -> (a·x + c·y + tx, b·x + d·y + ty).
+Affine :: struct {
+    a: f32 = 1.0;
+    b: f32 = 0.0;
+    c: f32 = 0.0;
+    d: f32 = 1.0;
+    tx: f32 = 0.0;
+    ty: f32 = 0.0;
+
+    translation :: (x: f32, y: f32) -> Affine => .{ tx = x, ty = y };
+
+    scaling :: (sx: f32, sy: f32) -> Affine => .{ a = sx, d = sy };
+
+    rotation :: (radians: f32) -> Affine {
+        cs := @cos(radians);
+        sn := @sin(radians);
+        Affine{ a = cs, b = sn, c = -sn, d = cs }
+    }
+
+    // `self` first, then `next`.
+    then :: (self: Affine, next: Affine) -> Affine {
+        Affine{
+            a = next.a * self.a + next.c * self.b,
+            b = next.b * self.a + next.d * self.b,
+            c = next.a * self.c + next.c * self.d,
+            d = next.b * self.c + next.d * self.d,
+            tx = next.a * self.tx + next.c * self.ty + next.tx,
+            ty = next.b * self.tx + next.d * self.ty + next.ty,
+        }
+    }
+
+    apply :: (self: Affine, p: Point) -> Point =>
+        .{ x = self.a * p.x + self.c * p.y + self.tx, y = self.b * p.x + self.d * p.y + self.ty };
+
+    // The factor a length scales by on average: the square root of the
+    // factor an area scales by.
+    lengthScale :: (self: Affine) -> f32 => @sqrt(abs(self.a * self.d - self.b * self.c));
+}
