@@ -25,12 +25,16 @@ seam.
 
 ## Protocol
 
-1. **Installation.** `POST https://firebaseinstallations.googleapis.com/v1/projects/{id}/installations`
-   with `x-goog-api-key` and `{"fid","appId","authVersion":"FIS_v2"}` answers
-   the FID, a refresh token and an auth token. A FID is 17 random bytes whose
-   first byte's high nibble is `0111`, in base64url cut to 22 characters. The
-   app keeps the FID and refresh token in `no_backup/sx-fcm.json`; a later
-   launch asks `…/installations/{fid}/authTokens:generate` under
+1. **Installation.** Each request to the installation service carries
+   `x-goog-api-key`, `X-Android-Package` and `X-Android-Cert`, the upper-case
+   hex SHA-1 of the app's signing certificate, by which an API key held to
+   Android apps admits it.
+   `POST https://firebaseinstallations.googleapis.com/v1/projects/{id}/installations`
+   with `{"fid","appId","authVersion":"FIS_v2"}` answers the FID, a refresh
+   token and an auth token. A FID is 17 random bytes whose first byte's high
+   nibble is `0111`, in base64url cut to 22 characters. The app keeps the FID
+   and refresh token in `no_backup/sx-fcm.json`; a later launch asks
+   `…/installations/{fid}/authTokens:generate` under
    `Authorization: FIS_v2 <refresh token>`, and an installation that answers
    401 or 404 is replaced.
 2. **Token.** `bindService` to Play services' `com.google.android.c2dm.intent.REGISTER`

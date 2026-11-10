@@ -103,6 +103,12 @@ fcm :: scope {
         hasNext      :: (self: *Self) -> bool;
         next         :: (self: *Self) -> *JString;
     }
+    Signature :: @JniClass("android/content/pm/Signature") extern {
+        toByteArray :: (self: *Self) -> *JObject @JniMethod(descriptor = "()[B");
+    }
+    MessageDigest :: @JniClass("java/security/MessageDigest") extern {
+        digest :: (self: *Self, input: *JObject) -> *JObject @JniMethod(descriptor = "([B)[B");
+    }
 
     // Play services' answers: the binder of the service a bind reaches, then
     // the data of the reply to the request sent through it. The main thread
@@ -217,8 +223,44 @@ fcm :: scope {
         body: string;
     }
 
+    // The project's installation service as the app calls it: an API key
+    // held to Android apps admits a request by the package and the signing
+    // certificate it names.
+    private Installations :: struct {
+        url: string;
+        apiKey: string;
+        pkg: string;
+        // The upper-case hex SHA-1 of the app's signing certificate.
+        cert: string;
+
+        // POSTs JSON `body` to `url`. A connection that fails throws when the
+        // request is written or its answer read.
+        post :: (self: *Installations, url: string, authorization: ?string, body: string) -> (Response, !Failure) {
+            connection := URL.new(java(url)).openConnection();
+            connection.setRequestMethod(java("POST"));
+            connection.setDoOutput(true);
+            connection.setConnectTimeout(TIMEOUT_MILLIS);
+            connection.setReadTimeout(TIMEOUT_MILLIS);
+            connection.setRequestProperty(java("Content-Type"), java("application/json"));
+            connection.setRequestProperty(java("x-goog-api-key"), java(self.apiKey));
+            connection.setRequestProperty(java("X-Android-Package"), java(self.pkg));
+            connection.setRequestProperty(java("X-Android-Cert"), java(self.cert));
+            if a := authorization { connection.setRequestProperty(java("Authorization"), java(a)); }
+            out := connection.getOutputStream();
+            try thrown("the installation service");
+            out.write(jniByteArray(context.jni, body).(*JObject));
+            out.close();
+            status := connection.getResponseCode();
+            try thrown("the installation service");
+            stream := if status < 400 then connection.getInputStream() else connection.getErrorStream();
+            Response{ status = status, body = if stream == null then "" else readAll(stream) }
+        }
+    }
+
     private BIND_AUTO_CREATE :i32: 1;
     private TIMEOUT_MILLIS :i32: 30000;
+    private GET_SIGNATURES :i32: 0x40;
+    private UPPER_HEX :: "0123456789ABCDEF";
 
     // UI thread. JNI finds the app's own classes here only through its class
     // loader, so the SxFcmCall is made through it; the registration runs on
@@ -284,8 +326,15 @@ fcm :: scope {
     // The token for the installation the app keeps; one Play services resets
     // is replaced once.
     private obtain :: (run: *Run) -> (string, !Failure) {
+        app := run.app.(*JContext);
+        service := Installations{
+            url = format("https://firebaseinstallations.googleapis.com/v1/projects/{}/installations", run.project.id),
+            apiKey = run.project.apiKey,
+            pkg = text(app.getPackageName())?!,
+            cert = certificate(app),
+        };
         for 0..2 {
-            authorized := try authorize(run);
+            authorized := try authorize(run, *service);
             if token := try ask(run, authorized.installation.fid, authorized.authToken) { return token; }
             fs.deleteFile(run.statePath);
         }
@@ -294,10 +343,9 @@ fcm :: scope {
 
     // An auth token of the installation the app keeps, bought with its
     // refresh token, else of a new installation, which the app keeps.
-    private authorize :: (run: *Run) -> (Authorized, !Failure) {
-        installations := format("https://firebaseinstallations.googleapis.com/v1/projects/{}/installations", run.project.id);
+    private authorize :: (run: *Run, service: *Installations) -> (Authorized, !Failure) {
         if kept := load(run.statePath) {
-            res := try post(run, format("{}/{}/authTokens:generate", installations, kept.fid), format("FIS_v2 {}", kept.refreshToken), "{}");
+            res := try service.post(format("{}/{}/authTokens:generate", service.url, kept.fid), format("FIS_v2 {}", kept.refreshToken), "{}");
             if res.status == 200 {
                 if token := authToken(res.body) { return .{ installation = kept, authToken = token }; }
                 raise .Failed{format("the installation's auth token: {}", res.body)};
@@ -307,7 +355,7 @@ fcm :: scope {
             }
         }
         request := json.stringify(InstallationRequest{ fid = fid(), appId = run.project.appId }) catch { raise .Failed{"the installation request"}; };
-        res := try post(run, installations, null, request);
+        res := try service.post(service.url, null, request);
         if res.status == 200 {
             if created := installed(res.body) {
                 saved := json.stringify(created.installation) catch { raise .Failed{"the installation could not be kept"}; };
@@ -358,31 +406,29 @@ fcm :: scope {
         encoding.encodeBase64Url(bytes[..])[0..22]
     }
 
-    // POSTs JSON `body` to the installation service. A connection that fails
-    // throws when the request is written or its answer read.
-    private post :: (run: *Run, url: string, authorization: ?string, body: string) -> (Response, !Failure) {
-        connection := URL.new(java(url)).openConnection();
-        connection.setRequestMethod(java("POST"));
-        connection.setDoOutput(true);
-        connection.setConnectTimeout(TIMEOUT_MILLIS);
-        connection.setReadTimeout(TIMEOUT_MILLIS);
-        connection.setRequestProperty(java("Content-Type"), java("application/json"));
-        connection.setRequestProperty(java("x-goog-api-key"), java(run.project.apiKey));
-        if a := authorization { connection.setRequestProperty(java("Authorization"), java(a)); }
-        out := connection.getOutputStream();
-        try thrown("the installation service");
-        out.write(jniByteArray(context.jni, body).(*JObject));
-        out.close();
-        status := connection.getResponseCode();
-        try thrown("the installation service");
-        stream := if status < 400 then connection.getInputStream() else connection.getErrorStream();
-        Response{ status = status, body = if stream == null then "" else readAll(stream) }
-    }
-
     private readAll :: (stream: *InputStream) -> string {
         scanner := Scanner.new(stream, java("UTF-8")).useDelimiter(java("\\A"));
         if !scanner.hasNext() { return ""; }
         text(scanner.next()) ?? ""
+    }
+
+    // The `cert` an installation request names. Under a rotated key,
+    // `signatures` holds the first certificate of the key's lineage, the one
+    // Firebase's own SDK names.
+    private certificate :: (app: *JContext) -> string {
+        env := context.jni;
+        info := app.getPackageManager().getPackageInfo(app.getPackageName(), GET_SIGNATURES);
+        signers := jniObjectField(env, info, "signatures", "[Landroid/content/pm/Signature;")?!;
+        signer := jniObjectArrayElement(env, signers, 0)?!.(*Signature);
+        digests := jniFindClass(env, "java/security/MessageDigest");
+        sha1 := @JniStaticCall(*MessageDigest, env, digests, "getInstance", "(Ljava/lang/String;)Ljava/security/MessageDigest;", java("SHA-1"));
+        digest := jniByteArrayBytes(env, sha1.digest(signer.toByteArray()));
+        hex := context.allocator.alloc(u8, digest.len * 2);
+        for b, i in digest, 0.. {
+            hex[2 * i] = UPPER_HEX[b >> 4];
+            hex[2 * i + 1] = UPPER_HEX[b & 0xF];
+        }
+        hex
     }
 
     private thrown :: (step: string) -> !Failure {
