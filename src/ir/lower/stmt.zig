@@ -1805,11 +1805,11 @@ fn nonstoreRootOf(self: *Lowering, target: *const Node) ?NonstoreRoot {
 
 /// The root identifier of a member, element or force-unwrap chain that
 /// addresses the root's own storage. Null when a hop addresses pointee memory
-/// instead: an explicit deref, a pointer-typed identifier (its value is the
-/// address), or indexing a pointer/slice/string. A pointer-typed field of the
-/// root (`h.p` in `h.p.n`) is still the root — GEP needs the root's address.
-/// An untyped string constant's bytes are the constant itself, so indexing one
-/// keeps the root.
+/// instead: an explicit deref, a pointer-typed identifier or force-unwrap (its
+/// value is the address), or indexing a pointer/slice/string. A pointer-typed
+/// field of the root (`h.p` in `h.p.n`) is still the root — GEP needs the
+/// root's address. An untyped string constant's bytes are the constant itself,
+/// so indexing one keeps the root.
 fn storageRootName(self: *Lowering, target: *const Node) ?[]const u8 {
     var node = target;
     while (true) {
@@ -1823,7 +1823,7 @@ fn storageRootName(self: *Lowering, target: *const Node) ?[]const u8 {
         if (obj.data == .deref_expr) return null;
         const ty = self.inferExprType(obj);
         switch (self.module.types.get(ty)) {
-            .pointer => if (obj.data == .identifier or node.data == .index_expr) return null,
+            .pointer => if (obj.data == .identifier or obj.data == .force_unwrap or node.data == .index_expr) return null,
             .slice => if (node.data == .index_expr and self.untypedString(obj) == null) return null,
             else => {},
         }
