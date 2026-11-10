@@ -26,24 +26,20 @@ seam.
 ## Protocol
 
 1. **Installation.** `POST https://firebaseinstallations.googleapis.com/v1/projects/{id}/installations`
-   with `x-goog-api-key`, `X-Android-Package`, `X-Android-Cert` (the
-   upper-case hex SHA-1 of the signing certificate) and
-   `{"fid","appId","authVersion":"FIS_v2","sdkVersion"}` answers the FID, a
-   refresh token and an auth token. A FID is 17 random bytes whose first
-   byte's high nibble is `0111`, in base64url cut to 22 characters. The app
-   keeps the FID and refresh token in `no_backup/sx-fcm.json`; a later launch
-   asks `…/installations/{fid}/authTokens:generate` under
+   with `x-goog-api-key` and `{"fid","appId","authVersion":"FIS_v2"}` answers
+   the FID, a refresh token and an auth token. A FID is 17 random bytes whose
+   first byte's high nibble is `0111`, in base64url cut to 22 characters. The
+   app keeps the FID and refresh token in `no_backup/sx-fcm.json`; a later
+   launch asks `…/installations/{fid}/authTokens:generate` under
    `Authorization: FIS_v2 <refresh token>`, and an installation that answers
    401 or 404 is replaced.
 2. **Token.** `bindService` to Play services' `com.google.android.c2dm.intent.REGISTER`
    service, then a `Message` with `what = 1`, `replyTo` the app's `Messenger`
-   and data `{"pkg", "oneWay": false, "data": extras}`. The extras: `scope`
-   `*`, `sender` and `subtype` the project number, `gmp_app_id`, `gmsv`,
-   `osv`, `app_ver`, `app_ver_name`, `firebase-app-name-hash` (the base64url
-   SHA-1 of `[DEFAULT]`), `appid` the FID,
-   `Goog-Firebase-Installations-Auth` the auth token, and `cliv`. The reply's
-   data holds `{"data": {"registration_id"}}` or `{"data": {"error"}}`; an
-   `RST` or `INSTANCE_ID_RESET` error replaces the installation once.
+   and data `{"pkg", "data": extras}`. The extras: `scope` `*`, `sender` and
+   `subtype` the project number, `gmp_app_id`, `appid` the FID, and
+   `Goog-Firebase-Installations-Auth` the auth token. The reply's data holds
+   `{"data": {"registration_id"}}` or `{"data": {"error"}}`; an `RST` or
+   `INSTANCE_ID_RESET` error replaces the installation once.
 3. **Pushes.** Play services sends an ordered `com.google.android.c2dm.intent.RECEIVE`
    broadcast, which only a holder of `com.google.android.c2dm.permission.SEND`
    may send. A notification push carries `gcm.notification.title`,
@@ -61,5 +57,5 @@ microG's `PushRegisterService`.
 
 | Android | Google Play services | Token | Same token on relaunch | Push to a stopped process shows |
 | --- | --- | --- | --- | --- |
-| 9 (API 28) | 21.45.15 | yes | — | yes |
+| 9 (API 28) | 21.45.15 | yes | yes | yes |
 | 17 (API 37) | 26.29.32 | yes | yes | yes |
