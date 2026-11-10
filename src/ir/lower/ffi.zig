@@ -240,13 +240,25 @@ pub fn lowerJniCall(self: *Lowering, fic: *const ast.FfiIntrinsicCall, span: ast
 
     return self.builder.emit(.{ .jni_msg_send = .{
         .env = env_ref,
-        .target = target_ref,
+        .dispatch = if (fic.kind == .jni_static_call)
+            .{ .static = .{ .class = target_ref, .cache_key = cache_key } }
+        else
+            .{ .instance = .{ .receiver = target_ref, .cache_key = cache_key } },
         .name = name_ref,
         .sig = sig_ref,
         .args = extra_owned,
-        .is_static = fic.kind == .jni_static_call,
-        .cache_key = cache_key,
     } }, ret_ty);
+}
+
+/// The runtime path each declared runtime class binds, by alias: what a
+/// JNI descriptor resolves a `*Foo` reference against.
+fn jniClassRegistry(self: *Lowering) jni_descriptor.ClassRegistry {
+    var registry = jni_descriptor.ClassRegistry.init(self.alloc);
+    var it = self.program_index.iterator(.runtime_class);
+    while (it.next()) |entry| {
+        registry.put(entry.name, entry.value.runtime_path) catch {};
+    }
+    return registry;
 }
 
 /// Lower an `inst.method(args)` call where `inst`'s type is a runtime-class
@@ -298,6 +310,13 @@ pub fn lowerRuntimeMethodCall(
         return Ref.none;
     }
 
+    if (method.is_static) {
+        if (self.diagnostics) |d| {
+            d.addFmt(.err, span, "'{s}.{s}' is a class method: call it as `{s}.{s}(...)`", .{ found.fcd.name, method.name, found.fcd.name, method.name });
+        }
+        return Ref.none;
+    }
+
     const env_ref = currentJniEnv(self) orelse {
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "method call on '{s}' requires context.jni (push .{{ jni = env }} or a native @JniClass body)", .{fcd.name});
@@ -305,14 +324,8 @@ pub fn lowerRuntimeMethodCall(
         return Ref.none;
     };
 
-    // Build a ClassRegistry snapshot so descriptor derivation can
-    // resolve `*Foo` cross-class refs to their runtime paths.
-    var registry = jni_descriptor.ClassRegistry.init(self.alloc);
+    var registry = jniClassRegistry(self);
     defer registry.deinit();
-    var it = self.program_index.iterator(.runtime_class);
-    while (it.next()) |entry| {
-        registry.put(entry.name, entry.value.runtime_path) catch {};
-    }
 
     const ret_ty = if (method.return_type) |rt| self.resolveType(rt) else .void;
     if (!jni_descriptor.isJniReturnTypeSupported(&self.module.types, ret_ty)) {
@@ -348,12 +361,10 @@ pub fn lowerRuntimeMethodCall(
     const args_owned = self.alloc.dupe(Ref, method_args) catch unreachable;
     return self.builder.emit(.{ .jni_msg_send = .{
         .env = env_ref,
-        .target = target,
+        .dispatch = .{ .instance = .{ .receiver = target, .cache_key = cache_key } },
         .name = name_ref,
         .sig = sig_ref,
         .args = args_owned,
-        .is_static = method.is_static,
-        .cache_key = cache_key,
     } }, ret_ty);
 }
 
@@ -399,10 +410,11 @@ pub fn runtimeClassStructType(self: *Lowering, fcd: *const ast.RuntimeClassDecl)
     return self.module.types.intern(.{ .@"struct" = .{ .name = name_id, .fields = &.{} } });
 }
 
-/// Coerce Obj-C dispatch arguments to the method's declared parameter
-/// types, through the gate every other call runs. An instance method's
-/// leading `*Self` is bound by the receiver, not written at the call site.
-fn coerceObjcMethodArgs(
+/// Coerce a runtime-class dispatch's arguments to the method's declared
+/// parameter types, through the gate every other call runs. An instance
+/// method's leading `*Self` is bound by the receiver, not written at the
+/// call site.
+fn coerceRuntimeMethodArgs(
     self: *Lowering,
     fcd: *const ast.RuntimeClassDecl,
     method: ast.RuntimeMethodDecl,
@@ -478,7 +490,7 @@ pub fn lowerObjcMethodCall(
     const sel = self.builder.emit(.{ .load = .{ .operand = slot_ptr } }, vptr_ty);
 
     const args_owned = self.alloc.dupe(Ref, method_args) catch unreachable;
-    coerceObjcMethodArgs(self, fcd, method, args_owned);
+    coerceRuntimeMethodArgs(self, fcd, method, args_owned);
     return self.builder.emit(.{ .objc_msg_send = .{
         .recv = target,
         .sel = sel,
@@ -585,7 +597,7 @@ pub fn lowerObjcStaticCall(
     const sel = self.builder.emit(.{ .load = .{ .operand = sel_slot_ptr } }, vptr_ty);
 
     const args_owned = self.alloc.dupe(Ref, method_args) catch unreachable;
-    coerceObjcMethodArgs(self, fcd, method, args_owned);
+    coerceRuntimeMethodArgs(self, fcd, method, args_owned);
     return self.builder.emit(.{ .objc_msg_send = .{
         .recv = class_obj,
         .sel = sel,
@@ -593,15 +605,9 @@ pub fn lowerObjcStaticCall(
     } }, ret_ty);
 }
 
-/// Lower `Alias.new(args)` where `Alias` is a runtime-class identifier
-/// with `static new :: (...) -> *Self;` — JNI constructor dispatch:
-/// `FindClass + GetMethodID("<init>", "(args)V") + NewObject(env,
-/// clazz, mid, args...)`. Returns the new jobject.
-///
-/// Non-`new` static methods aren't supported via this path yet — the
-/// user can use `@JniStaticCall(T)(class, "name", sig, args...)`
-/// for those. Constructor is the common case for main = true bodies
-/// that need to instantiate Android classes (SurfaceView, etc.).
+/// Lower `Alias.method(args)` where `Alias` is a runtime-class identifier
+/// and `method` a class method it declares: an Obj-C class message, a JNI
+/// constructor (`new`) or a JNI class method.
 pub fn lowerRuntimeStaticCall(
     self: *Lowering,
     fcd: *const ast.RuntimeClassDecl,
@@ -620,23 +626,27 @@ pub fn lowerRuntimeStaticCall(
         if (self.diagnostics) |d| d.addFmt(.err, span, "static calls on '{s}' runtime not yet supported (Phase 3/4)", .{@tagName(fcd.runtime)});
         return Ref.none;
     }
-    if (!std.mem.eql(u8, method.name, "new")) {
-        if (self.diagnostics) |d| d.addFmt(.err, span, "static runtime-class call '{s}.{s}' is not supported via `Alias.method()` — only `new` is; use @JniStaticCall for other static methods", .{ fcd.name, method.name });
-        return Ref.none;
-    }
+    if (std.mem.eql(u8, method.name, "new")) return lowerJniConstructorCall(self, fcd, method, method_args, span);
+    return lowerJniClassMethodCall(self, fcd, method, method_args, span);
+}
 
+/// Lower `Alias.new(args)` with `new :: (...) -> *Self;` — JNI constructor
+/// dispatch: `FindClass + GetMethodID("<init>", "(args)V") + NewObject(env,
+/// clazz, mid, args...)`. Returns the new jobject.
+fn lowerJniConstructorCall(
+    self: *Lowering,
+    fcd: *const ast.RuntimeClassDecl,
+    method: ast.RuntimeMethodDecl,
+    method_args: []const Ref,
+    span: ast.Span,
+) Ref {
     const env_ref = currentJniEnv(self) orelse {
         if (self.diagnostics) |d| d.addFmt(.err, span, "constructor `{s}.new(...)` requires context.jni", .{fcd.name});
         return Ref.none;
     };
 
-    // Build class registry snapshot for `*Foo` cross-class refs.
-    var registry = jni_descriptor.ClassRegistry.init(self.alloc);
+    var registry = jniClassRegistry(self);
     defer registry.deinit();
-    var it = self.program_index.iterator(.runtime_class);
-    while (it.next()) |entry| {
-        registry.put(entry.name, entry.value.runtime_path) catch {};
-    }
 
     // For `new`, the JNI descriptor's return position is `V` (the
     // constructor returns void; the new jobject comes back from
@@ -660,19 +670,11 @@ pub fn lowerRuntimeStaticCall(
         return Ref.none;
     };
 
-    // sx-side return type is `*Self` — resolve to a pointer to the
-    // runtime-class struct type so method dispatch on the new
-    // jobject works (`view := SurfaceView.new(ctx); view.getHolder()`).
-    // At LLVM level still ptr; the sx type table is what method
-    // resolution consults.
-    const self_struct_name = self.module.types.internString(fcd.name);
-    const self_struct_id = if (self.module.types.findByName(self_struct_name)) |existing|
-        existing
-    else blk: {
-        const info: types.TypeInfo = .{ .@"struct" = .{ .name = self_struct_name, .fields = &.{} } };
-        break :blk self.module.types.intern(info);
-    };
-    const ret_ty = self.module.types.ptrTo(self_struct_id);
+    // sx-side return type is `*Self` — a pointer to the runtime-class
+    // struct type so method dispatch on the new jobject works
+    // (`view := SurfaceView.new(ctx); view.getHolder()`). At LLVM level
+    // still ptr; the sx type table is what method resolution consults.
+    const ret_ty = self.module.types.ptrTo(self.runtimeClassStructType(fcd));
 
     const name_sid = self.module.types.internString("<init>");
     const name_ref = self.builder.constString(name_sid);
@@ -680,19 +682,64 @@ pub fn lowerRuntimeStaticCall(
     const sig_ref = self.builder.constString(sig_sid);
 
     const args_owned = self.alloc.dupe(Ref, method_args) catch unreachable;
-    return self.builder.emit(.{
-        .jni_msg_send = .{
-            .env = env_ref,
-            .target = Ref.none, // unused for ctor — class is resolved via parent_class_path
-            .name = name_ref,
-            .sig = sig_ref,
-            .args = args_owned,
-            .is_static = false,
-            .is_constructor = true,
-            .parent_class_path = self.alloc.dupe(u8, fcd.runtime_path) catch fcd.runtime_path,
-            .cache_key = null,
-        },
-    }, ret_ty);
+    return self.builder.emit(.{ .jni_msg_send = .{
+        .env = env_ref,
+        .dispatch = .{ .constructor = self.alloc.dupe(u8, fcd.runtime_path) catch fcd.runtime_path },
+        .name = name_ref,
+        .sig = sig_ref,
+        .args = args_owned,
+    } }, ret_ty);
+}
+
+/// Lower `Alias.method(args)` for a class method a `@JniClass` /
+/// `@JniInterface` declares: `CallStatic<Type>Method` on the alias's class,
+/// under the descriptor the declaration derives.
+fn lowerJniClassMethodCall(
+    self: *Lowering,
+    fcd: *const ast.RuntimeClassDecl,
+    method: ast.RuntimeMethodDecl,
+    method_args: []const Ref,
+    span: ast.Span,
+) Ref {
+    const env_ref = currentJniEnv(self) orelse {
+        if (self.diagnostics) |d| d.addFmt(.err, span, "class method call `{s}.{s}(...)` requires context.jni (push .{{ jni = env }} or a native @JniClass body)", .{ fcd.name, method.name });
+        return Ref.none;
+    };
+
+    const ret_ty = self.resolveRuntimeMethodReturnType(fcd, method);
+    if (!jni_descriptor.isJniReturnTypeSupported(&self.module.types, ret_ty)) {
+        if (self.diagnostics) |d| {
+            d.addFmt(.err, span, "JNI method '{s}.{s}' returns '{s}', which has no CallStatic<T>Method — JNI scalars are void/bool/i8/u8/i16/u16/i32/i64/f32/f64 and pointers", .{ fcd.name, method.name, self.formatTypeName(ret_ty) });
+        }
+        return Ref.none;
+    }
+
+    var registry = jniClassRegistry(self);
+    defer registry.deinit();
+    const descriptor = jni_descriptor.deriveMethod(self.alloc, .{
+        .enclosing_path = fcd.runtime_path,
+        .classes = &registry,
+    }, method) catch |err| {
+        if (self.diagnostics) |d| d.addFmt(.err, span, "JNI descriptor derivation failed for '{s}.{s}': {s}", .{ fcd.name, method.name, @errorName(err) });
+        return Ref.none;
+    };
+
+    const name_ref = self.builder.constString(self.module.types.internString(method.name));
+    const sig_ref = self.builder.constString(self.module.types.internString(descriptor));
+
+    const args_owned = self.alloc.dupe(Ref, method_args) catch unreachable;
+    coerceRuntimeMethodArgs(self, fcd, method, args_owned);
+    return self.builder.emit(.{ .jni_msg_send = .{
+        .env = env_ref,
+        .dispatch = .{ .class_static = .{
+            .class_path = fcd.runtime_path,
+            .name_str = method.name,
+            .sig_str = descriptor,
+        } },
+        .name = name_ref,
+        .sig = sig_ref,
+        .args = args_owned,
+    } }, ret_ty);
 }
 
 /// Lower `super.method(args)` inside a sx-defined `@JniClass` bodied
@@ -767,12 +814,8 @@ pub fn lowerSuperCall(
 
     // Derive descriptor against the parent path (used as enclosing_path
     // for `*Self` resolution).
-    var registry = jni_descriptor.ClassRegistry.init(self.alloc);
+    var registry = jniClassRegistry(self);
     defer registry.deinit();
-    var it = self.program_index.iterator(.runtime_class);
-    while (it.next()) |entry| {
-        registry.put(entry.name, entry.value.runtime_path) catch {};
-    }
     descriptor = jni_descriptor.deriveMethod(self.alloc, .{
         .enclosing_path = parent_path,
         .classes = &registry,
@@ -799,19 +842,16 @@ pub fn lowerSuperCall(
     const ret_ty = if (method.return_type) |rt| self.resolveType(rt) else .void;
 
     const args_owned = self.alloc.dupe(Ref, method_args) catch unreachable;
-    return self.builder.emit(.{
-        .jni_msg_send = .{
-            .env = env_ref,
-            .target = self_ref,
-            .name = name_ref,
-            .sig = sig_ref,
-            .args = args_owned,
-            .is_static = false,
-            .is_nonvirtual = true,
-            .parent_class_path = self.alloc.dupe(u8, parent_path) catch parent_path,
-            .cache_key = null, // per-call FindClass + GetMethodID
-        },
-    }, ret_ty);
+    return self.builder.emit(.{ .jni_msg_send = .{
+        .env = env_ref,
+        .dispatch = .{ .nonvirtual = .{
+            .receiver = self_ref,
+            .class_path = self.alloc.dupe(u8, parent_path) catch parent_path,
+        } },
+        .name = name_ref,
+        .sig = sig_ref,
+        .args = args_owned,
+    } }, ret_ty);
 }
 
 // ── Runtime-class registration ──────────────────────────────────
