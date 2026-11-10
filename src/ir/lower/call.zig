@@ -2704,10 +2704,13 @@ fn lowerCallArg(self: *Lowering, arg: *const Node, ai: usize, param_types: []con
         }
     }
     // Implicit address-of for compound lvalues (field access / index /
-    // deref): when the param expects `*T` and the arg is an addressable
-    // lvalue of type `T`, pass the lvalue's real address (GEP) — same
-    // reference semantics as the identifier case above.
-    if (pt != null and (arg.data == .field_access or arg.data == .index_expr or arg.data == .deref_expr or (self.fieldCall(arg) != null and self.exprHasAddressableStorage(arg)))) {
+    // deref / force-unwrapped optional place): when the param expects `*T`
+    // and the arg is an addressable lvalue of type `T`, pass the lvalue's
+    // real address (GEP) — same reference semantics as the identifier case
+    // above.
+    if (pt != null and (arg.data == .field_access or arg.data == .index_expr or arg.data == .deref_expr or
+        ((self.fieldCall(arg) != null or arg.data == .force_unwrap) and self.exprHasAddressableStorage(arg))))
+    {
         const ptv = pt.?;
         if (!ptv.isBuiltin()) {
             const pti = self.module.types.get(ptv);
@@ -2716,6 +2719,7 @@ fn lowerCallArg(self: *Lowering, arg: *const Node, ai: usize, param_types: []con
                 // either as `*T` already (index/deref) or as the pointee
                 // `T` (a field "place" ref); normalize to `*T` — exactly
                 // what `@field_access` does.
+                self.exposeAddressOf(arg);
                 const place = self.lowerExprAsPtr(arg);
                 const place_ty = self.builder.getRefType(place);
                 if (place_ty == ptv) return place;

@@ -2116,6 +2116,11 @@ v := Vec2{1.0, 2.0 };
 ptr := *v;             // *Vec2
 ```
 
+The operand of address-of is a place: a variable, a field, an element, a
+dereference, or a force-unwrapped optional place (§Force Unwrap). A value
+that names no storage, such as a call's result, has no address: taking it
+is a compile error, and binding the value to a variable first gives it one.
+
 An indexed-element address `*buf[i]` has type `[*]T`. Addressing the
 whole array retains `*[N]T`; addressing a single object retains `*T`.
 
@@ -2300,6 +2305,14 @@ print("{}\n", x?!);    // error: 'x' is already proven present here
 As the whole initializer of a declaration without a type annotation
 (`y := x?!`), it is a warning instead.
 
+When `x` is a place, `x?!` is a place too: the payload inside `x`'s own
+storage, reached past the same trap, so writing it or through its address
+changes `x`.
+```sx
+conn: ?Conn = Conn{};
+c := *conn?!;          // *Conn into conn's payload
+```
+
 #### Default (`??`)
 Returns the payload if present, otherwise evaluates the right-hand side:
 ```sx
@@ -2391,7 +2404,10 @@ Reassignment kills narrowing.
 Taking a binding's address lets a write through that address clear it: from
 then on, every call and every store to anything but a bare name kills its
 narrowing, and a fresh guard narrows it again. A field's address (`*c.n`) is
-not the binding's address and leaves its narrowing alone.
+not the binding's address and leaves its narrowing alone. Neither is the
+payload's address (`*c?!`), unless the payload is the pointer word that marks
+the optional null (`?*T`, `?[]T`): storing a null payload through it clears
+the binding.
 
 No proof of the forming frame narrows a binding in a build block's body, so a
 call the body makes that passes one of the frame's bindings by name, as an

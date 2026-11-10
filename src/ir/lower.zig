@@ -3629,12 +3629,13 @@ pub const Lowering = struct {
 
     /// True when `node` is an lvalue chain rooted in real storage — a local
     /// alloca or a module global — reached through field accesses, indexing,
-    /// and pointer derefs. Exactly the shapes `lowerExprAsPtr` resolves to a
-    /// genuine address: a by-value SSA binding at the root (loop/match/catch
-    /// capture, `::` const) or an rvalue root (call result, literal) would
-    /// make its value fallback fire, handing back a VALUE where the caller
-    /// expects a pointer — those return false. A comptime pack index is
-    /// excluded too: a pack element has no runtime storage.
+    /// pointer derefs and force-unwraps of optionals, the last addressing the
+    /// payload inside the optional. Exactly the shapes `lowerExprAsPtr`
+    /// resolves to a genuine address: a by-value SSA binding at the root
+    /// (loop/match/catch capture, `::` const) or an rvalue root (call result,
+    /// literal) would make its value fallback fire, handing back a VALUE where
+    /// the caller expects a pointer — those return false. A comptime pack index
+    /// is excluded too: a pack element has no runtime storage.
     pub fn exprHasAddressableStorage(self: *Lowering, node: *const Node) bool {
         switch (node.data) {
             .identifier => |id| {
@@ -3673,6 +3674,10 @@ pub const Lowering = struct {
                 return self.exprHasAddressableStorage(field.object);
             },
             .index_expr => |ie| return self.packArgNodeAt(&ie) == null and self.exprHasAddressableStorage(ie.object),
+            .force_unwrap => |fu| {
+                const ty = self.inferExprType(fu.operand);
+                return !ty.isBuiltin() and self.module.types.get(ty) == .optional and self.exprHasAddressableStorage(fu.operand);
+            },
             else => return false,
         }
     }
@@ -3793,10 +3798,19 @@ pub const Lowering = struct {
     /// The payload STORAGE of a guard-narrowed container local — the optional's
     /// slot reinterpreted as its payload, so an in-place element write reaches
     /// the local itself rather than an unwrapped copy.
-    pub fn narrowedContainerPtr(self: *Lowering, node: *const ast.Node, child: TypeId) Ref {
+    pub fn narrowedContainerPtr(self: *Lowering, node: *const ast.Node) Ref {
         const slot = self.getExprAlloca(node) orelse self.lowerExprAsPtr(node);
-        const opt_ty = self.inferExprType(node);
-        return self.builder.structGepTyped(slot, 0, self.module.types.ptrTo(child), opt_ty);
+        return self.optionalPayloadAddress(slot, self.inferExprType(node));
+    }
+
+    /// The address of the payload of the `opt_ty` optional stored at `slot`.
+    /// Beside a presence flag the payload is the first member; every other
+    /// optional's payload is the optional's own storage.
+    pub fn optionalPayloadAddress(self: *Lowering, slot: Ref, opt_ty: TypeId) Ref {
+        const child = self.module.types.get(opt_ty).optional.child;
+        const ptr_ty = self.module.types.ptrTo(child);
+        if (self.module.types.optionalShape(child) == .flag) return self.builder.structGepTyped(slot, 0, ptr_ty, opt_ty);
+        return self.builder.emit(.{ .addr_of = .{ .operand = slot } }, ptr_ty);
     }
 
     /// The base an element GEP addresses through for container `node` of type
@@ -3812,7 +3826,7 @@ pub const Lowering = struct {
 
     /// The address of container `node`'s own storage.
     pub fn containerStorage(self: *Lowering, node: *const ast.Node, narrowed_child: ?TypeId) Ref {
-        if (narrowed_child) |child| return self.narrowedContainerPtr(node, child);
+        if (narrowed_child != null) return self.narrowedContainerPtr(node);
         return self.getExprAlloca(node) orelse self.lowerExprAsPtr(node);
     }
 
@@ -5271,6 +5285,7 @@ pub const Lowering = struct {
     pub const collectPresentIfFalse = lower_control_flow.collectPresentIfFalse;
     pub const lowerShortCircuitRhs = lower_control_flow.lowerShortCircuitRhs;
     pub const exposeAddress = lower_control_flow.exposeAddress;
+    pub const exposeAddressOf = lower_control_flow.exposeAddressOf;
     pub const endExposedProofs = lower_control_flow.endExposedProofs;
     pub const endLoopProofs = lower_control_flow.endLoopProofs;
     pub const endBuildBlockProofs = lower_control_flow.endBuildBlockProofs;
@@ -5838,6 +5853,7 @@ pub const Lowering = struct {
     pub const lowerDerefExpr = lower_expr.lowerDerefExpr;
     pub const diagProvenUnwrap = lower_expr.diagProvenUnwrap;
     pub const lowerForceUnwrap = lower_expr.lowerForceUnwrap;
+    pub const forceUnwrapPlace = lower_expr.forceUnwrapPlace;
     pub const diagOptionalOperand = lower_expr.diagOptionalOperand;
     pub const unwrapOptionalOperand = lower_expr.unwrapOptionalOperand;
     pub const lowerNullCoalesce = lower_expr.lowerNullCoalesce;

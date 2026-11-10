@@ -1803,12 +1803,13 @@ fn nonstoreRootOf(self: *Lowering, target: *const Node) ?NonstoreRoot {
     return .{ .name = name, .binding = b };
 }
 
-/// The root identifier of a member/element chain that addresses the root's own
-/// storage. Null when a hop addresses pointee memory instead: an explicit
-/// deref, a pointer-typed identifier (its value is the address), or indexing a
-/// pointer/slice/string. A pointer-typed field of the root (`h.p` in `h.p.n`)
-/// is still the root — GEP needs the root's address. An untyped string
-/// constant's bytes are the constant itself, so indexing one keeps the root.
+/// The root identifier of a member, element or force-unwrap chain that
+/// addresses the root's own storage. Null when a hop addresses pointee memory
+/// instead: an explicit deref, a pointer-typed identifier or force-unwrap (its
+/// value is the address), or indexing a pointer/slice/string. A pointer-typed
+/// field of the root (`h.p` in `h.p.n`) is still the root — GEP needs the
+/// root's address. An untyped string constant's bytes are the constant itself,
+/// so indexing one keeps the root.
 fn storageRootName(self: *Lowering, target: *const Node) ?[]const u8 {
     var node = target;
     while (true) {
@@ -1816,12 +1817,13 @@ fn storageRootName(self: *Lowering, target: *const Node) ?[]const u8 {
             .field_access => |fa| fa.object,
             .index_expr => |ie| ie.object,
             .call => (self.fieldCall(node) orelse return null).args[0],
+            .force_unwrap => |fu| fu.operand,
             else => return null,
         };
         if (obj.data == .deref_expr) return null;
         const ty = self.inferExprType(obj);
         switch (self.module.types.get(ty)) {
-            .pointer => if (obj.data == .identifier or node.data == .index_expr) return null,
+            .pointer => if (obj.data == .identifier or obj.data == .force_unwrap or node.data == .index_expr) return null,
             .slice => if (node.data == .index_expr and self.untypedString(obj) == null) return null,
             else => {},
         }
@@ -2656,6 +2658,11 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
                 if (pinfo == .pointer) self.target_type = pinfo.pointer.pointee;
             }
         }
+    } else if (asgn.target.data == .force_unwrap) {
+        if (rhsNeedsTargetType(self, asgn.value)) {
+            const payload_ty = self.inferExprType(asgn.target);
+            if (payload_ty != .unresolved) self.target_type = payload_ty;
+        }
     }
     // An untyped operand takes the type it takes beside the place in the
     // spelled-out operation: a vector place gives it the lane type.
@@ -2917,6 +2924,14 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
             if (asgn.op == .assign and !self.checkAssignable(src_ty, field.ty, asgn.value.span, "assign", "field")) return;
             self.storeOrCompound(field.ptr, val, asgn.op, field.ty);
         },
+        .force_unwrap => {
+            const place = resolveMutablePlace(self, asgn.target) orelse {
+                _ = self.emitError("assignment_target", asgn.target.span);
+                return;
+            };
+            if (asgn.op == .assign and !self.checkAssignable(self.builder.getRefType(val), placeType(place), asgn.value.span, "assign", "target")) return;
+            assignPlace(self, place, val, asgn.op);
+        },
         else => {
             _ = self.emitError("assignment_target", asgn.target.span);
         },
@@ -3007,6 +3022,10 @@ pub fn resolveMutablePlace(self: *Lowering, target: *const Node) ?Place {
                 break :blk operand_ty;
             };
             return .{ .slot = .{ .ptr = ptr, .ty = elem_ty } };
+        },
+        .force_unwrap => {
+            if (!self.exprHasAddressableStorage(target)) return null;
+            return .{ .slot = .{ .ptr = self.forceUnwrapPlace(target), .ty = self.inferExprType(target) } };
         },
         else => return null,
     }
@@ -3101,11 +3120,12 @@ fn checkLengthWordValue(self: *Lowering, obj_ty: TypeId, field: []const u8, val:
 const FieldLvalue = struct { ptr: Ref, ty: TypeId };
 
 /// The aggregate `obj.field` addresses: `obj`'s storage and type, with a
-/// pointer object dereferenced. A pointer held in a field, an element or a
-/// deref arrives as its slot's address and is loaded out of it; any other
-/// pointer object's value already is the address. A guard-narrowed `?*T` local
-/// unwraps to its pointee, and any other narrowed optional local to its payload
-/// in the optional's own slot, so a write reaches the local.
+/// pointer object dereferenced. A pointer held in a field, an element, a deref
+/// or the payload of an optional place arrives as its slot's address and is
+/// loaded out of it; any other pointer object's value already is the address.
+/// A guard-narrowed `?*T` local unwraps to its pointee, and any other narrowed
+/// optional local to its payload in the optional's own slot, so a write
+/// reaches the local.
 fn fieldObject(self: *Lowering, obj: *const Node) FieldLvalue {
     const ptr = self.lowerExprAsPtr(obj);
     const ty = self.inferExprType(obj);
@@ -3117,11 +3137,12 @@ fn fieldObject(self: *Lowering, obj: *const Node) FieldLvalue {
             const unwrapped = self.builder.emit(.{ .optional_unwrap = .{ .operand = self.builder.load(ptr, ty) } }, child);
             return .{ .ptr = unwrapped, .ty = self.module.types.get(child).pointer.pointee };
         }
-        return .{ .ptr = self.builder.structGepTyped(ptr, 0, self.module.types.ptrTo(child), ty), .ty = child };
+        return .{ .ptr = self.optionalPayloadAddress(ptr, ty), .ty = child };
     }
     if (info != .pointer) return .{ .ptr = ptr, .ty = ty };
     const in_slot = obj.data == .field_access or obj.data == .index_expr or
-        obj.data == .deref_expr or self.fieldCall(obj) != null;
+        obj.data == .deref_expr or self.fieldCall(obj) != null or
+        (obj.data == .force_unwrap and self.exprHasAddressableStorage(obj));
     return .{ .ptr = if (in_slot) self.builder.load(ptr, ty) else ptr, .ty = info.pointer.pointee };
 }
 
@@ -3603,6 +3624,7 @@ pub fn lowerExprAsPtr(self: *Lowering, node: *const Node) Ref {
         .deref_expr => |de| {
             return self.lowerExpr(de.operand);
         },
+        .force_unwrap => if (self.exprHasAddressableStorage(node)) return self.forceUnwrapPlace(node),
         else => {},
     }
     // Fallback: lower as expression (may produce a value, not pointer)
