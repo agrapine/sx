@@ -56,9 +56,14 @@ pub const Selection = struct {
     file: ?*Selection = null,
     blocks: std.AutoHashMap(imports.LexicalBlockId, *Selection),
     spread_modules: std.StringHashMap(*Selection),
+    /// On a file selection: every other file selection its imports reach, its
+    /// blocks' imports included, by declaration table.
+    reached_files: std.AutoHashMap(*const imports.DeclTable, *Selection),
+    /// On a finished file selection, once a lookup from another file walks it.
+    memo: ?lookup.FileMemo = null,
 
     pub fn init(alloc: std.mem.Allocator) Selection {
-        return .{ .alloc = alloc, .own = .init(alloc), .namespaces = .init(alloc), .blocks = .init(alloc), .spread_modules = .init(alloc) };
+        return .{ .alloc = alloc, .own = .init(alloc), .namespaces = .init(alloc), .blocks = .init(alloc), .spread_modules = .init(alloc), .reached_files = .init(alloc) };
     }
 
     pub fn register(self: *Selection, nodes: []const *ast.Node) !void {
@@ -109,6 +114,21 @@ pub const Selection = struct {
             if (!entry.found_existing) entry.value_ptr.* = .empty;
             try entry.value_ptr.append(self.alloc, imported);
         } else try self.flat.append(self.alloc, imported);
+        try self.reach(imported);
+    }
+
+    pub fn addSpreadModule(self: *Selection, path: []const u8, imported: *Selection) !void {
+        try self.spread_modules.put(path, imported);
+        try self.reach(imported);
+    }
+
+    fn reach(self: *Selection, imported: *Selection) !void {
+        const file = self.file orelse self;
+        var reached = imported.reached_files.iterator();
+        while (reached.next()) |entry| try file.reached_files.put(entry.key_ptr.*, entry.value_ptr.*);
+        const context = imported.context orelse return;
+        if (file.context) |own| if (own.table == context.table) return;
+        try file.reached_files.put(context.table, imported);
     }
 
     fn publicOwn(self: *const Selection, name: []const u8) ?Declaration {
@@ -287,21 +307,13 @@ pub const Selection = struct {
     }
 
     fn findFile(self: *const Selection, table: *const imports.DeclTable) ?*const Selection {
-        if (self.context) |context| if (context.table == table) return self.file orelse self;
-        for (self.flat.items) |imported| if (imported.findFile(table)) |found| return found;
-        var spread_modules = self.spread_modules.valueIterator();
-        while (spread_modules.next()) |module| if (module.*.findFile(table)) |found| return found;
-        var namespaces = self.namespaces.valueIterator();
-        while (namespaces.next()) |targets| for (targets.items) |target| {
-            if (target.findFile(table)) |found| return found;
-        };
-        var blocks = self.blocks.valueIterator();
-        while (blocks.next()) |block| if (block.*.findFile(table)) |found| return found;
-        return null;
+        const file = self.file orelse self;
+        if (file.context) |context| if (context.table == table) return file;
+        return file.reached_files.get(table);
     }
 
     fn owner(self: *const Selection, declaration: Declaration) *const Selection {
-        const file = (self.file orelse self).findFile(declaration.table).?;
+        const file = self.findFile(declaration.table).?;
         return if (declaration.info().lexical_block) |block|
             @constCast(file).inBlock(block) catch @panic("out of memory")
         else
@@ -309,7 +321,7 @@ pub const Selection = struct {
     }
 
     pub fn plainImports(self: *const Selection, context: DeclarationContext, files: *std.ArrayList(DeclarationContext)) !void {
-        const file = (self.file orelse self).findFile(context.table).?;
+        const file = self.findFile(context.table).?;
         const selection = if (context.table.environment(context.environment).scope_path.len == 0)
             file
         else if (context.block) |block|
@@ -320,8 +332,24 @@ pub const Selection = struct {
     }
 
     pub fn moduleContext(self: *const Selection, context: DeclarationContext, path: []const u8) ?DeclarationContext {
-        const file = (self.file orelse self).findFile(context.table).?;
+        const file = self.findFile(context.table).?;
         return (file.spread_modules.get(path) orelse return null).context;
+    }
+
+    /// The looking file may still be in analysis; every other file it reaches
+    /// is finished.
+    pub fn fileMemo(self: *const Selection, context: DeclarationContext) !?*lookup.FileMemo {
+        const looking = (self.file orelse self).context orelse return null;
+        if (context.table == looking.table) return null;
+        const file = @constCast(self.findFile(context.table).?);
+        if (file.memo == null) {
+            var memo = lookup.FileMemo.init(file.alloc);
+            try memo.addTable(context.table);
+            var tables = file.reached_files.keyIterator();
+            while (tables.next()) |table| try memo.addTable(table.*);
+            file.memo = memo;
+        }
+        return &file.memo.?;
     }
 
     pub fn namespaceContext(self: *const Selection, decl: Declaration) ?DeclarationContext {
