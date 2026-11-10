@@ -3882,12 +3882,17 @@ pub fn diagProvenUnwrap(self: *Lowering, node: *const Node, level: errors.Level)
     return true;
 }
 
+/// The payload of `node`, a `?!`. The payload of an optional place is read
+/// where the optional stores it, so a site that views or borrows the value's
+/// storage reaches the optional.
 pub fn lowerForceUnwrap(self: *Lowering, node: *const Node) Ref {
     const fu = &node.data.force_unwrap;
+    const inner_ty = self.resolveOptionalInner(self.inferExprType(fu.operand));
+    if (self.exprHasAddressableStorage(node)) return self.builder.load(forceUnwrapPlace(self, node), inner_ty);
     _ = self.diagProvenUnwrap(node, .err);
     const val = self.lowerExpr(fu.operand);
     stopUnlessPresent(self, val);
-    return self.builder.optionalUnwrap(val, self.resolveOptionalInner(self.inferExprType(fu.operand)));
+    return self.builder.optionalUnwrap(val, inner_ty);
 }
 
 /// The storage of the payload of `node`, a `?!` whose operand is an optional
