@@ -71,6 +71,17 @@ pub fn findRuntimeMethodInChain(self: *Lowering, fcd: *const ast.RuntimeClassDec
     }
 }
 
+/// The class method `Alias.method` names: one the runtime class behind the
+/// alias declares without `self: *Self`.
+pub fn findRuntimeClassMethod(self: *Lowering, alias: []const u8, method_name: []const u8) ?struct { fcd: *const ast.RuntimeClassDecl, method: ast.RuntimeMethodDecl } {
+    const fcd = self.program_index.lookup(.runtime_class, alias) orelse return null;
+    for (fcd.members) |m| switch (m) {
+        .method => |md| if (md.is_static and std.mem.eql(u8, md.name, method_name)) return .{ .fcd = fcd, .method = md },
+        else => {},
+    };
+    return null;
+}
+
 /// Walk the `extends =` chain looking for a `@ObjcProperty` field by
 /// name. Companion to findRuntimeMethodInChain.
 pub fn findRuntimePropertyInChain(self: *Lowering, fcd: *const ast.RuntimeClassDecl, field_name: []const u8) ?ast.RuntimeFieldDecl {

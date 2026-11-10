@@ -351,10 +351,15 @@ fn printInst(instruction: *const Inst, ref_idx: u32, tt: *const TypeTable, write
             try writer.writeAll(") : ");
         },
         .jni_msg_send => |c| {
-            const kind: []const u8 = if (c.is_static) "static" else "instance";
-            try writer.print("jni_msg_send {s} env=%{d} target=%{d} name=%{d} sig=%{d}(", .{
-                kind, c.env.index(), c.target.index(), c.name.index(), c.sig.index(),
-            });
+            try writer.print("jni_msg_send {s} env=%{d}", .{ @tagName(c.dispatch), c.env.index() });
+            switch (c.dispatch) {
+                .instance => |i| try writer.print(" target=%{d}", .{i.receiver.index()}),
+                .static => |s| try writer.print(" target=%{d}", .{s.class.index()}),
+                .class_static => |key| try writer.print(" class={s}", .{key.class_path}),
+                .nonvirtual => |n| try writer.print(" target=%{d} class={s}", .{ n.receiver.index(), n.class_path }),
+                .constructor => |path| try writer.print(" class={s}", .{path}),
+            }
+            try writer.print(" name=%{d} sig=%{d}(", .{ c.name.index(), c.sig.index() });
             try writeArgs(c.args, writer);
             try writer.writeAll(") : ");
         },

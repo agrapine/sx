@@ -5604,6 +5604,7 @@ pub const Lowering = struct {
     pub const lowerObjcDefinedClassMethods = lower_objc_class.lowerObjcDefinedClassMethods;
     pub const lookupObjcPropertyOnPointer = lower_objc_class.lookupObjcPropertyOnPointer;
     pub const findRuntimeMethodInChain = lower_objc_class.findRuntimeMethodInChain;
+    pub const findRuntimeClassMethod = lower_objc_class.findRuntimeClassMethod;
     pub const findRuntimePropertyInChain = lower_objc_class.findRuntimePropertyInChain;
     pub const lookupObjcDefinedStateFieldOnPointer = lower_objc_class.lookupObjcDefinedStateFieldOnPointer;
     pub const lowerObjcDefinedStateFieldRead = lower_objc_class.lowerObjcDefinedStateFieldRead;

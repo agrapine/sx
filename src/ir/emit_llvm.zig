@@ -3562,10 +3562,10 @@ pub const LLVMEmitter = struct {
     }
 
     /// Expand a JNI constructor dispatch (`Foo.new(args)` in sx). Chain:
-    /// `FindClass(env, parent_class_path)` → `GetMethodID(env, clazz,
+    /// `FindClass(env, class_path)` → `GetMethodID(env, clazz,
     /// "<init>", sig)` → `NewObject(env, clazz, mid, args...)`. Returns
     /// the new jobject. The lookups run per call; nothing is cached.
-    pub fn emitJniConstructor(self: *LLVMEmitter, msg: ir_inst.JniMsgSend, ret_ty_id: TypeId) void {
+    pub fn emitJniConstructor(self: *LLVMEmitter, msg: ir_inst.JniMsgSend, class_path: []const u8, ret_ty_id: TypeId) void {
         const env = self.resolveRef(msg.env);
         const sig_ptr = self.extractSlicePtr(self.resolveRef(msg.sig));
         const name_ptr = self.extractSlicePtr(self.resolveRef(msg.name));
@@ -3573,8 +3573,7 @@ pub const LLVMEmitter = struct {
         const ifs = c.LLVMBuildLoad2(self.builder, self.cached_ptr, env, "jni.ifs");
         const chain = JniChain.open(self, ifs, env);
 
-        const path = msg.parent_class_path orelse "";
-        const path_global = self.emitCStringGlobal(path, "jni.ctor.path");
+        const path_global = self.emitCStringGlobal(class_path, "jni.ctor.path");
         const find_class = self.loadJniFn(ifs, Jni.FindClass, "jni.FindClass");
         var fc_params = [_]c.LLVMTypeRef{ self.cached_ptr, self.cached_ptr };
         const fc_ty = c.LLVMFunctionType(self.cached_ptr, &fc_params, 2, 0);

@@ -658,18 +658,11 @@ pub const CallResolver = struct {
             };
             if (type_name) |tn| {
                 // Runtime-class static method: `Alias.static_method(args)`.
-                if (self.l.program_index.lookup(.runtime_class, tn)) |fcd| {
-                    for (fcd.members) |m| switch (m) {
-                        .method => |md| if (md.is_static and std.mem.eql(u8, md.name, cfa.field)) {
-                            return .{
-                                .kind = .runtime_static,
-                                .return_type = self.l.resolveRuntimeMethodReturnType(fcd, md),
-                                .target = .{ .runtime_method = .{ .name = md.name, .is_static = true } },
-                            };
-                        },
-                        else => {},
-                    };
-                }
+                if (self.l.findRuntimeClassMethod(tn, cfa.field)) |found| return .{
+                    .kind = .runtime_static,
+                    .return_type = self.l.resolveRuntimeMethodReturnType(found.fcd, found.method),
+                    .target = .{ .runtime_method = .{ .name = found.method.name, .is_static = true } },
+                };
                 const type_name_id = self.l.module.types.internString(tn);
                 if (head_ty orelse self.l.module.types.findByName(type_name_id)) |ty| {
                     const ti = self.l.module.types.get(ty);
