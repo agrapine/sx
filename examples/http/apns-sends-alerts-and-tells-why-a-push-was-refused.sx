@@ -1,0 +1,244 @@
+// A pushes.Apns sends an alert as APNs takes it: POST /3/device/<token> under
+// a bearer provider token the key signs, ES256 with the key id, its issuer
+// the team; the topic, the alert push type, priority 10, and the collapse id
+// of a message that has one; the aps dictionary as the body. The peer here
+// plays APNs over HTTP/2, writing its frames by hand.
+//
+// Each refusal says what the server can do about it: a 410 or a token that is
+// no hex is Unregistered, a 403 is Credentials, a 5xx is Unavailable, and any
+// other refusal is Rejected with its status and APNs's reason. A provider
+// token refused as expired is signed again and the push sent once more, and a
+// connection the gateway closes with a GOAWAY that leaves the push out is
+// opened again for it.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/json.sx";
+@import "modules/std/pushes.sx";
+tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+
+CERT :: "examples/http/1705-http-client-transport/cert.pem";
+KEY  :: "examples/http/1705-http-client-transport/key.pem";
+
+P256_KEY :: @string PEM
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgbozQHgfJhJWzFZ5s
+HIXK4WyV830fVy9/uqQN6rIu/RahRANCAAQKsKUr7l6mysD8itrD3qQIbQvm9VoV
+JxFY8iPQFXAIregmB2jPm1N9mAcsITLgwSALtOUOoAXHNexe0M8gxSuK
+-----END PRIVATE KEY-----
+PEM;
+
+TOKEN :: "6a7f0e4b7c5d2a1e9f8b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081";
+
+// What the gateway answers each push it reads, in order: a status and its
+// reason, or a GOAWAY.
+Status :: struct {
+    code: string;
+    reason: string;
+}
+
+Answer :: enum {
+    status: Status;
+    goaway;
+}
+
+ANSWERS : [9]Answer : .[
+    .status{ code = "200", reason = "" },
+    .status{ code = "410", reason = "Unregistered" },
+    .status{ code = "403", reason = "ExpiredProviderToken" },
+    .status{ code = "200", reason = "" },
+    .status{ code = "400", reason = "BadTopic" },
+    .status{ code = "503", reason = "ServiceUnavailable" },
+    .status{ code = "403", reason = "InvalidProviderToken" },
+    .goaway,
+    .status{ code = "200", reason = "" },
+];
+
+// The gateway logs the first push's head whole, and the body of each.
+Gateway :: struct {
+    tls: *tlsp.TlsServer;
+    listener: i32;
+    log: StringBuilder;
+    pushes: i64 = 0;
+}
+
+Frame :: struct {
+    kind: i64;
+    flags: i64;
+    stream: i64;
+    payload: []u8;
+}
+
+readExact :: (conn: http.TlsConn, n: i64) -> ?[]u8 {
+    out := context.allocator.alloc(u8, n);
+    got := 0;
+    while got < n {
+        k, step := conn.read(*out[got], n - got);
+        if step != http.TlsStep.Done { return null; }
+        got += k;
+    }
+    out
+}
+
+readFrame :: (conn: http.TlsConn) -> ?Frame {
+    head := readExact(conn, 9) ?? { return null; };
+    length := (head[0].(i64) << 16) | (head[1].(i64) << 8) | head[2].(i64);
+    payload := readExact(conn, length) ?? { return null; };
+    Frame{
+        kind = head[3],
+        flags = head[4],
+        stream = (head[5].(i64) << 24) | (head[6].(i64) << 16) | (head[7].(i64) << 8) | head[8].(i64),
+        payload = payload,
+    }
+}
+
+writeFrame :: (conn: http.TlsConn, kind: i64, flags: i64, stream: i64, payload: []u8) {
+    head : [9]u8 = .[
+        (payload.len >> 16).(u8), (payload.len >> 8).(u8), payload.len.(u8), kind.(u8), flags.(u8),
+        (stream >> 24).(u8), (stream >> 16).(u8), (stream >> 8).(u8), stream.(u8),
+    ];
+    conn.write(*head[0], 9);
+    if payload.len > 0 { conn.write(payload.ptr, payload.len); }
+}
+
+Claims :: struct {
+    iss: string = "";
+    iat: i64 = 0;
+}
+
+// A new connection: the handshake, the client's preface, the gateway's
+// settings.
+greet :: (g: *Gateway) -> ?http.TlsConn {
+    addr : socket.SockAddr = ---;
+    addrLen : u32 = 16;
+    fd := socket.accept(g.listener, *addr, *addrLen);
+    conn := g.tls.accept(fd) ?? { return null; };
+    if conn.handshake() != http.TlsStep.Done { return null; }
+    if readExact(conn, 24) == null { return null; }
+    writeFrame(conn, 0x4, 0, 0, .[]);
+    g.log.write("a connection\n");
+    conn
+}
+
+// The next push: its head and its body, logged.
+takePush :: (g: *Gateway, conn: http.TlsConn, decoder: *http.HpackDecoder) -> ?i64 {
+    stream := 0;
+    while true {
+        f := readFrame(conn) ?? { return null; };
+        if f.kind == 0x1 {
+            stream = f.stream;
+            fields : List(http.H2Header) = .{};
+            decoder.decode(f.payload, *fields) catch { return null; };
+            if g.pushes == 0 {
+                for h in fields.items {
+                    if h.name == "authorization" {
+                        token := h.value["bearer ".len ..];
+                        dot := 0;
+                        while token[dot] != '.' { dot += 1; }
+                        header := encoding.decodeBase64Url(token[..dot])?!;
+                        rest := token[dot + 1 ..];
+                        dot = 0;
+                        while rest[dot] != '.' { dot += 1; }
+                        claims := json.parse(Claims, encoding.decodeBase64Url(rest[..dot])?!) catch { return null; };
+                        signature := encoding.decodeBase64Url(rest[dot + 1 ..])?!;
+                        age := time.nowSecs() - claims.iat;
+                        g.log.write(format("  {}: {} {}, issuer {}, issued now: {}, signature {} bytes\n", h.name, h.value[.."bearer".len],
+                            string{ ptr = header.ptr, len = header.len }, claims.iss, age >= 0 and age < 60, signature.len));
+                    } else {
+                        g.log.write(format("  {}: {}\n", h.name, h.value));
+                    }
+                }
+            }
+            g.pushes += 1;
+        } else if f.kind == 0x0 {
+            g.log.write(format("  body {}\n", string{ ptr = f.payload.ptr, len = f.payload.len }));
+            if (f.flags & 1) != 0 { return stream; }
+        }
+    }
+    null
+}
+
+gatewayMain :: (arg: *void) -> *void abi(.c) {
+    g : *Gateway = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        conn := greet(g) ?? { return null; };
+        decoder := http.HpackDecoder.init();
+        for answer in ANSWERS {
+            stream := takePush(g, conn, *decoder) ?? { return null; };
+            match answer {
+                case .status: |s| {
+                    fields : [2]http.H2Header = .[.{ name = ":status", value = s.code }, .{ name = "apns-id", value = "00000000-0000-0000-0000-000000000001" }];
+                    if s.reason.len == 0 {
+                        writeFrame(conn, 0x1, 0x4 | 0x1, stream, http.hpackEncode(fields[..]));
+                    } else {
+                        writeFrame(conn, 0x1, 0x4, stream, http.hpackEncode(fields[..]));
+                        writeFrame(conn, 0x0, 0x1, stream, format("{{\"reason\":\"{}\"}}", s.reason));
+                    }
+                }
+                case .goaway: {
+                    away : [8]u8 = .[0, 0, 0, (stream - 2).(u8), 0, 0, 0, 0];
+                    writeFrame(conn, 0x7, 0, 0, away[..]);
+                    conn.close();
+                    g.log.write("  goaway\n");
+                    conn = greet(g) ?? { return null; };
+                    decoder = http.HpackDecoder.init();
+                }
+            }
+        }
+        conn.close();
+    }
+    null
+}
+
+sent :: (apns: *pushes.Apns, token: string, message: pushes.Message) {
+    apns.send(token, message) catch |e| match e {
+        case .Rejected: |r| {
+            print("{}: rejected {} {}\n", message.title, r.status, r.reason);
+            return;
+        }
+        else: {
+            print("{}: {}\n", message.title, @errorName(e));
+            return;
+        }
+    };
+    print("{}: sent\n", message.title);
+}
+
+main :: () -> i32 {
+    ts : tlsp.TlsServer = .{};
+    ts.setupFiles(CERT, KEY, context.allocator) catch { print("server TLS setup failed\n"); return 1; };
+    ts.setAlpn(.["h2"]);
+    listener := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    addr, _ := socket.parseAddr("127.0.0.1", 0);
+    socket.bindTo(listener, *addr);
+    socket.listen(listener, 4);
+    port := socket.localPort(listener)?!;
+    gateway := Gateway{ tls = *ts, listener = listener, log = StringBuilder.init() };
+    t, te := thread.Thread.spawn(gatewayMain, *gateway);
+    if te { return 1; }
+
+    tracker := mem.TrackingAllocator.init(context.allocator);
+    push .{ allocator = tracker } {
+        apns : pushes.Apns = ---;
+        apns.setup(.{ key = P256_KEY, keyId = "ABC123DEFG", teamId = "DEF123GHIJ", topic = "co.example.app" }, .insecure,
+                   .{ host = "127.0.0.1", port = port }) catch |e| {
+            print("setup: {}\n", @errorName(e));
+            return 1;
+        };
+        sent(*apns, TOKEN, .{ title = "delivered", body = "Ana played e4", badge = 3, id = "match-42" });
+        sent(*apns, "0f0f", .{ title = "gone", body = "b" });
+        sent(*apns, "not hex", .{ title = "no token", body = "b" });
+        sent(*apns, TOKEN, .{ title = "signed again", body = "b" });
+        sent(*apns, TOKEN, .{ title = "bad topic", body = "b" });
+        sent(*apns, TOKEN, .{ title = "busy", body = "b" });
+        sent(*apns, TOKEN, .{ title = "wrong key", body = "b" });
+        sent(*apns, TOKEN, .{ title = "reconnected", body = "b" });
+        apns.deinit();
+    }
+    print("outstanding: {}\n", tracker.leakCount());
+    t.join();
+    print("gateway:\n{}", gateway.log.finish());
+    c.close(listener);
+    ts.deinit();
+    0
+}
