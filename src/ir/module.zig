@@ -59,6 +59,10 @@ pub const Module = struct {
     /// (trampoline emission, +alloc/-dealloc synthesis) can re-walk
     /// `members` for fields / methods / `extends =` / `implements =`.
     objc_defined_class_cache: std.ArrayList(ObjcDefinedClassEntry),
+    /// Runtime paths of the Java classes the program defines: every
+    /// `@JniClass("...") { ... }` without `extern`. They live in the app's
+    /// dex, where only the app's class loader finds them.
+    jni_defined_classes: std.StringHashMap(void),
     /// The dense member tags of every declared open set, assigned when the
     /// program's sets freeze. A set's own numbering space, so a member's tag is
     /// an index into ITS set and nothing else.
@@ -137,6 +141,7 @@ pub const Module = struct {
             .objc_selector_cache = std.ArrayList(ObjcSelectorEntry).empty,
             .objc_class_cache = std.ArrayList(ObjcClassEntry).empty,
             .objc_defined_class_cache = std.ArrayList(ObjcDefinedClassEntry).empty,
+            .jni_defined_classes = std.StringHashMap(void).init(alloc),
             .open_set_tags = std.AutoHashMap(OpenSetMember, i64).init(alloc),
             .open_set_layouts = std.AutoHashMap(TypeId, SetLayout).init(alloc),
             .global_asm = std.ArrayList([]const u8).empty,
@@ -159,6 +164,7 @@ pub const Module = struct {
         self.objc_selector_cache.deinit(self.alloc);
         self.objc_class_cache.deinit(self.alloc);
         self.objc_defined_class_cache.deinit(self.alloc);
+        self.jni_defined_classes.deinit();
         self.open_set_tags.deinit();
         self.open_set_layouts.deinit();
         self.global_asm.deinit(self.alloc);

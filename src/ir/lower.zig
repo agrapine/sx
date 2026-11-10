@@ -5321,6 +5321,7 @@ pub const Lowering = struct {
     pub const VisibleStructAuthor = lower_decl.VisibleStructAuthor;
     pub const lowerRoot = lower_decl.lowerRoot;
     pub const validateMainSignature = lower_decl.validateMainSignature;
+    pub const validateJniOnLoadSignature = lower_decl.validateJniOnLoadSignature;
     pub const checkRequiredEntryPoints = lower_decl.checkRequiredEntryPoints;
     pub const injectComptimeConstants = lower_decl.injectComptimeConstants;
     pub const findVariantIndex = lower_decl.findVariantIndex;

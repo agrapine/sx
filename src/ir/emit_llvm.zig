@@ -52,9 +52,11 @@ fn isIdentByte(b: u8) bool {
 /// the C `JNINativeInterface_` struct.
 pub const Jni = struct {
     pub const FindClass: u32 = 6;
+    pub const ExceptionClear: u32 = 17;
     pub const NewGlobalRef: u32 = 21;
     pub const DeleteGlobalRef: u32 = 22;
     pub const DeleteLocalRef: u32 = 23;
+    pub const NewLocalRef: u32 = 25;
     pub const NewObject: u32 = 28;
     pub const GetObjectClass: u32 = 31;
     pub const GetMethodID: u32 = 33;
@@ -102,6 +104,10 @@ pub const Jni = struct {
     pub const CallStaticDoubleMethod: u32 = 138;
     pub const CallStaticVoidMethod: u32 = 141;
     pub const ExceptionCheck: u32 = 228;
+
+    /// `GetEnv` in the `JNIInvokeInterface` table a `JavaVM*` points at.
+    pub const VmGetEnv: u32 = 6;
+    pub const VERSION_1_6: u32 = 0x00010006;
 
     pub const CallKind = enum { instance, static, nonvirtual };
 
@@ -351,6 +357,10 @@ pub const LLVMEmitter = struct {
     // name + signature share one pair of static slots, populated
     // lazily on the first call.
     jni_slots: std.StringHashMap(JniSlotPair),
+    // Runtime path → the global holding a `jclass` GlobalRef, one per
+    // sx-defined class the emitted code looks up, in first-lookup order.
+    // `JNI_OnLoad` fills them.
+    jni_class_slots: std.array_hash_map.String(c.LLVMValueRef) = .empty,
 
     // The always-linked member-name table (member id → name); built once.
     tag_name_array: ?c.LLVMValueRef = null,
@@ -564,6 +574,7 @@ pub const LLVMEmitter = struct {
         var jni_it = self.jni_slots.keyIterator();
         while (jni_it.next()) |k| self.alloc.free(k.*);
         self.jni_slots.deinit();
+        self.jni_class_slots.deinit(self.alloc);
         self.global_map.deinit();
         self.pending_comptime_inits.deinit(self.alloc);
         self.image_globals.deinit();
@@ -658,6 +669,10 @@ pub const LLVMEmitter = struct {
             self.emitFunction(&func, @intCast(i));
             if (self.emission_failed) return;
         }
+
+        // Pass 2.4: Emit `JNI_OnLoad`, which takes the sx-defined classes the
+        // bodies above look up.
+        self.ffiCtors().emitJniClassBinding();
 
         // Pass 2.5: Emit Obj-C selector init constructor.
         self.ffiCtors().emitObjcSelectorInit();
@@ -965,6 +980,57 @@ pub const LLVMEmitter = struct {
         var idx = [_]c.LLVMValueRef{offset_val};
         const slot = c.LLVMBuildInBoundsGEP2(self.builder, self.cached_ptr, ifs, &idx, 1, "");
         return c.LLVMBuildLoad2(self.builder, self.cached_ptr, slot, name);
+    }
+
+    /// The class at `class_path`: a local reference the caller owns, or null
+    /// with the lookup's exception pending. `FindClass` searches the class
+    /// loader of the Java frame on top of the stack, which is the app's only
+    /// under a frame of the app, so a class the program defines comes from
+    /// the reference `JNI_OnLoad` took. One that did not load then is looked
+    /// up here.
+    pub fn emitJniClass(self: *LLVMEmitter, ifs: c.LLVMValueRef, env: c.LLVMValueRef, class_path: []const u8, path_label: [*:0]const u8, label: [*:0]const u8) c.LLVMValueRef {
+        const slot = self.ffiCtors().jniClassSlot(class_path) orelse return self.emitJniFindClass(ifs, env, class_path, path_label, label);
+
+        const held = c.LLVMBuildLoad2(self.builder, self.cached_ptr, slot, "jni.held.cls");
+        c.LLVMSetOrdering(held, c.LLVMAtomicOrderingAcquire);
+        c.LLVMSetAlignment(held, self.ir_mod.types.pointer_size);
+        const is_held = c.LLVMBuildICmp(self.builder, c.LLVMIntNE, held, c.LLVMConstNull(self.cached_ptr), "jni.is.held");
+
+        const cur_fn = c.LLVMGetBasicBlockParent(c.LLVMGetInsertBlock(self.builder));
+        const held_bb = c.LLVMAppendBasicBlockInContext(self.context, cur_fn, "jni.held");
+        const find_bb = c.LLVMAppendBasicBlockInContext(self.context, cur_fn, "jni.find");
+        const cls_bb = c.LLVMAppendBasicBlockInContext(self.context, cur_fn, "jni.cls");
+        _ = c.LLVMBuildCondBr(self.builder, is_held, held_bb, find_bb);
+
+        c.LLVMPositionBuilderAtEnd(self.builder, held_bb);
+        const new_local_ref = self.loadJniFn(ifs, Jni.NewLocalRef, "jni.NewLocalRef");
+        var params = [_]c.LLVMTypeRef{ self.cached_ptr, self.cached_ptr };
+        const fn_ty = c.LLVMFunctionType(self.cached_ptr, &params, 2, 0);
+        var args = [_]c.LLVMValueRef{ env, held };
+        const local = c.LLVMBuildCall2(self.builder, fn_ty, new_local_ref, &args, 2, "jni.held.local");
+        _ = c.LLVMBuildBr(self.builder, cls_bb);
+
+        c.LLVMPositionBuilderAtEnd(self.builder, find_bb);
+        const found = self.emitJniFindClass(ifs, env, class_path, path_label, "jni.found.cls");
+        _ = c.LLVMBuildBr(self.builder, cls_bb);
+
+        c.LLVMPositionBuilderAtEnd(self.builder, cls_bb);
+        const phi = c.LLVMBuildPhi(self.builder, self.cached_ptr, label);
+        var vals = [_]c.LLVMValueRef{ local, found };
+        var blocks = [_]c.LLVMBasicBlockRef{ held_bb, find_bb };
+        c.LLVMAddIncoming(phi, &vals, &blocks, 2);
+        return phi;
+    }
+
+    /// `FindClass(env, class_path)`: a local reference, or null with the
+    /// exception pending.
+    pub fn emitJniFindClass(self: *LLVMEmitter, ifs: c.LLVMValueRef, env: c.LLVMValueRef, class_path: []const u8, path_label: [*:0]const u8, label: [*:0]const u8) c.LLVMValueRef {
+        const path_global = self.emitCStringGlobal(class_path, path_label);
+        const find_class = self.loadJniFn(ifs, Jni.FindClass, "jni.FindClass");
+        var params = [_]c.LLVMTypeRef{ self.cached_ptr, self.cached_ptr };
+        const fn_ty = c.LLVMFunctionType(self.cached_ptr, &params, 2, 0);
+        var args = [_]c.LLVMValueRef{ env, path_global };
+        return c.LLVMBuildCall2(self.builder, fn_ty, find_class, &args, 2, label);
     }
 
     pub fn emitJniDeleteLocalRef(self: *LLVMEmitter, ifs: c.LLVMValueRef, env: c.LLVMValueRef, local: c.LLVMValueRef) void {
@@ -3562,9 +3628,9 @@ pub const LLVMEmitter = struct {
     }
 
     /// Expand a JNI constructor dispatch (`Foo.new(args)` in sx). Chain:
-    /// `FindClass(env, class_path)` → `GetMethodID(env, clazz,
-    /// "<init>", sig)` → `NewObject(env, clazz, mid, args...)`. Returns
-    /// the new jobject. The lookups run per call; nothing is cached.
+    /// the class at `class_path` → `GetMethodID(env, clazz, "<init>", sig)`
+    /// → `NewObject(env, clazz, mid, args...)`. Returns the new jobject. The
+    /// lookups run per call.
     pub fn emitJniConstructor(self: *LLVMEmitter, msg: ir_inst.JniMsgSend, class_path: []const u8, ret_ty_id: TypeId) void {
         const env = self.resolveRef(msg.env);
         const sig_ptr = self.extractSlicePtr(self.resolveRef(msg.sig));
@@ -3573,12 +3639,7 @@ pub const LLVMEmitter = struct {
         const ifs = c.LLVMBuildLoad2(self.builder, self.cached_ptr, env, "jni.ifs");
         const chain = JniChain.open(self, ifs, env);
 
-        const path_global = self.emitCStringGlobal(class_path, "jni.ctor.path");
-        const find_class = self.loadJniFn(ifs, Jni.FindClass, "jni.FindClass");
-        var fc_params = [_]c.LLVMTypeRef{ self.cached_ptr, self.cached_ptr };
-        const fc_ty = c.LLVMFunctionType(self.cached_ptr, &fc_params, 2, 0);
-        var fc_args = [_]c.LLVMValueRef{ env, path_global };
-        const cls = c.LLVMBuildCall2(self.builder, fc_ty, find_class, &fc_args, 2, "jni.ctor.cls");
+        const cls = self.emitJniClass(ifs, env, class_path, "jni.ctor.path", "jni.ctor.cls");
         chain.require(cls, null, "jni.ctor.cls.ok");
 
         const get_mid = self.loadJniFn(ifs, Jni.GetMethodID, "jni.GetMethodID");
