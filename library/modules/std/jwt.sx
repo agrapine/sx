@@ -1,0 +1,147 @@
+// jwt — signed JSON Web Tokens (RFC 7519), by which a server proves itself to
+// a service: ES256, ECDSA over P-256 with SHA-256, and RS256, RSASSA-PKCS1-v1_5
+// with SHA-256, under a PEM private key.
+//
+//     signer : jwt.Signer = ---;
+//     try signer.setup(pem);              // a P-256 or an RSA private key
+//     defer signer.deinit();
+//     token := try signer.sign("ABC123DEFG", claims);
+//
+// The key's kind picks the algorithm. `claims` is the token's claims as JSON
+// object text; the header names the algorithm, the type and the key id. The
+// token is the compact serialization, owned by the caller, from
+// context.allocator. A signer signs on one thread at a time.
+//
+// Importing this module compiles mbedTLS.
+jwt :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/json.sx";
+    @import "vendors/mbedtls/mbedtls.sx";
+
+    Algorithm :: enum {
+        es256;
+        rs256;
+    }
+
+    Error :: error {
+        // The PEM holds no private key.
+        Key;
+        // The key is neither a P-256 key nor an RSA key.
+        Algorithm;
+        // The random generator did not seed, or the signature failed.
+        Sign;
+    }
+
+    // The key, the random generator its signatures draw on, and the algorithm
+    // the key signs with. The generator points into the value itself, so a
+    // signer is set up in place.
+    Signer :: struct {
+        pk: mbedtls.PkContext;
+        drbg: mbedtls.CtrDrbg;
+        entropy: mbedtls.Entropy;
+        algorithm: Algorithm;
+
+        // Writes every field. A failure raises with everything it built freed.
+        setup :: (self: *Signer, pem: string) -> !Error {
+            mbedtls.mbedtls_pk_init(*self.pk);
+            mbedtls.mbedtls_ctr_drbg_init(*self.drbg);
+            mbedtls.mbedtls_entropy_init(*self.entropy);
+            if mbedtls.mbedtls_ctr_drbg_seed(*self.drbg, mbedtls.mbedtls_entropy_func, *self.entropy, null, 0) != 0 {
+                self.deinit();
+                raise .Sign;
+            }
+            // The PEM parser counts the terminating NUL in the key's length.
+            text := context.allocator.cloneZ(pem);
+            rc := mbedtls.mbedtls_pk_parse_key(*self.pk, text.ptr, (text.len + 1).(usize), null, 0, mbedtls.mbedtls_ctr_drbg_random, *self.drbg);
+            context.allocator.free(text);
+            if rc != 0 {
+                self.deinit();
+                raise .Key;
+            }
+            if mbedtls.mbedtls_pk_can_do(*self.pk, mbedtls.MBEDTLS_PK_RSA) != 0 {
+                self.algorithm = .rs256;
+                return;
+            }
+            if mbedtls.mbedtls_pk_can_do(*self.pk, mbedtls.MBEDTLS_PK_ECKEY) != 0 {
+                if mbedtls.sx_mbedtls_pk_ec_group(*self.pk) == mbedtls.MBEDTLS_ECP_DP_SECP256R1 {
+                    self.algorithm = .es256;
+                    return;
+                }
+            }
+            self.deinit();
+            raise .Algorithm;
+        }
+
+        deinit :: (self: *Signer) {
+            mbedtls.mbedtls_pk_free(*self.pk);
+            mbedtls.mbedtls_ctr_drbg_free(*self.drbg);
+            mbedtls.mbedtls_entropy_free(*self.entropy);
+        }
+
+        // The token of `claims`, a JSON object's text, signed under a header
+        // that names `keyId` when there is one.
+        sign :: (self: *Signer, keyId: ?string, claims: string) -> (string, !Error) {
+            header := StringBuilder.init();
+            header.write(if self.algorithm == .es256 then "{\"alg\":\"ES256\",\"typ\":\"JWT\"" else "{\"alg\":\"RS256\",\"typ\":\"JWT\"");
+            if kid := keyId {
+                header.write(",\"kid\":");
+                w := json.Writer.init(header);
+                w.str(kid);
+            }
+            header.write("}");
+            headerText := header.finish();
+            defer context.allocator.free(headerText);
+
+            input := StringBuilder.init();
+            part := encoding.encodeBase64Url(headerText);
+            input.write(part);
+            context.allocator.free(part);
+            input.write(".");
+            part = encoding.encodeBase64Url(claims);
+            input.write(part);
+            context.allocator.free(part);
+            signingInput := input.finish();
+            defer context.allocator.free(signingInput);
+
+            digest : [32]u8 = ---;
+            mbedtls.mbedtls_sha256(signingInput.ptr, signingInput.len.(usize), digest[..].ptr, 0);
+            size := if self.algorithm == .es256 then mbedtls.ECDSA_P256_DER_MAX else ((mbedtls.mbedtls_pk_get_bitlen(*self.pk) + 7) / 8).(i64);
+            sig := context.allocator.alloc(u8, size);
+            defer context.allocator.free(sig);
+            sigLen : usize = 0;
+            if mbedtls.mbedtls_pk_sign(*self.pk, mbedtls.MBEDTLS_MD_SHA256, digest[..].ptr, 32, sig.ptr, sig.len.(usize), *sigLen, mbedtls.mbedtls_ctr_drbg_random, *self.drbg) != 0 {
+                raise .Sign;
+            }
+            signature := sig[..sigLen.(i64)];
+            raw : [64]u8 = ---;
+            if self.algorithm == .es256 {
+                ecdsaRaw(signature, raw[..]);
+                signature = raw[..];
+            }
+
+            token := StringBuilder.init();
+            token.write(signingInput);
+            token.write(".");
+            part = encoding.encodeBase64Url(signature);
+            token.write(part);
+            context.allocator.free(part);
+            token.finish()
+        }
+    }
+
+    // JWS writes an ECDSA signature as r and s, 32 big-endian bytes each,
+    // where mbedTLS writes the DER sequence of two integers, each as short as
+    // its value and led by a zero byte where its top bit is set.
+    private ecdsaRaw :: (der: []u8, out: []u8) {
+        at := 2;
+        for half in 0..2 {
+            n := der[at + 1].(i64);
+            value := der[at + 2 .. at + 2 + n];
+            while value.len > 32 { value = value[1..]; }
+            dst := out[half * 32 .. half * 32 + 32];
+            for i in 0..32 - value.len { dst[i] = 0; }
+            for b, i in value, 0.. { dst[32 - value.len + i] = b; }
+            at += 2 + n;
+        }
+    }
+}

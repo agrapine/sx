@@ -11,6 +11,7 @@ mbedtls.sx                          # sx bindings + the `@import c` compile unit
 c/library/*.c                       # 109 upstream library sources
 c/library/*.h                       # upstream INTERNAL headers (common.h, ssl_misc.h, …)
 c/library/sx_mbedtls_lib_anchor.h   # sx-added: anchors -Ic/library (see below)
+c/library/sx_mbedtls_pk.c           # sx-added: PK accessors mbedTLS keeps static inline
 c/include/mbedtls/*.h               # public API headers (74)
 c/include/mbedtls/mbedtls_config.h  # sx-OWNED trimmed config (NOT upstream's stock)
 c/include/psa/*.h                   # PSA crypto headers (23)
@@ -33,6 +34,7 @@ mbedtls :: scope {
         @include "c/library/sx_mbedtls_lib_anchor.h";   // -> -Ic/library
         @flags  "-Os";
         @source "c/library/<each>.c";                   // x109
+        @source "c/library/sx_mbedtls_pk.c";
     };
     ...
 }
@@ -91,4 +93,5 @@ context's own mutex is created and destroyed by that context's
 Re-clone the tag, copy `library/*.{c,h}` → `c/library/`, `include/{mbedtls,psa}`
 → `c/include/`, re-apply the config trim (every option marked `sx:`) onto the
 new stock `mbedtls_config.h` (keep it at `c/include/mbedtls/mbedtls_config.h`),
-keep the two anchor headers, refresh the `@source` list in `mbedtls.sx`.
+keep the two anchor headers and `sx_mbedtls_pk.c`, refresh the `@source` list in
+`mbedtls.sx`.
