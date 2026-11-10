@@ -1866,8 +1866,9 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
         return;
     }
     const errors_before = errorCount(self);
-    const init_val = self.constArrayLiteral(al.elements, arr_ty);
-    if (init_val == null and errorCount(self) == errors_before) {
+    const evaluated = holdsUnfoldablePart(self, .{ .elements = al.elements }, arr_ty);
+    const init_val = if (evaluated) null else self.constArrayLiteral(al.elements, arr_ty);
+    if (!evaluated and init_val == null and errorCount(self) == errors_before) {
         if (self.diagnostics) |d|
             d.addFmt(.err, cd.value.span, "constant '{s}' must be initialized by compile-time constant elements", .{cd.name});
         return;
@@ -1879,6 +1880,7 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
         .init_val = init_val,
         .is_const = true,
     });
+    if (evaluated) self.evaluated_constants.put(self.alloc, cd, gid) catch @panic("out of memory");
     self.putGlobal(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .id = gid, .ty = arr_ty });
     // ALSO register as a module const so the comptime folders see the
     // elements (`K.len` / `K[<const idx>]` in dims and const exprs).
@@ -1986,7 +1988,7 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     };
     if (gi.id.index() >= self.module.globals.items.len) return;
     if (runInitializer(self, vd, gi.ty) != null) return;
-    if (holdsUnfoldablePart(self, vd, gi.ty)) {
+    if (holdsUnfoldablePart(self, .{ .global = vd }, gi.ty)) {
         self.evaluated_globals.put(self.alloc, vd, {}) catch @panic("out of memory");
         return;
     }
@@ -1995,18 +1997,27 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     self.module.globals.items[gi.id.index()].init_val = init_val;
 }
 
-/// Whether a global's initializer folds once each part no constant holds
+/// The initializer of a global, or the elements of an array constant.
+const Initializer = union(enum) {
+    global: *const ast.VarDecl,
+    elements: []const *const Node,
+};
+
+/// Whether an initializer of a `ty` folds once each part no constant holds
 /// stands in as a zero value, and holds one: a default an `impl Default`
 /// sets, which runs code, a variant with a payload, or a union literal. Its
 /// value is evaluated rather than folded.
-fn holdsUnfoldablePart(self: *Lowering, vd: *const ast.VarDecl, ty: TypeId) bool {
-    if (vd.is_extern or !reachesUnfoldable(self, ty)) return false;
+fn holdsUnfoldablePart(self: *Lowering, initializer: Initializer, ty: TypeId) bool {
+    if (!reachesUnfoldable(self, ty)) return false;
     const mute = Lowering.Mute.enter(self);
     defer mute.restore();
     const saved = self.unfoldable_probe;
     defer self.unfoldable_probe = saved;
     self.unfoldable_probe = .{};
-    const folded = self.globalInitValue(vd, ty) != null;
+    const folded = switch (initializer) {
+        .global => |vd| self.globalInitValue(vd, ty),
+        .elements => |elements| self.constArrayLiteral(elements, ty),
+    } != null;
     return folded and self.unfoldable_probe.?.reached;
 }
 
@@ -2063,8 +2074,21 @@ fn lowerRunGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
         self.createGlobalBuilder(vd.name, expr, gi.id, gi.ty)
     else
         self.createRunInitializer(vd.name, expr, gi.ty);
-    self.module.globals.items[gi.id.index()].comptime_func = func_id;
-    self.module.getFunctionMut(func_id).initializes = gi.id;
+    initializeBy(self, gi.id, func_id);
+}
+
+/// Give an array constant whose elements hold a part no constant holds the
+/// builder emit evaluates for its value.
+fn lowerEvaluatedConstant(self: *Lowering, cd: *const ast.ConstDecl) void {
+    const gid = self.evaluated_constants.get(cd) orelse return;
+    const ty = self.module.globals.items[gid.index()].ty;
+    initializeBy(self, gid, self.createGlobalBuilder(cd.name, cd.value, gid, ty));
+}
+
+/// Make `func_id` the run wrapper emit evaluates for global `gid`'s value.
+fn initializeBy(self: *Lowering, gid: inst_mod.GlobalId, func_id: FuncId) void {
+    self.module.globals.items[gid.index()].comptime_func = func_id;
+    self.module.getFunctionMut(func_id).initializes = gid;
 }
 
 /// Serialize a top-level global's initializer into a static `ConstantValue`.
@@ -2859,6 +2883,8 @@ fn lowerMainAndComptimeIn(self: *Lowering, authored: []const *const Node, namesp
                     }
                 } else if (cd.value.data == .comptime_expr) {
                     self.lowerComptimeGlobal(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, cd.value.data.comptime_expr.expr, cd.type_annotation);
+                } else if (cd.value.data == .array_literal) {
+                    lowerEvaluatedConstant(self, &decl.data.const_decl);
                 }
             },
             .fn_decl => |fd| {
