@@ -1,0 +1,195 @@
+// An H2Conn hands the connection's window back for every DATA frame it
+// reads: one that ends its stream, one that takes the response past
+// maxResponseBytes, and one on a stream whose request already raised.
+//
+// The peer here keeps to the window as a server does: it sends a DATA frame
+// only while the connection's window has room for it, and waits for the
+// client's WINDOW_UPDATE otherwise. Each body is one 16000-byte DATA frame
+// that ends its stream; /six answers with three, past the client's limit.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+
+CERT :: "examples/http/1705-http-client-transport/cert.pem";
+KEY  :: "examples/http/1705-http-client-transport/key.pem";
+HOST :: "client-transport.test";
+
+PREFACE_LEN :: 24;
+BODY :: 16000;
+
+// The peer: the TLS server, its listener, the room left in the connection's
+// window, and what it saw, printed after it ends.
+Peer :: struct {
+    tls: *tlsp.TlsServer;
+    listener: i32;
+    window: i64 = 65535;
+    log: StringBuilder;
+}
+
+Frame :: struct {
+    kind: i64;
+    flags: i64;
+    stream: i64;
+    payload: []u8;
+}
+
+readExact :: (conn: http.TlsConn, n: i64) -> ?[]u8 {
+    out := context.allocator.alloc(u8, n);
+    got := 0;
+    while got < n {
+        k, step := conn.read(*out[got], n - got);
+        if step != http.TlsStep.Done { return null; }
+        got += k;
+    }
+    out
+}
+
+readFrame :: (conn: http.TlsConn) -> ?Frame {
+    head := readExact(conn, 9) ?? { return null; };
+    length := (head[0].(i64) << 16) | (head[1].(i64) << 8) | head[2].(i64);
+    payload := readExact(conn, length) ?? { return null; };
+    Frame{
+        kind = head[3],
+        flags = head[4],
+        stream = (head[5].(i64) << 24) | (head[6].(i64) << 16) | (head[7].(i64) << 8) | head[8].(i64),
+        payload = payload,
+    }
+}
+
+writeAll :: (conn: http.TlsConn, bytes: []u8) {
+    at := 0;
+    while at < bytes.len {
+        n, step := conn.write(*bytes[at], bytes.len - at);
+        if step != http.TlsStep.Done { return; }
+        at += n;
+    }
+}
+
+writeFrame :: (conn: http.TlsConn, kind: i64, flags: i64, stream: i64, payload: []u8) {
+    head : [9]u8 = .[
+        (payload.len >> 16).(u8), (payload.len >> 8).(u8), payload.len.(u8), kind.(u8), flags.(u8),
+        (stream >> 24).(u8), (stream >> 16).(u8), (stream >> 8).(u8), stream.(u8),
+    ];
+    writeAll(conn, head[..]);
+    writeAll(conn, payload);
+}
+
+// A WINDOW_UPDATE the client sent, logged; one for the connection opens its
+// window.
+windowUpdate :: (p: *Peer, f: Frame) {
+    n := (f.payload[0].(i64) << 24) | (f.payload[1].(i64) << 16) | (f.payload[2].(i64) << 8) | f.payload[3].(i64);
+    if f.stream == 0 {
+        p.window += n;
+        p.log.write(format("  the client handed back {} bytes of the connection's window\n", n));
+    } else {
+        p.log.write(format("  the client handed back {} bytes of stream {}'s window\n", n, f.stream));
+    }
+}
+
+// The stream of the next request the client sends.
+takeRequest :: (p: *Peer, conn: http.TlsConn) -> ?i64 {
+    while true {
+        f := readFrame(conn) ?? { return null; };
+        if f.kind == 0x8 { windowUpdate(p, f); }
+        if f.kind == 0x1 {
+            p.log.write(format("  stream {}\n", f.stream));
+            return f.stream;
+        }
+    }
+    null
+}
+
+// One DATA frame of BODY bytes, sent once the connection's window has room
+// for it; false when the client leaves before it has.
+sendBody :: (p: *Peer, conn: http.TlsConn, stream: i64, flags: i64) -> bool {
+    if p.window < BODY { p.log.write(format("  the connection's window is down to {} bytes\n", p.window)); }
+    while p.window < BODY {
+        f := readFrame(conn) ?? { return false; };
+        if f.kind == 0x8 { windowUpdate(p, f); }
+    }
+    body := context.allocator.alloc(u8, BODY);
+    for i in 0..BODY { body[i] = 'x'; }
+    writeFrame(conn, 0x0, flags, stream, body);
+    p.window -= BODY;
+    true
+}
+
+peerMain :: (arg: *void) -> *void abi(.c) {
+    p : *Peer = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        addr : socket.SockAddr = ---;
+        addrLen : u32 = 16;
+        fd := socket.accept(p.listener, *addr, *addrLen);
+        conn := p.tls.accept(fd) ?? { return null; };
+        if conn.handshake() != http.TlsStep.Done { p.log.write("handshake failed\n"); return null; }
+        if readExact(conn, PREFACE_LEN) == null { return null; }
+        writeFrame(conn, 0x4, 0, 0, .[]);
+
+        ok : [1]u8 = .[0x88];
+        served := true;
+        for i in 0..7 {
+            stream := takeRequest(p, conn) ?? { break; };
+            writeFrame(conn, 0x1, 0x4, stream, ok[..]);
+            if i == 5 {
+                served = sendBody(p, conn, stream, 0) and sendBody(p, conn, stream, 0) and sendBody(p, conn, stream, 0x1);
+            } else {
+                served = sendBody(p, conn, stream, 0x1);
+            }
+            if !served { break; }
+        }
+        if served {
+            while f := readFrame(conn) {
+                if f.kind == 0x8 { windowUpdate(p, f); }
+            }
+            p.log.write("the client closed the connection\n");
+        } else {
+            p.log.write("the client left a body unsent\n");
+        }
+        conn.close();
+        c.close(fd);
+    }
+    null
+}
+
+show :: (conn: *http.H2Conn, path: string) {
+    print("GET {}\n", path);
+    res := conn.request(.{ authority = HOST, path = path }) catch |e| {
+        print("  {}\n", @errorName(e));
+        return;
+    };
+    defer res.deinit();
+    print("  status {}, body {} bytes\n", res.status, res.body.len);
+}
+
+main :: () -> i32 {
+    ts : tlsp.TlsServer = .{};
+    ts.setupFiles(CERT, KEY, context.allocator) catch { print("server TLS setup failed\n"); return 1; };
+    ts.setAlpn(.["h2"]);
+    roots := fs.readFile(CERT)?!;
+    h2 : tlsp.TlsClientConfig = .{};
+    h2.setup(.ca{roots}, alpn = .["h2"]) catch { print("client TLS setup failed\n"); return 1; };
+
+    listener := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    addr, _ := socket.parseAddr("127.0.0.1", 0);
+    socket.bindTo(listener, *addr);
+    socket.listen(listener, 4);
+    port := socket.localPort(listener)?!;
+    peer := Peer{ tls = *ts, listener = listener, log = StringBuilder.init() };
+    t, te := thread.Thread.spawn(peerMain, *peer);
+    if te { return 1; }
+
+    conn := http.H2Conn.open("127.0.0.1", port, .{ tls = xx *h2, tlsHost = HOST, ioTimeoutMs = 3000, maxResponseBytes = BODY }) catch |e| {
+        print("open: {}\n", @errorName(e));
+        return 1;
+    };
+    for path in .["/one", "/two", "/three", "/four", "/five", "/six", "/seven"] { show(*conn, path); }
+    conn.close();
+
+    t.join();
+    print("peer:\n{}", peer.log.finish());
+    c.close(listener);
+    h2.deinit();
+    ts.deinit();
+    0
+}

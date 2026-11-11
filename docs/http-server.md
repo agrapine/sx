@@ -710,8 +710,10 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   strings and the dynamic table, CONTINUATION, padding, SETTINGS and PING
   answered, flow control in both directions, and `H2Err.Closed` for a
   request a GOAWAY or REFUSED_STREAM left out, which can go again on a new
-  connection. End-to-end example:
-  `examples/http/an-h2-connection-carries-requests-one-after-another.sx`.
+  connection. Every DATA frame it reads counts against the connection's
+  window, which it hands back once half is used. End-to-end examples:
+  `examples/http/an-h2-connection-carries-requests-one-after-another.sx`,
+  `examples/http/an-h2-connection-hands-back-the-window-of-every-data-frame-it-reads.sx`.
 
 **Not covered:**
 
