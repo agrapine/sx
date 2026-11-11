@@ -113,6 +113,12 @@ pushes :: scope {
         "Shutdown",
     ];
 
+    // A provider token and the second it was signed.
+    private ProviderToken :: struct {
+        text: string;
+        signed: i64;
+    }
+
     // Its strings and buffers are `a`'s, the context.allocator current at
     // `setup`. The signer and the TLS configuration point into the value
     // itself, so an Apns is set up in place.
@@ -125,8 +131,7 @@ pushes :: scope {
         host: string;
         port: i64;
         conn: ?*http.H2Conn = null;
-        token: ?string = null;
-        tokenSigned: i64 = 0;
+        token: ?ProviderToken = null;
         a: Allocator;
 
         setup :: (self: *Apns, key: ApnsKey, trust: TlsTrust, gateway: ApnsGateway = APNS_PRODUCTION) -> !SetupError {
@@ -147,13 +152,12 @@ pushes :: scope {
             self.port = gateway.port;
             self.conn = null;
             self.token = null;
-            self.tokenSigned = 0;
             self.a = a;
         }
 
         deinit :: (self: *Apns) {
             self.hangUp();
-            if t := self.token { mem.free(self.a, t); }
+            self.dropToken();
             mem.free(self.a, self.keyId);
             mem.free(self.a, self.teamId);
             mem.free(self.a, self.topic);
@@ -197,7 +201,7 @@ pushes :: scope {
                 reason := apnsReason(res.body);
                 if again and res.status == 403 and reason == "ExpiredProviderToken" {
                     again = false;
-                    self.tokenSigned = 0;
+                    self.dropToken();
                     continue;
                 }
                 if res.status == 410 { raise .Unregistered; }
@@ -212,9 +216,8 @@ pushes :: scope {
         providerToken :: (self: *Apns) -> (string, !Error) {
             now := time.nowSecs();
             if t := self.token {
-                if now - self.tokenSigned < APNS_TOKEN_SECONDS { return t; }
-                mem.free(self.a, t);
-                self.token = null;
+                if now - t.signed < APNS_TOKEN_SECONDS { return t.text; }
+                self.dropToken();
             }
             claims := StringBuilder.init();
             claims.write("{\"iss\":");
@@ -230,9 +233,15 @@ pushes :: scope {
             signed := self.signer.sign(self.keyId, text) catch { raise .Credentials; };
             defer mem.free(context.allocator, signed);
             token := mem.clone(self.a, signed);
-            self.token = token;
-            self.tokenSigned = now;
+            self.token = .{ text = token, signed = now };
             token
+        }
+
+        dropToken :: (self: *Apns) {
+            if t := self.token {
+                mem.free(self.a, t.text);
+                self.token = null;
+            }
         }
 
         // The open connection, or a new one, whose buffers are `a`'s.
@@ -280,7 +289,7 @@ pushes :: scope {
     }
 
     private ApnsRefusal :: struct {
-        reason: string = "";
+        reason: ?string = null;
     }
 
     private apnsReason :: (body: string) -> ?string {
@@ -289,7 +298,9 @@ pushes :: scope {
         reason : ?string = null;
         push .{ allocator = scratch } {
             refusal, e := json.parse(ApnsRefusal, body);
-            if !e { reason = knownReason(refusal.reason, APNS_REASONS[..]); }
+            if !e {
+                if text := refusal.reason { reason = knownReason(text, APNS_REASONS[..]); }
+            }
         }
         reason
     }
@@ -328,16 +339,22 @@ pushes :: scope {
 
     // The service account's JSON key, as the Firebase console hands it out.
     private ServiceAccount :: struct {
-        project_id: string = "";
-        private_key_id: string = "";
-        private_key: string = "";
-        client_email: string = "";
-        token_uri: string = "";
+        project_id: ?string = null;
+        private_key_id: ?string = null;
+        private_key: ?string = null;
+        client_email: ?string = null;
+        token_uri: ?string = null;
     }
 
     private OAuthToken :: struct {
-        access_token: string = "";
-        expires_in: i64 = 0;
+        access_token: ?string = null;
+        expires_in: ?i64 = null;
+    }
+
+    // An OAuth token and the second the sender buys the next one.
+    private AccessToken :: struct {
+        text: string;
+        lapses: i64;
     }
 
     // Its strings and its connections are `a`'s, the context.allocator
@@ -347,12 +364,11 @@ pushes :: scope {
         signer: jwt.Signer;
         tls: TlsClientConfig;
         pool: http.ClientPool;
-        keyId: string;
+        keyId: ?string;
         clientEmail: string;
         tokenUri: string;
         sendUrl: string;
-        access: ?string = null;
-        accessLapses: i64 = 0;
+        access: ?AccessToken = null;
         a: Allocator;
 
         // `account` is the service account's JSON key; `endpoint` is where
@@ -366,10 +382,11 @@ pushes :: scope {
                 if !e { parsed = fields; }
             }
             fields := parsed ?? { raise .Account; };
-            if fields.project_id.len == 0 or fields.private_key.len == 0 or fields.client_email.len == 0 or fields.token_uri.len == 0 {
-                raise .Account;
-            }
-            self.signer.setup(fields.private_key) catch { raise .Key; };
+            projectId := fields.project_id ?? { raise .Account; };
+            privateKey := fields.private_key ?? { raise .Account; };
+            clientEmail := fields.client_email ?? { raise .Account; };
+            tokenUri := fields.token_uri ?? { raise .Account; };
+            self.signer.setup(privateKey) catch { raise .Key; };
             if self.signer.algorithm != .rs256 {
                 self.signer.deinit();
                 raise .Key;
@@ -379,20 +396,20 @@ pushes :: scope {
                 raise .Trust;
             };
             a := context.allocator;
-            self.keyId = mem.clone(a, fields.private_key_id);
-            self.clientEmail = mem.clone(a, fields.client_email);
-            self.tokenUri = mem.clone(a, fields.token_uri);
-            self.sendUrl = concat(endpoint, "/v1/projects/", fields.project_id, "/messages:send");
+            self.keyId = null;
+            if id := fields.private_key_id { self.keyId = mem.clone(a, id); }
+            self.clientEmail = mem.clone(a, clientEmail);
+            self.tokenUri = mem.clone(a, tokenUri);
+            self.sendUrl = concat(endpoint, "/v1/projects/", projectId, "/messages:send");
             self.access = null;
-            self.accessLapses = 0;
             self.a = a;
             self.pool = http.ClientPool.init(.{ tls = (*self.tls).(http.TlsDialer), connectTimeoutMs = 10000, ioTimeoutMs = 30000 });
         }
 
         deinit :: (self: *Fcm) {
             self.pool.close();
-            if t := self.access { mem.free(self.a, t); }
-            mem.free(self.a, self.keyId);
+            self.dropAccess();
+            if id := self.keyId { mem.free(self.a, id); }
             mem.free(self.a, self.clientEmail);
             mem.free(self.a, self.tokenUri);
             mem.free(self.a, self.sendUrl);
@@ -416,7 +433,7 @@ pushes :: scope {
                 reason := fcmReason(res.body);
                 if again and res.status == 401 {
                     again = false;
-                    self.accessLapses = 0;
+                    self.dropAccess();
                     continue;
                 }
                 if reason == "UNREGISTERED" or reason == "SENDER_ID_MISMATCH" { raise .Unregistered; }
@@ -430,9 +447,8 @@ pushes :: scope {
         accessToken :: (self: *Fcm) -> (string, !Error) {
             now := time.nowSecs();
             if t := self.access {
-                if now < self.accessLapses { return t; }
-                mem.free(self.a, t);
-                self.access = null;
+                if now < t.lapses { return t.text; }
+                self.dropAccess();
             }
             claims := StringBuilder.init();
             w := json.Writer.init(claims);
@@ -466,13 +482,21 @@ pushes :: scope {
             granted : ?OAuthToken = null;
             push .{ allocator = scratch } {
                 parsed, e := json.parse(OAuthToken, res.body);
-                if !e and parsed.access_token.len > 0 { granted = parsed; }
+                if !e { granted = parsed; }
             }
             grant := granted ?? { raise .Transport; };
-            token := mem.clone(self.a, grant.access_token);
-            self.access = token;
-            self.accessLapses = now + grant.expires_in - FCM_TOKEN_MARGIN;
+            access := grant.access_token ?? { raise .Transport; };
+            lasts := grant.expires_in ?? { raise .Transport; };
+            token := mem.clone(self.a, access);
+            self.access = .{ text = token, lapses = now + lasts - FCM_TOKEN_MARGIN };
             token
+        }
+
+        dropAccess :: (self: *Fcm) {
+            if t := self.access {
+                mem.free(self.a, t.text);
+                self.access = null;
+            }
         }
     }
 
