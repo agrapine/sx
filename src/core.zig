@@ -19,6 +19,9 @@ pub const Compilation = struct {
     diagnostics: errors.DiagnosticList,
     target_config: TargetConfig,
     stdlib_paths: []const []const u8 = &.{},
+    /// The caller invokes the stdlib build driver `defaultPipeline` after
+    /// `generateCode`; lowering gives it a body only then.
+    drives_build: bool = false,
 
     // Pipeline results
     root: ?*Node = null,
@@ -287,6 +290,7 @@ pub const Compilation = struct {
         var lowering = ir.Lowering.init(&module);
         lowering.main_file = self.file_path;
         lowering.stdlib_paths = self.stdlib_paths;
+        lowering.drives_build = self.drives_build;
         lowering.resolved_root = root;
         lowering.target_config = self.target_config;
         lowering.diagnostics = &self.diagnostics;

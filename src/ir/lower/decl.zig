@@ -207,12 +207,14 @@ fn isExportedEntryName(name: []const u8) bool {
         std.mem.startsWith(u8, name, "Java_");
 }
 
-/// The well-known stdlib build driver (`library/modules/build.sx`). It is invoked
-/// by the compiler post-codegen when no `@run @onBuild(...)` override exists, but
-/// is never CALLED from sx — so it must be force-lowered like an OS entry point,
-/// else lazy lowering leaves it a bodiless `declare` stub the VM can't run.
-fn isDefaultBuildPipeline(name: []const u8) bool {
-    return std.mem.eql(u8, name, "defaultPipeline");
+const default_build_pipeline = "defaultPipeline";
+
+/// The stdlib build driver (`library/modules/build.sx`) is a root of a
+/// compilation that drives a build: the build invokes it post-codegen when no
+/// `@run @onBuild(...)` override exists, but it is never CALLED from sx — so
+/// lazy lowering would leave it a bodiless `declare` stub the VM can't run.
+fn isBuildRoot(self: *const Lowering, name: []const u8) bool {
+    return self.drives_build and std.mem.eql(u8, name, default_build_pipeline);
 }
 
 /// Lower all top-level declarations from a root node.
@@ -334,12 +336,9 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     settleInferredReturns(self);
     // Pass 2: lower main (and comptime side-effects)
     self.lowerMainAndComptime(decls);
-    // Pass 2b: force-lower the stdlib build driver `defaultPipeline` (in the
-    // flat-imported `modules/build.sx`, so NOT in the main `decls` above). The
-    // compiler auto-invokes it post-codegen when no `@run @onBuild(...)` override
-    // exists, but nothing CALLS it from sx — so without this it stays a bodiless
-    // stub the build VM can't run. No-ops when build.sx isn't imported.
-    self.lazyLowerFunction("defaultPipeline");
+    // Pass 2b: lower a build's root (`isBuildRoot`). It sits in the
+    // flat-imported `modules/build.sx`, so NOT in the main `decls` above.
+    if (self.drives_build) self.lazyLowerFunction(default_build_pipeline);
     // Pass 3: lower deferred functions (anyToString etc.) now that all types are registered
     self.lowerDeferredTypeFns();
     // Pass 4: target-specific entry-point sanity checks
@@ -2893,7 +2892,7 @@ fn lowerMainAndComptimeIn(self: *Lowering, authored: []const *const Node, namesp
                     // consumption (often never called from sx), so force-lower
                     // them like OS-called entry points — else lazy lowering
                     // leaves them as bodiless `declare` stubs.
-                    if (isExportedEntryName(cd.name) or cd.value.data.fn_decl.extern_export == .export_ or isDefaultBuildPipeline(cd.name)) {
+                    if (isExportedEntryName(cd.name) or cd.value.data.fn_decl.extern_export == .export_ or isBuildRoot(self, cd.name)) {
                         self.lazyLowerFunction(cd.name);
                     }
                 } else if (cd.value.data == .comptime_expr) {

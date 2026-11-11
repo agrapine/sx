@@ -745,6 +745,9 @@ pub const Lowering = struct {
     /// The library roots import resolution searched. `contracts` needs them to
     /// tell a canonical `@` declaration from a same-named file elsewhere.
     stdlib_paths: []const []const u8 = &.{},
+    /// The compilation drives a build, so the stdlib build driver is one of its
+    /// roots (`isBuildRoot`).
+    drives_build: bool = false,
     resolved_root: ?*const Node = null, // full AST root (for building comptime modules)
     comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument) = null, // active comptime substitutions
     /// Impl binders to seed a monomorphization with: a blanket impl's method
