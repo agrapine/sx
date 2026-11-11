@@ -344,7 +344,9 @@ const BuildConfig = struct {
     /// inside `SANDBOX_DIR` — the runner deletes it), then `rm -rf`s the `app`.
     /// macOS-host ONLY (the `.app` + `codesign` are Apple) —
     /// on any other host the example is SKIPPED (the bundler would take a different
-    /// per-OS branch / fail codesign).
+    /// per-OS branch / fail codesign). With an iOS simulator `target` the bundle
+    /// is built and inspected but never executed (so its exit/stdout/stderr
+    /// snapshots are the build's: 0 and empty), GATED on the iPhoneSimulator SDK.
     bundle: ?BundleCheck = null,
     /// Android `.apk` bundle smoke-test directive. Cross-compiles for
     /// aarch64-linux-android (so the APK can't be executed here — build+inspect
@@ -403,6 +405,9 @@ const BuildConfig = struct {
 const BundleCheck = struct {
     app: []const u8,
     expect: []const []const u8,
+    /// Byte strings the bundle's executable must hold: what a build links into
+    /// a section of the binary leaves no file in the bundle to `expect`.
+    executable_holds: []const []const u8 = &.{},
 };
 
 const ApkCheck = struct {
@@ -545,6 +550,59 @@ fn jdkAvailable(a: std.mem.Allocator, io: std.Io) bool {
         .timeout = deadline(io),
     }) catch return false;
     return termCode(res.term) == 0;
+}
+
+/// True when `value` (a `.build` target shorthand or triple) names the iOS
+/// simulator.
+fn isIosSimulatorTarget(value: []const u8) bool {
+    const triple = expandTargetShorthand(value);
+    return std.mem.indexOf(u8, triple, "ios") != null and std.mem.indexOf(u8, triple, "simulator") != null;
+}
+
+/// True when Xcode's iPhoneSimulator SDK is installed, which an iOS simulator
+/// build links against.
+fn iosSimulatorSdkAvailable(a: std.mem.Allocator, io: std.Io) bool {
+    const res = std.process.run(a, io, .{
+        .argv = &.{ "xcrun", "--sdk", "iphonesimulator", "--show-sdk-path" },
+        .timeout = deadline(io),
+    }) catch return false;
+    return termCode(res.term) == 0;
+}
+
+/// Check a built bundle against its directive, then `rm -rf` it. `exe_rel` is
+/// the executable's path under the bundle. Returns what the bundle lacks, or
+/// null when it holds everything.
+fn bundleFailure(
+    a: std.mem.Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    name: []const u8,
+    bc: BundleCheck,
+    app_path: SandboxPath,
+    exe_rel: []const u8,
+) !?[]const u8 {
+    defer app_path.remove(a, io, repo_root);
+    const app_abs = try app_path.abs(a, repo_root);
+    var missing: std.ArrayList(u8) = .empty;
+    for (bc.expect) |entry| {
+        const entry_abs = try std.fs.path.join(a, &.{ app_abs, entry });
+        std.Io.Dir.access(.cwd(), io, entry_abs, .{}) catch {
+            try missing.appendSlice(a, try std.fmt.allocPrint(a, "{s}: bundle missing '{s}' under {s}\n", .{ name, entry, bc.app }));
+        };
+    }
+    if (bc.executable_holds.len > 0) {
+        const exe_abs = try std.fs.path.join(a, &.{ app_abs, exe_rel });
+        if (readOptional(io, a, exe_abs)) |exe| {
+            for (bc.executable_holds) |bytes| {
+                if (std.mem.indexOf(u8, exe, bytes) == null) {
+                    try missing.appendSlice(a, try std.fmt.allocPrint(a, "{s}: bundle executable '{s}' does not hold '{s}'\n", .{ name, exe_rel, bytes }));
+                }
+            }
+        } else {
+            try missing.appendSlice(a, try std.fmt.allocPrint(a, "{s}: bundle executable '{s}' is unreadable under {s}\n", .{ name, exe_rel, bc.app }));
+        }
+    }
+    return if (missing.items.len > 0) trimNl(missing.items) else null;
 }
 
 /// Remove the APK, the staged `.so`, and the bundler's intermediates
@@ -785,11 +843,20 @@ fn runOne(
     }
     const is_aot = cfg.aot;
 
+    // An iOS simulator bundle cannot execute here, but it builds here: the AOT
+    // arm below builds and inspects it without running it.
+    const simulator_bundle = cfg.bundle != null and cfg.target != null and isIosSimulatorTarget(cfg.target.?);
+    if (simulator_bundle and !iosSimulatorSdkAvailable(a, io)) {
+        out.ran = false;
+        out.skip_note = try std.fmt.allocPrint(results_gpa, "skip {s} (no iPhoneSimulator SDK)", .{name});
+        return;
+    }
+
     // An example pinned to a non-host target cannot execute here; it routes
     // to ir-only mode (verify via `sx ir` only — see the first arm below).
     // Without a `target`, `compile_only` routes there for the same reason:
     // running it needs host resources the suite cannot assume.
-    const ir_only = if (cfg.target) |t| !hostMatchesTarget(t) else cfg.compile_only;
+    const ir_only = !simulator_bundle and (if (cfg.target) |t| !hostMatchesTarget(t) else cfg.compile_only);
 
     // Android `.apk` smoke test: self-contained build+inspect branch. We
     // cross-compile for aarch64-linux-android (can't run on the host), so
@@ -909,6 +976,14 @@ fn runOne(
             act_exit = termCode(build_res.term);
             act_out = "";
             act_err = trimNl(try normalizeStd(a, build_res.stderr));
+        } else if (simulator_bundle) {
+            act_exit = 0;
+            act_out = "";
+            act_err = "";
+            if (try bundleFailure(a, io, repo_root, name, cfg.bundle.?, outputs.bundle_app.?, std.fs.path.basename(bin_path))) |lacks| {
+                out.failure = try results_gpa.dupe(u8, lacks);
+                return;
+            }
         } else {
             const exec_started = nowNs(io);
             const exec_res = std.process.run(a, io, .{
@@ -958,18 +1033,9 @@ fn runOne(
             // (defaultPipeline → bundleMain) and produced an `.app`. Assert
             // its structure, then `rm -rf` it so it doesn't linger.
             if (cfg.bundle) |bc| {
-                const app_path = outputs.bundle_app.?;
-                const app_abs = try app_path.abs(a, repo_root);
-                var missing: std.ArrayList(u8) = .empty;
-                for (bc.expect) |entry| {
-                    const entry_abs = try std.fs.path.join(a, &.{ app_abs, entry });
-                    std.Io.Dir.access(.cwd(), io, entry_abs, .{}) catch {
-                        try missing.appendSlice(a, try std.fmt.allocPrint(a, "{s}: bundle missing '{s}' under {s}\n", .{ name, entry, bc.app }));
-                    };
-                }
-                app_path.remove(a, io, repo_root);
-                if (missing.items.len > 0) {
-                    out.failure = try results_gpa.dupe(u8, trimNl(missing.items));
+                const exe_rel = try std.fs.path.join(a, &.{ "Contents/MacOS", std.fs.path.basename(bin_path) });
+                if (try bundleFailure(a, io, repo_root, name, bc, outputs.bundle_app.?, exe_rel)) |lacks| {
+                    out.failure = try results_gpa.dupe(u8, lacks);
                     return;
                 }
             }

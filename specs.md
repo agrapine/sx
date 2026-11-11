@@ -6757,7 +6757,8 @@ the Apple path. Per target:
 | Embed `Frameworks/<Name>.framework/` (recursive `cp -R` per `-F` search path) | — | when present | when present |
 | Extract entitlements (`security cms -D` + `plutil -extract Entitlements` + `plutil -extract ApplicationIdentifierPrefix.0` + `plutil -replace application-identifier` resolving `<TEAM>.*` → `<TEAM>.<bundleId>`) | — | — | when `opts.provisioningProfile` set |
 | Claim `linkDomains` as `applinks:<domain>` in `com.apple.developer.associated-domains`, which the profile must grant | — | — | when `linkDomains` is set |
-| Claim pushes in `aps-environment` | — | `development`, linked into the binary's `__TEXT,__entitlements` section from `.sx-tmp/simulator-entitlements.plist` | the profile's, which it must grant |
+| Name the app in `application-identifier`, under which the keychain keeps its items | — | the bundle id, linked into the binary's `__TEXT,__entitlements` section from `.sx-tmp/simulator-entitlements.plist` | the extracted `<TEAM>.<bundleId>` |
+| Claim pushes in `aps-environment` | — | `development`, in the same section | the profile's, which it must grant |
 | Codesign | ad-hoc (`-`) | ad-hoc | `--sign <identity> --entitlements <ent>` |
 
 ### Android `.apk` flow (`bundle.sx::androidBundleMain`)
