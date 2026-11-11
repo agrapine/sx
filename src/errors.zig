@@ -33,6 +33,67 @@ pub const SourceLoc = struct {
     }
 };
 
+/// The offset of the first byte of each line of one source text.
+pub const LineStarts = struct {
+    offsets: []const u32,
+    source_len: u32,
+
+    /// The lines of a text that is not available: every offset is line 1, column 1.
+    pub const of_no_text: LineStarts = .{ .offsets = &.{0}, .source_len = 0 };
+
+    pub fn init(allocator: std.mem.Allocator, source: []const u8) LineStarts {
+        const offsets = allocator.alloc(u32, std.mem.countScalar(u8, source, '\n') + 1) catch @panic("out of memory");
+        offsets[0] = 0;
+        var line: usize = 1;
+        var at: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, source, at, '\n')) |newline| {
+            at = newline + 1;
+            offsets[line] = @intCast(at);
+            line += 1;
+        }
+        return .{ .offsets = offsets, .source_len = @intCast(source.len) };
+    }
+
+    pub fn deinit(self: LineStarts, allocator: std.mem.Allocator) void {
+        allocator.free(self.offsets);
+    }
+
+    /// What `SourceLoc.compute` answers on the text these lines were found in.
+    pub fn locate(self: LineStarts, byte_offset: u32) SourceLoc {
+        const at = @min(byte_offset, self.source_len);
+        var line: usize = 0;
+        var candidates = self.offsets.len;
+        while (candidates > 1) {
+            const half = candidates / 2;
+            if (self.offsets[line + half] <= at) line += half;
+            candidates -= half;
+        }
+        return .{ .line = @intCast(line + 1), .col = at - self.offsets[line] + 1 };
+    }
+};
+
+/// The `LineStarts` of each source text a location was asked of, found at the
+/// first one. A text is known by its address and length, so it must stay
+/// unchanged where it is for as long as the index is asked of it.
+pub const LineIndex = struct {
+    allocator: std.mem.Allocator,
+    by_text: std.AutoHashMapUnmanaged(Text, LineStarts) = .empty,
+
+    const Text = struct { ptr: [*]const u8, len: usize };
+
+    pub fn deinit(self: *LineIndex) void {
+        var tables = self.by_text.valueIterator();
+        while (tables.next()) |lines| lines.deinit(self.allocator);
+        self.by_text.deinit(self.allocator);
+    }
+
+    pub fn of(self: *LineIndex, source: []const u8) LineStarts {
+        const entry = self.by_text.getOrPut(self.allocator, .{ .ptr = source.ptr, .len = source.len }) catch @panic("out of memory");
+        if (!entry.found_existing) entry.value_ptr.* = LineStarts.init(self.allocator, source);
+        return entry.value_ptr.*;
+    }
+};
+
 /// The whole source line containing `byte_offset` (no trailing newline). Empty
 /// when `source` is empty. Used to embed the offending line in a trace `Frame`.
 pub fn lineAt(source: []const u8, byte_offset: u32) []const u8 {
@@ -135,17 +196,20 @@ pub const DiagnosticList = struct {
     current_source_file: ?[]const u8 = null,
     import_sources: ?*const std.StringHashMap([:0]const u8) = null,
     render_style: RenderStyle = .extended,
+    lines: LineIndex,
 
     pub fn init(allocator: std.mem.Allocator, source: []const u8, file_name: []const u8) DiagnosticList {
         return .{
             .allocator = allocator,
             .source = source,
             .file_name = file_name,
+            .lines = .{ .allocator = allocator },
         };
     }
 
     pub fn deinit(self: *DiagnosticList) void {
         self.items.deinit(self.allocator);
+        self.lines.deinit();
     }
 
     pub fn add(self: *DiagnosticList, level: Level, message: []const u8, span: ?Span) void {
@@ -316,9 +380,9 @@ pub const DiagnosticList = struct {
     /// `source_file` — the same resolution a rendered diagnostic uses, made
     /// available to lowering so a compiler-formed source coordinate (a
     /// `@SourceSite`) agrees with what an error would print.
-    pub fn locate(self: *const DiagnosticList, source_file: ?[]const u8, byte_offset: u32) struct { file: []const u8, line: u32, col: u32 } {
+    pub fn locate(self: *DiagnosticList, source_file: ?[]const u8, byte_offset: u32) struct { file: []const u8, line: u32, col: u32 } {
         const resolved = self.resolveSource(source_file);
-        const loc = SourceLoc.compute(resolved.source, byte_offset);
+        const loc = self.lines.of(resolved.source).locate(byte_offset);
         return .{ .file = resolved.file_name, .line = loc.line, .col = loc.col };
     }
 

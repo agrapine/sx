@@ -685,7 +685,7 @@ pub const Reflection = struct {
     pub fn emitTraceFrame(self: Reflection, instruction: *const Inst) c.LLVMValueRef {
         const file = std.fs.path.basename(self.e.current_func_file);
         const src = self.e.sourceForFile(self.e.current_func_file);
-        const loc = errors.SourceLoc.compute(src, instruction.span.start);
+        const loc = self.e.currentFuncLines().locate(instruction.span.start);
         const func_name = self.e.ir_mod.types.getString(self.e.ir_mod.functions.items[self.e.current_func_idx].name);
 
         var fields = [_]c.LLVMValueRef{

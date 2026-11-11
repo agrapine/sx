@@ -439,9 +439,15 @@ pub const LLVMEmitter = struct {
     di_scope: c.LLVMMetadataRef = null,
     // Source file of the function currently being emitted (span → line).
     current_func_file: []const u8 = "",
+    // Line starts of `current_func_file`, taken at the function's first
+    // location; null until then.
+    current_func_lines: ?errors.LineStarts = null,
     // File path → source text (the diagnostics' `import_sources` map).
     // Null in unit tests, so no debug info is emitted there.
     import_sources: ?*const std.StringHashMap([:0]const u8) = null,
+    // Line starts of the texts in `import_sources`, shared with lowering.
+    // Null where `import_sources` is.
+    line_index: ?*errors.LineIndex = null,
     // Main file path — the compile unit's file and the span-resolution
     // fallback for functions with no recorded source file.
     main_file: []const u8 = "",
@@ -712,8 +718,9 @@ pub const LLVMEmitter = struct {
     /// Wire the source map + main file so spans can resolve to
     /// file:line:col. Called by the driver after `init`; absent in unit
     /// tests, which keeps debug-info emission off there.
-    pub fn setDebugContext(self: *LLVMEmitter, import_sources: *const std.StringHashMap([:0]const u8), main_file: []const u8) void {
+    pub fn setDebugContext(self: *LLVMEmitter, import_sources: *const std.StringHashMap([:0]const u8), line_index: *errors.LineIndex, main_file: []const u8) void {
         self.import_sources = import_sources;
+        self.line_index = line_index;
         self.main_file = main_file;
     }
 
@@ -727,6 +734,15 @@ pub const LLVMEmitter = struct {
             if (is.get(self.main_file)) |s| return s;
         }
         return "";
+    }
+
+    /// Line starts of the function being emitted. With no source map every
+    /// location is 1:1.
+    pub fn currentFuncLines(self: *LLVMEmitter) errors.LineStarts {
+        if (self.current_func_lines) |lines| return lines;
+        const lines = if (self.line_index) |index| index.of(self.sourceForFile(self.current_func_file)) else errors.LineStarts.of_no_text;
+        self.current_func_lines = lines;
+        return lines;
     }
 
     /// The module's function for the C symbol `name`, declared as `fn_ty` when
@@ -1974,6 +1990,7 @@ pub const LLVMEmitter = struct {
         // Source file for span resolution — needed by `.trace_frame` even when
         // DWARF is off (traces gate on opt level only, not on a source map).
         self.current_func_file = func.source_file orelse self.main_file;
+        self.current_func_lines = null;
 
         // DWARF: describe this function and make it the scope for the
         // per-instruction locations set in emitInst (no-op if off).

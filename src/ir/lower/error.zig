@@ -1265,8 +1265,8 @@ pub fn lowerCallerSite(self: *Lowering, node: *const Node) Ref {
     else
         node.source_file orelse self.current_source_file orelse (self.main_file orelse "");
     const location_span = if (call_site) |site| site.span else node.span;
-    const src = self.sourceForFile(file);
-    const loc = errors.SourceLoc.compute(src, location_span.start);
+    const lines = if (self.diagnostics) |d| d.lines.of(self.sourceForFile(file)) else errors.LineStarts.of_no_text;
+    const loc = lines.locate(location_span.start);
 
     const site = callerSiteIdentity(self, file, if (call_site) |cs| cs.node else null);
     return sourceSiteValue(self, tid, site, @intCast(loc.line), @intCast(loc.col));
