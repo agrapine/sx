@@ -140,8 +140,7 @@ const Writes = struct {
     }
 
     fn address(self: *Writes, l: *Lowering, node: *const Node) void {
-        if (node.data != .identifier) return;
-        const b = self.binding(l, node.data.identifier.name) orelse return;
+        const b = self.binding(l, addressedName(l, node) orelse return) orelse return;
         self.addressed.append(l.alloc, b) catch unreachable;
     }
 };
@@ -424,6 +423,29 @@ fn endWrites(self: *Lowering, writes: *const Writes) void {
     }
     for (writes.assigned.items) |b| _ = self.narrowed.remove(b);
     for (writes.addressed.items) |b| self.exposeAddress(b);
+}
+
+/// The name of the binding whose storage `*node` hands out: `node` itself, or
+/// `x` for `x?!` when the payload is the pointer word that marks `x` null, so
+/// a write through the payload's address can clear `x`.
+fn addressedName(self: *Lowering, node: *const Node) ?[]const u8 {
+    const name_node = switch (node.data) {
+        .identifier => |id| return id.name,
+        .force_unwrap => |fu| fu.operand,
+        else => return null,
+    };
+    if (name_node.data != .identifier) return null;
+    const ty = self.inferExprType(name_node);
+    if (ty.isBuiltin() or self.module.types.get(ty) != .optional) return null;
+    if (self.module.types.optionalShape(self.module.types.get(ty).optional.child) != .pointer_word) return null;
+    return name_node.data.identifier.name;
+}
+
+/// Taking `*node`: exposes the binding whose storage it hands out.
+pub fn exposeAddressOf(self: *Lowering, node: *const Node) void {
+    const scope = self.scope orelse return;
+    const binding = scope.lookup(addressedName(self, node) orelse return) orelse return;
+    if (binding.is_alloca) self.exposeAddress(binding);
 }
 
 /// Taking an optional binding's address: from here on, a call or a store to
@@ -1446,8 +1468,8 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             const is_array = !data_ty.isBuiltin() and self.module.types.get(data_ty) == .array;
             const storage = if (!is_array or was_deref)
                 null
-            else if (narrowed_child) |child|
-                self.narrowedContainerPtr(it.expr, child)
+            else if (narrowed_child != null)
+                self.narrowedContainerPtr(it.expr)
             else
                 self.getExprAlloca(it.expr);
             const slot = self.builder.alloca(.i64);

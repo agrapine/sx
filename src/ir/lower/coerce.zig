@@ -494,9 +494,10 @@ fn intoConvertArgs(self: *Lowering, operand: Ref, operand_node: *const Node, fun
 }
 
 /// True for expression shapes that name an addressable storage location
-/// (variables, fields, array elements, dereferenced pointers). Used by
-/// `xx <struct-typed expr>` to decide between the borrow arms (lvalue →
-/// take the address) and a concrete rvalue, which an I-typed target refuses.
+/// (variables, fields, array elements, dereferenced pointers, the payload of
+/// an optional place). Used by `xx <struct-typed expr>` to decide between the
+/// borrow arms (lvalue → take the address) and a concrete rvalue, which an
+/// I-typed target refuses.
 pub fn isLvalueExpr(self: *Lowering, node: *const Node) bool {
     return switch (node.data) {
         .identifier, .deref_expr => true,
@@ -527,6 +528,7 @@ pub fn isLvalueExpr(self: *Lowering, node: *const Node) bool {
         // erasure. Sharing one predicate keeps the value/lvalue paths from
         // diverging on what counts as a pack element.
         .index_expr => |ie| self.packArgNodeAt(&ie) == null and self.isLvalueExpr(ie.object),
+        .force_unwrap => self.exprHasAddressableStorage(node),
         else => false,
     };
 }

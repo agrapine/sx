@@ -260,11 +260,14 @@ pub const Op = union(enum) {
     /// per signature shape.
     objc_msg_send: ObjcMsgSend,
 
-    /// `@JniCall(ReturnT)(env, target, name, sig, args...)` and
-    /// `@JniStaticCall(ReturnT)(env, class, name, sig, args...)`.
-    /// emit_llvm.zig expands this into the JNI vtable indirection:
-    /// `(*env)->GetObjectClass` (instance only) → `GetMethodID` /
-    /// `GetStaticMethodID` → `Call<Type>Method` / `CallStatic<Type>Method`.
+    /// `@JniCall(ReturnT)(env, target, name, sig, args...)`,
+    /// `@JniStaticCall(ReturnT)(env, class, name, sig, args...)` and the
+    /// calls a `@JniClass` declaration types. emit_llvm.zig expands this
+    /// into the JNI vtable indirection: `(*env)->GetObjectClass` or the
+    /// class at a path → `GetMethodID` / `GetStaticMethodID` →
+    /// `Call<Type>Method` / `CallStatic<Type>Method`. A class at a path is
+    /// found with `FindClass`, or is the reference `JNI_OnLoad` holds when
+    /// the program defines it.
     jni_msg_send: JniMsgSend,
 
     /// `asm volatile? { "tmpl", operands…, clobbers(.…) }` — inline assembly
@@ -551,37 +554,49 @@ pub const InlineAsm = struct {
     };
 };
 
-/// JNI dispatch payload. `env` is `JNIEnv*` (typed as ptr); `target`
-/// is a `jobject` for instance calls and a `jclass` for static calls.
-/// `name` and `sig` are pointers to NUL-terminated bytes (typically
-/// `[*]u8` from a string-literal `.ptr`). When the source-level
-/// `name` and `sig` are string literals, `cache_key` carries their
-/// content so emit_llvm.zig can intern a shared `jclass GlobalRef` +
-/// `jmethodID` slot keyed on `(is_static, class_path, name, sig)`;
-/// otherwise the lookup stays uncached. The dispatch sequence is
-/// expanded in emit_llvm.zig — see `Inst.jni_msg_send`.
+/// JNI dispatch payload. `env` is `JNIEnv*` (typed as ptr). `name` and
+/// `sig` are pointers to NUL-terminated bytes (typically `[*]u8` from a
+/// string-literal `.ptr`). The dispatch sequence is expanded in
+/// emit_llvm.zig — see `Inst.jni_msg_send`.
 pub const JniMsgSend = struct {
     env: Ref,
-    target: Ref,
+    dispatch: Dispatch,
     name: Ref,
     sig: Ref,
     args: []const Ref,
-    is_static: bool,
-    /// `true` when this is a `super.method(args)` dispatch from inside a
-    /// `main = true` Activity method body — lowers to `CallNonvirtual<T>Method`
-    /// against `parent_class_path`. Mutually exclusive with `is_static`.
-    is_nonvirtual: bool = false,
-    /// `true` when this is a `Foo.new(args)` constructor dispatch — lowers
-    /// to `FindClass(parent_class_path) + GetMethodID("<init>", sig) +
-    /// NewObject(env, clazz, mid, args...)`. Returns a fresh jobject.
-    /// Mutually exclusive with the other dispatch flags.
-    is_constructor: bool = false,
-    /// Runtime path of the parent class (e.g. `android/app/Activity`) when
-    /// `is_nonvirtual` is true, OR of the class being constructed when
-    /// `is_constructor` is true. emit_llvm uses `FindClass` to materialise
-    /// the jclass at the call site, per call (no cache).
-    parent_class_path: ?[]const u8 = null,
-    cache_key: ?CacheKey = null,
+
+    /// A site whose method is known by literal carries a `CacheKey`, and
+    /// emit_llvm.zig interns one shared `jclass GlobalRef` + `jmethodID`
+    /// slot pair per `(static-ness, class_path, name, sig)`; a site
+    /// without one looks its method up on every call.
+    pub const Dispatch = union(enum) {
+        /// `Call<T>Method` on a `jobject` receiver.
+        instance: struct { receiver: Ref, cache_key: ?CacheKey },
+        /// `CallStatic<T>Method` on the `jclass` an operand holds
+        /// (`@JniStaticCall`).
+        static: struct { class: Ref, cache_key: ?CacheKey },
+        /// `CallStatic<T>Method` on the class the key's `class_path` names
+        /// (`Alias.method(args)`), looked up when the slot pair is first
+        /// filled.
+        class_static: CacheKey,
+        /// `super.method(args)`: `CallNonvirtual<T>Method` on the receiver,
+        /// bound to the class at `class_path` (e.g. `android/app/Activity`),
+        /// looked up on every call.
+        nonvirtual: struct { receiver: Ref, class_path: []const u8 },
+        /// `Alias.new(args)`: the class at the path + `GetMethodID("<init>",
+        /// sig) + NewObject(env, clazz, mid, args...)` on every call,
+        /// yielding a fresh jobject.
+        constructor: []const u8,
+
+        pub fn cacheKey(d: Dispatch) ?CacheKey {
+            return switch (d) {
+                .instance => |i| i.cache_key,
+                .static => |s| s.cache_key,
+                .class_static => |key| key,
+                .nonvirtual, .constructor => null,
+            };
+        }
+    };
 };
 
 pub const CacheKey = struct {

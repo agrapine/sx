@@ -74,10 +74,7 @@ fn dotCallObjectIsValue(self: *Lowering, fa: *const ast.FieldAccess) bool {
     switch (fa.object.data) {
         .identifier => |id| {
             if (std.mem.eql(u8, id.name, "super")) return false;
-            if (self.program_index.lookup(.runtime_class, id.name)) |fcd| for (fcd.members) |m| switch (m) {
-                .method => |md| if (md.is_static and std.mem.eql(u8, md.name, fa.field)) return false,
-                else => {},
-            };
+            if (self.findRuntimeClassMethod(id.name, fa.field) != null) return false;
         },
         .call => switch (self.inferExprType(fa.object)) {
             .unresolved, .type_value => return false,
@@ -1730,19 +1727,10 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             }
 
             // `Alias.method(args)` where Alias is a runtime-class
-            // identifier and `method` is a `static` member — JNI
-            // dispatch via FindClass + GetStaticMethodID + CallStatic*,
-            // OR (for `new`) via FindClass + GetMethodID("<init>") +
-            // NewObject. Falls through to existing paths when no match.
+            // identifier and `method` a class method it declares.
             if (fa.object.data == .identifier) {
-                const alias = fa.object.data.identifier.name;
-                if (self.program_index.lookup(.runtime_class, alias)) |fcd| {
-                    for (fcd.members) |m| switch (m) {
-                        .method => |md| if (md.is_static and std.mem.eql(u8, md.name, fa.field)) {
-                            return self.lowerRuntimeStaticCall(fcd, md, args.items, c.callee.span);
-                        },
-                        else => {},
-                    };
+                if (self.findRuntimeClassMethod(fa.object.data.identifier.name, fa.field)) |found| {
+                    return self.lowerRuntimeStaticCall(found.fcd, found.method, args.items, c.callee.span);
                 }
             }
 
@@ -2704,10 +2692,13 @@ fn lowerCallArg(self: *Lowering, arg: *const Node, ai: usize, param_types: []con
         }
     }
     // Implicit address-of for compound lvalues (field access / index /
-    // deref): when the param expects `*T` and the arg is an addressable
-    // lvalue of type `T`, pass the lvalue's real address (GEP) — same
-    // reference semantics as the identifier case above.
-    if (pt != null and (arg.data == .field_access or arg.data == .index_expr or arg.data == .deref_expr or (self.fieldCall(arg) != null and self.exprHasAddressableStorage(arg)))) {
+    // deref / force-unwrapped optional place): when the param expects `*T`
+    // and the arg is an addressable lvalue of type `T`, pass the lvalue's
+    // real address (GEP) — same reference semantics as the identifier case
+    // above.
+    if (pt != null and (arg.data == .field_access or arg.data == .index_expr or arg.data == .deref_expr or
+        ((self.fieldCall(arg) != null or arg.data == .force_unwrap) and self.exprHasAddressableStorage(arg))))
+    {
         const ptv = pt.?;
         if (!ptv.isBuiltin()) {
             const pti = self.module.types.get(ptv);
@@ -2716,6 +2707,7 @@ fn lowerCallArg(self: *Lowering, arg: *const Node, ai: usize, param_types: []con
                 // either as `*T` already (index/deref) or as the pointee
                 // `T` (a field "place" ref); normalize to `*T` — exactly
                 // what `@field_access` does.
+                self.exposeAddressOf(arg);
                 const place = self.lowerExprAsPtr(arg);
                 const place_ty = self.builder.getRefType(place);
                 if (place_ty == ptv) return place;
@@ -5869,6 +5861,18 @@ pub fn resolveCallParamTypes(
                 },
                 .ambiguous, .not_visible => return &.{},
                 .none => {},
+            }
+        }
+
+        // Runtime-class class method (`Alias.method(args)`): the written
+        // args supply every declared param.
+        if (fa.object.data == .identifier) {
+            if (self.findRuntimeClassMethod(fa.object.data.identifier.name, fa.field)) |found| {
+                const demands = self.alloc.alloc(ParamDemand, found.method.params.len) catch return &.{};
+                for (found.method.params, demands) |p_node, *d| {
+                    d.* = .{ .coerce = self.resolveRuntimeClassMemberType(found.fcd, p_node) };
+                }
+                return demands;
             }
         }
 
