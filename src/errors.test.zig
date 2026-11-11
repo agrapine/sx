@@ -387,3 +387,24 @@ test "a site reported again keeps its notes and helps once" {
     }
     try testing.expectEqual(@as(usize, 3), dl.items.items.len);
 }
+
+test "LineStarts.locate answers what SourceLoc.compute does, past the end included" {
+    const source = "ab\n\ncd\n";
+    const lines = errors.LineStarts.init(testing.allocator, source);
+    defer lines.deinit(testing.allocator);
+    var offset: u32 = 0;
+    while (offset <= source.len + 1) : (offset += 1) {
+        try testing.expectEqual(errors.SourceLoc.compute(source, offset), lines.locate(offset));
+    }
+}
+
+test "a location in a text that is not available is 1:1" {
+    try testing.expectEqual(errors.SourceLoc{ .line = 1, .col = 1 }, errors.LineStarts.of_no_text.locate(7));
+}
+
+test "LineIndex finds a text's line starts once" {
+    var index: errors.LineIndex = .{ .allocator = testing.allocator };
+    defer index.deinit();
+    const source = "a\nb\n";
+    try testing.expectEqual(index.of(source).offsets.ptr, index.of(source).offsets.ptr);
+}

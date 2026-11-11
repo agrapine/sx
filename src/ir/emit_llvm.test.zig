@@ -4,6 +4,7 @@ const inst_mod = @import("inst.zig");
 const mod_mod = @import("module.zig");
 const emit_mod = @import("emit_llvm.zig");
 const c = @import("../llvm_api.zig").c;
+const errors = @import("../errors.zig");
 
 const TypeId = types.TypeId;
 const Ref = inst_mod.Ref;
@@ -1474,10 +1475,12 @@ test "emit: DWARF debug info (compile unit + subprogram + per-inst location)" {
     var sources = std.StringHashMap([:0]const u8).init(alloc);
     defer sources.deinit();
     try sources.put("probe.sx", "a\nb\nXYZ");
+    var lines: errors.LineIndex = .{ .allocator = alloc };
+    defer lines.deinit();
 
     var emitter = LLVMEmitter.init(alloc, &module, "test_dwarf", .{ .opt_level = .none });
     defer emitter.deinit();
-    emitter.setDebugContext(&sources, "probe.sx");
+    emitter.setDebugContext(&sources, &lines, "probe.sx");
     emitter.emit();
 
     try std.testing.expect(emitter.verify());

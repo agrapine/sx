@@ -1,7 +1,6 @@
 const std = @import("std");
 const llvm = @import("../../llvm_api.zig");
 const c = llvm.c;
-const errors = @import("../../errors.zig");
 const emit = @import("../../ir/emit_llvm.zig");
 const ir_inst = @import("../../ir/inst.zig");
 
@@ -98,9 +97,7 @@ pub const DebugInfo = struct {
         c.LLVMSetCurrentDebugLocation2(self.e.builder, null);
         if (self.e.di_builder == null) return;
 
-        const file = func.source_file orelse self.e.main_file;
-        self.e.current_func_file = file;
-        const di_file = self.diFileFor(file);
+        const di_file = self.diFileFor(self.e.current_func_file);
         const subroutine_ty = c.LLVMDIBuilderCreateSubroutineType(self.e.di_builder, di_file, null, 0, c.LLVMDIFlagZero);
 
         // Line = the first instruction's line (the function body's start),
@@ -108,8 +105,7 @@ pub const DebugInfo = struct {
         var line: c_uint = 1;
         if (func.blocks.items.len > 0 and func.blocks.items[0].insts.items.len > 0) {
             const sp = func.blocks.items[0].insts.items[0].span;
-            const src = self.e.sourceForFile(file);
-            line = errors.SourceLoc.compute(src, sp.start).line;
+            line = self.e.currentFuncLines().locate(sp.start).line;
         }
 
         const is_local: c.LLVMBool = if (func.linkage == .external) 0 else 1;
@@ -146,8 +142,7 @@ pub const DebugInfo = struct {
     /// is off (`di_scope == null`).
     pub fn setInstDebugLocation(self: DebugInfo, span: Span) void {
         const scope = self.e.di_scope orelse return;
-        const src = self.e.sourceForFile(self.e.current_func_file);
-        const loc = errors.SourceLoc.compute(src, span.start);
+        const loc = self.e.currentFuncLines().locate(span.start);
         const di_loc = c.LLVMDIBuilderCreateDebugLocation(self.e.context, loc.line, loc.col, scope, null);
         c.LLVMSetCurrentDebugLocation2(self.e.builder, di_loc);
     }

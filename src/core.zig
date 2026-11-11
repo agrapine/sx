@@ -140,7 +140,7 @@ pub const Compilation = struct {
         const ir_mod_ptr = try self.allocator.create(ir.Module);
         ir_mod_ptr.* = try self.lowerToIR();
         var emitter = ir.LLVMEmitter.init(self.allocator, ir_mod_ptr, "sx_module", self.target_config);
-        emitter.setDebugContext(&self.import_sources, self.file_path);
+        emitter.setDebugContext(&self.import_sources, &self.diagnostics.lines, self.file_path);
         emitter.emit();
         // Keep the IR module alive past LLVM emission so post-link
         // callbacks can re-enter the interpreter via `invokeByName`.

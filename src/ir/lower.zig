@@ -4656,7 +4656,7 @@ pub const Lowering = struct {
 
     /// Fail at the first `poison` a function holds that no reported error
     /// explains: lowering ended with none reported, so none may stand.
-    pub fn assertNoPoisonBeforeError(self: *const Lowering, d: *const errors.DiagnosticList) void {
+    pub fn assertNoPoisonBeforeError(self: *const Lowering, d: *errors.DiagnosticList) void {
         var it = self.poisons_before_error.iterator();
         const entry = it.next() orelse return;
         const site = entry.value_ptr.*;
