@@ -745,7 +745,7 @@ pub fn setMergeParamType(self: *Lowering, block: BlockId, ty: TypeId) void {
 
 /// An `if`/`match` arm body under the enclosing demand. Only a PURE-failable
 /// body's demand travels into the arms — every other position lowers them as
-/// statements, exactly as before.
+/// statements.
 fn lowerArmBody(self: *Lowering, node: *const Node, demand: lower_stmt.TailDemand) void {
     _ = self.lowerDemandedBody(node, if (demand == .error_only) demand else .none);
 }
@@ -753,10 +753,17 @@ fn lowerArmBody(self: *Lowering, node: *const Node, demand: lower_stmt.TailDeman
 /// One `inline if` / const-folded branch, selected at compile time: the whole
 /// construct collapses to it, so it inherits the demand the construct carried.
 fn lowerSelectedBranch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDemand) Ref {
-    if (demand != .error_only) return self.lowerInlineBranch(node);
+    if (!yieldsNothing(demand)) return self.lowerInlineBranch(node);
     lowerArmBody(self, node, demand);
     if (self.currentBlockHasTerminator()) return .none;
     return self.builder.constInt(0, .void);
+}
+
+/// Whether an `if`/`match` under `demand` yields nothing: a statement, whose
+/// arms are statements, and a PURE-failable body's tail, whose arms each take
+/// the demand themselves. No merge is typed for either.
+fn yieldsNothing(demand: lower_stmt.TailDemand) bool {
+    return demand == .none or demand == .error_only;
 }
 
 const LoweredCondition = struct {
@@ -840,10 +847,7 @@ fn contextualArmType(self: *Lowering, node: *const Node, inferred: TypeId) TypeI
 
 pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDemand) Ref {
     const ie = &node.data.if_expr;
-    // A PURE-failable body's tail `if` yields nothing: each live arm is its own
-    // demanded tail, an error arm takes the function's exit where it stands,
-    // and the merge carries no value for an arm's type to decide.
-    const error_only = demand == .error_only;
+    const valueless = yieldsNothing(demand);
     // An `if` used in VALUE position (a value context — `:=`/`=` RHS,
     // call arg, `return`, operand, struct-literal field, array element, index)
     // MUST have an `else` branch. Without one the expression has no value, so
@@ -878,7 +882,7 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
     if (self.tryConstBoolCondition(ie.condition)) |is_true| {
         if (is_true) {
             // Condition always true: only lower then-branch
-            if (!error_only and (ie.is_inline or self.force_block_value) and ie.else_branch != null) {
+            if (!valueless and (ie.is_inline or self.force_block_value) and ie.else_branch != null) {
                 return self.lowerReachedOperand(node, ie.then_branch);
             }
             lowerArmBody(self, ie.then_branch, demand);
@@ -887,7 +891,7 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
         } else {
             // Condition always false: only lower else-branch (if any)
             if (ie.else_branch) |eb| {
-                if (!error_only and (ie.is_inline or self.force_block_value)) {
+                if (!valueless and (ie.is_inline or self.force_block_value)) {
                     return self.lowerReachedOperand(node, eb);
                 }
                 lowerArmBody(self, eb, demand);
@@ -901,9 +905,9 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
     const cond = cond_lowered.test_bit;
     const has_else = ie.else_branch != null;
     // If-else produces a value when inline OR when in value position
-    // (force_block_value) — and never under `error_only`, where the ternary
-    // form is value-mode by its own shape yet still yields nothing.
-    var is_value = (ie.is_inline or self.force_block_value) and has_else and !error_only;
+    // (force_block_value) — and never under a demand that yields nothing, which
+    // the ternary form's value-mode shape does not override.
+    var is_value = (ie.is_inline or self.force_block_value) and has_else and !valueless;
 
     // Which arms statically DIVERGE (never reach the merge). A diverging arm
     // contributes no value, so it must not decide `result_type` — the LIVE arm's
@@ -1833,8 +1837,7 @@ fn claimCase(
 
 pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDemand) Ref {
     const me = &node.data.match_expr;
-    // A PURE-failable body's tail `match` yields nothing — see `lowerIfExpr`.
-    const error_only = demand == .error_only;
+    const valueless = yieldsNothing(demand);
     // inline if match: evaluate at compile time, only lower the matching arm
     if (me.is_comptime) {
         if (self.evalComptimeMatch(me)) |arm_body| {
@@ -2000,10 +2003,9 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
     // Determine if the match produces a value (has non-void arms)
     // For type-category matches (inside anyToString), only produce value when force_block_value
     // For regular enum/optional matches, always produce value if arms are non-void
-    // Under `error_only` no merge is typed, so the ordinary arm-type
-    // unification never runs: an error arm and an ordinary arm are not
-    // candidates for one result type, they are separate exits.
-    var inferred_result: TypeId = if (error_only) .void else self.inferMatchResultType(me);
+    // With no merge typed, the ordinary arm-type unification never runs: the
+    // arms are not candidates for one result type, they are separate exits.
+    var inferred_result: TypeId = if (valueless) .void else self.inferMatchResultType(me);
     // Arms not statically inferable (bare enum literals etc.): only a
     // value-position match (`force_block_value`) needs a concrete result —
     // use the contextually expected type. A statement match with non-value
@@ -2064,7 +2066,7 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
             }
         }
     }
-    const is_value = if (error_only) false else if (is_type_match) self.force_block_value else (self.force_block_value or (inferred_result != .void and inferred_result != .unresolved));
+    const is_value = if (valueless) false else if (is_type_match) self.force_block_value else (self.force_block_value or (inferred_result != .void and inferred_result != .unresolved));
     var result_type: TypeId = if (is_value) contextualArmType(self, node, inferred_result) else .void;
     // A fully-diverging match (`result_type == .noreturn` — every arm
     // `return`s / `raise`s / etc.) produces no value, so it builds no
