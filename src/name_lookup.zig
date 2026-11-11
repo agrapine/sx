@@ -27,7 +27,7 @@ pub const Context = struct {
     }
 
     pub fn root(self: Context) Context {
-        return .{ .table = self.table, .environment = self.table.fileEnvironment(self.source()).? };
+        return .{ .table = self.table, .environment = self.table.environment(self.environment).file };
     }
 
     pub fn author(decl: Declaration) ?Context {
@@ -182,9 +182,10 @@ pub fn parent(context: Context) ?Context {
         const enclosing = context.table.block(id).parent orelse return null;
         return .{ .table = context.table, .environment = context.table.block(enclosing).environment, .block = enclosing, .order = context.order };
     }
-    const path = context.table.environment(context.environment).scope_path;
+    const environment = context.table.environment(context.environment);
+    const path = environment.scope_path;
     if (path.len == 0) return null;
-    return .{ .table = context.table, .environment = context.table.findEnvironment(context.source(), path[0 .. path.len - 1]).?, .order = context.order };
+    return .{ .table = context.table, .environment = context.table.findEnvironment(environment.file, path[0 .. path.len - 1]).?, .order = context.order };
 }
 
 fn samePath(a: []const []const u8, b: []const []const u8) bool {
@@ -598,7 +599,7 @@ pub fn Query(comptime Backend: type) type {
         }
 
         fn addEnvironment(self: *Self, list: *std.ArrayList(Context), context: Context, path: []const []const u8) Error!void {
-            const env = context.table.findEnvironment(context.source(), path) orelse return;
+            const env = context.table.findEnvironment(context.table.environment(context.environment).file, path) orelse return;
             if (context.table.environment(env).scope == null) return;
             try self.appendEnvironment(list, .{ .table = context.table, .environment = env, .order = context.order });
         }

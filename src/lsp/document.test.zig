@@ -1003,7 +1003,7 @@ test "compiler and editor retain scope block imports without file-level leakage"
     for (doc.sema.?.symbols) |symbol| {
         try std.testing.expect(!std.mem.eql(u8, symbol.name, "left") and !std.mem.eql(u8, symbol.name, "right"));
     }
-    const detail = compiler.table.findEnvironment(path, &.{ "geo", "detail" }).?;
+    const detail = compiler.table.findEnvironment(compiler.table.fileEnvironment(path).?, &.{ "geo", "detail" }).?;
     const read = compiler.table.get(compiler.table.environment(detail).names.get("read").?).node.?;
     try std.testing.expectEqual(read.lexical_block.?, read.data.fn_decl.body.lexical_block.?);
     var subst = @import("../ast.zig").Substitution.init(alloc);

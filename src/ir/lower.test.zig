@@ -3866,7 +3866,7 @@ test "pending scope members and block imports retire at their owners" {
     const sibling = root.data.root.decls[1];
     try ast.stampLexicalBlock(sibling, file_block, &table.signature_writers);
     const sibling_block = try table.addScopeBlock(file_block, sibling);
-    const inner = table.findEnvironment("main.sx", &.{ "outer", "inner" }).?;
+    const inner = table.findEnvironment(file, &.{ "outer", "inner" }).?;
     var imported = try parser.Parser.init(alloc, "offered :: true;");
     const imported_root = try imported.parse();
     const part = try table.internEnvironment("part.sx", &.{});
