@@ -1,6 +1,7 @@
 const sxlex = @import("sxlex");
 
 pub const llvm_api = @import("llvm_api.zig");
+pub const heap = @import("heap.zig");
 pub const token = sxlex.token;
 pub const token_list = sxlex.token_list;
 pub const lexer = sxlex.lexer;

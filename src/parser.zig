@@ -5752,14 +5752,14 @@ pub const Parser = struct {
     /// Copy `text` into a freshly-allocated buffer with every `_` removed.
     /// Caller owns the returned slice (`self.allocator.free`).
     fn stripSeparators(self: *Parser, text: []const u8) ![]u8 {
-        const buf = try self.allocator.alloc(u8, text.len);
+        const buf = try self.allocator.alloc(u8, text.len - std.mem.countScalar(u8, text, '_'));
         var n: usize = 0;
         for (text) |c| {
             if (c == '_') continue;
             buf[n] = c;
             n += 1;
         }
-        return buf[0..n];
+        return buf;
     }
 
     /// After a `.` in member / enum-literal / variant position, a reserved

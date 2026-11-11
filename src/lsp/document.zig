@@ -124,8 +124,7 @@ pub const DocumentStore = struct {
     /// spellings of the same file share one Document.
     by_path: std.StringHashMap(*Document),
     /// Backs every Document's arenas, and must reclaim on free: an arena
-    /// child of an arena never returns its blocks, and `allocator` is the
-    /// process arena in production.
+    /// child of an arena never returns its blocks, and `allocator` may be one.
     backing: std.mem.Allocator,
     /// Analyses replaced since the last `reclaim`, which releases them once no
     /// request handler can still hold pointers into them.
@@ -166,7 +165,7 @@ pub const DocumentStore = struct {
     /// `file://` URI; both must land on the same Document. Identity-guarded:
     /// a respelling that can't be proven (stat) to name the same file keeps
     /// the caller's spelling. The key lives in `buffer`, in the caller's
-    /// frame: lookups run on every request and `allocator` never frees.
+    /// frame: lookups run on every request.
     fn canonKey(self: *const DocumentStore, buffer: *KeyBuffer, path: []const u8) []const u8 {
         buffer.* = std.heap.stackFallback(key_capacity, self.allocator);
         return sx.imports.canonicalizeEntryPath(buffer.get(), path);
