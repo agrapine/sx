@@ -534,7 +534,6 @@ pub const LexicalBlock = struct {
     parent: ?LexicalBlockId,
     node: *const Node,
     imports: std.ArrayList(*const Node) = .empty,
-    spreads: std.ArrayList(*const Node) = .empty,
 };
 
 pub const WrittenTarget = struct {
@@ -554,14 +553,14 @@ pub const SpreadSource = union(enum) {
 pub const Publication = enum { deferred, published };
 
 const EnvironmentKey = struct {
-    source: []const u8,
+    file: EnvironmentId,
     scope_path: []const []const u8,
 };
 
 const EnvironmentKeyContext = struct {
     pub fn hash(_: @This(), key: EnvironmentKey) u64 {
         var h = std.hash.Wyhash.init(0);
-        h.update(key.source);
+        std.hash.autoHash(&h, key.file);
         for (key.scope_path) |part| {
             std.hash.autoHash(&h, part.len);
             h.update(part);
@@ -570,7 +569,7 @@ const EnvironmentKeyContext = struct {
     }
 
     pub fn eql(_: @This(), a: EnvironmentKey, b: EnvironmentKey) bool {
-        if (!std.mem.eql(u8, a.source, b.source) or a.scope_path.len != b.scope_path.len) return false;
+        if (a.file != b.file or a.scope_path.len != b.scope_path.len) return false;
         for (a.scope_path, b.scope_path) |left, right| {
             if (!std.mem.eql(u8, left, right)) return false;
         }
@@ -580,10 +579,15 @@ const EnvironmentKeyContext = struct {
 
 pub const Environment = struct {
     source: []const u8,
+    /// The environment of the file this one belongs to: itself for a file's own.
+    file: EnvironmentId,
     scope_path: []const []const u8,
     scope: ?ScopeId = null,
     names: std.StringHashMap(DeclId),
     namespaces: std.StringHashMap(NamespaceTarget),
+    /// The published spreads of the environment's blocks, ordered by block,
+    /// then by publication.
+    spreads: std.ArrayList(*const Node) = .empty,
 };
 
 pub const NamespaceTarget = struct {
@@ -741,6 +745,7 @@ pub const DeclTable = struct {
             self.alloc.free(env.scope_path);
             env.names.deinit();
             env.namespaces.deinit();
+            env.spreads.deinit(self.alloc);
         }
         self.environments.deinit(self.alloc);
         var spellings = self.files.keyIterator();
@@ -753,10 +758,7 @@ pub const DeclTable = struct {
         }
         self.scopes.deinit(self.alloc);
         self.scopes_by_path.deinit();
-        for (self.blocks.items) |*block_info| {
-            block_info.imports.deinit(self.alloc);
-            block_info.spreads.deinit(self.alloc);
-        }
+        for (self.blocks.items) |*block_info| block_info.imports.deinit(self.alloc);
         self.blocks.deinit(self.alloc);
         self.written_targets.deinit();
         self.spread_sources.deinit();
@@ -954,17 +956,21 @@ pub const DeclTable = struct {
             else => .{ .path = spread.source },
         };
         try self.spread_sources.put(node, source);
-        if (publication == .published) try self.block(owner).spreads.append(self.alloc, node);
+        if (publication == .published) {
+            const published = &self.environment(self.block(owner).environment).spreads;
+            var at = published.items.len;
+            while (at > 0 and @intFromEnum(self.written_targets.get(published.items[at - 1]).?.block) > @intFromEnum(owner)) at -= 1;
+            try published.insert(self.alloc, at, node);
+        }
     }
 
     pub fn fileEnvironment(self: *const DeclTable, path: []const u8) ?EnvironmentId {
         return self.files.get(path);
     }
 
-    pub fn findEnvironment(self: *const DeclTable, source: []const u8, path: []const []const u8) ?EnvironmentId {
-        const root = self.fileEnvironment(source) orelse return null;
-        if (path.len == 0) return root;
-        return self.scoped_environments.get(.{ .source = self.environment(root).source, .scope_path = path });
+    pub fn findEnvironment(self: *const DeclTable, file: EnvironmentId, path: []const []const u8) ?EnvironmentId {
+        if (path.len == 0) return file;
+        return self.scoped_environments.get(.{ .file = file, .scope_path = path });
     }
 
     fn indexFile(self: *DeclTable, path: []const u8, id: EnvironmentId) !void {
@@ -987,6 +993,7 @@ pub const DeclTable = struct {
             const id: EnvironmentId = @enumFromInt(@as(u32, @intCast(self.environments.items.len)));
             try self.environments.append(self.alloc, .{
                 .source = canonical,
+                .file = id,
                 .scope_path = &.{},
                 .names = std.StringHashMap(DeclId).init(self.alloc),
                 .namespaces = std.StringHashMap(NamespaceTarget).init(self.alloc),
@@ -996,19 +1003,18 @@ pub const DeclTable = struct {
             break :blk id;
         };
         if (scope_path.len == 0) return root;
-        const source = self.environment(root).source;
-        if (self.scoped_environments.get(.{ .source = source, .scope_path = scope_path })) |id| return id;
+        if (self.findEnvironment(root, scope_path)) |id| return id;
         const parts = try self.alloc.alloc([]const u8, scope_path.len);
         for (scope_path, parts) |part, *copy| copy.* = try self.alloc.dupe(u8, part);
         const id: EnvironmentId = @enumFromInt(@as(u32, @intCast(self.environments.items.len)));
         try self.environments.append(self.alloc, .{
-            .source = try self.alloc.dupe(u8, source),
+            .source = try self.alloc.dupe(u8, self.environment(root).source),
+            .file = root,
             .scope_path = parts,
             .names = std.StringHashMap(DeclId).init(self.alloc),
             .namespaces = std.StringHashMap(NamespaceTarget).init(self.alloc),
         });
-        const env = self.environment(id);
-        try self.scoped_environments.put(.{ .source = env.source, .scope_path = env.scope_path }, id);
+        try self.scoped_environments.put(.{ .file = root, .scope_path = parts }, id);
         return id;
     }
 

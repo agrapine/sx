@@ -3866,7 +3866,7 @@ test "pending scope members and block imports retire at their owners" {
     const sibling = root.data.root.decls[1];
     try ast.stampLexicalBlock(sibling, file_block, &table.signature_writers);
     const sibling_block = try table.addScopeBlock(file_block, sibling);
-    const inner = table.findEnvironment("main.sx", &.{ "outer", "inner" }).?;
+    const inner = table.findEnvironment(file, &.{ "outer", "inner" }).?;
     var imported = try parser.Parser.init(alloc, "offered :: true;");
     const imported_root = try imported.parse();
     const part = try table.internEnvironment("part.sx", &.{});
@@ -3944,7 +3944,7 @@ test "pending spreads keep member finality separate from environment closure" {
     try std.testing.expect(!lowering.bareNamePending("absent"));
     try std.testing.expect(!lowering.bareNamePending("pool"));
     try std.testing.expect(lowering.namespaceMissWaits(.{ .namespace = "api", .environment = api_env, .member = "ready" }));
-    try std.testing.expectEqual(@as(usize, 0), table.block(api.data.scope_decl.body_block.?).spreads.items.len);
+    try std.testing.expectEqual(@as(usize, 0), table.environment(api_env).spreads.items.len);
     work.retire(spread_driver);
     try std.testing.expect(!work.environmentFinal(api_env));
     try std.testing.expect(!lowering.bareNamePending("ready"));

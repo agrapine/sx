@@ -4189,7 +4189,7 @@ pub const Lowering = struct {
                     .scope_view = if (qualifier == .scope) qualifier.scope else null,
                     .environment = switch (qualifier) {
                         .namespace => |namespace| namespace.environment,
-                        .scope => |scope| table.findEnvironment(scope.context.source(), scope.path),
+                        .scope => |scope| table.findEnvironment(scope.context.root().environment, scope.path),
                     },
                 } },
             };

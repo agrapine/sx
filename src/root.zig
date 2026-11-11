@@ -24,6 +24,7 @@ pub const sema = @import("sema.zig");
 pub const sema_tests = @import("sema.test.zig");
 pub const imports = @import("imports.zig");
 pub const imports_tests = @import("imports.test.zig");
+pub const name_lookup_tests = @import("name_lookup.test.zig");
 pub const core = @import("core.zig");
 pub const c_import = @import("c_import.zig");
 pub const c_import_tests = @import("c_import.test.zig");
