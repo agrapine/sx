@@ -6676,6 +6676,9 @@ binary because no runtime root reaches it.
 | `manifestPath: string`, `keystorePath: string` | `@run` or CLI | Android AndroidManifest.xml and keystore overrides |
 | `urlSchemes`, `linkDomains: List(string)` | `addUrlScheme(scheme)`, `addLinkDomain(domain)` | the URL schemes the app opens, and the domains whose https links it opens |
 | `backgroundFetch: bool` | `@run` | iOS: the app runs a background fetch, whose task identifier is the bundle identifier with `BACKGROUND_FETCH_TASK_SUFFIX` (`.backgroundFetch`) |
+| `pushNotifications: bool` | `@run` | iOS: the app registers for pushes, so it claims the `aps-environment` entitlement |
+| `androidPermissions: List(string)` | `addAndroidPermission(name)` | Android: permissions the app takes beyond the platform's |
+| `androidReceivers: List(AndroidReceiver)` | `addAndroidReceiver(.{ path, action, permission })` | Android: sx receivers exported to the senders of `action` that hold `permission` |
 | `jniClassRuntimePaths`, `jniClassJavaSources`, `jniClassSuperclasses: List(string)` | compiler | every sx-defined `@JniClass`'s Java source and fully-qualified superclass for the APK bundler, by runtime path |
 | `jniMainRuntimePaths: List(string)` | compiler | the `main = true` classes among them; the manifest launches the first |
 
@@ -6746,6 +6749,7 @@ the Apple path. Per target:
 | Embed `Frameworks/<Name>.framework/` (recursive `cp -R` per `-F` search path) | — | when present | when present |
 | Extract entitlements (`security cms -D` + `plutil -extract Entitlements` + `plutil -extract ApplicationIdentifierPrefix.0` + `plutil -replace application-identifier` resolving `<TEAM>.*` → `<TEAM>.<bundleId>`) | — | — | when `opts.provisioningProfile` set |
 | Claim `linkDomains` as `applinks:<domain>` in `com.apple.developer.associated-domains`, which the profile must grant | — | — | when `linkDomains` is set |
+| Claim pushes in `aps-environment` | — | `development`, linked into the binary's `__TEXT,__entitlements` section from `.sx-tmp/simulator-entitlements.plist` | the profile's, which it must grant |
 | Codesign | ad-hoc (`-`) | ad-hoc | `--sign <identity> --entitlements <ent>` |
 
 ### Android `.apk` flow (`bundle.sx::androidBundleMain`)
@@ -6757,7 +6761,7 @@ The Android branch:
 3. **Stage `<apk>.stage/lib/arm64-v8a/<libfoo.so>`** — `fs.copyFile` from the linked output.
 4. **Manifest** — user-supplied via `opts.manifestPath`, or synthesized:
    - `NativeActivity` shape when no `main = true` is declared.
-   - `main = true` Activity shape with `android:name="<runtime_path_with_dots>"` + `android:hasCode="true"` otherwise. The Activity is `singleTask`, so a link reaches the running instance through `onNewIntent`; a `VIEW` intent filter opens the `urlSchemes`, and an `autoVerify` one the https links of the `linkDomains`. Each class whose superclass is `android.app.job.JobService` is a `<service>` bound by `BIND_JOB_SERVICE`, with the `RECEIVE_BOOT_COMPLETED` and `INTERNET` permissions.
+   - `main = true` Activity shape with `android:name="<runtime_path_with_dots>"` + `android:hasCode="true"` otherwise. The Activity is `singleTask`, so a link reaches the running instance through `onNewIntent`; a `VIEW` intent filter opens the `urlSchemes`, and an `autoVerify` one the https links of the `linkDomains`. Each class whose superclass is `android.app.job.JobService` is a `<service>` bound by `BIND_JOB_SERVICE`, with the `RECEIVE_BOOT_COMPLETED` and `INTERNET` permissions, and each whose superclass is `android.content.BroadcastReceiver` a `<receiver>`: one `androidReceivers` claims (`addAndroidReceiver`) is exported to the senders holding its `permission` and filters its `action`, any other is unexported. The app takes the `POST_NOTIFICATIONS` permission and each one `androidPermissions` claims (`addAndroidPermission`).
 5. **Compile the sx-defined classes' Java sources** — each loads the app's library in its static initializer, since the system can start a service in a process no Activity ran in. Write each entry's `javaSource` to `<stage>/java/<pkg>/<Cls>.java`, run `javac --release 11 -classpath <android.jar>` to `<stage>/classes/`, run `d8 --release --lib <android.jar> --output <stage>` to produce `<stage>/classes.dex`. `javac` discovered via `$JAVA_HOME/bin/javac` then `command -v javac`.
 6. **`aapt2 link -I <android.jar> --manifest <m> -o <unaligned>`**.
 7. **Append archives** — `zip -q -r <unaligned> lib/`, then `zip -q <unaligned> classes.dex` (if dex was produced), then `zip` each registered asset dir at its `dest` path.

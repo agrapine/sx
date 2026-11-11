@@ -33,7 +33,11 @@ bundleMain :: (opts: *@BuildOptions) -> bool {
     // Run the standard build core first (emit the object + link the binary) — an
     // `@onBuild` override REPLACES defaultPipeline, so the bundler owns the whole
     // pipeline: emit + link, then wrap the linked binary into the `.app` / `.apk`.
-    if !emitAndLink(opts) { return false; }
+    linkFlags : List(string) = .{};
+    if opts.isIosSimulator() and opts.pushNotifications and opts.bundlePath.len > 0 {
+        if !simulatorEntitlementSection(*linkFlags) { return false; }
+    }
+    if !emitAndLink(opts, linkFlags.items) { return false; }
 
     binary := opts.binaryPath;
     bundle := opts.bundlePath;
@@ -175,12 +179,14 @@ bundleMain :: (opts: *@BuildOptions) -> bool {
             if e := extractEntitlements(profile, bid) {
                 entPath = e;
                 if opts.linkDomains.len > 0 and !claimLinkDomains(entPath, opts.linkDomains.items) { return false; }
+                if opts.pushNotifications and !profileGrantsPushes(entPath) { return false; }
             } else {
                 print("error: bundle: failed to extract entitlements from provisioning profile\n");
                 return false;
             }
         }
     }
+
     if !codesign(bundle, identity, entPath) {
         return false;
     }
@@ -613,6 +619,49 @@ claimLinkDomains :: (entPath: string, domains: []string) -> bool {
     false
 }
 
+// The aps-environment entitlement, which a device build's profile grants
+// when its app id has the Push Notifications capability.
+profileGrantsPushes :: (entPath: string) -> bool {
+    if r := process.run(format("plutil -extract aps-environment raw -o - \"{}\" 2>&1", entPath)) {
+        if r.exitCode == 0 { return true; }
+        print("error: the provisioning profile does not grant push notifications; enable the Push Notifications capability on the app id to register for pushes\n");
+        return false;
+    }
+    print("error: plutil spawn failed\n");
+    false
+}
+
+SIMULATOR_ENTITLEMENTS_PATH :: ".sx-tmp/simulator-entitlements.plist";
+
+// An iOS simulator app's entitlements are a section of its binary, where a
+// device app's are in its signature: the link flags that write them there.
+simulatorEntitlementSection :: (flags: *List(string)) -> bool {
+    if !fs.createDirAll(".sx-tmp") or !fs.writeFile(SIMULATOR_ENTITLEMENTS_PATH, simulatorEntitlements()) {
+        print("error: bundle: failed to write the simulator's entitlements\n");
+        return false;
+    }
+    flags.append("-sectcreate");
+    flags.append("__TEXT");
+    flags.append("__entitlements");
+    flags.append(SIMULATOR_ENTITLEMENTS_PATH);
+    true
+}
+
+// An app that registers for pushes in the simulator registers with APNs's
+// development environment.
+simulatorEntitlements :: () -> string {
+    @string PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>aps-environment</key>
+    <string>development</string>
+</dict>
+</plist>
+PLIST
+}
+
 // Codesign the bundle. Empty `entPath` means no `--entitlements`
 // flag (macOS / iOS-sim / ad-hoc). Folds stderr into stdout so a
 // failing run hands the user a useful diagnostic.
@@ -965,7 +1014,10 @@ libNameFromSoBasename :: (basename: string) -> string {
 // app's link schemes, and the https links of its link domains, which
 // Android verifies against each domain's `assetlinks.json`. Each sx class
 // that extends JobService is a job service, which a persisted job needs
-// the boot permission for and a fetch the network permission.
+// the boot permission for and a fetch the network permission, and each that
+// extends BroadcastReceiver a receiver, exported to the senders of the
+// action it claims or else reached by the app's own broadcasts only. The app
+// may ask the user to let it notify, and takes the permissions it claims.
 // Otherwise it falls back to the legacy NativeActivity shape with an
 // `android.app.lib_name` meta-data entry pointing at the .so.
 buildAndroidManifest :: (opts: *@BuildOptions, package: string, libName: string) -> string {
@@ -985,6 +1037,7 @@ buildAndroidManifest :: (opts: *@BuildOptions, package: string, libName: string)
     android:versionCode="1"
     android:versionName="1.0">
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 {}    <application android:label="{}" android:hasCode="true">
         <activity
             android:name="{}"
@@ -998,9 +1051,9 @@ buildAndroidManifest :: (opts: *@BuildOptions, package: string, libName: string)
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 {}        </activity>
-{}    </application>
+{}{}    </application>
 </manifest>
-MANIFEST, pkgEsc, androidPermissions(opts), libEsc, clsEsc, libEsc, androidLinkFilters(opts), androidServices(opts));
+MANIFEST, pkgEsc, androidPermissions(opts), libEsc, clsEsc, libEsc, androidLinkFilters(opts), androidServices(opts), androidReceivers(opts));
     }
     // NativeActivity fallback — the .so provides ANativeActivity_onCreate.
     format(@string MANIFEST
@@ -1028,22 +1081,37 @@ MANIFEST, pkgEsc, libEsc, libEsc, libEsc)
 }
 
 ANDROID_JOB_SERVICE :: "android.app.job.JobService";
+ANDROID_BROADCAST_RECEIVER :: "android.content.BroadcastReceiver";
 
-// The runtime paths of the sx classes that extend JobService.
-androidJobServices :: (opts: *@BuildOptions) -> List(string) {
-    services : List(string) = .{};
+// The runtime paths of the sx classes that extend `superclass`.
+androidSubclasses :: (opts: *@BuildOptions, superclass: string) -> List(string) {
+    found : List(string) = .{};
     for path, i in opts.jniClassRuntimePaths.items, 0.. {
-        if opts.jniClassSuperclasses.items[i] == ANDROID_JOB_SERVICE { services.append(path); }
+        if opts.jniClassSuperclasses.items[i] == superclass { found.append(path); }
     }
-    services
+    found
 }
 
+androidJobServices :: (opts: *@BuildOptions) -> List(string) => androidSubclasses(opts, ANDROID_JOB_SERVICE);
+
+// The permissions a background fetch needs, then the ones the app claims,
+// each once.
 androidPermissions :: (opts: *@BuildOptions) -> string {
-    if androidJobServices(opts).len == 0 { return ""; }
-    @string MANIFEST
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <uses-permission android:name="android.permission.INTERNET" />
-MANIFEST
+    names : List(string) = .{};
+    if androidJobServices(opts).len > 0 {
+        names.append("android.permission.RECEIVE_BOOT_COMPLETED");
+        names.append("android.permission.INTERNET");
+    }
+    for name in opts.androidPermissions.items {
+        claimed := false;
+        for other in names.items { if other == name { claimed = true; } }
+        if !claimed { names.append(name); }
+    }
+    permissions := "";
+    for name in names.items {
+        permissions = concat(permissions, format("    <uses-permission android:name=\"{}\" />\n", xml.escape(name)));
+    }
+    permissions
 }
 
 androidLinkFilters :: (opts: *@BuildOptions) -> string {
@@ -1083,6 +1151,37 @@ androidServices :: (opts: *@BuildOptions) -> string {
 MANIFEST, xml.escape(slashToDot(path))));
     }
     services
+}
+
+// Each sx receiver: one the app claims in `androidReceivers` takes its
+// action's broadcasts from senders holding its permission; any other only
+// the app's own broadcasts reach.
+androidReceivers :: (opts: *@BuildOptions) -> string {
+    receivers := "";
+    for path in androidSubclasses(opts, ANDROID_BROADCAST_RECEIVER).items {
+        name := xml.escape(slashToDot(path));
+        claimed : ?AndroidReceiver = null;
+        for r in opts.androidReceivers.items { if r.path == path { claimed = r; } }
+        if r := claimed {
+            receivers = concat(receivers, format(@string MANIFEST
+        <receiver
+            android:name="{}"
+            android:exported="true"
+            android:permission="{}">
+            <intent-filter>
+                <action android:name="{}" />
+            </intent-filter>
+        </receiver>
+MANIFEST, name, xml.escape(r.permission), xml.escape(r.action)));
+        } else {
+            receivers = concat(receivers, format(@string MANIFEST
+        <receiver
+            android:name="{}"
+            android:exported="false" />
+MANIFEST, name));
+        }
+    }
+    receivers
 }
 
 // `co/swipelab/sxchess/SxApp` → `co.swipelab.sxchess.SxApp`.

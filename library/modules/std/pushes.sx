@@ -1,0 +1,591 @@
+// pushes — a server's notifications to the installs of its app: through APNs to
+// iOS, through FCM to Android. An install hands its server the token the push
+// service gave it, and the server sends to it.
+//
+//     roots := fs.readFile("/etc/ssl/cert.pem")?!;    // the system's trusted roots
+//
+//     apns : pushes.Apns = ---;
+//     try apns.setup(.{ key = p8, keyId = "ABC123DEFG", teamId = "DEF123GHIJ", topic = "co.example.app" }, .ca{roots});
+//     defer apns.deinit();
+//     apns.send(token, .{ title = "Your move", body = "Ana played e4" }) catch |e| match e {
+//         case .Unregistered: forget(token);
+//         else: log(e);
+//     };
+//
+//     fcm : pushes.Fcm = ---;
+//     try fcm.setup(serviceAccount, .ca{roots});
+//     defer fcm.deinit();
+//     try fcm.send(token, .{ title = "Your move", body = "Ana played e4" });
+//
+// An Apns sends over one HTTP/2 connection it keeps open, under a provider
+// token it signs with the key and signs again every 50 minutes. An Fcm sends
+// through FCM's HTTP v1 API under the OAuth token the service account's key
+// buys, bought again before it lapses. A sender that finds its connection
+// closed, or its token refused as expired, sends once more. A sender sends on
+// one thread at a time.
+//
+// Importing this module compiles mbedTLS.
+pushes :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/http.sx";
+    @import "modules/std/json.sx";
+    @import "modules/std/jwt.sx";
+    @import "modules/std/http/tls_mbedtls.sx";
+
+    // What a push shows on the device.
+    Message :: struct {
+        title: string;
+        body: string;
+        // The count the app's icon shows; null leaves it as it is.
+        badge: ?i64 = null;
+        // A later push with the same id takes this one's place on the device.
+        id: ?string = null;
+    }
+
+    Error :: error {
+        // The token reaches no install of this app: the app is gone from the
+        // device, or the token was replaced, is malformed, or belongs to
+        // another sender. Stop sending to it.
+        Unregistered;
+        // The service refused the sender's credentials: the key, its id, the
+        // team, the topic, or the service account.
+        Credentials;
+        // The service is down or busy, or throttles the sender. Send again
+        // later.
+        Unavailable;
+        // The service refused the push itself.
+        Rejected: Rejection;
+        // The service could not be reached, or the connection broke off.
+        Transport;
+    }
+
+    // The HTTP status of a refused push and the service's reason, one of the
+    // reasons it documents; null for a reason it does not.
+    Rejection :: struct {
+        status: i64;
+        reason: ?string;
+    }
+
+    SetupError :: error {
+        // The key is not the private key the service signs with: a P-256
+        // key for APNs, an RSA key for FCM.
+        Key;
+        // The service account is not one: a field it needs is missing.
+        Account;
+        // The trusted roots did not parse, or the random generator did not
+        // seed.
+        Trust;
+    }
+
+    // ── APNs ───────────────────────────────────────────────────────────
+
+    // Where an Apns sends: one of Apple's gateways. A development build's
+    // token reaches its install only through the development gateway.
+    ApnsGateway :: struct {
+        host: string;
+        port: i64 = 443;
+    }
+
+    APNS_PRODUCTION :: ApnsGateway{ host = "api.push.apple.com" };
+    APNS_DEVELOPMENT :: ApnsGateway{ host = "api.sandbox.push.apple.com" };
+
+    // The sender's credentials: the .p8 key APNs issued, its key id, the
+    // developer team, and the topic, the app's bundle identifier.
+    ApnsKey :: struct {
+        key: string;
+        keyId: string;
+        teamId: string;
+        topic: string;
+    }
+
+    // APNs refuses a provider token signed more than an hour ago, and one
+    // signed again sooner than 20 minutes after the last.
+    private APNS_TOKEN_SECONDS :: 3000;
+
+    private APNS_REASONS : [32]string : .[
+        "BadCollapseId", "BadDeviceToken", "BadExpirationDate", "BadMessageId", "BadPriority",
+        "BadTopic", "DeviceTokenNotForTopic", "DuplicateHeaders", "IdleTimeout", "InvalidPushType",
+        "MissingDeviceToken", "MissingTopic", "PayloadEmpty", "TopicDisallowed", "BadCertificate",
+        "BadCertificateEnvironment", "ExpiredProviderToken", "Forbidden", "InvalidProviderToken",
+        "MissingProviderToken", "UnrelatedKeyIdInToken", "BadEnvironmentKeyIdInToken", "BadPath",
+        "MethodNotAllowed", "ExpiredToken", "Unregistered", "PayloadTooLarge",
+        "TooManyProviderTokenUpdates", "TooManyRequests", "InternalServerError", "ServiceUnavailable",
+        "Shutdown",
+    ];
+
+    // A provider token and the second it was signed.
+    private ProviderToken :: struct {
+        text: string;
+        signed: i64;
+    }
+
+    // Its strings and buffers are `a`'s, the context.allocator current at
+    // `setup`. The signer and the TLS configuration point into the value
+    // itself, so an Apns is set up in place.
+    Apns :: struct {
+        signer: jwt.Signer;
+        tls: TlsClientConfig;
+        keyId: string;
+        teamId: string;
+        topic: string;
+        host: string;
+        port: i64;
+        conn: ?*http.H2Conn = null;
+        token: ?ProviderToken = null;
+        a: Allocator;
+
+        setup :: (self: *Apns, key: ApnsKey, trust: TlsTrust, gateway: ApnsGateway = APNS_PRODUCTION) -> !SetupError {
+            self.signer.setup(key.key) catch { raise .Key; };
+            if self.signer.algorithm != .es256 {
+                self.signer.deinit();
+                raise .Key;
+            }
+            self.tls.setup(trust, alpn = .["h2"]) catch {
+                self.signer.deinit();
+                raise .Trust;
+            };
+            a := context.allocator;
+            self.keyId = mem.clone(a, key.keyId);
+            self.teamId = mem.clone(a, key.teamId);
+            self.topic = mem.clone(a, key.topic);
+            self.host = mem.clone(a, gateway.host);
+            self.port = gateway.port;
+            self.conn = null;
+            self.token = null;
+            self.a = a;
+        }
+
+        deinit :: (self: *Apns) {
+            self.hangUp();
+            self.dropToken();
+            mem.free(self.a, self.keyId);
+            mem.free(self.a, self.teamId);
+            mem.free(self.a, self.topic);
+            mem.free(self.a, self.host);
+            self.tls.deinit();
+            self.signer.deinit();
+        }
+
+        // Sends `message` to the install `deviceToken`, the hex text of the
+        // token the install registered with.
+        send :: (self: *Apns, deviceToken: string, message: Message) -> !Error {
+            if !isHex(deviceToken) { raise .Unregistered; }
+            path := concat("/3/device/", deviceToken);
+            defer mem.free(context.allocator, path);
+            body := apnsPayload(message);
+            defer mem.free(context.allocator, body);
+            again := true;
+            while true {
+                token := try self.providerToken();
+                bearer := concat("bearer ", token);
+                defer mem.free(context.allocator, bearer);
+                headers : [5]http.H2Header = .[
+                    .{ name = "authorization", value = bearer },
+                    .{ name = "apns-topic", value = self.topic },
+                    .{ name = "apns-push-type", value = "alert" },
+                    .{ name = "apns-priority", value = "10" },
+                    .{ name = "apns-collapse-id", value = message.id ?? "" },
+                ];
+                count := if message.id == null then 4 else 5;
+                conn := try self.connection();
+                res := conn.request(.{ method = "POST", authority = self.host, path = path, headers = headers[..count], body = body }) catch |e| {
+                    self.hangUp();
+                    if again and (e == http.H2Err.Closed or e == http.H2Err.Send) {
+                        again = false;
+                        continue;
+                    }
+                    raise .Transport;
+                };
+                defer res.deinit();
+                if res.status == 200 { return; }
+                reason := apnsReason(res.body);
+                if again and res.status == 403 and reason == "ExpiredProviderToken" {
+                    again = false;
+                    self.dropToken();
+                    continue;
+                }
+                if res.status == 410 { raise .Unregistered; }
+                if res.status == 400 and (reason == "BadDeviceToken" or reason == "DeviceTokenNotForTopic") { raise .Unregistered; }
+                if res.status == 403 { raise .Credentials; }
+                if res.status == 429 or res.status >= 500 { raise .Unavailable; }
+                raise .Rejected{ status = res.status, reason = reason };
+            }
+        }
+
+        // The provider token, signed again once it is 50 minutes old.
+        providerToken :: (self: *Apns) -> (string, !Error) {
+            now := time.nowSecs();
+            if t := self.token {
+                if now - t.signed < APNS_TOKEN_SECONDS { return t.text; }
+                self.dropToken();
+            }
+            claims := StringBuilder.init();
+            claims.write("{\"iss\":");
+            w := json.Writer.init(claims);
+            w.str(self.teamId);
+            claims.write(",\"iat\":");
+            n := intToString(now);
+            claims.write(n);
+            mem.free(context.allocator, n);
+            claims.write("}");
+            text := claims.finish();
+            defer mem.free(context.allocator, text);
+            signed := self.signer.sign(self.keyId, text) catch { raise .Credentials; };
+            defer mem.free(context.allocator, signed);
+            token := mem.clone(self.a, signed);
+            self.token = .{ text = token, signed = now };
+            token
+        }
+
+        dropToken :: (self: *Apns) {
+            if t := self.token {
+                mem.free(self.a, t.text);
+                self.token = null;
+            }
+        }
+
+        // The open connection, or a new one, whose buffers are `a`'s.
+        connection :: (self: *Apns) -> (*http.H2Conn, !Error) {
+            if conn := self.conn { return conn; }
+            conn := mem.create(self.a, http.H2Conn);
+            failed := false;
+            push .{ allocator = self.a } {
+                opened, e := http.H2Conn.open(self.host, self.port, .{ tls = (*self.tls).(http.TlsDialer), connectTimeoutMs = 10000, ioTimeoutMs = 30000 });
+                if e { failed = true; } else { conn.* = opened; }
+            }
+            if failed {
+                mem.free(self.a, conn);
+                raise .Transport;
+            }
+            self.conn = conn;
+            conn
+        }
+
+        hangUp :: (self: *Apns) {
+            if conn := self.conn {
+                conn.close();
+                mem.free(self.a, conn);
+                self.conn = null;
+            }
+        }
+    }
+
+    private apnsPayload :: (message: Message) -> string {
+        out := StringBuilder.init();
+        w := json.Writer.init(out);
+        out.write("{\"aps\":{\"alert\":{\"title\":");
+        w.str(message.title);
+        out.write(",\"body\":");
+        w.str(message.body);
+        out.write("},\"sound\":\"default\"");
+        if badge := message.badge {
+            out.write(",\"badge\":");
+            n := intToString(badge);
+            out.write(n);
+            mem.free(context.allocator, n);
+        }
+        out.write("}}");
+        out.finish()
+    }
+
+    private ApnsRefusal :: struct {
+        reason: ?string = null;
+    }
+
+    private apnsReason :: (body: string) -> ?string {
+        scratch := mem.Arena.init(context.allocator, 256);
+        defer scratch.deinit();
+        reason : ?string = null;
+        push .{ allocator = scratch } {
+            refusal, e := json.parse(ApnsRefusal, body);
+            if !e {
+                if text := refusal.reason { reason = knownReason(text, APNS_REASONS[..]); }
+            }
+        }
+        reason
+    }
+
+    private isHex :: (text: string) -> bool {
+        if text.len == 0 { return false; }
+        for ch in text {
+            if encoding.hexValue(ch) == null { return false; }
+        }
+        true
+    }
+
+    // The documented reason `text` is, as the module's own string, which an
+    // error's payload can carry past the response that held `text`.
+    private knownReason :: (text: string, known: []string) -> ?string {
+        for k in known {
+            if k == text { return k; }
+        }
+        null
+    }
+
+    // ── FCM ────────────────────────────────────────────────────────────
+
+    FCM_ENDPOINT :: "https://fcm.googleapis.com";
+
+    private FCM_SCOPE :: "https://www.googleapis.com/auth/firebase.messaging";
+
+    // An OAuth token is bought again a minute before it lapses.
+    private FCM_TOKEN_MARGIN :: 60;
+
+    private FCM_REASONS : [12]string : .[
+        "UNSPECIFIED_ERROR", "INVALID_ARGUMENT", "UNREGISTERED", "SENDER_ID_MISMATCH",
+        "QUOTA_EXCEEDED", "UNAVAILABLE", "INTERNAL", "THIRD_PARTY_AUTH_ERROR",
+        "UNAUTHENTICATED", "PERMISSION_DENIED", "NOT_FOUND", "RESOURCE_EXHAUSTED",
+    ];
+
+    // The service account's JSON key, as the Firebase console hands it out.
+    private ServiceAccount :: struct {
+        project_id: ?string = null;
+        private_key_id: ?string = null;
+        private_key: ?string = null;
+        client_email: ?string = null;
+        token_uri: ?string = null;
+    }
+
+    private OAuthToken :: struct {
+        access_token: ?string = null;
+        expires_in: ?i64 = null;
+    }
+
+    // An OAuth token and the second the sender buys the next one.
+    private AccessToken :: struct {
+        text: string;
+        lapses: i64;
+    }
+
+    // Its strings and its connections are `a`'s, the context.allocator
+    // current at `setup`. The signer and the TLS configuration point into the
+    // value itself, so an Fcm is set up in place.
+    Fcm :: struct {
+        signer: jwt.Signer;
+        tls: TlsClientConfig;
+        pool: http.ClientPool;
+        keyId: ?string;
+        clientEmail: string;
+        tokenUri: string;
+        sendUrl: string;
+        access: ?AccessToken = null;
+        a: Allocator;
+
+        // `account` is the service account's JSON key; `endpoint` is where
+        // FCM's API is.
+        setup :: (self: *Fcm, account: string, trust: TlsTrust, endpoint: string = FCM_ENDPOINT) -> !SetupError {
+            scratch := mem.Arena.init(context.allocator, 4096);
+            defer scratch.deinit();
+            parsed : ?ServiceAccount = null;
+            push .{ allocator = scratch } {
+                fields, e := json.parse(ServiceAccount, account);
+                if !e { parsed = fields; }
+            }
+            fields := parsed ?? { raise .Account; };
+            projectId := fields.project_id ?? { raise .Account; };
+            privateKey := fields.private_key ?? { raise .Account; };
+            clientEmail := fields.client_email ?? { raise .Account; };
+            tokenUri := fields.token_uri ?? { raise .Account; };
+            self.signer.setup(privateKey) catch { raise .Key; };
+            if self.signer.algorithm != .rs256 {
+                self.signer.deinit();
+                raise .Key;
+            }
+            self.tls.setup(trust) catch {
+                self.signer.deinit();
+                raise .Trust;
+            };
+            a := context.allocator;
+            self.keyId = null;
+            if id := fields.private_key_id { self.keyId = mem.clone(a, id); }
+            self.clientEmail = mem.clone(a, clientEmail);
+            self.tokenUri = mem.clone(a, tokenUri);
+            self.sendUrl = concat(endpoint, "/v1/projects/", projectId, "/messages:send");
+            self.access = null;
+            self.a = a;
+            self.pool = http.ClientPool.init(.{ tls = (*self.tls).(http.TlsDialer), connectTimeoutMs = 10000, ioTimeoutMs = 30000 });
+        }
+
+        deinit :: (self: *Fcm) {
+            self.pool.close();
+            self.dropAccess();
+            if id := self.keyId { mem.free(self.a, id); }
+            mem.free(self.a, self.clientEmail);
+            mem.free(self.a, self.tokenUri);
+            mem.free(self.a, self.sendUrl);
+            self.tls.deinit();
+            self.signer.deinit();
+        }
+
+        // Sends `message` to the install `deviceToken`, the registration
+        // token FCM gave it.
+        send :: (self: *Fcm, deviceToken: string, message: Message) -> !Error {
+            body := fcmPayload(deviceToken, message);
+            defer mem.free(context.allocator, body);
+            again := true;
+            while true {
+                access := try self.accessToken();
+                headers := concat("Authorization: Bearer ", access, "\r\nContent-Type: application/json; charset=UTF-8\r\n");
+                defer mem.free(context.allocator, headers);
+                res := self.pool.fetch("POST", self.sendUrl, headers, body) catch { raise .Transport; };
+                defer res.deinit();
+                if res.status == 200 { return; }
+                reason := fcmReason(res.body);
+                if again and res.status == 401 {
+                    again = false;
+                    self.dropAccess();
+                    continue;
+                }
+                if reason == "UNREGISTERED" or reason == "SENDER_ID_MISMATCH" { raise .Unregistered; }
+                if res.status == 401 or res.status == 403 { raise .Credentials; }
+                if res.status == 429 or res.status >= 500 { raise .Unavailable; }
+                raise .Rejected{ status = res.status, reason = reason };
+            }
+        }
+
+        // The OAuth token, bought with a JWT the key signs.
+        accessToken :: (self: *Fcm) -> (string, !Error) {
+            now := time.nowSecs();
+            if t := self.access {
+                if now < t.lapses { return t.text; }
+                self.dropAccess();
+            }
+            claims := StringBuilder.init();
+            w := json.Writer.init(claims);
+            claims.write("{\"iss\":");
+            w.str(self.clientEmail);
+            claims.write(",\"scope\":");
+            w.str(FCM_SCOPE);
+            claims.write(",\"aud\":");
+            w.str(self.tokenUri);
+            n := intToString(now);
+            claims.write(",\"iat\":");
+            claims.write(n);
+            mem.free(context.allocator, n);
+            n = intToString(now + 3600);
+            claims.write(",\"exp\":");
+            claims.write(n);
+            mem.free(context.allocator, n);
+            claims.write("}");
+            text := claims.finish();
+            defer mem.free(context.allocator, text);
+            assertion := self.signer.sign(self.keyId, text) catch { raise .Credentials; };
+            defer mem.free(context.allocator, assertion);
+            form := concat("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=", assertion);
+            defer mem.free(context.allocator, form);
+            res := self.pool.fetch("POST", self.tokenUri, "Content-Type: application/x-www-form-urlencoded\r\n", form) catch { raise .Transport; };
+            defer res.deinit();
+            if res.status == 400 or res.status == 401 or res.status == 403 { raise .Credentials; }
+            if res.status != 200 { raise .Unavailable; }
+            scratch := mem.Arena.init(context.allocator, 1024);
+            defer scratch.deinit();
+            granted : ?OAuthToken = null;
+            push .{ allocator = scratch } {
+                parsed, e := json.parse(OAuthToken, res.body);
+                if !e { granted = parsed; }
+            }
+            grant := granted ?? { raise .Transport; };
+            access := grant.access_token ?? { raise .Transport; };
+            lasts := grant.expires_in ?? { raise .Transport; };
+            token := mem.clone(self.a, access);
+            self.access = .{ text = token, lapses = now + lasts - FCM_TOKEN_MARGIN };
+            token
+        }
+
+        dropAccess :: (self: *Fcm) {
+            if t := self.access {
+                mem.free(self.a, t.text);
+                self.access = null;
+            }
+        }
+    }
+
+    private fcmPayload :: (deviceToken: string, message: Message) -> string {
+        out := StringBuilder.init();
+        w := json.Writer.init(out);
+        out.write("{\"message\":{\"token\":");
+        w.str(deviceToken);
+        out.write(",\"notification\":{\"title\":");
+        w.str(message.title);
+        out.write(",\"body\":");
+        w.str(message.body);
+        out.write("}");
+        if message.id != null or message.badge != null {
+            out.write(",\"android\":{");
+            if id := message.id {
+                out.write("\"collapse_key\":");
+                w.str(id);
+                out.write(",");
+            }
+            out.write("\"notification\":{");
+            if id := message.id {
+                out.write("\"tag\":");
+                w.str(id);
+                if message.badge != null { out.write(","); }
+            }
+            if badge := message.badge {
+                out.write("\"notification_count\":");
+                n := intToString(badge);
+                out.write(n);
+                mem.free(context.allocator, n);
+            }
+            out.write("}}");
+        }
+        out.write("}}");
+        out.finish()
+    }
+
+    // FCM's error code for a refused push, or the status of its error where
+    // it gives no code.
+    private fcmReason :: (body: string) -> ?string {
+        scratch := mem.Arena.init(context.allocator, 1024);
+        defer scratch.deinit();
+        reason : ?string = null;
+        push .{ allocator = scratch } {
+            doc, e := json.parse(body);
+            if !e { reason = fcmErrorCode(doc); }
+        }
+        reason
+    }
+
+    private fcmErrorCode :: (doc: json.Value) -> ?string {
+        if failure := field(doc, "error") {
+            if details := field(failure, "details") {
+                match details {
+                    case .array: |items| {
+                        for d in items.items {
+                            if code := field(d, "errorCode") {
+                                if text := stringOf(code) { return knownReason(text, FCM_REASONS[..]); }
+                            }
+                        }
+                    }
+                    else: {}
+                }
+            }
+            if status := field(failure, "status") {
+                if text := stringOf(status) { return knownReason(text, FCM_REASONS[..]); }
+            }
+        }
+        null
+    }
+
+    private field :: (v: json.Value, name: string) -> ?json.Value {
+        match v {
+            case .object: |obj| {
+                for i in 0..obj.len {
+                    if obj.items[i].key == name { return obj.items[i].val; }
+                }
+            }
+            else: {}
+        }
+        null
+    }
+
+    private stringOf :: (v: json.Value) -> ?string {
+        match v {
+            case .str: |s| { return s; }
+            else: {}
+        }
+        null
+    }
+}

@@ -18,9 +18,8 @@
 @import "modules/platform/types.sx";
 @import "modules/platform/api.sx";
 @import "modules/platform/apple_share.sx";
+@import "modules/platform/apple_notify.sx";
 
-// The badge and the background fetch reach these.
-@framework "UserNotifications";
 @framework "BackgroundTasks";
 
 UIApplicationMain :: (argc: i32, argv: *void, principalClass: *NSString, delegateClass: *NSString) -> i32 extern;
@@ -210,6 +209,9 @@ UIViewController :: @ObjcClass("UIViewController", extends = UIResponder) extern
 UIApplication :: @ObjcClass("UIApplication", extends = UIResponder) extern {
     sharedApplication             :: () -> *UIApplication;
     setApplicationIconBadgeNumber :: (self: *Self, count: i64);
+    // The token arrives at the app delegate's
+    // -application:didRegisterForRemoteNotificationsWithDeviceToken:.
+    registerForRemoteNotifications :: (self: *Self);
 }
 
 // ── Share sheet ─────────────────────────────────────────
@@ -245,20 +247,6 @@ UISceneConnectionOptions :: @ObjcClass("UISceneConnectionOptions", extends = NSO
     userActivities :: (self: *Self) -> *NSSet;
 }
 
-// ── Badge ───────────────────────────────────────────────
-
-UNUserNotificationCenter :: @ObjcClass("UNUserNotificationCenter", extends = NSObject) extern {
-    currentNotificationCenter :: () -> *UNUserNotificationCenter;
-    requestAuthorizationWithOptions_completionHandler :: (self: *Self, options: u64, handler: *Block);
-    // From iOS 16.
-    setBadgeCount_withCompletionHandler :: (self: *Self, count: i64, handler: ?*Block);
-}
-
-// UNAuthorizationOptions.
-UN_AUTHORIZATION_BADGE :u64: 1;
-UN_AUTHORIZATION_SOUND :u64: 2;
-UN_AUTHORIZATION_ALERT :u64: 4;
-
 // ── Background fetch ────────────────────────────────────
 
 BGTaskScheduler :: @ObjcClass("BGTaskScheduler", extends = NSObject) extern {
@@ -280,10 +268,6 @@ BGTask :: @ObjcClass("BGTask", extends = NSObject) extern {
     setExpirationHandler        :: (self: *Self, handler: ?*Block);
     setTaskCompletedWithSuccess :: (self: *Self, success: BOOL);
 }
-
-// The main queue is the address of this libdispatch global.
-_dispatch_main_q : u8 extern;
-dispatch_async_f :: (queue: *void, data: *void, work: (*void) -> void abi(.c)) extern;
 
 UITouch :: @ObjcClass("UITouch", extends = NSObject) extern {
     locationInView         :: (self: *Self, view: *void) -> CGPoint;
@@ -343,13 +327,6 @@ PendingResponder :: enum {
     none;
     show;
     hide;
-}
-
-// Where the app stands on notification permission, which a badge needs.
-BadgePermission :: enum {
-    unasked;
-    asking;
-    asked;
 }
 
 UIKitPlatform :: struct {
@@ -414,9 +391,12 @@ UIKitPlatform :: struct {
     // A share sheet `share` built, presented at the next tick.
     pendingShare: ?*UIActivityViewController = null;
 
-    // The count the badge shows once the app may badge.
+    // The count the badge shows once the app may badge, the user's leave
+    // to notify, which a badge needs, and the center's delegate, which the
+    // shell sets as the app launches.
     badgeCount: i64 = 0;
-    badgePermission: BadgePermission = .unasked;
+    notifier: AppleNotifier = .{};
+    notificationPresenter: ?*NSObject = null;
 
     // The app's background fetch, set before the app launches: the shell
     // registers it with BGTaskScheduler at launch, and the build declares
@@ -592,25 +572,34 @@ impl Platform for UIKitPlatform {
     }
 
     // The badge shows once the user lets the app notify, which the first
-    // count above 0 asks for: alerts, sounds and badges, the permission the
-    // system's prompt names.
+    // count above 0 asks for.
     setBadge :: (self: *UIKitPlatform, count: i64) {
         self.badgeCount = count;
-        match self.badgePermission {
+        match self.notifier.permission {
             case .asked: { uikitShowBadge(count); }
             case .asking: {}
             case .unasked: {
-                if count == 0 { uikitShowBadge(0); return; }
-                self.badgePermission = .asking;
-                plat := self;
-                answered := blockCreate(|granted: BOOL, err: ?*void|_{ plat } {
-                    dispatch_async_f(*_dispatch_main_q, plat, uikitBadgePermissionAnswered);
-                });
-                UNUserNotificationCenter.currentNotificationCenter().requestAuthorizationWithOptions_completionHandler(
-                    UN_AUTHORIZATION_ALERT | UN_AUTHORIZATION_SOUND | UN_AUTHORIZATION_BADGE, answered);
-                blockRelease(answered);
+                if count == 0 {
+                    uikitShowBadge(0);
+                    return;
+                }
+                self.notifier.ask(uikitNotificationsAnswered, self);
             }
         }
+    }
+
+    notify :: (self: *UIKitPlatform, note: Notification) {
+        self.notifier.ask(uikitNotificationsAnswered, self);
+        self.notifier.notify(note);
+    }
+
+    cancelNotification :: (self: *UIKitPlatform, id: string) {
+        self.notifier.cancel(id);
+    }
+
+    registerForPush :: (self: *UIKitPlatform) {
+        self.notifier.ask(uikitNotificationsAnswered, self);
+        UIApplication.sharedApplication().registerForRemoteNotifications();
     }
 
     // A BGAppRefreshTask no sooner than `interval` seconds from now, asked
@@ -1228,6 +1217,34 @@ impl Platform for UIKitPlatform {
         }
     }
 
+    // ── Notifications and pushes ───────────────────────────────────────
+
+    // From the shell as the app finishes launching: the center's delegate,
+    // which shows a notification that arrives while the app is in front. The
+    // center holds its delegate weakly, so the platform holds it.
+    presentNotificationsInFront :: (self: *UIKitPlatform, presenter: *NSObject) {
+        self.notificationPresenter = presenter;
+        UNUserNotificationCenter.currentNotificationCenter().setDelegate(presenter);
+    }
+
+    // From the shell's app delegate: the device token APNs gave the app, in
+    // hex, for the next batch.
+    queuePushToken :: (self: *UIKitPlatform, token: *NSData) {
+        bytes := token.bytes();
+        n := token.length().(i64);
+        hex := mem.alloc(self.imeQueue.gpa, u8, 2 * n);
+        for i in 0..n {
+            hex[2 * i] = encoding.hexDigit(bytes[i] >> 4);
+            hex[2 * i + 1] = encoding.hexDigit(bytes[i] & 0xF);
+        }
+        self.events.append(.pushToken(hex));
+    }
+
+    queuePushTokenFailure :: (self: *UIKitPlatform, failure: *NSError) {
+        reason := failure.localizedDescription().UTF8String()[0..];
+        self.events.append(.pushTokenFailed(self.imeQueue.gpa.clone(reason)));
+    }
+
     // ── Background fetch ───────────────────────────────────────────────
 
     // Called by the shell as the app finishes launching, the last moment
@@ -1301,11 +1318,11 @@ uikitShowBadge :: (count: i64) {
     }
 }
 
-// On the main queue, once the user answered: the latest count shows if the
-// answer let it.
-uikitBadgePermissionAnswered :: (data: *void) abi(.c) {
+// On the main queue, once the user answered: the notifications that waited
+// and the latest count show if the answer let them.
+uikitNotificationsAnswered :: (data: *void) abi(.c) {
     plat := data.(*UIKitPlatform);
-    plat.badgePermission = .asked;
+    plat.notifier.answered();
     uikitShowBadge(plat.badgeCount);
 }
 

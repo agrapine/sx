@@ -1,0 +1,135 @@
+// The UserNotifications side of the Apple hosts: the notification center, the
+// requests a notification becomes, and the user's leave to notify, which the
+// iOS host and the macOS one share.
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/ffi/objc_block.sx";
+@import "modules/platform/types.sx";
+
+@framework "UserNotifications";
+
+UNUserNotificationCenter :: @ObjcClass("UNUserNotificationCenter", extends = NSObject) extern {
+    currentNotificationCenter :: () -> *UNUserNotificationCenter;
+    requestAuthorizationWithOptions_completionHandler :: (self: *Self, options: u64, handler: *Block);
+    // From iOS 16 and macOS 13.
+    setBadgeCount_withCompletionHandler :: (self: *Self, count: i64, handler: ?*Block);
+    // The center holds its delegate weakly.
+    setDelegate :: (self: *Self, delegate: *void);
+    addNotificationRequest_withCompletionHandler :: (self: *Self, request: *UNNotificationRequest, handler: ?*Block);
+    removePendingNotificationRequestsWithIdentifiers :: (self: *Self, identifiers: *NSArray);
+    removeDeliveredNotificationsWithIdentifiers :: (self: *Self, identifiers: *NSArray);
+}
+
+UNNotificationContent :: @ObjcClass("UNNotificationContent", extends = NSObject) extern {
+}
+
+UNMutableNotificationContent :: @ObjcClass("UNMutableNotificationContent", extends = UNNotificationContent) extern {
+    alloc    :: () -> *UNMutableNotificationContent;
+    init     :: (self: *Self) -> *UNMutableNotificationContent;
+    setTitle :: (self: *Self, title: *NSString);
+    setBody  :: (self: *Self, body: *NSString);
+    setSound :: (self: *Self, sound: *UNNotificationSound);
+}
+
+UNNotificationSound :: @ObjcClass("UNNotificationSound", extends = NSObject) extern {
+    defaultSound :: () -> *UNNotificationSound;
+}
+
+UNNotificationTrigger :: @ObjcClass("UNNotificationTrigger", extends = NSObject) extern {
+}
+
+UNTimeIntervalNotificationTrigger :: @ObjcClass("UNTimeIntervalNotificationTrigger", extends = UNNotificationTrigger) extern {
+    triggerWithTimeInterval_repeats :: (interval: f64, repeats: BOOL) -> *UNTimeIntervalNotificationTrigger;
+}
+
+UNNotificationRequest :: @ObjcClass("UNNotificationRequest", extends = NSObject) extern {
+    requestWithIdentifier_content_trigger :: (identifier: *NSString, content: *UNNotificationContent, trigger: ?*UNNotificationTrigger) -> *UNNotificationRequest;
+    identifier :: (self: *Self) -> *NSString;
+}
+
+// UNAuthorizationOptions.
+UN_AUTHORIZATION_BADGE :u64: 1;
+UN_AUTHORIZATION_SOUND :u64: 2;
+UN_AUTHORIZATION_ALERT :u64: 4;
+
+// UNNotificationPresentationOptions.
+UN_PRESENTATION_SOUND  :u64: 2;
+UN_PRESENTATION_LIST   :u64: 8;
+UN_PRESENTATION_BANNER :u64: 16;
+
+// The main queue is the address of this libdispatch global.
+_dispatch_main_q : u8 extern;
+dispatch_async_f :: (queue: *void, data: *void, work: (*void) -> void abi(.c)) extern;
+
+// An app's notifications on an Apple host: the user's leave, and the requests
+// `notify` built while the user was being asked, each holding a reference,
+// which go to the center once they answered.
+AppleNotifier :: struct {
+    permission: NotificationPermission = .unasked;
+    waiting: List(*UNNotificationRequest) = .{};
+
+    // Asks the user for leave to show alerts, play sounds and badge the icon,
+    // the leave the system's prompt names, unless they were asked already.
+    // `answered` runs with `data` on the main queue once they answer.
+    ask :: (self: *AppleNotifier, answered: (*void) -> void abi(.c), data: *void) {
+        if self.permission != .unasked { return; }
+        self.permission = .asking;
+        reply := blockCreate(|granted: BOOL, err: ?*void|_{ answered, data } {
+            dispatch_async_f(*_dispatch_main_q, data, answered);
+        });
+        UNUserNotificationCenter.currentNotificationCenter().requestAuthorizationWithOptions_completionHandler(
+            UN_AUTHORIZATION_ALERT | UN_AUTHORIZATION_SOUND | UN_AUTHORIZATION_BADGE, reply);
+        blockRelease(reply);
+    }
+
+    // A request for `note` goes to the center, or waits while the user is
+    // asked.
+    notify :: (self: *AppleNotifier, note: Notification) {
+        content := UNMutableNotificationContent.alloc().init();
+        content.setTitle(nsstring(note.title));
+        content.setBody(nsstring(note.body));
+        content.setSound(UNNotificationSound.defaultSound());
+        trigger : ?*UNNotificationTrigger = null;
+        if note.delay > 0.0 { trigger = UNTimeIntervalNotificationTrigger.triggerWithTimeInterval_repeats(note.delay, 0); }
+        request := UNNotificationRequest.requestWithIdentifier_content_trigger(nsstring(note.id), content, trigger);
+        content.release();
+        if self.permission == .asked {
+            UNUserNotificationCenter.currentNotificationCenter().addNotificationRequest_withCompletionHandler(request, null);
+            return;
+        }
+        self.waiting.append(request.retain());
+    }
+
+    cancel :: (self: *AppleNotifier, id: string) {
+        for request, i in self.waiting.items, 0.. {
+            if request.identifier().isEqual(nsstring(id)) != 0 {
+                request.release();
+                self.waiting.remove(i);
+                break;
+            }
+        }
+        ids := NSArray.arrayWithObject(nsstring(id));
+        center := UNUserNotificationCenter.currentNotificationCenter();
+        center.removePendingNotificationRequestsWithIdentifiers(ids);
+        center.removeDeliveredNotificationsWithIdentifiers(ids);
+    }
+
+    // On the main queue, once the user answered: the waiting requests go to
+    // the center, which shows them if the answer let it.
+    answered :: (self: *AppleNotifier) {
+        self.permission = .asked;
+        center := UNUserNotificationCenter.currentNotificationCenter();
+        for request in self.waiting.items {
+            center.addNotificationRequest_withCompletionHandler(request, null);
+            request.release();
+        }
+        self.waiting.len = 0;
+    }
+}
+
+// A delegate's presentation of a notification that arrives while the app is
+// in front: a banner, an entry in the list, and the sound, as when it is not.
+applePresentInFront :: (handler: *Block) {
+    present : (*Block, u64) -> void abi(.c) = handler.invoke.((*Block, u64) -> void abi(.c));
+    present(handler, UN_PRESENTATION_BANNER | UN_PRESENTATION_LIST | UN_PRESENTATION_SOUND);
+}
