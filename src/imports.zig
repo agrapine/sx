@@ -534,7 +534,6 @@ pub const LexicalBlock = struct {
     parent: ?LexicalBlockId,
     node: *const Node,
     imports: std.ArrayList(*const Node) = .empty,
-    spreads: std.ArrayList(*const Node) = .empty,
 };
 
 pub const WrittenTarget = struct {
@@ -584,6 +583,9 @@ pub const Environment = struct {
     scope: ?ScopeId = null,
     names: std.StringHashMap(DeclId),
     namespaces: std.StringHashMap(NamespaceTarget),
+    /// The published spreads of the environment's blocks, ordered by block,
+    /// then by publication.
+    spreads: std.ArrayList(*const Node) = .empty,
 };
 
 pub const NamespaceTarget = struct {
@@ -741,6 +743,7 @@ pub const DeclTable = struct {
             self.alloc.free(env.scope_path);
             env.names.deinit();
             env.namespaces.deinit();
+            env.spreads.deinit(self.alloc);
         }
         self.environments.deinit(self.alloc);
         var spellings = self.files.keyIterator();
@@ -753,10 +756,7 @@ pub const DeclTable = struct {
         }
         self.scopes.deinit(self.alloc);
         self.scopes_by_path.deinit();
-        for (self.blocks.items) |*block_info| {
-            block_info.imports.deinit(self.alloc);
-            block_info.spreads.deinit(self.alloc);
-        }
+        for (self.blocks.items) |*block_info| block_info.imports.deinit(self.alloc);
         self.blocks.deinit(self.alloc);
         self.written_targets.deinit();
         self.spread_sources.deinit();
@@ -954,7 +954,12 @@ pub const DeclTable = struct {
             else => .{ .path = spread.source },
         };
         try self.spread_sources.put(node, source);
-        if (publication == .published) try self.block(owner).spreads.append(self.alloc, node);
+        if (publication == .published) {
+            const published = &self.environment(self.block(owner).environment).spreads;
+            var at = published.items.len;
+            while (at > 0 and @intFromEnum(self.written_targets.get(published.items[at - 1]).?.block) > @intFromEnum(owner)) at -= 1;
+            try published.insert(self.alloc, at, node);
+        }
     }
 
     pub fn fileEnvironment(self: *const DeclTable, path: []const u8) ?EnvironmentId {

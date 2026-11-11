@@ -3944,7 +3944,7 @@ test "pending spreads keep member finality separate from environment closure" {
     try std.testing.expect(!lowering.bareNamePending("absent"));
     try std.testing.expect(!lowering.bareNamePending("pool"));
     try std.testing.expect(lowering.namespaceMissWaits(.{ .namespace = "api", .environment = api_env, .member = "ready" }));
-    try std.testing.expectEqual(@as(usize, 0), table.block(api.data.scope_decl.body_block.?).spreads.items.len);
+    try std.testing.expectEqual(@as(usize, 0), table.environment(api_env).spreads.items.len);
     work.retire(spread_driver);
     try std.testing.expect(!work.environmentFinal(api_env));
     try std.testing.expect(!lowering.bareNamePending("ready"));

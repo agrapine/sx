@@ -1347,28 +1347,29 @@ test "directory spread sources retain written order without import exposure" {
     for ([_]*const sx.imports.DeclTable{ &compiler.table, doc.declarations.?.table }, [_]*@import("../ast.zig").Node{ compiler.root, doc.root.? }) |table, root| {
         const block = table.block(root.lexical_block.?);
         try std.testing.expectEqual(@as(usize, 2), block.imports.items.len);
-        try std.testing.expectEqual(@as(usize, 2), block.spreads.items.len);
+        const spreads = table.environment(block.environment).spreads.items;
+        try std.testing.expectEqual(@as(usize, 2), spreads.len);
         try std.testing.expectEqual(@as(u32, 4), table.environment(block.environment).names.count());
         const before = table.written_targets.get(root.data.root.decls[1]).?;
         const after = table.written_targets.get(root.data.root.decls[4]).?;
-        const first = table.written_targets.get(block.spreads.items[0]).?;
-        const second = table.written_targets.get(block.spreads.items[1]).?;
+        const first = table.written_targets.get(spreads[0]).?;
+        const second = table.written_targets.get(spreads[1]).?;
         try std.testing.expect(before.position < first.position and first.position < after.position);
         try std.testing.expectEqual(first.position, second.position);
         try std.testing.expectEqual(root.lexical_block.?, first.block);
         try std.testing.expectEqualStrings(doc.path, first.source);
         try std.testing.expectEqualStrings(first.source, first.operand.source_file.?);
         try std.testing.expectEqualStrings(first.source, before.operand.source_file.?);
-        try std.testing.expectEqualStrings("a.sx", std.fs.path.basename(table.spread_sources.get(block.spreads.items[0]).?.module));
-        try std.testing.expectEqualStrings("b.sx", std.fs.path.basename(table.spread_sources.get(block.spreads.items[1]).?.module));
+        try std.testing.expectEqualStrings("a.sx", std.fs.path.basename(table.spread_sources.get(spreads[0]).?.module));
+        try std.testing.expectEqualStrings("b.sx", std.fs.path.basename(table.spread_sources.get(spreads[1]).?.module));
         const scope = root.data.root.decls[5].data.scope_decl;
-        const path_spread = table.block(scope.body_block.?).spreads.items[0];
+        const path_spread = table.environment(table.block(scope.body_block.?).environment).spreads.items[0];
         const target = table.written_targets.get(path_spread).?;
         try std.testing.expectEqual(scope.body_block.?, target.block);
         try std.testing.expectEqualStrings("pkg", table.spread_sources.get(path_spread).?.path.data.identifier.name);
         try std.testing.expect(table.by_node.get(@intFromPtr(path_spread)) == null);
     }
-    for (compiler.table.block(compiler.root.lexical_block.?).spreads.items) |node| {
+    for (compiler.table.environment(compiler.table.block(compiler.root.lexical_block.?).environment).spreads.items) |node| {
         const path = compiler.table.spread_sources.get(node).?.module;
         try std.testing.expect(compiler.table.fileEnvironment(path) != null);
         try std.testing.expect(probe.store.get(path).?.sema != null);
@@ -1415,8 +1416,8 @@ test "deferred spread templates retain C declaration ownership without publicati
         const scope_node = root.data.root.decls[1].data.if_expr.then_branch.data.block.stmts[0];
         const scope = scope_node.data.scope_decl;
         const block = scope.body_block.?;
-        try std.testing.expectEqual(@as(usize, 1), table.block(top).spreads.items.len);
-        try std.testing.expectEqual(@as(usize, 0), table.block(block).spreads.items.len);
+        try std.testing.expectEqual(@as(usize, 1), table.environment(table.block(top).environment).spreads.items.len);
+        try std.testing.expectEqual(@as(usize, 0), table.environment(table.block(block).environment).spreads.items.len);
         try std.testing.expectEqual(@as(usize, 0), table.block(block).imports.items.len);
         try std.testing.expectEqual(@as(u32, 0), table.environment(table.block(block).environment).names.count());
         const first = table.written_targets.get(scope.decls[0]).?;

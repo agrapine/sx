@@ -92,6 +92,26 @@ pub const Contributions = struct {
     };
 };
 
+/// An environment's spreads: the published ones, then the pending ones.
+pub const Spreads = struct {
+    context: Context,
+    published: []const *const ast.Node,
+    pending: []const *const ast.Node,
+
+    pub fn next(self: *Spreads) ?*const ast.Node {
+        if (self.published.len != 0) {
+            defer self.published = self.published[1..];
+            return self.published[0];
+        }
+        while (self.pending.len != 0) {
+            const node = self.pending[0];
+            self.pending = self.pending[1..];
+            if (self.context.table.block(node.lexical_block.?).environment == self.context.environment) return node;
+        }
+        return null;
+    }
+};
+
 pub const Candidates = struct {
     own: ?Selected = null,
     imported: []const Selected = &.{},
@@ -233,17 +253,12 @@ pub fn Query(comptime Backend: type) type {
             };
         }
 
-        fn spreads(self: *Self, context: Context) Error![]const *const ast.Node {
-            var result: std.ArrayList(*const ast.Node) = .empty;
-            errdefer result.deinit(self.alloc);
-            for (context.table.blocks.items) |block| {
-                if (block.environment == context.environment) try result.appendSlice(self.alloc, block.spreads.items);
-            }
-            if (self.contributions) |pending| for (pending.spreads) |node| {
-                const block = node.lexical_block.?;
-                if (context.table.block(block).environment == context.environment) try result.append(self.alloc, node);
+        pub fn spreads(self: *const Self, context: Context) Spreads {
+            return .{
+                .context = context,
+                .published = context.table.environment(context.environment).spreads.items,
+                .pending = if (self.contributions) |pending| pending.spreads else &.{},
             };
-            return result.toOwnedSlice(self.alloc);
         }
 
         fn append(self: *Self, list: *std.ArrayList(Selected), candidates: Candidates) Error!void {
@@ -407,9 +422,8 @@ pub fn Query(comptime Backend: type) type {
                     if (decl.table == ctx.table and decl.info().environment == ctx.environment)
                         try names.put(decl.info().name, {});
                 };
-                const nodes = try self.spreads(ctx);
-                defer self.alloc.free(nodes);
-                for (nodes) |node| {
+                var nodes = self.spreads(ctx);
+                while (nodes.next()) |node| {
                     if (!permitted(ctx, node)) continue;
                     const source = ctx.table.spread_sources.get(node).?;
                     if (source == .c_import) {
@@ -549,9 +563,8 @@ pub fn Query(comptime Backend: type) type {
         fn spreadMembers(self: *Self, context: Context, view: Context, pinned: bool, name: []const u8, requester: []const u8) Error!Candidates {
             var result = std.ArrayList(Selected).empty;
             errdefer result.deinit(self.alloc);
-            const nodes = try self.spreads(context);
-            defer self.alloc.free(nodes);
-            for (nodes) |node| {
+            var nodes = self.spreads(context);
+            while (nodes.next()) |node| {
                 if (!permitted(context, node)) continue;
                 const source = context.table.spread_sources.get(node).?;
                 if (source == .c_import) {
@@ -634,9 +647,8 @@ pub fn Query(comptime Backend: type) type {
             if (path.len > owner_path.len and samePath(path[0..owner_path.len], owner_path)) {
                 try self.addEnvironment(list, context, path);
             }
-            const nodes = try self.spreads(context);
-            defer self.alloc.free(nodes);
-            for (nodes) |node| {
+            var nodes = self.spreads(context);
+            while (nodes.next()) |node| {
                 if (!permitted(context, node)) continue;
                 const targets = try self.spreadTargets(context, node, context);
                 defer self.alloc.free(targets);
