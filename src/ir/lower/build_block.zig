@@ -444,12 +444,21 @@ fn analyzeShapeBody(self: *Lowering, body: *const Node, protocol: TypeId, facts:
 
 fn analyzeShapeStmt(self: *Lowering, stmt: *const Node, protocol: TypeId, facts: *ShapeFacts) void {
     switch (stmt.data) {
+        // A statement `if` or `match` publishes from the arm that runs. One
+        // selected at compile time contributes that arm's structure, which is
+        // bounded here by walking every arm.
         .if_expr => |ie| {
-            if (ie.is_inline) {
-                // Inline if contributes selected structure; without a foldable
-                // condition both branches are walked (conservative upper bound).
+            if (ie.is_comptime) {
                 analyzeShapeStmt(self, ie.then_branch, protocol, facts);
                 if (ie.else_branch) |eb| analyzeShapeStmt(self, eb, protocol, facts);
+            } else {
+                facts.dynamic_regions += 1;
+                facts.bytes_known = false;
+            }
+        },
+        .match_expr => |me| {
+            if (me.is_comptime) {
+                for (me.arms) |arm| analyzeShapeStmt(self, arm.body, protocol, facts);
             } else {
                 facts.dynamic_regions += 1;
                 facts.bytes_known = false;

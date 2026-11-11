@@ -4069,6 +4069,12 @@ collect() {
 };
 ```
 
+A statement `if` or `match` is control flow, never the published expression
+itself: each arm is a statement position, a bare result (`if c then A{} else
+B{};`) as much as a block. The arm that runs publishes every child it reaches,
+so the arms need not agree — one may publish a `Label`, another an `Icon`,
+another nothing.
+
 Three shapes mark the rule's edges. A void trailing expression has no child to
 publish. A value-**position** block's tail is its value rather than a statement,
 so it goes to the binding (`x := if c { … } else { … };`) and it is `x`, in
@@ -4881,7 +4887,9 @@ if condition result else result
 ```
 `condition` is a header expression and each result is an expression — a block
 among them, whose last expression is that branch's value. The whole form produces
-a value; without `else` it is a statement.
+a value; without `else` it is a statement. In statement position nothing takes
+the value of an `if` or a `match`: each result is evaluated as a statement, and
+the results need not meet at one type.
 
 ```sx
 x := if true 1 else 2;

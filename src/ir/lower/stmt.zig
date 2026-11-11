@@ -676,6 +676,13 @@ pub fn lowerStmt(self: *Lowering, node: *const Node) void {
         .destructure_decl => |dd| self.lowerDestructureDecl(&dd),
         .insert_expr => |ins| self.lowerInsertExpr(ins.expr),
         .block => self.lowerBlock(node),
+        // Nothing demands a statement `if` or `match`, so no merge is typed and
+        // each arm is a statement in its own right.
+        .if_expr, .match_expr => {
+            var demand = self.enterDemand(.none);
+            defer demand.restore();
+            _ = if (node.data == .if_expr) self.lowerIfExpr(node, .none) else self.lowerMatch(node, .none);
+        },
         .jni_env_block => |eb| {
             // A compile-time stack push resolves the env lexically: a
             // `@JniCall` in the same fn reads `jni_env_stack` directly, no TL
