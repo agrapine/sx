@@ -436,8 +436,9 @@ pub fn selectUfcsGenericByReceiver(self: *Lowering, name: []const u8, args_ast: 
 fn nameAuthoredOnlyPrivately(self: *Lowering, name: []const u8) bool {
     const decls = self.program_index.decl_table orelse return false;
     var any = false;
-    for (decls.environments.items) |env| {
-        const info = decls.get(env.names.get(name) orelse continue);
+    var claims = decls.claimsOf(name);
+    while (claims.next()) |claim| {
+        const info = decls.get(claim.id);
         if (info.ref == null) continue;
         if (info.visibility != .private) return false;
         any = true;

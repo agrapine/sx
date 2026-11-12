@@ -5,6 +5,7 @@ const types = @import("types.zig");
 const inst = @import("inst.zig");
 const errors = @import("../errors.zig");
 const type_resolver = @import("type_resolver.zig");
+const resolver = @import("resolver.zig");
 
 const Node = ast.Node;
 const TypeId = types.TypeId;
@@ -955,6 +956,7 @@ pub const ProgramIndex = struct {
     environment_names: std.AutoHashMap(imports.EnvironmentId, std.StringHashMap(imports.DeclId)),
     /// Erased/bound protocol TypeId → its declaration.
     protocol_types: std.AutoHashMap(TypeId, imports.DeclId),
+    lookup_memo: resolver.LookupMemo,
 
     // ── Import / visibility ──
     /// Module path → set of directly imported paths (param_impl visibility
@@ -992,6 +994,7 @@ pub const ProgramIndex = struct {
             .names = names,
             .environment_names = .init(alloc),
             .protocol_types = std.AutoHashMap(TypeId, imports.DeclId).init(alloc),
+            .lookup_memo = .init(alloc),
         };
     }
 
@@ -1003,6 +1006,7 @@ pub const ProgramIndex = struct {
         while (it.next()) |index| index.deinit();
         self.environment_names.deinit();
         self.protocol_types.deinit();
+        self.lookup_memo.deinit();
     }
 
     // ── Identities ──
@@ -1042,6 +1046,14 @@ pub const ProgramIndex = struct {
         const table = self.decl_table orelse &self.owned_decl_table;
         const graph = self.flat_import_graph orelse return null;
         return table.directImports(graph, environment);
+    }
+
+    /// Make `path` a flat import of the file `source`.
+    pub fn addFlatImport(self: *ProgramIndex, source: []const u8, path: []const u8) void {
+        const graph = self.flat_import_graph orelse return;
+        const edges = graph.getPtr(source) orelse return;
+        const edge = edges.getOrPut(path) catch @panic("out of memory");
+        if (!edge.found_existing) self.lookup_memo.flatImportsChanged();
     }
 
     // ── Facts ──
@@ -1090,6 +1102,7 @@ pub const ProgramIndex = struct {
     pub fn set(self: *ProgramIndex, comptime fact: Fact, id: imports.DeclId, value: FactValue(fact)) void {
         const gop = self.facts.getOrPut(id) catch @panic("out of memory");
         if (!gop.found_existing) gop.value_ptr.* = .{};
+        if (fact == .type_alias and gop.value_ptr.type_alias != value) self.lookup_memo.aliasChanged(id);
         @field(gop.value_ptr, @tagName(fact)) = value;
     }
 
@@ -1106,7 +1119,10 @@ pub const ProgramIndex = struct {
     /// Take `fact` away from this one declaration. Its names keep selecting
     /// it and answer null; another declaration's same-named fact is untouched.
     pub fn dropFact(self: *ProgramIndex, comptime fact: Fact, id: imports.DeclId) void {
-        if (self.facts.getPtr(id)) |row| @field(row, @tagName(fact)) = null;
+        if (self.facts.getPtr(id)) |row| {
+            if (fact == .type_alias and row.type_alias != null) self.lookup_memo.aliasChanged(id);
+            @field(row, @tagName(fact)) = null;
+        }
     }
 
     // ── Kind-specific accessors ──

@@ -1707,9 +1707,9 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
     // `object_getClass(obj)`. Sugar; the receiver is opaque so
     // we don't auto-deref. Returns `Class` (alias for *void;
     // there is no typed Class(T) parameterization).
+    const object_ty = self.inferExprType(fa.object);
     if (std.mem.eql(u8, fa.field, "class")) {
-        const expr_ty = self.inferExprType(fa.object);
-        if (self.objc().isObjcClassPointer(expr_ty)) {
+        if (self.objc().isObjcClassPointer(object_ty)) {
             const obj_ref = self.lowerExpr(fa.object);
             const ptr_void = self.module.types.ptrTo(.void);
             const get_class_fid = self.ensureCRuntimeDecl("object_getClass", &.{ptr_void}, ptr_void);
@@ -1723,7 +1723,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
     // `obj.field` where `field` is declared with `@ObjcProperty`
     // on a runtime Obj-C class lowers as `[obj field]` (the synthesized
     // getter). Receiver stays opaque — no auto-deref.
-    if (self.lookupObjcPropertyOnPointer(fa.object, fa.field)) |prop| {
+    if (self.lookupObjcPropertyOnPointer(object_ty, fa.field)) |prop| {
         return self.lowerObjcPropertyGetter(fa.object, prop, fa.field, span);
     }
 
@@ -1733,7 +1733,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
     // the state struct + load. The receiver is the opaque Obj-C id
     // (matching Apple's `self` semantics); the state lives in the
     // hidden `__sx_state` ivar.
-    if (self.lookupObjcDefinedStateFieldOnPointer(fa.object, fa.field)) |info| {
+    if (self.lookupObjcDefinedStateFieldOnPointer(object_ty, fa.field)) |info| {
         return self.lowerObjcDefinedStateFieldRead(fa.object, info);
     }
 
@@ -1743,7 +1743,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
     // synthesized call re-lowers `fa.object` and handles the receiver
     // address-of + any generic binding itself.
     {
-        var recv_ty = self.inferExprType(fa.object);
+        var recv_ty = object_ty;
         if (!recv_ty.isBuiltin()) {
             const di = self.module.types.get(recv_ty);
             if (di == .pointer) recv_ty = di.pointer.pointee;

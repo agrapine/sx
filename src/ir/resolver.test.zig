@@ -142,7 +142,7 @@ test "resolver: collectVisibleAuthors — diamond imports of one author dedup to
     const id = try table.internInEnvironment(author_env, &shared);
     inline for (.{ "p1", "p2" }) |path| {
         const env = try table.internEnvironment(path, &.{});
-        try table.environment(env).names.put("shared", id);
+        try table.bind(env, "shared", id);
     }
 
     var flat = Graph.init(alloc);
@@ -232,13 +232,13 @@ test "resolver: visibility edge-walk — own + flat visible; namespaced-only onl
         .{ "p", &[_][]const u8{"secret"} },
     }) |entry| {
         const env = try table.internEnvironment(entry[0], &.{});
-        for (entry[1]) |n| try table.environment(env).names.put(n, try table.internSynthetic(entry[0], n));
+        for (entry[1]) |n| try table.bind(env, n, try table.internSynthetic(entry[0], n));
     }
     // `a` also authors a PRIVATE name, and `main` authors a private of its own.
     inline for (.{ .{ "a", "filelocal" }, .{ "main", "ownpriv" } }) |entry| {
         const id = try table.internSynthetic(entry[0], entry[1]);
         table.entries.items[@intFromEnum(id)].visibility = .private;
-        try table.fileScope(entry[0]).?.names.put(entry[1], id);
+        try table.bind(table.fileEnvironment(entry[0]).?, entry[1], id);
     }
 
     // Flat graph: main flat-imports a only. Import graph: main reaches a + p.
@@ -393,4 +393,78 @@ test "resolver: resolveQualified — single for existing member, domain_filtered
     const miss = r.resolveQualified(target, "Missing");
     try std.testing.expectEqual(resolver.Verdict.domain_filtered, miss.verdict);
     try std.testing.expectEqual(@as(usize, 0), miss.set.distinctCount());
+}
+
+// ── Kept answers ─────────────────────────────────────────────────────────────
+
+test "resolver: a name asked for before it is declared finds its declaration afterwards" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var p = try parser.Parser.init(alloc, "late :: 1;");
+    const root = try p.parse();
+
+    var table = imports.DeclTable.init(alloc);
+    const main = try table.internEnvironment("main", &.{});
+    var idx = ProgramIndex.init(alloc);
+    defer idx.deinit();
+    idx.decl_table = &table;
+
+    var r = resolver.Resolver.init(&idx, alloc);
+    try std.testing.expect(r.collectVisibleAuthors("late", main, .user_bare_flat).own == null);
+    try std.testing.expect(try table.claim(main, root.data.root.decls[0]));
+    try std.testing.expect(r.collectVisibleAuthors("late", main, .user_bare_flat).own != null);
+}
+
+test "resolver: a name asked for before its file is flat-imported is carried afterwards" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var p = try parser.Parser.init(alloc, "shared :: 1;");
+    const root = try p.parse();
+
+    var table = imports.DeclTable.init(alloc);
+    const main = try table.internEnvironment("main", &.{});
+    try std.testing.expect(try table.claim(try table.internEnvironment("a", &.{}), root.data.root.decls[0]));
+    var flat = Graph.init(alloc);
+    try flat.put("main", std.StringHashMap(void).init(alloc));
+    var idx = ProgramIndex.init(alloc);
+    defer idx.deinit();
+    idx.decl_table = &table;
+    idx.flat_import_graph = &flat;
+
+    var r = resolver.Resolver.init(&idx, alloc);
+    try std.testing.expectEqual(@as(usize, 0), r.collectVisibleAuthors("shared", main, .user_bare_flat).flat.len);
+    idx.addFlatImport("main", "a");
+    try std.testing.expectEqual(@as(usize, 1), r.collectVisibleAuthors("shared", main, .user_bare_flat).flat.len);
+}
+
+test "resolver: two constants asked for before they alias one type are one author afterwards" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var p = try parser.Parser.init(alloc, "T :: 1; T :: 2;");
+    const root = try p.parse();
+
+    var table = imports.DeclTable.init(alloc);
+    const main = try table.internEnvironment("main", &.{});
+    var flat = Graph.init(alloc);
+    var edges = std.StringHashMap(void).init(alloc);
+    var ids: [2]imports.DeclId = undefined;
+    inline for (.{ "a", "b" }, root.data.root.decls[0..2], &ids) |path, decl, *id| {
+        const env = try table.internEnvironment(path, &.{});
+        try std.testing.expect(try table.claim(env, decl));
+        id.* = table.rawAuthor(env, "T").?.id;
+        try edges.put(path, {});
+    }
+    try flat.put("main", edges);
+    var idx = ProgramIndex.init(alloc);
+    defer idx.deinit();
+    idx.decl_table = &table;
+    idx.flat_import_graph = &flat;
+
+    var r = resolver.Resolver.init(&idx, alloc);
+    try std.testing.expectEqual(@as(usize, 2), r.collectVisibleAuthors("T", main, .user_bare_flat).flat.len);
+    for (ids) |id| idx.set(.type_alias, id, .i64);
+    try std.testing.expectEqual(@as(usize, 1), r.collectVisibleAuthors("T", main, .user_bare_flat).flat.len);
 }

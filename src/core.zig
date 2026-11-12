@@ -294,6 +294,7 @@ pub const Compilation = struct {
         lowering.program_index.decl_table = &self.module_cache.declarations;
         lowering.program_index.module_cache = &self.module_cache;
         lowering.lowerRoot(root);
+        lowering.program_index.lookup_memo.release();
         var violations = ir.verify.verifyModule(&module, lowering.allowedRecovery());
         defer violations.deinit();
         ir.verify.require(&module, violations);

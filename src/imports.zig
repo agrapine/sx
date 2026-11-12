@@ -701,6 +701,25 @@ pub const Environment = struct {
     spreads: std.ArrayList(*const Node) = .empty,
 };
 
+/// One environment's declaration of a name.
+pub const Claim = struct {
+    environment: EnvironmentId,
+    id: DeclId,
+    /// The claim of the same name in the next environment that has one.
+    next: ?u32 = null,
+};
+
+pub const Claims = struct {
+    table: *const DeclTable,
+    at: ?u32,
+
+    pub fn next(self: *Claims) ?Claim {
+        const claim = self.table.claims.items[self.at orelse return null];
+        self.at = claim.next;
+        return claim;
+    }
+};
+
 pub const NamespaceTarget = struct {
     alias: []const u8,
     importer_source: []const u8,
@@ -828,11 +847,17 @@ pub const DeclTable = struct {
     scopes: std.ArrayList(Scope) = .empty,
     scopes_by_path: std.HashMap([]const []const u8, ScopeId, ScopePathContext, std.hash_map.default_max_load_percentage),
     blocks: std.ArrayList(LexicalBlock) = .empty,
+    claims: std.ArrayList(Claim) = .empty,
+    /// Name → its claim in the first environment that has one.
+    claimed: std.StringHashMap(u32),
     written_targets: std.AutoHashMap(*const Node, WrittenTarget),
     spread_sources: std.AutoHashMap(*const Node, SpreadSource),
     signature_writers: ast.SignatureWriters,
     // Namespace selections borrow member slices across expansion.
     member_slices: std.ArrayList([]const DeclId) = .empty,
+    /// Advances whenever something a name lookup reads changes, so an answer
+    /// kept from an earlier revision is known to be stale.
+    revision: u64 = 0,
 
     pub fn init(alloc: std.mem.Allocator) DeclTable {
         return .{
@@ -841,6 +866,7 @@ pub const DeclTable = struct {
             .files = std.StringHashMap(EnvironmentId).init(alloc),
             .scoped_environments = .init(alloc),
             .scopes_by_path = .init(alloc),
+            .claimed = .init(alloc),
             .written_targets = .init(alloc),
             .spread_sources = .init(alloc),
             .signature_writers = .init(alloc),
@@ -871,6 +897,8 @@ pub const DeclTable = struct {
         self.scopes_by_path.deinit();
         for (self.blocks.items) |*block_info| block_info.imports.deinit(self.alloc);
         self.blocks.deinit(self.alloc);
+        self.claims.deinit(self.alloc);
+        self.claimed.deinit();
         self.written_targets.deinit();
         self.spread_sources.deinit();
         self.signature_writers.deinit();
@@ -944,6 +972,7 @@ pub const DeclTable = struct {
             break :blk fresh;
         };
         const info = &self.entries.items[@intFromEnum(id)];
+        if (info.node != decl or info.visibility != decl.visibility or info.lexical_block != decl.lexical_block) self.revision += 1;
         info.node = decl;
         info.visibility = decl.visibility;
         info.span = decl.span;
@@ -997,6 +1026,7 @@ pub const DeclTable = struct {
     pub fn addBlock(self: *DeclTable, env: EnvironmentId, parent: ?LexicalBlockId, node: *const Node) !LexicalBlockId {
         const id: LexicalBlockId = @enumFromInt(@as(u32, @intCast(self.blocks.items.len)));
         try self.blocks.append(self.alloc, .{ .environment = env, .parent = parent, .node = node });
+        self.revision += 1;
         return id;
     }
 
@@ -1009,6 +1039,7 @@ pub const DeclTable = struct {
         self.environment(env).scope = scope_id;
         const id = try self.internInEnvironment(author_env, decl);
         self.entries.items[@intFromEnum(id)].scope = scope_id;
+        self.revision += 1;
         const body_block = try self.addBlock(env, parent, decl);
         decl.data.scope_decl.body_block = body_block;
         return body_block;
@@ -1037,6 +1068,7 @@ pub const DeclTable = struct {
 
     pub fn recordImport(self: *DeclTable, owner: LexicalBlockId, node: *const Node) !void {
         try self.block(owner).imports.append(self.alloc, node);
+        self.revision += 1;
     }
 
     pub fn recordWrittenTarget(self: *DeclTable, owner: LexicalBlockId, node: *Node) !void {
@@ -1048,6 +1080,7 @@ pub const DeclTable = struct {
         const source = self.environment(self.block(owner).environment).source;
         operand.source_file = source;
         try self.written_targets.put(node, .{ .source = source, .block = owner, .position = node.span.start, .operand = operand });
+        self.revision += 1;
     }
 
     pub fn recordSpread(self: *DeclTable, owner: LexicalBlockId, node: *Node, publication: Publication) !void {
@@ -1073,6 +1106,7 @@ pub const DeclTable = struct {
             while (at > 0 and @intFromEnum(self.written_targets.get(published.items[at - 1]).?.block) > @intFromEnum(owner)) at -= 1;
             try published.insert(self.alloc, at, node);
         }
+        self.revision += 1;
     }
 
     pub fn fileEnvironment(self: *const DeclTable, path: []const u8) ?EnvironmentId {
@@ -1090,7 +1124,10 @@ pub const DeclTable = struct {
         const entry = try self.files.getOrPut(owned);
         if (entry.found_existing) {
             self.alloc.free(owned);
-        } else entry.value_ptr.* = id;
+        } else {
+            entry.value_ptr.* = id;
+            self.revision += 1;
+        }
     }
 
     pub fn internEnvironment(self: *DeclTable, path: []const u8, scope_path: []const []const u8) !EnvironmentId {
@@ -1126,6 +1163,7 @@ pub const DeclTable = struct {
             .namespaces = std.StringHashMap(NamespaceTarget).init(self.alloc),
         });
         try self.scoped_environments.put(.{ .file = root, .scope_path = parts }, id);
+        self.revision += 1;
         return id;
     }
 
@@ -1147,10 +1185,34 @@ pub const DeclTable = struct {
             _ = try self.internNamedNode(env, name, decl);
             return true;
         }
-        const id = try self.internNamedNode(env, name, decl);
-        try self.environment(env).names.put(name, id);
+        try self.bind(env, name, try self.internNamedNode(env, name, decl));
         if (decl.data == .namespace_decl) try self.publishNamespace(env, decl);
         return true;
+    }
+
+    /// Make `name` select `id` in `env`, which has no declaration of it yet.
+    pub fn bind(self: *DeclTable, env: EnvironmentId, name: []const u8, id: DeclId) std.mem.Allocator.Error!void {
+        try self.environment(env).names.putNoClobber(name, id);
+        const fresh: u32 = @intCast(self.claims.items.len);
+        try self.claims.append(self.alloc, .{ .environment = env, .id = id });
+        const first = try self.claimed.getOrPut(name);
+        if (!first.found_existing or @intFromEnum(self.claims.items[first.value_ptr.*].environment) > @intFromEnum(env)) {
+            if (first.found_existing) self.claims.items[fresh].next = first.value_ptr.*;
+            first.value_ptr.* = fresh;
+        } else {
+            var at = first.value_ptr.*;
+            while (self.claims.items[at].next) |after| : (at = after) {
+                if (@intFromEnum(self.claims.items[after].environment) > @intFromEnum(env)) break;
+            }
+            self.claims.items[fresh].next = self.claims.items[at].next;
+            self.claims.items[at].next = fresh;
+        }
+        self.revision += 1;
+    }
+
+    /// Every environment's declaration of `name`, in environment order.
+    pub fn claimsOf(self: *const DeclTable, name: []const u8) Claims {
+        return .{ .table = self, .at = self.claimed.get(name) };
     }
 
     pub fn memberIds(self: *DeclTable, env: EnvironmentId, nodes: []const *Node) ![]const DeclId {
@@ -1192,6 +1254,7 @@ pub const DeclTable = struct {
             .member_ids = ids,
             .visibility = decl.visibility,
         });
+        self.revision += 1;
     }
 
     pub fn rawAuthor(self: *const DeclTable, env: EnvironmentId, name: []const u8) ?RawAuthor {

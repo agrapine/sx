@@ -2801,8 +2801,9 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
             // pointer / GEP entirely; receivers are opaque Obj-C ids.
             // Only `=` lowers here: a compound op would need
             // load-via-getter + op + store-via-setter.
+            const object_ty = self.inferExprType(fa.object);
             if (asgn.op == .assign) {
-                if (self.lookupObjcPropertyOnPointer(fa.object, fa.field)) |prop| {
+                if (self.lookupObjcPropertyOnPointer(object_ty, fa.field)) |prop| {
                     self.lowerObjcPropertySetter(fa.object, prop, val);
                     return;
                 }
@@ -2811,7 +2812,7 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
             // class instance field (NOT a @ObjcProperty): write through
             // the __sx_state ivar. Handles plain assignment AND
             // compound ops (+=, -=, etc.) via storeOrCompound.
-            if (self.lookupObjcDefinedStateFieldOnPointer(fa.object, fa.field)) |info| {
+            if (self.lookupObjcDefinedStateFieldOnPointer(object_ty, fa.field)) |info| {
                 const obj_ref = self.lowerExpr(fa.object);
                 const state_ptr = self.lowerObjcDefinedStateForObj(obj_ref, info.fcd) orelse return;
                 const field_addr = self.builder.emit(.{ .struct_gep = .{
@@ -2992,7 +2993,8 @@ pub fn resolveMutablePlace(self: *Lowering, target: *const Node) ?Place {
                 .missing, .ambiguous, .immutable, .non_lvalue, .private_field => return null,
             }
 
-            var accessor_recv_ty = self.inferExprType(fa.object);
+            const object_ty = self.inferExprType(fa.object);
+            var accessor_recv_ty = object_ty;
             if (!accessor_recv_ty.isBuiltin()) {
                 const di = self.module.types.get(accessor_recv_ty);
                 if (di == .pointer) accessor_recv_ty = di.pointer.pointee;
@@ -3001,8 +3003,8 @@ pub fn resolveMutablePlace(self: *Lowering, target: *const Node) ?Place {
                 (self.getSetterFor(accessor_recv_ty, fa.field) != null or
                     self.getAccessorFor(accessor_recv_ty, fa.field) != null)) return null;
 
-            if (self.lookupObjcPropertyOnPointer(fa.object, fa.field) != null) return null;
-            if (self.lookupObjcDefinedStateFieldOnPointer(fa.object, fa.field) != null) return null;
+            if (self.lookupObjcPropertyOnPointer(object_ty, fa.field) != null) return null;
+            if (self.lookupObjcDefinedStateFieldOnPointer(object_ty, fa.field) != null) return null;
 
             const obj = fieldObject(self, fa.object);
             if (isPayloadVariantField(self, obj.ty, fa.field)) return null;

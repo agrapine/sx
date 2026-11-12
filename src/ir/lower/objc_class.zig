@@ -39,12 +39,11 @@ pub fn lowerObjcDefinedClassMethods(self: *Lowering) void {
     self.emitObjcDefinedClassImps();
 }
 
-/// If `obj_expr` is typed as a pointer to a runtime Obj-C class
+/// If `obj_ty` is a pointer to a runtime Obj-C class
 /// and that class (or any of its `extends =` ancestors) declares a
 /// `@ObjcProperty` field with the given name, return the
 /// `RuntimeFieldDecl`.
-pub fn lookupObjcPropertyOnPointer(self: *Lowering, obj_expr: *const ast.Node, field_name: []const u8) ?ast.RuntimeFieldDecl {
-    const obj_ty = self.inferExprType(obj_expr);
+pub fn lookupObjcPropertyOnPointer(self: *Lowering, obj_ty: TypeId, field_name: []const u8) ?ast.RuntimeFieldDecl {
     if (obj_ty.isBuiltin()) return null;
     const ptr_info = self.module.types.get(obj_ty);
     if (ptr_info != .pointer) return null;
@@ -103,12 +102,11 @@ const ObjcDefinedStateField = struct {
     fcd: *const ast.RuntimeClassDecl,
 };
 
-/// State-field-access info: if obj_expr is *<sx-defined-class>
+/// State-field-access info: if `obj_ty` is *<sx-defined-class>
 /// and `field_name` is in the state struct (not a property),
 /// returns the field's TypeId, the state struct's TypeId, and
 /// the field's index.
-pub fn lookupObjcDefinedStateFieldOnPointer(self: *Lowering, obj_expr: *const ast.Node, field_name: []const u8) ?ObjcDefinedStateField {
-    const obj_ty = self.inferExprType(obj_expr);
+pub fn lookupObjcDefinedStateFieldOnPointer(self: *Lowering, obj_ty: TypeId, field_name: []const u8) ?ObjcDefinedStateField {
     if (obj_ty.isBuiltin()) return null;
     const ptr_info = self.module.types.get(obj_ty);
     if (ptr_info != .pointer) return null;

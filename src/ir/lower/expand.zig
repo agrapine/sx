@@ -1212,9 +1212,7 @@ const Group = struct {
                 if (graph.getPtr(graph_source)) |set| set.put(imp.path, {}) catch {};
             }
             if (plain and imp.name == null and self.program_index.declarations().environment(self.current_environment.?).scope_path.len == 0) {
-                if (self.program_index.flat_import_graph) |graph| {
-                    if (graph.getPtr(graph_source)) |set| set.put(imp.path, {}) catch {};
-                }
+                self.program_index.addFlatImport(graph_source, imp.path);
             }
         }
 

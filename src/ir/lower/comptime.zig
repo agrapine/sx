@@ -3666,8 +3666,9 @@ pub fn resolveGlobalRef(self: *Lowering, name: []const u8, span: ?ast.Span) ?pro
 /// user-authored-but-not-visible name from a compiler-synthesized one.
 fn anyRawAuthor(self: *Lowering, name: []const u8) bool {
     const decls = self.program_index.decl_table orelse return false;
-    for (decls.environments.items) |env| {
-        const info = decls.get(env.names.get(name) orelse continue);
+    var claims = decls.claimsOf(name);
+    while (claims.next()) |claim| {
+        const info = decls.get(claim.id);
         if (info.ref != null and info.visibility == .public) return true;
     }
     return false;

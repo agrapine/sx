@@ -615,9 +615,9 @@ pub fn declIdentityName(self: *Lowering, name: []const u8, decl: *const anyopaqu
 /// generic struct or protocol names no type of its own, only its instances.
 pub fn nameHasTypeAuthor(self: *Lowering, name: []const u8) bool {
     const table = self.program_index.decl_table orelse return false;
-    for (table.environments.items) |env| {
-        const id = env.names.get(name) orelse continue;
-        const ref = table.get(id).ref orelse continue;
+    var claims = table.claimsOf(name);
+    while (claims.next()) |claim| {
+        const ref = table.get(claim.id).ref orelse continue;
         const generic = switch (ref) {
             .struct_decl => |d| d.type_params.len > 0,
             .protocol_decl => |d| d.type_params.len > 0,
@@ -631,13 +631,13 @@ pub fn nameHasTypeAuthor(self: *Lowering, name: []const u8) bool {
 pub fn nameHasMultipleTypeAuthors(self: *Lowering, name: []const u8) bool {
     const table = self.program_index.decl_table orelse return false;
     var first: ?imports.DeclId = null;
-    for (table.environments.items) |env| {
-        const id = env.names.get(name) orelse continue;
-        const ref = table.get(id).ref orelse continue;
+    var claims = table.claimsOf(name);
+    while (claims.next()) |claim| {
+        const ref = table.get(claim.id).ref orelse continue;
         if (rawNamedTypePtr(ref) == null) continue;
         if (first) |previous| {
-            if (previous != id) return true;
-        } else first = id;
+            if (previous != claim.id) return true;
+        } else first = claim.id;
     }
     return false;
 }
