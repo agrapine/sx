@@ -302,22 +302,22 @@ pub const ExprTyper = struct {
                         if (folds) return t;
                     }
                 }
+                var obj_ty = self.l.inferExprType(fa.object);
                 // `obj.class` on an Obj-C-class pointer returns Class (*void).
                 if (std.mem.eql(u8, fa.field, "class")) {
-                    if (self.l.objc().isObjcClassPointer(self.l.inferExprType(fa.object))) {
+                    if (self.l.objc().isObjcClassPointer(obj_ty)) {
                         return self.l.module.types.ptrTo(.void);
                     }
                 }
                 // `obj.field` for an Obj-C `@ObjcProperty` field returns the field's type.
-                if (self.l.lookupObjcPropertyOnPointer(fa.object, fa.field)) |prop| {
+                if (self.l.lookupObjcPropertyOnPointer(obj_ty, fa.field)) |prop| {
                     return self.l.resolveType(prop.field_type);
                 }
                 // sx-defined class state field returns the field's type.
-                if (self.l.lookupObjcDefinedStateFieldOnPointer(fa.object, fa.field)) |info| {
+                if (self.l.lookupObjcDefinedStateFieldOnPointer(obj_ty, fa.field)) |info| {
                     return info.field_ty;
                 }
 
-                var obj_ty = self.l.inferExprType(fa.object);
                 // A guard-narrowed optional local resolves through its
                 // child for PLAIN access — mirrors the lowerFieldAccess
                 // narrowing unwrap (two-resolver lockstep).
