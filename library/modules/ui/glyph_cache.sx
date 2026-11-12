@@ -168,8 +168,8 @@ weightDistance :: (wanted: i64, have: i64) -> i64 {
 Face :: struct {
     family: string = "";
     weight: i64 = WEIGHT_REGULAR;
-    // Its place among its cache's faces, counted from 1.
-    ordinal: u64 = 0;
+    // Its index among its cache's faces.
+    index: u64;
 
     fontInfo: *void = null;   // heap-allocated stbtt_fontinfo (256 bytes)
     fontData: *void = null;   // raw TTF file bytes (kept alive for stbtt)
@@ -201,10 +201,8 @@ Face :: struct {
 }
 
 // Pack (face, glyphIndex, sizeQuantized) into one word for fast comparison.
-// A face's ordinal counts from 1, so no glyph's key is 0, which marks an
-// empty slot of the hash table.
 makeGlyphKey :: (face: *Face, glyphIndex: u16, sizeQuantized: u16) -> u64 {
-    (face.ordinal << 32) | (glyphIndex.(u64) << 16) | sizeQuantized.(u64)
+    (face.index << 32) | (glyphIndex.(u64) << 16) | sizeQuantized.(u64)
 }
 
 private glyphSlot :: (key: u64, mask: i64) -> i64 {
@@ -235,10 +233,9 @@ GlyphCache :: struct {
     entries: List(GlyphEntry);
 
     // Hash table for O(1) glyph lookup (open addressing, linear probing):
-    // the key of each slot, 0 for an empty one, and its index into `entries`.
-    // Its capacity is a power of 2.
-    hashKeys: []u64;
-    hashVals: []i32;
+    // each slot is the index into `entries` of the glyph it holds, null while
+    // it holds none. Its capacity is a power of 2.
+    hashSlots: []?i32;
 
     // Dirty tracking for texture upload
     dirty: bool;
@@ -286,9 +283,7 @@ GlyphCache :: struct {
         self.dpiScale = 1.0;
         self.invDpi = 1.0;
 
-        self.hashKeys = self.parentAllocator.alloc(u64, 256);
-        c.memset(self.hashKeys.ptr, 0, self.hashKeys.len * @sizeOf(u64));
-        self.hashVals = self.parentAllocator.alloc(i32, 256);
+        self.hashSlots = self.emptySlots(256);
 
         // Create the atlas texture. In GPU-protocol mode we create empty and
         // let the first `flush()` push the (zero-initialized) bitmap via
@@ -326,7 +321,7 @@ GlyphCache :: struct {
         face := self.parentAllocator.make(Face{
             family = self.parentAllocator.clone(family),
             weight = weight,
-            ordinal = (self.faces.len + 1).(u64),
+            index = self.faces.len.(u64),
             fontData = fontData,
             fontDataSize = fileSize,
         });
@@ -387,11 +382,11 @@ GlyphCache :: struct {
         key := makeGlyphKey(face, glyphIndex, sizeQ);
 
         // Hash table lookup (open addressing, linear probing)
-        mask := self.hashKeys.len - 1;
+        mask := self.hashSlots.len - 1;
         slot := glyphSlot(key, mask);
-        while self.hashKeys[slot] != 0 {
-            if self.hashKeys[slot] == key {
-                return *self.entries.items[self.hashVals[slot]].glyph;
+        while at := self.hashSlots[slot] {
+            if self.entries.items[at].key == key {
+                return *self.entries.items[at].glyph;
             }
             slot = (slot + 1) & mask;
         }
@@ -427,9 +422,7 @@ GlyphCache :: struct {
                     advance = advance
                 }
             };
-            self.entries.append(entry, self.parentAllocator);
-            self.hashInsert(key, self.entries.len - 1);
-            return *self.entries.items[self.entries.len - 1].glyph;
+            return self.addEntry(entry);
         }
 
         // Pack into atlas
@@ -470,53 +463,54 @@ GlyphCache :: struct {
                 advance = advance
             }
         };
-        self.entries.append(entry, self.parentAllocator);
-        self.hashInsert(key, self.entries.len - 1);
-        return *self.entries.items[self.entries.len - 1].glyph;
+        return self.addEntry(entry);
     }
 
-    // Insert a key→index mapping into the hash table, growing if needed
-    hashInsert :: (self: *GlyphCache, key: u64, index: i64) {
-        // Grow if load factor > 70%
-        if self.entries.len * 10 > self.hashKeys.len * 7 {
+    // Appends `entry` and enters it into the hash table, which doubles past
+    // a load of 70%.
+    addEntry :: (self: *GlyphCache, entry: GlyphEntry) -> *CachedGlyph {
+        self.entries.append(entry, self.parentAllocator);
+        index := self.entries.len - 1;
+        if self.entries.len * 10 > self.hashSlots.len * 7 {
             self.hashGrow();
+        } else {
+            self.hashPlace(index);
         }
-        mask := self.hashKeys.len - 1;
-        slot := glyphSlot(key, mask);
-        while self.hashKeys[slot] != 0 {
+        *self.entries.items[index].glyph
+    }
+
+    // Enters the entry at `index`, which the table does not hold, into the
+    // first empty slot from its key's.
+    hashPlace :: (self: *GlyphCache, index: i64) {
+        mask := self.hashSlots.len - 1;
+        slot := glyphSlot(self.entries.items[index].key, mask);
+        while self.hashSlots[slot] != null {
             slot = (slot + 1) & mask;
         }
-        self.hashKeys[slot] = key;
-        self.hashVals[slot] = index.(i32);
+        self.hashSlots[slot] = index.(i32);
     }
 
     // Double the hash table and rehash all entries
     hashGrow :: (self: *GlyphCache) {
-        oldKeys := self.hashKeys;
-        oldVals := self.hashVals;
+        old := self.hashSlots;
+        self.hashSlots = self.emptySlots(old.len * 2);
+        self.parentAllocator.free(old);
 
-        self.hashKeys = self.parentAllocator.alloc(u64, oldKeys.len * 2);
-        c.memset(self.hashKeys.ptr, 0, self.hashKeys.len * @sizeOf(u64));
-        self.hashVals = self.parentAllocator.alloc(i32, oldKeys.len * 2);
-
-        // Rehash
-        mask := self.hashKeys.len - 1;
         i : i64 = 0;
-        while i < oldKeys.len {
-            k := oldKeys[i];
-            if k != 0 {
-                slot := glyphSlot(k, mask);
-                while self.hashKeys[slot] != 0 {
-                    slot = (slot + 1) & mask;
-                }
-                self.hashKeys[slot] = k;
-                self.hashVals[slot] = oldVals[i];
-            }
+        while i < self.entries.len {
+            self.hashPlace(i);
             i += 1;
         }
+    }
 
-        self.parentAllocator.free(oldKeys);
-        self.parentAllocator.free(oldVals);
+    emptySlots :: (self: *GlyphCache, count: i64) -> []?i32 {
+        slots := self.parentAllocator.alloc(?i32, count);
+        i : i64 = 0;
+        while i < count {
+            slots[i] = null;
+            i += 1;
+        }
+        slots
     }
 
     // Upload dirty atlas to GPU. On the Metal path, defer the upload to
