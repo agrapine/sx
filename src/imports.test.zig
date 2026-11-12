@@ -30,10 +30,9 @@ fn buildFacts(alloc: std.mem.Allocator, io: std.Io, absdir: []const u8, main_pat
 
     var diags = errors.DiagnosticList.init(alloc, main_source, main_path);
     var chain = std.StringHashMap(void).init(alloc);
-    var cache = imports.ModuleCache.init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
     var import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
     var flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
-    const stdlib_paths = [_][]const u8{};
 
     const mod = try imports.resolveImports(
         alloc,
@@ -45,7 +44,6 @@ fn buildFacts(alloc: std.mem.Allocator, io: std.Io, absdir: []const u8, main_pat
         &cache,
         null,
         &diags,
-        &stdlib_paths,
         &import_graph,
         &flat_import_graph,
     );
@@ -101,10 +99,9 @@ test "flat-import authors retain identities and exclude namespace edges" {
     const root = p.parse() catch return error.ParseFailed;
 
     var chain = std.StringHashMap(void).init(alloc);
-    var cache = imports.ModuleCache.init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
     var import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
     var flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
-    const stdlib_paths = [_][]const u8{};
 
     const mod = try imports.resolveImports(
         alloc,
@@ -116,7 +113,6 @@ test "flat-import authors retain identities and exclude namespace edges" {
         &cache,
         null,
         null,
-        &stdlib_paths,
         &import_graph,
         &flat_import_graph,
     );
@@ -196,10 +192,9 @@ test "imports: mixed non-fn/fn same-name collision stays first-wins in merged sc
     const root = p.parse() catch return error.ParseFailed;
 
     var chain = std.StringHashMap(void).init(alloc);
-    var cache = imports.ModuleCache.init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
     var import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
     var flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
-    const stdlib_paths = [_][]const u8{};
 
     const mod = try imports.resolveImports(
         alloc,
@@ -211,7 +206,6 @@ test "imports: mixed non-fn/fn same-name collision stays first-wins in merged sc
         &cache,
         null,
         null,
-        &stdlib_paths,
         &import_graph,
         &flat_import_graph,
     );
@@ -531,8 +525,7 @@ test "canonicalizePath: abs + cwd-relative + redundant ./ and .. spellings unify
 
 test "canonicalizePath: absolute paths under CWD return one caller-owned allocation" {
     const alloc = std.testing.allocator;
-    const cwd = imports.processCwd(alloc) orelse return error.MissingCwd;
-    defer alloc.free(cwd);
+    const cwd = imports.processCwd() orelse return error.MissingCwd;
     const absolute = try std.fmt.allocPrint(alloc, "{s}/sub/../a.sx", .{cwd});
     defer alloc.free(absolute);
 
@@ -544,10 +537,9 @@ test "canonicalizePath: absolute paths under CWD return one caller-owned allocat
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
-test "canonicalizePath: a $PWD other than the real cwd respells nothing" {
+test "WorkingDir: a $PWD other than the real cwd respells nothing" {
     const alloc = std.testing.allocator;
-    const cwd = imports.processCwd(alloc) orelse return error.MissingCwd;
-    defer alloc.free(cwd);
+    const cwd = imports.processCwd() orelse return error.MissingCwd;
     const parent = std.fs.path.dirname(cwd) orelse return error.SkipZigTest;
 
     const saved: ?[:0]u8 = if (std.c.getenv("PWD")) |p| try alloc.dupeZ(u8, std.mem.span(p)) else null;
@@ -561,9 +553,11 @@ test "canonicalizePath: a $PWD other than the real cwd respells nothing" {
     defer alloc.free(parent_z);
     _ = setenv("PWD", parent_z, 1);
 
+    const working_dir = imports.WorkingDir.read(alloc);
+    defer working_dir.deinit(alloc);
     const outside = try std.fmt.allocPrint(alloc, "{s}/elsewhere/lib", .{parent});
     defer alloc.free(outside);
-    const canonical = try imports.canonicalizePath(alloc, outside);
+    const canonical = try working_dir.canonicalize(alloc, outside);
     defer alloc.free(canonical);
     try std.testing.expectEqualStrings(outside, canonical);
 }
@@ -600,6 +594,112 @@ test "sameFileIdentity: distinct spellings of one file match; distinct and unsta
     try std.testing.expect(!imports.sameFileIdentity(alloc, missing, missing));
 }
 
+test "ImportPaths: a spelling names the importing directory's file before a library root's, and itself when nothing is there" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "app");
+    try tmp.dir.createDirPath(io, "lib/pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/util.sx", .data = "x :: 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/util.sx", .data = "x :: 2;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/only.sx", .data = "y :: 3;\n" });
+
+    var dirbuf: [4096]u8 = undefined;
+    const absdir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    const app = try std.fmt.allocPrint(alloc, "{s}/app", .{absdir});
+    const lib = try std.fmt.allocPrint(alloc, "{s}/lib", .{absdir});
+
+    var paths = imports.ImportPaths.init(alloc, null, &.{lib});
+
+    const beside = try paths.resolve(app, "util.sx");
+    try std.testing.expectEqual(imports.Target.Kind.file, beside.kind);
+    try std.testing.expectEqualStrings(try imports.canonicalizePath(alloc, try std.fmt.allocPrint(alloc, "{s}/util.sx", .{app})), beside.path);
+
+    const in_library = try paths.resolve(app, "only.sx");
+    try std.testing.expectEqualStrings(try imports.canonicalizePath(alloc, try std.fmt.allocPrint(alloc, "{s}/only.sx", .{lib})), in_library.path);
+
+    try std.testing.expectEqual(imports.Target.Kind.directory, (try paths.resolve(app, "pkg")).kind);
+
+    const absent = try paths.resolve(app, "nowhere/absent.sx");
+    try std.testing.expectEqual(imports.Target.Kind.missing, absent.kind);
+    try std.testing.expectEqualStrings("nowhere/absent.sx", absent.path);
+}
+
+test "ImportPaths: a spelling is looked up once for the directory it is written in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "mod.sx", .data = "x :: 1;\n" });
+
+    var dirbuf: [4096]u8 = undefined;
+    const absdir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    var paths = imports.ImportPaths.init(alloc, null, &.{});
+    const first = try paths.resolve(absdir, "mod.sx");
+    try tmp.dir.deleteFile(io, "mod.sx");
+    const second = try paths.resolve(absdir, "mod.sx");
+    try std.testing.expectEqual(imports.Target.Kind.file, second.kind);
+    try std.testing.expectEqualStrings(first.path, second.path);
+}
+
+// `link/../other.sx` reaches `real/other.sx` through the kernel and collapses
+// to the sibling `other.sx` lexically.
+test "ImportPaths: a `..` through a symlinked directory keeps the spelling the kernel followed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real/inner");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/other.sx", .data = "x :: 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other.sx", .data = "x :: 2;\n" });
+    try tmp.dir.symLink(io, "real/inner", "link", .{ .is_directory = true });
+
+    var dirbuf: [4096]u8 = undefined;
+    const absdir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    var paths = imports.ImportPaths.init(alloc, null, &.{});
+    const target = try paths.resolve(absdir, "link/../other.sx");
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(alloc, "{s}/link/../other.sx", .{absdir}), target.path);
+}
+
+test "ImportPaths: a directory lists its .sx files in byte order, and the file named after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/nested.sx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/b.sx", .data = "b :: 2;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/a.sx", .data = "a :: 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/notes.txt", .data = "\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg.sx", .data = "p :: 0;\n" });
+
+    var dirbuf: [4096]u8 = undefined;
+    const absdir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    var paths = imports.ImportPaths.init(alloc, null, &.{});
+    const pkg = try paths.resolve(absdir, "pkg");
+    const listing = (try paths.listing(io, pkg.path)) orelse return error.MissingListing;
+
+    try std.testing.expectEqual(@as(usize, 2), listing.files.len);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(alloc, "{s}/a.sx", .{pkg.path}), listing.files[0]);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(alloc, "{s}/b.sx", .{pkg.path}), listing.files[1]);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(alloc, "{s}.sx", .{pkg.path}), listing.sibling orelse return error.MissingSibling);
+}
+
 // ── DeclTable unit tests ──
 
 // Every source / imported / namespaced declaration gets a stable DeclId; the
@@ -631,10 +731,9 @@ test "namespace members and wrapped declarations retain their identities" {
 
     var diags = errors.DiagnosticList.init(alloc, main_source, main_path);
     var chain = std.StringHashMap(void).init(alloc);
-    var cache = imports.ModuleCache.init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
     var import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
     var flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
-    const stdlib_paths = [_][]const u8{};
 
     const mod = try imports.resolveImports(
         alloc,
@@ -646,7 +745,6 @@ test "namespace members and wrapped declarations retain their identities" {
         &cache,
         null,
         &diags,
-        &stdlib_paths,
         &import_graph,
         &flat_import_graph,
     );

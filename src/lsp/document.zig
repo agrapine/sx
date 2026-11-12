@@ -302,22 +302,22 @@ pub const DocumentStore = struct {
     /// (`inline if` / comptime `match` / `inline for`). Every branch
     /// contributes, whichever one the driver would select: the editor answers
     /// for the whole file, including the arms this target does not compile.
-    fn collectImports(self: *DocumentStore, allocator: std.mem.Allocator, list: *std.ArrayList(Import), decls: []const *sx.ast.Node, base_dir: []const u8, file_path: []const u8) anyerror!void {
+    fn collectImports(self: *DocumentStore, allocator: std.mem.Allocator, paths: *sx.imports.ImportPaths, list: *std.ArrayList(Import), decls: []const *sx.ast.Node, base_dir: []const u8, file_path: []const u8) anyerror!void {
         for (decls) |decl| {
             if (decl.data == .scope_decl) {
-                if (decl.data.scope_decl.body_block != null) try self.collectImports(allocator, list, decl.data.scope_decl.decls, base_dir, file_path);
+                if (decl.data.scope_decl.body_block != null) try self.collectImports(allocator, paths, list, decl.data.scope_decl.decls, base_dir, file_path);
                 continue;
             }
             if (sx.imports.isModuleDriver(decl)) {
                 switch (decl.data) {
                     .if_expr => |ie| {
-                        try self.collectBranchImports(allocator, list, ie.then_branch, base_dir, file_path);
-                        if (ie.else_branch) |eb| try self.collectBranchImports(allocator, list, eb, base_dir, file_path);
+                        try self.collectBranchImports(allocator, paths, list, ie.then_branch, base_dir, file_path);
+                        if (ie.else_branch) |eb| try self.collectBranchImports(allocator, paths, list, eb, base_dir, file_path);
                     },
                     .match_expr => |me| {
-                        for (me.arms) |arm| try self.collectBranchImports(allocator, list, arm.body, base_dir, file_path);
+                        for (me.arms) |arm| try self.collectBranchImports(allocator, paths, list, arm.body, base_dir, file_path);
                     },
-                    .for_expr => |fe| try self.collectBranchImports(allocator, list, fe.body, base_dir, file_path),
+                    .for_expr => |fe| try self.collectBranchImports(allocator, paths, list, fe.body, base_dir, file_path),
                     else => {},
                 }
                 continue;
@@ -325,56 +325,55 @@ pub const DocumentStore = struct {
             const operand = if (decl.data == .spread_decl) decl.data.spread_decl.source else decl;
             if (operand.data != .import_decl) continue;
             const imp = operand.data.import_decl;
-            const resolved_path = try sx.imports.resolveImportPath(allocator, self.io, base_dir, imp.path, self.rootPathOpt(), self.stdlib_paths);
             try list.append(allocator, .{
                 .block = decl.lexical_block.?,
                 .exposure = if (decl.data == .spread_decl) .spread else .plain,
                 .ns = imp.name,
-                .path = resolved_path,
+                .path = (try paths.resolve(base_dir, imp.path)).path,
             });
         }
     }
 
-    fn collectBranchImports(self: *DocumentStore, allocator: std.mem.Allocator, list: *std.ArrayList(Import), body: *sx.ast.Node, base_dir: []const u8, file_path: []const u8) anyerror!void {
+    fn collectBranchImports(self: *DocumentStore, allocator: std.mem.Allocator, paths: *sx.imports.ImportPaths, list: *std.ArrayList(Import), body: *sx.ast.Node, base_dir: []const u8, file_path: []const u8) anyerror!void {
         const stmts: []const *sx.ast.Node = if (body.data == .block) body.data.block.stmts else &[_]*sx.ast.Node{body};
-        try self.collectImports(allocator, list, stmts, base_dir, file_path);
+        try self.collectImports(allocator, paths, list, stmts, base_dir, file_path);
     }
 
-    fn expandBranchDeclarations(self: *DocumentStore, allocator: std.mem.Allocator, doc: *Document, body: *sx.ast.Node) anyerror!void {
+    fn expandBranchDeclarations(self: *DocumentStore, allocator: std.mem.Allocator, paths: *sx.imports.ImportPaths, doc: *Document, body: *sx.ast.Node) anyerror!void {
         if (body.data == .block) {
-            try self.expandDeclarations(allocator, doc, &body.data.block.stmts, .deferred);
+            try self.expandDeclarations(allocator, paths, doc, &body.data.block.stmts, .deferred);
         } else {
             const original = try allocator.create(sx.ast.Node);
             original.* = body.*;
             var nodes: []const *sx.ast.Node = &.{original};
-            try self.expandDeclarations(allocator, doc, &nodes, .deferred);
+            try self.expandDeclarations(allocator, paths, doc, &nodes, .deferred);
             body.data = .{ .block = .{ .stmts = nodes } };
         }
     }
 
-    fn expandDeclarations(self: *DocumentStore, allocator: std.mem.Allocator, doc: *Document, nodes: *[]const *sx.ast.Node, publication: sx.imports.Publication) anyerror!void {
-        nodes.* = try sx.imports.expandDirectoryImports(allocator, self.io, nodes.*, sx.imports.dirName(doc.path), doc.path, self.rootPathOpt(), self.stdlib_paths, null);
+    fn expandDeclarations(self: *DocumentStore, allocator: std.mem.Allocator, paths: *sx.imports.ImportPaths, doc: *Document, nodes: *[]const *sx.ast.Node, publication: sx.imports.Publication) anyerror!void {
+        nodes.* = try sx.imports.expandDirectoryImports(allocator, self.io, nodes.*, sx.imports.dirName(doc.path), doc.path, paths, null);
         var expanded = std.ArrayList(*sx.ast.Node).empty;
         for (nodes.*) |decl| {
-            if (decl.data == .scope_decl) try self.expandDeclarations(allocator, doc, &decl.data.scope_decl.decls, publication);
+            if (decl.data == .scope_decl) try self.expandDeclarations(allocator, paths, doc, &decl.data.scope_decl.decls, publication);
             if (sx.imports.isModuleDriver(decl)) switch (decl.data) {
                 .if_expr => |ie| {
-                    try self.expandBranchDeclarations(allocator, doc, ie.then_branch);
-                    if (ie.else_branch) |other| try self.expandBranchDeclarations(allocator, doc, other);
+                    try self.expandBranchDeclarations(allocator, paths, doc, ie.then_branch);
+                    if (ie.else_branch) |other| try self.expandBranchDeclarations(allocator, paths, doc, other);
                 },
-                .match_expr => |me| for (me.arms) |arm| try self.expandBranchDeclarations(allocator, doc, arm.body),
-                .for_expr => |fe| try self.expandBranchDeclarations(allocator, doc, fe.body),
+                .match_expr => |me| for (me.arms) |arm| try self.expandBranchDeclarations(allocator, paths, doc, arm.body),
+                .for_expr => |fe| try self.expandBranchDeclarations(allocator, paths, doc, fe.body),
                 else => unreachable,
             };
             if (decl.data == .spread_decl and decl.data.spread_decl.source.data == .c_import_decl) {
-                const result = try sx.imports.processCImport(allocator, self.io, decl, sx.imports.dirName(doc.path), self.rootPathOpt(), self.stdlib_paths, null);
+                const result = try sx.imports.processCImport(allocator, decl, sx.imports.dirName(doc.path), paths, null);
                 decl.data.spread_decl.c_decls = result.fn_decls;
                 if (publication == .published) for (result.fn_decls, result.locations) |generated, location| {
                     if (generated.data == .fn_decl) try doc.c_source_locations.put(generated.data.fn_decl.name, location);
                 };
             }
             if (decl.data == .c_import_decl and publication == .published) {
-                if (sx.imports.processCImport(allocator, self.io, decl, sx.imports.dirName(doc.path), self.rootPathOpt(), self.stdlib_paths, null)) |result| {
+                if (sx.imports.processCImport(allocator, decl, sx.imports.dirName(doc.path), paths, null)) |result| {
                     const ci = decl.data.c_import_decl;
                     for (result.fn_decls, result.locations) |fd, loc| {
                         if (ci.name == null) {
@@ -457,7 +456,8 @@ pub const DocumentStore = struct {
         doc.sema = null;
         doc.imports = &.{};
         doc.c_source_locations = std.StringHashMap(sx.c_import.CSourceLocation).init(allocator);
-        if (root.data == .root) try self.expandDeclarations(allocator, doc, &root.data.root.decls, .published);
+        var paths = sx.imports.ImportPaths.init(allocator, self.rootPathOpt(), self.stdlib_paths);
+        if (root.data == .root) try self.expandDeclarations(allocator, &paths, doc, &root.data.root.decls, .published);
 
         const table = try allocator.create(sx.imports.DeclTable);
         table.* = sx.imports.DeclTable.init(allocator);
@@ -475,7 +475,7 @@ pub const DocumentStore = struct {
         var import_list = std.ArrayList(Import).empty;
         const base_dir = sx.imports.dirName(doc.path);
         if (root.data == .root) {
-            try self.collectImports(allocator, &import_list, root.data.root.decls, base_dir, doc.path);
+            try self.collectImports(allocator, &paths, &import_list, root.data.root.decls, base_dir, doc.path);
         }
         for (import_list.items) |*imp| {
             if (imp.ns) |name| {

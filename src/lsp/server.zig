@@ -146,7 +146,7 @@ pub const Server = struct {
             self.root_path = self.documents.allocator.dupe(u8, root_path) catch break :chdir;
             self.documents.root_path = self.root_path;
             const path_z = self.allocator.dupeZ(u8, root_path) catch break :chdir;
-            _ = std.c.chdir(path_z.ptr);
+            sx.imports.enterDirectory(path_z);
         }
         const req_id = id orelse return;
         const id_json = try lsp.valueToJson(self.allocator, req_id);
@@ -428,12 +428,12 @@ pub const Server = struct {
         if (findImportPathAtOffset(doc.source, offset)) |import_path| {
             const base_dir = sx.imports.dirName(file_path);
             const rp: ?[]const u8 = if (self.root_path.len > 0) self.root_path else null;
-            const resolved = try sx.imports.resolveImportPath(self.allocator, self.io, base_dir, import_path, rp, self.stdlib_paths);
+            var paths = sx.imports.ImportPaths.init(self.allocator, rp, self.stdlib_paths);
+            const target = try paths.resolve(base_dir, import_path);
 
-            // For directory imports, try to read as file first
-            if (std.Io.Dir.readFileAlloc(.cwd(), self.io, resolved, self.allocator, .limited(10 * 1024 * 1024))) |_| {
-                // It's a file — navigate to it
-                const target_uri = try self.fileUri(resolved);
+            // A directory has no single file to navigate to.
+            if (target.kind == .file) {
+                const target_uri = try self.fileUri(target.path);
                 const range = lsp.Range{
                     .start = .{ .line = 0, .character = 0 },
                     .end = .{ .line = 0, .character = 0 },
@@ -441,8 +441,6 @@ pub const Server = struct {
                 const loc_json = try lsp.locationJson(self.allocator, target_uri, range);
                 try self.sendResponse(id_json, loc_json);
                 return;
-            } else |_| {
-                // Might be a directory — no single file to navigate to
             }
         }
 
@@ -2941,7 +2939,7 @@ pub const Server = struct {
         if (path.len > 0 and path[0] == '/') {
             return std.fmt.allocPrint(self.allocator, "file://{s}", .{path});
         }
-        if (sx.imports.processCwd(self.allocator)) |cwd| {
+        if (sx.imports.processCwd()) |cwd| {
             return std.fmt.allocPrint(self.allocator, "file://{s}/{s}", .{ cwd, path });
         }
         return std.fmt.allocPrint(self.allocator, "file://{s}", .{path});

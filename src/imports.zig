@@ -3,6 +3,7 @@ const ast = @import("ast.zig");
 const parser = @import("parser.zig");
 const errors = @import("errors.zig");
 const c_import = @import("c_import.zig");
+const heap = @import("heap.zig");
 const Node = ast.Node;
 
 pub fn dirName(path: []const u8) []const u8 {
@@ -67,63 +68,74 @@ fn relativeTo(path: []const u8, base: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The process working directory under each spelling an absolute path may
+/// carry it by.
+pub const WorkingDir = struct {
+    /// What `getcwd` reports.
+    cwd: ?[]const u8,
+    /// `$PWD`, lexically normalized, while it names the working directory by
+    /// another spelling: a symlinked component the kernel resolves away.
+    pwd: ?[]const u8,
+
+    pub fn read(allocator: std.mem.Allocator) WorkingDir {
+        var buf: [4096]u8 = undefined;
+        const cwd: ?[]const u8 = if (getcwd(&buf, buf.len)) |cwd_z| allocator.dupe(u8, std.mem.span(cwd_z)) catch null else null;
+        return .{ .cwd = cwd, .pwd = readPwd(allocator, cwd) };
+    }
+
+    fn readPwd(allocator: std.mem.Allocator, cwd: ?[]const u8) ?[]const u8 {
+        const spelled = std.mem.span(c_getenv("PWD") orelse return null);
+        if (spelled.len == 0 or spelled[0] != '/') return null;
+        const pwd = lexicalNormalize(allocator, spelled) catch return null;
+        const respells = if (cwd) |dir| !std.mem.eql(u8, pwd, dir) else true;
+        if (respells and namesCwd(spelled)) return pwd;
+        allocator.free(pwd);
+        return null;
+    }
+
+    pub fn deinit(self: WorkingDir, allocator: std.mem.Allocator) void {
+        if (self.cwd) |cwd| allocator.free(cwd);
+        if (self.pwd) |pwd| allocator.free(pwd);
+    }
+
+    /// `path` lexically normalized, and relative to the working directory when
+    /// it lies under it.
+    pub fn canonicalize(self: WorkingDir, allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
+        const norm = try lexicalNormalize(allocator, path);
+        if (norm.len == 0 or norm[0] != '/') return norm;
+        for ([_]?[]const u8{ self.cwd, self.pwd }) |spelling| {
+            const rel = relativeTo(norm, spelling orelse continue) orelse continue;
+            defer allocator.free(norm);
+            return try allocator.dupe(u8, rel);
+        }
+        return norm;
+    }
+};
+
+/// Read on first use, and again after `enterDirectory`.
+var process_working_dir: ?WorkingDir = null;
+
+fn workingDir() WorkingDir {
+    if (process_working_dir == null) process_working_dir = WorkingDir.read(heap.allocator);
+    return process_working_dir.?;
+}
+
+/// Make `path` the process working directory.
+pub fn enterDirectory(path: [:0]const u8) void {
+    if (std.c.chdir(path.ptr) != 0) return;
+    if (process_working_dir) |dir| dir.deinit(heap.allocator);
+    process_working_dir = null;
+}
+
 pub fn canonicalizePath(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    const norm = try lexicalNormalize(allocator, path);
-    errdefer allocator.free(norm);
-    if (norm.len == 0 or norm[0] != '/') return norm;
-    var buf: [4096]u8 = undefined;
-    if (getcwd(&buf, buf.len)) |cwd_z| {
-        if (relativeTo(norm, std.mem.span(cwd_z))) |rel| {
-            const result = try allocator.dupe(u8, rel);
-            allocator.free(norm);
-            return result;
-        }
-    }
-    if (c_getenv("PWD")) |pwd_z| {
-        const pwd = try lexicalNormalize(allocator, std.mem.span(pwd_z));
-        defer allocator.free(pwd);
-        if (pwd.len > 0 and pwd[0] == '/' and namesCwd(std.mem.span(pwd_z))) {
-            if (relativeTo(norm, pwd)) |rel| {
-                const result = try allocator.dupe(u8, rel);
-                allocator.free(norm);
-                return result;
-            }
-        }
-    }
-    return norm;
+    return workingDir().canonicalize(allocator, path);
 }
 
 /// Whether `dir` is the real cwd; an inherited `$PWD` can name another directory.
 fn namesCwd(dir: [:0]const u8) bool {
-    const a = fileIdentity(dir) orelse return false;
-    const b = fileIdentity(".") orelse return false;
-    return std.meta.eql(a, b);
-}
-
-/// Resolve an import path. Tries (in order):
-///   1. relative to `base_dir` (the importing file's directory)
-///   2. relative to CWD, absolutified via `root_path` if supplied
-///   3. relative to each path in `stdlib_paths` (the install-discovered stdlib)
-/// Returns the first path that exists, CANONICALIZED via `canonicalizePath` —
-/// the single chokepoint that guarantees one key spelling per file no matter
-/// which chain (absolute entry, cwd fallback, stdlib search) reached it.
-/// Falls back to the (canonicalized) raw path if nothing matches so the
-/// caller's readFile produces a coherent "not found" error.
-pub fn resolveImportPath(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8, raw_path: []const u8, root_path: ?[]const u8, stdlib_paths: []const []const u8) ![]const u8 {
-    const resolved = try resolveImportPathUncanon(allocator, io, base_dir, raw_path, root_path, stdlib_paths);
-    const canon = try canonicalizePath(allocator, resolved);
-    if (std.mem.eql(u8, canon, resolved)) return canon;
-    // The respelling must still name the SAME file on disk. `resolved` was
-    // probed for existence, but a lexical `..` collapse through a SYMLINKED
-    // component changes which file the string denotes (`link/../other.sx`
-    // resolves through the symlink's target dir in the kernel, but collapses
-    // to the sibling `other.sx` lexically) — and a re-relativization against
-    // a stale `$PWD` can respell it to a different or nonexistent path.
-    // Existence alone can't catch the symlink case (both files exist), so
-    // compare stat identity (st_dev + st_ino, symlink-following) and keep
-    // the probed spelling whenever the two don't provably match.
-    if (sameFileIdentity(allocator, canon, resolved)) return canon;
-    return resolved;
+    const a = statPath(dir) orelse return false;
+    const b = statPath(".") orelse return false;
+    return std.meta.eql(a.identity, b.identity);
 }
 
 /// libc `stat`, bound directly (this Zig version doesn't export `std.c.stat`
@@ -141,7 +153,7 @@ const c_stat = @extern(*const fn ([*:0]const u8, *std.c.Stat) callconv(.c) c_int
 });
 
 /// Canonicalize an ENTRY path (CLI ingestion) with the same identity guard
-/// `resolveImportPath` applies to import keys: accept the respelling only
+/// `ImportPaths` applies to import keys: accept the respelling only
 /// when it provably names the same file on disk (an
 /// absolute entry under the CWD then displays/keys cwd-relative, matching a
 /// relative invocation); otherwise keep the user's spelling (nonexistent
@@ -161,22 +173,33 @@ const FileIdentity = switch (builtin.os.tag) {
     else => struct { dev: std.c.dev_t, ino: std.c.ino_t },
 };
 
-/// Symlink-following identity of `path`, or null when it cannot be stat'd.
-fn fileIdentity(path: [:0]const u8) ?FileIdentity {
+const PathStat = struct { identity: FileIdentity, is_directory: bool };
+
+/// What `path` names, symlinks followed, or null when it cannot be stat'd.
+fn statPath(path: [:0]const u8) ?PathStat {
     switch (builtin.os.tag) {
         .linux => {
             const linux = std.os.linux;
             var st: linux.Statx = undefined;
-            const rc = linux.statx(linux.AT.FDCWD, path.ptr, 0, .{ .INO = true }, &st);
-            if (linux.errno(rc) != .SUCCESS or !st.mask.INO) return null;
-            return .{ .dev_major = st.dev_major, .dev_minor = st.dev_minor, .ino = st.ino };
+            const rc = linux.statx(linux.AT.FDCWD, path.ptr, 0, .{ .INO = true, .TYPE = true }, &st);
+            if (linux.errno(rc) != .SUCCESS or !st.mask.INO or !st.mask.TYPE) return null;
+            return .{
+                .identity = .{ .dev_major = st.dev_major, .dev_minor = st.dev_minor, .ino = st.ino },
+                .is_directory = linux.S.ISDIR(st.mode),
+            };
         },
         else => {
             var st: std.c.Stat = undefined;
             if (c_stat(path.ptr, &st) != 0) return null;
-            return .{ .dev = st.dev, .ino = st.ino };
+            return .{ .identity = .{ .dev = st.dev, .ino = st.ino }, .is_directory = std.c.S.ISDIR(st.mode) };
         },
     }
+}
+
+/// Whether `path` names something other than a directory, symlinks followed.
+pub fn isFile(path: [:0]const u8) bool {
+    const found = statPath(path) orelse return false;
+    return !found.is_directory;
 }
 
 /// Do two path spellings name the SAME file on disk? Symlink-following stat
@@ -185,51 +208,139 @@ fn fileIdentity(path: [:0]const u8) ?FileIdentity {
 pub fn sameFileIdentity(allocator: std.mem.Allocator, a: []const u8, b: []const u8) bool {
     const az = allocator.dupeZ(u8, a) catch return false;
     const bz = allocator.dupeZ(u8, b) catch return false;
-    const ia = fileIdentity(az) orelse return false;
-    const ib = fileIdentity(bz) orelse return false;
-    return std.meta.eql(ia, ib);
+    const sa = statPath(az) orelse return false;
+    const sb = statPath(bz) orelse return false;
+    return std.meta.eql(sa.identity, sb.identity);
 }
 
-fn resolveImportPathUncanon(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8, raw_path: []const u8, root_path: ?[]const u8, stdlib_paths: []const []const u8) ![]const u8 {
-    if (!std.mem.eql(u8, base_dir, ".")) {
-        const rel_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_dir, raw_path });
-        // Check if it exists as file relative to base_dir
-        if (std.Io.Dir.readFileAlloc(.cwd(), io, rel_path, allocator, .limited(10 * 1024 * 1024))) |_| {
-            return rel_path;
-        } else |_| {}
-        // Check if it exists as directory relative to base_dir
-        if (std.Io.Dir.openDir(.cwd(), io, rel_path, .{})) |dir| {
-            dir.close(io);
-            return rel_path;
-        } else |_| {}
-    }
-    // Try CWD-relative (absolutified if root_path is known).
-    const cwd_candidate = if (root_path) |rp| blk: {
-        if (rp.len > 0 and raw_path.len > 0 and raw_path[0] != '/') {
-            break :blk try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rp, raw_path });
+/// What an import spelling names on disk.
+pub const Target = struct {
+    /// Canonical (`canonicalizePath`), so a file has one key however it was
+    /// reached; the spelling as searched from the working directory when
+    /// nothing is there.
+    path: []const u8,
+    kind: Kind,
+
+    pub const Kind = enum { file, directory, missing };
+};
+
+/// A directory import's files.
+pub const Listing = struct {
+    /// The directory's `.sx` files, canonical, in byte order.
+    files: []const []const u8,
+    /// The file `<directory>.sx`, when there is one.
+    sibling: ?[]const u8,
+};
+
+/// Where one compilation's imports are found, and what each spelling written
+/// so far names. A spelling is looked up:
+///   1. relative to the importing file's directory
+///   2. relative to the working directory, or to `root_path` when one is set
+///   3. relative to each of `stdlib_paths`
+/// Keys borrow the caller's slices.
+pub const ImportPaths = struct {
+    allocator: std.mem.Allocator,
+    root_path: ?[]const u8,
+    stdlib_paths: []const []const u8,
+    written: std.HashMapUnmanaged(Site, Target, SiteContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// Steps 2 and 3, which every importing directory shares.
+    searched: std.StringHashMapUnmanaged(Target) = .empty,
+    listings: std.StringHashMapUnmanaged(Listing) = .empty,
+    candidate: std.ArrayList(u8) = .empty,
+
+    const Site = struct { dir: []const u8, spelling: []const u8 };
+
+    const SiteContext = struct {
+        pub fn hash(_: @This(), site: Site) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(site.dir);
+            hasher.update(&.{0});
+            hasher.update(site.spelling);
+            return hasher.final();
         }
-        break :blk raw_path;
-    } else raw_path;
-    if (std.Io.Dir.readFileAlloc(.cwd(), io, cwd_candidate, allocator, .limited(10 * 1024 * 1024))) |_| {
-        return cwd_candidate;
-    } else |_| {}
-    if (std.Io.Dir.openDir(.cwd(), io, cwd_candidate, .{})) |dir| {
-        dir.close(io);
-        return cwd_candidate;
-    } else |_| {}
-    // Try each stdlib search path.
-    for (stdlib_paths) |sp| {
-        const cand = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ sp, raw_path });
-        if (std.Io.Dir.readFileAlloc(.cwd(), io, cand, allocator, .limited(10 * 1024 * 1024))) |_| {
-            return cand;
-        } else |_| {}
-        if (std.Io.Dir.openDir(.cwd(), io, cand, .{})) |dir| {
-            dir.close(io);
-            return cand;
-        } else |_| {}
+
+        pub fn eql(_: @This(), a: Site, b: Site) bool {
+            return std.mem.eql(u8, a.dir, b.dir) and std.mem.eql(u8, a.spelling, b.spelling);
+        }
+    };
+
+    pub fn init(allocator: std.mem.Allocator, root_path: ?[]const u8, stdlib_paths: []const []const u8) ImportPaths {
+        return .{ .allocator = allocator, .root_path = root_path, .stdlib_paths = stdlib_paths };
     }
-    return cwd_candidate;
-}
+
+    pub fn resolve(self: *ImportPaths, base_dir: []const u8, spelling: []const u8) !Target {
+        if (std.mem.eql(u8, base_dir, ".")) return self.search(spelling);
+        const site: Site = .{ .dir = base_dir, .spelling = spelling };
+        if (self.written.get(site)) |target| return target;
+        const target = (try self.probe(&.{ base_dir, "/", spelling })) orelse try self.search(spelling);
+        try self.written.put(self.allocator, site, target);
+        return target;
+    }
+
+    fn search(self: *ImportPaths, spelling: []const u8) !Target {
+        if (self.searched.get(spelling)) |target| return target;
+        const root = self.root_path orelse "";
+        const rooted = [_][]const u8{ root, "/", spelling };
+        const from_cwd: []const []const u8 = if (root.len > 0 and spelling.len > 0 and spelling[0] != '/') &rooted else rooted[2..];
+        const target = (try self.probe(from_cwd)) orelse found: {
+            for (self.stdlib_paths) |library| {
+                if (try self.probe(&.{ library, "/", spelling })) |target| break :found target;
+            }
+            break :found Target{ .path = try std.mem.concat(self.allocator, u8, from_cwd), .kind = .missing };
+        };
+        try self.searched.put(self.allocator, spelling, target);
+        return target;
+    }
+
+    /// What `parts`, joined, name on disk; null when nothing is there.
+    fn probe(self: *ImportPaths, parts: []const []const u8) !?Target {
+        self.candidate.clearRetainingCapacity();
+        for (parts) |part| try self.candidate.appendSlice(self.allocator, part);
+        try self.candidate.append(self.allocator, 0);
+        const spelled = self.candidate.items[0 .. self.candidate.items.len - 1 :0];
+        const found = statPath(spelled) orelse return null;
+        const kind: Target.Kind = if (found.is_directory) .directory else .file;
+        const canonical = try canonicalizePath(self.allocator, spelled);
+        if (std.mem.eql(u8, canonical, spelled)) return .{ .path = canonical, .kind = kind };
+        // A lexical `..` collapse through a symlinked component names another
+        // file than the kernel reaches, so the respelling is kept only while
+        // it names the file that was found.
+        const respelled = try self.allocator.dupeZ(u8, canonical);
+        defer self.allocator.free(respelled);
+        if (statPath(respelled)) |other| {
+            if (std.meta.eql(other.identity, found.identity)) return .{ .path = canonical, .kind = kind };
+        }
+        self.allocator.free(canonical);
+        return .{ .path = try self.allocator.dupe(u8, spelled), .kind = kind };
+    }
+
+    /// The files of the directory a `.directory` target names; null when it
+    /// cannot be opened.
+    pub fn listing(self: *ImportPaths, io: std.Io, directory: []const u8) !?Listing {
+        if (self.listings.get(directory)) |found| return found;
+        var files = std.ArrayList([]const u8).empty;
+        const dir = std.Io.Dir.openDir(.cwd(), io, directory, .{ .iterate = true }) catch return null;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".sx")) continue;
+            const joined = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ directory, entry.name });
+            defer self.allocator.free(joined);
+            try files.append(self.allocator, try canonicalizePath(self.allocator, joined));
+        }
+        std.mem.sort([]const u8, files.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        const beside = try std.fmt.allocPrintSentinel(self.allocator, "{s}.sx", .{directory}, 0);
+        const sibling: ?[]const u8 = if (statPath(beside)) |found| if (found.is_directory) null else beside else null;
+        if (sibling == null) self.allocator.free(beside);
+        const result: Listing = .{ .files = try files.toOwnedSlice(self.allocator), .sibling = sibling };
+        try self.listings.put(self.allocator, directory, result);
+        return result;
+    }
+};
 
 /// Discover candidate stdlib search paths from the running binary's location.
 /// Honors the `SX_STDLIB_PATH` env var as an explicit override. Returns a slice
@@ -276,14 +387,12 @@ fn c_getenv(name: [:0]const u8) ?[*:0]const u8 {
     return getenv(name.ptr);
 }
 
-/// The process working directory (libc getcwd), or null if unavailable.
+/// The process working directory, or null if unavailable.
 /// Import keys are deliberately CWD-relative (`canonicalizePath`); a consumer
 /// that needs an absolute spelling (e.g. an LSP `file://` URI) joins against
 /// this.
-pub fn processCwd(allocator: std.mem.Allocator) ?[]const u8 {
-    var buf: [4096]u8 = undefined;
-    const cwd_z = getcwd(&buf, buf.len) orelse return null;
-    return allocator.dupe(u8, std.mem.span(cwd_z)) catch null;
+pub fn processCwd() ?[]const u8 {
+    return workingDir().cwd;
 }
 
 pub fn selfExePath(allocator: std.mem.Allocator) ![]const u8 {
@@ -454,11 +563,13 @@ pub const ResolvedModule = struct {
 pub const ModuleCache = struct {
     modules: std.StringHashMap(ResolvedModule),
     declarations: DeclTable,
+    paths: ImportPaths,
 
-    pub fn init(allocator: std.mem.Allocator) ModuleCache {
+    pub fn init(allocator: std.mem.Allocator, stdlib_paths: []const []const u8) ModuleCache {
         return .{
             .modules = std.StringHashMap(ResolvedModule).init(allocator),
             .declarations = DeclTable.init(allocator),
+            .paths = ImportPaths.init(allocator, null, stdlib_paths),
         };
     }
 };
@@ -1225,7 +1336,6 @@ pub fn resolveImports(
     cache: *ModuleCache,
     source_map: ?*std.StringHashMap([:0]const u8),
     diagnostics: ?*errors.DiagnosticList,
-    stdlib_paths: []const []const u8,
     import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
     flat_import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
 ) !ResolvedModule {
@@ -1254,7 +1364,7 @@ pub fn resolveImports(
     root.lexical_block = block_id;
     if (root.data != .root) return .{ .path = file_path, .decls = &.{}, .own_decls = &.{}, .environment = env };
     for (root.data.root.decls) |decl| try cache.declarations.prepareExpansion(decl, block_id);
-    return resolveBlockImports(allocator, io, &root.data.root.decls, block_id, base_dir, file_path, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
+    return resolveBlockImports(allocator, io, &root.data.root.decls, block_id, base_dir, file_path, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
 }
 
 fn resolveBlockImports(
@@ -1268,14 +1378,13 @@ fn resolveBlockImports(
     cache: *ModuleCache,
     source_map: ?*std.StringHashMap([:0]const u8),
     diagnostics: ?*errors.DiagnosticList,
-    stdlib_paths: []const []const u8,
     import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
     flat_import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
 ) anyerror!ResolvedModule {
     const env = cache.declarations.block(block_id).environment;
     const canonical_file = cache.declarations.environment(env).source;
     var mod = ResolvedModule{ .path = file_path, .decls = &.{}, .own_decls = &.{}, .environment = env };
-    nodes.* = try expandDirectoryImports(allocator, io, nodes.*, base_dir, file_path, null, stdlib_paths, diagnostics);
+    nodes.* = try expandDirectoryImports(allocator, io, nodes.*, base_dir, file_path, &cache.paths, diagnostics);
     for (nodes.*) |decl| if (decl.data == .spread_decl) {
         try cache.declarations.recordSpread(block_id, decl, .published);
     };
@@ -1292,7 +1401,7 @@ fn resolveBlockImports(
         decl.source_file = canonical_file;
         try cache.declarations.recordWrittenTarget(block_id, decl);
         if (decl.data == .spread_decl) {
-            try resolveSpreadSource(allocator, io, decl, base_dir, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
+            try resolveSpreadSource(allocator, io, decl, base_dir, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
             try cache.declarations.recordSpread(block_id, decl, .deferred);
             if (decl.data.spread_decl.source.data == .import_decl) {
                 const path = decl.data.spread_decl.source.data.import_decl.path;
@@ -1308,7 +1417,7 @@ fn resolveBlockImports(
             reportDuplicateDecl(diagnostics, added, decl);
             if (added) {
                 const child = decl.data.scope_decl.body_block.?;
-                const body = try resolveBlockImports(allocator, io, &decl.data.scope_decl.decls, child, base_dir, file_path, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
+                const body = try resolveBlockImports(allocator, io, &decl.data.scope_decl.decls, child, base_dir, file_path, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
                 decl.data.scope_decl.decls = body.decls;
             }
             continue;
@@ -1320,13 +1429,13 @@ fn resolveBlockImports(
             // `@import`s inside its bodies resolve now, re-entrantly and
             // CONTAINED — the windows and posix `std.fs` backends both load,
             // and neither reaches module scope until its branch is selected.
-            try resolveBranchImports(allocator, io, decl, base_dir, file_path, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
+            try resolveBranchImports(allocator, io, decl, base_dir, file_path, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
             decl.source_file = file_path;
             reportDuplicateDecl(diagnostics, try mod.addOwnDecl(allocator, &cache.declarations, &decl_list, &own_decl_list, &seen_in_list, decl), decl);
             continue;
         }
         if (decl.data == .c_import_decl) {
-            const result = try processCImport(allocator, io, decl, base_dir, null, stdlib_paths, diagnostics);
+            const result = try processCImport(allocator, decl, base_dir, &cache.paths, diagnostics);
             const ci = decl.data.c_import_decl;
 
             if (ci.name) |ns_name| {
@@ -1400,7 +1509,7 @@ fn resolveBlockImports(
             }
         }
 
-        const imported_mod = (try loadImport(allocator, io, resolved_path, decl, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph)) orelse continue;
+        const imported_mod = (try loadImport(allocator, io, resolved_path, decl, chain, cache, source_map, diagnostics, import_graph, flat_import_graph)) orelse continue;
 
         if (imp.name) |ns_name| {
             const added = try mod.addNamespace(allocator, &cache.declarations, &decl_list, &own_decl_list, &seen_in_list, ns_name, imported_mod, decl.span, imp.is_raw, decl.visibility, block_id);
@@ -1416,19 +1525,17 @@ fn resolveBlockImports(
 
 pub fn processCImport(
     allocator: std.mem.Allocator,
-    io: std.Io,
     node: *Node,
     base_dir: []const u8,
-    root_path: ?[]const u8,
-    stdlib_paths: []const []const u8,
+    paths: *ImportPaths,
     diagnostics: ?*errors.DiagnosticList,
 ) !c_import.CImportResult {
     const operand = if (node.data == .spread_decl) node.data.spread_decl.source else node;
     const ci = &operand.data.c_import_decl;
-    for ([_]*[]const []const u8{ &ci.includes, &ci.sources }) |paths| {
-        const resolved = try allocator.alloc([]const u8, paths.*.len);
-        for (paths.*, resolved) |path, *out| out.* = try resolveImportPath(allocator, io, base_dir, path, root_path, stdlib_paths);
-        paths.* = resolved;
+    for ([_]*[]const []const u8{ &ci.includes, &ci.sources }) |written| {
+        const resolved = try allocator.alloc([]const u8, written.*.len);
+        for (written.*, resolved) |path, *out| out.* = (try paths.resolve(base_dir, path)).path;
+        written.* = resolved;
     }
     return switch (try c_import.processCImport(allocator, ci.includes, ci.defines, ci.flags)) {
         .success => |result| result,
@@ -1450,17 +1557,16 @@ fn resolveSpreadSource(
     cache: *ModuleCache,
     source_map: ?*std.StringHashMap([:0]const u8),
     diagnostics: ?*errors.DiagnosticList,
-    stdlib_paths: []const []const u8,
     import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
     flat_import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
 ) !void {
     const operand = node.data.spread_decl.source;
     switch (operand.data) {
         .import_decl => |imp| {
-            _ = try loadImport(allocator, io, imp.path, node, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
+            _ = try loadImport(allocator, io, imp.path, node, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
         },
         .c_import_decl => {
-            const result = try processCImport(allocator, io, node, base_dir, null, stdlib_paths, diagnostics);
+            const result = try processCImport(allocator, node, base_dir, &cache.paths, diagnostics);
             node.data.spread_decl.c_decls = result.fn_decls;
         },
         else => {},
@@ -1476,14 +1582,13 @@ fn loadImport(
     cache: *ModuleCache,
     source_map: ?*std.StringHashMap([:0]const u8),
     diagnostics: ?*errors.DiagnosticList,
-    stdlib_paths: []const []const u8,
     import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
     flat_import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
 ) anyerror!?ResolvedModule {
     if (chain.contains(resolved_path)) return null;
     if (cache.modules.get(resolved_path)) |cached| return cached;
 
-    if (try loadFileModule(allocator, io, resolved_path, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph)) |result| return result;
+    if (try loadFileModule(allocator, io, resolved_path, chain, cache, source_map, diagnostics, import_graph, flat_import_graph)) |result| return result;
     if (diagnostics) |diags| diags.addFmt(.err, decl.span, "cannot read import '{s}' (not a file or directory)", .{resolved_path});
     return error.ImportError;
 }
@@ -1498,7 +1603,6 @@ fn loadFileModule(
     cache: *ModuleCache,
     source_map: ?*std.StringHashMap([:0]const u8),
     diagnostics: ?*errors.DiagnosticList,
-    stdlib_paths: []const []const u8,
     import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
     flat_import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
 ) anyerror!?ResolvedModule {
@@ -1518,7 +1622,7 @@ fn loadFileModule(
     };
 
     const imp_dir = dirName(resolved_path);
-    const result = try resolveImports(allocator, io, imp_root, imp_dir, resolved_path, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
+    const result = try resolveImports(allocator, io, imp_root, imp_dir, resolved_path, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
 
     try cache.modules.put(resolved_path, result);
     return result;
@@ -1540,13 +1644,12 @@ pub fn loadCoreModule(
     cache: *ModuleCache,
     source_map: ?*std.StringHashMap([:0]const u8),
     diagnostics: ?*errors.DiagnosticList,
-    stdlib_paths: []const []const u8,
     import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
     flat_import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
 ) !void {
-    const path = resolveImportPath(allocator, io, dirName(mod.path), core_module, null, stdlib_paths) catch return;
+    const path = (cache.paths.resolve(dirName(mod.path), core_module) catch return).path;
     if (cache.modules.contains(path) or sameFileIdentity(allocator, path, mod.path)) return;
-    const core = (try loadFileModule(allocator, io, path, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph)) orelse return;
+    const core = (try loadFileModule(allocator, io, path, chain, cache, source_map, diagnostics, import_graph, flat_import_graph)) orelse return;
 
     var list = std.ArrayList(*Node).empty;
     var seen_in_list = std.StringHashMap(void).init(allocator);
@@ -1589,22 +1692,21 @@ fn resolveBranchImports(
     cache: *ModuleCache,
     source_map: ?*std.StringHashMap([:0]const u8),
     diagnostics: ?*errors.DiagnosticList,
-    stdlib_paths: []const []const u8,
     import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
     flat_import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
 ) anyerror!void {
     switch (decl.data) {
         .if_expr => |ie| {
-            try resolveBranchBodyImports(allocator, io, ie.then_branch, base_dir, file_path, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
-            if (ie.else_branch) |eb| try resolveBranchBodyImports(allocator, io, eb, base_dir, file_path, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
+            try resolveBranchBodyImports(allocator, io, ie.then_branch, base_dir, file_path, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
+            if (ie.else_branch) |eb| try resolveBranchBodyImports(allocator, io, eb, base_dir, file_path, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
         },
         .match_expr => |me| {
             for (me.arms) |arm| {
-                try resolveBranchBodyImports(allocator, io, arm.body, base_dir, file_path, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
+                try resolveBranchBodyImports(allocator, io, arm.body, base_dir, file_path, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
             }
         },
         .for_expr => |fe| {
-            try resolveBranchBodyImports(allocator, io, fe.body, base_dir, file_path, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
+            try resolveBranchBodyImports(allocator, io, fe.body, base_dir, file_path, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
         },
         else => {},
     }
@@ -1620,12 +1722,11 @@ fn resolveBranchBodyImports(
     cache: *ModuleCache,
     source_map: ?*std.StringHashMap([:0]const u8),
     diagnostics: ?*errors.DiagnosticList,
-    stdlib_paths: []const []const u8,
     import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
     flat_import_graph: ?*std.StringHashMap(std.StringHashMap(void)),
 ) anyerror!void {
     const original: []const *Node = if (body.data == .block) body.data.block.stmts else &[_]*Node{body};
-    const stmts = try expandDirectoryImports(allocator, io, original, base_dir, file_path, null, stdlib_paths, diagnostics);
+    const stmts = try expandDirectoryImports(allocator, io, original, base_dir, file_path, &cache.paths, diagnostics);
     if (body.data == .block) {
         body.data.block.stmts = stmts;
     } else if (body.data == .import_decl or (body.data == .spread_decl and body.data.spread_decl.source.data == .import_decl)) {
@@ -1639,24 +1740,24 @@ fn resolveBranchBodyImports(
         stmt.source_file = file_path;
         try cache.declarations.recordWrittenTarget(body.lexical_block.?, stmt);
         if (stmt.data == .spread_decl) {
-            try resolveSpreadSource(allocator, io, stmt, base_dir, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
+            try resolveSpreadSource(allocator, io, stmt, base_dir, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
             try cache.declarations.recordSpread(body.lexical_block.?, stmt, .deferred);
             continue;
         }
         if (stmt.data == .scope_decl) {
             const child = stmt.data.scope_decl.body_block.?;
             var scope_body = Node{ .span = stmt.span, .lexical_block = child, .data = .{ .block = .{ .stmts = stmt.data.scope_decl.decls } } };
-            try resolveBranchBodyImports(allocator, io, &scope_body, base_dir, file_path, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
+            try resolveBranchBodyImports(allocator, io, &scope_body, base_dir, file_path, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
             stmt.data.scope_decl.decls = scope_body.data.block.stmts;
             continue;
         }
         if (isModuleDriver(stmt)) {
-            try resolveBranchImports(allocator, io, stmt, base_dir, file_path, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
+            try resolveBranchImports(allocator, io, stmt, base_dir, file_path, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
             continue;
         }
         if (stmt.data != .import_decl) continue;
         const resolved_path = stmt.data.import_decl.path;
-        _ = try loadImport(allocator, io, resolved_path, stmt, chain, cache, source_map, diagnostics, stdlib_paths, import_graph, flat_import_graph);
+        _ = try loadImport(allocator, io, resolved_path, stmt, chain, cache, source_map, diagnostics, import_graph, flat_import_graph);
     }
 }
 
@@ -1666,8 +1767,7 @@ pub fn expandDirectoryImports(
     nodes: []const *Node,
     base_dir: []const u8,
     file_path: []const u8,
-    root_path: ?[]const u8,
-    stdlib_paths: []const []const u8,
+    paths: *ImportPaths,
     diagnostics: ?*errors.DiagnosticList,
 ) ![]const *Node {
     var expanded = std.ArrayList(*Node).empty;
@@ -1677,9 +1777,9 @@ pub fn expandDirectoryImports(
             try expanded.append(allocator, node);
             continue;
         }
-        const resolved = try resolveImportPath(allocator, io, base_dir, operand.data.import_decl.path, root_path, stdlib_paths);
-        const paths = try importFiles(allocator, io, resolved, file_path, operand, diagnostics);
-        for (paths) |path| {
+        const target = try paths.resolve(base_dir, operand.data.import_decl.path);
+        const files = try importFiles(allocator, io, &target, file_path, paths, operand, diagnostics);
+        for (files) |path| {
             const imported = try allocator.create(Node);
             imported.* = operand.*;
             imported.data.import_decl.path = path;
@@ -1694,42 +1794,30 @@ pub fn expandDirectoryImports(
     return expanded.toOwnedSlice(allocator);
 }
 
+/// The files an import of `target` brings in: a directory's `.sx` files, or
+/// the target itself.
 fn importFiles(
     allocator: std.mem.Allocator,
     io: std.Io,
-    path: []const u8,
+    target: *const Target,
     file_path: []const u8,
+    paths: *ImportPaths,
     node: *const Node,
     diagnostics: ?*errors.DiagnosticList,
 ) ![]const []const u8 {
-    const dir = std.Io.Dir.openDir(.cwd(), io, path, .{ .iterate = true }) catch {
-        const files = try allocator.alloc([]const u8, 1);
-        files[0] = path;
-        return files;
-    };
-    defer dir.close(io);
-    const sibling = try std.fmt.allocPrint(allocator, "{s}.sx", .{path});
-    const importer = try canonicalizePath(allocator, file_path);
-    if (!std.mem.eql(u8, sibling, importer)) {
-        if (std.Io.Dir.readFileAlloc(.cwd(), io, sibling, allocator, .limited(10 * 1024 * 1024))) |_| {
+    const itself: []const []const u8 = (&target.path)[0..1];
+    if (target.kind != .directory) return itself;
+    const listing = (try paths.listing(io, target.path)) orelse return itself;
+    if (listing.sibling) |sibling| {
+        const importer = try canonicalizePath(allocator, file_path);
+        defer allocator.free(importer);
+        if (!std.mem.eql(u8, sibling, importer)) {
             if (diagnostics) |diags| {
                 const spelling = node.data.import_decl.path;
                 diags.addFmt(.err, node.span, "ambiguous import '{s}': both a file '{s}.sx' and a directory '{s}' exist — write \"{s}.sx\" to import the file", .{ spelling, spelling, spelling, spelling });
             }
             return error.ImportError;
-        } else |_| {}
-    }
-    var paths = std.ArrayList([]const u8).empty;
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".sx")) continue;
-        const joined = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ path, entry.name });
-        try paths.append(allocator, try canonicalizePath(allocator, joined));
-    }
-    std.mem.sort([]const u8, paths.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
         }
-    }.lessThan);
-    return paths.toOwnedSlice(allocator);
+    }
+    return listing.files;
 }
