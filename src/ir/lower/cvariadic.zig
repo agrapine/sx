@@ -483,6 +483,10 @@ fn localCursorSlot(self: *Lowering, node: *const Node) ?struct { slot: Ref, borr
 /// refused by the name the caller wrote, and the rest must be what a C ABI can
 /// pass through a tail at all.
 fn argumentType(self: *Lowering, node: *const Node) ?TypeId {
+    if (!namesType(self, node)) {
+        if (self.diagnostics) |d| d.addFmt(.err, node.span, "@vaArg expects a type known at compile time", .{});
+        return null;
+    }
     const ty = self.resolveTypeArg(node);
     if (ty == .unresolved) return null;
     if (self.promotedTailType(ty)) |promoted| {
@@ -496,4 +500,12 @@ fn argumentType(self: *Lowering, node: *const Node) ?TypeId {
         return null;
     }
     return ty;
+}
+
+/// Whether `node` reads as a type: a static type argument, or a `$T` the
+/// enclosing generic binds.
+fn namesType(self: *Lowering, node: *const Node) bool {
+    if (node.data != .comptime_pack_ref) return self.isStaticTypeArg(node);
+    const bindings = self.type_bindings orelse return false;
+    return bindings.contains(node.data.comptime_pack_ref.pack_name);
 }
