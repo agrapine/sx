@@ -648,6 +648,31 @@ test "ImportPaths: a spelling names the importing directory's file before a libr
     try std.testing.expectEqualStrings("nowhere/absent.sx", absent.path);
 }
 
+test "ImportPaths: a file that cannot be read is still the spelling's target, before a library root's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "app");
+    try tmp.dir.createDirPath(io, "lib");
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/util.sx", .data = "x :: 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/util.sx", .data = "x :: 2;\n" });
+    try tmp.dir.setFilePermissions(io, "app/util.sx", .fromMode(0), .{});
+
+    var dirbuf: [4096]u8 = undefined;
+    const absdir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    const app = try std.fmt.allocPrint(alloc, "{s}/app", .{absdir});
+    const lib = try std.fmt.allocPrint(alloc, "{s}/lib", .{absdir});
+
+    var paths = imports.ImportPaths.init(alloc, null, &.{lib});
+    const target = try paths.resolve(app, "util.sx");
+    try std.testing.expectEqual(imports.Target.Kind.file, target.kind);
+    try std.testing.expectEqualStrings(try imports.canonicalizePath(alloc, try std.fmt.allocPrint(alloc, "{s}/util.sx", .{app})), target.path);
+}
+
 test "ImportPaths: a spelling is looked up once for the directory it is written in" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
