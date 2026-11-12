@@ -19,8 +19,9 @@ pub const Compilation = struct {
     diagnostics: errors.DiagnosticList,
     target_config: TargetConfig,
     stdlib_paths: []const []const u8 = &.{},
-    /// The caller invokes the stdlib build driver `defaultPipeline` after
-    /// `generateCode`; only then does lowering force its body.
+    /// The caller drives a build after `generateCode`, invoking the stdlib build
+    /// driver `defaultPipeline` or the `@onBuild` override that replaces it; only
+    /// then does lowering force the driver's body.
     drives_build: bool = false,
 
     // Pipeline results

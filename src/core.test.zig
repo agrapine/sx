@@ -8,8 +8,8 @@ fn testIo() std.Io {
     return g_threaded.?.io();
 }
 
-/// Whether lowering a program that imports the standard library gives the
-/// stdlib build driver a body.
+/// Whether lowering a program that imports the standard library and never
+/// calls the stdlib build driver gives the driver a body.
 fn lowersBuildDriver(alloc: std.mem.Allocator, drives_build: bool) !bool {
     const source = "@import \"modules/std.sx\";\n\nmain :: () {\n}\n";
     var comp = core.Compilation.init(alloc, testIo(), "main.sx", source, .{}, &.{corpus_paths.library_dir});
@@ -27,7 +27,7 @@ fn lowersBuildDriver(alloc: std.mem.Allocator, drives_build: bool) !bool {
     return false;
 }
 
-test "only a compilation that drives a build lowers the build driver" {
+test "lowering forces the build driver only in a compilation that drives a build" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expect(!try lowersBuildDriver(arena.allocator(), false));
