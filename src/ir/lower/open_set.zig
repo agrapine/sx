@@ -1512,7 +1512,7 @@ pub fn emitDispatch(
     args: []const Ref,
     span: ast.Span,
 ) Ref {
-    const job = dispatchRoutine(self, set, method, span) orelse return Ref.none;
+    const job = dispatchRoutine(self, set, method, span) orelse return self.poison(.unresolved);
     if (args.len != method.params.len) {
         if (self.diagnostics) |d| {
             const s: []const u8 = if (method.params.len == 1) "" else "s";

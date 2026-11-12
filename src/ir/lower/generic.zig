@@ -1665,7 +1665,7 @@ pub fn headTypeLeak(self: *Lowering, name: []const u8, span: ?ast.Span) bool {
 /// diagnostic for the caller to emit — `selectGenericStructHead` emits inline.
 const HeadTemplate = union(enum) {
     template: StructTemplate, // visible bare author OR qualified author → instantiate
-    poisoned, // gate already diagnosed → caller returns .unresolved / Ref.none
+    poisoned, // gate already diagnosed → caller returns .unresolved or a recovery value
     not_generic, // name is not a generic struct head → caller's non-struct path
 };
 
@@ -2505,7 +2505,7 @@ pub fn lowerComptimeGenericInstanceMethod(
             if (!needs_type or combined.contains(tp.name)) continue;
             if (self.diagnostics) |d|
                 d.addFmt(.err, call_span, "cannot infer generic type parameter '{s}' for comptime method '{s}' from this call's arguments", .{ tp.name, fd.name });
-            return Ref.none;
+            return self.poison(.unresolved);
         }
     }
 

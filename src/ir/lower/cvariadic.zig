@@ -395,30 +395,30 @@ pub fn tryLowerIntrinsic(self: *Lowering, name: []const u8, c: *const ast.Call) 
     };
     if (c.args.len != expected) {
         if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "{s} expects {d} arguments", .{ name, expected });
-        return Ref.none;
+        return self.poison(.unresolved);
     }
 
     switch (id) {
         .@"@vaStart" => {
             requireVariadicDefinition(self, name, c.callee.span);
-            const cursor = ownedCursor(self, c.args[0], name) orelse return Ref.none;
+            const cursor = ownedCursor(self, c.args[0], name) orelse return self.poison(.unresolved);
             self.builder.emitVoid(.{ .va_start = .{ .operand = cursor } }, .void);
             return Ref.none;
         },
         .@"@vaEnd" => {
-            const cursor = ownedCursor(self, c.args[0], name) orelse return Ref.none;
+            const cursor = ownedCursor(self, c.args[0], name) orelse return self.poison(.unresolved);
             self.builder.emitVoid(.{ .va_end = .{ .operand = cursor } }, .void);
             return Ref.none;
         },
         .@"@vaCopy" => {
-            const dst = ownedCursor(self, c.args[0], name) orelse return Ref.none;
-            const src = borrowedCursor(self, c.args[1], name) orelse return Ref.none;
+            const dst = ownedCursor(self, c.args[0], name) orelse return self.poison(.unresolved);
+            const src = borrowedCursor(self, c.args[1], name) orelse return self.poison(.unresolved);
             self.builder.emitVoid(.{ .va_copy = .{ .dst = dst, .src = src } }, .void);
             return Ref.none;
         },
         .@"@vaArg" => {
-            const read_ty = argumentType(self, c.args[0]) orelse return Ref.none;
-            const cursor = borrowedCursor(self, c.args[1], name) orelse return Ref.none;
+            const read_ty = argumentType(self, c.args[0]) orelse return self.typelessRecovery();
+            const cursor = borrowedCursor(self, c.args[1], name) orelse return self.poison(.unresolved);
             return self.builder.emit(.{ .va_arg = .{ .operand = cursor } }, read_ty);
         },
         else => unreachable,

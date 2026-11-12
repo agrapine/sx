@@ -135,7 +135,7 @@ pub fn lowerFfiIntrinsicCall(self: *Lowering, fic: *const ast.FfiIntrinsicCall, 
         if (self.diagnostics) |d| {
             d.add(.err, "@ObjcCall requires at least a receiver and a selector", null);
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
 
     // Resolve the return type from the syntactic slot.
@@ -145,7 +145,7 @@ pub fn lowerFfiIntrinsicCall(self: *Lowering, fic: *const ast.FfiIntrinsicCall, 
         if (self.diagnostics) |d| {
             d.add(.err, "@ObjcCall requires at least a receiver and a selector", null);
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
 
     // Receiver is a pointer; `null` is nil.
@@ -195,7 +195,7 @@ pub fn lowerJniCall(self: *Lowering, fic: *const ast.FfiIntrinsicCall, span: ast
         if (self.diagnostics) |d| {
             d.add(.err, "@JniCall requires env, target, method name, and signature", span);
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
 
     const ret_ty = self.resolveType(fic.return_type);
@@ -203,7 +203,7 @@ pub fn lowerJniCall(self: *Lowering, fic: *const ast.FfiIntrinsicCall, span: ast
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "JNI call returns '{s}', which has no Call<T>Method — JNI scalars are void/bool/i8/u8/i16/u16/i32/i64/f32/f64 and pointers", .{self.formatTypeName(ret_ty)});
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
 
     const env_ref = lowerFfiOperand(self, fic.args[0], self.module.types.ptrTo(.void));
@@ -287,7 +287,7 @@ pub fn lowerRuntimeMethodCall(
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "no method '{s}' on runtime class '{s}' (or any `extends =` ancestor)", .{ method_name, fcd.name });
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     };
     const method = found.method;
 
@@ -307,21 +307,21 @@ pub fn lowerRuntimeMethodCall(
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "method calls on '{s}' runtime not yet supported (Phase 3/4)", .{@tagName(fcd.runtime)});
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
 
     if (method.is_static) {
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "'{s}.{s}' is a class method: call it as `{s}.{s}(...)`", .{ found.fcd.name, method.name, found.fcd.name, method.name });
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
 
     const env_ref = currentJniEnv(self) orelse {
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "method call on '{s}' requires context.jni (push .{{ jni = env }} or a native @JniClass body)", .{fcd.name});
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     };
 
     var registry = jniClassRegistry(self);
@@ -332,7 +332,7 @@ pub fn lowerRuntimeMethodCall(
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "JNI method '{s}.{s}' returns '{s}', which has no Call<T>Method — JNI scalars are void/bool/i8/u8/i16/u16/i32/i64/f32/f64 and pointers", .{ fcd.name, method.name, self.formatTypeName(ret_ty) });
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
 
     // The method's Java signature and its ID belong to the class that
@@ -344,7 +344,7 @@ pub fn lowerRuntimeMethodCall(
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "JNI descriptor derivation failed for '{s}.{s}': {s}", .{ fcd.name, method.name, @errorName(err) });
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     };
 
     const name_sid = self.module.types.internString(method_name);
@@ -473,7 +473,7 @@ pub fn lowerObjcMethodCall(
                     "Obj-C selector for '{s}.{s}' has {} keyword(s) but the call passes {} argument(s); split the sx method name on '_' so it produces exactly {} keyword(s), or override with `@ObjcMethod(selector = \"...\")`",
                     .{ fcd.name, method.name, derived.keyword_count, arity, arity },
                 );
-                return Ref.none;
+                return self.poison(.unresolved);
             }
         }
     }
@@ -529,7 +529,7 @@ pub fn lowerObjcStaticCall(
                     "Obj-C selector for static call '{s}.{s}' has {} keyword(s) but the call passes {} argument(s); split the sx method name on '_' so it produces exactly {} keyword(s), or override with `@ObjcMethod(selector = \"...\")`",
                     .{ fcd.name, method.name, derived.keyword_count, arity, arity },
                 );
-                return Ref.none;
+                return self.poison(.unresolved);
             }
         }
     }
@@ -564,7 +564,7 @@ pub fn lowerObjcStaticCall(
                 if (self.diagnostics) |d| {
                     d.addFmt(.err, span, "Cls.alloc() on sx-defined class '{s}': no current context and kDefaultContext missing", .{fcd.name});
                 }
-                return Ref.none;
+                return self.poison(.unresolved);
             };
             break :blk self.builder.emit(.{ .global_addr = default_ctx_gi.id }, vptr_ty);
         };
@@ -624,7 +624,7 @@ pub fn lowerRuntimeStaticCall(
     }
     if (fcd.runtime != .jni_class and fcd.runtime != .jni_interface) {
         if (self.diagnostics) |d| d.addFmt(.err, span, "static calls on '{s}' runtime not yet supported (Phase 3/4)", .{@tagName(fcd.runtime)});
-        return Ref.none;
+        return self.poison(.unresolved);
     }
     if (std.mem.eql(u8, method.name, "new")) return lowerJniConstructorCall(self, fcd, method, method_args, span);
     return lowerJniClassMethodCall(self, fcd, method, method_args, span);
@@ -642,7 +642,7 @@ fn lowerJniConstructorCall(
 ) Ref {
     const env_ref = currentJniEnv(self) orelse {
         if (self.diagnostics) |d| d.addFmt(.err, span, "constructor `{s}.new(...)` requires context.jni", .{fcd.name});
-        return Ref.none;
+        return self.poison(.unresolved);
     };
 
     var registry = jniClassRegistry(self);
@@ -667,7 +667,7 @@ fn lowerJniConstructorCall(
         .classes = &registry,
     }, m_for_desc) catch |err| {
         if (self.diagnostics) |d| d.addFmt(.err, span, "JNI descriptor derivation failed for '{s}.new': {s}", .{ fcd.name, @errorName(err) });
-        return Ref.none;
+        return self.poison(.unresolved);
     };
 
     // sx-side return type is `*Self` — a pointer to the runtime-class
@@ -703,7 +703,7 @@ fn lowerJniClassMethodCall(
 ) Ref {
     const env_ref = currentJniEnv(self) orelse {
         if (self.diagnostics) |d| d.addFmt(.err, span, "class method call `{s}.{s}(...)` requires context.jni (push .{{ jni = env }} or a native @JniClass body)", .{ fcd.name, method.name });
-        return Ref.none;
+        return self.poison(.unresolved);
     };
 
     const ret_ty = self.resolveRuntimeMethodReturnType(fcd, method);
@@ -711,7 +711,7 @@ fn lowerJniClassMethodCall(
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "JNI method '{s}.{s}' returns '{s}', which has no CallStatic<T>Method — JNI scalars are void/bool/i8/u8/i16/u16/i32/i64/f32/f64 and pointers", .{ fcd.name, method.name, self.formatTypeName(ret_ty) });
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
 
     var registry = jniClassRegistry(self);
@@ -721,7 +721,7 @@ fn lowerJniClassMethodCall(
         .classes = &registry,
     }, method) catch |err| {
         if (self.diagnostics) |d| d.addFmt(.err, span, "JNI descriptor derivation failed for '{s}.{s}': {s}", .{ fcd.name, method.name, @errorName(err) });
-        return Ref.none;
+        return self.poison(.unresolved);
     };
 
     const name_ref = self.builder.constString(self.module.types.internString(method.name));
@@ -764,7 +764,7 @@ pub fn lowerSuperCall(
 ) Ref {
     const fcd = self.current_runtime_class orelse {
         if (self.diagnostics) |d| d.addFmt(.err, span, "'super' is only valid inside a `@JniClass` method body", .{});
-        return Ref.none;
+        return self.poison(.unresolved);
     };
 
     // Resolve parent runtime_path from the fcd's `extends =`, defaulting the
@@ -809,7 +809,7 @@ pub fn lowerSuperCall(
     }
     const method = resolved_method orelse {
         if (self.diagnostics) |d| d.addFmt(.err, span, "no method '{s}' found for `super.{s}(...)` — declare the parent class via `@JniClass(…) extern` to make cross-method super calls available", .{ method_name, method_name });
-        return Ref.none;
+        return self.poison(.unresolved);
     };
 
     // Derive descriptor against the parent path (used as enclosing_path
@@ -821,12 +821,12 @@ pub fn lowerSuperCall(
         .classes = &registry,
     }, method) catch |err| {
         if (self.diagnostics) |d| d.addFmt(.err, span, "super-call descriptor derivation failed for '{s}.{s}': {s}", .{ parent_path, method_name, @errorName(err) });
-        return Ref.none;
+        return self.poison(.unresolved);
     };
 
     const env_ref = currentJniEnv(self) orelse {
         if (self.diagnostics) |d| d.addFmt(.err, span, "`super.{s}(...)` requires context.jni", .{method_name});
-        return Ref.none;
+        return self.poison(.unresolved);
     };
 
     // `self` is the first param of the synthesized `Java_*` fn. Bound
