@@ -703,6 +703,7 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
 
     var comp = sx.core.Compilation.init(allocator, io, input_path, source, target_config, stdlib_paths);
     defer comp.deinit();
+    comp.drives_build = true;
 
     timer.mark();
     comp.parse() catch {
