@@ -24,7 +24,7 @@ CachedGlyph :: struct {
 
 // Cache entry: key + glyph data
 GlyphEntry :: struct {
-    key: u32;
+    key: u64;
     glyph: CachedGlyph;
 }
 
@@ -36,11 +36,6 @@ quantizeSize :: (fontSize: f32) -> u16 {
 
 dequantizeSize :: (q: u16) -> f32 {
     (q / 2.0).(f32)
-}
-
-// Pack (glyphIndex, sizeQuantized) into a single u32 for fast comparison
-makeGlyphKey :: (glyphIndex: u16, sizeQuantized: u16) -> u32 {
-    (glyphIndex.(u32) << 16) | sizeQuantized.(u32)
 }
 
 // Shaped glyph — output of text shaping (positioned glyph with index)
@@ -144,11 +139,83 @@ PackResult :: struct {
     x, y: i32;
 }
 
+// The weights a face is loaded under and text names, as OpenType counts them.
+WEIGHT_REGULAR :: 400;
+WEIGHT_MEDIUM :: 500;
+private WEIGHT_MAX :: 1000;
+
+// How far a face of weight `have` stands from text that names `wanted`: of
+// two faces, the lower is the one the text is set in. The order is CSS's. A
+// wanted weight from regular to medium takes the nearest weight above it up
+// to medium, then the nearest below it, then the nearest above medium. A
+// lighter one takes the nearest weight below it, then the nearest above; a
+// heavier one the nearest above it, then the nearest below.
+weightDistance :: (wanted: i64, have: i64) -> i64 {
+    if wanted < WEIGHT_REGULAR {
+        if have <= wanted { return wanted - have; }
+        return WEIGHT_MAX + have - wanted;
+    }
+    if wanted > WEIGHT_MEDIUM {
+        if have >= wanted { return have - wanted; }
+        return WEIGHT_MAX + wanted - have;
+    }
+    if have >= wanted and have <= WEIGHT_MEDIUM { return have - wanted; }
+    if have < wanted { return WEIGHT_MAX + wanted - have; }
+    WEIGHT_MAX * 2 + have - wanted
+}
+
+// A font file loaded under the family and weight its app names it by.
+Face :: struct {
+    family: string = "";
+    weight: i64 = WEIGHT_REGULAR;
+    // Its place among its cache's faces, counted from 1.
+    ordinal: u64 = 0;
+
+    fontInfo: *void = null;   // heap-allocated stbtt_fontinfo (256 bytes)
+    fontData: *void = null;   // raw TTF file bytes (kept alive for stbtt)
+    fontDataSize: i32 = 0;
+
+    // Vertical metrics in font units; `getAscent` and `getLineHeight` scale
+    // them per fontSize.
+    ascent: f32 = 0.0;
+    descent: f32 = 0.0;
+    lineGap: f32 = 0.0;
+
+    // Text shaping (kb_text_shape)
+    shapeCtx: *void = null;
+    shapeFont: *void = null;
+    unitsPerEm: u16 = 0;
+
+    scaleForSize :: (self: *Face, fontSize: f32) -> f32 {
+        stb_truetype.stbtt_ScaleForPixelHeight(self.fontInfo, fontSize)
+    }
+
+    getAscent :: (self: *Face, fontSize: f32) -> f32 {
+        self.ascent * self.scaleForSize(fontSize)
+    }
+
+    getLineHeight :: (self: *Face, fontSize: f32) -> f32 {
+        s := self.scaleForSize(fontSize);
+        (self.ascent - self.descent + self.lineGap) * s
+    }
+}
+
+// Pack (face, glyphIndex, sizeQuantized) into one word for fast comparison.
+// A face's ordinal counts from 1, so no glyph's key is 0, which marks an
+// empty slot of the hash table.
+makeGlyphKey :: (face: *Face, glyphIndex: u16, sizeQuantized: u16) -> u64 {
+    (face.ordinal << 32) | (glyphIndex.(u64) << 16) | sizeQuantized.(u64)
+}
+
+private glyphSlot :: (key: u64, mask: i64) -> i64 {
+    ((key * 0x9E3779B97F4A7C15) >> 40).(i64) & mask
+}
+
 // Dynamic glyph cache with on-demand rasterization and texture atlas packing.
+// The glyphs of every face it holds pack into its one atlas.
 GlyphCache :: struct {
-    // Font data
-    fontInfo: *void;   // heap-allocated stbtt_fontinfo (256 bytes)
-    fontData: *void;   // raw TTF file bytes (kept alive for stbtt)
+    // The faces loaded, in the order they were.
+    faces: List(*Face);
 
     // Atlas texture (GPU)
     textureId: u32;
@@ -167,41 +234,33 @@ GlyphCache :: struct {
     // Glyph lookup cache
     entries: List(GlyphEntry);
 
-    // Hash table for O(1) glyph lookup (open addressing, linear probing)
-    hashKeys: [*]u32;   // key per slot (0 = empty sentinel)
-    hashVals: [*]i32;   // index into entries list
-    hashCap: i64;       // table capacity (power of 2)
+    // Hash table for O(1) glyph lookup (open addressing, linear probing):
+    // the key of each slot, 0 for an empty one, and its index into `entries`.
+    // Its capacity is a power of 2.
+    hashKeys: []u64;
+    hashVals: []i32;
 
     // Dirty tracking for texture upload
     dirty: bool;
-
-    // Font vertical metrics (at reference size 1.0 — scale by fontSize)
-    ascent: f32;
-    descent: f32;
-    lineGap: f32;
 
     // HiDPI: physical pixels per logical pixel (e.g. 2.0 on Retina)
     dpiScale: f32;
     invDpi: f32;
 
-    // Text shaping (kb_text_shape)
-    shapeCtx: *void;
-    shapeFont: *void;
-    unitsPerEm: u16;
-    fontDataSize: i32;
     // Scratch for the kbts path: codepoint index → byte offset.
     cpStarts: List(i64);
 
     // Allocator that owns every dynamically-grown buffer on this cache —
-    // entries list, hash table, cpStarts. Captured at init time so growth
-    // never accidentally lands in a transient per-frame arena.
+    // faces, entries list, hash table, cpStarts. Captured at init time so
+    // growth never accidentally lands in a transient per-frame arena.
     parentAllocator: Allocator = ---;
 
     // GPU protocol backend. When set, atlas creation + dirty uploads route
     // through `gpu` instead of raw GL.
     gpu: ?GPU = null;
 
-    init :: (self: *GlyphCache, path: string, defaultSize: f32) -> bool {
+    // Opens the atlas with no face in it; `addFace` loads each one.
+    init :: (self: *GlyphCache) {
         // Preserve any pre-set GPU dispatch across the zero-out — the
         // surrounding struct c.memset would otherwise wipe it.
         savedGpu := self.gpu;
@@ -209,46 +268,6 @@ GlyphCache :: struct {
         c.memset(self, 0, @sizeOf(GlyphCache));
         self.gpu = savedGpu;
         self.parentAllocator = context.allocator;
-
-        // Load font file
-        fileSize : i32 = 0;
-        pathZ := context.allocator.cloneZ(path);
-        defer context.allocator.free(pathZ);
-        fontData := file_utils.read_file_bytes(pathZ, *fileSize);
-        if fontData == null {
-            print("Failed to load font: {}\n", path);
-            return false;
-        }
-        self.fontData = fontData;
-        self.fontDataSize = fileSize;
-
-        // Init stbtt_fontinfo
-        self.fontInfo = self.parentAllocator.allocBytes(FONTINFO_SIZE);
-        c.memset(self.fontInfo, 0, FONTINFO_SIZE);
-        stb_truetype.stbtt_InitFont(self.fontInfo, fontData, 0);
-
-        // Get font vertical metrics (in unscaled font units)
-        ascentI : i32 = 0;
-        descentI : i32 = 0;
-        linegapI : i32 = 0;
-        stb_truetype.stbtt_GetFontVMetrics(self.fontInfo, *ascentI, *descentI, *linegapI);
-
-        // Unscaled metrics; getAscent / getLineHeight scale them per fontSize.
-        self.ascent = ascentI;
-        self.descent = descentI;
-        self.lineGap = linegapI;
-
-        // Init text shaping context
-        self.shapeCtx = kb_text_shape.kbts_CreateShapeContext(null, null);
-        if self.shapeCtx != null {
-            self.shapeFont = kb_text_shape.kbts_ShapePushFontFromMemory(self.shapeCtx, self.fontData, fileSize, 0);
-            // Get font metrics (unitsPerEm) from kbts
-            kbInfo : KbtsFontInfo2_1 = ---;
-            c.memset(*kbInfo, 0, @sizeOf(KbtsFontInfo2_1));
-            kbInfo.base.size = @sizeOf(KbtsFontInfo2_1);
-            kb_text_shape.kbts_GetFontInfo2(self.shapeFont, *kbInfo);
-            self.unitsPerEm = kbInfo.unitsPerEm;
-        }
 
         // Allocate atlas bitmap
         self.atlasWidth = GLYPH_ATLAS_W;
@@ -267,13 +286,9 @@ GlyphCache :: struct {
         self.dpiScale = 1.0;
         self.invDpi = 1.0;
 
-        // Init hash table (256 slots)
-        self.hashCap = 256;
-        hashBytes : i64 = self.hashCap * 4;  // u32 per slot
-        self.hashKeys = self.parentAllocator.allocBytes(hashBytes);
-        c.memset(self.hashKeys, 0, hashBytes);
-        valBytes : i64 = self.hashCap * 8;  // i64 per slot (i32 would suffice but alignment)
-        self.hashVals = self.parentAllocator.allocBytes(valBytes);
+        self.hashKeys = self.parentAllocator.alloc(u64, 256);
+        c.memset(self.hashKeys.ptr, 0, self.hashKeys.len * @sizeOf(u64));
+        self.hashVals = self.parentAllocator.alloc(i32, 256);
 
         // Create the atlas texture. In GPU-protocol mode we create empty and
         // let the first `flush()` push the (zero-initialized) bitmap via
@@ -294,20 +309,86 @@ GlyphCache :: struct {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         }
+    }
 
-        print("GlyphCache initialized: {}\n", path);
+    // Loads the font file at `path` as the face of `family` at `weight`.
+    // False when the file does not load, and the cache holds no face for it.
+    addFace :: (self: *GlyphCache, path: string, family: string, weight: i64 = WEIGHT_REGULAR) -> bool {
+        fileSize : i32 = 0;
+        pathZ := context.allocator.cloneZ(path);
+        defer context.allocator.free(pathZ);
+        fontData := file_utils.read_file_bytes(pathZ, *fileSize);
+        if fontData == null {
+            print("Failed to load font: {}\n", path);
+            return false;
+        }
+
+        face := self.parentAllocator.make(Face{
+            family = self.parentAllocator.clone(family),
+            weight = weight,
+            ordinal = (self.faces.len + 1).(u64),
+            fontData = fontData,
+            fontDataSize = fileSize,
+        });
+
+        face.fontInfo = self.parentAllocator.allocBytes(FONTINFO_SIZE);
+        c.memset(face.fontInfo, 0, FONTINFO_SIZE);
+        stb_truetype.stbtt_InitFont(face.fontInfo, fontData, 0);
+
+        ascentI : i32 = 0;
+        descentI : i32 = 0;
+        linegapI : i32 = 0;
+        stb_truetype.stbtt_GetFontVMetrics(face.fontInfo, *ascentI, *descentI, *linegapI);
+        face.ascent = ascentI;
+        face.descent = descentI;
+        face.lineGap = linegapI;
+
+        face.shapeCtx = kb_text_shape.kbts_CreateShapeContext(null, null);
+        if face.shapeCtx != null {
+            face.shapeFont = kb_text_shape.kbts_ShapePushFontFromMemory(face.shapeCtx, fontData, fileSize, 0);
+            kbInfo : KbtsFontInfo2_1 = ---;
+            c.memset(*kbInfo, 0, @sizeOf(KbtsFontInfo2_1));
+            kbInfo.base.size = @sizeOf(KbtsFontInfo2_1);
+            kb_text_shape.kbts_GetFontInfo2(face.shapeFont, *kbInfo);
+            face.unitsPerEm = kbInfo.unitsPerEm;
+        }
+
+        self.faces.append(face, self.parentAllocator);
         true
     }
 
-    // Look up or rasterize a glyph, returning a pointer to its cached entry.
-    // Returns null for glyphs with no outline AND zero advance (shouldn't happen for valid chars).
-    getOrRasterize :: (self: *GlyphCache, glyphIndex: u16, fontSize: f32) -> *CachedGlyph {
+    // The face text that names `family` and `weight` is set in: the one of
+    // that family nearest the weight by `weightDistance`. Text that names no
+    // family, or one no face was loaded under, takes the family of the first
+    // face. Null while the cache holds no face.
+    faceFor :: (self: *GlyphCache, family: ?string, weight: i64) -> ?*Face {
+        if self.faces.len == 0 { return null; }
+        named := self.faces.items[0].family;
+        if f := family {
+            for face in self.faces {
+                if face.family == f { named = f; break; }
+            }
+        }
+        best : ?*Face = null;
+        for face in self.faces {
+            if face.family != named { continue; }
+            if b := best {
+                if weightDistance(weight, face.weight) >= weightDistance(weight, b.weight) { continue; }
+            }
+            best = face;
+        }
+        best
+    }
+
+    // Look up or rasterize a glyph of `face`, returning a pointer to its
+    // cached entry.
+    getOrRasterize :: (self: *GlyphCache, face: *Face, glyphIndex: u16, fontSize: f32) -> *CachedGlyph {
         sizeQ := quantizeSize(fontSize);
-        key := makeGlyphKey(glyphIndex, sizeQ);
+        key := makeGlyphKey(face, glyphIndex, sizeQ);
 
         // Hash table lookup (open addressing, linear probing)
-        mask := self.hashCap - 1;
-        slot : i64 = ((key * 2654435761) >> 24) & mask;
+        mask := self.hashKeys.len - 1;
+        slot := glyphSlot(key, mask);
         while self.hashKeys[slot] != 0 {
             if self.hashKeys[slot] == key {
                 return *self.entries.items[self.hashVals[slot]].glyph;
@@ -317,14 +398,14 @@ GlyphCache :: struct {
 
         // Cache miss — rasterize
         actualSize := dequantizeSize(sizeQ);
-        scale := stb_truetype.stbtt_ScaleForPixelHeight(self.fontInfo, actualSize);
+        scale := stb_truetype.stbtt_ScaleForPixelHeight(face.fontInfo, actualSize);
 
         // Get glyph bounding box
         x0 : i32 = 0;
         y0 : i32 = 0;
         x1 : i32 = 0;
         y1 : i32 = 0;
-        stb_truetype.stbtt_GetGlyphBitmapBox(self.fontInfo, glyphIndex, scale, scale, *x0, *y0, *x1, *y1);
+        stb_truetype.stbtt_GetGlyphBitmapBox(face.fontInfo, glyphIndex, scale, scale, *x0, *y0, *x1, *y1);
 
         glyphW: i32 = if x1 > x0 then x1 - x0 else 0;
         glyphH: i32 = if y1 > y0 then y1 - y0 else 0;
@@ -332,7 +413,7 @@ GlyphCache :: struct {
         // Get horizontal metrics
         advanceI : i32 = 0;
         lsbI : i32 = 0;
-        stb_truetype.stbtt_GetGlyphHMetrics(self.fontInfo, glyphIndex, *advanceI, *lsbI);
+        stb_truetype.stbtt_GetGlyphHMetrics(face.fontInfo, glyphIndex, *advanceI, *lsbI);
         advance : f32 = (advanceI * scale).(f32);
 
         // Zero-size glyph (e.g. space) — cache with advance only
@@ -356,13 +437,13 @@ GlyphCache :: struct {
         if pack.x < 0 {
             // Atlas full — grow and retry
             self.grow();
-            return self.getOrRasterize(glyphIndex, fontSize);
+            return self.getOrRasterize(face, glyphIndex, fontSize);
         }
 
         // Rasterize directly into atlas bitmap
         destOffset : i64 = pack.y * self.atlasWidth + pack.x;
         stb_truetype.stbtt_MakeGlyphBitmap(
-            self.fontInfo,
+            face.fontInfo,
             *self.bitmap[destOffset],
             glyphW, glyphH,
             self.atlasWidth,
@@ -395,13 +476,13 @@ GlyphCache :: struct {
     }
 
     // Insert a key→index mapping into the hash table, growing if needed
-    hashInsert :: (self: *GlyphCache, key: u32, index: i64) {
+    hashInsert :: (self: *GlyphCache, key: u64, index: i64) {
         // Grow if load factor > 70%
-        if self.entries.len * 10 > self.hashCap * 7 {
+        if self.entries.len * 10 > self.hashKeys.len * 7 {
             self.hashGrow();
         }
-        mask := self.hashCap - 1;
-        slot : i64 = ((key * 2654435761) >> 24) & mask;
+        mask := self.hashKeys.len - 1;
+        slot := glyphSlot(key, mask);
         while self.hashKeys[slot] != 0 {
             slot = (slot + 1) & mask;
         }
@@ -411,24 +492,20 @@ GlyphCache :: struct {
 
     // Double the hash table and rehash all entries
     hashGrow :: (self: *GlyphCache) {
-        oldCap := self.hashCap;
         oldKeys := self.hashKeys;
         oldVals := self.hashVals;
 
-        self.hashCap = oldCap * 2;
-        hashBytes : i64 = self.hashCap * 4;
-        self.hashKeys = self.parentAllocator.allocBytes(hashBytes);
-        c.memset(self.hashKeys, 0, hashBytes);
-        valBytes : i64 = self.hashCap * 8;
-        self.hashVals = self.parentAllocator.allocBytes(valBytes);
+        self.hashKeys = self.parentAllocator.alloc(u64, oldKeys.len * 2);
+        c.memset(self.hashKeys.ptr, 0, self.hashKeys.len * @sizeOf(u64));
+        self.hashVals = self.parentAllocator.alloc(i32, oldKeys.len * 2);
 
         // Rehash
-        mask := self.hashCap - 1;
+        mask := self.hashKeys.len - 1;
         i : i64 = 0;
-        while i < oldCap {
+        while i < oldKeys.len {
             k := oldKeys[i];
             if k != 0 {
-                slot : i64 = ((k * 2654435761) >> 24) & mask;
+                slot := glyphSlot(k, mask);
                 while self.hashKeys[slot] != 0 {
                     slot = (slot + 1) & mask;
                 }
@@ -438,8 +515,8 @@ GlyphCache :: struct {
             i += 1;
         }
 
-        self.parentAllocator.deallocBytes(oldKeys);
-        self.parentAllocator.deallocBytes(oldVals);
+        self.parentAllocator.free(oldKeys);
+        self.parentAllocator.free(oldVals);
     }
 
     // Upload dirty atlas to GPU. On the Metal path, defer the upload to
@@ -557,44 +634,29 @@ GlyphCache :: struct {
         self.invDpi = 1.0 / scale;
     }
 
-    // Get the scale factor for a logical font size
-    scaleForSize :: (self: *GlyphCache, fontSize: f32) -> f32 {
-        stb_truetype.stbtt_ScaleForPixelHeight(self.fontInfo, fontSize)
-    }
-
-    // Get scaled ascent for a logical font size
-    getAscent :: (self: *GlyphCache, fontSize: f32) -> f32 {
-        self.ascent * self.scaleForSize(fontSize)
-    }
-
-    // Get scaled line height for a logical font size
-    getLineHeight :: (self: *GlyphCache, fontSize: f32) -> f32 {
-        s := self.scaleForSize(fontSize);
-        (self.ascent - self.descent + self.lineGap) * s
-    }
-
-    // Appends the shaped glyphs of `text` to `into`: the ASCII fast path
-    // (stbtt byte by byte) for pure ASCII, the kb_text_shape pipeline otherwise.
-    shapeInto :: (self: *GlyphCache, text: string, fontSize: f32, into: *List(ShapedGlyph), alloc: Allocator) {
+    // Appends the glyphs of `text` shaped in `face` to `into`: the ASCII fast
+    // path (stbtt byte by byte) for pure ASCII, the kb_text_shape pipeline
+    // otherwise.
+    shapeInto :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, into: *List(ShapedGlyph), alloc: Allocator) {
         if text.len == 0 { return; }
         if isAscii(text) {
-            self.shapeAscii(text, fontSize, into, alloc);
+            self.shapeAscii(face, text, fontSize, into, alloc);
         } else {
-            self.shapeWithKb(text, fontSize, into, alloc);
+            self.shapeWithKb(face, text, fontSize, into, alloc);
         }
     }
 
-    shapeAscii :: (self: *GlyphCache, text: string, fontSize: f32, into: *List(ShapedGlyph), alloc: Allocator) {
-        scale := stb_truetype.stbtt_ScaleForPixelHeight(self.fontInfo, fontSize);
+    shapeAscii :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, into: *List(ShapedGlyph), alloc: Allocator) {
+        scale := stb_truetype.stbtt_ScaleForPixelHeight(face.fontInfo, fontSize);
         total : f32 = 0.0;
         i : i64 = 0;
         while i < text.len {
             ch : i32 = text[i].(i32);
-            glyphIndex : u16 = (stb_truetype.stbtt_FindGlyphIndex(self.fontInfo, ch)).(u16);
+            glyphIndex : u16 = (stb_truetype.stbtt_FindGlyphIndex(face.fontInfo, ch)).(u16);
 
             advanceI : i32 = 0;
             lsbI : i32 = 0;
-            stb_truetype.stbtt_GetGlyphHMetrics(self.fontInfo, glyphIndex, *advanceI, *lsbI);
+            stb_truetype.stbtt_GetGlyphHMetrics(face.fontInfo, glyphIndex, *advanceI, *lsbI);
             adv : f32 = (advanceI * scale).(f32);
 
             into.append(ShapedGlyph{
@@ -609,9 +671,9 @@ GlyphCache :: struct {
         }
     }
 
-    shapeWithKb :: (self: *GlyphCache, text: string, fontSize: f32, into: *List(ShapedGlyph), alloc: Allocator) {
-        if self.shapeCtx == null {
-            self.shapeAscii(text, fontSize, into, alloc);
+    shapeWithKb :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, into: *List(ShapedGlyph), alloc: Allocator) {
+        if face.shapeCtx == null {
+            self.shapeAscii(face, text, fontSize, into, alloc);
             return;
         }
         codepointStarts(text, *self.cpStarts, self.parentAllocator);
@@ -621,15 +683,15 @@ GlyphCache :: struct {
         // rasterizer use. Scaling by `fontSize / unitsPerEm` instead makes
         // one fontSize mean two different sizes depending on whether the
         // string happens to contain a byte >= 0x80.
-        scale := self.scaleForSize(fontSize);
+        scale := face.scaleForSize(fontSize);
         total : f32 = 0.0;
 
-        kb_text_shape.kbts_ShapeBegin(self.shapeCtx, KBTS_DIRECTION_DONT_KNOW, KBTS_LANGUAGE_DONT_KNOW);
-        kb_text_shape.kbts_ShapeUtf8(self.shapeCtx, @reinterpret([*:0]u8, text.ptr), text.len.(i32), KBTS_USER_ID_GENERATION_MODE_CODEPOINT_INDEX);
-        kb_text_shape.kbts_ShapeEnd(self.shapeCtx);
+        kb_text_shape.kbts_ShapeBegin(face.shapeCtx, KBTS_DIRECTION_DONT_KNOW, KBTS_LANGUAGE_DONT_KNOW);
+        kb_text_shape.kbts_ShapeUtf8(face.shapeCtx, @reinterpret([*:0]u8, text.ptr), text.len.(i32), KBTS_USER_ID_GENERATION_MODE_CODEPOINT_INDEX);
+        kb_text_shape.kbts_ShapeEnd(face.shapeCtx);
 
         run : KbtsRun = ---;
-        while kb_text_shape.kbts_ShapeRun(self.shapeCtx, *run) != 0 {
+        while kb_text_shape.kbts_ShapeRun(face.shapeCtx, *run) != 0 {
             glyphPtr : *KbtsGlyph = null;
             while kb_text_shape.kbts_GlyphIteratorNext(*run.glyphs, *glyphPtr) != 0 {
                 if glyphPtr == null { continue; }
