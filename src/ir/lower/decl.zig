@@ -211,8 +211,8 @@ const default_build_pipeline = "defaultPipeline";
 
 /// The stdlib build driver (`library/modules/build.sx`) is a root of a
 /// compilation that drives a build: the build invokes it post-codegen when no
-/// `@run @onBuild(...)` override exists, but it is never CALLED from sx — so
-/// lazy lowering would leave it a bodiless `declare` stub the VM can't run.
+/// `@run @onBuild(...)` override exists, but nothing need call it from sx — so
+/// lazy lowering can leave it a bodiless `declare` stub the VM can't run.
 fn isBuildRoot(self: *const Lowering, name: []const u8) bool {
     return self.drives_build and std.mem.eql(u8, name, default_build_pipeline);
 }

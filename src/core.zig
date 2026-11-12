@@ -20,7 +20,7 @@ pub const Compilation = struct {
     target_config: TargetConfig,
     stdlib_paths: []const []const u8 = &.{},
     /// The caller invokes the stdlib build driver `defaultPipeline` after
-    /// `generateCode`; lowering gives it a body only then.
+    /// `generateCode`; only then does lowering force its body.
     drives_build: bool = false,
 
     // Pipeline results
