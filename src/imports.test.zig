@@ -744,6 +744,28 @@ test "ImportPaths: a directory lists its .sx files in byte order, and the file n
     try std.testing.expectEqualStrings(try std.fmt.allocPrint(alloc, "{s}.sx", .{pkg.path}), listing.sibling orelse return error.MissingSibling);
 }
 
+test "ImportPaths: the file named after a directory is listed with it when it cannot be read" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/a.sx", .data = "a :: 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg.sx", .data = "p :: 0;\n" });
+    try tmp.dir.setFilePermissions(io, "pkg.sx", .fromMode(0), .{});
+
+    var dirbuf: [4096]u8 = undefined;
+    const absdir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    var paths = imports.ImportPaths.init(alloc, null, &.{});
+    const pkg = try paths.resolve(absdir, "pkg");
+    const listing = (try paths.listing(io, pkg.path)) orelse return error.MissingListing;
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(alloc, "{s}.sx", .{pkg.path}), listing.sibling orelse return error.MissingSibling);
+}
+
 // ── DeclTable unit tests ──
 
 // Every source / imported / namespaced declaration gets a stable DeclId; the
