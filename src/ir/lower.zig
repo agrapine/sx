@@ -4177,13 +4177,18 @@ pub const Lowering = struct {
             },
             .missing => return .not_qualified,
         };
+        // A path is selected as its context's source asks, so a prefix of `path`
+        // selects what its last member does only when `from` is that source.
+        const from_context = std.mem.eql(u8, from, context.source());
         var qualifier_start: usize = 0;
         var start = first_dot + 1;
         while (true) {
             const qualifier = resolver_.qualifier(selected) orelse return .not_qualified;
             const end = if (std.mem.indexOfScalarPos(u8, path, start, '.')) |dot| dot else path.len;
             const name = path[start..end];
-            selected = switch (resolver_.selectMember(qualifier, name, from)) {
+            const member = if (from_context) resolver_.selectPath(path[0..end], context) else resolver_.selectMember(qualifier, name, from);
+            if (std.debug.runtime_safety and from_context) std.debug.assert(std.meta.eql(member, resolver_.selectMember(qualifier, name, from)));
+            selected = switch (member) {
                 .selected => |value| value,
                 .ambiguous => return .{ .ambiguous = .{ .name = path[0..end], .scope_member = qualifier == .scope } },
                 .missing => return .{ .missing = .{
