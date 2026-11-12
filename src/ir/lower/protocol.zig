@@ -1785,7 +1785,7 @@ pub fn emitProtocolDispatch(self: *Lowering, receiver: Ref, proto_info: Protocol
                 d.addFmt(.err, span, "'{s}' is unavailable on an erased '{s}' value — its return type mentions 'Self', which has no expressible type here ('Self' denotes no type through erasure); call it through a generic bound instead: `f :: (a: $T/{s}) -> T {{ a.{s}() }}`", .{ method_name, proto_info.name, proto_info.name, method_name });
             }
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
 
     // Arity is exact: a protocol signature has no defaults, packs, or
@@ -1798,7 +1798,7 @@ pub fn emitProtocolDispatch(self: *Lowering, receiver: Ref, proto_info: Protocol
             const got_verb: []const u8 = if (args.len == 1) "was" else "were";
             d.addFmt(.err, span, "'{s}' expects {d} argument{s}, but {d} {s} given", .{ method_name, mi.param_types.len, s, args.len, got_verb });
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
 
     // Extract ctx from protocol struct (field 0)

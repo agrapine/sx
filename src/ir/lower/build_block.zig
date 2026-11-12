@@ -207,7 +207,7 @@ pub fn formBlock(self: *Lowering, arg: *const Node, protocol: TypeId) Ref {
             const id = d.addFmtId(.err, arg.span, "a '@BuildBlock({s})' parameter takes a build block — pass it as a trailing block", .{self.formatTypeName(protocol)});
             d.addHelpFmt(id, arg.span, null, "write the call with a trailing `{{ … }}`, or pass on a block this call already received", .{});
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
     self.endBuildBlockProofs(&arg.data.lambda);
     const site = siteFor(self, arg, protocol);
@@ -243,7 +243,7 @@ pub fn lowerRun(self: *Lowering, block: *const Node, block_ty: TypeId, args: []c
     if (args.len != 1) {
         if (self.diagnostics) |d|
             d.addFmt(.err, span, "'run' takes exactly one argument — a pointer to the sink that receives this block's expressions", .{});
-        return Ref.none;
+        return self.poison(.unresolved);
     }
     const sink_ref = self.lowerExpr(args[0]);
     const sink_ty = self.builder.getRefType(sink_ref);
@@ -255,7 +255,7 @@ pub fn lowerRun(self: *Lowering, block: *const Node, block_ty: TypeId, args: []c
             const id = d.addFmtId(.err, args[0].span, "'run' needs a pointer to the sink, but this is '{s}'", .{self.formatTypeName(sink_ty)});
             d.addHelpFmt(id, args[0].span, null, "take its address with `*` so the sink records into your storage", .{});
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
 
     const sink_name = std.fmt.allocPrint(self.alloc, "__build_sink{d}", .{self.build_scopes.items.len}) catch return Ref.none;
@@ -273,7 +273,7 @@ pub fn lowerRun(self: *Lowering, block: *const Node, block_ty: TypeId, args: []c
             const id = d.addFmtId(.err, args[0].span, "'{s}' cannot receive this block: it does not implement '@BuildSink({s})'", .{ shown, proto_shown });
             d.addHelpFmt(id, args[0].span, null, "declare `{s} :: (self: *{s}, value: $I/@Init($V/{s}))` on it, or write an 'impl @BuildSink({s}) for {s}'", .{ sink_method, shown, proto_shown, proto_shown, shown });
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
 
     // A sink may take the initializer at the interception type itself — the shape a
@@ -281,7 +281,7 @@ pub fn lowerRun(self: *Lowering, block: *const Node, block_ty: TypeId, args: []c
     // has no values for it to write, so the initializer has no target and the sink
     // can only take the member (`$V/P`) the block reached.
     if (fixedInitTarget(self, pointee)) |target| {
-        if (self.refuseValuelessProtocol(target, args[0].span, "form an initializer for")) return Ref.none;
+        if (self.refuseValuelessProtocol(target, args[0].span, "form an initializer for")) return self.poison(.unresolved);
     }
 
     self.build_scopes.append(self.alloc, .{
@@ -418,7 +418,7 @@ pub fn lowerShape(self: *Lowering, block_ty: TypeId, args: []const *const Node, 
     if (args.len != 0) {
         if (self.diagnostics) |d|
             d.addFmt(.err, span, "'shape' takes no arguments", .{});
-        return Ref.none;
+        return self.poison(.unresolved);
     }
     const record = siteRecord(self, block_ty) orelse return Ref.none;
     var facts = ShapeFacts{};
@@ -624,12 +624,12 @@ pub fn lowerSite(self: *Lowering, block_ty: TypeId, args: []const *const Node, s
     if (args.len != 0) {
         if (self.diagnostics) |d|
             d.addFmt(.err, span, "'{s}' takes no arguments", .{site_method});
-        return Ref.none;
+        return self.poison(.unresolved);
     }
     const tid = self.sourceSiteType() orelse {
         if (self.diagnostics) |d|
             d.addFmt(.err, span, "'{s}' needs '{s}' in scope", .{ site_method, source_site.contract_name });
-        return Ref.none;
+        return self.poison(.unresolved);
     };
     const opt_ty = self.module.types.optionalOf(tid);
     const record = siteRecord(self, block_ty) orelse return self.builder.constNull(opt_ty);

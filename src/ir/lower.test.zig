@@ -2962,6 +2962,7 @@ test "lower: closure-value call with wrong arity is diagnosed, extras not silent
 
     var lowering = Lowering.init(&module);
     lowering.diagnostics = &diags;
+    lowering.installRecovery();
     // The closure-value call path arity-checks like a top-level fn call;
     // without it an extra arg is silently dropped and a missing one reads
     // garbage.

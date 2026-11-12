@@ -2398,7 +2398,7 @@ fn lowerComptimeCallArgsMode(
 ) Ref {
     const type_args_explicit = self.genericResolver().typesPassedExplicitly(fd, call_args);
     if (checkComptimeCallArity(self, fd, call_args.len, type_args_explicit, first_arg_is_receiver, call_span))
-        return Ref.none;
+        return self.poison(.unresolved);
 
     const caller_scope = self.scope;
     const at_entry = InlineArgFrame.capture(self, caller_scope);

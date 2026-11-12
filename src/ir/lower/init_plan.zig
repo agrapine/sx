@@ -308,7 +308,7 @@ pub fn lowerInitWrite(self: *Lowering, target: TypeId, recv: *const Node, args: 
         if (self.diagnostics) |d| {
             d.addFmt(.err, span, "'write' takes exactly one argument — the '{s}' destination", .{self.formatTypeName(dest_ty)});
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
     const saved_target = self.target_type;
     self.target_type = dest_ty;
@@ -331,7 +331,7 @@ pub fn lowerInitWrite(self: *Lowering, target: TypeId, recv: *const Node, args: 
                 }
             }
         }
-        return Ref.none;
+        return self.poison(.unresolved);
     }
     const plan = self.lowerExpr(recv);
     const call_args = if (self.implicit_ctx_enabled)
@@ -350,12 +350,12 @@ pub fn lowerInitSite(self: *Lowering, recv_ty: TypeId, args: []const *const Node
     if (args.len != 0) {
         if (self.diagnostics) |d|
             d.addFmt(.err, span, "'{s}' takes no arguments", .{site_method});
-        return Ref.none;
+        return self.poison(.unresolved);
     }
     const tid = self.sourceSiteType() orelse {
         if (self.diagnostics) |d|
             d.addFmt(.err, span, "'{s}' needs '{s}' in scope", .{ site_method, source_site.contract_name });
-        return Ref.none;
+        return self.poison(.unresolved);
     };
     const opt_ty = self.module.types.optionalOf(tid);
     // A formation request never reaches a receiver position, so id 0 means the
