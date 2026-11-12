@@ -351,6 +351,12 @@ pub const LookupMemo = struct {
         self.aliases_read.deinit(self.alloc);
     }
 
+    /// Hand back the memory of every answer.
+    pub fn release(self: *LookupMemo) void {
+        self.deinit();
+        self.* = .init(self.alloc);
+    }
+
     /// Drop every answer when something a walk reads has changed since they were kept.
     pub fn refresh(self: *LookupMemo, table: *const imports.DeclTable) void {
         if (self.table == table and self.table_revision == table.revision and !self.stale) return;
