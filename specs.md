@@ -696,7 +696,7 @@ variant's payload has no value-equality.
 #### Enum Interpolation
 Payload-less enums print as `.variant`. Enums with payloads print as `.variant(value)` or `<TypeName tag=N>`:
 ```sx
-print("{}", s);  // .circle(3.140000)
+print("{}", s);  // .circle(3.14)
 ```
 
 ### Union Types
@@ -5919,6 +5919,7 @@ error: 'intern' runs only at compile time — it cannot be called from the
 
 ### I/O
 - `print(fmt: string, ..args: []any)` — formatted print. Parses `{}` placeholders in the format string and substitutes arguments. When all argument types are statically known, the compiler specializes the call at compile time (no `any` boxing).
+- `{}` writes a float as the fewest digits that read back as it, an `f32` among the `f32`s: `2.0`, `0.1`, `123.45`, and `1e30` or `1.2e-7` for an integer of more than seventeen digits or a value below `0.000001`. A NaN is `nan` and an infinity `inf` or `-inf`. `json` writes a finite float as the same text.
 
 ### Math
 - `@sqrt(x: $T) -> T` — square root (maps to LLVM intrinsic)
