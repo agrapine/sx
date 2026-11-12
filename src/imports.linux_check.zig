@@ -4,7 +4,8 @@ const imports = @import("imports.zig");
 comptime {
     _ = &imports.sameFileIdentity;
     _ = &imports.canonicalizeEntryPath;
-    _ = &imports.resolveImportPath;
+    _ = &imports.ImportPaths.resolve;
+    _ = &imports.enterDirectory;
     _ = &imports.processCwd;
     _ = &imports.selfExePath;
 }

@@ -154,7 +154,7 @@ test "DocumentStore: absolute didOpen of a relatively-keyed file reuses the Docu
     try std.testing.expectEqual(@as(u32, 1), store.by_path.count());
 
     // Editor path: didOpen with the absolute spelling of the same file.
-    const cwd = sx.imports.processCwd(alloc) orelse return error.SkipZigTest;
+    const cwd = sx.imports.processCwd() orelse return error.SkipZigTest;
     const abs = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ cwd, rel });
     const editor_src: [:0]const u8 = "answer :: () -> i64 { return 43; }\n";
     const abs_doc = try store.openOrUpdate(abs, editor_src, 1);
@@ -183,7 +183,7 @@ test "DocumentStore: relative import lookup after absolute didOpen sees editor c
 
     var store = doc_mod.DocumentStore.init(alloc, io, &.{}, alloc);
 
-    const cwd = sx.imports.processCwd(alloc) orelse return error.SkipZigTest;
+    const cwd = sx.imports.processCwd() orelse return error.SkipZigTest;
     const abs = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ cwd, rel });
     const editor_src: [:0]const u8 = "in_editor :: 2;\n";
     const abs_doc = try store.openOrUpdate(abs, editor_src, 1);
@@ -900,11 +900,11 @@ const CompilerFacts = struct {
 fn compilerFacts(alloc: std.mem.Allocator, path: []const u8, source: [:0]const u8) !CompilerFacts {
     var parser = try @import("../parser.zig").Parser.init(alloc, source);
     const root = try parser.parse();
-    var cache = sx.imports.ModuleCache.init(alloc);
+    var cache = sx.imports.ModuleCache.init(alloc, &.{});
     var chain = std.StringHashMap(void).init(alloc);
     var flat = std.StringHashMap(std.StringHashMap(void)).init(alloc);
     var diagnostics = @import("../errors.zig").DiagnosticList.init(alloc, source, path);
-    _ = try sx.imports.resolveImports(alloc, test_io(), root, sx.imports.dirName(path), path, &chain, &cache, null, &diagnostics, &.{}, null, &flat);
+    _ = try sx.imports.resolveImports(alloc, test_io(), root, sx.imports.dirName(path), path, &chain, &cache, null, &diagnostics, null, &flat);
     return .{ .table = cache.declarations, .root = root, .diagnostics = diagnostics, .flat_imports = flat };
 }
 
