@@ -209,6 +209,259 @@ pub fn runtimeClassWinsType(set: AuthorSet, verdict: Verdict) bool {
     };
 }
 
+/// The answers name lookup has already given, each to one name or path asked
+/// from one place. An answer is given again only while nothing its walk read
+/// has changed.
+pub const LookupMemo = struct {
+    alloc: std.mem.Allocator,
+    /// Every place a kept question was asked from or a kept selection is viewed from.
+    places: std.AutoArrayHashMapUnmanaged(Place, void) = .empty,
+    authors: Answers(Authors) = .empty,
+    selections: Answers(Selection) = .empty,
+    qualifiers: std.AutoHashMapUnmanaged(Selected, Qualifier) = .empty,
+    /// The text of every kept question.
+    texts: std.ArrayList(u8) = .empty,
+    /// The authors of every kept author set.
+    ids: std.ArrayList(imports.DeclId) = .empty,
+    /// The declarations whose type alias a walk has read since the answers were last dropped.
+    aliases_read: std.AutoHashMapUnmanaged(imports.DeclId, void) = .empty,
+    table: ?*const imports.DeclTable = null,
+    table_revision: u64 = 0,
+    /// Whether something a walk read outside `table` has changed since the answers were kept.
+    stale: bool = false,
+
+    fn Answers(comptime Answer: type) type {
+        return std.HashMapUnmanaged(Kept, Answer, KeptContext, std.hash_map.default_max_load_percentage);
+    }
+
+    /// A lookup context within `table`.
+    const Place = struct {
+        environment: imports.EnvironmentId,
+        block: ?imports.LexicalBlockId,
+        order: ?Order,
+
+        const Order = struct {
+            source: [*]const u8,
+            length: usize,
+            position: u32,
+        };
+
+        fn init(asked: LookupContext) Place {
+            return .{
+                .environment = asked.environment,
+                .block = asked.block,
+                .order = if (asked.order) |order| .{ .source = order.source.ptr, .length = order.source.len, .position = order.position } else null,
+            };
+        }
+
+        fn context(self: Place, table: *const imports.DeclTable) LookupContext {
+            return .{
+                .table = table,
+                .environment = self.environment,
+                .block = self.block,
+                .order = if (self.order) |order| .{ .source = order.source[0..order.length], .position = order.position } else null,
+            };
+        }
+    };
+
+    /// A question as it is asked: its place in `places`, its text the asker's.
+    const Asked = struct {
+        place: u32,
+        text: []const u8,
+    };
+
+    /// A question as it is kept: its place in `places`, its text in `texts`.
+    const Kept = struct {
+        place: u32,
+        start: u32,
+        len: u32,
+
+        fn text(self: Kept, texts: []const u8) []const u8 {
+            return texts[self.start..][0..self.len];
+        }
+    };
+
+    /// The ids in `ids` from `start`: the own author when `own`, then `len` imported authors.
+    const Authors = packed struct(u64) {
+        start: u32,
+        len: u31,
+        own: bool,
+    };
+
+    pub const KeptAuthors = struct {
+        own: ?imports.DeclId,
+        imported: []const imports.DeclId,
+    };
+
+    /// A selected declaration, its view in `places`.
+    const Selected = struct {
+        declaration: imports.DeclId,
+        view: u32,
+        pinned_view: bool,
+    };
+
+    const Selection = union(enum) {
+        missing,
+        ambiguous,
+        selected: Selected,
+    };
+
+    /// What a selected declaration qualifies, each context in `places`.
+    const Qualifier = union(enum) {
+        nothing,
+        namespace: u32,
+        scope: struct { path: []const []const u8, context: u32, pinned: bool },
+    };
+
+    const KeptContext = struct {
+        texts: []const u8,
+
+        pub fn hash(self: KeptContext, kept: Kept) u64 {
+            return std.hash.Wyhash.hash(kept.place, kept.text(self.texts));
+        }
+
+        pub fn eql(self: KeptContext, a: Kept, b: Kept) bool {
+            return a.place == b.place and std.mem.eql(u8, a.text(self.texts), b.text(self.texts));
+        }
+    };
+
+    const AskedContext = struct {
+        texts: []const u8,
+
+        pub fn hash(_: AskedContext, asked: Asked) u64 {
+            return std.hash.Wyhash.hash(asked.place, asked.text);
+        }
+
+        pub fn eql(self: AskedContext, asked: Asked, kept: Kept) bool {
+            return asked.place == kept.place and std.mem.eql(u8, asked.text, kept.text(self.texts));
+        }
+    };
+
+    pub fn init(alloc: std.mem.Allocator) LookupMemo {
+        return .{ .alloc = alloc };
+    }
+
+    pub fn deinit(self: *LookupMemo) void {
+        self.places.deinit(self.alloc);
+        self.authors.deinit(self.alloc);
+        self.selections.deinit(self.alloc);
+        self.qualifiers.deinit(self.alloc);
+        self.texts.deinit(self.alloc);
+        self.ids.deinit(self.alloc);
+        self.aliases_read.deinit(self.alloc);
+    }
+
+    /// Drop every answer when something a walk reads has changed since they were kept.
+    pub fn refresh(self: *LookupMemo, table: *const imports.DeclTable) void {
+        if (self.table == table and self.table_revision == table.revision and !self.stale) return;
+        self.places.clearRetainingCapacity();
+        self.authors.clearRetainingCapacity();
+        self.selections.clearRetainingCapacity();
+        self.qualifiers.clearRetainingCapacity();
+        self.texts.clearRetainingCapacity();
+        self.ids.clearRetainingCapacity();
+        self.aliases_read.clearRetainingCapacity();
+        self.table = table;
+        self.table_revision = table.revision;
+        self.stale = false;
+    }
+
+    pub fn readAlias(self: *LookupMemo, id: imports.DeclId) void {
+        self.aliases_read.put(self.alloc, id, {}) catch @panic("out of memory");
+    }
+
+    pub fn aliasChanged(self: *LookupMemo, id: imports.DeclId) void {
+        if (self.aliases_read.contains(id)) self.stale = true;
+    }
+
+    pub fn flatImportsChanged(self: *LookupMemo) void {
+        self.stale = true;
+    }
+
+    pub fn authorsOf(self: *const LookupMemo, name: []const u8, context: LookupContext) ?KeptAuthors {
+        const kept = self.find(Authors, &self.authors, name, context) orelse return null;
+        const ids = self.ids.items[kept.start..];
+        return if (kept.own) .{ .own = ids[0], .imported = ids[1..][0..kept.len] } else .{ .own = null, .imported = ids[0..kept.len] };
+    }
+
+    pub fn keepAuthors(self: *LookupMemo, name: []const u8, context: LookupContext, set: AuthorSet) void {
+        const answer = self.keep(Authors, &self.authors, name, context) orelse return;
+        answer.* = .{ .start = @intCast(self.ids.items.len), .len = @intCast(set.flat.len), .own = set.own != null };
+        self.ids.ensureUnusedCapacity(self.alloc, set.flat.len + 1) catch @panic("out of memory");
+        if (set.own) |own| self.ids.appendAssumeCapacity(own.id);
+        for (set.flat) |author| self.ids.appendAssumeCapacity(author.id);
+    }
+
+    pub fn selectionOf(self: *const LookupMemo, path: []const u8, context: LookupContext) ?Resolver.Selection {
+        return switch (self.find(Selection, &self.selections, path, context) orelse return null) {
+            .missing => .missing,
+            .ambiguous => .ambiguous,
+            .selected => |selected| .{ .selected = .{
+                .declaration = selected.declaration,
+                .view = self.contextAt(selected.view, context.table),
+                .pinned_view = selected.pinned_view,
+            } },
+        };
+    }
+
+    pub fn keepSelection(self: *LookupMemo, path: []const u8, context: LookupContext, selection: Resolver.Selection) void {
+        const kept: Selection = switch (selection) {
+            .missing => .missing,
+            .ambiguous => .ambiguous,
+            .selected => |selected| .{ .selected = self.keepSelected(selected) },
+        };
+        const answer = self.keep(Selection, &self.selections, path, context) orelse return;
+        answer.* = kept;
+    }
+
+    /// The qualifier kept for `selected`, itself null when it qualifies nothing.
+    pub fn qualifierOf(self: *const LookupMemo, selected: Resolver.Selected) ??Resolver.Qualifier {
+        const view = self.places.getIndex(Place.init(selected.view)) orelse return null;
+        const table = selected.view.table;
+        return switch (self.qualifiers.get(.{ .declaration = selected.declaration, .view = @intCast(view), .pinned_view = selected.pinned_view }) orelse return null) {
+            .nothing => @as(?Resolver.Qualifier, null),
+            .namespace => |namespace| .{ .namespace = self.contextAt(namespace, table) },
+            .scope => |scope| .{ .scope = .{ .path = scope.path, .context = self.contextAt(scope.context, table), .pinned = scope.pinned } },
+        };
+    }
+
+    pub fn keepQualifier(self: *LookupMemo, selected: Resolver.Selected, qualifier: ?Resolver.Qualifier) void {
+        const kept: Qualifier = if (qualifier) |value| switch (value) {
+            .namespace => |namespace| .{ .namespace = self.place(namespace) },
+            .scope => |scope| .{ .scope = .{ .path = scope.path, .context = self.place(scope.context), .pinned = scope.pinned } },
+        } else .nothing;
+        self.qualifiers.put(self.alloc, self.keepSelected(selected), kept) catch @panic("out of memory");
+    }
+
+    fn keepSelected(self: *LookupMemo, selection: Resolver.Selected) Selected {
+        return .{ .declaration = selection.declaration, .view = self.place(selection.view), .pinned_view = selection.pinned_view };
+    }
+
+    fn contextAt(self: *const LookupMemo, kept: u32, table: *const imports.DeclTable) LookupContext {
+        return self.places.keys()[kept].context(table);
+    }
+
+    fn place(self: *LookupMemo, context: LookupContext) u32 {
+        const entry = self.places.getOrPut(self.alloc, Place.init(context)) catch @panic("out of memory");
+        return @intCast(entry.index);
+    }
+
+    fn find(self: *const LookupMemo, comptime Answer: type, answers: *const Answers(Answer), text: []const u8, context: LookupContext) ?Answer {
+        const asked = Asked{ .place = @intCast(self.places.getIndex(Place.init(context)) orelse return null), .text = text };
+        return answers.getAdapted(asked, AskedContext{ .texts = self.texts.items });
+    }
+
+    /// The answer to fill in for a question that has none yet.
+    fn keep(self: *LookupMemo, comptime Answer: type, answers: *Answers(Answer), text: []const u8, context: LookupContext) ?*Answer {
+        const asked = Asked{ .place = self.place(context), .text = text };
+        const entry = answers.getOrPutContextAdapted(self.alloc, asked, AskedContext{ .texts = self.texts.items }, KeptContext{ .texts = self.texts.items }) catch @panic("out of memory");
+        if (entry.found_existing) return null;
+        entry.key_ptr.* = .{ .place = asked.place, .start = @intCast(self.texts.items.len), .len = @intCast(text.len) };
+        self.texts.appendSlice(self.alloc, text) catch @panic("out of memory");
+        return entry.value_ptr;
+    }
+};
+
 // ── Resolver ─────────────────────────────────────────────────────────────────
 
 /// Read-only facade over the borrowed import facts. `alloc` backs the
@@ -252,6 +505,31 @@ pub const Resolver = struct {
     }
 
     pub fn collectInContext(self: *Resolver, name: []const u8, context: LookupContext) AuthorSet {
+        const memo = &self.index.lookup_memo;
+        memo.refresh(context.table);
+        if (memo.authorsOf(name, context)) |kept| {
+            const set = self.authorSet(context.table, kept);
+            if (std.debug.runtime_safety) {
+                const walked = self.walkAuthors(name, context);
+                defer self.alloc.free(walked.flat);
+                std.debug.assert(std.meta.eql(walked.own, set.own));
+                std.debug.assert(walked.flat.len == set.flat.len);
+                for (walked.flat, set.flat) |a, b| std.debug.assert(std.meta.eql(a, b));
+            }
+            return set;
+        }
+        const walked = self.walkAuthors(name, context);
+        memo.keepAuthors(name, context, walked);
+        return walked;
+    }
+
+    fn authorSet(self: *Resolver, table: *const imports.DeclTable, kept: LookupMemo.KeptAuthors) AuthorSet {
+        const flat = self.alloc.alloc(RawAuthor, kept.imported.len) catch @panic("out of memory");
+        for (flat, kept.imported) |*author, id| author.* = table.author(id, table.get(id).source.?).?;
+        return .{ .own = if (kept.own) |id| table.author(id, table.get(id).source.?).? else null, .flat = flat };
+    }
+
+    fn walkAuthors(self: *Resolver, name: []const u8, context: LookupContext) AuthorSet {
         const candidates = lookup.bare(self, context, name, context.source(), self.alloc) catch @panic("out of memory");
         defer self.alloc.free(candidates.imported);
         return self.authors(candidates);
@@ -323,6 +601,7 @@ pub const Resolver = struct {
         }
         if (ref != .const_decl) return .{ .declaration = id };
         const path = imports.aliasPath(self.alloc, ref.const_decl.value) orelse {
+            self.index.lookup_memo.readAlias(id);
             if (self.index.get(.type_alias, id)) |ty| return .{ .type = ty };
             return .{ .declaration = id };
         };
@@ -367,12 +646,36 @@ pub const Resolver = struct {
     }
 
     pub fn qualifier(self: *Resolver, selected: Selected) ?Qualifier {
+        const memo = &self.index.lookup_memo;
+        memo.refresh(selected.view.table);
+        if (memo.qualifierOf(selected)) |kept| {
+            if (std.debug.runtime_safety) std.debug.assert(std.meta.eql(self.walkQualifier(selected), kept));
+            return kept;
+        }
+        const walked = self.walkQualifier(selected);
+        memo.keepQualifier(selected, walked);
+        return walked;
+    }
+
+    fn walkQualifier(self: *Resolver, selected: Selected) ?Qualifier {
         var query = lookup.Query(*Resolver).init(self, self.alloc);
         defer query.deinit();
         return query.qualifier(.{ .declaration = .{ .table = self.index.declarations(), .id = selected.declaration }, .view = selected.view, .pinned_view = selected.pinned_view }) catch @panic("out of memory");
     }
 
     pub fn selectPath(self: *Resolver, path: []const u8, context: LookupContext) Selection {
+        const memo = &self.index.lookup_memo;
+        memo.refresh(context.table);
+        if (memo.selectionOf(path, context)) |kept| {
+            if (std.debug.runtime_safety) std.debug.assert(std.meta.eql(self.walkPath(path, context), kept));
+            return kept;
+        }
+        const walked = self.walkPath(path, context);
+        memo.keepSelection(path, context, walked);
+        return walked;
+    }
+
+    fn walkPath(self: *Resolver, path: []const u8, context: LookupContext) Selection {
         var query = lookup.Query(*Resolver).init(self, self.alloc);
         defer query.deinit();
         return selection(query.select(path, context, context.source()) catch @panic("out of memory"));
