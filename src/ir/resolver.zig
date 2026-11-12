@@ -470,8 +470,9 @@ pub const Resolver = struct {
         field: ?[]const u8,
     ) bool {
         const table = self.index.decl_table orelse return false;
-        for (table.environments.items) |env| {
-            const info = table.get(env.names.get(name) orelse continue);
+        var claims = table.claimsOf(name);
+        while (claims.next()) |claim| {
+            const info = table.get(claim.id);
             if (info.visibility == .private) continue;
             if (eligibleKind(domain, info.ref orelse continue, field)) return true;
         }

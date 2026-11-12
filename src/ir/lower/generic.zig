@@ -805,10 +805,10 @@ fn instanceKeyOf(cache: *const instances.Cache(TypeId), ty: TypeId) ?instances.K
 fn nominalAuthor(self: *Lowering, ty: TypeId) ?imports.DeclId {
     const table = self.program_index.decl_table orelse return null;
     const name = self.module.types.typeName(ty);
-    for (table.environments.items) |env| {
-        const id = env.names.get(name) orelse continue;
-        const ptr = Lowering.rawNamedTypePtr(table.get(id).ref orelse continue) orelse continue;
-        if (self.module.types.type_decl_tids.get(ptr) == ty) return id;
+    var claims = table.claimsOf(name);
+    while (claims.next()) |claim| {
+        const ptr = Lowering.rawNamedTypePtr(table.get(claim.id).ref orelse continue) orelse continue;
+        if (self.module.types.type_decl_tids.get(ptr) == ty) return claim.id;
     }
     return null;
 }
@@ -836,10 +836,10 @@ fn placedSpelling(self: *Lowering, spelled: []const u8, decl: imports.DeclInfo) 
 fn hasVisibleRival(self: *Lowering, decl: imports.DeclInfo) bool {
     const table = self.program_index.decl_table orelse return false;
     const site = self.current_source_file orelse self.main_file orelse "";
-    for (table.environments.items) |env| {
-        const id = env.names.get(decl.name) orelse continue;
-        if (id == decl.id) continue;
-        const rival = table.get(id);
+    var claims = table.claimsOf(decl.name);
+    while (claims.next()) |claim| {
+        if (claim.id == decl.id) continue;
+        const rival = table.get(claim.id);
         if (!authorsTypeName(rival.ref orelse continue)) continue;
         if (rival.visibility == .private and !std.mem.eql(u8, rival.source.?, site)) continue;
         return true;

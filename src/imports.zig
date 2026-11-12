@@ -590,6 +590,25 @@ pub const Environment = struct {
     spreads: std.ArrayList(*const Node) = .empty,
 };
 
+/// One environment's declaration of a name.
+pub const Claim = struct {
+    environment: EnvironmentId,
+    id: DeclId,
+    /// The claim of the same name in the next environment that has one.
+    next: ?u32 = null,
+};
+
+pub const Claims = struct {
+    table: *const DeclTable,
+    at: ?u32,
+
+    pub fn next(self: *Claims) ?Claim {
+        const claim = self.table.claims.items[self.at orelse return null];
+        self.at = claim.next;
+        return claim;
+    }
+};
+
 pub const NamespaceTarget = struct {
     alias: []const u8,
     importer_source: []const u8,
@@ -717,6 +736,9 @@ pub const DeclTable = struct {
     scopes: std.ArrayList(Scope) = .empty,
     scopes_by_path: std.HashMap([]const []const u8, ScopeId, ScopePathContext, std.hash_map.default_max_load_percentage),
     blocks: std.ArrayList(LexicalBlock) = .empty,
+    claims: std.ArrayList(Claim) = .empty,
+    /// Name → its claim in the first environment that has one.
+    claimed: std.StringHashMap(u32),
     written_targets: std.AutoHashMap(*const Node, WrittenTarget),
     spread_sources: std.AutoHashMap(*const Node, SpreadSource),
     signature_writers: ast.SignatureWriters,
@@ -730,6 +752,7 @@ pub const DeclTable = struct {
             .files = std.StringHashMap(EnvironmentId).init(alloc),
             .scoped_environments = .init(alloc),
             .scopes_by_path = .init(alloc),
+            .claimed = .init(alloc),
             .written_targets = .init(alloc),
             .spread_sources = .init(alloc),
             .signature_writers = .init(alloc),
@@ -760,6 +783,8 @@ pub const DeclTable = struct {
         self.scopes_by_path.deinit();
         for (self.blocks.items) |*block_info| block_info.imports.deinit(self.alloc);
         self.blocks.deinit(self.alloc);
+        self.claims.deinit(self.alloc);
+        self.claimed.deinit();
         self.written_targets.deinit();
         self.spread_sources.deinit();
         self.signature_writers.deinit();
@@ -1036,10 +1061,33 @@ pub const DeclTable = struct {
             _ = try self.internNamedNode(env, name, decl);
             return true;
         }
-        const id = try self.internNamedNode(env, name, decl);
-        try self.environment(env).names.put(name, id);
+        try self.bind(env, name, try self.internNamedNode(env, name, decl));
         if (decl.data == .namespace_decl) try self.publishNamespace(env, decl);
         return true;
+    }
+
+    /// Make `name` select `id` in `env`, which has no declaration of it yet.
+    pub fn bind(self: *DeclTable, env: EnvironmentId, name: []const u8, id: DeclId) std.mem.Allocator.Error!void {
+        try self.environment(env).names.putNoClobber(name, id);
+        const fresh: u32 = @intCast(self.claims.items.len);
+        try self.claims.append(self.alloc, .{ .environment = env, .id = id });
+        const first = try self.claimed.getOrPut(name);
+        if (!first.found_existing or @intFromEnum(self.claims.items[first.value_ptr.*].environment) > @intFromEnum(env)) {
+            if (first.found_existing) self.claims.items[fresh].next = first.value_ptr.*;
+            first.value_ptr.* = fresh;
+        } else {
+            var at = first.value_ptr.*;
+            while (self.claims.items[at].next) |after| : (at = after) {
+                if (@intFromEnum(self.claims.items[after].environment) > @intFromEnum(env)) break;
+            }
+            self.claims.items[fresh].next = self.claims.items[at].next;
+            self.claims.items[at].next = fresh;
+        }
+    }
+
+    /// Every environment's declaration of `name`, in environment order.
+    pub fn claimsOf(self: *const DeclTable, name: []const u8) Claims {
+        return .{ .table = self, .at = self.claimed.get(name) };
     }
 
     pub fn memberIds(self: *DeclTable, env: EnvironmentId, nodes: []const *Node) ![]const DeclId {

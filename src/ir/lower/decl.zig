@@ -3497,10 +3497,11 @@ pub fn selectNominalLeaf(self: *Lowering, name: []const u8, environment: imports
 fn nameAuthoredAsTypeOnlyPrivatelyElsewhere(self: *Lowering, name: []const u8, from: []const u8) bool {
     const decls = self.program_index.decl_table orelse return false;
     var any = false;
-    for (decls.environments.items) |env| {
-        const info = decls.get(env.names.get(name) orelse continue);
+    var claims = decls.claimsOf(name);
+    while (claims.next()) |claim| {
+        const info = decls.get(claim.id);
         if (info.ref == null or info.visibility != .private) continue;
-        if (std.mem.eql(u8, env.source, from)) continue;
+        if (std.mem.eql(u8, decls.environment(claim.environment).source, from)) continue;
         any = true;
     }
     return any;
@@ -3571,8 +3572,9 @@ pub fn namedRefTid(self: *Lowering, ref: resolver_mod.RawDeclRef, name: []const 
 
 pub fn nameAuthoredAsTypeAnywhere(self: *Lowering, name: []const u8) bool {
     if (self.program_index.decl_table) |decls| {
-        for (decls.environments.items) |env| {
-            const info = decls.get(env.names.get(name) orelse continue);
+        var claims = decls.claimsOf(name);
+        while (claims.next()) |claim| {
+            const info = decls.get(claim.id);
             if (info.visibility == .private) continue;
             if (isNamedTypeKind(info.ref orelse continue)) return true;
         }

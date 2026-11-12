@@ -731,6 +731,19 @@ test "environment claims separate scope paths and reject a second author of one 
     try std.testing.expect(table.declIdForRef(imports.rawDeclRefOf(nodes[3]).?) == null);
 }
 
+test "claims of one name are given in environment order whatever order they were made in" {
+    var table = imports.DeclTable.init(std.testing.allocator);
+    defer table.deinit();
+
+    var environments: [3]imports.EnvironmentId = undefined;
+    inline for (.{ "a.sx", "b.sx", "c.sx" }, &environments) |path, *env| env.* = try table.internEnvironment(path, &.{});
+    inline for (.{ 2, 0, 1 }) |made| try table.bind(environments[made], "x", try table.internSynthetic(null, "x"));
+
+    var claims = table.claimsOf("x");
+    for (environments) |env| try std.testing.expectEqual(env, claims.next().?.environment);
+    try std.testing.expect(claims.next() == null);
+}
+
 test "scope blocks merge by path and keep file-owned declarations and lexical parents" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -144,7 +144,7 @@ test "resolver: collectVisibleAuthors — diamond imports of one author dedup to
     const id = try table.internInEnvironment(author_env, &shared);
     inline for (.{ "p1", "p2" }) |path| {
         const env = try table.internEnvironment(path, &.{});
-        try table.environment(env).names.put("shared", id);
+        try table.bind(env, "shared", id);
     }
 
     var flat = Graph.init(alloc);
@@ -234,13 +234,13 @@ test "resolver: visibility edge-walk — own + flat visible; namespaced-only onl
         .{ "p", &[_][]const u8{"secret"} },
     }) |entry| {
         const env = try table.internEnvironment(entry[0], &.{});
-        for (entry[1]) |n| try table.environment(env).names.put(n, try table.internSynthetic(entry[0], n));
+        for (entry[1]) |n| try table.bind(env, n, try table.internSynthetic(entry[0], n));
     }
     // `a` also authors a PRIVATE name, and `main` authors a private of its own.
     inline for (.{ .{ "a", "filelocal" }, .{ "main", "ownpriv" } }) |entry| {
         const id = try table.internSynthetic(entry[0], entry[1]);
         table.entries.items[@intFromEnum(id)].visibility = .private;
-        try table.fileScope(entry[0]).?.names.put(entry[1], id);
+        try table.bind(table.fileEnvironment(entry[0]).?, entry[1], id);
     }
 
     // Flat graph: main flat-imports a only. Import graph: main reaches a + p.
