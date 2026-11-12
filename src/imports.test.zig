@@ -562,6 +562,25 @@ test "WorkingDir: a $PWD other than the real cwd respells nothing" {
     try std.testing.expectEqualStrings(outside, canonical);
 }
 
+test "enterDirectory: a path is spelled against the directory entered" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dirbuf: [4096]u8 = undefined;
+    const absdir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+    const inside = try std.fmt.allocPrint(alloc, "{s}/a.sx", .{absdir});
+
+    const before = try alloc.dupeZ(u8, imports.processCwd() orelse return error.MissingCwd);
+    imports.enterDirectory(try alloc.dupeZ(u8, absdir));
+    defer imports.enterDirectory(before);
+
+    try std.testing.expectEqualStrings("a.sx", try imports.canonicalizePath(alloc, inside));
+}
+
 test "sameFileIdentity: distinct spellings of one file match; distinct and unstattable files do not" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
