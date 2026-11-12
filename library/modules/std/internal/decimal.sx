@@ -392,7 +392,12 @@ private shortestOf :: (c: i64, q: i64, narrowBelow: bool) -> Decimal {
     // from half way.
     half := s * 4 + 2;
     up := if below != above then above else value > half or (value == half and (s & 1) != 0);
-    trimmed(if up then s + 1 else s, k)
+    m := if up then s + 1 else s;
+    // A multiple of 10^(k+1) in the interval was returned above unless `s` is
+    // under ten, so `m` ends in a zero only as the ten a subnormal's nine
+    // rounds up to.
+    if m == 10 { return Decimal{ mant = 1, exp10 = k + 1 }; }
+    Decimal{ mant = m, exp10 = k }
 }
 
 // `cp * g / 2^128` for the 128-bit `g` whose words are `hi` and `lo`, with the
@@ -437,13 +442,21 @@ private trimmed :: (m: i64, k: i64) -> Decimal {
 // exponential form.
 private INTEGRAL_DIGITS :: 18;
 
-// Padding for the integral and sub-one forms; INTEGRAL_DIGITS bounds both runs.
+// Padding for the integral form; INTEGRAL_DIGITS bounds the run.
 private ZEROS : string : "000000000000000000";
 
-// Twenty-five bytes hold the widest text of a float: a sign, `0.`, five zeros
-// and seventeen digits.
+// The sub-one form's lead with the most zeros it holds.
+private SUB_ONE : string : "0.00000";
+
+// The most digits `shortest` gives, and the length `text` copies a run of
+// digits at, whatever the run's own length.
+private RUN :: 17;
+
+// The widest text of a float is twenty-five bytes: a sign, `0.`, five zeros
+// and seventeen digits. The bytes past them are room for a run copied at RUN
+// bytes from the last place one starts.
 FloatText :: struct {
-    bytes: [25]u8;
+    bytes: [40]u8;
     len: i64;
 
     put :: (self: *FloatText, s: string) {
@@ -461,6 +474,26 @@ private pair :: (to: []u8, at: i64, v: i64) {
     to[at + 1] = PAIRS[v * 2 + 1];
 }
 
+// Sets the eight bytes from `to[at]` to the digits of `v`, below 10^8, zeros
+// leading.
+private eight :: (to: []u8, at: i64, v: i64) {
+    a := v / 10000;
+    b := v % 10000;
+    pair(to, at, a / 100);
+    pair(to, at + 2, a % 100);
+    pair(to, at + 4, b / 100);
+    pair(to, at + 6, b % 100);
+}
+
+// The count of the digits of `v`, from 1 to below 10^9, as a sum: a search
+// would branch on the value.
+private places :: (v: i64) -> i64 {
+    1 + (if v >= 10 then 1 else 0) + (if v >= 100 then 1 else 0)
+      + (if v >= 1000 then 1 else 0) + (if v >= 10000 then 1 else 0)
+      + (if v >= 100000 then 1 else 0) + (if v >= 1000000 then 1 else 0)
+      + (if v >= 10000000 then 1 else 0) + (if v >= 100000000 then 1 else 0)
+}
+
 // Sets `t` to `f` in the fewest digits that read back as it, among the f32s
 // when `single` (`f` is then an f32's value): `123.45` when the point falls
 // inside the digits, `0.00123` when the value is below one, `12300.0` when it
@@ -473,7 +506,10 @@ text :: (t: *FloatText, f: f64, single: bool) {
         t.put(if (bits & 0xFFFFFFFFFFFFF) != 0 then "nan" else if bits < 0 then "-inf" else "inf");
         return;
     }
-    if bits < 0 { t.put("-"); }   // the sign BIT, so -0.0 keeps its sign
+    // The sign BIT, so -0.0 keeps its sign; the text of a value without it
+    // starts over the `-`.
+    t.bytes[0] = '-';
+    t.len = (bits >> 63) & 1;
     v := if bits < 0 then 0.0 - f else f;
     if v == 0.0 {
         t.put("0.0");
@@ -481,66 +517,68 @@ text :: (t: *FloatText, f: f64, single: bool) {
     }
     d := if single then shortest32(v.(f32)) else shortest(v);
     k := d.exp10;
-    buf : [17]u8 = ---;
+    // The digits end at `buf[RUN]`; the bytes past them are read by a run's
+    // copy and never set.
+    buf : [RUN * 2]u8 = ---;
     n := d.mant;
-    i := 17;
-    // The low eight digits form apart from the rest: two short chains of
-    // divisions in place of one long one.
-    if n >= 100000000 {
-        low := n % 100000000;
-        n = n / 100000000;
-        a := low / 10000;
-        b := low % 10000;
-        pair(buf[..], 9, a / 100);
-        pair(buf[..], 11, a % 100);
-        pair(buf[..], 13, b / 100);
-        pair(buf[..], 15, b % 100);
-        i = 9;
+    hi := n / 100000000;
+    eight(buf[..], 9, n % 100000000);
+    lead := n;       // the part the leading digit is in
+    below := 0;      // the digits under that part
+    if hi != 0 {
+        buf[0] = (hi / 100000000 + '0').(u8);
+        eight(buf[..], 1, hi % 100000000);
+        lead = hi;
+        below = 8;
     }
-    while n >= 100 {
-        i -= 2;
-        pair(buf[..], i, n % 100);
-        n = n / 100;
-    }
-    if n >= 10 {
-        i -= 2;
-        pair(buf[..], i, n);
-    } else {
-        i -= 1;
-        buf[i] = (n + '0').(u8);
-    }
-    digits := buf[i..];
-    p := digits.len;
+    p := below + places(lead);
+    i := RUN - p;
     point := k + p - 1;        // 10^point is the leading digit's weight
+    at := t.len;
     if k >= 0 and p + k + 1 <= INTEGRAL_DIGITS {
-        t.put(digits);
-        t.put(ZEROS[..k]);
-        t.put(".0");
+        c.memcpy(*t.bytes[at], *buf[i], RUN);
+        c.memcpy(*t.bytes[at + p], ZEROS.ptr, RUN);
+        t.bytes[at + p + k] = '.';
+        t.bytes[at + p + k + 1] = '0';
+        t.len = at + p + k + 2;
     } else if point >= 0 and point <= p - 2 {
-        t.put(digits[..point + 1]);
-        t.put(".");
-        t.put(digits[point + 1..]);
+        c.memcpy(*t.bytes[at], *buf[i], RUN);
+        t.bytes[at + point + 1] = '.';
+        c.memcpy(*t.bytes[at + point + 2], *buf[i + point + 1], RUN);
+        t.len = at + p + 1;
     } else if point < 0 and point >= 0 - 6 {
-        t.put("0.");
-        t.put(ZEROS[..0 - point - 1]);
-        t.put(digits);
+        c.memcpy(*t.bytes[at], SUB_ONE.ptr, SUB_ONE.len);
+        c.memcpy(*t.bytes[at + 1 - point], *buf[i], RUN);
+        t.len = at + 1 - point + p;
     } else {
-        t.put(digits[..1]);
+        t.bytes[at] = buf[i];
+        j := at + 1;
         if p > 1 {
-            t.put(".");
-            t.put(digits[1..]);
+            t.bytes[j] = '.';
+            c.memcpy(*t.bytes[at + 2], *buf[i + 1], RUN);
+            j = at + p + 1;
         }
-        t.put(if point < 0 then "e-" else "e");
+        t.bytes[j] = 'e';
+        j += 1;
+        if point < 0 {
+            t.bytes[j] = '-';
+            j += 1;
+        }
         e := if point < 0 then 0 - point else point;
-        ebuf : [3]u8 = ---;
-        j := 3;
-        while true {
-            j -= 1;
-            ebuf[j] = ((e % 10) + '0').(u8);
-            e = e / 10;
-            if e == 0 { break; }
+        if e >= 100 {
+            t.bytes[j] = (e / 100 + '0').(u8);
+            j += 1;
+            e = e % 100;
+            pair(t.bytes[..], j, e);
+            j += 2;
+        } else if e >= 10 {
+            pair(t.bytes[..], j, e);
+            j += 2;
+        } else {
+            t.bytes[j] = (e + '0').(u8);
+            j += 1;
         }
-        t.put(ebuf[j..]);
+        t.len = j;
     }
 }
 
