@@ -63,7 +63,7 @@ pub const Compilation = struct {
             .import_sources = std.StringHashMap([:0]const u8).init(allocator),
             .import_graph = std.StringHashMap(std.StringHashMap(void)).init(allocator),
             .flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(allocator),
-            .module_cache = imports.ModuleCache.init(allocator),
+            .module_cache = imports.ModuleCache.init(allocator, stdlib_paths),
             .target_config = target_config,
             .stdlib_paths = stdlib_paths,
         };
@@ -109,7 +109,6 @@ pub const Compilation = struct {
             cache,
             &self.import_sources,
             &self.diagnostics,
-            self.stdlib_paths,
             &self.import_graph,
             &self.flat_import_graph,
         ) catch return error.CompileError;
@@ -124,7 +123,6 @@ pub const Compilation = struct {
             cache,
             &self.import_sources,
             &self.diagnostics,
-            self.stdlib_paths,
             &self.import_graph,
             &self.flat_import_graph,
         ) catch return error.CompileError;
@@ -269,13 +267,9 @@ pub const Compilation = struct {
     /// existing file. Used by lower-side auto-injected C sources.
     fn resolveStdlibPath(self: *Compilation, rel: []const u8) !?[]const u8 {
         for (self.stdlib_paths) |root_path| {
-            const candidate = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ root_path, rel });
-            if (std.Io.Dir.readFileAlloc(.cwd(), self.io, candidate, self.allocator, .limited(1024 * 1024))) |buf| {
-                self.allocator.free(buf);
-                return candidate;
-            } else |_| {
-                self.allocator.free(candidate);
-            }
+            const candidate = try std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}", .{ root_path, rel }, 0);
+            if (imports.isFile(candidate)) return candidate;
+            self.allocator.free(candidate);
         }
         return null;
     }

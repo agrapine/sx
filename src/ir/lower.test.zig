@@ -1913,10 +1913,9 @@ test "lower: shadowed same-name author gets its own FuncId + real body" {
     const root = p.parse() catch return error.ParseFailed;
 
     var chain = std.StringHashMap(void).init(alloc);
-    var cache = imports.ModuleCache.init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
     var import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
     var flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
-    const stdlib_paths = [_][]const u8{};
 
     const mod = try imports.resolveImports(
         alloc,
@@ -1928,7 +1927,6 @@ test "lower: shadowed same-name author gets its own FuncId + real body" {
         &cache,
         null,
         null,
-        &stdlib_paths,
         &import_graph,
         &flat_import_graph,
     );
@@ -2057,10 +2055,9 @@ test "lower: scan populates source-keyed caches per declaring source" {
     const root = p.parse() catch return error.ParseFailed;
 
     var chain = std.StringHashMap(void).init(alloc);
-    var cache = imports.ModuleCache.init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
     var import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
     var flat_import_graph = std.StringHashMap(std.StringHashMap(void)).init(alloc);
-    const stdlib_paths = [_][]const u8{};
 
     const mod = try imports.resolveImports(
         alloc,
@@ -2072,7 +2069,6 @@ test "lower: scan populates source-keyed caches per declaring source" {
         &cache,
         null,
         null,
-        &stdlib_paths,
         &import_graph,
         &flat_import_graph,
     );
@@ -3854,7 +3850,7 @@ test "pending scope members and block imports retire at their owners" {
         \\outer :: scope { other :: 3; }
     );
     const root = try p.parse();
-    var cache = imports.ModuleCache.init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
     const table = &cache.declarations;
     const file = try table.internEnvironment("main.sx", &.{});
     const file_block = try table.addBlock(file, null, root);

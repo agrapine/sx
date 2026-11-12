@@ -35,10 +35,9 @@ fn buildFacts(alloc: std.mem.Allocator, io: std.Io, absdir: []const u8, main_pat
 
     var diags = errors.DiagnosticList.init(alloc, main_source, main_path);
     var chain = std.StringHashMap(void).init(alloc);
-    var cache = imports.ModuleCache.init(alloc);
+    var cache = imports.ModuleCache.init(alloc, &.{});
     var import_graph = Graph.init(alloc);
     var flat_import_graph = Graph.init(alloc);
-    const stdlib_paths = [_][]const u8{};
 
     const mod = try imports.resolveImports(
         alloc,
@@ -50,7 +49,6 @@ fn buildFacts(alloc: std.mem.Allocator, io: std.Io, absdir: []const u8, main_pat
         &cache,
         null,
         &diags,
-        &stdlib_paths,
         &import_graph,
         &flat_import_graph,
     );
