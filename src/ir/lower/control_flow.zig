@@ -778,7 +778,7 @@ fn lowerCondition(self: *Lowering, node: *const Node, has_binding: bool) Lowered
     self.target_type = null;
     defer self.target_type = saved_target;
 
-    const value = self.lowerExpr(node);
+    const value = self.lowerRead(node);
     const ty = self.inferExprType(node);
     const is_optional = !ty.isBuiltin() and self.module.types.get(ty) == .optional;
     const test_bit = if (is_optional)
@@ -1858,7 +1858,8 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
     }
 
     var is_type_match = isTypeCategoryMatch(me);
-    var subject = self.lowerExpr(me.subject);
+    var subject = self.lowerRead(me.subject);
+    if (subject == .dead) return .dead;
     var subject_ty = self.inferExprType(me.subject);
     // A pointer subject (e.g. a `for *x in xs` element capture) matches
     // through the deref (specs §for, by-reference capture): deref to the
@@ -2728,7 +2729,7 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
     return self.builder.constInt(0, .void);
 }
 
-pub fn lowerBreak(self: *Lowering, span: ast.Span) Ref {
+pub fn lowerBreak(self: *Lowering, span: ast.Span) void {
     if (self.break_target) |target| {
         // Leaving the loop body's scope: run the defers registered since the
         // loop began (LIFO) before the jump — same as the fall-through exit.
@@ -2737,17 +2738,15 @@ pub fn lowerBreak(self: *Lowering, span: ast.Span) Ref {
     } else if (self.diagnostics) |d| {
         d.addFmt(.err, span, "`break` outside a loop", .{});
     }
-    return Ref.none;
 }
 
-pub fn lowerContinue(self: *Lowering, span: ast.Span) Ref {
+pub fn lowerContinue(self: *Lowering, span: ast.Span) void {
     if (self.continue_target) |target| {
         self.emitLoopExitDefers();
         self.builder.br(target, &.{});
     } else if (self.diagnostics) |d| {
         d.addFmt(.err, span, "`continue` outside a loop", .{});
     }
-    return Ref.none;
 }
 
 // ── Block plumbing ──────────────────────────────────────────────

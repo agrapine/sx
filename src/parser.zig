@@ -3176,6 +3176,21 @@ pub const Parser = struct {
         self.last_stmt_produces_value = false;
     }
 
+    /// End a statement that is a JUMP: it produces no value, so it is never
+    /// its block's value. Its span takes the terminator in.
+    fn endJumpStatement(self: *Parser, jump: *Node) anyerror!void {
+        try self.expectSemicolonAfter(jump);
+        jump.span.end = self.tokens.end(self.tokens.prev(self.tok));
+        self.last_stmt_produces_value = false;
+    }
+
+    fn isJump(expr: *const Node) bool {
+        return switch (expr.data) {
+            .return_expr, .raise_expr, .break_expr, .continue_expr => true,
+            else => false,
+        };
+    }
+
     /// A module-placement item has the file top level's grammar.
     fn parseStmtAt(self: *Parser, placement: Placement) anyerror!*Node {
         return switch (placement) {
@@ -3185,10 +3200,9 @@ pub const Parser = struct {
     }
 
     pub fn parseStmt(self: *Parser) anyerror!*Node {
-        // Default: a statement carries no value unless `expectSemicolonAfter`
-        // marks it an expression statement. Non-expression statements (decls,
-        // return/raise, break/continue, defer) never set it, so they
-        // correctly leave the enclosing block value-less.
+        // Default: a statement carries no value unless `endExprStatement`
+        // marks it an expression statement. Declarations, jumps and `defer`
+        // never set it, so they leave the enclosing block value-less.
         self.last_stmt_produces_value = false;
         if (self.tokens.tag(self.tok) == .pipe) {
             return self.fail("a closure literal cannot open a statement — bind it (`f := |x| …`) or pass it as an argument");
@@ -3253,50 +3267,15 @@ pub const Parser = struct {
             self.tok = saved;
         }
 
-        // Return statement: return expr; or return;
         if (self.tokens.tag(self.tok) == .kw_return) {
-            try self.rejectInCleanup("return");
-            const start = self.tokens.start(self.tok);
-            self.advance();
-            if (self.atStatementEnd()) {
-                // `return` with no value — terminated by its `;`.
-                try self.expectStatementEnd();
-                return try self.createNode(start, .{ .return_expr = .{ .value = null } });
+            const jump = try self.parseReturn(.bit_or, .list);
+            try self.endJumpStatement(jump);
+            // The tuple a list spells starts where its `return` does, and
+            // ends with it.
+            if (jump.data.return_expr.value) |value| {
+                if (value.span.start == jump.span.start) value.span.end = jump.span.end;
             }
-            // Comma-separated return list — the bare multi-value `return` form:
-            // `return a, b` (positional) / `return x = a, y = b` (named), no `.(…)`
-            // tuple literal needed. Each element is `name = expr` (named, like the
-            // `.(x = v)` form) or a bare `expr` (positional). A SINGLE positional
-            // element is an ordinary single-value return (unchanged); a comma list
-            // — or any named element — is a multi-value return, synthesized as the
-            // same `tuple_literal` the `.(…)` form produces so the return lowering
-            // maps it onto the function's multi-return slots.
-            var ret_elems = std.ArrayList(ast.TupleElement).empty;
-            var ret_any_named = false;
-            while (true) {
-                if (self.isIdentLike() and self.peekNext() == .equal) {
-                    const fname = self.tokens.slice(self.tok);
-                    self.advance(); // skip name
-                    self.advance(); // skip '='
-                    const v = try self.parseExpr();
-                    try ret_elems.append(self.allocator, .{ .name = fname, .value = v });
-                    ret_any_named = true;
-                } else {
-                    const v = try self.parseExpr();
-                    try ret_elems.append(self.allocator, .{ .name = null, .value = v });
-                }
-                if (self.tokens.tag(self.tok) == .comma) {
-                    self.advance();
-                    continue;
-                }
-                break;
-            }
-            try self.expectStatementEnd();
-            const ret_value: *Node = if (ret_elems.items.len == 1 and !ret_any_named)
-                ret_elems.items[0].value
-            else
-                try self.createNode(start, .{ .tuple_literal = .{ .elements = try ret_elems.toOwnedSlice(self.allocator) } });
-            return try self.createNode(start, .{ .return_expr = .{ .value = ret_value } });
+            return jump;
         }
 
         // Defer statement: defer { body } | defer <expr>;
@@ -3317,36 +3296,6 @@ pub const Parser = struct {
                 break :blk e;
             };
             return try self.createNode(start, .{ .defer_stmt = .{ .expr = deferred } });
-        }
-
-        // Raise statement: raise <expr>;
-        if (self.tokens.tag(self.tok) == .kw_raise) {
-            const start = self.tokens.start(self.tok);
-            if (self.in_defer_body) {
-                return self.fail("`raise` is not allowed inside a `defer` body — an error during cleanup has no propagation target");
-            }
-            self.advance();
-            const tag_expr = try self.parseExpr();
-            try self.expectStatementEnd();
-            return try self.createNode(start, .{ .raise_expr = .{ .tag = tag_expr } });
-        }
-
-        // Break statement: break;
-        if (self.tokens.tag(self.tok) == .kw_break) {
-            try self.rejectInCleanup("break");
-            const start = self.tokens.start(self.tok);
-            self.advance();
-            try self.expectStatementEnd();
-            return try self.createNode(start, .{ .break_expr = {} });
-        }
-
-        // Continue statement: continue;
-        if (self.tokens.tag(self.tok) == .kw_continue) {
-            try self.rejectInCleanup("continue");
-            const start = self.tokens.start(self.tok);
-            self.advance();
-            try self.expectStatementEnd();
-            return try self.createNode(start, .{ .continue_expr = {} });
         }
 
         // Insert directive: @insert <expr>;
@@ -3441,6 +3390,11 @@ pub const Parser = struct {
             const value = try self.parseExpr();
             try self.expectStatementEnd();
             return try self.createNode(expr.span.start, .{ .assignment = .{ .target = expr, .op = op, .value = value } });
+        }
+
+        if (isJump(expr)) {
+            try self.endJumpStatement(expr);
+            return expr;
         }
 
         // Block-form if/match/while/bare blocks don't require trailing semicolon
@@ -3621,9 +3575,99 @@ pub const Parser = struct {
             const operand = try self.parseUnary(pipe);
             return try self.createNode(start, .{ .try_expr = .{ .operand = operand } });
         }
+        switch (self.tokens.tag(self.tok)) {
+            .kw_return => return self.parseReturn(pipe, .single),
+            .kw_raise, .kw_break, .kw_continue => return self.parseJump(pipe),
+            else => {},
+        }
         // `cast` is not a keyword — `cast(Type, value)` is an ordinary 2-arg
         // call, parsed by parsePostfix like any other.
         return self.parsePostfix(pipe);
+    }
+
+    /// `'raise' expr | 'break' | 'continue'` — with `return`, the jumps: each
+    /// is an expression that produces no value. An operand is a whole
+    /// expression, so nothing to the jump's right is outside it.
+    fn parseJump(self: *Parser, pipe: PipeRole) anyerror!*Node {
+        const start = self.tokens.start(self.tok);
+        switch (self.tokens.tag(self.tok)) {
+            .kw_raise => {
+                if (self.in_defer_body) {
+                    return self.fail("`raise` is not allowed inside a `defer` body — an error during cleanup has no propagation target");
+                }
+                self.advance();
+                const tag_expr = try self.parseExprRole(pipe);
+                return try self.createNode(start, .{ .raise_expr = .{ .tag = tag_expr } });
+            },
+            .kw_break => {
+                try self.rejectInCleanup("break");
+                self.advance();
+                return try self.createNode(start, .{ .break_expr = {} });
+            },
+            .kw_continue => {
+                try self.rejectInCleanup("continue");
+                self.advance();
+                return try self.createNode(start, .{ .continue_expr = {} });
+            },
+            else => unreachable,
+        }
+    }
+
+    const ReturnForm = enum {
+        /// One operand: a `,` after it belongs to whatever the `return` stands in.
+        single,
+        /// The `return` opens a statement, so a `,` continues its values:
+        /// `return a, b`, `return x = a, y = b`.
+        list,
+    };
+
+    /// `'return' expr?` — the operand is absent where the expression the
+    /// `return` stands in ends.
+    fn parseReturn(self: *Parser, pipe: PipeRole, form: ReturnForm) anyerror!*Node {
+        try self.rejectInCleanup("return");
+        const start = self.tokens.start(self.tok);
+        self.advance();
+        if (self.atExprEnd()) return try self.createNode(start, .{ .return_expr = .{ .value = null } });
+        if (form == .single) {
+            const value = try self.parseExprRole(pipe);
+            return try self.createNode(start, .{ .return_expr = .{ .value = value } });
+        }
+        var ret_elems = std.ArrayList(ast.TupleElement).empty;
+        var ret_any_named = false;
+        while (true) {
+            if (self.isIdentLike() and self.peekNext() == .equal) {
+                const fname = self.tokens.slice(self.tok);
+                self.advance(); // skip name
+                self.advance(); // skip '='
+                const v = try self.parseExpr();
+                try ret_elems.append(self.allocator, .{ .name = fname, .value = v });
+                ret_any_named = true;
+            } else {
+                const v = try self.parseExpr();
+                try ret_elems.append(self.allocator, .{ .name = null, .value = v });
+            }
+            if (self.tokens.tag(self.tok) == .comma) {
+                self.advance();
+                continue;
+            }
+            break;
+        }
+        const ret_value: *Node = if (ret_elems.items.len == 1 and !ret_any_named)
+            ret_elems.items[0].value
+        else
+            try self.createNode(start, .{ .tuple_literal = .{ .elements = try ret_elems.toOwnedSlice(self.allocator) } });
+        return try self.createNode(start, .{ .return_expr = .{ .value = ret_value } });
+    }
+
+    /// True at a token no expression starts with and one may end before: a
+    /// separator, a closer, a chaining `else`, or the `{` a header reserves
+    /// for its statement body.
+    fn atExprEnd(self: *const Parser) bool {
+        return switch (self.tokens.tag(self.tok)) {
+            .semicolon, .eof, .comma, .r_paren, .r_bracket, .r_brace, .kw_else => true,
+            .l_brace => self.headerAtCursor() != null,
+            else => false,
+        };
     }
 
     fn parsePostfix(self: *Parser, pipe: PipeRole) anyerror!*Node {
@@ -4225,24 +4269,6 @@ pub const Parser = struct {
             .kw_push => {
                 return self.parsePushStmt();
             },
-            .kw_break => {
-                self.advance();
-                return try self.createNode(start, .{ .break_expr = {} });
-            },
-            .kw_continue => {
-                self.advance();
-                return try self.createNode(start, .{ .continue_expr = {} });
-            },
-            .kw_return => {
-                self.advance();
-                // Whether a value follows is the same question a
-                // statement-position `return` asks.
-                const value = if (self.atStatementEnd())
-                    null
-                else
-                    try self.parseExprRole(pipe);
-                return try self.createNode(start, .{ .return_expr = .{ .value = value } });
-            },
             .l_bracket, .question => {
                 return try self.parseTypeExpr();
             },
@@ -4270,7 +4296,6 @@ pub const Parser = struct {
                 self.advance();
                 return try self.createNode(start, .{ .identifier = .{ .name = "error" } });
             },
-            .kw_raise => return self.fail("`raise` is a statement and cannot appear in expression position"),
             .underscore_l_brace => return self.fail("`_{ … }` is a closure literal's env and follows its `|params|`; `.{ … }` is a struct literal"),
             else => {
                 return self.fail("unexpected token in expression");
@@ -7222,11 +7247,30 @@ test "`then` delimits a result whose first token would continue the condition" {
     try std.testing.expectError(error.ParseError, glued.parse());
 }
 
-test "raise rejected in expression position" {
+test "a jump's operand runs to the end of the expression the jump stands in" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var parser = try Parser.init(arena.allocator(), "f :: () { x := 1 + raise .X; }");
-    try std.testing.expectError(error.ParseError, parser.parse());
+    const coalesce = try e02FirstValue(arena.allocator(), "f :: () { v := a ?? return b ?? c; }");
+    try std.testing.expectEqualStrings("a", coalesce.data.null_coalesce.lhs.data.identifier.name);
+    const returned = coalesce.data.null_coalesce.rhs.data.return_expr.value.?;
+    try std.testing.expectEqualStrings("b", returned.data.null_coalesce.lhs.data.identifier.name);
+}
+
+test "a `,` after a `return` that opens no statement belongs to what the `return` stands in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const call = try e02FirstValue(arena.allocator(), "f :: () { v := g(a ?? return b, c); }");
+    try std.testing.expectEqual(@as(usize, 2), call.data.call.args.len);
+    try std.testing.expectEqualStrings("c", call.data.call.args[1].data.identifier.name);
+}
+
+test "a `return` before the `{` of a header's body has no operand" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), "f :: () { while a ?? return { g(); } }");
+    const root = try parser.parse();
+    const loop = root.data.root.decls[0].data.fn_decl.body.data.block.stmts[0].data.while_expr;
+    try std.testing.expect(loop.condition.data.null_coalesce.rhs.data.return_expr.value == null);
 }
 
 test "raise rejected inside a defer body" {

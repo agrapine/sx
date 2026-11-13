@@ -728,7 +728,7 @@ pub const DeferStmt = struct {
 
 // ── Error handling (ERR stream) ──────────────────────────────────────────
 
-/// `raise EXPR;` — terminates control flow like `return`, populating the
+/// `raise EXPR` — terminates control flow like `return`, populating the
 /// error channel. `tag` is a tag-typed expression: `error.X` (a field
 /// access on the `error` keyword) or a tag-bound variable (`raise e`).
 pub const RaiseExpr = struct {

@@ -4484,6 +4484,7 @@ pub const Lowering = struct {
     /// The value of a site that reported an error. Under muted diagnostics
     /// the pass suppressed that error, so it is counted here.
     pub fn poison(self: *Lowering, ty: TypeId) Ref {
+        if (self.builder.cursor.dead) return .dead;
         self.countPoison();
         return self.builder.poison(ty);
     }
@@ -5324,6 +5325,8 @@ pub const Lowering = struct {
     pub const validateMultiReturn = lower_stmt.validateMultiReturn;
     pub const tryLowerAsExpr = lower_stmt.tryLowerAsExpr;
     pub const lowerStmt = lower_stmt.lowerStmt;
+    pub const lowerJump = lower_stmt.lowerJump;
+    pub const lowerRead = lower_stmt.lowerRead;
     pub const lowerVarDecl = lower_stmt.lowerVarDecl;
     pub const lowerLocalFnDecl = lower_stmt.lowerLocalFnDecl;
     pub const lowerConstDecl = lower_stmt.lowerConstDecl;

@@ -4078,6 +4078,7 @@ fn errorPathContains(root: *const Node, node: *const Node) bool {
 }
 
 pub fn lowerExpr(self: *Lowering, node: *const Node) Ref {
+    if (self.builder.cursor.dead) return .dead;
     const saved_static = self.static_literal;
     defer self.static_literal = saved_static;
     if (node.data != .struct_literal and node.data != .array_literal) self.static_literal = false;
@@ -4797,8 +4798,12 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
         .match_expr => self.lowerMatch(node, .value),
         .while_expr => |we| self.lowerWhile(&we),
         .for_expr => |fe| self.lowerFor(&fe),
-        .break_expr => self.lowerBreak(node.span),
-        .continue_expr => self.lowerContinue(node.span),
+        .return_expr, .raise_expr, .break_expr, .continue_expr => blk: {
+            self.lowerJump(node);
+            // A jump with no destination has reported why.
+            if (!self.currentBlockHasTerminator()) break :blk self.poison(.unresolved);
+            break :blk self.builder.leave();
+        },
         .call => |c| self.lowerCall(&c),
         .ffi_intrinsic_call => |fic| self.lowerFfiIntrinsicCall(&fic, node.span),
         .field_access => |fa| self.lowerFieldAccess(&fa, node.span),
@@ -5097,6 +5102,10 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 self.force_block_value = false;
                 for (blk.stmts[0 .. blk.stmts.len - 1]) |stmt| {
                     self.lowerStmt(stmt);
+                    if (self.currentBlockHasTerminator()) {
+                        self.force_block_value = saved_fbv;
+                        break :blk self.builder.leave();
+                    }
                 }
                 // The LAST statement is the block's value — force value-position
                 // lowering so a trailing (possibly nested) if-else / match yields
@@ -5106,19 +5115,12 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 const tail = blk.stmts[blk.stmts.len - 1];
                 const saved_target = self.saveTarget();
                 self.reachOperand(node, tail);
-                // The last statement may itself terminate the block (a trailing
-                // `return`/`break`/`continue` statement — e.g. an `if`-arm
-                // `{ return -1; }` in value position). In that case there is no
-                // value to yield AND appending a `const_int(0, .void)` placeholder
-                // would land a non-terminator instruction AFTER the terminator,
-                // producing invalid "terminator in the middle of a block" IR.
-                // Return `Ref.none` — the caller detects the
-                // termination via `currentBlockHasTerminator()` and never reads it.
-                const last_val = self.tryLowerAsExpr(tail) orelse
-                    (if (self.currentBlockHasTerminator()) Ref.none else self.builder.constInt(0, .void));
+                const tail_val = self.tryLowerAsExpr(tail);
                 saved_target.restore();
                 self.force_block_value = saved_fbv;
-                break :blk last_val;
+                // A block its last statement leaves has no value.
+                if (self.currentBlockHasTerminator()) break :blk self.builder.leave();
+                break :blk tail_val orelse self.builder.constInt(0, .void);
             }
             // Nothing here is in value position — clear `force_block_value` so
             // the demand this block sits under cannot reach its statements and
@@ -5127,12 +5129,10 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             self.force_block_value = false;
             for (blk.stmts) |stmt| {
                 self.lowerStmt(stmt);
+                if (self.currentBlockHasTerminator()) break;
             }
             self.force_block_value = saved_fbv_stmts;
-            // Same terminator guard as the produces-value path above: a block whose
-            // statements terminated it (trailing `return`/`break`/`continue`) must
-            // not get a `const_int` placeholder appended after the terminator.
-            if (self.currentBlockHasTerminator()) break :blk Ref.none;
+            if (self.currentBlockHasTerminator()) break :blk self.builder.leave();
             // The position demanded a value and this block's last statement is a
             // declaration, so it has none. Say so here rather than hand back a
             // void the binding tries to `alloca`. An EMPTY block is exempt: `{}`
@@ -5629,6 +5629,7 @@ pub fn refCapturePointee(self: *Lowering, node: *const Node) ?TypeId {
 /// error — see `checkConditionType`.
 fn isValidConditionType(self: *Lowering, ty: TypeId) bool {
     if (ty == .unresolved) return true; // already-diagnosed elsewhere; don't double-report
+    if (ty == .noreturn) return true; // no value reaches the branch
     return switch (self.module.types.get(ty)) {
         .bool, .signed, .unsigned, .usize, .isize => true,
         .pointer, .many_pointer => true,
@@ -5667,7 +5668,7 @@ pub fn lowerBoolCondition(self: *Lowering, node: *const Node) Ref {
         _ = self.lowerExpr(node); // still lower for side effects / further diagnostics
         return self.builder.constBool(false);
     }
-    const v = self.lowerExpr(node);
+    const v = self.lowerRead(node);
     if (ty == .unresolved) return v;
     const v_ty = self.builder.getRefType(v);
     return switch (self.module.types.get(ty)) {

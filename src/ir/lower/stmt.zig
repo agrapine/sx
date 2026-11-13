@@ -158,6 +158,14 @@ pub fn expressionDiverged(self: *Lowering, v: Ref) bool {
     return true;
 }
 
+/// `node` evaluated where its value is read at once. Where it yields none,
+/// what reads it is lowered where no control reaches.
+pub fn lowerRead(self: *Lowering, node: *const Node) Ref {
+    const v = self.lowerExpr(node);
+    if (!self.expressionDiverged(v)) return v;
+    return self.builder.leave();
+}
+
 /// The block's last statement, dispatched by what the position demands of it.
 fn lowerTail(self: *Lowering, tail: *const Node, demand: TailDemand) BodyTail {
     switch (demand) {
@@ -639,6 +647,17 @@ pub fn synthesizeNamedReturn(self: *Lowering, body: *const Node, ret_ty: TypeId,
     self.lowerReturn(&rs, body.span);
 }
 
+/// The jump `node` is: its terminator, where the jump has a destination.
+pub fn lowerJump(self: *Lowering, node: *const Node) void {
+    switch (node.data) {
+        .return_expr => |rs| self.lowerReturn(&rs, node.span),
+        .raise_expr => |rs| self.lowerRaise(&rs, node.span),
+        .break_expr => self.lowerBreak(node.span),
+        .continue_expr => self.lowerContinue(node.span),
+        else => unreachable,
+    }
+}
+
 /// Try to lower a node as an expression, returning its value.
 /// Statement nodes are lowered as statements (returning null).
 pub fn tryLowerAsExpr(self: *Lowering, node: *const Node) ?Ref {
@@ -667,8 +686,7 @@ pub fn lowerStmt(self: *Lowering, node: *const Node) void {
         // decl pointer in `fn_ast_map`, so it must point into the AST node,
         // not at a stack temporary that the next statement reuses.
         .fn_decl => |*fd| self.lowerLocalFnDecl(fd),
-        .return_expr => |rs| self.lowerReturn(&rs, node.span),
-        .raise_expr => |rs| self.lowerRaise(&rs, node.span),
+        .return_expr, .raise_expr, .break_expr, .continue_expr => self.lowerJump(node),
         .assignment => |asgn| self.lowerAssignment(&asgn, self.init_formation_writes.get(node)),
         .defer_stmt => |ds| self.lowerDefer(&ds),
         .push_stmt => |ps| self.lowerPush(&ps),
