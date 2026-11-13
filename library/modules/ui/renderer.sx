@@ -78,6 +78,23 @@ private GRADIENT_TABLE_BYTES :i64: GRADIENT_TABLE_FLOATS * 4;
 // is `i` past it and the colour's alpha scales what the gradient gives.
 private GRADIENT_PAINT :f32: 2.0;
 
+// The clips in force with a radius, as the fragment stages read them at
+// fragment-constant slot 1: a vector of how many they are, the pixels a unit
+// of the scene is across and the frame's height in pixels, then two vectors
+// a clip, the centre and half size of its box and then its radius. The
+// fragment stages declare the table at this size.
+private CLIP_TABLE_FLOATS :i64: (1 + CLIP_STACK * 2) * 4;
+private CLIP_TABLE_BYTES :i64: CLIP_TABLE_FLOATS * 4;
+
+// A clip in force. What is drawn shows inside `frame` with its corners
+// rounded by `radius`; `box` is what `frame` and the box of every clip
+// around it share.
+private Clip :: struct {
+    box: Frame;
+    frame: Frame;
+    radius: f32;
+}
+
 // A vertex colour: straight RGBA, or a gradient of the batch's table.
 private Ink :: struct {
     r, g, b, a: f32;
@@ -152,8 +169,13 @@ UIRenderer :: struct {
     // GL side: the buffer behind the fragment stage's `uFrag0`.
     gradientUbo: u32 = 0;
 
-    // The clip in force, which a backdrop blur sets again after its passes.
-    clip: ?Frame = null;
+    // The clips in force, innermost last, and whether the fragment stage
+    // has yet to be handed them.
+    clips: [CLIP_STACK]Clip = @default;
+    clipCount: i64 = 0;
+    clipsChanged: bool = false;
+    // GL side: the buffer behind the fragment stage's `uFrag1`.
+    clipUbo: u32 = 0;
 
     // What a backdrop blur's passes draw into: the frame around the box
     // shrunk, then that blurred along x. Each grows to the largest drawn.
@@ -204,6 +226,8 @@ UIRenderer :: struct {
             self.texLoc = glGetUniformLocation(self.shader, "uTex");
             glUniformBlockBinding(self.shader, glGetUniformBlockIndex(self.shader, "uFrag0"), 0);
             glGenBuffers(1, *self.gradientUbo);
+            glUniformBlockBinding(self.shader, glGetUniformBlockIndex(self.shader, "uFrag1"), 1);
+            glGenBuffers(1, *self.clipUbo);
 
             // Create VAO/VBO
             glGenVertexArrays(1, *self.vao);
@@ -322,7 +346,8 @@ UIRenderer :: struct {
         // The fragment stage reads the table in every batch, so each frame
         // hands it over with its first.
         self.gradientsChanged = true;
-        self.clip = null;
+        self.clipCount = 0;
+        self.clipsChanged = true;
 
         proj := Mat4.ortho(0.0, width, height, 0.0, -1.0, 1.0);
         self.uiProj = proj;
@@ -562,22 +587,69 @@ UIRenderer :: struct {
                 }
                 case .clipPush: {
                     self.flush();
-                    self.clip = node.frame;
-                    self.scissor(node.frame);
+                    box := if self.clipCount > 0 then node.frame.intersection(self.clips[self.clipCount - 1].box) else node.frame;
+                    self.clips[self.clipCount] = .{
+                        box = box,
+                        frame = node.frame,
+                        radius = min(node.cornerRadius, min(node.frame.size.width, node.frame.size.height) * 0.5),
+                    };
+                    self.clipCount += 1;
+                    self.applyClips();
                 }
                 case .clipPop: {
                     self.flush();
-                    self.clip = null;
-                    if self.gpu != null {
-                        self.gpu.disableScissor();
-                    } else {
-                        glDisable(GL_SCISSOR_TEST);
-                    }
+                    self.clipCount -= 1;
+                    self.applyClips();
                 }
                 case .opacityPush: {}
                 case .opacityPop: {}
             }
             i += 1;
+        }
+    }
+
+    // Cuts the draws that follow to the clips in force: the scissor to the
+    // innermost box, and the fragment stage to each clip with a radius.
+    applyClips :: (self: *UIRenderer) {
+        if self.clipCount > 0 {
+            self.scissor(self.clips[self.clipCount - 1].box);
+        } else if self.gpu != null {
+            self.gpu.disableScissor();
+        } else {
+            glDisable(GL_SCISSOR_TEST);
+        }
+        self.clipsChanged = true;
+    }
+
+    // Hands the fragment stage the clips in force once they have changed.
+    sendClips :: (self: *UIRenderer) {
+        if !self.clipsChanged { return; }
+        self.clipsChanged = false;
+
+        t : [CLIP_TABLE_FLOATS]f32 = @default;
+        rounded := 0;
+        for i in 0..self.clipCount {
+            clip := self.clips[i];
+            if clip.radius > 0.0 {
+                at := 4 + rounded * 8;
+                t[at + 0] = clip.frame.midX();
+                t[at + 1] = clip.frame.midY();
+                t[at + 2] = clip.frame.size.width * 0.5;
+                t[at + 3] = clip.frame.size.height * 0.5;
+                t[at + 4] = clip.radius;
+                rounded += 1;
+            }
+        }
+        t[0] = rounded.(f32);
+        t[1] = self.dpiScale;
+        t[2] = self.screenHeight * self.dpiScale;
+
+        if self.gpu != null {
+            self.gpu.setFragmentConstants(1, *t[0], CLIP_TABLE_BYTES);
+        } else {
+            glBindBuffer(GL_UNIFORM_BUFFER, self.clipUbo);
+            glBufferData(GL_UNIFORM_BUFFER, CLIP_TABLE_BYTES, *t[0], GL_DYNAMIC_DRAW);
+            glBindBufferBase(GL_UNIFORM_BUFFER, 1, self.clipUbo);
         }
     }
 
@@ -619,6 +691,7 @@ UIRenderer :: struct {
             }
             self.gradientsChanged = false;
         }
+        self.sendClips();
 
         if self.gpu != null {
             // Mirror the GL path: bind current texture before drawing.
@@ -680,6 +753,7 @@ UIRenderer :: struct {
         // The pending 2D batch belongs under the mesh in paint order, and the
         // pipeline swap below would otherwise draw it with the mesh shader.
         self.flush();
+        self.sendClips();
 
         col := node.meshTint;
         tint : [4]f32 = .[col.rf(), col.gf(), col.bf(), col.af() * node.opacity];
@@ -711,6 +785,7 @@ UIRenderer :: struct {
         // The pending 2D batch belongs under the mesh in paint order, and the
         // pipeline swap below would otherwise draw it with the mesh shader.
         self.flush();
+        self.sendClips();
 
         col := node.meshTint;
         tint : [4]f32 = .[col.rf(), col.gf(), col.bf(), col.af() * node.opacity];
@@ -826,7 +901,7 @@ UIRenderer :: struct {
     // blurred along y.
     drawBackdropBlur :: (self: *UIRenderer, node: RenderNode) {
         seen := node.frame.intersection(Frame.make(0.0, 0.0, self.screenWidth, self.screenHeight));
-        if clip := self.clip { seen = seen.intersection(clip); }
+        if self.clipCount > 0 { seen = seen.intersection(self.clips[self.clipCount - 1].box); }
         if seen.size.width <= 0.0 or seen.size.height <= 0.0 { return; }
 
         k := self.dpiScale;
@@ -888,6 +963,11 @@ UIRenderer :: struct {
 
         prevTexture := self.currentTexture;
 
+        // The passes draw past the frame's clips.
+        clipCount := self.clipCount;
+        self.clipCount = 0;
+        self.clipsChanged = true;
+
         // Where `source` holds the squares' corners: first in the frame's
         // texture, whose rows run down the frame on Metal and up it on GL.
         uvMin := Point{ x = x0 * shrink / fw.(f32), y = y0 * shrink / fh.(f32) };
@@ -936,7 +1016,8 @@ UIRenderer :: struct {
             glEnable(GL_BLEND);
             glUniformMatrix4fv(self.projLoc, 1, 0, *self.uiProj.data[0]);
         }
-        if clip := self.clip { self.scissor(clip); }
+        self.clipCount = clipCount;
+        self.applyClips();
 
         // The box's corners in `across`, a square `shrink / k` points wide.
         box := node.frame;
@@ -1034,6 +1115,7 @@ UIRenderer :: struct {
             self.gpu.setVertexBuffer(self.mtlVbuf);
             self.gpu.setVertexConstants(1, *proj.data[0], 64);
             self.gradientsChanged = true;
+            self.clipsChanged = true;
         } else {
             glBindFramebuffer(GL_FRAMEBUFFER, target.target);
             glViewport(0, 0, target.w, target.h);
@@ -1147,6 +1229,11 @@ layout(std140) uniform uFrag0 {
     vec4 uStops[128];
 };
 
+layout(std140) uniform uFrag1 {
+    vec4 uClip;
+    vec4 uClips[32];
+};
+
 out vec4 FragColor;
 
 // The colour a vertex colour stands for here: itself, or the gradient it
@@ -1176,6 +1263,20 @@ vec4 paint(vec4 c) {
 float roundedBoxSDF(vec2 center, vec2 half_size, float radius) {
     vec2 q = abs(center) - half_size + vec2(radius);
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// How much of the pixel at vPos the clips in force leave. They are uClip.x
+// many: clip i is the box of centre and half size uClips[2i], its corners
+// rounded by uClips[2i + 1].x. A unit of vPos is uClip.y pixels across.
+float clipCover() {
+    float cover = 1.0;
+    int n = int(uClip.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        vec4 box = uClips[i * 2];
+        float dist = roundedBoxSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
+    }
+    return cover;
 }
 
 // The radius of a corner of radius `r` once its box has grown by `by` on
@@ -1333,6 +1434,7 @@ void main() {
         // Plain rect: its paint only (no texture sample)
         FragColor = paint(vColor);
     }
+    FragColor.a *= clipCover();
 }
 GLSL;
 
@@ -1381,6 +1483,11 @@ layout(std140) uniform uFrag0 {
     highp vec4 uStops[128];
 };
 
+layout(std140) uniform uFrag1 {
+    highp vec4 uClip;
+    highp vec4 uClips[32];
+};
+
 out vec4 FragColor;
 
 // The colour a vertex colour stands for here: itself, or the gradient it
@@ -1410,6 +1517,20 @@ vec4 paint(vec4 c) {
 highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float radius) {
     highp vec2 q = abs(center) - half_size + vec2(radius);
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// How much of the pixel at vPos the clips in force leave. They are uClip.x
+// many: clip i is the box of centre and half size uClips[2i], its corners
+// rounded by uClips[2i + 1].x. A unit of vPos is uClip.y pixels across.
+highp float clipCover() {
+    highp float cover = 1.0;
+    int n = int(uClip.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        highp vec4 box = uClips[i * 2];
+        highp float dist = roundedBoxSDF(vPos - box.xy, box.zw, uClips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
+    }
+    return cover;
 }
 
 // The radius of a corner of radius `r` once its box has grown by `by` on
@@ -1567,6 +1688,7 @@ void main() {
         // Plain rect: its paint only
         FragColor = paint(vColor);
     }
+    FragColor.a *= clipCover();
 }
 GLSL;
 
@@ -1610,6 +1732,11 @@ struct GradientTable {
     float4 stops[128];
 };
 
+struct ClipTable {
+    float4 head;
+    float4 clips[32];
+};
+
 vertex VOut vmain(uint vid [[vertex_id]],
                   constant UIVertex* verts [[buffer(0)]],
                   constant float4x4& proj [[buffer(1)]]) {
@@ -1651,6 +1778,21 @@ static float4 paint(float4 c, float2 p, constant GradientTable& table) {
 static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
     float2 q = abs(center) - half_size + float2(radius);
     return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// How much of the pixel at the scene point `p` the clips in force leave.
+// They are head.x many: clip i is the box of centre and half size
+// clips[2i], its corners rounded by clips[2i + 1].x. A unit of `p` is head.y
+// pixels across.
+static float clipCover(float2 p, constant ClipTable& table) {
+    float cover = 1.0;
+    int n = int(table.head.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        float4 box = table.clips[i * 2];
+        float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
+    }
+    return cover;
 }
 
 // The radius of a corner of radius `r` once its box has grown by `by` on
@@ -1713,9 +1855,8 @@ static float4 blurredAlong(texture2d<float> tex, sampler s, float2 uv, float2 te
     return sum / total;
 }
 
-fragment float4 fmain(VOut in [[stage_in]],
-                      texture2d<float> tex [[texture(0)]],
-                      constant GradientTable& table [[buffer(0)]]) {
+// What the vertex modes draw at a fragment, before the clips cut it.
+static float4 shade(VOut in, texture2d<float> tex, constant GradientTable& table) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
 
     float mode = in.params.x;
@@ -1809,6 +1950,15 @@ fragment float4 fmain(VOut in [[stage_in]],
         return paint(in.color, in.scene, table);
     }
 }
+
+fragment float4 fmain(VOut in [[stage_in]],
+                      texture2d<float> tex [[texture(0)]],
+                      constant GradientTable& table [[buffer(0)]],
+                      constant ClipTable& clips [[buffer(1)]]) {
+    float4 color = shade(in, tex, table);
+    color.a *= clipCover(in.scene, clips);
+    return color;
+}
 MSL;
 
 // --- Mesh shaders (3D pass) ---
@@ -1844,14 +1994,41 @@ precision mediump float;
 in vec3 vNormal;
 in vec4 vColor;
 
+layout(std140) uniform uFrag1 {
+    highp vec4 uClip;
+    highp vec4 uClips[32];
+};
+
 out vec4 FragColor;
+
+highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float radius) {
+    highp vec2 q = abs(center) - half_size + vec2(radius);
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// How much of this pixel the clips in force leave, as the UI fragment stage
+// reads them. The frame is uClip.z pixels high and its rows run up.
+highp float clipCover() {
+    highp vec2 p = vec2(gl_FragCoord.x, uClip.z - gl_FragCoord.y) / uClip.y;
+    highp float cover = 1.0;
+    int n = int(uClip.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        highp vec4 box = uClips[i * 2];
+        highp float dist = roundedBoxSDF(p - box.xy, box.zw, uClips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
+    }
+    return cover;
+}
 
 void main() {
     vec3 n = normalize(vNormal);
     float key = max(dot(n, normalize(vec3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(vec3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
-    FragColor = vec4(vColor.rgb * lum, vColor.a);
+    // A pixel the clips cut whole keeps the depth it had.
+    highp float cover = clipCover();
+    if (cover <= 0.0) { discard; }
+    FragColor = vec4(vColor.rgb * lum, vColor.a * cover);
 }
 GLSL;
 
@@ -1871,6 +2048,30 @@ struct VOut {
     float4 color;
 };
 
+struct ClipTable {
+    float4 head;
+    float4 clips[32];
+};
+
+static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
+    float2 q = abs(center) - half_size + float2(radius);
+    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// How much of the pixel `pixel` the clips in force leave, as the UI fragment
+// stage reads them.
+static float clipCover(float2 pixel, constant ClipTable& table) {
+    float2 p = pixel / table.head.y;
+    float cover = 1.0;
+    int n = int(table.head.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        float4 box = table.clips[i * 2];
+        float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
+    }
+    return cover;
+}
+
 vertex VOut vmain(uint vid [[vertex_id]],
                   device const MeshVertex* verts [[buffer(0)]],
                   constant float4x4& mvp [[buffer(1)]],
@@ -1882,12 +2083,16 @@ vertex VOut vmain(uint vid [[vertex_id]],
     return o;
 }
 
-fragment float4 fmain(VOut in [[stage_in]]) {
+fragment float4 fmain(VOut in [[stage_in]],
+                      constant ClipTable& clips [[buffer(1)]]) {
     float3 n = normalize(in.normal);
     float key = max(dot(n, normalize(float3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(float3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
-    return float4(in.color.rgb * lum, in.color.a);
+    // A pixel the clips cut whole keeps the depth it had.
+    float cover = clipCover(in.position.xy, clips);
+    if (cover <= 0.0) { discard_fragment(); }
+    return float4(in.color.rgb * lum, in.color.a * cover);
 }
 MSL;
 
@@ -1943,14 +2148,41 @@ precision mediump float;
 in vec3 vNormal;
 in vec4 vColor;
 
+layout(std140) uniform uFrag1 {
+    highp vec4 uClip;
+    highp vec4 uClips[32];
+};
+
 out vec4 FragColor;
+
+highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float radius) {
+    highp vec2 q = abs(center) - half_size + vec2(radius);
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// How much of this pixel the clips in force leave, as the UI fragment stage
+// reads them. The frame is uClip.z pixels high and its rows run up.
+highp float clipCover() {
+    highp vec2 p = vec2(gl_FragCoord.x, uClip.z - gl_FragCoord.y) / uClip.y;
+    highp float cover = 1.0;
+    int n = int(uClip.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        highp vec4 box = uClips[i * 2];
+        highp float dist = roundedBoxSDF(p - box.xy, box.zw, uClips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * uClip.y, 0.0, 1.0));
+    }
+    return cover;
+}
 
 void main() {
     vec3 n = normalize(vNormal);
     float key = max(dot(n, normalize(vec3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(vec3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
-    FragColor = vec4(vColor.rgb * lum, vColor.a);
+    // A pixel the clips cut whole keeps the depth it had.
+    highp float cover = clipCover();
+    if (cover <= 0.0) { discard; }
+    FragColor = vec4(vColor.rgb * lum, vColor.a * cover);
 }
 GLSL;
 
@@ -1971,6 +2203,30 @@ struct VOut {
     float3 normal;
     float4 color;
 };
+
+struct ClipTable {
+    float4 head;
+    float4 clips[32];
+};
+
+static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
+    float2 q = abs(center) - half_size + float2(radius);
+    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// How much of the pixel `pixel` the clips in force leave, as the UI fragment
+// stage reads them.
+static float clipCover(float2 pixel, constant ClipTable& table) {
+    float2 p = pixel / table.head.y;
+    float cover = 1.0;
+    int n = int(table.head.x + 0.5);
+    for (int i = 0; i < n; i++) {
+        float4 box = table.clips[i * 2];
+        float dist = roundedBoxSDF(p - box.xy, box.zw, table.clips[i * 2 + 1].x);
+        cover = min(cover, clamp(0.5 - dist * table.head.y, 0.0, 1.0));
+    }
+    return cover;
+}
 
 vertex VOut vmain(uint vid [[vertex_id]],
                   device const SkinnedVertex* verts [[buffer(0)]],
@@ -2002,11 +2258,15 @@ vertex VOut vmain(uint vid [[vertex_id]],
     return o;
 }
 
-fragment float4 fmain(VOut in [[stage_in]]) {
+fragment float4 fmain(VOut in [[stage_in]],
+                      constant ClipTable& clips [[buffer(1)]]) {
     float3 n = normalize(in.normal);
     float key = max(dot(n, normalize(float3(0.42, 0.55, 0.72))), 0.0);
     float fill = max(dot(n, normalize(float3(-0.65, 0.25, 0.45))), 0.0);
     float lum = 0.30 + 0.60 * key + 0.20 * fill;
-    return float4(in.color.rgb * lum, in.color.a);
+    // A pixel the clips cut whole keeps the depth it had.
+    float cover = clipCover(in.position.xy, clips);
+    if (cover <= 0.0) { discard_fragment(); }
+    return float4(in.color.rgb * lum, in.color.a * cover);
 }
 MSL;
