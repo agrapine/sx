@@ -15,6 +15,7 @@ const lower_closure = @import("closure.zig");
 const lower_comptime = @import("comptime.zig");
 const lower_decl = @import("decl.zig");
 const lower_generic = @import("generic.zig");
+const lower_juxtaposition = @import("juxtaposition.zig");
 const lower_error = @import("error.zig");
 const generics_mod = @import("../generics.zig");
 const lower_stmt = @import("stmt.zig");
@@ -352,10 +353,14 @@ const Walk = struct {
     untyped_span: ?ast.Span = null,
 
     /// Visit `node`'s returns, each statement's names bound for the
-    /// statements after it and each capture for its body.
+    /// statements after it and each capture for its body. A function or a
+    /// compile-time evaluation `node` holds owns the returns written in it.
     fn visit(w: *Walk, node: *const Node) void {
         switch (node.data) {
-            .return_expr => |rs| if (rs.value) |v| w.value(v),
+            .return_expr => |rs| if (rs.value) |v| {
+                w.value(v);
+                w.visit(v);
+            },
             .block => |blk| {
                 var locals = Locals.openBlock(w.l, blk.stmts);
                 defer locals.close();
@@ -365,6 +370,7 @@ const Walk = struct {
                 }
             },
             .if_expr => |ie| {
+                w.visit(ie.condition);
                 if (ie.binding_name) |name| {
                     var locals = Locals.open(w.l);
                     defer locals.close();
@@ -374,18 +380,21 @@ const Walk = struct {
                 if (ie.else_branch) |eb| w.visit(eb);
             },
             .while_expr => |we| {
+                w.visit(we.condition);
                 var locals = Locals.open(w.l);
                 defer locals.close();
                 if (we.binding_name) |name| locals.bindPayload(name, we.condition);
                 w.visit(we.body);
             },
             .for_expr => |*fe| {
+                w.operands([]ast.ForIterable, fe.iterables);
                 var locals = Locals.open(w.l);
                 defer locals.close();
                 locals.bindCaptures(fe);
                 w.visit(fe.body);
             },
             .match_expr => |*me| {
+                w.visit(me.subject);
                 const subject_ty = lower_generic.matchSubjectType(w.l, me);
                 for (me.arms) |arm| {
                     var locals = Locals.open(w.l);
@@ -393,6 +402,40 @@ const Walk = struct {
                     locals.bindArmCapture(subject_ty, &arm);
                     w.visit(arm.body);
                 }
+            },
+            .catch_expr => |*ce| {
+                w.visit(ce.operand);
+                var locals = Locals.open(w.l);
+                defer locals.close();
+                locals.bindCaught(ce);
+                w.visit(ce.body);
+            },
+            .lambda => |lam| for (lam.env) |field| w.visit(field.value),
+            .juxtaposition => |jx| {
+                w.visit(jx.expr);
+                // A trailing block is a function's body; an aggregate's
+                // brace group is its field values.
+                if (lower_juxtaposition.constructs(w.l, jx.expr)) w.visit(jx.block);
+                if (jx.init_block) |block| w.visit(block);
+            },
+            .fn_decl, .comptime_expr, .insert_expr => {},
+            inline else => |payload| w.operands(@TypeOf(payload), payload),
+        }
+    }
+
+    /// Visit each node `v` holds.
+    fn operands(w: *Walk, comptime T: type, v: T) void {
+        if (comptime !ast.holdsNode(T)) return;
+        switch (@typeInfo(T)) {
+            .pointer => |p| switch (p.size) {
+                .one => w.visit(v),
+                .slice => for (v) |element| w.operands(p.child, element),
+                else => {},
+            },
+            .optional => |o| if (v) |inner| w.operands(o.child, inner),
+            .@"struct" => |s| inline for (s.fields) |f| w.operands(f.type, @field(v, f.name)),
+            .@"union" => switch (v) {
+                inline else => |payload| w.operands(@TypeOf(payload), payload),
             },
             else => {},
         }
@@ -600,6 +643,13 @@ pub const Locals = struct {
             const element = self.node(it.expr.span, .{ .index_expr = .{ .object = it.expr, .index = zero } });
             self.alias(cap.name, self.annotated(it.expr.span, element, cap.type_annotation).?, .{ .by_ref = cap.by_ref, .origin = .for_element });
         }
+    }
+
+    /// Bind a `catch`'s error at the channel its handler takes.
+    pub fn bindCaught(self: *Locals, ce: *const ast.CatchExpr) void {
+        const name = ce.binding orelse return;
+        const channel = lower_error.caughtChannel(self.l, ce) orelse TypeId.unresolved;
+        self.push().put(name, .{ .ref = Ref.none, .ty = channel, .is_alloca = false, .origin = .catch_err });
     }
 
     /// Bind a match arm's capture at the type the subject's arm captures.
