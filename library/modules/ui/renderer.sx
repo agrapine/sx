@@ -20,6 +20,28 @@ MAX_UI_VERTICES  :i64: 16384;
 // from `uv` and the rest of `params`; see ui/tessellator.sx.
 private PATH_MODE :f32: -3.0;
 
+// The gradients a batch draws in, as the fragment stage reads them: three
+// vectors a gradient — the two rows of its space with its shape after the
+// first, then its first stop and stop count — and two a stop: its colour
+// with the alpha multiplied in, then its place. A node's fill and stroke
+// both fit the stops. The fragment stages declare the table at these sizes.
+private BATCH_GRADIENTS :i64: 16;
+private BATCH_STOPS :i64: GRADIENT_STOPS * 2;
+private GRADIENT_TABLE_FLOATS :i64: (BATCH_GRADIENTS * 3 + BATCH_STOPS * 2) * 4;
+private GRADIENT_TABLE_BYTES :i64: GRADIENT_TABLE_FLOATS * 4;
+
+// The red of a vertex colour painted in the table's gradient 0; gradient `i`
+// is `i` past it and the colour's alpha scales what the gradient gives.
+private GRADIENT_PAINT :f32: 2.0;
+
+// A vertex colour: straight RGBA, or a gradient of the batch's table.
+private Ink :: struct {
+    r, g, b, a: f32;
+}
+
+private NO_INK :: Ink{ r = 0.0, g = 0.0, b = 0.0, a = 0.0 };
+private WHITE_INK :: Ink{ r = 1.0, g = 1.0, b = 1.0, a = 1.0 };
+
 UIRenderer :: struct {
     // GL-side handles. Used when `gpu == null`.
     vao: u32;
@@ -76,6 +98,16 @@ UIRenderer :: struct {
     // Tessellates path nodes at `dpiScale`; `init` makes it.
     paths: Tessellator = ---;
 
+    // The gradient table and how much of it the batches so far fill. It
+    // holds across the batches of a frame until a node's gradients no longer
+    // fit, and `flush` hands it over when it has changed.
+    gradientTable: []f32 = .[];
+    gradientCount: i64 = 0;
+    gradientStopCount: i64 = 0;
+    gradientsChanged: bool = false;
+    // GL side: the buffer behind the fragment stage's `uFrag0`.
+    gradientUbo: u32 = 0;
+
     init :: (self: *UIRenderer) {
         // Allocate vertex scratch (CPU side) — same for both backends.
         bufSize := MAX_UI_VERTICES * UI_VERTEX_BYTES;
@@ -84,6 +116,8 @@ UIRenderer :: struct {
         self.vertexCount = 0;
         self.dpiScale = 1.0;
         self.paths = Tessellator.init();
+        self.gradientTable = context.allocator.alloc(f32, GRADIENT_TABLE_FLOATS);
+        c.memset(self.gradientTable.ptr, 0, GRADIENT_TABLE_BYTES);
 
         if self.gpu != null {
             // ── Metal backend (via GPU protocol) ───────────────────────
@@ -113,6 +147,8 @@ UIRenderer :: struct {
             }
             self.projLoc = glGetUniformLocation(self.shader, "uProj");
             self.texLoc = glGetUniformLocation(self.shader, "uTex");
+            glUniformBlockBinding(self.shader, glGetUniformBlockIndex(self.shader, "uFrag0"), 0);
+            glGenBuffers(1, *self.gradientUbo);
 
             // Create VAO/VBO
             glGenVertexArrays(1, *self.vao);
@@ -226,6 +262,11 @@ UIRenderer :: struct {
         self.vertexCount = 0;
         self.currentTexture = fontTexture;
         self.drawCalls = 0;
+        self.gradientCount = 0;
+        self.gradientStopCount = 0;
+        // The fragment stage reads the table in every batch, so each frame
+        // hands it over with its first.
+        self.gradientsChanged = true;
 
         proj := Mat4.ortho(0.0, width, height, 0.0, -1.0, 1.0);
         self.uiProj = proj;
@@ -267,7 +308,7 @@ UIRenderer :: struct {
     }
 
     // Emit a quad (2 triangles = 6 vertices)
-    pushQuad :: (self: *UIRenderer, frame: Frame, color: Color, stroke: Color, radius: f32, borderW: f32) {
+    pushQuad :: (self: *UIRenderer, frame: Frame, color: Ink, stroke: Ink, radius: f32, borderW: f32) {
         if self.vertexCount + 6 > MAX_UI_VERTICES {
             self.flush();
         }
@@ -290,7 +331,7 @@ UIRenderer :: struct {
     }
 
     // Emit a quad with custom UV coordinates (for sprite sheet sub-textures)
-    pushQuadUv :: (self: *UIRenderer, frame: Frame, color: Color, stroke: Color, radius: f32, borderW: f32, uvMin: Point, uvMax: Point) {
+    pushQuadUv :: (self: *UIRenderer, frame: Frame, color: Ink, stroke: Ink, radius: f32, borderW: f32, uvMin: Point, uvMax: Point) {
         if self.vertexCount + 6 > MAX_UI_VERTICES {
             self.flush();
         }
@@ -316,25 +357,87 @@ UIRenderer :: struct {
         self.writeVertex(x0, y1, uMin, vMax, color, stroke, radius, borderW, w, h);
     }
 
-    writeVertex :: (self: *UIRenderer, x: f32, y: f32, u: f32, v: f32, color: Color, stroke: Color, cr: f32, bw: f32, rw: f32, rh: f32) {
+    writeVertex :: (self: *UIRenderer, x: f32, y: f32, u: f32, v: f32, color: Ink, stroke: Ink, cr: f32, bw: f32, rw: f32, rh: f32) {
         off := self.vertexCount * UI_VERTEX_FLOATS;
         self.vertices[off + 0] = x;
         self.vertices[off + 1] = y;
         self.vertices[off + 2] = u;
         self.vertices[off + 3] = v;
-        self.vertices[off + 4] = color.rf();
-        self.vertices[off + 5] = color.gf();
-        self.vertices[off + 6] = color.bf();
-        self.vertices[off + 7] = color.af();
+        self.vertices[off + 4] = color.r;
+        self.vertices[off + 5] = color.g;
+        self.vertices[off + 6] = color.b;
+        self.vertices[off + 7] = color.a;
         self.vertices[off + 8] = cr;
         self.vertices[off + 9] = bw;
         self.vertices[off + 10] = rw;
         self.vertices[off + 11] = rh;
-        self.vertices[off + 12] = stroke.rf();
-        self.vertices[off + 13] = stroke.gf();
-        self.vertices[off + 14] = stroke.bf();
-        self.vertices[off + 15] = stroke.af();
+        self.vertices[off + 12] = stroke.r;
+        self.vertices[off + 13] = stroke.g;
+        self.vertices[off + 14] = stroke.b;
+        self.vertices[off + 15] = stroke.a;
         self.vertexCount += 1;
+    }
+
+    // Room in the table for the gradients among `fill` and `stroke`, which
+    // the paints of one node are; a table too full for them starts over
+    // after the batch that reads it.
+    reserveGradients :: (self: *UIRenderer, tree: *RenderTree, fill: NodePaint, stroke: NodePaint) {
+        gradients := 0;
+        stops := 0;
+        if fill == .gradient {
+            gradients += 1;
+            stops += tree.gradients.items[fill.gradient].stopCount;
+        }
+        if stroke == .gradient {
+            gradients += 1;
+            stops += tree.gradients.items[stroke.gradient].stopCount;
+        }
+        if self.gradientCount + gradients <= BATCH_GRADIENTS and self.gradientStopCount + stops <= BATCH_STOPS { return; }
+        self.flush();
+        self.gradientCount = 0;
+        self.gradientStopCount = 0;
+    }
+
+    // What a vertex painted in `paint` carries, `alpha` scaling the paint's
+    // own. A gradient takes the table's next place, which `reserveGradients`
+    // made room for.
+    ink :: (self: *UIRenderer, tree: *RenderTree, paint: NodePaint, alpha: f32) -> Ink {
+        match paint {
+            case .color: |col| Ink{ r = col.rf(), g = col.gf(), b = col.bf(), a = col.af() * alpha };
+            case .gradient: |index| {
+                g := tree.gradients.items[index];
+                at := self.gradientCount * 12;
+                t := self.gradientTable;
+                t[at + 0] = g.space.a;
+                t[at + 1] = g.space.c;
+                t[at + 2] = g.space.tx;
+                t[at + 3] = if g.shape == .radial then 1.0 else 0.0;
+                t[at + 4] = g.space.b;
+                t[at + 5] = g.space.d;
+                t[at + 6] = g.space.ty;
+                t[at + 7] = 0.0;
+                t[at + 8] = self.gradientStopCount.(f32);
+                t[at + 9] = g.stopCount.(f32);
+                t[at + 10] = 0.0;
+                t[at + 11] = 0.0;
+                for stop in tree.stopsOf(g) {
+                    so := (BATCH_GRADIENTS * 3 + self.gradientStopCount * 2) * 4;
+                    sa := stop.color.af();
+                    t[so + 0] = stop.color.rf() * sa;
+                    t[so + 1] = stop.color.gf() * sa;
+                    t[so + 2] = stop.color.bf() * sa;
+                    t[so + 3] = sa;
+                    t[so + 4] = stop.at;
+                    t[so + 5] = 0.0;
+                    t[so + 6] = 0.0;
+                    t[so + 7] = 0.0;
+                    self.gradientStopCount += 1;
+                }
+                self.gradientCount += 1;
+                self.gradientsChanged = true;
+                Ink{ r = GRADIENT_PAINT + (self.gradientCount - 1).(f32), g = 0.0, b = 0.0, a = alpha }
+            }
+        }
     }
 
     // Walk the render tree and emit quads
@@ -344,20 +447,25 @@ UIRenderer :: struct {
             node := tree.nodes.items[i];
             match node.type {
                 case .rect: {
-                    self.pushQuad(node.frame, node.fillColor, COLOR_TRANSPARENT, 0.0, 0.0);
+                    self.reserveGradients(tree, node.fill, node.stroke);
+                    self.pushQuad(node.frame, self.ink(tree, node.fill, 1.0), NO_INK, 0.0, 0.0);
                 }
                 case .roundedRect: {
-                    self.pushQuad(node.frame, node.fillColor, node.strokeColor, node.cornerRadius, node.strokeWidth);
+                    self.reserveGradients(tree, node.fill, node.stroke);
+                    fill := self.ink(tree, node.fill, 1.0);
+                    stroke := self.ink(tree, node.stroke, 1.0);
+                    self.pushQuad(node.frame, fill, stroke, node.cornerRadius, node.strokeWidth);
                 }
                 case .text: {
                     if face := node.face {
-                        self.renderText(node, face);
+                        self.reserveGradients(tree, node.fill, node.stroke);
+                        self.renderText(node, face, self.ink(tree, node.fill, 1.0));
                     }
                 }
                 case .image: {
                     self.bindTexture(node.textureId);
                     neg2 : f32 = -2.0;
-                    self.pushQuadUv(node.frame, COLOR_WHITE, COLOR_TRANSPARENT, neg2, 0.0, node.uvMin, node.uvMax);
+                    self.pushQuadUv(node.frame, WHITE_INK, NO_INK, neg2, 0.0, node.uvMin, node.uvMax);
                     // Re-bind font atlas after image
                     font := gFont;
                     if font != null {
@@ -372,7 +480,8 @@ UIRenderer :: struct {
                 }
                 case .fillPath: {
                     self.paths.fill(tree.verbsOf(node.path), tree.pointsOf(node.path), node.fillRule, self.dpiScale);
-                    self.drawPath(node.fillColor, node.opacity);
+                    self.reserveGradients(tree, node.fill, node.stroke);
+                    self.drawPath(self.ink(tree, node.fill, node.opacity * self.paths.alpha));
                 }
                 case .strokePath: {
                     self.paths.stroke(tree.verbsOf(node.path), tree.pointsOf(node.path), StrokeStyle{
@@ -383,7 +492,8 @@ UIRenderer :: struct {
                         dash = tree.dashesOf(node.path),
                         dashPhase = node.dashPhase,
                     }, self.dpiScale);
-                    self.drawPath(node.strokeColor, node.opacity);
+                    self.reserveGradients(tree, node.fill, node.stroke);
+                    self.drawPath(self.ink(tree, node.stroke, node.opacity * self.paths.alpha));
                 }
                 case .clipPush: {
                     self.flush();
@@ -426,6 +536,17 @@ UIRenderer :: struct {
         if self.vertexCount == 0 { return; }
 
         uploadSize : i64 = self.vertexCount * UI_VERTEX_BYTES;
+
+        if self.gradientsChanged {
+            if self.gpu != null {
+                self.gpu.setFragmentConstants(0, self.gradientTable.ptr, GRADIENT_TABLE_BYTES);
+            } else {
+                glBindBuffer(GL_UNIFORM_BUFFER, self.gradientUbo);
+                glBufferData(GL_UNIFORM_BUFFER, GRADIENT_TABLE_BYTES, self.gradientTable.ptr, GL_DYNAMIC_DRAW);
+                glBindBufferBase(GL_UNIFORM_BUFFER, 0, self.gradientUbo);
+            }
+            self.gradientsChanged = false;
+        }
 
         if self.gpu != null {
             // Mirror the GL path: bind current texture before drawing.
@@ -488,7 +609,7 @@ UIRenderer :: struct {
         // pipeline swap below would otherwise draw it with the mesh shader.
         self.flush();
 
-        col := node.fillColor;
+        col := node.meshTint;
         tint : [4]f32 = .[col.rf(), col.gf(), col.bf(), col.af() * node.opacity];
         mvp := node.meshTransform;
 
@@ -519,7 +640,7 @@ UIRenderer :: struct {
         // pipeline swap below would otherwise draw it with the mesh shader.
         self.flush();
 
-        col := node.fillColor;
+        col := node.meshTint;
         tint : [4]f32 = .[col.rf(), col.gf(), col.bf(), col.af() * node.opacity];
         mvp := node.meshTransform;
 
@@ -540,11 +661,7 @@ UIRenderer :: struct {
     }
 
     // The triangles `paths` holds, batched with the rest of the 2D pass.
-    drawPath :: (self: *UIRenderer, color: Color, opacity: f32) {
-        r := color.rf();
-        g := color.gf();
-        b := color.bf();
-        a := color.af() * opacity * self.paths.alpha;
+    drawPath :: (self: *UIRenderer, ink: Ink) {
         reach := self.paths.reach;
         k := self.dpiScale;
         tri := self.paths.triangles.items;
@@ -560,10 +677,10 @@ UIRenderer :: struct {
                 self.vertices[off + 1] = v.pos.y;
                 self.vertices[off + 2] = v.dist.x;
                 self.vertices[off + 3] = v.dist.y;
-                self.vertices[off + 4] = r;
-                self.vertices[off + 5] = g;
-                self.vertices[off + 6] = b;
-                self.vertices[off + 7] = a;
+                self.vertices[off + 4] = ink.r;
+                self.vertices[off + 5] = ink.g;
+                self.vertices[off + 6] = ink.b;
+                self.vertices[off + 7] = ink.a;
                 self.vertices[off + 8] = PATH_MODE;
                 self.vertices[off + 9] = reach;
                 self.vertices[off + 10] = k;
@@ -578,11 +695,10 @@ UIRenderer :: struct {
         }
     }
 
-    renderText :: (self: *UIRenderer, node: RenderNode, face: *Face) {
+    renderText :: (self: *UIRenderer, node: RenderNode, face: *Face, tc: Ink) {
         font := gFont;
         self.bindTexture(font.textureId);
 
-        tc := node.textColor;
         rasterSize := node.fontSize * font.dpiScale;
         invDpi := font.invDpi;
 
@@ -609,12 +725,12 @@ UIRenderer :: struct {
 
                     // cornerRadius = -1.0 signals "text mode" to the fragment shader
                     neg1 : f32 = -1.0;
-                    self.writeVertex(gx0, gy0, uMin, vMin, tc, COLOR_TRANSPARENT, neg1, 0.0, 0.0, 0.0);
-                    self.writeVertex(gx1, gy0, uMax, vMin, tc, COLOR_TRANSPARENT, neg1, 0.0, 0.0, 0.0);
-                    self.writeVertex(gx0, gy1, uMin, vMax, tc, COLOR_TRANSPARENT, neg1, 0.0, 0.0, 0.0);
-                    self.writeVertex(gx1, gy0, uMax, vMin, tc, COLOR_TRANSPARENT, neg1, 0.0, 0.0, 0.0);
-                    self.writeVertex(gx1, gy1, uMax, vMax, tc, COLOR_TRANSPARENT, neg1, 0.0, 0.0, 0.0);
-                    self.writeVertex(gx0, gy1, uMin, vMax, tc, COLOR_TRANSPARENT, neg1, 0.0, 0.0, 0.0);
+                    self.writeVertex(gx0, gy0, uMin, vMin, tc, NO_INK, neg1, 0.0, 0.0, 0.0);
+                    self.writeVertex(gx1, gy0, uMax, vMin, tc, NO_INK, neg1, 0.0, 0.0, 0.0);
+                    self.writeVertex(gx0, gy1, uMin, vMax, tc, NO_INK, neg1, 0.0, 0.0, 0.0);
+                    self.writeVertex(gx1, gy0, uMax, vMin, tc, NO_INK, neg1, 0.0, 0.0, 0.0);
+                    self.writeVertex(gx1, gy1, uMax, vMax, tc, NO_INK, neg1, 0.0, 0.0, 0.0);
+                    self.writeVertex(gx0, gy1, uMin, vMax, tc, NO_INK, neg1, 0.0, 0.0, 0.0);
                 }
             }
         }
@@ -653,6 +769,7 @@ out vec2 vUV;
 out vec4 vColor;
 out vec4 vParams;
 out vec4 vStroke;
+out vec2 vPos;
 
 void main() {
     gl_Position = uProj * vec4(aPos, 0.0, 1.0);
@@ -660,6 +777,7 @@ void main() {
     vColor = aColor;
     vParams = aParams;
     vStroke = aStroke;
+    vPos = aPos;
 }
 GLSL;
 
@@ -669,10 +787,40 @@ in vec2 vUV;
 in vec4 vColor;
 in vec4 vParams;
 in vec4 vStroke;
+in vec2 vPos;
 
 uniform sampler2D uTex;
 
+layout(std140) uniform uFrag0 {
+    vec4 uGradients[48];
+    vec4 uStops[128];
+};
+
 out vec4 FragColor;
+
+// The colour a vertex colour stands for here: itself, or the gradient it
+// names read at vPos.
+vec4 paint(vec4 c) {
+    if (c.r < 1.5) { return c; }
+    int g = int(c.r - 1.5) * 3;
+    vec4 row = uGradients[g];
+    float t = dot(row.xy, vPos) + row.z;
+    if (row.w > 0.5) {
+        vec4 across = uGradients[g + 1];
+        t = length(vec2(t, dot(across.xy, vPos) + across.z));
+    }
+    vec4 run = uGradients[g + 2];
+    int s = int(run.x + 0.5) * 2;
+    int n = int(run.y + 0.5);
+    vec4 col = uStops[s];
+    float at = uStops[s + 1].x;
+    for (int i = 1; i < n; i++) {
+        float next = uStops[s + i * 2 + 1].x;
+        col = mix(col, uStops[s + i * 2], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
+        at = next;
+    }
+    return vec4(col.rgb / max(col.a, 0.0001), col.a * c.a);
+}
 
 float roundedBoxSDF(vec2 center, vec2 half_size, float radius) {
     vec2 q = abs(center) - half_size + vec2(radius);
@@ -690,7 +838,8 @@ void main() {
         float k = vParams.z;
         float cover = clamp((border - length(vUV)) * k + 0.5, 0.0, 1.0)
             * clamp(vParams.w * k + 0.5, 0.0, 1.0);
-        FragColor = vec4(vColor.rgb, vColor.a * cover);
+        vec4 ink = paint(vColor);
+        FragColor = vec4(ink.rgb, ink.a * cover);
     } else if (mode < -1.5) {
         // Image mode (mode == -2.0): sample texture
         FragColor = texture(uTex, vUV) * vColor;
@@ -699,31 +848,33 @@ void main() {
         float alpha = texture(uTex, vUV).r;
         float ew = fwidth(alpha) * 0.7;
         alpha = smoothstep(0.5 - ew, 0.5 + ew, alpha);
-        FragColor = vec4(vColor.rgb, vColor.a * pow(alpha, 0.9));
+        vec4 ink = paint(vColor);
+        FragColor = vec4(ink.rgb, ink.a * pow(alpha, 0.9));
     } else if (mode > 0.0 || border > 0.0) {
-        // Rounded rect: SDF alpha, vertex color only (no texture sample)
+        // Rounded rect: SDF alpha over its paints (no texture sample)
         vec2 half_size = rectSize * 0.5;
         vec2 center = (vUV - vec2(0.5)) * rectSize;
         float dist = roundedBoxSDF(center, half_size, mode);
         float aa = fwidth(dist);
         float alpha = 1.0 - smoothstep(-aa, aa, dist);
 
-        vec4 body = vColor;
+        vec4 body = paint(vColor);
         if (border > 0.0) {
             // Stroke ring composited OVER the fill, source-over in straight
             // alpha so a transparent fill leaves no dark halo at the seam.
             float inner = roundedBoxSDF(center, half_size - vec2(border), max(mode - border, 0.0));
             float ring = clamp(smoothstep(-aa, aa, inner), 0.0, 1.0);
-            float sa = vStroke.a * ring;
-            float fa = vColor.a * (1.0 - sa);
+            vec4 edge = paint(vStroke);
+            float sa = edge.a * ring;
+            float fa = body.a * (1.0 - sa);
             float oa = sa + fa;
-            body = vec4((vStroke.rgb * sa + vColor.rgb * fa) / max(oa, 0.0001), oa);
+            body = vec4((edge.rgb * sa + body.rgb * fa) / max(oa, 0.0001), oa);
         }
 
         FragColor = vec4(body.rgb, body.a * alpha);
     } else {
-        // Plain rect: vertex color only (no texture sample)
-        FragColor = vColor;
+        // Plain rect: its paint only (no texture sample)
+        FragColor = paint(vColor);
     }
 }
 GLSL;
@@ -733,7 +884,7 @@ GLSL;
 UI_VERT_SRC_ES :: @string GLSL
 #version 300 es
 precision mediump float;
-layout(location = 0) in vec2 aPos;
+layout(location = 0) in highp vec2 aPos;
 layout(location = 1) in vec2 aUV;
 layout(location = 2) in vec4 aColor;
 layout(location = 3) in vec4 aParams;
@@ -745,6 +896,7 @@ out vec2 vUV;
 out vec4 vColor;
 out vec4 vParams;
 out vec4 vStroke;
+out highp vec2 vPos;
 
 void main() {
     gl_Position = uProj * vec4(aPos, 0.0, 1.0);
@@ -752,6 +904,7 @@ void main() {
     vColor = aColor;
     vParams = aParams;
     vStroke = aStroke;
+    vPos = aPos;
 }
 GLSL;
 
@@ -762,10 +915,40 @@ in vec2 vUV;
 in vec4 vColor;
 in vec4 vParams;
 in vec4 vStroke;
+in highp vec2 vPos;
 
 uniform sampler2D uTex;
 
+layout(std140) uniform uFrag0 {
+    highp vec4 uGradients[48];
+    highp vec4 uStops[128];
+};
+
 out vec4 FragColor;
+
+// The colour a vertex colour stands for here: itself, or the gradient it
+// names read at vPos.
+vec4 paint(vec4 c) {
+    if (c.r < 1.5) { return c; }
+    int g = int(c.r - 1.5) * 3;
+    highp vec4 row = uGradients[g];
+    highp float t = dot(row.xy, vPos) + row.z;
+    if (row.w > 0.5) {
+        highp vec4 across = uGradients[g + 1];
+        t = length(vec2(t, dot(across.xy, vPos) + across.z));
+    }
+    vec4 run = uGradients[g + 2];
+    int s = int(run.x + 0.5) * 2;
+    int n = int(run.y + 0.5);
+    highp vec4 col = uStops[s];
+    highp float at = uStops[s + 1].x;
+    for (int i = 1; i < n; i++) {
+        highp float next = uStops[s + i * 2 + 1].x;
+        col = mix(col, uStops[s + i * 2], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
+        at = next;
+    }
+    return vec4(col.rgb / max(col.a, 0.0001), col.a * c.a);
+}
 
 float roundedBoxSDF(vec2 center, vec2 half_size, float radius) {
     vec2 q = abs(center) - half_size + vec2(radius);
@@ -783,7 +966,8 @@ void main() {
         float k = vParams.z;
         float cover = clamp((border - length(vUV)) * k + 0.5, 0.0, 1.0)
             * clamp(vParams.w * k + 0.5, 0.0, 1.0);
-        FragColor = vec4(vColor.rgb, vColor.a * cover);
+        vec4 ink = paint(vColor);
+        FragColor = vec4(ink.rgb, ink.a * cover);
     } else if (mode < -1.5) {
         // Image mode (mode == -2.0): sample texture
         FragColor = texture(uTex, vUV) * vColor;
@@ -792,31 +976,33 @@ void main() {
         float alpha = texture(uTex, vUV).r;
         float ew = fwidth(alpha) * 0.7;
         alpha = smoothstep(0.5 - ew, 0.5 + ew, alpha);
-        FragColor = vec4(vColor.rgb, vColor.a * pow(alpha, 0.9));
+        vec4 ink = paint(vColor);
+        FragColor = vec4(ink.rgb, ink.a * pow(alpha, 0.9));
     } else if (mode > 0.0 || border > 0.0) {
-        // Rounded rect: SDF alpha, vertex color only
+        // Rounded rect: SDF alpha over its paints
         vec2 half_size = rectSize * 0.5;
         vec2 center = (vUV - vec2(0.5)) * rectSize;
         float dist = roundedBoxSDF(center, half_size, mode);
         float aa = fwidth(dist);
         float alpha = 1.0 - smoothstep(-aa, aa, dist);
 
-        vec4 body = vColor;
+        vec4 body = paint(vColor);
         if (border > 0.0) {
             // Stroke ring composited OVER the fill, source-over in straight
             // alpha so a transparent fill leaves no dark halo at the seam.
             float inner = roundedBoxSDF(center, half_size - vec2(border), max(mode - border, 0.0));
             float ring = clamp(smoothstep(-aa, aa, inner), 0.0, 1.0);
-            float sa = vStroke.a * ring;
-            float fa = vColor.a * (1.0 - sa);
+            vec4 edge = paint(vStroke);
+            float sa = edge.a * ring;
+            float fa = body.a * (1.0 - sa);
             float oa = sa + fa;
-            body = vec4((vStroke.rgb * sa + vColor.rgb * fa) / max(oa, 0.0001), oa);
+            body = vec4((edge.rgb * sa + body.rgb * fa) / max(oa, 0.0001), oa);
         }
 
         FragColor = vec4(body.rgb, body.a * alpha);
     } else {
-        // Plain rect: vertex color only
-        FragColor = vColor;
+        // Plain rect: its paint only
+        FragColor = paint(vColor);
     }
 }
 GLSL;
@@ -832,7 +1018,8 @@ GLSL;
 // Uniform passing: GL uses `glUniformMatrix4fv("uProj", proj)`; Metal
 // receives the projection via `setVertexBytes:length:atIndex:1` (slot 0
 // is the vertex buffer). Texture binding goes through
-// `setFragmentTexture:atIndex:0`.
+// `setFragmentTexture:atIndex:0`, and the gradient table GL reads as the
+// block `uFrag0` through `setFragmentBytes:length:atIndex:0`.
 
 UI_MSL_SRC :: @string MSL
 #include <metal_stdlib>
@@ -852,6 +1039,12 @@ struct VOut {
     float4 color;
     float4 params;
     float4 stroke;
+    float2 scene;
+};
+
+struct GradientTable {
+    float4 gradients[48];
+    float4 stops[128];
 };
 
 vertex VOut vmain(uint vid [[vertex_id]],
@@ -864,7 +1057,32 @@ vertex VOut vmain(uint vid [[vertex_id]],
     o.color = float4(v.color);
     o.params = float4(v.params);
     o.stroke = float4(v.stroke);
+    o.scene = float2(v.pos);
     return o;
+}
+
+// The colour a vertex colour stands for at `p`: itself, or the gradient it
+// names read there.
+static float4 paint(float4 c, float2 p, constant GradientTable& table) {
+    if (c.r < 1.5) { return c; }
+    int g = int(c.r - 1.5) * 3;
+    float4 row = table.gradients[g];
+    float t = dot(row.xy, p) + row.z;
+    if (row.w > 0.5) {
+        float4 across = table.gradients[g + 1];
+        t = length(float2(t, dot(across.xy, p) + across.z));
+    }
+    float4 run = table.gradients[g + 2];
+    int s = int(run.x + 0.5) * 2;
+    int n = int(run.y + 0.5);
+    float4 col = table.stops[s];
+    float at = table.stops[s + 1].x;
+    for (int i = 1; i < n; i++) {
+        float next = table.stops[s + i * 2 + 1].x;
+        col = mix(col, table.stops[s + i * 2], clamp((t - at) / max(next - at, 0.000001), 0.0, 1.0));
+        at = next;
+    }
+    return float4(col.rgb / max(col.a, 0.0001), col.a * c.a);
 }
 
 static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
@@ -873,7 +1091,8 @@ static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
 }
 
 fragment float4 fmain(VOut in [[stage_in]],
-                      texture2d<float> tex [[texture(0)]]) {
+                      texture2d<float> tex [[texture(0)]],
+                      constant GradientTable& table [[buffer(0)]]) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
 
     float mode = in.params.x;
@@ -886,36 +1105,39 @@ fragment float4 fmain(VOut in [[stage_in]],
         float k = in.params.z;
         float cover = clamp((border - length(in.uv)) * k + 0.5, 0.0, 1.0)
             * clamp(in.params.w * k + 0.5, 0.0, 1.0);
-        return float4(in.color.rgb, in.color.a * cover);
+        float4 ink = paint(in.color, in.scene, table);
+        return float4(ink.rgb, ink.a * cover);
     } else if (mode < -1.5) {
         // Image mode (mode == -2.0): sample texture
         return tex.sample(s, in.uv) * in.color;
     } else if (mode < 0.0) {
         // Text mode (mode == -1.0): the glyph atlas stores R8 alpha coverage.
         float alpha = tex.sample(s, in.uv).r;
-        return float4(in.color.rgb, in.color.a * alpha);
+        float4 ink = paint(in.color, in.scene, table);
+        return float4(ink.rgb, ink.a * alpha);
     } else if (mode > 0.0 || border > 0.0) {
-        // Rounded rect: SDF alpha, vertex color only
+        // Rounded rect: SDF alpha over its paints
         float2 half_size = rectSize * 0.5;
         float2 center = (in.uv - float2(0.5)) * rectSize;
         float dist = roundedBoxSDF(center, half_size, mode);
         float aa = fwidth(dist);
         float alpha = 1.0 - smoothstep(-aa, aa, dist);
-        float4 body = in.color;
+        float4 body = paint(in.color, in.scene, table);
         if (border > 0.0) {
             // Stroke ring composited OVER the fill, source-over in straight
             // alpha so a transparent fill leaves no dark halo at the seam.
             float inner = roundedBoxSDF(center, half_size - float2(border), max(mode - border, 0.0));
             float ring = clamp(smoothstep(-aa, aa, inner), 0.0, 1.0);
-            float sa = in.stroke.a * ring;
-            float fa = in.color.a * (1.0 - sa);
+            float4 edge = paint(in.stroke, in.scene, table);
+            float sa = edge.a * ring;
+            float fa = body.a * (1.0 - sa);
             float oa = sa + fa;
-            body = float4((in.stroke.rgb * sa + in.color.rgb * fa) / max(oa, 0.0001), oa);
+            body = float4((edge.rgb * sa + body.rgb * fa) / max(oa, 0.0001), oa);
         }
         return float4(body.rgb, body.a * alpha);
     } else {
-        // Plain rect: vertex color only
-        return in.color;
+        // Plain rect: its paint only
+        return paint(in.color, in.scene, table);
     }
 }
 MSL;
