@@ -675,7 +675,7 @@ pub const UnknownTypeChecker = struct {
         var type_vals = std.ArrayList([]const u8).empty;
         defer type_vals.deinit(self.alloc);
         type_vals.appendSlice(self.alloc, outer_type_vals) catch @panic("out of memory");
-        for (sd.field_types) |ft| self.checkTypeNodeForUnknown(ft, declared, in_scope.items, type_vals.items, true);
+        for (sd.field_types) |written| if (written) |ft| self.checkTypeNodeForUnknown(ft, declared, in_scope.items, type_vals.items, true);
         for (sd.field_defaults) |default| if (default) |value| self.walkBodyTypes(value, declared, &in_scope, &type_vals);
         for (sd.constants) |constant| self.walkBodyTypes(constant, declared, &in_scope, &type_vals);
         for (sd.methods) |method| {
@@ -1310,7 +1310,8 @@ pub const UnknownTypeChecker = struct {
                 });
                 return;
             }
-            if (!fieldTypeMatches(sd.field_types[i], want.type_name)) {
+            const written = sd.field_types[i];
+            if (written == null or !fieldTypeMatches(written.?, want.type_name)) {
                 self.diagnostics.addFmt(.err, span, "'{s}.{s}' must be '{s}'", .{ contract.name, want.name, want.type_name });
                 return;
             }

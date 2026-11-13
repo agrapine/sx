@@ -396,7 +396,12 @@ pub const Analyzer = struct {
                 const tp_slice = try tp_names.toOwnedSlice(self.allocator);
                 var field_names = std.ArrayList([]const u8).empty;
                 var field_types = std.ArrayList(Type).empty;
-                for (sd.field_names, sd.field_types) |name, node_type| {
+                for (sd.field_names, sd.field_types, 0..) |name, written, i| {
+                    const node_type = written orelse {
+                        try field_names.append(self.allocator, name);
+                        try field_types.append(self.allocator, self.inferExprType(sd.field_defaults[i].?));
+                        continue;
+                    };
                     if (node_type.data == .spread_expr) {
                         const operand_ty = self.fieldType(node_type.data.spread_expr.operand);
                         if (operand_ty.isStruct()) {
@@ -417,7 +422,7 @@ pub const Analyzer = struct {
                     .type_params = tp_slice,
                 });
                 for (sd.field_names, sd.field_types) |fname, field_type| {
-                    if (field_type.data != .spread_expr) self.recordMemberRef(fname, sd.name, true);
+                    if (field_type == null or field_type.?.data != .spread_expr) self.recordMemberRef(fname, sd.name, true);
                 }
                 for (sd.methods) |mnode| {
                     if (mnode.data == .fn_decl) {

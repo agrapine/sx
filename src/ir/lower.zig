@@ -845,6 +845,19 @@ pub const Lowering = struct {
     /// Each declaration list whose expression constants were typed before the
     /// default context is emitted: a global typed after it types them again.
     refreshed_constants: std.ArrayListUnmanaged([]const *const Node) = .empty,
+    /// The structs holding a `name := value;` field whose default had no type
+    /// where the layout was built, in the order they were first built.
+    untyped_field_structs: std.AutoArrayHashMapUnmanaged(TypeId, lower_nominal.UntypedFields) = .empty,
+    /// Whether the scan is over, the context assembled and the globals
+    /// typed: from there a default with no type is refused where its struct's
+    /// layout is built.
+    field_types_settled: bool = false,
+    /// Whether a `name := value;` field was refused a type during the scan:
+    /// nothing typed from it stands, so the lowering halts after the scan.
+    untyped_field_refused: bool = false,
+    /// The fields the scan left with no type and nothing of their own to
+    /// explain it.
+    unexplained_fields: std.ArrayListUnmanaged(lower_nominal.UnexplainedField) = .empty,
     /// The `@Init` target each synthesized formation write fills, keyed by the
     /// write's own statement node. The write is `dest.* = <source>` in a thunk
     /// body, and it is the only store the language decides as FORMATION: what
@@ -2350,6 +2363,24 @@ pub const Lowering = struct {
         return self.resolveTypeWithBindings(node);
     }
 
+    /// The type of a `name := value;` field, its default's: the one a local
+    /// declared that way takes. Null while the default has none.
+    pub fn defaultType(self: *Lowering, default: *const Node) ?TypeId {
+        const saved_scope = self.scope;
+        const saved_target = self.target_type;
+        self.scope = null;
+        self.target_type = null;
+        defer {
+            self.scope = saved_scope;
+            self.target_type = saved_target;
+        }
+        const ty = switch (default.data) {
+            .comptime_expr => |ce| self.runGlobalType(self.inferExprType(ce.expr)),
+            else => self.inferExprType(default),
+        };
+        return if (lower_decl.typeCarriesUnresolved(&self.module.types, ty)) null else ty;
+    }
+
     pub fn expandStructSpread(self: *Lowering, node: *const Node, start: usize) ?[]const types.TypeInfo.StructInfo.Field {
         const operand = node.data.spread_expr.operand;
         if (self.packResolver().packTypeElems(operand)) |tys| {
@@ -2598,6 +2629,7 @@ pub const Lowering = struct {
         if (!self.isStaticTypeArg(query.type_arg)) return null;
         const ty = self.resolveTypeArg(query.type_arg);
         if (ty == .unresolved) return null;
+        self.settleLayout(ty, node.span);
         // An open set's layout is not a number yet unless nothing can still grow
         // it: a folded position is fixed WHERE IT IS WRITTEN, so answering it here
         // would bake a size a member declared later contradicts.
@@ -5478,6 +5510,12 @@ pub const Lowering = struct {
     pub const StaticStructHead = lower_nominal.StaticStructHead;
     pub const registerStructDecl = lower_nominal.registerStructDecl;
     pub const refuseTypeMembers = lower_nominal.refuseTypeMembers;
+    pub const checkInferredFields = lower_nominal.checkInferredFields;
+    pub const typeWaitingFields = lower_nominal.typeWaitingFields;
+    pub const settleFieldTypes = lower_nominal.settleFieldTypes;
+    pub const refuseUnexplainedFields = lower_nominal.refuseUnexplainedFields;
+    pub const holdsUntypedField = lower_nominal.holdsUntypedField;
+    pub const settleLayout = lower_nominal.settleLayout;
     pub const reserveStructLayout = lower_nominal.reserveStructLayout;
     pub const staticStructHead = lower_nominal.staticStructHead;
     pub const hasPlainStructAuthor = lower_nominal.hasPlainStructAuthor;

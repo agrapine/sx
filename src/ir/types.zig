@@ -882,18 +882,48 @@ pub const TypeTable = struct {
         for (defaults) |value| {
             if (value != null) break;
         } else return shape;
+        const slot = self.anonDefaultsSlot(shape, defaults);
+        if (slot.found_existing) return slot.value_ptr.*;
+        const id = self.appendInfo(info);
+        slot.value_ptr.* = id;
+        self.canonical_types.put(id, self.canonicalType(shape)) catch unreachable;
+        return id;
+    }
+
+    /// Intern an anonymous struct holding a field that has no type yet, keyed
+    /// by the defaults its fields write. It has no shape until
+    /// `shapeUntypedAnon` gives it its typed fields.
+    pub fn internUntypedAnon(self: *TypeTable, info: TypeInfo, defaults: []const ?*const ast.Node) TypeId {
+        const slot = self.anonDefaultsSlot(null, defaults);
+        if (!slot.found_existing) slot.value_ptr.* = self.appendInfo(info);
+        return slot.value_ptr.*;
+    }
+
+    /// Give `id`, interned by `internUntypedAnon`, the shape of its typed
+    /// `fields`: the struct written with these fields and `defaults` is `id`.
+    /// Field storage must outlive the table.
+    pub fn shapeUntypedAnon(self: *TypeTable, id: TypeId, fields: []const TypeInfo.StructInfo.Field, defaults: []const ?*const ast.Node) void {
+        const shape = self.internAnonStruct(fields);
+        const slot = self.anonDefaultsSlot(shape, defaults);
+        if (!slot.found_existing) slot.value_ptr.* = id;
+        self.canonical_types.put(id, self.canonicalType(shape)) catch unreachable;
+    }
+
+    const AnonDefaultsSlot = std.StringHashMap(TypeId).GetOrPutResult;
+
+    /// The `anon_defaults_map` slot of the anonymous type of `shape` whose
+    /// fields or payloads write `defaults`; of the one that has no shape yet
+    /// when `shape` is null.
+    fn anonDefaultsSlot(self: *TypeTable, shape: ?TypeId, defaults: []const ?*const ast.Node) AnonDefaultsSlot {
         var key = std.ArrayList(u8).empty;
         defer key.deinit(self.alloc);
-        key.appendSlice(self.alloc, std.mem.asBytes(&shape)) catch unreachable;
+        if (shape) |id| key.appendSlice(self.alloc, std.mem.asBytes(&id)) catch unreachable;
         for (defaults) |value| {
             key.appendSlice(self.alloc, std.mem.asBytes(&value)) catch unreachable;
         }
-        if (self.anon_defaults_map.get(key.items)) |existing| return existing;
-        const id = self.appendInfo(info);
-        const owned_key = self.slice_arena.allocator().dupe(u8, key.items) catch unreachable;
-        self.anon_defaults_map.put(owned_key, id) catch unreachable;
-        self.canonical_types.put(id, self.canonicalType(shape)) catch unreachable;
-        return id;
+        const slot = self.anon_defaults_map.getOrPut(key.items) catch unreachable;
+        if (!slot.found_existing) slot.key_ptr.* = self.slice_arena.allocator().dupe(u8, key.items) catch unreachable;
+        return slot;
     }
 
     /// Intern a default-free anonymous struct. Field storage must outlive the table.

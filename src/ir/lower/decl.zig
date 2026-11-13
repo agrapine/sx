@@ -174,7 +174,7 @@ fn isTypeKeyword(node: *const Node) bool {
 /// (struct/union/enum) are terminal: their fields are validated at their own
 /// registration, and not recursing through them keeps self-referential shapes
 /// (`next: *Node` cycles) from looping this walk.
-fn typeCarriesUnresolved(table: *const types.TypeTable, tid: TypeId) bool {
+pub fn typeCarriesUnresolved(table: *const types.TypeTable, tid: TypeId) bool {
     if (tid == .unresolved) return true;
     if (tid.isBuiltin()) return false;
     return switch (table.get(tid)) {
@@ -266,6 +266,10 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // cascading a field-not-found per use site. `core.zig` gates on
     // `hasErrors()` right after `lowerRoot` either way.
     if (self.context_structural_error) return;
+    // The default context holds its fields by value: a `name := value;` field
+    // typed from the assembled context has its type before the global is
+    // emitted.
+    _ = self.typeWaitingFields();
     // Pass 1b: emit the process-wide default Context global, statically
     // initialised to a CAllocator-backed Allocator value. Used by FFI
     // wrappers and by the interp's `callWithDefaultContext` entry.
@@ -273,6 +277,8 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // Allocator + CAllocator are all registered).
     self.emitDefaultContextGlobal();
     initializeContextReaders(self);
+    self.refuseUnexplainedFields();
+    if (self.untyped_field_refused) return;
     // Pass 1d: converge inferred (`bare !`) error sets across the whole
     // program. Runs before body lowering so `lowerTry`'s
     // named-caller widening sees each bare-`!` callee's converged set; also
@@ -1906,8 +1912,9 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
 }
 
 /// Fold each global whose initializer waited for the default context, which
-/// is emitted. Those that wait for a type are typed first, in rounds: one
-/// reads another in any declaration order.
+/// is emitted. Those that wait for a type are typed first, in rounds with the
+/// waiting `name := value;` fields: one reads another in any declaration
+/// order.
 fn initializeContextReaders(self: *Lowering) void {
     self.context_settled = true;
     const saved = self.lexicalContext();
@@ -1925,7 +1932,9 @@ fn initializeContextReaders(self: *Lowering) void {
             typed = typed or !awaitsType(self, vd);
         }
         typed_any = typed_any or typed;
+        typed = self.typeWaitingFields() or typed;
     }
+    self.settleFieldTypes();
     if (typed_any) for (self.refreshed_constants.items) |decls| refreshExpressionConstTypes(self, decls);
     for (readers, contexts) |vd, context| {
         self.restoreLexicalContext(context);
@@ -2040,7 +2049,7 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     };
     if (gi.id.index() >= self.module.globals.items.len) return;
     // The fold needs the type, which the scan does not give.
-    if (!self.context_settled and awaitsType(self, vd)) {
+    if (!self.context_settled and (awaitsType(self, vd) or self.holdsUntypedField(gi.ty))) {
         self.context_readers.put(self.alloc, vd, self.lexicalContext()) catch @panic("out of memory");
         return;
     }

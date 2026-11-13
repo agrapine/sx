@@ -1579,9 +1579,35 @@ test "spread member retains its span alongside explicit field name starts" {
     const root = try parser.parse();
     const sd = root.data.root.decls[1].data.struct_decl;
     try std.testing.expectEqual(@as(usize, 2), sd.field_names.len);
-    try std.testing.expect(sd.field_types[0].data == .spread_expr);
+    try std.testing.expect(sd.field_types[0].?.data == .spread_expr);
     try std.testing.expectEqualStrings("..", src[sd.field_name_starts[0]..][0..2]);
     try expectNameStarts(src, sd.field_names[1..], sd.field_name_starts[1..]);
+}
+
+test "a struct field written `name := value` holds its default and no type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src: [:0]const u8 =
+        \\S :: struct {
+        \\    count := 3;
+        \\    size: i64 = 4;
+        \\}
+    ;
+    var parser = try Parser.init(arena.allocator(), src);
+    const root = try parser.parse();
+    const sd = root.data.root.decls[0].data.struct_decl;
+    try std.testing.expectEqualStrings("count", sd.field_names[0]);
+    try std.testing.expect(sd.field_types[0] == null);
+    try std.testing.expectEqual(@as(i64, 3), sd.field_defaults[0].?.data.int_literal.value);
+    try std.testing.expect(sd.field_types[1] != null);
+    try expectNameStarts(src, sd.field_names, sd.field_name_starts);
+}
+
+test "`:=` after a group of field names is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), "S :: struct { a, b := 0; }");
+    try std.testing.expectError(error.ParseError, parser.parse());
 }
 
 test "parser: last struct member may omit `;`" {

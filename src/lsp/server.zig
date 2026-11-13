@@ -1145,7 +1145,7 @@ pub const Server = struct {
             const sd = node.data.struct_decl;
             for (sd.field_names, 0..) |field_name, fi| {
                 const detail: ?[]const u8 = if (fi < sd.field_types.len) blk: {
-                    const ft = sd.field_types[fi];
+                    const ft = sd.field_types[fi] orelse break :blk null;
                     break :blk if (ft.data == .type_expr) ft.data.type_expr.name else null;
                 } else null;
 
@@ -2313,10 +2313,8 @@ pub const Server = struct {
             if (lookup.node.data == .struct_decl) {
                 const sd = lookup.node.data.struct_decl;
                 for (sd.field_names, 0..) |fname, fi| {
-                    const ty_txt: []const u8 = if (fi < sd.field_types.len)
-                        sourceSlice(lookup.doc, sd.field_types[fi].span) orelse ""
-                    else
-                        "";
+                    const written = if (fi < sd.field_types.len) sd.field_types[fi] else null;
+                    const ty_txt: []const u8 = if (written) |ft| sourceSlice(lookup.doc, ft.span) orelse "" else "";
                     try buf.print(self.allocator, "- `{s}: {s}` — `{s}`\n", .{ fname, ty_txt, lookup.doc.path });
                     any = true;
                 }
@@ -2581,12 +2579,12 @@ pub const Server = struct {
             try buf.appendSlice(self.allocator, struct_name);
             try buf.append(self.allocator, '.');
             try buf.appendSlice(self.allocator, field_name);
-            if (fi < sd.field_types.len) {
-                if (sd.field_types[fi].data == .type_expr) {
+            if (fi < sd.field_types.len) if (sd.field_types[fi]) |ft| {
+                if (ft.data == .type_expr) {
                     try buf.appendSlice(self.allocator, " : ");
-                    try buf.appendSlice(self.allocator, sd.field_types[fi].data.type_expr.name);
+                    try buf.appendSlice(self.allocator, ft.data.type_expr.name);
                 }
-            }
+            };
             try buf.appendSlice(self.allocator, "\n```");
             return buf.items;
         }
@@ -3029,11 +3027,11 @@ pub const Server = struct {
                             if (fi > 0) try buf.appendSlice(allocator, "; ");
                             try buf.appendSlice(allocator, fn_);
                             try buf.appendSlice(allocator, ": ");
-                            if (fi < sd.field_types.len) {
-                                if (sd.field_types[fi].data == .type_expr) {
-                                    try buf.appendSlice(allocator, sd.field_types[fi].data.type_expr.name);
-                                } else if (sd.field_types[fi].data == .array_type_expr) {
-                                    const ate = sd.field_types[fi].data.array_type_expr;
+                            if (fi < sd.field_types.len) if (sd.field_types[fi]) |ft| {
+                                if (ft.data == .type_expr) {
+                                    try buf.appendSlice(allocator, ft.data.type_expr.name);
+                                } else if (ft.data == .array_type_expr) {
+                                    const ate = ft.data.array_type_expr;
                                     try buf.append(allocator, '[');
                                     if (ate.length.data == .int_literal) {
                                         const val = ate.length.data.int_literal.value;
@@ -3046,7 +3044,7 @@ pub const Server = struct {
                                         try buf.appendSlice(allocator, ate.element_type.data.type_expr.name);
                                     }
                                 }
-                            }
+                            };
                         }
                         try buf.appendSlice(allocator, " } ");
                     }
@@ -3065,12 +3063,12 @@ pub const Server = struct {
                 for (sd.field_names, 0..) |fn_, fi| {
                     if (fi > 0) try buf.appendSlice(allocator, ", ");
                     try buf.appendSlice(allocator, fn_);
-                    if (fi < sd.field_types.len) {
-                        if (sd.field_types[fi].data == .type_expr) {
+                    if (fi < sd.field_types.len) if (sd.field_types[fi]) |ft| {
+                        if (ft.data == .type_expr) {
                             try buf.appendSlice(allocator, ": ");
-                            try buf.appendSlice(allocator, sd.field_types[fi].data.type_expr.name);
+                            try buf.appendSlice(allocator, ft.data.type_expr.name);
                         }
-                    }
+                    };
                 }
                 try buf.appendSlice(allocator, " }");
             },

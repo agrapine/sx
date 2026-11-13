@@ -2748,6 +2748,7 @@ pub fn instantiateGenericStructBound(
 
     self.setCurrentEnvironment(self.declarationEnvironment(.{ .struct_decl = tmpl.decl }, tmpl.source_file));
     self.recordStructDefaults(id, resolved_layout.defaults);
+    if (resolved_layout.inferred != .none) self.checkInferredFields(&.{id}, tmpl.decl, resolved_layout);
     self.restoreLexicalContext(saved_src);
 
     // A GENERIC open-set member is measured per instantiation: the template has
@@ -2883,10 +2884,12 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
 
             self.recordStructDefaults(alias_id, layout.defaults);
             self.struct_instance_bindings.put(table.getString(alias_name_id), tb) catch @panic("out of memory");
+            if (layout.inferred != .none) self.checkInferredFields(&.{ mangled_id, alias_id }, &struct_decl, layout);
 
             return rememberTypeFunction(self, key, alias_id, false);
         }
 
+        if (layout.inferred != .none) self.checkInferredFields(&.{mangled_id}, &struct_decl, layout);
         return rememberTypeFunction(self, key, mangled_id, true);
     }
 

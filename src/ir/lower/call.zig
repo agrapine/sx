@@ -4467,6 +4467,7 @@ pub fn tryLowerReflectionCall(self: *Lowering, name: []const u8, c: *const ast.C
             return self.builder.callBuiltin(.@"rt_@sizeOf", args_owned, .i64);
         }
         const ty = self.resolveTypeArg(c.args[0]);
+        self.settleLayout(ty, c.args[0].span);
         // An open set's layout follows the members declared anywhere in the
         // program, so its size is not a literal here: the op carries the type and
         // the frozen layout answers it (spec: Open Sets).
@@ -4482,6 +4483,7 @@ pub fn tryLowerReflectionCall(self: *Lowering, name: []const u8, c: *const ast.C
             return self.builder.callBuiltin(.@"rt_@alignOf", args_owned, .i64);
         }
         const ty = self.resolveTypeArg(c.args[0]);
+        self.settleLayout(ty, c.args[0].span);
         if (self.openSetLayoutDependsOnSet(ty))
             return self.builder.emit(.{ .open_set_layout = .{ .measured = ty, .query = .alignment } }, .i64);
         const a: i64 = @intCast(self.module.types.typeAlignBytes(ty));

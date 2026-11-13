@@ -1586,7 +1586,7 @@ pub const Parser = struct {
 
         var field_names = std.ArrayList([]const u8).empty;
         var field_name_starts = std.ArrayList(u32).empty;
-        var field_types = std.ArrayList(*Node).empty;
+        var field_types = std.ArrayList(?*Node).empty;
         var field_defaults = std.ArrayList(?*Node).empty;
         var field_visibilities = std.ArrayList(ast.Visibility).empty;
         var methods = std.ArrayList(*Node).empty;
@@ -1686,6 +1686,26 @@ pub const Parser = struct {
                 try group_names.append(self.allocator, self.tokens.slice(self.tok));
                 try group_starts.append(self.allocator, self.tokens.start(self.tok));
                 self.advance();
+            }
+
+            // `name := value;` — the field's type is its default's.
+            if (self.tokens.tag(self.tok) == .colon_equal) {
+                if (group_names.items.len != 1) {
+                    return self.fail("':=' declares one field; a group of fields shares a written type");
+                }
+                self.advance();
+                const default_val = try self.parseExpr();
+                const actual_name = if (std.mem.eql(u8, group_names.items[0], "_"))
+                    try std.fmt.allocPrint(self.allocator, "_{d}", .{field_names.items.len})
+                else
+                    group_names.items[0];
+                try field_names.append(self.allocator, actual_name);
+                try field_name_starts.append(self.allocator, field_start);
+                try field_types.append(self.allocator, null);
+                try field_defaults.append(self.allocator, default_val);
+                try field_visibilities.append(self.allocator, field_vis);
+                try self.expectMemberSemicolon();
+                continue;
             }
 
             try self.expect(.colon);
@@ -6685,7 +6705,7 @@ test "parse pack expansion: struct spread field struct { ..F(Ts) }" {
     const ty = root.data.root.decls[0].data.fn_decl.params[0].type_expr;
     try std.testing.expect(ty.data == .struct_decl);
     try std.testing.expectEqual(@as(usize, 1), ty.data.struct_decl.field_types.len);
-    const field = ty.data.struct_decl.field_types[0];
+    const field = ty.data.struct_decl.field_types[0].?;
     try std.testing.expect(field.data == .spread_expr);
     const op = field.data.spread_expr.operand;
     try std.testing.expect(op.data == .parameterized_type_expr);
