@@ -904,9 +904,6 @@ pub const Lowering = struct {
     /// must recover the slot from that identity instead of reselecting a
     /// same-spelled process-global entry.
     global_decl_infos: std.AutoHashMap(*const ast.VarDecl, GlobalInfo),
-    /// Globals a context default borrows, registered ahead of their scan's
-    /// global pass; the default context holds this slot's address.
-    ahead_globals: std.AutoHashMap(*const ast.VarDecl, inst_mod.GlobalId),
     /// Globals whose initializer holds a part no constant holds — a default
     /// an `impl Default` sets, which runs code, a variant with a payload, or a
     /// union literal — and a run initializer evaluates.
@@ -2036,7 +2033,6 @@ pub const Lowering = struct {
             .fn_decl_fids = std.AutoHashMap(imports_mod.DeclId, FuncId).init(module.alloc),
             .runtime_binding_fids = std.StringHashMap(FuncId).init(module.alloc),
             .global_decl_infos = std.AutoHashMap(*const ast.VarDecl, GlobalInfo).init(module.alloc),
-            .ahead_globals = std.AutoHashMap(*const ast.VarDecl, inst_mod.GlobalId).init(module.alloc),
             .lowered_fids = std.AutoHashMap(FuncId, void).init(module.alloc),
             .speculative_signatures = std.AutoHashMap(FuncId, *const ast.FnDecl).init(module.alloc),
             .nominal_name_authors = std.AutoHashMap(types.StringId, []const u8).init(module.alloc),
