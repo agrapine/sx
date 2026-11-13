@@ -1,0 +1,96 @@
+// Under `.system` on macOS the Security framework judges each server: it is
+// handed the certificates the server sent, under the SSL policy for the name
+// the connection verifies rather than the address it dials, and its answer
+// alone accepts or refuses the handshake.
+//
+// The framework's policy, trust and evaluation are fakes the example exports
+// in place of Security's: they log what they are handed and answer `gTrusts`.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+
+CERT :: "examples/http/1705-http-client-transport/cert.pem";
+KEY  :: "examples/http/1705-http-client-transport/key.pem";
+
+CFRetain :: (cf: *void) -> *void extern;
+CFRelease :: (cf: *void) extern;
+CFArrayGetCount :: (array: *void) -> i64 extern;
+CFArrayGetValueAtIndex :: (array: *void, at: i64) -> *void extern;
+CFStringGetCString :: (s: *void, buf: [*]u8, size: i64, encoding: u32) -> u8 extern;
+SecCertificateCopySubjectSummary :: (certificate: *void) -> *void extern;
+
+gTrusts : bool = false;
+
+show :: (label: string, s: *void) {
+    buf := context.allocator.alloc(u8, 256);
+    defer context.allocator.free(buf);
+    CFStringGetCString(s, buf.ptr, buf.len, 0x08000100);
+    n := 0;
+    while buf[n] != 0 { n += 1; }
+    print("  {} {}\n", label, buf[0..n]);
+}
+
+fakePolicy :: (server: u8, hostname: ?*void) -> *void export "SecPolicyCreateSSL" {
+    name := hostname?!;
+    show(if server != 0 then "policy: an SSL server named" else "policy: an SSL client named", name);
+    CFRetain(name)
+}
+
+fakeTrust :: (certificates: *void, policies: *void, trust: *?*void) -> i32 export "SecTrustCreateWithCertificates" {
+    print("  chain: {} certificate\n", CFArrayGetCount(certificates));
+    subject := SecCertificateCopySubjectSummary(CFArrayGetValueAtIndex(certificates, 0));
+    show("the server's:", subject);
+    CFRelease(subject);
+    trust.* = CFRetain(certificates);
+    0
+}
+
+fakeEvaluate :: (trust: *void, failure: ?*?*void) -> u8 export "SecTrustEvaluateWithError" {
+    if gTrusts { return 1; }
+    0
+}
+
+handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    resp.body = "pong";
+}
+
+serve :: (arg: *void) -> *void abi(.c) {
+    server : *http.Server = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } { server.run(); }
+    return null;
+}
+
+get :: (trust: *tlsp.TlsClientConfig, port: i64) {
+    opts : http.ClientOpts = .{ connectTimeoutMs = 2000, ioTimeoutMs = 5000, tls = xx trust, tlsHost = "client-transport.test" };
+    conn := http.Client.open("127.0.0.1", port, opts) catch { print("  refused\n"); return; };
+    defer http.Client.closeConn(*conn);
+    http.Client.sendOn(*conn, .{ host = "client-transport.test" }) catch { print("  the request did not send\n"); return; };
+    resp := http.Client.recvOn(*conn) catch { print("  no response\n"); return; };
+    print("  {} {}\n", resp.status, resp.body);
+    resp.deinit();
+}
+
+main :: () -> i32 {
+    ts : tlsp.TlsServer = .{};
+    ts.setupFiles(CERT, KEY, context.allocator) catch |e| { print("server setup: {}\n", e); return 1; };
+    cfg : http.Config = .{ port = 0, timeoutRequestMs = 5000, maxConn = 8 };
+    cfg.tls = xx *ts;
+    server := http.Server.init(cfg, handler, 0) catch { print("the server did not start\n"); return 1; };
+    worker := thread.Thread.spawn(serve, *server) catch { print("the server thread did not start\n"); return 1; };
+
+    system : tlsp.TlsClientConfig = .{};
+    system.setup(.system) catch |e| { print("setup: {}\n", e); return 1; };
+    print("the framework refuses the chain:\n");
+    get(*system, server.cfg.port);
+    gTrusts = true;
+    print("the framework trusts the chain:\n");
+    get(*system, server.cfg.port);
+    system.deinit();
+
+    server.stop();
+    worker.join();
+    server.close();
+    ts.deinit();
+    0
+}

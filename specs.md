@@ -6733,6 +6733,7 @@ arity-switched cdecl trampoline).
 | `fs.exists(path) -> bool` | `access(F_OK)` |
 | `fs.basename(p) -> string` / `fs.dirname(p) -> string` | text-only path split |
 | `fs.realPath(path) -> ?string` | `realpath`: absolute, with `.`, `..` and symlinks resolved (null if it does not resolve) |
+| `fs.listDir(path) -> ?[]string` | `readdir`: the names of a directory's entries without `.` and `..` (null if it cannot be listed) |
 | `fs.symlink(target, path) -> !fs.LinkErr` | `symlink`: a link at `path` holding `target` as given |
 | `fs.readLink(path) -> (string, !fs.LinkErr)` | `readlink`: the target a link holds, as stored |
 
@@ -6751,8 +6752,9 @@ locally-unwrapped optionals).
 | `process.env(name: string) -> ?string` | `getenv` (null if unset) |
 | `process.findExecutable(name) -> ?string` | `command -v <name>` via shell |
 
-Every path, command and name is a `string`, and only a returned `string`
-(`fs.readFile`, `stdout`) is the caller's to free.
+Every path, command and name is a `string`. A returned `string`
+(`fs.readFile`, `stdout`) is the caller's to free, as are the slice
+`fs.listDir` returns and each name in it; nothing else is.
 
 `process.ProcessResult` is `{ exitCode: i32, stdout: string }`. The post-link
 bundler invokes `codesign`, `plutil`, `security`, `aapt2`, `javac`,
