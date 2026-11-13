@@ -378,7 +378,7 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 
 **Fluent list ends** — a `fluent.ListState`'s `edge` decides how its ends answer a pull past them, the build target's own by default: `.rubberBand` on iOS and macOS moves the rows against UIScrollView's rubber band and springs them back, `.stretch` on Android lengthens them away from the end pulled as EdgeEffect's stretch does, `.clamp` elsewhere stops them. A fling that meets an end carries into the edge's spring, and so does a release past an end, unless it heads for the content and carries further than the pull: then it spends the pull and flings the content on. On a rubber band a wheel's travel gives too. `overscroll` is the pull past an end; the anchor, offset and window stay within bounds. Under reduced motion every edge clamps.
 
-**Fluent environment** — what a fluent view is built in is a set of context fields: `fluentTheme`, a `fluent.Theme` of color roles (`background`, `surface`, `text`, `mutedText`, `accent`, `onAccent`, and `track`, a control's unfilled part); `fluentFontFamily`, `fluentFontWeight` and `fluentFontSize`, the family, weight and size text is set in where a component names none; `fluentLocale`, a BCP 47 tag; `fluentSafeInsets`, the edges of the viewport the system draws over; and `fluentReduceMotion`. A component reads them where it is built, so a subtree takes values of its own by being built under a `push`, and a lazy list builds its rows under the context it was built under:
+**Fluent environment** — what a fluent view is built in is a set of context fields: `fluentTheme`, a `fluent.Theme` of color roles (`background`, `surface`, `text`, `mutedText`, `accent`, `onAccent`, and `track`, a control's unfilled part); `fluentFontFamily`, `fluentFontWeight`, `fluentFontFeatures` and `fluentFontSize`, the family, weight, OpenType features and size text is set in where a component names none; `fluentLocale`, a BCP 47 tag; `fluentSafeInsets`, the edges of the viewport the system draws over; and `fluentReduceMotion`. A component reads them where it is built, so a subtree takes values of its own by being built under a `push`, and a lazy list builds its rows under the context it was built under:
 
 ```sx
 push .{ fluentTheme = .{ ..context.fluentTheme, accent = fluent.COLOR_RED } } {
@@ -397,6 +397,13 @@ glyphs.addFace("assets/Outfit-Bold.ttf", "Outfit", 700);
 fluent.setGlobalFont(glyphs);
 
 fluent.Label{ text = "Add a stock", weight = 700 };
+```
+
+Text names the OpenType features it is shaped with the same way, as a component's `features` and a `fluent.Font`'s: a set of `FontFeatures`, each member an OpenType tag. `tnum` sets every digit to one advance, so a column of numbers lines up and a price keeps its width as its digits change:
+
+```sx
+fluent.Label{ text = "184.25", features = .tnum };
+fluent.measureText("184.25", 16.0, .{ features = .tnum });
 ```
 
 **Fluent controls** — plain views drawn in the theme. A control over a value the app owns takes a pointer to it, and writes it from its input:
