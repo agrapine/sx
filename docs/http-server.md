@@ -684,12 +684,15 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   (`open`/`openAddr`/`sendOn`/`recvOn`/`closeConn` under `ClientOpts`):
   resolver or `Addr` dialing (unix included), connect + per-op I/O
   timeouts, HTTPS through the `TlsDialer` seam
-  (`tls_mbedtls.TlsClientConfig` — `setup(.ca{pem})` verifies against an
-  explicit trust anchor and the hostname, the loudly-named
-  `setup(.insecure)` verifies nothing; TLS 1.3 session tickets
-  handled), chunked transfer decoding plus bounded transparent gzip/deflate
-  content decoding, and truncated responses surfaced as errors — never a
-  padded body. A `ClientRequest` (method, path, host, extraHeaders, body)
+  (`tls_mbedtls.TlsClientConfig` — `setup(.system)` verifies the chain
+  and the hostname against the authorities the platform trusts: the
+  Security framework on iOS and macOS, the distribution's CA bundle on
+  Linux, the system store on Android, and `TlsErr.Store` on any other
+  target; `setup(.ca{pem})` verifies against an explicit trust anchor
+  and the hostname, the loudly-named `setup(.insecure)` verifies
+  nothing; TLS 1.3 session tickets handled), chunked transfer decoding
+  plus bounded transparent gzip/deflate content decoding, and truncated
+  responses surfaced as errors — never a padded body. A `ClientRequest` (method, path, host, extraHeaders, body)
   is what `send`/`sendOn`/`request` write. Each `ClientResponse` holds its
   bytes in storage from the `context.allocator` current at the read, until
   its `deinit`; `ClientOpts.maxResponseBytes` bounds them.
@@ -701,8 +704,7 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   (301/302/303 → GET, 307/308 preserve, capped by
   `ClientOpts.maxRedirects`; https targets require a configured dialer);
   `ClientPool` adds single-threaded keep-alive reuse with a one-shot
-  fresh-dial retry for the stale-keep-alive race. System trust roots are
-  not discovered — pass a CA explicitly.
+  fresh-dial retry for the stale-keep-alive race.
 - **Blocking HTTP/2 client** (`http.H2Conn`) — one TLS connection to one
   origin that agreed on `h2` through ALPN (`TlsClientConfig.setup(trust,
   alpn = .["h2"])` offers it; `TlsConn.alpn()` answers what the handshake

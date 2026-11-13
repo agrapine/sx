@@ -1,5 +1,6 @@
 // Importing this provider compiles mbedTLS; the HTTP facade itself does not.
 @import "modules/std/core.sx";          // Allocator
+@import "modules/std/fmt.sx";           // pathJoin
 @import "modules/std/list.sx";          // List
 @import "modules/std/mem.sx";
 @import "modules/std/http.sx";
@@ -9,6 +10,10 @@
 @import "modules/std/fs.sx";
 @import "vendors/mbedtls/mbedtls.sx";
 
+// TlsTrust.system on iOS and macOS.
+@framework "Security";
+@framework "CoreFoundation";
+
 // Why a TlsServer or TlsClientConfig did not set up.
 TlsErr :: error {
     Read;     // a PEM file could not be read
@@ -16,6 +21,7 @@ TlsErr :: error {
     Cert;     // the certificate chain or trust anchor did not parse
     Key;      // the private key did not parse
     Config;   // mbedTLS refused the config defaults or the own-cert binding
+    Store;    // the platform's trust store holds no certificate, or the target has none
 }
 
 // mbedTLS hands each its pBio ctx = the *TlsSession (set via set_bio); the
@@ -484,8 +490,136 @@ impl http.TlsAcceptor for TlsServer {
     }
 }
 
+private CFArrayCallBacks :: struct {
+    version: i64;
+    retain, release, copyDescription, equal: *void;
+}
+private kCFTypeArrayCallBacks : CFArrayCallBacks extern;
+private kCFStringEncodingUTF8 :u32: 0x08000100;
+
+private CFRelease :: (cf: *void) extern;
+private CFDataCreate :: (allocator: ?*void, bytes: [*]u8, count: i64) -> *void extern;
+private CFStringCreateWithBytes :: (allocator: ?*void, bytes: [*]u8, count: i64, encoding: u32, isExternalRepresentation: u8) -> ?*void extern;
+private CFArrayCreateMutable :: (allocator: ?*void, capacity: i64, callBacks: *CFArrayCallBacks) -> *void extern;
+private CFArrayAppendValue :: (array: *void, value: *void) extern;
+private SecCertificateCreateWithData :: (allocator: ?*void, der: *void) -> ?*void extern;
+private SecPolicyCreateSSL :: (server: u8, hostname: ?*void) -> *void extern;
+private SecTrustCreateWithCertificates :: (certificates: *void, policies: *void, trust: *?*void) -> i32 extern;
+private SecTrustEvaluateWithError :: (trust: *void, failure: ?*?*void) -> u8 extern;
+
+// Whether the Security framework trusts the chain `leaf` heads, the
+// certificates the server sent, as an SSL server named as `ssl`'s hostname.
+// The evaluation may fetch a missing intermediate or a revocation answer over
+// the network.
+private tlsSecTrusts :: (ssl: *mbedtls.SslContext, leaf: *mbedtls.X509Crt) -> bool {
+    host := mbedtls.sx_mbedtls_ssl_hostname(ssl) ?? { return false; };
+    hostLen := 0;
+    while host[hostLen] != 0 { hostLen += 1; }
+    name := CFStringCreateWithBytes(null, host, hostLen, kCFStringEncodingUTF8, 0) ?? { return false; };
+    defer CFRelease(name);
+    policy := SecPolicyCreateSSL(1, name);
+    defer CFRelease(policy);
+    chain := CFArrayCreateMutable(null, 0, *kCFTypeArrayCallBacks);
+    defer CFRelease(chain);
+    at : ?*mbedtls.X509Crt = leaf;
+    while crt := at {
+        len : usize = 0;
+        der := mbedtls.sx_mbedtls_x509_crt_der(crt, *len);
+        data := CFDataCreate(null, der, len.(i64));
+        cert := SecCertificateCreateWithData(null, data);
+        CFRelease(data);
+        if held := cert {
+            CFArrayAppendValue(chain, held);
+            CFRelease(held);
+        } else { return false; }
+        at = mbedtls.sx_mbedtls_x509_crt_next(crt);
+    }
+    made : ?*void = null;
+    if SecTrustCreateWithCertificates(chain, policy, *made) != 0 { return false; }
+    trust := made ?? { return false; };
+    defer CFRelease(trust);
+    SecTrustEvaluateWithError(trust, null) != 0
+}
+
+// The session's verify callback under TlsTrust.system on iOS and macOS, where
+// the config holds no authority and mbedTLS so flags every chain. The Security
+// framework's answer for the whole chain replaces the flags of the server's
+// own certificate, at depth 0; the flags of the certificates above it are
+// dropped.
+private tlsSecVerify :: (ctx: *void, crt: *mbedtls.X509Crt, depth: i32, flags: *u32) -> i32 abi(.c) {
+    flags.* = 0;
+    if depth == 0 and !tlsSecTrusts(ctx.(*mbedtls.SslContext), crt) {
+        flags.* = mbedtls.MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+    }
+    return 0;
+}
+
+// Where a Linux distribution keeps its CA bundle: Debian, Fedora, openSUSE,
+// OpenELEC, RHEL 7, Alpine.
+private TLS_LINUX_BUNDLES :: .[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+// Android's system store, a directory holding one PEM file for each authority:
+// the Conscrypt module's where the system updates it apart from the OS
+// (Android 14), else the OS image's.
+private TLS_ANDROID_STORES :: .[
+    "/apex/com.android.conscrypt/cacerts",
+    "/system/etc/security/cacerts",
+];
+
+// Adds the PEM certificates of the file at `path` to `ca`; false when it
+// added none.
+private tlsTrustFile :: (ca: *mbedtls.X509Crt, path: string) -> bool {
+    pem := fs.readFile(path) ?? { return false; };
+    defer mem.free(context.allocator, pem);
+    buf, n := nulDup(context.allocator, .{ ptr = pem.ptr, len = pem.len });
+    defer context.allocator.deallocBytes(buf);
+    mbedtls.mbedtls_x509_crt_parse(ca, buf, n) >= 0
+}
+
+// Adds the certificates of every file of the directory at `path` to `ca`;
+// false when it added none.
+private tlsTrustDir :: (ca: *mbedtls.X509Crt, path: string) -> bool {
+    names := fs.listDir(path) ?? { return false; };
+    defer mem.free(context.allocator, names);
+    added := false;
+    for name in names {
+        file := pathJoin(path, name);
+        if tlsTrustFile(ca, file) { added = true; }
+        mem.free(context.allocator, file);
+        mem.free(context.allocator, name);
+    }
+    added
+}
+
+// Fills `ca` with the authorities of the platform's store; false when the
+// store holds none, or the target has no store read here.
+private tlsTrustStore :: (ca: *mbedtls.X509Crt) -> bool {
+    inline match @host.os {
+        case .linux:
+            for path in TLS_LINUX_BUNDLES { if tlsTrustFile(ca, path) { return true; } }
+        case .android:
+            for path in TLS_ANDROID_STORES { if tlsTrustDir(ca, path) { return true; } }
+        else: {}
+    }
+    false
+}
+
 // What a TlsClientConfig checks a server certificate against.
 TlsTrust :: enum {
+    // REQUIRED verification against the authorities the platform trusts + the
+    // connect-time hostname. On iOS and macOS the Security framework judges
+    // the chain each server sends; on Linux the distribution's CA bundle is
+    // the trust anchor, on Android the system store's certificates. Setup
+    // raises `Store` where the store holds no certificate, and on any other
+    // target.
+    system;
     // REQUIRED verification against this PEM trust anchor + the connect-time
     // hostname (a self-signed server cert can BE the anchor — mbedTLS trusts
     // an exact match in the CA list).
@@ -509,6 +643,8 @@ TlsClientConfig :: struct {
     entropy: mbedtls.Entropy;
     a:       Allocator = ---;
     ok:      bool = false;
+    // The Security framework judges each connection's chain.
+    secTrust: bool = false;
     // The NULL-terminated list of the protocols ALPN offers, which mbedTLS
     // keeps a pointer to: `alpnN` names and their copies, from `a`.
     alpnVec: [*][*]u8 = null;
@@ -533,6 +669,18 @@ TlsClientConfig :: struct {
         }
         mbedtls.mbedtls_ssl_conf_rng(*self.conf, mbedtls.mbedtls_ctr_drbg_random, *self.drbg);
         match trust {
+            case .system: {
+                inline if @host.os == .macos or @host.os == .ios {
+                    self.secTrust = true;
+                } else {
+                    if !tlsTrustStore(*self.ca) {
+                        self.deinit();
+                        raise .Store;
+                    }
+                }
+                mbedtls.mbedtls_ssl_conf_ca_chain(*self.conf, *self.ca, null);
+                mbedtls.mbedtls_ssl_conf_authmode(*self.conf, mbedtls.MBEDTLS_SSL_VERIFY_REQUIRED);
+            }
             case .ca: |caPem| {
                 buf, n := nulDup(a, caPem);
                 rc := mbedtls.mbedtls_x509_crt_parse(*self.ca, buf, n);
@@ -613,6 +761,9 @@ impl http.TlsDialer for TlsClientConfig {
             mbedtls.mbedtls_ssl_free(*s.ssl);
             mem.free(self.a, s);
             return null;
+        }
+        inline if @host.os == .macos or @host.os == .ios {
+            if self.secTrust { mbedtls.mbedtls_ssl_set_verify(*s.ssl, tlsSecVerify, *s.ssl); }
         }
         s.fd = fd;
         s.a  = self.a;
