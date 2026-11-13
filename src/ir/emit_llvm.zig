@@ -1280,10 +1280,15 @@ pub const LLVMEmitter = struct {
                 }
             }
         }
-        // A relocatable global initializer is a real use of its target even
-        // when no function references that target directly.
-        for (self.ir_mod.globals.items) |global| {
-            if (global.init_val) |iv| markConstGlobalRefs(iv, &used);
+        // An emitted global's relocatable initializer is a real use of its
+        // target even when no function references that target directly.
+        var pending = std.ArrayList(u32).empty;
+        defer pending.deinit(self.alloc);
+        for (self.ir_mod.globals.items, 0..) |global, i| {
+            if (global.comptime_func != null or used.contains(@intCast(i))) pending.append(self.alloc, @intCast(i)) catch {};
+        }
+        while (pending.pop()) |i| {
+            if (self.ir_mod.globals.items[i].init_val) |iv| self.markConstGlobalRefs(iv, &used, &pending);
         }
         for (self.ir_mod.globals.items, 0..) |global, i| {
             if (global.comptime_func == null and !used.contains(@intCast(i))) continue;
@@ -1380,10 +1385,13 @@ pub const LLVMEmitter = struct {
         return self.checkComptimeFailable(result, cf_ret, gname);
     }
 
-    fn markConstGlobalRefs(cv: ir_inst.ConstantValue, used: *std.AutoHashMap(u32, void)) void {
+    fn markConstGlobalRefs(self: *LLVMEmitter, cv: ir_inst.ConstantValue, used: *std.AutoHashMap(u32, void), pending: *std.ArrayList(u32)) void {
         switch (cv) {
-            .global_ref => |gid| used.put(gid.index(), {}) catch {},
-            .aggregate => |fields| for (fields) |field| markConstGlobalRefs(field, used),
+            .global_ref => |gid| {
+                const entry = used.getOrPut(gid.index()) catch return;
+                if (!entry.found_existing) pending.append(self.alloc, gid.index()) catch {};
+            },
+            .aggregate => |fields| for (fields) |field| self.markConstGlobalRefs(field, used, pending),
             else => {},
         }
     }
