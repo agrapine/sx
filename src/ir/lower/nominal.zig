@@ -1326,19 +1326,40 @@ fn typeUntypedFields(self: *Lowering, index: usize, untyped: enum { wait, refuse
 /// The struct a value of `ty` holds one of whose `name := value;` fields
 /// has no type yet.
 fn waitingStruct(self: *Lowering, ty: TypeId) ?TypeId {
+    var entered: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
+    defer entered.deinit(self.alloc);
+    return waitingStructAmong(self, ty, &entered);
+}
+
+/// `entered` holds the nominal types the walk has reached: a type can hold
+/// itself by value until `checkInfiniteSize` runs.
+fn waitingStructAmong(self: *Lowering, ty: TypeId, entered: *std.AutoHashMapUnmanaged(TypeId, void)) ?TypeId {
     if (ty.isBuiltin()) return null;
     switch (self.module.types.get(ty)) {
         .@"struct" => |s| {
             if (self.untyped_field_structs.get(ty)) |w| if (w.untyped != 0) return ty;
-            for (s.fields) |f| if (waitingStruct(self, f.ty)) |held| return held;
+            if (!enter(self, entered, ty)) return null;
+            for (s.fields) |f| if (waitingStructAmong(self, f.ty, entered)) |held| return held;
         },
-        .array => |a| return waitingStruct(self, a.element),
-        .optional => |o| return waitingStruct(self, o.child),
-        .@"union" => |u| for (u.fields) |f| if (waitingStruct(self, f.ty)) |held| return held,
-        .@"enum" => |e| for (e.variants) |v| if (waitingStruct(self, v.payload)) |held| return held,
+        .array => |a| return waitingStructAmong(self, a.element, entered),
+        .optional => |o| return waitingStructAmong(self, o.child, entered),
+        .@"union" => |u| {
+            if (!enter(self, entered, ty)) return null;
+            for (u.fields) |f| if (waitingStructAmong(self, f.ty, entered)) |held| return held;
+        },
+        .@"enum" => |e| {
+            if (!e.hasPayload() or !enter(self, entered, ty)) return null;
+            for (e.variants) |v| if (waitingStructAmong(self, v.payload, entered)) |held| return held;
+        },
         else => {},
     }
     return null;
+}
+
+/// Whether `ty` joins `entered` now.
+fn enter(self: *Lowering, entered: *std.AutoHashMapUnmanaged(TypeId, void), ty: TypeId) bool {
+    const slot = entered.getOrPut(self.alloc, ty) catch @panic("out of memory");
+    return !slot.found_existing;
 }
 
 /// Whether a value of `ty` holds a struct one of whose `name := value;`
