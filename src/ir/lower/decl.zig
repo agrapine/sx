@@ -272,6 +272,7 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // Only fires when the program imports `std.sx` (so Context +
     // Allocator + CAllocator are all registered).
     self.emitDefaultContextGlobal();
+    initializeContextReaders(self);
     // Pass 1d: converge inferred (`bare !`) error sets across the whole
     // program. Runs before body lowering so `lowerTry`'s
     // named-caller widening sees each bare-`!` callee's converged set; also
@@ -1903,6 +1904,18 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
     self.putModuleConst(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .value = cd.value, .ty = arr_ty });
 }
 
+/// Fold each global whose initializer waited for the default context, which
+/// is emitted.
+fn initializeContextReaders(self: *Lowering) void {
+    self.context_settled = true;
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    for (self.context_readers.keys(), self.context_readers.values()) |vd, context| {
+        self.restoreLexicalContext(context);
+        initializeTopLevelGlobal(self, vd);
+    }
+}
+
 /// Migrate a struct-literal constant to an IMMUTABLE GLOBAL when every
 /// field serializes (literals, enum tags, nested aggregates, and — via the
 /// fold helpers — const expressions over named consts / const-aggregate
@@ -2004,16 +2017,28 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     };
     if (gi.id.index() >= self.module.globals.items.len) return;
     if (runInitializer(self, vd, gi.ty) != null) return;
+    const saved_wait = self.context_wait;
+    self.context_wait = null;
+    defer self.context_wait = saved_wait;
     if (holdsUnfoldablePart(self, .{ .global = vd }, gi.ty)) {
         self.evaluated_globals.put(self.alloc, vd, {}) catch @panic("out of memory");
         return;
     }
-    const saved_global = self.global_initializer;
-    self.global_initializer = vd;
-    defer self.global_initializer = saved_global;
-    // Folding can append to `module.globals`, moving its items.
-    const init_val = self.globalInitValue(vd, gi.ty);
-    self.module.globals.items[gi.id.index()].init_val = init_val;
+    if (self.context_wait == null) {
+        const saved_global = self.global_initializer;
+        self.global_initializer = vd;
+        defer self.global_initializer = saved_global;
+        const before = self.reportMark();
+        // Folding can append to `module.globals`, moving its items.
+        const init_val = self.globalInitValue(vd, gi.ty);
+        const wait = self.context_wait orelse {
+            self.module.globals.items[gi.id.index()].init_val = init_val;
+            return;
+        };
+        // A muted part of the fold that waits first holds no mark.
+        self.dropReportsSince(if (wait.diagnostics == null) before else wait);
+    }
+    self.context_readers.put(self.alloc, vd, self.lexicalContext()) catch @panic("out of memory");
 }
 
 /// The initializer of a global, or the elements of an array constant.
@@ -2123,6 +2148,9 @@ fn initializeBy(self: *Lowering, gid: inst_mod.GlobalId, func_id: FuncId) void {
 pub fn globalInitValue(self: *Lowering, vd: *const ast.VarDecl, var_ty: TypeId) ?inst_mod.ConstantValue {
     if (vd.is_extern) return null;
     const v = vd.value.?;
+    const saved_static = self.static_initializer;
+    self.static_initializer = true;
+    defer self.static_initializer = saved_static;
     if (self.literalNodeType(v, var_ty)) |src| {
         if (!self.checkAssignable(src, var_ty, v.span, "initialize", vd.name)) return null;
     }
@@ -2150,6 +2178,7 @@ pub fn globalInitValue(self: *Lowering, vd: *const ast.VarDecl, var_ty: TypeId) 
 /// here). This is the raw payload serializer.
 pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const Node, var_ty: TypeId) ?inst_mod.ConstantValue {
     const errors_before = errorCount(self);
+    if (self.readsContext(v)) return self.constExprValue(v, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before);
     // A borrow-kind protocol-typed global has exactly one static form — the
     // identity erasure of a named global — so its arm runs before the shape
     // dispatch below, which would otherwise serialize an rvalue initializer

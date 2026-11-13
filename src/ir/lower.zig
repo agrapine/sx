@@ -822,6 +822,25 @@ pub const Lowering = struct {
     /// array literals alone. A slice of an array literal of compile-time
     /// constants there points at a static array.
     static_literal: bool = false,
+    /// Whether the constant being folded is a static initializer's: a global's
+    /// or a context default's. `context` there is the default context.
+    static_initializer: bool = false,
+    /// The context defaults being folded, innermost first: one that reads
+    /// itself through `context` is refused.
+    context_default_frame: ?*const ConstValueFrame = null,
+    /// Each context field's default as it folded, by its expression: null for
+    /// one that does not fold.
+    context_defaults: std.AutoHashMapUnmanaged(*const Node, ?inst_mod.ConstantValue) = .empty,
+    /// Whether the default context is emitted. Until then a global
+    /// initializer's read of `context` does not fold and sets `context_wait`.
+    context_settled: bool = false,
+    /// What the global initializer being folded had reported at its first
+    /// read of `context` before the default context is emitted. What it
+    /// reports from there on is dropped, and it folds again after the emission.
+    context_wait: ?ReportMark = null,
+    /// The globals whose initializer waits for the default context, in the
+    /// scan's order, each with the lexical context it folds in.
+    context_readers: std.AutoArrayHashMapUnmanaged(*const ast.VarDecl, LexicalContext) = .empty,
     /// The `@Init` target each synthesized formation write fills, keyed by the
     /// write's own statement node. The write is `dest.* = <source>` in a thunk
     /// body, and it is the only store the language decides as FORMATION: what
@@ -1137,8 +1156,8 @@ pub const Lowering = struct {
     func_defer_base: usize = 0, // defer stack base for current function (lowerReturn drains to this)
     deferred_type_fns: std.ArrayList([]const u8) = std.ArrayList([]const u8).empty, // functions deferred until all types registered
     processing_deferred: bool = false, // true when processing deferred functions (prevents re-deferral)
-    /// True while emitting the compiler-synthesized default-Context global
-    /// (`emitDefaultContextGlobal`). The built-in allocator infrastructure
+    /// True while folding a context field's default
+    /// (`contextExtensionDefault`). The built-in allocator infrastructure
     /// (`CAllocator`/`Allocator`/`Context`) is resolved as compiler internals,
     /// independent of the user program's import STYLE (a `std :: @import` puts
     /// `CAllocator` behind a namespace edge from `main`, so the user-visibility
@@ -1257,7 +1276,7 @@ pub const Lowering = struct {
     /// `setFinal`, a namespace's member surface — reads before publishing.
     expansion: lower_worklist.Worklist,
     /// What had been reported when the current fold first waited.
-    speculation: struct { diagnostics: ?usize = null, assignability_errors: usize = 0 } = .{},
+    speculation: ReportMark = .{},
     /// Which comptime phase the wrapper body being lowered belongs to, or null
     /// outside every comptime body (§7.9's phase law). An EXPANSION-driving
     /// body runs during lowering, so it reads the sets as they stand and can
@@ -1551,6 +1570,7 @@ pub const Lowering = struct {
         target_type: ?TypeId,
         cast_operand: ?CastOperand,
         static_literal: bool,
+        static_initializer: bool,
         global_initializer: ?*const ast.VarDecl,
         jni_env_base: usize,
         pack_arg_nodes: ?std.StringHashMap([]const *const Node),
@@ -1590,6 +1610,7 @@ pub const Lowering = struct {
                 .target_type = l.target_type,
                 .cast_operand = l.cast_operand,
                 .static_literal = l.static_literal,
+                .static_initializer = l.static_initializer,
                 .global_initializer = l.global_initializer,
                 .jni_env_base = l.jni_env_stack_base,
                 .pack_arg_nodes = l.pack_arg_nodes,
@@ -1646,6 +1667,7 @@ pub const Lowering = struct {
             l.target_type = null;
             l.cast_operand = null;
             l.static_literal = false;
+            l.static_initializer = false;
             l.global_initializer = null;
             return g;
         }
@@ -1681,6 +1703,7 @@ pub const Lowering = struct {
             l.target_type = g.target_type;
             l.cast_operand = g.cast_operand;
             l.static_literal = g.static_literal;
+            l.static_initializer = g.static_initializer;
             l.global_initializer = g.global_initializer;
             l.scope = g.scope;
             l.func_defer_base = g.defer_base;
@@ -1759,6 +1782,7 @@ pub const Lowering = struct {
         range_cursor: ?*const RangeCursor,
         cast_operand: ?CastOperand,
         static_literal: bool,
+        static_initializer: bool,
         forming_instance: ?u32,
         inline_call: ?lower_returns.InlineCall,
         comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument),
@@ -1791,6 +1815,7 @@ pub const Lowering = struct {
                 .current_fn_decl = l.current_fn_decl,
                 .cast_operand = l.cast_operand,
                 .static_literal = l.static_literal,
+                .static_initializer = l.static_initializer,
                 .forming_instance = l.forming_instance,
                 .inline_call = l.inline_call,
                 .comptime_param_nodes = l.comptime_param_nodes,
@@ -1813,6 +1838,7 @@ pub const Lowering = struct {
             l.lambda_sig_target = null;
             l.cast_operand = null;
             l.static_literal = false;
+            l.static_initializer = false;
             return g;
         }
 
@@ -1867,6 +1893,7 @@ pub const Lowering = struct {
             g.l.range_cursor = g.range_cursor;
             g.l.cast_operand = g.cast_operand;
             g.l.static_literal = g.static_literal;
+            g.l.static_initializer = g.static_initializer;
             g.l.forming_instance = g.forming_instance;
             g.l.inline_call = g.inline_call;
             g.l.comptime_param_nodes = g.comptime_param_nodes;
@@ -1874,6 +1901,23 @@ pub const Lowering = struct {
     };
 
     pub const UnfoldableProbe = struct { reached: bool = false };
+
+    /// What a fold has reported, to return to.
+    pub const ReportMark = struct { diagnostics: ?usize = null, assignability_errors: usize = 0 };
+
+    pub fn reportMark(self: *const Lowering) ReportMark {
+        return .{
+            .diagnostics = if (self.diagnostics) |d| d.items.items.len else null,
+            .assignability_errors = self.assignability_error_count,
+        };
+    }
+
+    /// Drop what was reported since `mark`.
+    pub fn dropReportsSince(self: *Lowering, mark: ReportMark) void {
+        const d = self.diagnostics orelse return;
+        d.items.shrinkRetainingCapacity(mark.diagnostics orelse return);
+        self.assignability_error_count = mark.assignability_errors;
+    }
 
     /// A `*ty` slot an initializer writes into.
     pub const TargetSlot = struct { ptr: Ref, ty: TypeId };
@@ -4288,10 +4332,7 @@ pub const Lowering = struct {
     /// its first wait on is lowered again once the fact fires, so what it
     /// reports meanwhile is dropped when the fold ends.
     pub fn awaitFact(self: *Lowering, fact: []const u8) void {
-        if (self.expansion.awaited == null) self.speculation = .{
-            .diagnostics = if (self.diagnostics) |d| d.items.items.len else null,
-            .assignability_errors = self.assignability_error_count,
-        };
+        if (self.expansion.awaited == null) self.speculation = self.reportMark();
         self.expansion.awaitFact(fact);
     }
 
@@ -4522,10 +4563,7 @@ pub const Lowering = struct {
             self.fold_refusals.shrinkRetainingCapacity(mark.refusals);
         };
         if (!self.expansion.awaiting()) return;
-        if (self.diagnostics) |d| if (self.speculation.diagnostics) |len| {
-            d.items.shrinkRetainingCapacity(len);
-            self.assignability_error_count = self.speculation.assignability_errors;
-        };
+        self.dropReportsSince(self.speculation);
         for (self.awaited_bodies.items) |fid| self.module.discardToStub(fid);
         self.dropLambdaEntries(self.awaited_bodies.items);
 
@@ -5358,6 +5396,8 @@ pub const Lowering = struct {
     pub const collectContextExtensions = lower_context_ext.collectContextExtensions;
     pub const assembleContext = lower_context_ext.assembleContext;
     pub const assembleContextEarly = lower_context_ext.assembleContextEarly;
+    pub const readsContext = lower_context_ext.readsContext;
+    pub const defaultContextValue = lower_context_ext.defaultContextValue;
     pub const registerBorrowedDefaultGlobals = lower_context_ext.registerBorrowedDefaultGlobals;
     pub const assembleContextIfReady = lower_context_ext.assembleContextIfReady;
     pub const contextExtensionDefault = lower_context_ext.contextExtensionDefault;

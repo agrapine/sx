@@ -304,12 +304,27 @@ pub fn contextFieldByName(self: *Lowering, fname: []const u8) ?ContextFieldRef {
 /// class — evaluated in the DECLARING module's visibility context so a
 /// default naming the author's own consts resolves there. Null = the default
 /// failed to serialize (the serializer already emitted the diagnostic) or
-/// the entry is invalid (its collection error is already out).
+/// the entry is invalid (its collection error is already out). A default
+/// folds once, and one that reads itself through `context` is refused.
 pub fn contextExtensionDefault(self: *Lowering, fname: []const u8, fty: types_mod.TypeId) ?inst_mod.ConstantValue {
     for (self.program_index.context_extensions) |e| {
         if (!std.mem.eql(u8, e.name, fname)) continue;
         if (!e.valid) return null;
         const de = e.default_expr orelse return null;
+        if (self.context_defaults.get(de)) |folded| return folded;
+        var folding = self.context_default_frame;
+        while (folding) |f| : (folding = f.parent) {
+            if (f.value != de) continue;
+            if (self.diagnostics) |d|
+                d.addFmtInFile(.err, e.module_path, de.span, "the default of context field '{s}' depends on itself", .{e.name});
+            return null;
+        }
+        const frame = Lowering.ConstValueFrame{ .value = de, .parent = self.context_default_frame };
+        self.context_default_frame = &frame;
+        defer self.context_default_frame = frame.parent;
+        const saved_edc = self.emitting_default_context;
+        self.emitting_default_context = true;
+        defer self.emitting_default_context = saved_edc;
         const saved = self.lexicalContext();
         defer self.restoreLexicalContext(saved);
         self.setDeclarationContext(de);
@@ -319,12 +334,70 @@ pub fn contextExtensionDefault(self: *Lowering, fname: []const u8, fty: types_mo
             .type_annotation = @constCast(e.type_expr),
             .value = @constCast(de),
         };
-        return self.globalInitValue(&vd, fty);
+        const value = self.globalInitValue(&vd, fty);
+        // A muted fold can fail on what the scan has not registered yet.
+        if (value != null or self.diagnostics != null) self.context_defaults.put(self.alloc, de, value) catch @panic("out of memory");
+        return value;
     }
     // No declaration for this field — a hand-declared Context struct field
     // (outside std). Not an error here: `emitDefaultContextGlobal` checks
     // `hasContextExtension` first and skips emission for such programs.
     return null;
+}
+
+/// Whether `node` reads the builtin `context`: the name, which no local
+/// shadows, or a field path under it.
+pub fn readsContext(self: *Lowering, node: *const Node) bool {
+    var root = node;
+    while (root.data == .field_access) root = root.data.field_access.object;
+    if (root.data != .identifier or !std.mem.eql(u8, root.data.identifier.name, "context")) return false;
+    if (!self.implicit_ctx_enabled) return false;
+    if (self.scope) |s| {
+        if (s.lookup("context") != null) return false;
+    }
+    return true;
+}
+
+pub const ContextValue = struct { value: inst_mod.ConstantValue, ty: types_mod.TypeId };
+
+/// The default context's value at `path`, a `readsContext` node: every
+/// field's folded default, or the part of one the path names. Null when a
+/// default does not fold or the path names no field of a struct, which is
+/// reported.
+pub fn defaultContextValue(self: *Lowering, path: *const Node) ?ContextValue {
+    const tbl = &self.module.types;
+    const ctx_ty = tbl.findByName(tbl.internString("Context")) orelse return null;
+    const fa = switch (path.data) {
+        .field_access => |fa| fa,
+        else => {
+            const fields = self.getStructFields(ctx_ty);
+            const values = self.alloc.alloc(inst_mod.ConstantValue, fields.len) catch @panic("out of memory");
+            for (fields, values) |f, *value| value.* = contextExtensionDefault(self, tbl.getString(f.name), f.ty) orelse return null;
+            return .{ .value = .{ .aggregate = values }, .ty = ctx_ty };
+        },
+    };
+    if (fa.object.data == .identifier) {
+        const field = contextFieldByName(self, fa.field) orelse {
+            self.reportFieldNotFound(ctx_ty, fa.field, path.span);
+            return null;
+        };
+        return .{ .value = contextExtensionDefault(self, fa.field, field.ty) orelse return null, .ty = field.ty };
+    }
+    const object = defaultContextValue(self, fa.object) orelse return null;
+    if (object.ty.isBuiltin() or tbl.get(object.ty) != .@"struct" or self.isErasedProtocolType(object.ty)) return null;
+    const field = switch (self.mentionField(object.ty, fa.field, path.span)) {
+        .hit => |hit| hit,
+        .private => return null,
+        .missing => {
+            self.reportFieldNotFound(object.ty, fa.field, path.span);
+            return null;
+        },
+    };
+    return switch (object.value) {
+        .aggregate => |values| .{ .value = values[field.index], .ty = field.ty },
+        .zeroinit => .{ .value = .zeroinit, .ty = field.ty },
+        else => null,
+    };
 }
 
 /// Register, ahead of its scan's global pass, each global a default borrows,

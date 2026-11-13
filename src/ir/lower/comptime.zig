@@ -21,6 +21,7 @@ const Function = inst_mod.Function;
 
 const lower = @import("../lower.zig");
 const lower_bound = @import("bound.zig");
+const lower_context_ext = @import("context_ext.zig");
 const lower_decl = @import("decl.zig");
 const lower_open_set = @import("open_set.zig");
 const lower_error = @import("error.zig");
@@ -359,6 +360,7 @@ fn constExprValueInner(self: *Lowering, expr: *const Node, expected_ty: TypeId, 
     defer author.leave();
     if (expr.data == .default_value) return constDefault(self, expected_ty, expr.span, frame);
     if (expr.data == .undef_literal) return .zeroinit;
+    if (self.readsContext(expr)) return constContextRead(self, expr, expected_ty);
     // An interface-typed leaf is a STATIC position (§6.6): the one operand that
     // coerces names a module-scope global, because a relocatable symbol is what
     // the image can hold. Serializing anything else here would lay the operand's
@@ -787,12 +789,37 @@ fn constAnonLiteral(self: *Lowering, sl: *const ast.StructLiteral, frame: ?*cons
     return .{ .aggregate = values };
 }
 
+/// The default context's value at `path`, a `readsContext` node in a static
+/// initializer. Null anywhere else, where `context` is the one in force when
+/// the code runs, and for a global's read before the default context is
+/// emitted, which waits for it.
+fn staticContextValue(self: *Lowering, path: *const Node) ?lower_context_ext.ContextValue {
+    if (!self.static_initializer) return null;
+    if (!self.context_settled and self.context_default_frame == null) {
+        if (self.context_wait == null) self.context_wait = self.reportMark();
+        return null;
+    }
+    return self.defaultContextValue(path);
+}
+
+/// The constant a read of `context` folds to at `expected_ty`.
+fn constContextRead(self: *Lowering, path: *const Node, expected_ty: TypeId) ?inst_mod.ConstantValue {
+    const read = staticContextValue(self, path) orelse return null;
+    if (!self.checkConstantLeaf(read.ty, expected_ty, path.span)) return null;
+    if (isOptional(self, expected_ty) and !isOptional(self, read.ty)) {
+        const child = self.module.types.get(expected_ty).optional.child;
+        return someConstant(self, child, self.coerceConstant(read.value, read.ty, child) orelse return null);
+    }
+    return self.coerceConstant(read.value, read.ty, expected_ty);
+}
+
 /// The handle a static interface-typed position folds to. Null after a
 /// located refusal: the position is judged on the written shape, so an operand
 /// that is not a module-scope global's path never reaches the image.
 fn staticInterfaceLeaf(self: *Lowering, expr: *const Node, expected_ty: TypeId) ?inst_mod.ConstantValue {
     var operand = expr;
     while (operand.data == .unary_op and operand.data.unary_op.op == .xx) operand = operand.data.unary_op.operand;
+    if (self.readsContext(operand)) return constContextRead(self, operand, expected_ty);
     if (self.protocolErasureConst(operand, expected_ty)) |folded| return folded;
     const d = self.diagnostics orelse return null;
     const shown = self.formatTypeName(expected_ty);
@@ -3162,6 +3189,9 @@ fn lowerIntoGlobal(self: *Lowering, expr: *const Node, ty: TypeId, global: inst_
     const saved_static = self.static_literal;
     self.static_literal = true;
     defer self.static_literal = saved_static;
+    const saved_initializer = self.static_initializer;
+    self.static_initializer = true;
+    defer self.static_initializer = saved_initializer;
     const slot = self.builder.emit(.{ .global_addr = global }, self.module.types.ptrTo(ty));
     if (Lowering.initializesInPlace(expr)) self.target_slot = .{ .ptr = slot, .ty = ty };
     const value = lowerComptimeResult(self, expr, ty);
@@ -3336,6 +3366,16 @@ pub fn qualifiedConstIsFloatTyped(self: *Lowering, ns: []const u8, field: []cons
 /// the stateful lowering context owns the allocator and the namespace graph,
 /// so reconstruct and route it through the same full-path selector here.
 pub fn foldQualifiedConstNodeInt(self: *Lowering, node: *const Node, frame: ?*const ConstFoldFrame) ?i128 {
+    if (self.readsContext(node)) {
+        const read = staticContextValue(self, node) orelse return null;
+        if (!program_index_mod.isCountableConstType(&self.module.types, read.ty)) return null;
+        return switch (read.value) {
+            .int => |v| self.intConstantValue(v, read.ty),
+            .float => |v| program_index_mod.floatToIntExact(v),
+            .zeroinit => 0,
+            else => null,
+        };
+    }
     const path = self.qualifiedTypeName(node) orelse return null;
     defer self.alloc.free(path);
     const dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse return null;
@@ -3343,6 +3383,16 @@ pub fn foldQualifiedConstNodeInt(self: *Lowering, node: *const Node, frame: ?*co
 }
 
 pub fn foldQualifiedConstNodeFloat(self: *Lowering, node: *const Node, frame: ?*const ConstFoldFrame) ?f64 {
+    if (self.readsContext(node)) {
+        const read = staticContextValue(self, node) orelse return null;
+        if (!program_index_mod.isCountableConstType(&self.module.types, read.ty)) return null;
+        return switch (read.value) {
+            .int => |v| @floatFromInt(self.intConstantValue(v, read.ty)),
+            .float => |v| v,
+            .zeroinit => 0,
+            else => null,
+        };
+    }
     const sel = constLeaf(self, node) orelse return null;
     const path = self.qualifiedTypeName(node) orelse return null;
     defer self.alloc.free(path);
@@ -3354,6 +3404,7 @@ pub fn foldQualifiedConstNodeFloat(self: *Lowering, node: *const Node, frame: ?*
 }
 
 pub fn qualifiedConstNodeIsFloatTyped(self: *Lowering, node: *const Node, frame: ?*const ConstFoldFrame) bool {
+    if (self.readsContext(node)) return self.static_initializer and isFloat(self.inferExprType(node));
     const sel = constLeaf(self, node) orelse return false;
     if (sel.declared_type) |ty| return isFloat(ty);
     const path = self.qualifiedTypeName(node) orelse return false;

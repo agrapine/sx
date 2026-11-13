@@ -934,7 +934,8 @@ pub const ProtocolGlobalInit = union(enum) {
 /// HERE, before the shape dispatch serializes it field-wise against the
 /// handle's layout and builds a value whose ctx word is a payload byte.
 /// `null` / `---` keep their own meaning and never reach this arm. A
-/// qualified path that names no global is refused.
+/// qualified path that names no global is refused. A read of `context` is the
+/// ordinary serializer's, which copies the default context's handle.
 pub fn protocolGlobalInit(self: *Lowering, vd: *const ast.VarDecl, v: *const Node, proto_ty: TypeId) ProtocolGlobalInit {
     if (proto_ty.isBuiltin()) return .not_applicable;
     const proto_ti = self.module.types.get(proto_ty);
@@ -949,6 +950,7 @@ pub fn protocolGlobalInit(self: *Lowering, vd: *const ast.VarDecl, v: *const Nod
         }
         return .refused;
     };
+    if (self.readsContext(operand)) return .not_applicable;
     if (staticInterfaceGlobal(self, operand)) |g| {
         if (refuseNonConformer(self, proto_ty, self.module.types.formatTypeName(self.alloc, g.ty, null), g.ty, v.span)) return .refused;
     }
@@ -1008,9 +1010,6 @@ pub fn emitDefaultContextGlobalEarly(self: *Lowering) void {
 fn emitDefaultContextGlobalImpl(self: *Lowering, mode: enum { early, final }) void {
     // Already emitted (possibly early) — never emit twice.
     if (self.program_index.contains(.global, "kDefaultContext")) return;
-    const saved_edc = self.emitting_default_context;
-    self.emitting_default_context = true;
-    defer self.emitting_default_context = saved_edc;
     const tbl = &self.module.types;
     const ctx_name_id = tbl.internString("Context");
     const ctx_ty = tbl.findByName(ctx_name_id) orelse return;
