@@ -430,6 +430,14 @@ fluent.place(tabs, fluent.Mod{
 
 Code that draws on a render context blurs with `rc.addBackdropBlur(frame, radius, blur)`.
 
+**Fluent clips** — a `fluent.Mod` with `clip = true` shows what it holds inside its box only, the box's corners rounded by its `corner`:
+
+```sx
+fluent.place(photo, fluent.Mod{ corner = 22.0, clip = true });
+```
+
+Code that draws on a render context clips with `rc.pushClip(frame, radius)`, which cuts what is drawn until its `rc.popClip()`. A clip inside another cuts to both. A region for a tap, focus, scroll or pan declared inside a clip is bounded by the clip's `frame`, corners included.
+
 **Fluent controls** — plain views drawn in the theme. A control over a value the app owns takes a pointer to it, and writes it from its input:
 
 ```sx
