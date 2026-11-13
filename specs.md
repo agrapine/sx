@@ -6692,6 +6692,7 @@ binary because no runtime root reaches it.
 | `wasmShell: string` | `@run` | custom WASM shell template |
 | `binaryPath: string` | compiler | path of the freshly-linked binary |
 | `bundlePath: string`, `bundleId: string` | `@run` or CLI | `.app` / `.apk` output; iOS `CFBundleIdentifier` / Android package |
+| `icon: ?string` | `@run` | the app's icon: a square image `sips` reads (a PNG, an SVG), which the bundler scales to what the target takes, on a host that has `sips`; `null` bundles none |
 | `codesignIdentity: string`, `provisioningProfile: string` | `@run` or CLI | Apple signing identity (`-` = ad-hoc); iOS device `.mobileprovision` |
 | `targetTriple: string` | compiler | canonicalized target triple |
 | `targetFrameworks`, `targetFrameworkPaths: List(string)` | compiler | linker `-framework` names and `-F` search paths (for `Frameworks/` embed) |
@@ -6767,6 +6768,7 @@ the Apple path. Per target:
 | Stage `<bundle>` (rm-rf + mkdir + copy binary + set exe bit) | ✓ | ✓ | ✓ |
 | Write `Info.plist` | minimal `CFBundle*` | + `UIDeviceFamily` + `LSRequiresIPhoneOS` + `UIApplicationSceneManifest` + `DTPlatformName=iPhoneSimulator` | + same with `DTPlatformName=iPhoneOS` |
 | Claim the app's links and fetch in `Info.plist` | `CFBundleURLTypes` for `urlSchemes` | + `UIBackgroundModes` `fetch` and `BGTaskSchedulerPermittedIdentifiers` for `backgroundFetch` | same |
+| Bundle `icon`, staged in `<bundle>.icon` | the ten sizes of an iconset (`sips`), packed by `iconutil` into `Contents/Resources/AppIcon.icns`, which `CFBundleIconFile` names | the `AppIcon` set of an asset catalog holding the icon at 1024 pixels, compiled by `xcrun actool` into `Assets.car` and the loose `AppIcon60x60@2x.png`; the `CFBundleIcons` `actool` reports (the loose files and `CFBundleIconName`) goes into `Info.plist` | same |
 | Embed provisioning profile to `<bundle>/embedded.mobileprovision` | — | — | when `opts.provisioningProfile` set |
 | Embed `Frameworks/<Name>.framework/` (recursive `cp -R` per `-F` search path) | — | when present | when present |
 | Extract entitlements (`security cms -D` + `plutil -extract Entitlements` + `plutil -extract ApplicationIdentifierPrefix.0` + `plutil -replace application-identifier` resolving `<TEAM>.*` → `<TEAM>.<bundleId>`) | — | — | when `opts.provisioningProfile` set |
@@ -6785,8 +6787,9 @@ The Android branch:
 4. **Manifest** — user-supplied via `opts.manifestPath`, or synthesized:
    - `NativeActivity` shape when no `main = true` is declared.
    - `main = true` Activity shape with `android:name="<runtime_path_with_dots>"` + `android:hasCode="true"` otherwise. The Activity is `singleTask`, so a link reaches the running instance through `onNewIntent`; a `VIEW` intent filter opens the `urlSchemes`, and an `autoVerify` one the https links of the `linkDomains`. Each class whose superclass is `android.app.job.JobService` is a `<service>` bound by `BIND_JOB_SERVICE`, with the `RECEIVE_BOOT_COMPLETED` and `INTERNET` permissions, and each whose superclass is `android.content.BroadcastReceiver` a `<receiver>`: one `androidReceivers` claims (`addAndroidReceiver`) is exported to the senders holding its `permission` and filters its `action`, any other is unexported. The app takes the `POST_NOTIFICATIONS` permission and each one `androidPermissions` claims (`addAndroidPermission`).
+   - Either shape names the app's `icon` on its `<application>`, `android:icon="@mipmap/ic_launcher"`.
 5. **Compile the sx-defined classes' Java sources** — each loads the app's library in its static initializer, since the system can start a service in a process no Activity ran in. Write each entry's `javaSource` to `<stage>/java/<pkg>/<Cls>.java`, run `javac --release 11 -classpath <android.jar>` to `<stage>/classes/`, run `d8 --release --lib <android.jar> --output <stage>` to produce `<stage>/classes.dex`. `javac` discovered via `$JAVA_HOME/bin/javac` then `command -v javac`.
-6. **`aapt2 link -I <android.jar> --manifest <m> -o <unaligned>`**.
+6. **`aapt2 link -I <android.jar> --manifest <m> -o <unaligned>`**. With an `icon`, `sips` scales it to `<stage>/res/mipmap-<density>/ic_launcher.png` (48, 72, 96, 144 and 192 pixels from `mdpi` to `xxxhdpi`), `aapt2 compile --dir <stage>/res -o <stage>/res.zip` compiles them, and the link takes `res.zip`.
 7. **Append archives** — `zip -q -r <unaligned> lib/`, then `zip -q <unaligned> classes.dex` (if dex was produced), then `zip` each registered asset dir at its `dest` path.
 8. **`zipalign -f 4 <unaligned> <aligned>`**.
 9. **Debug keystore** — `keytool -genkeypair -keystore <path>` on first use; defaults match Android Studio (`androiddebugkey` alias, password `android`).

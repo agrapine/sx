@@ -143,6 +143,7 @@ pub const entries = [_]Contract{
             .{ .name = "binaryPath", .type_name = "string" },
             .{ .name = "bundlePath", .type_name = "string" },
             .{ .name = "bundleId", .type_name = "string" },
+            .{ .name = "icon", .type_name = "?string" },
             .{ .name = "codesignIdentity", .type_name = "string" },
             .{ .name = "provisioningProfile", .type_name = "string" },
             .{ .name = "targetTriple", .type_name = "string" },

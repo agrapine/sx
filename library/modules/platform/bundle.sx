@@ -56,6 +56,10 @@ bundleMain :: (opts: *@BuildOptions) -> bool {
         return false;
     }
 
+    if icon := opts.icon {
+        if !iconIsSquare(icon) { return false; }
+    }
+
     if opts.isAndroid() {
         return androidBundleMain(opts, binary, bundle, bid);
     }
@@ -116,6 +120,10 @@ bundleMain :: (opts: *@BuildOptions) -> bool {
     if !fs.writeFile(plistPath, plist) {
         print("error: bundle: write Info.plist failed\n");
         return false;
+    }
+
+    if icon := opts.icon {
+        if !appleIcon(opts, icon, bundle, assetRoot) { return false; }
     }
 
     // Embed the provisioning profile if supplied. Required for device
@@ -291,11 +299,18 @@ PLIST, xml.escape(bundleId), xml.escape(exeName), xml.escape(exeName), IOS_MIN_O
 PLIST, xml.escape(bundleId), xml.escape(exeName), xml.escape(exeName), infoPlistClaims(opts, bundleId))
 }
 
-// The Info.plist keys for what the app claims: the URL schemes it opens and,
-// on iOS, the background fetch it runs, whose task identifier is the bundle
-// identifier with `BACKGROUND_FETCH_TASK_SUFFIX`.
+// The Info.plist keys for what the app claims: the URL schemes it opens, on
+// iOS the background fetch it runs, whose task identifier is the bundle
+// identifier with `BACKGROUND_FETCH_TASK_SUFFIX`, and on macOS the `.icns` of
+// its icon. An iOS bundle's icon keys are the ones `actool` reports (`iosIcon`).
 infoPlistClaims :: (opts: *@BuildOptions, bundleId: string) -> string {
     keys := "";
+    if opts.icon != null and opts.isMacos() {
+        keys = concat(keys, format(@string PLIST
+    <key>CFBundleIconFile</key>
+    <string>{}</string>
+PLIST, APPLE_ICON_NAME));
+    }
     if opts.urlSchemes.len > 0 {
         keys = concat(keys, format(@string PLIST
     <key>CFBundleURLTypes</key>
@@ -328,6 +343,120 @@ PLIST);
 PLIST, xml.escape(bundleId), BACKGROUND_FETCH_TASK_SUFFIX));
     }
     keys
+}
+
+// The name of the app's icon in an Apple bundle: the asset catalog's icon set
+// on iOS, the `.icns` on macOS.
+APPLE_ICON_NAME :: "AppIcon";
+
+// Run `cmd`, which folds its stderr into its stdout; a failure prints the
+// output under `tool`'s name.
+runTool :: (cmd: string, tool: string) -> bool {
+    if r := process.run(cmd) {
+        if r.exitCode != 0 {
+            print("error: {} failed:\n", tool);
+            print("{}", r.stdout);
+            return false;
+        }
+        return true;
+    }
+    print("error: {} spawn failed\n", tool);
+    false
+}
+
+// Whether `sips` reads `icon` as a square image; prints why not.
+iconIsSquare :: (icon: string) -> bool {
+    if process.findExecutable("sips") == null {
+        print("error: bundle: an icon needs sips, which this host lacks\n");
+        return false;
+    }
+    cmd :=concat("sips -g pixelWidth -g pixelHeight \"", icon, "\" 2>/dev/null | awk '/pixelWidth:/ { w = $2 } /pixelHeight:/ { h = $2 } END { if (w == \"\" || w == \"<nil>\") exit 2; if (w != h) exit 1 }'");
+    if r := process.run(cmd) {
+        if r.exitCode == 0 { return true; }
+        if r.exitCode == 1 {
+            print("error: bundle: the icon '{}' is not square\n", icon);
+        } else {
+            print("error: bundle: sips reads no image from the icon '{}'\n", icon);
+        }
+        return false;
+    }
+    print("error: sips spawn failed\n");
+    false
+}
+
+// `icon` as a PNG of `pixels` by `pixels` at `out`.
+scaleIcon :: (icon: string, pixels: i64, out: string) -> bool {
+    cmd := format("sips -s format png -z {} {} \"{}\" --out \"{}\" 2>&1", pixels, pixels, icon, out);
+    if r := process.run(cmd) {
+        // sips exits 0 on a file it cannot read.
+        if r.exitCode == 0 and fs.exists(out) { return true; }
+        print("error: bundle: sips failed to scale the icon '{}':\n", icon);
+        print("{}", r.stdout);
+        return false;
+    }
+    print("error: sips spawn failed\n");
+    false
+}
+
+// The bundle's icon made from `icon`, through a stage beside the bundle.
+appleIcon :: (opts: *@BuildOptions, icon: string, bundle: string, resources: string) -> bool {
+    stage := concat(bundle, ".icon");
+    clean := concat("rm -rf \"", stage, "\"");
+    process.run(clean);
+    made := if opts.isMacos() then macosIcon(icon, stage, resources) else iosIcon(opts, icon, stage, bundle);
+    process.run(clean);
+    made
+}
+
+// The macOS icon: the ten sizes of an iconset, which `iconutil` packs into
+// `<resources>/AppIcon.icns`.
+macosIcon :: (icon: string, stage: string, resources: string) -> bool {
+    iconset := pathJoin(stage, concat(APPLE_ICON_NAME, ".iconset"));
+    if !fs.createDirAll(iconset) {
+        print("error: bundle: cannot create dir {}\n", iconset);
+        return false;
+    }
+    points : [5]i64 = .[16, 32, 128, 256, 512];
+    for p in points {
+        if !scaleIcon(icon, p, format("{}/icon_{}x{}.png", iconset, p, p)) { return false; }
+        if !scaleIcon(icon, p * 2, format("{}/icon_{}x{}@2x.png", iconset, p, p)) { return false; }
+    }
+    runTool(format("iconutil -c icns -o \"{}/{}.icns\" \"{}\" 2>&1", resources, APPLE_ICON_NAME, iconset), "iconutil")
+}
+
+// The one image an asset catalog's icon set scales to every size of an iPhone
+// app's icon.
+IOS_ICON_SET :: @string JSON
+{
+  "images" : [
+    { "filename" : "icon.png", "idiom" : "universal", "platform" : "ios", "size" : "1024x1024" }
+  ],
+  "info" : { "author" : "xcode", "version" : 1 }
+}
+JSON;
+
+// The iOS icon: `icon` as the `AppIcon` set of an asset catalog, which
+// `actool` compiles into the bundle as `Assets.car` and the loose
+// `AppIcon60x60@2x.png`. The `CFBundleIcons` it reports for them, which names
+// the loose files and the set, goes into the bundle's Info.plist.
+iosIcon :: (opts: *@BuildOptions, icon: string, stage: string, bundle: string) -> bool {
+    catalog := pathJoin(stage, "Assets.xcassets");
+    iconSet := pathJoin(catalog, concat(APPLE_ICON_NAME, ".appiconset"));
+    if !fs.createDirAll(iconSet) {
+        print("error: bundle: cannot create dir {}\n", iconSet);
+        return false;
+    }
+    if !scaleIcon(icon, 1024, pathJoin(iconSet, "icon.png")) { return false; }
+    if !fs.writeFile(pathJoin(iconSet, "Contents.json"), IOS_ICON_SET) {
+        print("error: bundle: cannot write the icon set under {}\n", iconSet);
+        return false;
+    }
+    platform := if opts.isIosSimulator() then "iphonesimulator" else "iphoneos";
+    reported := pathJoin(stage, "icons.plist");
+    compile := format("xcrun actool \"{}\" --compile \"{}\" --platform {} --minimum-deployment-target {} --target-device iphone --app-icon {} --output-partial-info-plist \"{}\" 2>&1", catalog, bundle, platform, IOS_MIN_OS, APPLE_ICON_NAME, reported);
+    if !runTool(compile, "actool") { return false; }
+    insert := format("plutil -insert CFBundleIcons -json \"$(plutil -extract CFBundleIcons json -o - \"{}\")\" \"{}/Info.plist\" 2>&1", reported, bundle);
+    runTool(insert, "plutil")
 }
 
 // Read a `.mobileprovision` and write it to
@@ -706,7 +835,8 @@ codesign :: (bundle: string, identity: string, entPath: string) -> bool {
 //   4. For each `main = true` decl: write `<stage>/java/<pkg>/<Cls>.java`,
 //      compile via `javac --release 11 -classpath android.jar`, then
 //      dex via `d8 --release --lib android.jar --output <stage>`.
-//   5. `aapt2 link -I android.jar --manifest <m> -o <apk>.unaligned`.
+//   5. `aapt2 link -I android.jar --manifest <m> -o <apk>.unaligned`, with
+//      the icon's mipmaps (`aapt2 compile`) when the app has an icon.
 //   6. `zip <unaligned> lib/` (from stage cwd) + `zip classes.dex` if
 //      a dex was produced + zip each registered asset dir.
 //   7. `zipalign -f 4 <unaligned> <aligned>`.
@@ -816,6 +946,16 @@ androidBundleMain :: (opts: *@BuildOptions, binary: string, apkPath: string, bun
         }
     }
 
+    // The launcher icon's mipmaps, compiled into the resources the link takes.
+    resources := "";
+    if icon := opts.icon {
+        res := pathJoin(stage, "res");
+        if !androidIconMipmaps(icon, res) { return false; }
+        compiled := pathJoin(stage, "res.zip");
+        if !runTool(format("\"{}\" compile --dir \"{}\" -o \"{}\" 2>&1", aapt2Path, res, compiled), "aapt2 compile") { return false; }
+        resources = format(" \"{}\"", compiled);
+    }
+
     // aapt2 link → unaligned apk with manifest + resources.
     unaligned := concat(apkPath, ".unaligned");
     aaptCmd := concat("\"", aapt2Path);
@@ -825,7 +965,7 @@ androidBundleMain :: (opts: *@BuildOptions, binary: string, apkPath: string, bun
     aaptCmd = concat(aaptCmd, manifestUsed);
     aaptCmd = concat(aaptCmd, "\" -o \"");
     aaptCmd = concat(aaptCmd, unaligned);
-    aaptCmd = concat(aaptCmd, "\" 2>&1");
+    aaptCmd = concat(aaptCmd, "\"", resources, " 2>&1");
     if r := process.run(aaptCmd) {
         if r.exitCode != 0 {
             print("error: aapt2 link failed:\n");
@@ -984,6 +1124,31 @@ findHighestSubdir :: (parent: string) -> string {
     ""
 }
 
+// The launcher icon's resource, `@mipmap/ic_launcher`.
+ANDROID_ICON_NAME :: "ic_launcher";
+
+// `icon` at the launcher's size in each density, as
+// `<res>/mipmap-<density>/ic_launcher.png`.
+androidIconMipmaps :: (icon: string, res: string) -> bool {
+    densities : [5]string = .["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"];
+    pixels : [5]i64 = .[48, 72, 96, 144, 192];
+    for density, i in densities, 0.. {
+        dir := format("{}/mipmap-{}", res, density);
+        if !fs.createDirAll(dir) {
+            print("error: apk: cannot create dir {}\n", dir);
+            return false;
+        }
+        if !scaleIcon(icon, pixels[i], format("{}/{}.png", dir, ANDROID_ICON_NAME)) { return false; }
+    }
+    true
+}
+
+// The `<application>` attribute naming the launcher icon the app has.
+androidIconAttribute :: (opts: *@BuildOptions) -> string {
+    if opts.icon == null { return ""; }
+    format(" android:icon=\"@mipmap/{}\"", ANDROID_ICON_NAME)
+}
+
 // `libfoo.so` → `foo`. Android's `android.app.lib_name` meta-data
 // wants the trimmed name; the loader prepends `lib` and appends `.so`
 // at runtime.
@@ -1023,7 +1188,8 @@ libNameFromSoBasename :: (basename: string) -> string {
 // the boot permission for and a fetch the network permission, and each that
 // extends BroadcastReceiver a receiver, exported to the senders of the
 // action it claims or else reached by the app's own broadcasts only. The app
-// may ask the user to let it notify, and takes the permissions it claims.
+// may ask the user to let it notify, and takes the permissions it claims. An
+// app with an icon names its mipmaps in `android:icon`.
 // Otherwise it falls back to the legacy NativeActivity shape with an
 // `android.app.lib_name` meta-data entry pointing at the .so.
 buildAndroidManifest :: (opts: *@BuildOptions, package: string, libName: string) -> string {
@@ -1044,7 +1210,7 @@ buildAndroidManifest :: (opts: *@BuildOptions, package: string, libName: string)
     android:versionName="1.0">
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-{}    <application android:label="{}" android:hasCode="true">
+{}    <application android:label="{}"{} android:hasCode="true">
         <activity
             android:name="{}"
             android:exported="true"
@@ -1059,7 +1225,7 @@ buildAndroidManifest :: (opts: *@BuildOptions, package: string, libName: string)
 {}        </activity>
 {}{}    </application>
 </manifest>
-MANIFEST, pkgEsc, androidPermissions(opts), libEsc, clsEsc, libEsc, androidLinkFilters(opts), androidServices(opts), androidReceivers(opts));
+MANIFEST, pkgEsc, androidPermissions(opts), libEsc, androidIconAttribute(opts), clsEsc, libEsc, androidLinkFilters(opts), androidServices(opts), androidReceivers(opts));
     }
     // NativeActivity fallback — the .so provides ANativeActivity_onCreate.
     format(@string MANIFEST
@@ -1069,7 +1235,7 @@ MANIFEST, pkgEsc, androidPermissions(opts), libEsc, clsEsc, libEsc, androidLinkF
     android:versionCode="1"
     android:versionName="1.0">
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
-    <application android:label="{}" android:hasCode="false">
+    <application android:label="{}"{} android:hasCode="false">
         <activity
             android:name="android.app.NativeActivity"
             android:exported="true"
@@ -1083,7 +1249,7 @@ MANIFEST, pkgEsc, androidPermissions(opts), libEsc, clsEsc, libEsc, androidLinkF
         </activity>
     </application>
 </manifest>
-MANIFEST, pkgEsc, libEsc, libEsc, libEsc)
+MANIFEST, pkgEsc, libEsc, androidIconAttribute(opts), libEsc, libEsc)
 }
 
 ANDROID_JOB_SERVICE :: "android.app.job.JobService";

@@ -2028,6 +2028,45 @@ test "comptime_vm bridge: materializeValue → snapshotValue round-trips a snaps
     try std.testing.expectEqual(@as(usize, 0), e_back.aggregate[2].aggregate[0].aggregate.len);
 }
 
+test "comptime_vm bridge: an optional round-trips a snapshot present and null" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var module = Module.init(alloc);
+    defer module.deinit();
+    const table = &module.types;
+
+    // `?string` is its child with a null pointer word; `?i64` is its payload
+    // and a flag byte.
+    const fields = [_]types.TypeInfo.StructInfo.Field{
+        .{ .name = table.internString("icon"), .ty = table.optionalOf(.string) },
+        .{ .name = table.internString("count"), .ty = table.optionalOf(.i64) },
+    };
+    const state_ty = table.intern(.{ .@"struct" = .{ .name = table.internString("State"), .fields = &fields } });
+
+    var v = vm.Vm.init(alloc);
+    v.table = table;
+    v.module = &module;
+    defer v.deinit();
+    table.pointer_size = @sizeOf(usize);
+
+    const count = [_]Value{ .{ .int = 7 }, .{ .boolean = true } };
+    const present = [_]Value{ .{ .string = "icon.png" }, .{ .aggregate = &count } };
+    const p_back = try v.snapshotValue(a, table, try v.materializeValue(table, state_ty, .{ .aggregate = &present }), state_ty);
+    try std.testing.expectEqualStrings("icon.png", p_back.aggregate[0].string);
+    try std.testing.expectEqual(@as(i64, 7), p_back.aggregate[1].aggregate[0].int);
+    try std.testing.expect(p_back.aggregate[1].aggregate[1].boolean);
+
+    const absent = [_]Value{ .null_val, .null_val };
+    const n_back = try v.snapshotValue(a, table, try v.materializeValue(table, state_ty, .{ .aggregate = &absent }), state_ty);
+    try std.testing.expect(n_back.aggregate[0] == .null_val);
+    try std.testing.expect(n_back.aggregate[1] == .null_val);
+
+    const unset = try v.snapshotValue(a, table, try v.materializeValue(table, state_ty, .undef), state_ty);
+    try std.testing.expect(unset.aggregate[0] == .null_val);
+}
+
 test "comptime_vm: integer constants and arguments produce normalized raw words" {
     const alloc = std.testing.allocator;
     var table = types.TypeTable.init(alloc);
