@@ -779,9 +779,12 @@ Container :: struct {
   count := 0;                       // i64
 }
 ```
-A default with no type of its own (`null`, `---`, an enum literal such as
-`.north`, a call that returns nothing) is a compile error that asks for the
-field's type: `field 'next' has no type: its default has none of its own`.
+A default with no type of its own (`null`) is a compile error that asks for
+the field's type: `field 'next' has no type: its default has none of its own`.
+A default may read a global that takes its type from `context`. An array
+dimension that measures the struct (`[@sizeOf(Container)]u8`) is then a compile
+error, as the field's type is not known where the dimension folds: `the layout
+of 'Container' is not final here: its field 'allocator' has no type yet`.
 
 A field without an explicit default whose type has no default value has no
 default either: a literal that leaves it out, and `@default` of its struct, is
