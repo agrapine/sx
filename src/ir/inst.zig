@@ -955,4 +955,40 @@ pub const ConstantValue = union(enum) {
     func_ref: FuncId,
     /// Relocatable address of another IR global (e.g. `p : *T = @g`).
     global_ref: GlobalId,
+
+    /// Structural equality. Floats compare by bits.
+    pub fn eql(a: ConstantValue, b: ConstantValue) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .int => |v| v == b.int,
+            .float => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(b.float)),
+            .boolean => |v| v == b.boolean,
+            .string => |v| v == b.string,
+            .null_val, .undef, .zeroinit => true,
+            .aggregate => |elems| elems.len == b.aggregate.len and for (elems, b.aggregate) |x, y| {
+                if (!x.eql(y)) break false;
+            } else true,
+            .vtable => |ids| std.mem.eql(FuncId, ids, b.vtable),
+            .func_ref => |v| v == b.func_ref,
+            .global_ref => |v| v == b.global_ref,
+        };
+    }
+
+    pub fn hash(self: ConstantValue, hasher: *std.hash.Wyhash) void {
+        std.hash.autoHash(hasher, std.meta.activeTag(self));
+        switch (self) {
+            .int => |v| std.hash.autoHash(hasher, v),
+            .float => |v| std.hash.autoHash(hasher, @as(u64, @bitCast(v))),
+            .boolean => |v| std.hash.autoHash(hasher, v),
+            .string => |v| std.hash.autoHash(hasher, v),
+            .null_val, .undef, .zeroinit => {},
+            .aggregate => |elems| {
+                std.hash.autoHash(hasher, elems.len);
+                for (elems) |e| e.hash(hasher);
+            },
+            .vtable => |ids| std.hash.autoHashStrat(hasher, ids, .Deep),
+            .func_ref => |v| std.hash.autoHash(hasher, v),
+            .global_ref => |v| std.hash.autoHash(hasher, v),
+        }
+    }
 };

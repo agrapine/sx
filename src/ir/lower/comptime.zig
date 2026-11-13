@@ -36,20 +36,19 @@ const isFloat = Lowering.isFloat;
 /// Try to convert an array literal's elements into a compile-time
 /// ConstantValue.aggregate, a `[N:X]T`'s terminator included. `array_ty` is the
 /// array's resolved TypeId; its element type drives type-aware serialization of
-/// struct-literal and nested-array elements. An empty literal at an
-/// unterminated slice type folds to a zero-length slice over a static `[0]T`.
-/// Returns null for any other non-array type or when an element is not a
-/// compile-time constant.
+/// struct-literal and nested-array elements. A literal at an unterminated
+/// slice type folds to a slice over a static `[N]T`. Returns null for any
+/// other non-array type or when an element is not a compile-time constant.
 pub fn constArrayLiteral(self: *Lowering, elements: []const *const Node, array_ty: TypeId) ?inst_mod.ConstantValue {
     return constArrayLiteralInner(self, elements, array_ty, null);
 }
 
 fn constArrayLiteralInner(self: *Lowering, elements: []const *const Node, array_ty: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
     if (self.module.types.sliceInfoOf(array_ty)) |s| {
-        if (elements.len != 0 or s.sentinel != null) return null;
+        if (s.sentinel != null) return null;
         const fields = self.alloc.alloc(inst_mod.ConstantValue, 2) catch return null;
-        fields[0] = .{ .global_ref = emptyArray(self, s.element) };
-        fields[1] = .{ .int = 0 };
+        fields[0] = .{ .global_ref = constArrayGlobalInner(self, elements, s.element, frame) orelse return null };
+        fields[1] = .{ .int = @intCast(elements.len) };
         return .{ .aggregate = fields };
     }
     if (array_ty.isBuiltin()) return null;
@@ -65,18 +64,50 @@ fn constArrayLiteralInner(self: *Lowering, elements: []const *const Node, array_
     return .{ .aggregate = vals };
 }
 
-/// The `[0]T` global a folded empty `[]T` points at. Its address is not null,
-/// so the slice reads present as a `?[]T`, as a runtime `.[]` does.
-fn emptyArray(self: *Lowering, element: TypeId) inst_mod.GlobalId {
-    if (self.empty_arrays.get(element)) |gid| return gid;
-    const gid = self.module.addGlobal(.{
-        .name = self.module.types.internString("__sx_empty_array"),
-        .ty = self.module.types.arrayOf(element, 0),
-        .init_val = .zeroinit,
-        .is_const = true,
-    });
-    self.empty_arrays.put(element, gid) catch @panic("out of memory");
-    return gid;
+/// An array constant by its type and value.
+pub const StaticArray = struct {
+    ty: TypeId,
+    value: inst_mod.ConstantValue,
+
+    pub const Context = struct {
+        pub fn hash(_: Context, key: StaticArray) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&hasher, key.ty);
+            key.value.hash(&hasher);
+            return hasher.final();
+        }
+
+        pub fn eql(_: Context, a: StaticArray, b: StaticArray) bool {
+            return a.ty == b.ty and a.value.eql(b.value);
+        }
+    };
+};
+
+pub const StaticArrays = std.HashMap(StaticArray, inst_mod.GlobalId, StaticArray.Context, std.hash_map.default_max_load_percentage);
+
+/// The static `[N]T` global a slice of an array literal of `element`s points
+/// at. In a constant it is immutable and shared by every literal of the same
+/// value; in a mutable global's initializer it is writable and that slice's
+/// own. A `[0]T` has an address too, so an empty slice reads present as a
+/// `?[]T`, as a runtime `.[]` does. Null when an element is not a
+/// compile-time constant.
+pub fn constArrayGlobal(self: *Lowering, elements: []const *const Node, element: TypeId) ?inst_mod.GlobalId {
+    return constArrayGlobalInner(self, elements, element, null);
+}
+
+fn constArrayGlobalInner(self: *Lowering, elements: []const *const Node, element: TypeId, frame: ?*const ConstFoldFrame) ?inst_mod.GlobalId {
+    const ty = self.module.types.arrayOf(element, @intCast(elements.len));
+    const value: inst_mod.ConstantValue = if (elements.len == 0)
+        .zeroinit
+    else
+        constArrayLiteralInner(self, elements, ty, frame) orelse return null;
+    const name = self.module.types.internString("__sx_array");
+    if (self.global_initializer != null)
+        return self.module.addGlobal(.{ .name = name, .ty = ty, .init_val = value });
+    const entry = self.static_arrays.getOrPut(.{ .ty = ty, .value = value }) catch @panic("out of memory");
+    if (!entry.found_existing)
+        entry.value_ptr.* = self.module.addGlobal(.{ .name = name, .ty = ty, .init_val = value, .is_const = true });
+    return entry.value_ptr.*;
 }
 
 /// A `[N:X]T` terminator as a constant of the element type.
@@ -3128,6 +3159,9 @@ fn buildComptimeWrapper(self: *Lowering, prefix: []const u8, phase: ComptimePhas
 
 /// `expr` built in `global`, a `ty`, and read back.
 fn lowerIntoGlobal(self: *Lowering, expr: *const Node, ty: TypeId, global: inst_mod.GlobalId) Ref {
+    const saved_static = self.static_literal;
+    self.static_literal = true;
+    defer self.static_literal = saved_static;
     const slot = self.builder.emit(.{ .global_addr = global }, self.module.types.ptrTo(ty));
     if (Lowering.initializesInPlace(expr)) self.target_slot = .{ .ptr = slot, .ty = ty };
     const value = lowerComptimeResult(self, expr, ty);
@@ -3682,8 +3716,10 @@ const ConstEnvironmentPin = struct {
     use_site: UseSiteValues,
     substitution: Lowering.SubstitutionPin,
 
-    /// The use site's value bindings, each of which hides a same-named module alias.
+    /// The use site's value bindings, each of which hides a same-named module
+    /// alias, and the global it initializes.
     const UseSiteValues = struct {
+        global_initializer: ?*const ast.VarDecl,
         scope: ?*Scope,
         range_cursor: ?*const lower.RangeCursor,
         comptime_param_nodes: ?std.StringHashMap(ComptimeArgument),

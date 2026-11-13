@@ -2006,6 +2006,9 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
         self.evaluated_globals.put(self.alloc, vd, {}) catch @panic("out of memory");
         return;
     }
+    const saved_global = self.global_initializer;
+    self.global_initializer = vd;
+    defer self.global_initializer = saved_global;
     // Folding can append to `module.globals`, moving its items.
     const init_val = self.globalInitValue(vd, gi.ty);
     self.module.globals.items[gi.id.index()].init_val = init_val;
@@ -2084,10 +2087,12 @@ fn lowerRunGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
         }
         return;
     }
-    const func_id = if (self.evaluated_globals.contains(vd))
-        self.createGlobalBuilder(vd.name, expr, gi.id, gi.ty)
-    else
-        self.createRunInitializer(vd.name, expr, gi.ty);
+    const func_id = if (self.evaluated_globals.contains(vd)) built: {
+        const saved_global = self.global_initializer;
+        self.global_initializer = vd;
+        defer self.global_initializer = saved_global;
+        break :built self.createGlobalBuilder(vd.name, expr, gi.id, gi.ty);
+    } else self.createRunInitializer(vd.name, expr, gi.ty);
     initializeBy(self, gi.id, func_id);
 }
 
@@ -4634,6 +4639,9 @@ pub fn emitModuleConst(self: *Lowering, name: []const u8, ci: ModuleConstInfo, e
             const untyped = ci.declared_type == null and program_index_mod.untypedConst(ci.value, self) != null;
             var demand = self.enterDemand(if (ci.declared_type) |ty| .{ .coerce = ty } else if (untyped) null else .{ .inferred = ci.ty });
             defer demand.restore();
+            const saved_static = self.static_literal;
+            self.static_literal = true;
+            defer self.static_literal = saved_static;
             const ref = self.lowerExpr(ci.value);
             if (ci.value.data != .call or self.fieldCall(ci.value) != null or self.builder.getRefType(ref) != .void or errorCount(self) != errors_before) return ref;
             if (self.diagnostics) |d|
