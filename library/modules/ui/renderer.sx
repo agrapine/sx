@@ -20,6 +20,16 @@ MAX_UI_VERTICES  :i64: 16384;
 // from `uv` and the rest of `params`; see ui/tessellator.sx.
 private PATH_MODE :f32: -3.0;
 
+// `params.x` of a shadow quad's vertices and of an inset shadow's. `uv` is
+// the vertex from the centre of the box that casts it, and the rest of
+// `params` the deviation of the blur and the box's half size; `stroke` holds
+// the box's corner radius, then the shadow's offset and its spread.
+private SHADOW_MODE :f32: -4.0;
+private INSET_SHADOW_MODE :f32: -5.0;
+
+// How many deviations of its blur a shadow is drawn out to.
+private SHADOW_REACH :f32: 3.0;
+
 // The gradients a batch draws in, as the fragment stage reads them: three
 // vectors a gradient — the two rows of its space with its shape after the
 // first, then its first stop and stop count — and two a stop: its colour
@@ -495,6 +505,12 @@ UIRenderer :: struct {
                     self.reserveGradients(tree, node.fill, node.stroke);
                     self.drawPath(self.ink(tree, node.stroke, node.opacity * self.paths.alpha));
                 }
+                case .shadow: {
+                    self.pushShadow(tree, node);
+                }
+                case .insetShadow: {
+                    self.pushShadow(tree, node);
+                }
                 case .clipPush: {
                     self.flush();
                     dpi := self.dpiScale;
@@ -695,6 +711,57 @@ UIRenderer :: struct {
         }
     }
 
+    // The quad a shadow node covers: its box for an inset one, and for an
+    // outer one as far as the blur of its shape reaches. A blur is drawn no
+    // narrower than a pixel, so a shape with none has a smooth edge.
+    pushShadow :: (self: *UIRenderer, tree: *RenderTree, node: RenderNode) {
+        sigma := max(node.shadowBlur * 0.5, 0.5 / self.dpiScale);
+        mode := INSET_SHADOW_MODE;
+        quad := node.frame;
+        if node.type == .shadow {
+            cast := node.frame.expand(node.shadowSpread);
+            if cast.size.width <= 0.0 or cast.size.height <= 0.0 { return; }
+            cast.origin = cast.origin.add(node.shadowOffset);
+            mode = SHADOW_MODE;
+            quad = cast.expand(SHADOW_REACH * sigma);
+        }
+        if self.vertexCount + 6 > MAX_UI_VERTICES {
+            self.flush();
+        }
+
+        ink := self.ink(tree, node.fill, node.opacity);
+        cx := node.frame.midX();
+        cy := node.frame.midY();
+        x0 := quad.origin.x;
+        y0 := quad.origin.y;
+        x1 := quad.maxX();
+        y1 := quad.maxY();
+        corners : [6]Point = .[
+            .{ x = x0, y = y0 }, .{ x = x1, y = y0 }, .{ x = x0, y = y1 },
+            .{ x = x1, y = y0 }, .{ x = x1, y = y1 }, .{ x = x0, y = y1 },
+        ];
+        for p in corners {
+            off := self.vertexCount * UI_VERTEX_FLOATS;
+            self.vertices[off + 0] = p.x;
+            self.vertices[off + 1] = p.y;
+            self.vertices[off + 2] = p.x - cx;
+            self.vertices[off + 3] = p.y - cy;
+            self.vertices[off + 4] = ink.r;
+            self.vertices[off + 5] = ink.g;
+            self.vertices[off + 6] = ink.b;
+            self.vertices[off + 7] = ink.a;
+            self.vertices[off + 8] = mode;
+            self.vertices[off + 9] = sigma;
+            self.vertices[off + 10] = node.frame.size.width * 0.5;
+            self.vertices[off + 11] = node.frame.size.height * 0.5;
+            self.vertices[off + 12] = node.cornerRadius;
+            self.vertices[off + 13] = node.shadowOffset.x;
+            self.vertices[off + 14] = node.shadowOffset.y;
+            self.vertices[off + 15] = node.shadowSpread;
+            self.vertexCount += 1;
+        }
+    }
+
     renderText :: (self: *UIRenderer, node: RenderNode, face: *Face, tc: Ink) {
         font := gFont;
         self.bindTexture(font.textureId);
@@ -827,12 +894,67 @@ float roundedBoxSDF(vec2 center, vec2 half_size, float radius) {
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// The radius of a corner of radius `r` once its box has grown by `by` on
+// every side, shrunk for a negative `by`. A corner rounder than the growth
+// keeps its centre; a sharper one stays nearer sharp, and a sharp one sharp.
+float grownRadius(float r, float by) {
+    if (by <= 0.0 || r >= by) { return max(r + by, 0.0); }
+    float k = r / by - 1.0;
+    return r + by * (1.0 + k * k * k);
+}
+
+// The error function, within 0.0005.
+vec2 erf2(vec2 x) {
+    vec2 s = sign(x);
+    vec2 a = min(abs(x), vec2(4.0));
+    vec2 d = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+    d *= d;
+    return s - s / (d * d);
+}
+
+// The box of `half_size` around the origin, its corners rounded by `radius`,
+// blurred by a Gaussian of deviation `sigma` and read at `p`. A row's blur
+// along x is exact; down y, four rows stand for the ones within three
+// deviations of `p`.
+float blurredBox(vec2 p, vec2 half_size, float radius, float sigma) {
+    float low = p.y - half_size.y;
+    float high = p.y + half_size.y;
+    float start = clamp(-3.0 * sigma, low, high);
+    float end = clamp(3.0 * sigma, low, high);
+    float stride = (end - start) / 4.0;
+    float y = start + stride * 0.5;
+    float sum = 0.0;
+    for (int i = 0; i < 4; i++) {
+        float inward = min(half_size.y - radius - abs(p.y - y), 0.0);
+        float reach = half_size.x - radius + sqrt(max(radius * radius - inward * inward, 0.0));
+        vec2 edges = 0.5 + 0.5 * erf2((p.x + vec2(-reach, reach)) * (0.70710678 / sigma));
+        sum += (edges.y - edges.x) * exp(-(y * y) / (2.0 * sigma * sigma)) * stride;
+        y += stride;
+    }
+    return sum / (2.50662827 * sigma);
+}
+
 void main() {
     float mode = vParams.x;
     float border = vParams.y;
     vec2 rectSize = vParams.zw;
 
-    if (mode < -2.5) {
+    if (mode < -3.5) {
+        // Shadow mode (mode == -4.0, inset -5.0): vUV is the pixel from the
+        // centre of the box, vParams.y the blur's deviation and vParams.zw
+        // the box's half size; vStroke holds the box's corner radius, then
+        // the shadow's offset and its spread.
+        bool inset = mode < -4.5;
+        float radius = vStroke.x;
+        float grow = inset ? -vStroke.w : vStroke.w;
+        vec2 cast_half = max(vParams.zw + vec2(grow), vec2(0.0));
+        float blurred = blurredBox(vUV - vStroke.yz, cast_half, grownRadius(radius, grow), vParams.y);
+        float dist = roundedBoxSDF(vUV, vParams.zw, radius);
+        float aa = fwidth(dist);
+        float outside = smoothstep(-aa, aa, dist);
+        float cover = inset ? (1.0 - blurred) * (1.0 - outside) : blurred * outside;
+        FragColor = vec4(vColor.rgb, vColor.a * cover);
+    } else if (mode < -2.5) {
         // Path mode (mode == -3.0): coverage from the distances in vUV and
         // vParams.w, vParams.y the reach and vParams.z pixels per unit.
         float k = vParams.z;
@@ -885,17 +1007,17 @@ UI_VERT_SRC_ES :: @string GLSL
 #version 300 es
 precision mediump float;
 layout(location = 0) in highp vec2 aPos;
-layout(location = 1) in vec2 aUV;
+layout(location = 1) in highp vec2 aUV;
 layout(location = 2) in vec4 aColor;
-layout(location = 3) in vec4 aParams;
-layout(location = 4) in vec4 aStroke;
+layout(location = 3) in highp vec4 aParams;
+layout(location = 4) in highp vec4 aStroke;
 
 uniform mat4 uProj;
 
-out vec2 vUV;
+out highp vec2 vUV;
 out vec4 vColor;
-out vec4 vParams;
-out vec4 vStroke;
+out highp vec4 vParams;
+out highp vec4 vStroke;
 out highp vec2 vPos;
 
 void main() {
@@ -911,10 +1033,10 @@ GLSL;
 UI_FRAG_SRC_ES :: @string GLSL
 #version 300 es
 precision mediump float;
-in vec2 vUV;
+in highp vec2 vUV;
 in vec4 vColor;
-in vec4 vParams;
-in vec4 vStroke;
+in highp vec4 vParams;
+in highp vec4 vStroke;
 in highp vec2 vPos;
 
 uniform sampler2D uTex;
@@ -950,9 +1072,49 @@ vec4 paint(vec4 c) {
     return vec4(col.rgb / max(col.a, 0.0001), col.a * c.a);
 }
 
-float roundedBoxSDF(vec2 center, vec2 half_size, float radius) {
-    vec2 q = abs(center) - half_size + vec2(radius);
+highp float roundedBoxSDF(highp vec2 center, highp vec2 half_size, highp float radius) {
+    highp vec2 q = abs(center) - half_size + vec2(radius);
     return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+// The radius of a corner of radius `r` once its box has grown by `by` on
+// every side, shrunk for a negative `by`. A corner rounder than the growth
+// keeps its centre; a sharper one stays nearer sharp, and a sharp one sharp.
+highp float grownRadius(highp float r, highp float by) {
+    if (by <= 0.0 || r >= by) { return max(r + by, 0.0); }
+    highp float k = r / by - 1.0;
+    return r + by * (1.0 + k * k * k);
+}
+
+// The error function, within 0.0005.
+highp vec2 erf2(highp vec2 x) {
+    highp vec2 s = sign(x);
+    highp vec2 a = min(abs(x), vec2(4.0));
+    highp vec2 d = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+    d *= d;
+    return s - s / (d * d);
+}
+
+// The box of `half_size` around the origin, its corners rounded by `radius`,
+// blurred by a Gaussian of deviation `sigma` and read at `p`. A row's blur
+// along x is exact; down y, four rows stand for the ones within three
+// deviations of `p`.
+highp float blurredBox(highp vec2 p, highp vec2 half_size, highp float radius, highp float sigma) {
+    highp float low = p.y - half_size.y;
+    highp float high = p.y + half_size.y;
+    highp float start = clamp(-3.0 * sigma, low, high);
+    highp float end = clamp(3.0 * sigma, low, high);
+    highp float stride = (end - start) / 4.0;
+    highp float y = start + stride * 0.5;
+    highp float sum = 0.0;
+    for (int i = 0; i < 4; i++) {
+        highp float inward = min(half_size.y - radius - abs(p.y - y), 0.0);
+        highp float reach = half_size.x - radius + sqrt(max(radius * radius - inward * inward, 0.0));
+        highp vec2 edges = 0.5 + 0.5 * erf2((p.x + vec2(-reach, reach)) * (0.70710678 / sigma));
+        sum += (edges.y - edges.x) * exp(-(y * y) / (2.0 * sigma * sigma)) * stride;
+        y += stride;
+    }
+    return sum / (2.50662827 * sigma);
 }
 
 void main() {
@@ -960,7 +1122,22 @@ void main() {
     float border = vParams.y;
     vec2 rectSize = vParams.zw;
 
-    if (mode < -2.5) {
+    if (mode < -3.5) {
+        // Shadow mode (mode == -4.0, inset -5.0): vUV is the pixel from the
+        // centre of the box, vParams.y the blur's deviation and vParams.zw
+        // the box's half size; vStroke holds the box's corner radius, then
+        // the shadow's offset and its spread.
+        bool inset = mode < -4.5;
+        highp float radius = vStroke.x;
+        highp float grow = inset ? -vStroke.w : vStroke.w;
+        highp vec2 cast_half = max(vParams.zw + vec2(grow), vec2(0.0));
+        highp float blurred = blurredBox(vUV - vStroke.yz, cast_half, grownRadius(radius, grow), vParams.y);
+        highp float dist = roundedBoxSDF(vUV, vParams.zw, radius);
+        highp float aa = fwidth(dist);
+        float outside = smoothstep(-aa, aa, dist);
+        float cover = inset ? (1.0 - blurred) * (1.0 - outside) : blurred * outside;
+        FragColor = vec4(vColor.rgb, vColor.a * cover);
+    } else if (mode < -2.5) {
         // Path mode (mode == -3.0): coverage from the distances in vUV and
         // vParams.w, vParams.y the reach and vParams.z pixels per unit.
         float k = vParams.z;
@@ -1090,6 +1267,46 @@ static float roundedBoxSDF(float2 center, float2 half_size, float radius) {
     return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+// The radius of a corner of radius `r` once its box has grown by `by` on
+// every side, shrunk for a negative `by`. A corner rounder than the growth
+// keeps its centre; a sharper one stays nearer sharp, and a sharp one sharp.
+static float grownRadius(float r, float by) {
+    if (by <= 0.0 || r >= by) { return max(r + by, 0.0); }
+    float k = r / by - 1.0;
+    return r + by * (1.0 + k * k * k);
+}
+
+// The error function, within 0.0005.
+static float2 erf2(float2 x) {
+    float2 s = sign(x);
+    float2 a = min(abs(x), float2(4.0));
+    float2 d = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
+    d *= d;
+    return s - s / (d * d);
+}
+
+// The box of `half_size` around the origin, its corners rounded by `radius`,
+// blurred by a Gaussian of deviation `sigma` and read at `p`. A row's blur
+// along x is exact; down y, four rows stand for the ones within three
+// deviations of `p`.
+static float blurredBox(float2 p, float2 half_size, float radius, float sigma) {
+    float low = p.y - half_size.y;
+    float high = p.y + half_size.y;
+    float start = clamp(-3.0 * sigma, low, high);
+    float end = clamp(3.0 * sigma, low, high);
+    float stride = (end - start) / 4.0;
+    float y = start + stride * 0.5;
+    float sum = 0.0;
+    for (int i = 0; i < 4; i++) {
+        float inward = min(half_size.y - radius - abs(p.y - y), 0.0);
+        float reach = half_size.x - radius + sqrt(max(radius * radius - inward * inward, 0.0));
+        float2 edges = 0.5 + 0.5 * erf2((p.x + float2(-reach, reach)) * (0.70710678 / sigma));
+        sum += (edges.y - edges.x) * exp(-(y * y) / (2.0 * sigma * sigma)) * stride;
+        y += stride;
+    }
+    return sum / (2.50662827 * sigma);
+}
+
 fragment float4 fmain(VOut in [[stage_in]],
                       texture2d<float> tex [[texture(0)]],
                       constant GradientTable& table [[buffer(0)]]) {
@@ -1099,7 +1316,22 @@ fragment float4 fmain(VOut in [[stage_in]],
     float border = in.params.y;
     float2 rectSize = in.params.zw;
 
-    if (mode < -2.5) {
+    if (mode < -3.5) {
+        // Shadow mode (mode == -4.0, inset -5.0): uv is the pixel from the
+        // centre of the box, params.y the blur's deviation and params.zw the
+        // box's half size; stroke holds the box's corner radius, then the
+        // shadow's offset and its spread.
+        bool inset = mode < -4.5;
+        float radius = in.stroke.x;
+        float grow = inset ? -in.stroke.w : in.stroke.w;
+        float2 cast_half = max(in.params.zw + float2(grow), float2(0.0));
+        float blurred = blurredBox(in.uv - in.stroke.yz, cast_half, grownRadius(radius, grow), in.params.y);
+        float dist = roundedBoxSDF(in.uv, in.params.zw, radius);
+        float aa = fwidth(dist);
+        float outside = smoothstep(-aa, aa, dist);
+        float cover = inset ? (1.0 - blurred) * (1.0 - outside) : blurred * outside;
+        return float4(in.color.rgb, in.color.a * cover);
+    } else if (mode < -2.5) {
         // Path mode (mode == -3.0): coverage from the distances in uv and
         // params.w, params.y the reach and params.z pixels per unit.
         float k = in.params.z;
