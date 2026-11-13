@@ -208,11 +208,11 @@ pub const ErrorFlow = struct {
                 for (ma.values) |v| self.flowExpr(v, ctx, proven.*);
                 return false;
             },
-            .return_stmt => |r| {
+            .return_expr => |r| {
                 if (r.value) |v| self.flowExpr(v, ctx, proven.*);
                 return true;
             },
-            .raise_stmt => |rs| {
+            .raise_expr => |rs| {
                 self.flowExpr(rs.tag, ctx, proven.*);
                 return true;
             },

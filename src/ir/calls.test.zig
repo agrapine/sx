@@ -406,7 +406,7 @@ test "plan: free-function UFCS prepends receiver, distinct from namespace_fn" {
     const counter = module.types.intern(.{ .@"struct" = .{ .name = module.types.internString("Counter"), .fields = &.{} } });
     const c_param = ast.Param{ .name = "c", .name_span = .{ .start = 0, .end = 0 }, .type_expr = typeExpr(alloc, "Counter") };
     const params = [_]ast.Param{c_param};
-    const ret_stmt = mk(alloc, .{ .return_stmt = .{ .value = intLit(alloc, 7) } });
+    const ret_stmt = mk(alloc, .{ .return_expr = .{ .value = intLit(alloc, 7) } });
     const body = mk(alloc, .{ .block = .{ .stmts = &[_]*Node{ret_stmt} } });
     const function = mk(alloc, .{ .fn_decl = .{ .name = "bump", .params = &params, .return_type = typeExpr(alloc, "i32"), .body = body, .is_ufcs = true } });
     try std.testing.expect(try table.claim(env, function));

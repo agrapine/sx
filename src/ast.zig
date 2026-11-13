@@ -65,7 +65,7 @@ pub const Node = struct {
         comptime_expr: ComptimeExpr,
         error_directive: ErrorDirective,
         insert_expr: InsertExpr,
-        return_stmt: ReturnStmt,
+        return_expr: ReturnExpr,
         import_decl: ImportDecl,
         namespace_decl: NamespaceDecl,
         scope_decl: ScopeDecl,
@@ -80,7 +80,7 @@ pub const Node = struct {
         many_pointer_type_expr: ManyPointerTypeExpr,
         optional_type_expr: OptionalTypeExpr,
         error_type_expr: ErrorTypeExpr,
-        raise_stmt: RaiseStmt,
+        raise_expr: RaiseExpr,
         try_expr: TryExpr,
         catch_expr: CatchExpr,
         /// `@caller` — a marker legal only inside a parameter's default
@@ -731,7 +731,7 @@ pub const DeferStmt = struct {
 /// `raise EXPR;` — terminates control flow like `return`, populating the
 /// error channel. `tag` is a tag-typed expression: `error.X` (a field
 /// access on the `error` keyword) or a tag-bound variable (`raise e`).
-pub const RaiseStmt = struct {
+pub const RaiseExpr = struct {
     tag: *Node,
 };
 
@@ -794,7 +794,7 @@ pub const InsertExpr = struct {
     expr: *Node,
 };
 
-pub const ReturnStmt = struct {
+pub const ReturnExpr = struct {
     value: ?*Node,
 };
 

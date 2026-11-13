@@ -900,7 +900,7 @@ pub fn raisedChannel(self: *Lowering, ty: TypeId) ?TypeId {
 
 /// `raise EXPR;` — terminate the enclosing failable body via the error
 /// channel: the innermost `try { … }` boundary, else the function itself.
-pub fn lowerRaise(self: *Lowering, rs: *const ast.RaiseStmt, span: ast.Span) void {
+pub fn lowerRaise(self: *Lowering, rs: *const ast.RaiseExpr, span: ast.Span) void {
     // (1) `raise` is legal only inside a failable body — a function, or a
     //     `try { … }` boundary.
     const exit = errorExit(self) orelse {

@@ -606,7 +606,7 @@ test "parser: a `;` ends a statement" {
     try std.testing.expect(stmts[4].data == .assignment);
     try std.testing.expect(stmts[5].data == .if_expr);
     try std.testing.expect(stmts[6].data == .defer_stmt);
-    try std.testing.expect(stmts[7].data == .return_stmt);
+    try std.testing.expect(stmts[7].data == .return_expr);
 }
 
 // A mid-block statement that omits its `;` runs into the one below and the
@@ -792,7 +792,7 @@ test "parser: a `;` terminates a `return` with nothing to return" {
     const stmts = body.data.block.stmts;
     try std.testing.expectEqual(@as(usize, 2), stmts.len);
     try std.testing.expect(stmts[0].data == .call);
-    try std.testing.expect(stmts[1].data.return_stmt.value == null);
+    try std.testing.expect(stmts[1].data.return_expr.value == null);
 
     // A `return` in expression position asks the same question, so the
     // statement after an early `then return;` is not the value it returns.
@@ -804,7 +804,7 @@ test "parser: a `;` terminates a `return` with nothing to return" {
     );
     const early_stmts = early.data.block.stmts;
     try std.testing.expectEqual(@as(usize, 2), early_stmts.len);
-    try std.testing.expect(early_stmts[0].data.if_expr.then_branch.data.return_stmt.value == null);
+    try std.testing.expect(early_stmts[0].data.if_expr.then_branch.data.return_expr.value == null);
     try std.testing.expect(early_stmts[1].data == .call);
 
     // A value before the `;` still belongs to the `return`.
@@ -816,7 +816,7 @@ test "parser: a `;` terminates a `return` with nothing to return" {
     );
     const valued_stmts = valued.data.block.stmts;
     try std.testing.expectEqual(@as(usize, 2), valued_stmts.len);
-    try std.testing.expect(valued_stmts[0].data.if_expr.then_branch.data.return_stmt.value.?.data == .int_literal);
+    try std.testing.expect(valued_stmts[0].data.if_expr.then_branch.data.return_expr.value.?.data == .int_literal);
 }
 
 // Nothing follows the last declaration of a file for it to run into, so the

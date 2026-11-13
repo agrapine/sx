@@ -1674,7 +1674,7 @@ pub const Analyzer = struct {
                     try self.addSymbol(name, .variable, field_ty, span);
                 }
             },
-            .return_stmt => |ret| {
+            .return_expr => |ret| {
                 if (ret.value) |val| {
                     try self.analyzeNode(val);
                 }
@@ -1682,7 +1682,7 @@ pub const Analyzer = struct {
             .defer_stmt => |ds| {
                 try self.analyzeNode(ds.expr);
             },
-            .raise_stmt => |rs| {
+            .raise_expr => |rs| {
                 try self.analyzeNode(rs.tag);
             },
             .try_expr => |te| {
@@ -2226,7 +2226,7 @@ pub fn findNodeAtOffset(node: *Node, offset: u32) ?*Node {
         .destructure_decl => |dd| {
             if (findNodeAtOffset(dd.value, offset)) |found| return found;
         },
-        .return_stmt => |ret| {
+        .return_expr => |ret| {
             if (ret.value) |val| {
                 if (findNodeAtOffset(val, offset)) |found| return found;
             }
@@ -2234,7 +2234,7 @@ pub fn findNodeAtOffset(node: *Node, offset: u32) ?*Node {
         .defer_stmt => |ds| {
             if (findNodeAtOffset(ds.expr, offset)) |found| return found;
         },
-        .raise_stmt => |rs| {
+        .raise_expr => |rs| {
             if (findNodeAtOffset(rs.tag, offset)) |found| return found;
         },
         .try_expr => |te| {

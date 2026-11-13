@@ -342,8 +342,8 @@ fn collectWrites(self: *Lowering, node: *const Node, out: *Writes) void {
             walk(self, j.body, out);
         },
         .comptime_expr => |ce| walk(self, ce.expr, out),
-        .return_stmt => |rs| if (rs.value) |v| walk(self, v, out),
-        .raise_stmt => |rs| walk(self, rs.tag, out),
+        .return_expr => |rs| if (rs.value) |v| walk(self, v, out),
+        .raise_expr => |rs| walk(self, rs.tag, out),
         .try_expr => |te| walk(self, te.operand, out),
         .catch_expr => |ce| {
             walk(self, ce.operand, out);
@@ -657,7 +657,7 @@ pub fn armStaticallyDiverges(self: *Lowering, node: *const Node) bool {
         const stmts = body.data.block.stmts;
         if (stmts.len > 0) {
             switch (stmts[stmts.len - 1].data) {
-                .return_stmt, .raise_stmt, .break_expr, .continue_expr => return true,
+                .return_expr, .raise_expr, .break_expr, .continue_expr => return true,
                 else => {},
             }
         }

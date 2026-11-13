@@ -110,11 +110,11 @@ pub fn printExpr(node: *const Node, writer: Writer) anyerror!void {
             try printExpr(c.body, writer);
         },
         .match_expr => |m| try printMatch(m, writer),
-        .raise_stmt => |r| {
+        .raise_expr => |r| {
             try writer.writeAll("raise ");
             try printExpr(r.tag, writer);
         },
-        .return_stmt => |r| {
+        .return_expr => |r| {
             try writer.writeAll("return");
             if (r.value) |v| {
                 try writer.writeByte(' ');

@@ -3261,7 +3261,7 @@ pub const Parser = struct {
             if (self.atStatementEnd()) {
                 // `return` with no value — terminated by its `;`.
                 try self.expectStatementEnd();
-                return try self.createNode(start, .{ .return_stmt = .{ .value = null } });
+                return try self.createNode(start, .{ .return_expr = .{ .value = null } });
             }
             // Comma-separated return list — the bare multi-value `return` form:
             // `return a, b` (positional) / `return x = a, y = b` (named), no `.(…)`
@@ -3296,7 +3296,7 @@ pub const Parser = struct {
                 ret_elems.items[0].value
             else
                 try self.createNode(start, .{ .tuple_literal = .{ .elements = try ret_elems.toOwnedSlice(self.allocator) } });
-            return try self.createNode(start, .{ .return_stmt = .{ .value = ret_value } });
+            return try self.createNode(start, .{ .return_expr = .{ .value = ret_value } });
         }
 
         // Defer statement: defer { body } | defer <expr>;
@@ -3328,7 +3328,7 @@ pub const Parser = struct {
             self.advance();
             const tag_expr = try self.parseExpr();
             try self.expectStatementEnd();
-            return try self.createNode(start, .{ .raise_stmt = .{ .tag = tag_expr } });
+            return try self.createNode(start, .{ .raise_expr = .{ .tag = tag_expr } });
         }
 
         // Break statement: break;
@@ -4241,7 +4241,7 @@ pub const Parser = struct {
                     null
                 else
                     try self.parseExprRole(pipe);
-                return try self.createNode(start, .{ .return_stmt = .{ .value = value } });
+                return try self.createNode(start, .{ .return_expr = .{ .value = value } });
             },
             .l_bracket, .question => {
                 return try self.parseTypeExpr();
@@ -6309,7 +6309,7 @@ test "a `@run` and a `return` are pipe-parameter defaults" {
     try std.testing.expectEqualStrings("x", run_lam.body.data.identifier.name);
 
     const ret_lam = try pipeLambda(arena.allocator(), "|x: i64 = return 1| x");
-    const value = ret_lam.params[0].default_expr.?.data.return_stmt.value.?;
+    const value = ret_lam.params[0].default_expr.?.data.return_expr.value.?;
     try std.testing.expectEqual(@as(i64, 1), value.data.int_literal.value);
     try std.testing.expectEqualStrings("x", ret_lam.body.data.identifier.name);
 }
@@ -7181,15 +7181,15 @@ test "raise variable form" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const s = try e02FirstStmt(arena.allocator(), "f :: () { raise e; }");
-    try std.testing.expect(s.data == .raise_stmt);
-    try std.testing.expect(s.data.raise_stmt.tag.data == .identifier);
+    try std.testing.expect(s.data == .raise_expr);
+    try std.testing.expect(s.data.raise_expr.tag.data == .identifier);
 }
 
 test "a payload brace group juxtaposes the member it constructs" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const s = try e02FirstStmt(arena.allocator(), "f :: () { raise .C{ v = 1, at = 0 }; }");
-    const constructed = s.data.raise_stmt.tag;
+    const constructed = s.data.raise_expr.tag;
     try std.testing.expect(constructed.data == .juxtaposition);
     const member = constructed.data.juxtaposition.expr;
     try std.testing.expect(member.data == .enum_literal);
@@ -7349,7 +7349,7 @@ test "full failable function parses end-to-end (every failable form)" {
     try std.testing.expect(stmts[0].data == .var_decl and stmts[0].data.var_decl.value.?.data == .null_coalesce);
     try std.testing.expect(stmts[1].data == .var_decl and stmts[1].data.var_decl.value.?.data == .catch_expr);
     try std.testing.expect(stmts[2].data == .if_expr);
-    try std.testing.expect(stmts[3].data == .return_stmt);
+    try std.testing.expect(stmts[3].data == .return_expr);
 }
 
 test "parse Type{ fields } as a juxtaposition" {

@@ -31,7 +31,7 @@ test "error_analysis: convergeInferredErrorSets propagates a callee set across a
     // raiser :: () -> ! { raise .Foo; }
     const r_rt = mk(alloc, .{ .error_type_expr = .{} });
     const r_fa = mk(alloc, .{ .enum_literal = .{ .name = "Foo" } });
-    const r_raise = mk(alloc, .{ .raise_stmt = .{ .tag = r_fa } });
+    const r_raise = mk(alloc, .{ .raise_expr = .{ .tag = r_fa } });
     const r_body = mk(alloc, .{ .block = .{ .stmts = &[_]*Node{r_raise} } });
     const raiser_fd = ast.FnDecl{ .name = "raiser", .params = &.{}, .return_type = r_rt, .body = r_body };
 
@@ -74,7 +74,7 @@ test "error_analysis: convergeClosureShapeSets unions a bare-! closure literal's
     // sitting in `host`'s body; its raises union into the shape set.
     const lam_rt = mk(alloc, .{ .error_type_expr = .{} });
     const l_fa = mk(alloc, .{ .enum_literal = .{ .name = "Bar" } });
-    const l_raise = mk(alloc, .{ .raise_stmt = .{ .tag = l_fa } });
+    const l_raise = mk(alloc, .{ .raise_expr = .{ .tag = l_fa } });
     const lam_body = mk(alloc, .{ .block = .{ .stmts = &[_]*Node{l_raise} } });
     const lambda = mk(alloc, .{ .lambda = .{ .params = &.{}, .return_type = lam_rt, .body = lam_body } });
     const host_body = mk(alloc, .{ .block = .{ .stmts = &[_]*Node{lambda} } });

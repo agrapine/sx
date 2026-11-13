@@ -279,7 +279,7 @@ pub const ErrorAnalysis = struct {
             .comptime_expr,
             .error_directive,
             .insert_expr,
-            .return_stmt,
+            .return_expr,
             .import_decl,
             .namespace_decl,
             .scope_decl,
@@ -294,7 +294,7 @@ pub const ErrorAnalysis = struct {
             .many_pointer_type_expr,
             .optional_type_expr,
             .error_type_expr,
-            .raise_stmt,
+            .raise_expr,
             .try_expr,
             .catch_expr,
             .caller_site,
@@ -471,7 +471,7 @@ pub const ErrorAnalysis = struct {
             .comptime_expr,
             .error_directive,
             .insert_expr,
-            .return_stmt,
+            .return_expr,
             .import_decl,
             .namespace_decl,
             .scope_decl,
@@ -486,7 +486,7 @@ pub const ErrorAnalysis = struct {
             .many_pointer_type_expr,
             .optional_type_expr,
             .error_type_expr,
-            .raise_stmt,
+            .raise_expr,
             .try_expr,
             .catch_expr,
             .caller_site,
@@ -591,7 +591,7 @@ pub const ErrorAnalysis = struct {
             .comptime_expr,
             .error_directive,
             .insert_expr,
-            .return_stmt,
+            .return_expr,
             .import_decl,
             .namespace_decl,
             .scope_decl,
@@ -606,7 +606,7 @@ pub const ErrorAnalysis = struct {
             .many_pointer_type_expr,
             .optional_type_expr,
             .error_type_expr,
-            .raise_stmt,
+            .raise_expr,
             .catch_expr,
             .caller_site,
             .pack_index_type_expr,
@@ -987,7 +987,7 @@ pub const ErrorAnalysis = struct {
             return collect.collectErrorSites(node, tags, edges, dyn, enclosing_fd);
         }
         switch (node.data) {
-            .raise_stmt => |rs| {
+            .raise_expr => |rs| {
                 if (self.l.raisedMember(rs.tag)) |rm| {
                     if (rm.set) |set| {
                         // What a qualified member contributes is its STATIC TYPE —
@@ -1053,7 +1053,7 @@ pub const ErrorAnalysis = struct {
                 nested.locals = &scope;
                 nested.collectErrorSites(f.body, tags, edges, dyn, enclosing_fd);
             },
-            .return_stmt => |r| if (r.value) |v| {
+            .return_expr => |r| if (r.value) |v| {
                 // `return callee(...)` FORWARDS the callee's error channel, so
                 // it contributes the callee's set exactly like a `try` edge.
                 if (v.data == .call or v.data == .juxtaposition) {
@@ -1279,7 +1279,7 @@ pub const ErrorAnalysis = struct {
             .comptime_expr,
             .error_directive,
             .insert_expr,
-            .return_stmt,
+            .return_expr,
             .import_decl,
             .namespace_decl,
             .scope_decl,
@@ -1294,7 +1294,7 @@ pub const ErrorAnalysis = struct {
             .many_pointer_type_expr,
             .optional_type_expr,
             .error_type_expr,
-            .raise_stmt,
+            .raise_expr,
             .catch_expr,
             .caller_site,
             .pack_index_type_expr,
@@ -1545,8 +1545,8 @@ pub const ErrorAnalysis = struct {
                 }
                 self.collectClosureShapes(f.body);
             },
-            .return_stmt => |r| if (r.value) |v| self.collectClosureShapes(v),
-            .raise_stmt => |rs| self.collectClosureShapes(rs.tag),
+            .return_expr => |r| if (r.value) |v| self.collectClosureShapes(v),
+            .raise_expr => |rs| self.collectClosureShapes(rs.tag),
             .var_decl => |v| if (v.value) |val| self.collectClosureShapes(val),
             .const_decl => |c| self.collectClosureShapes(c.value),
             .destructure_decl => |d| self.collectClosureShapes(d.value),

@@ -355,7 +355,7 @@ const Walk = struct {
     /// statements after it and each capture for its body.
     fn visit(w: *Walk, node: *const Node) void {
         switch (node.data) {
-            .return_stmt => |rs| if (rs.value) |v| w.value(v),
+            .return_expr => |rs| if (rs.value) |v| w.value(v),
             .block => |blk| {
                 var locals = Locals.openBlock(w.l, blk.stmts);
                 defer locals.close();

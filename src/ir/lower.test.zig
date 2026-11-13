@@ -37,7 +37,7 @@ test "lower: simple function with arithmetic" {
     } } };
 
     const ret_stmt = alloc.create(Node) catch unreachable;
-    ret_stmt.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .return_stmt = .{ .value = add_expr } } };
+    ret_stmt.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .return_expr = .{ .value = add_expr } } };
 
     const body = alloc.create(Node) catch unreachable;
     const stmts: []const *Node = &.{ret_stmt};
@@ -334,7 +334,7 @@ test "lower: instructions carry their AST node's source span" {
     const add_expr = alloc.create(Node) catch unreachable;
     add_expr.* = .{ .span = .{ .start = 42, .end = 47 }, .data = .{ .binary_op = .{ .op = .add, .lhs = a_ident, .rhs = b_ident } } };
     const ret_stmt = alloc.create(Node) catch unreachable;
-    ret_stmt.* = .{ .span = .{ .start = 30, .end = 50 }, .data = .{ .return_stmt = .{ .value = add_expr } } };
+    ret_stmt.* = .{ .span = .{ .start = 30, .end = 50 }, .data = .{ .return_expr = .{ .value = add_expr } } };
     const body = alloc.create(Node) catch unreachable;
     const stmts: []const *Node = &.{ret_stmt};
     body.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .block = .{ .stmts = stmts } } };
@@ -399,11 +399,11 @@ test "lower: if/else generates basic blocks" {
 
     const then_ret = alloc.create(Node) catch unreachable;
     defer alloc.destroy(then_ret);
-    then_ret.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .return_stmt = .{ .value = ret1_val } } };
+    then_ret.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .return_expr = .{ .value = ret1_val } } };
 
     const else_ret = alloc.create(Node) catch unreachable;
     defer alloc.destroy(else_ret);
-    else_ret.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .return_stmt = .{ .value = ret2_val } } };
+    else_ret.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .return_expr = .{ .value = ret2_val } } };
 
     const then_body = alloc.create(Node) catch unreachable;
     defer alloc.destroy(then_body);
@@ -1138,7 +1138,7 @@ test "converge inferred error sets: empty -> warning, raising -> converged set" 
     const stub_rt = alloc.create(Node) catch unreachable;
     stub_rt.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .error_type_expr = .{} } };
     const stub_ret = alloc.create(Node) catch unreachable;
-    stub_ret.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .return_stmt = .{ .value = null } } };
+    stub_ret.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .return_expr = .{ .value = null } } };
     const stub_body = alloc.create(Node) catch unreachable;
     const stub_stmts: []const *Node = &.{stub_ret};
     stub_body.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .block = .{ .stmts = stub_stmts } } };
@@ -1150,7 +1150,7 @@ test "converge inferred error sets: empty -> warning, raising -> converged set" 
     const r_fa = alloc.create(Node) catch unreachable;
     r_fa.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .enum_literal = .{ .name = "Foo" } } };
     const r_raise = alloc.create(Node) catch unreachable;
-    r_raise.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .raise_stmt = .{ .tag = r_fa } } };
+    r_raise.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .raise_expr = .{ .tag = r_fa } } };
     const r_body = alloc.create(Node) catch unreachable;
     const r_stmts: []const *Node = &.{r_raise};
     r_body.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .block = .{ .stmts = r_stmts } } };
@@ -1192,7 +1192,7 @@ test "noreturn typing: divergence shapes + if-else unification + block propagati
     };
 
     // return; / break; / continue; / raise .X  → noreturn
-    const ret = mk.node(alloc, .{ .return_stmt = .{ .value = null } });
+    const ret = mk.node(alloc, .{ .return_expr = .{ .value = null } });
     defer alloc.destroy(ret);
     const brk = mk.node(alloc, .{ .break_expr = {} });
     defer alloc.destroy(brk);
@@ -1200,7 +1200,7 @@ test "noreturn typing: divergence shapes + if-else unification + block propagati
     defer alloc.destroy(cont);
     const fa = mk.node(alloc, .{ .enum_literal = .{ .name = "X" } });
     defer alloc.destroy(fa);
-    const raise = mk.node(alloc, .{ .raise_stmt = .{ .tag = fa } });
+    const raise = mk.node(alloc, .{ .raise_expr = .{ .tag = fa } });
     defer alloc.destroy(raise);
 
     try std.testing.expectEqual(TypeId.noreturn, lowering.inferExprType(ret));
@@ -1437,7 +1437,7 @@ test "lower: deref-assign struct literal typed from pointee, not fn return type"
     var assign = Node{ .span = span, .data = .{ .assignment = .{ .target = &target, .op = .assign, .value = &lit } } };
 
     var seven = Node{ .span = span, .data = .{ .int_literal = .{ .value = 7 } } };
-    var ret_stmt = Node{ .span = span, .data = .{ .return_stmt = .{ .value = &seven } } };
+    var ret_stmt = Node{ .span = span, .data = .{ .return_expr = .{ .value = &seven } } };
 
     const stmts = [_]*Node{ &assign, &ret_stmt };
     var body = Node{ .span = span, .data = .{ .block = .{ .stmts = &stmts } } };

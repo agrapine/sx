@@ -524,7 +524,7 @@ fn definitelyAssigns(node: *const Node, name: []const u8) bool {
             break :blk false;
         },
         // Function-level divergence — this path never reaches the implicit return.
-        .return_stmt, .raise_stmt => true,
+        .return_expr, .raise_expr => true,
         .block => |blk| {
             for (blk.stmts) |s| if (definitelyAssigns(s, name)) return true;
             return false;
@@ -635,7 +635,7 @@ pub fn synthesizeNamedReturn(self: *Lowering, body: *const Node, ret_ty: TypeId,
     }
     const tl = self.alloc.create(Node) catch return;
     tl.* = .{ .span = body.span, .data = .{ .tuple_literal = .{ .elements = elems.toOwnedSlice(self.alloc) catch return } } };
-    const rs = ast.ReturnStmt{ .value = tl };
+    const rs = ast.ReturnExpr{ .value = tl };
     self.lowerReturn(&rs, body.span);
 }
 
@@ -643,7 +643,7 @@ pub fn synthesizeNamedReturn(self: *Lowering, body: *const Node, ret_ty: TypeId,
 /// Statement nodes are lowered as statements (returning null).
 pub fn tryLowerAsExpr(self: *Lowering, node: *const Node) ?Ref {
     return switch (node.data) {
-        .var_decl, .const_decl, .fn_decl, .return_stmt, .raise_stmt, .assignment, .defer_stmt, .push_stmt, .multi_assign, .destructure_decl => {
+        .var_decl, .const_decl, .fn_decl, .return_expr, .raise_expr, .assignment, .defer_stmt, .push_stmt, .multi_assign, .destructure_decl => {
             self.lowerStmt(node);
             return null;
         },
@@ -667,8 +667,8 @@ pub fn lowerStmt(self: *Lowering, node: *const Node) void {
         // decl pointer in `fn_ast_map`, so it must point into the AST node,
         // not at a stack temporary that the next statement reuses.
         .fn_decl => |*fd| self.lowerLocalFnDecl(fd),
-        .return_stmt => |rs| self.lowerReturn(&rs, node.span),
-        .raise_stmt => |rs| self.lowerRaise(&rs, node.span),
+        .return_expr => |rs| self.lowerReturn(&rs, node.span),
+        .raise_expr => |rs| self.lowerRaise(&rs, node.span),
         .assignment => |asgn| self.lowerAssignment(&asgn, self.init_formation_writes.get(node)),
         .defer_stmt => |ds| self.lowerDefer(&ds),
         .push_stmt => |ps| self.lowerPush(&ps),
@@ -1523,7 +1523,7 @@ fn reportSecondCallableReturn(self: *Lowering, binder: *const Node, fixed: TypeI
     d.addHelpFmt(id, binder.span, null, "one literal on two paths is one type; two literals are two types — erase both with 'mem.closure(...)' to hand back one", .{});
 }
 
-pub fn lowerReturn(self: *Lowering, rs: *const ast.ReturnStmt, span: ast.Span) void {
+pub fn lowerReturn(self: *Lowering, rs: *const ast.ReturnExpr, span: ast.Span) void {
     if (rs.value == null) rejectValuelessReturn(self, span);
     if (rs.value) |val| {
         if (val.data == .identifier and self.isPackName(val.data.identifier.name)) {
