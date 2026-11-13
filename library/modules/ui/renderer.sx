@@ -30,6 +30,40 @@ private INSET_SHADOW_MODE :f32: -5.0;
 // How many deviations of its blur a shadow is drawn out to.
 private SHADOW_REACH :f32: 3.0;
 
+// `params.x` of the quads a backdrop blur draws, each reading the texture
+// at slot 0 around `uv`. A shrink quad averages the square of texels
+// `params.y` a side, SHRINK_STEP at most. A blur quad blurs along x by a
+// Gaussian of deviation `params.y` texels and reads no texel past the
+// first `params.zw` of the texture. A backdrop quad blurs along y
+// likewise, inside the first `color.xy` texels, and covers the box of size
+// `params.zw` around the scene point `stroke.yz`, its corners rounded by
+// `stroke.x`, at the opacity `stroke.w`.
+private SHRINK_MODE :f32: -6.0;
+private BLUR_MODE :f32: -7.0;
+private BACKDROP_MODE :f32: -8.0;
+
+// The widest Gaussian the fragment stage blurs by, in texels of deviation:
+// it reads ten texels to each side. A wider blur is drawn on texels that
+// each stand for a square of pixels.
+private BLUR_MAX_SIGMA :f32: 3.0;
+
+// The widest square a shrink quad averages, in texels a side: four taps a
+// side, each between four texels, read every texel of it.
+private SHRINK_STEP :f32: 8.0;
+
+// The texels a backdrop blur's passes hold around its box: the ten a blur
+// reads to a side, and one more the pixels on the box's edge read between.
+private BLUR_MARGIN :f32: 11.0;
+
+// A texture a pass draws into, and the pass's target: GL names where the
+// renderer draws through GL, GPU handles otherwise.
+private BlurTarget :: struct {
+    target: u32;
+    texture: u32;
+    w: i32;
+    h: i32;
+}
+
 // The gradients a batch draws in, as the fragment stage reads them: three
 // vectors a gradient — the two rows of its space with its shape after the
 // first, then its first stop and stop count — and two a stop: its colour
@@ -117,6 +151,17 @@ UIRenderer :: struct {
     gradientsChanged: bool = false;
     // GL side: the buffer behind the fragment stage's `uFrag0`.
     gradientUbo: u32 = 0;
+
+    // The clip in force, which a backdrop blur sets again after its passes.
+    clip: ?Frame = null;
+
+    // What a backdrop blur's passes draw into: the frame around the box
+    // shrunk, then that blurred along x. Each grows to the largest drawn.
+    blurShrunk: ?BlurTarget = null;
+    blurAcross: ?BlurTarget = null;
+    // GL side: the copy of the frame a backdrop blur reads, the frame's
+    // size.
+    frameCopy: ?BlurTarget = null;
 
     init :: (self: *UIRenderer) {
         // Allocate vertex scratch (CPU side) — same for both backends.
@@ -277,6 +322,7 @@ UIRenderer :: struct {
         // The fragment stage reads the table in every batch, so each frame
         // hands it over with its first.
         self.gradientsChanged = true;
+        self.clip = null;
 
         proj := Mat4.ortho(0.0, width, height, 0.0, -1.0, 1.0);
         self.uiProj = proj;
@@ -511,30 +557,17 @@ UIRenderer :: struct {
                 case .insetShadow: {
                     self.pushShadow(tree, node);
                 }
+                case .backdropBlur: {
+                    self.drawBackdropBlur(node);
+                }
                 case .clipPush: {
                     self.flush();
-                    dpi := self.dpiScale;
-                    if self.gpu != null {
-                        // Metal: pixel coords, top-left origin (no Y flip).
-                        self.gpu.setScissor(
-                            (node.frame.origin.x * dpi).(i32),
-                            (node.frame.origin.y * dpi).(i32),
-                            (node.frame.size.width * dpi).(i32),
-                            (node.frame.size.height * dpi).(i32),
-                        );
-                    } else {
-                        // GL: pixel coords, bottom-left origin — flip Y.
-                        glEnable(GL_SCISSOR_TEST);
-                        glScissor(
-                            (node.frame.origin.x * dpi).(i32),
-                            ((self.screenHeight - node.frame.origin.y - node.frame.size.height) * dpi).(i32),
-                            (node.frame.size.width * dpi).(i32),
-                            (node.frame.size.height * dpi).(i32)
-                        );
-                    }
+                    self.clip = node.frame;
+                    self.scissor(node.frame);
                 }
                 case .clipPop: {
                     self.flush();
+                    self.clip = null;
                     if self.gpu != null {
                         self.gpu.disableScissor();
                     } else {
@@ -545,6 +578,29 @@ UIRenderer :: struct {
                 case .opacityPop: {}
             }
             i += 1;
+        }
+    }
+
+    // Cuts the draws that follow to `frame`.
+    scissor :: (self: *UIRenderer, frame: Frame) {
+        dpi := self.dpiScale;
+        if self.gpu != null {
+            // Metal: pixel coords, top-left origin (no Y flip).
+            self.gpu.setScissor(
+                (frame.origin.x * dpi).(i32),
+                (frame.origin.y * dpi).(i32),
+                (frame.size.width * dpi).(i32),
+                (frame.size.height * dpi).(i32),
+            );
+        } else {
+            // GL: pixel coords, bottom-left origin — flip Y.
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(
+                (frame.origin.x * dpi).(i32),
+                ((self.screenHeight - frame.origin.y - frame.size.height) * dpi).(i32),
+                (frame.size.width * dpi).(i32),
+                (frame.size.height * dpi).(i32)
+            );
         }
     }
 
@@ -762,6 +818,234 @@ UIRenderer :: struct {
         }
     }
 
+    // Draws a backdrop blur node. The frame's pixels around the box are
+    // gathered into squares `shrink` a side, few enough that the blur's
+    // deviation is at most BLUR_MAX_SIGMA of them: passes shrink the frame
+    // by up to SHRINK_STEP each, the last into `blurShrunk`. One more
+    // blurs the squares along x into `blurAcross`, and the box draws that
+    // blurred along y.
+    drawBackdropBlur :: (self: *UIRenderer, node: RenderNode) {
+        seen := node.frame.intersection(Frame.make(0.0, 0.0, self.screenWidth, self.screenHeight));
+        if clip := self.clip { seen = seen.intersection(clip); }
+        if seen.size.width <= 0.0 or seen.size.height <= 0.0 { return; }
+
+        k := self.dpiScale;
+        fw := (self.screenWidth * k + 0.5).(i32);
+        fh := (self.screenHeight * k + 0.5).(i32);
+        sigma := node.backdropBlur * k;
+        shrink : f32 = 1.0;
+        while sigma > BLUR_MAX_SIGMA * shrink { shrink *= 2.0; }
+
+        // The squares the passes hold, counted from the frame's top left:
+        // the ones the box shows through, and a margin the frame bounds.
+        x0 := max(@floor(seen.origin.x * k / shrink) - BLUR_MARGIN, 0.0);
+        y0 := max(@floor(seen.origin.y * k / shrink) - BLUR_MARGIN, 0.0);
+        x1 := min(0.0 - @floor(0.0 - seen.maxX() * k / shrink) + BLUR_MARGIN, 0.0 - @floor(0.0 - fw.(f32) / shrink));
+        y1 := min(0.0 - @floor(0.0 - seen.maxY() * k / shrink) + BLUR_MARGIN, 0.0 - @floor(0.0 - fh.(f32) / shrink));
+        tw := x1 - x0;
+        th := y1 - y0;
+
+        // The deviation the passes blur by, in squares. Averaging a square
+        // and reading between squares blur too, by a variance of a quarter
+        // of a square together, which the passes leave out.
+        spread := sigma;
+        if shrink > 1.0 { spread = @sqrt(sigma * sigma / (shrink * shrink) - 0.25); }
+
+        self.flush();
+
+        // The framebuffer the frame draws into, which making a target
+        // unbinds.
+        glFrame : i32 = 0;
+        if self.gpu == null { glGetIntegerv(GL_FRAMEBUFFER_BINDING, *glFrame); }
+
+        // Both targets hold the squares of the first shrink pass, the
+        // finest.
+        finest := shrink / min(shrink, SHRINK_STEP);
+        self.blurShrunk = self.blurTarget(self.blurShrunk, (tw * finest).(i32), (th * finest).(i32));
+        self.blurAcross = self.blurTarget(self.blurAcross, (tw * finest).(i32), (th * finest).(i32));
+        shrunk : BlurTarget = ---;
+        if t := self.blurShrunk { shrunk = t; } else { return; }
+        across : BlurTarget = ---;
+        if t := self.blurAcross { across = t; } else { return; }
+
+        // The frame's pixels under the squares.
+        px := (x0 * shrink).(i32);
+        py := (y0 * shrink).(i32);
+        pw := min((x1 * shrink).(i32), fw) - px;
+        ph := min((y1 * shrink).(i32), fh) - py;
+        source : u32 = ---;
+        if self.gpu != null {
+            if t := self.gpu.frameColor(px, py, pw, ph) { source = t; } else { return; }
+        } else {
+            copy := self.glFrameCopy(fw, fh);
+            // A blit is cut by the scissor.
+            glDisable(GL_SCISSOR_TEST);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, glFrame.(u32));
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, copy.target);
+            glBlitFramebuffer(px, fh - (py + ph), px + pw, fh - py, px, fh - (py + ph), px + pw, fh - py, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            source = copy.texture;
+        }
+
+        prevTexture := self.currentTexture;
+
+        // Where `source` holds the squares' corners: first in the frame's
+        // texture, whose rows run down the frame on Metal and up it on GL.
+        uvMin := Point{ x = x0 * shrink / fw.(f32), y = y0 * shrink / fh.(f32) };
+        uvMax := Point{ x = x1 * shrink / fw.(f32), y = y1 * shrink / fh.(f32) };
+        if self.rowsRunUp() {
+            uvMin.y = 1.0 - uvMin.y;
+            uvMax.y = 1.0 - uvMax.y;
+        }
+        passes := 1;
+        left := shrink;
+        while left > SHRINK_STEP {
+            left /= SHRINK_STEP;
+            passes += 1;
+        }
+        left = shrink;
+        for i in 0..passes {
+            step := min(left, SHRINK_STEP);
+            left /= step;
+            into := if (passes - 1 - i) % 2 == 0 then shrunk else across;
+            held := Frame.make(0.0, 0.0, tw * left, th * left);
+            self.beginBlurPass(into);
+            self.currentTexture = source;
+            self.pushQuadUv(held, NO_INK, NO_INK, SHRINK_MODE, step, uvMin, uvMax);
+            self.flush();
+            self.endBlurPass();
+            source = into.texture;
+            uvMin = .{ x = 0.0, y = 0.0 };
+            uvMax = .{ x = held.size.width / into.w.(f32), y = held.size.height / into.h.(f32) };
+        }
+
+        self.beginBlurPass(across);
+        self.currentTexture = shrunk.texture;
+        self.pushQuadUv(Frame.make(0.0, 0.0, tw, th), NO_INK, NO_INK, BLUR_MODE, spread, uvMin, uvMax);
+        self.flush();
+        self.endBlurPass();
+
+        if self.gpu != null {
+            self.gpu.setBlendMode(.alpha);
+            self.gpu.setShader(self.mtlShader);
+            self.gpu.setVertexBuffer(self.mtlVbuf);
+            self.gpu.setVertexConstants(1, *self.uiProj.data[0], 64);
+            self.gradientsChanged = true;
+        } else {
+            glBindFramebuffer(GL_FRAMEBUFFER, glFrame.(u32));
+            glViewport(0, 0, fw, fh);
+            glEnable(GL_BLEND);
+            glUniformMatrix4fv(self.projLoc, 1, 0, *self.uiProj.data[0]);
+        }
+        if clip := self.clip { self.scissor(clip); }
+
+        // The box's corners in `across`, a square `shrink / k` points wide.
+        box := node.frame;
+        perW := k / (shrink * across.w.(f32));
+        perH := k / (shrink * across.h.(f32));
+        self.currentTexture = across.texture;
+        self.pushQuadUv(box,
+            Ink{ r = tw, g = th, b = 0.0, a = 0.0 },
+            Ink{ r = node.cornerRadius, g = box.midX(), b = box.midY(), a = node.opacity },
+            BACKDROP_MODE, spread,
+            .{ x = box.origin.x * perW - x0 / across.w.(f32), y = box.origin.y * perH - y0 / across.h.(f32) },
+            .{ x = box.maxX() * perW - x0 / across.w.(f32), y = box.maxY() * perH - y0 / across.h.(f32) });
+        self.flush();
+        self.currentTexture = prevTexture;
+    }
+
+    // Whether row 0 of a texture a pass drew is its bottom row, as GL has
+    // it; on Metal it is the top row.
+    rowsRunUp :: (self: *UIRenderer) -> bool {
+        if self.gpu == null { return true; }
+        inline if @host.os == .android { return true; }
+        false
+    }
+
+    // A target of at least w × h: `held`, or a new one in its place that
+    // covers what `held` did too. Null when the GPU makes none.
+    blurTarget :: (self: *UIRenderer, held: ?BlurTarget, w: i32, h: i32) -> ?BlurTarget {
+        if self.gpu == null { return self.glTarget(held, w, h); }
+        tw := w;
+        th := h;
+        if t := held {
+            if t.w >= w and t.h >= h { return t; }
+            tw = max(w, t.w);
+            th = max(h, t.h);
+            self.gpu.destroyRenderTarget(t.target);
+        }
+        if rt := self.gpu.createRenderTarget(tw, th, .rgba8, .none) {
+            if color := self.gpu.renderTargetColor(rt) {
+                return BlurTarget{ target = rt, texture = color, w = tw, h = th };
+            }
+        }
+        null
+    }
+
+    // `blurTarget` through GL: a texture that samples linearly, and the
+    // framebuffer object over it, which this leaves bound.
+    glTarget :: (self: *UIRenderer, held: ?BlurTarget, w: i32, h: i32) -> BlurTarget {
+        t : BlurTarget = .{ target = 0, texture = 0, w = w, h = h };
+        if old := held {
+            if old.w >= w and old.h >= h { return old; }
+            t.w = max(w, old.w);
+            t.h = max(h, old.h);
+            stale := old;
+            glDeleteFramebuffers(1, *stale.target);
+            glDeleteTextures(1, *stale.texture);
+        }
+        glGenTextures(1, *t.texture);
+        glBindTexture(GL_TEXTURE_2D, t.texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8.(i32), t.w, t.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, *t.target);
+        glBindFramebuffer(GL_FRAMEBUFFER, t.target);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
+        t
+    }
+
+    // The GL copy of a frame w × h, that size exactly: a blur reads it at
+    // the frame's own coordinates.
+    glFrameCopy :: (self: *UIRenderer, w: i32, h: i32) -> BlurTarget {
+        if held := self.frameCopy {
+            if held.w == w and held.h == h { return held; }
+            stale := held;
+            glDeleteFramebuffers(1, *stale.target);
+            glDeleteTextures(1, *stale.texture);
+        }
+        copy := self.glTarget(null, w, h);
+        self.frameCopy = copy;
+        copy
+    }
+
+    // Opens a pass that draws over `target` unblended, a unit of the scene
+    // a texel, row 0 the row that v = 0 samples. On the GPU it suspends
+    // the frame.
+    beginBlurPass :: (self: *UIRenderer, target: BlurTarget) {
+        w := target.w.(f32);
+        h := target.h.(f32);
+        proj := if self.rowsRunUp() then Mat4.ortho(0.0, w, 0.0, h, -1.0, 1.0) else Mat4.ortho(0.0, w, h, 0.0, -1.0, 1.0);
+        if self.gpu != null {
+            self.gpu.beginPass(target.target, ClearColor.black());
+            self.gpu.setBlendMode(.opaque);
+            self.gpu.setShader(self.mtlShader);
+            self.gpu.setVertexBuffer(self.mtlVbuf);
+            self.gpu.setVertexConstants(1, *proj.data[0], 64);
+            self.gradientsChanged = true;
+        } else {
+            glBindFramebuffer(GL_FRAMEBUFFER, target.target);
+            glViewport(0, 0, target.w, target.h);
+            glDisable(GL_BLEND);
+            glUniformMatrix4fv(self.projLoc, 1, 0, *proj.data[0]);
+        }
+    }
+
+    endBlurPass :: (self: *UIRenderer) {
+        if self.gpu != null { self.gpu.endPass(); }
+    }
+
     renderText :: (self: *UIRenderer, node: RenderNode, face: *Face, tc: Ink) {
         font := gFont;
         self.bindTexture(font.textureId);
@@ -934,12 +1218,63 @@ float blurredBox(vec2 p, vec2 half_size, float radius, float sigma) {
     return sum / (2.50662827 * sigma);
 }
 
+// uTex around `uv` blurred along `texel`, one texel that way, by a Gaussian
+// of deviation `sigma` texels. It reads ten texels to each side, two at a
+// time from between their centres, and none outside `bounds`.
+vec4 blurredAlong(vec2 uv, vec2 texel, float sigma, vec4 bounds) {
+    float k = 0.5 / (sigma * sigma);
+    vec4 sum = textureLod(uTex, clamp(uv, bounds.xy, bounds.zw), 0.0);
+    float total = 1.0;
+    for (int i = 1; i < 10; i += 2) {
+        float a = float(i);
+        float wa = exp(-a * a * k);
+        float wb = exp(-(a + 1.0) * (a + 1.0) * k);
+        float w = wa + wb;
+        vec2 off = texel * (a + (w > 0.0 ? wb / w : 0.0));
+        sum += w * (textureLod(uTex, clamp(uv + off, bounds.xy, bounds.zw), 0.0)
+            + textureLod(uTex, clamp(uv - off, bounds.xy, bounds.zw), 0.0));
+        total += 2.0 * w;
+    }
+    return sum / total;
+}
+
 void main() {
     float mode = vParams.x;
     float border = vParams.y;
     vec2 rectSize = vParams.zw;
 
-    if (mode < -3.5) {
+    if (mode < -5.5) {
+        vec2 texel = 1.0 / vec2(textureSize(uTex, 0));
+        if (mode < -7.5) {
+            // Backdrop mode (mode == -8.0): uTex blurred down vParams.y
+            // texels inside its first vColor.xy texels, over the box of
+            // size vParams.zw around vStroke.yz, its corners rounded by
+            // vStroke.x, at the opacity vStroke.w.
+            vec4 bounds = vec4(0.5 * texel, (vColor.xy - 0.5) * texel);
+            vec4 under = blurredAlong(vUV, vec2(0.0, texel.y), border, bounds);
+            float dist = roundedBoxSDF(vPos - vStroke.yz, rectSize * 0.5, vStroke.x);
+            float aa = fwidth(dist);
+            FragColor = vec4(under.rgb, vStroke.w * (1.0 - smoothstep(-aa, aa, dist)));
+        } else if (mode < -6.5) {
+            // Blur mode (mode == -7.0): uTex blurred across vParams.y
+            // texels inside its first vParams.zw texels.
+            vec4 bounds = vec4(0.5 * texel, (rectSize - 0.5) * texel);
+            FragColor = blurredAlong(vUV, vec2(texel.x, 0.0), border, bounds);
+        } else {
+            // Shrink mode (mode == -6.0): the mean of the square of uTex
+            // vParams.y texels a side, 8 at most, from taps between four
+            // texels each.
+            int n = int(clamp(border * 0.5, 1.0, 4.0));
+            vec4 sum = vec4(0.0);
+            for (int j = 0; j < n; j++) {
+                for (int i = 0; i < n; i++) {
+                    vec2 at = vUV + ((vec2(float(i), float(j)) + 0.5) / float(n) - 0.5) * border * texel;
+                    sum += textureLod(uTex, clamp(at, 0.5 * texel, 1.0 - 0.5 * texel), 0.0);
+                }
+            }
+            FragColor = sum / float(n * n);
+        }
+    } else if (mode < -3.5) {
         // Shadow mode (mode == -4.0, inset -5.0): vUV is the pixel from the
         // centre of the box, vParams.y the blur's deviation and vParams.zw
         // the box's half size; vStroke holds the box's corner radius, then
@@ -1008,14 +1343,14 @@ UI_VERT_SRC_ES :: @string GLSL
 precision mediump float;
 layout(location = 0) in highp vec2 aPos;
 layout(location = 1) in highp vec2 aUV;
-layout(location = 2) in vec4 aColor;
+layout(location = 2) in highp vec4 aColor;
 layout(location = 3) in highp vec4 aParams;
 layout(location = 4) in highp vec4 aStroke;
 
 uniform mat4 uProj;
 
 out highp vec2 vUV;
-out vec4 vColor;
+out highp vec4 vColor;
 out highp vec4 vParams;
 out highp vec4 vStroke;
 out highp vec2 vPos;
@@ -1034,7 +1369,7 @@ UI_FRAG_SRC_ES :: @string GLSL
 #version 300 es
 precision mediump float;
 in highp vec2 vUV;
-in vec4 vColor;
+in highp vec4 vColor;
 in highp vec4 vParams;
 in highp vec4 vStroke;
 in highp vec2 vPos;
@@ -1117,12 +1452,63 @@ highp float blurredBox(highp vec2 p, highp vec2 half_size, highp float radius, h
     return sum / (2.50662827 * sigma);
 }
 
+// uTex around `uv` blurred along `texel`, one texel that way, by a Gaussian
+// of deviation `sigma` texels. It reads ten texels to each side, two at a
+// time from between their centres, and none outside `bounds`.
+highp vec4 blurredAlong(highp vec2 uv, highp vec2 texel, highp float sigma, highp vec4 bounds) {
+    highp float k = 0.5 / (sigma * sigma);
+    highp vec4 sum = textureLod(uTex, clamp(uv, bounds.xy, bounds.zw), 0.0);
+    highp float total = 1.0;
+    for (int i = 1; i < 10; i += 2) {
+        highp float a = float(i);
+        highp float wa = exp(-a * a * k);
+        highp float wb = exp(-(a + 1.0) * (a + 1.0) * k);
+        highp float w = wa + wb;
+        highp vec2 off = texel * (a + (w > 0.0 ? wb / w : 0.0));
+        sum += w * (textureLod(uTex, clamp(uv + off, bounds.xy, bounds.zw), 0.0)
+            + textureLod(uTex, clamp(uv - off, bounds.xy, bounds.zw), 0.0));
+        total += 2.0 * w;
+    }
+    return sum / total;
+}
+
 void main() {
     float mode = vParams.x;
     float border = vParams.y;
     vec2 rectSize = vParams.zw;
 
-    if (mode < -3.5) {
+    if (mode < -5.5) {
+        highp vec2 texel = 1.0 / vec2(textureSize(uTex, 0));
+        if (mode < -7.5) {
+            // Backdrop mode (mode == -8.0): uTex blurred down vParams.y
+            // texels inside its first vColor.xy texels, over the box of
+            // size vParams.zw around vStroke.yz, its corners rounded by
+            // vStroke.x, at the opacity vStroke.w.
+            highp vec4 bounds = vec4(0.5 * texel, (vColor.xy - 0.5) * texel);
+            highp vec4 under = blurredAlong(vUV, vec2(0.0, texel.y), vParams.y, bounds);
+            highp float dist = roundedBoxSDF(vPos - vStroke.yz, vParams.zw * 0.5, vStroke.x);
+            highp float aa = fwidth(dist);
+            FragColor = vec4(under.rgb, vStroke.w * (1.0 - smoothstep(-aa, aa, dist)));
+        } else if (mode < -6.5) {
+            // Blur mode (mode == -7.0): uTex blurred across vParams.y
+            // texels inside its first vParams.zw texels.
+            highp vec4 bounds = vec4(0.5 * texel, (vParams.zw - 0.5) * texel);
+            FragColor = blurredAlong(vUV, vec2(texel.x, 0.0), vParams.y, bounds);
+        } else {
+            // Shrink mode (mode == -6.0): the mean of the square of uTex
+            // vParams.y texels a side, 8 at most, from taps between four
+            // texels each.
+            int n = int(clamp(vParams.y * 0.5, 1.0, 4.0));
+            highp vec4 sum = vec4(0.0);
+            for (int j = 0; j < n; j++) {
+                for (int i = 0; i < n; i++) {
+                    highp vec2 at = vUV + ((vec2(float(i), float(j)) + 0.5) / float(n) - 0.5) * vParams.y * texel;
+                    sum += textureLod(uTex, clamp(at, 0.5 * texel, 1.0 - 0.5 * texel), 0.0);
+                }
+            }
+            FragColor = sum / float(n * n);
+        }
+    } else if (mode < -3.5) {
         // Shadow mode (mode == -4.0, inset -5.0): vUV is the pixel from the
         // centre of the box, vParams.y the blur's deviation and vParams.zw
         // the box's half size; vStroke holds the box's corner radius, then
@@ -1307,6 +1693,26 @@ static float blurredBox(float2 p, float2 half_size, float radius, float sigma) {
     return sum / (2.50662827 * sigma);
 }
 
+// `tex` around `uv` blurred along `texel`, one texel that way, by a Gaussian
+// of deviation `sigma` texels. It reads ten texels to each side, two at a
+// time from between their centres, and none outside `bounds`.
+static float4 blurredAlong(texture2d<float> tex, sampler s, float2 uv, float2 texel, float sigma, float4 bounds) {
+    float k = 0.5 / (sigma * sigma);
+    float4 sum = tex.sample(s, clamp(uv, bounds.xy, bounds.zw), level(0.0));
+    float total = 1.0;
+    for (int i = 1; i < 10; i += 2) {
+        float a = float(i);
+        float wa = exp(-a * a * k);
+        float wb = exp(-(a + 1.0) * (a + 1.0) * k);
+        float w = wa + wb;
+        float2 off = texel * (a + (w > 0.0 ? wb / w : 0.0));
+        sum += w * (tex.sample(s, clamp(uv + off, bounds.xy, bounds.zw), level(0.0))
+            + tex.sample(s, clamp(uv - off, bounds.xy, bounds.zw), level(0.0)));
+        total += 2.0 * w;
+    }
+    return sum / total;
+}
+
 fragment float4 fmain(VOut in [[stage_in]],
                       texture2d<float> tex [[texture(0)]],
                       constant GradientTable& table [[buffer(0)]]) {
@@ -1316,7 +1722,38 @@ fragment float4 fmain(VOut in [[stage_in]],
     float border = in.params.y;
     float2 rectSize = in.params.zw;
 
-    if (mode < -3.5) {
+    if (mode < -5.5) {
+        float2 texel = 1.0 / float2(tex.get_width(), tex.get_height());
+        if (mode < -7.5) {
+            // Backdrop mode (mode == -8.0): tex blurred down params.y
+            // texels inside its first color.xy texels, over the box of
+            // size params.zw around stroke.yz, its corners rounded by
+            // stroke.x, at the opacity stroke.w.
+            float4 bounds = float4(0.5 * texel, (in.color.xy - 0.5) * texel);
+            float4 under = blurredAlong(tex, s, in.uv, float2(0.0, texel.y), border, bounds);
+            float dist = roundedBoxSDF(in.scene - in.stroke.yz, rectSize * 0.5, in.stroke.x);
+            float aa = fwidth(dist);
+            return float4(under.rgb, in.stroke.w * (1.0 - smoothstep(-aa, aa, dist)));
+        } else if (mode < -6.5) {
+            // Blur mode (mode == -7.0): tex blurred across params.y texels
+            // inside its first params.zw texels.
+            float4 bounds = float4(0.5 * texel, (rectSize - 0.5) * texel);
+            return blurredAlong(tex, s, in.uv, float2(texel.x, 0.0), border, bounds);
+        } else {
+            // Shrink mode (mode == -6.0): the mean of the square of tex
+            // params.y texels a side, 8 at most, from taps between four
+            // texels each.
+            int n = int(clamp(border * 0.5, 1.0, 4.0));
+            float4 sum = float4(0.0);
+            for (int j = 0; j < n; j++) {
+                for (int i = 0; i < n; i++) {
+                    float2 at = in.uv + ((float2(float(i), float(j)) + 0.5) / float(n) - 0.5) * border * texel;
+                    sum += tex.sample(s, clamp(at, 0.5 * texel, 1.0 - 0.5 * texel), level(0.0));
+                }
+            }
+            return sum / float(n * n);
+        }
+    } else if (mode < -3.5) {
         // Shadow mode (mode == -4.0, inset -5.0): uv is the pixel from the
         // centre of the box, params.y the blur's deviation and params.zw the
         // box's half size; stroke holds the box's corner radius, then the

@@ -418,6 +418,18 @@ fluent.place(tabs, fluent.Mod{
 
 Code that draws on a render context casts them with `rc.addShadow(frame, radius, shadow)` and `rc.addInsetShadow(frame, radius, shadow)`.
 
+**Fluent backdrop blur** — a box blurs what the frame has drawn under it. Its `backdropBlur` is the deviation of a Gaussian, the length CSS reads in `backdrop-filter: blur()`. The blur fills the box inside its corners, under the box's shadow and fill, so a translucent `bg` tints the blurred content and what the box holds draws sharp over it. A `fluent.Mod`, a `Rect` and a `Button` take it:
+
+```sx
+fluent.place(tabs, fluent.Mod{
+    bg = fluent.Color.rgba(24, 24, 28, 189),
+    corner = 22.0,
+    backdropBlur = 18.0,
+});
+```
+
+Code that draws on a render context blurs with `rc.addBackdropBlur(frame, radius, blur)`.
+
 **Fluent controls** — plain views drawn in the theme. A control over a value the app owns takes a pointer to it, and writes it from its input:
 
 ```sx

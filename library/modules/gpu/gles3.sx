@@ -22,7 +22,10 @@
 //     target's depth texture, so a texture's own filter, wrap and compare
 //     parameters never apply.
 //   - A render target is a framebuffer object over its textures. A pass
-//     binds it, beginFrame binds the frame's framebuffer again.
+//     binds it; beginFrame binds the frame's framebuffer again, and so
+//     does the endPass of a pass inside a frame.
+//   - frameColor copies the frame's framebuffer into a texture of its own,
+//     since a context's default framebuffer cannot be sampled.
 //   - Fragment-constant slot `k` is the uniform buffer at binding point
 //     `k`, which the fragment shader declares as
 //     `layout(std140) uniform uFrag<k> { ... };`.
@@ -43,6 +46,7 @@
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
 @import "modules/build.sx";
+@import "modules/math/scalar.sx";
 @import "modules/ffi/opengl.sx";
 @import "modules/gpu/types.sx";
 @import "modules/gpu/api.sx";
@@ -131,6 +135,16 @@ Gles3Gpu :: struct {
     // setScissor flips against.
     passFbo: u32 = 0;
     passH: i32 = 0;
+    frameOpen: bool = false;
+    scissorOn: bool = false;
+
+    // What frameColor hands out: an entry of `textures` the size of the
+    // frame, and the framebuffer object the frame is copied into it
+    // through.
+    frameCopy: ?TextureHandle = null;
+    frameCopyFbo: u32 = 0;
+    frameCopyW: i32 = 0;
+    frameCopyH: i32 = 0;
 
     // Only the first `boneCount` matrices carry a live transform.
     bonePalette: [GPU_MAX_BONES]BoneMatrix = ---;
@@ -279,6 +293,39 @@ Gles3Gpu :: struct {
             self.textures.items[h - 1] = .{};
         }
     }
+
+    // The texture frameColor copies into, the frame's size: the one held,
+    // or a new one in its entry once the frame's size has changed.
+    frameCopyTexture :: (self: *Gles3Gpu) -> TextureHandle {
+        if held := self.frameCopy {
+            if self.frameCopyW == self.pixelW and self.frameCopyH == self.pixelH { return held; }
+            glDeleteTextures(1, *self.textures.items[held - 1].tex);
+        } else {
+            glGenFramebuffers(1, *self.frameCopyFbo);
+        }
+
+        t : u32 = 0;
+        glGenTextures(1, *t);
+        glActiveTexture(GL_TEXTURE0 + GLES3_UPLOAD_UNIT);
+        glBindTexture(GL_TEXTURE_2D, t);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8.(i32), self.pixelW, self.pixelH, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, self.frameCopyFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, self.passFbo);
+
+        slot : Gles3TextureSlot = .{ tex = t, target = true };
+        self.frameCopyW = self.pixelW;
+        self.frameCopyH = self.pixelH;
+        if held := self.frameCopy {
+            self.textures.items[held - 1] = slot;
+            return held;
+        }
+        self.textures.append(slot, self.parentAllocator);
+        handle : TextureHandle = self.textures.len.(u32);
+        self.frameCopy = handle;
+        handle
+    }
 }
 
 // ── GPU impl ───────────────────────────────────────────────────────────
@@ -345,11 +392,14 @@ impl GPU for Gles3Gpu {
     // don't bail out.
     beginFrame :: (self: *Gles3Gpu, clear: ClearColor) -> bool {
         gles3Clear(self, self.offscreenFbo, self.pixelW, self.pixelH, clear);
+        self.frameOpen = true;
         true
     }
 
-    // eglSwapBuffers happens in AndroidPlatform.endFrame; nothing for us.
-    endFrame :: (self: *Gles3Gpu, targetTime: f64) { }
+    // eglSwapBuffers happens in AndroidPlatform.endFrame.
+    endFrame :: (self: *Gles3Gpu, targetTime: f64) {
+        self.frameOpen = false;
+    }
 
     beginPass :: (self: *Gles3Gpu, rt: RenderTargetHandle, clear: ClearColor) -> bool {
         t := self.lookupTarget(rt);
@@ -358,7 +408,36 @@ impl GPU for Gles3Gpu {
         true
     }
 
-    endPass :: (self: *Gles3Gpu) { }
+    endPass :: (self: *Gles3Gpu) {
+        if !self.frameOpen { return; }
+        self.passFbo = self.offscreenFbo;
+        self.passH = self.pixelH;
+        glBindFramebuffer(GL_FRAMEBUFFER, self.offscreenFbo);
+        glViewport(0, 0, self.pixelW, self.pixelH);
+        glDisable(GL_SCISSOR_TEST);
+        self.scissorOn = false;
+    }
+
+    frameColor :: (self: *Gles3Gpu, x: i32, y: i32, w: i32, h: i32) -> ?TextureHandle {
+        if !self.frameOpen { return null; }
+        copy := self.frameCopyTexture();
+
+        x0 := max(x, 0);
+        x1 := min(x + w, self.pixelW);
+        // GL rows run up from the bottom of the frame.
+        y0 := max(self.pixelH - (y + h), 0);
+        y1 := min(self.pixelH - y, self.pixelH);
+        if x1 <= x0 or y1 <= y0 { return copy; }
+
+        // A blit is cut by the scissor.
+        if self.scissorOn { glDisable(GL_SCISSOR_TEST); }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, self.offscreenFbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, self.frameCopyFbo);
+        glBlitFramebuffer(x0, y0, x1, y1, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, self.passFbo);
+        if self.scissorOn { glEnable(GL_SCISSOR_TEST); }
+        copy
+    }
 
     // ── Resources ────────────────────────────────────────────────────────
 
@@ -643,10 +722,12 @@ impl GPU for Gles3Gpu {
     setScissor :: (self: *Gles3Gpu, x: i32, y: i32, w: i32, h: i32) {
         glEnable(GL_SCISSOR_TEST);
         glScissor(x, self.passH - (y + h), w, h);
+        self.scissorOn = true;
     }
 
     disableScissor :: (self: *Gles3Gpu) {
         glDisable(GL_SCISSOR_TEST);
+        self.scissorOn = false;
     }
 
     setDepthMode :: (self: *Gles3Gpu, mode: DepthMode) {
@@ -771,6 +852,7 @@ gles3Clear :: (self: *Gles3Gpu, fbo: u32, w: i32, h: i32, clear: ClearColor) {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glViewport(0, 0, w, h);
     glDisable(GL_SCISSOR_TEST);
+    self.scissorOn = false;
     glClearColor(clear.r, clear.g, clear.b, clear.a);
     // glClear honours the depth write mask, so the mask must be open
     // for the clear even when the mode leaves it closed for draws.
