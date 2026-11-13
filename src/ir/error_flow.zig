@@ -379,6 +379,8 @@ pub const ErrorFlow = struct {
                 if (se.end) |e| self.flowExpr(e, ctx, proven);
             },
             .try_expr => |te| self.flowExpr(te.operand, ctx, proven),
+            .return_expr => |r| if (r.value) |v| self.flowExpr(v, ctx, proven),
+            .raise_expr => |rs| self.flowExpr(rs.tag, ctx, proven),
             .catch_expr => |ce| {
                 self.flowExpr(ce.operand, ctx, proven);
                 if (ce.binding) |bn| {
