@@ -3759,7 +3759,8 @@ pub const Vm = struct {
     /// Write a host `Value` of type `ty` into fresh comptime memory and return its
     /// register word: the scalar bits for a word type, the object's address for an
     /// aggregate. The inverse of `regToValue` for the shapes a snapshot carries —
-    /// words, strings, slices, arrays and structs; `.undef` is zero-filled.
+    /// words, strings, slices, arrays, structs and optionals; `.undef` is
+    /// zero-filled.
     pub fn materializeValue(self: *Vm, table: *const types.TypeTable, ty: TypeId, value: Value) Error!Reg {
         switch (kindOf(table, ty)) {
             .word => return switch (value) {
@@ -3777,8 +3778,22 @@ pub const Vm = struct {
                     if (value != .string) return self.failMsg("materialize: a string field expects a string value");
                     return self.makeStringValue(table, value.string);
                 }
-                const items = if (value == .aggregate) value.aggregate else return self.failFmt("materialize: a '{s}' expects an aggregate value", .{table.typeName(ty)});
                 const info = table.get(ty);
+                if (info == .optional) {
+                    // The forms `bridgeValue` gives an aggregate optional:
+                    // `.null_val`, a wide sentinel's child value, or the
+                    // `{ payload, true }` of a flagged one.
+                    const child = info.optional.child;
+                    if (value == .null_val) return self.machine.allocBytes(table.typeSizeBytes(ty), 8);
+                    if (optChildIsWide(table, child)) return self.materializeValue(table, child, value);
+                    if (value != .aggregate or value.aggregate.len != 2)
+                        return self.failFmt("materialize: a '{s}' expects null or a payload and its flag", .{table.typeName(ty)});
+                    const addr = self.machine.allocBytes(table.typeSizeBytes(ty), 8);
+                    try self.writeField(table, addr, child, try self.materializeValue(table, child, value.aggregate[0]));
+                    try self.machine.writeWord(addr + table.typeSizeBytes(child), 1, 1);
+                    return addr;
+                }
+                const items = if (value == .aggregate) value.aggregate else return self.failFmt("materialize: a '{s}' expects an aggregate value", .{table.typeName(ty)});
                 if (info == .slice) {
                     const elem_ty = info.slice.element;
                     const stride = table.typeSizeBytes(elem_ty);
