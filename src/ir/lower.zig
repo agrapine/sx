@@ -841,6 +841,9 @@ pub const Lowering = struct {
     /// The globals whose initializer waits for the default context, in the
     /// scan's order, each with the lexical context it folds in.
     context_readers: std.AutoArrayHashMapUnmanaged(*const ast.VarDecl, LexicalContext) = .empty,
+    /// Each declaration list whose expression constants were typed before the
+    /// default context is emitted: a global typed after it types them again.
+    refreshed_constants: std.ArrayListUnmanaged([]const *const Node) = .empty,
     /// The `@Init` target each synthesized formation write fills, keyed by the
     /// write's own statement node. The write is `dest.* = <source>` in a thunk
     /// body, and it is the only store the language decides as FORMATION: what

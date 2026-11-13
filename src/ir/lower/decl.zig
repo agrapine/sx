@@ -1625,6 +1625,7 @@ fn constantIndexAuthor(self: *Lowering, name: []const u8, sel: SelectedConst, pa
 }
 
 fn refreshExpressionConstTypes(self: *Lowering, decls: []const *const Node) void {
+    if (!self.context_settled) self.refreshed_constants.append(self.alloc, decls) catch @panic("out of memory");
     var changed = true;
     while (changed) {
         changed = false;
@@ -1643,7 +1644,7 @@ fn refreshExpressionConstTypes(self: *Lowering, decls: []const *const Node) void
             };
             if (!self.isIntEx(sel.info.ty) and !isFloat(sel.info.ty)) continue;
             const ty = self.inferExprType(cd.value);
-            if (ty == .unresolved or ty == sel.info.ty) continue;
+            if (typeCarriesUnresolved(&self.module.types, ty) or ty == sel.info.ty) continue;
             var info = sel.info;
             info.ty = ty;
             self.putModuleConst(self.declId(.{ .const_decl = cd }, decl.source_file), cd.name, info);
@@ -1905,15 +1906,37 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
 }
 
 /// Fold each global whose initializer waited for the default context, which
-/// is emitted.
+/// is emitted. The ones that also wait for a type take it first, from the
+/// assembled context or from one another, in any declaration order.
 fn initializeContextReaders(self: *Lowering) void {
     self.context_settled = true;
     const saved = self.lexicalContext();
     defer self.restoreLexicalContext(saved);
-    for (self.context_readers.keys(), self.context_readers.values()) |vd, context| {
+    const readers = self.context_readers.keys();
+    const contexts = self.context_readers.values();
+    var typed_any = false;
+    var typed = true;
+    while (typed) {
+        typed = false;
+        for (readers, contexts) |vd, context| {
+            if (!awaitsType(self, vd)) continue;
+            self.restoreLexicalContext(context);
+            registerTopLevelGlobal(self, vd);
+            typed = typed or !awaitsType(self, vd);
+        }
+        typed_any = typed_any or typed;
+    }
+    if (typed_any) for (self.refreshed_constants.items) |decls| refreshExpressionConstTypes(self, decls);
+    for (readers, contexts) |vd, context| {
         self.restoreLexicalContext(context);
         initializeTopLevelGlobal(self, vd);
     }
+}
+
+/// Whether global `vd` takes its type from an initializer that gives none
+/// yet: one that reads a context field not assembled, or such a global.
+fn awaitsType(self: *Lowering, vd: *const ast.VarDecl) bool {
+    return vd.type_annotation == null and typeCarriesUnresolved(&self.module.types, self.global_decl_infos.get(vd).?.ty);
 }
 
 /// Migrate a struct-literal constant to an IMMUTABLE GLOBAL when every
@@ -2016,6 +2039,11 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
         else => return,
     };
     if (gi.id.index() >= self.module.globals.items.len) return;
+    // The fold needs the type, which the assembled context gives.
+    if (!self.context_settled and awaitsType(self, vd)) {
+        self.context_readers.put(self.alloc, vd, self.lexicalContext()) catch @panic("out of memory");
+        return;
+    }
     if (runInitializer(self, vd, gi.ty) != null) return;
     const saved_wait = self.context_wait;
     self.context_wait = null;
