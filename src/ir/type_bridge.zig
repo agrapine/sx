@@ -34,8 +34,8 @@ const StatelessInner = struct {
         return structSpreadFields(self.table, self.resolveInner(node.data.spread_expr.operand)) catch null;
     }
     /// No expression is typed here: a `name := value;` field stays untyped.
-    pub fn defaultType(_: StatelessInner, _: *const Node) TypeId {
-        return .unresolved;
+    pub fn defaultType(_: StatelessInner, _: *const Node) ?TypeId {
+        return null;
     }
     pub fn checkInferredFields(_: StatelessInner, _: []const TypeId, _: *const ast.StructDecl, _: StructLayout) void {}
     pub fn recordStructDefaults(_: StatelessInner, _: TypeId, _: []const ?*const Node) void {}
@@ -643,8 +643,8 @@ pub fn buildEnumInfo(ed: *const ast.EnumDecl, table: *TypeTable, inner: anytype)
                                 for (sd.field_names, sd.field_types, defaults) |fname, ftype_node, default| {
                                     const fty = if (ftype_node) |node| inner.resolveInner(node) else typed: {
                                         const ty = inner.defaultType(default.?);
-                                        if (ty == .unresolved) inferred = .untyped else if (inferred == .none) inferred = .typed;
-                                        break :typed ty;
+                                        if (ty == null) inferred = .untyped else if (inferred == .none) inferred = .typed;
+                                        break :typed ty orelse .unresolved;
                                     };
                                     sfields.append(alloc, .{
                                         .name = table.internString(fname),
@@ -772,10 +772,10 @@ pub fn buildStructLayout(sd: *const ast.StructDecl, table: *TypeTable, inner: an
     for (sd.field_names, sd.field_types, 0..) |fname, written, i| {
         const node = written orelse {
             const ty = inner.defaultType(sd.field_defaults[i].?);
-            if (ty == .unresolved) inferred = .untyped else if (inferred == .none) inferred = .typed;
+            if (ty == null) inferred = .untyped else if (inferred == .none) inferred = .typed;
             fields.append(alloc, .{
                 .name = table.internString(fname),
-                .ty = ty,
+                .ty = ty orelse .unresolved,
                 .visibility = if (i < sd.field_visibilities.len) sd.field_visibilities[i] else .public,
             }) catch @panic("out of memory");
             defaults.append(alloc, sd.field_defaults[i]) catch @panic("out of memory");

@@ -1490,6 +1490,8 @@ fn constFloatToInt(self: *Lowering, value: f64, dst_ty: TypeId, span: ast.Span) 
 /// follows the unified rule via `foldComptimeFloatInit`; everything else
 /// lowers under the field type as target and coerces at the IR level.
 pub fn lowerCoercedDefault(self: *Lowering, default_expr: *const Node, field_ty: TypeId) Ref {
+    // A field refused a type holds no value: its error stands at the field.
+    if (field_ty == .unresolved and self.field_types_settled) return self.poison(.unresolved);
     if (self.foldComptimeFloatInit(default_expr, field_ty)) |folded| return folded;
     const saved_tt = self.target_type;
     self.target_type = field_ty;

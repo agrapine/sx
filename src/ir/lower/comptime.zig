@@ -3045,6 +3045,8 @@ fn buildComptimeWrapper(self: *Lowering, prefix: []const u8, phase: ComptimePhas
     // emission at the one choke point; both defer silently when something
     // isn't registered yet.
     self.assembleContextEarly();
+    // The body reads the `name := value;` fields that have a type by now.
+    _ = self.typeWaitingFields();
     self.emitDefaultContextGlobalEarly();
     var buf: [64]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, "{s}_{d}", .{ prefix, self.comptime_counter }) catch prefix;

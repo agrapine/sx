@@ -260,13 +260,16 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // registered) and before `emitDefaultContextGlobal` / any body lowering
     // (both consume the assembled layout via findByName("Context")).
     self.assembleContext();
-    self.settleFieldTypes();
     // A Context STRUCTURAL error (field-name collision / missing default /
     // unresolvable field type) poisons every downstream `context.field`
     // access — halt here so the primary diagnostics stand alone instead of
     // cascading a field-not-found per use site. `core.zig` gates on
     // `hasErrors()` right after `lowerRoot` either way.
     if (self.context_structural_error) return;
+    // The default context holds its fields by value: a `name := value;` field
+    // typed from the assembled context has its type before the global is
+    // emitted.
+    _ = self.typeWaitingFields();
     // Pass 1b: emit the process-wide default Context global, statically
     // initialised to a CAllocator-backed Allocator value. Used by FFI
     // wrappers and by the interp's `callWithDefaultContext` entry.
@@ -274,6 +277,8 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // Allocator + CAllocator are all registered).
     self.emitDefaultContextGlobal();
     initializeContextReaders(self);
+    self.refuseUnexplainedFields();
+    if (self.untyped_field_refused) return;
     // Pass 1d: converge inferred (`bare !`) error sets across the whole
     // program. Runs before body lowering so `lowerTry`'s
     // named-caller widening sees each bare-`!` callee's converged set; also
@@ -1907,8 +1912,9 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
 }
 
 /// Fold each global whose initializer waited for the default context, which
-/// is emitted. Those that wait for a type are typed first, in rounds: one
-/// reads another in any declaration order.
+/// is emitted. Those that wait for a type are typed first, in rounds with the
+/// waiting `name := value;` fields: one reads another in any declaration
+/// order.
 fn initializeContextReaders(self: *Lowering) void {
     self.context_settled = true;
     const saved = self.lexicalContext();
@@ -1926,7 +1932,9 @@ fn initializeContextReaders(self: *Lowering) void {
             typed = typed or !awaitsType(self, vd);
         }
         typed_any = typed_any or typed;
+        typed = self.typeWaitingFields() or typed;
     }
+    self.settleFieldTypes();
     if (typed_any) for (self.refreshed_constants.items) |decls| refreshExpressionConstTypes(self, decls);
     for (readers, contexts) |vd, context| {
         self.restoreLexicalContext(context);
@@ -1938,20 +1946,6 @@ fn initializeContextReaders(self: *Lowering) void {
 /// yet: one that reads a context field not assembled, or a global not typed.
 fn awaitsType(self: *Lowering, vd: *const ast.VarDecl) bool {
     return vd.type_annotation == null and typeCarriesUnresolved(&self.module.types, self.global_decl_infos.get(vd).?.ty);
-}
-
-/// Whether a value of `ty` holds a struct one of whose `name := value;`
-/// fields has no type yet.
-fn holdsUntypedField(self: *Lowering, ty: TypeId) bool {
-    if (self.untyped_field_structs.count() == 0 or ty.isBuiltin()) return false;
-    return switch (self.module.types.get(ty)) {
-        .@"struct" => |s| self.untyped_field_structs.contains(ty) or for (s.fields) |f| {
-            if (holdsUntypedField(self, f.ty)) break true;
-        } else false,
-        .array => |a| holdsUntypedField(self, a.element),
-        .optional => |o| holdsUntypedField(self, o.child),
-        else => false,
-    };
 }
 
 /// Migrate a struct-literal constant to an IMMUTABLE GLOBAL when every
@@ -2055,7 +2049,7 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     };
     if (gi.id.index() >= self.module.globals.items.len) return;
     // The fold needs the type, which the scan does not give.
-    if (!self.context_settled and (awaitsType(self, vd) or holdsUntypedField(self, gi.ty))) {
+    if (!self.context_settled and (awaitsType(self, vd) or self.holdsUntypedField(gi.ty))) {
         self.context_readers.put(self.alloc, vd, self.lexicalContext()) catch @panic("out of memory");
         return;
     }

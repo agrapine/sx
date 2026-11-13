@@ -1145,73 +1145,151 @@ pub const UntypedFields = struct {
     context: Lowering.LexicalContext,
     members: []const ?usize,
     defaults: []const ?*const Node,
+    /// How many of its fields have no type yet.
+    untyped: usize,
+    /// Whether its fields are being typed: a default that reaches its own
+    /// struct finds it waiting.
+    typing: bool = false,
+};
+
+/// A `name := value;` field left with no type by a default that reports
+/// nothing of its own: it reads another declaration that has none.
+pub const UnexplainedField = struct {
+    context: Lowering.LexicalContext,
+    name: []const u8,
+    span: ast.Span,
 };
 
 /// Check the `name := value;` fields of `layout`, just built from `sd` for
-/// each of `ids`, in the lexical context it was built in. A field whose
-/// default has no type of its own is refused. Until `settleFieldTypes` runs,
-/// one whose default has no type yet leaves the struct waiting for it.
+/// each of `ids`, in the lexical context it was built in. Until
+/// `settleFieldTypes` runs, a field whose default has no type yet leaves the
+/// struct waiting for it; from there it is refused.
 pub fn checkInferredFields(self: *Lowering, ids: []const TypeId, sd: *const ast.StructDecl, layout: type_bridge.StructLayout) void {
-    var waiting = false;
+    var untyped: usize = 0;
     for (layout.fields, layout.explicit_members) |field, member| {
         const i = member orelse continue;
         if (sd.field_types[i] != null) continue;
-        if (field.ty == .unresolved and !self.field_types_settled) {
-            waiting = true;
-            continue;
-        }
-        checkInferredField(self, sd, i, field.ty);
+        if (field.ty != .unresolved) {
+            checkInferredField(self, sd, i, field.ty);
+        } else if (!self.field_types_settled) {
+            untyped += 1;
+        } else if (!explainUntypedField(self, sd, i)) refuseTypelessDefault(self, sd, i);
     }
-    if (!waiting) return;
+    if (untyped == 0) return;
     for (ids) |ty| self.untyped_field_structs.put(self.alloc, ty, .{
         .decl = sd.*,
         .context = self.lexicalContext(),
         .members = layout.explicit_members,
         .defaults = layout.defaults,
+        .untyped = untyped,
     }) catch @panic("out of memory");
 }
 
-/// Refuse field `i` of `sd`, written `name := value;`, when its default gave
-/// it no type, or a type no field holds.
+/// Refuse field `i` of `sd`, written `name := value;`, when its default
+/// gave it a type no field holds.
 fn checkInferredField(self: *Lowering, sd: *const ast.StructDecl, i: usize, ty: TypeId) void {
     const default = sd.field_defaults[i].?;
-    if (ty == .void or ty == .unresolved) {
-        const d = self.diagnostics orelse return;
-        const name = sd.field_names[i];
-        const span = ast.Span{ .start = sd.field_name_starts[i], .end = default.span.end };
-        const id = d.addFmtId(.err, span, "field '{s}' has no type: its default has none of its own", .{name});
-        d.addHelpFmt(id, span, null, "write the field's type: '{s}: Type = …'", .{name});
-        return;
-    }
+    if (ty == .void) return refuseTypelessDefault(self, sd, i);
     _ = self.refuseValuelessProtocol(ty, default.span, "declare a field of type");
     _ = self.refuseCursorEscape(ty, default.span, "declare a field of type");
     _ = self.refuseCursorSignature(ty, default.span);
 }
 
-/// Type each `name := value;` field whose default had no type where its
-/// struct's layout was built. Every declaration is registered and the context
-/// is assembled, so a default types whatever the order it was declared in; a
-/// field typed from another waiting struct's field takes a further round.
-pub fn settleFieldTypes(self: *Lowering) void {
-    self.field_types_settled = true;
-    const structs = self.untyped_field_structs.keys();
-    const waiting = self.untyped_field_structs.values();
-    if (waiting.len == 0) return;
+/// The name-to-default span of field `i` of `sd`.
+fn inferredFieldSpan(sd: *const ast.StructDecl, i: usize) ast.Span {
+    return .{ .start = sd.field_name_starts[i], .end = sd.field_defaults[i].?.span.end };
+}
+
+/// Refuse field `i` of `sd`, whose default has no type of its own.
+fn refuseTypelessDefault(self: *Lowering, sd: *const ast.StructDecl, i: usize) void {
+    refuseTypelessField(self, sd.field_names[i], inferredFieldSpan(sd, i));
+}
+
+fn refuseTypelessField(self: *Lowering, name: []const u8, span: ast.Span) void {
+    const d = self.diagnostics orelse return;
+    const id = d.addFmtId(.err, span, "field '{s}' has no type: its default has none of its own", .{name});
+    d.addHelpFmt(id, span, null, "write the field's type: '{s}: Type = …'", .{name});
+    self.untyped_field_refused = true;
+}
+
+/// Report why the default of field `i` of `sd` was given no type; false when
+/// nothing of its own explains it. A default that takes its type from its
+/// destination has none; any other is lowered, to report what its expression
+/// does not resolve.
+fn explainUntypedField(self: *Lowering, sd: *const ast.StructDecl, i: usize) bool {
+    const default = sd.field_defaults[i].?;
+    switch (default.data) {
+        .null_literal, .undef_literal, .default_value, .enum_literal => {
+            refuseTypelessDefault(self, sd, i);
+            return true;
+        },
+        else => {},
+    }
+    const d = self.diagnostics orelse return true;
+    const errors = d.errorCount();
+    const saved_scope = self.scope;
+    self.scope = null;
+    _ = self.createComptimeFunction(sd.field_names[i], .ordinary, default, .void);
+    self.scope = saved_scope;
+    self.untyped_field_refused = true;
+    return d.errorCount() != errors;
+}
+
+/// Refuse each field that ended the scan with no type and nothing to explain
+/// it, when no other declaration reported why.
+pub fn refuseUnexplainedFields(self: *Lowering) void {
+    const d = self.diagnostics orelse return;
+    if (self.unexplained_fields.items.len == 0 or d.hasErrors()) return;
     const saved = self.lexicalContext();
     defer self.restoreLexicalContext(saved);
+    for (self.unexplained_fields.items) |field| {
+        self.restoreLexicalContext(field.context);
+        refuseTypelessField(self, field.name, field.span);
+    }
+}
+
+/// Type each waiting `name := value;` field whose default has a type by now,
+/// in rounds: a field typed from another waiting struct's field takes a
+/// further one. True when a field took its type.
+pub fn typeWaitingFields(self: *Lowering) bool {
+    if (self.untyped_field_structs.count() == 0) return false;
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    var typed_any = false;
     var typed = true;
     while (typed) {
         typed = false;
-        for (structs, waiting) |ty, w| typed = typeWaitingFields(self, ty, w, .wait) or typed;
+        // A default's typing builds layouts, which adds waiting structs.
+        var i: usize = 0;
+        while (i < self.untyped_field_structs.count()) : (i += 1)
+            typed = typeUntypedFields(self, i, .wait) or typed;
+        typed_any = typed_any or typed;
     }
-    for (structs, waiting) |ty, w| _ = typeWaitingFields(self, ty, w, .refuse);
+    return typed_any;
+}
+
+/// Refuse each `name := value;` field that still has no type. Every
+/// declaration is registered, the context is assembled and the globals are
+/// typed, so a default that has a type has given it.
+pub fn settleFieldTypes(self: *Lowering) void {
+    self.field_types_settled = true;
+    if (self.untyped_field_structs.count() == 0) return;
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    var i: usize = 0;
+    while (i < self.untyped_field_structs.count()) : (i += 1)
+        _ = typeUntypedFields(self, i, .refuse);
     self.untyped_field_structs.clearRetainingCapacity();
 }
 
-/// Type the fields of struct `struct_ty` that have no type yet; true when
-/// one took its type. `.refuse` refuses each that still has none.
-fn typeWaitingFields(self: *Lowering, struct_ty: TypeId, w: UntypedFields, untyped: enum { wait, refuse }) bool {
+/// Type the fields of waiting struct `index` that have no type yet; true
+/// when one took its type. `.refuse` refuses each that still has none.
+fn typeUntypedFields(self: *Lowering, index: usize, untyped: enum { wait, refuse }) bool {
     const table = &self.module.types;
+    const struct_ty = self.untyped_field_structs.keys()[index];
+    const w = self.untyped_field_structs.values()[index];
+    if (w.untyped == 0 or w.typing) return false;
+    self.untyped_field_structs.values()[index].typing = true;
     self.restoreLexicalContext(w.context);
     const pin = Lowering.SubstitutionPin.enter(self, self.memberSubstitution(struct_ty));
     defer pin.restore();
@@ -1222,21 +1300,67 @@ fn typeWaitingFields(self: *Lowering, struct_ty: TypeId, w: UntypedFields, untyp
     for (fields, w.members) |*field, member| {
         const i = member orelse continue;
         if (w.decl.field_types[i] != null or field.ty != .unresolved) continue;
-        const ty = self.defaultType(w.decl.field_defaults[i].?);
-        if (ty == .unresolved) {
-            if (untyped == .refuse) checkInferredField(self, &w.decl, i, ty);
+        const ty = self.defaultType(w.decl.field_defaults[i].?) orelse {
+            if (untyped == .refuse and !explainUntypedField(self, &w.decl, i)) self.unexplained_fields.append(self.alloc, .{
+                .context = w.context,
+                .name = w.decl.field_names[i],
+                .span = inferredFieldSpan(&w.decl, i),
+            }) catch @panic("out of memory");
             waiting += 1;
             continue;
-        }
+        };
         checkInferredField(self, &w.decl, i, ty);
         field.ty = ty;
         typed = true;
     }
+    const entry = &self.untyped_field_structs.values()[index];
+    entry.typing = false;
+    entry.untyped = waiting;
     if (!typed) return false;
     info.@"struct".fields = fields;
     table.updatePreservingKey(struct_ty, info);
     if (waiting == 0 and std.mem.eql(u8, w.decl.name, "__anon")) table.shapeUntypedAnon(struct_ty, fields, w.defaults);
     return true;
+}
+
+/// The struct a value of `ty` holds one of whose `name := value;` fields
+/// has no type yet.
+fn waitingStruct(self: *Lowering, ty: TypeId, depth: u32) ?TypeId {
+    if (depth > 32 or ty.isBuiltin()) return null;
+    switch (self.module.types.get(ty)) {
+        .@"struct" => |s| {
+            if (self.untyped_field_structs.get(ty)) |w| if (w.untyped != 0) return ty;
+            for (s.fields) |f| if (waitingStruct(self, f.ty, depth + 1)) |held| return held;
+        },
+        .array => |a| return waitingStruct(self, a.element, depth + 1),
+        .optional => |o| return waitingStruct(self, o.child, depth + 1),
+        .@"union" => |u| for (u.fields) |f| if (waitingStruct(self, f.ty, depth + 1)) |held| return held,
+        .@"enum" => |e| for (e.variants) |v| if (waitingStruct(self, v.payload, depth + 1)) |held| return held,
+        else => {},
+    }
+    return null;
+}
+
+/// Whether a value of `ty` holds a struct one of whose `name := value;`
+/// fields has no type yet.
+pub fn holdsUntypedField(self: *Lowering, ty: TypeId) bool {
+    return self.untyped_field_structs.count() != 0 and waitingStruct(self, ty, 0) != null;
+}
+
+/// A layout query on `ty` written at `span`: the waiting fields it holds are
+/// typed first, and a query on one that still has no type is refused.
+pub fn settleLayout(self: *Lowering, ty: TypeId, span: ast.Span) void {
+    if (!holdsUntypedField(self, ty)) return;
+    self.assembleContextEarly();
+    _ = typeWaitingFields(self);
+    const struct_ty = waitingStruct(self, ty, 0) orelse return;
+    const d = self.diagnostics orelse return;
+    const info = self.module.types.get(struct_ty).@"struct";
+    const name = for (info.fields) |f| {
+        if (f.ty == .unresolved) break self.module.types.getString(f.name);
+    } else return;
+    const id = d.addFmtId(.err, span, "the layout of '{s}' is not final here: its field '{s}' has no type yet", .{ self.formatTypeName(struct_ty), name });
+    d.addHelpFmt(id, span, null, "write the field's type: '{s}: Type = …'", .{name});
 }
 
 /// A struct body declares fields, methods and value constants; a constant
