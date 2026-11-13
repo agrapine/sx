@@ -1906,8 +1906,8 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
 }
 
 /// Fold each global whose initializer waited for the default context, which
-/// is emitted. The ones that also wait for a type take it first, from the
-/// assembled context or from one another, in any declaration order.
+/// is emitted. Those that wait for a type are typed first, in rounds: one
+/// reads another in any declaration order.
 fn initializeContextReaders(self: *Lowering) void {
     self.context_settled = true;
     const saved = self.lexicalContext();
@@ -1934,7 +1934,7 @@ fn initializeContextReaders(self: *Lowering) void {
 }
 
 /// Whether global `vd` takes its type from an initializer that gives none
-/// yet: one that reads a context field not assembled, or such a global.
+/// yet: one that reads a context field not assembled, or a global not typed.
 fn awaitsType(self: *Lowering, vd: *const ast.VarDecl) bool {
     return vd.type_annotation == null and typeCarriesUnresolved(&self.module.types, self.global_decl_infos.get(vd).?.ty);
 }

@@ -838,8 +838,9 @@ pub const Lowering = struct {
     /// read of `context` before the default context is emitted. What it
     /// reports from there on is dropped, and it folds again after the emission.
     context_wait: ?ReportMark = null,
-    /// The globals whose initializer waits for the default context, in the
-    /// scan's order, each with the lexical context it folds in.
+    /// The globals whose initializer waits for the default context, or for a
+    /// type the scan does not give, in the scan's order, each with the lexical
+    /// context it folds in.
     context_readers: std.AutoArrayHashMapUnmanaged(*const ast.VarDecl, LexicalContext) = .empty,
     /// Each declaration list whose expression constants were typed before the
     /// default context is emitted: a global typed after it types them again.
