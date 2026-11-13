@@ -1059,6 +1059,9 @@ fn runInitBlock(self: *Lowering, slot: Ref, ty: TypeId, ib: *const Node, binder:
     defer self.scope = saved_scope;
     // The binder IS the pointer value, not an alloca holding one.
     init_scope.put(binder, .{ .ref = slot, .ty = self.module.types.ptrTo(ty), .is_alloca = false });
+    const saved_static = self.static_literal;
+    self.static_literal = false;
+    defer self.static_literal = saved_static;
     self.lowerBlock(ib);
 }
 
@@ -2080,6 +2083,12 @@ pub fn lowerStructConstant(self: *Lowering, info: StructConstInfo, head: []const
     defer pin.restore();
     var demand = self.enterDemand(if (info.ty) |ty| .{ .coerce = ty } else null);
     defer demand.restore();
+    const saved_global = self.global_initializer;
+    self.global_initializer = null;
+    defer self.global_initializer = saved_global;
+    const saved_static = self.static_literal;
+    self.static_literal = true;
+    defer self.static_literal = saved_static;
     const value = self.lowerExpr(info.value);
     return if (info.ty) |ty| self.coerceToType(value, self.builder.getRefType(value), ty) else value;
 }
@@ -3026,6 +3035,7 @@ pub fn lowerArrayLiteral(self: *Lowering, al: *const ast.ArrayLiteral, span: ast
     defer elems.deinit(self.alloc);
 
     const result_ty = self.builtArrayLiteralType(al, span) orelse return self.typelessRecovery();
+    if (staticSliceArray(self, al, result_ty)) |array| return array;
     const elem_ty: TypeId, const sentinel: ?i64 = switch (self.module.types.get(result_ty)) {
         .array => |a| .{ a.element, a.sentinel },
         .vector => |v| .{ v.element, null },
@@ -3079,6 +3089,23 @@ pub fn lowerArrayLiteral(self: *Lowering, al: *const ast.ArrayLiteral, span: ast
     if (into == null)
         self.literal_storage = .{ .func = self.builder.cursor.func, .value = result, .ptr = at };
     return result;
+}
+
+/// The static array a slice of `al`, a `ty`, points at, where `static_literal`
+/// holds, `al` is written at a `[]T` or a `?[]T`, and its elements are
+/// compile-time constants. An element that reported an error poisons it.
+fn staticSliceArray(self: *Lowering, al: *const ast.ArrayLiteral, ty: TypeId) ?Ref {
+    if (!self.static_literal) return null;
+    var target = self.target_type orelse return null;
+    while (!target.isBuiltin() and self.module.types.get(target) == .optional) target = self.module.types.get(target).optional.child;
+    const slice = self.module.types.sliceInfoOf(target) orelse return null;
+    if (slice.sentinel != null or ty != self.module.types.arrayOf(slice.element, @intCast(al.elements.len))) return null;
+    const errors_before = if (self.diagnostics) |d| d.errorCount() else 0;
+    const global = self.constArrayGlobal(al.elements, slice.element) orelse {
+        const errors_after = if (self.diagnostics) |d| d.errorCount() else 0;
+        return if (errors_after == errors_before) null else self.poison(ty);
+    };
+    return self.builder.emit(.{ .global_get = global }, ty);
 }
 
 fn elementSlot(self: *Lowering, storage: Ref, elem_ty: TypeId, index: usize) Ref {
@@ -4052,6 +4079,9 @@ fn errorPathContains(root: *const Node, node: *const Node) bool {
 }
 
 pub fn lowerExpr(self: *Lowering, node: *const Node) Ref {
+    const saved_static = self.static_literal;
+    defer self.static_literal = saved_static;
+    if (node.data != .struct_literal and node.data != .array_literal) self.static_literal = false;
     // A typed node beneath an untyped cast operand (a shift amount) is no part
     // of the constant the cast truncates.
     const saved_operand = self.cast_operand;

@@ -811,8 +811,17 @@ pub const Lowering = struct {
     open_set_tags: std.AutoHashMap(mod_mod.Module.OpenSetMember, i64),
     /// Each set's `tag → member Type` table global, written at the freeze.
     open_set_tables: std.AutoHashMap(TypeId, inst_mod.GlobalId),
-    /// Each element type's `[0]T` global, the storage a folded empty `[]T` points at.
-    empty_arrays: std.AutoHashMap(TypeId, inst_mod.GlobalId),
+    /// The immutable array global each folded slice of an array literal
+    /// points at, one per array type and value.
+    static_arrays: lower_comptime.StaticArrays,
+    /// The mutable global whose initializer is being folded or built. A slice
+    /// of an array literal there points at writable storage of its own.
+    global_initializer: ?*const ast.VarDecl = null,
+    /// Whether the node being lowered is a literal part of a constant's value
+    /// or of a global's built initializer: reached from it through struct and
+    /// array literals alone. A slice of an array literal of compile-time
+    /// constants there points at a static array.
+    static_literal: bool = false,
     /// The `@Init` target each synthesized formation write fills, keyed by the
     /// write's own statement node. The write is `dest.* = <source>` in a thunk
     /// body, and it is the only store the language decides as FORMATION: what
@@ -1544,6 +1553,8 @@ pub const Lowering = struct {
         range_cursor: ?*const RangeCursor,
         target_type: ?TypeId,
         cast_operand: ?CastOperand,
+        static_literal: bool,
+        global_initializer: ?*const ast.VarDecl,
         jni_env_base: usize,
         pack_arg_nodes: ?std.StringHashMap([]const *const Node),
         pack_param_count: ?std.StringHashMap(u32),
@@ -1581,6 +1592,8 @@ pub const Lowering = struct {
                 .range_cursor = l.range_cursor,
                 .target_type = l.target_type,
                 .cast_operand = l.cast_operand,
+                .static_literal = l.static_literal,
+                .global_initializer = l.global_initializer,
                 .jni_env_base = l.jni_env_stack_base,
                 .pack_arg_nodes = l.pack_arg_nodes,
                 .pack_param_count = l.pack_param_count,
@@ -1635,6 +1648,8 @@ pub const Lowering = struct {
             l.range_cursor = null;
             l.target_type = null;
             l.cast_operand = null;
+            l.static_literal = false;
+            l.global_initializer = null;
             return g;
         }
 
@@ -1668,6 +1683,8 @@ pub const Lowering = struct {
             l.range_cursor = g.range_cursor;
             l.target_type = g.target_type;
             l.cast_operand = g.cast_operand;
+            l.static_literal = g.static_literal;
+            l.global_initializer = g.global_initializer;
             l.scope = g.scope;
             l.func_defer_base = g.defer_base;
             l.force_block_value = g.force_block_value;
@@ -1744,6 +1761,7 @@ pub const Lowering = struct {
         comptime_value_bindings: ?std.StringHashMap(i64),
         range_cursor: ?*const RangeCursor,
         cast_operand: ?CastOperand,
+        static_literal: bool,
         forming_instance: ?u32,
         inline_call: ?lower_returns.InlineCall,
         comptime_param_nodes: ?std.StringHashMap(lower_comptime.ComptimeArgument),
@@ -1775,6 +1793,7 @@ pub const Lowering = struct {
                 .error_boundary = l.error_boundary,
                 .current_fn_decl = l.current_fn_decl,
                 .cast_operand = l.cast_operand,
+                .static_literal = l.static_literal,
                 .forming_instance = l.forming_instance,
                 .inline_call = l.inline_call,
                 .comptime_param_nodes = l.comptime_param_nodes,
@@ -1796,6 +1815,7 @@ pub const Lowering = struct {
             l.fixed_callable_ret = null;
             l.lambda_sig_target = null;
             l.cast_operand = null;
+            l.static_literal = false;
             return g;
         }
 
@@ -1849,6 +1869,7 @@ pub const Lowering = struct {
             g.l.comptime_value_bindings = g.comptime_value_bindings;
             g.l.range_cursor = g.range_cursor;
             g.l.cast_operand = g.cast_operand;
+            g.l.static_literal = g.static_literal;
             g.l.forming_instance = g.forming_instance;
             g.l.inline_call = g.inline_call;
             g.l.comptime_param_nodes = g.comptime_param_nodes;
@@ -2073,7 +2094,7 @@ pub const Lowering = struct {
             .open_set_generic_pending = std.ArrayList(lower_open_set.PendingGenericMember).empty,
             .open_set_tags = std.AutoHashMap(mod_mod.Module.OpenSetMember, i64).init(module.alloc),
             .open_set_tables = std.AutoHashMap(TypeId, inst_mod.GlobalId).init(module.alloc),
-            .empty_arrays = std.AutoHashMap(TypeId, inst_mod.GlobalId).init(module.alloc),
+            .static_arrays = lower_comptime.StaticArrays.init(module.alloc),
             .open_set_dispatch = std.AutoHashMap(lower_open_set.MethodKey, usize).init(module.alloc),
             .open_set_arms = std.AutoHashMap(lower_open_set.ArmKey, inst_mod.FuncId).init(module.alloc),
             .struct_instance_bindings = std.StringHashMap(std.StringHashMap(TypeId)).init(module.alloc),
@@ -5177,6 +5198,7 @@ pub const Lowering = struct {
     pub const nullConstant = lower_comptime.nullConstant;
     pub const constantPayload = lower_comptime.constantPayload;
     pub const constArrayLiteral = lower_comptime.constArrayLiteral;
+    pub const constArrayGlobal = lower_comptime.constArrayGlobal;
     pub const defaultConstant = lower_comptime.defaultConstant;
     pub const nullAnyConstant = lower_comptime.nullAnyConstant;
     pub const constDefault = lower_comptime.constDefault;

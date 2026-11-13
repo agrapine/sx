@@ -2074,10 +2074,23 @@ by context:
   aliases the temp directly (dangling), whereas the coercion materializes a
   persistent copy first.
 
+- In a module or struct-scoped constant's value or a module global's
+  initializer, an array literal of compile-time constants written at a
+  `[]T` or a `?[]T` — a field, payload or element reached through struct
+  and array literals alone, or a slice global's whole initializer — is
+  static data the slice views for the life of the program: immutable in a
+  constant, and the global's own writable array in a `:` global.
+
+  ```sx
+  Ramp :: struct { stops: []i64; }
+  GOLD :: Ramp{ stops = .[246, 227, 187] };   // GOLD.stops views immutable data
+  ramp : Ramp = Ramp{ stops = .[1, 2, 3] };   // ramp.stops[0] = 9 writes ramp's own array
+  ```
+
 A `::` **const** array coerces to a *mutable* `[]T` as a view exactly like
-the explicit `constArr[0..]` subslice; a write through such a slice is not
-diagnosed (there is no `[]const T` slice type). The direct `constArr[i] = …`
-write IS rejected.
+the explicit `constArr[0..]` subslice; a write through such a slice, or
+through a constant's slice of an array literal, is not diagnosed (there is
+no `[]const T` slice type). The direct `constArr[i] = …` write IS rejected.
 
 Slice ranges take the same bound markers as for-header ranges — `=`
 inclusive / `<` exclusive on either side of `..`, defaulting to
@@ -3534,12 +3547,12 @@ Diagnostics (each rejects the declaration):
 #### Struct Constants
 
 A struct-typed constant whose every field **serializes** — literals, enum
-literals, bools, strings, nested aggregates, named-const leaves, constant
-expressions (`K + 1`), another constant's field (`LIT.r`), a const array's
-element (`A[1]`) — becomes an immutable global exactly like an array
-constant: one storage, field reads GEP it, `*LIT` is addressable, copies
-are independent. The same constant-expression forms are accepted as
-elements of array constants.
+literals, bools, strings, nested aggregates, a slice written as an array
+literal of them, named-const leaves, constant expressions (`K + 1`), another
+constant's field (`LIT.r`), a const array's element (`A[1]`) — becomes an
+immutable global exactly like an array constant: one storage, field reads
+GEP it, `*LIT` is addressable, copies are independent. The same
+constant-expression forms are accepted as elements of array constants.
 
 ```sx
 Color :: struct { r, g, b: i64; }
