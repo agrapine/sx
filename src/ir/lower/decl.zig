@@ -2039,7 +2039,7 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
         else => return,
     };
     if (gi.id.index() >= self.module.globals.items.len) return;
-    // The fold needs the type, which the assembled context gives.
+    // The fold needs the type, which the scan does not give.
     if (!self.context_settled and awaitsType(self, vd)) {
         self.context_readers.put(self.alloc, vd, self.lexicalContext()) catch @panic("out of memory");
         return;
