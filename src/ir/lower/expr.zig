@@ -116,7 +116,7 @@ pub const StructLiteralIndices = struct {
 
 fn bindGenericLiteralField(self: *Lowering, tmpl: *const program_index_mod.StructTemplate, k: usize, arg_ty: TypeId, tb: *std.StringHashMap(TypeId), diagnostic: ?struct { bound_by: *std.StringHashMap([]const u8), span: ast.Span }) bool {
     if (arg_ty == .unresolved) return false;
-    const node = tmpl.field_type_nodes[k];
+    const node = tmpl.field_type_nodes[k] orelse return true;
     var ok = true;
     for (tmpl.type_params) |tp| {
         if (!self.matchTypeParam(node, tp.name)) continue;
@@ -294,8 +294,7 @@ fn inferGenericLiteral(self: *Lowering, sl: *const ast.StructLiteral, tmpl: *con
         const name = route.plainName(fi.name, fi.was_shorthand);
         const idx = routeLiteralContribution(self, &route, name, .direct, fi.name_span orelse fi.value.span, .{ .template = tmpl.name }) orelse return failed;
         var target: ?TypeId = null;
-        {
-            const node = tmpl.field_type_nodes[idx];
+        if (tmpl.field_type_nodes[idx]) |node| {
             var generic = false;
             for (tmpl.type_params) |tp| {
                 if (self.matchTypeParam(node, tp.name)) generic = true;

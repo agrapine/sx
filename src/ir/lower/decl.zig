@@ -174,7 +174,7 @@ fn isTypeKeyword(node: *const Node) bool {
 /// (struct/union/enum) are terminal: their fields are validated at their own
 /// registration, and not recursing through them keeps self-referential shapes
 /// (`next: *Node` cycles) from looping this walk.
-fn typeCarriesUnresolved(table: *const types.TypeTable, tid: TypeId) bool {
+pub fn typeCarriesUnresolved(table: *const types.TypeTable, tid: TypeId) bool {
     if (tid == .unresolved) return true;
     if (tid.isBuiltin()) return false;
     return switch (table.get(tid)) {
@@ -260,6 +260,7 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // registered) and before `emitDefaultContextGlobal` / any body lowering
     // (both consume the assembled layout via findByName("Context")).
     self.assembleContext();
+    self.settleFieldTypes();
     // A Context STRUCTURAL error (field-name collision / missing default /
     // unresolvable field type) poisons every downstream `context.field`
     // access — halt here so the primary diagnostics stand alone instead of
@@ -1939,6 +1940,20 @@ fn awaitsType(self: *Lowering, vd: *const ast.VarDecl) bool {
     return vd.type_annotation == null and typeCarriesUnresolved(&self.module.types, self.global_decl_infos.get(vd).?.ty);
 }
 
+/// Whether a value of `ty` holds a struct one of whose `name := value;`
+/// fields has no type yet.
+fn holdsUntypedField(self: *Lowering, ty: TypeId) bool {
+    if (self.untyped_field_structs.count() == 0 or ty.isBuiltin()) return false;
+    return switch (self.module.types.get(ty)) {
+        .@"struct" => |s| self.untyped_field_structs.contains(ty) or for (s.fields) |f| {
+            if (holdsUntypedField(self, f.ty)) break true;
+        } else false,
+        .array => |a| holdsUntypedField(self, a.element),
+        .optional => |o| holdsUntypedField(self, o.child),
+        else => false,
+    };
+}
+
 /// Migrate a struct-literal constant to an IMMUTABLE GLOBAL when every
 /// field serializes (literals, enum tags, nested aggregates, and — via the
 /// fold helpers — const expressions over named consts / const-aggregate
@@ -2040,7 +2055,7 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     };
     if (gi.id.index() >= self.module.globals.items.len) return;
     // The fold needs the type, which the scan does not give.
-    if (!self.context_settled and awaitsType(self, vd)) {
+    if (!self.context_settled and (awaitsType(self, vd) or holdsUntypedField(self, gi.ty))) {
         self.context_readers.put(self.alloc, vd, self.lexicalContext()) catch @panic("out of memory");
         return;
     }

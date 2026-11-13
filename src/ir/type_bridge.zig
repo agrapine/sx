@@ -33,6 +33,11 @@ const StatelessInner = struct {
     pub fn expandStructSpread(self: StatelessInner, node: *const Node, _: usize) ?[]const TypeInfo.StructInfo.Field {
         return structSpreadFields(self.table, self.resolveInner(node.data.spread_expr.operand)) catch null;
     }
+    /// No expression is typed here: a `name := value;` field stays untyped.
+    pub fn defaultType(_: StatelessInner, _: *const Node) TypeId {
+        return .unresolved;
+    }
+    pub fn checkInferredFields(_: StatelessInner, _: []const TypeId, _: *const ast.StructDecl, _: StructLayout) void {}
     pub fn recordStructDefaults(_: StatelessInner, _: TypeId, _: []const ?*const Node) void {}
     pub fn recordVariantDefaults(_: StatelessInner, _: TypeId, _: []const ?*const Node) void {}
     /// Bare TYPE-NAME twin of `resolveInner`, for callers that hold a name
@@ -628,12 +633,19 @@ pub fn buildEnumInfo(ed: *const ast.EnumDecl, table: *TypeTable, inner: anytype)
                         if (std.mem.eql(u8, sd.name, "__anon")) {
                             const qualified = std.fmt.allocPrint(alloc, "{s}.{s}", .{ ed.name, vn }) catch "__anon";
                             const qname_id = table.internString(qualified);
+                            const defaults = alloc.alloc(?*const Node, sd.field_names.len) catch unreachable;
+                            for (defaults, 0..) |*slot, k| slot.* = if (k < sd.field_defaults.len) sd.field_defaults[k] else null;
                             if (table.findByName(qname_id)) |existing| {
                                 field_ty = existing;
                             } else {
                                 var sfields = std.ArrayList(TypeInfo.StructInfo.Field).empty;
-                                for (sd.field_names, sd.field_types) |fname, ftype_node| {
-                                    const fty = inner.resolveInner(ftype_node);
+                                var inferred: StructLayout.Inferred = .none;
+                                for (sd.field_names, sd.field_types, defaults) |fname, ftype_node, default| {
+                                    const fty = if (ftype_node) |node| inner.resolveInner(node) else typed: {
+                                        const ty = inner.defaultType(default.?);
+                                        if (ty == .unresolved) inferred = .untyped else if (inferred == .none) inferred = .typed;
+                                        break :typed ty;
+                                    };
                                     sfields.append(alloc, .{
                                         .name = table.internString(fname),
                                         .ty = fty,
@@ -645,9 +657,12 @@ pub fn buildEnumInfo(ed: *const ast.EnumDecl, table: *TypeTable, inner: anytype)
                                 } };
                                 field_ty = table.internNominal(sinfo, 0);
                                 table.updatePreservingKey(field_ty, sinfo);
+                                if (inferred != .none) {
+                                    const members = alloc.alloc(?usize, sfields.items.len) catch unreachable;
+                                    for (members, 0..) |*member, k| member.* = k;
+                                    inner.checkInferredFields(&.{field_ty}, sd, .{ .fields = sfields.items, .defaults = defaults, .explicit_members = members, .inferred = inferred });
+                                }
                             }
-                            const defaults = alloc.alloc(?*const Node, sd.field_names.len) catch unreachable;
-                            for (defaults, 0..) |*slot, k| slot.* = if (k < sd.field_defaults.len) sd.field_defaults[k] else null;
                             inner.recordStructDefaults(field_ty, defaults);
                         } else {
                             field_ty = inner.resolveInner(vt);
@@ -741,6 +756,11 @@ pub const StructLayout = struct {
     fields: []const TypeInfo.StructInfo.Field,
     defaults: []const ?*const Node,
     explicit_members: []const ?usize,
+    inferred: Inferred,
+
+    /// What the layout's `name := value;` fields took from their defaults:
+    /// `untyped` when one took no type.
+    pub const Inferred = enum { none, typed, untyped };
 };
 
 pub fn buildStructLayout(sd: *const ast.StructDecl, table: *TypeTable, inner: anytype) ?StructLayout {
@@ -748,7 +768,20 @@ pub fn buildStructLayout(sd: *const ast.StructDecl, table: *TypeTable, inner: an
     var fields = std.ArrayList(TypeInfo.StructInfo.Field).empty;
     var defaults = std.ArrayList(?*const Node).empty;
     var explicit_members = std.ArrayList(?usize).empty;
-    for (sd.field_names, sd.field_types, 0..) |fname, node, i| {
+    var inferred: StructLayout.Inferred = .none;
+    for (sd.field_names, sd.field_types, 0..) |fname, written, i| {
+        const node = written orelse {
+            const ty = inner.defaultType(sd.field_defaults[i].?);
+            if (ty == .unresolved) inferred = .untyped else if (inferred == .none) inferred = .typed;
+            fields.append(alloc, .{
+                .name = table.internString(fname),
+                .ty = ty,
+                .visibility = if (i < sd.field_visibilities.len) sd.field_visibilities[i] else .public,
+            }) catch @panic("out of memory");
+            defaults.append(alloc, sd.field_defaults[i]) catch @panic("out of memory");
+            explicit_members.append(alloc, i) catch @panic("out of memory");
+            continue;
+        };
         if (node.data == .spread_expr) {
             const spread = inner.expandStructSpread(node, fields.items.len) orelse return null;
             fields.appendSlice(alloc, spread) catch @panic("out of memory");
@@ -768,7 +801,7 @@ pub fn buildStructLayout(sd: *const ast.StructDecl, table: *TypeTable, inner: an
         defaults.append(alloc, if (i < sd.field_defaults.len) sd.field_defaults[i] else null) catch @panic("out of memory");
         explicit_members.append(alloc, i) catch @panic("out of memory");
     }
-    return .{ .fields = fields.items, .defaults = defaults.items, .explicit_members = explicit_members.items };
+    return .{ .fields = fields.items, .defaults = defaults.items, .explicit_members = explicit_members.items, .inferred = inferred };
 }
 
 pub fn resolveInlineStruct(sd: *const ast.StructDecl, table: *TypeTable, inner: anytype) TypeId {
@@ -784,9 +817,15 @@ pub fn resolveInlineStruct(sd: *const ast.StructDecl, table: *TypeTable, inner: 
         .name = name_id,
         .fields = layout.fields,
     } };
-    const id = if (is_anon) table.internAnonDefaults(info, layout.defaults) else table.internNominal(info, 0);
+    const id = if (!is_anon)
+        table.internNominal(info, 0)
+    else if (layout.inferred == .untyped)
+        table.internUntypedAnon(info, layout.defaults)
+    else
+        table.internAnonDefaults(info, layout.defaults);
     if (!is_anon) table.updatePreservingKey(id, info);
     inner.recordStructDefaults(id, layout.defaults);
+    if (layout.inferred != .none) inner.checkInferredFields(&.{id}, sd, layout);
     return id;
 }
 

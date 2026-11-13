@@ -605,7 +605,9 @@ pub const StructDecl = struct {
     /// `field_names`, same order; `no_source_start` when synthesized. A `_`
     /// field keeps its `_` token's start under its `_N` stored name.
     field_name_starts: []const u32,
-    field_types: []const *Node, // type_expr nodes
+    /// The written type of each field; null for `name := value;`, whose type
+    /// is its default's.
+    field_types: []const ?*Node,
     field_defaults: []const ?*Node, // default value per field, null if none
     field_visibilities: []const Visibility = &.{},
     type_params: []const StructTypeParam = &.{},

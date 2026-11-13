@@ -182,7 +182,7 @@ pub fn unboundSignatureBinder(self: *Lowering, node: *const Node, root: bool) ?[
             for (rt.field_types) |ft| if (unboundSignatureBinder(self, ft, false)) |n| return n;
         },
         .struct_decl => |sd| {
-            for (sd.field_types) |ft| if (unboundSignatureBinder(self, ft, false)) |n| return n;
+            for (sd.field_types) |written| if (written) |ft| if (unboundSignatureBinder(self, ft, false)) |n| return n;
         },
         .union_decl => |ud| {
             for (ud.field_types) |ft| if (unboundSignatureBinder(self, ft, false)) |n| return n;

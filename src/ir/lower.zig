@@ -845,6 +845,12 @@ pub const Lowering = struct {
     /// Each declaration list whose expression constants were typed before the
     /// default context is emitted: a global typed after it types them again.
     refreshed_constants: std.ArrayListUnmanaged([]const *const Node) = .empty,
+    /// The structs holding a `name := value;` field whose default had no type
+    /// where the layout was built, in the order they were first built.
+    untyped_field_structs: std.AutoArrayHashMapUnmanaged(TypeId, lower_nominal.UntypedFields) = .empty,
+    /// Whether the scan is over and the context assembled: from there a
+    /// default with no type is refused where its struct's layout is built.
+    field_types_settled: bool = false,
     /// The `@Init` target each synthesized formation write fills, keyed by the
     /// write's own statement node. The write is `dest.* = <source>` in a thunk
     /// body, and it is the only store the language decides as FORMATION: what
@@ -2348,6 +2354,24 @@ pub const Lowering = struct {
     /// bindings / aliases in element position keep their resolution.
     pub fn resolveInner(self: *Lowering, node: *const Node) TypeId {
         return self.resolveTypeWithBindings(node);
+    }
+
+    /// The type of a `name := value;` field, its default's: the one a local
+    /// declared that way takes. Unresolved while the default has none.
+    pub fn defaultType(self: *Lowering, default: *const Node) TypeId {
+        const saved_scope = self.scope;
+        const saved_target = self.target_type;
+        self.scope = null;
+        self.target_type = null;
+        defer {
+            self.scope = saved_scope;
+            self.target_type = saved_target;
+        }
+        const ty = switch (default.data) {
+            .comptime_expr => |ce| self.runGlobalType(self.inferExprType(ce.expr)),
+            else => self.inferExprType(default),
+        };
+        return if (lower_decl.typeCarriesUnresolved(&self.module.types, ty)) .unresolved else ty;
     }
 
     pub fn expandStructSpread(self: *Lowering, node: *const Node, start: usize) ?[]const types.TypeInfo.StructInfo.Field {
@@ -5478,6 +5502,8 @@ pub const Lowering = struct {
     pub const StaticStructHead = lower_nominal.StaticStructHead;
     pub const registerStructDecl = lower_nominal.registerStructDecl;
     pub const refuseTypeMembers = lower_nominal.refuseTypeMembers;
+    pub const checkInferredFields = lower_nominal.checkInferredFields;
+    pub const settleFieldTypes = lower_nominal.settleFieldTypes;
     pub const reserveStructLayout = lower_nominal.reserveStructLayout;
     pub const staticStructHead = lower_nominal.staticStructHead;
     pub const hasPlainStructAuthor = lower_nominal.hasPlainStructAuthor;

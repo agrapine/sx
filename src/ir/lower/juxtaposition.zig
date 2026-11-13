@@ -187,7 +187,7 @@ fn walk(self: *Lowering, node: *const Node) void {
             if (l.return_type) |rt| walk(self, rt);
         },
         .struct_decl => |sd| {
-            for (sd.field_types) |t| walk(self, t);
+            for (sd.field_types) |written| if (written) |t| walk(self, t);
             for (sd.field_defaults) |dv| if (dv) |v| walk(self, v);
             for (sd.methods) |m| walk(self, m);
             for (sd.constants) |k| walk(self, k);

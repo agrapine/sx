@@ -15,7 +15,9 @@ pub const StructTemplate = struct {
     name: []const u8,
     type_params: []const TemplateParam,
     field_names: []const []const u8,
-    field_type_nodes: []const *const Node, // raw AST pointers — must be copied from heap nodes
+    /// Raw AST pointers, copied from heap nodes; null for a field whose type
+    /// is its default's.
+    field_type_nodes: []const ?*const Node,
     // The authoring `StructDecl` — the NON-optional identity that selects this
     // template's method bodies at instantiation. Stamped per-instance into
     // `struct_instance_author` from the SAME template that builds the layout, so
