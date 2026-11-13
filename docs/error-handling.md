@@ -133,7 +133,8 @@ destination channel. Where a composition carries two, the shorthand
 refuses and the qualified form says which (`raise ParseErr.Empty`,
 `case png.Error.Empty:`).
 
-`raise` is a statement — it can't appear inside an expression. Inside a
+`raise` is an expression that produces no value, so it stands wherever a
+value is expected (`v := lookup(k) ?? raise .Missing;`). Inside a
 closure, `raise` ends **that closure**, not the function the closure was
 written in.
 
