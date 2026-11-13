@@ -408,6 +408,14 @@ const BundleCheck = struct {
     /// Byte strings the bundle's executable must hold: what a build links into
     /// a section of the binary leaves no file in the bundle to `expect`.
     executable_holds: []const []const u8 = &.{},
+    /// Byte strings a file of the bundle must hold, the file by its path under
+    /// the bundle.
+    holds: []const FileHolds = &.{},
+};
+
+const FileHolds = struct {
+    file: []const u8,
+    bytes: []const []const u8,
 };
 
 const ApkCheck = struct {
@@ -600,6 +608,18 @@ fn bundleFailure(
             }
         } else {
             try missing.appendSlice(a, try std.fmt.allocPrint(a, "{s}: bundle executable '{s}' is unreadable under {s}\n", .{ name, exe_rel, bc.app }));
+        }
+    }
+    for (bc.holds) |held| {
+        const file_abs = try std.fs.path.join(a, &.{ app_abs, held.file });
+        if (readOptional(io, a, file_abs)) |text| {
+            for (held.bytes) |bytes| {
+                if (std.mem.indexOf(u8, text, bytes) == null) {
+                    try missing.appendSlice(a, try std.fmt.allocPrint(a, "{s}: bundle file '{s}' does not hold '{s}'\n", .{ name, held.file, bytes }));
+                }
+            }
+        } else {
+            try missing.appendSlice(a, try std.fmt.allocPrint(a, "{s}: bundle file '{s}' is unreadable under {s}\n", .{ name, held.file, bc.app }));
         }
     }
     return if (missing.items.len > 0) trimNl(missing.items) else null;
