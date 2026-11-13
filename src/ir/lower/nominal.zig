@@ -1325,17 +1325,17 @@ fn typeUntypedFields(self: *Lowering, index: usize, untyped: enum { wait, refuse
 
 /// The struct a value of `ty` holds one of whose `name := value;` fields
 /// has no type yet.
-fn waitingStruct(self: *Lowering, ty: TypeId, depth: u32) ?TypeId {
-    if (depth > 32 or ty.isBuiltin()) return null;
+fn waitingStruct(self: *Lowering, ty: TypeId) ?TypeId {
+    if (ty.isBuiltin()) return null;
     switch (self.module.types.get(ty)) {
         .@"struct" => |s| {
             if (self.untyped_field_structs.get(ty)) |w| if (w.untyped != 0) return ty;
-            for (s.fields) |f| if (waitingStruct(self, f.ty, depth + 1)) |held| return held;
+            for (s.fields) |f| if (waitingStruct(self, f.ty)) |held| return held;
         },
-        .array => |a| return waitingStruct(self, a.element, depth + 1),
-        .optional => |o| return waitingStruct(self, o.child, depth + 1),
-        .@"union" => |u| for (u.fields) |f| if (waitingStruct(self, f.ty, depth + 1)) |held| return held,
-        .@"enum" => |e| for (e.variants) |v| if (waitingStruct(self, v.payload, depth + 1)) |held| return held,
+        .array => |a| return waitingStruct(self, a.element),
+        .optional => |o| return waitingStruct(self, o.child),
+        .@"union" => |u| for (u.fields) |f| if (waitingStruct(self, f.ty)) |held| return held,
+        .@"enum" => |e| for (e.variants) |v| if (waitingStruct(self, v.payload)) |held| return held,
         else => {},
     }
     return null;
@@ -1344,7 +1344,7 @@ fn waitingStruct(self: *Lowering, ty: TypeId, depth: u32) ?TypeId {
 /// Whether a value of `ty` holds a struct one of whose `name := value;`
 /// fields has no type yet.
 pub fn holdsUntypedField(self: *Lowering, ty: TypeId) bool {
-    return self.untyped_field_structs.count() != 0 and waitingStruct(self, ty, 0) != null;
+    return self.untyped_field_structs.count() != 0 and waitingStruct(self, ty) != null;
 }
 
 /// A layout query on `ty` written at `span`: the waiting fields it holds are
@@ -1353,7 +1353,7 @@ pub fn settleLayout(self: *Lowering, ty: TypeId, span: ast.Span) void {
     if (!holdsUntypedField(self, ty)) return;
     self.assembleContextEarly();
     _ = typeWaitingFields(self);
-    const struct_ty = waitingStruct(self, ty, 0) orelse return;
+    const struct_ty = waitingStruct(self, ty) orelse return;
     const d = self.diagnostics orelse return;
     const info = self.module.types.get(struct_ty).@"struct";
     const name = for (info.fields) |f| {
