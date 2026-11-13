@@ -406,6 +406,18 @@ fluent.Label{ text = "184.25", features = .tnum };
 fluent.measureText("184.25", 16.0, .{ features = .tnum });
 ```
 
+**Fluent shadows** — a box casts a `fluent.Shadow`: an `offset`, a `blur` radius, a `spread` and a `color`, each read as CSS reads them in `box-shadow`. A box's `shadow` falls around it and does not show through it; its `insetShadow` falls inside its edge, over its fill and inside its border. A `fluent.Mod`, a `Rect` and a `Button` take both, and a `Mod` casts them whether or not it has a background:
+
+```sx
+fluent.place(tabs, fluent.Mod{
+    bg = SURFACE,
+    corner = 22.0,
+    shadow = fluent.Shadow{ offset = .{ x = 0.0, y = 12.0 }, blur = 30.0, color = fluent.Color.rgba(0, 0, 0, 153) },
+});
+```
+
+Code that draws on a render context casts them with `rc.addShadow(frame, radius, shadow)` and `rc.addInsetShadow(frame, radius, shadow)`.
+
 **Fluent controls** — plain views drawn in the theme. A control over a value the app owns takes a pointer to it, and writes it from its input:
 
 ```sx
