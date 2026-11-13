@@ -1,0 +1,230 @@
+// A pass begun inside a frame, drawn through the erased `GPU` on Metal and
+// on GLES3: it samples what the frame has drawn so far, and the frame goes
+// on with what it held.
+//
+//   - The frame clears to blue and draws a red quad over its top left
+//     quarter, then sets a scissor on a corner of that quarter.
+//   - frameColor gives the frame so far as a texture. A pass into a 32 × 32
+//     target, cleared to green, draws the left half of that texture over the
+//     left half of the target: red over blue, whole, since the scissor cuts
+//     neither the texture nor the pass.
+//   - Back in the frame, the red quad and the blue around it are still
+//     there, and the target draws over the bottom right quarter, which the
+//     scissor set before the pass no longer cuts.
+//
+// Metal renders windowless on macOS, its API validation checking each
+// encoder. GLES3 renders through ANGLE, as the Android emulator ships it,
+// found under the Android SDK:
+//     MTL_DEBUG_LAYER=1 ANDROID_HOME=~/Library/Android/sdk sx run examples/platform/gpu-a-pass-inside-a-frame-samples-what-the-frame-drew.sx
+//
+// The corpus compiles this file but does not run it: which backends open
+// depends on the host. A backend this host cannot open reports a skip.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/metal.sx";
+@import "modules/gpu/offscreen_gles3.sx";
+
+W :i32: 64;
+H :i32: 64;
+TARGET :i32: 32;
+
+// A quad's texture coordinates rise to the right and up, as GLSL ES samples
+// a frame or a target; the MSL fragment stage turns them over.
+QUAD_MSL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct Vertex {
+    packed_float2 pos;
+    packed_float2 uv;
+    packed_float4 color;
+    packed_float4 params;
+    packed_float4 stroke;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float2 uv;
+    float4 color;
+};
+
+vertex VOut vmain(uint vid [[vertex_id]], constant Vertex* verts [[buffer(0)]]) {
+    VOut o;
+    o.position = float4(float2(verts[vid].pos), 0.0, 1.0);
+    o.uv = float2(verts[vid].uv);
+    o.color = float4(verts[vid].color);
+    return o;
+}
+
+fragment float4 fmain(VOut v [[stage_in]],
+                      texture2d<float> tex [[texture(0)]],
+                      sampler texSampler [[sampler(0)]]) {
+    return tex.sample(texSampler, float2(v.uv.x, 1.0 - v.uv.y)) * v.color;
+}
+MSL;
+
+QUAD_VERT_ES :: @string GLSL
+#version 300 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+layout(location = 2) in vec4 aColor;
+out vec2 vUv;
+out vec4 vColor;
+void main() {
+    vUv = aUv;
+    vColor = aColor;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+GLSL;
+
+QUAD_FRAG_ES :: @string GLSL
+#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+in vec2 vUv;
+in vec4 vColor;
+out vec4 FragColor;
+void main() {
+    FragColor = texture(uTex, vUv) * vColor;
+}
+GLSL;
+
+VERTEX_FLOATS :: 16;
+
+// Six vertices of the 2D layout at `first`: the pixels x0, y0 to x1, y1 of a
+// surface `side` pixels square, counted from its top left, reading a
+// texture from u0 to u1 and from its bottom to its top.
+quad :: (verts: []f32, first: i64, side: f32, x0: f32, y0: f32, x1: f32, y1: f32, u0: f32, u1: f32, color: [4]f32) {
+    corners : [6][2]f32 = .[.[0.0, 0.0], .[1.0, 0.0], .[0.0, 1.0], .[1.0, 0.0], .[1.0, 1.0], .[0.0, 1.0]];
+    for i in 0..6 {
+        cx := corners[i][0];
+        cy := corners[i][1];
+        at := (first + i) * VERTEX_FLOATS;
+        verts[at + 0] = (x0 + (x1 - x0) * cx) / side * 2.0 - 1.0;
+        verts[at + 1] = 1.0 - (y0 + (y1 - y0) * cy) / side * 2.0;
+        verts[at + 2] = u0 + (u1 - u0) * cx;
+        verts[at + 3] = 1.0 - cy;
+        for k in 0..4 { verts[at + 4 + k] = color[k]; }
+    }
+}
+
+renderScene :: (gpu: GPU, shader: ShaderHandle) -> bool {
+    white : [4]f32 = .[1.0, 1.0, 1.0, 1.0];
+    verts := mem.alloc(context.allocator, f32, 18 * VERTEX_FLOATS);
+    defer mem.free(context.allocator, verts);
+    c.memset(verts.ptr, 0, 18 * VERTEX_FLOATS * 4);
+    quad(verts, 0, 64.0, 0.0, 0.0, 32.0, 32.0, 0.0, 1.0, .[1.0, 0.0, 0.0, 1.0]);
+    quad(verts, 6, 32.0, 0.0, 0.0, 16.0, 32.0, 0.0, 0.5, white);
+    quad(verts, 12, 64.0, 32.0, 32.0, 64.0, 64.0, 0.0, 1.0, white);
+
+    bytes : i64 = 18 * VERTEX_FLOATS * 4;
+    vb := gpu.createBuffer(bytes);
+    if vb == 0 { return false; }
+    gpu.updateBuffer(vb, verts.ptr, bytes);
+    whitePixel : [4]u8 = .[255, 255, 255, 255];
+    plain := gpu.createTexture(1, 1, .rgba8, *whitePixel[0]);
+    if plain == 0 { return false; }
+    target := gpu.createRenderTarget(TARGET, TARGET, .rgba8, .none);
+    if target == null { return false; }
+    targetColor := gpu.renderTargetColor(target);
+    if targetColor == null { return false; }
+
+    if !gpu.beginFrame(.{ r = 0.0, g = 0.0, b = 1.0, a = 1.0 }) { return false; }
+    gpu.setShader(shader);
+    gpu.setVertexBuffer(vb);
+    gpu.setTexture(0, plain);
+    gpu.drawTriangles(0, 6);
+    gpu.setScissor(0, 0, 16, 16);
+
+    seen := gpu.frameColor(0, 0, W, H);
+    if seen == null { return false; }
+    if !gpu.beginPass(target, .{ r = 0.0, g = 1.0, b = 0.0, a = 1.0 }) { return false; }
+    gpu.setShader(shader);
+    gpu.setVertexBuffer(vb);
+    gpu.setTexture(0, seen);
+    gpu.drawTriangles(6, 6);
+    gpu.endPass();
+
+    gpu.setShader(shader);
+    gpu.setVertexBuffer(vb);
+    gpu.setTexture(0, targetColor);
+    gpu.drawTriangles(12, 6);
+    gpu.endFrame(0.0);
+
+    gpu.destroyRenderTarget(target);
+    gpu.destroyTexture(plain);
+    gpu.destroyBuffer(vb);
+    true
+}
+
+// Whether the pixel x, y of the frame is `want`, saying so when it is not.
+reads :: (tag: string, px: []u8, x: i64, y: i64, want: [3]u8) -> bool {
+    at := (y * W + x) * 4;
+    if px[at] == want[0] and px[at + 1] == want[1] and px[at + 2] == want[2] { return true; }
+    print("FAIL {}: {} {} {}\n", tag, px[at], px[at + 1], px[at + 2]);
+    false
+}
+
+check :: (px: []u8) -> bool {
+    red : [3]u8 = .[255, 0, 0];
+    green : [3]u8 = .[0, 255, 0];
+    blue : [3]u8 = .[0, 0, 255];
+    ok := reads("the quad the frame drew before the pass", px, 16, 16, red);
+    if !reads("the frame's clear beside it", px, 48, 16, blue) { ok = false; }
+    if !reads("the target's copy of the red quad", px, 36, 36, red) { ok = false; }
+    if !reads("the target's copy of the blue under it", px, 36, 60, blue) { ok = false; }
+    if !reads("the half of the target the pass left clear", px, 60, 48, green) { ok = false; }
+    if ok { print("ok\n"); }
+    ok
+}
+
+renderMetal :: () -> bool {
+    inline if @host.os != .macos {
+        print("metal skipped: Metal renders on macOS\n");
+        return true;
+    }
+    backend : MetalGPU = .{};
+    if !backend.initOffscreen(W, H) {
+        print("metal skipped: no Metal device\n");
+        return true;
+    }
+    gpu := backend.(GPU);
+    shader := gpu.createShader(QUAD_MSL, "");
+    if shader == 0 { print("metal FAIL: shader\n"); return false; }
+    if !renderScene(gpu, shader) { print("metal FAIL: frame\n"); return false; }
+
+    px := mem.alloc(context.allocator, u8, W * H * 4);
+    defer mem.free(context.allocator, px);
+    if !backend.readOffscreen(px.ptr) { print("metal FAIL: readback\n"); return false; }
+    print("metal: ");
+    check(px)
+}
+
+renderGles3 :: () -> bool {
+    eglPath := angleEglPath();
+    if eglPath == null {
+        print("gles3 skipped: no ANGLE libEGL under an Android SDK\n");
+        return true;
+    }
+    defer mem.free(context.allocator, eglPath);
+    host : Gles3Offscreen = .{};
+    if !host.open(eglPath, W, H) { print("gles3 FAIL: ANGLE context\n"); return false; }
+    gpu := host.gpu.(GPU);
+    shader := gpu.createShader(QUAD_VERT_ES, QUAD_FRAG_ES);
+    if shader == 0 { print("gles3 FAIL: shader\n"); return false; }
+    if !renderScene(gpu, shader) { print("gles3 FAIL: frame\n"); return false; }
+
+    px := host.gpu.readOffscreen();
+    if px == null { print("gles3 FAIL: readback\n"); return false; }
+    defer mem.free(context.allocator, px);
+    print("gles3: ");
+    check(px)
+}
+
+main :: () {
+    metalOk := renderMetal();
+    gles3Ok := renderGles3();
+    if !metalOk or !gles3Ok { process.exit(1); }
+}

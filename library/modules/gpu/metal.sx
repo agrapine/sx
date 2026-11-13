@@ -39,6 +39,7 @@ MTL_PIXEL_FORMAT_R8_UNORM    :u64: 10;
 MTL_PIXEL_FORMAT_DEPTH32_FLOAT :u64: 252;
 
 // MTLLoadAction / MTLStoreAction.
+MTL_LOAD_ACTION_LOAD   :u64: 1;
 MTL_LOAD_ACTION_CLEAR  :u64: 2;
 MTL_STORE_ACTION_STORE :u64: 1;
 
@@ -321,6 +322,12 @@ MetalGPU :: struct {
     drawable:   *CAMetalDrawable = null;
     cmdBuffer: *MTLCommandBuffer = null;
     encoder:    *MTLRenderCommandEncoder = null;
+    // The texture the open frame renders into. A pass inside the frame
+    // ends the frame's encoder and encodes into the frame's command
+    // buffer; `live` opens the frame's encoder again for the next draw.
+    frameTexture: *MTLTexture = null;
+    // The entry of `textures` frameColor points at `frameTexture`.
+    frameColorSlot: ?TextureHandle = null;
     presentsWithTransaction: bool = false;
     // The open pass's colour format and size.
     passFormat: u64 = MTL_PIXEL_FORMAT_INVALID;
@@ -429,6 +436,19 @@ MetalGPU :: struct {
             return null;
         }
         state
+    }
+
+    // The encoder draws go to: the open one, or the frame's opened again
+    // after a pass inside it, loading what the frame had drawn.
+    live :: (self: *MetalGPU) -> bool {
+        if self.encoder != null { return true; }
+        if self.frameTexture == null { return false; }
+        pass := MTLRenderPassDescriptor.renderPassDescriptor();   // autoreleased
+        color0 := pass.colorAttachments().objectAtIndexedSubscript(0);
+        color0.setTexture(self.frameTexture);
+        color0.setLoadAction(MTL_LOAD_ACTION_LOAD);
+        color0.setStoreAction(MTL_STORE_ACTION_STORE);
+        self.openPass(pass, self.depthTex, MTL_LOAD_ACTION_LOAD, self.targetFormat, self.pixelW, self.pixelH)
     }
 
     bindPipeline :: (self: *MetalGPU) {
@@ -540,21 +560,28 @@ MetalGPU :: struct {
         cmd.waitUntilCompleted();
     }
 
-    // Open the encoder of `pass`, colour format `format` and w × h, its
-    // depth attachment `depth` cleared to the far plane, with the sticky
-    // per-draw state applied.
-    openPass :: (self: *MetalGPU, pass: *MTLRenderPassDescriptor, depth: *MTLTexture, format: u64, w: i32, h: i32) -> bool {
+    // Open the encoder of `pass`, colour format `format` and w × h, with
+    // the sticky per-draw state applied. Its depth attachment `depth` is
+    // cleared to the far plane or loaded, by `depthLoad`. It encodes into
+    // the open command buffer, or a new one.
+    openPass :: (self: *MetalGPU, pass: *MTLRenderPassDescriptor, depth: *MTLTexture, depthLoad: u64, format: u64, w: i32, h: i32) -> bool {
         d := pass.depthAttachment();
         d.setTexture(depth);
-        d.setLoadAction(MTL_LOAD_ACTION_CLEAR);
+        d.setLoadAction(depthLoad);
         d.setStoreAction(MTL_STORE_ACTION_STORE);
         d.setClearDepth(1.0);
 
-        self.cmdBuffer = self.queue.commandBuffer();             // autoreleased
-        if self.cmdBuffer == null { return false; }
+        opened := self.cmdBuffer == null;
+        if opened {
+            self.cmdBuffer = self.queue.commandBuffer();             // autoreleased
+            if self.cmdBuffer == null { return false; }
+        }
 
         self.encoder = self.cmdBuffer.renderCommandEncoderWithDescriptor(pass);  // autoreleased
-        if self.encoder == null { self.cmdBuffer = null; return false; }
+        if self.encoder == null {
+            if opened { self.cmdBuffer = null; }
+            return false;
+        }
 
         self.passFormat = format;
         self.passW = w;
@@ -716,7 +743,8 @@ impl GPU for MetalGPU {
         if self.layer != null {
             self.layer.setDevice(self.device);
             self.layer.setPixelFormat(MTL_PIXEL_FORMAT_BGRA8_UNORM);
-            self.layer.setFramebufferOnly(1);
+            // A pass inside a frame samples the drawable (frameColor).
+            self.layer.setFramebufferOnly(0);
 
             // setDrawableSize:(0,0) makes nextDrawable abort via XPC. Skip the
             // size set when dims are not yet known — the layer's drawableSize
@@ -771,10 +799,11 @@ impl GPU for MetalGPU {
 
         depth := self.ensureDepthTexture();
         if depth == null { self.drawable = null; return false; }
-        if !self.openPass(pass, depth, self.targetFormat, self.pixelW, self.pixelH) {
+        if !self.openPass(pass, depth, MTL_LOAD_ACTION_CLEAR, self.targetFormat, self.pixelW, self.pixelH) {
             self.drawable = null;
             return false;
         }
+        self.frameTexture = targetTexture;
         true
     }
 
@@ -782,10 +811,11 @@ impl GPU for MetalGPU {
         if self.encoder == null { return; }
         if self.cmdBuffer == null { return; }
         self.encoder.endEncoding();
+        self.encoder = null;
+        if self.frameTexture != null { return; }
         // A queue runs its command buffers in commit order, so the frame
         // committed after this one samples what the pass drew.
         self.cmdBuffer.commit();
-        self.encoder = null;
         self.cmdBuffer = null;
     }
 
@@ -793,6 +823,11 @@ impl GPU for MetalGPU {
         if self.queue == null { return false; }
         t := self.lookupTarget(rt);
         if t == null { return false; }
+
+        if self.frameTexture != null and self.encoder != null {
+            self.encoder.endEncoding();
+            self.encoder = null;
+        }
 
         pass := MTLRenderPassDescriptor.renderPassDescriptor();   // autoreleased
         format := MTL_PIXEL_FORMAT_INVALID;
@@ -806,15 +841,25 @@ impl GPU for MetalGPU {
         }
         depth := t.hiddenDepth;
         if d := t.depth { depth = self.textures.items[d - 1].tex; }
-        self.openPass(pass, depth, format, t.w, t.h)
+        self.openPass(pass, depth, MTL_LOAD_ACTION_CLEAR, format, t.w, t.h)
+    }
+
+    frameColor :: (self: *MetalGPU, x: i32, y: i32, w: i32, h: i32) -> ?TextureHandle {
+        if self.frameTexture == null { return null; }
+        if slot := self.frameColorSlot {
+            self.textures.items[slot - 1].tex = self.frameTexture;
+            return slot;
+        }
+        slot := self.addTargetTexture(self.frameTexture, false);
+        self.frameColorSlot = slot;
+        slot
     }
 
     endFrame :: (self: *MetalGPU, targetTime: f64) {
-        if self.encoder == null { return; }
+        if self.frameTexture == null { return; }
         if self.cmdBuffer == null { return; }
-        if self.drawable == null and self.offscreenTex == null { return; }
 
-        self.encoder.endEncoding();
+        if self.encoder != null { self.encoder.endEncoding(); }
 
         if self.drawable != null and self.presentsWithTransaction {
             // The present has to land inside the current CATransaction:
@@ -844,6 +889,8 @@ impl GPU for MetalGPU {
         self.encoder    = null;
         self.cmdBuffer = null;
         self.drawable   = null;
+        self.frameTexture = null;
+        if slot := self.frameColorSlot { self.textures.items[slot - 1].tex = null; }
     }
 
     // ── Resources ────────────────────────────────────────────────────────
@@ -1082,12 +1129,12 @@ impl GPU for MetalGPU {
     }
 
     // ── Per-draw state ───────────────────────────────────────────────────
-    // All operate on `self.encoder`, which is live only between beginFrame
-    // and endFrame, or beginPass and endPass. Calling these outside that
-    // window is a silent no-op.
+    // All operate on the live encoder, which there is only between
+    // beginFrame and endFrame, or beginPass and endPass. Calling these
+    // outside that window is a silent no-op.
 
     setShader :: (self: *MetalGPU, sh: ShaderHandle) {
-        if self.encoder == null { return; }
+        if !self.live() { return; }
         if state := self.pipeline(sh, self.blendMode) {
             self.currentShader = sh;
             self.encoder.setRenderPipelineState(state);
@@ -1095,7 +1142,7 @@ impl GPU for MetalGPU {
     }
 
     setVertexBuffer :: (self: *MetalGPU, buf: BufferHandle) {
-        if self.encoder == null { return; }
+        if !self.live() { return; }
         mbuf := self.lookupBuffer(buf);
         if mbuf == null { return; }
         self.encoder.setVertexBuffer_offset_atIndex(mbuf, 0, 0);
@@ -1110,7 +1157,7 @@ impl GPU for MetalGPU {
     }
 
     setTexture :: (self: *MetalGPU, slot: u32, tex: TextureHandle) {
-        if self.encoder == null { return; }
+        if !self.live() { return; }
         if slot >= GPU_TEXTURE_SLOTS { return; }
         if tex == 0 { return; }
         if tex > self.textures.len { return; }
@@ -1129,14 +1176,14 @@ impl GPU for MetalGPU {
     }
 
     setVertexConstants :: (self: *MetalGPU, slot: u32, data: *void, sizeBytes: i64) {
-        if self.encoder == null { return; }
+        if !self.live() { return; }
         if data == null { return; }
         if sizeBytes <= 0 { return; }
         self.encoder.setVertexBytes_length_atIndex(data, sizeBytes.(u64), slot);
     }
 
     setFragmentConstants :: (self: *MetalGPU, slot: u32, data: *void, sizeBytes: i64) {
-        if self.encoder == null { return; }
+        if !self.live() { return; }
         if slot >= GPU_FRAGMENT_CONSTANT_SLOTS { return; }
         if data == null { return; }
         if sizeBytes <= 0 { return; }
@@ -1144,12 +1191,12 @@ impl GPU for MetalGPU {
     }
 
     setScissor :: (self: *MetalGPU, x: i32, y: i32, w: i32, h: i32) {
-        if self.encoder == null { return; }
+        if !self.live() { return; }
         self.encoder.setScissorRect(.{ x = x.(u64), y = y.(u64), width = w.(u64), height = h.(u64) });
     }
 
     disableScissor :: (self: *MetalGPU) {
-        if self.encoder == null { return; }
+        if !self.live() { return; }
         // Metal has no "disable scissor" — set the rect to cover the whole
         // pass so subsequent draws aren't clipped.
         self.encoder.setScissorRect(.{ x = 0, y = 0, width = self.passW.(u64), height = self.passH.(u64) });
@@ -1189,14 +1236,14 @@ impl GPU for MetalGPU {
     }
 
     drawTriangles :: (self: *MetalGPU, vertexOffset: i32, vertexCount: i32) {
-        if self.encoder == null { return; }
+        if !self.live() { return; }
         if vertexCount <= 0 { return; }
         self.encoder.drawPrimitives_vertexStart_vertexCount(
             MTL_PRIMITIVE_TYPE_TRIANGLE, vertexOffset.(u64), vertexCount.(u64));
     }
 
     drawIndexed :: (self: *MetalGPU, indexOffset: i32, indexCount: i32) {
-        if self.encoder == null { return; }
+        if !self.live() { return; }
         if self.boundIndex == null { return; }
         if indexCount <= 0 { return; }
         if indexOffset < 0 { return; }
@@ -1207,7 +1254,7 @@ impl GPU for MetalGPU {
     }
 
     drawIndexedInstanced :: (self: *MetalGPU, indexOffset: i32, indexCount: i32, instanceCount: i32) {
-        if self.encoder == null { return; }
+        if !self.live() { return; }
         if self.boundIndex == null { return; }
         if self.boundInstance == null { return; }
         if indexCount <= 0 { return; }
@@ -1221,7 +1268,7 @@ impl GPU for MetalGPU {
     }
 
     drawSkinned :: (self: *MetalGPU, indexOffset: i32, indexCount: i32) {
-        if self.encoder == null { return; }
+        if !self.live() { return; }
         if self.boundIndex == null { return; }
         if indexCount <= 0 { return; }
         if indexOffset < 0 { return; }
