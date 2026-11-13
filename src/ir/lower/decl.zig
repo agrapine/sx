@@ -272,6 +272,7 @@ pub fn lowerRoot(self: *Lowering, root: *Node) void {
     // Only fires when the program imports `std.sx` (so Context +
     // Allocator + CAllocator are all registered).
     self.emitDefaultContextGlobal();
+    initializeContextReaders(self);
     // Pass 1d: converge inferred (`bare !`) error sets across the whole
     // program. Runs before body lowering so `lowerTry`'s
     // named-caller widening sees each bare-`!` callee's converged set; also
@@ -1624,6 +1625,7 @@ fn constantIndexAuthor(self: *Lowering, name: []const u8, sel: SelectedConst, pa
 }
 
 fn refreshExpressionConstTypes(self: *Lowering, decls: []const *const Node) void {
+    if (!self.context_settled) self.refreshed_constants.append(self.alloc, decls) catch @panic("out of memory");
     var changed = true;
     while (changed) {
         changed = false;
@@ -1642,7 +1644,7 @@ fn refreshExpressionConstTypes(self: *Lowering, decls: []const *const Node) void
             };
             if (!self.isIntEx(sel.info.ty) and !isFloat(sel.info.ty)) continue;
             const ty = self.inferExprType(cd.value);
-            if (ty == .unresolved or ty == sel.info.ty) continue;
+            if (typeCarriesUnresolved(&self.module.types, ty) or ty == sel.info.ty) continue;
             var info = sel.info;
             info.ty = ty;
             self.putModuleConst(self.declId(.{ .const_decl = cd }, decl.source_file), cd.name, info);
@@ -1903,6 +1905,40 @@ pub fn registerConstArrayGlobal(self: *Lowering, cd: *const ast.ConstDecl) void 
     self.putModuleConst(self.declId(.{ .const_decl = cd }, self.current_source_file), cd.name, .{ .value = cd.value, .ty = arr_ty });
 }
 
+/// Fold each global whose initializer waited for the default context, which
+/// is emitted. Those that wait for a type are typed first, in rounds: one
+/// reads another in any declaration order.
+fn initializeContextReaders(self: *Lowering) void {
+    self.context_settled = true;
+    const saved = self.lexicalContext();
+    defer self.restoreLexicalContext(saved);
+    const readers = self.context_readers.keys();
+    const contexts = self.context_readers.values();
+    var typed_any = false;
+    var typed = true;
+    while (typed) {
+        typed = false;
+        for (readers, contexts) |vd, context| {
+            if (!awaitsType(self, vd)) continue;
+            self.restoreLexicalContext(context);
+            registerTopLevelGlobal(self, vd);
+            typed = typed or !awaitsType(self, vd);
+        }
+        typed_any = typed_any or typed;
+    }
+    if (typed_any) for (self.refreshed_constants.items) |decls| refreshExpressionConstTypes(self, decls);
+    for (readers, contexts) |vd, context| {
+        self.restoreLexicalContext(context);
+        initializeTopLevelGlobal(self, vd);
+    }
+}
+
+/// Whether global `vd` takes its type from an initializer that gives none
+/// yet: one that reads a context field not assembled, or a global not typed.
+fn awaitsType(self: *Lowering, vd: *const ast.VarDecl) bool {
+    return vd.type_annotation == null and typeCarriesUnresolved(&self.module.types, self.global_decl_infos.get(vd).?.ty);
+}
+
 /// Migrate a struct-literal constant to an IMMUTABLE GLOBAL when every
 /// field serializes (literals, enum tags, nested aggregates, and — via the
 /// fold helpers — const expressions over named consts / const-aggregate
@@ -1936,6 +1972,7 @@ pub fn maybeRegisterConstStructGlobal(self: *Lowering, cd: *const ast.ConstDecl)
 /// give the global a type that mismatches its initializer at LLVM
 /// verification. Globals can't be named in a type position, so
 /// deferring them past type/alias registration introduces no ordering hazard.
+/// A declaration keeps one slot however many scans register it.
 pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     // Use self.resolveType so type aliases like `Handle :: u32;` resolve
     // to their target type (not a synthetic empty struct). When the
@@ -1961,7 +1998,10 @@ pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
     const sym_name = vd.extern_name orelse vd.name;
     const name_id = self.module.types.internString(sym_name);
     const gid = shared: {
-        if (self.ahead_globals.get(vd)) |gid| break :shared gid;
+        if (self.global_decl_infos.get(vd)) |registered| {
+            self.module.globals.items[registered.id.index()].ty = var_ty;
+            break :shared registered.id;
+        }
         if (vd.is_extern) for (self.module.globals.items, 0..) |global, i| {
             if (!global.is_extern or global.name != name_id) continue;
             if (!self.module.types.sameType(global.ty, var_ty)) {
@@ -1984,13 +2024,11 @@ pub fn registerTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
 }
 
 /// Register and initialize the global `node` declares before its scan's
-/// global pass. Every later registration of the declaration keeps this slot.
+/// global pass.
 pub fn registerGlobalAhead(self: *Lowering, node: *const Node) void {
     const vd = &node.data.var_decl;
     self.settleModuleJuxtapositions(&.{node});
     registerTopLevelGlobal(self, vd);
-    const info = self.global_decl_infos.get(vd) orelse return;
-    self.ahead_globals.put(vd, info.id) catch @panic("out of memory");
     initializeTopLevelGlobal(self, vd);
 }
 
@@ -2001,17 +2039,34 @@ fn initializeTopLevelGlobal(self: *Lowering, vd: *const ast.VarDecl) void {
         else => return,
     };
     if (gi.id.index() >= self.module.globals.items.len) return;
+    // The fold needs the type, which the scan does not give.
+    if (!self.context_settled and awaitsType(self, vd)) {
+        self.context_readers.put(self.alloc, vd, self.lexicalContext()) catch @panic("out of memory");
+        return;
+    }
     if (runInitializer(self, vd, gi.ty) != null) return;
+    const saved_wait = self.context_wait;
+    self.context_wait = null;
+    defer self.context_wait = saved_wait;
     if (holdsUnfoldablePart(self, .{ .global = vd }, gi.ty)) {
         self.evaluated_globals.put(self.alloc, vd, {}) catch @panic("out of memory");
         return;
     }
-    const saved_global = self.global_initializer;
-    self.global_initializer = vd;
-    defer self.global_initializer = saved_global;
-    // Folding can append to `module.globals`, moving its items.
-    const init_val = self.globalInitValue(vd, gi.ty);
-    self.module.globals.items[gi.id.index()].init_val = init_val;
+    if (self.context_wait == null) {
+        const saved_global = self.global_initializer;
+        self.global_initializer = vd;
+        defer self.global_initializer = saved_global;
+        const before = self.reportMark();
+        // Folding can append to `module.globals`, moving its items.
+        const init_val = self.globalInitValue(vd, gi.ty);
+        const wait = self.context_wait orelse {
+            self.module.globals.items[gi.id.index()].init_val = init_val;
+            return;
+        };
+        // A muted part of the fold that waits first holds no mark.
+        self.dropReportsSince(if (wait.diagnostics == null) before else wait);
+    }
+    self.context_readers.put(self.alloc, vd, self.lexicalContext()) catch @panic("out of memory");
 }
 
 /// The initializer of a global, or the elements of an array constant.
@@ -2121,6 +2176,9 @@ fn initializeBy(self: *Lowering, gid: inst_mod.GlobalId, func_id: FuncId) void {
 pub fn globalInitValue(self: *Lowering, vd: *const ast.VarDecl, var_ty: TypeId) ?inst_mod.ConstantValue {
     if (vd.is_extern) return null;
     const v = vd.value.?;
+    const saved_static = self.static_initializer;
+    self.static_initializer = true;
+    defer self.static_initializer = saved_static;
     if (self.literalNodeType(v, var_ty)) |src| {
         if (!self.checkAssignable(src, var_ty, v.span, "initialize", vd.name)) return null;
     }
@@ -2148,6 +2206,7 @@ pub fn globalInitValue(self: *Lowering, vd: *const ast.VarDecl, var_ty: TypeId) 
 /// here). This is the raw payload serializer.
 pub fn globalInitValuePayload(self: *Lowering, vd: *const ast.VarDecl, v: *const Node, var_ty: TypeId) ?inst_mod.ConstantValue {
     const errors_before = errorCount(self);
+    if (self.readsContext(v)) return self.constExprValue(v, var_ty) orelse self.diagnoseNonConstGlobal(vd, v, errors_before);
     // A borrow-kind protocol-typed global has exactly one static form — the
     // identity erasure of a named global — so its arm runs before the shape
     // dispatch below, which would otherwise serialize an rvalue initializer

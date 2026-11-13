@@ -1552,7 +1552,8 @@ module namespace, with `xx` recursing into it. A path rooted at a global
 *value* (`g.field`) is refused — the coercion needs the global's own
 symbol. Every other operand refuses, `@run` included: the position is
 judged on the written shape. `---` leaves the handle undefined, as it
-leaves any value.
+leaves any value. A read of `context` copies the default context's handle
+([`context` in a static initializer](#context-in-a-static-initializer)).
 
 `push .{ allocator = arena }` is not a static position: a `push` field
 is an ordinary interface-typed target over a frame-scoped Context.
@@ -5756,6 +5757,24 @@ io :: scope {
 Before any `push`, code runs under `kDefaultContext`, a static constant holding every field's folded default. An interface-typed default like the two above is the handle over the named instance global — a BORROW: the constant's ctx word is the global's real address, never null (null ctx is the `?I` absent sentinel). The same fold works for any user global (`fallback : Allocator = myImplGlobal;` — no `xx` needed, the declared type states the coercion), and a module-scope global is the only operand it accepts (see Constraints and Interfaces §6.6). Threads and fibers inherit by snapshotting the spawner's whole context value.
 
 `push` and `context` require the `Context` type to be declared (import `std.sx` or any module that imports it). In a build without it, both error — and the diagnostic enumerates the program's registered `@context.extend` fields with their declaring modules, so the demand is traceable.
+
+#### `context` in a static initializer
+
+A module-scope global's initializer and an `@context.extend` default are evaluated before `main` runs, where no `push` is in force: `context` there is the default context, and a read of it is the compile-time constant its field's default folds to. A field default is evaluated where its struct is instantiated, so a struct that defaults a field from `context` is a module-scope value:
+
+```sx
+Container :: struct {
+    allocator: Allocator = context.allocator;
+}
+
+cache : Container = .{};   // the default context's allocator, whatever is pushed where `cache` is used
+
+main :: () {
+    scratch : Container = .{};   // the allocator in force here
+}
+```
+
+An `@context.extend` default whose value depends on itself through `context` is a compile error: `the default of context field 'x' depends on itself`. A `::` constant's initializer is not a static initializer: `context` in it is a runtime read ([Struct Constants](#struct-constants), [Array Constants](#array-constants)).
 
 ### `@context.extend` — extending the Context
 
