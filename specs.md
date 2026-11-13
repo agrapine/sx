@@ -770,6 +770,19 @@ Bar :: struct {
 }
 ```
 
+A field written `name := value;` takes its type from its default, the type
+`name := value;` gives a local, and `value` is its default. The form declares
+one field:
+```sx
+Container :: struct {
+  allocator := context.allocator;   // Allocator
+  count := 0;                       // i64
+}
+```
+A default with no type of its own (`null`, `---`, an enum literal such as
+`.north`, a call that returns nothing) is a compile error that asks for the
+field's type: `field 'next' has no type: its default has none of its own`.
+
 A field without an explicit default whose type has no default value has no
 default either: a literal that leaves it out, and `@default` of its struct, is
 a compile error; a literal that supplies it, and a field declared `= ---` or
