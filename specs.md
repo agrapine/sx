@@ -403,17 +403,6 @@ bump :: (by: i64) -> void {
 }
 ```
 
-This holds for a `return` that is an `if`'s result too, so an early exit written
-`if quiet then return;` takes the statement below it as the next one and not as
-the value it returns:
-
-```sx
-report :: (quiet: bool) -> void {
-    if quiet then return;
-    print("loud\n");
-}
-```
-
 The end of the file ends the declaration it lands on, so a file's last
 declaration needs no terminator. Neither does the last statement before a `}`
 (see below). A `match` arm body is an ordinary statement list, so every
