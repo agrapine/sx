@@ -118,12 +118,12 @@ fn writeMethodSignature(w: *std.Io.Writer, method: []const u8, mast: ast.Protoco
         try w.writeAll(", ");
         try w.writeAll(name);
         try w.writeAll(": ");
-        try print.printType(ty, w);
+        try print.printNode(ty, w);
     }
     try w.writeByte(')');
     if (mast.return_type) |rt| {
         try w.writeAll(" -> ");
-        try print.printType(rt, w);
+        try print.printNode(rt, w);
     }
 }
 

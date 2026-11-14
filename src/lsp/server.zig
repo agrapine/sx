@@ -2977,7 +2977,7 @@ pub const Server = struct {
     fn appendType(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), node: *const sx.ast.Node) !void {
         var aw: std.Io.Writer.Allocating = .fromArrayList(allocator, buf);
         defer buf.* = aw.toArrayList();
-        try sx.print.printType(node, &aw.writer);
+        try sx.print.printNode(node, &aw.writer);
     }
 
     fn formatDeclHover(allocator: std.mem.Allocator, decl: *sx.ast.Node, doc: *const Document) ![]const u8 {
@@ -4794,6 +4794,35 @@ test "lsp/hover: a function's parameter and return types read as declared" {
         .{ .needle = "n.encode", .hover = "```sx\nencode :: (bytes: []u8, at: *i64) -> string\n```" },
         .{ .needle = "n.read", .hover = "```sx\nread :: (path: string) -> ?string\n```" },
         .{ .needle = "n.load", .hover = "```sx\nload :: (n: ?[]u8) -> (i64, !)\n```" },
+    };
+    for (cases) |c| {
+        const result = try requestAt(alloc, store, doc, "hover", @intCast(std.mem.indexOf(u8, doc.source, c.needle).? + 2));
+        try std.testing.expectEqualStrings(c.hover, result.object.get("contents").?.object.get("value").?.string);
+    }
+}
+
+test "lsp/hover: an array length and an inline struct read as declared" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var store = doc_mod.DocumentStore.init(alloc, test_io(), &.{}, alloc);
+    const lib = try store.openOrUpdate("lib.sx",
+        \\shift :: (b: [1 << 3]u8) { }
+        \\neg :: (b: [-1]u8) { }
+        \\par :: (b: [(2 + 1) * 2]u8) { }
+        \\meth :: (x: struct { a: i64; get :: (s: *@This()) -> i64 { s.a } }) { }
+    , 1);
+    try store.analyzeDocument(lib);
+    const doc = try store.openOrUpdate("main.sx",
+        \\n :: @import "lib.sx";
+        \\main :: () { n.shift(); n.neg(); n.par(); n.meth(); }
+    , 1);
+    try store.analyzeDocument(doc);
+    const cases = [_]struct { needle: []const u8, hover: []const u8 }{
+        .{ .needle = "n.shift", .hover = "```sx\nshift :: (b: [1 << 3]u8)\n```" },
+        .{ .needle = "n.neg", .hover = "```sx\nneg :: (b: [-1]u8)\n```" },
+        .{ .needle = "n.par", .hover = "```sx\npar :: (b: [(2 + 1) * 2]u8)\n```" },
+        .{ .needle = "n.meth", .hover = "```sx\nmeth :: (x: struct { a: i64; get :: (s: *@This()) -> i64 { s.a; } })\n```" },
     };
     for (cases) |c| {
         const result = try requestAt(alloc, store, doc, "hover", @intCast(std.mem.indexOf(u8, doc.source, c.needle).? + 2));

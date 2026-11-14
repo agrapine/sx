@@ -703,6 +703,8 @@ pub const TypeExpr = struct {
     /// arguments. The head may be an `@` name; type arguments are ordinary
     /// type expressions and may introduce their own binders.
     protocol_constraints: []const *Node = &.{},
+    /// Written `@This()`: `name` is the enclosing type's.
+    is_this: bool = false,
     /// True when written as a backtick raw identifier in type position
     /// (`` `i32 ``). Such a reference is the LITERAL name `i32` used as a type —
     /// resolution skips the builtin/reserved classifier and looks up a
