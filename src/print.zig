@@ -79,6 +79,12 @@ pub fn printExpr(node: *const Node, writer: Writer) anyerror!void {
             }
             try writer.writeByte(')');
         },
+        .index_expr => |ix| {
+            try printExpr(ix.object, writer);
+            try writer.writeByte('[');
+            try printExpr(ix.index, writer);
+            try writer.writeByte(']');
+        },
         .field_access => |fa| {
             try printExpr(fa.object, writer);
             try writer.writeByte('.');
@@ -157,7 +163,21 @@ fn printSentinel(sentinel: ?i64, writer: Writer) anyerror!void {
 /// Print a type-expression node back to source text.
 pub fn printType(node: *const Node, writer: Writer) anyerror!void {
     switch (node.data) {
-        .type_expr => |t| try writer.writeAll(t.name),
+        .type_expr => |t| {
+            if (t.is_raw) try writer.writeByte('`');
+            switch (t.binder) {
+                .none => try writer.writeAll(t.name),
+                .sigil => {
+                    try writer.writeByte('$');
+                    try writer.writeAll(t.name);
+                },
+                .kind => try writer.writeAll("Type"),
+            }
+            for (t.protocol_constraints) |bound| {
+                try writer.writeByte('/');
+                try printType(bound, writer);
+            }
+        },
         .error_type_expr => |e| {
             try writer.writeByte('!');
             if (e.operands.len > 1) try writer.writeByte('(');
@@ -203,37 +223,143 @@ pub fn printType(node: *const Node, writer: Writer) anyerror!void {
             }
             try writer.writeByte(')');
         },
-        .tuple_type_expr => |t| {
-            try writer.writeByte('(');
-            for (t.field_types, 0..) |ft, i| {
-                if (i > 0) try writer.writeAll(", ");
-                try printType(ft, writer);
+        .tuple_type_expr => |t| try printResultList(t.field_types, t.field_names, null, writer),
+        .return_type_expr => |r| try printResultList(r.field_types, r.field_names, r.field_defaults, writer),
+        .function_type_expr => |f| {
+            try printParamList(f.param_types, f.param_names, writer);
+            if (f.is_c_variadic) {
+                if (f.param_types.len > 0) try writer.writeAll(", ");
+                try writer.writeAll("...");
             }
-            try writer.writeByte(')');
+            try writer.writeAll(") -> ");
+            if (f.return_type) |rt| try printType(rt, writer) else try writer.writeAll("void");
+            switch (f.abi) {
+                .default => {},
+                .c => try writer.writeAll(" abi(.c)"),
+                .naked => try writer.writeAll(" abi(.naked)"),
+            }
         },
-        .return_type_expr => |r| {
-            try writer.writeByte('(');
-            for (r.field_types, 0..) |ft, i| {
-                if (i > 0) try writer.writeAll(", ");
-                // The error channel's name slot holds the `!` placeholder; its
-                // type prints the `!` itself.
-                if (r.field_names) |names| {
-                    if (names[i].len > 0 and !std.mem.eql(u8, names[i], "!")) {
-                        try writer.writeAll(names[i]);
-                        try writer.writeAll(": ");
-                    }
-                }
-                try printType(ft, writer);
-                if (r.field_defaults) |defaults| {
-                    if (defaults[i]) |d| {
-                        try writer.writeAll(" = ");
-                        try printExpr(d, writer);
-                    }
+        .closure_type_expr => |c| {
+            try writer.writeAll("Closure");
+            try printParamList(c.param_types, c.param_names, writer);
+            if (c.pack_name) |pack| {
+                if (c.param_types.len > 0) try writer.writeAll(", ");
+                try writer.writeAll(if (c.pack_sigil) "..$" else "..");
+                try writer.writeAll(pack);
+                if (c.pack_projection) |proj| {
+                    try writer.writeByte('.');
+                    try writer.writeAll(proj);
                 }
             }
             try writer.writeByte(')');
+            if (c.return_type) |rt| {
+                try writer.writeAll(" -> ");
+                try printType(rt, writer);
+            }
+        },
+        .pack_index_type_expr => |p| try writer.print("${s}[{d}]", .{ p.pack_name, p.index }),
+        .spread_expr => |sp| {
+            try writer.writeAll("..");
+            try printType(sp.operand, writer);
+        },
+        .struct_decl => |sd| {
+            if (sd.methods.len > 0 or sd.constants.len > 0 or sd.type_params.len > 0) return error.UnsupportedNode;
+            try writer.writeAll("struct {");
+            for (sd.field_names, 0..) |name, i| {
+                try writer.writeByte(' ');
+                try writer.writeAll(name);
+                if (sd.field_types[i]) |ft| {
+                    try writer.writeAll(": ");
+                    try printType(ft, writer);
+                }
+                if (sd.field_defaults[i]) |d| {
+                    try writer.writeAll(if (sd.field_types[i] == null) " := " else " = ");
+                    try printExpr(d, writer);
+                }
+                try writer.writeByte(';');
+            }
+            try writer.writeAll(" }");
+        },
+        .union_decl => |ud| {
+            try writer.writeAll("union {");
+            for (ud.field_names, ud.field_types) |name, ft| {
+                try writer.writeByte(' ');
+                try writer.writeAll(name);
+                try writer.writeAll(": ");
+                try printType(ft, writer);
+                try writer.writeByte(';');
+            }
+            try writer.writeAll(" }");
+        },
+        .enum_decl => |ed| {
+            try writer.writeAll("enum ");
+            if (ed.is_flags) try writer.writeAll("flags ");
+            if (ed.backing_type) |bt| {
+                try printType(bt, writer);
+                try writer.writeByte(' ');
+            }
+            try writer.writeByte('{');
+            for (ed.variant_names, 0..) |name, i| {
+                try writer.writeByte(' ');
+                try writer.writeAll(name);
+                if (i < ed.variant_values.len) if (ed.variant_values[i]) |v| {
+                    try writer.writeAll(" = ");
+                    try printExpr(v, writer);
+                };
+                if (i < ed.variant_types.len) if (ed.variant_types[i]) |vt| {
+                    try writer.writeAll(": ");
+                    try printType(vt, writer);
+                };
+                if (i < ed.variant_defaults.len) if (ed.variant_defaults[i]) |d| {
+                    try writer.writeAll(" = ");
+                    try printExpr(d, writer);
+                };
+                try writer.writeByte(';');
+            }
+            if (ed.else_name) |name| {
+                try writer.writeByte(' ');
+                try writer.writeAll(name);
+                try writer.writeAll(" = else;");
+            }
+            try writer.writeAll(" }");
         },
         else => return error.UnsupportedNode,
+    }
+}
+
+/// `(T, U)` / `(x: T, y: U = d, !E)`: the error channel's name slot holds the
+/// `!` placeholder, and its type prints the `!` itself.
+fn printResultList(types: []const *Node, names: ?[]const []const u8, defaults: ?[]const ?*Node, writer: Writer) anyerror!void {
+    try writer.writeByte('(');
+    for (types, 0..) |ft, i| {
+        if (i > 0) try writer.writeAll(", ");
+        if (names) |n| {
+            if (n[i].len > 0 and !std.mem.eql(u8, n[i], "!")) {
+                try writer.writeAll(n[i]);
+                try writer.writeAll(": ");
+            }
+        }
+        try printType(ft, writer);
+        if (defaults) |d| {
+            if (d[i]) |v| {
+                try writer.writeAll(" = ");
+                try printExpr(v, writer);
+            }
+        }
+    }
+    try writer.writeByte(')');
+}
+
+/// The open paren and entries of a function or closure type's parameter list.
+fn printParamList(types: []const *Node, names: ?[]const ?[]const u8, writer: Writer) anyerror!void {
+    try writer.writeByte('(');
+    for (types, 0..) |pt, i| {
+        if (i > 0) try writer.writeAll(", ");
+        if (names) |n| if (n[i]) |name| {
+            try writer.writeAll(name);
+            try writer.writeAll(": ");
+        };
+        try printType(pt, writer);
     }
 }
 

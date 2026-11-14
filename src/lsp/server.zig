@@ -9,6 +9,7 @@ const sx = struct {
     pub const imports = @import("../imports.zig");
     pub const c_import = @import("../c_import.zig");
     pub const core = @import("../core.zig");
+    pub const print = @import("../print.zig");
 };
 const lsp = @import("types.zig");
 const doc_mod = @import("document.zig");
@@ -2973,9 +2974,10 @@ pub const Server = struct {
         return null;
     }
 
-    /// A type node's spelling in the document that declares it.
-    fn typeSource(doc: *const Document, node: *const sx.ast.Node) []const u8 {
-        return doc.source[node.span.start..node.span.end];
+    fn appendType(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), node: *const sx.ast.Node) !void {
+        var aw: std.Io.Writer.Allocating = .fromArrayList(allocator, buf);
+        defer buf.* = aw.toArrayList();
+        try sx.print.printType(node, &aw.writer);
     }
 
     fn formatDeclHover(allocator: std.mem.Allocator, decl: *sx.ast.Node, doc: *const Document) ![]const u8 {
@@ -2999,13 +3001,13 @@ pub const Server = struct {
                     try buf.appendSlice(allocator, param.name);
                     if (param.type_expr.data != .inferred_type) {
                         try buf.appendSlice(allocator, ": ");
-                        try buf.appendSlice(allocator, typeSource(doc, param.type_expr));
+                        try appendType(allocator, &buf, param.type_expr);
                     }
                 }
                 try buf.append(allocator, ')');
                 if (fd.return_type) |rt| {
                     try buf.appendSlice(allocator, " -> ");
-                    try buf.appendSlice(allocator, typeSource(doc, rt));
+                    try appendType(allocator, &buf, rt);
                 }
             },
             .enum_decl => |ed| {
@@ -3024,12 +3026,12 @@ pub const Server = struct {
                             try buf.appendSlice(allocator, fn_);
                             try buf.appendSlice(allocator, ": ");
                             if (fi < sd.field_types.len) if (sd.field_types[fi]) |ft| {
-                                try buf.appendSlice(allocator, typeSource(doc, ft));
+                                try appendType(allocator, &buf, ft);
                             };
                         }
                         try buf.appendSlice(allocator, " } ");
                     } else {
-                        try buf.appendSlice(allocator, typeSource(doc, bt));
+                        try appendType(allocator, &buf, bt);
                         try buf.appendSlice(allocator, " ");
                     }
                 }
@@ -3049,7 +3051,7 @@ pub const Server = struct {
                     try buf.appendSlice(allocator, fn_);
                     if (fi < sd.field_types.len) if (sd.field_types[fi]) |ft| {
                         try buf.appendSlice(allocator, ": ");
-                        try buf.appendSlice(allocator, typeSource(doc, ft));
+                        try appendType(allocator, &buf, ft);
                     };
                 }
                 try buf.appendSlice(allocator, " }");
@@ -3070,7 +3072,7 @@ pub const Server = struct {
                         try buf.appendSlice(allocator, fn_name);
                         if (i < ud.field_types.len) {
                             try buf.appendSlice(allocator, ": ");
-                            try buf.appendSlice(allocator, typeSource(doc, ud.field_types[i]));
+                            try appendType(allocator, &buf, ud.field_types[i]);
                         }
                     }
                 }
@@ -3088,13 +3090,13 @@ pub const Server = struct {
                         try buf.appendSlice(allocator, pname);
                         if (pi < method.params.len) {
                             try buf.appendSlice(allocator, ": ");
-                            try buf.appendSlice(allocator, typeSource(doc, method.params[pi]));
+                            try appendType(allocator, &buf, method.params[pi]);
                         }
                     }
                     try buf.append(allocator, ')');
                     if (method.return_type) |rt| {
                         try buf.appendSlice(allocator, " -> ");
-                        try buf.appendSlice(allocator, typeSource(doc, rt));
+                        try appendType(allocator, &buf, rt);
                     }
                     try buf.appendSlice(allocator, ";");
                 }
@@ -3110,14 +3112,14 @@ pub const Server = struct {
                 try buf.appendSlice(allocator, cd.name);
                 try buf.appendSlice(allocator, " :: ");
                 if (cd.type_annotation) |ta| {
-                    try buf.appendSlice(allocator, typeSource(doc, ta));
+                    try appendType(allocator, &buf, ta);
                 }
             },
             .var_decl => |vd| {
                 try buf.appendSlice(allocator, vd.name);
                 if (vd.type_annotation) |ta| {
                     try buf.appendSlice(allocator, " : ");
-                    try buf.appendSlice(allocator, typeSource(doc, ta));
+                    try appendType(allocator, &buf, ta);
                 }
             },
             else => {
@@ -4795,6 +4797,26 @@ test "lsp/hover: a function's parameter and return types read as declared" {
     };
     for (cases) |c| {
         const result = try requestAt(alloc, store, doc, "hover", @intCast(std.mem.indexOf(u8, doc.source, c.needle).? + 2));
+        try std.testing.expectEqualStrings(c.hover, result.object.get("contents").?.object.get("value").?.string);
+    }
+}
+
+test "lsp/hover: a C-imported function shows its parameter and return types" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var store = doc_mod.DocumentStore.init(alloc, test_io(), &.{}, alloc);
+    const doc = try store.openOrUpdate("examples/cimport/main.sx",
+        \\cu :: @import c { @include "2696-cimport-const-char-pointer/text.h"; };
+        \\main :: () { n := cu.text_length("x"); t := cu.text_tag(); }
+    , 1);
+    try store.analyzeDocument(doc);
+    const cases = [_]struct { needle: []const u8, hover: []const u8 }{
+        .{ .needle = "cu.text_length", .hover = "```sx\ntext_length :: (s: [*:0]u8) -> i32\n```" },
+        .{ .needle = "cu.text_tag", .hover = "```sx\ntext_tag :: () -> [*:0]u8\n```" },
+    };
+    for (cases) |c| {
+        const result = try requestAt(alloc, store, doc, "hover", @intCast(std.mem.indexOf(u8, doc.source, c.needle).? + 3));
         try std.testing.expectEqualStrings(c.hover, result.object.get("contents").?.object.get("value").?.string);
     }
 }
