@@ -5648,7 +5648,7 @@ scaffold() { chatList(); };                    // defaults skipped, block binds 
   expression must be parenthesized so the statement body keeps its `{`:
   `if (Button{ label = "x" }.ready) { … }`. A tail written on the header spine
   is at the header's own depth and takes the same parentheses — after `try`,
-  `catch |e|`, `@run`, or a bare closure body:
+  `catch`, `@run`, or a bare closure body:
   `if (mk() catch |e| Pt { x = 0 }).x == 1 { … }`. Push is different — named
   aggregates are legal in the context expr and the following brace is the push
   body: `push Context{ io = myIo } { … }`. Idiomatic: `push .{ … } { … }`.
