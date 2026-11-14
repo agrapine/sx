@@ -3025,9 +3025,10 @@ pub const Vm = struct {
     // memory) → a `Value`. Covers scalars + strings + structs; other aggregate
     // shapes bail loudly (added as callers surface them).
 
-    /// How a `[]E` fat pointer bridges. A RESULT escapes into the runtime image,
-    /// where a slice into comptime memory has no placement, so it does not bridge;
-    /// a SNAPSHOT stays host-side and carries the elements themselves.
+    /// How a value bridges. A RESULT escapes into the runtime image, where a
+    /// slice into comptime memory has no placement, so it does not bridge; a
+    /// SNAPSHOT stays host-side: it carries a slice's elements themselves, and
+    /// leaves out an interface handle, which points into the evaluation's memory.
     const BridgeMode = enum { escape, snapshot };
 
     /// Convert a VM `Reg` (+ comptime memory) of type `ty` into a `Value`.
@@ -3080,7 +3081,8 @@ pub const Vm = struct {
                     return .{ .string = alloc.dupe(u8, src) catch return self.failMsg("reg→value: out of memory (string)") };
                 }
                 const info = table.get(ty);
-                if (info == .@"struct" and info.@"struct".is_protocol) return self.escapeProtocolValue(alloc, table, reg, ty);
+                if (info == .@"struct" and info.@"struct".is_protocol)
+                    return if (mode == .snapshot) .undef else self.escapeProtocolValue(alloc, table, reg, ty);
                 if (info == .@"struct") {
                     const out = alloc.alloc(Value, info.@"struct".fields.len) catch return self.failMsg("reg→value: out of memory (struct)");
                     for (info.@"struct".fields, 0..) |f, i| {
@@ -3735,9 +3737,9 @@ pub const Vm = struct {
         return data +% idx *% @as(u64, @intCast(elem_size));
     }
 
-    /// `List(T)`'s layout: `items: []T` then `cap`.
+    /// `List(T)`'s layout: `items: []T` then `cap` lead its fields.
     fn isListShape(table: *const types.TypeTable, fields: []const types.TypeInfo.StructInfo.Field) bool {
-        return fields.len == 2 and
+        return fields.len >= 2 and
             std.mem.eql(u8, table.getString(fields[0].name), "items") and table.sliceInfoOf(fields[0].ty) != null and
             std.mem.eql(u8, table.getString(fields[1].name), "cap");
     }
@@ -3751,9 +3753,46 @@ pub const Vm = struct {
             return self.failMsg("comptime buildOptions: no build config threaded into the VM");
         if (bc.options_ty == .unresolved)
             return self.failMsg("comptime buildOptions: '@BuildOptions' is not declared (import modules/build.sx)");
-        const addr = try self.materializeValue(table, bc.options_ty, bc.snapshot());
+        const addr = try self.instantiate(table, bc.options_ty);
+        try self.overlayValue(table, bc.options_ty, bc.snapshot(), addr);
         self.build_options_addr = addr;
         return addr;
+    }
+
+    /// A `ty` the compiler instantiates itself, in fresh comptime memory: its
+    /// fields hold their defaults (`Module.instance_defaults`).
+    fn instantiate(self: *Vm, table: *const types.TypeTable, ty: TypeId) Error!Addr {
+        const module = self.module orelse return self.failMsg("comptime VM: an instance needs a module");
+        const default = module.instance_defaults.get(ty) orelse
+            return self.failFmt("comptime VM: the default of '{s}' is not a constant", .{table.typeName(ty)});
+        const addr = self.machine.allocBytes(table.typeSizeBytes(ty), table.typeAlignBytes(ty));
+        try self.layoutConst(table, default, ty, addr);
+        return addr;
+    }
+
+    /// Write the snapshot `value` of a `ty` over the instance at `addr`. A
+    /// part the snapshot does not carry (`.undef`) keeps what the instance
+    /// holds there.
+    fn overlayValue(self: *Vm, table: *const types.TypeTable, ty: TypeId, value: Value, addr: Addr) Error!void {
+        if (value == .undef) return;
+        const info: ?types.TypeInfo = if (ty.isBuiltin()) null else table.get(ty);
+        const fields = if (info != null and info.? == .@"struct" and value == .aggregate) info.?.@"struct".fields else {
+            try self.writeField(table, addr, ty, try self.materializeValue(table, ty, value));
+            return;
+        };
+        const items = value.aggregate;
+        if (items.len != fields.len)
+            return self.failFmt("materialize: '{s}' has {d} fields, value carries {d}", .{ table.typeName(ty), fields.len, items.len });
+        for (fields, items, 0..) |f, item, i| {
+            try self.overlayValue(table, f.ty, item, addr + fieldOffset(table, ty, @intCast(i)));
+        }
+        // A List's backing holds exactly its live elements, so its `cap` is
+        // their count: a spare cap would let the next append skip the realloc
+        // and write past the backing.
+        if (isListShape(table, fields)) {
+            const n = try self.sliceLen(table, fields[0].ty, addr + fieldOffset(table, ty, 0));
+            try self.writeField(table, addr + fieldOffset(table, ty, 1), fields[1].ty, n);
+        }
     }
 
     /// Write a host `Value` of type `ty` into fresh comptime memory and return its
@@ -3815,20 +3854,8 @@ pub const Vm = struct {
                     return addr;
                 }
                 if (info == .@"struct") {
-                    const fields = info.@"struct".fields;
-                    if (items.len != fields.len)
-                        return self.failFmt("materialize: '{s}' has {d} fields, value carries {d}", .{ table.typeName(ty), fields.len, items.len });
                     const addr = self.machine.allocBytes(table.typeSizeBytes(ty), 8);
-                    for (fields, 0..) |f, i| {
-                        try self.writeField(table, addr + fieldOffset(table, ty, @intCast(i)), f.ty, try self.materializeValue(table, f.ty, items[i]));
-                    }
-                    // A List's backing holds exactly its live elements, so its
-                    // `cap` is their count: a spare cap would let the next append
-                    // skip the realloc and write past the backing.
-                    if (isListShape(table, fields)) {
-                        const n = try self.sliceLen(table, fields[0].ty, addr + fieldOffset(table, ty, 0));
-                        try self.writeField(table, addr + fieldOffset(table, ty, 1), fields[1].ty, n);
-                    }
+                    try self.overlayValue(table, ty, value, addr);
                     return addr;
                 }
                 return self.failFmt("materialize: '{s}' is not a shape a snapshot carries", .{table.typeName(ty)});
@@ -3876,38 +3903,25 @@ pub const Vm = struct {
         return self.machine.readWord(base, table.pointer_size);
     }
 
-    /// Build a `List(string)` aggregate in comptime memory from host strings and
-    /// return its Addr (the VM's aggregate value IS its address). `list_ty` is
-    /// the result type of the calling primitive (`List(string)`); its field
-    /// offsets/types drive the layout (target-aware via the table), so this works
-    /// for any `{ items: [*]string, len: i64, cap: i64 }`-shaped struct. Used by
-    /// the metadata-query compiler primitives (`@cObjectPaths`/`@linkLibraries`).
+    /// A `List(string)` the compiler instantiates, holding `items`: its Addr
+    /// (the VM's aggregate value IS its address). `list_ty` is the result type
+    /// of the calling primitive (`@cObjectPaths`, `@linkLibraries`,
+    /// `@buildFlags`).
     fn makeStringList(self: *Vm, table: *const types.TypeTable, list_ty: TypeId, items: []const []const u8) Error!Reg {
-        if (list_ty.isBuiltin() or table.get(list_ty) != .@"struct")
+        if (list_ty.isBuiltin() or table.get(list_ty) != .@"struct" or !isListShape(table, table.get(list_ty).@"struct".fields))
             return self.failMsg("comptime List builder: result type is not a List struct");
         const str_size = table.typeSizeBytes(.string);
-        // Backing array of `items.len` `string` fat pointers (null when empty —
-        // the List's `items` is then a null `[*]string`, matching `len`/`cap` 0).
+        // The backing holds exactly the live elements, so `cap` is their count.
         const backing: Addr = if (items.len == 0) null_addr else self.machine.allocBytes(items.len * str_size, 8);
         for (items, 0..) |s, i| {
             try self.writeField(table, backing + i * str_size, .string, try self.makeStringValue(table, s));
         }
-        // The List struct: field 0 = items (`[]string` fat pointer {ptr, len}),
-        // field 1 = cap (i64). `items.ptr` = backing, `items.len` = cap = n.
-        const addr = self.machine.allocBytes(table.typeSizeBytes(list_ty), 8);
-        const items_fty = table.memberType(list_ty, 0) orelse
-            return self.failMsg("comptime List builder: result type has no items field");
-        const cap_fty = table.memberType(list_ty, 1) orelse
-            return self.failMsg("comptime List builder: result type has no cap field");
+        const addr = try self.instantiate(table, list_ty);
         const n: Reg = @bitCast(@as(i64, @intCast(items.len)));
-        // Write the `items` slice as a {ptr, len} fat pointer at field 0.
-        if (table.sliceInfoOf(items_fty) == null)
-            return self.failMsg("comptime List builder: items field is not a slice");
         const items_off = addr + fieldOffset(table, list_ty, 0);
         try self.machine.writeWord(items_off, table.pointer_size, backing);
         try self.machine.writeWord(items_off + table.pointer_size, 8, n);
-        // cap = live count (the backing is exactly `n` elements).
-        try self.writeField(table, addr + fieldOffset(table, list_ty, 1), cap_fty, n);
+        try self.writeField(table, addr + fieldOffset(table, list_ty, 1), table.memberType(list_ty, 1).?, n);
         return addr;
     }
 

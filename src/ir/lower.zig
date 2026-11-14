@@ -5273,6 +5273,7 @@ pub const Lowering = struct {
     pub const defaultConstant = lower_comptime.defaultConstant;
     pub const nullAnyConstant = lower_comptime.nullAnyConstant;
     pub const constDefault = lower_comptime.constDefault;
+    pub const recordInstanceDefaults = lower_comptime.recordInstanceDefaults;
     pub const constStructLiteral = lower_comptime.constStructLiteral;
     pub const buildsUnfoldable = lower_comptime.buildsUnfoldable;
     pub const unfoldablePart = lower_comptime.unfoldablePart;

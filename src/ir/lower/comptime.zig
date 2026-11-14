@@ -177,6 +177,30 @@ fn constDefaultOf(self: *Lowering, ty: TypeId, frame: ?*const ConstFoldFrame) ?i
     }
 }
 
+/// Publish the default of each type the compiler instantiates itself (see
+/// `Module.instance_defaults`). A default that does not fold is left out, and
+/// the evaluation that instantiates its type fails there.
+pub fn recordInstanceDefaults(self: *Lowering) void {
+    const saved_static = self.static_initializer;
+    self.static_initializer = true;
+    defer self.static_initializer = saved_static;
+    const table = &self.module.types;
+    if (table.findByName(table.internString("@BuildOptions"))) |ty| recordInstanceDefault(self, ty);
+    for (self.module.functions.items) |*f| {
+        switch (f.intrinsic orelse continue) {
+            .@"@cObjectPaths", .@"@linkLibraries", .@"@buildFlags" => recordInstanceDefault(self, f.ret),
+            else => {},
+        }
+    }
+}
+
+fn recordInstanceDefault(self: *Lowering, ty: TypeId) void {
+    if (self.module.instance_defaults.contains(ty)) return;
+    if (self.defaultless(ty) != null) return;
+    const value = constDefaultOf(self, ty, null) orelse return;
+    self.module.instance_defaults.put(self.module.alloc, ty, value) catch @panic("out of memory");
+}
+
 /// The constant a field of `owner` takes when nothing initializes it: its
 /// `declared` default, or the default of its type.
 fn constFieldDefault(self: *Lowering, owner: TypeId, field_ty: TypeId, declared: ?*const Node, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
