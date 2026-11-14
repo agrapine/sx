@@ -440,6 +440,22 @@ fluent.place(photo, fluent.Mod{ corner = 22.0, clip = true });
 
 Code that draws on a render context clips with `rc.pushClip(frame, radius)`, which cuts what is drawn until its `rc.popClip()`. A clip inside another cuts to both. A region for a tap, focus, scroll or pan declared inside a clip is bounded by the clip's `frame`, corners included.
 
+**Fluent masks** — a `fluent.Mod` with a `mask` shows what it holds through the alpha of that paint laid over its box, as CSS's `mask-image` does: whole where the paint is opaque, gone where it is clear. The paint is a `Paint` as a fill takes, so a gradient from opaque to clear fades the content out along an edge, and a colour's alpha is one opacity for all of it. The box's own `bg`, border and shadows are not masked. Rows that fade out over the last fifth of their box:
+
+```sx
+FADE :: fluent.LinearGradient{
+    from = .{ x = 0.5, y = 0.8 },
+    to = .{ x = 0.5, y = 1.0 },
+    stops = .[
+        .{ at = 0.0, color = .{ r = 0, g = 0, b = 0, a = 255 } },
+        .{ at = 1.0, color = .{ r = 0, g = 0, b = 0, a = 0 } },
+    ],
+};
+fluent.place(rows, fluent.Mod{ mask = FADE });
+```
+
+Code that draws on a render context masks with `rc.pushMask(box, paint)`, which masks what is drawn until its `rc.popMask()`. What is drawn shows as one picture: where two things overlap, the one under shows no more than it would with no mask. A mask is also the clip to its `box`, for what is drawn and for the regions declared inside it.
+
 **Fluent controls** — plain views drawn in the theme. A control over a value the app owns takes a pointer to it, and writes it from its input:
 
 ```sx
