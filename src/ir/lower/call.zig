@@ -4849,6 +4849,7 @@ fn defaultArgAtCall(
         .substitution = .{
             .bindings = if (self.body_local_fns.contains(fd)) .ambient else .{ .own = own },
             .local_types = if (dflt.data == .caller_site) self.captureLocalTypes() else self.writerTypes(fd),
+            .locals = .hidden,
         },
     }) catch return null;
     return n;

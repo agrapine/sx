@@ -99,7 +99,7 @@ pub const CallPlan = struct {
 };
 
 /// The substitution of a declaration written at module level: it binds nothing.
-const module_level: lower.DeclSubstitution = .{ .bindings = .{ .own = null }, .local_types = null };
+const module_level: lower.DeclSubstitution = .{ .bindings = .{ .own = null }, .local_types = null, .locals = .hidden };
 
 /// Call result typing for the call arm of expression typing. Discovers the
 /// IR type a call

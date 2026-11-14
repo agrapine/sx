@@ -3557,7 +3557,7 @@ fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
     // Each hop resolves from the PREVIOUS hop's author, so a chain whose middle
     // link is visible only inside its own module still follows. The pin is
     // restored on every exit path, including the terminal return.
-    const entry = self.pinConstEnvironment(self.current_environment, .{ .bindings = .{ .own = null }, .local_types = null });
+    const entry = self.pinConstEnvironment(self.current_environment, .{ .bindings = .{ .own = null }, .local_types = null, .locals = .hidden });
     defer entry.unpin();
 
     var current = name;
@@ -3821,8 +3821,8 @@ const ConstEnvironmentPin = struct {
 
     pub fn unpin(self: ConstEnvironmentPin) void {
         self.lowering.restoreLexicalContext(self.saved);
-        self.use_site.restore(self.lowering);
         self.substitution.restore();
+        self.use_site.restore(self.lowering);
     }
 };
 
@@ -3836,7 +3836,7 @@ pub fn pinConstEnvironment(self: *Lowering, environment: ?@import("../../imports
 }
 
 pub fn pinConstValue(self: *Lowering, node: *const Node, environment: ?@import("../../imports.zig").EnvironmentId) ConstEnvironmentPin {
-    const pin = self.pinConstEnvironment(environment, .{ .bindings = .{ .own = null }, .local_types = self.writerTypes(node) });
+    const pin = self.pinConstEnvironment(environment, .{ .bindings = .{ .own = null }, .local_types = self.writerTypes(node), .locals = .hidden });
     if (node.lexical_block != null) self.setDeclarationContext(node);
     return pin;
 }

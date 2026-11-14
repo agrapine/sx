@@ -759,6 +759,21 @@ Bar :: struct {
 }
 ```
 
+A default is evaluated where a value takes it, and reads the names in scope
+where its struct is written, as a struct constant and an enum's payload
+default do: `context` is the context current where the value is made, and no
+local of the function making it is in scope. A struct declared inside a
+function body reads that body's locals.
+```sx
+N :: 5;
+Slot :: struct { n : i64 = N; allocator : Allocator = context.allocator; }
+
+fill :: (context: []i64) -> Slot {
+  N := 7;
+  return .{};      // n is 5; allocator is the current context's
+}
+```
+
 A field written `name := value;` takes its type from its default, the type
 `name := value;` gives a local, and `value` is its default. The form declares
 one field:
