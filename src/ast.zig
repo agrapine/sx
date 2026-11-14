@@ -745,7 +745,7 @@ pub const TryExpr = struct {
 };
 
 /// `X catch [|e|] BODY` — inline failure handler (postfix). The binding is
-/// optional. Body is a block or a bare expression.
+/// optional. Body is one expression.
 pub const CatchExpr = struct {
     operand: *Node,
     binding: ?[]const u8 = null,

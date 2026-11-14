@@ -5285,7 +5285,7 @@ only where a primary starts; after a completed operand it is bitwise OR. `||`
 is two `|` tokens around an empty parameter list. A parameter default is an
 ordinary expression except that the first `|` on that default's own value spine
 closes the parameter list. The value spine is the default's operator spine
-together with the trailing expression of an inline `if`, a `catch |e| expr`, a
+together with the trailing expression of an inline `if`, a `catch` body, a
 nested `|params| expr` body, `@run`, and `return`. Inside `(…)`, `[…]`, `{…}`,
 or an `if` / `while` / `for` / `match` header, `|` is bitwise OR — so a
 bitwise-OR default is parenthesized (`|x: i64 = (a | b)|`), while
@@ -5648,7 +5648,7 @@ scaffold() { chatList(); };                    // defaults skipped, block binds 
   expression must be parenthesized so the statement body keeps its `{`:
   `if (Button{ label = "x" }.ready) { … }`. A tail written on the header spine
   is at the header's own depth and takes the same parentheses — after `try`,
-  `catch |e|`, `@run`, or a bare closure body:
+  `catch`, `@run`, or a bare closure body:
   `if (mk() catch |e| Pt { x = 0 }).x == 1 { … }`. Push is different — named
   aggregates are legal in the context expr and the following brace is the push
   body: `push Context{ io = myIo } { … }`. Idiomatic: `push .{ … } { … }`.
@@ -7088,53 +7088,55 @@ v := try {
 ### `catch`
 
 Expression form — a `try` fallback of the same class as `??`. It handles the
-error inline. The binding sits in **pipes** (`catch |e|`) — like a match-arm
-payload capture — and is **optional**. Three shapes, disambiguated by the token
-after `catch`:
-
-| Form | Binding | Body |
-|---|---|---|
-| `catch { ... }` | none (error ignored) | block — braces required |
-| `catch \|e\| { ... }` | `e` | block |
-| `catch \|e\| EXPR` | `e` | bare expression (no braces) |
-
-The nearest fallback wins, so a `try` sitting directly under a `catch` lands in
-that `catch`: `try foo() catch { 0 }` and `foo() catch { 0 }` are the same
-expression. `foo() catch {}` absorbs.
-
-A bare binding (`catch e { }`) is a parse error with a hint to write the pipes.
+error inline. `catch` is followed by an optional binding in **pipes**
+(`catch |e|`) — like a match-arm payload capture — and then one expression: a
+value, a jump, a `match` or a block.
 
 ```sx
-v := parseDigit(s) catch |e| {
-  log.warn("bad input: {}", e);
-  return default;                       // noreturn body
+conn := dial(addr) catch fallback_conn;
+conn := dial(addr) catch return;
+conn := dial(addr) catch |e| return;
+conn := dial(addr) catch |e| match e {  // dispatch on the member
+  case .Refused: fallback_conn;
+  else:          return
 };
+conn := dial(addr) catch |e| {
+  log.warn("dial failed: {}", e);
+  fallback_conn
+};
+```
 
-v := parseDigit(s) catch |e| computeFallback(e);   // value-producing body
+The body is a whole expression, as the right side of `??` is, so nothing to the
+right of a `catch` is outside it: `open(4) catch 1 + 2` is
+`open(4) catch (1 + 2)`. A `catch` that is an operand is parenthesized:
+`(open(4) catch 1) + 2`.
 
+After `catch`, a leading `|` opens the binding: `f() catch |x| x` binds the
+error to `x`. A closure literal used as the fallback is parenthesized —
+`handler() catch (|x| x)`.
+
+The nearest fallback wins, so a `try` sitting directly under a `catch` lands in
+that `catch`: `try foo() catch 0` and `foo() catch 0` are the same
+expression. `foo() catch {}` absorbs.
+
+```sx
 v, n := parse(s) catch |e| {
   log.warn("parse failed: {}", e);
   .{0, 0}                               // tuple body for a multi-value failable
 };
 
-v := parse(s) catch |e| match e {       // dispatch on the member
-  case .Empty:    0;
-  case .BadDigit: -1;
-  else:           raise e;
-};
-
-v := (try foo() ?? try boo()) catch |e| { return 0; };  // catch over a `??` chain
+v := (try foo() ?? try boo()) catch return 0;  // catch over a `??` chain
 ```
 
-**Body type rule.** The body (block-as-expression) must produce the failable's
-success tuple type, or be `noreturn` (the `noreturn` arm subsumes `return` /
+**Body type rule.** The body must produce the failable's success tuple type,
+or be `noreturn` (the `noreturn` arm subsumes `return` /
 `raise` / `break` / `continue` / `unreachable` / noreturn calls). For a
 multi-value failable the body must produce a tuple of matching arity and
 element types. A non-diverging body that produces no value is a compile error.
 
 **Pure-failable result.** A pure failable (`-> !E`) has no value channel, so
 its `catch` yields nothing: it stands as a statement, and binding it is a
-compile error in every body shape — there is nothing to bind. The result cannot
+compile error whatever its body — there is nothing to bind. The result cannot
 initialize `:=`, a typed mutable declaration (`name: T =`), or a body-local
 constant declaration (`name ::` or `name: T :`).
 
@@ -7498,7 +7500,8 @@ range_op        = '..' | '..=' | '..<' | '<..' | '<..=' | '<..<' | '=..' | '=..=
 for_capture     = ['*'] IDENT [':' type]   // the type is the ELEMENT type
 binary          = binop_expr ('??' binary)?         // `??` is right-associative
 binop_expr      = catch_expr (binop catch_expr)*
-catch_expr      = unary ('catch' ('|' IDENT '|')? (block | match_expr | unary))?
+catch_expr      = unary ('catch' ('|' IDENT '|')? expr)?
+                  // after `catch` a `|` opens the binding, never a closure
 unary           = ('-' | '--' | '*' | '!' | '~' | 'xx' | 'try') unary | jump | postfix
                   // right-recursive, so prefixes stack (`xx try f()`, `!!ok`)
 jump            = 'return' expr? | 'raise' expr | 'break' | 'continue'

@@ -282,7 +282,8 @@ with.
 ## Handling with `catch`
 
 `catch` handles an error inline and produces a value (or diverts
-control). The bound name (`catch |e|`) is the error:
+control). It takes an optional binding (`catch |e|`), which is the error,
+and then one expression — a value, a jump, a `match` or a block:
 
 ```sx
 v := parseInt(s) catch |e| {
@@ -300,11 +301,17 @@ the same expression.
 
 ### Ignore the error
 
-Omit the binding entirely (the body must be braced):
+Omit the binding:
 
 ```sx
 flush(buf) catch { };              // attempt it; ignore any failure
+port := parsePort(s) catch 8080;   // fall back to a value
+conn := dial(addr) catch return;   // or leave
 ```
+
+The body is a whole expression, so `parsePort(s) catch 80 + 1` falls back
+to 81. After `catch` a leading `|` opens the binding; a closure literal
+used as the fallback is parenthesized: `handler() catch (|x| x)`.
 
 ### Dispatch on the member — `catch |e| match e { }`
 

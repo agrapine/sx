@@ -3424,13 +3424,11 @@ pub const Parser = struct {
         return self.parseBinaryRhs(lhs, min_prec, pipe);
     }
 
-    /// `catch_expr = unary ('catch' ('|' IDENT '|')? (block | unary))?` — the
-    /// operand tier a binary operator takes, so the handler covers the whole
-    /// unary in front of it (`try foo() catch { 0 }` is `(try foo()) catch`).
-    /// Three shapes, disambiguated by the token after `catch`:
-    ///   catch { block }            — no binding (braces required)
-    ///   catch |e| { block }        — binding + block body
-    ///   catch |e| unary            — binding + bare-expression body
+    /// `catch_expr = unary ('catch' ('|' IDENT '|')? expr)?` — the operand
+    /// tier a binary operator takes, so the handler covers the whole unary in
+    /// front of it (`try foo() catch 0` is `(try foo()) catch 0`). The body is
+    /// a whole expression, so nothing to the `catch`'s right is outside it. A
+    /// `|` after `catch` opens the binding, never a closure literal.
     fn parseCatchExpr(self: *Parser, pipe: PipeRole) anyerror!*Node {
         const operand = try self.parseUnary(pipe);
         if (self.tokens.tag(self.tok) != .kw_catch) return operand;
@@ -3438,26 +3436,17 @@ pub const Parser = struct {
         var binding: ?[]const u8 = null;
         var binding_span: ?ast.Span = null;
         var binding_is_raw = false;
-        if (self.tokens.tag(self.tok) == .identifier) {
-            return self.fail("the catch error binding needs pipes: `catch |e| { ... }`");
-        }
         if (self.tokens.tag(self.tok) == .pipe) {
-            self.advance();
-            if (self.tokens.tag(self.tok) != .identifier) {
-                return self.fail("expected an error binding name in `catch |e|`");
+            const name = self.tokens.next(self.tok);
+            if (self.tokens.tag(name) != .identifier or self.tokens.tag(self.tokens.next(name)) != .pipe) {
+                return self.fail("after `catch`, `|e|` binds the error — a closure literal used as the fallback is parenthesized: `catch (|x| …)`");
             }
-            binding = self.tokens.slice(self.tok);
-            binding_span = .{ .start = self.tokens.start(self.tok), .end = self.tokens.end(self.tok) };
-            binding_is_raw = self.tokens.flagsOf(self.tok).is_raw;
-            self.advance();
-            try self.expect(.pipe);
+            binding = self.tokens.slice(name);
+            binding_span = .{ .start = self.tokens.start(name), .end = self.tokens.end(name) };
+            binding_is_raw = self.tokens.flagsOf(name).is_raw;
+            self.tok = self.tokens.next(self.tokens.next(name));
         }
-        const body: *Node = if (self.tokens.tag(self.tok) == .l_brace)
-            try self.parseBlock()
-        else if (binding != null)
-            try self.parseUnary(pipe)
-        else
-            return self.fail("`catch` without a binding requires a braced body: `catch { ... }`");
+        const body = try self.parseExprRole(pipe);
         return try self.createNode(operand.span.start, .{ .catch_expr = .{
             .operand = operand,
             .binding = binding,
@@ -7195,13 +7184,40 @@ test "catch over a parenthesized ??-chain" {
     try std.testing.expect(v.data.catch_expr.operand.data == .null_coalesce);
 }
 
-test "catch without binding and unbraced body is rejected" {
-    // No binding (the token after `catch` is not an identifier) and no braces:
-    // the no-binding form requires a braced body.
+test "a `catch` without a binding takes a body without braces" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var parser = try Parser.init(arena.allocator(), "f :: () { v := foo() catch 42; }");
-    try std.testing.expectError(error.ParseError, parser.parse());
+    const v = try e02FirstValue(arena.allocator(), "f :: () { v := foo() catch fallback; }");
+    try std.testing.expect(v.data.catch_expr.binding == null);
+    try std.testing.expectEqualStrings("fallback", v.data.catch_expr.body.data.identifier.name);
+}
+
+test "a `catch` body runs to the end of the expression the `catch` stands in" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const v = try e02FirstValue(arena.allocator(), "f :: () { v := a + foo() catch 1 + 2; }");
+    try std.testing.expectEqualStrings("a", v.data.binary_op.lhs.data.identifier.name);
+    const body = v.data.binary_op.rhs.data.catch_expr.body;
+    try std.testing.expect(body.data.binary_op.op == .add);
+    try std.testing.expectEqual(@as(i64, 2), body.data.binary_op.rhs.data.int_literal.value);
+}
+
+test "a `|` after `catch` opens the binding, never a closure literal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const bound = try e02FirstValue(arena.allocator(), "f :: () { v := foo() catch |x| x; }");
+    try std.testing.expectEqualStrings("x", bound.data.catch_expr.binding.?);
+    try std.testing.expect(bound.data.catch_expr.body.data == .identifier);
+
+    const grouped = try e02FirstValue(arena.allocator(), "f :: () { v := foo() catch (|x: i64| x); }");
+    try std.testing.expect(grouped.data.catch_expr.binding == null);
+    try std.testing.expect(grouped.data.catch_expr.body.data == .lambda);
+
+    try expectParseErrorAt(
+        "f :: () { v := foo() catch |x: i64| x; }",
+        "after `catch`, `|e|` binds the error — a closure literal used as the fallback is parenthesized: `catch (|x| …)`",
+        27,
+    );
 }
 
 test "raise variable form" {
