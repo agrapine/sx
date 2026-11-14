@@ -42,6 +42,15 @@ private SHRINK_MODE :f32: -6.0;
 private BLUR_MODE :f32: -7.0;
 private BACKDROP_MODE :f32: -8.0;
 
+// `params.x` of the quad a mask's pop draws: the texture at slot 0 read
+// at `uv` as opaque, multiplied by the alpha the paint of `color` leaves
+// out.
+private MASK_MODE :f32: -9.0;
+
+// `params.x` of a quad that draws the texture at slot 0 read at `uv`,
+// times `color`.
+private IMAGE_MODE :f32: -2.0;
+
 // The widest Gaussian the fragment stage blurs by, in texels of deviation:
 // it reads ten texels to each side. A wider blur is drawn on texels that
 // each stand for a square of pixels.
@@ -57,11 +66,33 @@ private BLUR_MARGIN :f32: 11.0;
 
 // A texture a pass draws into, and the pass's target: GL names where the
 // renderer draws through GL, GPU handles otherwise.
-private BlurTarget :: struct {
+private PassTarget :: struct {
     target: u32;
     texture: u32;
     w: i32;
     h: i32;
+}
+
+// Pixels of the frame, rows counted from its top.
+private PixelRect :: struct {
+    x: i32;
+    y: i32;
+    w: i32;
+    h: i32;
+}
+
+// What the frame held under a mask when it was pushed: the pixels `at`,
+// drawn over the first of `target`'s.
+private Kept :: struct {
+    at: PixelRect;
+    target: PassTarget;
+}
+
+// A mask in force. `kept` is null when the frame holds none of its box,
+// or the GPU makes no target to keep it in.
+private Mask :: struct {
+    fill: NodePaint = .color(COLOR_TRANSPARENT);
+    kept: ?Kept = null;
 }
 
 // The gradients a batch draws in, as the fragment stage reads them: three
@@ -177,13 +208,18 @@ UIRenderer :: struct {
     // GL side: the buffer behind the fragment stage's `uFrag1`.
     clipUbo: u32 = 0;
 
+    // The masks in force, innermost last. `maskTargets[i]` is what mask
+    // `i` keeps the frame in, and grows to the largest kept.
+    masks: [CLIP_STACK]Mask = @default;
+    maskCount: i64 = 0;
+    maskTargets: [CLIP_STACK]?PassTarget = @default;
+
     // What a backdrop blur's passes draw into: the frame around the box
     // shrunk, then that blurred along x. Each grows to the largest drawn.
-    blurShrunk: ?BlurTarget = null;
-    blurAcross: ?BlurTarget = null;
-    // GL side: the copy of the frame a backdrop blur reads, the frame's
-    // size.
-    frameCopy: ?BlurTarget = null;
+    blurShrunk: ?PassTarget = null;
+    blurAcross: ?PassTarget = null;
+    // GL side: the copy of the frame a pass reads, the frame's size.
+    frameCopy: ?PassTarget = null;
 
     init :: (self: *UIRenderer) {
         // Allocate vertex scratch (CPU side) — same for both backends.
@@ -348,6 +384,7 @@ UIRenderer :: struct {
         self.gradientsChanged = true;
         self.clipCount = 0;
         self.clipsChanged = true;
+        self.maskCount = 0;
 
         proj := Mat4.ortho(0.0, width, height, 0.0, -1.0, 1.0);
         self.uiProj = proj;
@@ -545,8 +582,7 @@ UIRenderer :: struct {
                 }
                 case .image: {
                     self.bindTexture(node.textureId);
-                    neg2 : f32 = -2.0;
-                    self.pushQuadUv(node.frame, WHITE_INK, NO_INK, neg2, 0.0, node.uvMin, node.uvMax);
+                    self.pushQuadUv(node.frame, WHITE_INK, NO_INK, IMAGE_MODE, 0.0, node.uvMin, node.uvMax);
                     // Re-bind font atlas after image
                     font := gFont;
                     if font != null {
@@ -587,13 +623,7 @@ UIRenderer :: struct {
                 }
                 case .clipPush: {
                     self.flush();
-                    box := if self.clipCount > 0 then node.frame.intersection(self.clips[self.clipCount - 1].box) else node.frame;
-                    self.clips[self.clipCount] = .{
-                        box = box,
-                        frame = node.frame,
-                        radius = min(node.cornerRadius, min(node.frame.size.width, node.frame.size.height) * 0.5),
-                    };
-                    self.clipCount += 1;
+                    self.pushClip(node.frame, node.cornerRadius);
                     self.applyClips();
                 }
                 case .clipPop: {
@@ -601,11 +631,122 @@ UIRenderer :: struct {
                     self.clipCount -= 1;
                     self.applyClips();
                 }
+                case .maskPush: {
+                    self.pushMask(node);
+                }
+                case .maskPop: {
+                    self.popMask(tree);
+                }
                 case .opacityPush: {}
                 case .opacityPop: {}
             }
             i += 1;
         }
+    }
+
+    // Takes the next place of `clips` for a clip to `frame`, its corners
+    // rounded by `radius`.
+    pushClip :: (self: *UIRenderer, frame: Frame, radius: f32) {
+        box := if self.clipCount > 0 then frame.intersection(self.clips[self.clipCount - 1].box) else frame;
+        self.clips[self.clipCount] = .{
+            box = box,
+            frame = frame,
+            radius = min(radius, min(frame.size.width, frame.size.height) * 0.5),
+        };
+        self.clipCount += 1;
+    }
+
+    // Puts a mask node in force: a clip to its box, and the frame's pixels
+    // of the box kept as they are before anything is drawn inside it.
+    pushMask :: (self: *UIRenderer, node: RenderNode) {
+        self.flush();
+        self.pushClip(node.frame, 0.0);
+        self.masks[self.maskCount] = .{ fill = node.fill, kept = self.keepFrame(self.maskCount, self.clips[self.clipCount - 1].box) };
+        self.maskCount += 1;
+        self.applyClips();
+    }
+
+    // Ends the innermost mask. The frame holds what was drawn inside it
+    // over what it held before, so drawing what was kept back over it at
+    // the alpha the mask's paint leaves out shows the drawn through the
+    // paint's alpha. The clips in force have cut the drawn already, so
+    // their corners do not cut what was kept; it goes back as opaque,
+    // which keeps an opaque frame opaque.
+    popMask :: (self: *UIRenderer, tree: *RenderTree) {
+        self.flush();
+        self.maskCount -= 1;
+        mask := self.masks[self.maskCount];
+        if kept := mask.kept {
+            k := self.dpiScale;
+            clipCount := self.clipCount;
+            self.clipCount = 0;
+            self.clipsChanged = true;
+            prevTexture := self.currentTexture;
+            self.currentTexture = kept.target.texture;
+            self.reserveGradients(tree, mask.fill, .color(COLOR_TRANSPARENT));
+            self.pushQuadUv(
+                Frame.make(kept.at.x.(f32) / k, kept.at.y.(f32) / k, kept.at.w.(f32) / k, kept.at.h.(f32) / k),
+                self.ink(tree, mask.fill, 1.0), NO_INK, MASK_MODE, 0.0,
+                .{ x = 0.0, y = 0.0 },
+                .{ x = kept.at.w.(f32) / kept.target.w.(f32), y = kept.at.h.(f32) / kept.target.h.(f32) });
+            if self.gpu != null {
+                self.gpu.setBlendMode(.premultiplied);
+                self.flush();
+                self.gpu.setBlendMode(.alpha);
+            } else {
+                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                self.flush();
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            }
+            self.currentTexture = prevTexture;
+            self.clipCount = clipCount;
+        }
+        self.clipCount -= 1;
+        self.applyClips();
+    }
+
+    // Draws the frame's pixels a scissor to `box` leaves into the target
+    // of the mask at `depth`. Null when the frame holds none of them, or
+    // the GPU makes no target.
+    keepFrame :: (self: *UIRenderer, depth: i64, box: Frame) -> ?Kept {
+        fw := self.frameWidth();
+        fh := self.frameHeight();
+        cut := self.pixelsOf(box);
+        x0 := max(cut.x, 0);
+        y0 := max(cut.y, 0);
+        at := PixelRect{ x = x0, y = y0, w = min(cut.x + cut.w, fw) - x0, h = min(cut.y + cut.h, fh) - y0 };
+        if at.w <= 0 or at.h <= 0 { return null; }
+
+        glFrame := self.boundFramebuffer();
+        self.maskTargets[depth] = self.passTarget(self.maskTargets[depth], at.w, at.h);
+        target : PassTarget = ---;
+        if t := self.maskTargets[depth] { target = t; } else { return null; }
+        source : u32 = ---;
+        if t := self.framePixels(glFrame, at) { source = t; } else { return null; }
+
+        // The pass draws past the frame's clips.
+        clipCount := self.clipCount;
+        self.clipCount = 0;
+        self.clipsChanged = true;
+
+        // Where `source` holds the pixels' corners; its rows run down the
+        // frame on Metal and up it on GL.
+        uvMin := Point{ x = at.x.(f32) / fw.(f32), y = at.y.(f32) / fh.(f32) };
+        uvMax := Point{ x = (at.x + at.w).(f32) / fw.(f32), y = (at.y + at.h).(f32) / fh.(f32) };
+        if self.rowsRunUp() {
+            uvMin.y = 1.0 - uvMin.y;
+            uvMax.y = 1.0 - uvMax.y;
+        }
+        prevTexture := self.currentTexture;
+        self.beginPass(target);
+        self.currentTexture = source;
+        self.pushQuadUv(Frame.make(0.0, 0.0, at.w.(f32), at.h.(f32)), WHITE_INK, NO_INK, IMAGE_MODE, 0.0, uvMin, uvMax);
+        self.flush();
+        self.endPass();
+        self.resumeFrame(glFrame);
+        self.currentTexture = prevTexture;
+        self.clipCount = clipCount;
+        Kept{ at = at, target = target }
     }
 
     // Cuts the draws that follow to the clips in force: the scissor to the
@@ -653,26 +794,35 @@ UIRenderer :: struct {
         }
     }
 
+    // The frame's size in pixels.
+    frameWidth :: (self: *UIRenderer) -> i32 {
+        (self.screenWidth * self.dpiScale + 0.5).(i32)
+    }
+
+    frameHeight :: (self: *UIRenderer) -> i32 {
+        (self.screenHeight * self.dpiScale + 0.5).(i32)
+    }
+
+    // The pixels a scissor to `frame` leaves, unbounded by the frame's.
+    pixelsOf :: (self: *UIRenderer, frame: Frame) -> PixelRect {
+        k := self.dpiScale;
+        PixelRect{
+            x = (frame.origin.x * k).(i32),
+            y = (frame.origin.y * k).(i32),
+            w = (frame.size.width * k).(i32),
+            h = (frame.size.height * k).(i32),
+        }
+    }
+
     // Cuts the draws that follow to `frame`.
     scissor :: (self: *UIRenderer, frame: Frame) {
-        dpi := self.dpiScale;
+        cut := self.pixelsOf(frame);
         if self.gpu != null {
-            // Metal: pixel coords, top-left origin (no Y flip).
-            self.gpu.setScissor(
-                (frame.origin.x * dpi).(i32),
-                (frame.origin.y * dpi).(i32),
-                (frame.size.width * dpi).(i32),
-                (frame.size.height * dpi).(i32),
-            );
+            self.gpu.setScissor(cut.x, cut.y, cut.w, cut.h);
         } else {
-            // GL: pixel coords, bottom-left origin — flip Y.
+            // GL counts rows up from the bottom of the frame.
             glEnable(GL_SCISSOR_TEST);
-            glScissor(
-                (frame.origin.x * dpi).(i32),
-                ((self.screenHeight - frame.origin.y - frame.size.height) * dpi).(i32),
-                (frame.size.width * dpi).(i32),
-                (frame.size.height * dpi).(i32)
-            );
+            glScissor(cut.x, self.frameHeight() - (cut.y + cut.h), cut.w, cut.h);
         }
     }
 
@@ -905,8 +1055,8 @@ UIRenderer :: struct {
         if seen.size.width <= 0.0 or seen.size.height <= 0.0 { return; }
 
         k := self.dpiScale;
-        fw := (self.screenWidth * k + 0.5).(i32);
-        fh := (self.screenHeight * k + 0.5).(i32);
+        fw := self.frameWidth();
+        fh := self.frameHeight();
         sigma := node.backdropBlur * k;
         shrink : f32 = 1.0;
         while sigma > BLUR_MAX_SIGMA * shrink { shrink *= 2.0; }
@@ -927,20 +1077,16 @@ UIRenderer :: struct {
         if shrink > 1.0 { spread = @sqrt(sigma * sigma / (shrink * shrink) - 0.25); }
 
         self.flush();
-
-        // The framebuffer the frame draws into, which making a target
-        // unbinds.
-        glFrame : i32 = 0;
-        if self.gpu == null { glGetIntegerv(GL_FRAMEBUFFER_BINDING, *glFrame); }
+        glFrame := self.boundFramebuffer();
 
         // Both targets hold the squares of the first shrink pass, the
         // finest.
         finest := shrink / min(shrink, SHRINK_STEP);
-        self.blurShrunk = self.blurTarget(self.blurShrunk, (tw * finest).(i32), (th * finest).(i32));
-        self.blurAcross = self.blurTarget(self.blurAcross, (tw * finest).(i32), (th * finest).(i32));
-        shrunk : BlurTarget = ---;
+        self.blurShrunk = self.passTarget(self.blurShrunk, (tw * finest).(i32), (th * finest).(i32));
+        self.blurAcross = self.passTarget(self.blurAcross, (tw * finest).(i32), (th * finest).(i32));
+        shrunk : PassTarget = ---;
         if t := self.blurShrunk { shrunk = t; } else { return; }
-        across : BlurTarget = ---;
+        across : PassTarget = ---;
         if t := self.blurAcross { across = t; } else { return; }
 
         // The frame's pixels under the squares.
@@ -949,17 +1095,7 @@ UIRenderer :: struct {
         pw := min((x1 * shrink).(i32), fw) - px;
         ph := min((y1 * shrink).(i32), fh) - py;
         source : u32 = ---;
-        if self.gpu != null {
-            if t := self.gpu.frameColor(px, py, pw, ph) { source = t; } else { return; }
-        } else {
-            copy := self.glFrameCopy(fw, fh);
-            // A blit is cut by the scissor.
-            glDisable(GL_SCISSOR_TEST);
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, glFrame.(u32));
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, copy.target);
-            glBlitFramebuffer(px, fh - (py + ph), px + pw, fh - py, px, fh - (py + ph), px + pw, fh - py, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            source = copy.texture;
-        }
+        if t := self.framePixels(glFrame, .{ x = px, y = py, w = pw, h = ph }) { source = t; } else { return; }
 
         prevTexture := self.currentTexture;
 
@@ -988,34 +1124,23 @@ UIRenderer :: struct {
             left /= step;
             into := if (passes - 1 - i) % 2 == 0 then shrunk else across;
             held := Frame.make(0.0, 0.0, tw * left, th * left);
-            self.beginBlurPass(into);
+            self.beginPass(into);
             self.currentTexture = source;
             self.pushQuadUv(held, NO_INK, NO_INK, SHRINK_MODE, step, uvMin, uvMax);
             self.flush();
-            self.endBlurPass();
+            self.endPass();
             source = into.texture;
             uvMin = .{ x = 0.0, y = 0.0 };
             uvMax = .{ x = held.size.width / into.w.(f32), y = held.size.height / into.h.(f32) };
         }
 
-        self.beginBlurPass(across);
+        self.beginPass(across);
         self.currentTexture = shrunk.texture;
         self.pushQuadUv(Frame.make(0.0, 0.0, tw, th), NO_INK, NO_INK, BLUR_MODE, spread, uvMin, uvMax);
         self.flush();
-        self.endBlurPass();
+        self.endPass();
 
-        if self.gpu != null {
-            self.gpu.setBlendMode(.alpha);
-            self.gpu.setShader(self.mtlShader);
-            self.gpu.setVertexBuffer(self.mtlVbuf);
-            self.gpu.setVertexConstants(1, *self.uiProj.data[0], 64);
-            self.gradientsChanged = true;
-        } else {
-            glBindFramebuffer(GL_FRAMEBUFFER, glFrame.(u32));
-            glViewport(0, 0, fw, fh);
-            glEnable(GL_BLEND);
-            glUniformMatrix4fv(self.projLoc, 1, 0, *self.uiProj.data[0]);
-        }
+        self.resumeFrame(glFrame);
         self.clipCount = clipCount;
         self.applyClips();
 
@@ -1034,6 +1159,47 @@ UIRenderer :: struct {
         self.currentTexture = prevTexture;
     }
 
+    // GL side: the framebuffer the frame draws into, which making a target
+    // unbinds.
+    boundFramebuffer :: (self: *UIRenderer) -> u32 {
+        bound : i32 = 0;
+        if self.gpu == null { glGetIntegerv(GL_FRAMEBUFFER_BINDING, *bound); }
+        bound.(u32)
+    }
+
+    // The frame's pixels `at` as a texture the frame's size, for a pass to
+    // read at the frame's own coordinates before the frame draws again;
+    // `glFrame` is what `boundFramebuffer` gave. Null when the GPU hands
+    // none.
+    framePixels :: (self: *UIRenderer, glFrame: u32, at: PixelRect) -> ?u32 {
+        if self.gpu != null { return self.gpu.frameColor(at.x, at.y, at.w, at.h); }
+        fh := self.frameHeight();
+        copy := self.glFrameCopy(self.frameWidth(), fh);
+        // A blit is cut by the scissor.
+        glDisable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, glFrame);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, copy.target);
+        glBlitFramebuffer(at.x, fh - (at.y + at.h), at.x + at.w, fh - at.y, at.x, fh - (at.y + at.h), at.x + at.w, fh - at.y, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        copy.texture
+    }
+
+    // Takes the frame up again after passes, as `begin` left it but for
+    // its clips; `glFrame` is what `boundFramebuffer` gave.
+    resumeFrame :: (self: *UIRenderer, glFrame: u32) {
+        if self.gpu != null {
+            self.gpu.setBlendMode(.alpha);
+            self.gpu.setShader(self.mtlShader);
+            self.gpu.setVertexBuffer(self.mtlVbuf);
+            self.gpu.setVertexConstants(1, *self.uiProj.data[0], 64);
+            self.gradientsChanged = true;
+        } else {
+            glBindFramebuffer(GL_FRAMEBUFFER, glFrame);
+            glViewport(0, 0, self.frameWidth(), self.frameHeight());
+            glEnable(GL_BLEND);
+            glUniformMatrix4fv(self.projLoc, 1, 0, *self.uiProj.data[0]);
+        }
+    }
+
     // Whether row 0 of a texture a pass drew is its bottom row, as GL has
     // it; on Metal it is the top row.
     rowsRunUp :: (self: *UIRenderer) -> bool {
@@ -1044,7 +1210,7 @@ UIRenderer :: struct {
 
     // A target of at least w × h: `held`, or a new one in its place that
     // covers what `held` did too. Null when the GPU makes none.
-    blurTarget :: (self: *UIRenderer, held: ?BlurTarget, w: i32, h: i32) -> ?BlurTarget {
+    passTarget :: (self: *UIRenderer, held: ?PassTarget, w: i32, h: i32) -> ?PassTarget {
         if self.gpu == null { return self.glTarget(held, w, h); }
         tw := w;
         th := h;
@@ -1056,16 +1222,16 @@ UIRenderer :: struct {
         }
         if rt := self.gpu.createRenderTarget(tw, th, .rgba8, .none) {
             if color := self.gpu.renderTargetColor(rt) {
-                return BlurTarget{ target = rt, texture = color, w = tw, h = th };
+                return PassTarget{ target = rt, texture = color, w = tw, h = th };
             }
         }
         null
     }
 
-    // `blurTarget` through GL: a texture that samples linearly, and the
+    // `passTarget` through GL: a texture that samples linearly, and the
     // framebuffer object over it, which this leaves bound.
-    glTarget :: (self: *UIRenderer, held: ?BlurTarget, w: i32, h: i32) -> BlurTarget {
-        t : BlurTarget = .{ target = 0, texture = 0, w = w, h = h };
+    glTarget :: (self: *UIRenderer, held: ?PassTarget, w: i32, h: i32) -> PassTarget {
+        t : PassTarget = .{ target = 0, texture = 0, w = w, h = h };
         if old := held {
             if old.w >= w and old.h >= h { return old; }
             t.w = max(w, old.w);
@@ -1089,7 +1255,7 @@ UIRenderer :: struct {
 
     // The GL copy of a frame w × h, that size exactly: a blur reads it at
     // the frame's own coordinates.
-    glFrameCopy :: (self: *UIRenderer, w: i32, h: i32) -> BlurTarget {
+    glFrameCopy :: (self: *UIRenderer, w: i32, h: i32) -> PassTarget {
         if held := self.frameCopy {
             if held.w == w and held.h == h { return held; }
             stale := held;
@@ -1104,7 +1270,7 @@ UIRenderer :: struct {
     // Opens a pass that draws over `target` unblended, a unit of the scene
     // a texel, row 0 the row that v = 0 samples. On the GPU it suspends
     // the frame.
-    beginBlurPass :: (self: *UIRenderer, target: BlurTarget) {
+    beginPass :: (self: *UIRenderer, target: PassTarget) {
         w := target.w.(f32);
         h := target.h.(f32);
         proj := if self.rowsRunUp() then Mat4.ortho(0.0, w, 0.0, h, -1.0, 1.0) else Mat4.ortho(0.0, w, h, 0.0, -1.0, 1.0);
@@ -1124,7 +1290,7 @@ UIRenderer :: struct {
         }
     }
 
-    endBlurPass :: (self: *UIRenderer) {
+    endPass :: (self: *UIRenderer) {
         if self.gpu != null { self.gpu.endPass(); }
     }
 
@@ -1346,7 +1512,11 @@ void main() {
 
     if (mode < -5.5) {
         vec2 texel = 1.0 / vec2(textureSize(uTex, 0));
-        if (mode < -7.5) {
+        if (mode < -8.5) {
+            // Mask mode (mode == -9.0): uTex as opaque, multiplied by the
+            // alpha the paint of vColor leaves out.
+            FragColor = vec4(texture(uTex, vUV).rgb, 1.0) * (1.0 - paint(vColor).a);
+        } else if (mode < -7.5) {
             // Backdrop mode (mode == -8.0): uTex blurred down vParams.y
             // texels inside its first vColor.xy texels, over the box of
             // size vParams.zw around vStroke.yz, its corners rounded by
@@ -1600,7 +1770,11 @@ void main() {
 
     if (mode < -5.5) {
         highp vec2 texel = 1.0 / vec2(textureSize(uTex, 0));
-        if (mode < -7.5) {
+        if (mode < -8.5) {
+            // Mask mode (mode == -9.0): uTex as opaque, multiplied by the
+            // alpha the paint of vColor leaves out.
+            FragColor = vec4(texture(uTex, vUV).rgb, 1.0) * (1.0 - paint(vColor).a);
+        } else if (mode < -7.5) {
             // Backdrop mode (mode == -8.0): uTex blurred down vParams.y
             // texels inside its first vColor.xy texels, over the box of
             // size vParams.zw around vStroke.yz, its corners rounded by
@@ -1865,7 +2039,11 @@ static float4 shade(VOut in, texture2d<float> tex, constant GradientTable& table
 
     if (mode < -5.5) {
         float2 texel = 1.0 / float2(tex.get_width(), tex.get_height());
-        if (mode < -7.5) {
+        if (mode < -8.5) {
+            // Mask mode (mode == -9.0): tex as opaque, multiplied by the
+            // alpha the paint of color leaves out.
+            return float4(tex.sample(s, in.uv).rgb, 1.0) * (1.0 - paint(in.color, in.scene, table).a);
+        } else if (mode < -7.5) {
             // Backdrop mode (mode == -8.0): tex blurred down params.y
             // texels inside its first color.xy texels, over the box of
             // size params.zw around stroke.yz, its corners rounded by
