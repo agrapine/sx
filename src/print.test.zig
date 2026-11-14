@@ -110,3 +110,20 @@ test "print: every corpus and library program prints to source that parses to th
     try std.testing.expect(try roundTripTree(arena.allocator(), io, corpus_paths.library_dir, &failures) > 0);
     try std.testing.expectEqual(0, failures);
 }
+
+test "print: a heredoc whose lines open with END and up to 70 underscores parses back to the same tree" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var src = std.Io.Writer.Allocating.init(alloc);
+    try src.writer.writeAll("s :: @string EOT\n");
+    for (0..71) |n| {
+        try src.writer.writeAll("END");
+        try src.writer.splatByteAll('_', n);
+        try src.writer.writeByte('\n');
+    }
+    try src.writer.writeAll("EOT;\n");
+    const tree = try parse(alloc, try alloc.dupeZ(u8, src.writer.buffered()));
+    const reparsed = try parse(alloc, try printed(alloc, tree));
+    try std.testing.expect(sameTree(tree, reparsed));
+}

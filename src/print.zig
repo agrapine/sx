@@ -1124,24 +1124,28 @@ fn printString(l: ast.StringLiteral, writer: Writer) anyerror!void {
         // The heredoc's content ends at a line that opens with its delimiter,
         // so the delimiter is one no content line opens with.
         .heredoc => {
-            var delim_buf: [64]u8 = undefined;
-            var len: usize = 3;
-            @memcpy(delim_buf[0..3], "END");
-            while (heredocLineOpensWith(l.raw, delim_buf[0..len])) : (len += 1) delim_buf[len] = '_';
-            const delim = delim_buf[0..len];
-            try writer.print("@string {s}\n", .{delim});
+            var underscores: usize = 0;
+            while (heredocLineOpensWith(l.raw, underscores)) underscores += 1;
+            try writer.writeAll("@string END");
+            try writer.splatByteAll('_', underscores);
+            try writer.writeByte('\n');
             try writer.writeAll(l.raw);
-            try writer.writeAll(delim);
+            try writer.writeAll("END");
+            try writer.splatByteAll('_', underscores);
         },
     }
 }
 
-fn heredocLineOpensWith(content: []const u8, delim: []const u8) bool {
+/// A content line opens with `END` and `underscores` `_` that no identifier
+/// character continues.
+fn heredocLineOpensWith(content: []const u8, underscores: usize) bool {
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, delim)) continue;
-        if (line.len == delim.len) return true;
-        const c = line[delim.len];
+        const len = 3 + underscores;
+        if (line.len < len or !std.mem.startsWith(u8, line, "END")) continue;
+        if (std.mem.indexOfNone(u8, line[3..len], "_") != null) continue;
+        if (line.len == len) return true;
+        const c = line[len];
         if (!(std.ascii.isAlphanumeric(c) or c == '_')) return true;
     }
     return false;
