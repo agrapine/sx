@@ -41,10 +41,13 @@ bundleMain :: (opts: *@BuildOptions) -> bool {
     // `@onBuild` override REPLACES defaultPipeline, so the bundler owns the whole
     // pipeline: emit + link, then wrap the linked binary into the `.app` / `.apk`.
     linkFlags : List(string) = .{};
-    if opts.isIosSimulator() and bundle.len > 0 {
+    simulatorBundle := opts.isIosSimulator() and bundle.len > 0;
+    if simulatorBundle {
         if !simulatorEntitlementSection(opts, bid, *linkFlags) { return false; }
     }
-    if !emitAndLink(opts, linkFlags.items) { return false; }
+    linked := emitAndLink(opts, linkFlags.items);
+    if simulatorBundle { fs.deleteFile(simulatorEntitlementsPath(opts)); }
+    if !linked { return false; }
 
     if bundle.len == 0 {
         // No bundle requested — emit+link already done. Build succeeded.
@@ -241,11 +244,7 @@ buildInfoPlist :: (opts: *@BuildOptions, exeName: string, bundleId: string) -> s
     <string>0.1</string>
     <key>MinimumOSVersion</key>
     <string>{}</string>
-    <key>UIDeviceFamily</key>
-    <array>
-        <integer>1</integer>
-    </array>
-    <key>LSRequiresIPhoneOS</key>
+{}    <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>CADisableMinimumFrameDurationOnPhone</key>
     <true/>
@@ -272,7 +271,7 @@ buildInfoPlist :: (opts: *@BuildOptions, exeName: string, bundleId: string) -> s
     <string>{}</string>
 {}</dict>
 </plist>
-PLIST, xml.escape(bundleId), xml.escape(exeName), xml.escape(exeName), IOS_MIN_OS, platformKey, infoPlistClaims(opts, bundleId));
+PLIST, xml.escape(bundleId), xml.escape(exeName), xml.escape(exeName), IOS_MIN_OS, iosDeviceFamilyKeys(opts.iosDeviceFamilies), platformKey, infoPlistClaims(opts, bundleId));
     }
 
     // macOS (and any non-iOS Apple target) — the minimal plist both
@@ -297,6 +296,32 @@ PLIST, xml.escape(bundleId), xml.escape(exeName), xml.escape(exeName), IOS_MIN_O
 {}</dict>
 </plist>
 PLIST, xml.escape(bundleId), xml.escape(exeName), xml.escape(exeName), infoPlistClaims(opts, bundleId))
+}
+
+runsOnIphone :: (families: IosDeviceFamilies) -> bool => families != .ipad;
+runsOnIpad :: (families: IosDeviceFamilies) -> bool => families != .iphone;
+
+// The Info.plist keys for the device families an iOS app runs on:
+// `UIDeviceFamily`, where 1 is the iPhone and 2 the iPad, and for the iPad the
+// four interface orientations, which iPadOS requires of an app it resizes in
+// Split View.
+iosDeviceFamilyKeys :: (families: IosDeviceFamilies) -> string {
+    keys := "    <key>UIDeviceFamily</key>\n    <array>\n";
+    if runsOnIphone(families) { keys = concat(keys, "        <integer>1</integer>\n"); }
+    if runsOnIpad(families) { keys = concat(keys, "        <integer>2</integer>\n"); }
+    keys = concat(keys, "    </array>\n");
+    if runsOnIpad(families) {
+        keys = concat(keys, @string PLIST
+    <key>UISupportedInterfaceOrientations~ipad</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationPortraitUpsideDown</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+PLIST);
+    }
+    keys
 }
 
 // The Info.plist keys for what the app claims: the URL schemes it opens, on
@@ -424,7 +449,7 @@ macosIcon :: (icon: string, stage: string, resources: string) -> bool {
     runTool(format("iconutil -c icns -o \"{}/{}.icns\" \"{}\" 2>&1", resources, APPLE_ICON_NAME, iconset), "iconutil")
 }
 
-// The one image an asset catalog's icon set scales to every size of an iPhone
+// The one image an asset catalog's icon set scales to every size of an iOS
 // app's icon.
 IOS_ICON_SET :: @string JSON
 {
@@ -436,9 +461,11 @@ IOS_ICON_SET :: @string JSON
 JSON;
 
 // The iOS icon: `icon` as the `AppIcon` set of an asset catalog, which
-// `actool` compiles into the bundle as `Assets.car` and the loose
-// `AppIcon60x60@2x.png`. The `CFBundleIcons` it reports for them, which names
-// the loose files and the set, goes into the bundle's Info.plist.
+// `actool` compiles for the devices of the app's families into the bundle as
+// `Assets.car` and the loose `AppIcon60x60@2x.png` and
+// `AppIcon76x76@2x~ipad.png`. The `CFBundleIcons` it reports for them, which
+// names the loose files and the set, goes into the bundle's Info.plist, and
+// with it the iPad's `CFBundleIcons~ipad` when the app runs on the iPad.
 iosIcon :: (opts: *@BuildOptions, icon: string, stage: string, bundle: string) -> bool {
     catalog := pathJoin(stage, "Assets.xcassets");
     iconSet := pathJoin(catalog, concat(APPLE_ICON_NAME, ".appiconset"));
@@ -453,9 +480,20 @@ iosIcon :: (opts: *@BuildOptions, icon: string, stage: string, bundle: string) -
     }
     platform := if opts.isIosSimulator() then "iphonesimulator" else "iphoneos";
     reported := pathJoin(stage, "icons.plist");
-    compile := format("xcrun actool \"{}\" --compile \"{}\" --platform {} --minimum-deployment-target {} --target-device iphone --app-icon {} --output-partial-info-plist \"{}\" 2>&1", catalog, bundle, platform, IOS_MIN_OS, APPLE_ICON_NAME, reported);
+    families := opts.iosDeviceFamilies;
+    devices := "";
+    if runsOnIphone(families) { devices = concat(devices, " --target-device iphone"); }
+    if runsOnIpad(families) { devices = concat(devices, " --target-device ipad"); }
+    compile := format("xcrun actool \"{}\" --compile \"{}\" --platform {} --minimum-deployment-target {}{} --app-icon {} --output-partial-info-plist \"{}\" 2>&1", catalog, bundle, platform, IOS_MIN_OS, devices, APPLE_ICON_NAME, reported);
     if !runTool(compile, "actool") { return false; }
-    insert := format("plutil -insert CFBundleIcons -json \"$(plutil -extract CFBundleIcons json -o - \"{}\")\" \"{}/Info.plist\" 2>&1", reported, bundle);
+    if !insertReportedIcons("CFBundleIcons", reported, bundle) { return false; }
+    !runsOnIpad(families) or insertReportedIcons("CFBundleIcons~ipad", reported, bundle)
+}
+
+// Put the `key` that `actool` reported in the plist `reported` into the
+// bundle's Info.plist.
+insertReportedIcons :: (key: string, reported: string, bundle: string) -> bool {
+    insert := format("plutil -insert {} -json \"$(plutil -extract {} json -o - \"{}\")\" \"{}/Info.plist\" 2>&1", key, key, reported, bundle);
     runTool(insert, "plutil")
 }
 
@@ -758,19 +796,23 @@ profileGrantsPushes :: (entPath: string) -> bool {
     false
 }
 
-SIMULATOR_ENTITLEMENTS_PATH :: ".sx-tmp/simulator-entitlements.plist";
+// The file a simulator build links its entitlements from, beside the build's
+// output: a path builds shared would hand one build the entitlements another
+// wrote.
+simulatorEntitlementsPath :: (opts: *@BuildOptions) -> string => concat(opts.outputPath, ".entitlements.plist");
 
 // An iOS simulator app's entitlements are a section of its binary, where a
 // device app's are in its signature: the link flags that write them there.
 simulatorEntitlementSection :: (opts: *@BuildOptions, bundleId: string, flags: *List(string)) -> bool {
-    if !fs.createDirAll(".sx-tmp") or !fs.writeFile(SIMULATOR_ENTITLEMENTS_PATH, simulatorEntitlements(opts, bundleId)) {
-        print("error: bundle: failed to write the simulator's entitlements\n");
+    path := simulatorEntitlementsPath(opts);
+    if !fs.writeFile(path, simulatorEntitlements(opts, bundleId)) {
+        print("error: bundle: failed to write the simulator's entitlements to {}\n", path);
         return false;
     }
     flags.append("-sectcreate");
     flags.append("__TEXT");
     flags.append("__entitlements");
-    flags.append(SIMULATOR_ENTITLEMENTS_PATH);
+    flags.append(path);
     true
 }
 
