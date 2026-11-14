@@ -1338,9 +1338,29 @@ const IterPrep = struct {
     data_ty: TypeId = .unresolved,
     elem_ty: TypeId = .unresolved,
     is_array: bool = false,
-    storage: ?Ref = null, // array's own alloca when addressable (not deref'd)
+    storage: ?Ref = null, // address of the array's own storage; null for an array value read from none
     temporary: bool = false,
 };
+
+/// Whether `addr` lies in a constant global's own storage.
+fn addressesConstant(self: *Lowering, addr: Ref) bool {
+    const op = self.builder.getRefOp(addr) orelse return false;
+    return switch (op) {
+        .global_addr => |gid| self.module.globals.items[gid.index()].is_const,
+        .struct_gep => |fa| addressesConstant(self, fa.base),
+        .index_gep => |b| addressesConstant(self, b.lhs),
+        else => false,
+    };
+}
+
+/// The address of the storage array `node` names, `value` being its read:
+/// where `node[i] = v` writes. Null for a constant, the context, a binding
+/// that holds a copy, and a value read from no storage.
+fn arrayStorage(self: *Lowering, node: *const Node, value: Ref) ?Ref {
+    if (!lower_stmt.elementWriteReachesStorage(self, node)) return null;
+    const addr = self.refStorageAddress(value) orelse return null;
+    return if (addressesConstant(self, addr)) null else addr;
+}
 
 /// A written capture annotation names the ELEMENT type, whatever the capture
 /// binds: `*c: View` binds `*View`. It restates the type exactly — an
@@ -1436,9 +1456,8 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
             const typeless = self.isTypelessRecovery(data);
             var data_ty = narrowed_child orelse self.inferExprType(it.expr);
 
-            // `*List` / `*[]T` etc. — deref to the collection value. Tracked
-            // because a deref'd iterable's identifier binding holds the
-            // POINTER, so its alloca is not the collection's storage.
+            // `*List` / `*[]T` etc. — deref to the collection value. A deref'd
+            // array's storage is the pointee, whatever holds the pointer.
             var was_deref = false;
             const ptr_info = if (data_ty.isBuiltin()) null else self.module.types.get(data_ty);
             if (ptr_info != null and ptr_info.? == .pointer) {
@@ -1470,12 +1489,14 @@ pub fn lowerFor(self: *Lowering, fe: *const ast.ForExpr) Ref {
                 return self.builder.constInt(0, .void);
             }
             const is_array = !data_ty.isBuiltin() and self.module.types.get(data_ty) == .array;
-            const storage = if (!is_array or was_deref)
+            const storage = if (!is_array)
                 null
+            else if (was_deref)
+                self.refStorageAddress(data)
             else if (narrowed_child != null)
                 self.narrowedContainerPtr(it.expr)
             else
-                self.getExprAlloca(it.expr);
+                arrayStorage(self, it.expr, data);
             const slot = self.builder.alloca(.i64);
             self.builder.store(slot, self.builder.constInt(0, .i64));
             if (i == 0) limit = len;

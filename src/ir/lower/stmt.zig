@@ -1857,6 +1857,17 @@ fn storageRootName(self: *Lowering, target: *const Node) ?[]const u8 {
     }
 }
 
+/// Whether a write through an element of array `node` reaches storage `node`
+/// names, rather than the context or the copy a binding with no storage of
+/// its own holds.
+pub fn elementWriteReachesStorage(self: *Lowering, node: *const Node) bool {
+    const name = if (node.data == .identifier) node.data.identifier.name else storageRootName(self, node) orelse return true;
+    if (self.scope) |scope| {
+        if (scope.lookup(name)) |b| return b.is_alloca;
+    }
+    return !(self.implicit_ctx_enabled and std.mem.eql(u8, name, "context"));
+}
+
 /// Records the local whose storage `target` writes or hands out by address:
 /// the identifier itself, or the root of a chain `storageRootName` names.
 pub fn noteStorageWrite(self: *Lowering, target: *const Node) void {
