@@ -177,6 +177,30 @@ fn constDefaultOf(self: *Lowering, ty: TypeId, frame: ?*const ConstFoldFrame) ?i
     }
 }
 
+/// Publish the default of each type the compiler instantiates itself (see
+/// `Module.instance_defaults`). A default that does not fold is left out, and
+/// the evaluation that instantiates its type fails there.
+pub fn recordInstanceDefaults(self: *Lowering) void {
+    const saved_static = self.static_initializer;
+    self.static_initializer = true;
+    defer self.static_initializer = saved_static;
+    const table = &self.module.types;
+    if (table.findByName(table.internString("@BuildOptions"))) |ty| recordInstanceDefault(self, ty);
+    for (self.module.functions.items) |*f| {
+        switch (f.intrinsic orelse continue) {
+            .@"@cObjectPaths", .@"@linkLibraries", .@"@buildFlags" => recordInstanceDefault(self, f.ret),
+            else => {},
+        }
+    }
+}
+
+fn recordInstanceDefault(self: *Lowering, ty: TypeId) void {
+    if (self.module.instance_defaults.contains(ty)) return;
+    if (self.defaultless(ty) != null) return;
+    const value = constDefaultOf(self, ty, null) orelse return;
+    self.module.instance_defaults.put(self.module.alloc, ty, value) catch @panic("out of memory");
+}
+
 /// The constant a field of `owner` takes when nothing initializes it: its
 /// `declared` default, or the default of its type.
 fn constFieldDefault(self: *Lowering, owner: TypeId, field_ty: TypeId, declared: ?*const Node, frame: ?*const ConstFoldFrame) ?inst_mod.ConstantValue {
@@ -3533,7 +3557,7 @@ fn selectShapedConst(self: *Lowering, name: []const u8) ?SelectedConst {
     // Each hop resolves from the PREVIOUS hop's author, so a chain whose middle
     // link is visible only inside its own module still follows. The pin is
     // restored on every exit path, including the terminal return.
-    const entry = self.pinConstEnvironment(self.current_environment, .{ .bindings = .{ .own = null }, .local_types = null });
+    const entry = self.pinConstEnvironment(self.current_environment, .{ .bindings = .{ .own = null }, .local_types = null, .locals = .hidden });
     defer entry.unpin();
 
     var current = name;
@@ -3797,8 +3821,8 @@ const ConstEnvironmentPin = struct {
 
     pub fn unpin(self: ConstEnvironmentPin) void {
         self.lowering.restoreLexicalContext(self.saved);
-        self.use_site.restore(self.lowering);
         self.substitution.restore();
+        self.use_site.restore(self.lowering);
     }
 };
 
@@ -3812,7 +3836,7 @@ pub fn pinConstEnvironment(self: *Lowering, environment: ?@import("../../imports
 }
 
 pub fn pinConstValue(self: *Lowering, node: *const Node, environment: ?@import("../../imports.zig").EnvironmentId) ConstEnvironmentPin {
-    const pin = self.pinConstEnvironment(environment, .{ .bindings = .{ .own = null }, .local_types = self.writerTypes(node) });
+    const pin = self.pinConstEnvironment(environment, .{ .bindings = .{ .own = null }, .local_types = self.writerTypes(node), .locals = .hidden });
     if (node.lexical_block != null) self.setDeclarationContext(node);
     return pin;
 }

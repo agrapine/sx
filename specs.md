@@ -759,6 +759,21 @@ Bar :: struct {
 }
 ```
 
+A default is evaluated where a value takes it, and reads the names in scope
+where its struct is written, as a struct constant and an enum's payload
+default do: `context` is the context current where the value is made, and no
+local of the function making it is in scope. A struct declared inside a
+function body reads that body's locals.
+```sx
+N :: 5;
+Slot :: struct { n : i64 = N; allocator : Allocator = context.allocator; }
+
+fill :: (context: []i64) -> Slot {
+  N := 7;
+  return .{};      // n is 5; allocator is the current context's
+}
+```
+
 A field written `name := value;` takes its type from its default, the type
 `name := value;` gives a local, and `value` is its default. The form declares
 one field:
@@ -1448,7 +1463,7 @@ coercion.
 pointer.
 
 **`---` is uninit.** A non-optional I slot may be `---` (LLVM undef, no
-handle). `parentAllocator: Allocator = ---` is the GPU dummy: `init`
+handle). `parentAllocator: Allocator = ---` is the glyph cache's: `init`
 writes the field.
 
 ##### 5.3 `mem.free`
@@ -3812,28 +3827,23 @@ greet("world", "Good morning"); // prints "Good morning world!"
 The default expression is captured as an AST node at parse time and
 re-lowered fresh at each call site, so runtime expressions like
 `context.allocator` resolve in the **caller's** scope, not the callee's
-definition site. This is the mechanism that lets stdlib containers like
-`List(T)` expose an optional allocator argument that defaults to
-`context.allocator` without requiring callers to thread one through:
+definition site: `@convert(T, v)` is funded from the allocator current where
+it is called.
+
+A trailing `site: @SourceSite = @caller` rides the same mechanism:
 
 ```sx
 // In modules/std/list.sx:
 List :: struct ($T: Type) {
-    append :: (list: *List(T), item: T, alloc: Allocator = context.allocator,
-               site: @SourceSite = @caller) {
-        list.growTo(list.items.len + 1, alloc, site);
+    append :: (list: *List(T), item: T, site: @SourceSite = @caller) {
+        list.growTo(list.items.len + 1, site);
         // ... stores `item` ...
     }
 }
-
-// Call sites:
-list.append(42);                         // alloc = current context.allocator
-list.append(42, self.parentAllocator);  // alloc = the named long-lived owner
 ```
 
-The trailing `site: @SourceSite = @caller` rides the same mechanism: a growth
-that cannot allocate panics at the call site that asked for it, not inside
-`list.sx`.
+A growth that cannot allocate panics at the call site that asked for it, not
+inside `list.sx`.
 
 Defaults are only consulted for **trailing** missing positional args; once
 a position is provided, all earlier positions must also be provided. There
@@ -4597,7 +4607,7 @@ The layout struct must have:
 - A field named `payload` — array type, the variant data area. Its size determines the maximum payload capacity.
 - Any other fields are treated as padding/reserved and positioned by the struct layout.
 
-This gives explicit control over the memory layout instead of relying on automatic alignment. The total size equals the struct size. Without a layout struct, payload enums use `{ tag, [max_payload_size x i8] }` with no padding.
+This gives explicit control over the memory layout instead of relying on automatic alignment. The total size equals the struct size. Without a layout struct, a payload enum is its tag followed by an area the size of its largest payload, the whole rounded up to the tag's alignment.
 
 ### The `else` Member
 
@@ -6581,6 +6591,28 @@ context.allocator.free(ys);
 `free` releases one item from `create` or `make` (a pointer), a slice, or a
 closure's environment. `allocStringZ :: (size: i64) -> [:0]u8` takes `size`
 zeroed bytes from `context.allocator`.
+
+`List(T)`, `HashMap(K, V)` and `IndexMap(K, V)` each keep their allocator in a
+field, and no method of theirs takes one: a container grows and frees through
+the allocator it kept. The field's default is read where the container is
+instantiated ([`context` in a static initializer](#context-in-a-static-initializer)):
+
+```sx
+List :: struct ($T: Type) {
+    items: []T = .[];
+    cap: i64 = 0;
+    allocator: Allocator = context.allocator;
+}
+
+xs : List(i64) = .{};                       // the allocator of the context it is made in
+ys : List(i64) = .{ allocator = arena };    // the one its literal names
+```
+
+A copy made by `clone` keeps the allocator current where `clone` is called. A
+container in storage no literal wrote (zeroed memory, a `---` field) has no
+allocator, and its first growth is undefined. A `List(string)` the compiler
+instantiates (a list of `@BuildOptions`, the result of a build query) holds
+the field's default as a static initializer reads it.
 
 `json` reads and writes JSON, either through the `json.Value` tree or
 straight between text and a typed value:

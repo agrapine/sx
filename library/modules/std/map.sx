@@ -22,12 +22,9 @@
 // See `mapHashKey` / `mapHashInto`. Consumers never import this file
 // directly — std.sx re-exports `HashMap` / `IndexMap`.
 //
-// Allocator discipline mirrors `List`: every mutator takes a trailing
-// `alloc: Allocator = context.allocator`, and `deinit` guards on the
-// ownership signal (`cap > 0`) so it is idempotent. A long-lived map
-// embedded in a struct that outlives a `push Context{ ... }` must have
-// its owner capture the owning allocator and forward it to `put`/
-// `remove`/`deinit`, per the long-lived-container rule.
+// Allocator discipline mirrors `List`: a map keeps the allocator read where
+// it is instantiated and grows and frees through it. `deinit` guards on the
+// ownership signal (`cap > 0`) so it is idempotent.
 // =====================================================================
 @import "modules/std/core.sx";
 @import "modules/std/hash.sx";
@@ -153,6 +150,7 @@ HashMap :: struct ($K: Type, $V: Type) {
     cap:        i64 = 0;   // bucket count; power of two, or 0
     count:      i64 = 0;   // live entries
     tombstones: i64 = 0;   // deleted-but-occupied buckets
+    allocator:  Allocator = context.allocator;
 
     // Grow/rehash is driven by PHYSICAL occupancy (`count + tombstones`), not
     // just live count — otherwise an unbounded distinct-key put/remove churn
@@ -165,15 +163,15 @@ HashMap :: struct ($K: Type, $V: Type) {
 
     // Grow (or first-allocate) to `newCap` buckets and re-insert every
     // live entry. Drops tombstones. `newCap` must be a power of two.
-    grow :: (self: *HashMap(K, V), newCap: i64, alloc: Allocator = context.allocator) {
+    grow :: (self: *HashMap(K, V), newCap: i64) {
         oldMeta := self.metadata;
         oldKeys := self.keys;
         oldVals := self.values;
         oldCap  := self.cap;
 
-        nm : [*]u8 = mem.alloc(alloc, u8, newCap).ptr;
-        nk : [*]K  = mem.alloc(alloc, K, newCap).ptr;
-        nv : [*]V  = mem.alloc(alloc, V, newCap).ptr;
+        nm : [*]u8 = mem.alloc(self.allocator, u8, newCap).ptr;
+        nk : [*]K  = mem.alloc(self.allocator, K, newCap).ptr;
+        nv : [*]V  = mem.alloc(self.allocator, V, newCap).ptr;
         c.memset(nm, 0, newCap);              // every bucket -> META_FREE
 
         self.metadata   = nm;
@@ -191,9 +189,9 @@ HashMap :: struct ($K: Type, $V: Type) {
                 }
                 j += 1;
             }
-            alloc.deallocBytes(oldMeta);
-            alloc.deallocBytes(oldKeys);
-            alloc.deallocBytes(oldVals);
+            self.allocator.deallocBytes(oldMeta);
+            self.allocator.deallocBytes(oldKeys);
+            self.allocator.deallocBytes(oldVals);
         }
     }
 
@@ -219,10 +217,10 @@ HashMap :: struct ($K: Type, $V: Type) {
 
     // Grow so the table can hold `n` LIVE entries without a resize. No-op if
     // the current capacity already suffices. Rehashes existing entries.
-    ensureTotalCapacity :: (self: *HashMap(K, V), n: i64, alloc: Allocator = context.allocator) {
+    ensureTotalCapacity :: (self: *HashMap(K, V), n: i64) {
         needed := mapCapacityFor(n);
         if self.cap >= needed { return; }
-        self.grow(needed, alloc);
+        self.grow(needed);
     }
 
     // Ensure room for `n` MORE entries beyond the current live count. Accounts
@@ -230,22 +228,22 @@ HashMap :: struct ($K: Type, $V: Type) {
     // load, rehash in place (same size, drops tombstones) when the live count
     // still fits, else grow. Guarantees `n` subsequent `putAssumeCapacity`
     // calls each find a free bucket.
-    ensureUnusedCapacity :: (self: *HashMap(K, V), n: i64, alloc: Allocator = context.allocator) {
-        if self.cap == 0 { self.grow(mapCapacityFor(n), alloc); return; }
+    ensureUnusedCapacity :: (self: *HashMap(K, V), n: i64) {
+        if self.cap == 0 { self.grow(mapCapacityFor(n)); return; }
         if (self.count + self.tombstones + n) * 100 > self.cap * MAX_LOAD_PCT {
             needed := mapCapacityFor(self.count + n);
-            if needed <= self.cap { self.rehash(alloc); } else { self.grow(needed, alloc); }
+            if needed <= self.cap { self.rehash(); } else { self.grow(needed); }
         }
     }
 
     // Find-or-insert in one probe. Grows first if needed (so the returned
     // pointers stay valid until the NEXT mutation). On a miss the key slot is
     // written and `count` bumped; the caller MUST initialise `valuePtr.*`.
-    getOrPut :: (self: *HashMap(K, V), key: K, alloc: Allocator = context.allocator) -> HashEntryPtr(K, V) {
+    getOrPut :: (self: *HashMap(K, V), key: K) -> HashEntryPtr(K, V) {
         if self.cap == 0 {
-            self.grow(MIN_CAP, alloc);
+            self.grow(MIN_CAP);
         } else if (self.count + self.tombstones + 1) * 100 > self.cap * MAX_LOAD_PCT {
-            self.grow(mapCapacityFor(self.count + 1), alloc);
+            self.grow(mapCapacityFor(self.count + 1));
         }
         return self.getOrPutAssumeCapacity(key);
     }
@@ -294,8 +292,8 @@ HashMap :: struct ($K: Type, $V: Type) {
     }
 
     // Insert `key`→`val`, overwriting the value if `key` is already present.
-    put :: (self: *HashMap(K, V), key: K, val: V, alloc: Allocator = context.allocator) {
-        r := self.getOrPut(key, alloc);
+    put :: (self: *HashMap(K, V), key: K, val: V) {
+        r := self.getOrPut(key);
         r.valuePtr.* = val;
     }
 
@@ -306,15 +304,15 @@ HashMap :: struct ($K: Type, $V: Type) {
     }
 
     // getOrPut, defaulting the value to `val` only on a fresh insert.
-    getOrPutValue :: (self: *HashMap(K, V), key: K, val: V, alloc: Allocator = context.allocator) -> HashEntryPtr(K, V) {
-        r := self.getOrPut(key, alloc);
+    getOrPutValue :: (self: *HashMap(K, V), key: K, val: V) -> HashEntryPtr(K, V) {
+        r := self.getOrPut(key);
         if !r.foundExisting { r.valuePtr.* = val; }
         return r;
     }
 
     // Insert `key`→`val`; return the PREVIOUS value if the key existed, else null.
-    fetchPut :: (self: *HashMap(K, V), key: K, val: V, alloc: Allocator = context.allocator) -> ?V {
-        r := self.getOrPut(key, alloc);
+    fetchPut :: (self: *HashMap(K, V), key: K, val: V) -> ?V {
+        r := self.getOrPut(key);
         if r.foundExisting {
             old := r.valuePtr.*;
             r.valuePtr.* = val;
@@ -375,7 +373,7 @@ HashMap :: struct ($K: Type, $V: Type) {
     // Delete `key`. Returns true if it was present. Leaves a tombstone so
     // chains that cross this bucket still resolve; the slot is reclaimed on
     // the next colliding insert (or dropped entirely by a grow/rehash).
-    remove :: (self: *HashMap(K, V), key: K, alloc: Allocator = context.allocator) -> bool {
+    remove :: (self: *HashMap(K, V), key: K) -> bool {
         if i := self.findIndex(key) {
             self.metadata[i] = META_TOMBSTONE;
             self.count -= 1;
@@ -386,7 +384,7 @@ HashMap :: struct ($K: Type, $V: Type) {
     }
 
     // Remove `key`, returning its value if it was present (else null).
-    fetchRemove :: (self: *HashMap(K, V), key: K, alloc: Allocator = context.allocator) -> ?V {
+    fetchRemove :: (self: *HashMap(K, V), key: K) -> ?V {
         if i := self.findIndex(key) {
             self.metadata[i] = META_TOMBSTONE;
             self.count -= 1;
@@ -397,13 +395,14 @@ HashMap :: struct ($K: Type, $V: Type) {
     }
 
     // Deep copy: a fresh map with an independent table holding the same live
-    // entries (tombstones carried over too — layout is byte-identical).
-    clone :: (self: *HashMap(K, V), alloc: Allocator = context.allocator) -> HashMap(K, V) {
+    // entries (tombstones carried over too — layout is byte-identical). The
+    // copy keeps the allocator of the context `clone` is called in.
+    clone :: (self: *HashMap(K, V)) -> HashMap(K, V) {
         r : HashMap(K, V) = .{};
         if self.cap == 0 { return r; }
-        nm : [*]u8 = mem.alloc(alloc, u8, self.cap).ptr;
-        nk : [*]K  = mem.alloc(alloc, K, self.cap).ptr;
-        nv : [*]V  = mem.alloc(alloc, V, self.cap).ptr;
+        nm : [*]u8 = mem.alloc(r.allocator, u8, self.cap).ptr;
+        nk : [*]K  = mem.alloc(r.allocator, K, self.cap).ptr;
+        nv : [*]V  = mem.alloc(r.allocator, V, self.cap).ptr;
         c.memcpy(nm, self.metadata, self.cap);
         c.memcpy(nk, self.keys,   self.cap * @sizeOf(K));
         c.memcpy(nv, self.values, self.cap * @sizeOf(V));
@@ -418,8 +417,8 @@ HashMap :: struct ($K: Type, $V: Type) {
 
     // Purge tombstones without changing capacity — re-inserts live entries
     // into a same-size table. (Zig's `rehash`.)
-    rehash :: (self: *HashMap(K, V), alloc: Allocator = context.allocator) {
-        if self.cap > 0 { self.grow(self.cap, alloc); }
+    rehash :: (self: *HashMap(K, V)) {
+        if self.cap > 0 { self.grow(self.cap); }
     }
 
     // Drop all entries, keep the buffer. Read-only on an unallocated map.
@@ -430,11 +429,11 @@ HashMap :: struct ($K: Type, $V: Type) {
     }
 
     // Idempotent free. `cap > 0` is the ownership signal (mirrors List).
-    deinit :: (self: *HashMap(K, V), alloc: Allocator = context.allocator) {
+    deinit :: (self: *HashMap(K, V)) {
         if self.cap > 0 {
-            alloc.deallocBytes(self.metadata);
-            alloc.deallocBytes(self.keys);
-            alloc.deallocBytes(self.values);
+            self.allocator.deallocBytes(self.metadata);
+            self.allocator.deallocBytes(self.keys);
+            self.allocator.deallocBytes(self.values);
         }
         self.metadata   = null;
         self.keys       = null;
@@ -541,6 +540,7 @@ IndexMap :: struct ($K: Type, $V: Type) {
     ecap:    i64 = 0;    // allocated entry capacity
     index:   [*]?U63 = null;  // per-slot entry index
     icap:    i64 = 0;    // index slot count; power of two, or 0
+    allocator: Allocator = context.allocator;
 
     // `m.len` → live entry count.
     len :: (self: *IndexMap(K, V)) -> i64 @get => self.ecount;
@@ -550,13 +550,13 @@ IndexMap :: struct ($K: Type, $V: Type) {
     valAt :: (self: *IndexMap(K, V), i: i64) -> V   => self.entries[i].value;
 
     // Grow the ENTRIES array to at least `n` (doubling), preserving order.
-    ensureEntryCap :: (self: *IndexMap(K, V), n: i64, alloc: Allocator = context.allocator) {
+    ensureEntryCap :: (self: *IndexMap(K, V), n: i64) {
         if self.ecap >= n { return; }
         newCap := if self.ecap == 0 then 8 else self.ecap;
         while newCap < n { newCap = newCap * 2; }
-        np : [*]IMEntry(K, V) = mem.alloc(alloc, IMEntry(K, V), newCap).ptr;
+        np : [*]IMEntry(K, V) = mem.alloc(self.allocator, IMEntry(K, V), newCap).ptr;
         if self.ecount > 0 { c.memcpy(np, self.entries, self.ecount * @sizeOf(IMEntry(K, V))); }
-        if self.ecap > 0 { alloc.deallocBytes(self.entries); }
+        if self.ecap > 0 { self.allocator.deallocBytes(self.entries); }
         self.entries = np;
         self.ecap = newCap;
     }
@@ -564,12 +564,12 @@ IndexMap :: struct ($K: Type, $V: Type) {
     // Rebuild `index` from scratch, sized so `ecount` stays ≤ 60% of slots.
     // Every entry's index is re-probed into a fresh all-empty table. Called
     // after a grow or a remove (entry indices shifted).
-    reindex :: (self: *IndexMap(K, V), alloc: Allocator = context.allocator) {
+    reindex :: (self: *IndexMap(K, V)) {
         need := (self.ecount * 100 / INDEX_LOAD_PCT) + 1;
         newIcap := 8;
         while newIcap < need { newIcap = newIcap * 2; }
-        if self.icap > 0 { alloc.deallocBytes(self.index); }
-        ni : [*]?U63 = mem.alloc(alloc, ?U63, newIcap).ptr;
+        if self.icap > 0 { self.allocator.deallocBytes(self.index); }
+        ni : [*]?U63 = mem.alloc(self.allocator, ?U63, newIcap).ptr;
         s := 0;
         while s < newIcap { ni[s] = null; s += 1; }
         self.index = ni;
@@ -657,13 +657,13 @@ IndexMap :: struct ($K: Type, $V: Type) {
     // rebuild-on-insert. No-op if it is already big enough (unlike `reindex`,
     // which always rebuilds — used after entry shifts). Rehashes existing
     // entry indices into the enlarged table.
-    ensureIndexCap :: (self: *IndexMap(K, V), n: i64, alloc: Allocator = context.allocator) {
+    ensureIndexCap :: (self: *IndexMap(K, V), n: i64) {
         need := (n * 100 / INDEX_LOAD_PCT) + 1;
         want := if self.icap == 0 then 8 else self.icap;
         while want < need { want = want * 2; }
         if want == self.icap { return; }
-        if self.icap > 0 { alloc.deallocBytes(self.index); }
-        ni : [*]?U63 = mem.alloc(alloc, ?U63, want).ptr;
+        if self.icap > 0 { self.allocator.deallocBytes(self.index); }
+        ni : [*]?U63 = mem.alloc(self.allocator, ?U63, want).ptr;
         s := 0;
         while s < want { ni[s] = null; s += 1; }
         self.index = ni;
@@ -674,9 +674,9 @@ IndexMap :: struct ($K: Type, $V: Type) {
 
     // Grow so the map can hold `n` entries (both the ordered array and the
     // index) without a resize during subsequent `putAssumeCapacity` calls.
-    ensureTotalCapacity :: (self: *IndexMap(K, V), n: i64, alloc: Allocator = context.allocator) {
-        self.ensureEntryCap(n, alloc);
-        self.ensureIndexCap(n, alloc);
+    ensureTotalCapacity :: (self: *IndexMap(K, V), n: i64) {
+        self.ensureEntryCap(n);
+        self.ensureIndexCap(n);
     }
 
     // Entry capacity (Zig's `capacity()`): how many entries the ordered array
@@ -705,12 +705,12 @@ IndexMap :: struct ($K: Type, $V: Type) {
     // a miss — the caller MUST initialise `valuePtr.*`. On a hit, returns
     // pointers to the existing entry, unchanged. Pointers/index are valid
     // until the next structural mutation.
-    getOrPut :: (self: *IndexMap(K, V), key: K, alloc: Allocator = context.allocator) -> IndexEntryPtr(K, V) {
+    getOrPut :: (self: *IndexMap(K, V), key: K) -> IndexEntryPtr(K, V) {
         if existing := self.findIndex(key) {
             return .{ keyPtr = *self.entries[existing].key, valuePtr = *self.entries[existing].value,
                       foundExisting = true, index = existing };
         }
-        self.ensureEntryCap(self.ecount + 1, alloc);
+        self.ensureEntryCap(self.ecount + 1);
         h := mapHashKey(key);
         e := self.ecount;
         self.entries[e].hash = h;             // value slot filled by the caller
@@ -718,7 +718,7 @@ IndexMap :: struct ($K: Type, $V: Type) {
         self.ecount += 1;
         // Grow the index if it would exceed 60% load; else insert directly.
         if self.icap == 0 or self.ecount * 100 > self.icap * INDEX_LOAD_PCT {
-            self.reindex(alloc);
+            self.reindex();
         } else {
             self.indexInsert(h, e);
         }
@@ -728,21 +728,21 @@ IndexMap :: struct ($K: Type, $V: Type) {
 
     // Insert `key`→`val`, APPENDING (preserving order) if new, overwriting the
     // value in place if `key` already exists.
-    put :: (self: *IndexMap(K, V), key: K, val: V, alloc: Allocator = context.allocator) {
-        r := self.getOrPut(key, alloc);
+    put :: (self: *IndexMap(K, V), key: K, val: V) {
+        r := self.getOrPut(key);
         r.valuePtr.* = val;
     }
 
     // getOrPut, defaulting the value to `val` only on a fresh insert.
-    getOrPutValue :: (self: *IndexMap(K, V), key: K, val: V, alloc: Allocator = context.allocator) -> IndexEntryPtr(K, V) {
-        r := self.getOrPut(key, alloc);
+    getOrPutValue :: (self: *IndexMap(K, V), key: K, val: V) -> IndexEntryPtr(K, V) {
+        r := self.getOrPut(key);
         if !r.foundExisting { r.valuePtr.* = val; }
         return r;
     }
 
     // Insert `key`→`val`; return the PREVIOUS value if the key existed, else null.
-    fetchPut :: (self: *IndexMap(K, V), key: K, val: V, alloc: Allocator = context.allocator) -> ?V {
-        r := self.getOrPut(key, alloc);
+    fetchPut :: (self: *IndexMap(K, V), key: K, val: V) -> ?V {
+        r := self.getOrPut(key);
         if r.foundExisting {
             old := r.valuePtr.*;
             r.valuePtr.* = val;
@@ -794,12 +794,12 @@ IndexMap :: struct ($K: Type, $V: Type) {
 
     // ORDER-PRESERVING remove (O(n)): drop the entry and shift every later
     // entry down one, then rebuild the index (their indices changed).
-    remove :: (self: *IndexMap(K, V), key: K, alloc: Allocator = context.allocator) -> bool {
+    remove :: (self: *IndexMap(K, V), key: K) -> bool {
         if e := self.findIndex(key) {
             j := e;
             while j < self.ecount - 1 { self.entries[j] = self.entries[j + 1]; j += 1; }
             self.ecount -= 1;
-            self.reindex(alloc);
+            self.reindex();
             return true;
         }
         false
@@ -810,7 +810,7 @@ IndexMap :: struct ($K: Type, $V: Type) {
     // delete the removed entry's slot by backward-shift, then, if the removed
     // entry was not itself the tail, retarget the slot pointing at the former
     // tail to the hole. Use only when order doesn't matter.
-    swapRemove :: (self: *IndexMap(K, V), key: K, alloc: Allocator = context.allocator) -> bool {
+    swapRemove :: (self: *IndexMap(K, V), key: K) -> bool {
         if e := self.findIndex(key) {
             last := self.ecount - 1;
             self.indexRemove(self.entries[e].hash, e);       // drop the removed key's slot
@@ -825,13 +825,13 @@ IndexMap :: struct ($K: Type, $V: Type) {
     }
 
     // ORDER-PRESERVING remove returning the removed value (or null if absent).
-    fetchRemove :: (self: *IndexMap(K, V), key: K, alloc: Allocator = context.allocator) -> ?V {
+    fetchRemove :: (self: *IndexMap(K, V), key: K) -> ?V {
         if e := self.findIndex(key) {
             v := self.entries[e].value;
             j := e;
             while j < self.ecount - 1 { self.entries[j] = self.entries[j + 1]; j += 1; }
             self.ecount -= 1;
-            self.reindex(alloc);
+            self.reindex();
             return v;
         }
         null
@@ -839,7 +839,7 @@ IndexMap :: struct ($K: Type, $V: Type) {
 
     // O(1)-amortized order-BREAKING remove returning the removed value (or
     // null). In-place index fixup, exactly as `swapRemove` — no reindex.
-    fetchSwapRemove :: (self: *IndexMap(K, V), key: K, alloc: Allocator = context.allocator) -> ?V {
+    fetchSwapRemove :: (self: *IndexMap(K, V), key: K) -> ?V {
         if e := self.findIndex(key) {
             v := self.entries[e].value;
             last := self.ecount - 1;
@@ -858,7 +858,7 @@ IndexMap :: struct ($K: Type, $V: Type) {
     // empty. O(1) amortized and order-preserving: dropping the tail leaves
     // every survivor's entry-index unchanged, so the only index fixup is
     // deleting the popped entry's slot by backward-shift — no full reindex.
-    pop :: (self: *IndexMap(K, V), alloc: Allocator = context.allocator) -> ?IMEntry(K, V) {
+    pop :: (self: *IndexMap(K, V)) -> ?IMEntry(K, V) {
         if self.ecount == 0 { return null; }
         self.ecount -= 1;
         e := self.entries[self.ecount];
@@ -874,20 +874,21 @@ IndexMap :: struct ($K: Type, $V: Type) {
     }
 
     // Deep copy: a fresh map with an independent ordered array (same insertion
-    // order) and a freshly built index.
-    clone :: (self: *IndexMap(K, V), alloc: Allocator = context.allocator) -> IndexMap(K, V) {
+    // order) and a freshly built index. The copy keeps the allocator of the
+    // context `clone` is called in.
+    clone :: (self: *IndexMap(K, V)) -> IndexMap(K, V) {
         r : IndexMap(K, V) = .{};
         if self.ecount == 0 { return r; }
-        r.ensureEntryCap(self.ecount, alloc);
+        r.ensureEntryCap(self.ecount);
         c.memcpy(r.entries, self.entries, self.ecount * @sizeOf(IMEntry(K, V)));
         r.ecount = self.ecount;
-        r.reindex(alloc);
+        r.reindex();
         return r;
     }
 
-    deinit :: (self: *IndexMap(K, V), alloc: Allocator = context.allocator) {
-        if self.ecap > 0 { alloc.deallocBytes(self.entries); }
-        if self.icap > 0 { alloc.deallocBytes(self.index); }
+    deinit :: (self: *IndexMap(K, V)) {
+        if self.ecap > 0 { self.allocator.deallocBytes(self.entries); }
+        if self.icap > 0 { self.allocator.deallocBytes(self.index); }
         self.entries = null;
         self.index = null;
         self.ecount = 0;

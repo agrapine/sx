@@ -989,7 +989,7 @@ test "comptime_vm exec: payload enum enum_init with payload lays out {tag@0, pay
     // The construction primitive `define` reuses: build `E.value(42)` where
     // `E = { value: i64, closed: void }` and verify the comptime bytes — tag 0
     // at offset 0, the i64 payload at offset tag_size (8). Mirrors the LLVM
-    // `{ header, [N x i8] }` layout the rest of the compiler reads.
+    // `{ header, payload words }` layout the rest of the compiler reads.
     const alloc = std.testing.allocator;
     var table = types.TypeTable.init(alloc);
     defer table.deinit();

@@ -1508,26 +1508,35 @@ pub fn lowerCoercedDefault(self: *Lowering, default_expr: *const Node, field_ty:
 /// A struct declared inside a function body reads the bindings of the function
 /// instance declaring it, and a type-function enum the bindings it was
 /// instantiated under; any other binds none. The members see the local
-/// types where the struct is written.
+/// types where the type is written, and the locals in scope where they lower
+/// only when it is written inside a function body.
 pub fn memberSubstitution(self: *Lowering, ty: TypeId) lower.DeclSubstitution {
-    const none: lower.DeclSubstitution = .{ .bindings = .{ .own = null }, .local_types = null };
+    const none: lower.DeclSubstitution = .{ .bindings = .{ .own = null }, .local_types = null, .locals = .hidden };
     if (ty.isBuiltin()) return none;
     const info = self.module.types.get(ty);
     if (info == .@"enum") {
-        const instance = self.enum_instance_bindings.get(ty) orelse return none;
-        return .{ .bindings = .{ .instance = instance }, .local_types = null };
+        const instance = self.enum_instance_bindings.get(ty) orelse
+            return .{ .bindings = .{ .own = null }, .local_types = null, .locals = self.writtenLocals(ty) };
+        return .{ .bindings = .{ .instance = instance }, .local_types = null, .locals = .hidden };
     }
     if (info != .@"struct") return none;
     const name = self.module.types.getString(info.@"struct".name);
     if (self.struct_instance_bindings.get(name)) |bindings| {
-        const template = self.struct_instance_author.get(name);
-        return .{ .bindings = .{ .own = bindings }, .local_types = if (template) |decl| self.writerTypes(decl) else null };
+        const template = self.struct_instance_author.get(name) orelse
+            return .{ .bindings = .{ .own = bindings }, .local_types = null, .locals = .hidden };
+        return .{
+            .bindings = .{ .own = bindings },
+            .local_types = self.writerTypes(template),
+            .locals = if (self.body_local_structs.contains(template)) .visible else .hidden,
+        };
     }
     if (self.plain_struct_authors.get(ty)) |author| {
-        const bindings: lower.DeclSubstitution.Bindings = if (self.body_local_structs.get(author.decl)) |instance| .{ .instance = instance } else .{ .own = null };
-        return .{ .bindings = bindings, .local_types = self.writerTypes(author.decl) };
+        const local_types = self.writerTypes(author.decl);
+        const instance = self.body_local_structs.get(author.decl) orelse
+            return .{ .bindings = .{ .own = null }, .local_types = local_types, .locals = .hidden };
+        return .{ .bindings = .{ .instance = instance }, .local_types = local_types, .locals = .visible };
     }
-    return .{ .bindings = .{ .own = null }, .local_types = self.anon_default_views.get(ty) orelse null };
+    return .{ .bindings = .{ .own = null }, .local_types = self.anon_default_views.get(ty) orelse null, .locals = self.writtenLocals(ty) };
 }
 
 /// Lower a struct field's default expression under its struct's substitution

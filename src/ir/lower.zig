@@ -84,6 +84,16 @@ pub const DeclSubstitution = struct {
     bindings: Bindings,
     /// The local types in view where the declaration is written.
     local_types: ?*const LocalTypes,
+    locals: Locals,
+
+    /// The locals in scope at the use site, as the declaration's code sees them.
+    pub const Locals = enum {
+        /// The declaration is written inside a function body: they stand for
+        /// the locals of that body.
+        visible,
+        /// The declaration is written where none of them is in scope.
+        hidden,
+    };
 
     pub const Bindings = union(enum) {
         /// The declaration sits inside a function body, so the substitution at
@@ -1254,6 +1264,9 @@ pub const Lowering = struct {
     /// Anonymous struct with field defaults → the local types in view where it
     /// is first resolved, which its defaults see.
     anon_default_views: std.AutoHashMap(TypeId, ?*const LocalTypes),
+    /// The types with defaults written inside a function body, among those
+    /// no declaration table holds: anonymous and inline structs, and enums.
+    body_written: std.AutoHashMap(TypeId, void),
     /// Construction-handle defaults follow the flattened layout; spread fields have none.
     struct_defaults_by_tid: std.AutoHashMap(TypeId, []const ?*const Node),
     /// Enum → the payload default each variant writes (`expr` or `---`), null
@@ -1967,9 +1980,11 @@ pub const Lowering = struct {
         type_bindings: ?std.StringHashMap(TypeId),
         comptime_value_bindings: ?std.StringHashMap(i64),
         type_view: TypeView,
+        scope: ?*Scope,
 
         pub fn enter(l: *Lowering, substitution: DeclSubstitution) SubstitutionPin {
-            const pin = SubstitutionPin{ .l = l, .type_bindings = l.type_bindings, .comptime_value_bindings = l.comptime_value_bindings, .type_view = l.type_view };
+            const pin = SubstitutionPin{ .l = l, .type_bindings = l.type_bindings, .comptime_value_bindings = l.comptime_value_bindings, .type_view = l.type_view, .scope = l.scope };
+            if (substitution.locals == .hidden) l.scope = null;
             switch (substitution.bindings) {
                 .ambient => {},
                 .own => |bindings| {
@@ -1989,6 +2004,7 @@ pub const Lowering = struct {
             pin.l.type_bindings = pin.type_bindings;
             pin.l.comptime_value_bindings = pin.comptime_value_bindings;
             pin.l.type_view = pin.type_view;
+            pin.l.scope = pin.scope;
         }
     };
 
@@ -2135,6 +2151,7 @@ pub const Lowering = struct {
             .local_type_copies = std.AutoHashMap(LocalTypeSite, *const Node).init(module.alloc),
             .writer_types = std.AutoHashMap(*const anyopaque, ?*const LocalTypes).init(module.alloc),
             .anon_default_views = std.AutoHashMap(TypeId, ?*const LocalTypes).init(module.alloc),
+            .body_written = std.AutoHashMap(TypeId, void).init(module.alloc),
             .struct_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
             .variant_defaults_by_tid = std.AutoHashMap(TypeId, []const ?*const Node).init(module.alloc),
             .enum_instance_bindings = std.AutoHashMap(TypeId, DeclSubstitution.Instance).init(module.alloc),
@@ -2428,6 +2445,12 @@ pub const Lowering = struct {
         };
     }
 
+    /// Whether the code being resolved is written inside a function body: it
+    /// has live scopes of its own, or its writer's view holds local types.
+    pub fn writtenInBody(self: *const Lowering) bool {
+        return self.type_view.captured != null or self.scope != self.type_view.floor;
+    }
+
     pub fn recordStructDefaults(self: *Lowering, ty: TypeId, defaults: []const ?*const Node) void {
         for (defaults) |default| {
             if (default != null) break;
@@ -2440,9 +2463,22 @@ pub const Lowering = struct {
         // One written anonymous struct is one TypeId, first resolved where it is written.
         if (self.module.types.isAnonStruct(ty)) {
             const view = self.anon_default_views.getOrPut(ty) catch @panic("out of memory");
-            if (!view.found_existing) view.value_ptr.* = self.captureLocalTypes();
-        }
+            if (!view.found_existing) {
+                view.value_ptr.* = self.captureLocalTypes();
+                self.recordWrittenInBody(ty);
+            }
+        } else self.recordWrittenInBody(ty);
         self.struct_defaults_by_tid.put(ty, defaults) catch @panic("out of memory");
+    }
+
+    fn recordWrittenInBody(self: *Lowering, ty: TypeId) void {
+        if (self.writtenInBody()) self.body_written.put(ty, {}) catch @panic("out of memory");
+    }
+
+    /// What the defaults of `ty`, a type no declaration table holds, see of
+    /// the locals in scope where they lower.
+    pub fn writtenLocals(self: *const Lowering, ty: TypeId) DeclSubstitution.Locals {
+        return if (self.body_written.contains(ty)) .visible else .hidden;
     }
 
     pub fn recordVariantDefaults(self: *Lowering, ty: TypeId, defaults: []const ?*const Node) void {
@@ -2452,7 +2488,9 @@ pub const Lowering = struct {
                 if (node.source_file == null) @constCast(node).source_file = self.current_source_file;
             }
         }
-        self.variant_defaults_by_tid.put(ty, defaults) catch @panic("out of memory");
+        const recorded = self.variant_defaults_by_tid.getOrPut(ty) catch @panic("out of memory");
+        if (!recorded.found_existing) self.recordWrittenInBody(ty);
+        recorded.value_ptr.* = defaults;
     }
 
     /// Whether initializer `node` builds its value in the slot it
@@ -3201,19 +3239,14 @@ pub const Lowering = struct {
     /// Infer the type of an expression from its AST node (used for untyped var decls).
     pub fn inferExprType(self: *Lowering, node: *const Node) TypeId {
         const authored_default = self.authored_call_defaults.get(node);
-        const saved_scope = self.scope;
         const saved_source = self.lexicalContext();
         defer self.restoreLexicalContext(saved_source);
         const substitution: ?SubstitutionPin = if (authored_default) |dflt| .enter(self, dflt.substitution) else null;
         defer if (substitution) |pin| pin.restore();
         if (authored_default) |dflt| {
-            self.scope = null;
             self.setCurrentEnvironment(dflt.environment);
             if (node.lexical_block != null) self.setDeclarationContext(node);
         } else if (self.writer_types.get(node)) |written| self.enterTypeView(written);
-        defer if (authored_default != null) {
-            self.scope = saved_scope;
-        };
         return switch (node.data) {
             .call => |*c| self.callResolver().resultType(c),
             // Settling is the shared routine's other caller: a type question
@@ -5273,6 +5306,7 @@ pub const Lowering = struct {
     pub const defaultConstant = lower_comptime.defaultConstant;
     pub const nullAnyConstant = lower_comptime.nullAnyConstant;
     pub const constDefault = lower_comptime.constDefault;
+    pub const recordInstanceDefaults = lower_comptime.recordInstanceDefaults;
     pub const constStructLiteral = lower_comptime.constStructLiteral;
     pub const buildsUnfoldable = lower_comptime.buildsUnfoldable;
     pub const unfoldablePart = lower_comptime.unfoldablePart;

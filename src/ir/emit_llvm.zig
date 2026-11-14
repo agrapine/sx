@@ -1761,7 +1761,7 @@ pub const LLVMEmitter = struct {
     /// A payload-carrying enum's `{ tag, payload }` value as a constant: the
     /// tag word, the payload of the variant it selects at the payload offset,
     /// and zero bytes to the enum's size. A variant with a payload is a
-    /// packed struct of those parts, not the enum's `{ header, [N x i8] }`.
+    /// packed struct of those parts, not the enum's `{ header, payload words }`.
     fn variantConst(self: *LLVMEmitter, e: TypeInfo.EnumInfo, ty: TypeId, fields: []const Value, global_name: []const u8) c.LLVMValueRef {
         const llvm_ty = self.toLLVMType(ty);
         const tag = if (fields.len == 2) fields[0].asInt() else null;
@@ -2897,7 +2897,7 @@ pub const LLVMEmitter = struct {
                 const cmp0 = c.LLVMBuildICmp(self.builder, @intCast(int_pred), f0_l, f0_r, "sc.c0");
 
                 // Check if field 1 is an array (payload enum payload) — skip comparison
-                // For payload enums {tag, [N x i8]}, the tag comparison alone is sufficient
+                // For payload enums {tag, payload words}, the tag comparison alone is sufficient
                 const f1_ty = c.LLVMStructGetTypeAtIndex(lhs_ty, 1);
                 const f1_kind = c.LLVMGetTypeKind(f1_ty);
                 if (f1_kind == c.LLVMArrayTypeKind) {

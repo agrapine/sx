@@ -117,13 +117,17 @@ pub const BuildConfig = struct {
         return out;
     }
 
-    /// Replace a `List(string)` field with `values` (its items, `cap` = count).
+    /// Replace the items of a `List(string)` field with `values` (`cap` =
+    /// count). The list's other fields are left out of the snapshot, so the
+    /// instance an evaluation materializes holds their defaults.
     pub fn setStrings(self: *BuildConfig, alloc: Allocator, table: *const TypeTable, name: []const u8, values: []const []const u8) !void {
         const f = (try self.fields(alloc, table)) orelse return;
         const i = self.fieldIndex(table, name) orelse return error.NoSuchField;
         const items = try alloc.alloc(Value, values.len);
         for (values, 0..) |v, k| items[k] = .{ .string = try alloc.dupe(u8, v) };
-        const list = try alloc.alloc(Value, 2);
+        const list_ty = table.get(self.options_ty).@"struct".fields[i].ty;
+        const list = try alloc.alloc(Value, table.get(list_ty).@"struct".fields.len);
+        @memset(list, .undef);
         list[0] = .{ .aggregate = items };
         list[1] = .{ .int = @intCast(values.len) };
         f[i] = .{ .aggregate = list };

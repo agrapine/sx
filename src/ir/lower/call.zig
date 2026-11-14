@@ -1747,6 +1747,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         const inst_ty = self.instantiateGenericStruct(&t, inner_call.args);
                         const inst_name = self.module.types.formatTypeName(self.alloc, inst_ty, null);
                         if (self.genericInstanceMethod(inst_name, fa.field)) |gm| {
+                            if (checkInstanceCallArity(self, gm, inst_ty, args.items.len, false, c.callee.span)) return self.poison(.unresolved);
                             // The method's own binders bind from this call's
                             // arguments, the instance's bindings seeding the rest.
                             if (gm.declaresOwnBinders()) {
@@ -2191,6 +2192,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                     if (hasComptimeParams(gm.fd)) {
                         return self.lowerComptimeGenericInstanceMethod(gm, effective_obj_node, c.args, c.callee.span);
                     }
+                    if (checkInstanceCallArity(self, gm, obj_ty, method_args.items.len, true, c.callee.span)) return self.poison(.unresolved);
                     // Binders of the method's own: monomorphize over the
                     // instance's bindings PLUS what this call's arguments bind,
                     // so one instance can answer at several argument types.
@@ -4849,6 +4851,7 @@ fn defaultArgAtCall(
         .substitution = .{
             .bindings = if (self.body_local_fns.contains(fd)) .ambient else .{ .own = own },
             .local_types = if (dflt.data == .caller_site) self.captureLocalTypes() else self.writerTypes(fd),
+            .locals = .hidden,
         },
     }) catch return null;
     return n;
@@ -4900,9 +4903,30 @@ pub fn lowerDefaultArg(self: *Lowering, fd: *const ast.FnDecl, idx: usize, call_
 /// not lower). Pack / comptime / `#compiler` / intrinsic callees bind
 /// args through their own dispatch and are exempt.
 pub fn checkCallArity(self: *Lowering, fd: *const ast.FnDecl, callee_name: []const u8, supplied: usize, has_receiver: bool, span: ast.Span) bool {
-    if (hasComptimeParams(fd) or isPackFn(fd)) return false;
+    const bounds = arityMismatch(fd, supplied) orelse return false;
+    reportCallArity(self, bounds, callee_name, supplied, has_receiver, span);
+    return true;
+}
+
+/// `checkCallArity` for a method of a generic struct instance, the callee
+/// named by the instance's source spelling (`Box(i64).set`). `recv_ty` is the
+/// instance or a pointer to it.
+fn checkInstanceCallArity(self: *Lowering, gm: lower_generic.GenericStructMethod, recv_ty: TypeId, supplied: usize, has_receiver: bool, span: ast.Span) bool {
+    const bounds = arityMismatch(gm.fd, supplied) orelse return false;
+    const info = self.module.types.get(recv_ty);
+    const inst_ty = if (info == .pointer) info.pointer.pointee else recv_ty;
+    const name = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ self.formatTypeName(inst_ty), gm.fd.name }) catch gm.fd.name;
+    reportCallArity(self, bounds, name, supplied, has_receiver, span);
+    return true;
+}
+
+const ArityBounds = struct { min: usize, max: ?usize };
+
+/// The argument counts `fd` binds, when `supplied` is not one of them.
+fn arityMismatch(fd: *const ast.FnDecl, supplied: usize) ?ArityBounds {
+    if (hasComptimeParams(fd) or isPackFn(fd)) return null;
     switch (fd.body.data) {
-        .intrinsic_expr => return false,
+        .intrinsic_expr => return null,
         else => {},
     }
     // Args bind to the params that declare no type parameter of their own:
@@ -4923,27 +4947,29 @@ pub fn checkCallArity(self: *Lowering, fd: *const ast.FnDecl, callee_name: []con
         if (p.default_expr == null) min = count;
     }
     const max: ?usize = if (variadic) null else count;
-    if (supplied >= min and (max == null or supplied <= max.?)) return false;
-    if (fd.type_params.len > 0 and supplied == fd.params.len) return false;
-    if (self.diagnostics) |d| {
-        // Dot-dispatch report counts the user-visible args: the receiver
-        // slot is implicit at the call site, so it is elided from both
-        // the expected and the supplied counts.
-        const recv: usize = @intFromBool(has_receiver);
-        const got = supplied -| recv;
-        const lo = min -| recv;
-        const got_verb: []const u8 = if (got == 1) "was" else "were";
-        if (max == null) {
-            const s: []const u8 = if (lo == 1) "" else "s";
-            d.addFmt(.err, span, "'{s}' expects at least {d} argument{s}, but {d} {s} given", .{ callee_name, lo, s, got, got_verb });
-        } else if (max.? -| recv == lo) {
-            const s: []const u8 = if (lo == 1) "" else "s";
-            d.addFmt(.err, span, "'{s}' expects {d} argument{s}, but {d} {s} given", .{ callee_name, lo, s, got, got_verb });
-        } else {
-            d.addFmt(.err, span, "'{s}' expects between {d} and {d} arguments, but {d} {s} given", .{ callee_name, lo, max.? -| recv, got, got_verb });
-        }
+    if (supplied >= min and (max == null or supplied <= max.?)) return null;
+    if (fd.type_params.len > 0 and supplied == fd.params.len) return null;
+    return .{ .min = min, .max = max };
+}
+
+fn reportCallArity(self: *Lowering, bounds: ArityBounds, callee_name: []const u8, supplied: usize, has_receiver: bool, span: ast.Span) void {
+    const d = self.diagnostics orelse return;
+    // Dot-dispatch report counts the user-visible args: the receiver
+    // slot is implicit at the call site, so it is elided from both
+    // the expected and the supplied counts.
+    const recv: usize = @intFromBool(has_receiver);
+    const got = supplied -| recv;
+    const lo = bounds.min -| recv;
+    const got_verb: []const u8 = if (got == 1) "was" else "were";
+    if (bounds.max == null) {
+        const s: []const u8 = if (lo == 1) "" else "s";
+        d.addFmt(.err, span, "'{s}' expects at least {d} argument{s}, but {d} {s} given", .{ callee_name, lo, s, got, got_verb });
+    } else if (bounds.max.? -| recv == lo) {
+        const s: []const u8 = if (lo == 1) "" else "s";
+        d.addFmt(.err, span, "'{s}' expects {d} argument{s}, but {d} {s} given", .{ callee_name, lo, s, got, got_verb });
+    } else {
+        d.addFmt(.err, span, "'{s}' expects between {d} and {d} arguments, but {d} {s} given", .{ callee_name, lo, bounds.max.? -| recv, got, got_verb });
     }
-    return true;
 }
 
 /// The arity contract a callable VALUE states: how many fixed parameters it

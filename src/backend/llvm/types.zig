@@ -209,7 +209,7 @@ pub const TypeLowering = struct {
             },
             .@"enum" => |u| {
                 // A payload-free enum is its tag word. A payload-carrying one is
-                // { header, [N x i8] }, or its own layout struct when it states one.
+                // { header, payload words }, or its own layout struct when it states one.
                 if (!u.hasPayload() and u.layout == null) return self.toLLVMType(u.tag_type);
                 var max_size: usize = 0;
                 for (u.variants) |v| {
@@ -228,7 +228,7 @@ pub const TypeLowering = struct {
                         // value's alignment) is delivered rather than assumed.
                         // A wider header (`enum struct { tag: u32; _: u32; … }`)
                         // states the header FIELDS instead, and keeps the default
-                        // `{ header, [N x i8] }` shape every payload access reads.
+                        // `{ header, payload words }` shape every payload access reads.
                         if (bfields.len == 2 and bfields[0].ty == u.tag_type) {
                             return self.toLLVMType(bt);
                         }
@@ -245,10 +245,15 @@ pub const TypeLowering = struct {
                 // case a nonempty aggregate.
                 if (max_size == 0) max_size = 8;
 
+                // The payload area is words of the header's alignment, 8 bytes
+                // at most. The header pads the value to that alignment, so its
+                // size is the byte area's, and it moves a word at a time.
                 const header_llvm = c.LLVMIntTypeInContext(self.e.context, @intCast(header_size * 8));
+                const dl = c.LLVMGetModuleDataLayout(self.e.llvm_module);
+                const word: usize = @min(c.LLVMABIAlignmentOfType(dl, header_llvm), 8);
                 var field_types: [2]c.LLVMTypeRef = .{
                     header_llvm,
-                    c.LLVMArrayType2(self.e.cached_i8, @intCast(max_size)),
+                    c.LLVMArrayType2(c.LLVMIntTypeInContext(self.e.context, @intCast(word * 8)), @intCast((max_size + word - 1) / word)),
                 };
                 return c.LLVMStructTypeInContext(self.e.context, &field_types, 2, 0);
             },

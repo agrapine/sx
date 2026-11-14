@@ -76,6 +76,10 @@ pub const Module = struct {
     /// type — which is what lets a compile-time evaluation read a set's size
     /// without waiting for the freeze it cannot reach.
     open_set_layouts: std.AutoHashMap(TypeId, SetLayout),
+    /// The default of each type the compiler instantiates itself, folded as a
+    /// static initializer folds it: `@BuildOptions` and the list a build
+    /// query returns.
+    instance_defaults: std.AutoHashMapUnmanaged(TypeId, inst.ConstantValue) = .empty,
     /// The blocks a function under construction closed as ones no edge
     /// reaches, each until its function is finalized.
     sealed: std.ArrayList(Sealed) = .empty,
@@ -173,6 +177,7 @@ pub const Module = struct {
         self.jni_defined_classes.deinit();
         self.open_set_tags.deinit();
         self.open_set_layouts.deinit();
+        self.instance_defaults.deinit(self.alloc);
         self.global_asm.deinit(self.alloc);
         self.types.deinit();
         self.slice_arena.deinit();

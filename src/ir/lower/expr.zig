@@ -4094,18 +4094,15 @@ pub fn lowerExpr(self: *Lowering, node: *const Node) Ref {
     // `source_file` but are deliberately not in this identity map, so they
     // retain caller bindings.
     const authored_default = self.authored_call_defaults.get(node);
-    const saved_scope_for_default = self.scope;
     const saved_default_call_site = self.active_default_call_site;
     const saved_default_context = self.lexicalContext();
     const default_substitution: ?Lowering.SubstitutionPin = if (authored_default) |dflt| .enter(self, dflt.substitution) else null;
     defer if (default_substitution) |pin| pin.restore();
     if (authored_default) |dflt| {
-        self.scope = null;
         self.active_default_call_site = dflt.site;
         self.setCurrentEnvironment(dflt.environment);
     }
     defer if (authored_default != null) {
-        self.scope = saved_scope_for_default;
         self.active_default_call_site = saved_default_call_site;
         self.restoreLexicalContext(saved_default_context);
     };

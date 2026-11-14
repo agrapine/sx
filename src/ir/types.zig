@@ -2266,8 +2266,8 @@ pub const TypeTable = struct {
                     if (fs > max_payload) max_payload = fs;
                 }
                 // Mirror the LLVM lowering (backend/llvm/types.zig): the payload
-                // area is `[max_size x i8]` with a floor of 8, so it never
-                // sizes to the tag alone.
+                // area is the largest payload's bytes with a floor of 8, so it
+                // never sizes to the tag alone.
                 if (max_payload == 0) max_payload = 8;
                 const tag_size = self.typeSizeBytes(e.tag_type);
                 const tag_align = self.typeAlignBytes(e.tag_type);
