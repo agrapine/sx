@@ -673,7 +673,7 @@ pub const Parser = struct {
                 try self.expect(.r_paren);
                 const owner = self.type_body_name orelse
                     return self.failAt(self.tokens.token(at_this).loc, "'@This()' names the enclosing type; there is none here");
-                return try self.createNode(start, .{ .type_expr = .{ .name = owner } });
+                return try self.createNode(start, .{ .type_expr = .{ .name = owner, .is_this = true } });
             }
             const at_idx = self.tok;
             self.advance();
@@ -769,7 +769,7 @@ pub const Parser = struct {
                 } });
             }
             const pc = try self.parseBoundList();
-            return try self.createNode(start, .{ .type_expr = .{ .name = name, .is_generic = true, .protocol_constraints = pc } });
+            return try self.createNode(start, .{ .type_expr = .{ .name = name, .is_generic = true, .binder = .sigil, .protocol_constraints = pc } });
         }
         // Function type: (ParamTypes) -> ReturnType
         // Parenthesized type list: (T, !) failable / grouping
@@ -2689,7 +2689,7 @@ pub const Parser = struct {
                 if (std.mem.eql(u8, constraint_name, "Type")) {
                     // Bounds on the explicit form: `$T: Type/Eq/Hashable`.
                     const pc = try self.parseBoundList();
-                    param_type.data = .{ .type_expr = .{ .name = param_name, .is_generic = true, .protocol_constraints = pc } };
+                    param_type.data = .{ .type_expr = .{ .name = param_name, .is_generic = true, .binder = .kind, .protocol_constraints = pc } };
                 } else {
                     is_comptime_param = true;
                 }
@@ -3062,7 +3062,7 @@ pub const Parser = struct {
         if (self.tokens.tag(self.tok) == .identifier and self.peekNext() == .equal) {
             const start = self.tokens.start(self.tok);
             const name = self.tokens.slice(self.tok);
-            const target = try self.createNode(start, .{ .identifier = .{ .name = name } });
+            const target = try self.createNode(start, .{ .identifier = .{ .name = name, .is_raw = self.tokens.flagsOf(self.tok).is_raw } });
             self.advance(); // name
             self.advance(); // '='
             const value = try self.parseExpr();
@@ -4763,6 +4763,7 @@ pub const Parser = struct {
         var has_names = false;
         var pack_name: ?[]const u8 = null;
         var pack_projection: ?[]const u8 = null;
+        var pack_sigil = false;
         while (self.tokens.tag(self.tok) != .r_paren and self.tokens.tag(self.tok) != .eof) {
             if (param_types.items.len > 0) {
                 try self.expect(.comma);
@@ -4771,7 +4772,10 @@ pub const Parser = struct {
             // Trailing pack marker: `..$name` or `..pack.Arg` (terminal only).
             if (self.tokens.tag(self.tok) == .dot_dot) {
                 self.advance(); // skip '..'
-                if (self.tokens.tag(self.tok) == .dollar) self.advance(); // optional sigil
+                if (self.tokens.tag(self.tok) == .dollar) {
+                    pack_sigil = true;
+                    self.advance();
+                }
                 if (!self.isIdentLike()) {
                     return self.fail("expected pack name after '..' in Closure type");
                 }
@@ -4819,6 +4823,7 @@ pub const Parser = struct {
             .return_type = return_type,
             .pack_name = pack_name,
             .pack_projection = pack_projection,
+            .pack_sigil = pack_sigil,
         } });
     }
 
@@ -6951,9 +6956,37 @@ test "round-trip print: terminated array, slice and many-pointer types" {
         const root = try parser.parse();
         const te = root.data.root.decls[0].data.fn_decl.params[0].type_expr;
         var aw = std.Io.Writer.Allocating.init(arena.allocator());
-        try print.printType(te, &aw.writer);
+        try print.printNode(te, &aw.writer);
         try std.testing.expectEqualStrings(spelling, aw.writer.toArrayList().items);
     }
+}
+
+test "round-trip print: function, closure, binder and inline aggregate types" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][:0]const u8{
+        "(n: i32, [*]u8, ...) -> i32 abi(.c)",
+        "Closure(*Event, ..$args) -> (i64, !)",
+        "Closure(..A) -> R",
+        "$T/Eq",
+        "$args[1]",
+        "(x: i64, !E)",
+        "struct { a: i64; b: []u8 = 0; }",
+        "enum u8 { a = 1; b; c = else; }",
+    }) |spelling| {
+        const source = try std.fmt.allocPrintSentinel(arena.allocator(), "f :: (x: {s}) {{ 0; }}", .{spelling}, 0);
+        var parser = try Parser.init(arena.allocator(), source);
+        const root = try parser.parse();
+        const te = root.data.root.decls[0].data.fn_decl.params[0].type_expr;
+        var aw = std.Io.Writer.Allocating.init(arena.allocator());
+        try print.printNode(te, &aw.writer);
+        try std.testing.expectEqualStrings(spelling, aw.writer.toArrayList().items);
+    }
+    var parser = try Parser.init(arena.allocator(), "f :: ($T: Type/Eq, x: T) { 0; }");
+    const root = try parser.parse();
+    var aw = std.Io.Writer.Allocating.init(arena.allocator());
+    try print.printNode(root.data.root.decls[0].data.fn_decl.params[0].type_expr, &aw.writer);
+    try std.testing.expectEqualStrings("Type/Eq", aw.writer.toArrayList().items);
 }
 
 test "round-trip print: a `\\\\` literal joins its lines with a newline" {
@@ -6966,7 +6999,7 @@ test "round-trip print: a `\\\\` literal joins its lines with a newline" {
     try std.testing.expectEqualStrings("one\ntwo", v.data.string_literal.raw);
     var aw = std.Io.Writer.Allocating.init(arena.allocator());
     try print.printNode(v, &aw.writer);
-    try std.testing.expectEqualStrings("\\\\one\n\\\\two", aw.writer.toArrayList().items);
+    try std.testing.expectEqualStrings("\\\\one\n\\\\two\n", aw.writer.toArrayList().items);
 }
 
 test "round-trip print: error-set decl" {
@@ -6990,7 +7023,7 @@ test "print: failable result list with pointer + named error renders canonically
     const root = try parser.parse();
     const rt = root.data.root.decls[0].data.fn_decl.return_type.?;
     var aw = std.Io.Writer.Allocating.init(arena.allocator());
-    try print.printType(rt, &aw.writer);
+    try print.printNode(rt, &aw.writer);
     try std.testing.expectEqualStrings("(*Handle, !IoErr)", aw.writer.toArrayList().items);
 }
 
@@ -7002,7 +7035,7 @@ test "round-trip print: bare inferred and named error types" {
         const root = try parser.parse();
         const rt = root.data.root.decls[0].data.fn_decl.return_type.?;
         var aw = std.Io.Writer.Allocating.init(arena.allocator());
-        try print.printType(rt, &aw.writer);
+        try print.printNode(rt, &aw.writer);
         try std.testing.expectEqualStrings("!", aw.writer.toArrayList().items);
     }
     {
@@ -7010,7 +7043,7 @@ test "round-trip print: bare inferred and named error types" {
         const root = try parser.parse();
         const rt = root.data.root.decls[0].data.fn_decl.return_type.?;
         var aw = std.Io.Writer.Allocating.init(arena.allocator());
-        try print.printType(rt, &aw.writer);
+        try print.printNode(rt, &aw.writer);
         try std.testing.expectEqualStrings("!ParseErr", aw.writer.toArrayList().items);
     }
 }

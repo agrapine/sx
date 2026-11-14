@@ -690,14 +690,21 @@ pub const Lambda = struct {
 };
 
 pub const TypeExpr = struct {
+    /// How a node that introduces a generic binder was written: `$T` in a type
+    /// slot, or the kind `Type` after a `$T:` parameter.
+    pub const Binder = enum { none, sigil, kind };
+
     name: []const u8,
     is_generic: bool = false,
+    binder: Binder = .none,
     /// Generic bounds after the binder: `$T/Eq/Hashable`, `$I/@Init($V/P)`.
     /// Each is one bound expression — a `type_expr` holding a bare protocol
     /// head, or a `parameterized_type_expr` holding a head plus its type
     /// arguments. The head may be an `@` name; type arguments are ordinary
     /// type expressions and may introduce their own binders.
     protocol_constraints: []const *Node = &.{},
+    /// Written `@This()`: `name` is the enclosing type's.
+    is_this: bool = false,
     /// True when written as a backtick raw identifier in type position
     /// (`` `i32 ``). Such a reference is the LITERAL name `i32` used as a type —
     /// resolution skips the builtin/reserved classifier and looks up a
@@ -1104,6 +1111,8 @@ pub const ClosureTypeExpr = struct {
     /// Projection on the pack: `Closure(..sources.T) -> R` ⇒ pack_name =
     /// "sources", pack_projection = "T". Null for a bare `..pack`.
     pack_projection: ?[]const u8 = null,
+    /// The pack was written `..$name` rather than `..name`.
+    pack_sigil: bool = false,
 };
 
 pub const TupleTypeExpr = struct {
