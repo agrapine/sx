@@ -5272,8 +5272,8 @@ size := if known then n else return;    // `size` has the type of `n`
 
 The operand of `return` and of `raise` is a whole expression, so
 `a ?? return b ?? c` returns `b ?? c`. `return` has no operand where the
-expression it stands in ends: before `;`, `,`, `)`, `]`, `}`, an `else`, or
-the `{` of a header's body.
+expression it stands in ends: before `;`, `,`, `)`, `]`, `}`, a `then`, an
+`else`, a range operator, or the `=>` or `{` of a header's body.
 
 The comma list of a multi-return (`return a, b`,
 [§Multiple Return Values](#multiple-return-values-bare-paren-return-signature))

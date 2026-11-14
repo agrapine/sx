@@ -3660,13 +3660,15 @@ pub const Parser = struct {
     }
 
     /// True at a token no expression starts with and one may end before: a
-    /// separator, a closer, a chaining `else`, or the `{` a header reserves
-    /// for its statement body.
+    /// separator, a closer, the `then` or `else` of an inline `if`, a range
+    /// operator, or the `=>` or `{` that opens a header's body.
     fn atExprEnd(self: *const Parser) bool {
-        return switch (self.tokens.tag(self.tok)) {
-            .semicolon, .eof, .comma, .r_paren, .r_bracket, .r_brace, .kw_else => true,
+        const tag = self.tokens.tag(self.tok);
+        return switch (tag) {
+            .semicolon, .eof, .comma, .r_paren, .r_bracket, .r_brace => true,
+            .kw_then, .kw_else, .fat_arrow => true,
             .l_brace => self.headerAtCursor() != null,
-            else => false,
+            else => rangeTokenInfo(tag) != null,
         };
     }
 
@@ -7271,6 +7273,13 @@ test "a `return` before the `{` of a header's body has no operand" {
     const root = try parser.parse();
     const loop = root.data.root.decls[0].data.fn_decl.body.data.block.stmts[0].data.while_expr;
     try std.testing.expect(loop.condition.data.null_coalesce.rhs.data.return_expr.value == null);
+}
+
+test "a `return` before the `then` of an inline `if` has no operand" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const inline_if = try e02FirstValue(arena.allocator(), "f :: () { v := if a catch |e| return then 1 else 2; }");
+    try std.testing.expect(inline_if.data.if_expr.condition.data.catch_expr.body.data.return_expr.value == null);
 }
 
 test "raise rejected inside a defer body" {
