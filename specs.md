@@ -4607,7 +4607,7 @@ The layout struct must have:
 - A field named `payload` — array type, the variant data area. Its size determines the maximum payload capacity.
 - Any other fields are treated as padding/reserved and positioned by the struct layout.
 
-This gives explicit control over the memory layout instead of relying on automatic alignment. The total size equals the struct size. Without a layout struct, payload enums use `{ tag, [max_payload_size x i8] }` with no padding.
+This gives explicit control over the memory layout instead of relying on automatic alignment. The total size equals the struct size. Without a layout struct, a payload enum is its tag followed by an area the size of its largest payload, the whole rounded up to the tag's alignment.
 
 ### The `else` Member
 
