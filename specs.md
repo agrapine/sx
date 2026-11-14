@@ -6782,6 +6782,7 @@ binary because no runtime root reaches it.
 | `urlSchemes`, `linkDomains: List(string)` | `addUrlScheme(scheme)`, `addLinkDomain(domain)` | the URL schemes the app opens, and the domains whose https links it opens |
 | `backgroundFetch: bool` | `@run` | iOS: the app runs a background fetch, whose task identifier is the bundle identifier with `BACKGROUND_FETCH_TASK_SUFFIX` (`.backgroundFetch`) |
 | `pushNotifications: bool` | `@run` | iOS: the app registers for pushes, so it claims the `aps-environment` entitlement |
+| `iosDeviceFamilies: IosDeviceFamilies` | `@run` | iOS: the device families the app runs on at the device's own size, `.iphone` (the default), `.ipad` or `.iphoneAndIpad`; an iPad runs an app whose families leave it out in an iPhone-sized window |
 | `androidPermissions: List(string)` | `addAndroidPermission(name)` | Android: permissions the app takes beyond the platform's |
 | `androidReceivers: List(AndroidReceiver)` | `addAndroidReceiver(.{ path, action, permission })` | Android: sx receivers exported to the senders of `action` that hold `permission` |
 | `jniClassRuntimePaths`, `jniClassJavaSources`, `jniClassSuperclasses: List(string)` | compiler | every sx-defined `@JniClass`'s Java source and fully-qualified superclass for the APK bundler, by runtime path |
@@ -6850,9 +6851,10 @@ the Apple path. Per target:
 | Step | macOS | iOS sim | iOS device |
 |------|-------|---------|------------|
 | Stage `<bundle>` (rm-rf + mkdir + copy binary + set exe bit) | ✓ | ✓ | ✓ |
-| Write `Info.plist` | minimal `CFBundle*` | + `UIDeviceFamily` + `LSRequiresIPhoneOS` + `UIApplicationSceneManifest` + `DTPlatformName=iPhoneSimulator` | + same with `DTPlatformName=iPhoneOS` |
+| Write `Info.plist` | minimal `CFBundle*` | + `LSRequiresIPhoneOS` + `UILaunchScreen` + `UIApplicationSceneManifest` + `DTPlatformName=iPhoneSimulator` | + same with `DTPlatformName=iPhoneOS` |
+| List `iosDeviceFamilies` in `Info.plist` | — | `UIDeviceFamily` holds 1 for the iPhone and 2 for the iPad; with the iPad, `UISupportedInterfaceOrientations~ipad` holds the four orientations, which iPadOS requires, with the launch screen, of an app it resizes in Split View | same |
 | Claim the app's links and fetch in `Info.plist` | `CFBundleURLTypes` for `urlSchemes` | + `UIBackgroundModes` `fetch` and `BGTaskSchedulerPermittedIdentifiers` for `backgroundFetch` | same |
-| Bundle `icon`, staged in `<bundle>.icon` | the ten sizes of an iconset (`sips`), packed by `iconutil` into `Contents/Resources/AppIcon.icns`, which `CFBundleIconFile` names | the `AppIcon` set of an asset catalog holding the icon at 1024 pixels, compiled by `xcrun actool` into `Assets.car` and the loose `AppIcon60x60@2x.png`; the `CFBundleIcons` `actool` reports (the loose files and `CFBundleIconName`) goes into `Info.plist` | same |
+| Bundle `icon`, staged in `<bundle>.icon` | the ten sizes of an iconset (`sips`), packed by `iconutil` into `Contents/Resources/AppIcon.icns`, which `CFBundleIconFile` names | the `AppIcon` set of an asset catalog holding the icon at 1024 pixels, compiled by `xcrun actool` for the devices of `iosDeviceFamilies` into `Assets.car` and the loose `AppIcon60x60@2x.png` and `AppIcon76x76@2x~ipad.png`; the `CFBundleIcons` `actool` reports (the loose files and `CFBundleIconName`) goes into `Info.plist`, and with the iPad its `CFBundleIcons~ipad` | same |
 | Embed provisioning profile to `<bundle>/embedded.mobileprovision` | — | — | when `opts.provisioningProfile` set |
 | Embed `Frameworks/<Name>.framework/` (recursive `cp -R` per `-F` search path) | — | when present | when present |
 | Extract entitlements (`security cms -D` + `plutil -extract Entitlements` + `plutil -extract ApplicationIdentifierPrefix.0` + `plutil -replace application-identifier` resolving `<TEAM>.*` → `<TEAM>.<bundleId>`) | — | — | when `opts.provisioningProfile` set |
