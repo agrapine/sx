@@ -5234,6 +5234,7 @@ likewise snapshotted into a fresh temp rather than written back.)
 - Writes through it land in the original: `elem.* = v` (or `elem.field = v`).
 - In a value position the pointer auto-derefs to the element: `elem + 1` reads the value, and `match elem { … }` matches the pointee (a pointer subject matches through the deref). Where a `*T` is expected, the pointer is passed as-is.
 - Range positions have no storage — `*` on a range capture is a compile error.
+- A fixed-size array is iterated in the storage its expression names: `for *b in h.boxes` writes into `h`'s field. A constant and a by-value capture name no storage a write may reach, so the loop over an array one holds iterates a copy.
 
 ```sx
 events := plat.pollEvents();        // []Event
