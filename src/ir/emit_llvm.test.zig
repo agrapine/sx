@@ -641,6 +641,39 @@ test "emit: a payload-carrying error channel lowers to { tag, payload } and its 
     );
 }
 
+test "emit: a payload enum's payload area is words of its header's alignment" {
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+
+    const variants = [_]types.TypeInfo.EnumInfo.Variant{
+        .{ .name = str(&module, "none"), .payload = .void },
+        .{ .name = str(&module, "text"), .payload = .string },
+        .{ .name = str(&module, "flag"), .payload = .u8 },
+    };
+    const word_tagged = module.types.intern(.{ .@"enum" = .{ .name = str(&module, "WordTagged"), .variants = &variants } });
+    const byte_tagged = module.types.intern(.{ .@"enum" = .{ .name = str(&module, "ByteTagged"), .variants = &variants, .tag_type = .u8 } });
+
+    var emitter = LLVMEmitter.init(alloc, &module, "test_enum_payload_words", .{});
+    defer emitter.deinit();
+    const dl = c.LLVMGetModuleDataLayout(emitter.llvm_module);
+
+    const words = c.LLVMStructGetTypeAtIndex(emitter.toLLVMType(word_tagged), 1);
+    try std.testing.expect(c.LLVMGetElementType(words) == emitter.cached_i64);
+    try std.testing.expectEqual(@as(c_ulonglong, 2), c.LLVMGetArrayLength2(words));
+
+    const bytes = c.LLVMStructGetTypeAtIndex(emitter.toLLVMType(byte_tagged), 1);
+    try std.testing.expect(c.LLVMGetElementType(bytes) == emitter.cached_i8);
+    try std.testing.expectEqual(@as(c_ulonglong, 16), c.LLVMGetArrayLength2(bytes));
+
+    for ([_]TypeId{ word_tagged, byte_tagged }) |ty| {
+        try std.testing.expectEqual(
+            @as(c_ulonglong, @intCast(module.types.typeSizeBytes(ty))),
+            c.LLVMABISizeOfType(dl, emitter.toLLVMType(ty)),
+        );
+    }
+}
+
 // ── ABI param coercion ──────────────────────────────────────────────
 // Lock the C-ABI struct-coercion buckets (abiCoerceParamType / needsByval),
 // which feed callconv(.c) / #extern signatures.

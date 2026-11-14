@@ -1479,7 +1479,7 @@ pub const Vm = struct {
                 const uty = ins.ty;
                 const is_union = !uty.isBuiltin() and (try self.requireTable()).get(uty) == .@"enum" and (try self.requireTable()).get(uty).@"enum".hasPayload();
                 if (ei.payload.isNone() and !is_union) return .{ .value = @as(Reg, @bitCast(ei.tag)) };
-                // Payload enum { tag@0, payload@tag_size } — `{ header, [N x i8] }`
+                // Payload enum { tag@0, payload@tag_size } — `{ header, payload words }`
                 // in the LLVM layout (see backend/llvm/types.zig). Allocate the
                 // whole value (zeroed: the payload area is max-payload sized, so a
                 // smaller variant leaves the tail zero), write the tag at offset 0,
@@ -1489,7 +1489,7 @@ pub const Vm = struct {
                 if (!is_union)
                     return self.failMsg("comptime VM: enum_init-with-payload on a payload-free result type not supported");
                 const tu = table.get(uty).@"enum";
-                // The simple `{ header(tag)@0, [N x i8] payload@tag_size }` layout
+                // The simple `{ header(tag)@0, payload@tag_size }` layout
                 // assumed below holds ONLY for a tag-headed enum. A stated layout
                 // is the layout STRUCT (header from all-but-last fields, payload =
                 // last field) — different offsets — so bail loudly rather than
@@ -1531,7 +1531,7 @@ pub const Vm = struct {
             },
             // Extract an enum's active payload — the bytes at `tag_size`, read
             // as the variant's payload type. Mirrors the `enum_init` write
-            // layout (`{ tag@0, [N x i8] payload@tag_size }`). The match-arm
+            // layout (`{ tag@0, payload@tag_size }`). The match-arm
             // capture binding (`case .v: |x|`) uses this.
             .enum_payload => |fa| {
                 const oty = (try self.refTy(ref_types, fa.base));
@@ -3433,7 +3433,7 @@ pub const Vm = struct {
         return switch (table.get(ty)) {
             .pointer, .many_pointer, .function => .word,
             // A payload-free enum's word IS its tag; a payload-carrying enum is a
-            // `{ tag@0, [N x i8] payload@tag_size }` value held by-address (like
+            // `{ tag@0, payload@tag_size }` value held by-address (like
             // a struct) — same as the `enum_init` write path.
             .@"enum" => |e| if (e.hasPayload()) .aggregate else .word,
             .@"error" => .word, // the error channel is a u32 tag id — a word
