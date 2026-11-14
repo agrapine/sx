@@ -2940,7 +2940,7 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
 }
 
 fn hasPrelude(body: *const Node) bool {
-    return body.data == .block and body.data.block.stmts.len > 0 and body.data.block.stmts[0].data != .return_stmt;
+    return body.data == .block and body.data.block.stmts.len > 0 and body.data.block.stmts[0].data != .return_expr;
 }
 
 fn rememberTypeFunction(self: *Lowering, key: instances.Key, ty: TypeId, minted: bool) TypeId {
@@ -2957,7 +2957,7 @@ fn rememberTypeFunction(self: *Lowering, key: instances.Key, ty: TypeId, minted:
 pub fn findReturnTypeExpr(body: *const Node) ?*const Node {
     if (body.data == .block) {
         for (body.data.block.stmts) |stmt| {
-            if (stmt.data == .return_stmt) return stmt.data.return_stmt.value;
+            if (stmt.data == .return_expr) return stmt.data.return_expr.value;
         }
         return null;
     }
@@ -3029,8 +3029,8 @@ pub fn findStructInBody(body: *const Node) ?ast.StructDecl {
     if (body.data == .struct_decl) return body.data.struct_decl;
     if (body.data == .block) {
         for (body.data.block.stmts) |stmt| {
-            if (stmt.data == .return_stmt) {
-                if (stmt.data.return_stmt.value) |val| {
+            if (stmt.data == .return_expr) {
+                if (stmt.data.return_expr.value) |val| {
                     if (val.data == .struct_decl) return val.data.struct_decl;
                 }
             }
@@ -3053,8 +3053,8 @@ pub fn findUnionInBody(body: *const Node) ?ast.EnumDecl {
     if (isTaggedEnum.check(body)) |ed| return ed;
     const stmts = if (body.data == .block) body.data.block.stmts else return null;
     for (stmts) |stmt| {
-        if (stmt.data == .return_stmt) {
-            if (stmt.data.return_stmt.value) |val| {
+        if (stmt.data == .return_expr) {
+            if (stmt.data.return_expr.value) |val| {
                 if (isTaggedEnum.check(val)) |ed| return ed;
             }
         }

@@ -640,7 +640,7 @@ fn walk(b: *Builder, node: *const Node) anyerror!void {
         },
         .comptime_expr => |c| try walk(b, c.expr),
         .insert_expr => |i| try walk(b, i.expr),
-        .return_stmt => |r| if (r.value) |v| try walk(b, v),
+        .return_expr => |r| if (r.value) |v| try walk(b, v),
         .array_type_expr => |a| {
             try walk(b, a.length);
             try walk(b, a.element_type);
@@ -663,7 +663,7 @@ fn walk(b: *Builder, node: *const Node) anyerror!void {
         .pointer_type_expr => |p| try walk(b, p.pointee_type),
         .many_pointer_type_expr => |m| try walk(b, m.element_type),
         .optional_type_expr => |o| try walk(b, o.inner_type),
-        .raise_stmt => |r| try walk(b, r.tag),
+        .raise_expr => |r| try walk(b, r.tag),
         .try_expr => |t| try walk(b, t.operand),
         .catch_expr => |c| {
             try walk(b, c.operand);

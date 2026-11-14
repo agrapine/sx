@@ -1300,7 +1300,7 @@ pub fn collectCaptures(self: *Lowering, node: *const Node, param_names: *std.Str
             const bound: []const []const u8 = if (we.binding_name) |n| &.{n} else &.{};
             collectCapturesNested(self, we.body, param_names, captures, bound);
         },
-        .return_stmt => |rs| {
+        .return_expr => |rs| {
             if (rs.value) |v| self.collectCaptures(v, param_names, captures);
         },
         .var_decl => |vd| {
@@ -1412,7 +1412,7 @@ pub fn collectCaptures(self: *Lowering, node: *const Node, param_names: *std.Str
             const bound: []const []const u8 = if (ce.binding) |b| &.{b} else &.{};
             collectCapturesNested(self, ce.body, param_names, captures, bound);
         },
-        .raise_stmt => |rs| {
+        .raise_expr => |rs| {
             self.collectCaptures(rs.tag, param_names, captures);
         },
         .multi_assign => |ma| {

@@ -900,7 +900,7 @@ pub fn raisedChannel(self: *Lowering, ty: TypeId) ?TypeId {
 
 /// `raise EXPR;` — terminate the enclosing failable body via the error
 /// channel: the innermost `try { … }` boundary, else the function itself.
-pub fn lowerRaise(self: *Lowering, rs: *const ast.RaiseStmt, span: ast.Span) void {
+pub fn lowerRaise(self: *Lowering, rs: *const ast.RaiseExpr, span: ast.Span) void {
     // (1) `raise` is legal only inside a failable body — a function, or a
     //     `try { … }` boundary.
     const exit = errorExit(self) orelse {
@@ -1676,6 +1676,25 @@ pub fn lowerCatch(self: *Lowering, ce_in: *const ast.CatchExpr, span: ast.Span) 
     return self.builder.blockParam(merge_bb, 0, succ_ty);
 }
 
+/// The channel a failable `??` chain ending in `last` fails with: none when
+/// `last` absorbs every failure.
+fn chainFailure(self: *Lowering, last: *const Node) ?TypeId {
+    if (!self.operandIsFailableLike(last)) return null;
+    return self.errorChannelOf(attemptType(self, attemptedExpr(last)));
+}
+
+/// The channel a `catch` hands its handler, typed without lowering its
+/// operand: none where the operand has no channel a type states.
+pub fn caughtChannel(self: *Lowering, ce: *const ast.CatchExpr) ?TypeId {
+    const attempted = catchAttempted(ce);
+    if (attempted.node.data != .null_coalesce or !self.coalesceIsFailable(&attempted.node.data.null_coalesce))
+        return self.errorChannelOf(attemptType(self, attempted));
+    var operands = std.ArrayList(*const Node).empty;
+    defer operands.deinit(self.alloc);
+    self.flattenCoalesceChain(&attempted.node.data.null_coalesce, &operands);
+    return chainFailure(self, operands.items[operands.items.len - 1]);
+}
+
 /// `(failable ??-chain) catch [e] BODY`. The chain's operands
 /// route per the chain rules; its TOTAL failure (the final operand failing)
 /// is redirected to the catch handler via `chain_fail_target` rather than
@@ -1693,8 +1712,7 @@ pub fn lowerCatchOverChain(self: *Lowering, ce: *const ast.CatchExpr, span: ast.
     // `catch` to absorb. A parenthesized `try` is such a terminator, and its
     // own failure leaves past the `catch`.
     const last = operands.items[operands.items.len - 1];
-    const last_ty = attemptType(self, attemptedExpr(last));
-    const err_set = (if (self.operandIsFailableLike(last)) self.errorChannelOf(last_ty) else null) orelse {
+    const err_set = chainFailure(self, last) orelse {
         if (self.diagnostics) |d| {
             if (last.data == .try_expr and last.data.try_expr.parenthesized)
                 d.addFmt(.err, span, "`catch` here is redundant — the `??` chain ends in a parenthesized `try`, whose failure propagates past the `catch`; drop its parentheses for the `catch` to take it", .{})

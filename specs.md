@@ -390,8 +390,8 @@ Pair;
 ```
 
 **Terminators — one rule, applied wherever a statement or a declaration ENDS.**
-Top-level and local bindings, expression statements, assignments, `return` /
-`raise` / `break` / `continue` / `defer`, `@import` / `@insert` / `@error` and
+Top-level and local bindings, expression statements (a jump among them),
+assignments, `defer`, `@import` / `@insert` / `@error` and
 the other directive forms, and a function's `extern` / `=> expr`
 body all take the `;`. A `return` with nothing to return takes it the same way:
 
@@ -400,17 +400,6 @@ counter : i64 = 0;
 bump :: (by: i64) -> void {
     counter = counter + by;
     return;
-}
-```
-
-This holds for a `return` in expression position too, so an early exit written
-`if quiet then return;` takes the statement below it as the next one and not as
-the value it returns:
-
-```sx
-report :: (quiet: bool) -> void {
-    if quiet then return;
-    print("loud\n");
 }
 ```
 
@@ -4735,7 +4724,8 @@ Everything in `sx` is expression-oriented where possible.
 | 1 (lowest) | `??` | default: optional payload (§2) / failable success (§12); right-associative |
 
 `try` is a unary prefix in the same tier as `xx` / `*` / `-` / `!` / `~`
-(tighter than every binary operator, including `??`); `?!` is postfix
+(tighter than every binary operator, including `??`), and so is a jump
+([§Jumps](#jumps)); `?!` is postfix
 force-unwrap and `catch` is a postfix attached to a failable expression. So
 in `try foo() ?? try boo()` each `try` takes one call, and the two are links
 of one `??` chain. See [§12 Error Handling](#12-error-handling).
@@ -5257,6 +5247,32 @@ for val, ix in arr, 0.. {
 }
 ```
 
+### Jumps
+
+`return`, `break`, `continue` and `raise` are expressions that produce no
+value. A jump stands wherever a value is expected and fits the type expected of
+it; a block stays for a branch that does more than jump.
+
+```sx
+p    := positive(n) ?? continue;
+v    := parse(s) catch |e| return;
+size := if known then n else return;    // `size` has the type of `n`
+```
+
+The operand of `return` and of `raise` is a whole expression, so
+`a ?? return b ?? c` returns `b ?? c`. `return` has no operand where the
+expression it stands in ends: before `;`, `,`, `)`, `]`, `}`, a `then`, an
+`else`, a range operator, or the `=>` or `{` of a header's body.
+
+The comma list of a multi-return (`return a, b`,
+[§Multiple Return Values](#multiple-return-values-bare-paren-return-signature))
+belongs to a `return` that opens a statement. Elsewhere a `,` after the operand
+belongs to what the `return` stands in, and several values are returned as one
+aggregate: `d := divisor(b) ?? return .{ 0, 0 };`.
+
+What an expression would evaluate after a jump in it is not lowered, as the
+statements after a jump in a block are not.
+
 ### Closure Literal
 ```sx
 |params| expr
@@ -5737,9 +5753,7 @@ its terminator.
 - **Assignment**: `name = value;` / `name += value;` (and other compound assignments). Also supports field targets: `obj.field = value;`. A compound assignment `x op= v` converts `v` to `x`'s type as `x = v` does, a scalar `v` to a vector `x`'s lane type, then applies `op`: with `x : i64`, `x += 2.0` adds `2` and `x += 2.5` is refused.
 - **Multi-target assignment**: `a, b = b, a;` — all RHS values are evaluated before any stores, enabling swaps without temporaries. Target count must equal value count. Only plain `=` is supported (no compound operators). Each target must be a valid lvalue (variable, field, index, dereference).
 - **Expression statement**: `expr;` — evaluates the expression (last in a block = return value). A value that goes nowhere has no target: the type the enclosing block hands back types nothing in it.
-- **Return**: `return expr;` — returns from the enclosing function with the given value. `return;` returns void.
-- **Break**: `break;` — exits a match arm or while loop
-- **Continue**: `continue;` — skips to the next iteration of a while loop
+- **Jump**: a jump ([§Jumps](#jumps)) as an expression statement. `return expr;` returns from the enclosing function with the given value, and `return;` returns void. `break;` exits a match arm or a loop. `continue;` skips to the next iteration of a loop. `raise expr;` fails the enclosing failable body ([§12](#raise)).
 - **Defer**: `defer expr;` — defers execution of `expr` until the enclosing block exits (LIFO order)
 - **Push**: `push expr { body }` — scoped context override (see below)
 
@@ -7017,7 +7031,7 @@ Types).
 
 ### `raise`
 
-Statement form. Terminates the immediately enclosing failable body — a function
+A jump ([§Jumps](#jumps)). Terminates the immediately enclosing failable body — a function
 or a `try { }` block — setting the error channel; value slots are left undefined.
 
 ```sx
@@ -7031,8 +7045,7 @@ v := foo() catch |e| {
 
 A constructor into a **named** destination is legal iff `intern(owner, tag)` is a
 live member of that channel: `mix` above may `raise IoErr.Failed`. `raise EXPR`
-of a live error follows the subset rule below. `raise` inside an inline
-expression is rejected (`v := if cond raise FooError.A else 0;`). A closure body
+of a live error follows the subset rule below. A closure body
 is its own boundary: `raise` there terminates the *closure*.
 
 ### `try`
@@ -7465,14 +7478,12 @@ c_tail          = '...'             // the C-variadic tail; binds no name and no
 param           = IDENT ':' type ('=' expr)?
 block           = '{' stmt* '}'     // the LAST expr may drop `end`; written or
                   // not, that expr is the block's value — `;` only separates
-stmt            = decl | assignment end | multi_assign end | return_stmt | defer_stmt | insert_stmt
-                | push_stmt | break_stmt | continue_stmt | raise_stmt
-                | scope_stmt | expr end
+stmt            = decl | assignment end | multi_assign end | return_list | defer_stmt | insert_stmt
+                | push_stmt | scope_stmt | expr end
 scope_stmt      = block             // a statement, so it never continues a postfix chain
-return_stmt     = 'return' expr? end
-break_stmt      = 'break' end
-continue_stmt   = 'continue' end
-raise_stmt      = 'raise' expr end
+return_list     = 'return' return_value (',' return_value)* end
+                  // a multi-return's values; one unnamed value is the jump
+return_value    = (IDENT '=')? expr
 defer_stmt      = 'defer' expr end
 insert_stmt     = '@insert' expr end
 push_stmt       = 'push' expr block
@@ -7488,8 +7499,10 @@ for_capture     = ['*'] IDENT [':' type]   // the type is the ELEMENT type
 binary          = binop_expr ('??' binary)?         // `??` is right-associative
 binop_expr      = catch_expr (binop catch_expr)*
 catch_expr      = unary ('catch' ('|' IDENT '|')? (block | match_expr | unary))?
-unary           = ('-' | '--' | '*' | '!' | '~' | 'xx' | 'try') unary | postfix
+unary           = ('-' | '--' | '*' | '!' | '~' | 'xx' | 'try') unary | jump | postfix
                   // right-recursive, so prefixes stack (`xx try f()`, `!!ok`)
+jump            = 'return' expr? | 'raise' expr | 'break' | 'continue'
+                  // `return` has no operand where the expression it stands in ends
 postfix         = primary ('(' args? ')' | '[' expr ']' | '.' IDENT | '?!')* juxt? self_block?
 juxt            = brace_group       // `expr { … }` — two adjacent expressions;
                   // types settle construction vs trailing block. An if / match /

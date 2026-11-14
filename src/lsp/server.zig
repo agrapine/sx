@@ -1690,7 +1690,7 @@ pub const Server = struct {
             .const_decl => |cd| {
                 self.collectCallHints(doc, cd.value, hints);
             },
-            .return_stmt => |rs| {
+            .return_expr => |rs| {
                 if (rs.value) |val| self.collectCallHints(doc, val, hints);
             },
             .assignment => |a| {

@@ -76,6 +76,9 @@ pub const Module = struct {
     /// type — which is what lets a compile-time evaluation read a set's size
     /// without waiting for the freeze it cannot reach.
     open_set_layouts: std.AutoHashMap(TypeId, SetLayout),
+    /// The blocks a function under construction closed as ones no edge
+    /// reaches, each until its function is finalized.
+    sealed: std.ArrayList(Sealed) = .empty,
     /// Top-level `asm { … }` blocks, in source order.
     /// Each is verbatim assembly appended to the LLVM module via
     /// `LLVMAppendModuleInlineAsm` at emit time; multiple blocks concatenate.
@@ -97,6 +100,8 @@ pub const Module = struct {
     comptime_host_effects: bool = false,
     /// Generated code calls the Objective-C runtime, so the build links it.
     calls_objc_runtime: bool = false,
+
+    pub const Sealed = struct { func: FuncId, block: BlockId };
 
     /// One member of one open set — the key of the set's own tag space.
     pub const OpenSetMember = struct { set: TypeId, member: TypeId };
@@ -161,6 +166,7 @@ pub const Module = struct {
         self.extern_stubs.deinit();
         self.globals.deinit(self.alloc);
         self.impl_table.deinit();
+        self.sealed.deinit(self.alloc);
         self.objc_selector_cache.deinit(self.alloc);
         self.objc_class_cache.deinit(self.alloc);
         self.objc_defined_class_cache.deinit(self.alloc);
@@ -440,6 +446,9 @@ pub const Builder = struct {
         counter: u32 = 0,
         /// The function holds a `poison` or an `awaiting`.
         recovery: bool = false,
+        /// Control left before the cursor: nothing emitted is kept until the
+        /// cursor moves to a block an edge reaches.
+        dead: bool = false,
     };
 
     pub fn init(module: *Module) Builder {
@@ -493,6 +502,7 @@ pub const Builder = struct {
     /// summary: a violation is an internal compiler error.
     pub fn finalize(self: *Builder) void {
         const func = self.cursor.func.?;
+        if (self.module.sealed.items.len != 0) self.requireSealed(func);
         self.cursor = .{};
         self.module.getFunctionMut(func).under_construction = false;
         const allowed: verify.Allowed = if (self.recovery) |recovery| recovery.allowed(recovery.ctx, func) else .{};
@@ -500,6 +510,21 @@ pub const Builder = struct {
         defer found.deinit();
         verify.require(self.module, found);
         self.module.getFunctionMut(func).summary = verify.summarize(self.module, func);
+    }
+
+    /// A block of `func` closed as one no edge reaches has gained no edge
+    /// since: what was emitted into it was not kept.
+    fn requireSealed(self: *Builder, func: FuncId) void {
+        var kept: usize = 0;
+        for (self.module.sealed.items) |entry| {
+            if (entry.func != func) {
+                self.module.sealed.items[kept] = entry;
+                kept += 1;
+            } else if (self.hasEdgeTo(entry.block)) {
+                std.debug.panic("internal compiler error: SX-IR function '{s}' reaches block {d}, lowered as one no edge reaches", .{ self.module.types.getString(self.module.getFunction(func).name), entry.block.index() });
+            }
+        }
+        self.module.sealed.shrinkRetainingCapacity(kept);
     }
 
     // ── Blocks ──────────────────────────────────────────────────────
@@ -522,7 +547,60 @@ pub const Builder = struct {
         const func = self.currentFunc();
         const blk = &func.blocks.items[block.index()];
         blk.first_ref = self.cursor.counter;
+        if (self.cursor.dead) self.enterFromDead(block);
     }
+
+    /// Control left at the terminator the cursor stands behind; what reads
+    /// the value there reads `Ref.dead`.
+    pub fn leave(self: *Builder) Ref {
+        self.cursor.dead = true;
+        return .dead;
+    }
+
+    /// The cursor reached `block` from dead code. An empty block no edge
+    /// reaches is dead as well: it holds `unreachable` and nothing else.
+    fn enterFromDead(self: *Builder, block: BlockId) void {
+        const insts = self.currentFunc().blocks.items[block.index()].insts.items;
+        if (insts.len != 0) {
+            self.cursor.dead = isTerminator(insts[insts.len - 1].op);
+            return;
+        }
+        self.cursor.dead = false;
+        if (block.index() == 0 or self.hasEdgeTo(block)) return;
+        self.emitUnreachable();
+        self.module.sealed.append(self.module.alloc, .{ .func = self.cursor.func.?, .block = block }) catch unreachable;
+        self.cursor.dead = true;
+    }
+
+    /// Whether a terminator of `func` names `block`. The edges into a block
+    /// come from the blocks made just before it, so the search runs backwards.
+    fn hasEdgeTo(self: *Builder, block: BlockId) bool {
+        const blocks = self.currentFunc().blocks.items;
+        var i = blocks.len;
+        while (i > 0) {
+            i -= 1;
+            const insts = blocks[i].insts.items;
+            if (insts.len != 0 and names(insts[insts.len - 1].op, block)) return true;
+        }
+        return false;
+    }
+
+    fn names(terminator: Op, block: BlockId) bool {
+        switch (terminator) {
+            .br => |b| return b.target == block,
+            .cond_br => |c| return c.then_target == block or c.else_target == block,
+            .switch_br => |sw| {
+                if (sw.default == block) return true;
+                for (sw.cases) |case| if (case.target == block) return true;
+                for (sw.category_cases) |case| if (case.target == block) return true;
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    /// What `Ref.dead` reads as.
+    const dead_inst: Inst = .{ .op = .poison, .ty = .unresolved };
 
     /// The instruction that defined `ref` in the current function, or null
     /// when there is no current function or `ref` names a parameter or no
@@ -536,7 +614,7 @@ pub const Builder = struct {
         const ref_idx = @intFromEnum(ref);
         if (ref_idx < func.params.len) return null;
         const i = ref_idx - func.params.len;
-        if (i >= func.refs.items.len) return null;
+        if (i >= func.refs.items.len) return if (ref == .dead) &dead_inst else null;
         const site = func.refs.items[i];
         return &func.blocks.items[site.block.index()].insts.items[site.index];
     }
@@ -602,6 +680,7 @@ pub const Builder = struct {
     }
 
     fn emitSpan(self: *Builder, op: Op, ty: TypeId, span: Span) Ref {
+        if (self.cursor.dead) return .dead;
         const ref = Ref.fromIndex(self.cursor.counter);
         self.append(.{ .op = op, .ty = ty, .span = span });
         return ref;
@@ -609,6 +688,7 @@ pub const Builder = struct {
 
     /// Emit an instruction with no meaningful result (terminators, stores).
     pub fn emitVoid(self: *Builder, op: Op, ty: TypeId) void {
+        if (self.cursor.dead) return;
         self.append(.{ .op = op, .ty = ty, .span = self.current_span });
     }
 

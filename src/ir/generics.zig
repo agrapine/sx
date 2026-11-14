@@ -648,7 +648,7 @@ pub const GenericResolver = struct {
                 if (isContextualArgument(self.l, elem) != literal_round) continue;
                 if (literal_round and bound != null and contextualArgumentFits(self.l, elem, bound.?)) continue;
                 const ty = self.l.inferExprType(elem);
-                if (ty == .void or ty == .unresolved) continue;
+                if (ty == .void or ty == .unresolved or ty == .noreturn) continue;
                 bound = widerBinding(self.l, bound, ty);
             }
         }

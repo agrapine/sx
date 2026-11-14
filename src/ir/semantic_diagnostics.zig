@@ -379,8 +379,8 @@ pub const UnknownTypeChecker = struct {
                 self.checkBindingNames(jb.body);
             },
             .defer_stmt => |ds| self.checkBindingNames(ds.expr),
-            .return_stmt => |r| if (r.value) |v| self.checkBindingNames(v),
-            .raise_stmt => |rs| self.checkBindingNames(rs.tag),
+            .return_expr => |r| if (r.value) |v| self.checkBindingNames(v),
+            .raise_expr => |rs| self.checkBindingNames(rs.tag),
             .assignment => |a| {
                 self.checkBindingNames(a.value);
                 self.checkBindingNames(a.target);
@@ -572,8 +572,8 @@ pub const UnknownTypeChecker = struct {
                 self.harvestScopeDecls(ps.body, out);
             },
             .defer_stmt => |ds| self.harvestScopeDecls(ds.expr, out),
-            .return_stmt => |r| if (r.value) |v| self.harvestScopeDecls(v, out),
-            .raise_stmt => |rs| self.harvestScopeDecls(rs.tag, out),
+            .return_expr => |r| if (r.value) |v| self.harvestScopeDecls(v, out),
+            .raise_expr => |rs| self.harvestScopeDecls(rs.tag, out),
             .assignment => |a| {
                 self.harvestScopeDecls(a.value, out);
                 self.harvestScopeDecls(a.target, out);
@@ -835,8 +835,8 @@ pub const UnknownTypeChecker = struct {
                 self.walkBodyTypes(ps.body, declared, in_scope, type_vals);
             },
             .defer_stmt => |ds| self.walkBodyTypes(ds.expr, declared, in_scope, type_vals),
-            .return_stmt => |r| if (r.value) |v| self.walkBodyTypes(v, declared, in_scope, type_vals),
-            .raise_stmt => |rs| self.walkBodyTypes(rs.tag, declared, in_scope, type_vals),
+            .return_expr => |r| if (r.value) |v| self.walkBodyTypes(v, declared, in_scope, type_vals),
+            .raise_expr => |rs| self.walkBodyTypes(rs.tag, declared, in_scope, type_vals),
             .assignment => |a| {
                 self.walkBodyTypes(a.value, declared, in_scope, type_vals);
                 self.walkBodyTypes(a.target, declared, in_scope, type_vals);

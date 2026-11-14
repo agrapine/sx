@@ -235,7 +235,7 @@ pub const ExprTyper = struct {
             // one of these propagates `noreturn` (block arm below), which lets
             // a `catch` body that ends in `return` / `raise` unify with the
             // success type.
-            .return_stmt, .raise_stmt, .break_expr, .continue_expr => .noreturn,
+            .return_expr, .raise_expr, .break_expr, .continue_expr => .noreturn,
             .block => |blk| {
                 // A block's type is its last statement's type, with the
                 // block's names in scope, when that statement is an
@@ -687,7 +687,7 @@ pub const ExprTyper = struct {
             // `return asm`, a `x := asm`, and a `q, r := asm` destructure all
             // agree on the type.
             .asm_expr => |ae| self.l.asmResultType(&ae),
-            // Statements don't produce values (`.return_stmt` is handled above
+            // Statements don't produce values (`.return_expr` is handled above
             // as `.noreturn` — it diverges rather than yielding `void`).
             .assignment,
             .var_decl,

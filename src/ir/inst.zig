@@ -10,6 +10,9 @@ const StringId = types.StringId;
 pub const Ref = enum(u32) {
     /// Sentinel for "no value" / unused operand.
     none = std.math.maxInt(u32),
+    /// What an instruction emitted where no control reaches yields: it reads
+    /// as a `poison` with no type, so what consumes it checks nothing of it.
+    dead = std.math.maxInt(u32) - 1,
     _,
 
     pub fn index(self: Ref) u32 {

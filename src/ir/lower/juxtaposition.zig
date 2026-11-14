@@ -286,7 +286,7 @@ fn walk(self: *Lowering, node: *const Node) void {
         },
         .comptime_expr => |ce| walk(self, ce.expr),
         .insert_expr => |ie| walk(self, ie.expr),
-        .return_stmt => |rs| if (rs.value) |v| walk(self, v),
+        .return_expr => |rs| if (rs.value) |v| walk(self, v),
         .array_type_expr => |at| {
             walk(self, at.length);
             walk(self, at.element_type);
@@ -305,7 +305,7 @@ fn walk(self: *Lowering, node: *const Node) void {
         .pointer_type_expr => |pt| walk(self, pt.pointee_type),
         .many_pointer_type_expr => |mp| walk(self, mp.element_type),
         .optional_type_expr => |ot| walk(self, ot.inner_type),
-        .raise_stmt => |rs| walk(self, rs.tag),
+        .raise_expr => |rs| walk(self, rs.tag),
         .try_expr => |te| walk(self, te.operand),
         .catch_expr => |ce| {
             walk(self, ce.operand);

@@ -1373,7 +1373,7 @@ fn scanDeclareNames(self: *Lowering, node: *const Node, alias_environment: ?@imp
             for (c.args) |a| scanDeclareNames(self, a, alias_environment, depth + 1);
         },
         .block => |b| for (b.stmts) |s| scanDeclareNames(self, s, alias_environment, depth + 1),
-        .return_stmt => |r| if (r.value) |v| scanDeclareNames(self, v, alias_environment, depth + 1),
+        .return_expr => |r| if (r.value) |v| scanDeclareNames(self, v, alias_environment, depth + 1),
         .var_decl => |v| if (v.value) |val| scanDeclareNames(self, val, alias_environment, depth + 1),
         .const_decl => |cd| scanDeclareNames(self, cd.value, alias_environment, depth + 1),
         .struct_literal => |sl| for (sl.field_inits) |fi| scanDeclareNames(self, fi.value, alias_environment, depth + 1),
@@ -1437,7 +1437,7 @@ fn preludeBeforeReturn(body: *const Node) []const *const Node {
     if (body.data != .block) return &.{};
     const stmts = body.data.block.stmts;
     for (stmts, 0..) |stmt, i| {
-        if (stmt.data == .return_stmt) return stmts[0..i];
+        if (stmt.data == .return_expr) return stmts[0..i];
     }
     return &.{};
 }
