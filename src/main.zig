@@ -734,11 +734,6 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
     };
     timer.record("imports");
 
-    // Extract library + framework names from AST (needed for linking regardless of cache)
-    const root = comp.resolved_root orelse comp.root orelse return error.CompileError;
-    const libs = try extractLibraries(allocator, root);
-    var fws = try extractFrameworks(allocator, root);
-
     // Build artifacts live in a directory no other invocation writes, so
     // concurrent builds from one cwd each link their own objects.
     const tmp_root = ".sx-tmp";
@@ -770,6 +765,13 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
     timer.record("codegen");
 
     comp.renderDiagnostics();
+
+    // Read after lowering, which splices each taken module-scope `inline if` /
+    // `inline match` / `inline for` group into the root: until then a group's
+    // `@library` and `@framework` declarations sit inside its driver.
+    const root = comp.resolved_root orelse comp.root orelse return error.CompileError;
+    const libs = try extractLibraries(allocator, root);
+    var fws = try extractFrameworks(allocator, root);
 
     // Compile C sources from @import c blocks to .o files
     timer.mark();
