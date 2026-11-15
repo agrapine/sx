@@ -5,7 +5,12 @@
 //   1. Java `SxApp.onCreate(b)` → native `sx_onCreate`: stash JNIEnv* +
 //      Activity globals, install the AAssetManager into `std.assets`,
 //      construct a `SurfaceView`, register `SxApp` as its
-//      SurfaceHolder.Callback, set as Activity content view.
+//      SurfaceHolder.Callback, set as Activity content view. The process
+//      builds one AndroidPlatform: an Activity Android makes again in the
+//      same process, on a configuration change the manifest's
+//      `configChanges` leaves out or on a launch after the last one
+//      finished, attaches its view to the running platform, and the app
+//      keeps its state.
 //   2. Java `SxApp.surfaceCreated(holder)` → `sxAndroidAttachWindow` hands
 //      the holder's ANativeWindow to the render thread, and
 //      `sxAndroidStartRenderThread` `pthread_create`s the thread on first
@@ -411,17 +416,14 @@ KeyboardFlip :: enum {
     hide;
 }
 
-// The UI thread's handles for text input, set once by
-// `sxAndroidAttachTextInput` before the render thread starts: its JNIEnv,
-// global references to the text view, the InputMethodManager and, from API
-// 26, the AutofillManager, and the eventfd the render thread wakes its
-// looper through.
+// The UI thread's handles for text input, which `sxAndroidAttachTextInput`
+// sets for each Activity's view: its JNIEnv and global references to the
+// text view, the InputMethodManager and, from API 26, the AutofillManager.
 AndroidTextInput :: struct {
     env: *void;
     view: *void;
     inputMethods: *void;
     autofill: ?*void;
-    wakeFd: i32;
 }
 
 // The field autofill serves: the view's one virtual child. `id` is the
@@ -529,10 +531,15 @@ AndroidPlatform :: struct {
     traits:      TextInputTraits = .{};
     focusSerial: i32 = 0;
 
-    textInput: ?AndroidTextInput = null;
+    // The eventfd the render thread wakes the UI thread's looper through,
+    // which the first `sxAndroidAttachTextInput` makes before the render
+    // thread starts.
+    wakeFd: ?i32 = null;
 
-    // The UI thread's own: the traits the view's editor is configured with,
-    // and the field autofill was last told it entered.
+    // The UI thread's own: the handles of the attached view, the traits its
+    // editor is configured with, and the field its autofill was last told
+    // it entered.
+    textInput: ?AndroidTextInput = null;
     editorTraits:    TextInputTraits = .{};
     autofillEntered: ?AndroidAutofillField = null;
 
@@ -852,13 +859,16 @@ sxAndroidEnsureTouchMutex :: (plat: *AndroidPlatform) {
 // parks it and wakes the UI thread's looper, whose callback runs it
 // against the InputMethodManager.
 
-// Call from the Activity's `onCreate` with the view the IME edits through,
-// before the render thread starts. The view takes the window's first focus,
-// so the keyboard stays down until a field asks for it. The decor stops
-// fitting the window and the window resizes for the IME, so the surface
-// keeps its size and the system bars and the keyboard reach the view as
-// insets. From API 26 the view is important for autofill, which reaches the
-// fields it draws as virtual children.
+// Call from each Activity's `onCreate` with the view the IME edits through.
+// The first call, before the render thread starts, makes the eventfd the
+// render thread wakes the looper through; a later one, from an Activity
+// Android made again, attaches its view in place of the last, whose
+// references go, as does the field autofill was told the last one entered.
+// The view takes the window's first focus, so the keyboard stays down until
+// a field asks for it. The decor stops fitting the window and the window
+// resizes for the IME, so the surface keeps its size and the system bars and
+// the keyboard reach the view as insets. From API 26 the view is important
+// for autofill, which reaches the fields it draws as virtual children.
 sxAndroidAttachTextInput :: (plat: *AndroidPlatform, env: *void, activity: *ActivityClass, view: *JView) {
     push .{ jni = env } {
         view.setFocusable(true);
@@ -874,14 +884,22 @@ sxAndroidAttachTextInput :: (plat: *AndroidPlatform, env: *void, activity: *Acti
             manager := sxAndroidSystemService(activity, "autofill");
             if manager != null { autofill = jniNewGlobalRef(env, manager); }
         }
-        wakeFd := sxAndroidEventfd(0, ANDROID_EFD_NONBLOCK | ANDROID_EFD_CLOEXEC);
-        ALooper_addFd(ALooper_forThread(), wakeFd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, sxAndroidUiWake, plat);
+        if last := plat.textInput {
+            jniDeleteGlobalRef(env, last.view);
+            jniDeleteGlobalRef(env, last.inputMethods);
+            if manager := last.autofill { jniDeleteGlobalRef(env, manager); }
+            plat.autofillEntered = null;
+        }
+        if plat.wakeFd == null {
+            wakeFd := sxAndroidEventfd(0, ANDROID_EFD_NONBLOCK | ANDROID_EFD_CLOEXEC);
+            ALooper_addFd(ALooper_forThread(), wakeFd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, sxAndroidUiWake, plat);
+            plat.wakeFd = wakeFd;
+        }
         plat.textInput = AndroidTextInput{
             env = env,
             view = jniNewGlobalRef(env, view),
             inputMethods = jniNewGlobalRef(env, inputMethods),
             autofill = autofill,
-            wakeFd = wakeFd,
         };
     }
 }
@@ -1041,32 +1059,32 @@ sxAndroidApplyImeEdits :: (plat: *AndroidPlatform) {
 
 // Render thread: park a keyboard request and wake the UI thread's looper.
 sxAndroidPostKeyboard :: (plat: *AndroidPlatform, flip: KeyboardFlip) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.keyboardFlip = flip;
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
 // Render thread: the IME starts over on the session the focus moved to.
 sxAndroidPostRestart :: (plat: *AndroidPlatform) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.inputRestart = true;
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
 // Render thread: the field autofill is to serve, posted when it changes.
 sxAndroidPostAutofill :: (plat: *AndroidPlatform, field: ?AndroidAutofillField) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         c.pthread_mutex_lock(*plat.uiMutex);
         changed := plat.autofillWanted != field;
         plat.autofillWanted = field;
         c.pthread_mutex_unlock(*plat.uiMutex);
-        if changed { sxAndroidEventfdWrite(t.wakeFd, 1); }
+        if changed { sxAndroidEventfdWrite(fd, 1); }
     }
 }
 
@@ -1074,7 +1092,7 @@ sxAndroidPostAutofill :: (plat: *AndroidPlatform, field: ?AndroidAutofillField) 
 // ACTION_SEND's text carries them, parked for the UI thread in place of any
 // it has not offered yet.
 sxAndroidPostShare :: (plat: *AndroidPlatform, items: []ShareItem) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         text := StringBuilder.init(plat.imeQueue.gpa);
         for item, i in items, 0.. {
             if i > 0 { text.write("\n"); }
@@ -1087,49 +1105,49 @@ sxAndroidPostShare :: (plat: *AndroidPlatform, items: []ShareItem) {
         if parked := plat.shareWanted { plat.imeQueue.gpa.free(parked); }
         plat.shareWanted = text.finish();
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
 // Render thread: the background fetch's interval, for the UI thread.
 sxAndroidPostFetch :: (plat: *AndroidPlatform, interval: f64) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.fetchWanted = interval;
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
 // Render thread: a notification for the UI thread to show or schedule; the
 // copy's text is `imeQueue.gpa`'s.
 sxAndroidPostNotify :: (plat: *AndroidPlatform, note: Notification) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         gpa := plat.imeQueue.gpa;
         copy := Notification{ id = gpa.clone(note.id), title = gpa.clone(note.title), body = gpa.clone(note.body), delay = note.delay };
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.notesWanted.append(copy);
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
 sxAndroidPostCancelNotification :: (plat: *AndroidPlatform, id: string) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         gpa := plat.imeQueue.gpa;
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.cancelsWanted.append(gpa.clone(id));
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
 sxAndroidPostPushRegistration :: (plat: *AndroidPlatform) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.pushWanted = true;
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
