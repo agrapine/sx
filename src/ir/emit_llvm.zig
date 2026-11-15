@@ -3676,28 +3676,21 @@ pub const LLVMEmitter = struct {
 
         const new_object = self.loadJniFn(ifs, Jni.NewObject, "jni.NewObject");
         const raw_ret = self.toLLVMType(ret_ty_id);
-        const total_call_params: usize = 3 + msg.args.len;
-        const call_param_types = self.alloc.alloc(c.LLVMTypeRef, total_call_params) catch unreachable;
-        defer self.alloc.free(call_param_types);
-        const call_args = self.alloc.alloc(c.LLVMValueRef, total_call_params) catch unreachable;
-        defer self.alloc.free(call_args);
-        call_param_types[0] = self.cached_ptr;
-        call_param_types[1] = self.cached_ptr;
-        call_param_types[2] = self.cached_ptr;
-        call_args[0] = env;
-        call_args[1] = cls;
-        call_args[2] = mid;
-        for (msg.args, 0..) |arg_ref, i| {
-            const raw_ty = self.argIRTypeOrFail(arg_ref);
-            const raw_llvm = self.toLLVMType(raw_ty);
-            const coerced_ty = self.abiCoerceParamType(raw_ty, raw_llvm);
-            call_param_types[i + 3] = coerced_ty;
-            call_args[i + 3] = self.coerceArg(self.resolveRef(arg_ref), coerced_ty);
-        }
-        const call_fn_ty = c.LLVMFunctionType(raw_ret, call_param_types.ptr, @intCast(total_call_params), 0);
-        const result = c.LLVMBuildCall2(self.builder, call_fn_ty, new_object, call_args.ptr, @intCast(total_call_params), "jni.new.obj");
+        const result = self.emitJniInvoke(new_object, raw_ret, &.{ env, cls, mid }, msg.args, "jni.new.obj");
         self.emitJniDeleteLocalRef(ifs, env, cls);
         self.mapRef(chain.close(result, raw_ret));
+    }
+
+    /// Call a `Call<Type>Method`-family entry or `NewObject`: C-variadic over
+    /// its `fixed` pointer prefix, `args` in the tail as lowering promoted them.
+    pub fn emitJniInvoke(self: *LLVMEmitter, call_fn: c.LLVMValueRef, ret_ty: c.LLVMTypeRef, fixed: []const c.LLVMValueRef, args: []const Ref, label: [*:0]const u8) c.LLVMValueRef {
+        var fixed_types = [_]c.LLVMTypeRef{ self.cached_ptr, self.cached_ptr, self.cached_ptr, self.cached_ptr };
+        const fn_ty = c.LLVMFunctionType(ret_ty, fixed_types[0..fixed.len].ptr, @intCast(fixed.len), 1);
+        const call_args = self.alloc.alloc(c.LLVMValueRef, fixed.len + args.len) catch unreachable;
+        defer self.alloc.free(call_args);
+        @memcpy(call_args[0..fixed.len], fixed);
+        for (call_args[fixed.len..], args) |*slot, arg_ref| slot.* = self.resolveRef(arg_ref);
+        return c.LLVMBuildCall2(self.builder, fn_ty, call_fn, call_args.ptr, @intCast(call_args.len), label);
     }
 
     /// Failable main entry-point wrapper. At the LLVM level main

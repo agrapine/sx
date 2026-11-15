@@ -2903,8 +2903,8 @@ fixed parameters C wrote — none of them where C23 states no named parameter
 before the tail.
 
 Every argument at or past the fixed count crosses under the **C default argument
-promotions**: `f32` widens to `f64`, and an integer narrower than 32 bits widens
-to `i32` — every width, not just the builtin ones. `isize` and `usize` are the
+promotions**: `f32` widens to `f64`, and a `bool` or an integer narrower than 32
+bits widens to `i32` — every width, not just the builtin ones. `isize` and `usize` are the
 target's address width and take the promotions at it. Past the promotions, a
 tail argument must be something a C ABI can pass through `va_arg`: a 32- or
 64-bit integer, `f64`, the pointer family or its nullable forms, or a function
@@ -2978,10 +2978,9 @@ next argument and advances, `@vaCopy` forks a second cursor at the first's
 position, and `@vaEnd` closes one. Every cursor a `@vaStart` or a `@vaCopy`
 opens is closed exactly once.
 
-`@vaArg` asks for the type the promotions LEAVE in the slot, so `f32` and any
-integer narrower than 32 bits are refused where they are written:
-`@vaArg(f64, …)` is how an `f32` argument reads back, and `@vaArg(i32, …)` how
-a `u8` does. The tail admissibility rule above applies unchanged.
+`@vaArg` asks for the type the promotions LEAVE in the slot, so a type they
+widen is refused where it is written: `@vaArg(f64, …)` is how an `f32` argument
+reads back, and `@vaArg(i32, …)` how a `u8` or a `bool` does. The tail admissibility rule above applies unchanged.
 
 `@VaList` is **opaque**. Its storage is the target's `va_list` and it has no
 value form, so it cannot be constructed, inspected, measured (`@sizeOf` /

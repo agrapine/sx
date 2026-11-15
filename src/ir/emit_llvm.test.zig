@@ -1557,8 +1557,8 @@ test "emit: no DWARF without a debug context (unit-test default)" {
 }
 
 // ── FFI arg-type lookup must fail loudly, never silently `.void` ──
-// `argIRTypeOrFail` backs the four FFI call-arg lowering sites (objc_msgSend,
-// JNI Call<Type>Method / non-virtual / constructor). A ref it cannot resolve is
+// `argIRTypeOrFail` backs the call-arg lowering of objc_msgSend and of
+// inline-asm inputs. A ref it cannot resolve is
 // a codegen invariant violation; it must surface the dedicated `.unresolved`
 // tripwire sentinel (which `toLLVMType` hard-panics on) rather than a silent
 // `.void` default, which would emit a void-typed extern-call argument.
