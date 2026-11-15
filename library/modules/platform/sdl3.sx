@@ -86,12 +86,49 @@ SdlPlatform :: struct {
         SDL_SetWindowRelativeMouseMode(self.window, locked);
 
     isPointerLocked :: (self: *SdlPlatform) -> bool => SDL_GetWindowRelativeMouseMode(self.window);
+
+    // The edit a key-down makes while text input is on joins the batch after
+    // the key, its text the batch's own.
+    typeKey :: (self: *SdlPlatform, key: SDL_KeyData) {
+        if edit := sdlKeyEdit(key.key) {
+            header : InputHeader = .{ timeNs = key.timestamp.(i64) };
+            match edit {
+                case .deleteBackward: { self.events.append(.input(.deleteBackward(header))); }
+                case .lineBreak: {
+                    self.events.append(.input(.text(.{ header = header, text = context.allocator.clone("\n") })));
+                }
+            }
+        }
+    }
+}
+
+impl Clipboard for SdlPlatform {
+    clipboardText :: (self: *SdlPlatform) -> ?string {
+        held := SDL_GetClipboardText();
+        defer SDL_free(held.(*void));
+        text : string = held[0..];
+        if text.len == 0 { return null; }
+        context.allocator.clone(text)
+    }
+
+    setClipboardText :: (self: *SdlPlatform, text: string) {
+        textZ := context.allocator.cloneZ(text);
+        defer context.allocator.free(textZ);
+        SDL_SetClipboardText(textZ);
+    }
+}
+
+// The modifier a host's editing chords are held under: ⌘ on Apple's, Ctrl
+// elsewhere.
+sdlCommand :: (m: SDL_Keymod) -> bool {
+    inline if @host.os == .macos or @host.os == .ios { return (m & (SDL_Keymod.lgui | SDL_Keymod.rgui)) != 0; }
+    (m & (SDL_Keymod.lctrl | SDL_Keymod.rctrl)) != 0
 }
 
 // Map an SDL keycode to the neutral LogicalKey. Only the keys apps
 // consume are mapped; everything else is `.unknown`. Letters/digits
-// arrive as TEXT, not keys.
-logicalKeyFromSdl :: (k: SDL_Keycode) -> LogicalKey {
+// arrive as TEXT, not keys: a letter is a key only as an editing chord.
+logicalKeyFromSdl :: (k: SDL_Keycode, m: SDL_Keymod) -> LogicalKey {
     match k {
         case .escape:     return .escape;
         case .returnKey: return .enter;
@@ -103,8 +140,73 @@ logicalKeyFromSdl :: (k: SDL_Keycode) -> LogicalKey {
         case .right:      return .right;
         case .up:         return .up;
         case .down:       return .down;
+        case .copy:       return .copy;
+        case .cut:        return .cut;
+        case .paste:      return .paste;
+    }
+    if sdlCommand(m) {
+        match k {
+            case .a: return .selectAll;
+            case .c: return .copy;
+            case .x: return .cut;
+            case .v: return .paste;
+        }
     }
     .unknown
+}
+
+// The edit a key makes in the text being typed. SDL reports each as a key
+// alone, with no text event.
+SdlKeyEdit :: enum {
+    deleteBackward;
+    lineBreak;
+}
+
+sdlKeyEdit :: (k: SDL_Keycode) -> ?SdlKeyEdit {
+    match k {
+        case .backspace: return .deleteBackward;
+        case .returnKey: return .lineBreak;
+        case .kpEnter:   return .lineBreak;
+    }
+    null
+}
+
+// The byte offset of a position SDL gives inside a marked run, which it
+// counts in scalars.
+sdlMarkedOffsetToBytes :: (marked: string, offset: i64) -> i64 {
+    i := 0;
+    scalars := 0;
+    while i < marked.len and scalars < offset {
+        i += 1;
+        while i < marked.len and (marked[i] & 0xC0) == 0x80 { i += 1; }
+        scalars += 1;
+    }
+    i
+}
+
+sdlTextInputType :: (traits: TextInputTraits) -> SDL_TextInputType {
+    if traits.keyboardType == .number {
+        return if traits.secure then .numberPasswordHidden else .number;
+    }
+    if traits.secure { return .textPasswordHidden; }
+    if traits.keyboardType == .email { return .textEmail; }
+    if contentType := traits.contentType {
+        match contentType {
+            case .username: return .textUsername;
+            case .password: return .textPasswordVisible;
+            else: {}
+        }
+    }
+    .text
+}
+
+sdlCapitalization :: (capitals: TextCapitals) -> SDL_Capitalization {
+    match capitals {
+        case .none:      .none;
+        case .words:     .words;
+        case .sentences: .sentences;
+        case .all:       .letters;
+    }
 }
 
 sdlModifiers :: (m: SDL_Keymod) -> InputModifiers {
@@ -137,7 +239,7 @@ translateSdlEvent :: (sdl: *SDL_Event) -> ?PlatformEvent {
             return .input(.keyDown(.{
                 header = .{ timeNs = data.timestamp.(i64), modifiers = sdlModifiers(data.mod) },
                 physical = .{ code = data.scancode },
-                logical = logicalKeyFromSdl(data.key),
+                logical = logicalKeyFromSdl(data.key, data.mod),
                 repeat = data.repeat != 0,
             }));
         }
@@ -145,7 +247,22 @@ translateSdlEvent :: (sdl: *SDL_Event) -> ?PlatformEvent {
             return .input(.keyUp(.{
                 header = .{ timeNs = data.timestamp.(i64), modifiers = sdlModifiers(data.mod) },
                 physical = .{ code = data.scancode },
-                logical = logicalKeyFromSdl(data.key),
+                logical = logicalKeyFromSdl(data.key, data.mod),
+            }));
+        }
+        case .textInput: |data| {
+            return .input(.text(.{ header = .{ timeNs = data.timestamp.(i64) }, text = data.text[0..] }));
+        }
+        // An IME that gives no selection leaves the caret after the run.
+        case .textEditing: |data| {
+            marked : string = data.text[0..];
+            start := if data.start < 0 then marked.len else sdlMarkedOffsetToBytes(marked, data.start);
+            end := if data.start < 0 or data.length < 0 then start else sdlMarkedOffsetToBytes(marked, data.start + data.length);
+            return .input(.composition(.{
+                header = .{ timeNs = data.timestamp.(i64) },
+                marked = marked,
+                selectionStart = start,
+                selectionEnd = end,
             }));
         }
         case .mouseMotion: |data| {
@@ -305,6 +422,13 @@ impl Platform for SdlPlatform {
             match e {
                 case .openUrl: |url| { context.allocator.free(url); }
                 case .pushTokenFailed: |reason| { context.allocator.free(reason); }
+                case .input: |input| {
+                    match input {
+                        case .text: |t| { context.allocator.free(t.text); }
+                        case .composition: |cp| { context.allocator.free(cp.marked); }
+                        else: {}
+                    }
+                }
                 else: {}
             }
         }
@@ -322,11 +446,27 @@ impl Platform for SdlPlatform {
                 }
             }
             if pe := translateSdlEvent(*sdlEvent) {
-                // SDL frees a drop's text at the next poll; the batch keeps
+                // SDL frees an event's text at the next poll; the batch keeps
                 // its own until the poll after this one.
                 match pe {
                     case .openUrl: |url| { self.events.append(.openUrl(context.allocator.clone(url))); }
+                    case .input: |input| {
+                        match input {
+                            case .text: |t| {
+                                self.events.append(.input(.text(.{ header = t.header, text = context.allocator.clone(t.text) })));
+                            }
+                            case .composition: |cp| {
+                                self.events.append(.input(.composition(.{ ..cp, marked = context.allocator.clone(cp.marked) })));
+                            }
+                            else: { self.events.append(pe); }
+                        }
+                    }
                     else: { self.events.append(pe); }
+                }
+            }
+            match sdlEvent {
+                case .keyDown: |data| {
+                    if SDL_TextInputActive(self.window) { self.typeKey(data); }
                 }
             }
         }
@@ -387,8 +527,21 @@ impl Platform for SdlPlatform {
         KeyboardState.zero()
     }
 
-    showKeyboard :: (self: *SdlPlatform, traits: TextInputTraits) { }
-    hideKeyboard :: (self: *SdlPlatform) { }
+    // Text input for the window: on a desktop, typing then arrives as text
+    // and composition; on a host with a screen keyboard, that is the one the
+    // traits ask for.
+    showKeyboard :: (self: *SdlPlatform, traits: TextInputTraits) {
+        props := SDL_CreateProperties();
+        defer SDL_DestroyProperties(props);
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, sdlTextInputType(traits).(i64));
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, sdlCapitalization(traits.capitalization()).(i64));
+        SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, traits.corrects());
+        SDL_StartTextInputWithProperties(self.window, props);
+    }
+
+    hideKeyboard :: (self: *SdlPlatform) {
+        SDL_StopTextInput(self.window);
+    }
 
     // macOS: AppKit's share picker. No other host SDL runs on has a share
     // sheet.
