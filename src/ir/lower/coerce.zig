@@ -2369,9 +2369,9 @@ pub fn tailIntegerWidth(self: *Lowering, ty: TypeId) ?u32 {
 }
 
 /// The type an argument takes under the C default argument promotions, or null
-/// when it crosses unchanged. Every integer narrower than 32 bits widens to
-/// `i32` and `f32` widens to `f64`; wider C ABI integers, `f64`, the pointer
-/// family, and `abi(.c)` function values are already tail-width.
+/// when it crosses unchanged. A `bool` and every integer narrower than 32 bits
+/// widen to `i32` and `f32` widens to `f64`; wider C ABI integers, `f64`, the
+/// pointer family, and `abi(.c)` function values are already tail-width.
 pub fn promotedTailType(self: *Lowering, ty: TypeId) ?TypeId {
     if (ty == .f32) return .f64;
     if (tailIntegerWidth(self, ty)) |bits| {
@@ -2409,7 +2409,7 @@ pub fn promoteCVariadicArgs(self: *Lowering, args: []Ref, fixed_count: usize) vo
     for (args[fixed_count..], fixed_count..) |*arg, i| {
         const src_ty = self.builder.getRefType(arg.*);
         if (promotedTailType(self, src_ty)) |promoted| {
-            arg.* = self.coerceToType(arg.*, src_ty, promoted);
+            arg.* = self.coerceExplicit(arg.*, src_ty, promoted);
         }
         const crossed = self.builder.getRefType(arg.*);
         const cs = self.builder.current_span;
