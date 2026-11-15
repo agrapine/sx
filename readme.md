@@ -396,6 +396,16 @@ An app pushes its theme and font around the frame, and hands the safe insets and
 root.clipboard = (*plat).(fluent.Clipboard);
 ```
 
+**A window with no title bar on SDL** — `SdlPlatform{ titleBar = .transparent }` lays a macOS window's content under a title bar that draws its buttons alone; any other host keeps the system's title bar. `windowButtons()` gives the frame those buttons cover, in the window's points from its top-left corner, for a toolbar to keep clear of, and null where the content lies under none: below the system's title bar, in full screen, on another host. `dragRegion` answers whether a point of the content moves the window when dragged. The pointer over such a point is the window's, so the content receives a `.pointerLeave`; a gesture that began on the content keeps the pointer until its button is up. Under the transparent title bar the active window moves by its drag region alone, so the content takes a press anywhere else in the title bar's strip.
+
+```sx
+inToolbar :: (point: Point) -> bool => point.y < TOOLBAR_HEIGHT;
+
+plat := SdlPlatform{ gpuMode = .metal, titleBar = .transparent, dragRegion = inToolbar };
+plat.init("Patterns", 1280, 800);
+if buttons := plat.windowButtons() { toolbarLeading = buttons.maxX(); }
+```
+
 **Fluent fonts** — a `GlyphCache` holds the faces text is set in and packs their glyphs into one atlas: `init()` opens the atlas, and `addFace(path, family, weight)` loads a font file as the face of a family at a weight. Text names a family and a weight beside its size, as the `family` and `weight` of a `fluent.Label`, `Button`, `TextField` or `CodeField`, and as a `fluent.Font` after the size given to `measureText`, `paragraphFor` and `rc.addText`. It is set in the loaded face of that family nearest the weight, in the order CSS matches weights; text that names no family, or one no face was loaded under, is set in the family of the first face loaded.
 
 ```sx
