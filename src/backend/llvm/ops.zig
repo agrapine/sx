@@ -1150,27 +1150,11 @@ pub const Ops = struct {
         // receiver and the method ID.
         const call_fn = self.e.loadJniFn(ifs, call_method_offset, "jni.callfn");
         const raw_ret = self.e.toLLVMType(ret_ty_id);
-        const fixed_params: usize = if (bound_cls != null) 4 else 3;
-        const total_call_params: usize = fixed_params + msg.args.len;
-        const call_param_types = self.e.alloc.alloc(c.LLVMTypeRef, total_call_params) catch unreachable;
-        defer self.e.alloc.free(call_param_types);
-        const call_args = self.e.alloc.alloc(c.LLVMValueRef, total_call_params) catch unreachable;
-        defer self.e.alloc.free(call_args);
-        call_args[0] = env;
-        call_args[1] = target;
-        if (bound_cls) |cls| call_args[2] = cls;
-        call_args[fixed_params - 1] = mid;
-        for (call_param_types[0..fixed_params]) |*ty| ty.* = self.e.cached_ptr;
-        for (msg.args, 0..) |arg_ref, i| {
-            const raw_ty = self.e.argIRTypeOrFail(arg_ref);
-            const raw_llvm = self.e.toLLVMType(raw_ty);
-            const coerced_ty = self.e.abiCoerceParamType(raw_ty, raw_llvm);
-            call_param_types[i + fixed_params] = coerced_ty;
-            call_args[i + fixed_params] = self.e.coerceArg(self.e.resolveRef(arg_ref), coerced_ty);
-        }
-        const call_fn_ty = c.LLVMFunctionType(raw_ret, call_param_types.ptr, @intCast(total_call_params), 0);
         const label: [*:0]const u8 = if (ret_ty_id == .void) "" else "jni.ret";
-        const result = c.LLVMBuildCall2(self.e.builder, call_fn_ty, call_fn, call_args.ptr, @intCast(total_call_params), label);
+        const result = if (bound_cls) |cls|
+            self.e.emitJniInvoke(call_fn, raw_ret, &.{ env, target, cls, mid }, msg.args, label)
+        else
+            self.e.emitJniInvoke(call_fn, raw_ret, &.{ env, target, mid }, msg.args, label);
         if (bound_cls) |cls| self.e.emitJniDeleteLocalRef(ifs, env, cls);
         self.e.mapRef(chain.close(result, if (ret_ty_id == .void) null else raw_ret));
     }

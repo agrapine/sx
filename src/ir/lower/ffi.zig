@@ -30,6 +30,28 @@ fn currentJniEnv(self: *Lowering) ?Ref {
     return self.builder.load(fl.ptr, fl.ty);
 }
 
+/// A JNI dispatch's method arguments are the C-variadic tail of the
+/// `Call<Type>Method` or `NewObject` it expands to, which the VM reads with
+/// `va_arg`: they are promoted and admitted as any C-variadic tail is.
+fn emitJniMsgSend(
+    self: *Lowering,
+    env: Ref,
+    dispatch: inst_mod.JniMsgSend.Dispatch,
+    name: Ref,
+    sig: Ref,
+    args: []Ref,
+    ret_ty: TypeId,
+) Ref {
+    self.promoteCVariadicArgs(args, 0);
+    return self.builder.emit(.{ .jni_msg_send = .{
+        .env = env,
+        .dispatch = dispatch,
+        .name = name,
+        .sig = sig,
+        .args = args,
+    } }, ret_ty);
+}
+
 /// Intern an Obj-C selector string into a module-scoped `SEL*` slot.
 /// First call creates the global; subsequent calls return the same
 /// `GlobalId`. emit_llvm.zig walks `module.objc_selector_cache` and
@@ -238,16 +260,11 @@ pub fn lowerJniCall(self: *Lowering, fic: *const ast.FfiIntrinsicCall, span: ast
     }
     const extra_owned = extra.toOwnedSlice(self.alloc) catch unreachable;
 
-    return self.builder.emit(.{ .jni_msg_send = .{
-        .env = env_ref,
-        .dispatch = if (fic.kind == .jni_static_call)
-            .{ .static = .{ .class = target_ref, .cache_key = cache_key } }
-        else
-            .{ .instance = .{ .receiver = target_ref, .cache_key = cache_key } },
-        .name = name_ref,
-        .sig = sig_ref,
-        .args = extra_owned,
-    } }, ret_ty);
+    const dispatch: inst_mod.JniMsgSend.Dispatch = if (fic.kind == .jni_static_call)
+        .{ .static = .{ .class = target_ref, .cache_key = cache_key } }
+    else
+        .{ .instance = .{ .receiver = target_ref, .cache_key = cache_key } };
+    return emitJniMsgSend(self, env_ref, dispatch, name_ref, sig_ref, extra_owned, ret_ty);
 }
 
 /// The runtime path each declared runtime class binds, by alias: what a
@@ -359,13 +376,7 @@ pub fn lowerRuntimeMethodCall(
     };
 
     const args_owned = self.alloc.dupe(Ref, method_args) catch unreachable;
-    return self.builder.emit(.{ .jni_msg_send = .{
-        .env = env_ref,
-        .dispatch = .{ .instance = .{ .receiver = target, .cache_key = cache_key } },
-        .name = name_ref,
-        .sig = sig_ref,
-        .args = args_owned,
-    } }, ret_ty);
+    return emitJniMsgSend(self, env_ref, .{ .instance = .{ .receiver = target, .cache_key = cache_key } }, name_ref, sig_ref, args_owned, ret_ty);
 }
 
 // Pure Obj-C decision helpers (selector derivation, type-encoding, ARC
@@ -682,13 +693,8 @@ fn lowerJniConstructorCall(
     const sig_ref = self.builder.constString(sig_sid);
 
     const args_owned = self.alloc.dupe(Ref, method_args) catch unreachable;
-    return self.builder.emit(.{ .jni_msg_send = .{
-        .env = env_ref,
-        .dispatch = .{ .constructor = self.alloc.dupe(u8, fcd.runtime_path) catch fcd.runtime_path },
-        .name = name_ref,
-        .sig = sig_ref,
-        .args = args_owned,
-    } }, ret_ty);
+    const dispatch: inst_mod.JniMsgSend.Dispatch = .{ .constructor = self.alloc.dupe(u8, fcd.runtime_path) catch fcd.runtime_path };
+    return emitJniMsgSend(self, env_ref, dispatch, name_ref, sig_ref, args_owned, ret_ty);
 }
 
 /// Lower `Alias.method(args)` for a class method a `@JniClass` /
@@ -729,17 +735,12 @@ fn lowerJniClassMethodCall(
 
     const args_owned = self.alloc.dupe(Ref, method_args) catch unreachable;
     coerceRuntimeMethodArgs(self, fcd, method, args_owned);
-    return self.builder.emit(.{ .jni_msg_send = .{
-        .env = env_ref,
-        .dispatch = .{ .class_static = .{
-            .class_path = fcd.runtime_path,
-            .name_str = method.name,
-            .sig_str = descriptor,
-        } },
-        .name = name_ref,
-        .sig = sig_ref,
-        .args = args_owned,
-    } }, ret_ty);
+    const dispatch: inst_mod.JniMsgSend.Dispatch = .{ .class_static = .{
+        .class_path = fcd.runtime_path,
+        .name_str = method.name,
+        .sig_str = descriptor,
+    } };
+    return emitJniMsgSend(self, env_ref, dispatch, name_ref, sig_ref, args_owned, ret_ty);
 }
 
 /// Lower `super.method(args)` inside a sx-defined `@JniClass` bodied
@@ -842,16 +843,11 @@ pub fn lowerSuperCall(
     const ret_ty = if (method.return_type) |rt| self.resolveType(rt) else .void;
 
     const args_owned = self.alloc.dupe(Ref, method_args) catch unreachable;
-    return self.builder.emit(.{ .jni_msg_send = .{
-        .env = env_ref,
-        .dispatch = .{ .nonvirtual = .{
-            .receiver = self_ref,
-            .class_path = self.alloc.dupe(u8, parent_path) catch parent_path,
-        } },
-        .name = name_ref,
-        .sig = sig_ref,
-        .args = args_owned,
-    } }, ret_ty);
+    const dispatch: inst_mod.JniMsgSend.Dispatch = .{ .nonvirtual = .{
+        .receiver = self_ref,
+        .class_path = self.alloc.dupe(u8, parent_path) catch parent_path,
+    } };
+    return emitJniMsgSend(self, env_ref, dispatch, name_ref, sig_ref, args_owned, ret_ty);
 }
 
 // ── Runtime-class registration ──────────────────────────────────
