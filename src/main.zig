@@ -169,6 +169,13 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
             target_config.build_number = args[i];
+        } else if (std.mem.eql(u8, arg, "--uses-non-exempt-encryption")) {
+            i += 1;
+            const value: ?bool = if (i >= args.len) null else if (std.mem.eql(u8, args[i], "true")) true else if (std.mem.eql(u8, args[i], "false")) false else null;
+            target_config.uses_non_exempt_encryption = value orelse {
+                std.debug.print("error: --uses-non-exempt-encryption requires true or false\n", .{});
+                std.process.exit(1);
+            };
         } else if (std.mem.eql(u8, arg, "--codesign-identity")) {
             i += 1;
             if (i >= args.len) {
@@ -507,6 +514,7 @@ fn printUsage() void {
         \\  --bundle-id <id>    CFBundleIdentifier (required with --bundle)
         \\  --app-version <v>   The app's version (CFBundleShortVersionString, android:versionName)
         \\  --build-number <n>  The app's build number (CFBundleVersion, android:versionCode)
+        \\  --uses-non-exempt-encryption <true|false>  ITSAppUsesNonExemptEncryption of an iOS/macOS bundle
         \\  --codesign-identity <name>   Codesigning identity (e.g. "Apple Development: ...")
         \\  --provisioning-profile <path>  .mobileprovision to embed (required for device)
         \\  --entitlements <path>  Entitlements plist (auto-extracted from profile if omitted)
@@ -873,6 +881,7 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
         try bc.setStringIfUnset(allocator, table, "bundleId", merged_config.bundle_id);
         try bc.setOptionalStringIfNull(allocator, table, "appVersion", merged_config.app_version);
         try bc.setOptionalStringIfNull(allocator, table, "buildNumber", merged_config.build_number);
+        try bc.setOptionalBoolIfNull(allocator, table, "usesNonExemptEncryption", merged_config.uses_non_exempt_encryption);
         try bc.setStringIfUnset(allocator, table, "codesignIdentity", merged_config.codesign_identity);
         try bc.setStringIfUnset(allocator, table, "provisioningProfile", merged_config.provisioning_profile);
         // Target triple + framework lists drive the sx bundler's per-platform

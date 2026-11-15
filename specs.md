@@ -6746,10 +6746,10 @@ stdlib default and no implicit prelude.
 `@onBuild(cb: (opt: *@BuildOptions) -> bool)` registers the callback; the
 last registration wins, and a `false` return fails the build. The CLI bundle
 flags (`--bundle <path>` / `--apk <path>`, `--bundle-id`, `--app-version`,
-`--build-number`, `--codesign-identity`, `--provisioning-profile`, `--manifest`,
-`--keystore`) fill the matching field when the `@run` configuration left it `""`
-or null, so the bundler reads one state
-whichever way it was set.
+`--build-number`, `--uses-non-exempt-encryption <true|false>`,
+`--codesign-identity`, `--provisioning-profile`, `--manifest`, `--keystore`)
+fill the matching field when the `@run` configuration left it `""` or null, so
+the bundler reads one state whichever way it was set.
 
 ### @BuildOptions surface
 
@@ -6776,6 +6776,7 @@ binary because no runtime root reaches it.
 | `binaryPath: string` | compiler | path of the freshly-linked binary |
 | `bundlePath: string`, `bundleId: string` | `@run` or CLI | `.app` / `.apk` output; iOS `CFBundleIdentifier` / Android package |
 | `appVersion: ?string`, `buildNumber: ?string` | `@run` or CLI | the app's version and build number: `CFBundleShortVersionString` and `CFBundleVersion` on macOS and iOS (`0.1` and `1` when null), `android:versionName` and `android:versionCode` in a synthesized manifest (`1.0` and `1`), where the build number is an integer |
+| `usesNonExemptEncryption: ?bool` | `@run` or CLI | `ITSAppUsesNonExemptEncryption` in a macOS and an iOS `Info.plist`, which App Store Connect otherwise asks of each build it takes; `null` writes no key |
 | `icon: ?string` | `@run` | the app's icon: a square image `sips` reads (a PNG, an SVG), which the bundler scales to what the target takes, on a host that has `sips`; `null` bundles none |
 | `codesignIdentity: string`, `provisioningProfile: string` | `@run` or CLI | Apple signing identity (`-` = ad-hoc); iOS device `.mobileprovision` |
 | `targetTriple: string` | compiler | canonicalized target triple |

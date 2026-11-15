@@ -146,6 +146,7 @@ pub const entries = [_]Contract{
             .{ .name = "icon", .type_name = "?string" },
             .{ .name = "appVersion", .type_name = "?string" },
             .{ .name = "buildNumber", .type_name = "?string" },
+            .{ .name = "usesNonExemptEncryption", .type_name = "?bool" },
             .{ .name = "codesignIdentity", .type_name = "string" },
             .{ .name = "provisioningProfile", .type_name = "string" },
             .{ .name = "targetTriple", .type_name = "string" },
