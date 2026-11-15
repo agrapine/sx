@@ -6535,13 +6535,13 @@ main :: () -> i32 {
 ```
 modules/std.sx        the prelude — print/format, string ops (concat,
                       pathJoin, ...), List(T), Context + push, the Allocator
-                      interface; spreads c / mem / io / fs / process / encoding /
-                      json / xml / cli / hash / random / log / test / time /
-                      posix / thread / socket / event / compress / deflate /
-                      zlib / gzip / png / zip scopes and names the remaining
-                      module imports
+                      interface; spreads c / mem / io / fs / assets / process /
+                      encoding / json / xml / cli / hash / random / log / test /
+                      time / posix / thread / socket / event / compress /
+                      deflate / zlib / gzip / png / zip scopes and names the
+                      remaining module imports
 modules/std/          mem.sx (CAllocator, GPA, Arena, TrackingAllocator),
-                      fs.sx, process.sx, socket.sx, json.sx, cli.sx, hash.sx,
+                      fs.sx, assets.sx, process.sx, socket.sx, json.sx, cli.sx, hash.sx,
                       password.sx (a second block of the hash scope),
                       random.sx, xml.sx, log.sx, trace.sx, test.sx
 modules/ffi/          objc.sx, objc_block.sx, opengl.sx, quartzcore.sx,
@@ -6553,7 +6553,7 @@ modules/platform/     bundle.sx, uikit.sx, android.sx, sdl3.sx, ... —
                       windowing/bundling backends
 modules/gpu/, modules/ui/   GPU layer + retained UI toolkit
 vendors/              vendored C libraries; the bindings sqlite, mbedtls,
-                      opus, stb_image, stb_truetype, kb_text_shape and file_utils
+                      opus, stb_image, stb_truetype and kb_text_shape
                       (vendors/V/V.sx) are each self-scoped and imported
                       explicitly: @import "vendors/sqlite/sqlite.sx";
                       gives sqlite.Sqlite
@@ -6769,7 +6769,7 @@ binary because no runtime root reaches it.
 |-------|------------|---------|
 | `linkFlags: List(string)` | `addLinkFlag(flag)` | extra linker flags |
 | `frameworks: List(string)` | `addFramework(name)` | `-framework <name>` (Apple) |
-| `assetDirs: List(AssetDir)` | `addAssetDir(src, dest)` | directories of runtime assets to bundle |
+| `assetDirs: List(AssetDir)` | `addAssetDir(src, dest)` | directories of runtime assets to bundle: the contents of `src` go at `dest` under the bundle's asset root, where [`assets.read`](#assetssx-stdlib-module) reads them |
 | `outputPath: string` | `@run` | linked binary path |
 | `wasmShell: string` | `@run` | custom WASM shell template |
 | `binaryPath: string` | compiler | path of the freshly-linked binary |
@@ -6843,6 +6843,30 @@ Every path, command and name is a `string`. A returned `string`
 bundler invokes `codesign`, `plutil`, `security`, `aapt2`, `javac`,
 `d8`, `keytool`, `apksigner`, etc. through `process.run`.
 
+### `assets.sx` stdlib module
+
+[library/modules/std/assets.sx](library/modules/std/assets.sx) reads the assets
+a build bundles with `addAssetDir(src, dest)`:
+
+```sx
+icon := assets.read("art/icon.png") ?? { return; };   // opts.addAssetDir("app/art", "art")
+defer context.allocator.free(icon);
+```
+
+`assets.read(path) -> ?string` gives the bytes of the asset at `path`, owned,
+from `context.allocator`; null when the bundle holds none there. `path` is
+relative to the bundle's asset root: `dest`, then the file's path under `src`.
+
+| Target | Asset root | Read |
+|--------|------------|------|
+| macOS `.app` | `<bundle>/Contents/Resources/` | `fs.readFile`: the SDL platform starts a bundled app in the root |
+| iOS `.app` | `<bundle>/` | `fs.readFile`: the UIKit platform starts the app in the root |
+| Android `.apk` | `assets/` in the archive | the Activity's `AAssetManager`, which `sxAndroidForwardAssets(env, activity)` hands to `assets.installAndroidManager` from `onCreate`; null before it has |
+| unbundled | the directory the program starts in | `fs.readFile` |
+
+`GlyphCache.addFace(path, …)` reads a relative `path` as an asset and an
+absolute one as a file of the device.
+
 ### Apple `.app` flow (`bundle.sx::bundleMain`)
 
 `bundleMain` branches on `opts.isAndroid()` first; the remaining body is
@@ -6876,7 +6900,7 @@ The Android branch:
    - Either shape names the app's `icon` on its `<application>`, `android:icon="@mipmap/ic_launcher"`.
 5. **Compile the sx-defined classes' Java sources** — each loads the app's library in its static initializer, since the system can start a service in a process no Activity ran in. Write each entry's `javaSource` to `<stage>/java/<pkg>/<Cls>.java`, run `javac --release 11 -classpath <android.jar>` to `<stage>/classes/`, run `d8 --release --lib <android.jar> --output <stage>` to produce `<stage>/classes.dex`. `javac` discovered via `$JAVA_HOME/bin/javac` then `command -v javac`.
 6. **`aapt2 link -I <android.jar> --manifest <m> -o <unaligned>`**. With an `icon`, `sips` scales it to `<stage>/res/mipmap-<density>/ic_launcher.png` (48, 72, 96, 144 and 192 pixels from `mdpi` to `xxxhdpi`), `aapt2 compile --dir <stage>/res -o <stage>/res.zip` compiles them, and the link takes `res.zip`.
-7. **Append archives** — `zip -q -r <unaligned> lib/`, then `zip -q <unaligned> classes.dex` (if dex was produced), then `zip` each registered asset dir at its `dest` path.
+7. **Append archives** — `zip -q -r <unaligned> lib/`, then `zip -q <unaligned> classes.dex` (if dex was produced), then `zip` each registered asset dir at `assets/<dest>`.
 8. **`zipalign -f 4 <unaligned> <aligned>`**.
 9. **Debug keystore** — `keytool -genkeypair -keystore <path>` on first use; defaults match Android Studio (`androiddebugkey` alias, password `android`).
 10. **`apksigner sign --ks <ks> --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --out <apk> <aligned>`**.
