@@ -59,6 +59,9 @@ pub const TargetConfig = struct {
     /// `buildNumber` when the `@run` configuration leaves them null.
     app_version: ?[]const u8 = null,
     build_number: ?[]const u8 = null,
+    /// `@BuildOptions.usesNonExemptEncryption` when the `@run` configuration
+    /// leaves it null.
+    uses_non_exempt_encryption: ?bool = null,
     /// Path to a `.apk` file to produce (Android). When set, the linked
     /// `.so` is wrapped into a debug-signed APK ready for `adb install`.
     apk_path: ?[]const u8 = null,

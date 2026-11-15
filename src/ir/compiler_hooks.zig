@@ -113,6 +113,18 @@ pub const BuildConfig = struct {
         f[i] = .{ .string = try alloc.dupe(u8, v) };
     }
 
+    /// Fill a `?bool` field the `@run` configuration left null.
+    pub fn setOptionalBoolIfNull(self: *BuildConfig, alloc: Allocator, table: *const TypeTable, name: []const u8, value: ?bool) !void {
+        const v = value orelse return;
+        const f = (try self.fields(alloc, table)) orelse return;
+        const i = self.fieldIndex(table, name) orelse return error.NoSuchField;
+        if (f[i] == .aggregate) return;
+        const present = try alloc.alloc(Value, 2);
+        present[0] = .{ .boolean = v };
+        present[1] = .{ .boolean = true };
+        f[i] = .{ .aggregate = present };
+    }
+
     /// The items of a `List(string)` field; empty when unset. The strings are
     /// the snapshot's own.
     pub fn getStrings(self: *const BuildConfig, alloc: Allocator, table: *const TypeTable, name: []const u8) ![]const []const u8 {
