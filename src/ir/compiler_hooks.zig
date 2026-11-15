@@ -104,6 +104,15 @@ pub const BuildConfig = struct {
         if (self.getString(table, name).len == 0) try self.setString(alloc, table, name, v);
     }
 
+    /// Fill a `?string` field the `@run` configuration left null.
+    pub fn setOptionalStringIfNull(self: *BuildConfig, alloc: Allocator, table: *const TypeTable, name: []const u8, value: ?[]const u8) !void {
+        const v = value orelse return;
+        const f = (try self.fields(alloc, table)) orelse return;
+        const i = self.fieldIndex(table, name) orelse return error.NoSuchField;
+        if (f[i] == .string) return;
+        f[i] = .{ .string = try alloc.dupe(u8, v) };
+    }
+
     /// The items of a `List(string)` field; empty when unset. The strings are
     /// the snapshot's own.
     pub fn getStrings(self: *const BuildConfig, alloc: Allocator, table: *const TypeTable, name: []const u8) ![]const []const u8 {

@@ -55,6 +55,10 @@ pub const TargetConfig = struct {
     /// Required when `bundle_path` is set. On Android, doubles as the
     /// AndroidManifest package="..." attribute.
     bundle_id: ?[]const u8 = null,
+    /// The app's version and build number, `@BuildOptions.appVersion` and
+    /// `buildNumber` when the `@run` configuration leaves them null.
+    app_version: ?[]const u8 = null,
+    build_number: ?[]const u8 = null,
     /// Path to a `.apk` file to produce (Android). When set, the linked
     /// `.so` is wrapped into a debug-signed APK ready for `adb install`.
     apk_path: ?[]const u8 = null,
@@ -796,7 +800,7 @@ pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, ex
         };
         try argv.append(allocator, "-isysroot");
         try argv.append(allocator, sdk_path);
-        const min_flag: []const u8 = if (target_config.isIOSSimulator()) "-mios-simulator-version-min=14.0" else "-mios-version-min=14.0";
+        const min_flag: []const u8 = if (target_config.isIOSSimulator()) "-mios-simulator-version-min=15.0" else "-mios-version-min=15.0";
         try argv.append(allocator, min_flag);
         // Embedded framework load path: bundle/Frameworks at runtime.
         try argv.append(allocator, "-Wl,-rpath,@executable_path/Frameworks");
