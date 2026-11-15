@@ -497,6 +497,17 @@ fluent.Tappable(fluent.Rect){ child = fluent.Rect{ fill = fill, height = 28.0 },
 
 A mouse hovers the top hit region where its latest event put it, pressed or not, so a button inside a row takes the hover from the row, and a release leaves the hover where the button came up; a touch hovers nothing. The region is found again in each frame that commits, so rows that scroll under a mouse at rest light in turn. The SDL platform reports motion with no button down as `.pointerHover` and the mouse leaving the window as `.pointerLeave`, after which nothing is hovered, and an app pushes both to its root's queue with a batch's other `.input` events.
 
+**What a fluent view says** — a component says what it is to assistive technology with its `says`, a `fluent.Spoken`: `.silent` (it takes taps and is no element), `.text`, `.heading`, `.button`, `.image`, `.toggle`, `.choice`, `.field`, or `.by(closure)`, a label worked out only while something reads the screen. `fluent.tappable` takes it, and a component declares it in its own `render` with `rc.say(frame, what, hit)`, beside the region it declares:
+
+```sx
+fluent.tappable(backIcon, onBack, says = .button("Back"));
+fluent.tappable(stockRow, open, says = .by(mem.closure(||_{ stock } -> fluent.Spoken {
+    .button(format("{}, {}", stock.symbol, stock.price))
+})));
+```
+
+While `fluent.UiRoot.speaking` is set, which the app hands on as it does `reduceMotion`, the committed snapshot's `spokenList` holds a `SpokenRegion { frame, what, hit }` per declaration, in declaration order and bounded by the clip; with it unset the list is empty and `say` does nothing. An element that acts carries its hit region's id in `hit`, and `snapshot.activate(id)` runs the tap handler the committed snapshot holds for that id. `snapshot.unsaid()` lists the hit regions with a tap handler whose id no spoken region carries.
+
 **Volatile** — `@volatileLoad(T, addr)` / `@volatileStore(T, addr, v)` from `core.sx`. Not atomic.
 
 **C-variadic** — a trailing `..` on an `abi(.c)` / `extern` / `export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.
