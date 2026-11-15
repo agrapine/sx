@@ -65,11 +65,11 @@ pub fn main(init: std.process.Init) !void {
             else if (std.mem.eql(u8, raw, "windows-gnu"))
                 "x86_64-windows-gnu"
             else if (std.mem.eql(u8, raw, "ios") or std.mem.eql(u8, raw, "ios-arm"))
-                "arm64-apple-ios14.0"
+                "arm64-apple-ios15.0"
             else if (std.mem.eql(u8, raw, "ios-sim") or std.mem.eql(u8, raw, "ios-sim-arm"))
-                "arm64-apple-ios14.0-simulator"
+                "arm64-apple-ios15.0-simulator"
             else if (std.mem.eql(u8, raw, "ios-sim-x86"))
-                "x86_64-apple-ios14.0-simulator"
+                "x86_64-apple-ios15.0-simulator"
             else if (std.mem.eql(u8, raw, "android") or std.mem.eql(u8, raw, "android-arm64"))
                 "aarch64-linux-android21"
             else if (std.mem.eql(u8, raw, "android-x86_64"))
@@ -155,6 +155,20 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
             target_config.bundle_id = args[i];
+        } else if (std.mem.eql(u8, arg, "--app-version")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("error: --app-version requires a value (e.g. 1.2.0)\n", .{});
+                std.process.exit(1);
+            }
+            target_config.app_version = args[i];
+        } else if (std.mem.eql(u8, arg, "--build-number")) {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("error: --build-number requires a value (e.g. 42)\n", .{});
+                std.process.exit(1);
+            }
+            target_config.build_number = args[i];
         } else if (std.mem.eql(u8, arg, "--codesign-identity")) {
             i += 1;
             if (i >= args.len) {
@@ -491,6 +505,8 @@ fn printUsage() void {
         \\  --lflags <flag>      Extra linker flag (repeatable, e.g. --lflags -sUSE_SDL=2)
         \\  --bundle <Name.app> Wrap the binary in an iOS/macOS .app bundle (after linking)
         \\  --bundle-id <id>    CFBundleIdentifier (required with --bundle)
+        \\  --app-version <v>   The app's version (CFBundleShortVersionString, android:versionName)
+        \\  --build-number <n>  The app's build number (CFBundleVersion, android:versionCode)
         \\  --codesign-identity <name>   Codesigning identity (e.g. "Apple Development: ...")
         \\  --provisioning-profile <path>  .mobileprovision to embed (required for device)
         \\  --entitlements <path>  Entitlements plist (auto-extracted from profile if omitted)
@@ -855,6 +871,8 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
         bc.build_hooks = &build_hooks;
         try bc.setStringIfUnset(allocator, table, "bundlePath", merged_config.bundle_path orelse merged_config.apk_path);
         try bc.setStringIfUnset(allocator, table, "bundleId", merged_config.bundle_id);
+        try bc.setOptionalStringIfNull(allocator, table, "appVersion", merged_config.app_version);
+        try bc.setOptionalStringIfNull(allocator, table, "buildNumber", merged_config.build_number);
         try bc.setStringIfUnset(allocator, table, "codesignIdentity", merged_config.codesign_identity);
         try bc.setStringIfUnset(allocator, table, "provisioningProfile", merged_config.provisioning_profile);
         // Target triple + framework lists drive the sx bundler's per-platform

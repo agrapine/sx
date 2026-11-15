@@ -117,8 +117,8 @@ bundleMain :: (opts: *@BuildOptions) -> bool {
     fs.setMode(exeDest, 493); // 0o755 = preserve executable bit
 
     // Write Info.plist. Per-target shape — iOS needs UIDeviceFamily +
-    // UIApplicationSceneManifest + DTPlatformName, macOS doesn't.
-    plist := buildInfoPlist(opts, exeName, bid);
+    // UIApplicationSceneManifest + the SDK it is built against, macOS doesn't.
+    plist := if isMac then macosInfoPlist(opts, exeName, bid) else iosInfoPlist(opts, exeName, bid, iosSdk(opts) ?? { return false; });
     plistPath := concat(plistDir, "/Info.plist");
     if !fs.writeFile(plistPath, plist) {
         print("error: bundle: write Info.plist failed\n");
@@ -209,22 +209,108 @@ bundleMain :: (opts: *@BuildOptions) -> bool {
     true
 }
 
-// Minimum iOS version baked into the Info.plist — matches what the
-// Zig path emitted for years. Lift to a setter when a real consumer
-// needs a higher floor.
-IOS_MIN_OS : string : "14.0";
+// The iOS version an app needs, which its Info.plist and its icon name; the
+// driver builds an iOS binary for the same version. App Store Connect refuses
+// an app below 15.0 from April 2027.
+IOS_MIN_OS : string : "15.0";
 
-// Build the Info.plist body for the current target. iOS-shaped plists
-// carry the keys the iOS launcher needs (UIDeviceFamily,
-// LSRequiresIPhoneOS, UIApplicationSceneManifest, DTPlatformName,
-// MinimumOSVersion); macOS doesn't need any of those.
+// The SDK an iOS bundle is built against, the Xcode that ships it and the OS
+// build of the host that builds it, which the Info.plist names for App Store
+// Connect.
+IosSdk :: struct {
+    // `xcrun --sdk <sdk> --show-sdk-version` and `--show-sdk-build-version`.
+    version: string;
+    build: string;
+    // `xcodebuild -version`: the version in its `DTXcode` form
+    // (`xcodeVersionKey`) and the build.
+    xcode: string;
+    xcodeBuild: string;
+    // `sw_vers -buildVersion`.
+    hostBuild: string;
+}
+
+// The `xcrun` name of the SDK an iOS target builds against.
+iosSdkName :: (opts: *@BuildOptions) -> string => if opts.isIosSimulator() then "iphonesimulator" else "iphoneos";
+
+// The `IosSdk` of this build, read from the host's tools.
+iosSdk :: (opts: *@BuildOptions) -> ?IosSdk {
+    name := iosSdkName(opts);
+    version := toolOutput(format("xcrun --sdk {} --show-sdk-version 2>&1", name), "xcrun") ?? { return null; };
+    build := toolOutput(format("xcrun --sdk {} --show-sdk-build-version 2>&1", name), "xcrun") ?? { return null; };
+    xcode := toolOutput("xcodebuild -version 2>&1", "xcodebuild") ?? { return null; };
+    xcodeVersion := lineAfter(xcode, "Xcode ") ?? {
+        print("error: bundle: xcodebuild -version names no Xcode version:\n{}\n", xcode);
+        return null;
+    };
+    xcodeBuild := lineAfter(xcode, "Build version ") ?? {
+        print("error: bundle: xcodebuild -version names no build version:\n{}\n", xcode);
+        return null;
+    };
+    hostBuild := toolOutput("sw_vers -buildVersion 2>&1", "sw_vers") ?? { return null; };
+    IosSdk{ version = version, build = build, xcode = xcodeVersionKey(xcodeVersion), xcodeBuild = xcodeBuild, hostBuild = hostBuild }
+}
+
+// The `DTXcode` form of an Xcode version: the major version in two digits,
+// then the minor and the patch version in one digit each; `26.0.1` is `2601`,
+// `9.4` is `0940`.
+xcodeVersionKey :: (version: string) -> string {
+    parts : [3]string = .["", "0", "0"];
+    part : i64 = 0;
+    start : i64 = 0;
+    i : i64 = 0;
+    while i <= version.len {
+        if i == version.len or version[i] == '.' {
+            if part < 3 { parts[part] = version[start .. i]; }
+            part += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    major := if parts[0].len == 1 then concat("0", parts[0]) else parts[0];
+    concat(major, parts[1], parts[2])
+}
+
+// The rest of the line of `text` that starts with `prefix`.
+lineAfter :: (text: string, prefix: string) -> ?string {
+    start : i64 = 0;
+    while start < text.len {
+        end := start;
+        while end < text.len and text[end] != '\n' { end += 1; }
+        line := text[start .. end];
+        if line.len >= prefix.len and line[0 .. prefix.len] == prefix { return line[prefix.len .. line.len]; }
+        start = end + 1;
+    }
+    null
+}
+
+// The `CFBundleShortVersionString` and `CFBundleVersion` of an Apple bundle.
+appleVersionKeys :: (opts: *@BuildOptions) -> string {
+    format(@string PLIST
+    <key>CFBundleVersion</key>
+    <string>{}</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{}</string>
+PLIST, xml.escape(opts.buildNumber ?? "1"), xml.escape(opts.appVersion ?? "0.1"))
+}
+
+// The Info.plist of an iOS bundle: the keys the iOS launcher needs
+// (UIDeviceFamily, LSRequiresIPhoneOS, UIApplicationSceneManifest,
+// MinimumOSVersion), and the `DT*` keys, `BuildMachineOSBuild` and
+// `CFBundleSupportedPlatforms` that name what it is built with, which App
+// Store Connect validates; a device bundle requires an arm64 device.
 // CADisableMinimumFrameDurationOnPhone lifts the 60 Hz CADisplayLink cap
 // on ProMotion phones; without it the display link ignores any preferred
 // rate above 60.
-buildInfoPlist :: (opts: *@BuildOptions, exeName: string, bundleId: string) -> string {
-    if opts.isIos() {
-        platformKey := if opts.isIosSimulator() then "iPhoneSimulator" else "iPhoneOS";
-        return format(@string PLIST
+iosInfoPlist :: (opts: *@BuildOptions, exeName: string, bundleId: string, sdk: IosSdk) -> string {
+    name := iosSdkName(opts);
+    platform := if opts.isIosSimulator() then "iPhoneSimulator" else "iPhoneOS";
+    capabilities := if opts.isIosSimulator() then "" else @string PLIST
+    <key>UIRequiredDeviceCapabilities</key>
+    <array>
+        <string>arm64</string>
+    </array>
+PLIST;
+    format(@string PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -237,15 +323,11 @@ buildInfoPlist :: (opts: *@BuildOptions, exeName: string, bundleId: string) -> s
     <string>{}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-    <key>CFBundleShortVersionString</key>
-    <string>0.1</string>
-    <key>MinimumOSVersion</key>
+{}    <key>MinimumOSVersion</key>
     <string>{}</string>
 {}    <key>LSRequiresIPhoneOS</key>
     <true/>
-    <key>CADisableMinimumFrameDurationOnPhone</key>
+{}    <key>CADisableMinimumFrameDurationOnPhone</key>
     <true/>
     <key>UILaunchScreen</key>
     <dict/>
@@ -266,15 +348,37 @@ buildInfoPlist :: (opts: *@BuildOptions, exeName: string, bundleId: string) -> s
             </array>
         </dict>
     </dict>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>{}</string>
+    </array>
     <key>DTPlatformName</key>
+    <string>{}</string>
+    <key>DTPlatformVersion</key>
+    <string>{}</string>
+    <key>DTPlatformBuild</key>
+    <string>{}</string>
+    <key>DTSDKName</key>
+    <string>{}{}</string>
+    <key>DTSDKBuild</key>
+    <string>{}</string>
+    <key>DTXcode</key>
+    <string>{}</string>
+    <key>DTXcodeBuild</key>
+    <string>{}</string>
+    <key>DTCompiler</key>
+    <string>com.apple.compilers.llvm.clang.1_0</string>
+    <key>BuildMachineOSBuild</key>
     <string>{}</string>
 {}</dict>
 </plist>
-PLIST, xml.escape(bundleId), xml.escape(exeName), xml.escape(exeName), IOS_MIN_OS, iosDeviceFamilyKeys(opts.iosDeviceFamilies), platformKey, infoPlistClaims(opts, bundleId));
-    }
+PLIST, xml.escape(bundleId), xml.escape(exeName), xml.escape(exeName), appleVersionKeys(opts), IOS_MIN_OS, iosDeviceFamilyKeys(opts.iosDeviceFamilies), capabilities,
+        platform, name, xml.escape(sdk.version), xml.escape(sdk.build), name, xml.escape(sdk.version), xml.escape(sdk.build), xml.escape(sdk.xcode), xml.escape(sdk.xcodeBuild), xml.escape(sdk.hostBuild),
+        infoPlistClaims(opts, bundleId))
+}
 
-    // macOS (and any non-iOS Apple target) — the minimal plist both
-    // launchers will accept.
+// The Info.plist of a macOS bundle.
+macosInfoPlist :: (opts: *@BuildOptions, exeName: string, bundleId: string) -> string {
     format(@string PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -288,13 +392,9 @@ PLIST, xml.escape(bundleId), xml.escape(exeName), xml.escape(exeName), IOS_MIN_O
     <string>{}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-    <key>CFBundleShortVersionString</key>
-    <string>0.1</string>
-{}</dict>
+{}{}</dict>
 </plist>
-PLIST, xml.escape(bundleId), xml.escape(exeName), xml.escape(exeName), infoPlistClaims(opts, bundleId))
+PLIST, xml.escape(bundleId), xml.escape(exeName), xml.escape(exeName), appleVersionKeys(opts), infoPlistClaims(opts, bundleId))
 }
 
 runsOnIphone :: (families: IosDeviceFamilies) -> bool => families != .ipad;
@@ -388,6 +488,23 @@ runTool :: (cmd: string, tool: string) -> bool {
     false
 }
 
+// The output of `cmd`, which folds its stderr into its stdout, without its
+// trailing newlines; a failure prints the output under `tool`'s name.
+toolOutput :: (cmd: string, tool: string) -> ?string {
+    if r := process.run(cmd) {
+        if r.exitCode != 0 {
+            print("error: {} failed:\n", tool);
+            print("{}", r.stdout);
+            return null;
+        }
+        out := r.stdout;
+        while out.len > 0 and out[out.len - 1] == '\n' { out = out[0 .. out.len - 1]; }
+        return out;
+    }
+    print("error: {} spawn failed\n", tool);
+    null
+}
+
 // Whether `sips` reads `icon` as a square image; prints why not.
 iconIsSquare :: (icon: string) -> bool {
     if process.findExecutable("sips") == null {
@@ -472,12 +589,16 @@ iosIcon :: (opts: *@BuildOptions, icon: string, stage: string, bundle: string) -
         print("error: bundle: cannot create dir {}\n", iconSet);
         return false;
     }
-    if !scaleIcon(icon, 1024, pathJoin(iconSet, "icon.png")) { return false; }
+    scaled := pathJoin(iconSet, "icon.png");
+    if !scaleIcon(icon, 1024, scaled) { return false; }
+    if opts.isIosDevice() and iconHasAlpha(scaled) {
+        print("warning: bundle: the icon '{}' has an alpha channel, which App Store Connect refuses in an iOS app's icon\n", icon);
+    }
     if !fs.writeFile(pathJoin(iconSet, "Contents.json"), IOS_ICON_SET) {
         print("error: bundle: cannot write the icon set under {}\n", iconSet);
         return false;
     }
-    platform := if opts.isIosSimulator() then "iphonesimulator" else "iphoneos";
+    platform := iosSdkName(opts);
     reported := pathJoin(stage, "icons.plist");
     families := opts.iosDeviceFamilies;
     devices := "";
@@ -487,6 +608,14 @@ iosIcon :: (opts: *@BuildOptions, icon: string, stage: string, bundle: string) -
     if !runTool(compile, "actool") { return false; }
     if !insertReportedIcons("CFBundleIcons", reported, bundle) { return false; }
     !runsOnIpad(families) or insertReportedIcons("CFBundleIcons~ipad", reported, bundle)
+}
+
+// Whether the image at `png` has an alpha channel.
+iconHasAlpha :: (png: string) -> bool {
+    if r := process.run(format("sips -g hasAlpha \"{}\" 2>/dev/null | grep -q 'hasAlpha: yes'", png)) {
+        return r.exitCode == 0;
+    }
+    false
 }
 
 // Put the `key` that `actool` reported in the plist `reported` into the
@@ -1232,6 +1361,8 @@ libNameFromSoBasename :: (basename: string) -> string {
 buildAndroidManifest :: (opts: *@BuildOptions, package: string, libName: string) -> string {
     pkgEsc := xml.escape(package);
     libEsc := xml.escape(libName);
+    versionCode := xml.escape(opts.buildNumber ?? "1");
+    versionName := xml.escape(opts.appVersion ?? "1.0");
     if opts.jniMainRuntimePaths.len > 0 {
         // First `main = true` decl drives the Activity. The runtimePath
         // uses `/` separators; Java fully-qualified class names use
@@ -1243,8 +1374,8 @@ buildAndroidManifest :: (opts: *@BuildOptions, package: string, libName: string)
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="{}"
-    android:versionCode="1"
-    android:versionName="1.0">
+    android:versionCode="{}"
+    android:versionName="{}">
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 {}    <application android:label="{}"{} android:hasCode="true">
@@ -1262,15 +1393,15 @@ buildAndroidManifest :: (opts: *@BuildOptions, package: string, libName: string)
 {}        </activity>
 {}{}    </application>
 </manifest>
-MANIFEST, pkgEsc, androidPermissions(opts), libEsc, androidIconAttribute(opts), clsEsc, libEsc, androidLinkFilters(opts), androidServices(opts), androidReceivers(opts));
+MANIFEST, pkgEsc, versionCode, versionName, androidPermissions(opts), libEsc, androidIconAttribute(opts), clsEsc, libEsc, androidLinkFilters(opts), androidServices(opts), androidReceivers(opts));
     }
     // NativeActivity fallback — the .so provides ANativeActivity_onCreate.
     format(@string MANIFEST
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="{}"
-    android:versionCode="1"
-    android:versionName="1.0">
+    android:versionCode="{}"
+    android:versionName="{}">
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
     <application android:label="{}"{} android:hasCode="false">
         <activity
@@ -1286,7 +1417,7 @@ MANIFEST, pkgEsc, androidPermissions(opts), libEsc, androidIconAttribute(opts), 
         </activity>
     </application>
 </manifest>
-MANIFEST, pkgEsc, libEsc, androidIconAttribute(opts), libEsc, libEsc)
+MANIFEST, pkgEsc, versionCode, versionName, libEsc, androidIconAttribute(opts), libEsc, libEsc)
 }
 
 ANDROID_JOB_SERVICE :: "android.app.job.JobService";

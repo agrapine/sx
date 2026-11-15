@@ -6745,9 +6745,10 @@ stdlib default and no implicit prelude.
 
 `@onBuild(cb: (opt: *@BuildOptions) -> bool)` registers the callback; the
 last registration wins, and a `false` return fails the build. The CLI bundle
-flags (`--bundle <path>` / `--apk <path>`, `--bundle-id`, `--codesign-identity`,
-`--provisioning-profile`, `--manifest`, `--keystore`) fill the matching field
-when the `@run` configuration left it `""`, so the bundler reads one state
+flags (`--bundle <path>` / `--apk <path>`, `--bundle-id`, `--app-version`,
+`--build-number`, `--codesign-identity`, `--provisioning-profile`, `--manifest`,
+`--keystore`) fill the matching field when the `@run` configuration left it `""`
+or null, so the bundler reads one state
 whichever way it was set.
 
 ### @BuildOptions surface
@@ -6774,6 +6775,7 @@ binary because no runtime root reaches it.
 | `wasmShell: string` | `@run` | custom WASM shell template |
 | `binaryPath: string` | compiler | path of the freshly-linked binary |
 | `bundlePath: string`, `bundleId: string` | `@run` or CLI | `.app` / `.apk` output; iOS `CFBundleIdentifier` / Android package |
+| `appVersion: ?string`, `buildNumber: ?string` | `@run` or CLI | the app's version and build number: `CFBundleShortVersionString` and `CFBundleVersion` on macOS and iOS (`0.1` and `1` when null), `android:versionName` and `android:versionCode` in a synthesized manifest (`1.0` and `1`), where the build number is an integer |
 | `icon: ?string` | `@run` | the app's icon: a square image `sips` reads (a PNG, an SVG), which the bundler scales to what the target takes, on a host that has `sips`; `null` bundles none |
 | `codesignIdentity: string`, `provisioningProfile: string` | `@run` or CLI | Apple signing identity (`-` = ad-hoc); iOS device `.mobileprovision` |
 | `targetTriple: string` | compiler | canonicalized target triple |
@@ -6875,10 +6877,10 @@ the Apple path. Per target:
 | Step | macOS | iOS sim | iOS device |
 |------|-------|---------|------------|
 | Stage `<bundle>` (rm-rf + mkdir + copy binary + set exe bit) | ✓ | ✓ | ✓ |
-| Write `Info.plist` | minimal `CFBundle*` | + `LSRequiresIPhoneOS` + `UILaunchScreen` + `UIApplicationSceneManifest` + `DTPlatformName=iPhoneSimulator` | + same with `DTPlatformName=iPhoneOS` |
+| Write `Info.plist` | minimal `CFBundle*` | + `MinimumOSVersion` 15.0, the deployment target the binary and the C objects are built for + `LSRequiresIPhoneOS` + `UILaunchScreen` + `UIApplicationSceneManifest` + what the bundle is built with, which App Store Connect validates: `CFBundleSupportedPlatforms` (`iPhoneSimulator`), `DTPlatformName` (`iphonesimulator`), `DTPlatformVersion`, `DTPlatformBuild`, `DTSDKName`, `DTSDKBuild` (`xcrun --sdk <sdk> --show-sdk-version` / `--show-sdk-build-version`), `DTXcode` (the `xcodebuild -version` in four digits, `26.0.1` as `2601`), `DTXcodeBuild`, `DTCompiler`, `BuildMachineOSBuild` (`sw_vers -buildVersion`) | + same with `iPhoneOS` / `iphoneos`, and `UIRequiredDeviceCapabilities` `arm64` |
 | List `iosDeviceFamilies` in `Info.plist` | — | `UIDeviceFamily` holds 1 for the iPhone and 2 for the iPad; with the iPad, `UISupportedInterfaceOrientations~ipad` holds the four orientations, which iPadOS requires, with the launch screen, of an app it resizes in Split View | same |
 | Claim the app's links and fetch in `Info.plist` | `CFBundleURLTypes` for `urlSchemes` | + `UIBackgroundModes` `fetch` and `BGTaskSchedulerPermittedIdentifiers` for `backgroundFetch` | same |
-| Bundle `icon`, staged in `<bundle>.icon` | the ten sizes of an iconset (`sips`), packed by `iconutil` into `Contents/Resources/AppIcon.icns`, which `CFBundleIconFile` names | the `AppIcon` set of an asset catalog holding the icon at 1024 pixels, compiled by `xcrun actool` for the devices of `iosDeviceFamilies` into `Assets.car` and the loose `AppIcon60x60@2x.png` and `AppIcon76x76@2x~ipad.png`; the `CFBundleIcons` `actool` reports (the loose files and `CFBundleIconName`) goes into `Info.plist`, and with the iPad its `CFBundleIcons~ipad` | same |
+| Bundle `icon`, staged in `<bundle>.icon` | the ten sizes of an iconset (`sips`), packed by `iconutil` into `Contents/Resources/AppIcon.icns`, which `CFBundleIconFile` names | the `AppIcon` set of an asset catalog holding the icon at 1024 pixels, compiled by `xcrun actool` for the devices of `iosDeviceFamilies` into `Assets.car` and the loose `AppIcon60x60@2x.png` and `AppIcon76x76@2x~ipad.png`; the `CFBundleIcons` `actool` reports (the loose files and `CFBundleIconName`) goes into `Info.plist`, and with the iPad its `CFBundleIcons~ipad` | same, with a warning when the scaled icon has an alpha channel, which App Store Connect refuses |
 | Embed provisioning profile to `<bundle>/embedded.mobileprovision` | — | — | when `opts.provisioningProfile` set |
 | Embed `Frameworks/<Name>.framework/` (recursive `cp -R` per `-F` search path) | — | when present | when present |
 | Extract entitlements (`security cms -D` + `plutil -extract Entitlements` + `plutil -extract ApplicationIdentifierPrefix.0` + `plutil -replace application-identifier` resolving `<TEAM>.*` → `<TEAM>.<bundleId>`) | — | — | when `opts.provisioningProfile` set |
