@@ -59,6 +59,10 @@ MTL_TEXTURE_USAGE_RENDER_TARGET :u64: 0x4;
 // MTLPrimitiveType.
 MTL_PRIMITIVE_TYPE_TRIANGLE :u64: 3;
 
+// MTLCommandBufferStatus. The one status past it is an error, which ends
+// a command buffer as well.
+MTL_COMMAND_BUFFER_STATUS_COMPLETED :u64: 4;
+
 // MTLIndexType. drawIndexed is u32-indexed.
 MTL_INDEX_TYPE_UINT32 :u64: 1;
 
@@ -236,12 +240,13 @@ CAMetalDrawable :: @ObjcClass("CAMetalDrawable") extern {
     present :: (self: *Self);
 }
 
-MTLCommandBuffer :: @ObjcClass("MTLCommandBuffer") extern {
+MTLCommandBuffer :: @ObjcClass("MTLCommandBuffer", extends = NSObject) extern {
     renderCommandEncoderWithDescriptor :: (self: *Self, pass: *MTLRenderPassDescriptor) -> *MTLRenderCommandEncoder;
     blitCommandEncoder :: (self: *Self) -> *MTLBlitCommandEncoder;
     presentDrawable :: (self: *Self, drawable: *CAMetalDrawable);
     presentDrawable_atTime :: (self: *Self, drawable: *CAMetalDrawable, t: f64);
     commit :: (self: *Self);
+    status :: (self: *Self) -> u64;
     waitUntilScheduled :: (self: *Self);
     waitUntilCompleted :: (self: *Self);
 }
@@ -273,6 +278,13 @@ MetalShaderSlot :: struct {
     pipelines: [3][4]?*MTLRenderPipelineState = .[
         .[null, null, null, null], .[null, null, null, null], .[null, null, null, null],
     ];
+}
+
+// A vertex buffer. `boundIn` is what `MetalGPU.committed` reads once the
+// last command buffer to bind it is committed.
+MetalBufferSlot :: struct {
+    buf: *MTLBuffer = null;
+    boundIn: i64 = 0;
 }
 
 // Pixel sub-format storage for textures. Tracks the bytes-per-pixel for the
@@ -346,7 +358,14 @@ MetalGPU :: struct {
     depthStates: [4]?*MTLDepthStencilState = .[null, null, null, null];
 
     boundIndex: *MTLBuffer = null;
-    boundInstance: *MTLBuffer = null;
+    boundInstance: ?BufferHandle = null;
+
+    // The command buffers committed so far, and of them those the GPU has
+    // finished. A queue runs its command buffers in commit order, so
+    // `inFlight` holds the rest oldest first, each retained.
+    committed: i64 = 0;
+    drawn: i64 = 0;
+    inFlight: List(*MTLCommandBuffer) = .{};
 
     // The shader whose pipeline the live encoder holds; 0 before
     // setShader in a frame.
@@ -366,7 +385,7 @@ MetalGPU :: struct {
 
     // Resource tables. Handles are 1-based indices (0 = invalid).
     shaders:  List(MetalShaderSlot)         = .{};
-    buffers:  List(*MTLBuffer)              = .{};
+    buffers:  List(MetalBufferSlot)         = .{};
     indices:  List(*MTLBuffer)              = .{};
     textures: List(TextureSlot)             = .{};
     targets:  List(?MetalRenderTarget)      = .{};
@@ -380,13 +399,32 @@ MetalGPU :: struct {
         self.indices.allocator = a;
         self.textures.allocator = a;
         self.targets.allocator = a;
+        self.inFlight.allocator = a;
     }
 
     // Handle → retained object lookups shared by the buffer/shader paths.
     lookupBuffer :: (self: *MetalGPU, handle: u32) -> *MTLBuffer {
         if handle == 0 { return null; }
         if handle > self.buffers.len { return null; }
-        self.buffers.items[handle - 1]
+        self.buffers.items[handle - 1].buf
+    }
+
+    // Commits the open command buffer, which the GPU draws some time
+    // after: it stays in `inFlight` until then.
+    commit :: (self: *MetalGPU) {
+        self.settle();
+        self.cmdBuffer.commit();
+        self.cmdBuffer.retain();
+        self.inFlight.append(self.cmdBuffer);
+        self.committed += 1;
+    }
+
+    // Drops from `inFlight` the command buffers the GPU has finished.
+    settle :: (self: *MetalGPU) {
+        while self.inFlight.len > 0 and self.inFlight.items[0].status() >= MTL_COMMAND_BUFFER_STATUS_COMPLETED {
+            self.inFlight.remove(0).release();
+            self.drawn += 1;
+        }
     }
 
     lookupIndex :: (self: *MetalGPU, handle: u32) -> *MTLBuffer {
@@ -822,7 +860,7 @@ impl GPU for MetalGPU {
         if self.frameTexture != null { return; }
         // A queue runs its command buffers in commit order, so the frame
         // committed after this one samples what the pass drew.
-        self.cmdBuffer.commit();
+        self.commit();
         self.cmdBuffer = null;
     }
 
@@ -873,7 +911,7 @@ impl GPU for MetalGPU {
             // commit, wait until the buffer is scheduled, then present the
             // drawable directly. A present queued on the command buffer
             // fires after the transaction flushes, and the layer drops it.
-            self.cmdBuffer.commit();
+            self.commit();
             self.cmdBuffer.waitUntilScheduled();
             self.drawable.present();
         } else {
@@ -884,7 +922,7 @@ impl GPU for MetalGPU {
                     self.cmdBuffer.presentDrawable(self.drawable);
                 }
             }
-            self.cmdBuffer.commit();
+            self.commit();
         }
 
         // Offscreen mode has no vsync to hide behind: the caller reads the
@@ -947,7 +985,7 @@ impl GPU for MetalGPU {
         buf := self.device.newBufferWithLength_options(sizeBytes.(u64), 0);
         if buf == null { return 0; }
 
-        self.buffers.append(buf);
+        self.buffers.append(.{ buf = buf });
         self.buffers.len.(u32)
     }
 
@@ -998,6 +1036,13 @@ impl GPU for MetalGPU {
         baseI : i64 = @reinterpret(isize, base);
         dstAt : *void = @reinterpret(*void, baseI + byteOffset);
         c.memcpy(dstAt, data, sizeBytes);
+    }
+
+    bufferInFlight :: (self: *MetalGPU, buf: BufferHandle) -> bool {
+        if buf == 0 { return false; }
+        if buf > self.buffers.len { return false; }
+        self.settle();
+        self.buffers.items[buf - 1].boundIn > self.drawn
     }
 
     createTexture :: (self: *MetalGPU, w: i32, h: i32, format: TextureFormat, pixels: *void) -> TextureHandle {
@@ -1097,11 +1142,11 @@ impl GPU for MetalGPU {
     destroyBuffer :: (self: *MetalGPU, buf: BufferHandle) {
         if buf == 0 { return; }
         if buf > self.buffers.len { return; }
-        obj := self.buffers.items[buf - 1];
+        obj := self.buffers.items[buf - 1].buf;
         if obj == null { return; }
-        if self.boundInstance == obj { self.boundInstance = null; }
+        if self.boundInstance == buf { self.boundInstance = null; }
         obj.release();
-        self.buffers.items[buf - 1] = null;
+        self.buffers.items[buf - 1] = .{};
     }
 
     destroyIndexBuffer :: (self: *MetalGPU, buf: IndexHandle) {
@@ -1153,6 +1198,7 @@ impl GPU for MetalGPU {
         mbuf := self.lookupBuffer(buf);
         if mbuf == null { return; }
         self.encoder.setVertexBuffer_offset_atIndex(mbuf, 0, 0);
+        self.buffers.items[buf - 1].boundIn = self.committed + 1;
     }
 
     setIndexBuffer :: (self: *MetalGPU, buf: IndexHandle) {
@@ -1160,7 +1206,8 @@ impl GPU for MetalGPU {
     }
 
     setInstanceBuffer :: (self: *MetalGPU, buf: BufferHandle) {
-        self.boundInstance = self.lookupBuffer(buf);
+        self.boundInstance = null;
+        if self.lookupBuffer(buf) != null { self.boundInstance = buf; }
     }
 
     setTexture :: (self: *MetalGPU, slot: u32, tex: TextureHandle) {
@@ -1272,7 +1319,9 @@ impl GPU for MetalGPU {
         if indexCount <= 0 { return; }
         if indexOffset < 0 { return; }
         if instanceCount <= 0 { return; }
-        self.encoder.setVertexBuffer_offset_atIndex(self.boundInstance, 0, MTL_INSTANCE_BUFFER_INDEX);
+        instances : *MetalBufferSlot = *self.buffers.items[self.boundInstance?! - 1];
+        self.encoder.setVertexBuffer_offset_atIndex(instances.buf, 0, MTL_INSTANCE_BUFFER_INDEX);
+        instances.boundIn = self.committed + 1;
         byteOffset : u64 = (indexOffset * 4).(u64);
         self.encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount(
             MTL_PRIMITIVE_TYPE_TRIANGLE, indexCount.(u64), MTL_INDEX_TYPE_UINT32,
