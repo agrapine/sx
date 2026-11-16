@@ -371,12 +371,8 @@ pub const CoercionResolver = struct {
 
     /// `dst_ty` is an Obj-C or JNI class `src_ty`'s `extends =` chain reaches.
     fn runtimeAncestor(self: CoercionResolver, src_ty: TypeId, dst_ty: TypeId) bool {
-        const tt = &self.l.module.types;
-        const src = tt.get(src_ty);
-        const dst = tt.get(dst_ty);
-        if (src != .@"struct" or dst != .@"struct") return false;
-        var current = self.l.program_index.lookup(.runtime_class, tt.getString(src.@"struct".name)) orelse return false;
-        const target = self.l.program_index.lookup(.runtime_class, tt.getString(dst.@"struct".name)) orelse return false;
+        var current = self.l.program_index.runtimeClassOf(src_ty) orelse return false;
+        const target = self.l.program_index.runtimeClassOf(dst_ty) orelse return false;
         if (current.runtime != target.runtime) return false;
         if (current.runtime != .objc_class and current.runtime != .jni_class) return false;
         while (true) {

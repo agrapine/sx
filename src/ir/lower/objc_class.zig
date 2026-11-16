@@ -47,10 +47,7 @@ pub fn lookupObjcPropertyOnPointer(self: *Lowering, obj_ty: TypeId, field_name: 
     if (obj_ty.isBuiltin()) return null;
     const ptr_info = self.module.types.get(obj_ty);
     if (ptr_info != .pointer) return null;
-    const pointee_info = self.module.types.get(ptr_info.pointer.pointee);
-    if (pointee_info != .@"struct") return null;
-    const struct_name = self.module.types.getString(pointee_info.@"struct".name);
-    const fcd = self.program_index.lookup(.runtime_class, struct_name) orelse return null;
+    const fcd = self.program_index.runtimeClassOf(ptr_info.pointer.pointee) orelse return null;
     if (fcd.runtime != .objc_class and fcd.runtime != .objc_protocol) return null;
     return self.findRuntimePropertyInChain(fcd, field_name);
 }
@@ -70,10 +67,21 @@ pub fn findRuntimeMethodInChain(self: *Lowering, fcd: *const ast.RuntimeClassDec
     }
 }
 
-/// The class method `Alias.method` names: one the runtime class behind the
-/// alias declares without `self: *Self`.
-pub fn findRuntimeClassMethod(self: *Lowering, alias: []const u8, method_name: []const u8) ?struct { fcd: *const ast.RuntimeClassDecl, method: ast.RuntimeMethodDecl } {
-    const fcd = self.program_index.lookup(.runtime_class, alias) orelse return null;
+/// The class method `Alias.method` names: one the runtime class the head
+/// `Alias` resolves to declares without `self: *Self`.
+pub fn findRuntimeClassMethod(self: *Lowering, head: *const Node, method_name: []const u8) ?struct { fcd: *const ast.RuntimeClassDecl, method: ast.RuntimeMethodDecl } {
+    const alias = switch (head.data) {
+        .identifier => |id| id.name,
+        .type_expr => |te| te.name,
+        else => return null,
+    };
+    // A class's head spells a name the class is registered under, so any
+    // other head names no class without being resolved.
+    if (!self.program_index.contains(.runtime_class, alias)) return null;
+    const fcd = switch (self.staticStructHead(head)) {
+        .resolved => |ty| self.program_index.runtimeClassOf(ty) orelse return null,
+        .ambiguous, .not_visible, .none => return null,
+    };
     for (fcd.members) |m| switch (m) {
         .method => |md| if (md.is_static and std.mem.eql(u8, md.name, method_name)) return .{ .fcd = fcd, .method = md },
         else => {},
@@ -110,10 +118,7 @@ pub fn lookupObjcDefinedStateFieldOnPointer(self: *Lowering, obj_ty: TypeId, fie
     if (obj_ty.isBuiltin()) return null;
     const ptr_info = self.module.types.get(obj_ty);
     if (ptr_info != .pointer) return null;
-    const pointee_info = self.module.types.get(ptr_info.pointer.pointee);
-    if (pointee_info != .@"struct") return null;
-    const struct_name = self.module.types.getString(pointee_info.@"struct".name);
-    const fcd = self.program_index.lookup(.runtime_class, struct_name) orelse return null;
+    const fcd = self.program_index.runtimeClassOf(ptr_info.pointer.pointee) orelse return null;
     // Only sx-defined Obj-C classes have a state struct. Extern (referenced)
     // runtime classes' fields are purely declaration metadata (no state).
     if (fcd.is_extern or fcd.runtime != .objc_class) return null;

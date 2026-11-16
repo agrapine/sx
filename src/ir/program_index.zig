@@ -958,6 +958,9 @@ pub const ProgramIndex = struct {
     environment_names: std.AutoHashMap(imports.EnvironmentId, std.StringHashMap(imports.DeclId)),
     /// Erased/bound protocol TypeId → its declaration.
     protocol_types: std.AutoHashMap(TypeId, imports.DeclId),
+    /// Runtime-class TypeId → the declaration whose `.runtime_class` fact is
+    /// that class.
+    runtime_class_types: std.AutoHashMap(TypeId, imports.DeclId),
     lookup_memo: resolver.LookupMemo,
 
     // ── Import / visibility ──
@@ -996,6 +999,7 @@ pub const ProgramIndex = struct {
             .names = names,
             .environment_names = .init(alloc),
             .protocol_types = std.AutoHashMap(TypeId, imports.DeclId).init(alloc),
+            .runtime_class_types = std.AutoHashMap(TypeId, imports.DeclId).init(alloc),
             .lookup_memo = .init(alloc),
         };
     }
@@ -1008,6 +1012,7 @@ pub const ProgramIndex = struct {
         while (it.next()) |index| index.deinit();
         self.environment_names.deinit();
         self.protocol_types.deinit();
+        self.runtime_class_types.deinit();
         self.lookup_memo.deinit();
     }
 
@@ -1135,6 +1140,15 @@ pub const ProgramIndex = struct {
 
     pub fn bindProtocolType(self: *ProgramIndex, ty: TypeId, id: imports.DeclId) void {
         self.protocol_types.put(ty, id) catch {};
+    }
+
+    /// The runtime class whose type `ty` is.
+    pub fn runtimeClassOf(self: *const ProgramIndex, ty: TypeId) ?*const ast.RuntimeClassDecl {
+        return self.get(.runtime_class, self.runtime_class_types.get(ty) orelse return null);
+    }
+
+    pub fn bindRuntimeClassType(self: *ProgramIndex, ty: TypeId, id: imports.DeclId) void {
+        self.runtime_class_types.put(ty, id) catch @panic("out of memory");
     }
 
     /// The function declaration `ref` authors — reading it out of the facts, or

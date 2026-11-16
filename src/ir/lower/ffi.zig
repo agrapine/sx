@@ -416,9 +416,32 @@ pub fn resolveRuntimeMethodReturnType(
 }
 
 pub fn runtimeClassStructType(self: *Lowering, fcd: *const ast.RuntimeClassDecl) TypeId {
-    const name_id = self.module.types.internString(fcd.name);
-    if (self.module.types.findByName(name_id)) |existing| return existing;
-    return self.module.types.intern(.{ .@"struct" = .{ .name = name_id, .fields = &.{} } });
+    return self.runtime_class_type_by_name.get(fcd.name).?;
+}
+
+/// The opaque type a runtime class's sx name denotes, a nominal slot of its
+/// own: a same-named struct, enum or union another module declares keeps a
+/// distinct type. Every extern view of the name shares the slot.
+pub fn reserveRuntimeClassType(self: *Lowering, fcd: *const ast.RuntimeClassDecl) TypeId {
+    const table = &self.module.types;
+    const decl_key: *const anyopaque = @ptrCast(fcd);
+    if (table.type_decl_tids.get(decl_key)) |ty| return ty;
+    const gop = self.runtime_class_type_by_name.getOrPut(fcd.name) catch @panic("out of memory");
+    if (!gop.found_existing) {
+        const name_id = table.internString(fcd.name);
+        gop.value_ptr.* = table.internNominal(.{ .@"struct" = .{ .name = name_id, .fields = &.{} } }, self.shadowNominalId(name_id));
+    }
+    table.type_decl_tids.put(decl_key, gop.value_ptr.*) catch @panic("out of memory");
+    return gop.value_ptr.*;
+}
+
+/// The runtime class `ty` is, or points at.
+pub fn receiverRuntimeClass(self: *Lowering, ty: TypeId) ?*const ast.RuntimeClassDecl {
+    if (ty.isBuiltin()) return null;
+    return switch (self.module.types.get(ty)) {
+        .pointer => |p| self.program_index.runtimeClassOf(p.pointee),
+        else => self.program_index.runtimeClassOf(ty),
+    };
 }
 
 /// Coerce a runtime-class dispatch's arguments to the method's declared
@@ -853,10 +876,8 @@ pub fn lowerSuperCall(
 // ── Runtime-class registration ──────────────────────────────────
 
 /// Register a runtime-class declaration. The alias goes into the program
-/// index's `.runtime_class` facet for method-dispatch lookup. The underlying
-/// type (e.g. `*Activity`) is resolved via the existing struct
-/// fallback in `type_bridge.resolveTypeName` (which interns unknown
-/// named types as 0-field structs).
+/// index's `.runtime_class` facet, and its type (`reserveRuntimeClassType`)
+/// selects the class for method dispatch.
 ///
 /// sx-defined Obj-C classes (no `extern`, runtime == .objc_class)
 /// also land in `module.objc_defined_class_cache` in declaration
@@ -866,7 +887,8 @@ pub fn lowerSuperCall(
 /// substituted to `*<ClassName>State` during body lowering
 pub fn registerRuntimeClassDecl(self: *Lowering, fcd: *const ast.RuntimeClassDecl) void {
     upsertRuntimeClass(self, fcd.name, fcd);
-    if (self.program_index.lookup(.runtime_class, fcd.name) == null) return;
+    const id = self.program_index.nameIndex(.runtime_class).get(fcd.name) orelse return;
+    self.program_index.bindRuntimeClassType(self.reserveRuntimeClassType(fcd), id);
     if (!fcd.is_extern and fcd.runtime == .jni_class) {
         self.module.jni_defined_classes.put(fcd.runtime_path, {}) catch @panic("out of memory");
     }

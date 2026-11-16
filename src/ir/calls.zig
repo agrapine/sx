@@ -442,27 +442,14 @@ pub const CallResolver = struct {
             // method is found along the `extends =` chain, as lowering finds
             // it; the return type resolves against the receiver's class so
             // an inherited `*Self` is the receiver.
-            {
-                var recv_inner = recv_ty;
-                if (!recv_inner.isBuiltin()) {
-                    const ri = self.l.module.types.get(recv_inner);
-                    if (ri == .pointer) recv_inner = ri.pointer.pointee;
-                }
-                if (!recv_inner.isBuiltin()) {
-                    const inner_info = self.l.module.types.get(recv_inner);
-                    if (inner_info == .@"struct") {
-                        const sn = self.l.module.types.getString(inner_info.@"struct".name);
-                        if (self.l.program_index.lookup(.runtime_class, sn)) |fcd| {
-                            if (self.l.findRuntimeMethodInChain(fcd, cfa.field)) |found| {
-                                if (!found.method.is_static) return .{
-                                    .kind = .runtime_instance,
-                                    .return_type = self.l.resolveRuntimeMethodReturnType(fcd, found.method),
-                                    .target = .{ .runtime_method = .{ .name = found.method.name, .is_static = false } },
-                                    .prepends_receiver = true,
-                                };
-                            }
-                        }
-                    }
+            if (self.l.receiverRuntimeClass(recv_ty)) |fcd| {
+                if (self.l.findRuntimeMethodInChain(fcd, cfa.field)) |found| {
+                    if (!found.method.is_static) return .{
+                        .kind = .runtime_instance,
+                        .return_type = self.l.resolveRuntimeMethodReturnType(fcd, found.method),
+                        .target = .{ .runtime_method = .{ .name = found.method.name, .is_static = false } },
+                        .prepends_receiver = true,
+                    };
                 }
             }
             // Struct field holding a CALLABLE value, called directly
@@ -651,18 +638,18 @@ pub const CallResolver = struct {
                     .variant = self.l.resolveVariantIndex(ty, cfa.field),
                 };
             }
+            // Runtime-class static method: `Alias.static_method(args)`.
+            if (self.l.findRuntimeClassMethod(cfa.object, cfa.field)) |found| return .{
+                .kind = .runtime_static,
+                .return_type = self.l.resolveRuntimeMethodReturnType(found.fcd, found.method),
+                .target = .{ .runtime_method = .{ .name = found.method.name, .is_static = true } },
+            };
             const type_name = switch (cfa.object.data) {
                 .identifier => |id| id.name,
                 .type_expr => |te| te.name,
                 else => null,
             };
             if (type_name) |tn| {
-                // Runtime-class static method: `Alias.static_method(args)`.
-                if (self.l.findRuntimeClassMethod(tn, cfa.field)) |found| return .{
-                    .kind = .runtime_static,
-                    .return_type = self.l.resolveRuntimeMethodReturnType(found.fcd, found.method),
-                    .target = .{ .runtime_method = .{ .name = found.method.name, .is_static = true } },
-                };
                 const type_name_id = self.l.module.types.internString(tn);
                 if (head_ty orelse self.l.module.types.findByName(type_name_id)) |ty| {
                     const ti = self.l.module.types.get(ty);
@@ -895,12 +882,10 @@ pub const CallResolver = struct {
             return .value_receiver;
         }
 
-        // Runtime classes have their own declaration/type domain. Their
-        // opaque TypeId is materialized lazily, so `staticStructHead` may
-        // legitimately report `.none`/forward here; the source-visible
-        // runtime-class registration is still positive proof of a type/static
-        // receiver and must win before terminal-name UFCS fallback (`Cls.alloc`
-        // must never bind std.mem.alloc).
+        // Runtime classes have their own declaration/type domain: the
+        // source-visible runtime-class registration is positive proof of a
+        // type/static receiver and must win before terminal-name UFCS fallback
+        // (`Cls.alloc` must never bind std.mem.alloc).
         if (self.l.program_index.contains(.runtime_class, root) and self.l.isNameVisible(root)) {
             self.l.alloc.free(path);
             return .type_prefix;

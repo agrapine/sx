@@ -1833,8 +1833,8 @@ fn fieldReadStep(self: *Lowering, agg_ty: TypeId, field: []const u8) ?FieldReadS
     if (agg_ty.isBuiltin() or self.module.types.isCVariadicCursor(agg_ty)) return null;
     if (self.getAccessorFor(agg_ty, field) != null or self.errorViewFieldType(agg_ty, field) != null) return null;
     switch (self.module.types.get(agg_ty)) {
-        .@"struct" => |s| {
-            if (self.program_index.lookup(.runtime_class, self.module.types.getString(s.name)) != null) return null;
+        .@"struct" => {
+            if (self.program_index.runtimeClassOf(agg_ty) != null) return null;
             return switch (self.lookupField(agg_ty, field)) {
                 .hit => |h| .{ .index = h.index, .ty = h.ty, .in_union = false },
                 .private, .missing => null,

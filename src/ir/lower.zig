@@ -1211,6 +1211,9 @@ pub const Lowering = struct {
     error_set_reserved_namespaces: ast.DeclLists,
     /// Namespace nodes whose runtime classes are registered.
     runtime_class_namespaces: std.AutoHashMap(*const ast.NamespaceDecl, void),
+    /// Runtime-class sx name → the opaque type it denotes, shared by every
+    /// extern view of the name.
+    runtime_class_type_by_name: std.StringHashMap(TypeId),
     /// Set when a Context STRUCTURAL error was diagnosed (field-name collision,
     /// missing default, unresolvable field type). Such an error poisons
     /// every downstream `context.field` access — `lowerRoot` halts after
@@ -2142,6 +2145,7 @@ pub const Lowering = struct {
             .layout_reserved_namespaces = .init(module.alloc),
             .error_set_reserved_namespaces = .init(module.alloc),
             .runtime_class_namespaces = std.AutoHashMap(*const ast.NamespaceDecl, void).init(module.alloc),
+            .runtime_class_type_by_name = std.StringHashMap(TypeId).init(module.alloc),
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
             .local_fn_bindings = std.StringHashMap(?std.StringHashMap(TypeId)).init(module.alloc),
@@ -5730,6 +5734,8 @@ pub const Lowering = struct {
     pub const resolveRuntimeClassMemberType = lower_ffi.resolveRuntimeClassMemberType;
     pub const resolveRuntimeMethodReturnType = lower_ffi.resolveRuntimeMethodReturnType;
     pub const runtimeClassStructType = lower_ffi.runtimeClassStructType;
+    pub const reserveRuntimeClassType = lower_ffi.reserveRuntimeClassType;
+    pub const receiverRuntimeClass = lower_ffi.receiverRuntimeClass;
     pub const lowerObjcMethodCall = lower_ffi.lowerObjcMethodCall;
     pub const lowerObjcStaticCall = lower_ffi.lowerObjcStaticCall;
     pub const lowerRuntimeStaticCall = lower_ffi.lowerRuntimeStaticCall;
