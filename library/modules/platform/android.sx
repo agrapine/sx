@@ -5,16 +5,26 @@
 //   1. Java `SxApp.onCreate(b)` → native `sx_onCreate`: stash JNIEnv* +
 //      Activity globals, install the AAssetManager into `std.assets`,
 //      construct a `SurfaceView`, register `SxApp` as its
-//      SurfaceHolder.Callback, set as Activity content view.
-//   2. Java `SxApp.surfaceCreated(holder)` → native `sx_surfaceCreated`:
-//      extract the ANativeWindow from the holder's Surface, then
-//      `pthread_create` the render thread on first delivery.
-//   3. Render thread: brings up EGL on the ANativeWindow, then calls
-//      `sx_app_main()` — the user's entry-point, which sets up the
-//      AndroidPlatform / GPU / pipeline globals and ends in
+//      SurfaceHolder.Callback, set as Activity content view. The process
+//      builds one AndroidPlatform: an Activity Android makes again in the
+//      same process, on a configuration change the manifest's
+//      `configChanges` leaves out or on a launch after the last one
+//      finished, attaches its view to the running platform, and the app
+//      keeps its state.
+//   2. Java `SxApp.surfaceCreated(holder)` → `sxAndroidAttachWindow` hands
+//      the holder's ANativeWindow to the render thread, and
+//      `sxAndroidStartRenderThread` `pthread_create`s the thread on first
+//      delivery. `surfaceDestroyed` → `sxAndroidDetachWindow` takes the
+//      window back once the render thread has let go of it.
+//   3. Render thread: brings up EGL and makes its surface on the window,
+//      then calls `sx_app_main()` — the user's entry-point, which sets up
+//      the AndroidPlatform / GPU / pipeline globals and ends in
 //      `runFrameLoop(frame)`.
-//   4. `runFrameLoop` drives the loop: drain touch events queue,
-//      invoke `frameFn`, `eglSwapBuffers`, sleep ~1ms.
+//   4. `runFrameLoop` drives the loop: before each frame the EGL surface
+//      follows the window the UI thread handed in, and while the app has no
+//      window the loop waits for the next, drawing nothing. Each frame
+//      drains the touch events queue, invokes `frameFn`, which swaps, and
+//      sleeps out the rest of its budget.
 //   5. Java `onTouchEvent` → native `sx_onTouchEvent`: push the
 //      (action,x,y) tuple onto a mutex-guarded queue. `pollEvents`
 //      drains the queue into the platform's standard event shape.
@@ -337,7 +347,8 @@ ANDROID_SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN      :i32: 0x400;
 __android_log_print :: (prio: i32, tag: *u8, fmt: *u8) -> i32 extern;
 
 // libandroid
-ANativeWindow_fromSurface :: (env: *void, surface: *void) -> *void extern;
+// Null for a surface that holds no window.
+ANativeWindow_fromSurface :: (env: *void, surface: *void) -> ?*void extern;
 ANativeWindow_release     :: (window: *void) extern;
 ANativeWindow_getWidth    :: (window: *void) -> i32 extern;
 ANativeWindow_getHeight   :: (window: *void) -> i32 extern;
@@ -382,7 +393,7 @@ eglInitialize          :: (d: *void, major: *i32, minor: *i32) -> u32 extern;
 eglChooseConfig        :: (d: *void, attrs: *i32, configs: **void, sz: i32, num: *i32) -> u32 extern;
 eglGetConfigAttrib     :: (d: *void, cfg: *void, attr: i32, value: *i32) -> u32 extern;
 eglCreateContext       :: (d: *void, cfg: *void, share: *void, attrs: *i32) -> *void extern;
-eglCreateWindowSurface :: (d: *void, cfg: *void, window: *void, attrs: *i32) -> *void extern;
+eglCreateWindowSurface :: (d: *void, cfg: *void, window: *void, attrs: *i32) -> ?*void extern;
 eglMakeCurrent         :: (d: *void, draw: *void, read: *void, ctx: *void) -> u32 extern;
 eglSwapBuffers         :: (d: *void, surface: *void) -> u32 extern;
 eglSwapInterval        :: (d: *void, interval: i32) -> u32 extern;
@@ -405,17 +416,14 @@ KeyboardFlip :: enum {
     hide;
 }
 
-// The UI thread's handles for text input, set once by
-// `sxAndroidAttachTextInput` before the render thread starts: its JNIEnv,
-// global references to the text view, the InputMethodManager and, from API
-// 26, the AutofillManager, and the eventfd the render thread wakes its
-// looper through.
+// The UI thread's handles for text input, which `sxAndroidAttachTextInput`
+// sets for each Activity's view: its JNIEnv and global references to the
+// text view, the InputMethodManager and, from API 26, the AutofillManager.
 AndroidTextInput :: struct {
     env: *void;
     view: *void;
     inputMethods: *void;
     autofill: ?*void;
-    wakeFd: i32;
 }
 
 // The field autofill serves: the view's one virtual child. `id` is the
@@ -461,13 +469,25 @@ AndroidPlatform :: struct {
     // android_jni.sx); 60 is the fallback when unset/unavailable.
     frameHz: f32 = 60.0;
 
-    // ANativeWindow + EGL state (set up by sxAndroidAttachWindow +
-    // eglInit on the render thread).
-    appWindow:  *void = null;
+    // The window handoff, under `surfaceMutex`: the window the UI thread
+    // handed in, null while the app has no surface, and the window the
+    // render thread holds, whose EGL surface `eglSurface` is. The render
+    // thread waits on `surfaceCond` for a window to draw into, and
+    // `sxAndroidDetachWindow` for the render thread to let go of one. Zeroed
+    // bionic pthread_mutex_t and pthread_cond_t are their initializers.
+    surfaceMutex: c.MutexBuf = .{};
+    surfaceCond:  c.CondBuf = .{};
+    appWindow:    ?*void = null;
+    drawnWindow:  ?*void = null;
+
+    // EGL state, which the render thread brings up as it starts. One context
+    // draws into each window's surface in turn, so the GL objects it holds
+    // outlive the surfaces. `eglSurface` is null while the render thread
+    // holds no window, or EGL made no surface on the one it holds.
     eglDisplay: *void = null;
     eglContext: *void = null;
-    eglSurface: *void = null;
     eglConfig:  *void = null;
+    eglSurface: ?*void = null;
 
     // Pixel-size from ANativeWindow_get{Width,Height}; derived dpiScale
     // (pixelW / logicalW when logicalW > 0, else 1.0).
@@ -476,8 +496,9 @@ AndroidPlatform :: struct {
     dpiScale: f32 = 1.0;
 
     // Render thread lifecycle. `userMainFn` is the consumer's `main`
-    // entry, invoked once EGL is current. `shouldStop` is checked in
-    // the frame loop; `stop()` flips it.
+    // entry, invoked once EGL is current on the first window.
+    // `shouldStop`, under `surfaceMutex`, ends the frame loop; `stop()`
+    // sets it.
     renderThread:         usize = 0;
     renderThreadStarted: bool = false;
     userMainFn:          () -> void = ---;
@@ -510,10 +531,15 @@ AndroidPlatform :: struct {
     traits:      TextInputTraits = .{};
     focusSerial: i32 = 0;
 
-    textInput: ?AndroidTextInput = null;
+    // The eventfd the render thread wakes the UI thread's looper through,
+    // which the first `sxAndroidAttachTextInput` makes before the render
+    // thread starts.
+    wakeFd: ?i32 = null;
 
-    // The UI thread's own: the traits the view's editor is configured with,
-    // and the field autofill was last told it entered.
+    // The UI thread's own: the handles of the attached view, the traits its
+    // editor is configured with, and the field its autofill was last told
+    // it entered.
+    textInput: ?AndroidTextInput = null;
     editorTraits:    TextInputTraits = .{};
     autofillEntered: ?AndroidAutofillField = null;
 
@@ -581,8 +607,8 @@ AndroidPlatform :: struct {
 //   - `sxAndroidAttachWindow(plat, env, holder)` from surfaceCreated.
 //   - `sxAndroidDetachWindow(plat)` from surfaceDestroyed.
 //   - `sxAndroidSetViewport(plat, w, h)` from surfaceChanged.
-//   - `sxAndroidStartRenderThread(plat, mainFn)` once the surface
-//     is up.
+//   - `sxAndroidStartRenderThread(plat, mainFn)` from surfaceCreated,
+//     once the window is attached.
 //   - `sxAndroidPushTouch(plat, action, x, y)` from onTouchEvent.
 
 // Installs the Activity's AAssetManager, which `assets.read` reads the APK
@@ -593,22 +619,31 @@ sxAndroidForwardAssets :: (env: *void, activity: *JContext) {
     }
 }
 
-// Extract the ANativeWindow from a SurfaceHolder and stash it on `plat`.
-// Call this from your Activity's `surfaceCreated`. The window stays
-// valid until `sxAndroidDetachWindow` runs (typically in
-// `surfaceDestroyed`).
+// Hands the holder's ANativeWindow to the render thread, which draws into it
+// from its next frame. Call this from your Activity's `surfaceCreated`.
 sxAndroidAttachWindow :: (plat: *AndroidPlatform, env: *void, holder: *SurfaceHolder) {
-    push .{ jni = env } {
-        surface := holder.getSurface();
-        plat.appWindow = ANativeWindow_fromSurface(env, surface);
-    }
+    window : ?*void = null;
+    push .{ jni = env } { window = ANativeWindow_fromSurface(env, holder.getSurface()); }
+    c.pthread_mutex_lock(*plat.surfaceMutex);
+    plat.appWindow = window;
+    c.pthread_cond_broadcast(*plat.surfaceCond);
+    c.pthread_mutex_unlock(*plat.surfaceMutex);
 }
 
+// Takes the window back from the render thread, which draws nothing until
+// the next window comes. Call this from your Activity's `surfaceDestroyed`:
+// it returns once the render thread has finished its frame and let go of the
+// window, which Android may then take back.
 sxAndroidDetachWindow :: (plat: *AndroidPlatform) {
-    if plat.appWindow != null {
-        ANativeWindow_release(plat.appWindow);
-        plat.appWindow = null;
+    c.pthread_mutex_lock(*plat.surfaceMutex);
+    window := plat.appWindow;
+    plat.appWindow = null;
+    c.pthread_cond_broadcast(*plat.surfaceCond);
+    while window != null and plat.drawnWindow == window {
+        c.pthread_cond_wait(*plat.surfaceCond, *plat.surfaceMutex);
     }
+    c.pthread_mutex_unlock(*plat.surfaceMutex);
+    if w := window { ANativeWindow_release(w); }
 }
 
 // Monotonic clock for frame pacing (CLOCK_MONOTONIC = 1).
@@ -637,9 +672,10 @@ sxAndroidRefreshRate :: (env: *void, activity: *ActivityClass) -> f32 {
     rate
 }
 
-// Start the render thread that brings up EGL on `plat.appWindow` and
-// calls `entryFn` (typically the consumer's `main`). Safe to call once
-// after `sxAndroidAttachWindow` has set the window.
+// Starts the render thread, which brings up EGL, waits for a window and
+// calls `entryFn` (typically the consumer's `main`) with the context current
+// on it. Call this from `surfaceCreated` after `sxAndroidAttachWindow`; once
+// the thread runs, a later call starts none.
 sxAndroidStartRenderThread :: (plat: *AndroidPlatform, entryFn: () -> void) {
     if plat.renderThreadStarted { return; }
     plat.userMainFn = entryFn;
@@ -647,28 +683,23 @@ sxAndroidStartRenderThread :: (plat: *AndroidPlatform, entryFn: () -> void) {
     plat.renderThreadStarted = true;
 }
 
+// EGL goes down as the thread ends, however `entryFn` returns, so the UI
+// thread's `sxAndroidDetachWindow` waits for no thread that has ended.
 sxAndroidRenderThreadEntry :: (arg: *void) -> *void abi(.c) {
     plat : *AndroidPlatform = arg.(*AndroidPlatform);
-    while plat.appWindow == null and !plat.shouldStop {
-        c.usleep(1000);
-    }
-    if plat.shouldStop { return null; }
-
     if !sxAndroidEglInit(plat) {
         __android_log_print(6, "sxapp".ptr, "EGL bootstrap failed\n".ptr);
-        return null;
-    }
-
-    if plat.userMainFn != null {
+    } else if sxAndroidFollowWindow(plat) {
         fn := plat.userMainFn;
         fn();
     }
+    plat.shutdown();
     null
 }
 
-// Bring up EGL on `plat.appWindow`. Sets the egl_* fields and makes
-// the context current. Returns false on any failure — caller bails on
-// the render thread.
+// Brings up the EGL display, config and context, which
+// `sxAndroidFollowWindow` makes current on each window's surface. False on
+// any failure.
 sxAndroidEglInit :: (plat: *AndroidPlatform) -> bool {
     plat.eglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if plat.eglDisplay == EGL_NO_DISPLAY { return false; }
@@ -690,31 +721,74 @@ sxAndroidEglInit :: (plat: *AndroidPlatform) -> bool {
     if eglChooseConfig(plat.eglDisplay, *cfgAttrs[0], *plat.eglConfig, 1, *numCfg) == EGL_FALSE { return false; }
     if numCfg < 1 { return false; }
 
-    visualId : i32 = 0;
-    eglGetConfigAttrib(plat.eglDisplay, plat.eglConfig, EGL_NATIVE_VISUAL_ID, *visualId);
-    ANativeWindow_setBuffersGeometry(plat.appWindow, 0, 0, visualId);
-
     ctxAttrs : [3]i32 = .{ EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
     plat.eglContext = eglCreateContext(plat.eglDisplay, plat.eglConfig, EGL_NO_CONTEXT, *ctxAttrs[0]);
-    if plat.eglContext == EGL_NO_CONTEXT { return false; }
+    plat.eglContext != EGL_NO_CONTEXT
+}
 
-    plat.eglSurface = eglCreateWindowSurface(plat.eglDisplay, plat.eglConfig, plat.appWindow, null);
-    if plat.eglSurface == EGL_NO_SURFACE { return false; }
+// Render thread, before each frame: the EGL surface follows the window the
+// UI thread handed in. The surface of a window taken back goes, which wakes
+// `sxAndroidDetachWindow`, and while the thread holds no window it can draw
+// into, it waits for the next. False once the platform stops.
+sxAndroidFollowWindow :: (plat: *AndroidPlatform) -> bool {
+    c.pthread_mutex_lock(*plat.surfaceMutex);
+    defer c.pthread_mutex_unlock(*plat.surfaceMutex);
+    while !plat.shouldStop {
+        if plat.drawnWindow != plat.appWindow {
+            if plat.drawnWindow != null {
+                sxAndroidEglReleaseWindow(plat);
+                c.pthread_cond_broadcast(*plat.surfaceCond);
+            } else if window := plat.appWindow {
+                sxAndroidEglTakeWindow(plat, window);
+            }
+        } else if plat.eglSurface != null {
+            return true;
+        } else {
+            c.pthread_cond_wait(*plat.surfaceCond, *plat.surfaceMutex);
+        }
+    }
+    false
+}
 
-    if eglMakeCurrent(plat.eglDisplay, plat.eglSurface, plat.eglSurface, plat.eglContext) == EGL_FALSE { return false; }
-
+// Makes an EGL surface on `window` and the context current on it. A window
+// EGL makes no surface on is held all the same, and no frame draws into it.
+sxAndroidEglTakeWindow :: (plat: *AndroidPlatform, window: *void) {
+    plat.drawnWindow = window;
+    visualId : i32 = 0;
+    eglGetConfigAttrib(plat.eglDisplay, plat.eglConfig, EGL_NATIVE_VISUAL_ID, *visualId);
+    ANativeWindow_setBuffersGeometry(window, 0, 0, visualId);
+    surface := eglCreateWindowSurface(plat.eglDisplay, plat.eglConfig, window, null) ?? {
+        __android_log_print(6, "sxapp".ptr, "EGL cannot draw into the window\n".ptr);
+        return;
+    };
+    if eglMakeCurrent(plat.eglDisplay, surface, surface, plat.eglContext) == EGL_FALSE {
+        __android_log_print(6, "sxapp".ptr, "EGL cannot draw into the window\n".ptr);
+        eglDestroySurface(plat.eglDisplay, surface);
+        return;
+    }
     // Vsync: pace eglSwapBuffers to the display refresh (the EGL default
-    // is 1, but say it out loud — 0 would free-run the frame loop).
+    // is 1, but say it out loud — 0 would free-run the frame loop). The
+    // interval is the current surface's.
     eglSwapInterval(plat.eglDisplay, 1);
-
-    plat.pixelW = ANativeWindow_getWidth(plat.appWindow);
-    plat.pixelH = ANativeWindow_getHeight(plat.appWindow);
+    plat.eglSurface = surface;
+    plat.pixelW = ANativeWindow_getWidth(window);
+    plat.pixelH = ANativeWindow_getHeight(window);
     sxAndroidRecomputeScale(plat);
-    true
+}
+
+// The render thread lets go of the window it holds. The context is current
+// on the window's surface, if EGL made one, and lets go of it as it goes.
+sxAndroidEglReleaseWindow :: (plat: *AndroidPlatform) {
+    if surface := plat.eglSurface {
+        eglMakeCurrent(plat.eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglDestroySurface(plat.eglDisplay, surface);
+    }
+    plat.eglSurface = null;
+    plat.drawnWindow = null;
 }
 
 // Recompute `dpiScale` from `pixelW / logicalW`. Called on viewport
-// changes and after EGL bringup populates pixelW/h. Falls back to 1.0
+// changes and as the render thread takes a window. Falls back to 1.0
 // when consumer didn't set logicalW (1:1 logical/physical mode).
 sxAndroidRecomputeScale :: (plat: *AndroidPlatform) {
     if plat.logicalW > 0.0 and plat.pixelW > 0 {
@@ -785,13 +859,16 @@ sxAndroidEnsureTouchMutex :: (plat: *AndroidPlatform) {
 // parks it and wakes the UI thread's looper, whose callback runs it
 // against the InputMethodManager.
 
-// Call from the Activity's `onCreate` with the view the IME edits through,
-// before the render thread starts. The view takes the window's first focus,
-// so the keyboard stays down until a field asks for it. The decor stops
-// fitting the window and the window resizes for the IME, so the surface
-// keeps its size and the system bars and the keyboard reach the view as
-// insets. From API 26 the view is important for autofill, which reaches the
-// fields it draws as virtual children.
+// Call from each Activity's `onCreate` with the view the IME edits through.
+// The first call, before the render thread starts, makes the eventfd the
+// render thread wakes the looper through; a later one, from an Activity
+// Android made again, attaches its view in place of the last, whose
+// references go, as does the field autofill was told the last one entered.
+// The view takes the window's first focus, so the keyboard stays down until
+// a field asks for it. The decor stops fitting the window and the window
+// resizes for the IME, so the surface keeps its size and the system bars and
+// the keyboard reach the view as insets. From API 26 the view is important
+// for autofill, which reaches the fields it draws as virtual children.
 sxAndroidAttachTextInput :: (plat: *AndroidPlatform, env: *void, activity: *ActivityClass, view: *JView) {
     push .{ jni = env } {
         view.setFocusable(true);
@@ -807,14 +884,22 @@ sxAndroidAttachTextInput :: (plat: *AndroidPlatform, env: *void, activity: *Acti
             manager := sxAndroidSystemService(activity, "autofill");
             if manager != null { autofill = jniNewGlobalRef(env, manager); }
         }
-        wakeFd := sxAndroidEventfd(0, ANDROID_EFD_NONBLOCK | ANDROID_EFD_CLOEXEC);
-        ALooper_addFd(ALooper_forThread(), wakeFd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, sxAndroidUiWake, plat);
+        if last := plat.textInput {
+            jniDeleteGlobalRef(env, last.view);
+            jniDeleteGlobalRef(env, last.inputMethods);
+            if manager := last.autofill { jniDeleteGlobalRef(env, manager); }
+            plat.autofillEntered = null;
+        }
+        if plat.wakeFd == null {
+            wakeFd := sxAndroidEventfd(0, ANDROID_EFD_NONBLOCK | ANDROID_EFD_CLOEXEC);
+            ALooper_addFd(ALooper_forThread(), wakeFd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, sxAndroidUiWake, plat);
+            plat.wakeFd = wakeFd;
+        }
         plat.textInput = AndroidTextInput{
             env = env,
             view = jniNewGlobalRef(env, view),
             inputMethods = jniNewGlobalRef(env, inputMethods),
             autofill = autofill,
-            wakeFd = wakeFd,
         };
     }
 }
@@ -974,32 +1059,32 @@ sxAndroidApplyImeEdits :: (plat: *AndroidPlatform) {
 
 // Render thread: park a keyboard request and wake the UI thread's looper.
 sxAndroidPostKeyboard :: (plat: *AndroidPlatform, flip: KeyboardFlip) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.keyboardFlip = flip;
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
 // Render thread: the IME starts over on the session the focus moved to.
 sxAndroidPostRestart :: (plat: *AndroidPlatform) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.inputRestart = true;
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
 // Render thread: the field autofill is to serve, posted when it changes.
 sxAndroidPostAutofill :: (plat: *AndroidPlatform, field: ?AndroidAutofillField) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         c.pthread_mutex_lock(*plat.uiMutex);
         changed := plat.autofillWanted != field;
         plat.autofillWanted = field;
         c.pthread_mutex_unlock(*plat.uiMutex);
-        if changed { sxAndroidEventfdWrite(t.wakeFd, 1); }
+        if changed { sxAndroidEventfdWrite(fd, 1); }
     }
 }
 
@@ -1007,7 +1092,7 @@ sxAndroidPostAutofill :: (plat: *AndroidPlatform, field: ?AndroidAutofillField) 
 // ACTION_SEND's text carries them, parked for the UI thread in place of any
 // it has not offered yet.
 sxAndroidPostShare :: (plat: *AndroidPlatform, items: []ShareItem) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         text := StringBuilder.init(plat.imeQueue.gpa);
         for item, i in items, 0.. {
             if i > 0 { text.write("\n"); }
@@ -1020,49 +1105,49 @@ sxAndroidPostShare :: (plat: *AndroidPlatform, items: []ShareItem) {
         if parked := plat.shareWanted { plat.imeQueue.gpa.free(parked); }
         plat.shareWanted = text.finish();
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
 // Render thread: the background fetch's interval, for the UI thread.
 sxAndroidPostFetch :: (plat: *AndroidPlatform, interval: f64) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.fetchWanted = interval;
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
 // Render thread: a notification for the UI thread to show or schedule; the
 // copy's text is `imeQueue.gpa`'s.
 sxAndroidPostNotify :: (plat: *AndroidPlatform, note: Notification) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         gpa := plat.imeQueue.gpa;
         copy := Notification{ id = gpa.clone(note.id), title = gpa.clone(note.title), body = gpa.clone(note.body), delay = note.delay };
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.notesWanted.append(copy);
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
 sxAndroidPostCancelNotification :: (plat: *AndroidPlatform, id: string) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         gpa := plat.imeQueue.gpa;
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.cancelsWanted.append(gpa.clone(id));
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
 sxAndroidPostPushRegistration :: (plat: *AndroidPlatform) {
-    if t := plat.textInput {
+    if fd := plat.wakeFd {
         c.pthread_mutex_lock(*plat.uiMutex);
         plat.pushWanted = true;
         c.pthread_mutex_unlock(*plat.uiMutex);
-        sxAndroidEventfdWrite(t.wakeFd, 1);
+        sxAndroidEventfdWrite(fd, 1);
     }
 }
 
@@ -1616,15 +1701,15 @@ impl Platform for AndroidPlatform {
         // is presented twice per render, alternating with the previous
         // frame's contents → visible flicker.
         //
-        // Frame pacing: eglSwapInterval(1) (eglInit) blocks the swap on
-        // vsync where the driver honours it, but some surfaces (notably
-        // the emulator's host-GPU pipe) swap immediately and let the loop
-        // free-run at full CPU/GPU. So each frame is also budgeted to the
-        // panel's refresh (`frameHz`): when the frame (swap included)
+        // Frame pacing: eglSwapInterval(1) (sxAndroidEglTakeWindow) blocks
+        // the swap on vsync where the driver honours it, but some surfaces
+        // (notably the emulator's host-GPU pipe) swap immediately and let the
+        // loop free-run at full CPU/GPU. So each frame is also budgeted to
+        // the panel's refresh (`frameHz`): when the frame (swap included)
         // already ate the budget there is nothing to sleep, otherwise we
         // yield the remainder instead of spinning.
         budgetNs : i64 = (1000000000.0 / self.frameHz).(i64);
-        while !self.shouldStop {
+        while sxAndroidFollowWindow(self) {
             t0 := androidNowNs();
             frameFn();
             remaining := budgetNs - (androidNowNs() - t0);
@@ -1657,9 +1742,7 @@ impl Platform for AndroidPlatform {
     }
 
     endFrame :: (self: *AndroidPlatform) {
-        if self.eglDisplay != null and self.eglSurface != null {
-            eglSwapBuffers(self.eglDisplay, self.eglSurface);
-        }
+        if surface := self.eglSurface { eglSwapBuffers(self.eglDisplay, surface); }
     }
 
     // The bottom edge is the keyboard's overlap while it rises above the
@@ -1733,18 +1816,25 @@ impl Platform for AndroidPlatform {
         reduced
     }
 
+    // From any thread; a render thread that waits for a window ends.
     stop :: (self: *AndroidPlatform) {
+        c.pthread_mutex_lock(*self.surfaceMutex);
         self.shouldStop = true;
+        c.pthread_cond_broadcast(*self.surfaceCond);
+        c.pthread_mutex_unlock(*self.surfaceMutex);
     }
 
+    // The render thread lets go of its window as EGL goes down.
     shutdown :: (self: *AndroidPlatform) {
+        c.pthread_mutex_lock(*self.surfaceMutex);
         if self.eglDisplay != null {
-            eglMakeCurrent(self.eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-            if self.eglSurface != null { eglDestroySurface(self.eglDisplay, self.eglSurface); self.eglSurface = null; }
+            sxAndroidEglReleaseWindow(self);
             if self.eglContext != null { eglDestroyContext(self.eglDisplay, self.eglContext); self.eglContext = null; }
             eglTerminate(self.eglDisplay);
             self.eglDisplay = null;
         }
+        c.pthread_cond_broadcast(*self.surfaceCond);
+        c.pthread_mutex_unlock(*self.surfaceMutex);
     }
 
     // Points the IME's edits at the focused field's session, once a frame.
