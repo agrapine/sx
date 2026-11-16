@@ -70,14 +70,6 @@ pub fn findRuntimeMethodInChain(self: *Lowering, fcd: *const ast.RuntimeClassDec
 /// The class method `Alias.method` names: one the runtime class the head
 /// `Alias` resolves to declares without `self: *Self`.
 pub fn findRuntimeClassMethod(self: *Lowering, head: *const Node, method_name: []const u8) ?struct { fcd: *const ast.RuntimeClassDecl, method: ast.RuntimeMethodDecl } {
-    const alias = switch (head.data) {
-        .identifier => |id| id.name,
-        .type_expr => |te| te.name,
-        else => return null,
-    };
-    // A class's head spells a name the class is registered under, so any
-    // other head names no class without being resolved.
-    if (!self.program_index.contains(.runtime_class, alias)) return null;
     const fcd = switch (self.staticStructHead(head)) {
         .resolved => |ty| self.program_index.runtimeClassOf(ty) orelse return null,
         .ambiguous, .not_visible, .none => return null,
