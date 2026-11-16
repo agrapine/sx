@@ -29,11 +29,13 @@
 //      (action,x,y) tuple onto a mutex-guarded queue. `pollEvents`
 //      drains the queue into the platform's standard event shape.
 //   6. Text input (`sxAndroidAttachTextInput`, from onCreate): the IME
-//      edits through the view's input connection on the UI thread, which
-//      queues each edit; `pollEvents` applies the queue to the focused
-//      session on the render thread. `showKeyboard` / `hideKeyboard` and
-//      `focusSession` post the keyboard's traits, the focus and the field
-//      autofill serves back to the UI thread through its looper.
+//      edits through the view's input connection and a keyboard's keys
+//      reach the view on the UI thread, which queues each edit and key;
+//      `pollEvents` applies the edits to the focused session and hands the
+//      keys to the batch on the render thread. `showKeyboard` /
+//      `hideKeyboard` and `focusSession` post the keyboard's traits, the
+//      focus and the field autofill serves back to the UI thread through
+//      its looper.
 //
 // State model: every piece of mutable Android-backend state lives on
 // `AndroidPlatform` (the EGL handles, the ANativeWindow, the render
@@ -202,6 +204,13 @@ MotionEvent :: @JniClass("android/view/MotionEvent") extern {
 JKeyEvent :: @JniClass("android/view/KeyEvent") extern {
     getAction      :: (self: *Self) -> i32;
     getKeyCode     :: (self: *Self) -> i32;
+    getScanCode    :: (self: *Self) -> i32;
+    getMetaState   :: (self: *Self) -> i32;
+    getRepeatCount :: (self: *Self) -> i32;
+    // SystemClock.uptimeMillis: CLOCK_MONOTONIC in milliseconds.
+    getEventTime   :: (self: *Self) -> i64;
+    // The character the key types under the event's meta state: 0 for
+    // none, and the sign bit set for a dead key's accent.
     getUnicodeChar :: (self: *Self) -> i32;
 }
 
@@ -303,10 +312,29 @@ ANDROID_AUTOFILL_TYPE_TEXT          :i32: 1;
 ANDROID_IMPORTANT_FOR_AUTOFILL_YES  :i32: 1;
 ANDROID_VIEW_VISIBLE                :i32: 0;
 // android.view.KeyEvent.
-ANDROID_KEY_ACTION_DOWN     :i32: 0;
-ANDROID_KEYCODE_ENTER       :i32: 66;
-ANDROID_KEYCODE_DEL         :i32: 67;
-ANDROID_KEYCODE_FORWARD_DEL :i32: 112;
+ANDROID_KEY_ACTION_DOWN      :i32: 0;
+ANDROID_KEY_ACTION_UP        :i32: 1;
+ANDROID_KEYCODE_DPAD_UP      :i32: 19;
+ANDROID_KEYCODE_DPAD_DOWN    :i32: 20;
+ANDROID_KEYCODE_DPAD_LEFT    :i32: 21;
+ANDROID_KEYCODE_DPAD_RIGHT   :i32: 22;
+ANDROID_KEYCODE_A            :i32: 29;
+ANDROID_KEYCODE_C            :i32: 31;
+ANDROID_KEYCODE_V            :i32: 50;
+ANDROID_KEYCODE_X            :i32: 52;
+ANDROID_KEYCODE_TAB          :i32: 61;
+ANDROID_KEYCODE_SPACE        :i32: 62;
+ANDROID_KEYCODE_ENTER        :i32: 66;
+ANDROID_KEYCODE_DEL          :i32: 67;
+ANDROID_KEYCODE_FORWARD_DEL  :i32: 112;
+ANDROID_KEYCODE_NUMPAD_ENTER :i32: 160;
+ANDROID_KEYCODE_CUT          :i32: 277;
+ANDROID_KEYCODE_COPY         :i32: 278;
+ANDROID_KEYCODE_PASTE        :i32: 279;
+ANDROID_META_SHIFT_ON        :i32: 0x1;
+ANDROID_META_ALT_ON          :i32: 0x2;
+ANDROID_META_CTRL_ON         :i32: 0x1000;
+ANDROID_META_META_ON         :i32: 0x10000;
 // android.view.WindowManager.LayoutParams.
 ANDROID_SOFT_INPUT_STATE_ALWAYS_HIDDEN :i32: 0x03;
 ANDROID_SOFT_INPUT_ADJUST_RESIZE       :i32: 0x10;
@@ -414,6 +442,20 @@ TouchEvent :: struct {
 KeyboardFlip :: enum {
     show: TextInputTraits;
     hide;
+}
+
+// What the UI thread hands the render thread to type, in the order it came:
+// an edit for the focused session, or a key for the batch.
+AndroidTyping :: enum {
+    edit: ImeEdit;
+    keyDown: AndroidKeyDown;
+    keyUp: KeyEvent;
+}
+
+// A key's down and the edit it makes in the focused session.
+AndroidKeyDown :: struct {
+    key: KeyEvent;
+    edit: ?ImeEdit;
 }
 
 // The UI thread's handles for text input, which `sxAndroidAttachTextInput`
@@ -544,14 +586,15 @@ AndroidPlatform :: struct {
     autofillEntered: ?AndroidAutofillField = null;
 
     // What crosses between the UI thread and the render thread, under
-    // `uiMutex`: the IME's edits, whose text and storage come from
-    // `imeQueue.gpa` on both threads; the keyboard request; a focus that
-    // moved to another session, which the IME starts over on; the field
-    // autofill is to serve; the window insets in pixels, the keyboard's
-    // overlap apart; and whether the user removed animations. A zeroed
-    // bionic pthread_mutex_t is PTHREAD_MUTEX_INITIALIZER.
+    // `uiMutex`: the edits and keys of the IME, autofill and the keyboard,
+    // whose text and storage come from `imeQueue.gpa` on both threads; the
+    // keyboard request; a focus that moved to another session, which the
+    // IME starts over on; the field autofill is to serve; the window insets
+    // in pixels, the keyboard's overlap apart; and whether the user removed
+    // animations. A zeroed bionic pthread_mutex_t is
+    // PTHREAD_MUTEX_INITIALIZER.
     uiMutex:         c.MutexBuf = .{};
-    imeEdits:        List(ImeEdit) = .{};
+    typing:          List(AndroidTyping) = .{};
     keyboardFlip:    ?KeyboardFlip = null;
     inputRestart:    bool = false;
     autofillWanted:  ?AndroidAutofillField = null;
@@ -968,7 +1011,7 @@ sxAndroidInputType :: (traits: TextInputTraits) -> i32 {
 // UI thread: queue an edit for the render thread.
 sxAndroidQueueImeEdit :: (plat: *AndroidPlatform, edit: ImeEdit) {
     c.pthread_mutex_lock(*plat.uiMutex);
-    plat.imeEdits.append(edit);
+    plat.typing.append(.edit(edit));
     c.pthread_mutex_unlock(*plat.uiMutex);
 }
 
@@ -983,25 +1026,87 @@ sxAndroidImeText :: (plat: *AndroidPlatform, text: *CharSequence) -> string {
     s
 }
 
-// UI thread: a key the IME sends as an event. DEL and forward DEL delete,
-// and a key that types a character commits it — Enter its line break, as
-// the UIKit return key does. False for a key the session takes nothing from.
-sxAndroidQueueImeKey :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
+// UI thread: a key the view or the IME's input connection hands on, down or
+// up. A key the platform gives a meaning reaches the batch, and its down
+// then edits the focused session: a key that types a character commits it,
+// Enter its line break as the UIKit return key does, and DEL and forward
+// DEL delete. False for a key that stays the system's: Escape, which Android
+// makes Back, a volume key, a chord of Meta, a chord of Ctrl but select all,
+// copy, cut and paste.
+sxAndroidQueueKey :: (plat: *AndroidPlatform, event: *JKeyEvent) -> bool {
+    action := event.getAction();
+    if action != ANDROID_KEY_ACTION_DOWN and action != ANDROID_KEY_ACTION_UP { return false; }
     code := event.getKeyCode();
-    ch : i64 = if code == ANDROID_KEYCODE_ENTER then 10 else event.getUnicodeChar();
-    if code != ANDROID_KEYCODE_DEL and code != ANDROID_KEYCODE_FORWARD_DEL and ch <= 0 { return false; }
-    if event.getAction() != ANDROID_KEY_ACTION_DOWN { return true; }
-    if code == ANDROID_KEYCODE_DEL {
-        sxAndroidQueueImeEdit(plat, .deleteBackward);
-    } else if code == ANDROID_KEYCODE_FORWARD_DEL {
-        sxAndroidQueueImeEdit(plat, .deleteForward);
-    } else {
-        buf : [4]u8 = ---;
-        if typed := encoding.encodeUtf8(ch, buf[..]) {
-            sxAndroidQueueImeEdit(plat, .commit(plat.imeQueue.gpa.clone(typed)));
+    meta := event.getMetaState();
+    logical := sxAndroidLogicalKey(code, meta);
+    typed : ?i64 = null;
+    if logical == .enter {
+        typed = 10;
+    } else if (logical == .unknown or logical == .space) and (meta & (ANDROID_META_CTRL_ON | ANDROID_META_META_ON)) == 0 {
+        ch := event.getUnicodeChar();
+        if ch > 0 { typed = ch; }
+    }
+    if logical == .unknown and typed == null { return false; }
+
+    key := KeyEvent{
+        header = .{
+            timeNs = event.getEventTime() * 1000000,
+            modifiers = .{
+                shift = (meta & ANDROID_META_SHIFT_ON) != 0,
+                control = (meta & ANDROID_META_CTRL_ON) != 0,
+                alt = (meta & ANDROID_META_ALT_ON) != 0,
+                meta = (meta & ANDROID_META_META_ON) != 0,
+            },
+        },
+        physical = .{ code = event.getScanCode().(u32) },
+        logical = logical,
+        repeat = event.getRepeatCount() > 0,
+    };
+    edit : ?ImeEdit = null;
+    if action == ANDROID_KEY_ACTION_DOWN {
+        if logical == .backspace {
+            edit = .deleteBackward;
+        } else if logical == .delete {
+            edit = .deleteForward;
+        } else if ch := typed {
+            buf : [4]u8 = ---;
+            if text := encoding.encodeUtf8(ch, buf[..]) { edit = .commit(plat.imeQueue.gpa.clone(text)); }
         }
     }
+    c.pthread_mutex_lock(*plat.uiMutex);
+    if action == ANDROID_KEY_ACTION_DOWN {
+        plat.typing.append(.keyDown(.{ key = key, edit = edit }));
+    } else {
+        plat.typing.append(.keyUp(key));
+    }
+    c.pthread_mutex_unlock(*plat.uiMutex);
     true
+}
+
+// The meaning of an Android key under its meta state. A key held with Ctrl
+// means an editing chord or nothing, and one held with Meta nothing.
+sxAndroidLogicalKey :: (code: i32, meta: i32) -> LogicalKey {
+    if (meta & ANDROID_META_META_ON) != 0 { return .unknown; }
+    if (meta & ANDROID_META_CTRL_ON) != 0 {
+        if code == ANDROID_KEYCODE_A { return .selectAll; }
+        if code == ANDROID_KEYCODE_C { return .copy; }
+        if code == ANDROID_KEYCODE_X { return .cut; }
+        if code == ANDROID_KEYCODE_V { return .paste; }
+        return .unknown;
+    }
+    if code == ANDROID_KEYCODE_ENTER or code == ANDROID_KEYCODE_NUMPAD_ENTER { return .enter; }
+    if code == ANDROID_KEYCODE_SPACE { return .space; }
+    if code == ANDROID_KEYCODE_TAB { return .tab; }
+    if code == ANDROID_KEYCODE_DEL { return .backspace; }
+    if code == ANDROID_KEYCODE_FORWARD_DEL { return .delete; }
+    if code == ANDROID_KEYCODE_DPAD_LEFT { return .left; }
+    if code == ANDROID_KEYCODE_DPAD_RIGHT { return .right; }
+    if code == ANDROID_KEYCODE_DPAD_UP { return .up; }
+    if code == ANDROID_KEYCODE_DPAD_DOWN { return .down; }
+    if code == ANDROID_KEYCODE_CUT { return .cut; }
+    if code == ANDROID_KEYCODE_COPY { return .copy; }
+    if code == ANDROID_KEYCODE_PASTE { return .paste; }
+    .unknown
 }
 
 // UI thread: the insets the view receives. With the window resizing for
@@ -1040,21 +1145,68 @@ sxAndroidReadMotion :: (plat: *AndroidPlatform, ctx: *JContext) {
     c.pthread_mutex_unlock(*plat.uiMutex);
 }
 
-// Render thread: apply the queued edits to the published session. With no
-// session published the edits are dropped.
-sxAndroidApplyImeEdits :: (plat: *AndroidPlatform) {
+// Render thread: apply the queued edits to the published session and hand
+// the queued keys to `out`, in the order they came. A key down's edit
+// applies as the key reaches `out`. The app routes the keys after every edit
+// applied here, so an edit queued behind a key waits for the next poll, by
+// when the caret the key stepped and the focus it moved are in place. A
+// key's edit finds no marked run: a live one is committed in front of it,
+// and the IME, whose run it was, starts over. With no session published the
+// edits are dropped.
+sxAndroidApplyTyping :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
+    restart := false;
     c.pthread_mutex_lock(*plat.uiMutex);
-    for e in plat.imeEdits.items {
-        if session := plat.session { imeApply(session, e); }
-        match e {
-            case .commit: |t| { plat.imeQueue.gpa.free(t); }
-            case .compose: |t| { plat.imeQueue.gpa.free(t); }
-            case .fill: |t| { plat.imeQueue.gpa.free(t); }
-            else: {}
+    taken := 0;
+    keyed := false;
+    while taken < plat.typing.len and !(keyed and sxAndroidTypingEdits(plat.typing.items[taken])) {
+        match plat.typing.items[taken] {
+            case .edit: |e| { sxAndroidApplyEdit(plat, e); }
+            case .keyDown: |down| {
+                if e := down.edit {
+                    if session := plat.session {
+                        if session.isComposing() {
+                            session.commitMarked();
+                            restart = true;
+                        }
+                    }
+                    sxAndroidApplyEdit(plat, e);
+                }
+                out.append(.input(.keyDown(down.key)));
+                keyed = true;
+            }
+            case .keyUp: |k| {
+                out.append(.input(.keyUp(k)));
+                keyed = true;
+            }
         }
+        taken += 1;
     }
-    plat.imeEdits.len = 0;
+    rest := plat.typing.len - taken;
+    for i in 0..rest { plat.typing.items[i] = plat.typing.items[taken + i]; }
+    plat.typing.len = rest;
     c.pthread_mutex_unlock(*plat.uiMutex);
+    if restart { sxAndroidPostRestart(plat); }
+}
+
+// Render thread, under `uiMutex`: the edit applied to the published session,
+// and its text freed.
+sxAndroidApplyEdit :: (plat: *AndroidPlatform, e: ImeEdit) {
+    if session := plat.session { imeApply(session, e); }
+    match e {
+        case .commit: |t| { plat.imeQueue.gpa.free(t); }
+        case .compose: |t| { plat.imeQueue.gpa.free(t); }
+        case .fill: |t| { plat.imeQueue.gpa.free(t); }
+        else: {}
+    }
+}
+
+sxAndroidTypingEdits :: (t: AndroidTyping) -> bool {
+    match t {
+        case .edit: |_| { return true; }
+        case .keyDown: |down| { return down.edit != null; }
+        else: {}
+    }
+    false
 }
 
 // Render thread: park a keyboard request and wake the UI thread's looper.
@@ -1721,7 +1873,7 @@ impl Platform for AndroidPlatform {
         sxAndroidDrainTouches(self, *self.events);
         sxAndroidDrainLinks(self);
         sxAndroidDrainPushAnswers(self);
-        sxAndroidApplyImeEdits(self);
+        sxAndroidApplyTyping(self, *self.events);
         composeEventBatch(*self.batch, *self.events, *self.imeQueue)
     }
 
