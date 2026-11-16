@@ -68,8 +68,10 @@ pub fn findRuntimeMethodInChain(self: *Lowering, fcd: *const ast.RuntimeClassDec
 }
 
 /// The class method `Alias.method` names: one the runtime class the head
-/// `Alias` resolves to declares without `self: *Self`.
+/// `Alias` resolves to declares without `self: *Self`. A head that binds a
+/// value names no class.
 pub fn findRuntimeClassMethod(self: *Lowering, head: *const Node, method_name: []const u8) ?struct { fcd: *const ast.RuntimeClassDecl, method: ast.RuntimeMethodDecl } {
+    if (self.callResolver().objectIsValue(head)) return null;
     const fcd = switch (self.staticStructHead(head)) {
         .resolved => |ty| self.program_index.runtimeClassOf(ty) orelse return null,
         .ambiguous, .not_visible, .none => return null,
