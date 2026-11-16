@@ -707,7 +707,9 @@ test "lower: objcTypeEncodingFromSignature emits @ for Obj-C class pointers" {
         .is_extern = true,
         .is_main = false,
     };
-    lowering.program_index.put(.runtime_class, lowering.program_index.synthetic("NSString", null), "NSString", &ns_fcd);
+    const ns_id = lowering.program_index.synthetic("NSString", null);
+    lowering.program_index.put(.runtime_class, ns_id, "NSString", &ns_fcd);
+    lowering.program_index.bindRuntimeClassType(ns_struct, ns_id);
 
     // Return *NSString, no args: "@@:"
     const e1 = try lowering.objc().objcTypeEncodingFromSignature(ns_ptr, &.{}, null);
@@ -740,7 +742,9 @@ test "lower: objcTypeEncodingFromSignature unwraps optional to wire type" {
         .is_extern = true,
         .is_main = false,
     };
-    lowering.program_index.put(.runtime_class, lowering.program_index.synthetic("NSString", null), "NSString", &ns_fcd);
+    const ns_id = lowering.program_index.synthetic("NSString", null);
+    lowering.program_index.put(.runtime_class, ns_id, "NSString", &ns_fcd);
+    lowering.program_index.bindRuntimeClassType(ns_struct, ns_id);
 
     // `?i64 -> ?*NSString` collapses to `q -> @` at the Obj-C boundary.
     const opt_i64 = module.types.optionalOf(.i64);
@@ -909,7 +913,9 @@ test "lower: isObjcClassPointer recognises pointer-to-runtime-Obj-C-class" {
         .is_extern = true,
         .is_main = false,
     };
-    lowering.program_index.put(.runtime_class, lowering.program_index.synthetic("NSString", null), "NSString", &ns_fcd);
+    const ns_id = lowering.program_index.synthetic("NSString", null);
+    lowering.program_index.put(.runtime_class, ns_id, "NSString", &ns_fcd);
+    lowering.program_index.bindRuntimeClassType(ns_struct, ns_id);
     try std.testing.expect(lowering.objc().isObjcClassPointer(ns_ptr));
 
     // *NSCopying where NSCopying is a registered Obj-C *protocol* → also true
@@ -925,7 +931,9 @@ test "lower: isObjcClassPointer recognises pointer-to-runtime-Obj-C-class" {
         .is_extern = true,
         .is_main = false,
     };
-    lowering.program_index.put(.runtime_class, lowering.program_index.synthetic("NSCopying", null), "NSCopying", &proto_fcd);
+    const proto_id = lowering.program_index.synthetic("NSCopying", null);
+    lowering.program_index.put(.runtime_class, proto_id, "NSCopying", &proto_fcd);
+    lowering.program_index.bindRuntimeClassType(proto_struct, proto_id);
     try std.testing.expect(lowering.objc().isObjcClassPointer(proto_ptr));
 
     // *Plain where Plain is a non-extern struct → false.
@@ -948,7 +956,7 @@ test "lower: objcPropertyKind defaults + explicit ARC modifiers" {
 
     // Register NSString so `*NSString` resolves to an object pointer.
     const ns_name = module.types.internString("NSString");
-    _ = module.types.intern(.{ .@"struct" = .{ .name = ns_name, .fields = &.{} } });
+    const ns_struct = module.types.intern(.{ .@"struct" = .{ .name = ns_name, .fields = &.{} } });
     var ns_fcd = ast.RuntimeClassDecl{
         .name = "NSString",
         .runtime_path = "NSString",
@@ -957,7 +965,9 @@ test "lower: objcPropertyKind defaults + explicit ARC modifiers" {
         .is_extern = true,
         .is_main = false,
     };
-    lowering.program_index.put(.runtime_class, lowering.program_index.synthetic("NSString", null), "NSString", &ns_fcd);
+    const ns_id = lowering.program_index.synthetic("NSString", null);
+    lowering.program_index.put(.runtime_class, ns_id, "NSString", &ns_fcd);
+    lowering.program_index.bindRuntimeClassType(ns_struct, ns_id);
 
     // Primitive field, no modifiers → assign (the non-object default).
     const prim = ast.RuntimeFieldDecl{ .name = "count", .field_type = typeKeyword(alloc, "i32"), .is_property = true };
@@ -973,7 +983,7 @@ test "lower: objcPropertyKind defaults + explicit ARC modifiers" {
     // Protocol-pointer field → also strong by default (same object-pointer
     // predicate accepts .objc_protocol).
     const proto_name = module.types.internString("NSCoding");
-    _ = module.types.intern(.{ .@"struct" = .{ .name = proto_name, .fields = &.{} } });
+    const proto_struct = module.types.intern(.{ .@"struct" = .{ .name = proto_name, .fields = &.{} } });
     var proto_fcd = ast.RuntimeClassDecl{
         .name = "NSCoding",
         .runtime_path = "NSCoding",
@@ -982,7 +992,9 @@ test "lower: objcPropertyKind defaults + explicit ARC modifiers" {
         .is_extern = true,
         .is_main = false,
     };
-    lowering.program_index.put(.runtime_class, lowering.program_index.synthetic("NSCoding", null), "NSCoding", &proto_fcd);
+    const proto_id = lowering.program_index.synthetic("NSCoding", null);
+    lowering.program_index.put(.runtime_class, proto_id, "NSCoding", &proto_fcd);
+    lowering.program_index.bindRuntimeClassType(proto_struct, proto_id);
     const proto_ty = typeKeyword(alloc, "*NSCoding");
     defer alloc.destroy(proto_ty);
     const proto_default = ast.RuntimeFieldDecl{ .name = "coder", .field_type = proto_ty, .is_property = true };

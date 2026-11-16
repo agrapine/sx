@@ -329,8 +329,9 @@ test "plan: runtime-class instance vs static dispatch" {
         .{ .method = .{ .name = "stringWithUTF8String", .params = &.{}, .param_names = &.{}, .return_type = typeExpr(alloc, "i64"), .is_static = true } },
     };
     var fcd = ast.RuntimeClassDecl{ .name = "NSString", .runtime_path = "NSString", .runtime = .objc_class, .members = &members };
-    l.program_index.put(.runtime_class, l.program_index.synthetic("NSString", null), "NSString", &fcd);
-    _ = module.types.intern(.{ .@"struct" = .{ .name = module.types.internString("NSString"), .fields = &.{} } });
+    const ns_id = l.program_index.synthetic("NSString", null);
+    l.program_index.put(.runtime_class, ns_id, "NSString", &fcd);
+    l.program_index.bindRuntimeClassType(module.types.intern(.{ .@"struct" = .{ .name = module.types.internString("NSString"), .fields = &.{} } }), ns_id);
 
     // Instance: `_.(NSString).length` — receiver prepended.
     {

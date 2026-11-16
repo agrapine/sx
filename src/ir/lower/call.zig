@@ -74,7 +74,7 @@ fn dotCallObjectIsValue(self: *Lowering, fa: *const ast.FieldAccess) bool {
     switch (fa.object.data) {
         .identifier => |id| {
             if (std.mem.eql(u8, id.name, "super")) return false;
-            if (self.findRuntimeClassMethod(id.name, fa.field) != null) return false;
+            if (self.findRuntimeClassMethod(fa.object, fa.field) != null) return false;
         },
         .call => switch (self.inferExprType(fa.object)) {
             .unresolved, .type_value => return false,
@@ -113,12 +113,12 @@ fn lowerReceiver(self: *Lowering, fa: *const ast.FieldAccess, args: []const *Nod
 fn receiverPlace(self: *Lowering, node: *const Node, method: []const u8, args: []const *Node, sel_author: ?*SelectedFunc) ?Ref {
     const ty = self.inferExprType(node);
     if (ty.isBuiltin()) return null;
-    const name = switch (self.module.types.get(ty)) {
-        .@"struct" => |st| if (st.is_protocol) return null else st.name,
-        .@"union" => |u| u.name,
+    switch (self.module.types.get(ty)) {
+        .@"struct" => |st| if (st.is_protocol) return null,
+        .@"union" => {},
         else => return null,
-    };
-    if (self.program_index.lookup(.runtime_class, self.module.types.getString(name)) != null) return null;
+    }
+    if (self.program_index.runtimeClassOf(ty) != null) return null;
     const fd = receiverMethodDecl(self, node, ty, method, args, sel_author) orelse return null;
     if (fd.params.len == 0 or fd.params[0].type_expr.data != .pointer_type_expr) return null;
     if (node.data == .field_access) {
@@ -302,8 +302,8 @@ fn receiverProvidesMethod(self: *Lowering, ty: TypeId, name: []const u8) bool {
         if (self.genericInstanceMethod(sname, name) != null) return true;
         const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ sname, name }) catch return true;
         if (self.program_index.lookup(.function, qualified) != null) return true;
-        if (self.program_index.lookup(.runtime_class, sname) != null) return true;
     }
+    if (self.receiverRuntimeClass(ty) != null) return true;
     if (self.getProtocolInfo(ty)) |pi| {
         if (protocolHasMethod(pi, name)) return true;
     }
@@ -1727,10 +1727,8 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
 
             // `Alias.method(args)` where Alias is a runtime-class
             // identifier and `method` a class method it declares.
-            if (fa.object.data == .identifier) {
-                if (self.findRuntimeClassMethod(fa.object.data.identifier.name, fa.field)) |found| {
-                    return self.lowerRuntimeStaticCall(found.fcd, found.method, args.items, c.callee.span);
-                }
+            if (self.findRuntimeClassMethod(fa.object, fa.field)) |found| {
+                return self.lowerRuntimeStaticCall(found.fcd, found.method, args.items, c.callee.span);
             }
 
             // Type constructor call: Sx(f32).user(0.5) — obj is a call that returns a type
@@ -2165,12 +2163,10 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             // type is an alias declared by `@JniClass("...") { ... }`
             // (or its parallel forms). Routes to the JNI dispatch
             // shape, descriptor derived from the sx signature.
-            const struct_name = self.getStructTypeName(obj_ty);
-            if (struct_name) |sname_for_runtime| {
-                if (self.program_index.lookup(.runtime_class, sname_for_runtime)) |fcd| {
-                    return self.lowerRuntimeMethodCall(fcd, fa.field, obj, args.items, c.callee.span);
-                }
+            if (self.receiverRuntimeClass(obj_ty)) |fcd| {
+                return self.lowerRuntimeMethodCall(fcd, fa.field, obj, args.items, c.callee.span);
             }
+            const struct_name = self.getStructTypeName(obj_ty);
 
             // Try to resolve the method by struct type name
             if (struct_name) |sname| {
@@ -5893,14 +5889,12 @@ pub fn resolveCallParamTypes(
 
         // Runtime-class class method (`Alias.method(args)`): the written
         // args supply every declared param.
-        if (fa.object.data == .identifier) {
-            if (self.findRuntimeClassMethod(fa.object.data.identifier.name, fa.field)) |found| {
-                const demands = self.alloc.alloc(ParamDemand, found.method.params.len) catch return &.{};
-                for (found.method.params, demands) |p_node, *d| {
-                    d.* = .{ .coerce = self.resolveRuntimeClassMemberType(found.fcd, p_node) };
-                }
-                return demands;
+        if (self.findRuntimeClassMethod(fa.object, fa.field)) |found| {
+            const demands = self.alloc.alloc(ParamDemand, found.method.params.len) catch return &.{};
+            for (found.method.params, demands) |p_node, *d| {
+                d.* = .{ .coerce = self.resolveRuntimeClassMemberType(found.fcd, p_node) };
             }
+            return demands;
         }
 
         // Namespace/static call: `Type.method(args)` where `Type` is a type
@@ -6025,31 +6019,30 @@ pub fn resolveCallParamTypes(
             .hit, .private => |h| if (self.callableSigOf(h.ty)) |sig| return coerceDemands(self, sig.params),
             .missing => {},
         }
-        if (self.getStructTypeName(obj_ty)) |sname| {
-            // Runtime-class receiver (`@ObjcClass` / `@JniClass` / etc.):
-            // resolve the method through the `extends =` chain.
-            // Without this path, `target_type` for each arg falls back to
-            // whatever `self.target_type` was on entry — typically the
-            // enclosing fn's return type — which silently truncates `xx ptr`
-            // casts inside e.g. a `BOOL`-returning method body.
-            if (self.program_index.lookup(.runtime_class, sname)) |fcd| {
-                if (self.findRuntimeMethodInChain(fcd, fa.field)) |found| {
-                    const md = found.method;
-                    const saved_fc = self.current_runtime_class;
-                    defer self.current_runtime_class = saved_fc;
-                    self.current_runtime_class = found.fcd;
-                    const user_param_start: usize = if (md.is_static) 0 else 1;
-                    if (md.params.len > user_param_start) {
-                        var demands = std.ArrayList(ParamDemand).empty;
-                        for (md.params[user_param_start..]) |p_node| {
-                            demands.append(self.alloc, .{ .coerce = self.resolveType(p_node) }) catch unreachable;
-                        }
-                        return demands.items;
+        // Runtime-class receiver (`@ObjcClass` / `@JniClass` / etc.):
+        // resolve the method through the `extends =` chain.
+        // Without this path, `target_type` for each arg falls back to
+        // whatever `self.target_type` was on entry — typically the
+        // enclosing fn's return type — which silently truncates `xx ptr`
+        // casts inside e.g. a `BOOL`-returning method body.
+        if (self.receiverRuntimeClass(obj_ty)) |fcd| {
+            if (self.findRuntimeMethodInChain(fcd, fa.field)) |found| {
+                const md = found.method;
+                const saved_fc = self.current_runtime_class;
+                defer self.current_runtime_class = saved_fc;
+                self.current_runtime_class = found.fcd;
+                const user_param_start: usize = if (md.is_static) 0 else 1;
+                if (md.params.len > user_param_start) {
+                    var demands = std.ArrayList(ParamDemand).empty;
+                    for (md.params[user_param_start..]) |p_node| {
+                        demands.append(self.alloc, .{ .coerce = self.resolveType(p_node) }) catch unreachable;
                     }
-                    return &.{};
+                    return demands.items;
                 }
+                return &.{};
             }
-
+        }
+        if (self.getStructTypeName(obj_ty)) |sname| {
             // Generic-instance method with binders of its own: the instance's
             // bindings seed them, the call's arguments supply the rest. Asked
             // before the plain-struct path because that one cannot see a method

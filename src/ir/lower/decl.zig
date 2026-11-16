@@ -2366,6 +2366,11 @@ fn reserveStructLayouts(self: *Lowering, authored: []const *const Node) void {
             if (self.layout_reserved_namespaces.enter(list)) reserveStructLayouts(self, list);
             continue;
         }
+        if (decl.data == .runtime_class_decl) {
+            self.setDeclarationContext(decl);
+            _ = self.reserveRuntimeClassType(&decl.data.runtime_class_decl);
+            continue;
+        }
         const td = topLevelTypeDecl(decl) orelse continue;
         if (td != .@"struct" or td.isGeneric()) continue;
         self.setDeclarationContext(decl);
@@ -3622,8 +3627,8 @@ fn constWrappedNamedTypeRef(cd: *const ast.ConstDecl) ?resolver_mod.RawDeclRef {
 /// through `internNamedTypeDecl` (`registerEnumDecl` / `registerUnionDecl`),
 /// keyed by the raw-facts decl pointer, with the `findByName` fallback for a
 /// single author registered before its slot lands. Error-set and nullary
-/// protocol declarations likewise prefer their per-decl slots; runtime
-/// classes use the name lookup.
+/// protocol declarations likewise prefer their per-decl slots; a runtime
+/// class resolves only through the slot `reserveRuntimeClassType` gave it.
 pub fn namedRefTid(self: *Lowering, ref: resolver_mod.RawDeclRef, name: []const u8) ?TypeId {
     const table = &self.module.types;
     return switch (ref) {
@@ -3638,7 +3643,7 @@ pub fn namedRefTid(self: *Lowering, ref: resolver_mod.RawDeclRef, name: []const 
         .error_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
         .protocol_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
         .open_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
-        .runtime_class_decl => table.findByName(table.internString(name)),
+        .runtime_class_decl => |d| table.type_decl_tids.get(@ptrCast(d)),
         .const_decl => |d| if (constWrappedNamedTypeRef(d)) |inner| self.namedRefTid(inner, name) else null,
         .fn_decl, .var_decl, .namespace_decl => null,
     };

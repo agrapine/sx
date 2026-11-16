@@ -174,13 +174,7 @@ pub const ObjcLowering = struct {
                 // Pointer to a runtime Obj-C class (or sx-defined @ObjcClass)
                 // encodes as `@`. Anything else falls to `^v` — generic
                 // pointer; the runtime treats it as opaque.
-                const pointee_info = self.l.module.types.get(p.pointee);
-                const is_objc_obj = blk: {
-                    if (pointee_info != .@"struct") break :blk false;
-                    const name = self.l.module.types.getString(pointee_info.@"struct".name);
-                    break :blk self.l.program_index.lookup(.runtime_class, name) != null;
-                };
-                if (is_objc_obj) {
+                if (self.l.program_index.runtimeClassOf(p.pointee) != null) {
                     try out.append(self.l.alloc, '@');
                 } else {
                     try out.appendSlice(self.l.alloc, "^v");
@@ -351,10 +345,7 @@ pub const ObjcLowering = struct {
         if (ty.isBuiltin()) return false;
         const ptr_info = self.l.module.types.get(ty);
         if (ptr_info != .pointer) return false;
-        const pointee_info = self.l.module.types.get(ptr_info.pointer.pointee);
-        if (pointee_info != .@"struct") return false;
-        const struct_name = self.l.module.types.getString(pointee_info.@"struct".name);
-        const fcd = self.l.program_index.lookup(.runtime_class, struct_name) orelse return false;
+        const fcd = self.l.program_index.runtimeClassOf(ptr_info.pointer.pointee) orelse return false;
         return fcd.runtime == .objc_class or fcd.runtime == .objc_protocol;
     }
 
@@ -407,11 +398,7 @@ pub const ObjcLowering = struct {
             // `*void` is NOT considered an object pointer — ambiguous.
             if (pointee == .void) break :blk false;
             // `*T` where T is a runtime-class struct (Obj-C class).
-            if (pointee.isBuiltin()) break :blk false;
-            const pointee_info = self.l.module.types.get(pointee);
-            if (pointee_info != .@"struct") break :blk false;
-            const struct_name = self.l.module.types.getString(pointee_info.@"struct".name);
-            const fcd = self.l.program_index.lookup(.runtime_class, struct_name) orelse break :blk false;
+            const fcd = self.l.program_index.runtimeClassOf(pointee) orelse break :blk false;
             break :blk fcd.runtime == .objc_class or fcd.runtime == .objc_protocol;
         };
 
