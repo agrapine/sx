@@ -13,15 +13,17 @@
 // page of the list each way. It asks in a status line for a touch at the
 // button, which only the emulator's touchscreen sends through touch
 // exploration, and checks that TalkBack's cursor lands on the button. It
-// drops the publication and checks that the view keeps
-// none of its nodes, then publishes anew. It then turns TalkBack off and
-// checks that the nodes go. It hears the click, the scroll and the changes of
-// the window the app tells. Its result holds what it found, the dump, and
-// `talkback=ok` when every check passes. Started with the extra `check` set
-// to `frames`, the app logs a digest of the scene and the regions of each of
-// its first frames, and `frames: ok` when touch exploration is off and
-// nothing is said or published. tests/android_talkback.sh runs both on an
-// emulator.
+// drops the publication and checks that the view keeps none of its nodes,
+// then publishes anew. It then turns TalkBack off and checks that the nodes
+// go. It turns TalkBack on again while the UI thread holds, so the change of
+// touch exploration waits in the thread's queue, drops the publication behind
+// the change, and checks that the app runs on and the platform hears none of
+// the change. It hears the click, the scroll and the changes of the window
+// the app tells. Its result holds what it found, the dump, and `talkback=ok`
+// when every check passes. Started with the extra `check` set to `frames`,
+// the app logs a digest of the scene and the regions of each of its first
+// frames, and `frames: ok` when touch exploration is off and nothing is said
+// or published. tests/android_talkback.sh runs both on an emulator.
 //
 // Build + run:
 //   sx build --target android \
@@ -469,6 +471,13 @@ Instrumentation :: @JniClass("android/app/Instrumentation") extern {
     sendStatus        :: (self: *Self, resultCode: i32, results: *Bundle);
 }
 Runnable :: @JniClass("java/lang/Runnable") extern { }
+Looper :: @JniClass("android/os/Looper") extern {
+    getMainLooper :: () -> *Looper;
+}
+Handler :: @JniClass("android/os/Handler") extern {
+    new  :: (looper: *Looper) -> *Self;
+    post :: (self: *Self, action: *Runnable) -> bool;
+}
 ParcelFileDescriptor :: @JniClass("android/os/ParcelFileDescriptor") extern {
     detachFd :: (self: *Self) -> i32;
 }
@@ -550,13 +559,25 @@ SxCheckStep :: @JniClass("co/swipelab/sxtalkback/SxCheckStep", implements = .[Ru
                 gTalk.* = TalkBackNodes.init(gPlat);
                 gTalk.attach(context.jni, gView?!.(*JView));
             }
+            case .holdForChange: { holdForChange(gRun); }
+            case .flush: {}
         }
     }
 }
 
+// Drops the publication from the UI thread's queue.
+SxCheckDrop :: @JniClass("co/swipelab/sxtalkback/SxCheckDrop", implements = .[Runnable]) {
+    new :: () -> *Self;
+
+    run :: (self: *Self) { gTalk.deinit(); }
+}
+
+// `flush` runs nothing, so what the UI thread queued before it runs first.
 MainStep :: enum {
     drop;
     publish;
+    holdForChange;
+    flush;
 }
 
 gStep : MainStep = .drop;
@@ -827,12 +848,7 @@ check :: (inst: *Instrumentation) {
         checkTalkBack(run, results);
     }
 
-    others := withoutTalkBack(firstLine(services));
-    if others.len == 0 {
-        run.shell("settings delete secure enabled_accessibility_services");
-    } else {
-        run.shell(format("settings put secure enabled_accessibility_services {}", others));
-    }
+    talkBackOff(run, services);
     if until(run, "touch exploration did not go", mem.closure(|| -> bool { !facts().speaking })) {
         until(run, "the views still say something", mem.closure(|| -> bool { f := facts(); f.said == 0 and f.published == 0 }));
         all := elements(run);
@@ -840,6 +856,8 @@ check :: (inst: *Instrumentation) {
         if all.len != 0 { run.fail("the nodes did not go"); }
         release(all);
     }
+    checkPostedChange(run);
+    talkBackOff(run, services);
     if firstLine(services) != "null" {
         run.shell(format("settings put secure enabled_accessibility_services {}", firstLine(services)));
     }
@@ -852,6 +870,55 @@ check :: (inst: *Instrumentation) {
 
 jniCallIntentAddFlags :: (intent: *Intent, flags: i32) {
     @JniCall(*Intent, context.jni, intent, "addFlags", "(I)Landroid/content/Intent;", flags);
+}
+
+// Leaves the accessibility services `services` names on, but TalkBack.
+talkBackOff :: (run: *CheckRun, services: string) {
+    others := withoutTalkBack(firstLine(services));
+    if others.len == 0 {
+        run.shell("settings delete secure enabled_accessibility_services");
+    } else {
+        run.shell(format("settings put secure enabled_accessibility_services {}", others));
+    }
+}
+
+// Android posts a change of touch exploration to the UI thread twice: the
+// change itself, then, as it runs, the call to each listener. A publication
+// that goes between the two hears none of the change, and neither does the
+// platform, which its going told that touch exploration is off.
+checkPostedChange :: (run: *CheckRun) {
+    setPublishing(false);
+    shown := facts().frames;
+    until(run, "the frames did not stop publishing", mem.closure(||_{ shown } -> bool { facts().frames > shown + 2 }));
+    onMain(run, .holdForChange);
+    onMain(run, .flush);
+    onMain(run, .flush);
+    shown = facts().frames;
+    if until(run, "the app stopped once the posted change ran", mem.closure(||_{ shown } -> bool { facts().frames > shown + 2 })) {
+        if facts().speaking {
+            run.fail("a change of touch exploration posted before the publication went reached the platform");
+        } else {
+            run.say("a change of touch exploration posted before the publication went reaches none");
+        }
+    }
+}
+
+// UI thread: TalkBack comes on while the thread holds, so the change of touch
+// exploration waits in its queue; the drop goes into the queue behind it.
+holdForChange :: (run: *CheckRun) {
+    run.shell(format("settings put secure enabled_accessibility_services {}", TALKBACK_SERVICE));
+    on := false;
+    for i in 0..SCREEN_WAIT_TENTHS {
+        if firstLine(run.shell("settings get secure touch_exploration_enabled")) == "1" {
+            on = true;
+            break;
+        }
+        nap();
+    }
+    if !on { run.fail("touch exploration did not come on again"); }
+    // Android tells the app after it writes the setting.
+    for i in 0..10 { nap(); }
+    Handler.new(Looper.getMainLooper()).post(SxCheckDrop.new());
 }
 
 EXPECTED_ORDER :: .["Settings", "Count 0", "Add one", "Alerts", "Name", "Password", "Row 1", "Row 2"];

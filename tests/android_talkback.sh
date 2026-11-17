@@ -7,9 +7,12 @@
 # and a switch, types into a field and turns a page of a list each way. It
 # asks this script for a touch, which the emulator's touchscreen sends through
 # touch exploration, and checks that TalkBack's cursor lands on the node under
-# it. It then turns TalkBack off and checks that the nodes go. With TalkBack
-# off from the start, the app checks that its first frames say and publish
-# nothing, and the UI Automator dump lists none of its nodes.
+# it. It then turns TalkBack off and checks that the nodes go. It turns
+# TalkBack on again while the app's UI thread holds, drops the publication
+# behind the change of touch exploration, and checks that the app runs on and
+# hears none of the change. With TalkBack off from the start, the app checks
+# that its first frames say and publish nothing, and the UI Automator dump
+# lists none of its nodes.
 #
 # Usage:
 #   ./tests/android_talkback.sh                  # on an emulator it makes and deletes
