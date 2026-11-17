@@ -55,6 +55,7 @@ NSNumber :: @ObjcClass("NSNumber", extends = NSObject) extern {
 
 NSValue :: @ObjcClass("NSValue", extends = NSObject) extern {
     CGRectValue :: (self: *Self) -> CGRect;
+    valueWithCGPoint :: (point: CGPoint) -> *NSValue;
 }
 
 NSDictionary :: @ObjcClass("NSDictionary", extends = NSObject) extern {
@@ -78,6 +79,12 @@ UIKeyboardAnimationCurveUserInfoKey    : *NSString extern;
 NSMutableDictionary :: @ObjcClass("NSMutableDictionary", extends = NSDictionary) extern {
     dictionary         :: () -> *NSMutableDictionary;
     setObject_forKey   :: (self: *Self, obj: *void, key: *void);
+}
+
+NSNull :: @ObjcClass("NSNull", extends = NSObject) extern {
+    alloc :: () -> *NSNull;
+    // The one NSNull.
+    init  :: (self: *Self) -> *NSNull;
 }
 
 NSSet :: @ObjcClass("NSSet", extends = NSObject) extern {
@@ -218,7 +225,6 @@ UIWindowSceneGeometryPreferencesIOS :: @ObjcClass("UIWindowSceneGeometryPreferen
 // What UIKit tells a view controller of a change of its view's size: its
 // animation block runs the blocks handed to `animateAlongsideTransition`.
 UIViewControllerTransitionCoordinator :: @ObjcProtocol("UIViewControllerTransitionCoordinator") extern {
-    isAnimated                            :: (self: *Self) -> BOOL;
     transitionDuration                    :: (self: *Self) -> f64;
     completionCurve                       :: (self: *Self) -> i64;
     animateAlongsideTransition_completion :: (self: *Self, animation: ?*Block, completion: ?*Block) -> BOOL;
@@ -351,10 +357,10 @@ UITextContentTypeUsername    : *NSString extern;
 UITextContentTypePassword    : *NSString extern;
 UITextContentTypeOneTimeCode : *NSString extern;
 
-// Which GPU API the UIKit backend wires up. `.gles` draws through an
-// EAGLContext into a renderbuffer of a CAEAGLLayer the host lays over the
-// view; `.metal` backs the view with a CAMetalLayer and leaves rendering to
-// MetalGPU. Set before calling `init`; the default is `.gles`.
+// Which GPU API the UIKit backend wires up, in a layer the host lays over
+// the view. `.gles` draws through an EAGLContext into a renderbuffer of a
+// CAEAGLLayer; `.metal` hands a CAMetalLayer to MetalGPU. Set before calling
+// `init`; the default is `.gles`.
 GpuMode :: enum {
     gles;
     metal;
@@ -373,9 +379,11 @@ UIKitPlatform :: struct {
     // The app shell's view: an SxView (gles mode) or an SxMetalView (metal
     // mode), reachable as *UIView.
     glView: ?*UIView = null;
-    // The CAEAGLLayer laid over the view (gles), or the view's own
-    // CAMetalLayer (metal).
+    // The layer the frames draw into, laid over the view: a CAEAGLLayer
+    // (gles) or a CAMetalLayer (metal).
     glLayer: ?*CALayer = null;
+    // The size, in points, the GL layer has; null until the first frame.
+    layerSize: ?Size = null;
     glCtx: ?*EAGLContext = null;
     displayLink: ?*CADisplayLink = null;
     colorRenderbuffer: u32 = 0;
@@ -495,10 +503,10 @@ KeyboardSpring :: struct {
 // A resize UIKit animates, as Core Animation runs it on the view: the
 // view's bounds and safe insets take their new values at once, and an
 // additive animation carries the old ones' difference from the new ones,
-// `size` and `insets`, down to zero over `duration` seconds from `start`
-// on the bezier (x1, y1)-(x2, y2). Two transitions that overlap add up.
+// `size` and `insets`, down to zero over `duration` seconds on the bezier
+// (x1, y1)-(x2, y2). Two transitions that overlap add up.
 SizeTransition :: struct {
-    start: f64;
+    clock: TransitionClock;
     duration: f64;
     x1: f64;
     y1: f64;
@@ -507,9 +515,34 @@ SizeTransition :: struct {
     size: Size;
     insets: EdgeInsets;
 
-    // The part of the difference still to go `t` seconds after `start`.
+    // The part of the difference still to go `t` seconds after the start.
     remaining :: (self: *SizeTransition, t: f64) -> f32 =>
         (1.0 - bezierAt(self.x1, self.y1, self.x2, self.y2, t / self.duration)).(f32);
+
+    // The start in media time; null while the animation waits for the
+    // commit, which is while the view shows its old size.
+    started :: (self: *SizeTransition, layer: *CALayer) -> ?f64 {
+        match self.clock {
+            case .started: |start| { start }
+            case .pending: |animation| {
+                begin := animation.beginTime();
+                if begin == 0.0 { return null; }
+                animation.release();
+                start := layer.convertTime_toLayer(begin, null);
+                self.clock = .started(start);
+                start
+            }
+        }
+    }
+}
+
+// Where a size transition's time runs from: the begin time of the
+// animation UIKit gives the view's bounds, which Core Animation sets as
+// the transaction that adds the animation commits. A frame and the window
+// it shows in take their sizes on that one clock.
+TransitionClock :: enum {
+    pending: *CAAnimation;
+    started: f64;
 }
 
 // The view's size and safe insets at one moment.
@@ -518,10 +551,8 @@ ViewGeometry :: struct {
     insets: EdgeInsets;
 }
 
-// The GLES renderbuffer's storage: the GL layer's bounds it was taken at,
-// in points, and its size in pixels.
+// The GLES renderbuffer's storage, in pixels.
 RenderbufferStorage :: struct {
-    size: Size;
     w: i32;
     h: i32;
 }
@@ -533,6 +564,7 @@ impl Platform for UIKitPlatform {
         self.hasFrameClosure = false;
         self.bounds = null;
         self.sizeTransitions = .{};
+        self.layerSize = null;
         self.renderbuffer = null;
         self.kb = .{};
         self.kbSpring = .{};
@@ -706,21 +738,24 @@ impl Platform for UIKitPlatform {
 
     // The view's size and safe insets for the frame about to draw: its
     // layout's, plus what is left of each size transition at the frame's
-    // target timestamp, which is where UIKit's animation of the view is when
-    // the frame reaches the glass. With GLES the renderbuffer takes the size.
+    // target timestamp, the time the display link gives the frame to reach
+    // the screen. The GL layer takes the size.
     followView :: (self: *UIKitPlatform) {
         view := self.glView ?? return;
         size := self.bounds ?? return;
         insets := uikitSafeInsets(view);
         k : i64 = 0;
         while k < self.sizeTransitions.len {
-            tr := self.sizeTransitions.items[k];
-            t := self.lastTargetTs - tr.start;
-            if t >= tr.duration {
-                self.sizeTransitions.swapRemove(k);
-                continue;
+            tr: *SizeTransition = *self.sizeTransitions.items[k];
+            left : f32 = 1.0;
+            if start := tr.started(view.layer()) {
+                t := self.lastTargetTs - start;
+                if t >= tr.duration {
+                    self.sizeTransitions.swapRemove(k);
+                    continue;
+                }
+                left = tr.remaining(t);
             }
-            left := tr.remaining(t);
             size.width += tr.size.width * left;
             size.height += tr.size.height * left;
             insets.top += tr.insets.top * left;
@@ -734,7 +769,7 @@ impl Platform for UIKitPlatform {
         self.safeLeft   = insets.left;
         self.safeBottom = insets.bottom;
         self.safeRight  = insets.right;
-        if self.gpuMode == .gles { self.sizeRenderbuffer(size); }
+        self.sizeLayer(size);
     }
 
     // The viewport is `size`, and the pixel size `size` times the scale.
@@ -772,26 +807,33 @@ impl Platform for UIKitPlatform {
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, self.colorRenderbuffer);
     }
 
-    // The renderbuffer takes its storage from the GL layer, at the layer's
-    // bounds times its scale rounded down, so the layer takes the frame's
-    // size first. The view's own bounds are UIKit's: through a resize they
-    // hold the new size while the view shows the sizes between. The frame's
-    // pixel size is the storage's.
-    sizeRenderbuffer :: (self: *UIKitPlatform, size: Size) {
-        if r := self.renderbuffer {
-            if r.size.width == size.width and r.size.height == size.height {
-                self.pixelW = r.w;
-                self.pixelH = r.h;
+    // The GL layer takes the frame's size in the transaction that presents
+    // the frame, so Core Animation shows the layer at the size its contents
+    // were drawn at: no frame shows stretched to the size of another. The
+    // view's own bounds are UIKit's: through a resize they hold the new size
+    // while Core Animation shows the sizes between. The layer's center is
+    // the view's (see glViewDidLayout).
+    sizeLayer :: (self: *UIKitPlatform, size: Size) {
+        if s := self.layerSize {
+            if s.width == size.width and s.height == size.height {
+                if r := self.renderbuffer {
+                    self.pixelW = r.w;
+                    self.pixelH = r.h;
+                }
                 return;
             }
         }
-        glCtx := self.glCtx ?? return;
         glLayer := self.glLayer ?? return;
-        CATransaction.begin();
-        CATransaction.setDisableActions(1);
-        glLayer.setFrame(CGRect{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = size.width.(f64), height = size.height.(f64) } });
-        CATransaction.commit();
+        glLayer.setBounds(CGRect{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = size.width.(f64), height = size.height.(f64) } });
+        self.layerSize = size;
+        if self.gpuMode == .gles { self.storeRenderbuffer(glLayer); }
+    }
 
+    // The renderbuffer takes its storage from the GL layer, at the layer's
+    // bounds times its scale rounded down. The frame's pixel size is the
+    // storage's.
+    storeRenderbuffer :: (self: *UIKitPlatform, glLayer: *CALayer) {
+        glCtx := self.glCtx ?? return;
         glBindRenderbuffer(GL_RENDERBUFFER, self.colorRenderbuffer);
         glCtx.renderbufferStorage_fromDrawable(GL_RENDERBUFFER, glLayer);
         pw : i32 = 0;
@@ -800,7 +842,7 @@ impl Platform for UIKitPlatform {
         GL_RENDERBUFFER_HEIGHT :u32: 0x8D43;
         glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH,  *pw);
         glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, *ph);
-        self.renderbuffer = .{ size = size, w = pw, h = ph };
+        self.renderbuffer = .{ w = pw, h = ph };
         self.pixelW = pw;
         self.pixelH = ph;
 
@@ -997,23 +1039,14 @@ impl Platform for UIKitPlatform {
     // props (if gles) and the display link around the app shell's view and
     // root view controller. Called from the scene delegate
     // (platform/uikit_app.sx), which allocates both — the shell owns the
-    // classes: the view's +layerClass supplies the CAMetalLayer, and the
-    // view controller hands the platform each size transition. iOS reads
-    // the window back through the delegate's `-window` (`self.window` here
-    // backs it).
+    // classes: the view controller hands the platform each size transition.
+    // iOS reads the window back through the delegate's `-window`
+    // (`self.window` here backs it).
     sceneWillConnect :: (self: *UIKitPlatform, scene: *void, glView: *UIView, vc: *UIViewController) {
 
         win := UIWindow.alloc().initWithWindowScene(scene);
         self.window = win;
         self.rootVc = vc;
-
-        // Set the VC's view BEFORE setRootViewController to avoid a
-        // default-view lazy-load.
-        self.glView = glView;
-        vc.setView(glView);
-        glView.setMultipleTouchEnabled(1);
-
-        win.setRootViewController(vc);
 
         // Match the drawable scale to the screen's native scale so we get
         // pixel-accurate rendering on retina displays. CGFloat is `double`
@@ -1023,20 +1056,38 @@ impl Platform for UIKitPlatform {
         self.dpiScale = scale.(f32);
         glView.setContentScaleFactor(scale);
 
-        glLayer := glView.layer();
+        // The GL layer is on the view before the view's first layout, which
+        // centers it.
+        glLayer : *CALayer = ---;
         if self.gpuMode == .gles {
             eaglLayer := CAEAGLLayer.layer();
-            eaglLayer.setContentsScale(scale);
             eaglLayer.setPresentsWithTransaction(1);
-            glLayer.addSublayer(eaglLayer);
             glLayer = eaglLayer;
+        } else {
+            glLayer = CAMetalLayer.layer();
         }
-        self.glLayer = glLayer;
-
+        glLayer.setContentsScale(scale);
+        // Each frame sets the layer's bounds and each layout its position;
+        // neither change animates.
+        none := NSNull.alloc().init();
+        actions := NSMutableDictionary.dictionary();
+        actions.setObject_forKey(none, nsstring("bounds"));
+        actions.setObject_forKey(none, nsstring("position"));
+        glLayer.setActions(actions);
         // Mark the layer opaque (no compositor blend). Required for EAGL +
         // recommended for Metal (CAMetalLayer.opaque defaults YES but doesn't
         // hurt to be explicit).
         glLayer.setOpaque(1);
+        glView.layer().addSublayer(glLayer);
+        self.glLayer = glLayer;
+
+        // Set the VC's view BEFORE setRootViewController to avoid a
+        // default-view lazy-load.
+        self.glView = glView;
+        vc.setView(glView);
+        glView.setMultipleTouchEnabled(1);
+
+        win.setRootViewController(vc);
 
         if self.gpuMode == .gles {
             // EAGL drawable properties dict required by
@@ -1130,8 +1181,9 @@ impl Platform for UIKitPlatform {
         fn();
     }
 
-    // SxMetalLayer -display: the frame closure acquires the drawable,
-    // samples the keyboard, draws and presents inside this commit.
+    // The view's layer -display (SxMetalView): the frame closure sizes the
+    // GL layer, acquires the drawable, samples the keyboard, draws and
+    // presents inside this commit.
     metalLayerDisplay :: (self: *UIKitPlatform) {
         if !self.hasFrameClosure { return; }
         if self.bounds == null { return; }
@@ -1141,25 +1193,31 @@ impl Platform for UIKitPlatform {
     }
 
     // UIView -layoutSubviews callback: the view's bounds are the viewport
-    // of the next `beginFrame`. A layout can run inside a frame, as the GLES
-    // renderbuffer takes its storage, and leaves that frame's size alone.
+    // of the next `beginFrame`, and their center the GL layer's. A layout
+    // can run inside a frame, as the GLES renderbuffer takes its storage,
+    // and leaves that frame's size alone.
     glViewDidLayout :: (self: *UIKitPlatform) {
         view := self.glView ?? return;
         b := view.bounds();
         self.bounds = Size{ width = b.size.width.(f32), height = b.size.height.(f32) };
+        if glLayer := self.glLayer {
+            glLayer.setPosition(CGPoint{ x = b.origin.x + b.size.width / 2.0, y = b.origin.y + b.size.height / 2.0 });
+        }
     }
 
     // The root view controller's -viewWillTransitionToSize:withTransitionCoordinator:,
     // which UIKit sends before it lays the view out at `size` inside the
     // transition's animation block. The old size and insets are read here.
     // The block handed to the coordinator runs in that animation block after
-    // the layout: it reads the new insets, and the transition's clock starts
-    // with UIKit's animation. A resize UIKit does not animate takes the new
-    // size at the next frame.
+    // the layout: it reads the new insets and takes the animation UIKit gave
+    // the view's bounds, whose begin time starts the transition's clock. A
+    // copy of that animation carries the GL layer's center with the view's,
+    // so Core Animation shows each frame centered in the view whatever the
+    // time it shows the frame at. A resize UIKit does not animate gives the
+    // view no such animation, and the next frame takes the new size and
+    // insets.
     viewWillTransitionToSize :: (self: *UIKitPlatform, size: CGSize, coordinator: *UIViewControllerTransitionCoordinator) {
-        if coordinator.isAnimated() == 0 { return; }
         duration := coordinator.transitionDuration();
-        if duration <= 0.0 { return; }
         view := self.glView ?? return;
         b := view.bounds();
         from := ViewGeometry{
@@ -1173,14 +1231,26 @@ impl Platform for UIKitPlatform {
         timing.release();
         plat := self;
         along := blockCreate(|ctx: *void|_{ plat, view, from, to, duration, c1, c2 } {
+            animation := view.layer().animationForKey(nsstring("bounds.size")) ?? return;
+            dw := from.size.width - to.width;
+            dh := from.size.height - to.height;
+            if glLayer := plat.glLayer {
+                center := animation.copy().(*CABasicAnimation);
+                center.setKeyPath(nsstring("position"));
+                center.setAdditive(1);
+                center.setFromValue(NSValue.valueWithCGPoint(CGPoint{ x = dw.(f64) / 2.0, y = dh.(f64) / 2.0 }));
+                center.setToValue(NSValue.valueWithCGPoint(CGPoint{ x = 0.0, y = 0.0 }));
+                glLayer.addAnimation_forKey(center, null);
+                center.release();
+            }
             plat.sizeTransitions.append(.{
-                start = CACurrentMediaTime(),
+                clock = .pending(animation.retain()),
                 duration = duration,
                 x1 = c1.x,
                 y1 = c1.y,
                 x2 = c2.x,
                 y2 = c2.y,
-                size = .{ width = from.size.width - to.width, height = from.size.height - to.height },
+                size = .{ width = dw, height = dh },
                 insets = uikitInsetsLess(from.insets, uikitSafeInsets(view)),
             });
         });
