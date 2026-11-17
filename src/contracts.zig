@@ -159,6 +159,7 @@ pub const entries = [_]Contract{
             .{ .name = "backgroundFetch", .type_name = "bool" },
             .{ .name = "pushNotifications", .type_name = "bool" },
             .{ .name = "iosDeviceFamilies", .type_name = "IosDeviceFamilies" },
+            .{ .name = "iphoneOrientations", .type_name = "?IosOrientations" },
             .{ .name = "androidPermissions", .type_name = "List(string)" },
             .{ .name = "androidReceivers", .type_name = "List(AndroidReceiver)" },
             .{ .name = "jniClassRuntimePaths", .type_name = "List(string)" },
