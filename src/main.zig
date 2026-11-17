@@ -391,16 +391,12 @@ pub fn main(init: std.process.Init) !void {
         // dlopen @library dependencies so JIT can resolve extern symbols.
         // They also become PRIORITY search targets for the JIT, in
         // declaration order, consulted before the process-wide fallback.
+        // They stay loaded until the process ends, as a built binary's do.
         const libs = extractLibraries(allocator, root) catch std.process.exit(1);
-        var lib_handles = std.ArrayList(*anyopaque).empty;
         var priority_dylibs = std.ArrayList([:0]const u8).empty;
-        defer {
-            for (lib_handles.items) |h| _ = std.c.dlclose(h);
-        }
         for (libs) |lib_name| {
-            if (loadLibrary(allocator, lib_name, target_config.lib_paths)) |loaded| {
-                lib_handles.append(allocator, loaded.handle) catch {};
-                priority_dylibs.append(allocator, loaded.path) catch {};
+            if (loadLibrary(allocator, lib_name, target_config.lib_paths)) |loaded_path| {
+                priority_dylibs.append(allocator, loaded_path) catch {};
             } else {
                 const e = std.c.dlerror();
                 if (e) |msg| std.debug.print("warning: could not load library '{s}': {s}\n", .{ lib_name, std.mem.span(msg) });
@@ -1181,15 +1177,10 @@ fn extractFrameworks(allocator: std.mem.Allocator, root: *const sx.ast.Node) ![]
     return try fws.toOwnedSlice(allocator);
 }
 
-const LoadedLibrary = struct {
-    handle: *anyopaque,
-    /// The name dlopen succeeded on (full path or bare name) — reused
-    /// verbatim as the JIT's priority search target for this library.
-    path: [:0]const u8,
-};
-
 /// Try to dlopen a library by name, searching user paths, host paths, and common naming conventions.
-fn loadLibrary(allocator: std.mem.Allocator, lib_name: []const u8, user_lib_paths: []const []const u8) ?LoadedLibrary {
+/// Answers the name dlopen succeeded on (full path or bare name), which the
+/// JIT takes verbatim as its priority search target for this library.
+fn loadLibrary(allocator: std.mem.Allocator, lib_name: []const u8, user_lib_paths: []const []const u8) ?[:0]const u8 {
     const is_macos = comptime @import("builtin").os.tag == .macos;
     const suffixes: []const []const u8 = if (is_macos) &.{ ".dylib", ".so" } else &.{ ".so", ".dylib" };
 
@@ -1208,7 +1199,7 @@ fn loadLibrary(allocator: std.mem.Allocator, lib_name: []const u8, user_lib_path
         for (paths) |dir| {
             for (suffixes) |sfx| {
                 const full = std.fmt.allocPrintSentinel(allocator, "{s}/lib{s}{s}", .{ dir, lib_name, sfx }, 0) catch continue;
-                if (std.c.dlopen(full.ptr, .{ .NOW = true })) |h| return .{ .handle = h, .path = full };
+                if (std.c.dlopen(full.ptr, .{ .NOW = true }) != null) return full;
             }
         }
     }
@@ -1216,7 +1207,7 @@ fn loadLibrary(allocator: std.mem.Allocator, lib_name: []const u8, user_lib_path
     // Fallback: bare name (let dlopen search its default paths)
     for (suffixes) |sfx| {
         const bare = std.fmt.allocPrintSentinel(allocator, "lib{s}{s}", .{ lib_name, sfx }, 0) catch continue;
-        if (std.c.dlopen(bare.ptr, .{ .NOW = true })) |h| return .{ .handle = h, .path = bare };
+        if (std.c.dlopen(bare.ptr, .{ .NOW = true }) != null) return bare;
     }
 
     // Versioned-soname fallback (Linux): core system libs are installed ONLY
@@ -1245,7 +1236,7 @@ fn loadLibrary(allocator: std.mem.Allocator, lib_name: []const u8, user_lib_path
                 const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&ent.name)), 0);
                 if (!std.mem.startsWith(u8, name, prefix)) continue;
                 const full = std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, name }, 0) catch continue;
-                if (std.c.dlopen(full.ptr, .{ .NOW = true })) |h| return .{ .handle = h, .path = full };
+                if (std.c.dlopen(full.ptr, .{ .NOW = true }) != null) return full;
             }
         }
     }
