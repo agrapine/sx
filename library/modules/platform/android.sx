@@ -25,9 +25,10 @@
 //      window the loop waits for the next, drawing nothing. Each frame
 //      drains the touch events queue, invokes `frameFn`, which swaps, and
 //      sleeps out the rest of its budget.
-//   5. Java `onTouchEvent` → native `sx_onTouchEvent`: push the
-//      (action,x,y) tuple onto a mutex-guarded queue. `pollEvents`
-//      drains the queue into the platform's standard event shape.
+//   5. Java `onTouchEvent` → `sxAndroidPushMotionEvent`: push each pointer
+//      the MotionEvent names, with its id, onto a mutex-guarded queue.
+//      `pollEvents` drains the queue into the platform's standard event
+//      shape.
 //   6. Text input (`sxAndroidAttachTextInput`, from onCreate): the IME
 //      edits through the view's input connection and a keyboard's keys
 //      reach the view on the UI thread, which queues each edit and key;
@@ -196,9 +197,12 @@ SurfaceView :: @JniClass("android/view/SurfaceView", extends = JView) extern {
 SurfaceHolderCallback :: @JniClass("android/view/SurfaceHolder$Callback") extern { }
 
 MotionEvent :: @JniClass("android/view/MotionEvent") extern {
-    getAction :: (self: *Self) -> i32;
-    getX      :: (self: *Self) -> f32;
-    getY      :: (self: *Self) -> f32;
+    getActionMasked :: (self: *Self) -> i32;
+    getActionIndex  :: (self: *Self) -> i32;
+    getPointerCount :: (self: *Self) -> i32;
+    getPointerId    :: (self: *Self, pointerIndex: i32) -> i32;
+    getX            :: (self: *Self, pointerIndex: i32) -> f32;
+    getY            :: (self: *Self, pointerIndex: i32) -> f32;
 }
 
 JKeyEvent :: @JniClass("android/view/KeyEvent") extern {
@@ -315,6 +319,13 @@ ANDROID_IMPORTANT_FOR_AUTOFILL_YES  :i32: 1;
 ANDROID_VIEW_VISIBLE                :i32: 0;
 // android.view.View's default focus highlight, from API 26.
 ANDROID_FOCUS_HIGHLIGHT_API :i32: 26;
+// android.view.MotionEvent's masked actions.
+ANDROID_MOTION_ACTION_DOWN         :i32: 0;
+ANDROID_MOTION_ACTION_UP           :i32: 1;
+ANDROID_MOTION_ACTION_MOVE         :i32: 2;
+ANDROID_MOTION_ACTION_CANCEL       :i32: 3;
+ANDROID_MOTION_ACTION_POINTER_DOWN :i32: 5;
+ANDROID_MOTION_ACTION_POINTER_UP   :i32: 6;
 // android.view.KeyEvent.
 ANDROID_KEY_ACTION_DOWN      :i32: 0;
 ANDROID_KEY_ACTION_UP        :i32: 1;
@@ -433,12 +444,27 @@ eglDestroyContext      :: (d: *void, ctx: *void) -> u32 extern;
 eglDestroySurface      :: (d: *void, surface: *void) -> u32 extern;
 eglTerminate           :: (d: *void) -> u32 extern;
 
-// ── Touch ring ──────────────────────────────────────────────────────────
+// ── Touch queue ─────────────────────────────────────────────────────────
 
+AndroidTouchPhase :: enum {
+    down;
+    move;
+    up;
+    cancel;
+}
+
+// What one pointer of a MotionEvent did: its id, and where it is in pixels.
 TouchEvent :: struct {
-    action: i32;
+    phase: AndroidTouchPhase;
+    pointer: i32;
     x: f32;
     y: f32;
+}
+
+// A pointer that is down, and where it was last drained, in points.
+AndroidContact :: struct {
+    pointer: i32;
+    at: Point;
 }
 
 // A soft-keyboard request the render thread posts for the UI thread: up,
@@ -553,18 +579,16 @@ AndroidPlatform :: struct {
 
     events: List(PlatformEvent) = .{};
 
-    // Touch ring: single-producer (Java UI thread via sxAndroidPushTouch)
-    // / single-consumer (render thread via sxAndroidDrainTouches).
-    // The canonical libc mutex storage is oversized for bionic's
+    // Touch queue: the UI thread appends through sxAndroidPushMotionEvent,
+    // and the render thread drains it through sxAndroidDrainTouches. The
+    // canonical libc mutex storage is oversized for bionic's
     // pthread_mutex_t. `touchMutexInited` tracks lazy init on first use.
-    touchQueue:           [64]TouchEvent = ---;
-    touchHead:            u32 = 0;
-    touchTail:            u32 = 0;
+    touches:              List(TouchEvent) = .{};
     touchMutex:           c.MutexBuf = .{};
     touchMutexInited:    bool = false;
-    // Where the drained contact last was, in points: a move's delta is
-    // measured from it.
-    lastTouch:            Point = .{ x = 0.0, y = 0.0 };
+    // The render thread's own: the pointers that are down, from which a
+    // move's delta is measured.
+    contacts:             List(AndroidContact) = .{};
 
     // `pollEvents` composes the batch out of `events` and `imeQueue`.
     // `session` is borrowed from whoever owns the focused field, and the
@@ -656,7 +680,7 @@ AndroidPlatform :: struct {
 //   - `sxAndroidSetViewport(plat, w, h)` from surfaceChanged.
 //   - `sxAndroidStartRenderThread(plat, mainFn)` from surfaceCreated,
 //     once the window is attached.
-//   - `sxAndroidPushTouch(plat, action, x, y)` from onTouchEvent.
+//   - `sxAndroidPushMotionEvent(plat, event)` from onTouchEvent.
 
 // Installs the Activity's AAssetManager, which `assets.read` reads the APK
 // through. Call this from your Activity's `onCreate`, before any asset read.
@@ -847,47 +871,84 @@ sxAndroidRecomputeScale :: (plat: *AndroidPlatform) {
 
 // ── Touch event queue ───────────────────────────────────────────────────
 
-sxAndroidPushTouch :: (plat: *AndroidPlatform, action: i32, x: f32, y: f32) {
+// UI thread: queues each pointer `e` names, with its id: the one that went
+// down or up, a first and a last one included, or every one on a move or a
+// cancel. Call this from your Activity's `onTouchEvent`.
+sxAndroidPushMotionEvent :: (plat: *AndroidPlatform, e: *MotionEvent) {
+    phase := sxAndroidTouchPhase(e.getActionMasked()) ?? return;
     sxAndroidEnsureTouchMutex(plat);
     c.pthread_mutex_lock(*plat.touchMutex);
-    next := (plat.touchTail + 1) % 64;
-    if next != plat.touchHead { // drop on full
-        plat.touchQueue[plat.touchTail] = TouchEvent{ action = action, x = x, y = y };
-        plat.touchTail = next;
+    if phase == .down or phase == .up {
+        i := e.getActionIndex();
+        plat.touches.append(.{ phase = phase, pointer = e.getPointerId(i), x = e.getX(i), y = e.getY(i) });
+    } else {
+        for n in 0..e.getPointerCount() {
+            i := n.(i32);
+            plat.touches.append(.{ phase = phase, pointer = e.getPointerId(i), x = e.getX(i), y = e.getY(i) });
+        }
     }
     c.pthread_mutex_unlock(*plat.touchMutex);
 }
 
+// What a MotionEvent's masked action does to the pointers it names; none
+// for an action that is no touch.
+sxAndroidTouchPhase :: (action: i32) -> ?AndroidTouchPhase {
+    if action == ANDROID_MOTION_ACTION_DOWN or action == ANDROID_MOTION_ACTION_POINTER_DOWN { return .down; }
+    if action == ANDROID_MOTION_ACTION_UP or action == ANDROID_MOTION_ACTION_POINTER_UP { return .up; }
+    if action == ANDROID_MOTION_ACTION_MOVE { return .move; }
+    if action == ANDROID_MOTION_ACTION_CANCEL { return .cancel; }
+    null
+}
+
+// Render thread: each queued pointer becomes a pointer event. Coords come
+// in as physical pixels; divide by dpiScale so hit testing matches the
+// logical-coord frames.
 sxAndroidDrainTouches :: (plat: *AndroidPlatform, out: *List(PlatformEvent)) {
     sxAndroidEnsureTouchMutex(plat);
     c.pthread_mutex_lock(*plat.touchMutex);
     inv : f32 = if plat.dpiScale > 0.0 then 1.0 / plat.dpiScale else 1.0;
     now := androidNowNs();
-    while plat.touchHead != plat.touchTail {
-        t := plat.touchQueue[plat.touchHead];
-        plat.touchHead = (plat.touchHead + 1) % 64;
-        // MotionEvent actions: 0=DOWN, 1=UP, 2=MOVE, 3=CANCEL. Coords
-        // come in as physical pixels; divide by dpiScale so hit
-        // testing matches the logical-coord frames.
+    for t in plat.touches {
         pos := Point{ x = t.x * inv, y = t.y * inv };
         pe := PointerEvent{
             header = .{ timeNs = now },
+            pointer = .{ value = t.pointer.(u64) },
             kind = .touch,
             position = pos,
         };
-        if t.action == 2 { pe.delta = pos.sub(plat.lastTouch); }
-        plat.lastTouch = pos;
-        if t.action == 0 {
-            out.append(.input(.pointerDown(pe)));
-        } else if t.action == 1 {
-            out.append(.input(.pointerUp(pe)));
-        } else if t.action == 2 {
-            out.append(.input(.pointerMove(pe)));
-        } else if t.action == 3 {
-            out.append(.input(.pointerCancel(pe)));
+        contact := sxAndroidContact(plat, t.pointer);
+        match t.phase {
+            case .down: {
+                if at := contact { plat.contacts.items[at].at = pos; } else { plat.contacts.append(.{ pointer = t.pointer, at = pos }); }
+                out.append(.input(.pointerDown(pe)));
+            }
+            case .move: {
+                if at := contact {
+                    pe.delta = pos.sub(plat.contacts.items[at].at);
+                    plat.contacts.items[at].at = pos;
+                }
+                out.append(.input(.pointerMove(pe)));
+            }
+            case .up: {
+                if at := contact { plat.contacts.swapRemove(at); }
+                out.append(.input(.pointerUp(pe)));
+            }
+            case .cancel: {
+                if at := contact { plat.contacts.swapRemove(at); }
+                out.append(.input(.pointerCancel(pe)));
+            }
         }
     }
+    plat.touches.len = 0;
     c.pthread_mutex_unlock(*plat.touchMutex);
+}
+
+// The index of the contact of `pointer`.
+sxAndroidContact :: (plat: *AndroidPlatform, pointer: i32) -> ?i64 {
+    for t, i in plat.contacts, 0.. {
+        if t.pointer == pointer then return i
+    }
+    null
 }
 
 sxAndroidEnsureTouchMutex :: (plat: *AndroidPlatform) {
