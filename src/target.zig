@@ -401,11 +401,10 @@ pub fn runJITFromObject(obj_buf: c.LLVMMemoryBufferRef, c_objects: []const c.LLV
         return error.CompileError;
     }
 
-    // Cast to function pointer and call. The exit code is main's integer
-    // return truncated to u8 — matching the OS truncation an AOT binary's
-    // exit status already gets, so JIT and AOT agree (e.g. 1105 -> 81,
-    // -1 -> 255, 256 -> 0). Bit-cast i32 -> u32 first so negatives wrap
-    // as two's-complement low byte rather than being clamped.
+    // The exit code is main's integer return truncated to u8 — matching the
+    // OS truncation an AOT binary's exit status already gets, so JIT and AOT
+    // agree (e.g. 1105 -> 81, -1 -> 255, 256 -> 0). Bit-cast i32 -> u32 first
+    // so negatives wrap as two's-complement low byte rather than being clamped.
     const main_fn: *const fn () callconv(.c) i32 = @ptrFromInt(program.main_addr);
     const result = main_fn();
     finalizeJIT();
