@@ -3884,19 +3884,17 @@ pub fn bareAuthorFuncId(self: *Lowering, fd: *const ast.FnDecl, name: []const u8
     return fid;
 }
 
-/// Declare a function as an extern stub (signature only, no body).
 /// The same C SYMBOL declared more than once (two modules binding the same
 /// libc function, or a rename colliding with an existing binding) shares the
 /// first external-linkage registration, an `extern` or an `export`; an sx
 /// function of that name is internal and never one. A CONFLICTING signature
-/// is diagnosed — silently letting the first registration win mis-types every
-/// call through the later declaration (a `-> string` view of a symbol
-/// registered `-> *u8` reads the wrong shape). The C-variadic tail is part of
-/// that equality: a fixed prototype and a variadic one are different ABIs, and
-/// sharing the fixed registration would emit calls whose argument count its
-/// signature refuses.
-/// True = handled (shared, and diagnosed on a conflict), caller must not
-/// declare again.
+/// is diagnosed, and the later declaration keeps a function of its own
+/// signature: its calls and an `export`'s body lower against the types it
+/// declares, never against the first registration's. The diagnostic stops
+/// the build, so the two functions of one symbol never reach the backend.
+/// The C-variadic tail is part of that equality: a fixed prototype and a
+/// variadic one are different ABIs.
+/// True = shared; the caller must not declare again.
 pub fn dedupeExternSymbol(self: *Lowering, fd: *const ast.FnDecl, sym_name: StringId, params: []const Function.Param, ret_ty: TypeId, is_c_variadic: bool) bool {
     for (self.module.functions.items, 0..) |*func, i| {
         if (func.name != sym_name or func.linkage != .external) continue;
@@ -3909,12 +3907,13 @@ pub fn dedupeExternSymbol(self: *Lowering, fd: *const ast.FnDecl, sym_name: Stri
                 }
             }
         }
-        self.bindDeclFuncId(fd, FuncId.fromIndex(@intCast(i)));
-        if (!same) {
-            if (self.diagnostics) |d|
-                d.addFmt(.err, fd.body.span, "extern symbol '{s}' is already bound with a different signature; two views of one C symbol must declare identical types", .{self.module.types.getString(sym_name)});
+        if (same) {
+            self.bindDeclFuncId(fd, FuncId.fromIndex(@intCast(i)));
+            return true;
         }
-        return true;
+        if (self.diagnostics) |d|
+            d.addFmt(.err, fd.body.span, "extern symbol '{s}' is already bound with a different signature; two views of one C symbol must declare identical types", .{self.module.types.getString(sym_name)});
+        return false;
     }
     return false;
 }
