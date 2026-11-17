@@ -4683,6 +4683,9 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                     }
                 }
             }
+            const ambient = self.saveTarget();
+            defer ambient.restore();
+            if (uop.op == .negate or uop.op == .bit_not) operatorTarget(self);
             // A dest-typed float literal is that dest width; the negated form
             // is the same constant with the sign flipped.
             if (uop.op == .negate and uop.operand.data == .float_literal) {
@@ -5836,11 +5839,11 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         else => false,
     };
     const ambient = self.saveTarget();
+    defer ambient.restore();
     if (comparison) {
         self.target_type = null;
         self.cast_reached = null;
-    }
-    defer if (comparison) ambient.restore();
+    } else operatorTarget(self);
     const enclosing_equality = self.equality;
     defer self.equality = enclosing_equality;
     if (bop.op == .eq or bop.op == .neq) self.equality = bop;
@@ -6030,6 +6033,13 @@ pub fn lowerBinaryOp(self: *Lowering, node: *const Node) Ref {
         else => .{ .node = node, .ty = if (untyped != null and untyped.? == .float) .f64 else self.exprTyper().operationType(bop.*, lhs_inferred, rhs_inferred) },
     };
     return result;
+}
+
+/// Types an arithmetic, bitwise or shift operator's operands from its
+/// destination. The operator's value is never optional: a `?T` destination
+/// wraps the `T` it computes, so the operands are lowered at `T`.
+fn operatorTarget(self: *Lowering) void {
+    if (self.target_type) |t| self.target_type = self.operandType(t);
 }
 
 /// The inferred type of `operand`, when `lowerBinaryOp` lowered it last.
