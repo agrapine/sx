@@ -1,0 +1,807 @@
+// TalkBack for an app on the Android host: what the views of a fluent frame
+// say, published as the virtual accessibility nodes of the host's view. An
+// app that speaks imports this module; importing the host alone does not drag
+// its Java classes in.
+//
+// Each Activity's `onCreate` attaches the view to the app's `TalkBackNodes`.
+// Each frame, the app hands its root the host's `speaking()` and, once the
+// frame commits, hands the snapshot's `spokenScreen()` to `publish` on the
+// render thread. TalkBack asks for the nodes, explores them by touch and acts
+// on them on the UI thread. An activation or a page it asks for reaches the
+// batch that the next publication hands on, as `InputEvent.activate` and
+// `InputEvent.page`, and the platform hears what changed through the UI
+// thread's looper.
+@import "modules/std.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/render.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/jni.sx";
+@import "modules/platform/jni_env.sx";
+@import "modules/platform/android.sx";
+
+// android.view.accessibility.AccessibilityNodeProvider.
+TALKBACK_HOST_VIEW_ID :i32: -1;
+// android.view.accessibility.AccessibilityNodeInfo.
+TALKBACK_FOCUS_ACCESSIBILITY            :i32: 2;
+TALKBACK_ACTION_FOCUS                   :i32: 1;
+TALKBACK_ACTION_CLICK                   :i32: 16;
+TALKBACK_ACTION_ACCESSIBILITY_FOCUS     :i32: 64;
+TALKBACK_ACTION_CLEAR_ACCESSIBILITY_FOCUS :i32: 128;
+TALKBACK_ACTION_SCROLL_FORWARD          :i32: 4096;
+TALKBACK_ACTION_SCROLL_BACKWARD         :i32: 8192;
+// android.R.id.accessibilityActionScrollUp and Down, from API 23. Up shows
+// earlier content.
+TALKBACK_ACTION_SCROLL_UP   :i32: 0x01020038;
+TALKBACK_ACTION_SCROLL_DOWN :i32: 0x0102003a;
+TALKBACK_SCROLL_DIRECTIONS_API :i32: 23;
+// android.view.accessibility.AccessibilityEvent.
+TALKBACK_TYPE_VIEW_CLICKED                    :i32: 1;
+TALKBACK_TYPE_VIEW_HOVER_ENTER                :i32: 128;
+TALKBACK_TYPE_VIEW_HOVER_EXIT                 :i32: 256;
+TALKBACK_TYPE_WINDOW_CONTENT_CHANGED          :i32: 2048;
+TALKBACK_TYPE_VIEW_SCROLLED                   :i32: 4096;
+TALKBACK_TYPE_VIEW_ACCESSIBILITY_FOCUSED      :i32: 32768;
+TALKBACK_TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED :i32: 65536;
+TALKBACK_CONTENT_CHANGE_TYPE_UNDEFINED :i32: 0;
+TALKBACK_CONTENT_CHANGE_TYPE_SUBTREE   :i32: 1;
+// android.view.MotionEvent.
+TALKBACK_HOVER_MOVE  :i32: 7;
+TALKBACK_HOVER_ENTER :i32: 9;
+TALKBACK_HOVER_EXIT  :i32: 10;
+// The API levels that bring a node's hint text and its heading.
+TALKBACK_HINT_API    :i32: 26;
+TALKBACK_HEADING_API :i32: 28;
+
+ALooper_removeFd :: (looper: *void, fd: i32) -> i32 extern;
+
+// The process's publication, which the Java classes below reach their native
+// bodies through.
+gTalkBackNodes : *TalkBackNodes = null;
+
+// The node provider of the host view, which also explores the nodes by touch.
+SxTalkBackNodes :: @JniClass("co/swipelab/sx/SxTalkBackNodes", extends = AccessibilityNodeProvider, implements = .[OnHoverListener]) {
+    new :: () -> *Self;
+
+    createAccessibilityNodeInfo :: (self: *Self, virtualViewId: i32) -> *AccessibilityNodeInfo {
+        gTalkBackNodes.nodeInfo(virtualViewId)
+    }
+
+    performAction :: (self: *Self, virtualViewId: i32, action: i32, arguments: *Bundle) -> bool {
+        gTalkBackNodes.perform(virtualViewId, action, arguments)
+    }
+
+    findFocus :: (self: *Self, focus: i32) -> *AccessibilityNodeInfo {
+        if focus != TALKBACK_FOCUS_ACCESSIBILITY { return null; }
+        if id := gTalkBackNodes.focused { return gTalkBackNodes.nodeInfo(id); }
+        null
+    }
+
+    onHover :: (self: *Self, v: *JView, event: *MotionEvent) -> bool {
+        gTalkBackNodes.hover(event)
+    }
+}
+
+// The host view's accessibility delegate, which hands out the node provider.
+SxTalkBackDelegate :: @JniClass("co/swipelab/sx/SxTalkBackDelegate", extends = AccessibilityDelegate) {
+    new :: () -> *Self;
+
+    getAccessibilityNodeProvider :: (self: *Self, host: *JView) -> *AccessibilityNodeProvider {
+        gTalkBackNodes.provider?!.(*AccessibilityNodeProvider)
+    }
+}
+
+TalkBackRole :: enum {
+    text;
+    heading;
+    button;
+    image;
+    toggle;
+    choice;
+    field;
+}
+
+// A box in the host view's pixels.
+TalkBackBox :: struct {
+    left: i32 = 0;
+    top: i32 = 0;
+    right: i32 = 0;
+    bottom: i32 = 0;
+
+    contains :: (self: *TalkBackBox, x: f32, y: f32) -> bool =>
+        x >= self.left.(f32) and x < self.right.(f32) and y >= self.top.(f32) and y < self.bottom.(f32);
+}
+
+// A node TalkBack reads. `id` is its virtual view id, which it keeps from one
+// publication to the next; `hit` the hit region it acts through. A field
+// reads `text`, the text of its session, which a secure field and an empty
+// one hold none of. `on` is a switch's state or whether a choice is chosen.
+// `page` is the top scroll region under `center`, in points, which a page
+// from the node moves.
+TalkBackNode :: struct {
+    id: i32 = 0;
+    hit: ?u64 = null;
+    role: TalkBackRole = .text;
+    label: string = "";
+    text: ?string = null;
+    on: bool = false;
+    secure: bool = false;
+    box: TalkBackBox = .{};
+    center: Point = .{ x = 0.0, y = 0.0 };
+    page: ?Frame = null;
+}
+
+// A node of the frame being published, in the strings of that frame, the
+// index of the node of the last publication it is, and whether it says
+// something other than that node does.
+TalkBackSaid :: struct {
+    node: TalkBackNode;
+    element: ?i64 = null;
+    retold: bool = false;
+}
+
+// An activation or a page the UI thread asked of the node `node`.
+TalkBackAsk :: struct {
+    node: i32;
+    event: InputEvent;
+}
+
+// A node an activation or a page was handed on for.
+TalkBackHanded :: struct {
+    node: i32;
+    paged: bool;
+}
+
+// What the UI thread is to tell the platform at its next wake: that the list
+// changed, the nodes that changed what they say, and the nodes whose
+// activation or page landed. `scrolled` holds the host's id for a node that
+// went with its page.
+TalkBackTell :: struct {
+    layout: bool = false;
+    retold: List(i32) = .{};
+    clicked: List(i32) = .{};
+    scrolled: List(i32) = .{};
+
+    clear :: (self: *TalkBackTell) {
+        self.layout = false;
+        self.retold.len = 0;
+        self.clicked.len = 0;
+        self.scrolled.len = 0;
+    }
+
+    deinit :: (self: *TalkBackTell) {
+        self.retold.deinit();
+        self.clicked.deinit();
+        self.scrolled.deinit();
+    }
+}
+
+// The virtual nodes TalkBack reads of the host's view.
+TalkBackNodes :: struct {
+    plat: *AndroidPlatform;
+
+    // The render thread's own: what each region of the frame being published
+    // says, which nodes of the last publication it claimed, the list it fills,
+    // the strings it lets go of, the id the last new node took, and the nodes
+    // the last publication handed an activation or a page on for.
+    said: List(TalkBackSaid) = .{};
+    taken: List(bool) = .{};
+    next: List(TalkBackNode) = .{};
+    dropped: List(string) = .{};
+    lastId: i32 = 0;
+    handed: List(TalkBackHanded) = .{};
+
+    // Under `mutex`: the nodes published, in reading order, which the render
+    // thread alone changes and so reads without the lock; what the UI thread
+    // asked of them for the next batch; and what it is to tell the platform.
+    // The nodes' strings are owned by the list, from its allocator, which
+    // both threads use. A zeroed bionic pthread_mutex_t is
+    // PTHREAD_MUTEX_INITIALIZER.
+    mutex: c.MutexBuf = .{};
+    nodes: List(TalkBackNode) = .{};
+    asked: List(TalkBackAsk) = .{};
+    tell: TalkBackTell = .{};
+
+    // The UI thread's own: its JNIEnv, global references to the host view,
+    // the provider, the delegate and the AccessibilityManager, the platform's
+    // API level, the eventfd the render thread wakes its looper through, the
+    // node TalkBack's cursor is on, the node under the hover, and what the
+    // last wake told.
+    env: ?*void = null;
+    view: ?*void = null;
+    provider: ?*void = null;
+    delegate: ?*void = null;
+    manager: ?*void = null;
+    sdk: i32 = 0;
+    wakeFd: ?i32 = null;
+    focused: ?i32 = null;
+    hovered: ?i32 = null;
+    telling: TalkBackTell = .{};
+
+    init :: (plat: *AndroidPlatform) -> TalkBackNodes => .{ plat = plat };
+
+    // UI thread: the view answers TalkBack with the nodes. Call from each
+    // Activity's `onCreate` with the view `androidAppAttach` built; a view
+    // attached in place of the last takes over its nodes.
+    attach :: (self: *TalkBackNodes, env: *void, view: *JView) {
+        gTalkBackNodes = self;
+        push .{ jni = env } {
+            if self.provider == null {
+                self.env = env;
+                self.sdk = jniStaticIntField(env, "android/os/Build$VERSION", "SDK_INT");
+                self.provider = jniNewGlobalRef(env, SxTalkBackNodes.new());
+                self.delegate = jniNewGlobalRef(env, SxTalkBackDelegate.new());
+                self.manager = jniNewGlobalRef(env, sxAndroidSystemService(view.getContext(), "accessibility"));
+                wakeFd := sxAndroidEventfd(0, ANDROID_EFD_NONBLOCK | ANDROID_EFD_CLOEXEC);
+                ALooper_addFd(ALooper_forThread(), wakeFd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, talkBackUiWake, self);
+                self.wakeFd = wakeFd;
+            }
+            if last := self.view { jniDeleteGlobalRef(env, last); }
+            self.view = jniNewGlobalRef(env, view);
+            self.focused = null;
+            self.hovered = null;
+            view.setAccessibilityDelegate(self.delegate?!.(*AccessibilityDelegate));
+            view.setOnHoverListener(self.provider?!.(*OnHoverListener));
+        }
+    }
+
+    // UI thread, once the render thread publishes no more: the view stops
+    // answering for the nodes, and TalkBack hears they went.
+    deinit :: (self: *TalkBackNodes) {
+        if env := self.env {
+            push .{ jni = env } {
+                if v := self.view {
+                    view := v.(*JView);
+                    view.setAccessibilityDelegate(null);
+                    view.setOnHoverListener(null);
+                    if self.nodes.len > 0 and self.manager?!.(*AccessibilityManager).isEnabled() {
+                        self.send(TALKBACK_HOST_VIEW_ID, TALKBACK_TYPE_WINDOW_CONTENT_CHANGED, TALKBACK_CONTENT_CHANGE_TYPE_SUBTREE);
+                    }
+                    jniDeleteGlobalRef(env, v);
+                }
+                if fd := self.wakeFd {
+                    ALooper_removeFd(ALooper_forThread(), fd);
+                    c.close(fd);
+                }
+                jniDeleteGlobalRef(env, self.provider?!);
+                jniDeleteGlobalRef(env, self.delegate?!);
+                jniDeleteGlobalRef(env, self.manager?!);
+            }
+        }
+        if gTalkBackNodes == self { gTalkBackNodes = null; }
+        a := self.nodes.allocator;
+        for n in self.nodes.items { talkBackFreeNode(a, n); }
+        self.nodes.deinit();
+        self.next.deinit();
+        self.said.deinit();
+        self.taken.deinit();
+        self.dropped.deinit();
+        self.handed.deinit();
+        self.asked.deinit();
+        self.tell.deinit();
+        self.telling.deinit();
+    }
+
+    // Render thread: publishes what the views of the frame that committed say
+    // as the nodes, in their order, each over its box. A node keeps its id
+    // from one publication to the next: one that acts is the node of its hit
+    // region; one that only reads is the node of the same text, else of the
+    // same place in the list. The UI thread's asks go to the next batch, and
+    // the UI thread hears when a node comes, goes, moves or changes what it
+    // says, and when an activation or a page handed on landed.
+    publish :: (self: *TalkBackNodes, screen: SpokenScreen) {
+        if screen.spoken.len == 0 and self.nodes.len == 0 and self.handed.len == 0 { return; }
+        scale := self.plat.dpiScale;
+        self.said.len = 0;
+        for r in screen.spoken {
+            s := talkBackSaid(r, screen, scale) ?? continue;
+            self.said.append(s);
+        }
+        self.taken.len = 0;
+        for i in 0..self.nodes.len { self.taken.append(false); }
+        for k in 0..self.said.len {
+            self.said.items[k].element = self.claim(*self.said.items[k].node, k);
+        }
+        for k in 0..self.said.len {
+            s: *TalkBackSaid = *self.said.items[k];
+            if s.element != null or s.node.hit != null or k >= self.nodes.len then continue;
+            e := self.nodes.items[k];
+            if !self.taken.items[k] and e.hit == null and e.role == s.node.role {
+                self.taken.items[k] = true;
+                s.element = k;
+            }
+        }
+
+        layout := self.said.len != self.nodes.len;
+        retold := false;
+        for k in 0..self.said.len {
+            s: *TalkBackSaid = *self.said.items[k];
+            if at := s.element {
+                e := self.nodes.items[at];
+                if at != k or e.box != s.node.box or !talkBackSamePage(e.page, s.node.page) { layout = true; }
+                s.retold = talkBackRetells(e, s.node);
+                retold = retold or s.retold;
+            } else {
+                layout = true;
+            }
+        }
+        if layout or retold { self.fill(); }
+
+        told := layout or retold or self.handed.len > 0;
+        c.pthread_mutex_lock(*self.mutex);
+        if layout or retold {
+            filled := self.next;
+            self.next = self.nodes;
+            self.nodes = filled;
+            self.tell.layout = self.tell.layout or layout;
+            for s, k in self.said.items, 0.. {
+                if s.retold { self.tell.retold.append(self.nodes.items[k].id); }
+            }
+        }
+        for h in self.handed.items {
+            if h.paged {
+                self.tell.scrolled.append(if self.has(h.node) then h.node else TALKBACK_HOST_VIEW_ID);
+            } else if self.has(h.node) {
+                self.tell.clicked.append(h.node);
+            }
+        }
+        self.handed.len = 0;
+        for ask in self.asked.items {
+            self.plat.events.append(.input(ask.event));
+            paged := match ask.event {
+                case .page: |_| true;
+                else: false;
+            };
+            self.handed.append(.{ node = ask.node, paged = paged });
+        }
+        self.asked.len = 0;
+        c.pthread_mutex_unlock(*self.mutex);
+
+        a := self.nodes.allocator;
+        for s in self.dropped.items { a.free(s); }
+        self.dropped.len = 0;
+        if told {
+            if fd := self.wakeFd { sxAndroidEventfdWrite(fd, 1); }
+        }
+    }
+
+    // Render thread: fills `next` with the nodes of the regions said, a node
+    // kept with the strings it keeps, and lists the strings the nodes let go
+    // of in `dropped`.
+    fill :: (self: *TalkBackNodes) {
+        a := self.nodes.allocator;
+        self.next.len = 0;
+        for s in self.said.items {
+            if at := s.element {
+                e := self.nodes.items[at];
+                n := s.node;
+                n.id = e.id;
+                n.label = e.label;
+                if e.label != s.node.label {
+                    self.dropped.append(e.label);
+                    n.label = a.clone(s.node.label);
+                }
+                n.text = e.text;
+                if !talkBackSameText(e.text, s.node.text) {
+                    if t := e.text { self.dropped.append(t); }
+                    n.text = null;
+                    if t := s.node.text { n.text = a.clone(t); }
+                }
+                self.next.append(n);
+            } else {
+                n := s.node;
+                self.lastId += 1;
+                n.id = self.lastId;
+                n.label = a.clone(s.node.label);
+                if t := s.node.text { n.text = a.clone(t); }
+                self.next.append(n);
+            }
+        }
+        for e, i in self.nodes.items, 0.. {
+            if self.taken.items[i] then continue;
+            self.dropped.append(e.label);
+            if t := e.text { self.dropped.append(t); }
+        }
+    }
+
+    // Render thread: the index of the node of the last publication that `n`
+    // is, which this publication keeps: the one at `at` when it is, else the
+    // first that is.
+    claim :: (self: *TalkBackNodes, n: *TalkBackNode, at: i64) -> ?i64 {
+        if at < self.nodes.len and !self.taken.items[at] and talkBackClaims(*self.nodes.items[at], n) {
+            self.taken.items[at] = true;
+            return at;
+        }
+        for i in 0..self.nodes.len {
+            if !self.taken.items[i] and talkBackClaims(*self.nodes.items[i], n) {
+                self.taken.items[i] = true;
+                return i;
+            }
+        }
+        null
+    }
+
+    // Under `mutex`: whether the node `id` is published.
+    has :: (self: *TalkBackNodes, id: i32) -> bool {
+        for n in self.nodes.items {
+            if n.id == id then return true
+        }
+        false
+    }
+
+    // Under `mutex`: the index of the node `id`.
+    at :: (self: *TalkBackNodes, id: i32) -> ?i64 {
+        for n, i in self.nodes.items, 0.. {
+            if n.id == id then return i
+        }
+        null
+    }
+
+    // UI thread: the node info of the node `id`: the host's lists the nodes
+    // as its children; null for a node no longer published.
+    nodeInfo :: (self: *TalkBackNodes, id: i32) -> *AccessibilityNodeInfo {
+        env := context.jni;
+        view := self.view?!.(*JView);
+        if id == TALKBACK_HOST_VIEW_ID {
+            info := AccessibilityNodeInfo.obtain(view);
+            view.onInitializeAccessibilityNodeInfo(info);
+            // The host is no element of its own: its children are.
+            info.setFocusable(false);
+            info.removeAction(talkBackAction(TALKBACK_ACTION_FOCUS));
+            c.pthread_mutex_lock(*self.mutex);
+            for n in self.nodes.items { info.addChild(view, n.id); }
+            c.pthread_mutex_unlock(*self.mutex);
+            return info;
+        }
+
+        c.pthread_mutex_lock(*self.mutex);
+        found : ?TalkBackNode = null;
+        label : *CharSequence = null;
+        text : *CharSequence = null;
+        if i := self.at(id) {
+            n := self.nodes.items[i];
+            found = n;
+            label = jniString(env, n.label).(*CharSequence);
+            if t := n.text { text = jniString(env, t).(*CharSequence); }
+        }
+        c.pthread_mutex_unlock(*self.mutex);
+        n := found ?? return null;
+
+        nodes := jniFindClass(env, "android/view/accessibility/AccessibilityNodeInfo");
+        info := @JniStaticCall(*AccessibilityNodeInfo, env, nodes, "obtain", "(Landroid/view/View;I)Landroid/view/accessibility/AccessibilityNodeInfo;", view, id);
+        jniDeleteLocalRef(env, nodes);
+        info.setSource(view, id);
+        info.setParent(view);
+        info.setPackageName(view.getContext().getPackageName().(*void).(*CharSequence));
+        className := jniString(env, talkBackClassName(n.role));
+        info.setClassName(className.(*CharSequence));
+        jniDeleteLocalRef(env, className);
+
+        location := jniNewIntArray(env, 2);
+        view.getLocationOnScreen(location.(*JObject));
+        origin : [2]i32 = .{ 0, 0 };
+        jniIntArrayRegion(env, location, origin[..]);
+        jniDeleteLocalRef(env, location);
+        b := n.box;
+        info.setBoundsInParent(JRect.new(b.left, b.top, b.right, b.bottom));
+        info.setBoundsInScreen(JRect.new(origin[0] + b.left, origin[1] + b.top, origin[0] + b.right, origin[1] + b.bottom));
+        info.setVisibleToUser(true);
+        info.setEnabled(true);
+
+        match n.role {
+            case .image: { info.setContentDescription(label); }
+            case .heading: {
+                info.setText(label);
+                if self.sdk >= TALKBACK_HEADING_API { info.setHeading(true); }
+            }
+            case .toggle: {
+                info.setText(label);
+                info.setCheckable(true);
+                info.setChecked(n.on);
+            }
+            case .choice: {
+                info.setText(label);
+                info.setSelected(n.on);
+            }
+            case .field: {
+                info.setEditable(true);
+                info.setPassword(n.secure);
+                if self.sdk >= TALKBACK_HINT_API { info.setHintText(label); }
+                if text != null {
+                    info.setText(text);
+                } else {
+                    info.setText(label);
+                    if self.sdk >= TALKBACK_HINT_API { info.setShowingHintText(true); }
+                }
+            }
+            else: { info.setText(label); }
+        }
+        if n.hit != null {
+            info.setClickable(true);
+            info.setFocusable(true);
+            info.addAction(talkBackAction(TALKBACK_ACTION_CLICK));
+        }
+        if n.page != null {
+            info.setScrollable(true);
+            info.addAction(talkBackAction(TALKBACK_ACTION_SCROLL_FORWARD));
+            info.addAction(talkBackAction(TALKBACK_ACTION_SCROLL_BACKWARD));
+            if self.sdk >= TALKBACK_SCROLL_DIRECTIONS_API {
+                info.addAction(talkBackAction(TALKBACK_ACTION_SCROLL_UP));
+                info.addAction(talkBackAction(TALKBACK_ACTION_SCROLL_DOWN));
+            }
+        }
+        if self.focused == id {
+            info.setAccessibilityFocused(true);
+            info.addAction(talkBackAction(TALKBACK_ACTION_CLEAR_ACCESSIBILITY_FOCUS));
+        } else {
+            info.addAction(talkBackAction(TALKBACK_ACTION_ACCESSIBILITY_FOCUS));
+        }
+        info
+    }
+
+    // UI thread: TalkBack asks for `action` on the node `id`. The cursor moves
+    // at once; an activation and a page go to the next batch. The answer is
+    // whether the node takes the action.
+    perform :: (self: *TalkBackNodes, id: i32, action: i32, arguments: *Bundle) -> bool {
+        view := self.view?!.(*JView);
+        if id == TALKBACK_HOST_VIEW_ID { return view.performAccessibilityAction(action, arguments); }
+        c.pthread_mutex_lock(*self.mutex);
+        found : ?TalkBackNode = null;
+        if i := self.at(id) { found = self.nodes.items[i]; }
+        c.pthread_mutex_unlock(*self.mutex);
+        n := found ?? return false;
+
+        if action == TALKBACK_ACTION_ACCESSIBILITY_FOCUS {
+            if self.focused == id { return false; }
+            if last := self.focused { self.send(last, TALKBACK_TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED, null); }
+            self.focused = id;
+            view.invalidate();
+            self.send(id, TALKBACK_TYPE_VIEW_ACCESSIBILITY_FOCUSED, null);
+            return true;
+        }
+        if action == TALKBACK_ACTION_CLEAR_ACCESSIBILITY_FOCUS {
+            if self.focused != id { return false; }
+            self.focused = null;
+            view.invalidate();
+            self.send(id, TALKBACK_TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED, null);
+            return true;
+        }
+        now := androidNowNs();
+        if action == TALKBACK_ACTION_CLICK {
+            hit := n.hit ?? return false;
+            self.ask(id, .activate(.{ header = .{ timeNs = now }, element = hit }));
+            return true;
+        }
+        region := n.page ?? return false;
+        h := region.size.height;
+        delta : f32 = 0.0;
+        if action == TALKBACK_ACTION_SCROLL_FORWARD or action == TALKBACK_ACTION_SCROLL_DOWN {
+            delta = 0.0 - h;
+        } else if action == TALKBACK_ACTION_SCROLL_BACKWARD or action == TALKBACK_ACTION_SCROLL_UP {
+            delta = h;
+        } else {
+            return false;
+        }
+        self.ask(id, .page(.{ header = .{ timeNs = now }, position = n.center, delta = Point{ x = 0.0, y = delta } }));
+        true
+    }
+
+    ask :: (self: *TalkBackNodes, id: i32, event: InputEvent) {
+        c.pthread_mutex_lock(*self.mutex);
+        self.asked.append(.{ node = id, event = event });
+        c.pthread_mutex_unlock(*self.mutex);
+    }
+
+    // UI thread: a hover over the view, which touch exploration makes of a
+    // finger. The node under it hears the hover enter and the last one hear it
+    // leave; the answer is whether the hover is over a node or leaves one.
+    hover :: (self: *TalkBackNodes, event: *MotionEvent) -> bool {
+        action := event.getActionMasked();
+        if action != TALKBACK_HOVER_ENTER and action != TALKBACK_HOVER_MOVE and action != TALKBACK_HOVER_EXIT { return false; }
+        x := event.getX(0);
+        y := event.getY(0);
+        under : ?i32 = null;
+        c.pthread_mutex_lock(*self.mutex);
+        if action != TALKBACK_HOVER_EXIT {
+            for n in self.nodes.items {
+                b := n.box;
+                if b.contains(x, y) { under = n.id; }
+            }
+        }
+        c.pthread_mutex_unlock(*self.mutex);
+        last := self.hovered;
+        if under != last {
+            self.hovered = under;
+            if id := last { self.send(id, TALKBACK_TYPE_VIEW_HOVER_EXIT, null); }
+            if id := under { self.send(id, TALKBACK_TYPE_VIEW_HOVER_ENTER, null); }
+        }
+        under != null or (action == TALKBACK_HOVER_EXIT and last != null)
+    }
+
+    // UI thread: TalkBack hears the event `kind` from the node `id`, the host's
+    // for TALKBACK_HOST_VIEW_ID, which nothing hears while no accessibility
+    // service runs. The event may ask for node info at once, so no lock is
+    // held.
+    send :: (self: *TalkBackNodes, id: i32, kind: i32, changes: ?i32) {
+        env := context.jni;
+        if !self.manager?!.(*AccessibilityManager).isEnabled() { return; }
+        view := self.view?!.(*JView);
+        parent := view.getParent();
+        if parent == null { return; }
+        event := AccessibilityEvent.obtain(kind);
+        event.setSource(view, id);
+        event.setPackageName(view.getContext().getPackageName().(*void).(*CharSequence));
+        if types := changes { event.setContentChangeTypes(types); }
+        parent.requestSendAccessibilityEvent(view, event);
+    }
+
+    // UI thread, from the looper: tells the platform what the publications
+    // since the last wake changed. A node TalkBack's cursor or the hover was
+    // on that went is let go of.
+    wake :: (self: *TalkBackNodes) {
+        c.pthread_mutex_lock(*self.mutex);
+        told := self.tell;
+        self.tell = self.telling;
+        self.telling = told;
+        self.tell.clear();
+        if id := self.focused {
+            if !self.has(id) { self.focused = null; }
+        }
+        if id := self.hovered {
+            if !self.has(id) { self.hovered = null; }
+        }
+        c.pthread_mutex_unlock(*self.mutex);
+
+        t := *self.telling;
+        if t.layout { self.send(TALKBACK_HOST_VIEW_ID, TALKBACK_TYPE_WINDOW_CONTENT_CHANGED, TALKBACK_CONTENT_CHANGE_TYPE_SUBTREE); }
+        for id in t.retold.items { self.send(id, TALKBACK_TYPE_WINDOW_CONTENT_CHANGED, TALKBACK_CONTENT_CHANGE_TYPE_UNDEFINED); }
+        for id in t.clicked.items { self.send(id, TALKBACK_TYPE_VIEW_CLICKED, null); }
+        for id in t.scrolled.items { self.send(id, TALKBACK_TYPE_VIEW_SCROLLED, null); }
+    }
+}
+
+// The UI thread's looper callback for the publication's eventfd. The callback
+// runs outside any native method the JVM called, so its local references
+// live in a frame of its own, and an exception a call leaves is cleared here.
+talkBackUiWake :: (fd: i32, events: i32, data: *void) -> i32 abi(.c) {
+    nodes := data.(*TalkBackNodes);
+    count : u64 = 0;
+    sxAndroidEventfdRead(fd, *count);
+    if env := nodes.env {
+        if jniPushLocalFrame(env, 64) {
+            push .{ jni = env } { nodes.wake(); }
+            if jniExceptionCheck(env) { jniExceptionClear(env); }
+            jniPopLocalFrame(env);
+        }
+    }
+    1
+}
+
+// What TalkBack reads of the region `r`; null for a region that is no node.
+// A field reads the text of the session its focus region edits, and a secure
+// one none of it.
+talkBackSaid :: (r: SpokenRegion, screen: SpokenScreen, scale: f32) -> ?TalkBackSaid {
+    n := TalkBackNode{ hit = r.hit };
+    match r.what {
+        case .silent: { return null; }
+        case .text: |t| {
+            n.role = .text;
+            n.label = t;
+        }
+        case .heading: |t| {
+            n.role = .heading;
+            n.label = t;
+        }
+        case .button: |t| {
+            n.role = .button;
+            n.label = t;
+        }
+        case .image: |t| {
+            n.role = .image;
+            n.label = t;
+        }
+        case .toggle: |t| {
+            n.role = .toggle;
+            n.label = t.label;
+            n.on = t.on;
+        }
+        case .choice: |ch| {
+            n.role = .choice;
+            n.label = ch.label;
+            n.on = ch.chosen;
+        }
+        case .field: |t| {
+            n.role = .field;
+            n.label = t;
+            talkBackFieldReads(*n, screen.focuses);
+        }
+        case .by: |_| { return null; }
+    }
+    f := r.frame;
+    n.box = TalkBackBox{
+        left = (f.origin.x * scale).(i32),
+        top = (f.origin.y * scale).(i32),
+        right = ((f.origin.x + f.size.width) * scale).(i32),
+        bottom = ((f.origin.y + f.size.height) * scale).(i32),
+    };
+    n.center = Point{ x = f.midX(), y = f.midY() };
+    i := screen.scrolls.len - 1;
+    while i >= 0 {
+        if screen.scrolls[i].frame.contains(n.center) {
+            n.page = screen.scrolls[i].frame;
+            break;
+        }
+        i -= 1;
+    }
+    TalkBackSaid{ node = n }
+}
+
+talkBackFieldReads :: (n: *TalkBackNode, focuses: []FocusRegion) {
+    id := n.hit ?? return;
+    for r in focuses {
+        if r.id != id then continue;
+        if k := r.keyboard {
+            if k.secure {
+                n.secure = true;
+                return;
+            }
+        }
+        if session := r.session {
+            text := session.committedText();
+            if text.len > 0 { n.text = text; }
+        }
+        return;
+    }
+}
+
+// Whether the node `e` of the last publication is the node `n`: by its hit
+// region, else by the same text with none.
+talkBackClaims :: (e: *TalkBackNode, n: *TalkBackNode) -> bool {
+    if h := n.hit {
+        if eh := e.hit { return eh == h; }
+        return false;
+    }
+    e.hit == null and e.role == n.role and e.label == n.label
+}
+
+// Whether `n` says something other than `e` does.
+talkBackRetells :: (e: TalkBackNode, n: TalkBackNode) -> bool =>
+    e.role != n.role or e.label != n.label or !talkBackSameText(e.text, n.text) or e.on != n.on or e.secure != n.secure;
+
+talkBackSameText :: (a: ?string, b: ?string) -> bool {
+    if x := a {
+        if y := b { return x == y; }
+        return false;
+    }
+    b == null
+}
+
+talkBackSamePage :: (a: ?Frame, b: ?Frame) -> bool {
+    if x := a {
+        if y := b {
+            return x.origin.x == y.origin.x and x.origin.y == y.origin.y and x.size.width == y.size.width and x.size.height == y.size.height;
+        }
+        return false;
+    }
+    b == null
+}
+
+talkBackFreeNode :: (a: Allocator, n: TalkBackNode) {
+    a.free(n.label);
+    if t := n.text { a.free(t); }
+}
+
+// The widget TalkBack names a node of `role` by.
+talkBackClassName :: (role: TalkBackRole) -> string {
+    match role {
+        case .text: "android.widget.TextView";
+        case .heading: "android.widget.TextView";
+        case .button: "android.widget.Button";
+        case .image: "android.widget.ImageView";
+        case .toggle: "android.widget.Switch";
+        case .choice: "android.widget.Button";
+        case .field: "android.widget.EditText";
+    }
+}
+
+talkBackAction :: (id: i32) -> *AccessibilityAction => AccessibilityAction.new(id, null);
