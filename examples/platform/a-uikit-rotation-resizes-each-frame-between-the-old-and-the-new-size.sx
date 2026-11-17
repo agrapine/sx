@@ -1,0 +1,167 @@
+// iOS-only: a UIKitPlatform app in Metal mode turns itself to landscape, as
+// a rotation of the device turns it, and records each `beginFrame` of the
+// turn. Through the turn, each frame's viewport and safe insets lie between
+// the old ones and the new ones, the sizes change in order, some frames lie
+// strictly between, and the last frame has the new size. The app prints
+// each frame of the turn, what it found, and the reason UIKit gives when it
+// refuses the turn, and exits 0 when the turn passes.
+//
+// tests/ios_rotation.sh builds it, runs it on an iPhone simulator and checks
+// its output.
+
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/ffi/objc_block.sx";
+@import "modules/ffi/quartzcore.sx";
+@import "modules/build.sx";
+@import "modules/ui/types.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/uikit.sx";
+@import "modules/platform/uikit_app.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/metal.sx";
+
+@framework "UIKit";
+@framework "QuartzCore";
+@framework "OpenGLES";
+
+// Frames the app draws before it turns.
+SETTLE_FRAMES :: 30;
+// The turn is over once this many frames in a row have the new size, or
+// after this many seconds.
+SETTLED_FRAMES :: 10;
+TURN_SECONDS :: 2.0;
+
+Shot :: struct {
+    size: Size;
+    insets: EdgeInsets;
+}
+
+gPlat : *UIKitPlatform = null;
+gGpu  : *MetalGPU      = null;
+gFrames : i64 = 0;
+gFailed : bool = false;
+// The frame the turn started from, null until the turn starts, and the
+// frames of the turn.
+gFrom : ?Shot = null;
+gShots : List(Shot) = .{};
+gStarted : f64 = 0.0;
+
+within :: (v: f32, a: f32, b: f32) -> bool {
+    if a <= b then v >= a and v <= b else v >= b and v <= a
+}
+
+strictlyWithin :: (v: f32, a: f32, b: f32) -> bool {
+    if a < b then v > a and v < b else v > b and v < a
+}
+
+// `v` after `prev`, on the way from `a` to `b`.
+inOrder :: (prev: f32, v: f32, a: f32, b: f32) -> bool {
+    if a <= b then v >= prev else v <= prev
+}
+
+insetsWithin :: (i: EdgeInsets, a: EdgeInsets, b: EdgeInsets) -> bool {
+    within(i.top, a.top, b.top) and within(i.left, a.left, b.left)
+        and within(i.bottom, a.bottom, b.bottom) and within(i.right, a.right, b.right)
+}
+
+fail :: (why: string) {
+    print("to landscape: {}\n", why);
+    gFailed = true;
+}
+
+// The turn swaps the width and the height.
+turned :: (s: Size) -> Size => Size{ width = s.height, height = s.width };
+
+// The checks of the turn once its frames are in.
+judge :: (from: Shot) {
+    to := turned(from.size);
+    last := gShots.items[gShots.len - 1];
+    between : i64 = 0;
+    prev := from.size;
+    for shot, i in gShots.items, 0.. {
+        print("to landscape frame {}: {} by {}, insets {} {} {} {}\n", i, shot.size.width, shot.size.height,
+            shot.insets.top, shot.insets.left, shot.insets.bottom, shot.insets.right);
+        s := shot.size;
+        if !within(s.width, from.size.width, to.width) or !within(s.height, from.size.height, to.height) {
+            fail("a frame lies outside the old and the new size");
+        }
+        if !inOrder(prev.width, s.width, from.size.width, to.width) or !inOrder(prev.height, s.height, from.size.height, to.height) {
+            fail("a frame turns back");
+        }
+        if !insetsWithin(shot.insets, from.insets, last.insets) {
+            fail("a frame's insets lie outside the old and the new insets");
+        }
+        if strictlyWithin(s.width, from.size.width, to.width) and strictlyWithin(s.height, from.size.height, to.height) {
+            between += 1;
+        }
+        prev = s;
+    }
+    if between == 0 { fail("no frame lies between the old and the new size"); }
+    if last.size.width != to.width or last.size.height != to.height { fail("the last frame does not have the new size"); }
+    print("to landscape: {} frames, {} between {} by {} and {} by {}\n", gShots.len, between,
+        from.size.width, from.size.height, to.width, to.height);
+}
+
+startTurn :: (from: Shot) {
+    gFrom = from;
+    gStarted = CACurrentMediaTime();
+    prefs := UIWindowSceneGeometryPreferencesIOS.alloc().initWithInterfaceOrientations(UI_ORIENTATION_MASK_LANDSCAPE);
+    refused := blockCreate(|failure: *void|_{} { fail(failure.(*NSError).localizedDescription().UTF8String()[0..]); });
+    gPlat.window?!.windowScene().requestGeometryUpdateWithPreferences_errorHandler(prefs, refused);
+    blockRelease(refused);
+    prefs.release();
+}
+
+// Records the frame into the turn; true once the turn is over.
+record :: (from: Shot, shot: Shot) -> bool {
+    gShots.append(shot);
+    to := turned(from.size);
+    settled : i64 = 0;
+    k := gShots.len - 1;
+    while k >= 0 and gShots.items[k].size.width == to.width and gShots.items[k].size.height == to.height {
+        settled += 1;
+        k -= 1;
+    }
+    settled >= SETTLED_FRAMES or CACurrentMediaTime() - gStarted > TURN_SECONDS
+}
+
+frame :: () {
+    fc := gPlat.beginFrame();
+    if gGpu.layer == null {
+        glLayer := gPlat.glLayer;
+        if glLayer == null { return; }
+        if !gGpu.init(glLayer, fc.pixelW, fc.pixelH) { return; }
+    }
+    if fc.pixelW != gGpu.pixelW or fc.pixelH != gGpu.pixelH { gGpu.resize(fc.pixelW, fc.pixelH); }
+
+    shot := Shot{ size = .{ width = fc.viewportW, height = fc.viewportH }, insets = gPlat.safeInsets() };
+    if from := gFrom {
+        if record(from, shot) {
+            judge(from);
+            print("{}\n", if gFailed then "rotation: failed" else "rotation: ok");
+            c.exit(if gFailed then 1 else 0);
+        }
+    } else {
+        gFrames += 1;
+        if gFrames == SETTLE_FRAMES { startTurn(shot); }
+    }
+
+    bg : ClearColor = .{ r = 0.07, g = 0.10, b = 0.18, a = 1.0 };
+    if !gGpu.beginFrame(bg) { return; }
+    gGpu.endFrame(0.0);
+}
+
+main :: () -> i32 {
+    inline if @host.os != .ios { return 0; }
+
+    plat := mem.make(context.allocator, UIKitPlatform{ gpuMode = .metal });
+    if !plat.init("Sx Rotation", 0, 0) { return 1; }
+    gPlat = plat;
+    gGpu = mem.make(context.allocator, MetalGPU{});
+
+    uikitAppRun(plat, frame);
+    0
+}
