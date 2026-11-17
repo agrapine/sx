@@ -2287,6 +2287,10 @@ wrap :: (n: i32) -> ?i32 {
 }
 ```
 
+An arithmetic, bitwise or shift operator computes a `T` that a `?T`
+destination wraps, so the destination types the operator's operands as `T`:
+`p : ?Perms = .read | .write;` combines two `Perms` variants.
+
 The reverse is **not** implicit: a `?T` never silently unwraps to its payload
 `T` in a value position (call argument, field initializer, `return`, assignment).
 Such a use is a compile error — extract the payload explicitly with `?!` / `??` /
