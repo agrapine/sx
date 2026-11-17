@@ -62,6 +62,9 @@ if [[ $QUICK -eq 0 ]]; then
     zig build >/dev/null 2>&1
     # Skips itself cleanly when the host cannot run a debugger.
     run_check "debug stepping (lldb)"      ./tests/debug_stepping_smoke.sh
+    # Makes, boots and deletes an iPhone simulator; skips itself cleanly
+    # when the host has no iOS simulator runtime.
+    run_check "iOS rotation (simulator)"   ./tests/ios_rotation.sh
 fi
 
 printf '\n========================================\n'
