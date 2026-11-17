@@ -172,16 +172,6 @@ SxTalkBackDelegate :: @JniClass("co/swipelab/sx/SxTalkBackDelegate", extends = A
     }
 }
 
-TalkBackRole :: enum {
-    text;
-    heading;
-    button;
-    image;
-    toggle;
-    choice;
-    field;
-}
-
 // A box in the host view's pixels.
 TalkBackBox :: struct {
     left: i32 = 0;
@@ -202,7 +192,7 @@ TalkBackBox :: struct {
 TalkBackNode :: struct {
     id: i32 = 0;
     hit: ?u64 = null;
-    role: TalkBackRole = .text;
+    kind: SpokenKind = .text;
     label: string = "";
     text: ?string = null;
     on: bool = false;
@@ -210,15 +200,6 @@ TalkBackNode :: struct {
     box: TalkBackBox = .{};
     center: Point = .{ x = 0.0, y = 0.0 };
     page: ?Frame = null;
-}
-
-// A node of the frame being published, in the strings of that frame, the
-// index of the node of the last publication it is, and whether it says
-// something other than that node does.
-TalkBackSaid :: struct {
-    node: TalkBackNode;
-    element: ?i64 = null;
-    retold: bool = false;
 }
 
 // An activation or a page the UI thread asked of the node `node`.
@@ -261,12 +242,16 @@ TalkBackTell :: struct {
 TalkBackNodes :: struct {
     plat: *AndroidPlatform;
 
-    // The render thread's own: what each region of the frame being published
-    // says, which nodes of the last publication it claimed, the list it fills,
-    // the strings it lets go of, the id the last new node took, and the nodes
-    // the last publication handed an activation or a page on for.
-    said: List(TalkBackSaid) = .{};
+    // The render thread's own: the nodes of the frame being published, in the
+    // strings of that frame; the node of the last publication each one is,
+    // and which of those nodes it keeps; the ids of the nodes kept that say
+    // something else; the list it fills; the strings it lets go of; the id the
+    // last new node took; and the nodes the last publication handed an
+    // activation or a page on for.
+    said: List(TalkBackNode) = .{};
+    kept: List(?i64) = .{};
     taken: List(bool) = .{};
+    retold: List(i32) = .{};
     next: List(TalkBackNode) = .{};
     dropped: List(string) = .{};
     lastId: i32 = 0;
@@ -369,7 +354,9 @@ TalkBackNodes :: struct {
         self.nodes.deinit();
         self.next.deinit();
         self.said.deinit();
+        self.kept.deinit();
         self.taken.deinit();
+        self.retold.deinit();
         self.dropped.deinit();
         self.handed.deinit();
         self.asked.deinit();
@@ -389,37 +376,24 @@ TalkBackNodes :: struct {
         scale := self.plat.dpiScale;
         self.said.len = 0;
         for r in screen.spoken {
-            s := talkBackSaid(r, screen, scale) ?? continue;
-            self.said.append(s);
+            n := talkBackNode(r, screen, scale) ?? continue;
+            self.said.append(n);
         }
-        self.taken.len = 0;
-        for i in 0..self.nodes.len { self.taken.append(false); }
-        for k in 0..self.said.len {
-            self.said.items[k].element = self.claim(*self.said.items[k].node, k);
-        }
-        for k in 0..self.said.len {
-            s: *TalkBackSaid = *self.said.items[k];
-            if s.element != null or s.node.hit != null or k >= self.nodes.len then continue;
-            e := self.nodes.items[k];
-            if !self.taken.items[k] and e.hit == null and e.role == s.node.role {
-                self.taken.items[k] = true;
-                s.element = k;
-            }
-        }
+        spokenKeeps(self.nodes.items, self.said.items, *self.kept, *self.taken);
 
         layout := self.said.len != self.nodes.len;
-        retold := false;
+        self.retold.len = 0;
         for k in 0..self.said.len {
-            s: *TalkBackSaid = *self.said.items[k];
-            if at := s.element {
-                e := self.nodes.items[at];
-                if at != k or e.box != s.node.box or !talkBackSamePage(e.page, s.node.page) { layout = true; }
-                s.retold = talkBackRetells(e, s.node);
-                retold = retold or s.retold;
+            n: *TalkBackNode = *self.said.items[k];
+            if at := self.kept.items[k] {
+                e: *TalkBackNode = *self.nodes.items[at];
+                if at != k or e.box != n.box or e.page != n.page { layout = true; }
+                if talkBackRetells(e, n) { self.retold.append(e.id); }
             } else {
                 layout = true;
             }
         }
+        retold := self.retold.len > 0;
         if layout or retold { self.fill(); }
 
         told := layout or retold or self.handed.len > 0;
@@ -429,9 +403,7 @@ TalkBackNodes :: struct {
             self.next = self.nodes;
             self.nodes = filled;
             self.tell.layout = self.tell.layout or layout;
-            for s, k in self.said.items, 0.. {
-                if s.retold { self.tell.retold.append(self.nodes.items[k].id); }
-            }
+            for id in self.retold.items { self.tell.retold.append(id); }
         }
         for h in self.handed.items {
             if h.paged {
@@ -466,54 +438,36 @@ TalkBackNodes :: struct {
     fill :: (self: *TalkBackNodes) {
         a := self.nodes.allocator;
         self.next.len = 0;
-        for s in self.said.items {
-            if at := s.element {
-                e := self.nodes.items[at];
-                n := s.node;
+        for k in 0..self.said.len {
+            s: *TalkBackNode = *self.said.items[k];
+            n := s.*;
+            if at := self.kept.items[k] {
+                e: *TalkBackNode = *self.nodes.items[at];
                 n.id = e.id;
                 n.label = e.label;
-                if e.label != s.node.label {
+                if e.label != s.label {
                     self.dropped.append(e.label);
-                    n.label = a.clone(s.node.label);
+                    n.label = a.clone(s.label);
                 }
                 n.text = e.text;
-                if !talkBackSameText(e.text, s.node.text) {
+                if e.text != s.text {
                     if t := e.text { self.dropped.append(t); }
                     n.text = null;
-                    if t := s.node.text { n.text = a.clone(t); }
+                    if t := s.text { n.text = a.clone(t); }
                 }
-                self.next.append(n);
             } else {
-                n := s.node;
                 self.lastId += 1;
                 n.id = self.lastId;
-                n.label = a.clone(s.node.label);
-                if t := s.node.text { n.text = a.clone(t); }
-                self.next.append(n);
+                n.label = a.clone(s.label);
+                if t := s.text { n.text = a.clone(t); }
             }
+            self.next.append(n);
         }
         for e, i in self.nodes.items, 0.. {
             if self.taken.items[i] then continue;
             self.dropped.append(e.label);
             if t := e.text { self.dropped.append(t); }
         }
-    }
-
-    // Render thread: the index of the node of the last publication that `n`
-    // is, which this publication keeps: the one at `at` when it is, else the
-    // first that is.
-    claim :: (self: *TalkBackNodes, n: *TalkBackNode, at: i64) -> ?i64 {
-        if at < self.nodes.len and !self.taken.items[at] and talkBackClaims(*self.nodes.items[at], n) {
-            self.taken.items[at] = true;
-            return at;
-        }
-        for i in 0..self.nodes.len {
-            if !self.taken.items[i] and talkBackClaims(*self.nodes.items[i], n) {
-                self.taken.items[i] = true;
-                return i;
-            }
-        }
-        null
     }
 
     // Under `mutex`: whether the node `id` is published.
@@ -568,7 +522,7 @@ TalkBackNodes :: struct {
         info.setSource(view, id);
         info.setParent(view);
         info.setPackageName(view.getContext().getPackageName().(*void).(*CharSequence));
-        className := jniString(env, talkBackClassName(n.role));
+        className := jniString(env, talkBackClassName(n.kind));
         info.setClassName(className.(*CharSequence));
         jniDeleteLocalRef(env, className);
 
@@ -583,7 +537,7 @@ TalkBackNodes :: struct {
         info.setVisibleToUser(true);
         info.setEnabled(true);
 
-        match n.role {
+        match n.kind {
             case .image: { info.setContentDescription(label); }
             case .heading: {
                 info.setText(label);
@@ -772,123 +726,42 @@ talkBackUiWake :: (fd: i32, events: i32, data: *void) -> i32 abi(.c) {
     1
 }
 
-// What TalkBack reads of the region `r`; null for a region that is no node.
-// A field reads the text of the session its focus region edits, and a secure
-// one none of it.
-talkBackSaid :: (r: SpokenRegion, screen: SpokenScreen, scale: f32) -> ?TalkBackSaid {
-    n := TalkBackNode{ hit = r.hit };
-    match r.what {
-        case .silent: { return null; }
-        case .text: |t| {
-            n.role = .text;
-            n.label = t;
-        }
-        case .heading: |t| {
-            n.role = .heading;
-            n.label = t;
-        }
-        case .button: |t| {
-            n.role = .button;
-            n.label = t;
-        }
-        case .image: |t| {
-            n.role = .image;
-            n.label = t;
-        }
-        case .toggle: |t| {
-            n.role = .toggle;
-            n.label = t.label;
-            n.on = t.on;
-        }
-        case .choice: |ch| {
-            n.role = .choice;
-            n.label = ch.label;
-            n.on = ch.chosen;
-        }
-        case .field: |t| {
-            n.role = .field;
-            n.label = t;
-            talkBackFieldReads(*n, screen.focuses);
-        }
-        case .by: |_| { return null; }
-    }
+// The node TalkBack reads of the region `r`, in the strings of its frame;
+// null for a region that is no node.
+talkBackNode :: (r: SpokenRegion, screen: SpokenScreen, scale: f32) -> ?TalkBackNode {
+    read := screen.read(r) ?? return null;
     f := r.frame;
-    n.box = TalkBackBox{
-        left = (f.origin.x * scale).(i32),
-        top = (f.origin.y * scale).(i32),
-        right = ((f.origin.x + f.size.width) * scale).(i32),
-        bottom = ((f.origin.y + f.size.height) * scale).(i32),
-    };
-    n.center = Point{ x = f.midX(), y = f.midY() };
-    i := screen.scrolls.len - 1;
-    while i >= 0 {
-        if screen.scrolls[i].frame.contains(n.center) {
-            n.page = screen.scrolls[i].frame;
-            break;
-        }
-        i -= 1;
+    center := Point{ x = f.midX(), y = f.midY() };
+    TalkBackNode{
+        hit = r.hit,
+        kind = read.kind,
+        label = read.label,
+        text = read.text,
+        on = read.on,
+        secure = read.secure,
+        box = TalkBackBox{
+            left = (f.origin.x * scale).(i32),
+            top = (f.origin.y * scale).(i32),
+            right = ((f.origin.x + f.size.width) * scale).(i32),
+            bottom = ((f.origin.y + f.size.height) * scale).(i32),
+        },
+        center = center,
+        page = screen.scrollUnder(center),
     }
-    TalkBackSaid{ node = n }
-}
-
-talkBackFieldReads :: (n: *TalkBackNode, focuses: []FocusRegion) {
-    id := n.hit ?? return;
-    for r in focuses {
-        if r.id != id then continue;
-        if k := r.keyboard {
-            if k.secure {
-                n.secure = true;
-                return;
-            }
-        }
-        if session := r.session {
-            text := session.committedText();
-            if text.len > 0 { n.text = text; }
-        }
-        return;
-    }
-}
-
-// Whether the node `e` of the last publication is the node `n`: by its hit
-// region, else by the same text with none.
-talkBackClaims :: (e: *TalkBackNode, n: *TalkBackNode) -> bool {
-    if h := n.hit {
-        if eh := e.hit { return eh == h; }
-        return false;
-    }
-    e.hit == null and e.role == n.role and e.label == n.label
 }
 
 // Whether `n` says something other than `e` does.
-talkBackRetells :: (e: TalkBackNode, n: TalkBackNode) -> bool =>
-    e.role != n.role or e.label != n.label or !talkBackSameText(e.text, n.text) or e.on != n.on or e.secure != n.secure;
-
-talkBackSameText :: (a: ?string, b: ?string) -> bool {
-    if x := a {
-        if y := b { return x == y; }
-        return false;
-    }
-    b == null
-}
-
-talkBackSamePage :: (a: ?Frame, b: ?Frame) -> bool {
-    if x := a {
-        if y := b {
-            return x.origin.x == y.origin.x and x.origin.y == y.origin.y and x.size.width == y.size.width and x.size.height == y.size.height;
-        }
-        return false;
-    }
-    b == null
-}
+talkBackRetells :: (e: *TalkBackNode, n: *TalkBackNode) -> bool =>
+    e.kind != n.kind or e.label != n.label or e.text != n.text or e.on != n.on or e.secure != n.secure;
 
 talkBackFreeNode :: (a: Allocator, n: TalkBackNode) {
     a.free(n.label);
     if t := n.text { a.free(t); }
 }
 
-// The widget TalkBack names a node of `role` by.
-talkBackClassName :: (role: TalkBackRole) -> string {
-    match role {
+// The widget TalkBack names a node of `kind` by.
+talkBackClassName :: (kind: SpokenKind) -> string {
+    match kind {
         case .text: "android.widget.TextView";
         case .heading: "android.widget.TextView";
         case .button: "android.widget.Button";
