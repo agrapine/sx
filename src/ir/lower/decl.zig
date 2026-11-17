@@ -3893,12 +3893,14 @@ pub fn bareAuthorFuncId(self: *Lowering, fd: *const ast.FnDecl, name: []const u8
 /// declares, never against the first registration's. The diagnostic stops
 /// the build, so the two functions of one symbol never reach the backend.
 /// The C-variadic tail is part of that equality: a fixed prototype and a
-/// variadic one are different ABIs.
+/// variadic one are different ABIs. A return Pass 1h settles is not known
+/// yet: the view shares the registration, and Pass 1h compares the returns.
 /// True = shared; the caller must not declare again.
-pub fn dedupeExternSymbol(self: *Lowering, fd: *const ast.FnDecl, sym_name: StringId, params: []const Function.Param, ret_ty: TypeId, is_c_variadic: bool) bool {
+pub fn dedupeExternSymbol(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, sym_name: StringId, params: []const Function.Param, ret_ty: TypeId, is_c_variadic: bool) bool {
     for (self.module.functions.items, 0..) |*func, i| {
         if (func.name != sym_name or func.linkage != .external) continue;
-        var same = self.module.types.sameType(func.ret, ret_ty) and func.params.len == params.len and func.is_c_variadic == is_c_variadic;
+        const ret_waits = !self.returns_settled and (func.ret == .unresolved or ret_ty == .unresolved);
+        var same = (ret_waits or self.module.types.sameType(func.ret, ret_ty)) and func.params.len == params.len and func.is_c_variadic == is_c_variadic;
         if (same) {
             for (func.params, params) |a, b| {
                 if (!self.module.types.sameType(a.ty, b.ty)) {
@@ -3908,7 +3910,9 @@ pub fn dedupeExternSymbol(self: *Lowering, fd: *const ast.FnDecl, sym_name: Stri
             }
         }
         if (same) {
-            self.bindDeclFuncId(fd, FuncId.fromIndex(@intCast(i)));
+            const fid = FuncId.fromIndex(@intCast(i));
+            self.bindDeclFuncId(fd, fid);
+            if (ret_waits) self.unsettled_views.append(self.alloc, .{ .fd = fd, .fid = fid, .name = name }) catch @panic("out of memory");
             return true;
         }
         if (self.diagnostics) |d|
@@ -4025,7 +4029,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
         null;
     if (rename_c_name) |c_name| {
         const c_name_id = self.module.types.internString(c_name);
-        if (self.dedupeExternSymbol(fd, c_name_id, params.items, ret_ty, is_c_variadic)) {
+        if (self.dedupeExternSymbol(fd, name, c_name_id, params.items, ret_ty, is_c_variadic)) {
             self.extern_name_map.put(name, c_name) catch {};
             return;
         }
@@ -4044,7 +4048,7 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
     }
 
     const name_id = self.module.types.internString(name);
-    if (is_extern_decl and self.dedupeExternSymbol(fd, name_id, params.items, ret_ty, is_c_variadic)) return;
+    if (is_extern_decl and self.dedupeExternSymbol(fd, name, name_id, params.items, ret_ty, is_c_variadic)) return;
     const fid = self.builder.declareExtern(name_id, params.items, ret_ty);
     const func = self.module.getFunctionMut(fid);
     if (fd.extern_export == .none and !isExportedEntryName(name)) func.linkage = .internal;
@@ -4082,6 +4086,9 @@ fn declaredParamType(self: *Lowering, fd: *const ast.FnDecl, i: usize) TypeId {
 
 /// Settle each queued declaration's inferred return under its own function
 /// context. A body that lowered before this pass carries its return already.
+/// Then each queued view of a C symbol whose return differs from the
+/// registration it shares is declared again: the conflict is refused at the
+/// view, and the view keeps a function of its own signature.
 fn settleInferredReturns(self: *Lowering) void {
     self.returns_settled = true;
     const saved = self.lexicalContext();
@@ -4100,6 +4107,15 @@ fn settleInferredReturns(self: *Lowering) void {
     }
     self.unsettled_returns.deinit(self.alloc);
     self.unsettled_returns = .empty;
+    for (self.unsettled_views.items) |view| {
+        self.current_runtime_class = self.lookupObjcDefinedClassForMethod(view.name);
+        self.setFunctionContext(view.fd);
+        if (self.module.types.sameType(self.module.getFunction(view.fid).ret, self.resolveReturnType(view.fd))) continue;
+        _ = self.fn_decl_fids.remove(self.declIdOf(.{ .fn_decl = view.fd }).?);
+        declareFunction(self, view.fd, view.name);
+    }
+    self.unsettled_views.deinit(self.alloc);
+    self.unsettled_views = .empty;
 }
 
 /// Resolve again the signature `fid` took while a fold waited.

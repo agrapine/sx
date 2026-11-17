@@ -1243,6 +1243,9 @@ pub const Lowering = struct {
     /// Declared functions whose return the routine settles once every
     /// declaration, global type and source site is registered.
     unsettled_returns: std.ArrayList(UnsettledReturn) = .empty,
+    /// Later views of a C symbol that share its first registration while the
+    /// return of one of the two is not settled. Pass 1h compares the returns.
+    unsettled_views: std.ArrayList(UnsettledReturn) = .empty,
     /// Every queued declaration's return has been settled; a declaration made
     /// later infers at once.
     returns_settled: bool = false,
@@ -1579,7 +1582,7 @@ pub const Lowering = struct {
         ret_var_name: ?[]const u8,
     };
 
-    /// A declared function whose inferred return Pass 1h settles.
+    /// A declaration Pass 1h settles, its sx name and the function it is bound to.
     pub const UnsettledReturn = struct { fd: *const ast.FnDecl, fid: FuncId, name: []const u8 };
 
     /// Caller-state protection for lowering a function body re-entrantly — a
