@@ -379,12 +379,47 @@ fn emitZigLinkArgv(
 /// resolve in both directions. Their initializers run before main(); when
 /// main() returns or the program exits, the atexit handlers run, then their
 /// finalizers. Returns the exit code from main().
+/// Once the initializers start, the JIT stays loaded for the rest of the
+/// process, as a built binary's code does: a thread the program started can
+/// outlive main() and still run that code. The caller ends the process.
 /// `priority_dylibs` are consulted for symbols BEFORE the process-wide
 /// search, in order: dylibs that belong to the program (`@library` deps
 /// in declaration order) must win over a same-named export of an image
 /// the host process happens to carry (libz via LLVM, libsqlite3 via
 /// CoreServices, ...).
 pub fn runJITFromObject(obj_buf: c.LLVMMemoryBufferRef, c_objects: []const c.LLVMMemoryBufferRef, priority_dylibs: []const [:0]const u8) !u8 {
+    const program = try loadJIT(obj_buf, c_objects, priority_dylibs);
+
+    _ = atexit(finalizeJIT);
+    unfinalized_jit = .{ .jit = program.jit, .c_lifecycle = program.c_lifecycle };
+    const err = c.sx_jit_run_initializers(program.jit, program.c_lifecycle);
+    if (err != null) {
+        unfinalized_jit = null;
+        const msg = c.LLVMGetErrorMessage(err);
+        defer c.LLVMDisposeErrorMessage(msg);
+        std.debug.print("JIT initializer error: {s}\n", .{std.mem.span(msg)});
+        return error.CompileError;
+    }
+
+    // The exit code is main's integer return truncated to u8 — matching the
+    // OS truncation an AOT binary's exit status already gets, so JIT and AOT
+    // agree (e.g. 1105 -> 81, -1 -> 255, 256 -> 0). Bit-cast i32 -> u32 first
+    // so negatives wrap as two's-complement low byte rather than being clamped.
+    const main_fn: *const fn () callconv(.c) i32 = @ptrFromInt(program.main_addr);
+    const result = main_fn();
+    finalizeJIT();
+    return @truncate(@as(u32, @bitCast(result)));
+}
+
+const LoadedJIT = struct {
+    jit: c.LLVMOrcLLJITRef,
+    c_lifecycle: ?*c.SxJitCLifecycle,
+    main_addr: c.LLVMOrcExecutorAddress,
+};
+
+/// Links the program into a new JIT and looks up its `main`. No program code
+/// runs here, so a failure disposes the JIT.
+fn loadJIT(obj_buf: c.LLVMMemoryBufferRef, c_objects: []const c.LLVMMemoryBufferRef, priority_dylibs: []const [:0]const u8) !LoadedJIT {
     // Create LLJIT with default builder (no custom TM needed — .o is precompiled)
     var jit: c.LLVMOrcLLJITRef = null;
     var err = c.LLVMOrcCreateLLJIT(&jit, null);
@@ -394,7 +429,7 @@ pub fn runJITFromObject(obj_buf: c.LLVMMemoryBufferRef, c_objects: []const c.LLV
         std.debug.print("JIT error: {s}\n", .{std.mem.span(msg)});
         return error.CompileError;
     }
-    defer _ = c.LLVMOrcDisposeLLJIT(jit);
+    errdefer _ = c.LLVMOrcDisposeLLJIT(jit);
 
     const jd = c.LLVMOrcLLJITGetMainJITDylib(jit);
     const prefix = c.LLVMOrcLLJITGetGlobalPrefix(jit);
@@ -481,26 +516,7 @@ pub fn runJITFromObject(obj_buf: c.LLVMMemoryBufferRef, c_objects: []const c.LLV
         return error.CompileError;
     }
 
-    _ = atexit(finalizeJIT);
-    unfinalized_jit = .{ .jit = jit, .c_lifecycle = c_lifecycle };
-    err = c.sx_jit_run_initializers(jit, c_lifecycle);
-    if (err != null) {
-        unfinalized_jit = null;
-        const msg = c.LLVMGetErrorMessage(err);
-        defer c.LLVMDisposeErrorMessage(msg);
-        std.debug.print("JIT initializer error: {s}\n", .{std.mem.span(msg)});
-        return error.CompileError;
-    }
-
-    // Cast to function pointer and call. The exit code is main's integer
-    // return truncated to u8 — matching the OS truncation an AOT binary's
-    // exit status already gets, so JIT and AOT agree (e.g. 1105 -> 81,
-    // -1 -> 255, 256 -> 0). Bit-cast i32 -> u32 first so negatives wrap
-    // as two's-complement low byte rather than being clamped.
-    const main_fn: *const fn () callconv(.c) i32 = @ptrFromInt(main_addr);
-    const result = main_fn();
-    finalizeJIT();
-    return @truncate(@as(u32, @bitCast(result)));
+    return .{ .jit = jit, .c_lifecycle = c_lifecycle, .main_addr = main_addr };
 }
 
 extern "c" fn atexit(func: *const fn () callconv(.c) void) c_int;
