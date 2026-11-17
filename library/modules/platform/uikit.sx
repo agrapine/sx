@@ -164,6 +164,7 @@ UIView :: @ObjcClass("UIView", extends = UIResponder) extern {
     isFirstResponder      :: (self: *Self) -> BOOL;
     addGestureRecognizer  :: (self: *Self, recognizer: *void);
     convertRect_fromView  :: (self: *Self, rect: CGRect, view: *void) -> CGRect;
+    setMultipleTouchEnabled :: (self: *Self, enabled: BOOL);
 }
 
 // The keyboard's own window. It is private and outside the app's window
@@ -368,6 +369,10 @@ UIKitPlatform :: struct {
     hasFrameClosure: bool = false;
 
     events: List(PlatformEvent) = .{};
+    // The touches on the view, each with the pointer it is; the next touch
+    // that begins is pointer `nextPointer`.
+    touches: List(UikitTouch) = .{};
+    nextPointer: u64 = 0;
     // `pollEvents` composes the batch out of `events` and `imeQueue`.
     // `session` is borrowed from whoever owns the focused field, and the
     // frame republishes it — the text IMPs edit through it alone.
@@ -916,6 +921,7 @@ impl Platform for UIKitPlatform {
         // default-view lazy-load.
         self.glView = glView;
         vc.setView(glView);
+        glView.setMultipleTouchEnabled(1);
 
         win.setRootViewController(vc);
 
@@ -1048,37 +1054,76 @@ impl Platform for UIKitPlatform {
         self.glInitialized = true;
     }
 
-    // Touch IMPs — UIKit fires touchesBegan/Moved/Ended/Cancelled with an
-    // NSSet<UITouch *> + UIEvent. Single-touch model matching chess's UX.
+    // Touch IMPs — UIKit fires touchesBegan/Moved/Ended/Cancelled with the
+    // NSSet<UITouch *> of the touches that changed. Each touch is a pointer
+    // of its own from its begin to its end or its cancel.
 
     pushTouchDown :: (self: *UIKitPlatform, view: *void, touches: *void) {
-        touch := uikitFirstTouch(touches);
-        if touch == null { return; }
-        pos := uikitTouchLocation(touch, view);
-        self.events.append(.input(.pointerDown(uikitPointer(pos))));
+        all := touches.(*NSSet).allObjects();
+        i : u64 = 0;
+        while i < all.count() {
+            touch := all.objectAtIndex(i);
+            pointer := PointerId{ value = self.nextPointer };
+            self.nextPointer += 1;
+            self.touches.append(.{ touch = touch, pointer = pointer });
+            self.events.append(.input(.pointerDown(uikitPointer(pointer, uikitTouchLocation(touch, view)))));
+            i += 1;
+        }
     }
 
     pushTouchMoved :: (self: *UIKitPlatform, view: *void, touches: *void) {
-        touch := uikitFirstTouch(touches);
-        if touch == null { return; }
-        pos := uikitTouchLocation(touch, view);
-        pe := uikitPointer(pos);
-        pe.delta = pos.sub(uikitTouchPreviousLocation(touch, view));
-        self.events.append(.input(.pointerMove(pe)));
+        all := touches.(*NSSet).allObjects();
+        i : u64 = 0;
+        while i < all.count() {
+            touch := all.objectAtIndex(i);
+            if at := self.touchAt(touch) {
+                pos := uikitTouchLocation(touch, view);
+                pe := uikitPointer(self.touches.items[at].pointer, pos);
+                pe.delta = pos.sub(uikitTouchPreviousLocation(touch, view));
+                self.events.append(.input(.pointerMove(pe)));
+            }
+            i += 1;
+        }
     }
 
     pushTouchUp :: (self: *UIKitPlatform, view: *void, touches: *void) {
-        touch := uikitFirstTouch(touches);
-        if touch == null { return; }
-        pos := uikitTouchLocation(touch, view);
-        self.events.append(.input(.pointerUp(uikitPointer(pos))));
+        all := touches.(*NSSet).allObjects();
+        i : u64 = 0;
+        while i < all.count() {
+            touch := all.objectAtIndex(i);
+            if pointer := self.takeTouch(touch) {
+                self.events.append(.input(.pointerUp(uikitPointer(pointer, uikitTouchLocation(touch, view)))));
+            }
+            i += 1;
+        }
     }
 
     pushTouchCancel :: (self: *UIKitPlatform, view: *void, touches: *void) {
-        touch := uikitFirstTouch(touches);
-        if touch == null { return; }
-        pos := uikitTouchLocation(touch, view);
-        self.events.append(.input(.pointerCancel(uikitPointer(pos))));
+        all := touches.(*NSSet).allObjects();
+        i : u64 = 0;
+        while i < all.count() {
+            touch := all.objectAtIndex(i);
+            if pointer := self.takeTouch(touch) {
+                self.events.append(.input(.pointerCancel(uikitPointer(pointer, uikitTouchLocation(touch, view)))));
+            }
+            i += 1;
+        }
+    }
+
+    // The index of `touch` among the touches on the view.
+    touchAt :: (self: *UIKitPlatform, touch: *void) -> ?i64 {
+        for t, i in self.touches, 0.. {
+            if t.touch == touch then return i
+        }
+        null
+    }
+
+    // The pointer `touch` is, which the view lets go of.
+    takeTouch :: (self: *UIKitPlatform, touch: *void) -> ?PointerId {
+        at := self.touchAt(touch) ?? return null;
+        pointer := self.touches.items[at].pointer;
+        self.touches.swapRemove(at);
+        pointer
     }
 
     hasText :: (self: *UIKitPlatform) -> bool {
@@ -1346,11 +1391,17 @@ uikitRect :: (f: Frame) -> CGRect {
     }
 }
 
-// Single-touch model: one contact, pointer id 0; timestamps ride the
-// process monotonic clock.
-uikitPointer :: (pos: Point) -> PointerEvent {
+// A touch on the view, and the pointer it is.
+UikitTouch :: struct {
+    touch: *void;
+    pointer: PointerId;
+}
+
+// A touch's pointer event; timestamps ride the process monotonic clock.
+uikitPointer :: (pointer: PointerId, pos: Point) -> PointerEvent {
     PointerEvent{
         header = .{ timeNs = time.monoNs() },
+        pointer = pointer,
         kind = .touch,
         position = pos,
     }
@@ -1383,9 +1434,7 @@ uikitChdirToBundle :: () {
     c.chdir(rsrc.UTF8String());
 }
 
-// Pull the first UITouch out of an NSSet<UITouch *> and convert its
-// location to view-local coordinates. Used by push_touch_* methods on
-// UIKitPlatform.
+// A UITouch's location, and its previous one, in the view's coordinates.
 
 uikitTouchLocation :: (touch: *void, view: *void) -> Point {
     t : *UITouch = touch.(*UITouch);
@@ -1397,11 +1446,6 @@ uikitTouchPreviousLocation :: (touch: *void, view: *void) -> Point {
     t : *UITouch = touch.(*UITouch);
     p := t.previousLocationInView(view);
     Point{ x = p.x.(f32), y = p.y.(f32) }
-}
-
-uikitFirstTouch :: (touches: *void) -> *void {
-    touchesSet : *NSSet = touches.(*NSSet);
-    touchesSet.anyObject()
 }
 
 // The keyboard's own view — the one the keys are drawn in, whose live
