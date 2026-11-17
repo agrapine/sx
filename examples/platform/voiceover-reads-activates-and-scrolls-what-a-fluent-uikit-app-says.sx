@@ -1,0 +1,518 @@
+// iOS-only: a settings screen on a UIKitPlatform in Metal mode whose views
+// say what they are: a heading, a count, a button that adds one to it, a
+// switch, a field, a secure field and a list of rows. While VoiceOver runs,
+// the app publishes what the views say as the view's accessibility elements,
+// and VoiceOver reads, activates and scrolls them.
+//
+// With SX_CHECK set to `voiceover`, the app checks itself as VoiceOver
+// drives it: it finds each element by its label, in order, activates the
+// button and the switch, activates the field and types into it as the
+// keyboard does, and turns a page of the list each way. It drops its
+// publication and checks that the view keeps none of its elements, then
+// publishes anew. It then asks for VoiceOver to stop, and checks that the
+// elements go. It prints what it found and `voiceover: ok` when every check
+// passes. With SX_CHECK set to `frames`, the app prints a digest of the
+// scene and the regions of each of its first frames, and `frames: ok` when
+// VoiceOver is off and nothing is said or published. tests/ios_voiceover.sh
+// runs both on an iPhone simulator.
+//
+// Build + run:
+//   sx build --target ios-sim examples/platform/voiceover-reads-activates-and-scrolls-what-a-fluent-uikit-app-says.sx \
+//     -o /tmp/SxVoiceOver --bundle /tmp/SxVoiceOver.app --bundle-id co.swipelab.sxvoiceover
+//   codesign --force --sign - --timestamp=none /tmp/SxVoiceOver.app
+//   xcrun simctl install booted /tmp/SxVoiceOver.app
+//   xcrun simctl launch --terminate-running-process booted co.swipelab.sxvoiceover
+
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/build.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+@import "modules/gpu/metal.sx";
+@import "modules/platform/api.sx";
+@import "modules/platform/uikit.sx";
+@import "modules/platform/uikit_app.sx";
+@import "modules/platform/uikit_voiceover.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/renderer.sx";
+@import "modules/ui/fluent.sx";
+
+@framework "UIKit";
+@framework "QuartzCore";
+@framework "OpenGLES";
+
+HOST_FACE :: "/System/Library/Fonts/Supplemental/Arial.ttf";
+STAGE_DIR :: ".sx-tmp/voiceover";
+STAGE_FACE :: ".sx-tmp/voiceover/Arial.ttf";
+BUNDLE_FACE :: "assets/Arial.ttf";
+
+// A host without the face builds an app without one; the runtime answers
+// that with a non-zero exit.
+configure :: () {
+    opts := @buildOptions();
+    opts.addAssetDir(STAGE_DIR, "assets");
+    if !fs.exists(HOST_FACE) { return; }
+    if !fs.createDirAll(STAGE_DIR) { return; }
+    fs.copyFile(HOST_FACE, STAGE_FACE);
+}
+@run configure();
+
+FONT_SIZE :: 17.0;
+ROW_HEIGHT :: 44.0;
+ROWS :: 40;
+ROWS_SHOWN :: 5.0;
+
+// A label that says what it is beside drawing itself.
+Said :: @OpenVariant(fluent.View) {
+    label: fluent.Label;
+    says: fluent.Spoken;
+
+    fit :: (self: *Said, proposal: fluent.ProposedSize) -> fluent.Size => self.label.fit(proposal);
+
+    layout :: (self: *Said, bounds: fluent.Frame) { self.label.layout(bounds) }
+
+    render :: (self: *Said, rc: *fluent.RenderContext, frame: fluent.Frame) {
+        rc.say(frame, self.says);
+        self.label.render(rc, frame)
+    }
+}
+
+// A switch that says its name and its state, and acts through its own hit
+// region.
+NamedSwitch :: @OpenVariant(fluent.View) {
+    toggle: fluent.Toggle;
+    name: string;
+
+    fit :: (self: *NamedSwitch, proposal: fluent.ProposedSize) -> fluent.Size => self.toggle.fit(proposal);
+
+    layout :: (self: *NamedSwitch, bounds: fluent.Frame) { self.toggle.layout(bounds) }
+
+    render :: (self: *NamedSwitch, rc: *fluent.RenderContext, frame: fluent.Frame) {
+        rc.say(frame, .toggle(fluent.SpokenToggle{ label = self.name, on = self.toggle.isOn.* }), self.toggle.id.value);
+        self.toggle.render(rc, frame)
+    }
+}
+
+// A field that says its name, and acts through its own hit region.
+NamedField :: @OpenVariant(fluent.View) {
+    field: fluent.TextField;
+    name: string;
+
+    fit :: (self: *NamedField, proposal: fluent.ProposedSize) -> fluent.Size => self.field.fit(proposal);
+
+    layout :: (self: *NamedField, bounds: fluent.Frame) { self.field.layout(bounds) }
+
+    render :: (self: *NamedField, rc: *fluent.RenderContext, frame: fluent.Frame) {
+        rc.say(frame, .field(self.name), self.field.id.value);
+        self.field.render(rc, frame)
+    }
+}
+
+App :: struct {
+    count: i64 = 0;
+    alerts: bool = false;
+    name: *fluent.TextInputSession;
+    password: *fluent.TextInputSession;
+    rows: fluent.ListState;
+}
+
+Check :: enum {
+    none;
+    voiceOver;
+    frames;
+}
+
+gPlat     : *UIKitPlatform = null;
+gGpu      : *MetalGPU      = null;
+gRenderer : *UIRenderer    = null;
+gGlyphs   : *GlyphCache    = null;
+gVoice    : *VoiceOverElements = null;
+gRoot     : *fluent.UiRoot = null;
+gLoop     : *fluent.FrameLoop = null;
+gApp      : *App = null;
+gKeyboard : ?fluent.TextInputTraits = null;
+gCheck    : Check = .none;
+gFrames   : i64 = 0;
+
+said :: (text: string, says: fluent.Spoken) -> fluent.ModBox(Said) =>
+    fluent.place(Said{ label = .{ text = text }, says = says }, fluent.Mod{ padding = fluent.EdgeInsets.symmetric(16.0, 6.0) });
+
+field :: (session: *fluent.TextInputSession, name: string, secure: bool) -> fluent.ModBox(NamedField) =>
+    fluent.place(NamedField{ field = fluent.textField(session, FONT_SIZE, secure = secure), name = name },
+        fluent.Mod{ height = 40.0, bg = context.fluentTheme.surface, corner = 8.0,
+            margin = fluent.EdgeInsets.symmetric(16.0, 4.0), padding = fluent.EdgeInsets.symmetric(10.0, 0.0) });
+
+build :: () -> fluent.View {
+    app := gApp;
+    count := format("Count {}", app.count);
+    v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+        fluent.tappable(fluent.Rect{ fill = context.fluentTheme.background }, mem.closure(|| {
+            context.fluentFocus.clearFocus()
+        }), says = .silent);
+        fluent.place(fluent.vstack(4.0) {
+            said("Settings", .heading("Settings"));
+            said(count, .text(count));
+            fluent.tappable(fluent.place(fluent.Label{ text = "Add one", color = context.fluentTheme.accent },
+                fluent.Mod{ padding = fluent.EdgeInsets.symmetric(16.0, 10.0) }),
+                mem.closure(||_{ app } { app.count += 1; }), says = .button("Add one"));
+            fluent.place(fluent.hstack(12.0) {
+                fluent.Label{ text = "Alerts" };
+                NamedSwitch{ toggle = fluent.toggle(*app.alerts), name = "Alerts" };
+            }, fluent.Mod{ padding = fluent.EdgeInsets.symmetric(16.0, 6.0) });
+            field(app.name, "Name", false);
+            field(app.password, "Password", true);
+            fluent.place(fluent.lazyList(*app.rows, ROWS,
+                mem.closure(|i: i64| -> u64 { i.(u64) }),
+                mem.closure(|i: i64| -> fluent.View {
+                    text := format("Row {}", i + 1);
+                    row : fluent.View = fluent.place(Said{ label = .{ text = text }, says = .text(text) },
+                        fluent.Mod{ height = ROW_HEIGHT, padding = fluent.EdgeInsets.symmetric(16.0, 12.0) });
+                    row
+                })), fluent.Mod{ height = ROW_HEIGHT * ROWS_SHOWN });
+        }, fluent.Mod{ margin = fluent.EdgeInsets{ top = context.fluentSafeInsets.top, left = 0.0,
+            bottom = context.fluentSafeInsets.bottom, right = 0.0 } });
+    };
+    v
+}
+
+// ── The VoiceOver check ────────────────────────────────────────────────────
+
+gFailed : bool = false;
+
+fail :: (why: string) {
+    print("voiceover: {}\n", why);
+    gFailed = true;
+}
+
+labelOf :: (e: *UIAccessibilityElement) -> ?string {
+    if l := e.accessibilityLabel() { return l.UTF8String()[0..]; }
+    null
+}
+
+valueOf :: (e: *UIAccessibilityElement) -> ?string {
+    if v := e.accessibilityValue() { return v.UTF8String()[0..]; }
+    null
+}
+
+// The elements VoiceOver reads in the view, in order.
+elements :: () -> List(*UIAccessibilityElement) {
+    found : List(*UIAccessibilityElement) = .{};
+    if all := gPlat.glView?!.accessibilityElements() {
+        for i in 0..all.count().(i64) {
+            found.append(all.objectAtIndex(i.(u64)).(*UIAccessibilityElement));
+        }
+    }
+    found
+}
+
+find :: (label: string) -> ?*UIAccessibilityElement {
+    for e in elements() {
+        if labelOf(e) == label then return e
+    }
+    null
+}
+
+expect :: (label: string) -> *UIAccessibilityElement {
+    if e := find(label) { return e; }
+    fail(format("no element says '{}'", label));
+    c.exit(1)
+}
+
+// Each element in order, with its value and its traits.
+show :: () {
+    for e in elements() {
+        f := e.accessibilityFrame();
+        if l := labelOf(e) { print("  '{}'", l); } else { print("  no label"); }
+        if v := valueOf(e) { print(" value '{}'", v); }
+        print(" traits {} at {},{} {} by {}\n", e.accessibilityTraits(), f.origin.x, f.origin.y, f.size.width, f.size.height);
+    }
+}
+
+hasTrait :: (e: *UIAccessibilityElement, trait: u64) -> bool => (e.accessibilityTraits() & trait) != 0;
+
+// Whether `what` is the button `label`.
+says :: (what: fluent.Spoken, label: string) -> bool {
+    match what {
+        case .button: |l| l == label;
+        else: false;
+    }
+}
+
+// The label of the element `e` when it says a row's number.
+rowOf :: (e: *UIAccessibilityElement) -> ?string {
+    l := labelOf(e) ?? return null;
+    if l.len > 4 and l[0..4] == "Row " then return l;
+    null
+}
+
+// The first row the list shows.
+firstRow :: () -> string {
+    for e in elements() {
+        if r := rowOf(e) { return r; }
+    }
+    fail("the list shows no row");
+    c.exit(1)
+}
+
+// The rows the list shows, by the first and the last.
+rowsShown :: () -> string {
+    first := firstRow();
+    last := first;
+    for e in elements() {
+        if r := rowOf(e) { last = r; }
+    }
+    format("{} to {}", first, last)
+}
+
+gAddOne : *UIAccessibilityElement = null;
+gCount : *UIAccessibilityElement = null;
+gNameField : *UIAccessibilityElement = null;
+gRowsBefore : string = "";
+
+// One step of the check per frame number; VoiceOver's calls land between
+// frames, and the next frame takes what they asked for.
+checkVoiceOver :: () {
+    view := gPlat.glView?!;
+    match gFrames {
+        case 30: {
+            if !gPlat.speaking() { fail("VoiceOver does not run"); }
+            print("elements:\n");
+            show();
+            order := .["Settings", "Count 0", "Add one", "Alerts", "Name", "Password", "Row 1", "Row 2"];
+            all := elements();
+            for label, i in order, 0.. {
+                if i >= all.len or labelOf(all.items[i]) != label { fail(format("element {} does not say '{}'", i, label)); }
+            }
+            if !hasTrait(expect("Settings"), UIAccessibilityTraitHeader) { fail("the heading is no header"); }
+            if !hasTrait(expect("Add one"), UIAccessibilityTraitButton) { fail("the button is no button"); }
+            alerts := expect("Alerts");
+            if !hasTrait(alerts, UI_ACCESSIBILITY_TRAIT_TOGGLE) or valueOf(alerts) != "0" { fail("the switch is no switch that is off"); }
+            if !hasTrait(expect("Name"), UI_ACCESSIBILITY_TRAIT_TEXT_ENTRY) { fail("the field is no text field"); }
+            if !hasTrait(expect("Password"), UI_ACCESSIBILITY_TRAIT_SECURE_TEXT) { fail("the secure field is not secure"); }
+            for r in gRoot.snapshot.hitList {
+                for s in gRoot.snapshot.spokenList {
+                    if h := s.hit {
+                        if h == r.id and says(s.what, "Add one") {
+                            f := expect("Add one").accessibilityFrame();
+                            if f.origin.x != r.frame.origin.x.(f64) or f.origin.y != r.frame.origin.y.(f64) or f.size.width != r.frame.size.width.(f64) {
+                                fail("the button's frame on screen is not its hit region's");
+                            }
+                        }
+                    }
+                }
+            }
+            gAddOne = expect("Add one");
+            gCount = expect("Count 0");
+            print("activating 'Add one': {}\n", gAddOne.accessibilityActivate());
+        }
+        case 40: {
+            if find("Count 1") != gCount { fail("the count is another element once it says another number"); }
+            if expect("Add one") != gAddOne { fail("the button is another element after a frame"); }
+            print("count after activating: {}\n", gApp.count);
+            print("activating 'Alerts': {}\n", expect("Alerts").accessibilityActivate());
+        }
+        case 50: {
+            if valueOf(expect("Alerts")) != "1" { fail("the switch is not on"); }
+            print("alerts after activating: {}\n", gApp.alerts);
+            gNameField = expect("Name");
+            print("activating 'Name': {}\n", gNameField.accessibilityActivate());
+        }
+        case 60: {
+            if view.isFirstResponder() == 0 { fail("the field did not take the keyboard"); }
+            view.(*void).(*SxView).insertText(nsstring("Ada"));
+        }
+        case 70: {
+            name := expect("Name");
+            if name != gNameField { fail("the field is another element after typing"); }
+            if valueOf(name) != "Ada" { fail("the field does not read what was typed"); }
+            print("'Name' reads '{}'\n", valueOf(name) ?? "");
+            print("activating 'Password': {}\n", expect("Password").accessibilityActivate());
+        }
+        case 80: { view.(*void).(*SxView).insertText(nsstring("secret")); }
+        case 90: {
+            if gApp.password.committedText() != "secret" { fail("the secure field took no text"); }
+            if valueOf(expect("Password")) != null { fail("the secure field reads its text"); }
+            print("'Password' holds {} bytes and reads nothing\n", gApp.password.committedText().len);
+            gRowsBefore = rowsShown();
+            print("rows before the page: {}\n", gRowsBefore);
+            print("turning a page down from 'Row 1': {}\n", expect("Row 1").accessibilityScroll(UI_SCROLL_DOWN));
+            print("turning a page from 'Settings': {}\n", expect("Settings").accessibilityScroll(UI_SCROLL_DOWN));
+        }
+        case 100: {
+            shown := rowsShown();
+            print("rows after the page down: {}\n", shown);
+            if find("Row 1") != null { fail("the page down left the first row in view"); }
+            if shown == gRowsBefore { fail("the page down moved nothing"); }
+            all := elements();
+            for i in 0..all.len {
+                if labelOf(all.items[i]) == "Settings" and i != 0 { fail("the heading moved in the order"); }
+            }
+            first := firstRow();
+            print("turning a page up from '{}': {}\n", first, expect(first).accessibilityScroll(UI_SCROLL_UP));
+        }
+        case 110: {
+            shown := rowsShown();
+            print("rows after the page up: {}\n", shown);
+            if shown != gRowsBefore { fail("the page up did not come back"); }
+            gVoice.deinit();
+            print("elements once the publication is gone: {}\n", elements().len);
+            if elements().len != 0 { fail("the view keeps the elements of a publication that is gone"); }
+            gVoice.* = VoiceOverElements.init(gPlat);
+            print("voiceover: turn it off\n");
+        }
+        else: {
+            if gFrames <= 110 then return;
+            if gPlat.speaking() {
+                if gFrames > 110 + 600 { fail("VoiceOver did not stop"); finish(); }
+                return;
+            }
+            if gRoot.snapshot.spokenList.len != 0 { fail("the views still say something"); }
+            if elements().len != 0 { fail("the elements did not go"); }
+            print("VoiceOver stopped: {} elements\n", elements().len);
+            finish();
+        }
+    }
+}
+
+finish :: () {
+    print("{}\n", if gFailed then "voiceover: failed" else "voiceover: ok");
+    c.exit(if gFailed then 1 else 0);
+}
+
+// ── The frames check ───────────────────────────────────────────────────────
+
+FRAME_DIGESTS :: 30;
+
+// FNV-1a over what the frame commits: each node of the scene and each
+// region, without the addresses a run lays them at.
+digest :: (snap: *fluent.CommittedUiSnapshot) -> u64 {
+    h : u64 = 14695981039346656037;
+    mix :: (h: u64, s: string) -> u64 {
+        x := h;
+        for b in s { x = (x ^ b.(u64)) * 1099511628211; }
+        x
+    }
+    for n in snap.scene.nodes {
+        h = mix(h, format("{} {} {} {} {} {} {} {}", n.type, n.frame, n.fill, n.stroke, n.strokeWidth, n.cornerRadius, n.text, n.fontSize));
+        for g in n.glyphs { h = mix(h, format("{}", g)); }
+    }
+    for r in snap.hitList { h = mix(h, format("hit {} {}", r.id, r.frame)); }
+    for r in snap.focusList { h = mix(h, format("focus {} {}", r.id, r.frame)); }
+    for r in snap.scrollList { h = mix(h, format("scroll {} {}", r.id, r.frame)); }
+    for r in snap.panList { h = mix(h, format("pan {} {}", r.id, r.frame)); }
+    for r in snap.pinchList { h = mix(h, format("pinch {} {}", r.id, r.frame)); }
+    h
+}
+
+checkFrames :: () {
+    print("frame {}: {} nodes, digest {}\n", gFrames, gRoot.snapshot.scene.nodes.len, digest(*gRoot.snapshot));
+    if gFrames < FRAME_DIGESTS then return;
+    ok := !gPlat.speaking() and gRoot.snapshot.spokenList.len == 0 and elements().len == 0;
+    print("{}\n", if ok then "frames: ok" else "frames: failed");
+    c.exit(if ok then 0 else 1);
+}
+
+frame :: () {
+    fc := gPlat.beginFrame();
+
+    // The layer is created during the scene connect, which fires after
+    // main() has returned into UIApplicationMain.
+    if gGpu.layer == null {
+        glLayer := gPlat.glLayer;
+        if glLayer == null { return; }
+        if !gGpu.init(glLayer, gPlat.pixelW, gPlat.pixelH) { return; }
+        gGlyphs.setDpiScale(fc.dpiScale);
+        gRenderer.dpiScale = fc.dpiScale;
+    }
+    if fc.pixelW != gGpu.pixelW or fc.pixelH != gGpu.pixelH { gGpu.resize(fc.pixelW, fc.pixelH); }
+
+    // The sessions already applied the edits they report.
+    events := gPlat.pollEvents();
+    for e in events {
+        match e {
+            case .input: |ie| {
+                match ie {
+                    case .text: |_| {}
+                    case .composition: |_| {}
+                    case .deleteBackward: |_| {}
+                    else: { gRoot.queue.push(ie); }
+                }
+            }
+            else: {}
+        }
+    }
+
+    bg : ClearColor = .{ r = 0.07, g = 0.09, b = 0.13, a = 1.0 };
+    if !gGpu.beginFrame(bg) { return; }
+    gPlat.sampleKeyboard();
+    gRoot.viewport = fluent.Size{ width = fc.viewportW, height = fc.viewportH };
+    gRoot.safeInsets = gPlat.safeInsets();
+    gRoot.reduceMotion = gPlat.reduceMotion();
+    gRoot.speaking = gPlat.speaking();
+    push .{ fluentFontSize = FONT_SIZE } {
+        gLoop.frame(time.monoNs());
+    }
+    gVoice.publish(gRoot.snapshot.spokenScreen());
+
+    want := gRoot.focus.keyboard();
+    if want != gKeyboard {
+        if traits := want { gPlat.showKeyboard(traits); } else { gPlat.hideKeyboard(); }
+        gKeyboard = want;
+    }
+    gPlat.focusSession(gRoot.focus.session());
+
+    gRenderer.begin(fc.viewportW, fc.viewportH, gGlyphs.textureId);
+    gRenderer.process(*gRoot.snapshot.scene);
+    gGlyphs.uploadAtlasToGpu();
+    gRenderer.flush();
+    gGpu.endFrame(0);
+    gPlat.endFrame();
+
+    gFrames += 1;
+    match gCheck {
+        case .none: {}
+        case .voiceOver: checkVoiceOver();
+        case .frames: checkFrames();
+    }
+}
+
+main :: () -> i32 {
+    inline if @host.os != .ios { return 0; }
+
+    if check := process.env("SX_CHECK") {
+        if check == "voiceover" { gCheck = .voiceOver; }
+        if check == "frames" { gCheck = .frames; }
+    }
+
+    plat := mem.make(context.allocator, UIKitPlatform{ gpuMode = .metal });
+    if !plat.init("Sx VoiceOver", 0, 0) { return 1; }
+    gPlat = plat;
+    gVoice = mem.make(context.allocator, VoiceOverElements.init(plat));
+
+    gGpu = mem.make(context.allocator, MetalGPU{});
+    if !gGpu.init(null, 0, 0) { return 1; }
+
+    gRenderer = mem.make(context.allocator, UIRenderer{});
+    gRenderer.gpu = gGpu.(GPU);
+    gRenderer.init();
+
+    gGlyphs = mem.make(context.allocator, GlyphCache{});
+    gGlyphs.gpu = gGpu.(GPU);
+    gGlyphs.init();
+    if !gGlyphs.addFace(BUNDLE_FACE, "Arial") { return 1; }
+    fluent.setGlobalFont(gGlyphs);
+
+    gApp = mem.make(context.allocator, App{
+        name = mem.make(context.allocator, fluent.TextInputSession.init(*plat.imeQueue)),
+        password = mem.make(context.allocator, fluent.TextInputSession.init(*plat.imeQueue)),
+        rows = fluent.ListState.init(context.allocator),
+    });
+    gRoot = mem.make(context.allocator, fluent.UiRoot.init(fluent.Size{ width = 0.0, height = 0.0 }, context.allocator));
+    gLoop = mem.make(context.allocator, fluent.FrameLoop.init(gRoot, mem.closure(|| -> fluent.View { build() }), context.allocator));
+
+    uikitAppRun(plat, frame);
+    plat.shutdown();
+    0
+}

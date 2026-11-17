@@ -1,0 +1,440 @@
+// VoiceOver for an app on the UIKit host: what the views of a fluent frame
+// say, published as the accessibility elements of the host's view. An app
+// that speaks imports this module; importing the host alone does not drag
+// its exported element class in.
+//
+// Each frame, the app hands its root the host's `speaking()` and, once the
+// frame commits, hands the snapshot's `spokenScreen()` to `publish`. The
+// elements take VoiceOver's activation and page turns to the next frame as
+// `InputEvent.activate` and `InputEvent.page`.
+@import "modules/std.sx";
+@import "modules/ffi/objc.sx";
+@import "modules/ffi/quartzcore.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/render.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/uikit.sx";
+
+UIAccessibilityPostNotification :: (notification: u32, argument: ?*void) extern;
+UIAccessibilityLayoutChangedNotification : u32 extern;
+UIAccessibilityPageScrolledNotification  : u32 extern;
+// The element VoiceOver's cursor is on.
+UIAccessibilityFocusedElement :: (technology: *NSString) -> ?*void extern;
+UIAccessibilityNotificationVoiceOverIdentifier : *NSString extern;
+
+UIAccessibilityTraitButton     : u64 extern;
+UIAccessibilityTraitImage      : u64 extern;
+UIAccessibilityTraitSelected   : u64 extern;
+UIAccessibilityTraitStaticText : u64 extern;
+UIAccessibilityTraitHeader     : u64 extern;
+// The traits UIKit's own switch and text fields carry. The switch's is
+// UIAccessibilityTraitToggleButton, a symbol only from iOS 17; no public
+// symbol names a field's.
+UI_ACCESSIBILITY_TRAIT_TOGGLE      :u64: 1 << 53;
+UI_ACCESSIBILITY_TRAIT_TEXT_ENTRY  :u64: 1 << 18;
+UI_ACCESSIBILITY_TRAIT_SECURE_TEXT :u64: 1 << 24;
+
+// UIAccessibilityScrollDirection. Up and down name the way the scroll bar
+// moves, so up shows earlier content; right and left the way the content
+// does.
+UI_SCROLL_RIGHT    :: 1;
+UI_SCROLL_LEFT     :: 2;
+UI_SCROLL_UP       :: 3;
+UI_SCROLL_DOWN     :: 4;
+UI_SCROLL_NEXT     :: 5;
+UI_SCROLL_PREVIOUS :: 6;
+
+UIAccessibilityElement :: @ObjcClass("UIAccessibilityElement", extends = NSObject) extern {
+    initWithAccessibilityContainer        :: (self: *Self, container: *void) -> *UIAccessibilityElement;
+    accessibilityLabel                    :: (self: *Self) -> ?*NSString;
+    setAccessibilityLabel                 :: (self: *Self, label: ?*NSString);
+    accessibilityValue                    :: (self: *Self) -> ?*NSString;
+    setAccessibilityValue                 :: (self: *Self, value: ?*NSString);
+    accessibilityTraits                   :: (self: *Self) -> u64;
+    setAccessibilityTraits                :: (self: *Self, traits: u64);
+    // In screen coordinates, worked out from the frame in the container.
+    accessibilityFrame                    :: (self: *Self) -> CGRect;
+    setAccessibilityFrameInContainerSpace :: (self: *Self, frame: CGRect);
+    accessibilityActivate                 :: (self: *Self) -> BOOL;
+    accessibilityScroll                   :: (self: *Self, direction: i64) -> BOOL;
+}
+
+// An element VoiceOver reads, and the publication it belongs to, which takes
+// its activation and its page turns.
+SxSpokenElement :: @ObjcClass("SxSpokenElement", extends = UIAccessibilityElement) export {
+    voice: *VoiceOverElements;
+
+    alloc :: () -> *SxSpokenElement;
+
+    accessibilityActivate :: (self: *Self) -> BOOL {
+        if self.voice.activate(self) then 1 else 0
+    }
+
+    accessibilityScroll :: (self: *Self, direction: i64) -> BOOL {
+        if self.voice.scroll(self, direction) then 1 else 0
+    }
+}
+
+// A region a publication is handed: what VoiceOver reads of it, in the
+// strings of the frame that said it, and the index of the element of the
+// last publication it is.
+SaidRegion :: struct {
+    frame: Frame;
+    hit: ?u64;
+    label: string = "";
+    value: ?string = null;
+    traits: u64 = 0;
+    element: ?i64 = null;
+}
+
+// An element published: what VoiceOver was last told of it, in strings the
+// publication owns, and the hit region it acts through.
+SpokenElement :: struct {
+    element: *UIAccessibilityElement;
+    hit: ?u64;
+    label: string;
+    value: ?string;
+    traits: u64;
+    frame: Frame;
+    // Whether the publication under way keeps the element.
+    kept: bool = false;
+
+    // Whether the region `s` is this element: by its hit region, else by the
+    // same text with none.
+    claims :: (self: *SpokenElement, s: *SaidRegion) -> bool {
+        if self.kept then return false;
+        if h := s.hit {
+            if eh := self.hit { return eh == h; }
+            return false;
+        }
+        self.hit == null and self.traits == s.traits and self.label == s.label
+    }
+}
+
+// The elements VoiceOver reads of the host's view.
+VoiceOverElements :: struct {
+    plat: *UIKitPlatform;
+    // The elements published, in reading order, and the list the next
+    // publication fills.
+    elements: List(SpokenElement) = .{};
+    next: List(SpokenElement) = .{};
+    // What each region a publication is handed says, and which element of
+    // the last publication it is.
+    said: List(SaidRegion) = .{};
+    // The frames of the last publication's scroll regions, in paint order.
+    scrolls: List(Frame) = .{};
+    // The scroll region VoiceOver turned a page of, until the next
+    // publication says where the page landed.
+    paged: ?Frame = null;
+
+    init :: (plat: *UIKitPlatform) -> VoiceOverElements => .{ plat = plat };
+
+    // Takes the elements off the view and tells VoiceOver. The view holds each
+    // element, and an element hands its activation and its page turns to this
+    // publication.
+    deinit :: (self: *VoiceOverElements) {
+        if self.elements.len > 0 {
+            if view := self.plat.glView {
+                view.setAccessibilityElements(null);
+                UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, null);
+            }
+        }
+        for e in self.elements.items { self.drop(e); }
+        self.elements.deinit();
+        self.next.deinit();
+        self.said.deinit();
+        self.scrolls.deinit()
+    }
+
+    // Publishes what the views of the frame that committed say as the view's
+    // accessibility elements, in their order, each over its frame. An element
+    // keeps its identity from one publication to the next: one that acts is
+    // the element of its hit region; one that only reads is the element of
+    // the same text, else of the same place in the list. VoiceOver hears when
+    // an element comes, goes or moves in the list, when the element under its
+    // cursor changes what it says, and what a page it turned shows first.
+    publish :: (self: *VoiceOverElements, screen: SpokenScreen) {
+        if screen.spoken.len == 0 and self.elements.len == 0 { return; }
+        view := self.plat.glView ?? return;
+        self.scrolls.len = 0;
+        for r in screen.scrolls { self.scrolls.append(r.frame); }
+
+        self.said.len = 0;
+        for r in screen.spoken {
+            s := uikitSaid(r, screen.focuses) ?? continue;
+            s.element = self.claim(*s, self.said.len);
+            self.said.append(s);
+        }
+        for s, k in self.said.items, 0.. {
+            if s.element != null or s.hit != null or k >= self.elements.len then continue;
+            e: *SpokenElement = *self.elements.items[k];
+            if !e.kept and e.hit == null and e.traits == s.traits {
+                e.kept = true;
+                self.said.items[k].element = k;
+            }
+        }
+
+        next: *List(SpokenElement) = *self.next;
+        next.len = 0;
+        moved := self.said.len != self.elements.len;
+        // The element under VoiceOver's cursor, asked for once an element
+        // tells something new.
+        cursor : ?*void = null;
+        cursorAsked := false;
+        reread : ?*UIAccessibilityElement = null;
+        for k in 0..self.said.len {
+            s: *SaidRegion = *self.said.items[k];
+            if at := s.element {
+                if at != k { moved = true; }
+                e := self.elements.items[at];
+                e.kept = false;
+                if self.retell(*e, s) {
+                    if !cursorAsked {
+                        cursor = UIAccessibilityFocusedElement(UIAccessibilityNotificationVoiceOverIdentifier);
+                        cursorAsked = true;
+                    }
+                    if c := cursor {
+                        if c == e.element.(*void) { reread = e.element; }
+                    }
+                }
+                next.append(e);
+            } else {
+                moved = true;
+                next.append(self.make(view, s));
+            }
+        }
+        for e in self.elements.items {
+            if !e.kept { self.drop(e); }
+        }
+        filled := next.*;
+        self.next = self.elements;
+        self.elements = filled;
+
+        if moved {
+            array := NSMutableArray.alloc().initWithCapacity(self.elements.len.(u64));
+            for e in self.elements.items { array.addObject(e.element); }
+            view.setAccessibilityElements(array);
+            array.release();
+        }
+        if region := self.paged {
+            self.paged = null;
+            UIAccessibilityPostNotification(UIAccessibilityPageScrolledNotification, self.firstIn(region));
+        } else if e := reread {
+            UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, e);
+        } else if moved {
+            UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, null);
+        }
+    }
+
+    // The index of the element of the last publication that the region `s`
+    // is, which this publication keeps: the one at `at` when it is, else the
+    // first that is.
+    claim :: (self: *VoiceOverElements, s: *SaidRegion, at: i64) -> ?i64 {
+        if at < self.elements.len {
+            e: *SpokenElement = *self.elements.items[at];
+            if e.claims(s) {
+                e.kept = true;
+                return at;
+            }
+        }
+        for i in 0..self.elements.len {
+            e: *SpokenElement = *self.elements.items[i];
+            if e.claims(s) {
+                e.kept = true;
+                return i;
+            }
+        }
+        null
+    }
+
+    // Tells the element what changed of what it says and where it is; the
+    // answer is whether what VoiceOver reads of it changed.
+    retell :: (self: *VoiceOverElements, e: *SpokenElement, s: *SaidRegion) -> bool {
+        a := self.elements.allocator;
+        told := false;
+        if e.label != s.label {
+            a.free(e.label);
+            e.label = a.clone(s.label);
+            e.element.setAccessibilityLabel(nsstring(e.label));
+            told = true;
+        }
+        if !uikitSameValue(e.value, s.value) {
+            if v := e.value { a.free(v); }
+            e.value = null;
+            if v := s.value { e.value = a.clone(v); }
+            e.element.setAccessibilityValue(uikitValue(e.value));
+            told = true;
+        }
+        if e.traits != s.traits {
+            e.traits = s.traits;
+            e.element.setAccessibilityTraits(s.traits);
+            told = true;
+        }
+        if !uikitSameFrame(e.frame, s.frame) {
+            e.frame = s.frame;
+            e.element.setAccessibilityFrameInContainerSpace(uikitRect(s.frame));
+        }
+        told
+    }
+
+    // A new element in `view` for the region `s`.
+    make :: (self: *VoiceOverElements, view: *UIView, s: *SaidRegion) -> SpokenElement {
+        a := self.elements.allocator;
+        made := SxSpokenElement.alloc();
+        made.voice = self;
+        element := made.initWithAccessibilityContainer(view);
+        e := SpokenElement{ element = element, hit = s.hit, label = a.clone(s.label), value = null,
+            traits = s.traits, frame = s.frame };
+        if v := s.value { e.value = a.clone(v); }
+        element.setAccessibilityLabel(nsstring(e.label));
+        element.setAccessibilityValue(uikitValue(e.value));
+        element.setAccessibilityTraits(e.traits);
+        element.setAccessibilityFrameInContainerSpace(uikitRect(e.frame));
+        e
+    }
+
+    drop :: (self: *VoiceOverElements, e: SpokenElement) {
+        a := self.elements.allocator;
+        e.element.release();
+        a.free(e.label);
+        if v := e.value { a.free(v); }
+    }
+
+    // The index of the published element `element`.
+    at :: (self: *VoiceOverElements, element: *void) -> ?i64 {
+        for e, i in self.elements.items, 0.. {
+            if e.element.(*void) == element then return i
+        }
+        null
+    }
+
+    // The label of the first published element whose center lies in `region`.
+    firstIn :: (self: *VoiceOverElements, region: Frame) -> ?*NSString {
+        for e in self.elements.items {
+            if region.contains(Point{ x = e.frame.midX(), y = e.frame.midY() }) { return nsstring(e.label); }
+        }
+        null
+    }
+
+    // VoiceOver activates the element `element`. One that acts runs its hit
+    // region's handler in the next frame, and the answer is whether it acts.
+    activate :: (self: *VoiceOverElements, element: *void) -> bool {
+        at := self.at(element) ?? return false;
+        hit := self.elements.items[at].hit ?? return false;
+        self.plat.events.append(.input(.activate(.{ header = .{ timeNs = time.monoNs() }, element = hit })));
+        true
+    }
+
+    // VoiceOver turns a page toward `direction` from the element `element`.
+    // The top scroll region under the element's center takes the page in the
+    // next frame, and the answer is whether one lies there.
+    scroll :: (self: *VoiceOverElements, element: *void, direction: i64) -> bool {
+        at := self.at(element) ?? return false;
+        f := self.elements.items[at].frame;
+        center := Point{ x = f.midX(), y = f.midY() };
+        region := self.scrollUnder(center) ?? return false;
+        delta := uikitPage(region, direction) ?? return false;
+        self.plat.events.append(.input(.page(.{ header = .{ timeNs = time.monoNs() }, position = center, delta = delta })));
+        self.paged = region;
+        true
+    }
+
+    // The frame of the top scroll region of the last publication under `p`.
+    scrollUnder :: (self: *VoiceOverElements, p: Point) -> ?Frame {
+        i := self.scrolls.len - 1;
+        while i >= 0 {
+            if self.scrolls.items[i].contains(p) { return self.scrolls.items[i]; }
+            i -= 1;
+        }
+        null
+    }
+}
+
+// What VoiceOver reads of the region `r`; null for a region that is no
+// element. A field reads the text of the session its focus region edits, and
+// a secure one none of it.
+uikitSaid :: (r: SpokenRegion, focuses: []FocusRegion) -> ?SaidRegion {
+    s := SaidRegion{ frame = r.frame, hit = r.hit };
+    match r.what {
+        case .silent: { return null; }
+        case .text: |t| {
+            s.label = t;
+            s.traits = UIAccessibilityTraitStaticText;
+        }
+        case .heading: |t| {
+            s.label = t;
+            s.traits = UIAccessibilityTraitStaticText | UIAccessibilityTraitHeader;
+        }
+        case .button: |t| {
+            s.label = t;
+            s.traits = UIAccessibilityTraitButton;
+        }
+        case .image: |t| {
+            s.label = t;
+            s.traits = UIAccessibilityTraitImage;
+        }
+        case .toggle: |t| {
+            s.label = t.label;
+            s.value = if t.on then "1" else "0";
+            s.traits = UIAccessibilityTraitButton | UI_ACCESSIBILITY_TRAIT_TOGGLE;
+        }
+        case .choice: |ch| {
+            s.label = ch.label;
+            s.traits = UIAccessibilityTraitButton | (if ch.chosen then UIAccessibilityTraitSelected else 0);
+        }
+        case .field: |t| {
+            s.label = t;
+            s.traits = UI_ACCESSIBILITY_TRAIT_TEXT_ENTRY;
+            uikitFieldReads(*s, focuses);
+        }
+        case .by: |_| { return null; }
+    }
+    s
+}
+
+uikitFieldReads :: (s: *SaidRegion, focuses: []FocusRegion) {
+    id := s.hit ?? return;
+    for r in focuses {
+        if r.id != id then continue;
+        if k := r.keyboard {
+            if k.secure {
+                s.traits = s.traits | UI_ACCESSIBILITY_TRAIT_SECURE_TEXT;
+                return;
+            }
+        }
+        if session := r.session {
+            text := session.committedText();
+            if text.len > 0 { s.value = text; }
+        }
+        return;
+    }
+}
+
+// How far a page toward `direction` moves the content of `region` on
+// screen. Next and previous go as down and up.
+uikitPage :: (region: Frame, direction: i64) -> ?Point {
+    w := region.size.width;
+    h := region.size.height;
+    if direction == UI_SCROLL_UP or direction == UI_SCROLL_PREVIOUS { return Point{ x = 0.0, y = h }; }
+    if direction == UI_SCROLL_DOWN or direction == UI_SCROLL_NEXT { return Point{ x = 0.0, y = 0.0 - h }; }
+    if direction == UI_SCROLL_RIGHT { return Point{ x = w, y = 0.0 }; }
+    if direction == UI_SCROLL_LEFT { return Point{ x = 0.0 - w, y = 0.0 }; }
+    null
+}
+
+uikitSameValue :: (a: ?string, b: ?string) -> bool {
+    if x := a {
+        if y := b { return x == y; }
+        return false;
+    }
+    b == null
+}
+
+uikitSameFrame :: (a: Frame, b: Frame) -> bool =>
+    a.origin.x == b.origin.x and a.origin.y == b.origin.y and a.size.width == b.size.width and a.size.height == b.size.height;
+
+uikitValue :: (value: ?string) -> ?*NSString {
+    if v := value { return nsstring(v); }
+    null
+}

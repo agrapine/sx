@@ -65,6 +65,7 @@ if [[ $QUICK -eq 0 ]]; then
     # Makes, boots and deletes an iPhone simulator; skips itself cleanly
     # when the host has no iOS simulator runtime.
     run_check "iOS rotation (simulator)"   ./tests/ios_rotation.sh
+    run_check "iOS VoiceOver (simulator)"  ./tests/ios_voiceover.sh
 fi
 
 printf '\n========================================\n'
