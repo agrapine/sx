@@ -3,7 +3,19 @@ const builtin = @import("builtin");
 const math = @import("math");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    // On a macOS host the default target names the host's macOS version. That
+    // makes it non-native, so zig compiles sx, the shims and its libc++
+    // against the macOS libc zig bundles instead of the host SDK. Zig 0.16.0
+    // cannot compile its libc++ against the macOS 27.2 SDK: in C++20 that
+    // math.h leaves INFINITY to a `__need_infinity_nan` the bundled float.h
+    // does not know.
+    const host_os = b.graph.host.result.os;
+    const default_target: std.Target.Query = if (builtin.os.tag == .macos) .{
+        .os_tag = .macos,
+        .os_version_min = .{ .semver = host_os.version_range.semver.min },
+        .os_version_max = .{ .semver = host_os.version_range.semver.max },
+    } else .{};
+    const target = b.standardTargetOptions(.{ .default_target = default_target });
     const optimize = b.standardOptimizeOption(.{});
 
     const static_llvm = b.option(bool, "static-llvm", "Statically link LLVM (self-contained binary, no LLVM needed at runtime)") orelse false;
