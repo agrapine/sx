@@ -444,6 +444,38 @@ fn nmHasSymbol(nm_out: []const u8, sym: []const u8) bool {
     return false;
 }
 
+/// Check the built binary's symbol table against `absent_symbols` and
+/// `expect_symbols`, both off one `nm`. Returns what is wrong, or null when
+/// the table agrees or `nm` is unavailable.
+fn symbolFailure(
+    a: std.mem.Allocator,
+    io: std.Io,
+    repo_root: []const u8,
+    name: []const u8,
+    cfg: BuildConfig,
+    bin_path: []const u8,
+) !?[]const u8 {
+    if (cfg.absent_symbols == null and cfg.expect_symbols == null) return null;
+    const nm_res = std.process.run(a, io, .{
+        .argv = &.{ "nm", bin_path },
+        .cwd = .{ .path = repo_root },
+        .timeout = deadline(io),
+    }) catch return null;
+    if (termCode(nm_res.term) != 0) return null;
+    var wrong: std.ArrayList(u8) = .empty;
+    for (cfg.absent_symbols orelse &.{}) |sym| {
+        if (nmHasSymbol(nm_res.stdout, sym)) {
+            try wrong.appendSlice(a, try std.fmt.allocPrint(a, "{s}: '{s}' is in the binary's symbols but must be absent\n", .{ name, sym }));
+        }
+    }
+    for (cfg.expect_symbols orelse &.{}) |sym| {
+        if (!nmHasSymbol(nm_res.stdout, sym)) {
+            try wrong.appendSlice(a, try std.fmt.allocPrint(a, "{s}: '{s}' is missing from the binary's symbols\n", .{ name, sym }));
+        }
+    }
+    return if (wrong.items.len > 0) trimNl(wrong.items) else null;
+}
+
 fn parseBuildConfig(a: std.mem.Allocator, text: []const u8) !BuildConfig {
     return std.json.parseFromSliceLeaky(BuildConfig, a, text, .{});
 }
@@ -1004,6 +1036,10 @@ fn runOne(
                 out.failure = try results_gpa.dupe(u8, lacks);
                 return;
             }
+            if (try symbolFailure(a, io, repo_root, name, cfg, bin_path)) |wrong| {
+                out.failure = try results_gpa.dupe(u8, wrong);
+                return;
+            }
         } else {
             const exec_started = nowNs(io);
             const exec_res = std.process.run(a, io, .{
@@ -1021,32 +1057,9 @@ fn runOne(
             act_out = trimNl(try normalizeStd(a, exec_res.stdout));
             act_err = trimNl(try normalizeStd(a, exec_res.stderr));
 
-            // Symbol-table assertions, both directions off one `nm`.
-            if (cfg.absent_symbols != null or cfg.expect_symbols != null) {
-                const nm_res = std.process.run(a, io, .{
-                    .argv = &.{ "nm", bin_path },
-                    .cwd = .{ .path = repo_root },
-                    .timeout = deadline(io),
-                }) catch null;
-                if (nm_res) |nr| {
-                    if (termCode(nr.term) == 0) {
-                        var wrong: std.ArrayList(u8) = .empty;
-                        for (cfg.absent_symbols orelse &.{}) |sym| {
-                            if (nmHasSymbol(nr.stdout, sym)) {
-                                try wrong.appendSlice(a, try std.fmt.allocPrint(a, "{s}: '{s}' is in the binary's symbols but must be absent\n", .{ name, sym }));
-                            }
-                        }
-                        for (cfg.expect_symbols orelse &.{}) |sym| {
-                            if (!nmHasSymbol(nr.stdout, sym)) {
-                                try wrong.appendSlice(a, try std.fmt.allocPrint(a, "{s}: '{s}' is missing from the binary's symbols\n", .{ name, sym }));
-                            }
-                        }
-                        if (wrong.items.len > 0) {
-                            out.failure = try results_gpa.dupe(u8, trimNl(wrong.items));
-                            return;
-                        }
-                    }
-                }
+            if (try symbolFailure(a, io, repo_root, name, cfg, bin_path)) |wrong| {
+                out.failure = try results_gpa.dupe(u8, wrong);
+                return;
             }
 
             // Bundle smoke test: the `sx build` above ran the sx bundler
