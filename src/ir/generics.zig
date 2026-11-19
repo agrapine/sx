@@ -570,7 +570,9 @@ pub const GenericResolver = struct {
     /// is declared under the binders the call has bound so far.
     fn typeParamDefault(self: GenericResolver, fd: *const ast.FnDecl, name: []const u8, bound: *const std.StringHashMap(TypeId)) ?TypeId {
         const default_expr = for (fd.params) |*param| {
-            if (std.mem.eql(u8, param.name, name)) break param.default_expr orelse return null;
+            if (!std.mem.eql(u8, param.name, name)) continue;
+            if (!self.declaresTypeSlot(fd, param)) return null;
+            break param.default_expr orelse return null;
         } else return null;
         var in_scope = self.formationBindings(fd, bound);
         defer in_scope.deinit();

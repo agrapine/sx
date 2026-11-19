@@ -1275,7 +1275,7 @@ pub fn fixupMethodReceiver(self: *Lowering, method_args: *std.ArrayList(Ref), fu
                         };
                         return;
                     }
-                    if (binding.origin == .local_const) {
+                    if (binding.isConstant()) {
                         method_args.items[0] = diagConstantReceiver(self, nm, obj_ty, obj_node.span);
                         return;
                     }
@@ -4645,19 +4645,14 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                             break :blk self.builder.emit(.{ .addr_of = .{ .operand = binding.ref } }, ptr_ty);
                         }
                         if (!across and self.isRecovery(binding.ref)) break :blk self.recoveryAt(binding.ref, self.module.types.ptrTo(binding.ty));
-                        // A non-storage value binding — a scalar `::` constant
-                        // folded to its value (`is_alloca == false`, not a
-                        // ref-capture pointer or pack-element alias). It has NO
-                        // address: array/struct consts get real storage (reached
-                        // via `resolveGlobalRef` below), but a scalar const does
-                        // not. Taking `@const` would otherwise fall through to the
-                        // generic `addr_of` arm and reinterpret the folded value
-                        // as a pointer — `inttoptr (i64 <value> to ptr)`, a wild
-                        // pointer that segfaults on deref and emits invalid stores
-                        // for asm `-> @const`. Diagnose loudly.
+                        // A value binding with no storage (a `::` constant, a
+                        // comptime parameter): `ref` is the value itself, which
+                        // the generic `addr_of` arm would read as an address.
                         if (!binding.is_ref_capture and binding.alias_node == null) {
-                            if (self.diagnostics) |d|
-                                d.addFmt(.err, node.span, "cannot take the address of constant '{s}' — a scalar '::' constant has no storage (use a '=' variable or a local copy for mutable data)", .{id_name});
+                            if (self.diagnostics) |d| switch (binding.origin) {
+                                .comptime_param => d.addFmt(.err, node.span, "cannot take the address of comptime parameter '{s}' — the call fixes its value and gives it no storage; copy it into a `:=` local", .{id_name}),
+                                else => d.addFmt(.err, node.span, "cannot take the address of constant '{s}' — a scalar '::' constant has no storage (use a '=' variable or a local copy for mutable data)", .{id_name}),
+                            };
                             break :blk self.poison(self.module.types.ptrTo(binding.ty));
                         }
                     }

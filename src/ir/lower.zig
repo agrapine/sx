@@ -366,6 +366,9 @@ pub const Binding = struct {
         other,
         /// Function-local `x :: 5` (lowerConstDecl) — immutable constant.
         local_const,
+        /// A comptime value parameter, bound to the value its call fixes —
+        /// immutable.
+        comptime_param,
         /// `for x in xs` by-value element — container-backed; `*x` exists.
         for_element,
         /// `for i in 0..N` / paired range cursor (runtime or inline-for) —
@@ -414,13 +417,18 @@ pub const Binding = struct {
     untyped_integer: ?i128 = null,
     /// A `:=` local initialized from an untyped string constant: that initializer.
     literal_init: ?*const ast.Node = null,
-    /// A local `::` constant or a `for` element that names no storage a slice
-    /// can view, judged where it is bound.
+    /// A local `::` constant, a comptime parameter or a `for` element that
+    /// names no storage a slice can view, judged where it is bound.
     temporary: bool = false,
     /// The binding names a C `va_list` this frame BORROWS — an incoming
     /// boundary parameter. Its caller opened it and ends it, so `@vaStart` /
     /// `@vaEnd` here would act on another frame's list.
     borrowed_cursor: bool = false,
+
+    /// Whether the binding is a constant, its value fixed where it is bound.
+    pub fn isConstant(b: Binding) bool {
+        return b.origin == .local_const or b.origin == .comptime_param;
+    }
 };
 
 // `init` / `deinit` / `put` are pub so collaborator unit tests (e.g.
@@ -533,7 +541,7 @@ pub const Scope = struct {
         /// evaluation reads.
         pub fn constantOwner(sb: ScopedBinding) ?FuncId {
             const b = sb.binding orelse return null;
-            return if (sb.crossed == .comptime_eval and b.origin == .local_const) sb.owner else null;
+            return if (sb.crossed == .comptime_eval and b.isConstant()) sb.owner else null;
         }
     };
     pub fn lookupBoundary(self: *const Scope, name: []const u8) ScopedBinding {
@@ -2785,7 +2793,7 @@ pub const Lowering = struct {
             const constant_owner = scoped.constantOwner();
             if (scoped.crossed != .none and constant_owner == null) return null;
             if (scoped.binding) |binding| {
-                if (binding.origin != .local_const) return null;
+                if (!binding.isConstant()) return null;
                 if (binding.untyped_integer) |v| return @floatFromInt(v);
                 if (constant_owner) |owner| return switch (self.builder.refOpIn(owner, binding.ref) orelse return null) {
                     .const_float => |v| v,

@@ -26,6 +26,7 @@ const lower_decl = @import("decl.zig");
 const lower_open_set = @import("open_set.zig");
 const lower_error = @import("error.zig");
 const lower_returns = @import("returns.zig");
+const lower_expr = @import("expr.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 const ConstFoldFrame = lower.ConstFoldFrame;
@@ -2594,31 +2595,11 @@ fn lowerComptimeCallArgsMode(
             scope.put(arg.name, .{ .ref = slot, .ty = arg.ty, .is_alloca = true });
     }
 
-    // Also bind comptime params as local string variables (for `fmt` used in runtime code)
-    var cpn_iter = cpn.iterator();
-    while (cpn_iter.next()) |entry| {
-        const param_name = entry.key_ptr.*;
-        const param_node = switch (entry.value_ptr.*) {
-            .node => |node| node,
-            .runtime => continue,
-        };
-        if (param_node.data == .string_literal) {
-            // Create a local string variable with the literal value
-            const str_ref = self.lowerExpr(param_node);
-            const slot = self.builder.alloca(.string);
-            self.builder.store(slot, str_ref);
-            if (self.scope) |scope| {
-                scope.put(param_name, .{ .ref = slot, .ty = .string, .is_alloca = true });
-            }
-        }
-    }
-
-    // Bind VALUE-typed comptime params (`$o: Ord`, `$s: Shape`, ...) to their
-    // argument's materialized comptime value — both into
-    // `comptime_value_bindings` (the comptime-readable scalar: int / enum-tag /
-    // payload enum-tag, so a downstream lowerer can read the constant for an
-    // identifier) AND as a scoped value (so `if o == .a` / `if s == .circle`
-    // lowers as an ordinary comparison). Saved/restored around the body so
+    // Bind enum comptime params (`$o: Ord`, `$s: Shape`) to the variant their
+    // argument names — both into `comptime_value_bindings` (the variant tag, so
+    // a downstream lowerer can read the constant for an identifier) AND as a
+    // scoped value (so `if o == .a` / `if s == .circle` lowers as an ordinary
+    // comparison). Saved/restored around the body so
     // nested comptime calls don't leak the outer call's bindings. A
     // non-constant / unknown-variant arg is a loud diagnostic (never a silent
     // default) per the value-param rules.
@@ -2718,6 +2699,7 @@ fn lowerComptimeCallArgsMode(
         .own => |own| generics_mod.installTypeBindings(self, own),
     };
     defer if (own_bindings) |*b| b.exit();
+    bindComptimeConstants(self, fd, cpn, &callee_scope);
 
     // An inlined comptime body is still a function boundary for cleanup. Its
     // explicit `return` may emit defers declared inside the body, but must not
@@ -2819,6 +2801,46 @@ fn lowerComptimeCallArgsMode(
     }
 }
 
+/// Bind in `scope` each comptime value parameter of `fd` that `cpn` gives a
+/// value, as a constant of the parameter's declared type. An enum parameter is
+/// left to its own binder.
+fn bindComptimeConstants(self: *Lowering, fd: *const ast.FnDecl, cpn: std.StringHashMap(ComptimeArgument), scope: *Scope) void {
+    for (fd.params) |*param| {
+        if (!param.is_comptime or param.is_variadic) continue;
+        const node = switch (cpn.get(param.name) orelse continue) {
+            .node => |node| node,
+            .runtime => continue,
+        };
+        const declared = self.resolveParamTypeInEnvironment(self.functionEnvironment(fd), param);
+        if (!declared.isBuiltin() and self.module.types.get(declared) == .@"enum") continue;
+        scope.put(param.name, comptimeConstant(self, param.name, node, declared));
+    }
+}
+
+/// `node` bound as the local constant `name` of type `declared`, or of its own
+/// type when `declared` is unresolved. A value of another type is refused at
+/// `node`, in the source that wrote it.
+pub fn comptimeConstant(self: *Lowering, name: []const u8, node: *const Node, declared: TypeId) lower.Binding {
+    const author = Lowering.AuthorScope.enter(self, node);
+    defer author.leave();
+    const saved_target = self.target_type;
+    self.target_type = if (declared == .unresolved) null else declared;
+    const value = self.lowerExpr(node);
+    self.target_type = saved_target;
+    const value_ty = self.builder.getRefType(value);
+    const ty = if (declared == .unresolved) value_ty else declared;
+    const saved_span = self.builder.current_span;
+    defer self.builder.current_span = saved_span;
+    self.builder.current_span = .{ .start = node.span.start, .end = node.span.end };
+    const bound = bound: {
+        if (value_ty == ty) break :bound value;
+        if (!self.checkAssignable(value_ty, ty, node.span, "initialize", name)) break :bound self.poison(ty);
+        const checked = self.coerceChecked(value, value_ty, ty);
+        break :bound if (checked.refused) self.poison(ty) else checked.ref;
+    };
+    return .{ .ref = bound, .ty = ty, .is_alloca = false, .origin = .comptime_param, .temporary = !lower_expr.namesStorage(self, node) };
+}
+
 /// Where an inlined callee's body exits to, read off its resolved return type.
 /// The slot and the join are materialized HERE — at the call position, before
 /// any of the body's control flow exists — so every exit finds them live.
@@ -2831,33 +2853,18 @@ fn classifyInlineExit(self: *Lowering, ret_ty: TypeId, binds_from_body: bool) Lo
     return .{ .ret_ty = ret_ty, .dest = .{ .value = .{ .slot = slot, .join = self.freshBlock("ct.ret_done") } } };
 }
 
-/// Bind VALUE-typed comptime params for an inlined comptime call. For each
-/// comptime param whose declared constraint resolves to a value type and whose
-/// call-site argument is a constant literal of that type, this materializes the
-/// argument as a compile-time-known value and binds the param so it resolves in
-/// the body. Two stores are written:
-///   - `int_store` (`comptime_value_bindings`, param → i64): the
-///     comptime-readable SCALAR — the int for an `int` param, the variant TAG
-///     for an `enum` param. Preserves the integration
-///     contract: `comptimeIntNamed(param)` keeps returning the tag/int, and the
-///     param remains usable in a type position (`[o]i64`).
+/// Bind each enum comptime value parameter of an inlined call to the variant
+/// its argument names. Two stores are written:
+///   - `int_store` (`comptime_value_bindings`, param → i64): the variant TAG, so
+///     `comptimeIntNamed(param)` reads it and the param stays usable in a type
+///     position (`[o]i64`).
 ///   - `ref_store` (`comptime_value_ref_bindings`, param → Ref): the full
-///     materialized value Ref for a non-scalar param (the `enum_init(tag,
-///     payload)` of a payload enum, the aggregate const of a struct/array), so
-///     a lowering-time consumer can read the WHOLE bound value via
+///     `enum_init(tag, payload)` of a payload enum, read through
 ///     `comptimeValueRefNamed(param)`.
-/// Supported constraint kinds:
-///   - `.@"enum"` (payload-less): bind the variant tag, scope an
-///     `enum_init(tag, none)` so `if o == .a` lowers as an enum comparison.
-///   - a payload-carrying enum: bind the variant tag (int_store)
-///     AND the full `enum_init(tag, payload)` value (ref_store + scope), so a
-///     bare variant (`.point`) or a payload variant (`.circle(5.0)`) both
-///     resolve — `if s == .circle` lowers as a tag comparison and any payload
-///     read works off the bound value.
-/// A non-constant argument, or one naming an unknown variant, emits a loud
-/// diagnostic and binds nothing — never a silent default. Constraint kinds that
-/// are not value types (a metatype / `type` constraint, a generic type param)
-/// are left to the type-binding machinery and skipped here.
+/// The scope holds the bound value, so `if o == .a` lowers as an enum
+/// comparison and a payload read works off the value. A non-constant argument,
+/// or one naming an unknown variant, emits a diagnostic and binds nothing.
+/// `bindComptimeConstants` binds every other value parameter.
 pub fn bindComptimeValueParams(
     self: *Lowering,
     fd: *const ast.FnDecl,
@@ -2881,10 +2888,6 @@ pub fn bindComptimeValueParams(
                 self.bindPayloadEnumValueParam(param.name, constraint_ty, e, arg_node, int_store, ref_store)
             else
                 self.bindEnumValueParam(param.name, constraint_ty, e, arg_node, int_store),
-            // Other constraint kinds (`type`-metatype params, generic type
-            // params, structs/arrays) are not bound here. The param falls to
-            // whatever downstream resolution already applies — never a silent
-            // default.
             else => {},
         }
     }
@@ -3266,7 +3269,7 @@ pub fn comptimeIntNamed(self: *Lowering, name: []const u8) ?i128 {
         if (scoped.crossed != .none and constant_owner == null) return null;
         if (scoped.binding) |binding| {
             if (binding.untyped_integer) |v| return v;
-            if (binding.origin != .local_const or !self.isIntEx(binding.ty)) return null;
+            if (!binding.isConstant() or !self.isIntEx(binding.ty)) return null;
             if (constant_owner) |owner| return switch (self.builder.refOpIn(owner, binding.ref) orelse return null) {
                 .const_int => |v| self.intConstantValue(v, binding.ty),
                 else => null,
