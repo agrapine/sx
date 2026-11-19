@@ -2820,7 +2820,7 @@ fn bindComptimeConstants(self: *Lowering, fd: *const ast.FnDecl, cpn: std.String
 /// `node` bound as the local constant `name` of type `declared`, or of its own
 /// type when `declared` is unresolved. A value of another type is refused at
 /// `node`, in the source that wrote it.
-fn comptimeConstant(self: *Lowering, name: []const u8, node: *const Node, declared: TypeId) lower.Binding {
+pub fn comptimeConstant(self: *Lowering, name: []const u8, node: *const Node, declared: TypeId) lower.Binding {
     const author = Lowering.AuthorScope.enter(self, node);
     defer author.leave();
     const saved_target = self.target_type;

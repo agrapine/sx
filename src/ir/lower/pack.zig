@@ -1555,8 +1555,8 @@ pub fn monomorphizePackFn(
     self.scope = &scope;
 
     // Bind non-pack params. Walk fd.params + call_node.args
-    // together; comptime non-pack params bind both as runtime
-    // locals (so bare-name body access works) AND as
+    // together; comptime non-pack params bind both as constants of
+    // their declared types (so bare-name body access works) AND as
     // comptime_param_nodes entries (so `@insert` substitution
     // works). Non-comptime non-pack params consume IR param
     // slots in order.
@@ -1571,13 +1571,7 @@ pub fn monomorphizePackFn(
                 const call_arg = call_node.args[ct_arg_idx];
                 self.stampCallerSource(call_arg);
                 cpn.put(p.name, .{ .node = call_arg }) catch return null;
-                // Bind as a runtime local for bare-name access.
-                // Lower the call arg as a value, then alloca + store.
-                const val = self.lowerExpr(call_arg);
-                const val_ty = self.builder.getRefType(val);
-                const slot = self.builder.alloca(val_ty);
-                self.builder.store(slot, val);
-                scope.put(p.name, .{ .ref = slot, .ty = val_ty, .is_alloca = true });
+                scope.put(p.name, lower_comptime.comptimeConstant(self, p.name, call_arg, self.resolveDeclParamType(fd, i)));
             }
             ct_arg_idx += 1;
             continue;
