@@ -1126,12 +1126,20 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
         self.narrowSet(entry_snap.items);
     }
 
-    // Continue at merge
-    self.builder.switchToBlock(merge_bb);
+    if (!enterMerge(self, merge_bb)) return .dead;
     if (is_value) {
         return self.builder.blockParam(merge_bb, 0, result_type);
     }
     return self.builder.constInt(0, .void);
+}
+
+/// Enter the merge of an `if` or a `match`, whose every path ends at its own
+/// terminator. False when no path reaches the merge: the construct is
+/// `noreturn`, the merge holds `unreachable`, and the cursor is dead.
+fn enterMerge(self: *Lowering, merge_bb: BlockId) bool {
+    _ = self.builder.leave();
+    self.builder.switchToBlock(merge_bb);
+    return !self.currentBlockHasTerminator();
 }
 
 /// Try to evaluate an AST condition as a compile-time constant bool.
@@ -2714,7 +2722,8 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
         }
         if (!found_default) {
             self.builder.switchToBlock(default_bb.?);
-            // Only an enum whose variants the arms cover leaves the default
+            // Only an enum whose variants the arms cover, or a closed error
+            // channel whose members they cover, leaves the default
             // unreachable; any other subject can hold a value no arm names,
             // which reaches the merge carrying the facts that hold at the
             // `match`.
@@ -2722,6 +2731,7 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
                 if (is_type_match or subject_ty.isBuiltin()) break :blk false;
                 const ty_info = self.module.types.get(subject_ty);
                 if (ty_info == .@"enum") break :blk cases.items.len >= ty_info.@"enum".variants.len;
+                if (is_error_set_match) break :blk lower_error.armsCoverChannel(self, subject_ty, &claimed);
                 break :blk false;
             };
             if (is_exhaustive) {
@@ -2745,7 +2755,7 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
         self.narrowSet(entry_snap.items);
     }
 
-    self.builder.switchToBlock(merge_bb);
+    if (!enterMerge(self, merge_bb)) return .dead;
     if (has_value_merge) {
         return self.builder.blockParam(merge_bb, 0, result_type);
     }
