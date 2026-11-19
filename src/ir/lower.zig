@@ -366,8 +366,8 @@ pub const Binding = struct {
         other,
         /// Function-local `x :: 5` (lowerConstDecl) — immutable constant.
         local_const,
-        /// A comptime value parameter of an inlined call, bound to its
-        /// argument's value — immutable, as `local_const` is.
+        /// A comptime value parameter, bound to the value its call fixes —
+        /// immutable.
         comptime_param,
         /// `for x in xs` by-value element — container-backed; `*x` exists.
         for_element,
@@ -417,8 +417,8 @@ pub const Binding = struct {
     untyped_integer: ?i128 = null,
     /// A `:=` local initialized from an untyped string constant: that initializer.
     literal_init: ?*const ast.Node = null,
-    /// A local `::` constant or a `for` element that names no storage a slice
-    /// can view, judged where it is bound.
+    /// A local `::` constant, a comptime parameter or a `for` element that
+    /// names no storage a slice can view, judged where it is bound.
     temporary: bool = false,
     /// The binding names a C `va_list` this frame BORROWS — an incoming
     /// boundary parameter. Its caller opened it and ends it, so `@vaStart` /

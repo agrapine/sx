@@ -1510,7 +1510,7 @@ pub fn monomorphizePackFn(
     // Param list: ctx (if needed) + fixed prefix + N pack params.
     // Comptime non-pack params are NOT in the runtime signature —
     // their values are folded into the mangle and substituted via
-    // `comptime_param_nodes` / bound as runtime locals in scope.
+    // `comptime_param_nodes` / bound as constants in scope.
     // NOT deinit'd — `params.items` is stored by reference in
     // `Function.init` and read back later via `func.params`.
     var params = std.ArrayList(Function.Param).empty;
