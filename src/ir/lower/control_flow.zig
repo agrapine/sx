@@ -2376,9 +2376,19 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
             const pat_name = switch (pat.data) {
                 .enum_literal => |el| el.name,
                 .identifier => |id| id.name,
-                else => "",
+                else => {
+                    if (self.diagnostics) |diags| {
+                        diags.addFmt(.err, pat.span, "this match arm does not name a value of type '{s}'", .{self.formatTypeName(subject_ty)});
+                    }
+                    continue;
+                },
             };
-            const case_val: u64 = if (std.mem.eql(u8, pat_name, "some")) 1 else 0;
+            const case_val: u64 = if (std.mem.eql(u8, pat_name, "some")) 1 else if (std.mem.eql(u8, pat_name, "none")) 0 else {
+                if (self.diagnostics) |diags| {
+                    diags.addFmt(.err, pat.span, "no variant '{s}' on type '{s}'", .{ pat_name, self.formatTypeName(subject_ty) });
+                }
+                continue;
+            };
             claimCase(self, &claimed, &cases, case_val, arm_blocks.items[i], pat.span);
         } else {
             // Enum/value match: resolve variant name to actual tag value

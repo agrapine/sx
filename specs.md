@@ -2392,6 +2392,7 @@ result := match opt {
     case .none: { 0; }
 };
 ```
+An arm that names anything else is an error.
 
 #### Optional Chaining (`?.`)
 Short-circuits field access on optionals:
