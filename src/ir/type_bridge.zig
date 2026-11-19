@@ -465,6 +465,19 @@ pub fn typeInfoProjection(node: *const Node) ?TypeInfoProjection {
     };
 }
 
+/// Whether `node` spells a `@typeInfo` projection that
+/// `Lowering.evalConstFieldAccessInt` folds to a compile-time integer: a member
+/// list's `.len`, a struct member's `.index` or `.offset`, or an enum member's
+/// `.value`. Pass 0 registers a module constant bound to one of these, so the
+/// set must stay equal to what the folder answers.
+pub fn typeInfoIntProjection(node: *const Node) bool {
+    if (node.data == .field_access and std.mem.eql(u8, node.data.field_access.field, "len"))
+        return typeInfoFields(node.data.field_access.object) != null;
+    const p = typeInfoProjection(node) orelse return false;
+    if (std.mem.eql(u8, p.kind, "struct")) return std.mem.eql(u8, p.member, "index") or std.mem.eql(u8, p.member, "offset");
+    return std.mem.eql(u8, p.kind, "enum") and std.mem.eql(u8, p.member, "value");
+}
+
 /// Whether `node` grows from a `@typeInfo` call through member / index links,
 /// whatever the chain spells. Arity is no part of the root: `@typeInfo` takes
 /// one argument, so a chain over any other count names no type either.
