@@ -465,9 +465,11 @@ pub fn typeInfoProjection(node: *const Node) ?TypeInfoProjection {
     };
 }
 
-/// Whether `node` spells a `@typeInfo` projection the prelude types `i64`: a
-/// member list's `.len`, a struct member's `.index` or `.offset`, or an enum
-/// member's `.value`.
+/// Whether `node` spells a `@typeInfo` projection that
+/// `Lowering.evalConstFieldAccessInt` folds to a compile-time integer: a member
+/// list's `.len`, a struct member's `.index` or `.offset`, or an enum member's
+/// `.value`. Pass 0 registers a module constant bound to one of these, so the
+/// set must stay equal to what the folder answers.
 pub fn typeInfoIntProjection(node: *const Node) bool {
     if (node.data == .field_access and std.mem.eql(u8, node.data.field_access.field, "len"))
         return typeInfoFields(node.data.field_access.object) != null;
