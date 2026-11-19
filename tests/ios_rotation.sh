@@ -3,7 +3,8 @@
 # and once with GLES
 # (examples/platform/a-uikit-rotation-resizes-the-content-with-the-window.sx).
 # The app checks that each frame of the turn draws at a size between the
-# old size and the new one. The simulator's screen is recorded through each
+# old size and the new one, with its safe insets at the same point of the
+# turn as its size. The simulator's screen is recorded through each
 # turn, and tests/ios_rotation_screen.sx checks that each composite of the
 # turn shows the app's square unstretched at the center of the screen.
 #
