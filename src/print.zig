@@ -58,7 +58,7 @@ fn level(node: *const Node) u8 {
         .chained_comparison => Level.comparison,
         .null_coalesce => Level.null_coalesce,
         .unary_op => Level.prefix,
-        .try_expr => |t| if (t.parenthesized) Level.postfix else Level.prefix,
+        .try_expr,
         .optional_type_expr,
         .pointer_type_expr,
         .slice_type_expr,
@@ -221,10 +221,8 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try emit(u.operand, if (glued) Level.postfix + 1 else Level.prefix, writer);
         },
         .try_expr => |t| {
-            if (t.parenthesized) try writer.writeByte('(');
             try writer.writeAll("try ");
             try emit(t.operand, Level.prefix, writer);
-            if (t.parenthesized) try writer.writeByte(')');
         },
         .catch_expr => |c| {
             try emit(c.operand, Level.prefix, writer);

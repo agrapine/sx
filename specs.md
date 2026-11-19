@@ -4740,8 +4740,8 @@ Everything in `sx` is expression-oriented where possible.
 (tighter than every binary operator, including `??`), and so is a jump
 ([§Jumps](#jumps)); `?!` is postfix
 force-unwrap and `catch` is a postfix attached to a failable expression. So
-in `try foo() ?? try boo()` each `try` takes one call, and the two are links
-of one `??` chain. See [§12 Error Handling](#12-error-handling).
+`try find(k) ?? 0` parses as `(try find(k)) ?? 0`. See
+[§12 Error Handling](#12-error-handling).
 
 ### Arithmetic
 Standard infix: `+`, `-`, `*`, `/` with usual precedence (`*`/`/` before `+`/`-`).
@@ -7116,18 +7116,20 @@ is its own boundary: `raise` there terminates the *closure*.
 
 ### `try`
 
-Expression form. `try X` requires `X` to be failable; on `X`'s failure it routes
-control to the nearest enclosing fallback target:
+Expression form. `try X` requires `X` to be failable. Its value is what `X`
+succeeds with. On `X`'s failure it routes control to the nearest enclosing
+fallback target:
 
-- inside a `??` chain → the next `??` operand;
-- under a `catch` → that handler;
+- directly under a `catch` → that handler;
 - otherwise → the enclosing failable boundary (propagation).
+
+A `??` is never that target: in `try find(k) ?? 0` the failure of `find`
+propagates, and `??` defaults the optional `find` succeeds with.
 
 ```sx
 v       := try parseDigit(s);           // propagate on failure
 v2, n   := try parse(s);                // multi-value
 try mustInit();                         // statement form, discard values
-v3      := try foo() ?? try bar();      // chain: foo fails → try bar
 return try transform(try parse(s));     // nests in any value position
 ```
 
@@ -7153,7 +7155,7 @@ v := try {
 
 ### `catch`
 
-Expression form — a `try` fallback of the same class as `??`. It handles the
+Expression form — a fallback, as `??` is. It handles the
 error inline. `catch` is followed by an optional binding in **pipes**
 (`catch |e|`) — like a match-arm payload capture — and then one expression: a
 value, a jump, a `match` or a block.
@@ -7181,9 +7183,9 @@ After `catch`, a leading `|` opens the binding: `f() catch |x| x` binds the
 error to `x`. A closure literal used as the fallback is parenthesized —
 `handler() catch (|x| x)`.
 
-The nearest fallback wins, so a `try` sitting directly under a `catch` lands in
-that `catch`: `try foo() catch 0` and `foo() catch 0` are the same
-expression. `foo() catch {}` absorbs.
+A `try` sitting directly under a `catch` lands in that `catch`:
+`try foo() catch 0` and `foo() catch 0` are the same expression.
+`foo() catch {}` absorbs.
 
 ```sx
 v, n := parse(s) catch |e| {
@@ -7191,7 +7193,7 @@ v, n := parse(s) catch |e| {
   .{0, 0}                               // tuple body for a multi-value failable
 };
 
-v := (try foo() ?? try boo()) catch return 0;  // catch over a `??` chain
+v := (foo() ?? boo()) catch return 0;          // catch over a `??` chain
 ```
 
 **Body type rule.** The body must produce the failable's success tuple type,
@@ -7217,36 +7219,29 @@ must produce a result.
 ### `??` (default / chain)
 
 Expression form — the operator that defaults an optional (§2 Optional Types)
-also defaults a failable. On a failable LHS the RHS shape decides the result:
+also defaults a failable. A failable LHS is a bare failable expression, never
+a `try` (§`try`). On a failable LHS the RHS shape decides the result:
 
-- **plain value of the success type** — terminate; the chain becomes
-  non-failable; on LHS failure the result is the RHS value (LHS error discarded);
-- **`try EXPR`** — chain; on LHS failure, attempt the RHS (its `try` defines
-  the next fallback target);
-- **bare failable** — allowed only when its error path hits a marker
-  downstream (see the path-marker rule).
+- **value of the success type** — terminate; the chain becomes
+  non-failable; on LHS failure the result is the RHS value (LHS error
+  discarded);
+- **bare failable** — chain; on LHS failure, attempt the RHS. It is allowed
+  only when its error path hits a marker downstream (see the path-marker rule).
 
 `??` is **right-associative**; operands are attempted left-to-right with
 short-circuit.
 
 ```sx
 v := parseDigit(s) ?? 0;                         // value terminator → non-failable
-v := try foo() ?? try boo();                     // chain, propagate if both fail
+v := foo() ?? try boo();                         // foo fails → try boo; boo fails → propagate
 v := foo() ?? boo() ?? 0;                        // bare operands, 0 absorbs all
 v, n := parsePair(s) ?? .{0, 0};                 // tuple terminator (multi-value)
 ```
 
-A **void** failable (`-> !`) rejects a plain-value RHS (no success type to
-fall back to); `mustInit() ?? try mustOther()` (chain) and `mustInit() catch {}`
-(absorb) are the legal forms.
-
-A `try` in its own parentheses is a value, not a link of a chain: its failure
-goes to the enclosing target, and `??` defaults the optional it succeeds with.
-
-```sx
-s := (try find(db, name)) ?? { continue; };   // find fails → propagate; null → continue
-s := try find(db, name) ?? { continue; };     // find fails → continue; s is the ?T
-```
+A **void** failable (`-> !`) succeeds with no value, so its terminator is a
+`void` or diverging expression: `mustInit() ?? try mustOther()` falls back to
+another attempt, and `mustInit() ?? 0` is rejected. `mustInit() catch {}`
+absorbs.
 
 `or` / `and` are logical operators over booleans; a failable operand is a type
 error there (`parse(s) or 0` names no bool).
@@ -7266,7 +7261,7 @@ condition such as `if check() { … }` requires `catch`.
 a := parse(s) ?? 0;          // OK — terminator on the path
 a := parse(s) catch |e| {...}; // OK — catch marks
 v, err := failable();        // OK — destructure marks
-a := try foo() ?? try boo(); // OK — each try marks its own exit
+a := foo() ?? try boo();     // OK — the terminator ends foo's path, try marks boo
 
 a := foo() ?? boo();         // ERROR — no marker on the way to the boundary
 a := foo();                  // ERROR — bare, no marker downstream

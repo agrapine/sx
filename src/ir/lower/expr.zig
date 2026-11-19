@@ -3951,8 +3951,8 @@ fn stopUnlessPresent(self: *Lowering, val: Ref) void {
 pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
     // A failable left operand (value-terminator or chain) routes to the
     // error-handling lowering, not the optional unwrap below. Detected
-    // structurally (a `try`-chain's value type is non-failable `T`, so a
-    // type-only check would miss nested chains).
+    // structurally (a chain's value type is its non-failable success type
+    // `T`, so a type-only check would miss a nested chain).
     if (self.coalesceIsFailable(nc)) return self.lowerFailableCoalesce(nc);
 
     const lhs = self.lowerExpr(nc.lhs);
