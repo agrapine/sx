@@ -1844,11 +1844,12 @@ pub fn checkEscapeWidening(self: *Lowering, callee_node: *const Node, callee_set
 /// Structural test: does this `??` default a FAILABLE left operand (a value
 /// terminator or a chain), rather than an optional? True when the left
 /// operand is failable-like — an error-channel-typed expression, a checked
-/// assertion, or itself a nested failable `??` chain. A `try` is never one:
-/// its failure has gone to its own target, and `??` takes the value it
-/// succeeds with. Kept separate from `inferExprType`: a chain's *value* type
-/// is its success type `T` (non-failable), so the chain-ness of a nested
-/// chain is structural, not type-derived.
+/// assertion, or a nested failable `??` chain that can fail: its last operand
+/// is failable-like too, where a value terminator makes the chain a value. A
+/// `try` is never one: its failure has gone to its own target, and `??` takes
+/// the value it succeeds with. Kept separate from `inferExprType`: a chain's
+/// *value* type is its success type `T` (non-failable), so the chain-ness of
+/// a nested chain is structural, not type-derived.
 pub fn coalesceIsFailable(self: *Lowering, nc: *const ast.NullCoalesce) bool {
     return self.operandIsFailableLike(nc.lhs);
 }
@@ -1856,7 +1857,8 @@ pub fn coalesceIsFailable(self: *Lowering, nc: *const ast.NullCoalesce) bool {
 pub fn operandIsFailableLike(self: *Lowering, node: *const Node) bool {
     if (node.data == .try_expr) return false;
     if (node.data == .null_coalesce) {
-        return self.coalesceIsFailable(&node.data.null_coalesce);
+        const nc = &node.data.null_coalesce;
+        return self.coalesceIsFailable(nc) and self.operandIsFailableLike(nc.rhs);
     }
     // A postfix assertion on a type-erased receiver is failable BY SHAPE
     // (its inferred type is the asserted T until a consumer marks it —

@@ -549,7 +549,7 @@ pub const ErrorAnalysis = struct {
     /// before body lowering, so no local carries a type yet.
     fn operandFails(self: ErrorAnalysis, node: *const Node, enclosing_fd: ?*const ast.FnDecl) bool {
         switch (node.data) {
-            .null_coalesce => |inner| return self.operandFails(inner.lhs, enclosing_fd),
+            .null_coalesce => |inner| return self.operandFails(inner.lhs, enclosing_fd) and self.operandFails(inner.rhs, enclosing_fd),
             // A checked assertion is failable by shape; `.(?T)` is the soft
             // form, a plain optional value.
             .postfix_cast => |pc| return pc.type_expr.data != .optional_type_expr,
