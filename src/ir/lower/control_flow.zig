@@ -2732,13 +2732,15 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
         }
         if (!found_default) {
             self.builder.switchToBlock(default_bb.?);
-            // Only an enum whose variants the arms cover, or a closed error
-            // channel whose members they cover, leaves the default
-            // unreachable; any other subject can hold a value no arm names,
-            // which reaches the merge carrying the facts that hold at the
-            // `match`.
+            // Only a bool or an optional whose two values the arms name, an
+            // enum whose variants they cover, or a closed error channel whose
+            // members they cover, leaves the default unreachable; any other
+            // subject can hold a value no arm names, which reaches the merge
+            // carrying the facts that hold at the `match`.
             const is_exhaustive = blk: {
-                if (is_type_match or subject_ty.isBuiltin()) break :blk false;
+                if (is_type_match) break :blk false;
+                if (subject_ty == .bool or is_optional_match) break :blk claimed.contains(0) and claimed.contains(1);
+                if (subject_ty.isBuiltin()) break :blk false;
                 const ty_info = self.module.types.get(subject_ty);
                 if (ty_info == .@"enum") break :blk cases.items.len >= ty_info.@"enum".variants.len;
                 if (is_error_set_match) break :blk lower_error.armsCoverChannel(self, subject_ty, &claimed);
