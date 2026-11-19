@@ -1934,6 +1934,7 @@ const WriteForm = enum { whole, member, address };
 /// must not be dropped silently. The binding's `origin` picks the message:
 /// - by-ref capture       → write through it (`x.* = ...`)
 /// - local `::` const     → constant-family message (a const is not a capture)
+/// - comptime parameter   → copy-into-a-`:=`-local (the call fixes its value)
 /// - for-loop element     → `*x` write-back hint (container storage exists)
 /// - range index / match payload / catch binding / pack alias
 ///                        → copy-into-a-`:=`-local only (per specs.md
@@ -1957,6 +1958,7 @@ fn diagNonstoreBindingAssign(self: *Lowering, span: ast.Span, name: []const u8, 
     };
     switch (b.origin) {
         .local_const => d.addFmt(.err, span, "cannot {s} constant '{s}' — a '::' declaration is immutable; use ':=' to declare a mutable local", .{ verb, name }),
+        .comptime_param => d.addFmt(.err, span, "cannot {s} comptime parameter '{s}' — the call fixes its value; copy it into a `:=` local to mutate", .{ verb, name }),
         .for_element => switch (form) {
             .whole => d.addFmt(.err, span, "cannot assign to immutable capture '{s}' — it is a by-value copy of the element; capture by reference with '*{s}' and write '{s}.* = ...' to modify the container, or copy it into a `:=` local to mutate", .{ name, name, name }),
             .member, .address => d.addFmt(.err, span, "cannot {s} immutable capture '{s}' — it is a by-value copy of the element; capture by reference with '*{s}' to write into the container, or copy it into a `:=` local to mutate", .{ verb, name, name }),

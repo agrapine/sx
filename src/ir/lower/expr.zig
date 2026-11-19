@@ -1275,7 +1275,7 @@ pub fn fixupMethodReceiver(self: *Lowering, method_args: *std.ArrayList(Ref), fu
                         };
                         return;
                     }
-                    if (binding.origin == .local_const) {
+                    if (binding.isConstant()) {
                         method_args.items[0] = diagConstantReceiver(self, nm, obj_ty, obj_node.span);
                         return;
                     }
