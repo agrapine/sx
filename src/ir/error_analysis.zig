@@ -549,8 +549,7 @@ pub const ErrorAnalysis = struct {
     /// before body lowering, so no local carries a type yet.
     fn operandFails(self: ErrorAnalysis, node: *const Node, enclosing_fd: ?*const ast.FnDecl) bool {
         switch (node.data) {
-            .try_expr => |te| return !te.parenthesized,
-            .null_coalesce => |inner| return self.operandFails(inner.lhs, enclosing_fd),
+            .null_coalesce => |inner| return self.operandFails(inner.lhs, enclosing_fd) and self.operandFails(inner.rhs, enclosing_fd),
             // A checked assertion is failable by shape; `.(?T)` is the soft
             // form, a plain optional value.
             .postfix_cast => |pc| return pc.type_expr.data != .optional_type_expr,
@@ -607,6 +606,7 @@ pub const ErrorAnalysis = struct {
             .optional_type_expr,
             .error_type_expr,
             .raise_expr,
+            .try_expr,
             .catch_expr,
             .caller_site,
             .pack_index_type_expr,
@@ -969,13 +969,6 @@ pub const ErrorAnalysis = struct {
         return if (ty == channel) .void else self.l.failableSuccessType(ty);
     }
 
-    /// The value a `??` with left operand `lhs` hands back: what `lhs`
-    /// succeeds with, which a `try` already reads as.
-    fn chainValue(self: ErrorAnalysis, lhs: *const Node, fd: ?*const ast.FnDecl) TypeId {
-        if (lhs.data == .try_expr) return self.receiverType(fd, lhs);
-        return self.successType(fd, lhs);
-    }
-
     /// Collect the error TAGS raised + the call EDGES of a function body, for
     /// the inferred-set fix-point. Stops at nested function boundaries.
     pub fn collectErrorSites(self: ErrorAnalysis, node: *const Node, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
@@ -1218,16 +1211,17 @@ pub const ErrorAnalysis = struct {
         }
         self.collectErrorSites(nc.rhs, tags, edges, dyn, enclosing_fd);
         // The last operand of a chain that routes failure is a tail: its calls
-        // escape with or without a `try` marker. An optional `??` routes no
-        // failure, and a value terminator ends the chain, so neither adds one.
+        // escape. An optional `??` routes no failure, and a value terminator
+        // (a `try` among them, collected above) ends the chain, so neither
+        // adds one.
         if (self.operandFails(nc.lhs, enclosing_fd) and self.operandFails(nc.rhs, enclosing_fd))
-            self.contributeTailCall(nc.rhs, self.chainValue(nc.lhs, enclosing_fd), tags, edges, dyn, enclosing_fd);
+            self.contributeTailCall(nc.rhs, self.successType(enclosing_fd, nc.lhs), tags, edges, dyn, enclosing_fd);
     }
 
-    /// A `??` operand whose failure the chain routes onward. A parenthesized
-    /// `try` is a value, not a link, so its failure escapes.
+    /// A `??` operand whose failure the chain routes onward. A `try` is a
+    /// value, not a link, so its failure escapes.
     fn collectLink(self: ErrorAnalysis, node: *const Node, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
-        if (node.data == .try_expr and node.data.try_expr.parenthesized)
+        if (node.data == .try_expr)
             self.collectErrorSites(node, tags, edges, dyn, enclosing_fd)
         else
             self.collectAbsorbed(node, tags, edges, dyn, enclosing_fd);

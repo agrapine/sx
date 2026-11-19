@@ -4224,7 +4224,6 @@ pub const Parser = struct {
 
                 // No comma → grouping
                 try self.expect(.r_paren);
-                if (first.data == .try_expr) first.data.try_expr.parenthesized = true;
                 return first;
             },
             .kw_f32, .kw_f64, .kw_Type => {
@@ -7131,16 +7130,6 @@ test "try binds tighter than ??: try foo() ?? try boo()" {
     try std.testing.expect(v.data.null_coalesce.rhs.data == .try_expr);
 }
 
-test "a try in its own parentheses is marked: (try foo()) ?? 0" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const grouped = try e02FirstValue(arena.allocator(), "f :: () { v := (try foo()) ?? 0; }");
-    try std.testing.expect(grouped.data.null_coalesce.lhs.data.try_expr.parenthesized);
-    try e02ExpectPrints(arena.allocator(), grouped.data.null_coalesce.lhs, "(try foo())");
-    const linked = try e02FirstValue(arena.allocator(), "f :: () { v := try foo() ?? 0; }");
-    try std.testing.expect(!linked.data.null_coalesce.lhs.data.try_expr.parenthesized);
-}
-
 test "?? is right-associative: a ?? b ?? c => a ?? (b ?? c)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -7212,7 +7201,7 @@ test "catch body is a match over the binding" {
 test "catch over a parenthesized ??-chain" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := (try foo() ?? try boo()) catch |e| { }; }");
+    const v = try e02FirstValue(arena.allocator(), "f :: () { v := (foo() ?? boo()) catch |e| { }; }");
     try std.testing.expect(v.data == .catch_expr);
     try std.testing.expect(v.data.catch_expr.operand.data == .null_coalesce);
 }

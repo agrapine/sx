@@ -746,9 +746,6 @@ pub const RaiseExpr = struct {
 /// binary operator. Sema rejects a non-failable operand.
 pub const TryExpr = struct {
     operand: *Node,
-    /// Written `(try X)`: a `??` chain takes it as a value, not as a link, so
-    /// its failure goes to the enclosing target.
-    parenthesized: bool = false,
 };
 
 /// `X catch [|e|] BODY` — inline failure handler (postfix). The binding is

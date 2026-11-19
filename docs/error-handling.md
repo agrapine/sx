@@ -251,15 +251,15 @@ The error is absorbed; `port` is a plain `i32`.
 ### Chain attempts — first success wins
 
 ```sx
-v := try fetchLocal(key) ?? try fetchRemote(key);
-// try local; if it fails, try remote; if both fail, propagate
+v := fetchLocal(key) ?? try fetchRemote(key);
+// try local; if it fails, try remote; if that fails too, propagate
 ```
 
-Each attempt is a `try`; if all fail, the last error propagates (and the
-trace records every attempt). Mix in a terminator to never fail:
+A bare attempt hands its failure to the next operand. The `try` on the last
+one propagates its failure. Mix in a terminator to never fail:
 
 ```sx
-v := try fetchLocal(key) ?? try fetchRemote(key) ?? defaultValue;
+v := fetchLocal(key) ?? fetchRemote(key) ?? defaultValue;
 // try both; fall back to default if both fail — never propagates
 ```
 
@@ -269,13 +269,12 @@ v := try fetchLocal(key) ?? try fetchRemote(key) ?? defaultValue;
 ### Default the optional a `try` succeeds with
 
 ```sx
-s := (try findSkill(db, name)) ?? { continue; };
+s := try findSkill(db, name) ?? { continue; };
 // a failure propagates; a missing skill skips to the next iteration
 ```
 
-In its own parentheses a `try` is a value rather than an attempt of a
-chain: its failure propagates, and `??` defaults the optional it succeeds
-with.
+A `try` is never an attempt of a chain: its failure propagates, and `??`
+defaults the optional it succeeds with.
 
 ---
 
@@ -295,9 +294,8 @@ v := parseInt(s) catch |e| {
 The catch body either produces a value of the success type, or diverges
 (`return`, `raise`, `break`, `continue`, `unreachable`).
 
-`catch` is a `try` fallback of the same class as `??`, and the nearest
-fallback wins — so `try foo() catch { 0 }` and `foo() catch { 0 }` are
-the same expression.
+A `try` directly under a `catch` lands in that `catch`, so
+`try foo() catch { 0 }` and `foo() catch { 0 }` are the same expression.
 
 ### Ignore the error
 
