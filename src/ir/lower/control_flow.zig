@@ -1230,8 +1230,6 @@ fn isStaticTypeRef(self: *Lowering, node: *const Node) bool {
 
 pub fn lowerWhile(self: *Lowering, we: *const ast.WhileExpr) Ref {
     const header_bb = self.freshBlock("while.hdr");
-    const body_bb = self.freshBlock("while.body");
-    const exit_bb = self.freshBlock("while.exit");
 
     self.endLoopProofs(&.{ we.condition, we.body });
     // Branch to header
@@ -1240,6 +1238,10 @@ pub fn lowerWhile(self: *Lowering, we: *const ast.WhileExpr) Ref {
     // Header: evaluate condition
     self.builder.switchToBlock(header_bb);
     const cond = lowerCondition(self, we.condition, we.binding_name != null);
+    // The body reads the condition's value, and blocks are emitted in creation
+    // order: the body comes after every block the condition creates.
+    const body_bb = self.freshBlock("while.body");
+    const exit_bb = self.freshBlock("while.exit");
     self.builder.condBr(cond.test_bit, body_bb, &.{}, exit_bb, &.{});
 
     // Body
