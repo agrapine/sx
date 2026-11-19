@@ -840,6 +840,10 @@ pub fn registerLiteralModuleConsts(self: *Lowering, decls: []const *const Node) 
                 const info = program_index_mod.ModuleConstInfo{ .value = cd.value, .ty = numeric_annotation orelse .i64, .declared_type = numeric_annotation };
                 self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, info);
             },
+            .field_access => if (type_bridge.typeInfoIntProjection(cd.value)) {
+                const info = program_index_mod.ModuleConstInfo{ .value = cd.value, .ty = numeric_annotation orelse .i64, .declared_type = numeric_annotation };
+                self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, info);
+            },
             // Bool/string literal consts carry their real type — registering
             // them here (not just in declaration-ordered pass 1) lets a
             // const ALIAS chain below resolve through them regardless of
@@ -1707,8 +1711,9 @@ pub fn registerConstAliases(self: *Lowering, decls: []const *const Node) void {
 }
 
 /// Fixpoint over the untyped consts whose initializer calls a function
-/// returning a value (`X :: f(1)`) or reads a type's value member
-/// (`M :: S.K`), and the aliases naming them. Each registers once its type
+/// returning a value (`X :: f(1)`), reads a type's value member (`M :: S.K`)
+/// or reads a member or element of a value (`L :: @typeInfo(T).array.len`,
+/// `B :: f().b`), and the aliases naming them. Each registers once its type
 /// resolves, so one typed through another such const waits for it. The stored
 /// value node stays the initializer, so each read lowers it; one that never
 /// types registers last, untyped, and its read reports the initializer's own
@@ -1737,8 +1742,9 @@ fn registerValueConsts(self: *Lowering, decls: []const *const Node) void {
 }
 
 /// Enter `decl`'s declaration context and answer its const when it is untyped
-/// and its initializer calls a function returning a value or reads a type's
-/// value member.
+/// and its initializer calls a function returning a value, reads a type's
+/// value member, or reads a member or element of a value. A namespace prefix
+/// types as no value, so a qualified alias stays with the alias passes.
 fn enterValueConst(self: *Lowering, decl: *const Node) ?*const ast.ConstDecl {
     if (decl.data != .const_decl) return null;
     const cd = &decl.data.const_decl;
@@ -1749,9 +1755,14 @@ fn enterValueConst(self: *Lowering, decl: *const Node) ?*const ast.ConstDecl {
             const source = self.current_source_file orelse self.main_file orelse return null;
             return if (valueMayBindType(self, cd.value, source)) null else cd;
         },
-        .field_access => |fa| {
-            if (self.inferExprType(fa.object) != .type_value) return null;
-            return if (self.inferExprType(cd.value) == .type_value) null else cd;
+        .field_access => |fa| return switch (self.inferExprType(fa.object)) {
+            .unresolved => null,
+            .type_value => if (self.inferExprType(cd.value) == .type_value) null else cd,
+            else => cd,
+        },
+        .index_expr => |ie| return switch (self.inferExprType(ie.object)) {
+            .unresolved, .type_value => null,
+            else => cd,
         },
         else => return null,
     }
