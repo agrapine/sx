@@ -517,24 +517,32 @@ pub fn internNamedTypeDecl(self: *Lowering, ref: imports.RawDeclRef, name_id: ty
         self.next_nominal_id += 1;
         break :blk self.next_nominal_id;
     } else nominal_id;
-    const id = if (own_id == 0)
-        (table.findByName(name_id) orelse table.internNominal(info, 0))
-    else
-        table.internNominal(info, own_id);
+    const id = if (own_id == 0) firstAuthorSlot(table, name_id, info) else table.internNominal(info, own_id);
     const stamped = stampNominalId(info, own_id);
-    // A self / mutual `*Name` field in an enum/union body — or a fn signature
-    // referencing an error set declared later — forward-creates a
-    // STRUCT placeholder under `Name` (the stateless resolver has no kind
-    // context — `type_resolver.resolveNamed` always stubs a struct), which the
-    // `findByName` above then returns. Adopting a wrong-kind stub needs a
-    // re-key, NOT the in-place `updatePreservingKey` body-fill — whose
-    // kind-stability assert trips on struct→enum/union/error.
+    // Adopting a wrong-kind stub needs a re-key, NOT the in-place
+    // `updatePreservingKey` body-fill — whose kind-stability assert trips on
+    // struct→enum/union/error.
     if (adoptsForwardStructStub(table.get(id), stamped) or adoptsDeclarePlaceholder(table.get(id), stamped))
         table.replaceKeyedInfo(id, stamped)
     else
         table.updatePreservingKey(id, stamped);
     table.type_decl_tids.put(decl_key, id) catch {};
     return id;
+}
+
+/// The slot the first author of `name_id` registers in. A self / mutual
+/// `*Name` field in an enum/union body, or a fn signature that names a type
+/// declared later, leaves a STRUCT stub under `Name` (the stateless resolver has
+/// no kind context, so `type_resolver.resolveNamed` always stubs a struct), and a
+/// refused `meta.define` leaves a `meta.declare` placeholder: the author takes
+/// that slot. Any other type that holds the name, such as an error set another
+/// file declares, is that declaration's, and the author interns its own key.
+fn firstAuthorSlot(table: *types.TypeTable, name_id: types.StringId, info: types.TypeInfo) TypeId {
+    if (table.findByName(name_id)) |named| {
+        const existing = table.get(named);
+        if (adoptsForwardStructStub(existing, info) or adoptsDeclarePlaceholder(existing, info)) return named;
+    }
+    return table.internNominal(info, 0);
 }
 
 /// True when a `meta.define` filled the type named `name_id`, which the
