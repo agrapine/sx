@@ -226,7 +226,7 @@ test "generic layouts and method bodies follow declaration identity despite equa
     const tb = l.buildGenericStructTemplate(&b.data.struct_decl, "same.sx").?;
     var bindings = std.StringHashMap(TypeId).init(alloc);
     try bindings.put("T", .i64);
-    const values = std.StringHashMap(i64).init(alloc);
+    const values = std.StringHashMap(ir_mod.BoundInteger).init(alloc);
     const packs = std.StringHashMap([]const TypeId).init(alloc);
     const ia = l.instantiateGenericStructBound(&ta, try bindings.clone(), values, packs, "Box__i64", a.span);
     const ib = l.instantiateGenericStructBound(&tb, try bindings.clone(), values, packs, "Box__i64", b.span);
