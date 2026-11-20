@@ -11,7 +11,7 @@ ROOT=${GRPC_BENCH_ROOT:-$HOME/grpc-bench}
 BIN=$ROOT/bin
 OUT=${1:-results/codec.jsonl}
 REPEAT=${REPEAT:-3}
-DRIVERS=${DRIVERS:-codec-upb codec-upb-fasttable codec-protobuf-cpp codec-prost codec-go}
+DRIVERS=${DRIVERS:-codec-upb codec-upb-fasttable codec-protobuf-cpp codec-prost codec-go codec-sx}
 mkdir -p "$(dirname "$OUT")"
 
 for rep in $(seq "$REPEAT"); do

@@ -11,8 +11,8 @@ from collections import defaultdict
 
 SHAPES = ["small", "nested", "numbers", "strings", "large"]
 DECODERS = ["upb", "upb-alias", "upb-fasttable", "upb-fasttable-alias", "protobuf-cpp",
-            "prost", "protobuf-go", "vtprotobuf", "vtprotobuf-unsafe"]
-ENCODERS = ["upb", "protobuf-cpp", "prost", "protobuf-go", "vtprotobuf"]
+            "prost", "protobuf-go", "vtprotobuf", "vtprotobuf-unsafe", "sx"]
+ENCODERS = ["upb", "protobuf-cpp", "prost", "protobuf-go", "vtprotobuf", "sx"]
 SERVERS = ["cpp-cq", "cpp-callback", "tonic", "go"]
 
 

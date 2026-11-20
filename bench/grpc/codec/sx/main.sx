@@ -1,0 +1,95 @@
+// Measures std/proto.sx on the shapes of the codec benchmark, with the
+// messages of bench.sx. Prints one JSON line for each shape and operation.
+// Each decode copies the input into a fresh arena and reads it there: its
+// strings and bytes are views into the copy. Each encode writes into a fresh
+// arena. Both arenas run over one block that the process reuses.
+@import "modules/std.sx";
+@import "bench.sx";
+
+BATCH_TARGET_NS :: 100000000;
+BATCHES :: 15;
+BLOCK :: 4 << 20;
+
+Op :: enum { decode; encode; }
+
+sink : i64 = 0;
+
+run :: ($T: Type/proto.Message, op: Op, input: []u8, msg: *T, arena: *mem.BufAlloc, n: i64) {
+    for 0..n {
+        arena.reset();
+        push .{ allocator = arena } {
+            if op == .decode {
+                copy := mem.clone(context.allocator, input);
+                m := proto.decode(T, copy) catch { @panic("decode failed"); };
+                @volatileStore(i64, *sink, m.unknown.len);
+            } else {
+                out := proto.encode(msg);
+                @volatileStore(i64, *sink, out.len);
+            }
+        }
+    }
+}
+
+timeIt :: ($T: Type/proto.Message, op: Op, input: []u8, msg: *T, arena: *mem.BufAlloc, n: i64) -> i64 {
+    start := time.monoNs();
+    run(T, op, input, msg, arena, n);
+    time.monoNs() - start
+}
+
+measure :: ($T: Type/proto.Message, shape: string, op: Op, input: []u8, msg: *T, arena: *mem.BufAlloc) {
+    n : i64 = 1;
+    t := timeIt(T, op, input, msg, arena, n);
+    while t < BATCH_TARGET_NS / 5 {
+        n *= 2;
+        t = timeIt(T, op, input, msg, arena, n);
+    }
+    n = n * BATCH_TARGET_NS / t;
+    per : [BATCHES]f64 = ---;
+    for i in 0..BATCHES {
+        per[i] = timeIt(T, op, input, msg, arena, n).(f64) / n.(f64);
+    }
+    for i in 1..BATCHES {
+        j := i;
+        while j > 0 and per[j - 1] > per[j] {
+            x := per[j];
+            per[j] = per[j - 1];
+            per[j - 1] = x;
+            j -= 1;
+        }
+    }
+    print("{{\"impl\":\"sx\",\"shape\":\"{}\",\"op\":\"{}\",\"ns\":{},\"min_ns\":{},\"bytes\":{},\"n\":{}}}\n",
+        shape, if op == .decode then "decode" else "encode", round2(per[BATCHES / 2]), round2(per[0]), input.len, n);
+}
+
+round2 :: (x: f64) -> f64 => (x * 100 + 0.5).(i64).(f64) / 100;
+
+cases :: ($T: Type/proto.Message, dir: string, shape: string, arena: *mem.BufAlloc) -> ! {
+    path := pathJoin(dir, concat(shape, ".pb"));
+    input := fs.readFile(path) ?? {
+        print("{}: cannot read\n", path);
+        process.exit(1);
+    };
+    msg := try proto.decode(T, input);
+    measure(T, shape, .decode, input, *msg, arena);
+    measure(T, shape, .encode, input, *msg, arena);
+    out := proto.encode(*msg);
+    if out != input {
+        print("sx {}: the encoded bytes differ from the input\n", shape);
+        process.exit(1);
+    }
+}
+
+main :: () -> ! {
+    args := cli.osArgs();
+    if args.len != 2 {
+        print("usage: {} <data dir>\n", args[0]);
+        process.exit(2);
+    }
+    block := mem.alloc(context.allocator, u8, BLOCK);
+    arena := mem.BufAlloc.init(block.ptr, block.len);
+    try cases(Small, args[1], "small", *arena);
+    try cases(Nested, args[1], "nested", *arena);
+    try cases(Numbers, args[1], "numbers", *arena);
+    try cases(Strings, args[1], "strings", *arena);
+    try cases(Large, args[1], "large", *arena);
+}

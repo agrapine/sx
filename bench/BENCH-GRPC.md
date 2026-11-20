@@ -48,12 +48,15 @@ it. No run in `results/call.jsonl` saw more than 3 cores of other load.
 | tonic | 0.14.9 | tonic-prost 0.14.9, hyper 1.12.0, h2 0.4.20, tokio 1.54.1, rustls 0.23.46 with aws-lc-rs 1.19.0 |
 | grpc-go | v1.85.0 | the TLS of Go's `crypto/tls` |
 | load generator | | h2 0.4.20, tokio 1.54.1, rustls 0.23.46 with aws-lc-rs 1.19.0 |
+| sx | the checkout | `std/proto.sx` and the messages of `bench/grpc/codec/sx/bench.sx`, written by hand; built on the host for `aarch64-linux-gnu` with `--self-contained --opt 3` |
 
 ## Run it again
 
 On a macOS host with Apple silicon, from the root of the repository:
 
 ```sh
+zig build
+bash bench/grpc/codec/sx/build.sh
 limactl start --name=grpc-bench --mount-only "$PWD:w" bench/grpc/machine.yaml
 limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/setup.sh
 limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/build.sh
@@ -61,6 +64,10 @@ limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/run-codec.sh
 limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/run-call.sh
 python3 bench/grpc/report.py bench/grpc/results/codec.jsonl bench/grpc/results/call.jsonl
 ```
+
+The benchmark machine has no sx compiler. `bench/grpc/codec/sx/build.sh`
+builds the sx driver on the host, with the compiler that `zig build`
+makes, and `build.sh` copies it into `~/grpc-bench/bin`.
 
 Start `bash bench/grpc/hostload.sh > hostload.log &` on the host before
 the run scripts. After `run-call.sh`, run
@@ -110,6 +117,13 @@ implementation of a row is in bold.
 | protobuf-go | `proto.Unmarshal` into a new message | `MarshalAppend` into a buffer that the loop uses again |
 | vtprotobuf | `UnmarshalVT` into a new message | `SizeVT` and `MarshalToSizedBufferVT` into a buffer that the loop uses again |
 | vtprotobuf-unsafe | `UnmarshalVTUnsafe`: strings and bytes point into the input | |
+| sx | `proto.decode` of a copy of the input, both in a new arena on one block that the process uses again: strings and bytes point into the copy | `proto.encode` into a new arena on the same block |
+
+The lines of sx come from a later run, in a new VM from the same
+`machine.yaml`. In that VM, a run of the other drivers gave numbers
+within 5% of their lines in `results/codec.jsonl` in 73 of the 75 cells,
+and within 10% in all of them. Other processes of the host used at most
+0.9 cores during the runs of sx.
 
 Each decoder except the two of vtprotobuf checks that a proto3 string
 is valid UTF-8. The code that vtprotobuf generates copies the bytes of a
@@ -117,23 +131,23 @@ string without a check.
 
 Decode, ns for one message (median of the runs):
 
-| shape | bytes | upb | upb-alias | upb-fasttable | upb-fasttable-alias | protobuf-cpp | prost | protobuf-go | vtprotobuf | vtprotobuf-unsafe |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| small | 54 | 46.2 | 45.2 | 30.4 | **28.3** | 86.0 | 47.8 | 147 | 77.0 | 57.6 |
-| nested | 223 | 434 | 417 | 307 | **270** | 663 | 521 | 1,778 | 1,005 | 879 |
-| numbers | 3,672 | 2,626 | 2,625 | 2,614 | 2,613 | **1,843** | 2,801 | 3,645 | 3,674 | 3,679 |
-| strings | 4,523 | 1,391 | 1,154 | 1,070 | **795** | 4,257 | 4,218 | 6,111 | 4,244 | 1,787 |
-| large | 114,754 | 113,403 | 109,394 | 91,960 | **84,845** | 128,754 | 204,339 | 332,036 | 239,156 | 181,834 |
+| shape | bytes | upb | upb-alias | upb-fasttable | upb-fasttable-alias | protobuf-cpp | prost | protobuf-go | vtprotobuf | vtprotobuf-unsafe | sx |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| small | 54 | 46.2 | 45.2 | 30.4 | **28.3** | 86.0 | 47.8 | 147 | 77.0 | 57.6 | 32.2 |
+| nested | 223 | 434 | 417 | 307 | **270** | 663 | 521 | 1,778 | 1,005 | 879 | 356 |
+| numbers | 3,672 | 2,626 | 2,625 | 2,614 | 2,613 | **1,843** | 2,801 | 3,645 | 3,674 | 3,679 | 2,453 |
+| strings | 4,523 | 1,391 | 1,154 | 1,070 | **795** | 4,257 | 4,218 | 6,111 | 4,244 | 1,787 | 1,336 |
+| large | 114,754 | 113,403 | 109,394 | 91,960 | **84,845** | 128,754 | 204,339 | 332,036 | 239,156 | 181,834 | 109,310 |
 
 Encode, ns for one message (median of the runs):
 
-| shape | bytes | upb | protobuf-cpp | prost | protobuf-go | vtprotobuf |
-|---|---:|---:|---:|---:|---:|---:|
-| small | 54 | 47.6 | 15.0 | 16.7 | 89.9 | **14.0** |
-| nested | 223 | 383 | **173** | 308 | 905 | 186 |
-| numbers | 3,672 | **1,413** | 1,617 | 2,888 | 3,327 | 2,900 |
-| strings | 4,523 | **348** | 1,022 | 692 | 2,134 | 535 |
-| large | 114,754 | 81,203 | **51,760** | 67,710 | 185,823 | 53,708 |
+| shape | bytes | upb | protobuf-cpp | prost | protobuf-go | vtprotobuf | sx |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| small | 54 | 47.6 | 15.0 | 16.7 | 89.9 | **14.0** | 22.5 |
+| nested | 223 | 383 | **173** | 308 | 905 | 186 | 276 |
+| numbers | 3,672 | **1,413** | 1,617 | 2,888 | 3,327 | 2,900 | 2,145 |
+| strings | 4,523 | **348** | 1,022 | 692 | 2,134 | 535 | 381 |
+| large | 114,754 | 81,203 | 51,760 | 67,710 | 185,823 | 53,708 | **51,461** |
 
 ## Call benchmark
 
@@ -287,6 +301,13 @@ Stream calls, saturated, 128 in flight:
 - An sx decode gives strings as views into one copy of the input. The
   columns to compare are upb-alias, upb-fasttable-alias and
   vtprotobuf-unsafe, and the sx time includes the copy.
+- sx decodes in 1.14 to 1.68 times the time of the fastest decoder of
+  each shape. Only upb with its fast-table decoder is faster on small,
+  nested and large, and only the protobuf C++ runtime on packed numbers.
+  On strings, upb-alias is faster too.
+- sx encodes large within 1% of the protobuf C++ runtime, the fastest
+  of the others. Its other encodes take 1.10 to 1.61 times the time of
+  the fastest encoder of the shape.
 
 ### Calls
 
