@@ -21,10 +21,10 @@ LOADGEN_CPUS=${LOADGEN_CPUS:-4-7}
 LOADGEN_THREADS=${LOADGEN_THREADS:-4}
 CONNS=${CONNS:-16}
 DEPTH=${DEPTH:-8}
-WARMUP=${WARMUP:-3}
-MEASURE=${MEASURE:-10}
-ALLOC_MEASURE=${ALLOC_MEASURE:-5}
-REPEAT=${REPEAT:-3}
+WARMUP=${WARMUP:-2}
+MEASURE=${MEASURE:-5}
+ALLOC_MEASURE=${ALLOC_MEASURE:-3}
+REPS=${REPS:-1 2 3}
 IMPLS=${IMPLS:-cpp-cq cpp-callback tonic go}
 KINDS=${KINDS:-unary stream}
 TRANSPORTS=${TRANSPORTS:-h2c tls}
@@ -93,16 +93,17 @@ run_one() {
     taskset -c "$LOADGEN_CPUS" "$BIN/loadgen" --addr "127.0.0.1:$PORT" --kind "$kind" \
         --warmup "$WARMUP" --seconds "$secs" --server-pid "$SERVER_PID" --msg codec/data/small.pb \
         "${gen[@]}" --tag "impl=$impl" --tag "transport=$transport" --tag "cores=$ncores" \
-        --tag "load=$load" --tag "kind=$kind" --tag "pass=$pass" --tag "rep=$rep" | tee -a "$OUT"
+        --tag "load=$load" --tag "kind=$kind" --tag "pass=$pass" --tag "rep=$rep" \
+        --tag "start=$(date +%s)" | tee -a "$OUT"
     kill "$SERVER_PID"
     wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=
 }
 
 for pass in $PASSES; do
-    reps=$REPEAT
+    reps=$REPS
     [ "$pass" = alloc ] && reps=1
-    for rep in $(seq "$reps"); do
+    for rep in $reps; do
         for transport in $TRANSPORTS; do
             for cores in $CORES; do
                 for load in $LOADS; do

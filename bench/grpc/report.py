@@ -56,9 +56,9 @@ def calls(path):
                 continue
             in_flight = time[keys[0]][0]["in_flight"]
             print(f"\n{kind.capitalize()} calls, {load}, {in_flight} in flight:\n")
-            print("| transport | cores | server | calls/s | p50 µs | p99 µs | CPU µs/call "
+            print("| transport | cores | server | calls/s | spread | p50 µs | p99 µs | CPU µs/call "
                   "| allocs/call | bytes/call | peak RSS MiB |")
-            print("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|")
+            print("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|")
             for transport in ("h2c", "tls"):
                 cores = sorted({k[3] for k in keys}, key=int)
                 for c in cores:
@@ -68,10 +68,12 @@ def calls(path):
                             continue
                         rs = sorted(time[key], key=lambda r: r["calls_per_s"])
                         m = rs[len(rs) // 2]
+                        spread = (rs[-1]["calls_per_s"] - rs[0]["calls_per_s"]) / m["calls_per_s"]
                         a = alloc.get(key)
                         allocs = f"{a['allocs_per_call']:.1f}" if a else "–"
                         abytes = f"{a['alloc_bytes_per_call']:,.0f}" if a else "–"
-                        print(f"| {transport} | {c} | {impl} | {m['calls_per_s']:,.0f} | {m['p50_us']:,.1f} "
+                        print(f"| {transport} | {c} | {impl} | {m['calls_per_s']:,.0f} | {spread:.0%} "
+                              f"| {m['p50_us']:,.1f} "
                               f"| {m['p99_us']:,.1f} | {m['server_cpu_us_per_call']:.2f} | {allocs} | {abytes} "
                               f"| {m['server_hwm_kb'] / 1024:.1f} |")
 

@@ -1,0 +1,310 @@
+# BENCH-GRPC — protobuf codec and gRPC call benchmark
+
+This record holds the speed of the fastest C, C++, Rust and Go
+implementations of protobuf and of gRPC on one machine. The sx protobuf
+runtime is held to the codec numbers, and the sx gRPC client and server
+to the call numbers. The harness is in `bench/grpc/`. The numbers below
+are of one run on 2026-11-20, and its raw results are in
+`bench/grpc/results/`.
+
+## The machine
+
+The benchmark machine is a Linux aarch64 VM, `bench/grpc/machine.yaml`.
+It is aarch64 because the fiber context switch in `std/sched.sx` is
+written for aarch64 only.
+
+| | |
+|---|---|
+| host | Apple M2 Max (8 performance and 4 efficiency cores), 32 GiB, macOS 26.6 |
+| VM | lima 2.3.0, `vmType: vz` (Virtualization.framework), 8 vCPUs, 12 GiB |
+| OS | Ubuntu 26.04.1 LTS, Linux 7.0.0-38-generic aarch64, glibc 2.43 |
+| C and C++ compiler | clang 21.1.8, CMake 4.2.3 (`Release`: `-O3 -DNDEBUG`) |
+| Go | 1.27.4 |
+| Rust | 1.100.0 (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`) |
+
+macOS puts each vCPU on a performance core or on an efficiency core as
+its scheduler decides, and other jobs run on the same host.
+`bench/grpc/hostload.sh` logs the load of the host during a run.
+`bench/grpc/hostload.py` names each call run whose window saw other
+processes use more than 3 cores. During the codec run below, other
+processes used at most 3.2 cores, in one sample of 5 s. In the first run
+of the third pass of the call benchmark, other processes used 7.9 to
+11.7 cores in the windows of 37 of the 64 cells, so the third pass ran
+again. Six cells of that second run saw more than 3 cores of other load,
+and ran a third time. No run in `results/call.jsonl` saw more than 3
+cores of other load.
+
+## Versions
+
+| implementation | version | notes |
+|---|---|---|
+| upb | protobuf 36.2 | built from the protobuf source tree, once with its fast-table decoder (`UPB_ENABLE_FASTTABLE`) and once without |
+| protobuf C++ runtime | 36.2 | |
+| prost | 0.14.6 | |
+| `google.golang.org/protobuf` | v1.36.12 | |
+| vtprotobuf | v0.6.1-0.20240319094008-0393e58bdf10 | generated with `features=marshal+unmarshal+size+unmarshal_unsafe` |
+| gRPC C++ | 1.85.3 | with the protobuf 35.1 and the BoringSSL (commit 3adc3d1) of its own source tree |
+| tonic | 0.14.9 | tonic-prost 0.14.9, hyper 1.12.0, h2 0.4.20, tokio 1.54.1, rustls 0.23.46 with aws-lc-rs 1.19.0 |
+| grpc-go | v1.85.0 | the TLS of Go's `crypto/tls` |
+| load generator | | h2 0.4.20, tokio 1.54.1, rustls 0.23.46 with aws-lc-rs 1.19.0 |
+
+## Run it again
+
+On a macOS host with Apple silicon, from the root of the repository:
+
+```sh
+limactl start --name=grpc-bench --mount-only "$PWD:w" bench/grpc/machine.yaml
+limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/setup.sh
+limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/build.sh
+limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/run-codec.sh
+limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/run-call.sh
+python3 bench/grpc/report.py bench/grpc/results/codec.jsonl bench/grpc/results/call.jsonl
+```
+
+Start `bash bench/grpc/hostload.sh > hostload.log &` on the host before
+the run scripts. After `run-call.sh`, run
+`python3 bench/grpc/hostload.py hostload.log bench/grpc/results/call.jsonl`.
+Run again each pass in which it names a run, for example with
+`PASSES=time REPS=3 bash bench/grpc/run-call.sh <file>`, and put the new
+lines in place of the lines of that pass.
+
+On a Linux aarch64 machine, run the four scripts directly. `setup.sh`
+installs the toolchains and builds protobuf and gRPC C++ under
+`~/grpc-bench` (about 10 minutes on the 8 vCPUs). `build.sh` builds the
+drivers, the servers and the load generator into `~/grpc-bench/bin`.
+The two run scripts append JSON lines to `bench/grpc/results/`, so
+remove the old files first. `run-codec.sh` takes about 6 minutes and
+`run-call.sh` about 27 minutes. Environment variables of `run-call.sh`
+select a part of the matrix, for example
+`IMPLS=tonic TRANSPORTS=h2c CORES=1 bash bench/grpc/run-call.sh /tmp/t.jsonl`.
+
+## Codec benchmark
+
+`bench/grpc/proto/bench.proto` defines five message shapes.
+`bench/grpc/codec/gen` writes one input file for each shape into
+`bench/grpc/codec/data/`, from a fixed seed.
+
+| shape | message | bytes |
+|---|---|---:|
+| small | `Small`: six scalar fields and a string of 25 bytes | 54 |
+| nested | `Nested`: two `Branch` fields and eight repeated `Branch`, each with a `Leaf` | 223 |
+| numbers | `Numbers`: four packed fields, 1,024 numbers | 3,672 |
+| strings | `Strings`: 128 strings of 1 to 64 bytes, some of them not ASCII | 4,523 |
+| large | `Large`: a `Small`, 1,000 `Record` messages and 16 KiB of bytes | 114,754 |
+
+A decode reads the input into a new message. An encode writes a decoded
+message. Each encoder checks that its output is the input, byte for
+byte. Each driver runs on CPU 0, and measures an operation in 15
+batches of about 100 ms. A run gives the median batch. The tables give
+the median of three runs, in ns for one message. The fastest
+implementation of a row is in bold.
+
+| column | decode | encode |
+|---|---|---|
+| upb | `_parse_ex` into a new arena on one block that the process uses again | `_serialize` into a new arena on the same block |
+| upb-alias | as upb, with `kUpb_DecodeOption_AliasString`: strings point into the input | |
+| upb-fasttable, upb-fasttable-alias | as upb and upb-alias, with the fast-table decoder | |
+| protobuf-cpp | `ParseFromString` into a new arena on one block that the process uses again | `SerializeToArray` into a buffer of the right size |
+| prost | `Message::decode`, on the heap | `Message::encode` into a `Vec` that the loop clears |
+| protobuf-go | `proto.Unmarshal` into a new message | `MarshalAppend` into a buffer that the loop uses again |
+| vtprotobuf | `UnmarshalVT` into a new message | `SizeVT` and `MarshalToSizedBufferVT` into a buffer that the loop uses again |
+| vtprotobuf-unsafe | `UnmarshalVTUnsafe`: strings and bytes point into the input | |
+
+Each decoder except the two of vtprotobuf checks that a proto3 string
+is valid UTF-8. The code that vtprotobuf generates copies the bytes of a
+string without a check.
+
+Decode, ns for one message (median of the runs):
+
+| shape | bytes | upb | upb-alias | upb-fasttable | upb-fasttable-alias | protobuf-cpp | prost | protobuf-go | vtprotobuf | vtprotobuf-unsafe |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| small | 54 | 46.2 | 45.2 | 30.4 | **28.3** | 86.0 | 47.8 | 147 | 77.0 | 57.6 |
+| nested | 223 | 434 | 417 | 307 | **270** | 663 | 521 | 1,778 | 1,005 | 879 |
+| numbers | 3,672 | 2,626 | 2,625 | 2,614 | 2,613 | **1,843** | 2,801 | 3,645 | 3,674 | 3,679 |
+| strings | 4,523 | 1,391 | 1,154 | 1,070 | **795** | 4,257 | 4,218 | 6,111 | 4,244 | 1,787 |
+| large | 114,754 | 113,403 | 109,394 | 91,960 | **84,845** | 128,754 | 204,339 | 332,036 | 239,156 | 181,834 |
+
+Encode, ns for one message (median of the runs):
+
+| shape | bytes | upb | protobuf-cpp | prost | protobuf-go | vtprotobuf |
+|---|---:|---:|---:|---:|---:|---:|
+| small | 54 | 47.6 | 15.0 | 16.7 | 89.9 | **14.0** |
+| nested | 223 | 383 | **173** | 308 | 905 | 186 |
+| numbers | 3,672 | **1,413** | 1,617 | 2,888 | 3,327 | 2,900 |
+| strings | 4,523 | **348** | 1,022 | 692 | 2,134 | 535 |
+| large | 114,754 | 81,203 | **51,760** | 67,710 | 185,823 | 53,708 |
+
+## Call benchmark
+
+The service is `bench.Bench` of `bench/grpc/proto/bench.proto`. `Unary`
+answers the `Small` it receives. `Stream` is a bidirectional stream that
+answers each `Small` it receives with that message. The message of each
+call is `codec/data/small.pb`, 54 bytes.
+
+The servers are in `bench/grpc/call/`:
+
+| server | code |
+|---|---|
+| cpp-cq | gRPC C++, the completion-queue API: one completion queue and one thread for each core |
+| cpp-callback | gRPC C++, the callback API |
+| tonic | tonic on the multi-thread tokio runtime, `tcp_nodelay` on |
+| go | grpc-go |
+
+The load generator, `bench/grpc/call/loadgen`, is Rust on `h2` and
+tokio, with one current-thread runtime for each thread. One server runs
+at a time, and the load generator connects to it on loopback.
+
+- A unary call is one HTTP/2 stream. Its latency is from the request
+  headers to the trailers.
+- A streaming call is one message and its answer on a stream that stays
+  open. Each slot keeps one stream, and sends the next message when the
+  answer to the last one arrives.
+- The pingpong load keeps one call in flight on one connection.
+- The saturated load keeps 8 calls in flight on each of 16 connections,
+  128 in all, from 4 threads.
+- One core: the server runs on CPU 0. All cores: the server runs on
+  CPUs 0 to 3. The load generator always runs on CPUs 4 to 7, so that it
+  does not take processor time from the server.
+- TLS is TLS 1.3 with `TLS_AES_128_GCM_SHA256` and a P-256 certificate.
+  The load generator asks for `h2` through ALPN.
+
+Each run has a warmup of 2 s and a measured window of 5 s. The latency of
+each call goes into an HDR histogram. The processor time of a call is the
+user and system time of the server process in the window (from
+`/proc/<pid>/stat`), divided by the calls. The peak RSS is the server's
+`VmHWM`. A second pass of 3 s counts allocations: for C++ and Rust an
+`LD_PRELOAD` library (`call/alloc/count.c`) counts each `malloc`,
+`calloc`, `realloc` and `memalign` and the bytes it asks for, and grpc-go
+reads `/gc/heap/allocs:objects` and `/gc/heap/allocs:bytes` of
+`runtime/metrics`. Each cell has three runs, and the tables give the run
+with the median calls a second. The spread is the difference between the
+fastest and the slowest of the three runs, divided by the median.
+
+Unary calls, pingpong, 1 in flight:
+
+| transport | cores | server | calls/s | spread | p50 µs | p99 µs | CPU µs/call | allocs/call | bytes/call | peak RSS MiB |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | cpp-cq | 16,556 | 2% | 59.2 | 71.9 | 31.83 | 40.0 | 21,041 | 37.3 |
+| h2c | 1 | cpp-callback | 18,707 | 2% | 53.9 | 62.3 | 35.60 | 48.0 | 21,921 | 32.5 |
+| h2c | 1 | tonic | 21,421 | 4% | 46.5 | 54.8 | 16.31 | 35.0 | 22,525 | 5.1 |
+| h2c | 1 | go | 18,820 | 1% | 54.6 | 64.3 | 26.54 | 52.0 | 3,754 | 24.5 |
+| h2c | 4 | cpp-cq | 10,644 | 2% | 93.4 | 109.8 | 57.31 | 40.0 | 21,041 | 41.4 |
+| h2c | 4 | cpp-callback | 13,411 | 1% | 73.1 | 97.6 | 77.98 | 48.0 | 21,922 | 32.6 |
+| h2c | 4 | tonic | 21,869 | 3% | 46.2 | 53.8 | 16.06 | 35.0 | 22,525 | 11.2 |
+| h2c | 4 | go | 16,446 | 2% | 59.4 | 79.1 | 45.97 | 52.1 | 3,782 | 31.5 |
+| tls | 1 | cpp-cq | 15,006 | 15% | 65.3 | 80.1 | 37.70 | 42.1 | 21,546 | 38.0 |
+| tls | 1 | cpp-callback | 16,200 | 1% | 61.3 | 72.1 | 43.15 | 50.1 | 22,427 | 33.9 |
+| tls | 1 | tonic | 20,282 | 4% | 48.9 | 58.8 | 17.65 | 38.0 | 22,807 | 6.3 |
+| tls | 1 | go | 18,401 | 0% | 55.0 | 67.8 | 27.82 | 52.1 | 3,757 | 25.3 |
+| tls | 4 | cpp-cq | 10,029 | 3% | 98.4 | 122.0 | 63.81 | 42.1 | 21,546 | 42.8 |
+| tls | 4 | cpp-callback | 11,816 | 2% | 83.5 | 108.4 | 81.24 | 50.1 | 22,428 | 33.9 |
+| tls | 4 | tonic | 20,682 | 1% | 48.1 | 57.3 | 17.21 | 38.0 | 22,807 | 12.4 |
+| tls | 4 | go | 15,843 | 1% | 61.7 | 85.8 | 47.70 | 52.0 | 3,800 | 32.3 |
+
+Stream calls, pingpong, 1 in flight:
+
+| transport | cores | server | calls/s | spread | p50 µs | p99 µs | CPU µs/call | allocs/call | bytes/call | peak RSS MiB |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | cpp-cq | 18,587 | 5% | 53.6 | 62.9 | 26.25 | 20.0 | 1,772 | 36.8 |
+| h2c | 1 | cpp-callback | 20,703 | 5% | 49.3 | 59.8 | 29.15 | 24.0 | 1,996 | 32.5 |
+| h2c | 1 | tonic | 24,010 | 2% | 41.9 | 48.0 | 14.16 | 1.0 | 25 | 5.1 |
+| h2c | 1 | go | 22,366 | 6% | 45.5 | 54.5 | 20.46 | 12.0 | 479 | 24.4 |
+| h2c | 4 | cpp-cq | 12,041 | 1% | 81.9 | 97.5 | 47.33 | 20.0 | 1,772 | 41.2 |
+| h2c | 4 | cpp-callback | 14,392 | 1% | 69.1 | 89.6 | 62.39 | 24.0 | 1,995 | 32.5 |
+| h2c | 4 | tonic | 22,275 | 2% | 44.4 | 52.9 | 21.71 | 1.0 | 25 | 11.2 |
+| h2c | 4 | go | 21,895 | 7% | 45.3 | 67.1 | 36.58 | 12.0 | 482 | 29.4 |
+| tls | 1 | cpp-cq | 16,533 | 2% | 59.1 | 72.8 | 31.55 | 22.1 | 2,199 | 39.0 |
+| tls | 1 | cpp-callback | 18,095 | 1% | 55.1 | 66.4 | 33.82 | 26.1 | 2,423 | 33.9 |
+| tls | 1 | tonic | 22,895 | 2% | 43.6 | 51.1 | 15.11 | 3.0 | 183 | 6.4 |
+| tls | 1 | go | 21,773 | 2% | 46.5 | 56.1 | 20.20 | 12.0 | 481 | 24.9 |
+| tls | 4 | cpp-cq | 10,671 | 2% | 93.1 | 106.6 | 55.84 | 22.1 | 2,199 | 43.4 |
+| tls | 4 | cpp-callback | 13,831 | 4% | 71.2 | 97.1 | 64.00 | 26.1 | 2,423 | 34.0 |
+| tls | 4 | tonic | 20,593 | 1% | 49.3 | 60.5 | 24.28 | 3.0 | 183 | 12.4 |
+| tls | 4 | go | 20,441 | 4% | 48.3 | 68.3 | 38.74 | 12.0 | 485 | 32.0 |
+
+Unary calls, saturated, 128 in flight:
+
+| transport | cores | server | calls/s | spread | p50 µs | p99 µs | CPU µs/call | allocs/call | bytes/call | peak RSS MiB |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | cpp-cq | 63,468 | 1% | 2,080.8 | 3,299.3 | 15.79 | 39.0 | 20,918 | 39.9 |
+| h2c | 1 | cpp-callback | 71,278 | 6% | 1,283.1 | 9,404.4 | 14.03 | 46.7 | 21,774 | 44.6 |
+| h2c | 1 | tonic | 162,900 | 4% | 801.3 | 1,217.5 | 6.14 | 35.0 | 22,608 | 5.2 |
+| h2c | 1 | go | 123,887 | 4% | 968.7 | 2,156.5 | 8.05 | 50.5 | 3,773 | 24.7 |
+| h2c | 4 | cpp-cq | 224,399 | 3% | 499.2 | 1,673.2 | 17.13 | 38.7 | 20,910 | 46.7 |
+| h2c | 4 | cpp-callback | 245,426 | 1% | 137.3 | 6,873.1 | 16.16 | 46.8 | 21,783 | 46.6 |
+| h2c | 4 | tonic | 400,490 | 1% | 302.1 | 709.1 | 9.52 | 35.0 | 22,616 | 11.3 |
+| h2c | 4 | go | 245,694 | 11% | 372.2 | 1,837.1 | 12.94 | 50.6 | 3,846 | 35.8 |
+| tls | 1 | cpp-cq | 47,473 | 2% | 2,750.5 | 4,476.9 | 21.06 | 40.9 | 21,411 | 41.6 |
+| tls | 1 | cpp-callback | 54,088 | 0% | 1,633.3 | 9,175.0 | 18.49 | 48.6 | 22,246 | 46.0 |
+| tls | 1 | tonic | 150,707 | 2% | 867.3 | 1,336.3 | 6.63 | 37.1 | 22,886 | 6.4 |
+| tls | 1 | go | 118,413 | 1% | 994.3 | 2,203.6 | 8.45 | 50.6 | 3,781 | 25.6 |
+| tls | 4 | cpp-cq | 175,928 | 2% | 664.6 | 1,777.7 | 21.85 | 40.4 | 21,385 | 48.1 |
+| tls | 4 | cpp-callback | 193,614 | 1% | 176.9 | 7,589.9 | 20.61 | 48.6 | 22,253 | 48.0 |
+| tls | 4 | tonic | 384,441 | 4% | 321.5 | 735.7 | 9.99 | 37.2 | 22,894 | 12.5 |
+| tls | 4 | go | 223,539 | 12% | 406.8 | 1,912.8 | 14.05 | 50.7 | 3,870 | 36.9 |
+
+Stream calls, saturated, 128 in flight:
+
+| transport | cores | server | calls/s | spread | p50 µs | p99 µs | CPU µs/call | allocs/call | bytes/call | peak RSS MiB |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | cpp-cq | 101,364 | 9% | 1,294.3 | 1,840.1 | 9.87 | 18.2 | 1,582 | 37.2 |
+| h2c | 1 | cpp-callback | 128,300 | 3% | 727.6 | 9,199.6 | 7.81 | 22.8 | 1,893 | 43.2 |
+| h2c | 1 | tonic | 392,391 | 3% | 379.9 | 521.5 | 2.55 | 1.0 | 80 | 6.1 |
+| h2c | 1 | go | 455,705 | 1% | 283.9 | 1,134.6 | 2.19 | 10.7 | 455 | 25.9 |
+| h2c | 4 | cpp-cq | 299,681 | 3% | 391.7 | 1,130.5 | 12.83 | 18.2 | 1,585 | 46.8 |
+| h2c | 4 | cpp-callback | 372,299 | 3% | 132.0 | 2,768.9 | 10.57 | 22.7 | 1,898 | 42.6 |
+| h2c | 4 | tonic | 876,873 | 5% | 140.0 | 325.6 | 4.47 | 1.0 | 83 | 11.3 |
+| h2c | 4 | go | 777,458 | 6% | 140.5 | 791.6 | 4.44 | 10.7 | 464 | 35.7 |
+| tls | 1 | cpp-cq | 68,251 | 14% | 1,931.3 | 2,983.9 | 14.65 | 20.3 | 2,010 | 39.2 |
+| tls | 1 | cpp-callback | 83,279 | 10% | 974.8 | 9,060.4 | 12.01 | 24.4 | 2,330 | 46.0 |
+| tls | 1 | tonic | 353,295 | 6% | 423.4 | 567.3 | 2.83 | 1.8 | 227 | 7.5 |
+| tls | 1 | go | 422,231 | 2% | 302.6 | 1,178.6 | 2.37 | 10.7 | 454 | 24.5 |
+| tls | 4 | cpp-cq | 226,948 | 2% | 518.4 | 1,396.7 | 16.74 | 19.9 | 1,991 | 48.4 |
+| tls | 4 | cpp-callback | 270,215 | 0% | 198.7 | 3,342.3 | 14.67 | 24.3 | 2,317 | 44.0 |
+| tls | 4 | tonic | 811,165 | 5% | 152.3 | 349.4 | 4.83 | 2.1 | 234 | 12.5 |
+| tls | 4 | go | 746,021 | 7% | 145.5 | 843.3 | 4.63 | 10.7 | 461 | 37.0 |
+
+## Reading the numbers
+
+### Codec
+
+- upb with its fast-table decoder and with strings that point into the
+  input decodes fastest in four of the five shapes. On packed numbers
+  the protobuf C++ runtime decodes fastest (1,843 ns against 2,613 ns for
+  upb), and the fast table changes the time of upb by less than 1%.
+- No implementation encodes fastest on each shape. vtprotobuf is fastest
+  on small, the protobuf C++ runtime on nested and large, and upb on
+  numbers and strings.
+- The Go decoders allocate. Their three runs differ by up to 25%, with
+  the host quiet. The three runs of each other cell differ by 3% at
+  most, except one run of the prost encode of large.
+- An sx decode gives strings as views into one copy of the input. The
+  columns to compare are upb-alias, upb-fasttable-alias and
+  vtprotobuf-unsafe, and the sx time includes the copy.
+
+### Calls
+
+- tonic gives the most calls a second in each cell except the saturated
+  stream cells on one core. There grpc-go gives the most: 455,705 over
+  cleartext and 422,231 over TLS.
+- tonic has the lowest p99 in each saturated cell and the lowest
+  processor time for one call in each pingpong cell. Its peak RSS is 5
+  to 12.5 MiB, against 24 to 37 MiB for grpc-go and 32 to 48 MiB for
+  gRPC C++.
+- gRPC C++ gives fewer calls a second than tonic in each cell, with both
+  of its APIs. Its callback API is within 1% of grpc-go in two cleartext
+  unary cells (pingpong on one core, saturated on 4 cores), and slower
+  in the others. The callback API has the highest p99 in each saturated
+  cell, 2.8 to 9.4 ms.
+- With one call in flight, a server on 4 cores gives fewer calls a
+  second than on one core, except tonic on unary calls (2% more). The
+  completion-queue server loses the most: from 16,556 to 10,644 unary
+  calls a second over cleartext.
+- With one call in flight, the lowest p50 is 41.9 µs (tonic, stream,
+  cleartext, one core).
+- On a stream, tonic allocates once for each call over cleartext and 2
+  to 3 times over TLS. grpc-go allocates 11 to 12 times, and gRPC C++ 18
+  to 26 times. The counts of grpc-go are of heap objects only:
+  `runtime/metrics` does not count goroutine stacks.
+- The load generator used at most 65% of its 4 cores (tonic, stream,
+  TLS, 4 cores).
