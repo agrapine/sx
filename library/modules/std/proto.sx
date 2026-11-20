@@ -1,0 +1,384 @@
+// proto — the protobuf runtime: the wire format that each message's own
+// `size`, `encode` and `decode` are written against.
+//
+//     bytes := proto.encode(*point);          // owned, from context.allocator
+//     back := try proto.decode(Point, bytes);
+//
+// A message is a struct with an impl of `proto.Message`. `size` gives the
+// bytes of its encoding. `encode` writes its fields into a `Writer`, which
+// fills a buffer of that size from its end to its start: a field goes in
+// front of the fields after it, so a message writes its fields last to first,
+// and the length of a nested message is known when its body is written.
+// `decode` reads tags from a `Reader` while `more()` is true, and reads the
+// value of each field it knows. It hands each other tag to `Reader.keep`,
+// which adds the field's bytes to a list for `encode` to write back.
+//
+// A value written or read here is one value of its kind, with no tag:
+// `tag` writes and reads the tag of a field. A `Reader` gives a string or a
+// bytes field as a view into its input. Each read checks its bytes against the
+// end of the body it reads, and raises a member of `proto.Error` where they
+// are not there or not well formed.
+proto :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/list.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/encoding.sx";
+
+    Error :: error {
+        // A field runs past the end of the bytes that hold it.
+        Truncated;
+        // A varint of more than ten bytes, a field number 0, a wire type 6
+        // or 7, or a group whose end is missing or names another field.
+        Malformed;
+        // A string field holds bytes that are not UTF-8.
+        NotUtf8;
+        // Messages and groups nest deeper than DEPTH_LIMIT.
+        TooDeep;
+    }
+
+    DEPTH_LIMIT :: 100;
+
+    Wire :: enum u32 {
+        varint = 0;
+        fixed64 = 1;
+        len = 2;
+        sgroup = 3;
+        egroup = 4;
+        fixed32 = 5;
+    }
+
+    Message :: constraint {
+        size   :: (self: *Self) -> i64;
+        encode :: (self: *Self, w: *Writer);
+        decode :: (self: *Self, r: *Reader) -> !Error;
+    }
+
+    // The encoding of `m`, owned, from context.allocator.
+    encode :: (m: *$T/Message) -> []u8 {
+        n := m.size();
+        raw := context.allocator.allocBytes(n);
+        if raw == null { @panic("proto.encode: out of memory"); }
+        out : []u8 = .{ ptr = raw.([*]u8), len = n };
+        w := Writer.init(out);
+        m.encode(*w);
+        out
+    }
+
+    // The `T` that `bytes` encode. Its strings and bytes are views into
+    // `bytes`, and its lists come from context.allocator.
+    decode :: ($T: Type/Message, bytes: []u8) -> (T, !Error) {
+        m : T;
+        r := Reader.init(bytes);
+        try m.decode(*r);
+        m
+    }
+
+    // The pair of a map field: on the wire, a message of two fields, the key
+    // as field 1 and the value as field 2.
+    Entry :: struct ($K: Type, $V: Type) {
+        key: K;
+        value: V;
+    }
+
+    varintSize :: (v: u64) -> i64 {
+        n : i64 = 1;
+        x := v;
+        while x >= 0x80 {
+            x >>= 7;
+            n += 1;
+        }
+        n
+    }
+
+    int32Size :: (v: i32) -> i64 => varintSize(v.(i64).(u64));
+    int64Size :: (v: i64) -> i64 => varintSize(v.(u64));
+    sint32Size :: (v: i32) -> i64 => varintSize(zigzag32(v));
+    sint64Size :: (v: i64) -> i64 => varintSize(zigzag64(v));
+    tagSize :: (field: u32) -> i64 => varintSize(field << 3);
+
+    // The bytes of a length-delimited value of `n` bytes: its length, then
+    // the value.
+    lenSize :: (n: i64) -> i64 => varintSize(n.(u64)) + n;
+
+    private zigzag32 :: (v: i32) -> u32 => ((v << 1) ^ (v >> 31)).(u32);
+    private zigzag64 :: (v: i64) -> u64 => ((v << 1) ^ (v >> 63)).(u64);
+    private unzigzag32 :: (u: u32) -> i32 => (u >> 1).(i32) ^ -(u & 1).(i32);
+    private unzigzag64 :: (u: u64) -> i64 => (u >> 1).(i64) ^ -(u & 1).(i64);
+
+    // Each write puts its bytes in front of the bytes written before it. The
+    // buffer has room for every write: a message's `size` is the room its
+    // `encode` takes.
+    Writer :: struct {
+        buf: [*]u8;
+        pos: i64;
+        end: i64;
+
+        init :: (bytes: []u8) -> Writer => Writer{ buf = bytes.ptr, pos = bytes.len, end = bytes.len };
+
+        len :: (w: *Writer) -> i64 @get => w.end - w.pos;
+        written :: (w: *Writer) -> []u8 => w.buf[w.pos..w.end];
+
+        // The key of a field: its number and the wire type of its value.
+        tag :: (w: *Writer, field: u32, wire: Wire) => w.varint((field << 3) | wire);
+
+        varint :: (w: *Writer, v: u64) {
+            if v < 0x80 {
+                p := w.pos - 1;
+                w.pos = p;
+                w.buf[p] = v.(u8);
+                return;
+            }
+            p := w.pos - varintSize(v);
+            w.pos = p;
+            putVarint(w.buf, p, v);
+        }
+
+        // A negative value takes ten bytes, as an int64 does.
+        int32 :: (w: *Writer, v: i32) => w.varint(v.(i64).(u64));
+        int64 :: (w: *Writer, v: i64) => w.varint(v.(u64));
+        uint32 :: (w: *Writer, v: u32) => w.varint(v);
+        uint64 :: (w: *Writer, v: u64) => w.varint(v);
+        sint32 :: (w: *Writer, v: i32) => w.varint(zigzag32(v));
+        sint64 :: (w: *Writer, v: i64) => w.varint(zigzag64(v));
+
+        `bool :: (w: *Writer, v: bool) {
+            p := w.pos - 1;
+            w.pos = p;
+            w.buf[p] = v.(u8);
+        }
+
+        // The wire is little-endian, as each target of sx is, so a fixed
+        // value's bytes are its bytes in memory.
+        fixed32 :: (w: *Writer, v: u32) {
+            p := w.pos - 4;
+            w.pos = p;
+            c.memcpy(*w.buf[p], *v, 4);
+        }
+
+        fixed64 :: (w: *Writer, v: u64) {
+            p := w.pos - 8;
+            w.pos = p;
+            c.memcpy(*w.buf[p], *v, 8);
+        }
+
+        sfixed32 :: (w: *Writer, v: i32) => w.fixed32(v.(u32));
+        sfixed64 :: (w: *Writer, v: i64) => w.fixed64(v.(u64));
+        float :: (w: *Writer, v: f32) => w.fixed32(@reinterpret(u32, v));
+        double :: (w: *Writer, v: f64) => w.fixed64(@reinterpret(u64, v));
+
+        // `v` as a length-delimited value: its length, then its bytes.
+        bytes :: (w: *Writer, v: []u8) {
+            w.raw(v);
+            w.varint(v.len.(u64));
+        }
+
+        str :: (w: *Writer, v: string) => w.bytes(v);
+
+        // `m` as a length-delimited value: the length of its fields, then the
+        // fields.
+        message :: (w: *Writer, m: *$T/Message) {
+            start := w.len;
+            m.encode(w);
+            w.varint((w.len - start).(u64));
+        }
+
+        // `v` as it is, with no length: the fields that `Reader.keep` kept.
+        raw :: (w: *Writer, v: []u8) {
+            p := w.pos - v.len;
+            w.pos = p;
+            if v.len > 0 { c.memcpy(*w.buf[p], v.ptr, v.len); }
+        }
+    }
+
+    // Reads a message from bytes that live as long as what it gives: a
+    // string or a bytes field is a view into them. `end` is the end of the
+    // body being read, a nested message's while one is open.
+    Reader :: struct {
+        buf: [*]u8;
+        pos: i64;
+        end: i64;
+        depth: i64 = 0;
+
+        init :: (bytes: []u8) -> Reader => Reader{ buf = bytes.ptr, pos = 0, end = bytes.len };
+
+        more :: (r: *Reader) -> bool => r.pos < r.end;
+
+        // A tag's wire type is checked where its field is read: a known
+        // field by the read its tag asks for, another by `keep` or `skip`.
+        tag :: (r: *Reader) -> (u32, !Error) {
+            p := r.pos;
+            if p < r.end {
+                b := r.buf[p];
+                if 8 <= b < 0x80 {
+                    r.pos = p + 1;
+                    return b;
+                }
+            }
+            v := try varintLong(r);
+            if v < 8 or v > 0xFFFFFFFF { raise .Malformed; }
+            v.(u32)
+        }
+
+        varint :: (r: *Reader) -> (u64, !Error) {
+            p := r.pos;
+            if p < r.end {
+                b := r.buf[p];
+                if b < 0x80 {
+                    r.pos = p + 1;
+                    return b;
+                }
+            }
+            try varintLong(r)
+        }
+
+        int32 :: (r: *Reader) -> (i32, !Error) => (try r.varint()).(i32);
+        int64 :: (r: *Reader) -> (i64, !Error) => (try r.varint()).(i64);
+        uint32 :: (r: *Reader) -> (u32, !Error) => (try r.varint()).(u32);
+        uint64 :: (r: *Reader) -> (u64, !Error) => try r.varint();
+        sint32 :: (r: *Reader) -> (i32, !Error) => unzigzag32((try r.varint()).(u32));
+        sint64 :: (r: *Reader) -> (i64, !Error) => unzigzag64(try r.varint());
+        `bool :: (r: *Reader) -> (bool, !Error) => (try r.varint()) != 0;
+
+        fixed32 :: (r: *Reader) -> (u32, !Error) {
+            p := r.pos;
+            if r.end - p < 4 { raise .Truncated; }
+            r.pos = p + 4;
+            b := r.buf;
+            b[p].(u32) | (b[p + 1].(u32) << 8) | (b[p + 2].(u32) << 16) | (b[p + 3].(u32) << 24)
+        }
+
+        fixed64 :: (r: *Reader) -> (u64, !Error) {
+            p := r.pos;
+            if r.end - p < 8 { raise .Truncated; }
+            r.pos = p + 8;
+            b := r.buf;
+            b[p].(u64) | (b[p + 1].(u64) << 8) | (b[p + 2].(u64) << 16) | (b[p + 3].(u64) << 24)
+                | (b[p + 4].(u64) << 32) | (b[p + 5].(u64) << 40) | (b[p + 6].(u64) << 48) | (b[p + 7].(u64) << 56)
+        }
+
+        sfixed32 :: (r: *Reader) -> (i32, !Error) => (try r.fixed32()).(i32);
+        sfixed64 :: (r: *Reader) -> (i64, !Error) => (try r.fixed64()).(i64);
+        float :: (r: *Reader) -> (f32, !Error) => @reinterpret(f32, try r.fixed32());
+        double :: (r: *Reader) -> (f64, !Error) => @reinterpret(f64, try r.fixed64());
+
+        bytes :: (r: *Reader) -> ([]u8, !Error) {
+            n := try r.length();
+            p := r.pos;
+            r.pos = p + n;
+            r.buf[p..p + n]
+        }
+
+        str :: (r: *Reader) -> (string, !Error) {
+            v := try r.bytes();
+            if !encoding.validUtf8(v) { raise .NotUtf8; }
+            v
+        }
+
+        // The length of a length-delimited value, which the bytes left hold.
+        length :: (r: *Reader) -> (i64, !Error) {
+            n := try r.varint();
+            if n > (r.end - r.pos).(u64) { raise .Truncated; }
+            n.(i64)
+        }
+
+        // `m.decode` reads the fields of the nested message, within its length.
+        message :: (r: *Reader, m: *$T/Message) -> !Error {
+            outer := try r.open();
+            try m.decode(r);
+            r.close(outer);
+        }
+
+        // Reads a length and makes the value it counts the body being read:
+        // `more()` is false at its end. Answers the end that `close` gives back.
+        open :: (r: *Reader) -> (i64, !Error) {
+            n := try r.length();
+            if r.depth >= DEPTH_LIMIT { raise .TooDeep; }
+            r.depth += 1;
+            outer := r.end;
+            r.end = r.pos + n;
+            outer
+        }
+
+        close :: (r: *Reader, outer: i64) {
+            r.depth -= 1;
+            r.end = outer;
+        }
+
+        // Reads past the value of the field whose tag was just read.
+        skip :: (r: *Reader, tag: u32) -> !Error {
+            match tag & 7 {
+                case 0: try r.varint();
+                case 1: try skipBytes(r, 8);
+                case 2: try skipBytes(r, try r.length());
+                case 3: try skipGroup(r, tag >> 3);
+                case 5: try skipBytes(r, 4);
+                else: raise .Malformed;
+            }
+        }
+
+        // Reads past the value of the field whose tag was just read, and adds
+        // the field, its tag and its value, to `into`.
+        keep :: (r: *Reader, tag: u32, into: *List(u8)) -> !Error {
+            start := r.pos;
+            try r.skip(tag);
+            n := varintSize(tag);
+            into.ensureCapacity(into.len + n + r.pos - start);
+            out := into.items.ptr;
+            at := into.items.len;
+            putVarint(out, at, tag);
+            at += n;
+            if r.pos > start { c.memcpy(*out[at], *r.buf[start], r.pos - start); }
+            into.items.len = at + r.pos - start;
+        }
+    }
+
+    // `v` as a varint, forward from `b[p]`.
+    private putVarint :: (b: [*]u8, p: i64, v: u64) {
+        at := p;
+        x := v;
+        while x >= 0x80 {
+            b[at] = x.(u8) | 0x80;
+            x >>= 7;
+            at += 1;
+        }
+        b[at] = x.(u8);
+    }
+
+    private varintLong :: (r: *Reader) -> (u64, !Error) {
+        v : u64 = 0;
+        shift : u64 = 0;
+        p := r.pos;
+        while shift < 64 {
+            if p >= r.end { raise .Truncated; }
+            b := r.buf[p];
+            p += 1;
+            if shift == 63 and b > 1 { raise .Malformed; }
+            v |= (b & 0x7F).(u64) << shift;
+            if b < 0x80 {
+                r.pos = p;
+                return v;
+            }
+            shift += 7;
+        }
+        raise .Malformed;
+    }
+
+    private skipBytes :: (r: *Reader, n: i64) -> !Error {
+        if r.end - r.pos < n { raise .Truncated; }
+        r.pos += n;
+    }
+
+    private skipGroup :: (r: *Reader, field: u32) -> !Error {
+        if r.depth >= DEPTH_LIMIT { raise .TooDeep; }
+        r.depth += 1;
+        while true {
+            t := try r.tag();
+            if (t & 7) == Wire.egroup {
+                if (t >> 3) != field { raise .Malformed; }
+                r.depth -= 1;
+                return;
+            }
+            try r.skip(t);
+        }
+    }
+}
