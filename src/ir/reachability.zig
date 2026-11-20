@@ -133,6 +133,12 @@ fn escapeCarriesFunction(m: *const Module, ty: types_mod.TypeId, seen: *std.Arra
         .slice => |sl| try escapeCarriesFunction(m, sl.element, seen, alloc),
         .array => |a| try escapeCarriesFunction(m, a.element, seen, alloc),
         .failable => |fl| try escapeCarriesFunction(m, fl.value, seen, alloc),
+        .@"enum" => |e| for (e.variants) |v| {
+            if (try escapeCarriesFunction(m, v.payload, seen, alloc)) break true;
+        } else false,
+        .@"error" => |e| for (e.tags) |member| {
+            if (try escapeCarriesFunction(m, m.types.memberPayload(member), seen, alloc)) break true;
+        } else false,
         .@"struct" => |s| blk: {
             if (s.is_protocol)
                 break :blk !(s.fields.len >= 2 and std.mem.eql(u8, m.types.getString(s.fields[1].name), "__tag"));
