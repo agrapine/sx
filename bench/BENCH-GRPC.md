@@ -4,8 +4,7 @@ This record holds the speed of the fastest C, C++, Rust and Go
 implementations of protobuf and of gRPC on one machine. The sx protobuf
 runtime is held to the codec numbers, and the sx gRPC client and server
 to the call numbers. The harness is in `bench/grpc/`. The numbers below
-are of one run on 2026-11-20, and its raw results are in
-`bench/grpc/results/`.
+are from 2026-11-20, and their raw results are in `bench/grpc/results/`.
 
 ## The machine
 
@@ -31,8 +30,10 @@ processes used at most 3.2 cores, in one sample of 5 s. In the first run
 of the third pass of the call benchmark, other processes used 7.9 to
 11.7 cores in the windows of 37 of the 64 cells, so the third pass ran
 again. Six cells of that second run saw more than 3 cores of other load,
-and ran a third time. No run in `results/call.jsonl` saw more than 3
-cores of other load.
+and ran a third time. The allocation pass of grpc-go (16 lines of
+`results/call.jsonl`) ran later on the same day, in a new VM from the
+same `machine.yaml`, and other processes used at most 1.5 cores during
+it. No run in `results/call.jsonl` saw more than 3 cores of other load.
 
 ## Versions
 
@@ -172,13 +173,18 @@ Each run has a warmup of 2 s and a measured window of 5 s. The latency of
 each call goes into an HDR histogram. The processor time of a call is the
 user and system time of the server process in the window (from
 `/proc/<pid>/stat`), divided by the calls. The peak RSS is the server's
-`VmHWM`. A second pass of 3 s counts allocations: for C++ and Rust an
+`VmHWM`. A second pass of 3 s counts allocations. For C++ and Rust, an
 `LD_PRELOAD` library (`call/alloc/count.c`) counts each `malloc`,
-`calloc`, `realloc` and `memalign` and the bytes it asks for, and grpc-go
-reads `/gc/heap/allocs:objects` and `/gc/heap/allocs:bytes` of
-`runtime/metrics`. Each cell has three runs, and the tables give the run
-with the median calls a second. The spread is the difference between the
-fastest and the slowest of the three runs, divided by the median.
+`calloc`, `realloc` and `memalign` and the bytes it asks for. grpc-go
+reads `runtime/metrics`. Its count is `/gc/heap/allocs:objects` plus
+`/gc/heap/tiny/allocs:objects`. The sum counts each heap allocation
+once, with each allocation of less than 16 bytes and no pointers that
+the runtime packs into a 16-byte block. Its bytes are
+`/gc/heap/allocs:bytes`: the size of the size class of each allocation
+and of each 16-byte block, not the bytes that the code asks for. Each
+cell has three runs, and the tables give the run with the median calls
+a second. The spread is the difference between the fastest and the
+slowest of the three runs, divided by the median.
 
 Unary calls, pingpong, 1 in flight:
 
@@ -187,19 +193,19 @@ Unary calls, pingpong, 1 in flight:
 | h2c | 1 | cpp-cq | 16,556 | 2% | 59.2 | 71.9 | 31.83 | 40.0 | 21,041 | 37.3 |
 | h2c | 1 | cpp-callback | 18,707 | 2% | 53.9 | 62.3 | 35.60 | 48.0 | 21,921 | 32.5 |
 | h2c | 1 | tonic | 21,421 | 4% | 46.5 | 54.8 | 16.31 | 35.0 | 22,525 | 5.1 |
-| h2c | 1 | go | 18,820 | 1% | 54.6 | 64.3 | 26.54 | 52.0 | 3,754 | 24.5 |
+| h2c | 1 | go | 18,820 | 1% | 54.6 | 64.3 | 26.54 | 56.0 | 3,753 | 24.5 |
 | h2c | 4 | cpp-cq | 10,644 | 2% | 93.4 | 109.8 | 57.31 | 40.0 | 21,041 | 41.4 |
 | h2c | 4 | cpp-callback | 13,411 | 1% | 73.1 | 97.6 | 77.98 | 48.0 | 21,922 | 32.6 |
 | h2c | 4 | tonic | 21,869 | 3% | 46.2 | 53.8 | 16.06 | 35.0 | 22,525 | 11.2 |
-| h2c | 4 | go | 16,446 | 2% | 59.4 | 79.1 | 45.97 | 52.1 | 3,782 | 31.5 |
+| h2c | 4 | go | 16,446 | 2% | 59.4 | 79.1 | 45.97 | 56.0 | 3,784 | 31.5 |
 | tls | 1 | cpp-cq | 15,006 | 15% | 65.3 | 80.1 | 37.70 | 42.1 | 21,546 | 38.0 |
 | tls | 1 | cpp-callback | 16,200 | 1% | 61.3 | 72.1 | 43.15 | 50.1 | 22,427 | 33.9 |
 | tls | 1 | tonic | 20,282 | 4% | 48.9 | 58.8 | 17.65 | 38.0 | 22,807 | 6.3 |
-| tls | 1 | go | 18,401 | 0% | 55.0 | 67.8 | 27.82 | 52.1 | 3,757 | 25.3 |
+| tls | 1 | go | 18,401 | 0% | 55.0 | 67.8 | 27.82 | 55.9 | 3,747 | 25.3 |
 | tls | 4 | cpp-cq | 10,029 | 3% | 98.4 | 122.0 | 63.81 | 42.1 | 21,546 | 42.8 |
 | tls | 4 | cpp-callback | 11,816 | 2% | 83.5 | 108.4 | 81.24 | 50.1 | 22,428 | 33.9 |
 | tls | 4 | tonic | 20,682 | 1% | 48.1 | 57.3 | 17.21 | 38.0 | 22,807 | 12.4 |
-| tls | 4 | go | 15,843 | 1% | 61.7 | 85.8 | 47.70 | 52.0 | 3,800 | 32.3 |
+| tls | 4 | go | 15,843 | 1% | 61.7 | 85.8 | 47.70 | 56.1 | 3,810 | 32.3 |
 
 Stream calls, pingpong, 1 in flight:
 
@@ -208,19 +214,19 @@ Stream calls, pingpong, 1 in flight:
 | h2c | 1 | cpp-cq | 18,587 | 5% | 53.6 | 62.9 | 26.25 | 20.0 | 1,772 | 36.8 |
 | h2c | 1 | cpp-callback | 20,703 | 5% | 49.3 | 59.8 | 29.15 | 24.0 | 1,996 | 32.5 |
 | h2c | 1 | tonic | 24,010 | 2% | 41.9 | 48.0 | 14.16 | 1.0 | 25 | 5.1 |
-| h2c | 1 | go | 22,366 | 6% | 45.5 | 54.5 | 20.46 | 12.0 | 479 | 24.4 |
+| h2c | 1 | go | 22,366 | 6% | 45.5 | 54.5 | 20.46 | 14.0 | 479 | 24.4 |
 | h2c | 4 | cpp-cq | 12,041 | 1% | 81.9 | 97.5 | 47.33 | 20.0 | 1,772 | 41.2 |
 | h2c | 4 | cpp-callback | 14,392 | 1% | 69.1 | 89.6 | 62.39 | 24.0 | 1,995 | 32.5 |
 | h2c | 4 | tonic | 22,275 | 2% | 44.4 | 52.9 | 21.71 | 1.0 | 25 | 11.2 |
-| h2c | 4 | go | 21,895 | 7% | 45.3 | 67.1 | 36.58 | 12.0 | 482 | 29.4 |
+| h2c | 4 | go | 21,895 | 7% | 45.3 | 67.1 | 36.58 | 14.1 | 482 | 29.4 |
 | tls | 1 | cpp-cq | 16,533 | 2% | 59.1 | 72.8 | 31.55 | 22.1 | 2,199 | 39.0 |
 | tls | 1 | cpp-callback | 18,095 | 1% | 55.1 | 66.4 | 33.82 | 26.1 | 2,423 | 33.9 |
 | tls | 1 | tonic | 22,895 | 2% | 43.6 | 51.1 | 15.11 | 3.0 | 183 | 6.4 |
-| tls | 1 | go | 21,773 | 2% | 46.5 | 56.1 | 20.20 | 12.0 | 481 | 24.9 |
+| tls | 1 | go | 21,773 | 2% | 46.5 | 56.1 | 20.20 | 14.0 | 481 | 24.9 |
 | tls | 4 | cpp-cq | 10,671 | 2% | 93.1 | 106.6 | 55.84 | 22.1 | 2,199 | 43.4 |
 | tls | 4 | cpp-callback | 13,831 | 4% | 71.2 | 97.1 | 64.00 | 26.1 | 2,423 | 34.0 |
 | tls | 4 | tonic | 20,593 | 1% | 49.3 | 60.5 | 24.28 | 3.0 | 183 | 12.4 |
-| tls | 4 | go | 20,441 | 4% | 48.3 | 68.3 | 38.74 | 12.0 | 485 | 32.0 |
+| tls | 4 | go | 20,441 | 4% | 48.3 | 68.3 | 38.74 | 13.9 | 482 | 32.0 |
 
 Unary calls, saturated, 128 in flight:
 
@@ -229,19 +235,19 @@ Unary calls, saturated, 128 in flight:
 | h2c | 1 | cpp-cq | 63,468 | 1% | 2,080.8 | 3,299.3 | 15.79 | 39.0 | 20,918 | 39.9 |
 | h2c | 1 | cpp-callback | 71,278 | 6% | 1,283.1 | 9,404.4 | 14.03 | 46.7 | 21,774 | 44.6 |
 | h2c | 1 | tonic | 162,900 | 4% | 801.3 | 1,217.5 | 6.14 | 35.0 | 22,608 | 5.2 |
-| h2c | 1 | go | 123,887 | 4% | 968.7 | 2,156.5 | 8.05 | 50.5 | 3,773 | 24.7 |
+| h2c | 1 | go | 123,887 | 4% | 968.7 | 2,156.5 | 8.05 | 54.2 | 3,757 | 24.7 |
 | h2c | 4 | cpp-cq | 224,399 | 3% | 499.2 | 1,673.2 | 17.13 | 38.7 | 20,910 | 46.7 |
 | h2c | 4 | cpp-callback | 245,426 | 1% | 137.3 | 6,873.1 | 16.16 | 46.8 | 21,783 | 46.6 |
 | h2c | 4 | tonic | 400,490 | 1% | 302.1 | 709.1 | 9.52 | 35.0 | 22,616 | 11.3 |
-| h2c | 4 | go | 245,694 | 11% | 372.2 | 1,837.1 | 12.94 | 50.6 | 3,846 | 35.8 |
+| h2c | 4 | go | 245,694 | 11% | 372.2 | 1,837.1 | 12.94 | 54.5 | 3,847 | 35.8 |
 | tls | 1 | cpp-cq | 47,473 | 2% | 2,750.5 | 4,476.9 | 21.06 | 40.9 | 21,411 | 41.6 |
 | tls | 1 | cpp-callback | 54,088 | 0% | 1,633.3 | 9,175.0 | 18.49 | 48.6 | 22,246 | 46.0 |
 | tls | 1 | tonic | 150,707 | 2% | 867.3 | 1,336.3 | 6.63 | 37.1 | 22,886 | 6.4 |
-| tls | 1 | go | 118,413 | 1% | 994.3 | 2,203.6 | 8.45 | 50.6 | 3,781 | 25.6 |
+| tls | 1 | go | 118,413 | 1% | 994.3 | 2,203.6 | 8.45 | 54.4 | 3,778 | 25.6 |
 | tls | 4 | cpp-cq | 175,928 | 2% | 664.6 | 1,777.7 | 21.85 | 40.4 | 21,385 | 48.1 |
 | tls | 4 | cpp-callback | 193,614 | 1% | 176.9 | 7,589.9 | 20.61 | 48.6 | 22,253 | 48.0 |
 | tls | 4 | tonic | 384,441 | 4% | 321.5 | 735.7 | 9.99 | 37.2 | 22,894 | 12.5 |
-| tls | 4 | go | 223,539 | 12% | 406.8 | 1,912.8 | 14.05 | 50.7 | 3,870 | 36.9 |
+| tls | 4 | go | 223,539 | 12% | 406.8 | 1,912.8 | 14.05 | 54.4 | 3,860 | 36.9 |
 
 Stream calls, saturated, 128 in flight:
 
@@ -250,19 +256,19 @@ Stream calls, saturated, 128 in flight:
 | h2c | 1 | cpp-cq | 101,364 | 9% | 1,294.3 | 1,840.1 | 9.87 | 18.2 | 1,582 | 37.2 |
 | h2c | 1 | cpp-callback | 128,300 | 3% | 727.6 | 9,199.6 | 7.81 | 22.8 | 1,893 | 43.2 |
 | h2c | 1 | tonic | 392,391 | 3% | 379.9 | 521.5 | 2.55 | 1.0 | 80 | 6.1 |
-| h2c | 1 | go | 455,705 | 1% | 283.9 | 1,134.6 | 2.19 | 10.7 | 455 | 25.9 |
+| h2c | 1 | go | 455,705 | 1% | 283.9 | 1,134.6 | 2.19 | 12.3 | 455 | 25.9 |
 | h2c | 4 | cpp-cq | 299,681 | 3% | 391.7 | 1,130.5 | 12.83 | 18.2 | 1,585 | 46.8 |
 | h2c | 4 | cpp-callback | 372,299 | 3% | 132.0 | 2,768.9 | 10.57 | 22.7 | 1,898 | 42.6 |
 | h2c | 4 | tonic | 876,873 | 5% | 140.0 | 325.6 | 4.47 | 1.0 | 83 | 11.3 |
-| h2c | 4 | go | 777,458 | 6% | 140.5 | 791.6 | 4.44 | 10.7 | 464 | 35.7 |
+| h2c | 4 | go | 777,458 | 6% | 140.5 | 791.6 | 4.44 | 12.3 | 464 | 35.7 |
 | tls | 1 | cpp-cq | 68,251 | 14% | 1,931.3 | 2,983.9 | 14.65 | 20.3 | 2,010 | 39.2 |
 | tls | 1 | cpp-callback | 83,279 | 10% | 974.8 | 9,060.4 | 12.01 | 24.4 | 2,330 | 46.0 |
 | tls | 1 | tonic | 353,295 | 6% | 423.4 | 567.3 | 2.83 | 1.8 | 227 | 7.5 |
-| tls | 1 | go | 422,231 | 2% | 302.6 | 1,178.6 | 2.37 | 10.7 | 454 | 24.5 |
+| tls | 1 | go | 422,231 | 2% | 302.6 | 1,178.6 | 2.37 | 12.3 | 455 | 24.5 |
 | tls | 4 | cpp-cq | 226,948 | 2% | 518.4 | 1,396.7 | 16.74 | 19.9 | 1,991 | 48.4 |
 | tls | 4 | cpp-callback | 270,215 | 0% | 198.7 | 3,342.3 | 14.67 | 24.3 | 2,317 | 44.0 |
 | tls | 4 | tonic | 811,165 | 5% | 152.3 | 349.4 | 4.83 | 2.1 | 234 | 12.5 |
-| tls | 4 | go | 746,021 | 7% | 145.5 | 843.3 | 4.63 | 10.7 | 461 | 37.0 |
+| tls | 4 | go | 746,021 | 7% | 145.5 | 843.3 | 4.63 | 12.3 | 460 | 37.0 |
 
 ## Reading the numbers
 
@@ -303,8 +309,9 @@ Stream calls, saturated, 128 in flight:
 - With one call in flight, the lowest p50 is 41.9 µs (tonic, stream,
   cleartext, one core).
 - On a stream, tonic allocates once for each call over cleartext and 2
-  to 3 times over TLS. grpc-go allocates 11 to 12 times, and gRPC C++ 18
-  to 26 times. The counts of grpc-go are of heap objects only:
-  `runtime/metrics` does not count goroutine stacks.
+  to 3 times over TLS. grpc-go allocates 12 to 14 times, and gRPC C++ 18
+  to 26 times. `runtime/metrics` does not count a goroutine stack as a
+  heap allocation, so the counts of grpc-go do not include goroutine
+  stacks.
 - The load generator used at most 65% of its 4 cores (tonic, stream,
   TLS, 4 cores).

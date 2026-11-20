@@ -47,6 +47,9 @@ func (server) Stream(s grpc.BidiStreamingServer[pb.Small, pb.Small]) error {
 
 // publishAllocs writes the count and the bytes of the heap allocations into
 // the first 16 bytes of path every 10 ms, in the layout of call/alloc/count.c.
+// allocs:objects counts a tiny block once, when it is allocated. Each tiny
+// allocation that fits into a block allocated before is in tiny/allocs:objects
+// only, and its bytes are in the bytes of its block.
 func publishAllocs(path string) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
@@ -60,11 +63,15 @@ func publishAllocs(path string) {
 		log.Fatal(err)
 	}
 	counts := (*[2]atomic.Uint64)(unsafe.Pointer(&mem[0]))
-	samples := []metrics.Sample{{Name: "/gc/heap/allocs:objects"}, {Name: "/gc/heap/allocs:bytes"}}
+	samples := []metrics.Sample{
+		{Name: "/gc/heap/allocs:objects"},
+		{Name: "/gc/heap/tiny/allocs:objects"},
+		{Name: "/gc/heap/allocs:bytes"},
+	}
 	for {
 		metrics.Read(samples)
-		counts[0].Store(samples[0].Value.Uint64())
-		counts[1].Store(samples[1].Value.Uint64())
+		counts[0].Store(samples[0].Value.Uint64() + samples[1].Value.Uint64())
+		counts[1].Store(samples[2].Value.Uint64())
 		time.Sleep(10 * time.Millisecond)
 	}
 }
