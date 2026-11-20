@@ -801,6 +801,7 @@ fn openBinder(self: *Lowering, fd: *const ast.FnDecl, node: *const Node, all: ?*
             if (!te.is_generic) return null;
             for (fd.type_params) |tp| if (std.mem.eql(u8, tp.name, te.name)) return null;
             if (self.type_bindings) |bindings| if (bindings.get(te.name)) |ty| if (ty != .unresolved) return null;
+            if (self.comptime_value_bindings) |values| if (values.contains(te.name)) return null;
             if (all) |list| list.append(self.alloc, node) catch @panic("out of memory");
             return node;
         },

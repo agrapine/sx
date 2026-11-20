@@ -2417,19 +2417,19 @@ pub fn genericInstanceMethodReturnType(self: *Lowering, gm: GenericStructMethod,
     defer scope.exit();
     const saved_values = self.comptime_value_bindings;
     defer self.comptime_value_bindings = saved_values;
+    self.comptime_value_bindings = gm.values;
     if (lower_returns.answersReturn(self, gm.fd)) {
         const saved_inline_call = self.inline_call;
         defer self.inline_call = saved_inline_call;
-        const inline_call: ?lower_returns.InlineCall = if (Lowering.hasComptimeParams(gm.fd))
-            lower_returns.typedInlineCall(self, gm.fd, args, bindings)
-        else
-            null;
+        const inline_call: ?lower_returns.InlineCall = if (Lowering.hasComptimeParams(gm.fd)) call: {
+            self.comptime_value_bindings = saved_values;
+            defer self.comptime_value_bindings = gm.values;
+            break :call lower_returns.typedInlineCall(self, gm.fd, args, bindings);
+        } else null;
         defer if (inline_call) |call| call.deinit(self.alloc);
         self.inline_call = inline_call;
-        self.comptime_value_bindings = gm.values;
         return lower_returns.typeOfDeclaration(self, gm.fd);
     }
-    self.comptime_value_bindings = gm.values;
     const saved_src = self.lexicalContext();
     defer self.restoreLexicalContext(saved_src);
     self.setFunctionContext(gm.fd);
