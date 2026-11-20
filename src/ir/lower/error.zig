@@ -620,6 +620,16 @@ fn channelPhrase(self: *Lowering, channel: ?TypeId) []const u8 {
     return std.fmt.allocPrint(self.alloc, "the error channel '{s}'", .{self.formatTypeName(c)}) catch unreachable;
 }
 
+/// Whether `claimed` holds every member of `chan`. An open channel has no
+/// static member set, so no arms cover it.
+pub fn armsCoverChannel(self: *Lowering, chan: TypeId, claimed: *const std.AutoHashMap(u64, ast.Span)) bool {
+    if (channelIsOpen(self, chan)) return false;
+    for (channelMembers(self, chan)) |m| {
+        if (!claimed.contains(m)) return false;
+    }
+    return true;
+}
+
 /// The members `set` carries, empty when `set` is not an error channel.
 fn channelMembers(self: *Lowering, set: TypeId) []const u32 {
     if (set.isBuiltin()) return &.{};

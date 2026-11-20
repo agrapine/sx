@@ -1126,12 +1126,20 @@ pub fn lowerIfExpr(self: *Lowering, node: *const Node, demand: lower_stmt.TailDe
         self.narrowSet(entry_snap.items);
     }
 
-    // Continue at merge
-    self.builder.switchToBlock(merge_bb);
+    if (!enterMerge(self, merge_bb)) return .dead;
     if (is_value) {
         return self.builder.blockParam(merge_bb, 0, result_type);
     }
     return self.builder.constInt(0, .void);
+}
+
+/// Enter the merge of an `if` or a `match`, whose every path ends at its own
+/// terminator. False when no path reaches the merge: the construct is
+/// `noreturn`, the merge holds `unreachable`, and the cursor is dead.
+fn enterMerge(self: *Lowering, merge_bb: BlockId) bool {
+    _ = self.builder.leave();
+    self.builder.switchToBlock(merge_bb);
+    return !self.currentBlockHasTerminator();
 }
 
 /// Try to evaluate an AST condition as a compile-time constant bool.
@@ -2368,9 +2376,19 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
             const pat_name = switch (pat.data) {
                 .enum_literal => |el| el.name,
                 .identifier => |id| id.name,
-                else => "",
+                else => {
+                    if (self.diagnostics) |diags| {
+                        diags.addFmt(.err, pat.span, "this match arm does not name a value of type '{s}'", .{self.formatTypeName(subject_ty)});
+                    }
+                    continue;
+                },
             };
-            const case_val: u64 = if (std.mem.eql(u8, pat_name, "some")) 1 else 0;
+            const case_val: u64 = if (std.mem.eql(u8, pat_name, "some")) 1 else if (std.mem.eql(u8, pat_name, "none")) 0 else {
+                if (self.diagnostics) |diags| {
+                    diags.addFmt(.err, pat.span, "no variant '{s}' on type '{s}'", .{ pat_name, self.formatTypeName(subject_ty) });
+                }
+                continue;
+            };
             claimCase(self, &claimed, &cases, case_val, arm_blocks.items[i], pat.span);
         } else {
             // Enum/value match: resolve variant name to actual tag value
@@ -2714,14 +2732,18 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
         }
         if (!found_default) {
             self.builder.switchToBlock(default_bb.?);
-            // Only an enum whose variants the arms cover leaves the default
-            // unreachable; any other subject can hold a value no arm names,
-            // which reaches the merge carrying the facts that hold at the
-            // `match`.
+            // Only a bool or an optional whose two values the arms name, an
+            // enum whose variants they cover, or a closed error channel whose
+            // members they cover, leaves the default unreachable; any other
+            // subject can hold a value no arm names, which reaches the merge
+            // carrying the facts that hold at the `match`.
             const is_exhaustive = blk: {
-                if (is_type_match or subject_ty.isBuiltin()) break :blk false;
+                if (is_type_match) break :blk false;
+                if (subject_ty == .bool or is_optional_match) break :blk claimed.contains(0) and claimed.contains(1);
+                if (subject_ty.isBuiltin()) break :blk false;
                 const ty_info = self.module.types.get(subject_ty);
                 if (ty_info == .@"enum") break :blk cases.items.len >= ty_info.@"enum".variants.len;
+                if (is_error_set_match) break :blk lower_error.armsCoverChannel(self, subject_ty, &claimed);
                 break :blk false;
             };
             if (is_exhaustive) {
@@ -2745,7 +2767,7 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
         self.narrowSet(entry_snap.items);
     }
 
-    self.builder.switchToBlock(merge_bb);
+    if (!enterMerge(self, merge_bb)) return .dead;
     if (has_value_merge) {
         return self.builder.blockParam(merge_bb, 0, result_type);
     }

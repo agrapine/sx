@@ -2392,6 +2392,7 @@ result := match opt {
     case .none: { 0; }
 };
 ```
+An arm that names anything else is an error.
 
 #### Optional Chaining (`?.`)
 Short-circuits field access on optionals:
@@ -4936,6 +4937,11 @@ its typed peer's type, as an untyped operand does in
 [§Arithmetic](#arithmetic); with no typed result the untyped default applies.
 A `null` result beside a `T` result makes the value `?T`.
 With `v : u8`, `if c then v else 0` is `u8`, and `if c then 1 else 2` is `i64`.
+A result that leaves (`return`, `raise`, `break`, `continue`, a `noreturn`
+call) takes no part in the meet. An `if` or a `match` whose every path leaves
+is `noreturn`. A `match` with no `else:` arm has one more path, for a subject
+value that no arm names, unless its arms name both values of a `bool` or an
+optional, every variant of an enum, or every member of a closed error channel.
 
 `then` is an optional delimiter between the condition and the result. It is
 **required** where the result's first token can continue the condition — `(`,
