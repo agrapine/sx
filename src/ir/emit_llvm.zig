@@ -563,7 +563,9 @@ pub const LLVMEmitter = struct {
             .objc_msg_send_value = null,
             .jni_slots = std.StringHashMap(JniSlotPair).init(alloc),
             .target_config = target_config,
-            .build_config = .{},
+            // The `@BuildOptions` type the build config snapshots, when the
+            // program declares it (every std program reaches modules/build.sx).
+            .build_config = .{ .options_ty = ir_mod.types.findByName(@constCast(&ir_mod.types).internString("@BuildOptions")) orelse .unresolved },
             .di_files = std.StringHashMap(c.LLVMMetadataRef).init(alloc),
             .frame_str_cache = std.StringHashMap(c.LLVMValueRef).init(alloc),
         };
@@ -623,10 +625,6 @@ pub const LLVMEmitter = struct {
         for (self.ir_mod.global_asm.items) |asm_text| {
             c.LLVMAppendModuleInlineAsm(self.llvm_module, asm_text.ptr, asm_text.len);
         }
-
-        // The `@BuildOptions` type the build config snapshots, when the program
-        // declares it (every std program reaches modules/build.sx).
-        self.build_config.options_ty = self.ir_mod.types.findByName(@constCast(&self.ir_mod.types).internString("@BuildOptions")) orelse .unresolved;
 
         // Pass 0: Declare and initialize globals
         self.emitGlobals();
@@ -1149,11 +1147,8 @@ pub const LLVMEmitter = struct {
         var tag: u32 = 0;
         var success: Value = .void_val;
         if (channel == fail_ty) {
-            // pure failable — the result IS the error tag (u32)
-            tag = switch (result) {
-                .int => |v| @truncate(@as(u64, @bitCast(v))),
-                else => 0,
-            };
+            // pure failable — the result IS the error channel
+            tag = escapedMember(result);
         } else {
             // value-carrying — the result is the `{values..., tag}` aggregate
             const fields = switch (result) {
@@ -1161,10 +1156,7 @@ pub const LLVMEmitter = struct {
                 else => return result,
             };
             if (fields.len == 0) return result;
-            tag = switch (fields[fields.len - 1]) {
-                .int => |v| @truncate(@as(u64, @bitCast(v))),
-                else => 0,
-            };
+            tag = escapedMember(fields[fields.len - 1]);
             success = if (fields.len == 2) fields[0] else .{ .aggregate = fields[0 .. fields.len - 1] };
         }
         if (tag == 0) {
@@ -1175,6 +1167,16 @@ pub const LLVMEmitter = struct {
         sx_trace_clear();
         self.comptime_failed = true;
         return null;
+    }
+
+    /// The member word of an escaped error channel: the word itself, or the
+    /// head of a payload-carrying channel's `{ member, payload }`.
+    fn escapedMember(channel: Value) u32 {
+        return switch (channel) {
+            .int => |v| @truncate(@as(u64, @bitCast(v))),
+            .aggregate => |parts| escapedMember(parts[0]),
+            else => 0,
+        };
     }
 
     /// Print the locked comptime-escape diagnostic: the raised tag name, the
@@ -1719,6 +1721,7 @@ pub const LLVMEmitter = struct {
                 return c.LLVMConstArray2(llvm_elem_ty, elem_vals.ptr, @intCast(elem_vals.len));
             }
             if (info == .@"enum" and info.@"enum".layout == null) return self.variantConst(info.@"enum", ty, fields, global_name);
+            if (info == .@"error") return self.channelConst(ty, fields, global_name);
             if (info == .@"union") return self.unionConst(ty, fields, global_name);
             // Only a flag-shaped optional reaches here as an aggregate: the VM
             // bridges a pointer-word one as the child's own Value and a
@@ -1783,6 +1786,23 @@ pub const LLVMEmitter = struct {
         }
         const parts = [_]c.LLVMValueRef{ tag_const, self.valueToLLVMConst(fields[1], payload_ty, global_name) };
         const offsets = [_]usize{ 0, self.ir_mod.types.payloadOffset(e) };
+        return self.packedConst(&parts, &offsets, self.ir_mod.types.typeSizeBytes(ty));
+    }
+
+    /// A payload-carrying channel's `{ member, payload }` value as a constant:
+    /// the member word, the member's payload in the area after it, and zero
+    /// bytes to the channel's size.
+    fn channelConst(self: *LLVMEmitter, ty: TypeId, fields: []const Value, global_name: []const u8) c.LLVMValueRef {
+        const llvm_ty = self.toLLVMType(ty);
+        const member: u32 = @intCast(fields[0].int);
+        const member_const = c.LLVMConstInt(self.cached_i32, member, 0);
+        const payload_ty = self.ir_mod.types.memberPayload(member);
+        if (payload_ty == .void) {
+            var parts = [_]c.LLVMValueRef{ member_const, c.LLVMConstNull(c.LLVMStructGetTypeAtIndex(llvm_ty, 1)) };
+            return c.LLVMConstStructInContext(self.context, &parts, 2, 0);
+        }
+        const parts = [_]c.LLVMValueRef{ member_const, self.valueToLLVMConst(fields[1], payload_ty, global_name) };
+        const offsets = [_]usize{ 0, 4 };
         return self.packedConst(&parts, &offsets, self.ir_mod.types.typeSizeBytes(ty));
     }
 

@@ -165,6 +165,106 @@ pub fn canonicalizeEntryPath(allocator: std.mem.Allocator, path: []const u8) []c
     return path;
 }
 
+/// The directory that holds `path`, as a path of its own: `.` for a bare
+/// name, `/` for a file at the root. `dirName` is the prefix an import path
+/// joins onto, `""` at the root.
+pub fn directoryOf(path: []const u8) []const u8 {
+    return std.fs.path.dirnamePosix(path) orelse ".";
+}
+
+/// `path` spelled from the directory `dir`, owned by `allocator`. Both are
+/// canonical (`canonicalizePath`), and each level `path` climbs out of `dir`
+/// is one `..` segment. Null when only the working directory relates the two
+/// and it is unknown.
+pub fn relativePath(allocator: std.mem.Allocator, dir: []const u8, path: []const u8) !?[]const u8 {
+    if (std.fs.path.isAbsolutePosix(dir) == std.fs.path.isAbsolutePosix(path)) {
+        if (try lexicalRelative(allocator, dir, path)) |rel| return rel;
+    }
+    // Read from `cwd`, the spelling the kernel climbs `..` by. `$PWD` gives the
+    // path instead when it climbs less and `dir` joined with it names `path` on
+    // disk: a `..` of `dir` read from `$PWD` can name another directory.
+    const working_dir = workingDir();
+    var best: ?[]const u8 = null;
+    errdefer if (best) |rel| allocator.free(rel);
+    for ([_]?[]const u8{ working_dir.cwd, working_dir.pwd }) |spelling| {
+        const rel = try relativeFrom(allocator, spelling orelse continue, dir, path);
+        if (best) |kept| {
+            if (climbs(rel) >= climbs(kept) or !try reaches(allocator, dir, rel, path)) {
+                allocator.free(rel);
+                continue;
+            }
+            allocator.free(kept);
+        }
+        best = rel;
+    }
+    return best;
+}
+
+/// Whether `rel` read from the directory `dir` names the file `path` names.
+fn reaches(allocator: std.mem.Allocator, dir: []const u8, rel: []const u8, path: []const u8) !bool {
+    const joined = try std.fs.path.join(allocator, &.{ dir, rel });
+    defer allocator.free(joined);
+    return sameFileIdentity(allocator, joined, path);
+}
+
+/// `relativePath` with a relative `dir` or `path` read from the directory `cwd`.
+fn relativeFrom(allocator: std.mem.Allocator, cwd: []const u8, dir: []const u8, path: []const u8) ![]const u8 {
+    const abs_dir = try absoluteFrom(allocator, cwd, dir);
+    defer allocator.free(abs_dir);
+    const abs_path = try absoluteFrom(allocator, cwd, path);
+    defer allocator.free(abs_path);
+    return (try lexicalRelative(allocator, abs_dir, abs_path)).?;
+}
+
+/// The number of `..` segments a `lexicalRelative` result starts with.
+fn climbs(rel: []const u8) usize {
+    var it = std.mem.tokenizeScalar(u8, rel, '/');
+    var count: usize = 0;
+    while (it.next()) |seg| : (count += 1) {
+        if (!std.mem.eql(u8, seg, "..")) break;
+    }
+    return count;
+}
+
+/// `path`, lexically normalized and absolute: a relative `path` is read
+/// from the directory `cwd`.
+fn absoluteFrom(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]const u8 {
+    if (std.fs.path.isAbsolutePosix(path)) return lexicalNormalize(allocator, path);
+    const joined = try std.fs.path.join(allocator, &.{ cwd, path });
+    defer allocator.free(joined);
+    return lexicalNormalize(allocator, joined);
+}
+
+/// `relativePath` over the segments alone: null when `dir` keeps a `..`
+/// segment past the prefix the two share, which only the names of the
+/// directories above could climb back.
+fn lexicalRelative(allocator: std.mem.Allocator, dir: []const u8, path: []const u8) !?[]const u8 {
+    var dir_it = std.mem.tokenizeScalar(u8, dir, '/');
+    var path_it = std.mem.tokenizeScalar(u8, path, '/');
+    var hops: usize = 0;
+    var rest: ?[]const u8 = null;
+    while (dir_it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (rest == null) {
+            const at = path_it.index;
+            if (path_it.next()) |p| {
+                if (std.mem.eql(u8, p, seg)) continue;
+            }
+            rest = path[at..];
+        }
+        if (std.mem.eql(u8, seg, "..")) return null;
+        hops += 1;
+    }
+    const tail = std.mem.trimStart(u8, rest orelse path[path_it.index..], "/");
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    for (0..hops) |_| try out.appendSlice(allocator, "../");
+    try out.appendSlice(allocator, tail);
+    if (out.items.len == 0) try out.append(allocator, '.');
+    if (out.items[out.items.len - 1] == '/') _ = out.pop();
+    return try out.toOwnedSlice(allocator);
+}
+
 /// A file's `(device, inode)` pair in the integer types its platform reports,
 /// compared field-wise. Zig defines `std.c.Stat` and `std.posix.Stat` as
 /// `void` on linux, so linux carries statx's split major/minor device id.
@@ -207,7 +307,9 @@ pub fn isFile(path: [:0]const u8) bool {
 /// the spelling that was actually probed.
 pub fn sameFileIdentity(allocator: std.mem.Allocator, a: []const u8, b: []const u8) bool {
     const az = allocator.dupeZ(u8, a) catch return false;
+    defer allocator.free(az);
     const bz = allocator.dupeZ(u8, b) catch return false;
+    defer allocator.free(bz);
     const sa = statPath(az) orelse return false;
     const sb = statPath(bz) orelse return false;
     return std.meta.eql(sa.identity, sb.identity);

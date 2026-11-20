@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const ast = @import("ast.zig");
+const imports = @import("imports.zig");
 
 const Node = ast.Node;
 
@@ -112,22 +113,25 @@ pub fn computeId(file: []const u8, declaration: []const u8, ordinal: u64) u64 {
 ///     so stripping that root yields the import path (`modules/std/core.sx`)
 ///     whether the library sits in a dev tree or an install prefix.
 ///  2. Everything else is relative to the compilation root — the main file's
-///     directory — so the same source names one path whatever directory `sx`
-///     ran from and whether the entry was spelled relatively or absolutely.
+///     directory, climbed out of with `..` — so the same source names one
+///     path whatever directory `sx` ran from and whether the entry was
+///     spelled relatively or absolutely. Joined onto the root, it is the path
+///     the file was read from.
 ///
 /// Both inputs must already have been through `imports.canonicalizePath`: the
 /// roots are built with `..` hops and the files are lexically normalized and
 /// cwd-relativized, so comparing raw spellings matches nothing.
 pub fn normalizeModulePath(
+    alloc: std.mem.Allocator,
     file: []const u8,
     stdlib_roots: []const []const u8,
     main_dir: ?[]const u8,
-) []const u8 {
+) ![]const u8 {
     for (stdlib_roots) |root| {
         if (stripDirPrefix(file, root)) |rel| return rel;
     }
     if (main_dir) |dir| {
-        if (stripDirPrefix(file, dir)) |rel| return rel;
+        if (try imports.relativePath(alloc, dir, file)) |rel| return rel;
     }
     return file;
 }
@@ -310,7 +314,7 @@ pub fn build(alloc: std.mem.Allocator, decls: []const *const Node, opts: Options
 fn walkModuleDecl(b: *Builder, node: *const Node) anyerror!void {
     if ((try b.seen.getOrPut(b.alloc, node)).found_existing) return;
     const raw_file = node.source_file orelse b.opts.main_file orelse "";
-    const module_path = normalizeModulePath(raw_file, b.opts.stdlib_roots, b.opts.main_dir);
+    const module_path = try normalizeModulePath(b.alloc, raw_file, b.opts.stdlib_roots, b.opts.main_dir);
     const declaration = try modulePrefix(b.alloc, module_path);
     var module = Builder{
         .alloc = b.alloc,

@@ -695,7 +695,12 @@ pub const Vm = struct {
     /// offsets. Builds the default context from its global constant.
     fn layoutConst(self: *Vm, table: *const types.TypeTable, cv: inst_mod.ConstantValue, ty: TypeId, addr: Addr) Error!void {
         switch (cv) {
-            .int => |v| try self.writeField(table, addr, ty, @bitCast(v)),
+            // A member of a payload-carrying channel: its member word over
+            // the zeroed payload area.
+            .int => |v| if (table.isPayloadCarryingChannel(ty))
+                try self.machine.writeWord(addr, member_bytes, @bitCast(v))
+            else
+                try self.writeField(table, addr, ty, @bitCast(v)),
             .boolean => |b| try self.writeField(table, addr, ty, @intFromBool(b)),
             .float => |v| try self.writeField(table, addr, ty, @bitCast(v)),
             .func_ref => |fid| try self.writeField(table, addr, ty, funcRefWord(fid)),
@@ -1034,7 +1039,11 @@ pub const Vm = struct {
     fn exec(self: *Vm, ins: *const Inst, ref: usize, frame: *Frame, ref_types: []const TypeId) Error!Step {
         switch (ins.op) {
             // ── Constants ───────────────────────────────────────
-            .const_int => |v| return .{ .value = normalizeWord(try self.requireTable(), ins.ty, @bitCast(v)) },
+            .const_int => |v| {
+                const table = try self.requireTable();
+                if (table.isPayloadCarryingChannel(ins.ty)) return .{ .value = try self.channelOf(table, ins.ty, @bitCast(v)) };
+                return .{ .value = normalizeWord(table, ins.ty, @bitCast(v)) };
+            },
             .const_bool => |v| return .{ .value = @intFromBool(v) },
             .const_float => |v| return .{ .value = @bitCast(v) },
             .const_null => {
@@ -1122,9 +1131,13 @@ pub const Vm = struct {
             },
 
             // ── Comparison (operand type drives signedness/kind) ─
+            // A channel compares by its member word.
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => |b| {
-                const r = try self.cmp(std.meta.activeTag(ins.op), (try self.refTy(ref_types, b.lhs)), frame.get(b.lhs.index()), frame.get(b.rhs.index()));
-                return .{ .value = @intFromBool(r) };
+                const table = try self.requireTable();
+                const lty = try self.refTy(ref_types, b.lhs);
+                const l = try self.memberWord(table, lty, frame.get(b.lhs.index()));
+                const r = try self.memberWord(table, try self.refTy(ref_types, b.rhs), frame.get(b.rhs.index()));
+                return .{ .value = @intFromBool(try self.cmp(std.meta.activeTag(ins.op), lty, l, r)) };
             },
 
             // ── Logical (operands already evaluated) ────────────
@@ -1136,6 +1149,8 @@ pub const Vm = struct {
             .widen, .narrow, .bitcast => |c| {
                 const table = try self.requireTable();
                 const raw = frame.get(c.operand.index());
+                if (table.isPayloadCarryingChannel(c.to)) return .{ .value = try self.channelRetype(table, raw, c.from, c.to) };
+                if (table.isPayloadCarryingChannel(c.from)) return .{ .value = normalizeWord(table, c.to, try self.memberWord(table, c.from, raw)) };
                 if (isFloat(c.from) and isFloat(c.to)) return .{ .value = floatWord(c.to, @bitCast(raw)) };
                 if (table.integerLayout(c.from)) |from| {
                     if (table.integerLayout(c.to)) |to| return .{ .value = to.normalize(from.normalize(raw)) };
@@ -1474,10 +1489,18 @@ pub const Vm = struct {
             },
 
             // ── Enums: a payloadless enum's value IS its tag; a payload enum's
-            // value is the address of its `{ tag, payload }` bytes ───────
+            // value is the address of its `{ tag, payload }` bytes, a
+            // payload-carrying channel's of its `{ member, payload }` bytes ──
             .enum_init => |ei| {
                 const uty = ins.ty;
-                const is_union = !uty.isBuiltin() and (try self.requireTable()).get(uty) == .@"enum" and (try self.requireTable()).get(uty).@"enum".hasPayload();
+                const table = try self.requireTable();
+                if (table.isPayloadCarryingChannel(uty)) {
+                    const addr = try self.channelOf(table, uty, @bitCast(ei.tag));
+                    if (!ei.payload.isNone())
+                        try self.writeField(table, addr + member_bytes, try self.refTy(ref_types, ei.payload), frame.get(ei.payload.index()));
+                    return .{ .value = addr };
+                }
+                const is_union = !uty.isBuiltin() and table.get(uty) == .@"enum" and table.get(uty).@"enum".hasPayload();
                 if (ei.payload.isNone() and !is_union) return .{ .value = @as(Reg, @bitCast(ei.tag)) };
                 // Payload enum { tag@0, payload@tag_size } — `{ header, payload words }`
                 // in the LLVM layout (see backend/llvm/types.zig). Allocate the
@@ -1485,7 +1508,6 @@ pub const Vm = struct {
                 // smaller variant leaves the tail zero), write the tag at offset 0,
                 // and copy the payload bytes in at `tag_size`; a payloadless
                 // variant leaves the area zero.
-                const table = try self.requireTable();
                 if (!is_union)
                     return self.failMsg("comptime VM: enum_init-with-payload on a payload-free result type not supported");
                 const tu = table.get(uty).@"enum";
@@ -1512,7 +1534,7 @@ pub const Vm = struct {
                 const v = frame.get(u.operand.index());
                 if (oty.isBuiltin()) return .{ .value = v }; // already an integer tag
                 const table = try self.requireTable();
-                if (table.get(oty) == .@"error") return .{ .value = v };
+                if (table.get(oty) == .@"error") return .{ .value = try self.memberWord(table, oty, v) };
                 if (table.get(oty) == .@"enum") {
                     const tu = table.get(oty).@"enum";
                     if (!tu.hasPayload()) return .{ .value = v }; // the word IS the tag
@@ -1537,6 +1559,7 @@ pub const Vm = struct {
                 const oty = (try self.refTy(ref_types, fa.base));
                 const base = frame.get(fa.base.index());
                 const table = try self.requireTable();
+                if (table.isPayloadCarryingChannel(oty)) return .{ .value = try self.readField(table, base + member_bytes, ins.ty) };
                 if (oty.isBuiltin() or table.get(oty) != .@"enum" or !table.get(oty).@"enum".hasPayload()) {
                     self.detail = "comptime VM: enum_payload on a payload-free operand";
                     return error.Unsupported;
@@ -1631,19 +1654,19 @@ pub const Vm = struct {
             // or hands back a `TypeId` handle.
             .error_member_name_get => |u| {
                 const table = try self.requireTable();
-                const id: u32 = @intCast(frame.get(u.operand.index()));
+                const id: u32 = @intCast(try self.memberWord(table, try self.refTy(ref_types, u.operand), frame.get(u.operand.index())));
                 return .{ .value = try self.makeStringValue(table, table.getTagName(id)) };
             },
             .error_name_get => |u| {
                 const table = try self.requireTable();
-                const id: u32 = @intCast(frame.get(u.operand.index()));
+                const id: u32 = @intCast(try self.memberWord(table, try self.refTy(ref_types, u.operand), frame.get(u.operand.index())));
                 const q = table.memberQualifiedName(self.gpa, id);
                 defer self.gpa.free(q);
                 return .{ .value = try self.makeStringValue(table, q) };
             },
             .error_owner_get => |u| {
                 const table = try self.requireTable();
-                const id: u32 = @intCast(frame.get(u.operand.index()));
+                const id: u32 = @intCast(try self.memberWord(table, try self.refTy(ref_types, u.operand), frame.get(u.operand.index())));
                 return .{ .value = @intCast(table.memberOwnerType(id).index()) };
             },
             // The live member's payload behind an `any` view. A channel is its
@@ -1651,16 +1674,17 @@ pub const Vm = struct {
             // members are all void has no area and views as `void`.
             .error_payload_view => |u| {
                 const table = try self.requireTable();
-                if (ref_types[u.operand.index()] != .any)
-                    return self.failMsg("comptime VM: @errorPayload of an error value needs its payload area, which a comptime channel register does not carry");
-                const view = frame.get(u.operand.index());
-                const data = try self.machine.readWord(view, 8);
-                const tid = TypeId.fromIndex(@intCast(try self.machine.readWord(view + 8, 8)));
-                const member: u32 = @intCast(try self.machine.readWord(data, 4));
-                const has_area = table.typeSizeBytes(tid) > 4;
-                const payload = if (has_area) table.memberPayload(member) else .void;
+                const operand = frame.get(u.operand.index());
+                const chan = try self.refTy(ref_types, u.operand);
+                // An `any` operand's data word points at the bytes of the channel it boxes.
+                const data = if (chan == .any) try self.machine.readWord(operand, 8) else operand;
+                const has_area = if (chan == .any)
+                    table.typeSizeBytes(TypeId.fromIndex(@intCast(try self.machine.readWord(operand + 8, 8)))) > member_bytes
+                else
+                    table.isPayloadCarryingChannel(chan);
+                const payload = if (has_area) table.memberPayload(@intCast(try self.machine.readWord(data, member_bytes))) else .void;
                 const addr = self.machine.allocBytes(table.typeSizeBytes(.any), table.typeAlignBytes(.any));
-                try self.machine.writeWord(addr, 8, if (has_area) data + 4 else 0);
+                try self.machine.writeWord(addr, 8, if (has_area) data + member_bytes else 0);
                 try self.machine.writeWord(addr + 8, 8, @intCast(payload.index()));
                 return .{ .value = addr };
             },
@@ -1756,23 +1780,25 @@ pub const Vm = struct {
             // ── Terminators ─────────────────────────────────────
             .br => |b| return .{ .jump = .{ .target = b.target, .args = b.args } },
             .cond_br => |b| {
-                if (frame.get(b.cond.index()) != 0) return .{ .jump = .{ .target = b.then_target, .args = b.then_args } };
+                const cond = try self.memberWord(try self.requireTable(), try self.refTy(ref_types, b.cond), frame.get(b.cond.index()));
+                if (cond != 0) return .{ .jump = .{ .target = b.then_target, .args = b.then_args } };
                 return .{ .jump = .{ .target = b.else_target, .args = b.else_args } };
             },
             // Multi-way branch on an integer discriminant: an enum/error tag, or a
             // type-category match where the operand is a `.type_value` whose word IS
             // its `TypeId` index (so the same i64 compare covers both).
             .switch_br => |sb| {
-                const raw = frame.get(sb.operand.index());
-                const operand: i64 = if (try self.refTy(ref_types, sb.operand) == .type_value)
-                    (try self.requireTable()).canonicalType(TypeId.fromIndex(try self.typeIdxOf(raw))).index()
+                const table = try self.requireTable();
+                const oty = try self.refTy(ref_types, sb.operand);
+                const raw = try self.memberWord(table, oty, frame.get(sb.operand.index()));
+                const operand: i64 = if (oty == .type_value)
+                    table.canonicalType(TypeId.fromIndex(try self.typeIdxOf(raw))).index()
                 else
                     @bitCast(raw);
                 for (sb.cases) |case| {
                     if (operand == case.value) return .{ .jump = .{ .target = case.target, .args = case.args } };
                 }
                 if (sb.category_cases.len > 0) {
-                    const table = try self.requireTable();
                     const tid = TypeId.fromIndex(try self.typeIdxOf(@bitCast(operand)));
                     for (sb.category_cases) |case| {
                         if (table.inCategory(tid, case.category)) return .{ .jump = .{ .target = case.target, .args = &.{} } };
@@ -2049,8 +2075,8 @@ pub const Vm = struct {
         if (ret.isBuiltin()) return;
         const table = try self.requireTable();
         const tag = switch (table.get(ret)) {
-            .@"error" => result,
-            .failable => |f| try self.readField(table, result + fieldOffset(table, ret, @intCast(table.failableValueSlotCount(f))), f.err),
+            .@"error" => try self.memberWord(table, ret, result),
+            .failable => |f| try self.memberWord(table, f.err, try self.readField(table, result + fieldOffset(table, ret, @intCast(table.failableValueSlotCount(f))), f.err)),
             else => return,
         };
         if (tag == 0) return;
@@ -3164,6 +3190,20 @@ pub const Vm = struct {
                     }
                     return .{ .aggregate = out };
                 }
+                if (info == .@"error") {
+                    // `{ member@0, payload area@4 }`, the payload read as the
+                    // member's declared payload: `{ member, payload }`, the
+                    // payload `void` for a member that carries none.
+                    const member: u32 = @intCast(try self.machine.readWord(reg, member_bytes));
+                    const payload_ty = table.memberPayload(member);
+                    const out = alloc.alloc(Value, 2) catch return self.failMsg("reg→value: out of memory (error)");
+                    out[0] = .{ .int = member };
+                    out[1] = if (payload_ty == .void)
+                        .void_val
+                    else
+                        try self.bridgeValue(alloc, table, try self.readField(table, reg + member_bytes, payload_ty), payload_ty, mode);
+                    return .{ .aggregate = out };
+                }
                 if (info == .@"enum" and info.@"enum".layout == null) {
                     // `{ tag@0, payload@tag_size }`, the payload read as the
                     // variant the tag selects: `{ tag, payload }`, the payload
@@ -3372,10 +3412,13 @@ pub const Vm = struct {
             .@"enum" => |e| followsPointerWidth(table, e.tag_type) or for (e.variants) |v| {
                 if (followsPointerWidth(table, v.payload)) break true;
             } else false,
+            .@"error" => |e| for (e.tags) |m| {
+                if (followsPointerWidth(table, table.memberPayload(m))) break true;
+            } else false,
             .array => |a| followsPointerWidth(table, a.element),
             .vector => |v| followsPointerWidth(table, v.element),
             .optional => |o| followsPointerWidth(table, o.child),
-            .failable => |f| followsPointerWidth(table, f.value),
+            .failable => |f| followsPointerWidth(table, f.value) or followsPointerWidth(table, f.err),
             else => false,
         };
     }
@@ -3397,28 +3440,24 @@ pub const Vm = struct {
             .@"enum" => |e| for (e.variants) |v| {
                 if (holdsAddress(table, v.payload)) break true;
             } else false,
+            .@"error" => |e| for (e.tags) |m| {
+                if (holdsAddress(table, table.memberPayload(m))) break true;
+            } else false,
             .array => |a| holdsAddress(table, a.element),
             .optional => |o| holdsAddress(table, o.child),
-            .failable => |f| holdsAddress(table, f.value),
+            .failable => |f| holdsAddress(table, f.value) or holdsAddress(table, f.err),
             else => false,
         };
     }
 
     /// How a value of type `ty` is held: a register word (scalar, pointer,
-    /// func-ref, enum tag, error tag, pointer-child or high-bit optional) or
-    /// by-address in comptime memory (struct, union, array, tuple, slice, string,
-    /// `{fnPtr, env}` closure, `any`, payload enum, any other optional).
+    /// func-ref, enum tag, payload-free error channel, pointer-child or
+    /// high-bit optional) or by-address in comptime memory (struct, union,
+    /// array, tuple, slice, string, `{fnPtr, env}` closure, `any`, payload
+    /// enum, payload-carrying error channel, any other optional).
     /// Everything else — `void`, `noreturn`, `unresolved`, vectors — is
     /// `.unsupported`.
     const Kind = enum { word, aggregate, unsupported };
-
-    /// The bytes a word-kind value occupies at its address: the type's size,
-    /// except an error channel, whose register holds only the leading tag word
-    /// of a slot its payload area widens.
-    fn wordBytes(table: *const types.TypeTable, ty: TypeId) usize {
-        if (!ty.isBuiltin() and table.get(ty) == .@"error") return 4;
-        return table.typeSizeBytes(ty);
-    }
 
     fn kindOf(table: *const types.TypeTable, ty: TypeId) Kind {
         if (table.integerLayout(ty) != null) return .word;
@@ -3436,7 +3475,10 @@ pub const Vm = struct {
             // `{ tag@0, payload@tag_size }` value held by-address (like
             // a struct) — same as the `enum_init` write path.
             .@"enum" => |e| if (e.hasPayload()) .aggregate else .word,
-            .@"error" => .word, // the error channel is a u32 tag id — a word
+            // A payload-free channel is its u32 member word. A channel whose
+            // members carry payloads is `{ member@0, payload area@4 }`, the
+            // backend's layout.
+            .@"error" => if (table.isPayloadCarryingChannel(ty)) .aggregate else .word,
             .@"struct", .@"union", .array, .slice, .failable, .closure => .aggregate,
             // `?T`: a one-word sentinel child is null-as-0 and a high-bit
             // optional is its storage word (word); else `{T, i1}` by-address.
@@ -3524,6 +3566,34 @@ pub const Vm = struct {
         };
     }
 
+    /// The bytes of a channel's u32 member word. A payload-carrying channel's
+    /// payload area follows it.
+    const member_bytes: Addr = 4;
+
+    /// The member word of `v`, a `ty` value: read from the head of a
+    /// payload-carrying channel, else `v` itself.
+    fn memberWord(self: *Vm, table: *const types.TypeTable, ty: TypeId, v: Reg) Error!Reg {
+        if (!table.isPayloadCarryingChannel(ty)) return v;
+        return self.machine.readWord(v, member_bytes);
+    }
+
+    /// A new payload-carrying channel `ty` carrying `member` over a zeroed
+    /// payload area.
+    fn channelOf(self: *Vm, table: *const types.TypeTable, ty: TypeId, member: Reg) Error!Addr {
+        const addr = self.machine.allocBytes(table.typeSizeBytes(ty), table.typeAlignBytes(ty));
+        try self.machine.writeWord(addr, member_bytes, member);
+        return addr;
+    }
+
+    /// `v`, a `from` value, as the payload-carrying channel `to`: its member
+    /// word and the payload bytes both channels reserve.
+    fn channelRetype(self: *Vm, table: *const types.TypeTable, v: Reg, from: TypeId, to: TypeId) Error!Addr {
+        const addr = try self.channelOf(table, to, try self.memberWord(table, from, v));
+        const n = @min(table.channelPayloadBytes(from), table.channelPayloadBytes(to));
+        if (n > 0) @memcpy(try self.machine.bytes(addr + member_bytes, n), try self.machine.bytes(v + member_bytes, n));
+        return addr;
+    }
+
     /// Read a value of type `ty` from comptime address `addr`: a scalar reads its
     /// bytes; an aggregate value IS its address (it lives inline at `addr`).
     /// Float registers hold f64 bits; f32 memory holds IEEE-754 single bits.
@@ -3535,8 +3605,7 @@ pub const Vm = struct {
         }
         return switch (kindOf(table, ty)) {
             .word => {
-                const sz = wordBytes(table, ty);
-                const raw = try self.machine.readWord(addr, sz);
+                const raw = try self.machine.readWord(addr, table.typeSizeBytes(ty));
                 return normalizeWord(table, ty, raw);
             },
             .aggregate => addr,
@@ -3613,7 +3682,7 @@ pub const Vm = struct {
                 // A narrow integer's spare storage bits are clear, as in the
                 // compiled image, so a `.high_bit` optional over it reads present.
                 const word = if (table.integerLayout(ty)) |layout| layout.storageWord(val) else val;
-                try self.machine.writeWord(addr, wordBytes(table, ty), word);
+                try self.machine.writeWord(addr, table.typeSizeBytes(ty), word);
             },
             .aggregate => {
                 const n = table.typeSizeBytes(ty);
