@@ -1145,6 +1145,11 @@ pub const TypeTable = struct {
         return self.name_index.get(name);
     }
 
+    /// The type interned under the key of `info`. Interns nothing.
+    pub fn findInterned(self: *const TypeTable, info: TypeInfo) ?TypeId {
+        return self.intern_map.get(.{ .info = info });
+    }
+
     /// The empty struct a reference to `name` resolves to while no type of
     /// that name has registered.
     pub fn forwardStub(self: *TypeTable, name: StringId) TypeId {

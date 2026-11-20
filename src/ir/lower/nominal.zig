@@ -288,7 +288,13 @@ fn internErrorSetSlot(self: *Lowering, esd: *const ast.ErrorSetDecl) void {
     const table = &self.module.types;
     const decl_key: *const anyopaque = @ptrCast(esd);
     const info = type_bridge.errorSetDeclInfo(esd, table, self);
-    const id = adoptableForwardStub(table, info) orelse table.intern(info);
+    // The forward-reference stub a signature naming this set before it
+    // registered left under the spelling BECOMES the set, so both spellings
+    // address one TypeId.
+    const id = if (adoptableForwardStub(table, info.@"error".name, info)) |stub| blk: {
+        table.replaceKeyedInfo(stub, info);
+        break :blk stub;
+    } else table.intern(info);
     table.setErrorOwnerType(decl_key, id);
     table.type_decl_tids.put(decl_key, id) catch {};
 }
@@ -304,19 +310,6 @@ pub fn reserveShadowErrorSetSlot(self: *Lowering, esd: *const ast.ErrorSetDecl) 
     if (!table.type_decl_tids.contains(@ptrCast(esd)))
         _ = refusesMetaDefinedName(self, .{ .error_set_decl = esd }, table.internString(esd.name));
     internErrorSetSlot(self, esd);
-}
-
-/// The forward-reference stub a signature naming this set before it registered
-/// left under the spelling: that slot BECOMES the set, so both spellings
-/// address one TypeId. A slot another declaration already claims — a same-name
-/// struct shadow's reservation — is that declaration's, and an empty struct a
-/// `meta.define` filled is defined, so the set interns its own instead.
-fn adoptableForwardStub(table: *types.TypeTable, info: types.TypeInfo) ?TypeId {
-    const cand = table.findByName(info.@"error".name) orelse return null;
-    if (!adoptsForwardStructStub(table.get(cand), info)) return null;
-    if (table.isDeclSlot(cand) or table.meta_defined.contains(cand)) return null;
-    table.replaceKeyedInfo(cand, info);
-    return cand;
 }
 
 /// The `nominal_id` stamped on a nominal `TypeInfo` (0 for non-nominal /
@@ -518,23 +511,47 @@ pub fn internNamedTypeDecl(self: *Lowering, ref: imports.RawDeclRef, name_id: ty
         break :blk self.next_nominal_id;
     } else nominal_id;
     const id = if (own_id == 0)
-        (table.findByName(name_id) orelse table.internNominal(info, 0))
+        (existingFirstAuthorSlot(table, name_id, info) orelse table.internNominal(info, 0))
     else
         table.internNominal(info, own_id);
     const stamped = stampNominalId(info, own_id);
-    // A self / mutual `*Name` field in an enum/union body — or a fn signature
-    // referencing an error set declared later — forward-creates a
-    // STRUCT placeholder under `Name` (the stateless resolver has no kind
-    // context — `type_resolver.resolveNamed` always stubs a struct), which the
-    // `findByName` above then returns. Adopting a wrong-kind stub needs a
-    // re-key, NOT the in-place `updatePreservingKey` body-fill — whose
-    // kind-stability assert trips on struct→enum/union/error.
+    // Adopting a wrong-kind stub needs a re-key, NOT the in-place
+    // `updatePreservingKey` body-fill — whose kind-stability assert trips on
+    // struct→enum/union/error.
     if (adoptsForwardStructStub(table.get(id), stamped) or adoptsDeclarePlaceholder(table.get(id), stamped))
         table.replaceKeyedInfo(id, stamped)
     else
         table.updatePreservingKey(id, stamped);
     table.type_decl_tids.put(decl_key, id) catch {};
     return id;
+}
+
+/// The slot a first author of `name_id` of the kind of `info` registers in,
+/// when the slot exists before the author registers. A self / mutual `*Name`
+/// field in an enum/union body, or a fn signature that names a type declared
+/// later, leaves a STRUCT stub under `Name` (the stateless resolver has no kind
+/// context, so `type_resolver.resolveNamed` always stubs a struct). A refused
+/// `meta.define` leaves a `meta.declare` placeholder. Otherwise the slot is
+/// the type of the author's kind and name at nominal id 0. Each is found by its
+/// intern key, because another declaration's type of the name, such as an error
+/// set another file declares, can hold the name's lowest index.
+pub fn existingFirstAuthorSlot(table: *const types.TypeTable, name_id: types.StringId, info: types.TypeInfo) ?TypeId {
+    if (adoptableForwardStub(table, name_id, info)) |stub| return stub;
+    if (table.findInterned(.{ .@"enum" = .{ .name = name_id, .variants = &.{} } })) |held|
+        if (adoptsDeclarePlaceholder(table.get(held), info)) return held;
+    return table.findInterned(stampNominalId(info, 0));
+}
+
+/// The empty struct a reference to `name_id` interned while no type of that
+/// name had registered, when a declaration of the kind of `info` adopts it. A
+/// slot another declaration claims, such as a same-name struct shadow's
+/// reservation, is that declaration's, and an empty struct a `meta.define`
+/// filled is defined.
+fn adoptableForwardStub(table: *const types.TypeTable, name_id: types.StringId, info: types.TypeInfo) ?TypeId {
+    const stub = table.findInterned(.{ .@"struct" = .{ .name = name_id, .fields = &.{} } }) orelse return null;
+    if (!adoptsForwardStructStub(table.get(stub), info)) return null;
+    if (table.isDeclSlot(stub) or table.meta_defined.contains(stub)) return null;
+    return stub;
 }
 
 /// True when a `meta.define` filled the type named `name_id`, which the
