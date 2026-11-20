@@ -3634,30 +3634,44 @@ fn constWrappedNamedTypeRef(cd: *const ast.ConstDecl) ?resolver_mod.RawDeclRef {
 /// `struct #compiler`, a protocol-backed struct, a generic instance) or before
 /// it registers; a genuine same-name SHADOW always registers through
 /// `internNamedTypeDecl` and so is in `type_decl_tids`, never reaching the
-/// fallback. ENUM and UNION resolve the same per-decl way: registered
-/// through `internNamedTypeDecl` (`registerEnumDecl` / `registerUnionDecl`),
-/// keyed by the raw-facts decl pointer, with the `findByName` fallback for a
-/// single author registered before its slot lands. Error-set and nullary
-/// protocol declarations likewise prefer their per-decl slots; a runtime
-/// class resolves only through the slot `reserveRuntimeClassType` gave it.
+/// fallback. ENUM, UNION and nullary PROTOCOL declarations register through
+/// `internNamedTypeDecl`, keyed by the raw-facts decl pointer. Before that, a
+/// reference resolves to the slot the declaration takes as the name's first
+/// author, when that slot exists (`existingFirstAuthorSlot`). A type of another
+/// kind that holds the name, such as an error set another file declares, is
+/// another declaration's: the reference gets a forward stub, which the
+/// declaration adopts. Error-set and open-set declarations likewise prefer
+/// their per-decl slots; a runtime class resolves only through the slot
+/// `reserveRuntimeClassType` gave it.
 pub fn namedRefTid(self: *Lowering, ref: resolver_mod.RawDeclRef, name: []const u8) ?TypeId {
     const table = &self.module.types;
     return switch (ref) {
         .struct_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
-        .enum_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
-        .union_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
+        .enum_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse unregisteredAuthorSlot(table, name, .@"enum")),
+        .union_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse unregisteredAuthorSlot(table, name, .@"union")),
         // Error sets carry per-decl nominal identity, so prefer
         // the own author's reserved TypeId over the name-keyed first-author
-        // `findByName` — mirroring the struct/enum/union arms above. A set that
-        // was not decl-registered (no `type_decl_tids` entry) falls back to the
-        // name lookup.
+        // `findByName`. A set that was not decl-registered (no
+        // `type_decl_tids` entry) falls back to the name lookup.
         .error_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
-        .protocol_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
+        .protocol_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse unregisteredAuthorSlot(table, name, .protocol)),
         .open_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
         .runtime_class_decl => |d| table.type_decl_tids.get(@ptrCast(d)),
         .const_decl => |d| if (constWrappedNamedTypeRef(d)) |inner| self.namedRefTid(inner, name) else null,
         .fn_decl, .var_decl, .namespace_decl => null,
     };
+}
+
+/// The slot an enum, union or nullary protocol declaration of `name` that has
+/// not registered yet takes as the name's first author, when that slot exists.
+fn unregisteredAuthorSlot(table: *types.TypeTable, name: []const u8, kind: enum { @"enum", @"union", protocol }) ?TypeId {
+    const name_id = table.internString(name);
+    const info: types.TypeInfo = switch (kind) {
+        .@"enum" => .{ .@"enum" = .{ .name = name_id, .variants = &.{} } },
+        .@"union" => .{ .@"union" = .{ .name = name_id, .fields = &.{} } },
+        .protocol => .{ .@"struct" = .{ .name = name_id, .fields = &.{}, .is_protocol = true } },
+    };
+    return Lowering.existingFirstAuthorSlot(table, name_id, info);
 }
 
 pub fn nameAuthoredAsTypeAnywhere(self: *Lowering, name: []const u8) bool {

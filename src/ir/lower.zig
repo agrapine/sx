@@ -5609,6 +5609,7 @@ pub const Lowering = struct {
     pub const reserveShadowSlot = lower_nominal.reserveShadowSlot;
     pub const reserveLocalTypeSlot = lower_nominal.reserveLocalTypeSlot;
     pub const internNamedTypeDecl = lower_nominal.internNamedTypeDecl;
+    pub const existingFirstAuthorSlot = lower_nominal.existingFirstAuthorSlot;
     pub const adoptsForwardStructStub = lower_nominal.adoptsForwardStructStub;
     pub const shadowNominalId = lower_nominal.shadowNominalId;
     pub const declIdentityName = lower_nominal.declIdentityName;
