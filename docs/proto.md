@@ -69,7 +69,7 @@ at `path`.
   file, the line and the message, and `text()` gives `file:line: message`.
   A path that `parse` cannot read raises `Missing`.
 
-The model holds no sx. A field holds its name, its number, its `Label`
+The model holds no sx. A field holds its name, its number, its `Cardinality`
 (`singular`, `optional`, `repeated`, or `map` with the key type), its value
 type and the type as the `.proto` writes it, its oneof and its `packed`
 option. A file lists each message and each enum that it declares, nested
