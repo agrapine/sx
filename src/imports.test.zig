@@ -534,6 +534,17 @@ test "canonicalizePath: absolute paths under CWD return one caller-owned allocat
     try std.testing.expectEqualStrings("a.sx", canonical);
 }
 
+test "relativePath climbs back into the cwd by its name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const cwd = imports.processCwd() orelse return error.MissingCwd;
+    // `../app` and `x.sx` share no segment: from `../app`, the way back to
+    // `x.sx` passes the cwd itself.
+    const expected = try std.fmt.allocPrint(alloc, "../{s}/x.sx", .{std.fs.path.basename(cwd)});
+    try std.testing.expectEqualStrings(expected, (try imports.relativePath(alloc, "../app", "x.sx")).?);
+}
+
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 

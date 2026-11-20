@@ -122,13 +122,13 @@ test "a library module reports its import path" {
     const roots = [_][]const u8{"/opt/sx/library"};
     try std.testing.expectEqualStrings(
         "modules/std/core.sx",
-        site.normalizeModulePath("/opt/sx/library/modules/std/core.sx", &roots, null),
+        try site.normalizeModulePath(std.testing.allocator, "/opt/sx/library/modules/std/core.sx", &roots, null),
     );
     // A trailing slash on the root is not a different root.
     const slashed = [_][]const u8{"/opt/sx/library/"};
     try std.testing.expectEqualStrings(
         "modules/std/core.sx",
-        site.normalizeModulePath("/opt/sx/library/modules/std/core.sx", &slashed, null),
+        try site.normalizeModulePath(std.testing.allocator, "/opt/sx/library/modules/std/core.sx", &slashed, null),
     );
 }
 
@@ -136,7 +136,7 @@ test "a path that merely shares a prefix is not stripped" {
     const roots = [_][]const u8{"/opt/sx/lib"};
     try std.testing.expectEqualStrings(
         "/opt/sx/library/modules/std/core.sx",
-        site.normalizeModulePath("/opt/sx/library/modules/std/core.sx", &roots, null),
+        try site.normalizeModulePath(std.testing.allocator, "/opt/sx/library/modules/std/core.sx", &roots, null),
     );
 }
 
@@ -147,7 +147,7 @@ test "a root spelled with '..' matches only after canonicalization" {
     const raw_root = "/opt/sx-test/zig-out/bin/../../library";
     const file = "/opt/sx-test/library/modules/std/core.sx";
     const raw = [_][]const u8{raw_root};
-    try std.testing.expectEqualStrings(file, site.normalizeModulePath(file, &raw, null));
+    try std.testing.expectEqualStrings(file, try site.normalizeModulePath(std.testing.allocator, file, &raw, null));
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -155,20 +155,22 @@ test "a root spelled with '..' matches only after canonicalization" {
     const canon_roots = [_][]const u8{canon};
     try std.testing.expectEqualStrings(
         "modules/std/core.sx",
-        site.normalizeModulePath(file, &canon_roots, null),
+        try site.normalizeModulePath(arena.allocator(), file, &canon_roots, null),
     );
 }
 
 test "the compilation root makes a file invocation-independent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
     // The same source reached from two cwds: relative under the root, and the
     // absolute spelling. Both strip to one module path, so the id agrees.
     try std.testing.expectEqualStrings(
         "app/main.sx",
-        site.normalizeModulePath("proj/app/main.sx", &.{}, "proj"),
+        try site.normalizeModulePath(arena.allocator(), "proj/app/main.sx", &.{}, "proj"),
     );
     try std.testing.expectEqualStrings(
         "app/main.sx",
-        site.normalizeModulePath("/work/proj/app/main.sx", &.{}, "/work/proj"),
+        try site.normalizeModulePath(arena.allocator(), "/work/proj/app/main.sx", &.{}, "/work/proj"),
     );
 }
 
@@ -178,14 +180,22 @@ test "a library root wins over the compilation root" {
     // path relative to the main file.
     try std.testing.expectEqualStrings(
         "modules/ui/store.sx",
-        site.normalizeModulePath("library/modules/ui/store.sx", &roots, "examples/ui"),
+        try site.normalizeModulePath(std.testing.allocator, "library/modules/ui/store.sx", &roots, "examples/ui"),
     );
 }
 
-test "a non-library file outside the compilation root keeps its spelling" {
+test "a file outside the compilation root names one path from every cwd" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // `app/main.sx` imports `../shared/where.sx`, with `sx` run in `app/` and
+    // then in its parent.
     try std.testing.expectEqualStrings(
-        "/elsewhere/main.sx",
-        site.normalizeModulePath("/elsewhere/main.sx", &.{}, "/work/proj"),
+        "../shared/where.sx",
+        try site.normalizeModulePath(arena.allocator(), "../shared/where.sx", &.{}, "."),
+    );
+    try std.testing.expectEqualStrings(
+        "../shared/where.sx",
+        try site.normalizeModulePath(arena.allocator(), "shared/where.sx", &.{}, "app"),
     );
 }
 

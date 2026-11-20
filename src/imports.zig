@@ -165,6 +165,68 @@ pub fn canonicalizeEntryPath(allocator: std.mem.Allocator, path: []const u8) []c
     return path;
 }
 
+/// The directory that holds `path`, as a path of its own: `.` for a bare
+/// name, `/` for a file at the root. `dirName` is the prefix an import path
+/// joins onto, `""` at the root.
+pub fn directoryOf(path: []const u8) []const u8 {
+    return std.fs.path.dirnamePosix(path) orelse ".";
+}
+
+/// `path` spelled from the directory `dir`, owned by `allocator`. Both are
+/// canonical (`canonicalizePath`), and each level `path` climbs out of `dir`
+/// is one `..` segment. Null when only the working directory relates the two
+/// and it is unknown.
+pub fn relativePath(allocator: std.mem.Allocator, dir: []const u8, path: []const u8) !?[]const u8 {
+    if (std.fs.path.isAbsolutePosix(dir) == std.fs.path.isAbsolutePosix(path)) {
+        if (try lexicalRelative(allocator, dir, path)) |rel| return rel;
+    }
+    const cwd = workingDir().cwd orelse return null;
+    const abs_dir = try absoluteFrom(allocator, cwd, dir);
+    defer allocator.free(abs_dir);
+    const abs_path = try absoluteFrom(allocator, cwd, path);
+    defer allocator.free(abs_path);
+    return (try lexicalRelative(allocator, abs_dir, abs_path)).?;
+}
+
+/// `path`, lexically normalized and absolute: a relative `path` is read
+/// from the directory `cwd`.
+fn absoluteFrom(allocator: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]const u8 {
+    if (std.fs.path.isAbsolutePosix(path)) return lexicalNormalize(allocator, path);
+    const joined = try std.fs.path.join(allocator, &.{ cwd, path });
+    defer allocator.free(joined);
+    return lexicalNormalize(allocator, joined);
+}
+
+/// `relativePath` over the segments alone: null when `dir` keeps a `..`
+/// segment past the prefix the two share, which only the names of the
+/// directories above could climb back.
+fn lexicalRelative(allocator: std.mem.Allocator, dir: []const u8, path: []const u8) !?[]const u8 {
+    var dir_it = std.mem.tokenizeScalar(u8, dir, '/');
+    var path_it = std.mem.tokenizeScalar(u8, path, '/');
+    var hops: usize = 0;
+    var rest: ?[]const u8 = null;
+    while (dir_it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (rest == null) {
+            const at = path_it.index;
+            if (path_it.next()) |p| {
+                if (std.mem.eql(u8, p, seg)) continue;
+            }
+            rest = path[at..];
+        }
+        if (std.mem.eql(u8, seg, "..")) return null;
+        hops += 1;
+    }
+    const tail = std.mem.trimStart(u8, rest orelse path[path_it.index..], "/");
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    for (0..hops) |_| try out.appendSlice(allocator, "../");
+    try out.appendSlice(allocator, tail);
+    if (out.items.len == 0) try out.append(allocator, '.');
+    if (out.items[out.items.len - 1] == '/') _ = out.pop();
+    return try out.toOwnedSlice(allocator);
+}
+
 /// A file's `(device, inode)` pair in the integer types its platform reports,
 /// compared field-wise. Zig defines `std.c.Stat` and `std.posix.Stat` as
 /// `void` on linux, so linux carries statx's split major/minor device id.

@@ -8,6 +8,7 @@ const mod_mod = @import("../module.zig");
 const errors = @import("../../errors.zig");
 const contracts = @import("../../contracts.zig");
 const source_site = @import("../../source_site.zig");
+const imports = @import("../../imports.zig");
 const ErrorAnalysis = @import("../error_analysis.zig").ErrorAnalysis;
 
 const TypeId = types.TypeId;
@@ -1291,7 +1292,7 @@ fn callerSiteIdentity(self: *Lowering, file: []const u8, node: ?*const Node) sou
             if (idx.get(n)) |site| return site;
         }
     }
-    const module_path = source_site.normalizeModulePath(file, self.stdlib_paths, self.mainDir());
+    const module_path = source_site.normalizeModulePath(self.alloc, file, self.stdlib_paths, self.mainDir()) catch file;
     const prefix = source_site.modulePrefix(self.alloc, module_path) catch module_path;
     const func = self.currentFunctionName();
     const declaration = if (func.len == 0)
@@ -1335,9 +1336,7 @@ pub fn sourceSiteValue(self: *Lowering, tid: TypeId, site: source_site.Site, lin
 /// through `imports.canonicalizePath`, so this is spelled the way resolved
 /// module paths are.
 pub fn mainDir(self: *Lowering) ?[]const u8 {
-    const mf = self.main_file orelse return null;
-    const idx = std.mem.lastIndexOfScalar(u8, mf, '/') orelse return null;
-    return mf[0..idx];
+    return imports.directoryOf(self.main_file orelse return null);
 }
 
 /// includes the main file). Empty if unavailable — line:col then degrade to

@@ -3916,7 +3916,7 @@ The fields the compiler fills:
 
 | Field | Value |
 |---|---|
-| `file` | the call's module import path, independent of the working directory |
+| `file` | the call's module path, independent of the working directory: a library module's import path (`modules/std/core.sx`), and any other module's path from the directory of the main file (`../shared/where.sx` for a module in a sibling directory) |
 | `declaration` | fully qualified nearest named declaration containing the call; a generic specialization reports its **template**'s path |
 | `line`, `column` | the call's one-based source position |
 | `ordinal` | zero-based lexical occurrence within that declaration |
