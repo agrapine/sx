@@ -235,7 +235,7 @@ pub fn compute(alloc: std.mem.Allocator, m: *const Module) !Reachability {
     }
 
     r.has_roots = queue.items.len > 0;
-    try bfs(alloc, m, r.runtime, r.via, &queue);
+    try bfs(alloc, m, .runtime, r.runtime, r.via, &queue);
 
     // The compile-time graph: every function a `@run` wrapper, a type builder, or
     // a registered build callback can reach. Same traversal, different roots and
@@ -247,16 +247,17 @@ pub fn compute(alloc: std.mem.Allocator, m: *const Module) !Reachability {
         r.compiler[i] = true;
         try cq.append(alloc, FuncId.fromIndex(@intCast(i)));
     }
-    try bfs(alloc, m, r.compiler, null, &cq);
+    try bfs(alloc, m, .compiler, r.compiler, null, &cq);
 
     return r;
 }
 
-/// Breadth-first over call / address-taken edges, marking `seen` and optionally
-/// recording the parent that first reached each function.
+/// Breadth-first over the call / address-taken edges of `graph`, marking
+/// `seen` and optionally recording the parent that first reached each function.
 fn bfs(
     alloc: std.mem.Allocator,
     m: *const Module,
+    graph: enum { runtime, compiler },
     seen: []bool,
     via: ?[]?FuncId,
     queue: *std.ArrayList(FuncId),
@@ -277,6 +278,10 @@ fn bfs(
                 };
                 const cid = callee orelse continue;
                 if (cid.index() >= n) continue;
+                // A runtime body's call of a `@run` wrapper folds to the value
+                // the wrapper evaluates to, so the binary never makes it.
+                if (graph == .runtime and ins.op == .call and !f.isComptimeOnly() and
+                    m.functions.items[cid.index()].comptime_role == .run_wrapper) continue;
                 if (seen[cid.index()]) continue;
                 seen[cid.index()] = true;
                 if (via) |v| v[cid.index()] = cur;
