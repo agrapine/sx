@@ -563,7 +563,9 @@ pub const LLVMEmitter = struct {
             .objc_msg_send_value = null,
             .jni_slots = std.StringHashMap(JniSlotPair).init(alloc),
             .target_config = target_config,
-            .build_config = .{},
+            // The `@BuildOptions` type the build config snapshots, when the
+            // program declares it (every std program reaches modules/build.sx).
+            .build_config = .{ .options_ty = ir_mod.types.findByName(@constCast(&ir_mod.types).internString("@BuildOptions")) orelse .unresolved },
             .di_files = std.StringHashMap(c.LLVMMetadataRef).init(alloc),
             .frame_str_cache = std.StringHashMap(c.LLVMValueRef).init(alloc),
         };
@@ -623,10 +625,6 @@ pub const LLVMEmitter = struct {
         for (self.ir_mod.global_asm.items) |asm_text| {
             c.LLVMAppendModuleInlineAsm(self.llvm_module, asm_text.ptr, asm_text.len);
         }
-
-        // The `@BuildOptions` type the build config snapshots, when the program
-        // declares it (every std program reaches modules/build.sx).
-        self.build_config.options_ty = self.ir_mod.types.findByName(@constCast(&self.ir_mod.types).internString("@BuildOptions")) orelse .unresolved;
 
         // Pass 0: Declare and initialize globals
         self.emitGlobals();
