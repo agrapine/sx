@@ -32,9 +32,10 @@ the files that it imports, and compares the module that `proto.emit` writes
 from them with the file at `module`. Where the two are not the same, it
 writes the file and answers `true`. Else it answers `false`.
 
-- Both paths are relative to the file that holds the call. The call names
-  that file through `@caller`, whose path starts at the directory of the
-  build's main file, so the build runs in that directory.
+- It runs at compile time: it opens its files from
+  `@buildOptions().mainDir`, which a program cannot read at run time.
+- Both paths are relative to the file that holds the call, whatever
+  directory `sx` runs in. The call names that file through `@caller`.
 - A build that finds the module behind writes it and stops at the `@error`
   of the `inline if`. The next build reads the new module and goes on. The
   module must be there before the first build: an empty file is enough.
