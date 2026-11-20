@@ -2477,13 +2477,17 @@ fn unboundCallValue(self: *Lowering, fd: *const ast.FnDecl, body_bindings: BodyB
 }
 
 /// Evaluates the runtime argument bound to `fd.params[param_idx]` and stages
-/// it for the callee's scope.
+/// it for the callee's scope. A written argument lowers under the caller's
+/// substitution and locals. The parameter's declared default (`is_default`) is
+/// the callee's own expression: it lowers under the callee's declarations, and
+/// none of the caller's locals is in view.
 fn stageRuntimeArg(
     self: *Lowering,
     fd: *const ast.FnDecl,
     param_idx: usize,
     arg_node: *const Node,
     is_receiver: bool,
+    is_default: bool,
     body_bindings: BodyBindings,
     runtime_args: *std.ArrayList(StagedRuntimeArg),
 ) void {
@@ -2492,7 +2496,14 @@ fn stageRuntimeArg(
         defer callee.exit();
         break :demand lower_bound.paramDemand(self, fd, param_idx);
     };
-    const arg_val = lowerComptimeRuntimeArg(self, arg_node, demand, is_receiver);
+    const arg_val = if (is_default) default: {
+        var callee = CalleeDeclarations.enter(self, body_bindings);
+        defer callee.exit();
+        const caller_scope = self.scope;
+        defer self.scope = caller_scope;
+        self.scope = null;
+        break :default lowerComptimeRuntimeArg(self, arg_node, demand, is_receiver);
+    } else lowerComptimeRuntimeArg(self, arg_node, demand, is_receiver);
     // A callable-binder parameter's local IS the value handed to it.
     const pty = demand.coerceType() orelse self.builder.getRefType(arg_val);
     runtime_args.append(self.alloc, .{ .name = fd.params[param_idx].name, .ty = pty, .value = arg_val }) catch unreachable;
@@ -2600,12 +2611,12 @@ fn lowerComptimeCallArgsMode(
         } else if (order != null) {
             ordered_params[pos] = param_idx;
         } else {
-            stageRuntimeArg(self, fd, param_idx, arg_node, first_arg_is_receiver and param_idx == 0, body_bindings, &runtime_args);
+            stageRuntimeArg(self, fd, param_idx, arg_node, first_arg_is_receiver and param_idx == 0, pos >= call_args.len, body_bindings, &runtime_args);
         }
     }
     if (order) |o| for (o) |pos| {
         const param_idx = ordered_params[pos] orelse continue;
-        stageRuntimeArg(self, fd, param_idx, call_args[pos], first_arg_is_receiver and param_idx == 0, body_bindings, &runtime_args);
+        stageRuntimeArg(self, fd, param_idx, call_args[pos], first_arg_is_receiver and param_idx == 0, false, body_bindings, &runtime_args);
     };
     if (unbound) {
         self.scope = &callee_scope;

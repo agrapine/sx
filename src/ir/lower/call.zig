@@ -524,7 +524,7 @@ fn callNominal(
     defer call_args.deinit(self.alloc);
     call_args.append(self.alloc, recv) catch unreachable;
     call_args.appendSlice(self.alloc, args) catch unreachable;
-    self.appendDefaultArgs(cn.fd, &call_args, c.callee, null);
+    self.appendDefaultArgs(cn.fd, &call_args, c.callee, null, null);
     const func = &self.module.functions.items[@intFromEnum(fid)];
     const ret_ty = func.ret;
     const params = func.params;
@@ -1764,7 +1764,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                                 const gmangled = self.genericResolver().mangleGenericName(base, gm.fd, &gbindings, &gm.values);
                                 if (self.monomorphizeFunction(gm.fd, gmangled, &gbindings, &gm.values)) |fid| {
                                     const func = &self.module.functions.items[@intFromEnum(fid)];
-                                    self.appendDefaultArgs(gm.fd, &args, c.callee, gbindings);
+                                    self.appendDefaultArgs(gm.fd, &args, c.callee, gbindings, &gm.values);
                                     const final_args = self.prependCtxIfNeeded(func, args.items);
                                     self.coerceCallArgs(final_args, func.params);
                                     return self.builder.call(fid, final_args, func.ret);
@@ -1772,7 +1772,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             }
                             if (self.ensureGenericInstanceMethodLowered(gm)) |fid| {
                                 const func = &self.module.functions.items[@intFromEnum(fid)];
-                                self.appendDefaultArgs(gm.fd, &args, c.callee, gm.bindings);
+                                self.appendDefaultArgs(gm.fd, &args, c.callee, gm.bindings, &gm.values);
                                 const final_args = self.prependCtxIfNeeded(func, args.items);
                                 self.coerceCallArgs(final_args, func.params);
                                 return self.builder.call(fid, final_args, func.ret);
@@ -1900,7 +1900,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                                 return lowerComptimePlainStructMethod(self, method, null, c.args, written_order, c.callee.span);
                             if (fd.type_params.len > 0) return self.lowerGenericCall(fd, dispatch_name, c, args.items);
                             if (self.checkCallArity(fd, dispatch_name, args.items.len, false, c.callee.span)) return self.poison(.unresolved);
-                            self.appendDefaultArgs(fd, &args, c.callee, null);
+                            self.appendDefaultArgs(fd, &args, c.callee, null, null);
                             const fid = self.ensurePlainStructMethodLowered(method);
                             const func = &self.module.functions.items[@intFromEnum(fid)];
                             const ret_ty = func.ret;
@@ -2215,7 +2215,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         if (self.monomorphizeFunction(gm.fd, gmangled, &gbindings, &gm.values)) |fid| {
                             const func = &self.module.functions.items[@intFromEnum(fid)];
                             self.fixupMethodReceiver(&method_args, func, effective_obj_node, obj_ty, recv_place);
-                            self.appendDefaultArgs(gm.fd, &method_args, c.callee, gbindings);
+                            self.appendDefaultArgs(gm.fd, &method_args, c.callee, gbindings, &gm.values);
                             const final_args = self.prependCtxIfNeeded(func, method_args.items);
                             self.coerceCallArgs(final_args, func.params);
                             return self.builder.call(fid, final_args, func.ret);
@@ -2226,7 +2226,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         const ret_ty = func.ret;
                         const params = func.params;
                         self.fixupMethodReceiver(&method_args, func, effective_obj_node, obj_ty, recv_place);
-                        self.appendDefaultArgs(gm.fd, &method_args, c.callee, gm.bindings);
+                        self.appendDefaultArgs(gm.fd, &method_args, c.callee, gm.bindings, &gm.values);
                         const final_args = self.prependCtxIfNeeded(func, method_args.items);
                         self.coerceCallArgs(final_args, params);
                         return self.builder.call(fid, final_args, ret_ty);
@@ -2275,7 +2275,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                                 if (arg_idx < method_args.items.len) {
                                     gvalue_args.append(self.alloc, method_args.items[arg_idx]) catch unreachable;
                                 } else {
-                                    const dv = self.lowerDefaultArg(gen_fd, pi, c.callee, gbindings) orelse break;
+                                    const dv = self.lowerDefaultArg(gen_fd, pi, c.callee, gbindings, null) orelse break;
                                     gvalue_args.append(self.alloc, dv) catch unreachable;
                                 }
                                 arg_idx += 1;
@@ -2302,7 +2302,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                     const params = func.params;
                     const has_ctx = func.has_implicit_ctx;
                     self.fixupMethodReceiver(&method_args, func, effective_obj_node, obj_ty, recv_place);
-                    self.appendDefaultArgs(fd, &method_args, c.callee, null);
+                    self.appendDefaultArgs(fd, &method_args, c.callee, null, null);
                     const final_args = blk: {
                         if (!has_ctx) break :blk method_args.items;
                         const new_args = self.alloc.alloc(Ref, method_args.items.len + 1) catch break :blk method_args.items;
@@ -2329,7 +2329,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         const params = func.params;
                         const has_ctx = func.has_implicit_ctx;
                         self.fixupMethodReceiver(&method_args, func, effective_obj_node, obj_ty, recv_place);
-                        if (plain_method_fd) |fd| self.appendDefaultArgs(fd, &method_args, c.callee, null);
+                        if (plain_method_fd) |fd| self.appendDefaultArgs(fd, &method_args, c.callee, null, null);
                         // coerceCallArgs can trigger protocol thunk creation
                         // (module.addFunction), invalidating func pointer.
                         // Use pre-extracted params/ret_ty (+ has_ctx) instead of
@@ -2441,7 +2441,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                                 if (arg_idx < method_args.items.len) {
                                     gvalue_args.append(self.alloc, method_args.items[arg_idx]) catch unreachable;
                                 } else {
-                                    const dv = self.lowerDefaultArg(fd, pi, c.callee, gbindings) orelse break;
+                                    const dv = self.lowerDefaultArg(fd, pi, c.callee, gbindings, null) orelse break;
                                     gvalue_args.append(self.alloc, dv) catch unreachable;
                                 }
                                 arg_idx += 1;
@@ -2480,7 +2480,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                     // free function's first param is `*T` and the receiver is a
                     // value `T`, pass its address instead of a by-value copy
                     self.fixupMethodReceiver(&method_args, func, effective_obj_node, obj_ty, recv_place);
-                    if (ufcs_arity_fd) |fd| self.appendDefaultArgs(fd, &method_args, c.callee, null);
+                    if (ufcs_arity_fd) |fd| self.appendDefaultArgs(fd, &method_args, c.callee, null, null);
                     const final_args = self.prependCtxIfNeeded(func, method_args.items);
                     self.coerceCallArgs(final_args, params);
                     return self.builder.call(fid, final_args, ret_ty);
@@ -2513,7 +2513,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             const dispatch_name = self.plainStructMethodName(method);
                             if (fd.type_params.len > 0) return self.lowerGenericCall(fd, dispatch_name, c, args.items);
                             if (self.checkCallArity(fd, dispatch_name, args.items.len, false, c.callee.span)) return self.poison(.unresolved);
-                            self.appendDefaultArgs(fd, &args, c.callee, null);
+                            self.appendDefaultArgs(fd, &args, c.callee, null, null);
                             const fid = self.ensurePlainStructMethodLowered(method);
                             const func = &self.module.functions.items[@intFromEnum(fid)];
                             const ret_ty = func.ret;
@@ -4829,14 +4829,16 @@ pub fn reflectionErrorSentinel(self: *Lowering, name: []const u8) Ref {
 /// inside a larger default has no other route to the caller's identity.
 ///
 /// The default lowers under `fd`'s substitution: the enclosing body's for a
-/// function declared inside one, else `own`, what this call binds `fd`'s type
-/// parameters to.
+/// function declared inside one, else what this call binds `fd`'s parameters
+/// to: `own` its type parameters, `values` the integer parameters of the
+/// generic instance `fd` is a method of.
 fn defaultArgAtCall(
     self: *Lowering,
     fd: *const ast.FnDecl,
     dflt: *const Node,
     call_site: *const Node,
     own: ?std.StringHashMap(TypeId),
+    values: ?*const std.StringHashMap(lower.BoundInteger),
 ) ?*Node {
     const author_environment = self.functionEnvironment(fd);
     const n = self.alloc.create(Node) catch return null;
@@ -4857,7 +4859,12 @@ fn defaultArgAtCall(
         .site = caller_site,
         .environment = if (dflt.data == .caller_site) self.current_environment else author_environment,
         .substitution = .{
-            .bindings = if (self.body_local_fns.contains(fd)) .ambient else .{ .own = own },
+            .bindings = if (self.body_local_fns.contains(fd))
+                .ambient
+            else if (values) |v|
+                .{ .instance = .{ .types = own, .values = v.* } }
+            else
+                .{ .own = own },
             .local_types = if (dflt.data == .caller_site) self.captureLocalTypes() else self.writerTypes(fd),
             .locals = .hidden,
         },
@@ -4871,12 +4878,12 @@ fn defaultArgAtCall(
 /// sites whose callee is a field_access (so `expandCallDefaults` can't
 /// handle them up front). Defaults resolve under the declaration author's
 /// source; caller bindings do not implicitly capture into a callee signature.
-/// `own` is what this call binds `fd`'s type parameters to.
-pub fn appendDefaultArgs(self: *Lowering, fd: *const ast.FnDecl, args: *std.ArrayList(Ref), call_site: *const Node, own: ?std.StringHashMap(TypeId)) void {
+/// `own` and `values` are what this call binds `fd`'s parameters to.
+pub fn appendDefaultArgs(self: *Lowering, fd: *const ast.FnDecl, args: *std.ArrayList(Ref), call_site: *const Node, own: ?std.StringHashMap(TypeId), values: ?*const std.StringHashMap(lower.BoundInteger)) void {
     if (args.items.len >= fd.params.len) return;
     var i: usize = args.items.len;
     while (i < fd.params.len) : (i += 1) {
-        const v = self.lowerDefaultArg(fd, i, call_site, own) orelse break;
+        const v = self.lowerDefaultArg(fd, i, call_site, own, values) orelse break;
         args.append(self.alloc, v) catch unreachable;
     }
 }
@@ -4885,7 +4892,7 @@ pub fn appendDefaultArgs(self: *Lowering, fd: *const ast.FnDecl, args: *std.Arra
 /// the param has no default. Generic dot-dispatch cannot use
 /// `appendDefaultArgs`: its value-arg list skips type-decl slots, so a param
 /// index is not an arg index — it fills each omitted slot by index instead.
-pub fn lowerDefaultArg(self: *Lowering, fd: *const ast.FnDecl, idx: usize, call_site: *const Node, own: ?std.StringHashMap(TypeId)) ?Ref {
+pub fn lowerDefaultArg(self: *Lowering, fd: *const ast.FnDecl, idx: usize, call_site: *const Node, own: ?std.StringHashMap(TypeId), values: ?*const std.StringHashMap(lower.BoundInteger)) ?Ref {
     const dflt = fd.params[idx].default_expr orelse return null;
 
     // Defaults are argument expressions too: give aggregate/enum/null
@@ -4896,11 +4903,14 @@ pub fn lowerDefaultArg(self: *Lowering, fd: *const ast.FnDecl, idx: usize, call_
     // `context.allocator` resolve through the implicit context channel.
     // The target is the parameter type under what this call binds.
     var binding_scope: ?generics_mod.TypeBindingScope = if (own) |b| generics_mod.installTypeBindings(self, b) else null;
+    const saved_values = self.comptime_value_bindings;
+    if (values) |v| self.comptime_value_bindings = v.*;
     const demand = lower_bound.paramDemand(self, fd, idx);
+    self.comptime_value_bindings = saved_values;
     if (binding_scope) |*bs| bs.exit();
     var dem = self.enterDemand(demand);
     defer dem.restore();
-    const authored = defaultArgAtCall(self, fd, dflt, call_site, own) orelse return null;
+    const authored = defaultArgAtCall(self, fd, dflt, call_site, own, values) orelse return null;
     return self.lowerExpr(authored);
 }
 
@@ -5528,7 +5538,7 @@ pub fn mapNamedArgs(
         if (slots[i] != null) continue;
         if (p.is_variadic or p.is_pack) continue; // an empty tail is legal
         if (p.default_expr) |def| {
-            slots[i] = defaultArgAtCall(self, fd, def, c.callee, null) orelse return stripNamedArgs(self, c);
+            slots[i] = defaultArgAtCall(self, fd, def, c.callee, null, null) orelse return stripNamedArgs(self, c);
         } else {
             missing.append(self.alloc, p.name) catch {};
             const undef = self.alloc.create(Node) catch unreachable;
@@ -5700,7 +5710,7 @@ pub fn expandCallDefaults(
             continue;
         }
         const def = p.default_expr orelse break;
-        defaults.append(self.alloc, defaultArgAtCall(self, fd, def, c.callee, null) orelse return null) catch return null;
+        defaults.append(self.alloc, defaultArgAtCall(self, fd, def, c.callee, null, null) orelse return null) catch return null;
     }
     if (defaults.items.len == 0) return null;
     const new_args = std.mem.concat(self.alloc, *ast.Node, &.{ c.args, defaults.items }) catch return null;

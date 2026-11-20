@@ -101,7 +101,8 @@ pub const DeclSubstitution = struct {
         ambient,
         /// The declaration's own type bindings; null when it binds none.
         own: ?std.StringHashMap(TypeId),
-        /// The bindings of the function instance whose body declares it.
+        /// The bindings of the generic instance it is a member of, or of the
+        /// function instance whose body declares it.
         instance: Instance,
     };
 
