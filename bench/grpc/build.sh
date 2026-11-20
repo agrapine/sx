@@ -35,6 +35,12 @@ cmake --build "$ROOT/build/codec"
 cp "$ROOT/build/codec/codec-upb" "$ROOT/build/codec/codec-upb-fasttable" \
     "$ROOT/build/codec/codec-protobuf-cpp" "$BIN/"
 
+if [ ! -x codec/sx/codec-sx ]; then
+    echo "build codec/sx/codec-sx on the host first: bash bench/grpc/codec/sx/build.sh" >&2
+    exit 1
+fi
+cp codec/sx/codec-sx "$BIN/"
+
 cmake -S call/cpp -B "$ROOT/build/call-cpp" "${CMAKE_COMMON[@]}" -DGRPC_PREFIX="$ROOT/opt/grpc"
 cmake --build "$ROOT/build/call-cpp"
 cp "$ROOT/build/call-cpp/server-cpp" "$BIN/"
