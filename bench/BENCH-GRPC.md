@@ -48,7 +48,7 @@ it. No run in `results/call.jsonl` saw more than 3 cores of other load.
 | tonic | 0.14.9 | tonic-prost 0.14.9, hyper 1.12.0, h2 0.4.20, tokio 1.54.1, rustls 0.23.46 with aws-lc-rs 1.19.0 |
 | grpc-go | v1.85.0 | the TLS of Go's `crypto/tls` |
 | load generator | | h2 0.4.20, tokio 1.54.1, rustls 0.23.46 with aws-lc-rs 1.19.0 |
-| sx | the checkout | `std/proto.sx` and the messages of `bench/grpc/codec/sx/bench.sx`, written by hand; built on the host for `aarch64-linux-gnu` with `--self-contained --opt 3` |
+| sx | the checkout | `std/proto.sx` and the messages that `proto.emit` writes from `bench.proto` into `bench/grpc/codec/sx/bench.pb.sx`; built on the host for `aarch64-linux-gnu` with `--self-contained --opt 3` |
 
 ## Run it again
 
@@ -125,7 +125,10 @@ during it. Two steps tie the speed of that VM to the record. In an
 earlier VM from the same file, a run of the other drivers gave numbers
 within 5% of their lines in `results/codec.jsonl` in 73 of the 75 cells,
 and within 10% in all of them. The sx driver of commit 15a2e1a0 ran in
-both VMs, and took 0.3% to 5.0% more time in the VM of the sx lines.
+both VMs, and took 0.3% to 5.0% more time in the VM of the sx lines. The
+sx lines are of the messages written by hand of commit b7db634d.
+[Emitted messages](#emitted-messages) compares them with the messages of
+`bench.pb.sx`.
 
 Each decoder except the two of vtprotobuf checks that a proto3 string
 is valid UTF-8. The code that vtprotobuf generates copies the bytes of a
@@ -150,6 +153,35 @@ Encode, ns for one message (median of the runs):
 | numbers | 3,672 | **1,413** | 1,617 | 2,888 | 3,327 | 2,900 | 2,207 |
 | strings | 4,523 | **348** | 1,022 | 692 | 2,134 | 535 | 395 |
 | large | 114,754 | 81,203 | **51,760** | 67,710 | 185,823 | 53,708 | 53,113 |
+
+### Emitted messages
+
+The messages that `proto.emit` writes hold a `[]T` for each repeated
+field, where the messages written by hand hold a `List(T)`. The driver of
+the messages written by hand (commit b7db634d) and the driver of
+`bench.pb.sx` ran three times each, one after the other, on CPU 0 of one
+VM from `machine.yaml`. The host of that VM is an Apple M5 Max (18 cores,
+64 GiB, macOS 26.7.3), where the VM runs faster than on the host of the
+tables above, so compare the two drivers with each other, not with those
+tables. Other processes of the host used at most 0.9 cores during the run.
+`results/codec-emitted.jsonl` holds the lines. Median of the three runs,
+ns for one message:
+
+| shape | bytes | decode, by hand | decode, emitted | emitted / by hand | encode, by hand | encode, emitted | emitted / by hand |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| small | 54 | 23.9 | 26.2 | 1.09 | 17.0 | 15.5 | 0.91 |
+| nested | 223 | 274 | 262 | 0.96 | 234 | 234 | 1.00 |
+| numbers | 3,672 | 1,617 | 1,864 | 1.15 | 1,647 | 1,622 | 0.99 |
+| strings | 4,523 | 1,015 | 1,017 | 1.00 | 254 | 260 | 1.02 |
+| large | 114,754 | 73,468 | 72,799 | 0.99 | 39,195 | 38,736 | 0.99 |
+
+- The emitted messages take 0.91 to 1.09 times the time of the messages
+  written by hand in 9 of the 10 cells. The runs of each driver on small
+  differ by up to 11%, and the other runs by 5.3% at most.
+- The emitted messages decode numbers in 1.15 times the time. Their
+  `decode` adds the values of each packed field to a `List` of its own,
+  and gives the items of the list to the `[]T` field at its end. The
+  messages written by hand add the values to the `List(T)` of the field.
 
 ## Call benchmark
 
