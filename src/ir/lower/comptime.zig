@@ -231,6 +231,8 @@ pub fn untypedLeaf(self: *Lowering, node: *const Node) ?program_index_mod.Untype
             if (scoped.crossed != .none and scoped.constantOwner() == null) return null;
             if (scoped.binding) |binding| return binding.untyped;
         }
+        // A bound integer reads at its type, before a same-named declaration.
+        if (self.comptime_value_bindings) |cvb| if (cvb.get(n)) |bound| if (self.isIntEx(bound.ty)) return null;
     }
     return untypedSelected(self, constLeaf(self, node) orelse return null);
 }
@@ -1789,14 +1791,15 @@ pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *con
     var own = self.genericResolver().buildTypeBindings(fd, call_node.args);
     defer own.deinit();
     if (!self.body_local_fns.contains(fd))
-        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, false, .{ .own = own }, call_node.callee.span);
+        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, false, .{ .types = .{ .own = own }, .values = null }, call_node.callee.span);
     const site = declarationSite(self, fd);
-    const declared_at = if (site) |at| self.local_fn_bindings.get(at.mangled).? else null;
-    var declared = if (declared_at) |at| at.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
+    const declared_at: lower.DeclSubstitution.Instance = if (site) |at| self.local_fn_bindings.get(at.mangled).? else .{ .types = null, .values = null };
+    var declared = if (declared_at.types) |in_force| in_force.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
     defer declared.deinit();
     var it = own.iterator();
     while (it.next()) |binding| declared.put(binding.key_ptr.*, binding.value_ptr.*) catch @panic("out of memory");
-    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = if (site) |at| at.scope else null }, false, .{ .own = declared }, call_node.callee.span);
+    const bindings: BodyBindings = .{ .types = .{ .own = declared }, .values = declared_at.values };
+    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = if (site) |at| at.scope else null }, false, bindings, call_node.callee.span);
 }
 
 const DeclarationSite = struct { scope: *Scope, mangled: []const u8 };
@@ -1828,15 +1831,18 @@ fn declarationSite(self: *Lowering, fd: *const ast.FnDecl) ?DeclarationSite {
 /// gives inline methods ordinary call semantics: an earlier formal cannot
 /// shadow a caller local used by a later argument, and the method body cannot
 /// capture or overwrite caller locals merely because it was inlined.
+/// `declared_values` are the compile-time integers in force where the method
+/// is declared.
 pub fn lowerComptimeMethodCallArgs(
     self: *Lowering,
     fd: *const ast.FnDecl,
     call_args: []const *Node,
     order: ?[]const usize,
     first_arg_is_receiver: bool,
+    declared_values: ?std.StringHashMap(lower.BoundInteger),
     call_span: ast.Span,
 ) Ref {
-    return lowerComptimeCallArgsMode(self, fd, call_args, order, .module, first_arg_is_receiver, .ambient, call_span);
+    return lowerComptimeCallArgsMode(self, fd, call_args, order, .module, first_arg_is_receiver, .{ .types = .ambient, .values = declared_values }, call_span);
 }
 
 /// The names an inlined comptime body sees besides its own.
@@ -1848,16 +1854,48 @@ const CalleeScope = union(enum) {
     declaring: ?*Scope,
 };
 
-/// The type substitution an inlined comptime body lowers under.
-const BodyBindings = union(enum) {
-    /// The one in effect at the call: the callee's own bindings the method
-    /// entry installs.
-    ambient,
-    /// A free comptime function's own binders, inferred from the call's
-    /// arguments, over the binders in force where a body-local one is
-    /// declared. They type its parameters and its body; its arguments lower
-    /// under the caller's.
-    own: std.StringHashMap(TypeId),
+/// The substitution an inlined comptime body lowers under.
+const BodyBindings = struct {
+    types: Types,
+    /// The compile-time integers in force where the callee is declared: the
+    /// integer parameters of the generic instance a method belongs to, or those
+    /// of the body that declares a body-local function or struct. A
+    /// module-level declaration has none, whatever the caller binds.
+    values: ?std.StringHashMap(lower.BoundInteger),
+
+    const Types = union(enum) {
+        /// The one in effect at the call: the callee's own bindings the method
+        /// entry installs.
+        ambient,
+        /// A free comptime function's own binders, inferred from the call's
+        /// arguments, over the binders in force where a body-local one is
+        /// declared. They type its parameters and its body; its arguments
+        /// lower under the caller's.
+        own: std.StringHashMap(TypeId),
+    };
+};
+
+/// What the callee's own declarations, its parameter and return types, resolve
+/// under for `BodyBindings`. The call's arguments resolve under the caller's.
+const CalleeDeclarations = struct {
+    l: *Lowering,
+    types: ?generics_mod.TypeBindingScope = null,
+    saved_values: ?std.StringHashMap(lower.BoundInteger),
+
+    fn enter(l: *Lowering, body_bindings: BodyBindings) CalleeDeclarations {
+        var scope = CalleeDeclarations{ .l = l, .saved_values = l.comptime_value_bindings };
+        switch (body_bindings.types) {
+            .ambient => {},
+            .own => |own| scope.types = generics_mod.installTypeBindings(l, own),
+        }
+        l.comptime_value_bindings = body_bindings.values;
+        return scope;
+    }
+
+    fn exit(scope: *CalleeDeclarations) void {
+        if (scope.types) |*binders| binders.exit();
+        scope.l.comptime_value_bindings = scope.saved_values;
+    }
 };
 
 /// The caller's side of an isolated inline call: a scope over the caller's,
@@ -1868,7 +1906,7 @@ pub const InlineArgFrame = struct {
     scope: ?*Scope,
     type_bindings: ?std.StringHashMap(TypeId),
     comptime_param_nodes: ?std.StringHashMap(ComptimeArgument),
-    comptime_value_bindings: ?std.StringHashMap(i64),
+    comptime_value_bindings: ?std.StringHashMap(lower.BoundInteger),
     comptime_value_ref_bindings: ?std.StringHashMap(Ref),
     pack_arg_nodes: ?std.StringHashMap([]const *const Node),
     pack_param_count: ?std.StringHashMap(u32),
@@ -2134,11 +2172,8 @@ const ArgumentValue = union(enum) {
 /// reported, or the fold awaits it.
 fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node, body_bindings: BodyBindings) ?ComptimeArgument {
     const param_ty = param_ty: {
-        var own: ?generics_mod.TypeBindingScope = switch (body_bindings) {
-            .ambient => null,
-            .own => |own| generics_mod.installTypeBindings(self, own),
-        };
-        defer if (own) |*b| b.exit();
+        var callee = CalleeDeclarations.enter(self, body_bindings);
+        defer callee.exit();
         break :param_ty self.resolveParamTypeInEnvironment(self.functionEnvironment(fd), param);
     };
     const written = callerFrameNode(self, arg) catch return null;
@@ -2435,35 +2470,40 @@ fn unboundCallValue(self: *Lowering, fd: *const ast.FnDecl, body_bindings: BodyB
     const context = self.lexicalContext();
     defer self.restoreLexicalContext(context);
     self.setFunctionContext(fd);
-    var own_bindings: ?generics_mod.TypeBindingScope = switch (body_bindings) {
-        .ambient => null,
-        .own => |own| generics_mod.installTypeBindings(self, own),
-    };
-    defer if (own_bindings) |*b| b.exit();
+    var callee = CalleeDeclarations.enter(self, body_bindings);
+    defer callee.exit();
     const ret_ty = self.resolveReturnType(fd);
     return if (self.expansion.awaiting()) self.awaiting(ret_ty) else self.poison(ret_ty);
 }
 
 /// Evaluates the runtime argument bound to `fd.params[param_idx]` and stages
-/// it for the callee's scope.
+/// it for the callee's scope. A written argument lowers under the caller's
+/// substitution and locals. The parameter's declared default (`is_default`) is
+/// the callee's own expression: it lowers under the callee's declarations, and
+/// none of the caller's locals is in view.
 fn stageRuntimeArg(
     self: *Lowering,
     fd: *const ast.FnDecl,
     param_idx: usize,
     arg_node: *const Node,
     is_receiver: bool,
+    is_default: bool,
     body_bindings: BodyBindings,
     runtime_args: *std.ArrayList(StagedRuntimeArg),
 ) void {
-    const demand = switch (body_bindings) {
-        .ambient => lower_bound.paramDemand(self, fd, param_idx),
-        .own => |own| demand: {
-            var callee = generics_mod.installTypeBindings(self, own);
-            defer callee.exit();
-            break :demand lower_bound.paramDemand(self, fd, param_idx);
-        },
+    const demand = demand: {
+        var callee = CalleeDeclarations.enter(self, body_bindings);
+        defer callee.exit();
+        break :demand lower_bound.paramDemand(self, fd, param_idx);
     };
-    const arg_val = lowerComptimeRuntimeArg(self, arg_node, demand, is_receiver);
+    const arg_val = if (is_default) default: {
+        var callee = CalleeDeclarations.enter(self, body_bindings);
+        defer callee.exit();
+        const caller_scope = self.scope;
+        defer self.scope = caller_scope;
+        self.scope = null;
+        break :default lowerComptimeRuntimeArg(self, arg_node, demand, is_receiver);
+    } else lowerComptimeRuntimeArg(self, arg_node, demand, is_receiver);
     // A callable-binder parameter's local IS the value handed to it.
     const pty = demand.coerceType() orelse self.builder.getRefType(arg_val);
     runtime_args.append(self.alloc, .{ .name = fd.params[param_idx].name, .ty = pty, .value = arg_val }) catch unreachable;
@@ -2571,12 +2611,12 @@ fn lowerComptimeCallArgsMode(
         } else if (order != null) {
             ordered_params[pos] = param_idx;
         } else {
-            stageRuntimeArg(self, fd, param_idx, arg_node, first_arg_is_receiver and param_idx == 0, body_bindings, &runtime_args);
+            stageRuntimeArg(self, fd, param_idx, arg_node, first_arg_is_receiver and param_idx == 0, pos >= call_args.len, body_bindings, &runtime_args);
         }
     }
     if (order) |o| for (o) |pos| {
         const param_idx = ordered_params[pos] orelse continue;
-        stageRuntimeArg(self, fd, param_idx, call_args[pos], first_arg_is_receiver and param_idx == 0, body_bindings, &runtime_args);
+        stageRuntimeArg(self, fd, param_idx, call_args[pos], first_arg_is_receiver and param_idx == 0, false, body_bindings, &runtime_args);
     };
     if (unbound) {
         self.scope = &callee_scope;
@@ -2605,9 +2645,12 @@ fn lowerComptimeCallArgsMode(
     // default) per the value-param rules.
     const saved_value_bindings = self.comptime_value_bindings;
     const saved_value_ref_bindings = self.comptime_value_ref_bindings;
-    // The body's comptime values are its own: none of the caller's seed its
-    // maps.
-    var value_bindings: ?std.StringHashMap(i64) = std.StringHashMap(i64).init(self.alloc);
+    // The body's comptime values are its own: it starts from the integers in
+    // force where it is declared, and none of the caller's seed its maps.
+    var value_bindings: ?std.StringHashMap(lower.BoundInteger) = if (body_bindings.values) |values|
+        values.clone() catch @panic("out of memory")
+    else
+        std.StringHashMap(lower.BoundInteger).init(self.alloc);
     var value_ref_bindings: ?std.StringHashMap(Ref) = std.StringHashMap(Ref).init(self.alloc);
     // Payload enum payload expressions belong to the caller. Materialize them
     // in the staging scope (whose parent is the caller), then transfer only the
@@ -2631,7 +2674,7 @@ fn lowerComptimeCallArgsMode(
     self.range_cursor = null;
     self.inline_arg_frame = &caller;
     // The pack types travel with the type substitution they belong to.
-    if (body_bindings == .own) {
+    if (body_bindings.types == .own) {
         self.pack_arg_types = null;
         self.pack_bindings = null;
     }
@@ -2694,7 +2737,7 @@ fn lowerComptimeCallArgsMode(
     const saved_source = self.lexicalContext();
     defer self.restoreLexicalContext(saved_source);
     self.setFunctionContext(fd);
-    var own_bindings: ?generics_mod.TypeBindingScope = switch (body_bindings) {
+    var own_bindings: ?generics_mod.TypeBindingScope = switch (body_bindings.types) {
         .ambient => null,
         .own => |own| generics_mod.installTypeBindings(self, own),
     };
@@ -2855,7 +2898,7 @@ fn classifyInlineExit(self: *Lowering, ret_ty: TypeId, binds_from_body: bool) Lo
 
 /// Bind each enum comptime value parameter of an inlined call to the variant
 /// its argument names. Two stores are written:
-///   - `int_store` (`comptime_value_bindings`, param → i64): the variant TAG, so
+///   - `int_store` (`comptime_value_bindings`, param → tag): the variant TAG, so
 ///     `comptimeIntNamed(param)` reads it and the param stays usable in a type
 ///     position (`[o]i64`).
 ///   - `ref_store` (`comptime_value_ref_bindings`, param → Ref): the full
@@ -2869,7 +2912,7 @@ pub fn bindComptimeValueParams(
     self: *Lowering,
     fd: *const ast.FnDecl,
     cpn: std.StringHashMap(ComptimeArgument),
-    int_store: *?std.StringHashMap(i64),
+    int_store: *?std.StringHashMap(lower.BoundInteger),
     ref_store: *?std.StringHashMap(Ref),
 ) void {
     for (fd.params) |param| {
@@ -2896,9 +2939,9 @@ pub fn bindComptimeValueParams(
 /// Record `param → tag` in `int_store` (lazily creating/activating it, seeded
 /// from any outer-active bindings so a surrounding comptime call's value params
 /// stay visible). Shared by the enum and payload enum binders.
-pub fn recordComptimeTag(self: *Lowering, store: *?std.StringHashMap(i64), name: []const u8, tag: i64) void {
+pub fn recordComptimeTag(self: *Lowering, store: *?std.StringHashMap(lower.BoundInteger), name: []const u8, tag: i64, enum_ty: TypeId) void {
     if (store.* == null) {
-        var m = std.StringHashMap(i64).init(self.alloc);
+        var m = std.StringHashMap(lower.BoundInteger).init(self.alloc);
         if (self.comptime_value_bindings) |outer| {
             var it = outer.iterator();
             while (it.next()) |e| m.put(e.key_ptr.*, e.value_ptr.*) catch {};
@@ -2906,7 +2949,7 @@ pub fn recordComptimeTag(self: *Lowering, store: *?std.StringHashMap(i64), name:
         store.* = m;
         self.comptime_value_bindings = store.*;
     }
-    store.*.?.put(name, tag) catch {};
+    store.*.?.put(name, .{ .value = tag, .ty = enum_ty }) catch {};
     self.comptime_value_bindings = store.*;
 }
 
@@ -2936,7 +2979,7 @@ pub fn bindEnumValueParam(
     constraint_ty: TypeId,
     enum_info: types.TypeInfo.EnumInfo,
     arg_node: *const Node,
-    int_store: *?std.StringHashMap(i64),
+    int_store: *?std.StringHashMap(lower.BoundInteger),
 ) void {
     // The argument must be a constant enum literal (`.b`). A non-literal arg
     // (a runtime value, an arbitrary expression) cannot bind a compile-time
@@ -2953,7 +2996,7 @@ pub fn bindEnumValueParam(
     }
 
     const tag = self.resolveVariantValue(constraint_ty, variant_name);
-    self.recordComptimeTag(int_store, name, tag);
+    self.recordComptimeTag(int_store, name, tag, constraint_ty);
 
     if (self.scope) |scope| {
         const enum_val = self.builder.enumInit(tag, Ref.none, constraint_ty);
@@ -2984,7 +3027,7 @@ pub fn bindPayloadEnumValueParam(
     constraint_ty: TypeId,
     union_info: types.TypeInfo.EnumInfo,
     arg_node: *const Node,
-    int_store: *?std.StringHashMap(i64),
+    int_store: *?std.StringHashMap(lower.BoundInteger),
     ref_store: *?std.StringHashMap(Ref),
 ) void {
     // Identify the variant name from either accepted literal shape.
@@ -3006,7 +3049,7 @@ pub fn bindPayloadEnumValueParam(
     }
 
     const tag = self.resolveVariantIndex(constraint_ty, variant_name);
-    self.recordComptimeTag(int_store, name, @intCast(tag));
+    self.recordComptimeTag(int_store, name, @intCast(tag), constraint_ty);
 
     // Materialize the full value by lowering the argument expression with the
     // constraint as its target type — `.circle(5.0)` lowers to an
@@ -3261,7 +3304,7 @@ pub fn comptimeIntNamed(self: *Lowering, name: []const u8) ?i128 {
         else => {},
     };
     if (self.comptime_value_bindings) |cvb| {
-        if (cvb.get(name)) |v| return v;
+        if (cvb.get(name)) |bound| return bound.value;
     }
     if (self.scope) |scope| {
         const scoped = scope.lookupBoundary(name);

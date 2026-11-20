@@ -368,7 +368,7 @@ pub fn instantiateParamProtocol(self: *Lowering, pd: *const ast.ProtocolDecl, ar
     }) catch @panic("out of memory");
     // Record the type-arg binding so projection (`xs.T`, `.value`) and
     // method-arg resolution on this instance can recover it.
-    self.struct_instance_bindings.put(owned, tb) catch {};
+    self.struct_instance_bindings.put(owned, .{ .types = tb, .values = std.StringHashMap(lower.BoundInteger).init(self.alloc) }) catch {};
 
     var vtable_fields = std.ArrayList(types.TypeInfo.StructInfo.Field).empty;
     for (pd.methods) |m| {
@@ -759,7 +759,7 @@ fn ensureDispatchedMethod(self: *Lowering, proto_ty: TypeId, proto_name: []const
     // same-display-name nominal type borrow another type's impl.
     const gm = self.genericInstanceMethod(concrete_type_name, method_name) orelse return null;
     const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ concrete_type_name, method_name }) catch @panic("out of memory");
-    return self.monomorphizeFunction(gm.fd, qualified, &gm.bindings);
+    return self.monomorphizeFunction(gm.fd, qualified, &gm.bindings, &gm.values);
 }
 
 /// Get or create thunks for a (protocol, concrete_type) pair.

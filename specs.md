@@ -1012,6 +1012,19 @@ print("{}\n", p.sum());  // 7
 
 Methods receive the struct (typically as a pointer) as their first parameter. Dot-call syntax `obj.method(args)` resolves struct methods — it is **not** UFCS for arbitrary free functions. A free function becomes dot-callable only by opting in with `ufcs`.
 
+A method of a generic struct reads the struct's parameters as the instance it
+is called on binds them: a type parameter is that type, and an integer
+parameter is a constant of its declared type.
+```sx
+Buf :: struct ($N: u32) {
+    data: [N]u8;
+    cap :: (self: *@This()) -> u32 { N }
+}
+
+b : Buf(4) = ---;
+print("{}\n", b.cap());  // 4
+```
+
 A struct body declares fields, methods and value constants; a constant whose
 value is a type (`Inner :: Mode;`) is refused where it is declared.
 

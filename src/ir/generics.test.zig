@@ -226,7 +226,7 @@ test "generic layouts and method bodies follow declaration identity despite equa
     const tb = l.buildGenericStructTemplate(&b.data.struct_decl, "same.sx").?;
     var bindings = std.StringHashMap(TypeId).init(alloc);
     try bindings.put("T", .i64);
-    const values = std.StringHashMap(i64).init(alloc);
+    const values = std.StringHashMap(ir_mod.BoundInteger).init(alloc);
     const packs = std.StringHashMap([]const TypeId).init(alloc);
     const ia = l.instantiateGenericStructBound(&ta, try bindings.clone(), values, packs, "Box__i64", a.span);
     const ib = l.instantiateGenericStructBound(&tb, try bindings.clone(), values, packs, "Box__i64", b.span);
@@ -270,12 +270,12 @@ test "monomorph arguments retain type and pack boundaries independently of symbo
     var bindings = std.StringHashMap(TypeId).init(alloc);
     try bindings.put("T", one);
     const fd = &decls[0].data.fn_decl;
-    const f1 = l.monomorphizeFunction(fd, "f__anon", &bindings).?;
+    const f1 = l.monomorphizeFunction(fd, "f__anon", &bindings, null).?;
     try bindings.put("T", two);
-    const f2 = l.monomorphizeFunction(fd, "f__anon", &bindings).?;
+    const f2 = l.monomorphizeFunction(fd, "f__anon", &bindings, null).?;
     try std.testing.expect(f1 != f2);
     try bindings.put("T", one);
-    try std.testing.expectEqual(f1, l.monomorphizeFunction(fd, "renamed", &bindings).?);
+    try std.testing.expectEqual(f1, l.monomorphizeFunction(fd, "renamed", &bindings, null).?);
     const empty = std.StringHashMap(TypeId).init(alloc);
     const call = ast.Call{ .callee = typeKeyword(alloc, "pack"), .args = &.{} };
     const pack_fd = &decls[1].data.fn_decl;

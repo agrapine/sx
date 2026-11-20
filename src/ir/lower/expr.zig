@@ -243,7 +243,7 @@ pub fn genericLiteralType(self: *Lowering, sl: *const ast.StructLiteral, tmpl: *
     }
     for (tmpl.type_params) |tp| if (tb.get(tp.name) == null) return null;
     const mangled = self.mangledInstanceName(tmpl, &tb);
-    const cvb = std.StringHashMap(i64).init(self.alloc);
+    const cvb = std.StringHashMap(lower.BoundInteger).init(self.alloc);
     const pb = std.StringHashMap([]const TypeId).init(self.alloc);
     return self.instantiateGenericStructBound(tmpl, tb, cvb, pb, mangled, .{ .start = 0, .end = 0 });
 }
@@ -324,7 +324,7 @@ fn inferGenericLiteral(self: *Lowering, sl: *const ast.StructLiteral, tmpl: *con
     if (!ok) return failed;
 
     const mangled = self.mangledInstanceName(tmpl, &tb);
-    const cvb = std.StringHashMap(i64).init(self.alloc);
+    const cvb = std.StringHashMap(lower.BoundInteger).init(self.alloc);
     const pb = std.StringHashMap([]const TypeId).init(self.alloc);
     const ty = self.instantiateGenericStructBound(tmpl, tb, cvb, pb, mangled, span);
     if (ty == .unresolved) return failed;
@@ -4353,6 +4353,11 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             // A bound generic parameter answers before same-named declarations.
             if (self.type_bindings) |tb| {
                 if (tb.get(id.name)) |t| break :blk self.builder.constType(t);
+            }
+            // An enum parameter's tag serves type positions; its value is its
+            // scope binding.
+            if (self.comptime_value_bindings) |cvb| {
+                if (cvb.get(id.name)) |bound| if (self.isIntEx(bound.ty)) break :blk self.builder.constInt(bound.value, bound.ty);
             }
             // Check globals (@run constants) — source-aware:
             // the global registry is last-wins across modules, so select the

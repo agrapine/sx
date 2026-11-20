@@ -45,6 +45,7 @@ pub const verifyFunction = verify.verifyFunction;
 pub const verifyModule = verify.verifyModule;
 pub const Value = comptime_value.Value;
 pub const Lowering = lower.Lowering;
+pub const BoundInteger = lower.BoundInteger;
 pub const ProgramIndex = program_index.ProgramIndex;
 pub const TypeResolver = type_resolver.TypeResolver;
 pub const ResolveEnv = type_resolver.ResolveEnv;

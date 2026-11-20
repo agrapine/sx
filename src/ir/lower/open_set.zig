@@ -582,7 +582,7 @@ fn nonConformance(self: *Lowering, set: *const Set, variant: TypeId) ?NonConform
     const inst = self.getStructTypeName(variant);
     for (set.decl.methods) |m| {
         if (m.default_body != null) continue;
-        var bindings: ?std.StringHashMap(TypeId) = null;
+        var bindings: ?lower.InstanceBindings = null;
         const impl: *const ast.FnDecl = blk: {
             if (self.plainStructMethod(variant, m.name)) |pm| break :blk pm.fd;
             if (inst) |name| {
@@ -590,7 +590,7 @@ fn nonConformance(self: *Lowering, set: *const Set, variant: TypeId) ?NonConform
                     // A generic member's method spells the template's parameters
                     // (`-> $T`); the instantiation is what says what they are, so
                     // its bindings resolve the signature being admitted.
-                    bindings = gm.bindings;
+                    bindings = .{ .types = gm.bindings, .values = gm.values };
                     break :blk gm.fd;
                 }
             }
@@ -609,7 +609,7 @@ fn signatureFault(
     declared: ast.ProtocolMethodDecl,
     impl: *const ast.FnDecl,
     variant: TypeId,
-    bindings: ?std.StringHashMap(TypeId),
+    bindings: ?lower.InstanceBindings,
 ) ?NonConformance {
     // The receiver occupies params[0]; everything after it is what the set states.
     if (impl.params.len == 0) return null;
@@ -625,8 +625,15 @@ fn signatureFault(
     }
     const impl_env = self.functionEnvironment(impl);
     const saved = self.type_bindings;
-    defer self.type_bindings = saved;
-    if (bindings) |b| self.type_bindings = b;
+    const saved_values = self.comptime_value_bindings;
+    defer {
+        self.type_bindings = saved;
+        self.comptime_value_bindings = saved_values;
+    }
+    if (bindings) |b| {
+        self.type_bindings = b.types;
+        self.comptime_value_bindings = b.values;
+    }
     for (declared.params, extra) |want_node, got| {
         const want = self.resolveDeclaredTypeSubSelf(want_node, variant, set.source_file);
         const got_ty = resolveMemberTypeIn(self, impl_env, got.type_expr, bindings != null);

@@ -1242,7 +1242,7 @@ pub const ProtocolResolver = struct {
         const entries = self.l.param_impl_generic_map.get(proto_name) orelse return false;
         const src_name = self.l.mangleTypeName(src_ty);
         const template = self.l.struct_instance_template.get(src_name) orelse return false;
-        const binds = self.l.struct_instance_bindings.getPtr(src_name) orelse return false;
+        const binds = &(self.l.struct_instance_bindings.getPtr(src_name) orelse return false).types;
         // The template's own parameter names, which is what the instantiation keyed
         // its bindings by.
         const tmpl_decl = self.l.program_index.lookup(.struct_template, template) orelse return false;
@@ -1291,7 +1291,7 @@ pub const ProtocolResolver = struct {
         const entries = self.l.param_impl_generic_map.get(proto_name) orelse return null;
         const src_name = self.l.mangleTypeName(carrier);
         const template = self.l.struct_instance_template.get(src_name) orelse return null;
-        const binds = self.l.struct_instance_bindings.getPtr(src_name) orelse return null;
+        const binds = &(self.l.struct_instance_bindings.getPtr(src_name) orelse return null).types;
         const tmpl_decl = self.l.program_index.lookup(.struct_template, template) orelse return null;
         for (entries.items) |entry| {
             if (entry.arg_nodes.len != arg_tys.len) continue;
