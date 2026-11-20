@@ -180,16 +180,16 @@ pub fn relativePath(allocator: std.mem.Allocator, dir: []const u8, path: []const
     if (std.fs.path.isAbsolutePosix(dir) == std.fs.path.isAbsolutePosix(path)) {
         if (try lexicalRelative(allocator, dir, path)) |rel| return rel;
     }
-    // Read from the spelling of the working directory that the absolute side
-    // carries, the relative side shares the most segments with it and so
-    // climbs least. A tie keeps `cwd`, the spelling the kernel climbs `..` by.
+    // Read from `cwd`, the spelling the kernel climbs `..` by. `$PWD` gives the
+    // path instead when it climbs less and `dir` joined with it names `path` on
+    // disk: a `..` of `dir` read from `$PWD` can name another directory.
     const working_dir = workingDir();
     var best: ?[]const u8 = null;
     errdefer if (best) |rel| allocator.free(rel);
     for ([_]?[]const u8{ working_dir.cwd, working_dir.pwd }) |spelling| {
         const rel = try relativeFrom(allocator, spelling orelse continue, dir, path);
         if (best) |kept| {
-            if (climbs(rel) >= climbs(kept)) {
+            if (climbs(rel) >= climbs(kept) or !try reaches(allocator, dir, rel, path)) {
                 allocator.free(rel);
                 continue;
             }
@@ -198,6 +198,13 @@ pub fn relativePath(allocator: std.mem.Allocator, dir: []const u8, path: []const
         best = rel;
     }
     return best;
+}
+
+/// Whether `rel` read from the directory `dir` names the file `path` names.
+fn reaches(allocator: std.mem.Allocator, dir: []const u8, rel: []const u8, path: []const u8) !bool {
+    const joined = try std.fs.path.join(allocator, &.{ dir, rel });
+    defer allocator.free(joined);
+    return sameFileIdentity(allocator, joined, path);
 }
 
 /// `relativePath` with a relative `dir` or `path` read from the directory `cwd`.

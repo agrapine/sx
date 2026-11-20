@@ -583,6 +583,7 @@ test "relativePath relates a path through the $PWD spelling of the cwd" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "real/shared");
     try tmp.dir.createDirPath(io, "real/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/shared/where.sx", .data = "x :: 1;\n" });
     try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
     var dirbuf: [4096]u8 = undefined;
     const absdir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
@@ -602,6 +603,40 @@ test "relativePath relates a path through the $PWD spelling of the cwd" {
     try std.testing.expectEqualStrings("where.sx", file);
     const main_dir = try std.fmt.allocPrint(alloc, "{s}/link/sub", .{absdir});
     try std.testing.expectEqualStrings("../shared/where.sx", (try imports.relativePath(alloc, main_dir, file)).?);
+}
+
+test "relativePath keeps the getcwd path where the $PWD one opens another file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a/sub");
+    try tmp.dir.createDirPath(io, "b/real");
+    try tmp.dir.createDirPath(io, "b/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/sub/x.sx", .data = "x :: 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/sub/x.sx", .data = "x :: 2;\n" });
+    try tmp.dir.symLink(io, "../b/real", "a/link", .{ .is_directory = true });
+    var dirbuf: [4096]u8 = undefined;
+    const absdir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    const saved: ?[:0]u8 = if (std.c.getenv("PWD")) |p| try alloc.dupeZ(u8, std.mem.span(p)) else null;
+    defer if (saved) |p| {
+        _ = setenv("PWD", p, 1);
+    } else {
+        _ = unsetenv("PWD");
+    };
+    const before = try alloc.dupeZ(u8, imports.processCwd() orelse return error.MissingCwd);
+    _ = setenv("PWD", try std.fmt.allocPrintSentinel(alloc, "{s}/a/link", .{absdir}, 0), 1);
+    imports.enterDirectory(try std.fmt.allocPrintSentinel(alloc, "{s}/b/real", .{absdir}, 0));
+    defer imports.enterDirectory(before);
+
+    // From `$PWD`, `../sub` is `a/sub`; the kernel climbs it from `b/real`.
+    const file = try std.fmt.allocPrint(alloc, "{s}/a/sub/x.sx", .{absdir});
+    const rel = (try imports.relativePath(alloc, "../sub", file)).?;
+    try std.testing.expect(imports.sameFileIdentity(alloc, try std.fs.path.join(alloc, &.{ "../sub", rel }), file));
 }
 
 test "enterDirectory: a path is spelled against the directory entered" {
