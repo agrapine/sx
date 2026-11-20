@@ -3412,10 +3412,13 @@ pub const Vm = struct {
             .@"enum" => |e| followsPointerWidth(table, e.tag_type) or for (e.variants) |v| {
                 if (followsPointerWidth(table, v.payload)) break true;
             } else false,
+            .@"error" => |e| for (e.tags) |m| {
+                if (followsPointerWidth(table, table.memberPayload(m))) break true;
+            } else false,
             .array => |a| followsPointerWidth(table, a.element),
             .vector => |v| followsPointerWidth(table, v.element),
             .optional => |o| followsPointerWidth(table, o.child),
-            .failable => |f| followsPointerWidth(table, f.value),
+            .failable => |f| followsPointerWidth(table, f.value) or followsPointerWidth(table, f.err),
             else => false,
         };
     }
@@ -3437,9 +3440,12 @@ pub const Vm = struct {
             .@"enum" => |e| for (e.variants) |v| {
                 if (holdsAddress(table, v.payload)) break true;
             } else false,
+            .@"error" => |e| for (e.tags) |m| {
+                if (holdsAddress(table, table.memberPayload(m))) break true;
+            } else false,
             .array => |a| holdsAddress(table, a.element),
             .optional => |o| holdsAddress(table, o.child),
-            .failable => |f| holdsAddress(table, f.value),
+            .failable => |f| holdsAddress(table, f.value) or holdsAddress(table, f.err),
             else => false,
         };
     }
