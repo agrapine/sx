@@ -1,0 +1,1207 @@
+// proto.schema — the descriptor model of proto3 files, and the parser that
+// fills it. The model holds no sx: an emitter reads it to write a module of
+// sx, or tables.
+//
+//     set := try proto.schema.parse("api/route.proto");
+//     for m in set.files[0].messages { print("{}\n", m.fullName); }
+//
+// A `Set` holds a .proto and each file that it imports, at any depth. Each
+// type name of a field or a method is resolved to a `Ref` into the set, by
+// the scope rules of protobuf. A file that breaks the proto3 grammar or one
+// of its rules raises `Error.Invalid`, whose `Problem` names the file and the
+// line.
+@import "modules/std/core.sx";
+@import "modules/std/list.sx";
+@import "modules/std/map.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/writer.sx";
+
+// A field's scalar type, as a .proto spells it.
+Scalar :: enum {
+    double; float; int32; int64; uint32; uint64; sint32; sint64;
+    fixed32; fixed64; sfixed32; sfixed64; `bool; `string; bytes;
+}
+
+// A message or an enum: the index of its file in `Set.files`, and its
+// index in that file's `messages` or `enums`.
+Ref :: struct {
+    file: i64;
+    index: i64;
+}
+
+// The value type of a field.
+FieldType :: enum {
+    scalar: Scalar;
+    message: Ref;
+    enumeration: Ref;
+}
+
+// How many values a field holds. A map field holds pairs: a key of the
+// scalar type of the payload, and a value of the field's type.
+Label :: enum {
+    // One value, which is zero where the bytes leave it out.
+    singular;
+    // One value, or none: `optional`.
+    optional;
+    repeated;
+    map: Scalar;
+}
+
+Field :: struct {
+    // As the .proto writes it: `user_name`.
+    name: string;
+    number: u32;
+    label: Label;
+    type: FieldType;
+    // The type as the .proto writes it: `int32`, `Point`, `.a.b.C`.
+    typeName: string;
+    // The index in `Message.oneofs` of the oneof that holds the field.
+    oneof: ?i64;
+    // The `packed` option, where the field sets it.
+    packed: ?bool;
+    line: i64;
+}
+
+Oneof :: struct {
+    name: string;
+    line: i64;
+}
+
+Message :: struct {
+    // As the .proto writes it: `Corner`.
+    name: string;
+    // With its package and the messages that hold it: `route.Rectangle.Corner`.
+    fullName: string;
+    // The index in `File.messages` of the message that holds it.
+    parent: ?i64;
+    // In the order of the .proto.
+    fields: []Field;
+    oneofs: []Oneof;
+    line: i64;
+}
+
+EnumValue :: struct {
+    name: string;
+    number: i32;
+    line: i64;
+}
+
+Enum :: struct {
+    name: string;
+    fullName: string;
+    // The index in `File.messages` of the message that holds it.
+    parent: ?i64;
+    // In the order of the .proto. The first is 0.
+    values: []EnumValue;
+    // The `allow_alias` option: two values can have one number.
+    allowAlias: bool;
+    line: i64;
+}
+
+Method :: struct {
+    name: string;
+    input: Ref;
+    output: Ref;
+    clientStreaming: bool;
+    serverStreaming: bool;
+    line: i64;
+}
+
+Service :: struct {
+    name: string;
+    fullName: string;
+    methods: []Method;
+    line: i64;
+}
+
+Import :: struct {
+    // As the import statement writes it.
+    path: string;
+    public: bool;
+    weak: bool;
+    // The index in `Set.files` of the file that it names.
+    file: i64;
+    line: i64;
+}
+
+File :: struct {
+    // The path that the parse read the file from.
+    path: string;
+    package: ?string;
+    imports: []Import;
+    // Each message of the file, nested ones too: a message comes before
+    // the messages that it holds.
+    messages: []Message;
+    // Each enum of the file, nested ones too.
+    enums: []Enum;
+    services: []Service;
+}
+
+// A .proto and each file that it imports, at any depth. `files[0]` is the
+// .proto that the parse began at.
+Set :: struct {
+    files: []File;
+
+    message :: (self: *Set, r: Ref) -> *Message => *self.files[r.file].messages[r.index];
+    enumeration :: (self: *Set, r: Ref) -> *Enum => *self.files[r.file].enums[r.index];
+}
+
+// Where a .proto breaks the grammar or a rule of proto3.
+Problem :: struct {
+    file: string;
+    // From 1.
+    line: i64;
+    message: string;
+
+    // `file:line: message`, owned, from context.allocator.
+    text :: (self: *Problem) -> string => concat(self.file, ":", intToString(self.line), ": ", self.message);
+}
+
+Error :: error {
+    Invalid: Problem;
+    // The .proto that the parse begins at is not there: its path.
+    Missing: string;
+}
+
+// The set of the .proto at `path` and of the files that it imports. An
+// import is read from the directory of the file that holds it, else from
+// each of `roots` in turn. The strings and slices of the set are owned,
+// from context.allocator.
+parse :: (path: string, roots: []string = .[]) -> (Set, !Error) {
+    text := fs.readFile(path);
+    if text == null { raise .Missing{path}; }
+    parseText(path, text, roots)
+}
+
+// The set of the .proto at `path`, whose text is `text`, and of the files
+// that it imports.
+parseText :: (path: string, text: string, roots: []string = .[]) -> (Set, !Error) {
+    b := Builder{ roots = roots };
+    try b.load(path, text);
+    try b.resolve();
+    files : List(File) = .{};
+    for *f in b.files.items { files.append(f.file); }
+    Set{ files = files.items }
+}
+
+private SCALARS : [15]string : .[
+    "double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64",
+    "fixed32", "fixed64", "sfixed32", "sfixed64", "bool", "string", "bytes",
+];
+
+private scalarOf :: (name: string) -> ?Scalar {
+    for s, i in SCALARS, 0.. {
+        if s == name { return i.(Scalar); }
+    }
+    null
+}
+
+private MAX_FIELD :: 536870911;
+
+private Tok :: enum { ident; integer; float; quoted; symbol; end; }
+
+private Token :: struct {
+    kind: Tok = .end;
+    // As the .proto writes it. A quoted string keeps its quotes.
+    text: string;
+    line: i64;
+}
+
+// A type name that the parse resolves once each file is read.
+private Pending :: struct {
+    file: i64;
+    // The message of a field, or the service of a method.
+    owner: i64;
+    // The field, or the method.
+    member: i64;
+    // A method's input, else its output.
+    input: bool;
+    name: string;
+    // The scope that the name is resolved from, with no package: the
+    // message of a field, or the service of a method.
+    within: string;
+    line: i64;
+}
+
+private Loaded :: struct {
+    file: File;
+    packageLine: ?i64;
+    // The fields and the methods whose types are names.
+    fields: List(Pending);
+    methods: List(Pending);
+    // The files that it reads types from: itself, its imports, and the
+    // files that those import as public, at any depth.
+    visible: List(i64);
+}
+
+private Symbol :: enum {
+    package;
+    message: Ref;
+    enumeration: Ref;
+    // A field, a oneof, an enum value, a service or a method, which is a
+    // name and no type.
+    other: Site;
+}
+
+private Site :: struct {
+    // `a field`, `an enum value`.
+    what: string;
+    file: i64;
+    line: i64;
+}
+
+private Builder :: struct {
+    roots: []string;
+    files: List(Loaded);
+    // The files whose imports are read now, from the first one.
+    open: List(string);
+    symbols: HashMap(string, Symbol);
+
+    // Reads `text`, the file at `path`, and each file that it imports.
+    // Answers the file's index in `files`.
+    load :: (b: *Builder, path: string, text: string) -> (i64, !Error) {
+        index := b.files.len;
+        b.files.append(Loaded{});
+        b.open.append(path);
+        p := Parser{ path = path, src = text, file = index };
+        try p.parseFile();
+        b.files.items[index].file = p.out;
+        b.files.items[index].fields = p.fields;
+        b.files.items[index].methods = p.methods;
+        b.files.items[index].packageLine = p.packageLine;
+        for *imp in b.files.items[index].file.imports {
+            imp.file = try b.loadImport(path, imp);
+        }
+        b.open.items.len -= 1;
+        index
+    }
+
+    loadImport :: (b: *Builder, from: string, imp: *Import) -> (i64, !Error) {
+        near := pathJoin(fs.dirname(from), imp.path);
+        path := near;
+        if !fs.exists(path) {
+            for root in b.roots {
+                there := pathJoin(root, imp.path);
+                if fs.exists(there) {
+                    path = there;
+                    break;
+                }
+            }
+        }
+        for o in b.open.items {
+            if o == path {
+                raise .Invalid{ file = from, line = imp.line, message = concat("'", imp.path, "' imports this file again") };
+            }
+        }
+        for *f, i in b.files.items, 0.. {
+            if f.file.path == path { return i; }
+        }
+        text := fs.readFile(path);
+        if text == null {
+            raise .Invalid{ file = from, line = imp.line, message = concat("the import '", imp.path, "' names no file: ", near, " is not there") };
+        }
+        try b.load(path, text)
+    }
+
+    // Gives each declaration its full name, and each type name the
+    // message or the enum that it names.
+    resolve :: (b: *Builder) -> !Error {
+        for i in 0..b.files.len { try b.declare(i); }
+        for i in 0..b.files.len {
+            b.files.items[i].visible.append(i);
+            for imp in b.files.items[i].file.imports { b.seePublic(i, imp.file); }
+        }
+        for i in 0..b.files.len {
+            f : *Loaded = *b.files.items[i];
+            for pend in f.fields.items {
+                m : *Message = *f.file.messages[pend.owner];
+                field : *Field = *m.fields[pend.member];
+                field.type = try b.lookupType(i, pend, false);
+            }
+            for m in f.file.messages {
+                for field in m.fields {
+                    if field.packed == null { continue; }
+                    if field.label == .repeated and !(field.type == .message) and !(field.type == FieldType.scalar{.`string}) and !(field.type == FieldType.scalar{.bytes}) { continue; }
+                    raise .Invalid{ file = f.file.path, line = field.line, message = concat("the field '", field.name, "' is packed, and only a repeated field of numbers, bools or enums is") };
+                }
+            }
+            for pend in f.methods.items {
+                t := try b.lookupType(i, pend, true);
+                m : *Method = *f.file.services[pend.owner].methods[pend.member];
+                if pend.input {
+                    m.input = t.message;
+                } else {
+                    m.output = t.message;
+                }
+            }
+        }
+    }
+
+    seePublic :: (b: *Builder, file: i64, other: i64) {
+        for v in b.files.items[file].visible.items {
+            if v == other { return; }
+        }
+        b.files.items[file].visible.append(other);
+        for imp in b.files.items[other].file.imports {
+            if imp.public { b.seePublic(file, imp.file); }
+        }
+    }
+
+    declare :: (b: *Builder, i: i64) -> !Error {
+        f : *File = *b.files.items[i].file;
+        prefix := "";
+        if pkg := f.package {
+            prefix = pkg;
+            for c, k in pkg, 0.. {
+                if c == '.' { try b.declarePackage(i, f, pkg[0..k]); }
+            }
+            try b.declarePackage(i, f, pkg);
+        }
+        for *m, k in f.messages, 0.. {
+            m.fullName = join(prefix, m.fullName);
+            try b.add(f, m.fullName, .message{ file = i, index = k }, m.line);
+        }
+        for *e, k in f.enums, 0.. {
+            e.fullName = join(prefix, e.fullName);
+            try b.add(f, e.fullName, .enumeration{ file = i, index = k }, e.line);
+        }
+        for m in f.messages {
+            for field in m.fields { try b.add(f, join(m.fullName, field.name), .other{ what = "a field", file = i, line = field.line }, field.line); }
+            for o in m.oneofs { try b.add(f, join(m.fullName, o.name), .other{ what = "a oneof", file = i, line = o.line }, o.line); }
+        }
+        // An enum value takes its name in the scope that holds its enum, not
+        // in the enum.
+        for e in f.enums {
+            within := prefix;
+            if outer := e.parent { within = f.messages[outer].fullName; }
+            for v in e.values { try b.add(f, join(within, v.name), .other{ what = "an enum value", file = i, line = v.line }, v.line); }
+        }
+        for *s in f.services {
+            s.fullName = join(prefix, s.name);
+            try b.add(f, s.fullName, .other{ what = "a service", file = i, line = s.line }, s.line);
+            for m in s.methods { try b.add(f, join(s.fullName, m.name), .other{ what = "a method", file = i, line = m.line }, m.line); }
+        }
+    }
+
+    declarePackage :: (b: *Builder, i: i64, f: *File, name: string) -> !Error {
+        if had := b.symbols.get(name) {
+            if had == .package { return; }
+            raise .Invalid{ file = f.path, line = b.files.items[i].packageLine?!, message = concat("the package '", name, "' is the name of ", b.place(had)) };
+        }
+        b.symbols.put(name, .package);
+    }
+
+    add :: (b: *Builder, f: *File, name: string, s: Symbol, line: i64) -> !Error {
+        if had := b.symbols.get(name) {
+            raise .Invalid{ file = f.path, line = line, message = concat("'", name, "' is already the name of ", b.place(had)) };
+        }
+        b.symbols.put(name, s);
+    }
+
+    // Where `s` is declared, for an error: `a message at route.proto:12`.
+    place :: (b: *Builder, s: Symbol) -> string {
+        match s {
+            case .package: return "a package";
+            case .message: |r| return concat("a message at ", b.files.items[r.file].file.path, ":", intToString(b.files.items[r.file].file.messages[r.index].line));
+            case .enumeration: |r| return concat("an enum at ", b.files.items[r.file].file.path, ":", intToString(b.files.items[r.file].file.enums[r.index].line));
+            case .other: |site| return concat(site.what, " at ", b.files.items[site.file].file.path, ":", intToString(site.line));
+        }
+    }
+
+    // The message or the enum that `pend.name` names from `pend.within`. A
+    // name with a `.` in front is a full name. Else its first part is looked
+    // for in that scope and then in each scope that holds it, out to the
+    // root, and where that part names a package or a message, the rest of
+    // the name is looked for in it.
+    lookupType :: (b: *Builder, file: i64, pend: Pending, method: bool) -> (FieldType, !Error) {
+        f : *Loaded = *b.files.items[file];
+        name := pend.name;
+        found : ?Symbol = null;
+        if name[0] == '.' {
+            found = b.symbols.get(name[1..name.len]);
+        } else {
+            first := name;
+            for c, k in name, 0.. {
+                if c == '.' {
+                    first = name[0..k];
+                    break;
+                }
+            }
+            within := pend.within;
+            if pkg := f.file.package { within = join(pkg, within); }
+            while true {
+                if s := b.symbols.get(join(within, first)) {
+                    if first.len == name.len {
+                        found = s;
+                        break;
+                    }
+                    if s == .package or s == .message {
+                        found = b.symbols.get(join(within, name));
+                        break;
+                    }
+                }
+                if within.len == 0 { break; }
+                within = outerScope(within);
+            }
+        }
+        s := found ?? raise .Invalid{ file = f.file.path, line = pend.line, message = concat("'", name, "' names no message and no enum") };
+        match s {
+            case .message: |r| {
+                try b.visibleFrom(file, r.file, pend);
+                return FieldType.message{ file = r.file, index = r.index };
+            }
+            case .enumeration: |r| {
+                if method { raise .Invalid{ file = f.file.path, line = pend.line, message = concat("'", name, "' is an enum, and a method takes and gives messages") }; }
+                try b.visibleFrom(file, r.file, pend);
+                return FieldType.enumeration{ file = r.file, index = r.index };
+            }
+            else: raise .Invalid{ file = f.file.path, line = pend.line, message = concat("'", name, "' is not a type") };
+        }
+    }
+
+    visibleFrom :: (b: *Builder, file: i64, other: i64, pend: Pending) -> !Error {
+        for v in b.files.items[file].visible.items {
+            if v == other { return; }
+        }
+        f : *File = *b.files.items[file].file;
+        raise .Invalid{ file = f.path, line = pend.line, message = concat("'", pend.name, "' is in ", b.files.items[other].file.path, ", which this file does not import") };
+    }
+}
+
+private join :: (within: string, name: string) -> string {
+    if within.len == 0 { return name; }
+    concat(within, ".", name)
+}
+
+private outerScope :: (within: string) -> string {
+    k := within.len;
+    while k > 0 {
+        k -= 1;
+        if within[k] == '.' { return within[0..k]; }
+    }
+    ""
+}
+
+private isLetter :: (c: u8) -> bool => ('a' <= c <= 'z') or ('A' <= c <= 'Z') or c == '_';
+private isDigit :: (c: u8) -> bool => '0' <= c <= '9';
+private isHex :: (c: u8) -> bool => isDigit(c) or ('a' <= c <= 'f') or ('A' <= c <= 'F');
+
+// The value of a field number or an enum number as the .proto writes it,
+// in decimal, hexadecimal or octal; null past u64.
+private integerOf :: (text: string) -> ?u64 {
+    v : u64 = 0;
+    base : u64 = 10;
+    i := 0;
+    if text.len > 1 and text[0] == '0' {
+        if text[1] == 'x' or text[1] == 'X' {
+            base = 16;
+            i = 2;
+        } else {
+            base = 8;
+            i = 1;
+        }
+    }
+    if i == text.len and base == 16 { return null; }
+    while i < text.len {
+        c := text[i];
+        d : u64 = 0;
+        if isDigit(c) {
+            d = c - '0';
+        } else if 'a' <= c <= 'f' {
+            d = c - 'a' + 10;
+        } else {
+            d = c - 'A' + 10;
+        }
+        if d >= base { return null; }
+        if v > (u64.max - d) / base { return null; }
+        v = v * base + d;
+        i += 1;
+    }
+    v
+}
+
+private Parser :: struct {
+    path: string;
+    src: string;
+    file: i64;
+    pos: i64 = 0;
+    line: i64 = 1;
+    tok: Token = .{};
+    out: File = .{};
+    packageLine: ?i64 = null;
+    messages: List(Message) = .{};
+    enums: List(Enum) = .{};
+    services: List(Service) = .{};
+    imports: List(Import) = .{};
+    fields: List(Pending) = .{};
+    methods: List(Pending) = .{};
+
+    bad :: (p: *Parser, line: i64, message: string) -> Error => Error.Invalid{ file = p.path, line = line, message = message };
+
+    // `message`, at the token that the parse stands at.
+    here :: (p: *Parser, message: string) -> Error {
+        if p.tok.kind == .end { return p.bad(p.tok.line, concat(message, ", and the file ends")); }
+        p.bad(p.tok.line, concat(message, ", not '", p.tok.text, "'"))
+    }
+
+    skipSpace :: (p: *Parser) -> !Error {
+        s := p.src;
+        while p.pos < s.len {
+            c := s[p.pos];
+            if c == '\n' {
+                p.line += 1;
+                p.pos += 1;
+            } else if c == ' ' or c == '\t' or c == '\r' or c == 0x0b or c == 0x0c {
+                p.pos += 1;
+            } else if c == '/' and p.pos + 1 < s.len and s[p.pos + 1] == '/' {
+                while p.pos < s.len and s[p.pos] != '\n' { p.pos += 1; }
+            } else if c == '/' and p.pos + 1 < s.len and s[p.pos + 1] == '*' {
+                start := p.line;
+                p.pos += 2;
+                while true {
+                    if p.pos + 1 >= s.len { raise p.bad(start, "a comment opens here and does not close"); }
+                    if s[p.pos] == '*' and s[p.pos + 1] == '/' {
+                        p.pos += 2;
+                        break;
+                    }
+                    if s[p.pos] == '\n' { p.line += 1; }
+                    p.pos += 1;
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    advance :: (p: *Parser) -> !Error {
+        try p.skipSpace();
+        s := p.src;
+        i := p.pos;
+        line := p.line;
+        if i >= s.len {
+            p.tok = .{ kind = .end, text = "", line = line };
+            return;
+        }
+        c := s[i];
+        kind : Tok = .symbol;
+        if isLetter(c) {
+            kind = .ident;
+            i += 1;
+            while i < s.len and (isLetter(s[i]) or isDigit(s[i])) { i += 1; }
+        } else if isDigit(c) or (c == '.' and i + 1 < s.len and isDigit(s[i + 1])) {
+            kind = .integer;
+            if c == '0' and i + 1 < s.len and (s[i + 1] == 'x' or s[i + 1] == 'X') {
+                i += 2;
+                while i < s.len and isHex(s[i]) { i += 1; }
+            } else {
+                while i < s.len and isDigit(s[i]) { i += 1; }
+                if i < s.len and s[i] == '.' {
+                    kind = .float;
+                    i += 1;
+                    while i < s.len and isDigit(s[i]) { i += 1; }
+                }
+                if i < s.len and (s[i] == 'e' or s[i] == 'E') {
+                    kind = .float;
+                    i += 1;
+                    if i < s.len and (s[i] == '+' or s[i] == '-') { i += 1; }
+                    while i < s.len and isDigit(s[i]) { i += 1; }
+                }
+            }
+            if i < s.len and isLetter(s[i]) { raise p.bad(line, concat("a number runs into a name: '", s[p.pos..i + 1], "'")); }
+        } else if c == '"' or c == '\'' {
+            kind = .quoted;
+            i += 1;
+            while true {
+                if i >= s.len or s[i] == '\n' { raise p.bad(line, "a string does not close on its line"); }
+                if s[i] == c {
+                    i += 1;
+                    break;
+                }
+                if s[i] == '\\' { i += 1; }
+                i += 1;
+            }
+        } else if c == '{' or c == '}' or c == '[' or c == ']' or c == '(' or c == ')' or c == '<' or c == '>'
+            or c == ';' or c == ',' or c == '.' or c == '=' or c == '-' or c == '+' or c == ':' or c == '/' {
+            i += 1;
+        } else {
+            raise p.bad(line, concat("the character '", s[i..i + 1], "' is not in the proto3 grammar"));
+        }
+        p.tok = .{ kind = kind, text = s[p.pos..i], line = line };
+        p.pos = i;
+    }
+
+    is :: (p: *Parser, text: string) -> bool => (p.tok.kind == .ident or p.tok.kind == .symbol) and p.tok.text == text;
+
+    // Whether the token after this one is the symbol `c`.
+    nextIs :: (p: *Parser, c: u8) -> (bool, !Error) {
+        pos := p.pos;
+        line := p.line;
+        try p.skipSpace();
+        yes := p.pos < p.src.len and p.src[p.pos] == c;
+        p.pos = pos;
+        p.line = line;
+        yes
+    }
+
+    expect :: (p: *Parser, text: string, what: string) -> !Error {
+        if !p.is(text) { raise p.here(concat("expected '", text, "' ", what)); }
+        try p.advance();
+    }
+
+    ident :: (p: *Parser, what: string) -> (string, !Error) {
+        if p.tok.kind != .ident { raise p.here(concat("expected ", what)); }
+        name := p.tok.text;
+        try p.advance();
+        name
+    }
+
+    // `a.b.c`, joined with no space.
+    fullIdent :: (p: *Parser, what: string) -> (string, !Error) {
+        name := try p.ident(what);
+        while p.is(".") {
+            try p.advance();
+            part := try p.ident(concat("a name after '.' in ", what));
+            name = concat(name, ".", part);
+        }
+        name
+    }
+
+    // A type of a field: a scalar, or the name of a message or an enum,
+    // with a `.` in front where it is a full name.
+    typeName :: (p: *Parser) -> (string, !Error) {
+        if p.is(".") {
+            try p.advance();
+            return concat(".", try p.fullIdent("the type"));
+        }
+        try p.fullIdent("a type")
+    }
+
+    // The value of one or more quoted strings in a row.
+    quoted :: (p: *Parser, what: string) -> (string, !Error) {
+        if p.tok.kind != .quoted { raise p.here(concat("expected ", what)); }
+        sb := StringBuilder.init();
+        while p.tok.kind == .quoted {
+            try p.unquote(p.tok, *sb);
+            try p.advance();
+        }
+        sb.finish()
+    }
+
+    unquote :: (p: *Parser, t: Token, sb: *StringBuilder) -> !Error {
+        s := t.text;
+        i := 1;
+        end := s.len - 1;
+        while i < end {
+            c := s[i];
+            if c != '\\' {
+                start := i;
+                while i < end and s[i] != '\\' { i += 1; }
+                sb.write(s[start..i]);
+                continue;
+            }
+            i += 1;
+            e := s[i];
+            i += 1;
+            out : u8 = e;
+            if e == 'n' { out = '\n'; }
+            else if e == 't' { out = '\t'; }
+            else if e == 'r' { out = '\r'; }
+            else if e == 'a' { out = 0x07; }
+            else if e == 'b' { out = 0x08; }
+            else if e == 'f' { out = 0x0c; }
+            else if e == 'v' { out = 0x0b; }
+            else if '0' <= e <= '7' {
+                v : u32 = e - '0';
+                n := 1;
+                while n < 3 and i < end and '0' <= s[i] <= '7' {
+                    v = v * 8 + (s[i] - '0');
+                    i += 1;
+                    n += 1;
+                }
+                if v > 255 { raise p.bad(t.line, "an octal escape is past 255"); }
+                out = v.(u8);
+            } else if e == 'x' or e == 'X' {
+                v : u32 = 0;
+                n := 0;
+                while n < 2 and i < end and isHex(s[i]) {
+                    h := s[i];
+                    d : u32 = if isDigit(h) then h - '0' else (h | 0x20) - 'a' + 10;
+                    v = v * 16 + d;
+                    i += 1;
+                    n += 1;
+                }
+                if n == 0 { raise p.bad(t.line, "'\\x' has no hex digit after it"); }
+                out = v.(u8);
+            } else if e == 'u' or e == 'U' {
+                raise p.bad(t.line, "a unicode escape in a string is not read: write the character");
+            } else if e != '\\' and e != '\'' and e != '"' and e != '?' {
+                raise p.bad(t.line, concat("'\\", s[i - 1..i], "' is not an escape"));
+            }
+            b : [1]u8 = .{ out };
+            sb.write(b[..]);
+        }
+    }
+
+    // An integer, with a `-` in front where `negative` allows one.
+    integer :: (p: *Parser, what: string, negative: bool) -> (i64, !Error) {
+        minus := false;
+        if negative and p.is("-") {
+            minus = true;
+            try p.advance();
+        }
+        if p.tok.kind != .integer { raise p.here(concat("expected ", what)); }
+        v := integerOf(p.tok.text) ?? raise p.bad(p.tok.line, concat("'", p.tok.text, "' is not ", what));
+        if v > 0x80000000 { raise p.bad(p.tok.line, concat("'", p.tok.text, "' is past the range of ", what)); }
+        try p.advance();
+        if minus { return -(v.(i64)); }
+        v.(i64)
+    }
+
+    parseFile :: (p: *Parser) -> !Error {
+        try p.advance();
+        if p.is("edition") { raise p.bad(p.tok.line, "the file is of an edition, and the parser reads proto3"); }
+        if !p.is("syntax") { raise p.bad(p.tok.line, "the file does not start with 'syntax = \"proto3\";', so it is proto2, and the parser reads proto3"); }
+        try p.advance();
+        try p.expect("=", "after 'syntax'");
+        line := p.tok.line;
+        syntax := try p.quoted("the syntax, \"proto3\"");
+        if syntax != "proto3" { raise p.bad(line, concat("the syntax is '", syntax, "', and the parser reads proto3")); }
+        try p.expect(";", "after the syntax");
+        p.out.path = p.path;
+        while p.tok.kind != .end {
+            if p.is("import") {
+                try p.parseImport();
+            } else if p.is("package") {
+                if p.out.package != null { raise p.bad(p.tok.line, "a second package"); }
+                p.packageLine = p.tok.line;
+                try p.advance();
+                p.out.package = try p.fullIdent("the package name");
+                try p.expect(";", "after the package name");
+            } else if p.is("option") {
+                try p.parseOption();
+            } else if p.is("message") {
+                try p.parseMessage(null, "");
+            } else if p.is("enum") {
+                try p.parseEnum(null, "");
+            } else if p.is("service") {
+                try p.parseService();
+            } else if p.is("extend") {
+                try p.parseExtend();
+            } else if p.is(";") {
+                try p.advance();
+            } else {
+                raise p.here("expected a message, an enum, a service, an import, a package or an option");
+            }
+        }
+        p.out.messages = p.messages.items;
+        p.out.enums = p.enums.items;
+        p.out.services = p.services.items;
+        p.out.imports = p.imports.items;
+    }
+
+    parseImport :: (p: *Parser) -> !Error {
+        imp := Import{ line = p.tok.line };
+        try p.advance();
+        if p.is("public") {
+            imp.public = true;
+            try p.advance();
+        } else if p.is("weak") {
+            imp.weak = true;
+            try p.advance();
+        }
+        imp.path = try p.quoted("the path of the import");
+        try p.expect(";", "after the import");
+        p.imports.append(imp);
+    }
+
+    // `option name = constant;`. Answers the name as written and the
+    // constant where it is a name, `true` or `SPEED`, else null.
+    parseOption :: (p: *Parser) -> (string, ?string, !Error) {
+        try p.advance();
+        name, value := try p.optionBody();
+        try p.expect(";", "after the option");
+        return name, value;
+    }
+
+    optionBody :: (p: *Parser) -> (string, ?string, !Error) {
+        name := "";
+        while true {
+            if p.is("(") {
+                try p.advance();
+                inner := try p.typeName();
+                try p.expect(")", "after the name of a custom option");
+                name = concat(name, "(", inner, ")");
+            } else {
+                name = concat(name, try p.ident("the name of the option"));
+            }
+            if !p.is(".") { break; }
+            try p.advance();
+            name = concat(name, ".");
+        }
+        try p.expect("=", "after the name of the option");
+        value := try p.constant();
+        return name, value;
+    }
+
+    // A constant: a name, a number, a string or a `{ ... }` value.
+    // Answers it where it is a name, else null.
+    constant :: (p: *Parser) -> (?string, !Error) {
+        if p.is("{") {
+            try p.skipBlock();
+            return null;
+        }
+        if p.tok.kind == .quoted {
+            try p.quoted("a string");
+            return null;
+        }
+        if p.is("-") or p.is("+") {
+            try p.advance();
+            if p.tok.kind == .ident and (p.tok.text == "inf" or p.tok.text == "nan") {
+                try p.advance();
+                return null;
+            }
+            if p.tok.kind != .integer and p.tok.kind != .float { raise p.here("expected a number after the sign"); }
+            try p.advance();
+            return null;
+        }
+        if p.tok.kind == .integer or p.tok.kind == .float {
+            try p.advance();
+            return null;
+        }
+        if p.tok.kind == .ident { return try p.fullIdent("a constant"); }
+        raise p.here("expected the value of the option");
+    }
+
+    // From a `{` past the `}` that closes it.
+    skipBlock :: (p: *Parser) -> !Error {
+        line := p.tok.line;
+        depth := 0;
+        while true {
+            if p.tok.kind == .end { raise p.bad(line, "a '{' opens here and does not close"); }
+            if p.is("{") { depth += 1; }
+            if p.is("}") {
+                depth -= 1;
+                if depth == 0 {
+                    try p.advance();
+                    return;
+                }
+            }
+            try p.advance();
+        }
+    }
+
+    // The options of a field in `[...]`. Answers `packed`, where they set it.
+    fieldOptions :: (p: *Parser) -> (?bool, !Error) {
+        packed : ?bool = null;
+        if !p.is("[") { return packed; }
+        try p.advance();
+        while true {
+            line := p.tok.line;
+            name, value := try p.optionBody();
+            if name == "default" { raise p.bad(line, "proto3 has no default values"); }
+            if name == "packed" {
+                v := value ?? "";
+                if v == "true" {
+                    packed = true;
+                } else if v == "false" {
+                    packed = false;
+                } else {
+                    raise p.bad(line, "'packed' is true or false");
+                }
+            }
+            if !p.is(",") { break; }
+            try p.advance();
+        }
+        try p.expect("]", "after the options of the field");
+        packed
+    }
+
+    parseExtend :: (p: *Parser) -> !Error {
+        try p.advance();
+        try p.typeName();
+        if !p.is("{") { raise p.here("expected '{' after the type that 'extend' names"); }
+        try p.skipBlock();
+    }
+
+    parseMessage :: (p: *Parser, parent: ?i64, within: string) -> !Error {
+        line := p.tok.line;
+        try p.advance();
+        name := try p.ident("the name of the message");
+        path := join(within, name);
+        index := p.messages.len;
+        p.messages.append(Message{ name = name, fullName = path, parent = parent, line = line });
+        try p.expect("{", "after the name of the message");
+        fields : List(Field) = .{};
+        oneofs : List(Oneof) = .{};
+        ranges : List(Range) = .{};
+        names : List(string) = .{};
+        while !p.is("}") {
+            if p.tok.kind == .end { raise p.bad(line, "the message opens here and does not close"); }
+            if p.is("message") {
+                try p.parseMessage(index, path);
+            } else if p.is("enum") {
+                try p.parseEnum(index, path);
+            } else if p.is("oneof") {
+                try p.parseOneof(index, path, *fields, *oneofs);
+            } else if p.is("option") {
+                try p.parseOption();
+            } else if p.is("reserved") {
+                try p.parseReserved(*ranges, *names, MAX_FIELD);
+            } else if p.is("extensions") {
+                raise p.bad(p.tok.line, "proto3 has no extension ranges");
+            } else if p.is("extend") {
+                try p.parseExtend();
+            } else if p.is(";") {
+                try p.advance();
+            } else {
+                try p.parseField(index, path, *fields, null);
+            }
+        }
+        try p.advance();
+        for f in fields.items {
+            for r in ranges.items {
+                if r.low <= f.number <= r.high { raise p.bad(f.line, concat("the field '", f.name, "' takes a number that the message reserves")); }
+            }
+            for n in names.items {
+                if n == f.name { raise p.bad(f.line, concat("the message reserves the name '", f.name, "'")); }
+            }
+        }
+        for f, i in fields.items, 0.. {
+            for g in fields.items[0..i] {
+                if g.number == f.number { raise p.bad(f.line, concat("the fields '", g.name, "' and '", f.name, "' take one number")); }
+            }
+        }
+        p.messages.items[index].fields = fields.items;
+        p.messages.items[index].oneofs = oneofs.items;
+    }
+
+    // A field of message `owner`, at its label or its type. A field of
+    // a oneof has no label.
+    parseField :: (p: *Parser, owner: i64, within: string, fields: *List(Field), oneof: ?i64) -> !Error {
+        line := p.tok.line;
+        label : Label = .singular;
+        if p.is("required") { raise p.bad(line, "proto3 has no required fields"); }
+        if p.is("group") { raise p.bad(line, "proto3 has no groups"); }
+        if p.is("repeated") or p.is("optional") {
+            if oneof != null { raise p.bad(line, concat("a field of a oneof has no label, and this one is '", p.tok.text, "'")); }
+            label = if p.is("repeated") then .repeated else .optional;
+            try p.advance();
+            if p.is("group") { raise p.bad(line, "proto3 has no groups"); }
+        }
+        isMap := p.is("map");
+        if isMap { isMap = try p.nextIs('<'); }
+        if isMap {
+            if oneof != null { raise p.bad(line, "a oneof holds no map"); }
+            if label != .singular { raise p.bad(line, "a map field has no label"); }
+            try p.advance();
+            try p.advance();
+            keyLine := p.tok.line;
+            keyName := try p.ident("the key type of the map");
+            key := scalarOf(keyName) ?? raise p.bad(keyLine, concat("the key of a map is an integer, a bool or a string, not '", keyName, "'"));
+            if key == .double or key == .float or key == .bytes { raise p.bad(keyLine, concat("the key of a map is an integer, a bool or a string, not '", keyName, "'")); }
+            try p.expect(",", "after the key type of the map");
+            label = Label.map{key};
+        }
+        typeLine := p.tok.line;
+        typeName := try p.typeName();
+        if label == .map { try p.expect(">", "after the value type of the map"); }
+        name := try p.ident("the name of the field");
+        try p.expect("=", "after the name of the field");
+        numberLine := p.tok.line;
+        number := try p.integer("a field number", false);
+        if number < 1 or number > MAX_FIELD { raise p.bad(numberLine, concat("the field number of '", name, "' is not from 1 to 536870911")); }
+        if 19000 <= number <= 19999 { raise p.bad(numberLine, concat("the field number of '", name, "' is in 19000 to 19999, which protobuf keeps for itself")); }
+        packed := try p.fieldOptions();
+        try p.expect(";", "after the field");
+        field := Field{ name = name, number = number.(u32), label = label, type = ---, typeName = typeName, oneof = oneof, packed = packed, line = line };
+        if s := scalarOf(typeName) {
+            field.type = FieldType.scalar{s};
+        } else {
+            p.fields.append(Pending{ file = p.file, owner = owner, member = fields.len, name = typeName, within = within, line = typeLine });
+        }
+        fields.append(field);
+    }
+
+    parseOneof :: (p: *Parser, owner: i64, within: string, fields: *List(Field), oneofs: *List(Oneof)) -> !Error {
+        line := p.tok.line;
+        try p.advance();
+        name := try p.ident("the name of the oneof");
+        index := oneofs.len;
+        oneofs.append(Oneof{ name = name, line = line });
+        try p.expect("{", "after the name of the oneof");
+        start := fields.len;
+        while !p.is("}") {
+            if p.tok.kind == .end { raise p.bad(line, "the oneof opens here and does not close"); }
+            if p.is("option") {
+                try p.parseOption();
+            } else if p.is(";") {
+                try p.advance();
+            } else {
+                try p.parseField(owner, within, fields, index);
+            }
+        }
+        try p.advance();
+        if fields.len == start { raise p.bad(line, concat("the oneof '", name, "' has no field")); }
+    }
+
+    // `reserved 2, 9 to 11, 40 to max;` or `reserved "foo", "bar";`.
+    parseReserved :: (p: *Parser, ranges: *List(Range), names: *List(string), max: i64) -> !Error {
+        try p.advance();
+        if p.tok.kind == .quoted {
+            while true {
+                names.append(try p.quoted("a reserved name"));
+                if !p.is(",") { break; }
+                try p.advance();
+            }
+        } else {
+            while true {
+                low := try p.integer("a reserved number", max != MAX_FIELD);
+                high := low;
+                if p.is("to") {
+                    try p.advance();
+                    if p.is("max") {
+                        high = max;
+                        try p.advance();
+                    } else {
+                        high = try p.integer("the end of a reserved range", max != MAX_FIELD);
+                    }
+                }
+                ranges.append(Range{ low = low, high = high });
+                if !p.is(",") { break; }
+                try p.advance();
+            }
+        }
+        try p.expect(";", "after the reserved numbers or names");
+    }
+
+    parseEnum :: (p: *Parser, parent: ?i64, within: string) -> !Error {
+        line := p.tok.line;
+        try p.advance();
+        name := try p.ident("the name of the enum");
+        index := p.enums.len;
+        p.enums.append(Enum{ name = name, fullName = join(within, name), parent = parent, line = line });
+        try p.expect("{", "after the name of the enum");
+        values : List(EnumValue) = .{};
+        ranges : List(Range) = .{};
+        names : List(string) = .{};
+        allowAlias := false;
+        while !p.is("}") {
+            if p.tok.kind == .end { raise p.bad(line, "the enum opens here and does not close"); }
+            if p.is("option") {
+                optionLine := p.tok.line;
+                option, value := try p.parseOption();
+                if option == "allow_alias" {
+                    v := value ?? "";
+                    if v != "true" and v != "false" { raise p.bad(optionLine, "'allow_alias' is true or false"); }
+                    allowAlias = v == "true";
+                }
+            } else if p.is("reserved") {
+                try p.parseReserved(*ranges, *names, 0x7fffffff);
+            } else if p.is(";") {
+                try p.advance();
+            } else {
+                valueLine := p.tok.line;
+                valueName := try p.ident("the name of an enum value");
+                try p.expect("=", "after the name of the enum value");
+                number := try p.integer("an enum number", true);
+                if number > 0x7fffffff or number < -0x80000000 { raise p.bad(valueLine, concat("the number of '", valueName, "' is past the range of int32")); }
+                if p.is("[") {
+                    try p.advance();
+                    while true {
+                        try p.optionBody();
+                        if !p.is(",") { break; }
+                        try p.advance();
+                    }
+                    try p.expect("]", "after the options of the enum value");
+                }
+                try p.expect(";", "after the enum value");
+                values.append(EnumValue{ name = valueName, number = number.(i32), line = valueLine });
+            }
+        }
+        try p.advance();
+        if values.len == 0 { raise p.bad(line, concat("the enum '", name, "' has no value")); }
+        if values.items[0].number != 0 { raise p.bad(values.items[0].line, "the first value of a proto3 enum is 0"); }
+        for v, i in values.items, 0.. {
+            for r in ranges.items {
+                if r.low <= v.number <= r.high { raise p.bad(v.line, concat("the value '", v.name, "' takes a number that the enum reserves")); }
+            }
+            for n in names.items {
+                if n == v.name { raise p.bad(v.line, concat("the enum reserves the name '", v.name, "'")); }
+            }
+            if !allowAlias {
+                for w in values.items[0..i] {
+                    if w.number == v.number { raise p.bad(v.line, concat("'", v.name, "' takes the number of '", w.name, "': set 'option allow_alias = true;' for two names of one number")); }
+                }
+            }
+        }
+        p.enums.items[index].values = values.items;
+        p.enums.items[index].allowAlias = allowAlias;
+    }
+
+    parseService :: (p: *Parser) -> !Error {
+        line := p.tok.line;
+        try p.advance();
+        name := try p.ident("the name of the service");
+        index := p.services.len;
+        p.services.append(Service{ name = name, line = line });
+        try p.expect("{", "after the name of the service");
+        methods : List(Method) = .{};
+        while !p.is("}") {
+            if p.tok.kind == .end { raise p.bad(line, "the service opens here and does not close"); }
+            if p.is("option") {
+                try p.parseOption();
+            } else if p.is(";") {
+                try p.advance();
+            } else if p.is("rpc") {
+                m := Method{ line = p.tok.line };
+                try p.advance();
+                m.name = try p.ident("the name of the method");
+                try p.expect("(", "after the name of the method");
+                if p.is("stream") and !(try p.nextIs(')')) {
+                    m.clientStreaming = true;
+                    try p.advance();
+                }
+                inputLine := p.tok.line;
+                input := try p.typeName();
+                try p.expect(")", "after the input of the method");
+                try p.expect("returns", "after the input of the method");
+                try p.expect("(", "after 'returns'");
+                if p.is("stream") and !(try p.nextIs(')')) {
+                    m.serverStreaming = true;
+                    try p.advance();
+                }
+                outputLine := p.tok.line;
+                output := try p.typeName();
+                try p.expect(")", "after the output of the method");
+                if p.is("{") {
+                    try p.advance();
+                    while !p.is("}") {
+                        if p.is("option") {
+                            try p.parseOption();
+                        } else if p.is(";") {
+                            try p.advance();
+                        } else {
+                            raise p.here("expected an option or '}' in the body of the method");
+                        }
+                    }
+                    try p.advance();
+                } else {
+                    try p.expect(";", "after the method");
+                }
+                p.methods.append(Pending{ file = p.file, owner = index, member = methods.len, input = true, name = input, within = name, line = inputLine });
+                p.methods.append(Pending{ file = p.file, owner = index, member = methods.len, input = false, name = output, within = name, line = outputLine });
+                methods.append(m);
+            } else {
+                raise p.here("expected 'rpc', an option or '}' in the service");
+            }
+        }
+        try p.advance();
+        p.services.items[index].methods = methods.items;
+    }
+}
+
+private Range :: struct {
+    low: i64;
+    high: i64;
+}
