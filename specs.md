@@ -3930,6 +3930,20 @@ explicit key. `id` is exactly `source_site.keyId(source_site.key(site))` —
 `modules/std/source_site.sx` states that computation in ordinary sx, and the
 compiler must agree with it.
 
+Compile-time code opens the file of a site outside the library at
+`pathJoin(@buildOptions().mainDir, site.file)`, whatever directory `sx` runs in:
+
+```sx
+firstLine :: (site: @SourceSite = @caller) -> ?string {
+    text := fs.readFile(pathJoin(@buildOptions().mainDir, site.file)) ?? { return null; };
+    end := 0;
+    while end < text.len and text[end] != '\n' { end += 1; }
+    text[0 .. end]
+}
+
+HEADER :: @run firstLine();
+```
+
 #### `@Init(T)`
 
 `@Init(T)` is a compiler-maintained **constraint**: an initializer for `T`, a
@@ -6780,7 +6794,8 @@ whose fields are the build state. The compiler keeps one snapshot of the
 instance between comptime evaluations: `@buildOptions()` materializes it into
 the evaluation that asks, the build callback receives it as its argument, and
 what an evaluation wrote is what the next one reads. The compiler reads and
-writes fields by name (the linker takes `linkFlags`; the driver fills
+writes fields by name (the linker takes `linkFlags`; the compiler fills
+`mainDir` before the first `@buildOptions()`, and the driver fills
 `binaryPath`, `targetTriple`, the target lists and the CLI fallbacks before the
 callback runs); the field order is the `@BuildOptions` contract.
 
@@ -6795,6 +6810,7 @@ binary because no runtime root reaches it.
 | `assetDirs: List(AssetDir)` | `addAssetDir(src, dest)` | directories of runtime assets to bundle: the contents of `src` go at `dest` under the bundle's asset root, where [`assets.read`](#assetssx-stdlib-module) reads them |
 | `outputPath: string` | `@run` | linked binary path |
 | `wasmShell: string` | `@run` | custom WASM shell template |
+| `mainDir: string` | compiler | the directory that holds the main file, spelled as the compiler opens that file: from the working directory of `sx`, or absolute when the main file is outside it. The `file` of a source site outside the library is relative to it, so `pathJoin(mainDir, site.file)` is a path `fs` opens |
 | `binaryPath: string` | compiler | path of the freshly-linked binary |
 | `bundlePath: string`, `bundleId: string` | `@run` or CLI | `.app` / `.apk` output; iOS `CFBundleIdentifier` / Android package |
 | `appVersion: ?string`, `buildNumber: ?string` | `@run` or CLI | the app's version and build number: `CFBundleShortVersionString` and `CFBundleVersion` on macOS and iOS (`0.1` and `1` when null), `android:versionName` and `android:versionCode` in a synthesized manifest (`1.0` and `1`), where the build number is an integer |
