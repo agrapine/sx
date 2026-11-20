@@ -180,12 +180,43 @@ pub fn relativePath(allocator: std.mem.Allocator, dir: []const u8, path: []const
     if (std.fs.path.isAbsolutePosix(dir) == std.fs.path.isAbsolutePosix(path)) {
         if (try lexicalRelative(allocator, dir, path)) |rel| return rel;
     }
-    const cwd = workingDir().cwd orelse return null;
+    // Read from the spelling of the working directory that the absolute side
+    // carries, the relative side shares the most segments with it and so
+    // climbs least. A tie keeps `cwd`, the spelling the kernel climbs `..` by.
+    const working_dir = workingDir();
+    var best: ?[]const u8 = null;
+    errdefer if (best) |rel| allocator.free(rel);
+    for ([_]?[]const u8{ working_dir.cwd, working_dir.pwd }) |spelling| {
+        const rel = try relativeFrom(allocator, spelling orelse continue, dir, path);
+        if (best) |kept| {
+            if (climbs(rel) >= climbs(kept)) {
+                allocator.free(rel);
+                continue;
+            }
+            allocator.free(kept);
+        }
+        best = rel;
+    }
+    return best;
+}
+
+/// `relativePath` with a relative `dir` or `path` read from the directory `cwd`.
+fn relativeFrom(allocator: std.mem.Allocator, cwd: []const u8, dir: []const u8, path: []const u8) ![]const u8 {
     const abs_dir = try absoluteFrom(allocator, cwd, dir);
     defer allocator.free(abs_dir);
     const abs_path = try absoluteFrom(allocator, cwd, path);
     defer allocator.free(abs_path);
     return (try lexicalRelative(allocator, abs_dir, abs_path)).?;
+}
+
+/// The number of `..` segments a `lexicalRelative` result starts with.
+fn climbs(rel: []const u8) usize {
+    var it = std.mem.tokenizeScalar(u8, rel, '/');
+    var count: usize = 0;
+    while (it.next()) |seg| : (count += 1) {
+        if (!std.mem.eql(u8, seg, "..")) break;
+    }
+    return count;
 }
 
 /// `path`, lexically normalized and absolute: a relative `path` is read

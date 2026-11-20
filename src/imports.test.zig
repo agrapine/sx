@@ -573,6 +573,37 @@ test "WorkingDir: a $PWD other than the real cwd respells nothing" {
     try std.testing.expectEqualStrings(outside, canonical);
 }
 
+test "relativePath relates a path through the $PWD spelling of the cwd" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = testIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real/shared");
+    try tmp.dir.createDirPath(io, "real/sub");
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+    var dirbuf: [4096]u8 = undefined;
+    const absdir = dirbuf[0..try tmp.dir.realPath(io, &dirbuf)];
+
+    const saved: ?[:0]u8 = if (std.c.getenv("PWD")) |p| try alloc.dupeZ(u8, std.mem.span(p)) else null;
+    defer if (saved) |p| {
+        _ = setenv("PWD", p, 1);
+    } else {
+        _ = unsetenv("PWD");
+    };
+    const before = try alloc.dupeZ(u8, imports.processCwd() orelse return error.MissingCwd);
+    _ = setenv("PWD", try std.fmt.allocPrintSentinel(alloc, "{s}/link/shared", .{absdir}, 0), 1);
+    imports.enterDirectory(try std.fmt.allocPrintSentinel(alloc, "{s}/real/shared", .{absdir}, 0));
+    defer imports.enterDirectory(before);
+
+    const file = try imports.canonicalizePath(alloc, try std.fmt.allocPrint(alloc, "{s}/link/shared/where.sx", .{absdir}));
+    try std.testing.expectEqualStrings("where.sx", file);
+    const main_dir = try std.fmt.allocPrint(alloc, "{s}/link/sub", .{absdir});
+    try std.testing.expectEqualStrings("../shared/where.sx", (try imports.relativePath(alloc, main_dir, file)).?);
+}
+
 test "enterDirectory: a path is spelled against the directory entered" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
