@@ -307,7 +307,9 @@ pub fn isFile(path: [:0]const u8) bool {
 /// the spelling that was actually probed.
 pub fn sameFileIdentity(allocator: std.mem.Allocator, a: []const u8, b: []const u8) bool {
     const az = allocator.dupeZ(u8, a) catch return false;
+    defer allocator.free(az);
     const bz = allocator.dupeZ(u8, b) catch return false;
+    defer allocator.free(bz);
     const sa = statPath(az) orelse return false;
     const sb = statPath(bz) orelse return false;
     return std.meta.eql(sa.identity, sb.identity);
