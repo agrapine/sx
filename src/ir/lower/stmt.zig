@@ -1213,11 +1213,13 @@ fn recordBodyLocalFn(self: *Lowering, fd: *const ast.FnDecl, view: ?*const lower
     ast.recordFnSignature(fd, &self.program_index.declarations().signature_writers) catch @panic("out of memory");
 }
 
-/// The type bindings are cloned: a comptime call's maps are freed before the
+/// The bindings are cloned: a comptime call's maps are freed before the
 /// function is called.
 fn recordLocalFnBindings(self: *Lowering, mangled: []const u8) void {
-    const bindings = if (self.type_bindings) |b| b.cloneWithAllocator(self.alloc) catch @panic("out of memory") else null;
-    self.local_fn_bindings.put(mangled, bindings) catch @panic("out of memory");
+    self.local_fn_bindings.put(mangled, .{
+        .types = if (self.type_bindings) |b| b.cloneWithAllocator(self.alloc) catch @panic("out of memory") else null,
+        .values = if (self.comptime_value_bindings) |b| b.cloneWithAllocator(self.alloc) catch @panic("out of memory") else null,
+    }) catch @panic("out of memory");
 }
 
 /// Handle a bare fn_decl node as a local function declaration.

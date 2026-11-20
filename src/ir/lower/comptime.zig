@@ -1791,14 +1791,15 @@ pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *con
     var own = self.genericResolver().buildTypeBindings(fd, call_node.args);
     defer own.deinit();
     if (!self.body_local_fns.contains(fd))
-        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, false, .{ .own = own }, call_node.callee.span);
+        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, false, .{ .types = .{ .own = own }, .values = null }, call_node.callee.span);
     const site = declarationSite(self, fd);
-    const declared_at = if (site) |at| self.local_fn_bindings.get(at.mangled).? else null;
-    var declared = if (declared_at) |at| at.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
+    const declared_at: lower.DeclSubstitution.Instance = if (site) |at| self.local_fn_bindings.get(at.mangled).? else .{ .types = null, .values = null };
+    var declared = if (declared_at.types) |in_force| in_force.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
     defer declared.deinit();
     var it = own.iterator();
     while (it.next()) |binding| declared.put(binding.key_ptr.*, binding.value_ptr.*) catch @panic("out of memory");
-    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = if (site) |at| at.scope else null }, false, .{ .own = declared }, call_node.callee.span);
+    const bindings: BodyBindings = .{ .types = .{ .own = declared }, .values = declared_at.values };
+    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = if (site) |at| at.scope else null }, false, bindings, call_node.callee.span);
 }
 
 const DeclarationSite = struct { scope: *Scope, mangled: []const u8 };
@@ -1830,16 +1831,18 @@ fn declarationSite(self: *Lowering, fd: *const ast.FnDecl) ?DeclarationSite {
 /// gives inline methods ordinary call semantics: an earlier formal cannot
 /// shadow a caller local used by a later argument, and the method body cannot
 /// capture or overwrite caller locals merely because it was inlined.
+/// `declared_values` are the compile-time integers in force where the method
+/// is declared.
 pub fn lowerComptimeMethodCallArgs(
     self: *Lowering,
     fd: *const ast.FnDecl,
     call_args: []const *Node,
     order: ?[]const usize,
     first_arg_is_receiver: bool,
-    instance_values: ?std.StringHashMap(lower.BoundInteger),
+    declared_values: ?std.StringHashMap(lower.BoundInteger),
     call_span: ast.Span,
 ) Ref {
-    return lowerComptimeCallArgsMode(self, fd, call_args, order, .module, first_arg_is_receiver, .{ .ambient = instance_values }, call_span);
+    return lowerComptimeCallArgsMode(self, fd, call_args, order, .module, first_arg_is_receiver, .{ .types = .ambient, .values = declared_values }, call_span);
 }
 
 /// The names an inlined comptime body sees besides its own.
@@ -1851,23 +1854,29 @@ const CalleeScope = union(enum) {
     declaring: ?*Scope,
 };
 
-/// The type substitution an inlined comptime body lowers under.
-const BodyBindings = union(enum) {
-    /// The one in effect at the call: the callee's own bindings the method
-    /// entry installs, with the integer parameters of the generic instance
-    /// the method belongs to.
-    ambient: ?std.StringHashMap(lower.BoundInteger),
-    /// A free comptime function's own binders, inferred from the call's
-    /// arguments, over the binders in force where a body-local one is
-    /// declared. They type its parameters and its body; its arguments lower
-    /// under the caller's.
-    own: std.StringHashMap(TypeId),
+/// The substitution an inlined comptime body lowers under.
+const BodyBindings = struct {
+    types: Types,
+    /// The compile-time integers in force where the callee is declared: the
+    /// integer parameters of the generic instance a method belongs to, or those
+    /// of the body that declares a body-local function or struct. A
+    /// module-level declaration has none, whatever the caller binds.
+    values: ?std.StringHashMap(lower.BoundInteger),
+
+    const Types = union(enum) {
+        /// The one in effect at the call: the callee's own bindings the method
+        /// entry installs.
+        ambient,
+        /// A free comptime function's own binders, inferred from the call's
+        /// arguments, over the binders in force where a body-local one is
+        /// declared. They type its parameters and its body; its arguments
+        /// lower under the caller's.
+        own: std.StringHashMap(TypeId),
+    };
 };
 
 /// What the callee's own declarations, its parameter and return types, resolve
-/// under for `BodyBindings`: a free function's own binders, or the integers of
-/// the generic instance a method belongs to. The call's arguments resolve
-/// under the caller's.
+/// under for `BodyBindings`. The call's arguments resolve under the caller's.
 const CalleeDeclarations = struct {
     l: *Lowering,
     types: ?generics_mod.TypeBindingScope = null,
@@ -1875,12 +1884,11 @@ const CalleeDeclarations = struct {
 
     fn enter(l: *Lowering, body_bindings: BodyBindings) CalleeDeclarations {
         var scope = CalleeDeclarations{ .l = l, .saved_values = l.comptime_value_bindings };
-        switch (body_bindings) {
-            .ambient => |instance| if (instance) |values| {
-                l.comptime_value_bindings = values;
-            },
+        switch (body_bindings.types) {
+            .ambient => {},
             .own => |own| scope.types = generics_mod.installTypeBindings(l, own),
         }
+        l.comptime_value_bindings = body_bindings.values;
         return scope;
     }
 
@@ -2626,13 +2634,12 @@ fn lowerComptimeCallArgsMode(
     // default) per the value-param rules.
     const saved_value_bindings = self.comptime_value_bindings;
     const saved_value_ref_bindings = self.comptime_value_ref_bindings;
-    // The body's comptime values are its own: a generic instance's method
-    // starts from its instance's integers, and none of the caller's seed its
-    // maps.
-    var value_bindings: ?std.StringHashMap(lower.BoundInteger) = switch (body_bindings) {
-        .ambient => |instance| if (instance) |values| values.clone() catch @panic("out of memory") else std.StringHashMap(lower.BoundInteger).init(self.alloc),
-        .own => std.StringHashMap(lower.BoundInteger).init(self.alloc),
-    };
+    // The body's comptime values are its own: it starts from the integers in
+    // force where it is declared, and none of the caller's seed its maps.
+    var value_bindings: ?std.StringHashMap(lower.BoundInteger) = if (body_bindings.values) |values|
+        values.clone() catch @panic("out of memory")
+    else
+        std.StringHashMap(lower.BoundInteger).init(self.alloc);
     var value_ref_bindings: ?std.StringHashMap(Ref) = std.StringHashMap(Ref).init(self.alloc);
     // Payload enum payload expressions belong to the caller. Materialize them
     // in the staging scope (whose parent is the caller), then transfer only the
@@ -2656,7 +2663,7 @@ fn lowerComptimeCallArgsMode(
     self.range_cursor = null;
     self.inline_arg_frame = &caller;
     // The pack types travel with the type substitution they belong to.
-    if (body_bindings == .own) {
+    if (body_bindings.types == .own) {
         self.pack_arg_types = null;
         self.pack_bindings = null;
     }
@@ -2719,7 +2726,7 @@ fn lowerComptimeCallArgsMode(
     const saved_source = self.lexicalContext();
     defer self.restoreLexicalContext(saved_source);
     self.setFunctionContext(fd);
-    var own_bindings: ?generics_mod.TypeBindingScope = switch (body_bindings) {
+    var own_bindings: ?generics_mod.TypeBindingScope = switch (body_bindings.types) {
         .ambient => null,
         .own => |own| generics_mod.installTypeBindings(self, own),
     };

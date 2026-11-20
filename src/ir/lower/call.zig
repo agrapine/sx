@@ -969,7 +969,11 @@ fn lowerComptimePlainStructMethod(
     }
 
     const effective_order = if (recv_node != null) receiverFirst(self, order) else order;
-    return self.lowerComptimeMethodCallArgs(fd, effective_args.items, effective_order, recv_node != null, null, call_span);
+    const declared_values = switch (self.memberSubstitution(method.owner_ty).bindings) {
+        .instance => |instance| instance.values,
+        .ambient, .own => null,
+    };
+    return self.lowerComptimeMethodCallArgs(fd, effective_args.items, effective_order, recv_node != null, declared_values, call_span);
 }
 
 /// A type function — a `-> Type` generic declaring only `$` parameters —

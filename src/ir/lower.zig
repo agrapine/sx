@@ -1269,10 +1269,11 @@ pub const Lowering = struct {
     /// Every queued declaration's return has been settled; a declaration made
     /// later infers at once.
     returns_settled: bool = false,
-    /// A body-local function's mangled name → the type bindings in force where
-    /// that lowering of its enclosing body declares it. Each lowering of a
-    /// generic body declares its functions under names of its own.
-    local_fn_bindings: std.StringHashMap(?std.StringHashMap(TypeId)),
+    /// A body-local function's mangled name → the type bindings and the
+    /// compile-time integers in force where that lowering of its enclosing body
+    /// declares it. Each lowering of a generic body declares its functions
+    /// under names of its own.
+    local_fn_bindings: std.StringHashMap(DeclSubstitution.Instance),
     /// A body-local function → the name of the function each body declaring it
     /// declares under each set of type bindings, alike when its return is
     /// inferred and when it lowers.
@@ -2171,7 +2172,7 @@ pub const Lowering = struct {
             .runtime_class_type_by_name = std.StringHashMap(TypeId).init(module.alloc),
             .local_type_names = std.StringHashMap(std.StringHashMap(void)).init(module.alloc),
             .body_local_fns = std.AutoHashMap(*const ast.FnDecl, void).init(module.alloc),
-            .local_fn_bindings = std.StringHashMap(?std.StringHashMap(TypeId)).init(module.alloc),
+            .local_fn_bindings = std.StringHashMap(DeclSubstitution.Instance).init(module.alloc),
             .local_fn_names = .init(module.alloc),
             .body_local_structs = std.AutoHashMap(*const ast.StructDecl, DeclSubstitution.Instance).init(module.alloc),
             .local_type_owners = std.AutoHashMap(*const Node, LambdaOwner).init(module.alloc),
