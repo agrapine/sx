@@ -16,8 +16,9 @@ const Value = @import("comptime_value.zig").Value;
 // snapshot by field name; the field shape is the `@BuildOptions` contract.
 
 pub const BuildConfig = struct {
-    /// The `@BuildOptions` struct type, resolved once lowering has registered
-    /// modules/build.sx; `.unresolved` when no program declares it.
+    /// The `@BuildOptions` struct type, bound by lowering once the type has
+    /// registered and before an evaluation can read the instance;
+    /// `.unresolved` until then, and when no program declares it.
     options_ty: TypeId = .unresolved,
     /// The instance snapshot, one Value per field in declaration order; null
     /// until an evaluation materializes it or the driver writes a field.

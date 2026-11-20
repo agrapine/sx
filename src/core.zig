@@ -143,7 +143,6 @@ pub const Compilation = struct {
         ir_mod_ptr.* = try self.lowerToIR();
         var emitter = ir.LLVMEmitter.init(self.allocator, ir_mod_ptr, "sx_module", self.target_config);
         emitter.setDebugContext(&self.import_sources, &self.diagnostics.lines, self.file_path);
-        try emitter.build_config.setString(self.allocator, &ir_mod_ptr.types, "mainDir", imports.directoryOf(self.file_path));
         emitter.emit();
         // Keep the IR module alive past LLVM emission so post-link
         // callbacks can re-enter the interpreter via `invokeByName`.
@@ -193,58 +192,48 @@ pub const Compilation = struct {
         // re-run on a second evaluator (double execution), so a VM bail is a
         // hard build error. The bail reason is in
         // `comptime_vm.last_bail_reason` (surfaced by `main.printInterpBailDiag`).
-        const build_config = if (self.ir_emitter) |*e| &e.build_config else null;
-        const evaluation = ir.comptime_vm.runBuildCallback(self.allocator, mod, id, build_config, &self.import_sources, pass_options, null, .{});
+        const evaluation = ir.comptime_vm.runBuildCallback(self.allocator, mod, id, &mod.build_config, &self.import_sources, pass_options, null, .{});
         defer evaluation.destroy();
         return evaluation.completed() orelse error.ComptimeVmBail;
     }
 
-    fn buildTable(self: *Compilation) ?*const ir.types.TypeTable {
-        const mod = self.ir_module orelse return null;
-        return &mod.types;
-    }
-
     /// `@BuildOptions.linkFlags` as accumulated by `@run`.
     pub fn getBuildLinkFlags(self: *Compilation) []const []const u8 {
-        const e = if (self.ir_emitter) |*e| e else return &.{};
-        const table = self.buildTable() orelse return &.{};
-        return e.build_config.getStrings(self.allocator, table, "linkFlags") catch &.{};
+        const mod = self.ir_module orelse return &.{};
+        return mod.build_config.getStrings(self.allocator, &mod.types, "linkFlags") catch &.{};
     }
 
     /// `@BuildOptions.frameworks` as accumulated by `@run`.
     pub fn getBuildFrameworks(self: *Compilation) []const []const u8 {
-        const e = if (self.ir_emitter) |*e| e else return &.{};
-        const table = self.buildTable() orelse return &.{};
-        return e.build_config.getStrings(self.allocator, table, "frameworks") catch &.{};
+        const mod = self.ir_module orelse return &.{};
+        return mod.build_config.getStrings(self.allocator, &mod.types, "frameworks") catch &.{};
     }
 
     /// `@BuildOptions.outputPath` when `@run` set it.
     pub fn getBuildOutputPath(self: *Compilation) ?[]const u8 {
-        const e = if (self.ir_emitter) |*e| e else return null;
-        const table = self.buildTable() orelse return null;
-        const p = e.build_config.getString(table, "outputPath");
+        const mod = self.ir_module orelse return null;
+        const p = mod.build_config.getString(&mod.types, "outputPath");
         return if (p.len == 0) null else p;
     }
 
     /// `@BuildOptions.wasmShell` when `@run` set it.
     pub fn getBuildWasmShell(self: *Compilation) ?[]const u8 {
-        const e = if (self.ir_emitter) |*e| e else return null;
-        const table = self.buildTable() orelse return null;
-        const p = e.build_config.getString(table, "wasmShell");
+        const mod = self.ir_module orelse return null;
+        const p = mod.build_config.getString(&mod.types, "wasmShell");
         return if (p.len == 0) null else p;
     }
 
     /// Get the post-link callback function id (set via `@onBuild(fn)`), if any.
     pub fn getPostLinkCallback(self: *Compilation) ?ir.FuncId {
-        if (self.ir_emitter) |*e| return e.build_config.post_link_callback_fn;
-        return null;
+        const mod = self.ir_module orelse return null;
+        return mod.build_config.post_link_callback_fn;
     }
 
     /// Whether the post-link callback takes the `*@BuildOptions` handle arg (the
     /// `@onBuild(cb)` form). Drives the `pass_options` flag at invocation.
     pub fn getPostLinkTakesOptions(self: *Compilation) bool {
-        if (self.ir_emitter) |*e| return e.build_config.post_link_takes_options;
-        return false;
+        const mod = self.ir_module orelse return false;
+        return mod.build_config.post_link_takes_options;
     }
 
     /// Collect C import source info — both from user-written `@import c { ... }`

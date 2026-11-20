@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const inst = @import("inst.zig");
 const ast = @import("../ast.zig");
 const verify = @import("verify.zig");
+const compiler_hooks = @import("compiler_hooks.zig");
 
 const TypeId = types.TypeId;
 const TypeInfo = types.TypeInfo;
@@ -80,6 +81,10 @@ pub const Module = struct {
     /// static initializer folds it: `@BuildOptions` and the list a build
     /// query returns.
     instance_defaults: std.AutoHashMapUnmanaged(TypeId, inst.ConstantValue) = .empty,
+    /// The build state every compile-time evaluation reads and writes
+    /// `@BuildOptions` through: those lowering runs, those emission runs, and
+    /// the build callback.
+    build_config: compiler_hooks.BuildConfig = .{},
     /// The blocks a function under construction closed as ones no edge
     /// reaches, each until its function is finalized.
     sealed: std.ArrayList(Sealed) = .empty,
