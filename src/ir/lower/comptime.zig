@@ -1864,6 +1864,32 @@ const BodyBindings = union(enum) {
     own: std.StringHashMap(TypeId),
 };
 
+/// What the callee's own declarations, its parameter and return types, resolve
+/// under for `BodyBindings`: a free function's own binders, or the integers of
+/// the generic instance a method belongs to. The call's arguments resolve
+/// under the caller's.
+const CalleeDeclarations = struct {
+    l: *Lowering,
+    types: ?generics_mod.TypeBindingScope = null,
+    saved_values: ?std.StringHashMap(lower.BoundInteger),
+
+    fn enter(l: *Lowering, body_bindings: BodyBindings) CalleeDeclarations {
+        var scope = CalleeDeclarations{ .l = l, .saved_values = l.comptime_value_bindings };
+        switch (body_bindings) {
+            .ambient => |instance| if (instance) |values| {
+                l.comptime_value_bindings = values;
+            },
+            .own => |own| scope.types = generics_mod.installTypeBindings(l, own),
+        }
+        return scope;
+    }
+
+    fn exit(scope: *CalleeDeclarations) void {
+        if (scope.types) |*binders| binders.exit();
+        scope.l.comptime_value_bindings = scope.saved_values;
+    }
+};
+
 /// The caller's side of an isolated inline call: a scope over the caller's,
 /// and everything else the caller binds by name. The callee body sees none of
 /// it. A pack argument (`args[i]`) is a node of the call site, so it lowers and
@@ -2138,11 +2164,8 @@ const ArgumentValue = union(enum) {
 /// reported, or the fold awaits it.
 fn comptimeArgument(self: *Lowering, fd: *const ast.FnDecl, param: *const ast.Param, arg: *const Node, body_bindings: BodyBindings) ?ComptimeArgument {
     const param_ty = param_ty: {
-        var own: ?generics_mod.TypeBindingScope = switch (body_bindings) {
-            .ambient => null,
-            .own => |own| generics_mod.installTypeBindings(self, own),
-        };
-        defer if (own) |*b| b.exit();
+        var callee = CalleeDeclarations.enter(self, body_bindings);
+        defer callee.exit();
         break :param_ty self.resolveParamTypeInEnvironment(self.functionEnvironment(fd), param);
     };
     const written = callerFrameNode(self, arg) catch return null;
@@ -2439,11 +2462,8 @@ fn unboundCallValue(self: *Lowering, fd: *const ast.FnDecl, body_bindings: BodyB
     const context = self.lexicalContext();
     defer self.restoreLexicalContext(context);
     self.setFunctionContext(fd);
-    var own_bindings: ?generics_mod.TypeBindingScope = switch (body_bindings) {
-        .ambient => null,
-        .own => |own| generics_mod.installTypeBindings(self, own),
-    };
-    defer if (own_bindings) |*b| b.exit();
+    var callee = CalleeDeclarations.enter(self, body_bindings);
+    defer callee.exit();
     const ret_ty = self.resolveReturnType(fd);
     return if (self.expansion.awaiting()) self.awaiting(ret_ty) else self.poison(ret_ty);
 }
@@ -2459,13 +2479,10 @@ fn stageRuntimeArg(
     body_bindings: BodyBindings,
     runtime_args: *std.ArrayList(StagedRuntimeArg),
 ) void {
-    const demand = switch (body_bindings) {
-        .ambient => lower_bound.paramDemand(self, fd, param_idx),
-        .own => |own| demand: {
-            var callee = generics_mod.installTypeBindings(self, own);
-            defer callee.exit();
-            break :demand lower_bound.paramDemand(self, fd, param_idx);
-        },
+    const demand = demand: {
+        var callee = CalleeDeclarations.enter(self, body_bindings);
+        defer callee.exit();
+        break :demand lower_bound.paramDemand(self, fd, param_idx);
     };
     const arg_val = lowerComptimeRuntimeArg(self, arg_node, demand, is_receiver);
     // A callable-binder parameter's local IS the value handed to it.
