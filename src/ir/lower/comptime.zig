@@ -231,6 +231,8 @@ pub fn untypedLeaf(self: *Lowering, node: *const Node) ?program_index_mod.Untype
             if (scoped.crossed != .none and scoped.constantOwner() == null) return null;
             if (scoped.binding) |binding| return binding.untyped;
         }
+        // A bound integer reads at its type, before a same-named declaration.
+        if (self.comptime_value_bindings) |cvb| if (cvb.get(n)) |bound| if (self.isIntEx(bound.ty)) return null;
     }
     return untypedSelected(self, constLeaf(self, node) orelse return null);
 }
@@ -1834,9 +1836,10 @@ pub fn lowerComptimeMethodCallArgs(
     call_args: []const *Node,
     order: ?[]const usize,
     first_arg_is_receiver: bool,
+    instance_values: ?std.StringHashMap(lower.BoundInteger),
     call_span: ast.Span,
 ) Ref {
-    return lowerComptimeCallArgsMode(self, fd, call_args, order, .module, first_arg_is_receiver, .ambient, call_span);
+    return lowerComptimeCallArgsMode(self, fd, call_args, order, .module, first_arg_is_receiver, .{ .ambient = instance_values }, call_span);
 }
 
 /// The names an inlined comptime body sees besides its own.
@@ -1851,8 +1854,9 @@ const CalleeScope = union(enum) {
 /// The type substitution an inlined comptime body lowers under.
 const BodyBindings = union(enum) {
     /// The one in effect at the call: the callee's own bindings the method
-    /// entry installs.
-    ambient,
+    /// entry installs, with the integer parameters of the generic instance
+    /// the method belongs to.
+    ambient: ?std.StringHashMap(lower.BoundInteger),
     /// A free comptime function's own binders, inferred from the call's
     /// arguments, over the binders in force where a body-local one is
     /// declared. They type its parameters and its body; its arguments lower
@@ -1868,7 +1872,7 @@ pub const InlineArgFrame = struct {
     scope: ?*Scope,
     type_bindings: ?std.StringHashMap(TypeId),
     comptime_param_nodes: ?std.StringHashMap(ComptimeArgument),
-    comptime_value_bindings: ?std.StringHashMap(i64),
+    comptime_value_bindings: ?std.StringHashMap(lower.BoundInteger),
     comptime_value_ref_bindings: ?std.StringHashMap(Ref),
     pack_arg_nodes: ?std.StringHashMap([]const *const Node),
     pack_param_count: ?std.StringHashMap(u32),
@@ -2605,9 +2609,13 @@ fn lowerComptimeCallArgsMode(
     // default) per the value-param rules.
     const saved_value_bindings = self.comptime_value_bindings;
     const saved_value_ref_bindings = self.comptime_value_ref_bindings;
-    // The body's comptime values are its own: none of the caller's seed its
+    // The body's comptime values are its own: a generic instance's method
+    // starts from its instance's integers, and none of the caller's seed its
     // maps.
-    var value_bindings: ?std.StringHashMap(i64) = std.StringHashMap(i64).init(self.alloc);
+    var value_bindings: ?std.StringHashMap(lower.BoundInteger) = switch (body_bindings) {
+        .ambient => |instance| if (instance) |values| values.clone() catch @panic("out of memory") else std.StringHashMap(lower.BoundInteger).init(self.alloc),
+        .own => std.StringHashMap(lower.BoundInteger).init(self.alloc),
+    };
     var value_ref_bindings: ?std.StringHashMap(Ref) = std.StringHashMap(Ref).init(self.alloc);
     // Payload enum payload expressions belong to the caller. Materialize them
     // in the staging scope (whose parent is the caller), then transfer only the
@@ -2855,7 +2863,7 @@ fn classifyInlineExit(self: *Lowering, ret_ty: TypeId, binds_from_body: bool) Lo
 
 /// Bind each enum comptime value parameter of an inlined call to the variant
 /// its argument names. Two stores are written:
-///   - `int_store` (`comptime_value_bindings`, param → i64): the variant TAG, so
+///   - `int_store` (`comptime_value_bindings`, param → tag): the variant TAG, so
 ///     `comptimeIntNamed(param)` reads it and the param stays usable in a type
 ///     position (`[o]i64`).
 ///   - `ref_store` (`comptime_value_ref_bindings`, param → Ref): the full
@@ -2869,7 +2877,7 @@ pub fn bindComptimeValueParams(
     self: *Lowering,
     fd: *const ast.FnDecl,
     cpn: std.StringHashMap(ComptimeArgument),
-    int_store: *?std.StringHashMap(i64),
+    int_store: *?std.StringHashMap(lower.BoundInteger),
     ref_store: *?std.StringHashMap(Ref),
 ) void {
     for (fd.params) |param| {
@@ -2896,9 +2904,9 @@ pub fn bindComptimeValueParams(
 /// Record `param → tag` in `int_store` (lazily creating/activating it, seeded
 /// from any outer-active bindings so a surrounding comptime call's value params
 /// stay visible). Shared by the enum and payload enum binders.
-pub fn recordComptimeTag(self: *Lowering, store: *?std.StringHashMap(i64), name: []const u8, tag: i64) void {
+pub fn recordComptimeTag(self: *Lowering, store: *?std.StringHashMap(lower.BoundInteger), name: []const u8, tag: i64, enum_ty: TypeId) void {
     if (store.* == null) {
-        var m = std.StringHashMap(i64).init(self.alloc);
+        var m = std.StringHashMap(lower.BoundInteger).init(self.alloc);
         if (self.comptime_value_bindings) |outer| {
             var it = outer.iterator();
             while (it.next()) |e| m.put(e.key_ptr.*, e.value_ptr.*) catch {};
@@ -2906,7 +2914,7 @@ pub fn recordComptimeTag(self: *Lowering, store: *?std.StringHashMap(i64), name:
         store.* = m;
         self.comptime_value_bindings = store.*;
     }
-    store.*.?.put(name, tag) catch {};
+    store.*.?.put(name, .{ .value = tag, .ty = enum_ty }) catch {};
     self.comptime_value_bindings = store.*;
 }
 
@@ -2936,7 +2944,7 @@ pub fn bindEnumValueParam(
     constraint_ty: TypeId,
     enum_info: types.TypeInfo.EnumInfo,
     arg_node: *const Node,
-    int_store: *?std.StringHashMap(i64),
+    int_store: *?std.StringHashMap(lower.BoundInteger),
 ) void {
     // The argument must be a constant enum literal (`.b`). A non-literal arg
     // (a runtime value, an arbitrary expression) cannot bind a compile-time
@@ -2953,7 +2961,7 @@ pub fn bindEnumValueParam(
     }
 
     const tag = self.resolveVariantValue(constraint_ty, variant_name);
-    self.recordComptimeTag(int_store, name, tag);
+    self.recordComptimeTag(int_store, name, tag, constraint_ty);
 
     if (self.scope) |scope| {
         const enum_val = self.builder.enumInit(tag, Ref.none, constraint_ty);
@@ -2984,7 +2992,7 @@ pub fn bindPayloadEnumValueParam(
     constraint_ty: TypeId,
     union_info: types.TypeInfo.EnumInfo,
     arg_node: *const Node,
-    int_store: *?std.StringHashMap(i64),
+    int_store: *?std.StringHashMap(lower.BoundInteger),
     ref_store: *?std.StringHashMap(Ref),
 ) void {
     // Identify the variant name from either accepted literal shape.
@@ -3006,7 +3014,7 @@ pub fn bindPayloadEnumValueParam(
     }
 
     const tag = self.resolveVariantIndex(constraint_ty, variant_name);
-    self.recordComptimeTag(int_store, name, @intCast(tag));
+    self.recordComptimeTag(int_store, name, @intCast(tag), constraint_ty);
 
     // Materialize the full value by lowering the argument expression with the
     // constraint as its target type — `.circle(5.0)` lowers to an
@@ -3261,7 +3269,7 @@ pub fn comptimeIntNamed(self: *Lowering, name: []const u8) ?i128 {
         else => {},
     };
     if (self.comptime_value_bindings) |cvb| {
-        if (cvb.get(name)) |v| return v;
+        if (cvb.get(name)) |bound| return bound.value;
     }
     if (self.scope) |scope| {
         const scoped = scope.lookupBoundary(name);

@@ -969,7 +969,7 @@ fn lowerComptimePlainStructMethod(
     }
 
     const effective_order = if (recv_node != null) receiverFirst(self, order) else order;
-    return self.lowerComptimeMethodCallArgs(fd, effective_args.items, effective_order, recv_node != null, call_span);
+    return self.lowerComptimeMethodCallArgs(fd, effective_args.items, effective_order, recv_node != null, null, call_span);
 }
 
 /// A type function — a `-> Type` generic declaring only `$` parameters —
@@ -1752,11 +1752,13 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                                 const saved_seed = self.impl_binder_seed;
                                 defer self.impl_binder_seed = saved_seed;
                                 self.impl_binder_seed = &gm.bindings;
-                                var gbindings = callBindings(self, gm.fd, c.callee.span, c.args, args.items) orelse return self.poison(.unresolved);
+                                var own = callBindings(self, gm.fd, c.callee.span, c.args, args.items, &gm.values) orelse return self.poison(.unresolved);
+                                defer own.deinit();
+                                var gbindings = gm.withOwn(&own);
                                 defer gbindings.deinit();
                                 const base = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ gm.inst_name, self.accessorEffName(gm.fd) }) catch fa.field;
-                                const gmangled = self.genericResolver().mangleGenericName(base, gm.fd, &gbindings);
-                                if (self.monomorphizeFunction(gm.fd, gmangled, &gbindings)) |fid| {
+                                const gmangled = self.genericResolver().mangleGenericName(base, gm.fd, &gbindings, &gm.values);
+                                if (self.monomorphizeFunction(gm.fd, gmangled, &gbindings, &gm.values)) |fid| {
                                     const func = &self.module.functions.items[@intFromEnum(fid)];
                                     self.appendDefaultArgs(gm.fd, &args, c.callee, gbindings);
                                     const final_args = self.prependCtxIfNeeded(func, args.items);
@@ -2200,11 +2202,13 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         defer eff_args.deinit(self.alloc);
                         eff_args.append(self.alloc, effective_obj_node) catch unreachable;
                         for (c.args) |a| eff_args.append(self.alloc, a) catch unreachable;
-                        var gbindings = callBindings(self, gm.fd, c.callee.span, eff_args.items, method_args.items) orelse return self.poison(.unresolved);
+                        var own = callBindings(self, gm.fd, c.callee.span, eff_args.items, method_args.items, &gm.values) orelse return self.poison(.unresolved);
+                        defer own.deinit();
+                        var gbindings = gm.withOwn(&own);
                         defer gbindings.deinit();
                         const base = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ gm.inst_name, self.accessorEffName(gm.fd) }) catch fa.field;
-                        const gmangled = self.genericResolver().mangleGenericName(base, gm.fd, &gbindings);
-                        if (self.monomorphizeFunction(gm.fd, gmangled, &gbindings)) |fid| {
+                        const gmangled = self.genericResolver().mangleGenericName(base, gm.fd, &gbindings, &gm.values);
+                        if (self.monomorphizeFunction(gm.fd, gmangled, &gbindings, &gm.values)) |fid| {
                             const func = &self.module.functions.items[@intFromEnum(fid)];
                             self.fixupMethodReceiver(&method_args, func, effective_obj_node, obj_ty, recv_place);
                             self.appendDefaultArgs(gm.fd, &method_args, c.callee, gbindings);
@@ -2242,12 +2246,12 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         eff_args.append(self.alloc, effective_obj_node) catch unreachable;
                         for (c.args) |a| eff_args.append(self.alloc, a) catch unreachable;
 
-                        var gbindings = callBindings(self, gen_fd, c.callee.span, eff_args.items, method_args.items) orelse return self.poison(.unresolved);
+                        var gbindings = callBindings(self, gen_fd, c.callee.span, eff_args.items, method_args.items, null) orelse return self.poison(.unresolved);
                         defer gbindings.deinit();
 
                         const generic_base = if (nominal_method) |m| self.plainStructMethodName(m) else qualified;
-                        const gmangled = self.genericResolver().mangleGenericName(generic_base, gen_fd, &gbindings);
-                        if (self.monomorphizeFunction(gen_fd, gmangled, &gbindings)) |gfid| {
+                        const gmangled = self.genericResolver().mangleGenericName(generic_base, gen_fd, &gbindings, null);
+                        if (self.monomorphizeFunction(gen_fd, gmangled, &gbindings, null)) |gfid| {
                             const gfunc = &self.module.functions.items[@intFromEnum(gfid)];
                             const gret_ty = gfunc.ret;
                             const gparams = gfunc.params;
@@ -2409,10 +2413,10 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                         // Nothing more specific applies now: a receiver already
                         // lowered cannot reach a destination-first parameter.
                         if (refuseDestinationFirstDispatch(self, fd, fa.field, obj_ty, c.callee.span)) return self.poison(.unresolved);
-                        var gbindings = callBindings(self, fd, c.callee.span, eff_args.items, method_args.items) orelse return self.poison(.unresolved);
+                        var gbindings = callBindings(self, fd, c.callee.span, eff_args.items, method_args.items, null) orelse return self.poison(.unresolved);
                         defer gbindings.deinit();
-                        const gmangled = self.genericResolver().mangleGenericName(eff_field, fd, &gbindings);
-                        if (self.monomorphizeFunction(fd, gmangled, &gbindings)) |gfid| {
+                        const gmangled = self.genericResolver().mangleGenericName(eff_field, fd, &gbindings, null);
+                        if (self.monomorphizeFunction(fd, gmangled, &gbindings, null)) |gfid| {
                             const gfunc = &self.module.functions.items[@intFromEnum(gfid)];
                             const gret_ty = gfunc.ret;
                             const gparams = gfunc.params;
@@ -2963,11 +2967,11 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
 /// Caller owns the returned map and must call `.deinit()`.
 /// Lower a call to a generic function by monomorphizing it with inferred type arguments.
 pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []const u8, call_node: *const ast.Call, lowered_args: []Ref) Ref {
-    var bindings = callBindings(self, fd, call_node.callee.span, call_node.args, lowered_args) orelse return self.poison(.unresolved);
+    var bindings = callBindings(self, fd, call_node.callee.span, call_node.args, lowered_args, null) orelse return self.poison(.unresolved);
     defer bindings.deinit();
 
     const types_passed_explicitly = self.genericResolver().typesPassedExplicitly(fd, call_node.args);
-    const mangled_name = self.genericResolver().mangleGenericName(base_name, fd, &bindings);
+    const mangled_name = self.genericResolver().mangleGenericName(base_name, fd, &bindings, null);
 
     const instance = blk: {
         self.mono_sites.append(self.alloc, .{
@@ -2976,7 +2980,7 @@ pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []con
             .caller_func = self.builder.cursor.func,
         }) catch {};
         defer self.mono_sites.items.len -= 1;
-        break :blk self.monomorphizeFunction(fd, mangled_name, &bindings);
+        break :blk self.monomorphizeFunction(fd, mangled_name, &bindings, null);
     };
     if (instance) |fid| {
         const func = &self.module.functions.items[@intFromEnum(fid)];
@@ -3023,13 +3027,16 @@ pub fn lowerGenericCall(self: *Lowering, fd: *const ast.FnDecl, base_name: []con
 ///
 /// Null once a type argument the call cannot bind is diagnosed: monomorphizing
 /// with it unbound stamps `.unresolved` through the body. An `@Init` binder
-/// waits on the binders its target names, so those are named first.
+/// waits on the binders its target names, so those are named first. A binder
+/// `integers` names is an integer parameter of the receiver's instance
+/// (`self: *Buf(N)`), which the call does not bind.
 fn callBindings(
     self: *Lowering,
     fd: *const ast.FnDecl,
     span: ast.Span,
     args_ast: []const *const Node,
     lowered: []Ref,
+    integers: ?*const std.StringHashMap(lower.BoundInteger),
 ) ?std.StringHashMap(TypeId) {
     var bindings = self.genericResolver().buildTypeBindings(fd, args_ast);
     bindCallableBinders(self, fd, args_ast, lowered, &bindings);
@@ -3037,6 +3044,7 @@ fn callBindings(
         if (init_plan.isInitBinder(fd, tp.name) != init_round) continue;
         if (!self.genericResolver().bindsTypeArgument(tp, fd.body.source_file)) continue;
         if (bindings.contains(tp.name)) continue;
+        if (integers) |values| if (values.contains(tp.name)) continue;
         if (self.diagnostics) |d|
             d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, fd.name });
         bindings.deinit();
@@ -5760,6 +5768,26 @@ fn astCalleeParamTypes(self: *Lowering, fd: *const ast.FnDecl, args: []const *co
         gbindings = self.genericResolver().buildTypeBindings(fd, args);
         binding_scope = generics_mod.installTypeBindings(self, gbindings.?);
     }
+    return paramDemandsInForce(self, fd, args);
+}
+
+/// What a call of generic-instance method `gm` with `args` (a dot-call's
+/// receiver first) asks of each argument, under the bindings the call
+/// instantiates the method on.
+fn instanceCalleeParamTypes(self: *Lowering, gm: lower_generic.GenericStructMethod, args: []const *const Node) []const ParamDemand {
+    var bindings = self.instanceCallBindings(gm, args);
+    defer bindings.deinit();
+    var binding_scope = generics_mod.installTypeBindings(self, bindings);
+    defer binding_scope.exit();
+    const saved_values = self.comptime_value_bindings;
+    defer self.comptime_value_bindings = saved_values;
+    self.comptime_value_bindings = gm.values;
+    return paramDemandsInForce(self, gm.fd, args);
+}
+
+/// What a call of `fd` with `args` asks of each argument, under the
+/// substitution in force.
+fn paramDemandsInForce(self: *Lowering, fd: *const ast.FnDecl, args: []const *const Node) []const ParamDemand {
     // A call that infers its type arguments writes none for a type
     // parameter's declaration, so the demands align to the arguments written.
     const skips_type_slots = fd.type_params.len > 0 and !self.genericResolver().typesPassedExplicitly(fd, args);
@@ -5857,14 +5885,12 @@ pub fn resolveCallParamTypes(
             if (variantParamTypes(self, self.resolveTypeArg(fa.object), fa.field)) |params| return params;
         }
         if (self.genericStaticHeadMethod(fa.object, fa.field)) |method| {
-            if (method.declaresOwnBinders()) {
-                const saved_seed = self.impl_binder_seed;
-                defer self.impl_binder_seed = saved_seed;
-                self.impl_binder_seed = &method.bindings;
-                return astCalleeParamTypes(self, method.fd, c.args);
-            }
+            if (method.declaresOwnBinders()) return instanceCalleeParamTypes(self, method, c.args);
             var scope = generics_mod.installTypeBindings(self, method.bindings);
             defer scope.exit();
+            const saved_values = self.comptime_value_bindings;
+            defer self.comptime_value_bindings = saved_values;
+            self.comptime_value_bindings = method.values;
             var demands = std.ArrayList(ParamDemand).empty;
             for (method.fd.params, 0..) |_, i| {
                 demands.append(self.alloc, lower_bound.paramDemand(self, method.fd, i)) catch unreachable;
@@ -6052,10 +6078,7 @@ pub fn resolveCallParamTypes(
                     const eff_args = self.alloc.alloc(*const Node, c.args.len + 1) catch return &.{};
                     eff_args[0] = fa.object;
                     for (c.args, 0..) |a, i| eff_args[i + 1] = a;
-                    const saved_seed = self.impl_binder_seed;
-                    defer self.impl_binder_seed = saved_seed;
-                    self.impl_binder_seed = &gm.bindings;
-                    const all = astCalleeParamTypes(self, gm.fd, eff_args);
+                    const all = instanceCalleeParamTypes(self, gm, eff_args);
                     return if (all.len > 0) all[1..] else &.{};
                 }
             }
@@ -6113,6 +6136,9 @@ pub fn resolveCallParamTypes(
                     if (gm.fd.params.len > 0) {
                         var scope = generics_mod.installTypeBindings(self, gm.bindings);
                         defer scope.exit();
+                        const saved_values = self.comptime_value_bindings;
+                        defer self.comptime_value_bindings = saved_values;
+                        self.comptime_value_bindings = gm.values;
                         var demands = std.ArrayList(ParamDemand).empty;
                         for (1..gm.fd.params.len) |i| {
                             demands.append(self.alloc, lower_bound.paramDemand(self, gm.fd, i)) catch unreachable;

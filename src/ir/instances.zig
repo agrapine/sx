@@ -14,6 +14,7 @@ pub const Argument = union(enum) {
     tree: []const u8,
     pack: []const types.TypeId,
     binding: struct { name: []const u8, ty: types.TypeId },
+    integer_binding: struct { name: []const u8, value: i64 },
     /// A comptime argument with no value at compile time.
     runtime,
 
@@ -56,6 +57,7 @@ pub fn argumentsEql(a: []const Argument, b: []const Argument) bool {
             .tree => |v| std.mem.eql(u8, v, y.tree),
             .pack => |v| std.mem.eql(types.TypeId, v, y.pack),
             .binding => |v| v.ty == y.binding.ty and std.mem.eql(u8, v.name, y.binding.name),
+            .integer_binding => |v| v.value == y.integer_binding.value and std.mem.eql(u8, v.name, y.integer_binding.name),
             .runtime => true,
             inline else => |v, tag| v == @field(y, @tagName(tag)),
         };
@@ -77,7 +79,7 @@ pub fn appendBindings(alloc: std.mem.Allocator, arguments: *std.ArrayList(Argume
     for (names.items) |name| arguments.append(alloc, .{ .binding = .{ .name = name, .ty = bindings.get(name).? } }) catch @panic("out of memory");
 }
 
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+pub fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
@@ -92,6 +94,7 @@ pub fn ownArguments(alloc: std.mem.Allocator, arguments: []const Argument) []con
         .tree => |s| arg.tree = alloc.dupe(u8, s) catch @panic("out of memory"),
         .pack => |p| arg.pack = alloc.dupe(types.TypeId, p) catch @panic("out of memory"),
         .binding => |*b| b.name = alloc.dupe(u8, b.name) catch @panic("out of memory"),
+        .integer_binding => |*b| b.name = alloc.dupe(u8, b.name) catch @panic("out of memory"),
         else => {},
     };
     return args;

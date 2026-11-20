@@ -350,7 +350,7 @@ pub fn tryPackImplMatch(
     self.convert_reentrancy.put(guard_key, {}) catch {};
     defer _ = self.convert_reentrancy.remove(guard_key);
 
-    const fid = self.monomorphizeFunction(fd, mangled, &bindings) orelse return null;
+    const fid = self.monomorphizeFunction(fd, mangled, &bindings, null) orelse return null;
     const func = &self.module.functions.items[@intFromEnum(fid)];
     const ret_ty = func.ret;
     const params = func.params;
@@ -462,7 +462,7 @@ pub fn lowerConvert(self: *Lowering, operand: Ref, operand_node: *const Node, sr
     self.convert_reentrancy.put(guard_key, {}) catch {};
     defer _ = self.convert_reentrancy.remove(guard_key);
 
-    const fid = self.monomorphizeFunction(fd, mangled, &bindings) orelse return null;
+    const fid = self.monomorphizeFunction(fd, mangled, &bindings, null) orelse return null;
     const func = &self.module.functions.items[@intFromEnum(fid)];
     const ret_ty = func.ret;
     const params = func.params;
@@ -1503,8 +1503,9 @@ pub fn lowerCoercedDefault(self: *Lowering, default_expr: *const Node, field_ty:
 /// The substitution `ty`'s member expressions (field defaults and constants)
 /// lower under. A generic instance's are its own bindings — spelled directly
 /// (`Box(i64)`) or through an alias (`BI :: Box(i64)`; the alias name carries
-/// mirrored bindings) — so a member that references a type param, e.g.
-/// `sz: i64 = @sizeOf(T)`, monomorphizes to THIS instantiation's concrete arg.
+/// mirrored bindings) — so a member that references a parameter, e.g.
+/// `sz: i64 = @sizeOf(T)` or `cap: i64 = N`, monomorphizes to THIS
+/// instantiation's argument.
 /// A struct declared inside a function body reads the bindings of the function
 /// instance declaring it, and a type-function enum the bindings it was
 /// instantiated under; any other binds none. The members see the local
@@ -1522,10 +1523,11 @@ pub fn memberSubstitution(self: *Lowering, ty: TypeId) lower.DeclSubstitution {
     if (info != .@"struct") return none;
     const name = self.module.types.getString(info.@"struct".name);
     if (self.struct_instance_bindings.get(name)) |bindings| {
+        const instance: lower.DeclSubstitution.Instance = .{ .types = bindings.types, .values = bindings.values };
         const template = self.struct_instance_author.get(name) orelse
-            return .{ .bindings = .{ .own = bindings }, .local_types = null, .locals = .hidden };
+            return .{ .bindings = .{ .instance = instance }, .local_types = null, .locals = .hidden };
         return .{
-            .bindings = .{ .own = bindings },
+            .bindings = .{ .instance = instance },
             .local_types = self.writerTypes(template),
             .locals = if (self.body_local_structs.contains(template)) .visible else .hidden,
         };

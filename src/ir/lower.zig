@@ -107,9 +107,21 @@ pub const DeclSubstitution = struct {
 
     pub const Instance = struct {
         types: ?std.StringHashMap(TypeId),
-        values: ?std.StringHashMap(i64),
+        values: ?std.StringHashMap(BoundInteger),
     };
 };
+
+/// What a generic instance binds its template's parameters to, by name: a type
+/// parameter to a type, an integer parameter (`$N: u32`) to its value.
+pub const InstanceBindings = struct {
+    types: std.StringHashMap(TypeId),
+    values: std.StringHashMap(BoundInteger),
+};
+
+/// A compile-time integer a substitution binds a name to, and the type a read
+/// of the name takes: a generic instance's integer parameter at its declared
+/// type, an enum comptime parameter's variant tag at its enum.
+pub const BoundInteger = struct { value: i64, ty: TypeId };
 
 /// Local type name → its declaration.
 pub const LocalTypes = std.StringHashMap(LocalType);
@@ -1295,10 +1307,10 @@ pub const Lowering = struct {
     /// has a tracked author, this map is AUTHORITATIVE — a miss means the
     /// selected struct has no such constant, never "try the global name".
     struct_const_by_tid: std.AutoHashMap(StructConstTidKey, StructConstInfo),
-    struct_instance_bindings: std.StringHashMap(std.StringHashMap(TypeId)), // mangled struct name → type param bindings
+    struct_instance_bindings: std.StringHashMap(InstanceBindings), // mangled struct name → its parameter bindings
     struct_instance_template: std.StringHashMap([]const u8), // mangled struct name → template name
     struct_instance_author: std.StringHashMap(*const ast.StructDecl), // mangled struct name → authoring StructDecl (CP-2: body-author ≡ layout-author)
-    comptime_value_bindings: ?std.StringHashMap(i64) = null, // comptime value bindings ($N → integer value: int / enum-tag / payload enum-tag)
+    comptime_value_bindings: ?std.StringHashMap(BoundInteger) = null, // comptime value bindings ($N → integer value: int / enum-tag / payload enum-tag)
     /// The range cursors of the `inline for` bodies being lowered. A separately
     /// lowered declaration starts with none.
     range_cursor: ?*const RangeCursor = null,
@@ -1306,7 +1318,7 @@ pub const Lowering = struct {
     /// payload enum literal, a struct/array aggregate). Keyed by param name →
     /// the IR `Ref` of the materialized value (an `enum_init(tag, payload)` for
     /// a payload enum, an aggregate const for a struct/array). The companion to
-    /// `comptime_value_bindings`: the i64 map carries the comptime-readable
+    /// `comptime_value_bindings`: that map carries the comptime-readable
     /// scalar (the variant TAG for a payload enum, so `comptimeIntNamed` keeps
     /// returning it); this map carries the full value Ref so a lowering-time
     /// consumer can read the whole bound value (`comptimeValueRefNamed`).
@@ -1609,7 +1621,7 @@ pub const Lowering = struct {
         module_const_frame: ?*const ConstFoldFrame,
         struct_const_frame: ?*const ConstValueFrame,
         type_bindings: ?std.StringHashMap(TypeId),
-        comptime_value_bindings: ?std.StringHashMap(i64),
+        comptime_value_bindings: ?std.StringHashMap(BoundInteger),
         range_cursor: ?*const RangeCursor,
         target_type: ?TypeId,
         cast_operand: ?CastOperand,
@@ -1822,7 +1834,7 @@ pub const Lowering = struct {
         module_const_frame: ?*const ConstFoldFrame,
         struct_const_frame: ?*const ConstValueFrame,
         type_bindings: ?std.StringHashMap(TypeId),
-        comptime_value_bindings: ?std.StringHashMap(i64),
+        comptime_value_bindings: ?std.StringHashMap(BoundInteger),
         range_cursor: ?*const RangeCursor,
         cast_operand: ?CastOperand,
         static_literal: bool,
@@ -1992,7 +2004,7 @@ pub const Lowering = struct {
     pub const SubstitutionPin = struct {
         l: *Lowering,
         type_bindings: ?std.StringHashMap(TypeId),
-        comptime_value_bindings: ?std.StringHashMap(i64),
+        comptime_value_bindings: ?std.StringHashMap(BoundInteger),
         type_view: TypeView,
         scope: ?*Scope,
 
@@ -2186,7 +2198,7 @@ pub const Lowering = struct {
             .static_arrays = lower_comptime.StaticArrays.init(module.alloc),
             .open_set_dispatch = std.AutoHashMap(lower_open_set.MethodKey, usize).init(module.alloc),
             .open_set_arms = std.AutoHashMap(lower_open_set.ArmKey, inst_mod.FuncId).init(module.alloc),
-            .struct_instance_bindings = std.StringHashMap(std.StringHashMap(TypeId)).init(module.alloc),
+            .struct_instance_bindings = std.StringHashMap(InstanceBindings).init(module.alloc),
             .struct_instance_template = std.StringHashMap([]const u8).init(module.alloc),
             .struct_instance_author = std.StringHashMap(*const ast.StructDecl).init(module.alloc),
             .protocol_thunk_map = std.AutoHashMap(ProtocolConcreteKey, []const FuncId).init(module.alloc),
@@ -5881,6 +5893,7 @@ pub const Lowering = struct {
     pub const returnExprMintsType = lower_generic.returnExprMintsType;
     pub const genericInstanceMethod = lower_generic.genericInstanceMethod;
     pub const genericInstanceMethodReturnType = lower_generic.genericInstanceMethodReturnType;
+    pub const instanceCallBindings = lower_generic.instanceCallBindings;
     pub const genericStaticHeadMethod = lower_generic.genericStaticHeadMethod;
     pub const ensureGenericInstanceMethodLowered = lower_generic.ensureGenericInstanceMethodLowered;
     pub const lowerComptimeGenericInstanceMethod = lower_generic.lowerComptimeGenericInstanceMethod;

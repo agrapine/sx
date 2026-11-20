@@ -417,6 +417,9 @@ pub const ExprTyper = struct {
                 if (self.l.type_bindings) |tb| {
                     if (tb.contains(id.name)) return .type_value;
                 }
+                if (self.l.comptime_value_bindings) |cvb| {
+                    if (cvb.get(id.name)) |bound| if (self.l.isIntEx(bound.ty)) return bound.ty;
+                }
                 // Check global variables (e.g., `context : Context`) —
                 // source-aware: infer the AUTHOR's global type,
                 // never an unrelated module's same-named one. `.not_a_global`

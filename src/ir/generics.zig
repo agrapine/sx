@@ -277,19 +277,26 @@ pub const GenericResolver = struct {
 
     /// Mangle a generic call site into "base__Type1_Type2".
     /// Returns a heap-allocated string owned by the lowering allocator.
+    /// `integers` are the integer parameters of the instance a method belongs
+    /// to, which a binder its signature spells (`self: *Buf(N)`) takes.
     pub fn mangleGenericName(
         self: GenericResolver,
         base_name: []const u8,
         fd: *const ast.FnDecl,
         bindings: *const std.StringHashMap(TypeId),
+        integers: ?*const std.StringHashMap(lower.BoundInteger),
     ) []const u8 {
         var mangled = std.ArrayList(u8).empty;
         mangled.appendSlice(self.l.alloc, self.l.declIdentityName(base_name, fd)) catch @panic("out of memory while mangling generic function");
         for (fd.type_params) |tp| {
-            const ty = bindings.get(tp.name) orelse .unresolved;
             mangled.appendSlice(self.l.alloc, "__") catch @panic("out of memory while mangling generic function");
-            const type_name_str = self.mangleTypeName(ty);
-            mangled.appendSlice(self.l.alloc, type_name_str) catch @panic("out of memory while mangling generic function");
+            const integer = if (integers) |values| values.get(tp.name) else null;
+            if (bindings.get(tp.name) == null and integer != null) {
+                mangled.print(self.l.alloc, "{d}", .{integer.?.value}) catch @panic("out of memory while mangling generic function");
+            } else {
+                const type_name_str = self.mangleTypeName(bindings.get(tp.name) orelse .unresolved);
+                mangled.appendSlice(self.l.alloc, type_name_str) catch @panic("out of memory while mangling generic function");
+            }
         }
         return mangled.toOwnedSlice(self.l.alloc) catch @panic("out of memory while mangling generic function");
     }

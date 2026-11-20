@@ -46,10 +46,22 @@ pub fn instanceName(self: *Lowering, preferred: []const u8) []const u8 {
     return owned;
 }
 
-pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name: []const u8, bindings: *const std.StringHashMap(TypeId)) ?FuncId {
+fn appendIntegerBindings(alloc: Allocator, arguments: *std.ArrayList(instances.Argument), values: *const std.StringHashMap(lower.BoundInteger)) void {
+    var names = std.ArrayList([]const u8).empty;
+    defer names.deinit(alloc);
+    var it = values.keyIterator();
+    while (it.next()) |name| names.append(alloc, name.*) catch @panic("out of memory");
+    std.mem.sort([]const u8, names.items, {}, instances.lessThan);
+    for (names.items) |name| arguments.append(alloc, .{ .integer_binding = .{ .name = name, .value = values.get(name).?.value } }) catch @panic("out of memory");
+}
+
+/// Lower `fd` under `bindings`. A method of a generic struct instance also
+/// reads the instance's integer parameters, `values`.
+pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name: []const u8, bindings: *const std.StringHashMap(TypeId), values: ?*const std.StringHashMap(lower.BoundInteger)) ?FuncId {
     var arguments = std.ArrayList(instances.Argument).empty;
     defer arguments.deinit(self.alloc);
     instances.appendBindings(self.alloc, &arguments, bindings);
+    if (values) |v| appendIntegerBindings(self.alloc, &arguments, v);
     // A body-local function is written inside its declaring body, so its
     // instances read the comptime parameters of the inline call that body is
     // lowered for, and each such call makes its own.
@@ -71,6 +83,7 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
         self.comptime_param_nodes = nested_guard.comptime_param_nodes;
         self.inline_call = nested_guard.inline_call;
     }
+    if (values) |v| self.comptime_value_bindings = v.*;
 
     // Save builder state
     const saved_cursor = self.builder.cursor;
@@ -820,7 +833,7 @@ fn instanceSpelling(self: *Lowering, name: []const u8, arguments: []const instan
         .type_id => |t| parts.append(self.alloc, self.formatTypeName(t)) catch return name,
         .pack => |pack| for (pack) |t| parts.append(self.alloc, self.formatTypeName(t)) catch return name,
         .integer => |v| parts.append(self.alloc, std.fmt.allocPrint(self.alloc, "{d}", .{v}) catch return name) catch return name,
-        .character, .boolean, .float_bits, .string, .tree, .binding, .runtime => unreachable,
+        .character, .boolean, .float_bits, .string, .tree, .binding, .integer_binding, .runtime => unreachable,
     };
     const joined = std.mem.join(self.alloc, ", ", parts.items) catch return name;
     return std.fmt.allocPrint(self.alloc, "{s}({s})", .{ name, joined }) catch name;
@@ -1110,7 +1123,7 @@ fn extractBinder(self: *Lowering, type_node: *const Node, arg_ty: TypeId, tp_nam
             const info = self.module.types.get(arg_ty);
             if (info != .@"struct") break :blk null;
             const inst_name = self.module.types.getString(info.@"struct".name);
-            const binds = self.struct_instance_bindings.getPtr(inst_name) orelse break :blk null;
+            const binds = &(self.struct_instance_bindings.getPtr(inst_name) orelse break :blk null).types;
             // The param head must name the same template the arg instance was
             // stamped from, so the positional args line up with the params.
             const tmpl_name = self.struct_instance_template.get(inst_name) orelse break :blk null;
@@ -1628,6 +1641,14 @@ pub fn canonicalIntConstraintName(self: *Lowering, name: []const u8) ?[]const u8
         if (program_index_mod.intTypeRange(canon) != null) return canon;
     }
     return null;
+}
+
+/// The type a value parameter declared `$N: type_name` reads as: the integer
+/// type the constraint names, through an alias, and `i64`, the type its
+/// argument folds at, for a constraint that names none.
+fn valueParamType(self: *Lowering, type_name: ?[]const u8) TypeId {
+    const name = self.canonicalIntConstraintName(type_name orelse return .i64) orelse return .i64;
+    return type_bridge.resolveTypePrimitive(name) orelse .i64;
 }
 
 pub fn diagValueParamNotConst(self: *Lowering, arg_node: *const Node, param_name: []const u8) void {
@@ -2336,39 +2357,51 @@ pub const GenericStructMethod = struct {
     /// A copy: instantiating a generic grows `struct_instance_bindings`, which
     /// moves its values.
     bindings: std.StringHashMap(TypeId),
+    /// The instance's integer parameters (`$N: u32`) by name.
+    values: std.StringHashMap(lower.BoundInteger),
     inst_name: []const u8,
 
     /// Whether the method declares type parameters the instance's bindings do
     /// not cover (`expression :: (self: *Sink($T), value: $I/@Init($V/T))`),
-    /// which bind from a call's arguments, not from the instantiation.
+    /// which bind from a call's arguments, not from the instantiation. The
+    /// instance's integer parameter a signature spells (`self: *Buf(N)`) is
+    /// one it covers.
     pub fn declaresOwnBinders(m: GenericStructMethod) bool {
         for (m.fd.type_params) |tp| {
             if (tp.is_variadic) continue;
-            if (!m.bindings.contains(tp.name)) return true;
+            if (!m.bindings.contains(tp.name) and !m.values.contains(tp.name)) return true;
         }
         return false;
+    }
+
+    /// The instance's bindings with `own`, what a call binds the method's own
+    /// binders to, over them.
+    pub fn withOwn(m: GenericStructMethod, own: *const std.StringHashMap(TypeId)) std.StringHashMap(TypeId) {
+        var combined = m.bindings.clone() catch @panic("out of memory");
+        var it = own.iterator();
+        while (it.next()) |e| combined.put(e.key_ptr.*, e.value_ptr.*) catch @panic("out of memory");
+        return combined;
     }
 };
 
 /// The bindings a call of `gm` with `args` (in declaration order, a dot-call's
-/// receiver first) instantiates the method on, as its lowering forms them: an
-/// inlined comptime method takes the instance's with those `args` bind over
-/// them; a method with binders of its own takes those `args` bind, the
-/// instance's seeding the rest; any other method, the instance's.
-fn instanceCallBindings(self: *Lowering, gm: GenericStructMethod, args: []const *const Node) std.StringHashMap(TypeId) {
+/// receiver first) instantiates the method on, as its lowering forms them: the
+/// instance's, with what those `args` bind the method's own binders to over
+/// them. An inlined comptime method binds its own from the `args` alone; any
+/// other method's own binders take the instance's where the `args` leave them.
+pub fn instanceCallBindings(self: *Lowering, gm: GenericStructMethod, args: []const *const Node) std.StringHashMap(TypeId) {
     if (Lowering.hasComptimeParams(gm.fd)) {
-        var combined = gm.bindings.clone() catch @panic("out of memory");
         var own = self.genericResolver().buildTypeBindings(gm.fd, args);
         defer own.deinit();
-        var it = own.iterator();
-        while (it.next()) |e| combined.put(e.key_ptr.*, e.value_ptr.*) catch @panic("out of memory");
-        return combined;
+        return gm.withOwn(&own);
     }
     if (!gm.declaresOwnBinders()) return gm.bindings.clone() catch @panic("out of memory");
     const saved_seed = self.impl_binder_seed;
     defer self.impl_binder_seed = saved_seed;
     self.impl_binder_seed = &gm.bindings;
-    return self.genericResolver().buildTypeBindings(gm.fd, args);
+    var own = self.genericResolver().buildTypeBindings(gm.fd, args);
+    defer own.deinit();
+    return gm.withOwn(&own);
 }
 
 /// The RETURN type of a call of the selected generic-instance method with
@@ -2382,6 +2415,9 @@ pub fn genericInstanceMethodReturnType(self: *Lowering, gm: GenericStructMethod,
     defer bindings.deinit();
     var scope = generics_mod.installTypeBindings(self, bindings);
     defer scope.exit();
+    const saved_values = self.comptime_value_bindings;
+    defer self.comptime_value_bindings = saved_values;
+    self.comptime_value_bindings = gm.values;
     if (lower_returns.answersReturn(self, gm.fd)) {
         const saved_inline_call = self.inline_call;
         defer self.inline_call = saved_inline_call;
@@ -2418,7 +2454,7 @@ pub fn genericInstanceMethod(self: *Lowering, inst_name: []const u8, method: []c
     // layout — never the global last-wins `fn_ast_map["Template.method"]` a
     // 2-flat-hop same-name template's method could win.
     if (structMethodFn(author, method)) |fd|
-        return .{ .fd = fd, .bindings = bindings, .inst_name = inst_name };
+        return .{ .fd = fd, .bindings = bindings.types, .values = bindings.values, .inst_name = inst_name };
     // IMPL-block method (`impl P for Box { ... }`): registered under the
     // template name in `fn_ast_map`, not on the struct decl, so it is keyed by
     // template name (protocol dispatch). The author confirms this IS a generic
@@ -2426,7 +2462,7 @@ pub fn genericInstanceMethod(self: *Lowering, inst_name: []const u8, method: []c
     const tmpl_name = self.struct_instance_template.get(inst_name) orelse return null;
     const tmpl_qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ tmpl_name, method }) catch return null;
     if (self.program_index.lookup(.function, tmpl_qualified)) |fd|
-        return .{ .fd = fd, .bindings = bindings, .inst_name = inst_name };
+        return .{ .fd = fd, .bindings = bindings.types, .values = bindings.values, .inst_name = inst_name };
     return null;
 }
 
@@ -2454,7 +2490,7 @@ pub fn ensureGenericInstanceMethodLowered(self: *Lowering, m: GenericStructMetho
     // A `@set` accessor mangles as `Inst.name$set` so its monomorph never
     // collides with the same-name `@get`'s `Inst.name` (coexistence).
     const mangled = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ m.inst_name, self.accessorEffName(m.fd) }) catch return null;
-    return self.monomorphizeFunction(m.fd, mangled, &m.bindings);
+    return self.monomorphizeFunction(m.fd, mangled, &m.bindings, &m.values);
 }
 
 /// Dispatch a generic-struct-instance method that declares COMPTIME params
@@ -2463,11 +2499,12 @@ pub fn ensureGenericInstanceMethodLowered(self: *Lowering, m: GenericStructMetho
 /// `$o` must still bind by INLINING the body the same way a free comptime call
 /// does — a plain `call` to a monomorphized FuncId would leave `$o` unresolved.
 ///
-/// Composition: install the struct's type bindings (so `T` / `*Box(T)` resolve
-/// in the body), then inline the body through `lowerComptimeMethodCallArgs`
-/// with the receiver as the first argument, binding `self`. That reuses
-/// `bindComptimeValueParams` — so `comptimeIntNamed` / `comptimeValueRefNamed`
-/// resolve `$o` inside the body, identically to the free-function path.
+/// Composition: install the struct's type and integer bindings (so `T`, `N`
+/// and `*Box(T)` resolve in the body), then inline the body through
+/// `lowerComptimeMethodCallArgs` with the receiver as the first argument,
+/// binding `self`. That reuses `bindComptimeValueParams` — so
+/// `comptimeIntNamed` / `comptimeValueRefNamed` resolve `$o` inside the body,
+/// identically to the free-function path.
 pub fn lowerComptimeGenericInstanceMethod(
     self: *Lowering,
     m: GenericStructMethod,
@@ -2502,7 +2539,7 @@ pub fn lowerComptimeGenericInstanceMethod(
             const constraint = tp.constraint.data.type_expr.name;
             const needs_type = std.mem.eql(u8, constraint, "Type") or
                 self.isProtocolConstraint(constraint, fd.body.source_file);
-            if (!needs_type or combined.contains(tp.name)) continue;
+            if (!needs_type or combined.contains(tp.name) or m.values.contains(tp.name)) continue;
             if (self.diagnostics) |d|
                 d.addFmt(.err, call_span, "cannot infer generic type parameter '{s}' for comptime method '{s}' from this call's arguments", .{ tp.name, fd.name });
             return self.poison(.unresolved);
@@ -2510,9 +2547,14 @@ pub fn lowerComptimeGenericInstanceMethod(
     }
 
     const saved_bindings = self.type_bindings;
+    const saved_values = self.comptime_value_bindings;
     self.type_bindings = combined;
-    defer self.type_bindings = saved_bindings;
-    return self.lowerComptimeMethodCallArgs(fd, effective_args.items, null, true, call_span);
+    self.comptime_value_bindings = m.values;
+    defer {
+        self.type_bindings = saved_bindings;
+        self.comptime_value_bindings = saved_values;
+    }
+    return self.lowerComptimeMethodCallArgs(fd, effective_args.items, null, true, m.values, call_span);
 }
 
 /// Debug invariant (CP coverage lock): the two generic-instance maps written
@@ -2548,7 +2590,7 @@ pub fn mangledInstanceName(self: *Lowering, tmpl: *const StructTemplate, tb: *co
     return name_parts.items;
 }
 
-fn recordStructInstanceShape(self: *Lowering, id: TypeId, tmpl: *const StructTemplate, tb: std.StringHashMap(TypeId), cvb: std.StringHashMap(i64), pb: std.StringHashMap([]const TypeId)) void {
+fn recordStructInstanceShape(self: *Lowering, id: TypeId, tmpl: *const StructTemplate, tb: std.StringHashMap(TypeId), cvb: std.StringHashMap(lower.BoundInteger), pb: std.StringHashMap([]const TypeId)) void {
     var key = std.ArrayList(u8).empty;
     defer key.deinit(self.alloc);
     const author = self.declId(.{ .struct_decl = tmpl.decl }, tmpl.source_file);
@@ -2566,7 +2608,7 @@ fn recordStructInstanceShape(self: *Lowering, id: TypeId, tmpl: *const StructTem
             const canonical = self.module.types.canonicalType(ty);
             key.appendSlice(self.alloc, std.mem.asBytes(&canonical)) catch unreachable;
         } else {
-            const value = cvb.get(tp.name) orelse return;
+            const value = (cvb.get(tp.name) orelse return).value;
             key.appendSlice(self.alloc, std.mem.asBytes(&value)) catch unreachable;
         }
     }
@@ -2588,7 +2630,7 @@ pub fn instantiateGenericStruct(self: *Lowering, tmpl: *const StructTemplate, ar
     const saved_pack_bindings = self.pack_bindings;
     const saved_pack_arg_types = self.pack_arg_types;
     var tb = std.StringHashMap(TypeId).init(self.alloc);
-    var cvb = std.StringHashMap(i64).init(self.alloc);
+    var cvb = std.StringHashMap(lower.BoundInteger).init(self.alloc);
     var pb = std.StringHashMap([]const TypeId).init(self.alloc);
 
     for (tmpl.type_params, 0..) |tp, i| {
@@ -2636,7 +2678,7 @@ pub fn instantiateGenericStruct(self: *Lowering, tmpl: *const StructTemplate, ar
             // Value param (e.g., $N: u32) — fold to a compile-time integer
             // and range-check against its declared type.
             const val = self.resolveValueParamArg(args[i], tp.name, tp.value_type) orelse return .unresolved;
-            cvb.put(tp.name, val) catch {};
+            cvb.put(tp.name, .{ .value = val, .ty = valueParamType(self, tp.value_type) }) catch {};
             var val_buf: [32]u8 = undefined;
             const val_str = std.fmt.bufPrint(&val_buf, "{d}", .{val}) catch unreachable;
             name_parts.appendSlice(self.alloc, val_str) catch @panic("out of memory while mangling generic struct");
@@ -2662,7 +2704,7 @@ pub fn instantiateGenericStructBound(
     self: *Lowering,
     tmpl: *const StructTemplate,
     tb_in: std.StringHashMap(TypeId),
-    cvb: std.StringHashMap(i64),
+    cvb: std.StringHashMap(lower.BoundInteger),
     pb: std.StringHashMap([]const TypeId),
     mangled_name: []const u8,
     site: ast.Span,
@@ -2682,7 +2724,7 @@ pub fn instantiateGenericStructBound(
         else if (tp.is_type_param)
             .{ .type_id = tb.get(tp.name) orelse return .unresolved }
         else
-            .{ .integer = cvb.get(tp.name) orelse return .unresolved };
+            .{ .integer = (cvb.get(tp.name) orelse return .unresolved).value };
         arguments.append(self.alloc, arg) catch @panic("out of memory");
     }
     const key: instances.Key = .{
@@ -2742,7 +2784,7 @@ pub fn instantiateGenericStructBound(
     // resolution. The author is stamped from the SAME `tmpl` that built the
     // layout above, so the body axis (CP-4) selects this instance's methods
     // via the layout author — never the global last-wins `fn_ast_map`.
-    self.struct_instance_bindings.put(owned_mangled, tb) catch {};
+    self.struct_instance_bindings.put(owned_mangled, .{ .types = tb, .values = cvb }) catch {};
     self.struct_instance_template.put(owned_mangled, tmpl.name) catch {};
     self.struct_instance_author.put(owned_mangled, tmpl.decl) catch {};
 
@@ -2781,7 +2823,7 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
     const saved_type_bindings = self.type_bindings;
     const saved_value_bindings = self.comptime_value_bindings;
     var tb = std.StringHashMap(TypeId).init(self.alloc);
-    var cvb = std.StringHashMap(i64).init(self.alloc);
+    var cvb = std.StringHashMap(lower.BoundInteger).init(self.alloc);
     var arguments = std.ArrayList(instances.Argument).empty;
     defer arguments.deinit(self.alloc);
 
@@ -2818,7 +2860,7 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
             // struct binder (`instantiateGenericStruct`) poisons the same way.
             const vp_type: ?[]const u8 = if (tp.constraint.data == .type_expr) tp.constraint.data.type_expr.name else null;
             const val = self.resolveValueParamArg(args[i], tp.name, vp_type) orelse return .unresolved;
-            cvb.put(tp.name, val) catch {};
+            cvb.put(tp.name, .{ .value = val, .ty = valueParamType(self, vp_type) }) catch {};
             arguments.append(self.alloc, .{ .integer = val }) catch @panic("out of memory");
             var val_buf: [32]u8 = undefined;
             const val_str = std.fmt.bufPrint(&val_buf, "{d}", .{val}) catch unreachable;
@@ -2871,7 +2913,7 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
         } };
         const mangled_id = table.intern(mangled_info);
         self.recordStructDefaults(mangled_id, layout.defaults);
-        self.struct_instance_bindings.put(mangled_name, tb) catch @panic("out of memory");
+        self.struct_instance_bindings.put(mangled_name, .{ .types = tb, .values = cvb }) catch @panic("out of memory");
 
         // If there's a real alias, also register under alias name and in alias map
         if (has_alias) {
@@ -2883,7 +2925,7 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
             const alias_id = table.intern(alias_info);
 
             self.recordStructDefaults(alias_id, layout.defaults);
-            self.struct_instance_bindings.put(table.getString(alias_name_id), tb) catch @panic("out of memory");
+            self.struct_instance_bindings.put(table.getString(alias_name_id), .{ .types = tb, .values = cvb }) catch @panic("out of memory");
             if (layout.inferred != .none) self.checkInferredFields(&.{ mangled_id, alias_id }, &struct_decl, layout);
 
             return rememberTypeFunction(self, key, alias_id, false);
