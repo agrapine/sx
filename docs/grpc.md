@@ -147,11 +147,12 @@ The two fibers make their calls at the same time, on one thread and one
 loop. Fibers that make calls on one channel at the same time share its
 connection. One fiber at a time reads the frames of the connection, and wakes
 the call that each frame belongs to. One fiber at a time writes the frames
-that the calls queued. A call whose frames wait behind them parks until that
-fiber stops, and then writes the rest itself. With no scheduler, a call reads
-frames until its own stream has what it waits for. A fiber handler of `http.Server` with
-`Config.fibers` runs under the scheduler of its runner, so its calls park it,
-and the loop of the server wakes it.
+that the calls queued, and another fiber reads frames while it writes. A call
+whose frames wait behind them parks until that fiber stops, and then writes
+the rest itself. With no scheduler, a call reads frames until its own stream
+has what it waits for. A fiber handler of `http.Server` with `Config.fibers`
+runs under the scheduler of its runner, so its calls park it, and the loop of
+the server wakes it.
 
 ## Status
 
