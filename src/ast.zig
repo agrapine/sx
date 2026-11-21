@@ -435,6 +435,10 @@ pub const FfiIntrinsicCall = struct {
 pub const FieldAccess = struct {
     object: *Node,
     field: []const u8,
+    /// `field` was written with the backtick raw escape. A value member
+    /// reads the same either way. The leaf of a qualified type
+    /// (`` m.`i32 ``) is the type declared `` `i32 ``.
+    field_is_raw: bool = false,
     is_optional: bool = false,
 };
 
@@ -707,11 +711,13 @@ pub const TypeExpr = struct {
     protocol_constraints: []const *Node = &.{},
     /// Written `@This()`: `name` is the enclosing type's.
     is_this: bool = false,
-    /// True when written as a backtick raw identifier in type position
-    /// (`` `i32 ``). Such a reference is the LITERAL name `i32` used as a type —
-    /// resolution skips the builtin/reserved classifier and looks up a
-    /// `` `i32 ``-declared type (struct/enum/union/alias), else "unknown
-    /// type". A bare `i32` keeps `is_raw = false` and is the int type.
+    /// True when the last part of `name` was written as a backtick raw
+    /// identifier in type position (`` `i32 ``, `` m.`i32 ``). Such a reference
+    /// is the LITERAL name `i32` used as a type — resolution skips the
+    /// builtin/reserved classifier and looks up a `` `i32 ``-declared type
+    /// (struct/enum/union/alias), else "unknown type". A bare `i32` keeps
+    /// `is_raw = false` and is the int type. The other parts of a dotted
+    /// `name` name namespaces, which are selected by name alone.
     is_raw: bool = false,
 
     /// Written `Self`, the conformer of a constraint or interface. A
@@ -859,11 +865,11 @@ pub const ArrayLiteral = struct {
 pub const ParameterizedTypeExpr = struct {
     name: []const u8, // e.g. "@Vector", or later generic struct names
     args: []const *Node, // e.g. [int_literal(3), type_expr("f32")]
-    /// True when the base name was a backtick raw identifier in type position
-    /// (`` `i32(i64) ``). Such a reference is the LITERAL name `i32` used as a
-    /// parameterized type — resolution skips the builtin parameterized
-    /// classifier (e.g. the `@Vector` intrinsic) and instantiates a
-    /// `` `i32 ``-declared generic template.
+    /// True when the last part of the base name was a backtick raw identifier
+    /// in type position (`` `i32(i64) ``, `` m.`i32(i64) ``). Such a reference
+    /// is the LITERAL name `i32` used as a parameterized type — resolution
+    /// skips the builtin parameterized classifier (e.g. the `@Vector`
+    /// intrinsic) and instantiates a `` `i32 ``-declared generic template.
     is_raw: bool = false,
 };
 
@@ -1297,7 +1303,7 @@ pub const JniEnvBlock = struct {
 pub const ImplBlock = struct {
     protocol_name: []const u8,
     target_type: []const u8,
-    /// `target_type` was written with the backtick raw escape.
+    /// The last part of `target_type` was written with the backtick raw escape.
     target_is_raw: bool = false,
     target_type_params: []const StructTypeParam = &.{}, // for `impl P for List($T)`
     methods: []const *Node, // fn_decl nodes

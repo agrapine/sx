@@ -2561,7 +2561,7 @@ pub const Lowering = struct {
     /// (`ns.Set`) pins its leaf in the module the prefix selects; any other
     /// dotted spelling stays a bare leaf.
     pub fn resolveName(self: *Lowering, name: []const u8) TypeId {
-        if (self.namespacedLeafType(name)) |leaf| return leaf;
+        if (self.namespacedLeafType(name, false)) |leaf| return leaf;
         return self.resolveNominalLeaf(name, false, null);
     }
 
@@ -2721,16 +2721,19 @@ pub const Lowering = struct {
     pub fn aliasedFieldAccess(self: *Lowering, node: *const Node) ?*const Node {
         var root: []const u8 = undefined;
         var member: []const u8 = undefined;
+        var member_is_raw: bool = undefined;
         switch (node.data) {
             .field_access => |fa| {
                 if (fa.object.data != .identifier) return null;
                 root = fa.object.data.identifier.name;
                 member = fa.field;
+                member_is_raw = fa.field_is_raw;
             },
             .type_expr => |te| {
                 const dot = std.mem.indexOfScalar(u8, te.name, '.') orelse return null;
                 root = te.name[0..dot];
                 member = te.name[dot + 1 ..];
+                member_is_raw = te.is_raw;
                 if (std.mem.indexOfScalar(u8, member, '.') != null) return null;
             },
             else => return null,
@@ -2739,7 +2742,7 @@ pub const Lowering = struct {
         const binding = scope.lookup(root) orelse return null;
         const alias = binding.alias_node orelse return null;
         const rerooted = self.alloc.create(Node) catch return null;
-        rerooted.* = .{ .span = node.span, .data = .{ .field_access = .{ .object = alias, .field = member } } };
+        rerooted.* = .{ .span = node.span, .data = .{ .field_access = .{ .object = alias, .field = member, .field_is_raw = member_is_raw } } };
         return rerooted;
     }
 
@@ -2880,25 +2883,25 @@ pub const Lowering = struct {
 
     /// The type a namespaced spelling (`ns.Leaf`) names, selected without
     /// resolving it, so a miss mints no type and diagnoses nothing.
-    pub fn namespacedLeafTypeFrom(self: *Lowering, name: []const u8, from: []const u8) ?TypeId {
+    pub fn namespacedLeafTypeFrom(self: *Lowering, name: []const u8, leaf_is_raw: bool, from: []const u8) ?TypeId {
         const sel = switch (self.qualifiedMemberVerdictFrom(name, from)) {
             .selected => |s| s,
             else => return null,
         };
-        const leaf = switch (self.selectNominalLeaf(sel.member, self.program_index.declaration(sel.author.id).environment.?, false)) {
+        const leaf = switch (self.selectNominalLeaf(sel.member, self.program_index.declaration(sel.author.id).environment.?, leaf_is_raw)) {
             .resolved => |t| t,
             else => return null,
         };
         return if (leaf.isBuiltin()) null else leaf;
     }
 
-    pub fn namespacedLeafType(self: *Lowering, name: []const u8) ?TypeId {
+    pub fn namespacedLeafType(self: *Lowering, name: []const u8, leaf_is_raw: bool) ?TypeId {
         const from = self.current_source_file orelse self.main_file orelse return null;
-        return self.namespacedLeafTypeFrom(name, from);
+        return self.namespacedLeafTypeFrom(name, leaf_is_raw, from);
     }
 
     pub fn namespacedErrorSetTypeFrom(self: *Lowering, name: []const u8, from: []const u8) ?TypeId {
-        const leaf = self.namespacedLeafTypeFrom(name, from) orelse return null;
+        const leaf = self.namespacedLeafTypeFrom(name, false, from) orelse return null;
         return if (self.module.types.get(leaf) == .@"error") leaf else null;
     }
 
@@ -2916,10 +2919,10 @@ pub const Lowering = struct {
     /// falls back to bare-leaf resolution of the whole dotted name, which is how
     /// a c_import- or library-qualified type registered under exactly that
     /// dotted name resolves.
-    fn resolveDottedType(self: *Lowering, name: []const u8, is_raw: bool, span: ast.Span) ?TypeId {
+    fn resolveDottedType(self: *Lowering, name: []const u8, leaf_is_raw: bool, span: ast.Span) ?TypeId {
         const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
         switch (self.qualifiedMemberVerdict(name)) {
-            .selected => |sel| return self.selectedMemberType(sel, is_raw, span),
+            .selected => |sel| return self.selectedMemberType(sel, leaf_is_raw, span),
             .missing => |m| {
                 if (self.namespaceMissWaits(m)) return .unresolved;
                 if (self.diagnostics) |d|
@@ -2950,7 +2953,7 @@ pub const Lowering = struct {
         }
         if (self.diagnostics) |d| {
             const ambiguous = if (self.current_source_file orelse self.main_file) |from|
-                self.selectNominalLeaf(prefix, self.environmentForSource(from).?, is_raw) == .ambiguous
+                self.selectNominalLeaf(prefix, self.environmentForSource(from).?, false) == .ambiguous
             else
                 false;
             if (ambiguous)
@@ -3075,8 +3078,9 @@ pub const Lowering = struct {
         if (node.data == .field_access) {
             if (self.qualifiedTypeName(node)) |qname| {
                 defer self.alloc.free(qname);
-                if (self.resolveDottedType(qname, false, node.span)) |t| return t;
-                return self.resolveNominalLeaf(qname, false, node.span);
+                const leaf_is_raw = node.data.field_access.field_is_raw;
+                if (self.resolveDottedType(qname, leaf_is_raw, node.span)) |t| return t;
+                return self.resolveNominalLeaf(qname, leaf_is_raw, node.span);
             }
         }
         // A parenthesized type-list element (`-> (T, !)`, `-> (A, B)`) must

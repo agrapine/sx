@@ -280,7 +280,7 @@ pub const ProtocolResolver = struct {
         // instance machinery only after Box is instantiated.
         if (ib.target_type_params.len > 0 or ib.target_type.len == 0) return null;
         if (source orelse self.l.current_source_file) |from| {
-            if (std.mem.indexOfScalar(u8, ib.target_type, '.') != null) return self.l.namespacedLeafTypeFrom(ib.target_type, from);
+            if (std.mem.indexOfScalar(u8, ib.target_type, '.') != null) return self.l.namespacedLeafTypeFrom(ib.target_type, ib.target_is_raw, from);
             return switch (self.l.selectNominalLeaf(ib.target_type, self.l.environmentForSource(from).?, ib.target_is_raw)) {
                 .resolved => |ty| ty,
                 else => null,

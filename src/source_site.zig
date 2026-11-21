@@ -385,8 +385,7 @@ fn walkDecl(b: *Builder, node: *const Node) anyerror!void {
             if (ib.target_type_expr) |te| {
                 try seg.appendSlice(b.alloc, try spellType(b.alloc, te));
             } else {
-                if (ib.target_is_raw) try seg.append(b.alloc, '`');
-                try seg.appendSlice(b.alloc, ib.target_type);
+                try appendQualifiedName(b.alloc, &seg, ib.target_type, ib.target_is_raw);
                 if (ib.target_type_params.len > 0) {
                     try seg.append(b.alloc, '(');
                     for (ib.target_type_params, 0..) |tp, i| {
@@ -443,14 +442,25 @@ fn spellSentinel(sentinel: ?i64, buf: *[24]u8) []const u8 {
 /// Deterministic structural spelling of a type expression, for declaration
 /// segments. The segment is identity, not display: distinct source spellings
 /// must yield distinct strings.
+/// A dotted type name whose last part carries the raw escape.
+fn appendQualifiedName(alloc: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, last_is_raw: bool) !void {
+    const leaf = if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| dot + 1 else 0;
+    try out.appendSlice(alloc, name[0..leaf]);
+    if (last_is_raw) try out.append(alloc, '`');
+    try out.appendSlice(alloc, name[leaf..]);
+}
+
 fn spellType(alloc: std.mem.Allocator, node: *const Node) anyerror![]const u8 {
     var sentinel_buf: [24]u8 = undefined;
     switch (node.data) {
-        .type_expr => |t| return if (t.is_raw) std.fmt.allocPrint(alloc, "`{s}", .{t.name}) else alloc.dupe(u8, t.name),
+        .type_expr => |t| {
+            var out = std.ArrayList(u8).empty;
+            try appendQualifiedName(alloc, &out, t.name, t.is_raw);
+            return out.toOwnedSlice(alloc);
+        },
         .parameterized_type_expr => |p| {
             var out = std.ArrayList(u8).empty;
-            if (p.is_raw) try out.append(alloc, '`');
-            try out.appendSlice(alloc, p.name);
+            try appendQualifiedName(alloc, &out, p.name, p.is_raw);
             try out.append(alloc, '(');
             for (p.args, 0..) |a, i| {
                 if (i > 0) try out.append(alloc, ',');

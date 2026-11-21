@@ -32,6 +32,13 @@ const TypeBodyName = struct {
     is_raw: bool,
 };
 
+const QualifiedName = struct {
+    name: []const u8,
+    /// The last part was written with the backtick raw escape. Every other
+    /// part names a namespace, which is selected by name alone.
+    is_raw: bool,
+};
+
 pub const Parser = struct {
     tokens: TokenList,
     tok: Index,
@@ -259,8 +266,8 @@ pub const Parser = struct {
             var path = try self.createNode(path_start, .{ .identifier = .{ .name = name, .is_raw = is_raw } });
             while (self.tokens.tag(self.tok) == .dot) {
                 self.advance();
-                const field = self.dotMemberName() orelse return self.fail("expected a name after '.' in a scope path");
-                path = try self.createNode(path_start, .{ .field_access = .{ .object = path, .field = field } });
+                const member = self.dotMember() orelse return self.fail("expected a name after '.' in a scope path");
+                path = try self.createNode(path_start, .{ .field_access = .{ .object = path, .field = member.name, .field_is_raw = member.is_raw } });
             }
             try self.expectStatementEnd();
             break :blk path;
@@ -957,19 +964,18 @@ pub const Parser = struct {
             // A backtick raw identifier (`` `i32 ``) in type position is the
             // LITERAL name `i32` used as a type reference — never the builtin /
             // reserved keyword, the conformer `Self` or the `Closure` type
-            // constructor. The raw flag rides the type ATOM through the SAME
-            // qualified-path / parameterized continuations as a bare name (so
-            // `` `i32(i64) ``, `` `i32.Inner ``, `` *`i32 `` all parse); it is
-            // threaded onto the final `type_expr` / `parameterized_type_expr`
-            // so resolution skips the builtin classifier and looks up a
-            // `` `i32 ``-declared type.
-            const atom_is_raw = self.tokens.flagsOf(self.tok).is_raw;
+            // constructor. The raw flag of the LAST part rides onto the final
+            // `type_expr` / `parameterized_type_expr` (`` `i32(i64) ``,
+            // `` m.`i32 ``, `` *`i32 ``), so resolution skips the builtin
+            // classifier for the leaf and looks up a `` `i32 ``-declared type.
             const name_tok = self.tok;
-            const name = try self.parseQualifiedName();
+            const qualified = try self.parseQualifiedName();
+            const name = qualified.name;
+            const is_raw = qualified.is_raw;
 
             // Only a `Closure` IMMEDIATELY followed by `(` builds the type; a
             // bare one is an ordinary name.
-            if (!atom_is_raw and std.mem.eql(u8, name, "Closure") and self.tokens.tag(self.tok) == .l_paren) {
+            if (!is_raw and std.mem.eql(u8, name, "Closure") and self.tokens.tag(self.tok) == .l_paren) {
                 return self.parseClosureTypeBody(start);
             }
 
@@ -979,7 +985,7 @@ pub const Parser = struct {
                 return try self.createNode(start, .{ .parameterized_type_expr = .{
                     .name = name,
                     .args = try self.parseTypeArgList(),
-                    .is_raw = atom_is_raw,
+                    .is_raw = is_raw,
                 } });
             }
 
@@ -991,10 +997,10 @@ pub const Parser = struct {
                     break;
                 }
             }
-            if (!atom_is_raw and std.mem.eql(u8, name, "Self") and self.type_body_name != null) {
+            if (!is_raw and std.mem.eql(u8, name, "Self") and self.type_body_name != null) {
                 return self.failAt(self.tokens.token(name_tok).loc, "'Self' is the conformer in a constraint or interface; a type names itself '@This()'");
             }
-            return try self.createNode(start, .{ .type_expr = .{ .name = name, .is_generic = is_struct_generic, .is_raw = atom_is_raw } });
+            return try self.createNode(start, .{ .type_expr = .{ .name = name, .is_generic = is_struct_generic, .is_raw = is_raw } });
         }
         // Inline struct type in type position: struct { ... }
         if (self.tokens.tag(self.tok) == .kw_struct) {
@@ -1013,21 +1019,23 @@ pub const Parser = struct {
 
     /// `IDENT ('.' IDENT)*` — a dotted path in type position, joined into one
     /// name. A `.` that no name follows stays for the caller.
-    fn parseQualifiedName(self: *Parser) anyerror![]const u8 {
+    fn parseQualifiedName(self: *Parser) anyerror!QualifiedName {
         var name = self.tokens.slice(self.tok);
+        var is_raw = self.tokens.flagsOf(self.tok).is_raw;
         self.advance();
         while (self.tokens.tag(self.tok) == .dot) {
             const dot_saved = self.tok;
             self.advance();
             if (self.tokens.tag(self.tok) == .identifier or self.tokens.tag(self.tok).isKeyword()) {
                 name = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ name, self.tokens.slice(self.tok) });
+                is_raw = self.tokens.flagsOf(self.tok).is_raw;
                 self.advance();
             } else {
                 self.tok = dot_saved;
                 break;
             }
         }
-        return name;
+        return .{ .name = name, .is_raw = is_raw };
     }
 
     /// `chan = set_ref | '(' set_ref ('|' set_ref)+ ')'` — what a `!` takes, as
@@ -1038,7 +1046,7 @@ pub const Parser = struct {
             var operands = std.ArrayList([]const u8).empty;
             while (true) {
                 if (self.tokens.tag(self.tok) != .identifier) return self.fail("expected an error set name in the channel");
-                try operands.append(self.allocator, try self.parseQualifiedName());
+                try operands.append(self.allocator, (try self.parseQualifiedName()).name);
                 if (self.tokens.tag(self.tok) != .pipe) break;
                 self.advance(); // skip '|'
             }
@@ -1050,7 +1058,7 @@ pub const Parser = struct {
         }
         if (self.tokens.tag(self.tok) != .identifier) return &.{};
         const one = try self.allocator.alloc([]const u8, 1);
-        one[0] = try self.parseQualifiedName();
+        one[0] = (try self.parseQualifiedName()).name;
         return one;
     }
 
@@ -1247,8 +1255,8 @@ pub const Parser = struct {
         while (true) {
             if (self.tokens.tag(self.tok) == .dot) {
                 self.advance(); // skip '.'
-                const field = self.dotMemberName() orelse return self.fail("expected a member name after '.'");
-                node = try self.createNode(start, .{ .field_access = .{ .object = node, .field = field } });
+                const member = self.dotMember() orelse return self.fail("expected a member name after '.'");
+                node = try self.createNode(start, .{ .field_access = .{ .object = node, .field = member.name, .field_is_raw = member.is_raw } });
             } else if (self.tokens.tag(self.tok) == .l_bracket) {
                 self.advance(); // skip '['
                 const index = try self.parseExpr();
@@ -2410,7 +2418,7 @@ pub const Parser = struct {
         if (protocol_fn_type == null and self.tokens.tag(self.tok) != .identifier and self.tokens.tag(self.tok) != .at_identifier) {
             return self.fail("expected a constraint, interface, or function-type head after 'impl'");
         }
-        const protocol_name = if (protocol_fn_type != null) "" else try self.parseQualifiedName();
+        const protocol_name = if (protocol_fn_type != null) "" else (try self.parseQualifiedName()).name;
 
         // Optional protocol type args: impl Into(Block) for ...
         var protocol_type_args = std.ArrayList(*Node).empty;
@@ -2462,8 +2470,9 @@ pub const Parser = struct {
             if (self.tokens.tag(self.tok) != .identifier and !self.tokens.tag(self.tok).isTypeKeyword()) {
                 return self.fail("expected type name after 'for'");
             }
-            target_is_raw = self.tokens.flagsOf(self.tok).is_raw;
-            target_type = try self.parseQualifiedName();
+            const target = try self.parseQualifiedName();
+            target_type = target.name;
+            target_is_raw = target.is_raw;
 
             // Optional type params: impl Protocol for List($T)
             if (self.tokens.tag(self.tok) == .l_paren) {
@@ -3784,21 +3793,19 @@ pub const Parser = struct {
                     // Dereference: expr.*
                     self.advance();
                     expr = try self.createNode(expr.span.start, .{ .deref_expr = .{ .operand = expr } });
-                } else if (self.dotMemberName()) |field| {
+                } else if (self.dotMember()) |member| {
                     // Named field access: expr.field. A reserved keyword is a
                     // valid member name here — the leading dot disambiguates
                     // (`x.enum`, `E.struct`), so no backtick escape is needed.
-                    expr = try self.createNode(expr.span.start, .{ .field_access = .{ .object = expr, .field = field } });
+                    expr = try self.createNode(expr.span.start, .{ .field_access = .{ .object = expr, .field = member.name, .field_is_raw = member.is_raw } });
                 } else {
                     return self.fail("expected field name after '.'");
                 }
             } else if (self.tokens.tag(self.tok) == .question_dot) {
                 // Optional chaining: expr?.field
                 self.advance();
-                if (self.tokens.tag(self.tok) == .identifier or self.tokens.tag(self.tok).isKeyword()) {
-                    const field = self.tokens.slice(self.tok);
-                    self.advance();
-                    expr = try self.createNode(expr.span.start, .{ .field_access = .{ .object = expr, .field = field, .is_optional = true } });
+                if (self.dotMember()) |member| {
+                    expr = try self.createNode(expr.span.start, .{ .field_access = .{ .object = expr, .field = member.name, .field_is_raw = member.is_raw, .is_optional = true } });
                 } else if (self.tokens.tag(self.tok) == .l_paren) {
                     // Optional-chained postfix cast `x?.(T)`: null
                     // propagates, the cast/assertion applies to the
@@ -4199,8 +4206,8 @@ pub const Parser = struct {
                 // Enum literal: .variant_name. A reserved keyword is a valid
                 // variant name here — the leading dot disambiguates (`.enum`,
                 // `.struct`), so no backtick escape is needed.
-                const name = self.dotMemberName() orelse
-                    return self.fail("expected variant name, '{', '[', or '(' after '.'");
+                const name = (self.dotMember() orelse
+                    return self.fail("expected variant name, '{', '[', or '(' after '.'")).name;
                 // Enum literal: .variant_name — parsePostfix handles optional (...) as a call
                 return try self.createNode(start, .{ .enum_literal = .{ .name = name } });
             },
@@ -4635,9 +4642,8 @@ pub const Parser = struct {
                 (pattern.data == .identifier or pattern.data == .field_access))
             {
                 self.advance();
-                const field = self.tokens.slice(self.tok);
-                self.advance();
-                pattern = try self.createNode(pattern.span.start, .{ .field_access = .{ .object = pattern, .field = field } });
+                const member = self.dotMember().?;
+                pattern = try self.createNode(pattern.span.start, .{ .field_access = .{ .object = pattern, .field = member.name, .field_is_raw = member.is_raw } });
             }
             try self.expect(.colon);
 
@@ -5087,7 +5093,7 @@ pub const Parser = struct {
     fn parseLinkageTail(self: *Parser, admits_symbol: bool) !LinkageTail {
         var tail: LinkageTail = .{};
         if (self.tokens.tag(self.tok) == .identifier) {
-            tail.lib = try self.parseQualifiedName();
+            tail.lib = (try self.parseQualifiedName()).name;
         }
         if (!admits_symbol) return tail;
         if (self.tokens.tag(self.tok) == .string_literal) {
@@ -5816,14 +5822,14 @@ pub const Parser = struct {
     /// keyword (`enum`, `struct`, `union`, `error`, …) is unambiguously the
     /// member NAME — the leading dot rules out the keyword reading, so no
     /// backtick escape is needed (`x.enum`, `.enum(p)`, `case .enum:`).
-    /// Returns the token text and advances when `current` is an identifier OR
-    /// an identifier-shaped keyword; null otherwise (a real syntax error there,
-    /// left for the caller to report).
-    fn dotMemberName(self: *Parser) ?[]const u8 {
-        const txt = self.tokens.slice(self.tok);
-        if (self.tokens.tag(self.tok) == .identifier or self.tokens.tag(self.tok).isKeyword()) {
+    /// Returns the token text with its backtick raw escape and advances when
+    /// `current` is an identifier OR an identifier-shaped keyword; null
+    /// otherwise (a real syntax error there, left for the caller to report).
+    fn dotMember(self: *Parser) ?QualifiedName {
+        const tok = self.tok;
+        if (self.tokens.tag(tok) == .identifier or self.tokens.tag(tok).isKeyword()) {
             self.advance();
-            return txt;
+            return .{ .name = self.tokens.slice(tok), .is_raw = self.tokens.flagsOf(tok).is_raw };
         }
         return null;
     }

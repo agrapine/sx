@@ -1253,7 +1253,7 @@ pub fn scanDecls(self: *Lowering, all_decls: []const *const Node) void {
                                     // nested const folding re-prove the same path.
                                     if (self.program_index.get(.module_const, sel.author.id)) |target| {
                                         self.putModuleConst(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, .{ .value = cd.value, .ty = target.ty });
-                                    } else switch (self.selectNominalLeaf(sel.member, self.program_index.declaration(sel.author.id).environment.?, false)) {
+                                    } else switch (self.selectNominalLeaf(sel.member, self.program_index.declaration(sel.author.id).environment.?, cd.value.data.field_access.field_is_raw)) {
                                         .resolved => |tid| self.putTypeAlias(self.declId(.{ .const_decl = &decl.data.const_decl }, decl.source_file), cd.name, tid),
                                         .pending, .forward, .undeclared, .not_visible, .private_elsewhere, .not_a_type, .ambiguous => {},
                                     }
@@ -2484,7 +2484,7 @@ pub fn resolveForwardIdentifierAliases(self: *Lowering, decls: []const *const No
             defer if (qualified_path) |path| self.alloc.free(path);
             const target_env, const leaf, const leaf_raw = switch (cd.value.data) {
                 .identifier => |rhs| .{ self.current_environment.?, rhs.name, rhs.is_raw },
-                .field_access => blk: {
+                .field_access => |fa| blk: {
                     const path = self.qualifiedTypeName(cd.value) orelse continue;
                     // `sel.member` is a slice into `path`; retain that owned
                     // spelling through the `selectNominalLeaf` call below.
@@ -2496,7 +2496,7 @@ pub fn resolveForwardIdentifierAliases(self: *Lowering, decls: []const *const No
                         .selected => |s| s,
                         .not_qualified, .missing, .ambiguous => continue,
                     };
-                    break :blk .{ self.program_index.declaration(sel.author.id).environment.?, sel.member, false };
+                    break :blk .{ self.program_index.declaration(sel.author.id).environment.?, sel.member, fa.field_is_raw };
                 },
                 else => continue,
             };

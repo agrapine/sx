@@ -447,7 +447,7 @@ pub fn payloadEnumHead(self: *Lowering, fa: ast.FieldAccess) ?TypeId {
     if (self.qualifiedTypeName(fa.object)) |path| {
         defer self.alloc.free(path);
         switch (self.qualifiedMemberVerdict(path)) {
-            .selected => |sel| resolved = switch (self.selectNominalLeaf(sel.member, self.program_index.declaration(sel.author.id).environment.?, false)) {
+            .selected => |sel| resolved = switch (self.selectNominalLeaf(sel.member, self.program_index.declaration(sel.author.id).environment.?, fa.object.data.field_access.field_is_raw)) {
                 .resolved => |ty| ty,
                 else => .unresolved,
             },
@@ -1527,7 +1527,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                     const synth = self.alloc.create(Node) catch null;
                     if (synth) |n| {
                         // The name outlives `full_path`, so it is the AST's own slice.
-                        n.* = .{ .span = span, .data = .{ .identifier = .{ .name = fa.field } } };
+                        n.* = .{ .span = span, .data = .{ .identifier = .{ .name = fa.field, .is_raw = fa.field_is_raw } } };
                         const saved_src = self.lexicalContext();
                         self.setAuthorContext(sel.author.id);
                         defer self.restoreLexicalContext(saved_src);
@@ -1577,14 +1577,15 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                         return self.lowerFieldAccessOnType(value, gi.ty, fa.field, span);
                     }
 
-                    if (self.namespacedLeafType(object_path)) |ty| {
+                    const head_is_raw = fa.object.data.field_access.field_is_raw;
+                    if (self.namespacedLeafType(object_path, head_is_raw)) |ty| {
                         if (self.module.types.get(ty) == .@"enum") return lowerQualifiedVariant(self, fa, ty, span);
                     }
 
                     const synth = self.alloc.create(Node) catch null;
                     if (synth) |n| {
-                        n.* = .{ .span = fa.object.span, .data = .{ .identifier = .{ .name = fa.object.data.field_access.field } } };
-                        const stripped = ast.FieldAccess{ .object = n, .field = fa.field, .is_optional = fa.is_optional };
+                        n.* = .{ .span = fa.object.span, .data = .{ .identifier = .{ .name = fa.object.data.field_access.field, .is_raw = head_is_raw } } };
+                        const stripped = ast.FieldAccess{ .object = n, .field = fa.field, .field_is_raw = fa.field_is_raw, .is_optional = fa.is_optional };
                         const saved_member_src = self.lexicalContext();
                         self.setAuthorContext(sel.author.id);
                         defer self.restoreLexicalContext(saved_member_src);

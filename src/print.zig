@@ -319,7 +319,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
         .field_access => |fa| {
             try emitObject(fa.object, !fa.is_optional, writer);
             try writer.writeAll(if (fa.is_optional) "?." else ".");
-            try writer.writeAll(fa.field);
+            try writeName(fa.field, fa.field_is_raw, writer);
         },
         .postfix_cast => |pc| {
             try emitObject(pc.operand, !pc.is_optional_chain, writer);
@@ -702,9 +702,8 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
                 try writer.writeAll("@This()");
                 return;
             }
-            if (t.is_raw) try writer.writeByte('`');
             switch (t.binder) {
-                .none => try writer.writeAll(t.name),
+                .none => try writeQualifiedName(t.name, t.is_raw, writer),
                 .sigil => {
                     try writer.writeByte('$');
                     try writer.writeAll(t.name);
@@ -757,8 +756,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try emit(a.element_type, Level.open, writer);
         },
         .parameterized_type_expr => |p| {
-            if (p.is_raw) try writer.writeByte('`');
-            try writer.writeAll(p.name);
+            try writeQualifiedName(p.name, p.is_raw, writer);
             try writer.writeByte('(');
             for (p.args, 0..) |arg, i| {
                 if (i > 0) try writer.writeAll(", ");
@@ -925,7 +923,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             if (ib.target_type_expr) |te| {
                 try emit(te, Level.open, writer);
             } else {
-                try writeName(ib.target_type, ib.target_is_raw, writer);
+                try writeQualifiedName(ib.target_type, ib.target_is_raw, writer);
                 if (ib.target_type_params.len > 0) {
                     try writer.writeByte('(');
                     for (ib.target_type_params, 0..) |tp, i| {
@@ -1076,6 +1074,13 @@ fn writeRange(start_exclusive: bool, end_inclusive: bool, writer: Writer) anyerr
 fn writeName(name: []const u8, is_raw: bool, writer: Writer) anyerror!void {
     if (is_raw) try writer.writeByte('`');
     try writer.writeAll(name);
+}
+
+/// A dotted type name whose last part carries the raw escape.
+fn writeQualifiedName(name: []const u8, last_is_raw: bool, writer: Writer) anyerror!void {
+    const leaf = if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| dot + 1 else 0;
+    try writer.writeAll(name[0..leaf]);
+    try writeName(name[leaf..], last_is_raw, writer);
 }
 
 /// A label (`name = value` in a literal, an argument list or an env): a
