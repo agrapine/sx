@@ -1,15 +1,14 @@
 // `Scheduler.deinit` releases the scheduler's owned heap
-// + fd resources, closing the documented bounded leaks (kq fd / List backings).
-// A tracking `GPA` shows deinit driving the live allocation count DOWN,
-// and resets the kqueue fd to -1.
+// + fd resources (the loop / List backings). A tracking `GPA` shows deinit
+// driving the live allocation count DOWN, and closes the loop.
 //
 // Scenario (one run that touches every freed resource):
 //   - a SLEEPER fiber `sleep(5)`s              → exercises the `timers` List
-//   - a READER fiber `blockOnFd`s a pipe     → exercises the kqueue fd + the
-//                                                `ioWaiters` List
+//   - a READER fiber `waitOnFd`s a pipe      → exercises the loop + the
+//                                                `fdWaiters` List
 //   - a WRITER fiber writes 3 bytes            → makes the pipe readable
-// After `run()` drains all of it, `deinit()` frees: the `timers` / `ioWaiters`
-// List backings, and CLOSES the kqueue fd (resetting `kq` to -1). The Fibers
+// After `run()` drains all of it, `deinit()` frees: the `timers` / `fdWaiters`
+// List backings, and CLOSES the loop. The Fibers
 // were already reaped during `run()`. (The unified `context.io.async` layer's
 // Futures are NOT scheduler-tracked — they leak with the closure-env residual
 // below.)
@@ -18,19 +17,19 @@
 //   - `freed by deinit: N` — live allocations reclaimed by `deinit` (> 0).
 //   - `live after deinit: 0` — NO residual. Each spawned fiber's body-closure heap
 //     env is reclaimed at reap (`reapFiber` frees `body.env` via the spawn-time
-//     allocator snapshotted in `dctx`), and `deinit` frees the List backings + kq
-//     fd — so the live count returns to zero.
-//   - `kq open after run: 1` then `kq after deinit: -1` — the lazily-opened
-//     kqueue fd was genuinely open after the fd round and is closed by deinit.
-//   - `read: 3 [97 98 99]` — the fd path actually ran (reader blocked, woke via
-//     kqueue, read 'a' 'b' 'c'), so the kq we close is a real, used fd.
+//     allocator snapshotted in `dctx`), and `deinit` frees the List backings +
+//     the loop — so the live count returns to zero.
+//   - `loop open after run: true` then `loop after deinit: false` — the lazily
+//     opened loop was genuinely open after the fd round and is closed by deinit.
+//   - `read: 3 [97 98 99]` — the fd path actually ran (reader waited, woke via
+//     the loop, read 'a' 'b' 'c'), so the loop we close is a real, used one.
 //
 // Counts are captured into locals BEFORE any `print` — `print` itself allocates
 // format temporaries through the same GPA, which would otherwise pollute the
 // reading.
 //
 // aarch64-macOS-pinned (`.build {"target":"macos"}`, matches host → runs
-// end-to-end): sched.sx's switch asm + the kqueue path are per-arch/Apple.
+// end-to-end): sched.sx's switch asm is per-arch.
 @import "modules/std.sx";
 @import "modules/std/sched.sx";
 
@@ -58,21 +57,21 @@ main :: () -> i64 {
     // Captured under the GPA scope; printed after it closes.
     afterRun     : i64 = 0;
     afterDeinit  : i64 = 0;
-    kqOpenRun   : bool = false;
-    kqAfter      : i32 = 0;
+    loopOpenRun  : bool = false;
+    loopAfter    : bool = false;
 
     gpa := mem.GPA.init();
     push .{ allocator = gpa } {
         s := sched.Scheduler.init();
         ps := *s; pst := *st;
 
-        // SLEEPER — arms a virtual-time timer, then parks.
+        // SLEEPER — arms a timer, then parks.
         ps.spawn(||_{ ps } { ps.sleep(5); });
 
-        // READER — blocks on the empty pipe until kqueue reports it readable.
+        // READER — waits on the empty pipe until the loop reports it readable.
         mkReader :: (ps: *sched.Scheduler, pst: *S, rfd: i32) {
             ps.spawn(||_{ ps, pst, rfd } {
-                ps.blockOnFd(rfd, true);
+                ps.waitOnFd(rfd, .read, null);
                 n := read(rfd, *pst.bytes[0], 3);
                 pst.readN = n;
                 pst.readDone = true;
@@ -92,10 +91,10 @@ main :: () -> i64 {
         ps.run();
 
         afterRun   = gpa.allocCount.load(.relaxed);
-        kqOpenRun = s.kq >= 0;
+        loopOpenRun = s.loop != null;
         ps.deinit();
         afterDeinit = gpa.allocCount.load(.relaxed);
-        kqAfter     = s.kq;
+        loopAfter   = s.loop != null;
     }
 
     print("read: {} [", st.readN);
@@ -108,8 +107,8 @@ main :: () -> i64 {
     print("]\n");
     print("freed by deinit: {}\n", afterRun - afterDeinit);
     print("live after deinit: {}\n", afterDeinit);
-    print("kq open after run: {}\n", kqOpenRun);
-    print("kq after deinit: {}\n", kqAfter);
+    print("loop open after run: {}\n", loopOpenRun);
+    print("loop after deinit: {}\n", loopAfter);
 
     close(readFd);
     close(writeFd);

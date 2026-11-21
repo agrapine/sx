@@ -21,10 +21,13 @@
 //     offset of the block, the GUARD page `mprotect`'d PROT_NONE, 16-aligned
 //     top returned as the bootstrapped SP.
 //
+// Timers read the monotonic clock of `time.monoMs`. A fiber that waits on a
+// file descriptor or a timer parks, and the run loop waits on its `event.Loop`
+// until the nearest timer.
+//
 // aarch64-pinned (macOS + linux): the `swapContext` asm + the 13-slot save
-// area are per-arch. The per-OS bits are branched at comptime — the
-// fd-readiness backend (kqueue on darwin, epoll on linux). Runs end-to-end on a
-// matching aarch64 host, ir-only on an arch mismatch.
+// area are per-arch. Runs end-to-end on a matching aarch64 host, ir-only on an
+// arch mismatch.
 sched :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/io.sx";
@@ -43,15 +46,8 @@ sched :: scope {
     // meta.sx has no naked asm and no cycle back into sched, so it is safe to pull
     // in here.
     @import "modules/std/meta.sx";
-    kqb :: @import "modules/std/net/kqueue.sx";
-    // The fd-readiness backend is per-OS: kqueue (kqb, above) on darwin, epoll on
-    // linux. The epoll import is scoped to the linux branch so darwin never pulls
-    // epoll's types into the concurrency examples' type tables (the same
-    // std-barrel-drift rule std.event.Loop follows); `blockOnFd` / the run loop
-    // reference `ep` only inside their own `inline if @host.os == .linux` arms.
-    inline if @host.os == .linux {
-        ep :: @import "modules/std/net/epoll.sx";
-    }
+    @import "modules/std/time.sx";
+    @import "modules/std/event.sx";
 
     // --- guarded stack primitives (mprotect/close/abort via `c`) ---------------
 
@@ -60,11 +56,9 @@ sched :: scope {
     GUARD     :: 16384;      // one 16 KB page (aarch64-macOS)
     STACK     :: 131072;     // 128 KB usable per fiber
 
-    // Max fd events drained per kqueue wait. Sized for the M:1 model's
-    // small fiber counts; a wait that fills it just drains the rest on the next
-    // loop iteration (the woken fibers run, the queue re-drains, the still-pending
-    // waiters block again).
-    MAXEV     :: 16;
+    // Max fd events drained per loop wait. A wait that fills it leaves the
+    // rest for the next wait.
+    MAXEV     :: 64;
 
     // --- core types ------------------------------------------------------------
 
@@ -113,26 +107,23 @@ sched :: scope {
         // at its next suspend. `null` for a fiber spawned with no cancel channel
         // (a bare `spawn`, or `spawnRaw` with `cancelFlag = null`).
         cancelFlag: *void = null;
+        // The loop reported the descriptor of this fiber's `waitFd` ready.
+        fdReady: bool = false;
     }
 
-    // A pending virtual-time timer: wake `fiber` once the virtual clock reaches
-    // `deadlineMs`. Stored in `Scheduler.timers` (a `List`) in insertion order, so
-    // a linear min-scan that takes the FIRST entry at the minimum deadline gives a
-    // stable FIFO tiebreak for equal deadlines.
+    // Wakes `fiber` once the clock of `time.monoMs` reaches `deadlineMs`. The
+    // earliest deadline fires first, and of two equal ones the one armed first.
     Timer :: struct {
+        id: u64;
         deadlineMs: i64;
         fiber: *Fiber;
     }
 
-    // a fiber parked on REAL fd readiness. Unlike a `Timer` (virtual
-    // time), an `IoWaiter` blocks the whole scheduler on `kevent` until the
-    // kernel reports `fd` readable, then wakes `fiber`. Stored in
-    // `Scheduler.ioWaiters`; the registration is one-shot (EV_ONESHOT), so the
-    // kernel auto-removes it after firing — we only have to drop the waiter
-    // record. `cancelIoWaiterFor` evicts a stale record (mirror of
-    // `cancelTimerFor`) so a reaped fiber's waiter can never be woken.
-    IoWaiter :: struct {
+    // A fiber that waits for `fd` to be ready for `want`. The loop holds one
+    // registration for each (fd, want) that has a waiter.
+    FdWaiter :: struct {
         fd: i32;
+        want: FdWant;
         fiber: *Fiber;
     }
 
@@ -145,22 +136,12 @@ sched :: scope {
         nextId: i64;
         nSpawned: i64;
         nSuspended: i64;           // fibers parked off-queue (suspendSelf minus wake)
-
-        // --- deterministic virtual-time timer scheduling ----------------
-        clockMs: i64;              // the VIRTUAL clock (ms). Starts 0; advances ONLY
-                                    // when the ready queue drains and the earliest
-                                    // pending timer fires. No real wall clock is ever
-                                    // read — wake ORDER + timestamps are reproducible.
-        timers: List(Timer);        // pending sleep timers, in insertion order
-
-        // --- real fd-readiness blocking via kqueue ----------------------
-        kq: i32;                    // the kqueue fd. LAZY: -1 until the first
-                                    // `blockOnFd` opens it, so a pure-compute /
-                                    // virtual-timer scheduler never opens a kqueue
-                                    // fd (no leak for the common case). Once opened it
-                                    // lives for the scheduler's lifetime; `deinit`
-                                    // closes it (and resets this back to -1).
-        ioWaiters: List(IoWaiter); // fibers parked on fd readiness
+        timers: List(Timer);
+        nextTimer: u64;
+        fdWaiters: List(FdWaiter);
+        // Opened at the first wait, so a scheduler that never waits holds no
+        // descriptor.
+        loop: ?event.Loop;
 
         // Construct a scheduler BY VALUE (allocator value-return convention).
         // Captures the current `context.allocator` into `ownAllocator` — fibers and
@@ -170,13 +151,12 @@ sched :: scope {
         init :: () -> Scheduler {
             // Literal init (by value). `schedCtx` is intentionally unnamed — the
             // partial literal zero-fills it, and it is written by the first
-            // `swapContext` before ever being read. `kq = -1` is the lazy sentinel
-            // (opened by the first `blockOnFd`).
+            // `swapContext` before ever being read.
             return Scheduler{
                 current = null, readyHead = null, readyTail = null,
                 ownAllocator = context.allocator,
                 nextId = 0, nSpawned = 0, nSuspended = 0,
-                clockMs = 0, timers = .{}, kq = -1, ioWaiters = .{}
+                timers = .{}, nextTimer = 1, fdWaiters = .{}, loop = null
             };
         }
 
@@ -199,6 +179,8 @@ sched :: scope {
             f.sched = self;
             f.id = self.nextId;
             f.next = null;
+            f.cancelFlag = null;
+            f.fdReady = false;
             // Snapshot the spawn-time dynamic context (see `Fiber.dctx`).
             // `fibDispatch` re-pushes it so the body inherits it.
             f.dctx = context;
@@ -256,266 +238,159 @@ sched :: scope {
         // cycling `readyTail` back onto it, corrupting the queue (a spurious /
         // double wake, or waking a yielded-not-parked fiber, would segfault). Only
         // a genuinely parked fiber may be re-enqueued; any other wake is a no-op.
+        // The wait that parked `f` takes back its own timer and fd waiter when it
+        // resumes.
         wake :: (self: *Scheduler, f: *Fiber) {
             if f.state != .suspended { return; }
-            // Evict any pending sleep timer for `f`. EVERY path that re-readies a
-            // suspended fiber funnels through `wake` (a manual/async wake, or the
-            // timer-fire in `run` — which already removed the fired timer, so this
-            // is a harmless re-scan there). Without this, a fiber that armed a
-            // `sleep` timer but was woken EARLY by another path would run to
-            // completion and be reaped (stack + Fiber freed) while its
-            // Timer still held a dangling `*Fiber` — a later fire would dereference
-            // freed memory (use-after-free). One timer per fiber max in the M:1
-            // model, so a single eviction suffices; it also prevents a stale timer
-            // from spuriously re-waking a since-re-slept fiber.
-            cancelTimerFor(self, f);
-            // Same UAF reasoning for fd waiters: every path that re-readies a
-            // suspended fiber funnels through `wake`. If a fiber armed `blockOnFd`
-            // but was woken by another path (a manual wake, an async completion), its
-            // `IoWaiter` would otherwise survive pointing at a fiber that runs to
-            // completion and is reaped (stack + Fiber freed). A later
-            // readiness drain matching that stale record would `wake` freed memory.
-            // Evict it here. The kernel-side registration is handled per-OS inside
-            // `cancelIoWaiterFor`: on darwin the EV_ONESHOT kqueue registration is
-            // left to linger (a never-fired one-shot the drain ignores; the fd's
-            // owner closes it, auto-removing it), but on linux the EPOLLONESHOT
-            // registration stays enabled and must be `EPOLL_CTL_DEL`'d (else it could
-            // fire later with no waiter and would block a re-arm of the same fd).
-            cancelIoWaiterFor(self, f);
             self.nSuspended = self.nSuspended - 1;
             f.state = .ready;
             enqueue(self, f);
         }
 
-        // Read the VIRTUAL clock — the simulated millisecond time. Advances only as
-        // timers fire (in `run`), never from a real wall clock, so two runs of the
-        // same fiber program observe identical timestamps. A fiber that just woke
-        // from `sleep(ms)` sees `nowMs()` equal to its deadline.
+        // The monotonic clock of `time.monoMs`.
         nowMs :: (self: *Scheduler) -> i64 {
-            return self.clockMs;
+            return time.monoMs();
         }
 
-        // Sleep the running fiber for `ms` simulated milliseconds: arm a timer at
-        // `clockMs + ms`, then park off-queue. The scheduler advances the virtual
-        // clock to this deadline and wakes the fiber once the ready queue has fully
-        // drained AND no earlier timer is pending (deadline order, FIFO tiebreak).
+        // Parks the running fiber for `ms` milliseconds, or until an earlier wake.
         // MUST be called from inside a fiber (there must be a `current` to park);
         // a null `current` bails loudly, mirroring `suspendSelf`.
-        //
-        // Virtual time only moves forward: `ms >= 0` makes the deadline
-        // `>= clockMs`, so a fired timer never rewinds the clock.
         sleep :: (self: *Scheduler, ms: i64) {
             cur := self.current;
             if cur == null {
                 print("sched: sleep() called outside a fiber (no running fiber)\n");
                 c.abort();
             }
-            // The virtual clock is MONOTONIC — it only advances as timers fire. A
-            // negative duration would arm a deadline in the past, rewinding the
-            // clock when it fired and breaking every ordering contract. Reject it
-            // loudly rather than silently corrupting time. (`sleep(0)` is allowed: a
-            // same-tick yield to the timer wheel.)
-            if ms < 0 {
-                print("sched: sleep({}) — negative duration would rewind the virtual clock\n", ms);
-                c.abort();
-            }
-            t : Timer = .{ deadlineMs = self.clockMs + ms, fiber = cur };
-            self.timers.append(t);
-            self.suspendSelf();   // parks `cur` off-queue; the timer fire re-wakes it
+            id := addTimer(self, time.monoMs() + ms, cur);
+            self.suspendSelf();
+            removeTimerId(self, id);
         }
 
-        // --- block the running fiber until `fd` is readable --------------
-        //
-        // Register `fd` for EVFILT_READ with the scheduler's kqueue (lazily
-        // opening it on first use), record an `IoWaiter`, then park the fiber
-        // off-queue. The run loop blocks on `kevent` once nothing else is runnable
-        // and wakes this fiber when the kernel reports `fd` ready (EV_ONESHOT — the
-        // kernel auto-removes the registration after it fires, so the run loop only
-        // has to drop the waiter record + `wake` the fiber).
-        //
-        // `wantRead` is the readiness direction; only read-readiness is wired for
-        // now (a write-readiness EVFILT_WRITE path would mirror this exactly). A
-        // false `wantRead` would be a write-wait — unimplemented, so bail
-        // loudly rather than silently arming a read filter (silent-wrong-arm rule).
-        //
-        // MUST be called from inside a fiber (there must be a `current` to park); a
-        // null `current` bails loudly, mirroring `suspendSelf` / `sleep`.
-        blockOnFd :: (self: *Scheduler, fd: i32, wantRead: bool) {
+        // Parks the running fiber until the loop reports `fd` ready for `want`,
+        // or until `deadlineMs` on the clock of `time.monoMs` passes, or until
+        // the fiber's task is canceled. Another wake parks it again. Any number
+        // of fibers can wait at one time, on one `fd` too.
+        waitOnFd :: (self: *Scheduler, fd: i32, want: FdWant, deadlineMs: ?i64) -> FdWait {
             cur := self.current;
             if cur == null {
-                print("sched: blockOnFd() called outside a fiber (no running fiber)\n");
+                print("sched: waitFd() called outside a fiber (no running fiber)\n");
                 c.abort();
             }
-            if !wantRead {
-                print("sched: blockOnFd(wantRead=false) — write-readiness not implemented\n");
-                c.abort();
-            }
-            // ONE waiter per fd (enforced). macOS `EV_ADD` for an existing
-            // (ident, filter) REPLACES the registration rather than stacking, so a
-            // second fiber blocking on the same fd would leave only one live
-            // registration: when the fd fires, the kernel delivers a single event,
-            // one waiter wakes, and the other is stranded in `ioWaiters` with no
-            // registration — the next `kqWait` then blocks forever. The M:1 model
-            // (and `wakeIoWaiterForFd`, which wakes the first match) assumes a
-            // single waiter per fd; enforce it loudly instead of silently hanging.
-            j := 0;
-            while j < self.ioWaiters.len {
-                if self.ioWaiters.items[j].fd == fd {
-                    print("sched: blockOnFd: fd {} already has a waiter (one waiter per fd in the M:1 model)\n", fd);
-                    c.abort();
-                }
-                j = j + 1;
-            }
-            // Lazily open the event-queue fd the first time fd-blocking is used:
-            // kqueue on darwin, epoll on linux. `self.kq` holds whichever — it is
-            // just "the readiness queue fd".
-            if self.kq < 0 {
-                inline match @host.os {
-                    case .linux: self.kq = ep.epCreate();
-                    case .macos: self.kq = kqb.kqueue();
-                }
-                if self.kq < 0 {
-                    print("sched: failed to open the event queue\n");
+            if !hasFdWaiter(self, fd, want) {
+                lp := self.loopRef();
+                e := if want == .read then lp.addRead(fd, fd.(i64)) else lp.addWrite(fd, fd.(i64));
+                if e {
+                    print("sched: the loop refused a wait on fd {}\n", fd);
                     c.abort();
                 }
             }
-            // Arm a one-shot read-readiness registration for `fd`, matched back by
-            // the run-loop drain (kqueue by ident; epoll stashes the fd in `data`).
-            // darwin EV_ONESHOT auto-removes the registration on fire; epoll's
-            // EPOLLONESHOT only DISABLES it, so the linux paths additionally
-            // EPOLL_CTL_DEL on fire (run) and on early-wake (cancelIoWaiterFor).
-            inline match @host.os {
-                case .linux: {
-                    if !ep.epCtl(self.kq, ep.EPOLL_CTL_ADD, fd, ep.EPOLLIN | ep.EPOLLONESHOT) {
-                        print("sched: epoll_ctl() failed to register fd {} for read readiness\n", fd);
-                        c.abort();
-                    }
-                }
-                case .macos: {
-                    chg := kqb.kevChange(fd, kqb.EVFILT_READ, kqb.EV_ADD | kqb.EV_ENABLE | kqb.EV_ONESHOT, 0);
-                    if !kqb.kqApply(self.kq, chg) {
-                        print("sched: kevent() failed to register fd {} for read readiness\n", fd);
-                        c.abort();
-                    }
-                }
+            self.fdWaiters.append(FdWaiter{ fd = fd, want = want, fiber = cur });
+            cur.fdReady = false;
+            id : ?u64 = null;
+            if d := deadlineMs { id = addTimer(self, d, cur); }
+            while true {
+                self.suspendSelf();
+                if cur.fdReady or self.fiberCanceled(cur) { break; }
+                if d := deadlineMs { if time.monoMs() >= d { break; } }
             }
-            // Record the waiter BEFORE parking — the run loop matches the fired
-            // event's ident back to this record.
-            w : IoWaiter = .{ fd = fd, fiber = cur };
-            self.ioWaiters.append(w);
-            self.suspendSelf();   // parks `cur` off-queue; the kqueue drain re-wakes it
+            if t := id { removeTimerId(self, t); }
+            if cur.fdReady { return .ready; }
+            leaveFdWait(self, cur);
+            return .timedOut;
         }
 
-        // The scheduler loop. Drives ready fibers to quiescence, then advances the
-        // virtual clock by firing the earliest pending timer (which re-readies its
-        // sleeper), and repeats — until both the ready queue and the timer set are
-        // empty. Within the inner drain each iteration: dequeue the next fiber,
-        // switch into it, and — on its switch back — reap it if done (free stack,
-        // free the Fiber), re-enqueue it if it yielded, or leave it parked if it
-        // suspended.
+        // The scheduler's loop, opened at its first use.
+        loopRef :: (self: *Scheduler) -> *event.Loop {
+            if self.loop == null {
+                lp, e := event.Loop.init();
+                if e {
+                    print("sched: failed to open the event loop\n");
+                    c.abort();
+                }
+                self.loop = lp;
+            }
+            return *self.loop?!;
+        }
+
+        // The descriptor of the scheduler's loop. It is readable while a wait
+        // of a fiber is ready, so another loop can watch it.
+        loopFd :: (self: *Scheduler) -> i32 {
+            return self.loopRef().fd();
+        }
+
+        // The deadline on the clock of `time.monoMs` of the earliest timer, or
+        // null where no timer is armed.
+        nextDeadlineMs :: (self: *Scheduler) -> ?i64 {
+            idx := earliestTimer(self) ?? { return null; };
+            return self.timers.items[idx].deadlineMs;
+        }
+
+        // Runs every ready fiber until each is done or parked.
+        runReady :: (self: *Scheduler) {
+            while self.readyHead != null {
+                f := dequeue(self);
+                self.current = f;
+                f.state = .running;
+                swapContext(*self.schedCtx, *f.ctx);   // returns here when f yields / suspends / finishes
+                self.current = null;
+                if f.state == .done {
+                    // We've switched OFF f's stack already (the final swap landed
+                    // here), so the stack is free to unmap and the body is dead.
+                    reapFiber(self, f);
+                } else if f.state == .ready {
+                    enqueue(self, f);
+                }
+                // .suspended: leave it parked (not in any queue; `wake` re-adds it).
+            }
+        }
+
+        // Wakes each fiber whose timer is due or whose descriptor the loop
+        // reports ready. Waits on the loop until the earliest timer, and until
+        // `deadlineMs` at most. Gives back the number of fibers it woke.
+        waitOnce :: (self: *Scheduler, deadlineMs: ?i64) -> i64 {
+            woke := fireTimers(self);
+            if woke > 0 { return woke; }
+            now := time.monoMs();
+            until := deadlineMs;
+            if t := self.nextDeadlineMs() {
+                if d := until { if t < d { until = t; } } else { until = t; }
+            }
+            timeout : i64 = -1;
+            if d := until {
+                timeout = d - now;
+                if timeout < 0 { timeout = 0; }
+            }
+            if timeout < 0 and self.fdWaiters.len == 0 { return 0; }
+            evs : [MAXEV]event.Event = ---;
+            n, e := self.loopRef().wait(.{ ptr = *evs[0], len = MAXEV }, timeout);
+            if e {
+                print("sched: the event loop failed to wait\n");
+                c.abort();
+            }
+            i := 0;
+            while i < n {
+                ev := evs[i];
+                if ev.readable or ev.eof or ev.err { woke += fireFd(self, ev.fd, .read); }
+                if ev.writable or ev.err or (ev.eof and !ev.readable) { woke += fireFd(self, ev.fd, .write); }
+                i += 1;
+            }
+            return woke + fireTimers(self);
+        }
+
+        // The scheduler loop. Runs ready fibers, then waits for timers and
+        // descriptors and runs the fibers they wake, until no fiber is ready and
+        // none waits.
         run :: (self: *Scheduler) {
             while true {
-                while self.readyHead != null {
-                    f := dequeue(self);
-                    self.current = f;
-                    f.state = .running;
-                    swapContext(*self.schedCtx, *f.ctx);   // returns here when f yields / suspends / finishes
-                    self.current = null;
-                    if f.state == .done {
-                        // We've switched OFF f's stack already (the final swap landed
-                        // here), so the stack is free to unmap and the body is dead.
-                        reapFiber(self, f);
-                    } else if f.state == .ready {
-                        enqueue(self, f);
-                    }
-                    // .suspended: leave it parked (not in any queue; `wake` re-adds it).
-                }
-                // Ready queue drained. Decide what advances the world next.
-                //
-                // Mode 1 — VIRTUAL TIME: fire the earliest pending timer (advancing
-                // the virtual clock to it), re-readying its sleeper. Timers take
-                // precedence over fd-blocking: a program uses `sleep` OR fds, not
-                // both at once. (Documented limitation: virtual-time timers and real
-                // kqueue timeouts are NOT unified — if both a timer and an io-waiter
-                // are pending we always fire the timer first and never block on
-                // kqueue while a timer is outstanding. A program that genuinely
-                // needs "fd-or-real-timeout" wants a kqueue EVFILT_TIMER, future
-                // work.)
-                idx := earliestTimer(self);
-                if idx >= 0 {
-                    t := self.timers.items[idx];
-                    removeTimer(self, idx);
-                    self.clockMs = t.deadlineMs;    // advance VIRTUAL time forward
-                    self.wake(t.fiber);              // re-enqueue the sleeper → drain again
-                    continue;
-                }
-                // Mode 2 — REAL fd readiness: nothing is runnable and no timer is
-                // pending, but fibers are parked on fds. BLOCK on kqueue until the
-                // kernel reports at least one fd ready, then wake every waiter whose
-                // fd fired. (null timeout via -1 → wait forever.)
-                if self.ioWaiters.len > 0 {
-                    // BLOCK on the readiness queue until ≥1 fd fires (timeout -1 =
-                    // forever), then for each fired event match the fd back to its
-                    // io-waiter, evict the record, and wake the fiber.
-                    inline match @host.os {
-                        case .linux: {
-                            evbuf : [MAXEV]ep.EpollEvent = ---;
-                            n := ep.epWait(self.kq, .{ ptr = *evbuf[0], len = MAXEV }, MAXEV, -1);
-                            if n < 0 {
-                                print("sched: epoll_wait() failed while blocking on fd readiness\n");
-                                c.abort();
-                            }
-                            i := 0;
-                            while i < n {
-                                readyFd := ep.evFd(evbuf[i]);
-                                wakeIoWaiterForFd(self, readyFd);
-                                // EPOLLONESHOT only DISABLED the registration; remove it
-                                // fully so the fd can be re-armed by a future blockOnFd
-                                // (kqueue's EV_ONESHOT removes it for free).
-                                ep.epCtl(self.kq, ep.EPOLL_CTL_DEL, readyFd, 0);
-                                i = i + 1;
-                            }
-                        }
-                        case .macos: {
-                            evbuf : [MAXEV]kqb.Kevent = ---;
-                            n := kqb.kqWait(self.kq, *evbuf[0], MAXEV, -1);
-                            if n < 0 {
-                                print("sched: kevent() wait failed while blocking on fd readiness\n");
-                                c.abort();
-                            }
-                            i := 0;
-                            while i < n {
-                                readyFd : i32 = evbuf[i].ident.(i32);
-                                wakeIoWaiterForFd(self, readyFd);
-                                i = i + 1;
-                            }
-                        }
-                    }
-                    continue;
-                }
-                // Nothing runnable, no timer, no fd waiter → done.
-                break;
+                self.runReady();
+                if self.timers.len == 0 and self.fdWaiters.len == 0 { break; }
+                self.waitOnce(null);
             }
-            // The ready queue, the timer set, AND the io-waiter set are all empty. If
-            // a fiber is STILL parked, nothing will ever wake it (a `suspendSelf`
-            // without an armed timer or fd registration, never externally woken) —
-            // its stack + struct are leaked and the program believes it finished.
-            // That is a genuine deadlock; surface it loudly. (Timer sleepers and fd
-            // waiters are balanced: each arming path increments `nSuspended` via
-            // `suspendSelf`, and its wake decrements it — so once every timer has
-            // fired and every io-waiter has been woken, `nSuspended` counts only
-            // these true orphans.)
-            //
-            // fd waiters are NOT covered by this check. While `ioWaiters.len > 0`
-            // the loop above blocks in
-            // `kqWait(-1)` and never reaches here. A fiber blocked on an fd that the
-            // OS never reports ready blocks FOREVER — which is the correct semantics
-            // of an event loop (a server idling on a socket is indistinguishable from
-            // one whose peer never sends; the scheduler cannot know an fd will never
-            // become ready, so it must keep waiting). That is a caller-side logic
-            // issue (blocking on input that never arrives), not a scheduler deadlock
-            // to abort on. This check covers only pure `suspendSelf` parks with no
-            // pending wake source at all.
+            // No fiber is ready, and none waits on a timer or a descriptor. A
+            // fiber that is still parked has nothing that can wake it: a genuine
+            // deadlock, which aborts loudly. A fiber that waits on a descriptor
+            // that never turns ready keeps the loop waiting; that is the
+            // semantics of an event loop, not a deadlock.
             if self.nSuspended != 0 {
                 print("sched: deadlock — {} fiber(s) suspended with an empty run queue\n", self.nSuspended);
                 c.abort();
@@ -525,27 +400,12 @@ sched :: scope {
         // Release the scheduler's owned resources. TERMINAL: the scheduler is dead
         // after this — no scheduler-owned handle (a `*Fiber` from `spawn`, the
         // scheduler itself) may be used afterward; doing so is a use-after-free, the
-        // universal deinit contract. Idempotent: a second `deinit` is a no-op (it
-        // rests on `List.deinit` nulling `items` + zeroing `len`, and on
-        // `kq`/`readyHead` being reset below).
+        // universal deinit contract. Idempotent: a second `deinit` is a no-op.
         //
-        // Call AFTER `run()` has returned: a clean `run()` leaves the ready queue
-        // empty and aborts loudly on any orphaned suspend, so nothing is mid-flight.
-        // Frees, in order:
-        //   1. any fibers still enqueued ready — a leak-SAFETY NET for the misuse
-        //      path (`spawn` without a following `run()`, or after it returned), NOT a
-        //      blessed reuse pattern. A suspended (off-queue) fiber is unreachable
-        //      from here, but a clean `run()` never leaves one (it aborts on an
-        //      orphaned suspend);
-        //   2. the two `List` backings (`timers`, `ioWaiters`), each grown through
-        //      `ownAllocator`;
-        //   3. the kqueue fd, if `blockOnFd` ever opened it (lazy `-1` otherwise).
-        //
-        // NOT freed: the `context.io.async` layer's heap `Future`s, which are not
-        // scheduler-tracked — a never-awaited future keeps its struct, and
-        // reclaiming that needs a join point.
+        // Frees every fiber still on the ready queue (spawned but never run), the
+        // timer and waiter lists, and closes the loop. A fiber that is parked is in
+        // no queue, so the scheduler cannot reach it to reap it.
         deinit :: (self: *Scheduler) {
-            // (1) Reap leftover ready fibers: free the body env, unmap, free the Fiber.
             f := self.readyHead;
             while f != null {
                 nxt := f.next;
@@ -555,14 +415,12 @@ sched :: scope {
             self.readyHead = null;
             self.readyTail = null;
 
-            // (2) Free the List backings.
             self.timers.deinit();
-            self.ioWaiters.deinit();
+            self.fdWaiters.deinit();
 
-            // (3) Close the kqueue fd if it was ever opened (lazy: -1 if never used).
-            if self.kq >= 0 {
-                c.close(self.kq);
-                self.kq = -1;
+            if self.loop != null {
+                self.loop?!.close();
+                self.loop = null;
             }
         }
     }
@@ -585,7 +443,7 @@ sched :: scope {
     // WORKER: a fiber spawned through `spawnRaw` runs under the pushed context, so
     // its own `context.io.suspendRaw`/`ready` resolve back to THIS scheduler, not
     // the blocking default. The methods are thin adapters over the existing fiber
-    // primitives (`spawn`/`suspendSelf`/`wake`/`Timer`/`clockMs`).
+    // primitives (`spawn`/`suspendSelf`/`wake`/`Timer`).
     impl Io for Scheduler {
         // Spawn a fiber that runs `entry(arg)`. `entry` is an sx `(*void) -> void`
         // function pointer (the worker thunk the `async` layer boxes), erased to
@@ -626,14 +484,6 @@ sched :: scope {
             // do NOT park (a park with no pending waker would deadlock; the cancel's
             // `ready` already fired as a no-op against a not-yet-suspended fiber).
             if self.fiberCanceled(self.current) {
-                // A timer / fd-waiter armed by a higher-level suspend (e.g.
-                // `io.sleep`'s `armTimer`) just before this call would be ORPHANED:
-                // raising without parking means this fiber never `wake`s (the path
-                // that normally evicts its timer), yet it runs to its end and is
-                // reaped — a later timer fire would then `wake` freed memory (UAF).
-                // Evict any pending timer / waiter for this fiber before unwinding.
-                cancelTimerFor(self, self.current);
-                cancelIoWaiterFor(self, self.current);
                 raise .Canceled;
             }
             // Record the parking fiber so a cross-fiber `ready(park)` (the worker that
@@ -673,69 +523,50 @@ sched :: scope {
             self.wake(f);
         }
 
-        // Advance the world one step (the unit `run` loops over). Drain every
-        // currently-ready fiber, then fire the earliest pending timer (advancing the
-        // virtual clock). Returns the new virtual clock after a timer fire, or -1 when
-        // the ready queue AND the timer set are both empty (the program is quiescent).
-        //
-        // `deadlineMs` is RESERVED — the virtual-time single-step jumps the clock to
-        // the earliest timer regardless of any real-time budget, so there is nothing
-        // for a deadline to bound here (it matches `io.CBlocking.poll`'s stub shape; a
-        // real-clock `Io` would honor it). Named for protocol conformance, intentionally
-        // unread — NOT a silently-dropped argument.
-        //
-        // fd-readiness (kqueue/epoll) is NOT driven by `poll` — `run` remains the
-        // canonical driver for fd-bound work. To avoid the silent-wrong-answer where a
-        // `-1` ("quiescent") is indistinguishable from "fibers are fd-blocked", bail
-        // loudly if any io-waiter is pending: a `poll`-only driver can't make progress
-        // on fds and must use `run` instead.
+        // Runs every ready fiber, waits for timers and descriptors until
+        // `deadlineMs` at most, and runs the fibers that the wait woke. A deadline
+        // that passed makes one wait that does not block. Gives back the number of
+        // fibers that still wait.
         poll :: (self: *Scheduler, deadlineMs: i64) -> i64 {
-            while self.readyHead != null {
-                f := dequeue(self);
-                self.current = f;
-                f.state = .running;
-                swapContext(*self.schedCtx, *f.ctx);
-                self.current = null;
-                if f.state == .done {
-                    reapFiber(self, f);
-                } else if f.state == .ready {
-                    enqueue(self, f);
-                }
-            }
-            idx := earliestTimer(self);
-            if idx >= 0 {
-                t := self.timers.items[idx];
-                removeTimer(self, idx);
-                self.clockMs = t.deadlineMs;
-                self.wake(t.fiber);
-                return self.clockMs;
-            }
-            if self.ioWaiters.len > 0 {
-                print("sched: poll() cannot drive fd-readiness — use run() for fd-bound fibers\n");
-                c.abort();
-            }
-            return -1;
+            self.runReady();
+            if self.waitOnce(deadlineMs) > 0 { self.runReady(); }
+            return self.nSuspended;
         }
 
-        // The VIRTUAL clock (deterministic) — NOT a wall clock, so a fiber program's
-        // timestamps are reproducible (mirrors `nowMs` on the struct).
-        nowMs :: (self: *Scheduler) -> i64 { return self.clockMs; }
+        nowMs :: (self: *Scheduler) -> i64 { return time.monoMs(); }
 
-        // Arm a virtual-time timer that re-readies the CURRENT fiber at `deadlineMs`
-        // (the caller suspends separately via `suspendRaw`). Does not suspend. Returns
-        // null (there is no timer-cancel handle). The fired timer wakes the fiber
-        // through the same `wake` path the run loop uses.
-        armTimer :: (self: *Scheduler, deadlineMs: i64, park: ParkToken) -> *void {
-            // MUST be called from inside a fiber — the timer wakes `self.current`, so a
-            // null current would arm a `fiber = null` timer that segfaults `wake` when
-            // it fires. Bail loudly, exactly like `sleep`/`suspendSelf`/`blockOnFd`.
-            if self.current == null {
-                print("sched: armTimer() called outside a fiber (no running fiber to wake)\n");
+        waitFd :: (self: *Scheduler, fd: i32, want: FdWant, deadlineMs: ?i64) -> (FdWait, !IoErr.Canceled) {
+            if self.fiberCanceled(self.current) { raise .Canceled; }
+            r := self.waitOnFd(fd, want, deadlineMs);
+            if self.fiberCanceled(self.current) { raise .Canceled; }
+            return r;
+        }
+
+        // An earlier wake of the fiber ends the sleep.
+        sleepUntil :: (self: *Scheduler, deadlineMs: i64) -> !IoErr.Canceled {
+            cur := self.current;
+            if cur == null {
+                print("sched: sleepUntil() called outside a fiber (no running fiber)\n");
                 c.abort();
             }
-            t : Timer = .{ deadlineMs = deadlineMs, fiber = self.current };
-            self.timers.append(t);
-            return null;
+            if self.fiberCanceled(cur) { raise .Canceled; }
+            id := addTimer(self, deadlineMs, cur);
+            self.suspendSelf();
+            removeTimerId(self, id);
+            if self.fiberCanceled(cur) { raise .Canceled; }
+        }
+
+        // The timer wakes the fiber of `park`; it does not park it.
+        armTimer :: (self: *Scheduler, deadlineMs: i64, park: ParkToken) -> TimerToken {
+            if park.handle == null {
+                print("sched: armTimer() with a park token that names no fiber\n");
+                c.abort();
+            }
+            return .{ id = addTimer(self, deadlineMs, park.handle.(*Fiber)) };
+        }
+
+        cancelTimer :: (self: *Scheduler, timer: TimerToken) {
+            removeTimerId(self, timer.id);
         }
 
         // The running fiber as a `ParkToken`, for fan-in registration (`race`): the
@@ -884,6 +715,7 @@ T
     // body has returned by the time a `.done` fiber is reaped, so nothing reads the
     // captures again.)
     reapFiber :: (self: *Scheduler, f: *Fiber) {
+        removeTimersOf(self, f);
         f.bodyAlloc.deallocBytes(f.body.env);
         if c.mprotect(f.stackGuard, GUARD, PROT_RW) != 0 {
             print("sched: mprotect(PROT_RW) failed to disarm the stack guard page\n");
@@ -915,24 +747,15 @@ T
         return f;
     }
 
-    // --- virtual-time timer set (linear min-scan, FIFO tiebreak) ---------------
-    //
-    // The timer set is a plain `List(Timer)` kept in INSERTION order. Fiber counts
-    // are tiny, so a linear scan for the minimum deadline is ideal — no heap to
-    // maintain — and "first entry at the minimum" naturally gives FIFO ordering for
-    // equal deadlines (the earlier-inserted timer is visited first, so it wins the
-    // tie). Removal shifts the tail down by one to preserve that insertion order for
-    // the remaining entries.
+    // --- timer set (linear min-scan, FIFO tiebreak) ---------------------------
 
-    // Index of the earliest-deadline pending timer, or -1 if none. On a deadline
-    // tie the lowest index (earliest inserted) wins → deterministic FIFO wake order.
-    earliestTimer :: (self: *Scheduler) -> i64 {
-        if self.timers.len == 0 { return -1; }
+    // The index of the timer with the earliest deadline; of equal deadlines, the
+    // one armed first. Null where no timer is armed.
+    earliestTimer :: (self: *Scheduler) -> ?i64 {
+        if self.timers.len == 0 { return null; }
         best := 0;
         i := 1;
         while i < self.timers.len {
-            // Strict `<` so equal deadlines do NOT displace the earlier (lower)
-            // index — that is the FIFO tiebreak.
             if self.timers.items[i].deadlineMs < self.timers.items[best].deadlineMs {
                 best = i;
             }
@@ -941,8 +764,14 @@ T
         return best;
     }
 
-    // Remove the timer at `idx`, shifting every later entry down one slot so the
-    // remaining timers keep their insertion order (preserving the FIFO tiebreak).
+    addTimer :: (self: *Scheduler, deadlineMs: i64, f: *Fiber) -> u64 {
+        id := self.nextTimer;
+        self.nextTimer = self.nextTimer + 1;
+        self.timers.append(Timer{ id = id, deadlineMs = deadlineMs, fiber = f });
+        return id;
+    }
+
+    // Order-preserving removal, so the FIFO tiebreak holds.
     removeTimer :: (self: *Scheduler, idx: i64) {
         i := idx;
         while i < self.timers.len - 1 {
@@ -952,13 +781,11 @@ T
         self.timers.len = self.timers.len - 1;
     }
 
-    // Remove a pending sleep timer referencing fiber `f`, if any. A fiber has at
-    // most one pending timer in the M:1 model (it can only `sleep` once before
-    // suspending), so the first match is the only one. No-op if `f` has none.
-    cancelTimerFor :: (self: *Scheduler, f: *Fiber) {
+    // A timer that fired is gone, and its id names nothing.
+    removeTimerId :: (self: *Scheduler, id: u64) {
         i := 0;
         while i < self.timers.len {
-            if self.timers.items[i].fiber == f {
+            if self.timers.items[i].id == id {
                 removeTimer(self, i);
                 return;
             }
@@ -966,70 +793,88 @@ T
         }
     }
 
-    // --- fd-waiter set (linear scan, fd-keyed) --------------------------
-    //
-    // Like the timer set, a plain `List(IoWaiter)` scanned linearly — fiber counts
-    // are tiny. Removal shifts the tail down one slot.
-
-    // Remove the io-waiter at `idx`, shifting later entries down one slot.
-    removeIoWaiter :: (self: *Scheduler, idx: i64) {
-        i := idx;
-        while i < self.ioWaiters.len - 1 {
-            self.ioWaiters.items[i] = self.ioWaiters.items[i + 1];
-            i = i + 1;
+    // Removes every timer of `f`, so a reaped fiber is never woken.
+    removeTimersOf :: (self: *Scheduler, f: *Fiber) {
+        i := 0;
+        while i < self.timers.len {
+            if self.timers.items[i].fiber == f { removeTimer(self, i); }
+            else { i = i + 1; }
         }
-        self.ioWaiters.len = self.ioWaiters.len - 1;
     }
 
-    // Remove a pending fd-waiter referencing fiber `f`, if any. A fiber has at most
-    // one pending io-waiter in the M:1 model (it can only `blockOnFd` once before
-    // suspending), so the first match is the only one. No-op if `f` has none. Used
-    // by `wake` to evict a waiter when the fiber is re-readied by another path.
-    cancelIoWaiterFor :: (self: *Scheduler, f: *Fiber) {
+    // Fires each timer whose deadline passed, earliest first. Gives back the
+    // number of fibers it woke.
+    fireTimers :: (self: *Scheduler) -> i64 {
+        now := time.monoMs();
+        woke : i64 = 0;
+        while idx := earliestTimer(self) {
+            t := self.timers.items[idx];
+            if t.deadlineMs > now { break; }
+            removeTimer(self, idx);
+            if t.fiber.state == .suspended { woke += 1; }
+            self.wake(t.fiber);
+        }
+        return woke;
+    }
+
+    // --- fd-waiter set (linear scan, keyed by fd and direction) ---------------
+
+    hasFdWaiter :: (self: *Scheduler, fd: i32, want: FdWant) -> bool {
         i := 0;
-        while i < self.ioWaiters.len {
-            if self.ioWaiters.items[i].fiber == f {
-                // Early-wake: the fiber is re-readied by another path while its fd
-                // registration is still armed. kqueue's EV_ONESHOT lingers
-                // harmlessly (a never-fired one-shot the drain ignores); epoll's
-                // EPOLLONESHOT registration stays enabled — it could fire later with
-                // no waiter, and blocks a re-arm of the same fd — so remove it.
-                inline match @host.os {
-                    case .linux: {
-                        fd := self.ioWaiters.items[i].fd;
-                        removeIoWaiter(self, i);
-                        if self.kq >= 0 { ep.epCtl(self.kq, ep.EPOLL_CTL_DEL, fd, 0); }
-                    }
-                    case .macos: removeIoWaiter(self, i);
-                }
+        while i < self.fdWaiters.len {
+            w := self.fdWaiters.items[i];
+            if w.fd == fd and w.want == want { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    removeFdWaiter :: (self: *Scheduler, idx: i64) {
+        self.fdWaiters.items[idx] = self.fdWaiters.items[self.fdWaiters.len - 1];
+        self.fdWaiters.len = self.fdWaiters.len - 1;
+    }
+
+    // Removes the loop's registration of (fd, want) once no fiber waits on it.
+    release :: (self: *Scheduler, fd: i32, want: FdWant) {
+        if hasFdWaiter(self, fd, want) { return; }
+        lp := self.loopRef();
+        if want == .read { lp.delRead(fd); } else { lp.delWrite(fd); }
+    }
+
+    // Removes the waiter of `f`, which leaves its wait before the loop reported
+    // its descriptor.
+    leaveFdWait :: (self: *Scheduler, f: *Fiber) {
+        i := 0;
+        while i < self.fdWaiters.len {
+            w := self.fdWaiters.items[i];
+            if w.fiber == f {
+                removeFdWaiter(self, i);
+                release(self, w.fd, w.want);
                 return;
             }
             i = i + 1;
         }
     }
 
-    // A fired kqueue event for `fd`: find the waiter registered on it, evict the
-    // record, and wake its fiber. No-op if no waiter matches (a stale one-shot
-    // registration whose fiber was already woken another way — see `wake`). Only
-    // the FIRST match is woken: one waiter per fd in this model (a single fiber
-    // blocks on a given read fd at a time).
-    wakeIoWaiterForFd :: (self: *Scheduler, fd: i32) {
+    // Wakes every fiber that waits for `fd` to be ready for `want`. Gives back
+    // the number of fibers it woke.
+    fireFd :: (self: *Scheduler, fd: i32, want: FdWant) -> i64 {
+        woke : i64 = 0;
         i := 0;
-        while i < self.ioWaiters.len {
-            if self.ioWaiters.items[i].fd == fd {
-                wf := self.ioWaiters.items[i].fiber;
-                removeIoWaiter(self, i);
-                self.wake(wf);   // re-enqueues the parked fiber (also calls
-                                 // cancelIoWaiterFor, a no-op here — the
-                                 // record is already removed)
-                return;
+        while i < self.fdWaiters.len {
+            w := self.fdWaiters.items[i];
+            if w.fd == fd and w.want == want {
+                removeFdWaiter(self, i);
+                w.fiber.fdReady = true;
+                self.wake(w.fiber);
+                woke += 1;
+            } else {
+                i = i + 1;
             }
-            i = i + 1;
         }
+        if woke > 0 { release(self, fd, want); }
+        return woke;
     }
-
-    // The public API lives as methods on `Scheduler` (above): `init`, `spawn`,
-    // `yieldNow`, `suspendSelf`, `wake`, `run`, `nowMs`, `sleep`.
 
     // --- Structured first-wins `race` over `context.io` Futures ------------------
     //
