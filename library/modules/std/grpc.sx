@@ -100,7 +100,7 @@ grpc :: scope {
     // A channel to the server at `target`: `host:port`, or `[address]:port`
     // for an IPv6 address. A target with no port has port 443. The channel
     // connects at its first call, and again at the call after one that broke
-    // its connection. Its buffers and its connection come from
+    // its connection. Its buffers and its connections come from
     // context.allocator. A target that names no host or no port raises
     // InvalidArgument.
     dial :: (target: string, options: Options = .{}) -> (Channel, !Error) {
@@ -113,10 +113,10 @@ grpc :: scope {
             tlsHost = mem.clone(a, options.tlsHost ?? host),
             options = options,
             a = a,
+            retired = .{ allocator = a },
             fields = .{ allocator = a },
             bin = .{ allocator = a },
-            out = .{ allocator = a },
-            gathered = .{ allocator = a },
+            spare = .{ allocator = a },
         }
     }
 
@@ -155,29 +155,35 @@ grpc :: scope {
         authority: string;
         tlsHost: string;
         options: Options;
-        // The allocator of the channel's buffers and its connection: the
+        // The allocator of the channel's buffers and its connections: the
         // context.allocator current at `dial`.
         a: Allocator;
-        conn: ?http.H2Conn = null;
-        // The fields of the request of the call in flight.
+        // The connection that new calls go on.
+        conn: ?*http.H2Conn = null;
+        // Connections that broke, or that the server closed to new streams,
+        // each closed once its last call ends.
+        retired: List(*http.H2Conn);
+        // The fields of the request of the call that `begin` starts.
         fields: List(Header);
         // The values of the "-bin" fields of the request, as base64.
         bin: List(u8);
-        // The frame of the request message that a call sends.
-        out: List(u8);
-        // A message that runs on over more than one DATA frame, gathered.
-        gathered: List(u8);
-        call: ?Call = null;
-        // The number of the last call, which tells the stream of an earlier
-        // call from the one in flight.
-        calls: i64 = 0;
+        // Calls that ended, kept with their buffers for the calls after them.
+        spare: List(*Call);
 
+        // Closes the connections of the channel. Its calls must be done or
+        // closed first.
         close :: (self: *Channel) {
-            self.drop();
+            if c := self.conn { self.shut(c); }
+            self.conn = null;
+            for c in self.retired.items { self.shut(c); }
+            self.retired.deinit();
+            for call in self.spare.items {
+                call.out.deinit();
+                self.a.deallocBytes(call);
+            }
+            self.spare.deinit();
             self.fields.deinit();
             self.bin.deinit();
-            self.out.deinit();
-            self.gathered.deinit();
             mem.free(self.a, self.host);
             mem.free(self.a, self.authority);
             mem.free(self.a, self.tlsHost);
@@ -186,89 +192,92 @@ grpc :: scope {
         // Sends `req` to the method at `path`, `/package.Service/Method`, and
         // gives the message of the response.
         unary :: (self: *Channel, $Out: Type/proto.Message, path: string, req: *$In/proto.Message) -> (Out, !Error) {
-            self.frame(req);
-            try self.begin(path, self.out.items, false);
-            bytes := (try self.receive()) ?? {
-                self.finish();
+            call := try self.begin(path);
+            call.active += 1;
+            defer call.leave();
+            try call.write(req, true);
+            bytes := (try call.receive()) ?? {
+                call.stop(Status{ code = 13, message = "the response holds no message" });
                 raise Error.Internal{"the response holds no message"};
             };
-            if (try self.receive()) != null {
-                self.finish();
-                raise Error.Internal{"the response holds more than one message"};
-            }
+            if (try call.receive()) != null { try call.fail(Status{ code = 13, message = "the response holds more than one message" }); }
             try decode(Out, bytes)
         }
 
         // Sends `req` to the method at `path`, and gives the stream of the
         // messages of the response.
         serverStream :: (self: *Channel, $Out: Type/proto.Message, path: string, req: *$In/proto.Message) -> (Recv(Out), !Error) {
-            self.frame(req);
-            try self.begin(path, self.out.items, false);
-            Recv(Out){ channel = self, call = self.calls }
+            call := try self.begin(path);
+            call.active += 1;
+            defer call.leave();
+            try call.write(req, true);
+            Recv(Out){ call = call, gen = call.gen }
         }
 
         // Opens a call to the method at `path`, which takes a stream of
         // messages and gives one message.
         clientStream :: (self: *Channel, $Out: Type/proto.Message, $In: Type/proto.Message, path: string) -> (Stream(Out, In), !Error) {
-            try self.begin(path, .[], true);
-            Stream(Out, In){ channel = self, call = self.calls }
+            call := try self.begin(path);
+            call.active += 1;
+            defer call.leave();
+            try call.flush();
+            Stream(Out, In){ call = call, gen = call.gen }
         }
 
-        // The request message `m` as a frame of gRPC in `out`: a flag byte,
-        // the length of the message, then its bytes.
-        frame :: (self: *Channel, m: *$T/proto.Message) {
-            n := m.size();
-            self.out.clear();
-            self.out.ensureCapacity(5 + n);
-            p := self.out.items.ptr;
-            p[0] = 0;
-            p[1] = (n >> 24).(u8);
-            p[2] = (n >> 16).(u8);
-            p[3] = (n >> 8).(u8);
-            p[4] = n.(u8);
-            w := proto.Writer.init(p[5 .. 5 + n]);
-            m.encode(*w);
-            self.out.items.len = 5 + n;
+        // Opens a call to the method at `path`, which takes a stream of
+        // messages and gives a stream of messages.
+        bidiStream :: (self: *Channel, $Out: Type/proto.Message, $In: Type/proto.Message, path: string) -> (Stream(Out, In), !Error) {
+            call := try self.begin(path);
+            call.active += 1;
+            defer call.leave();
+            try call.flush();
+            Stream(Out, In){ call = call, gen = call.gen }
         }
 
-        // Starts a call: opens its stream, and sends the head of its request
-        // and then `body`. Where `more` is set, the request goes on after
-        // `body`. A connection that the server closed to new streams gives
-        // way to a new one. A response that ends before `body` is sent is the
-        // response of the call.
-        begin :: (self: *Channel, path: string, body: []u8, more: bool) -> !Error {
-            if self.call != null { raise .FailedPrecondition{"a call is in flight on this channel"}; }
+        // Starts a call: opens its stream, and queues the head of its
+        // request. A connection that the server closed to new streams gives
+        // way to a new one.
+        begin :: (self: *Channel, path: string) -> (*Call, !Error) {
             deadline := context.grpcDeadline;
-            timeout : [16]u8 = ---;
-            self.fields.clear();
-            self.fields.append(.{ name = "content-type", value = "application/grpc" });
-            self.fields.append(.{ name = "te", value = "trailers" });
             if d := deadline {
-                left := d - time.monoNs();
-                if left <= 0 { raise .DeadlineExceeded{"the deadline passed before the call"}; }
-                self.fields.append(.{ name = "grpc-timeout", value = timeoutText(left, timeout[..]) });
+                if d - time.monoNs() <= 0 { raise .DeadlineExceeded{"the deadline passed before the call"}; }
             }
-            self.outgoing();
             tries := 0;
-            answered := false;
             while true {
-                try self.connect(deadline);
-                conn := *self.conn?!;
-                conn.deadline = deadline;
-                conn.start(.{ method = "POST", authority = self.authority, path = path, headers = self.fields.items, body = body }, more) catch |e| {
-                    if e == .Answered {
-                        answered = true;
-                        break;
-                    }
+                conn := try self.connect(deadline);
+                timeout : [16]u8 = ---;
+                self.fields.clear();
+                self.fields.append(.{ name = "content-type", value = "application/grpc" });
+                self.fields.append(.{ name = "te", value = "trailers" });
+                if d := deadline {
+                    left := d - time.monoNs();
+                    if left <= 0 { raise .DeadlineExceeded{"the deadline passed before the call"}; }
+                    self.fields.append(.{ name = "grpc-timeout", value = timeoutText(left, timeout[..]) });
+                }
+                self.outgoing();
+                s := conn.start(.{ method = "POST", authority = self.authority, path = path, headers = self.fields.items }, true, deadline) catch |e| {
                     tries += 1;
-                    if e != .Closed or tries > 1 { try self.failed(e, deadline); }
-                    self.drop();
+                    self.retire(conn);
+                    if e != .Closed or tries > 1 { try fail(self.status(e, deadline)); }
                     continue;
                 };
-                break;
+                return self.call(conn, s, deadline);
             }
-            self.calls += 1;
-            self.call = Call{ deadline = deadline, incoming = context.grpcIncoming, answered = answered };
+            raise .Internal{"the call did not start"};
+        }
+
+        // A call on the stream `s`: one that ended, or a new one.
+        call :: (self: *Channel, conn: *http.H2Conn, s: *http.H2Stream, deadline: ?i64) -> *Call {
+            c : *Call = null;
+            if self.spare.len > 0 {
+                c = self.spare.items[self.spare.len - 1];
+                self.spare.len = self.spare.len - 1;
+                c.* = Call{ channel = self, conn = conn, stream = s, gen = c.gen, deadline = deadline, incoming = context.grpcIncoming, out = c.out };
+            } else {
+                c = mem.create(self.a, Call);
+                c.* = Call{ channel = self, conn = conn, stream = s, deadline = deadline, incoming = context.grpcIncoming, out = .{ allocator = self.a } };
+            }
+            c
         }
 
         // Adds the metadata of the context to the fields of the request.
@@ -290,9 +299,13 @@ grpc :: scope {
             }
         }
 
-        // Opens the connection where the channel has none.
-        connect :: (self: *Channel, deadline: ?i64) -> !Error {
-            if self.conn != null { return; }
+        // The connection that new calls go on, opened where the channel has
+        // none that takes new streams.
+        connect :: (self: *Channel, deadline: ?i64) -> (*http.H2Conn, !Error) {
+            if c := self.conn {
+                if c.broken == null and c.lastStream == null { return c; }
+                self.retire(c);
+            }
             opts := http.ClientOpts{ tls = self.options.tls, tlsHost = self.tlsHost };
             bound := self.options.connectTimeoutMs;
             // The connect bound counts whole milliseconds. The time left to
@@ -303,271 +316,397 @@ grpc :: scope {
                 if bound == null or left < bound { bound = left; }
             }
             if b := bound { opts.connectTimeoutMs = if b > 0 then b else 1; }
+            p : *http.H2Conn = null;
+            failure : ?http.H2Err = null;
             push .{ allocator = self.a } {
-                conn := http.H2Conn.open(self.host, self.port, opts) catch |e| {
-                    try self.failed(e, deadline);
-                    return;
-                };
-                self.conn = conn;
+                conn, e := http.H2Conn.open(self.host, self.port, opts);
+                if e {
+                    failure = e;
+                } else {
+                    p = mem.create(self.a, http.H2Conn);
+                    p.* = conn;
+                }
+            }
+            if f := failure { try fail(self.status(f, deadline)); }
+            // Another call of the channel connected while this one waited.
+            if c := self.conn {
+                self.shut(p);
+                return c;
+            }
+            self.conn = p;
+            p
+        }
+
+        // Takes `c` from new calls. It closes once its last call ends.
+        retire :: (self: *Channel, c: *http.H2Conn) {
+            if self.conn == c { self.conn = null; }
+            if c.streams.len == 0 {
+                self.shut(c);
+                return;
+            }
+            for r in self.retired.items {
+                if r == c { return; }
+            }
+            self.retired.append(c);
+        }
+
+        // Closes each retired connection whose last call ended.
+        sweep :: (self: *Channel) {
+            i := 0;
+            while i < self.retired.len {
+                c := self.retired.items[i];
+                if c.streams.len > 0 {
+                    i += 1;
+                    continue;
+                }
+                self.retired.items[i] = self.retired.items[self.retired.len - 1];
+                self.retired.len = self.retired.len - 1;
+                self.shut(c);
             }
         }
 
-        drop :: (self: *Channel) {
-            if self.conn == null { return; }
-            self.conn?!.close();
-            self.conn = null;
+        shut :: (self: *Channel, c: *http.H2Conn) {
+            c.close();
+            self.a.deallocBytes(c);
         }
 
-        // Raises the status of a call that the connection failed. The call
-        // ends. A connection that broke is closed.
-        failed :: (self: *Channel, e: http.H2Err, deadline: ?i64) -> !Error {
-            status := transportStatus(e, self.host, self.port);
+        // The status of a call that a failure of HTTP/2 ended.
+        status :: (self: *Channel, e: http.H2Err, deadline: ?i64) -> Status {
             if d := deadline {
-                if time.monoNs() >= d { status = Status{ code = 4, message = "the deadline passed before the call was done" }; }
+                if time.monoNs() >= d { return Status{ code = 4, message = "the deadline passed before the call was done" }; }
             }
-            broken := e == http.H2Err.Send or e == http.H2Err.Recv or e == http.H2Err.Protocol or e == http.H2Err.Connect or e == http.H2Err.Tls;
-            if self.conn != null and self.conn?!.lastStream != null { broken = true; }
-            if broken {
-                self.call = null;
-                self.gathered.clear();
-                self.drop();
-            } else {
-                self.finish();
-            }
-            try fail(status);
+            transportStatus(e, self.host, self.port)
+        }
+    }
+
+    // A call on its stream. The Call stays with the channel after its end,
+    // for a later call: `gen` counts the calls it carried, so that a Recv or a
+    // Stream of an earlier call finds that its call ended.
+    private Call :: struct {
+        channel: *Channel;
+        conn: *http.H2Conn;
+        stream: *http.H2Stream;
+        gen: i64 = 0;
+        deadline: ?i64;
+        incoming: ?*Metadata;
+        // The fibers in an operation of the call. The call gives its stream
+        // back once none is, and once it is over.
+        active: i64 = 0;
+        // The head of the response is read.
+        headRead: bool = false;
+        // The response ended, or an error ended the call. `status` is its
+        // status, null for OK.
+        ended: bool = false;
+        status: ?Status = null;
+        // An error ended the call, or a caller closed it.
+        failed: bool = false;
+        // The server ended the response before the end of the request: the
+        // request takes no more messages.
+        answered: bool = false;
+        // A message too large for one frame, encoded apart.
+        out: List(u8);
+
+        // Leaves an operation. The call ends where it is over and no other
+        // fiber is in an operation of it.
+        leave :: (self: *Call) {
+            self.active -= 1;
+            if self.active > 0 { return; }
+            if !(self.failed or (self.ended and (self.stream.sent or self.answered))) { return; }
+            ch := self.channel;
+            self.stream.close();
+            self.gen += 1;
+            ch.spare.append(self);
+            ch.sweep();
         }
 
-        // Ends the call in flight, and stops its stream where the stream is
-        // open.
-        finish :: (self: *Channel) {
-            self.call = null;
-            self.gathered.clear();
-            if self.conn == null { return; }
-            conn := *self.conn?!;
-            conn.deadline = null;
-            conn.cancel() catch { self.drop(); };
+        // Ends the call with `s`, resets its stream where it is open, and
+        // raises the member of `s`.
+        fail :: (self: *Call, s: Status) -> !Error {
+            self.stop(s);
+            try fail(s);
         }
 
-        // The call in flight, where it is the call numbered `n`.
-        current :: (self: *Channel, n: i64) -> ?*Call {
-            if self.call == null or self.calls != n { return null; }
-            *self.call?!
+        // Ends the call with `s`, and resets its stream where it is open.
+        stop :: (self: *Call, s: Status) {
+            self.ended = true;
+            self.failed = true;
+            self.status = s;
+            self.stream.cancel();
         }
 
-        // The next message of the call in flight, one copy from
-        // context.allocator, or null where the response ended with the
-        // status OK. A status other than OK raises its member. The call ends
-        // with its response, and with each error.
-        receive :: (self: *Channel) -> (?[]u8, !Error) {
-            call := *self.call?!;
-            msg := self.cut(call) catch |e| {
-                self.finish();
-                raise e;
-            };
-            while msg == null and !call.ended {
-                try self.read(call);
-                msg = self.cut(call) catch |e| {
-                    self.finish();
-                    raise e;
-                };
+        // Ends the call that a failure of HTTP/2 ended, and raises its
+        // status. A connection that broke takes no more calls. A call that
+        // already ended raises the status it ended with.
+        broke :: (self: *Call, e: http.H2Err) -> !Error {
+            if self.failed {
+                if s := self.status { try fail(s); }
             }
-            if m := msg { return m; }
-            if self.gathered.len > 0 {
-                self.finish();
-                raise Error.Internal{"the response ends inside a message"};
-            }
-            status := call.status;
-            self.finish();
-            if s := status { try fail(s); }
-            null
+            status := self.channel.status(e, self.deadline);
+            if self.conn.broken != null or self.conn.lastStream != null { self.channel.retire(self.conn); }
+            try self.fail(status);
         }
 
-        read :: (self: *Channel, call: *Call) -> !Error {
-            part := self.conn?!.next() catch |e| {
-                try self.failed(e, call.deadline);
+        // Writes the frames queued for the call.
+        flush :: (self: *Call) -> !Error {
+            self.stream.flush() catch |e| { try self.broke(e); };
+        }
+
+        // Sends `m`, and ends the request where `end` is set. A message that
+        // fits in one frame is encoded into the output buffer of the
+        // connection. A larger one is encoded apart and cut into frames.
+        // Where the server ended the response before the end of the request,
+        // `m` goes nowhere.
+        write :: (self: *Call, m: *$T/proto.Message, end: bool) -> !Error {
+            if self.answered { return; }
+            s := self.stream;
+            n := m.size();
+            frame := s.reserve(5 + n, end) catch |e| {
+                if e == .Answered {
+                    self.answered = true;
+                    return;
+                }
+                try self.broke(e);
                 return;
             };
-            match part {
-                case .head: |h| self.head(call, h);
-                case .data: |d| {
-                    call.rest = d.bytes;
-                    if d.end {
-                        call.ended = true;
-                        call.status = Status{ code = 13, message = "the response ends with no status" };
+            if p := frame {
+                prefix(p, n);
+                w := proto.Writer.init(p[5 .. 5 + n]);
+                m.encode(*w);
+                try self.flush();
+                return;
+            }
+            self.out.clear();
+            self.out.ensureCapacity(5 + n);
+            p := self.out.items.ptr;
+            prefix(p[0 .. 5 + n], n);
+            w := proto.Writer.init(p[5 .. 5 + n]);
+            m.encode(*w);
+            self.out.items.len = 5 + n;
+            try self.send(self.out.items, end);
+        }
+
+        // Adds `bytes` to the request, and ends it where `end` is set.
+        send :: (self: *Call, bytes: []u8, end: bool) -> !Error {
+            if self.answered { return; }
+            self.stream.send(bytes, end) catch |e| {
+                if e == .Answered {
+                    self.answered = true;
+                    return;
+                }
+                try self.broke(e);
+            };
+        }
+
+        // The next message of the response, one copy from
+        // context.allocator, or null where the response ended with the
+        // status OK. A status other than OK raises its member. It joins DATA
+        // frames until a prefix and its message are whole, and waits while
+        // the response holds no whole message.
+        receive :: (self: *Call) -> (?[]u8, !Error) {
+            s := self.stream;
+            while !self.ended {
+                if !self.headRead and s.status != null {
+                    self.headRead = true;
+                    self.head();
+                    if self.ended { break; }
+                }
+                bytes := s.pending();
+                if bytes.len >= 5 {
+                    n := try self.length(bytes);
+                    if bytes.len >= 5 + n {
+                        msg := mem.clone(context.allocator, bytes[5 .. 5 + n]);
+                        s.take(5 + n) catch |e| { try self.broke(e); };
+                        return msg;
                     }
                 }
-                case .trailers: |fields| self.status(call, fields, 200);
+                if s.ended {
+                    if bytes.len > 0 { try self.fail(Status{ code = 13, message = "the response ends inside a message" }); }
+                    self.end();
+                    break;
+                }
+                s.wait() catch |e| { try self.broke(e); };
             }
+            if self.failed {
+                if st := self.status { try fail(st); }
+                try fail(Status{ code = 1, message = "the call was closed" });
+            }
+            if st := self.status {
+                self.failed = true;
+                try fail(st);
+            }
+            null
         }
 
         // The head of the response. A head that ends the response holds its
         // status.
-        head :: (self: *Channel, call: *Call, h: http.H2Head) {
-            if h.end {
-                self.status(call, h.fields, h.status);
+        head :: (self: *Call) {
+            s := self.stream;
+            if s.headEnded { return; }
+            code := s.status ?? 0;
+            if code != 200 {
+                self.ended = true;
+                self.status = httpStatus(code);
                 return;
             }
-            if h.status != 200 {
-                call.ended = true;
-                call.status = httpStatus(h.status);
-                return;
-            }
-            kind := first(h.fields, "content-type") ?? "";
+            kind := first(s.headFields(), "content-type") ?? "";
             if !(kind == "application/grpc" or startsWith(kind, "application/grpc+") or startsWith(kind, "application/grpc;")) {
-                call.ended = true;
-                call.status = Status{ code = 2, message = concat("the response has the content type '", kind, "'") };
+                self.ended = true;
+                self.status = Status{ code = 2, message = concat("the response has the content type '", kind, "'") };
                 return;
             }
-            if m := call.incoming { keep(*m.headers, h.fields); }
+            if m := self.incoming { keep(*m.headers, s.headFields()); }
         }
 
-        // The status of the response, from the fields of the block that ends
-        // it, or from its HTTP status where they hold none.
-        status :: (self: *Channel, call: *Call, fields: []Header, httpCode: i64) {
-            call.ended = true;
-            if m := call.incoming { keep(*m.trailers, fields); }
+        // The response ended: its status, from the fields of the block that
+        // ends it, or from its HTTP status where they hold none.
+        end :: (self: *Call) {
+            s := self.stream;
+            self.ended = true;
+            fields : []Header = .[];
+            httpCode := 200;
+            if s.hasTrailers {
+                fields = s.trailerFields();
+            } else if s.headEnded {
+                fields = s.headFields();
+                httpCode = s.status ?? 0;
+            } else {
+                self.status = Status{ code = 13, message = "the response ends with no status" };
+                return;
+            }
+            if m := self.incoming { keep(*m.trailers, fields); }
             code := first(fields, "grpc-status") ?? {
                 if httpCode != 200 {
-                    call.status = httpStatus(httpCode);
+                    self.status = httpStatus(httpCode);
                 } else {
-                    call.status = Status{ code = 2, message = "the response ends with no grpc-status" };
+                    self.status = Status{ code = 2, message = "the response ends with no grpc-status" };
                 }
                 return;
             };
             n := number(code) ?? {
-                call.status = Status{ code = 2, message = concat("the response ends with the grpc-status '", code, "'") };
+                self.status = Status{ code = 2, message = concat("the response ends with the grpc-status '", code, "'") };
                 return;
             };
             if n == 0 { return; }
-            call.status = Status{ code = n, message = unescape(first(fields, "grpc-message") ?? "") };
+            self.status = Status{ code = n, message = unescape(first(fields, "grpc-message") ?? "") };
         }
 
-        // Cuts the next whole message out of the bytes that the call took in:
-        // one copy from context.allocator, or null where the bytes hold no
-        // whole message yet.
-        cut :: (self: *Channel, call: *Call) -> (?[]u8, !Error) {
-            if self.gathered.len == 0 and call.rest.len >= 5 {
-                n := try self.length(call.rest);
-                if call.rest.len >= 5 + n {
-                    msg := mem.clone(context.allocator, call.rest[5 .. 5 + n]);
-                    call.rest = call.rest[5 + n ..];
-                    return msg;
-                }
-            }
-            while call.rest.len > 0 {
-                if self.gathered.len < 5 {
-                    take := min(5 - self.gathered.len, call.rest.len);
-                    put(*self.gathered, call.rest[..take]);
-                    call.rest = call.rest[take..];
-                    if self.gathered.len < 5 { break; }
-                }
-                n := try self.length(self.gathered.items);
-                take := min(5 + n - self.gathered.len, call.rest.len);
-                put(*self.gathered, call.rest[..take]);
-                call.rest = call.rest[take..];
-                if self.gathered.len == 5 + n {
-                    msg := mem.clone(context.allocator, self.gathered.items[5..]);
-                    self.gathered.clear();
-                    return msg;
-                }
-            }
-            null
-        }
-
-        // The length of the message whose frame starts `bytes`.
-        length :: (self: *Channel, bytes: []u8) -> (i64, !Error) {
-            if bytes[0] != 0 { raise .Internal{"the response holds a compressed message"}; }
+        // The length of the message whose prefix starts `bytes`.
+        length :: (self: *Call, bytes: []u8) -> (i64, !Error) {
+            if bytes[0] != 0 { try self.fail(Status{ code = 13, message = "the response holds a compressed message" }); }
             n := (bytes[1].(i64) << 24) | (bytes[2].(i64) << 16) | (bytes[3].(i64) << 8) | bytes[4].(i64);
-            if n > self.options.maxMessageBytes {
-                raise .ResourceExhausted{concat("the response holds a message of ", intToString(n), " bytes, more than the ", intToString(self.options.maxMessageBytes), " that the channel takes")};
+            max := self.channel.options.maxMessageBytes;
+            if n > max {
+                try self.fail(Status{ code = 8, message = concat("the response holds a message of ", intToString(n), " bytes, more than the ", intToString(max), " that the channel takes") });
             }
             n
         }
 
-        // Adds `bytes` to the request of the call in flight, and ends the
-        // request where `end` is set. Where the server ended the response
-        // before the end of the request, the bytes go nowhere.
-        write :: (self: *Channel, call: *Call, bytes: []u8, end: bool) -> !Error {
-            if call.answered { return; }
-            self.conn?!.send(bytes, end) catch |e| {
-                if e != .Answered { try self.failed(e, call.deadline); }
-                call.answered = true;
-            };
+        // Ends the call before its end, and resets its stream.
+        close :: (self: *Call) {
+            if !self.failed { self.stop(Status{ code = 1, message = "the call was closed" }); }
+            self.active += 1;
+            self.leave();
         }
     }
 
-    // The state of the call in flight on a channel.
-    private Call :: struct {
-        deadline: ?i64;
-        incoming: ?*Metadata;
-        // Bytes of the last DATA part of the response, not read yet: a view
-        // into the buffers of the connection.
-        rest: []u8 = .[];
-        // The response ended. `status` is its status, null for OK.
-        ended: bool = false;
-        status: ?Status = null;
-        // The server ended the response before the end of the request: the
-        // request takes no more messages.
-        answered: bool = false;
+    // The prefix of a gRPC message of `n` bytes: a flag byte, then the
+    // length.
+    private prefix :: (p: []u8, n: i64) {
+        p[0] = 0;
+        p[1] = (n >> 24).(u8);
+        p[2] = (n >> 16).(u8);
+        p[3] = (n >> 8).(u8);
+        p[4] = n.(u8);
     }
 
     // The messages of the response to a call that streams them from the
     // server.
     Recv :: struct ($T: Type) {
-        channel: *Channel;
-        // The number of the call on its channel.
-        call: i64;
+        call: *Call;
+        // The `gen` of the call when it started.
+        gen: i64;
 
         // The next message of the response, from context.allocator; null
         // where the response ended with the status OK, and for each recv
-        // after it. A status other than OK raises its member.
+        // after it. A status other than OK raises its member. It waits while
+        // the response holds no message.
         recv :: (self: *Recv(T)) -> (?T, !Error) {
-            if self.channel.current(self.call) == null { return null; }
-            bytes := (try self.channel.receive()) ?? { return null; };
+            if self.call.gen != self.gen { return null; }
+            call := self.call;
+            call.active += 1;
+            defer call.leave();
+            bytes := (try call.receive()) ?? { return null; };
             try decode(T, bytes)
         }
 
-        // Ends the call before the end of its response.
-        cancel :: (self: *Recv(T)) {
-            if self.channel.current(self.call) != null { self.channel.finish(); }
+        // Ends the call. Where its response has not ended, it resets the
+        // stream of the call.
+        close :: (self: *Recv(T)) {
+            if self.call.gen == self.gen { self.call.close(); }
         }
     }
 
-    // A call that streams messages to the server, and takes one message
-    // back.
+    // A call that streams messages to the server: it takes one message
+    // back through `finish`, or a stream of messages through `recv`.
     Stream :: struct ($Out: Type, $In: Type) {
-        channel: *Channel;
-        // The number of the call on its channel.
-        call: i64;
+        call: *Call;
+        // The `gen` of the call when it started.
+        gen: i64;
 
-        // Sends `m`. Where the server ended the call before the end of the
-        // request, `m` goes nowhere, and `finish` gives the status.
+        // Sends `m`. It waits while the window of the stream or of the
+        // connection is empty. Where the server ended the call before the end
+        // of the request, `m` goes nowhere.
         send :: (self: *Stream(Out, In), m: Out) -> !Error {
-            ch := self.channel;
-            call := ch.current(self.call) ?? { raise Error.FailedPrecondition{"the call has ended"}; };
-            ch.frame(*m);
-            try ch.write(call, ch.out.items, false);
+            call := try self.current();
+            call.active += 1;
+            defer call.leave();
+            try call.write(*m, false);
+        }
+
+        // Ends the request.
+        closeSend :: (self: *Stream(Out, In)) -> !Error {
+            call := try self.current();
+            call.active += 1;
+            defer call.leave();
+            try call.send(.[], true);
+        }
+
+        // The next message of the response, from context.allocator; null
+        // where the response ended with the status OK. A status other than
+        // OK raises its member. It waits while the response holds no
+        // message.
+        recv :: (self: *Stream(Out, In)) -> (?In, !Error) {
+            if self.call.gen != self.gen { return null; }
+            call := self.call;
+            call.active += 1;
+            defer call.leave();
+            bytes := (try call.receive()) ?? { return null; };
+            try decode(In, bytes)
         }
 
         // Ends the request, and gives the message of the response.
         finish :: (self: *Stream(Out, In)) -> (In, !Error) {
-            ch := self.channel;
-            call := ch.current(self.call) ?? { raise Error.FailedPrecondition{"the call has ended"}; };
-            try ch.write(call, .[], true);
-            bytes := (try ch.receive()) ?? {
-                ch.finish();
+            call := try self.current();
+            call.active += 1;
+            defer call.leave();
+            try call.send(.[], true);
+            bytes := (try call.receive()) ?? {
+                call.stop(Status{ code = 13, message = "the response holds no message" });
                 raise Error.Internal{"the response holds no message"};
             };
-            if (try ch.receive()) != null {
-                ch.finish();
-                raise Error.Internal{"the response holds more than one message"};
-            }
+            if (try call.receive()) != null { try call.fail(Status{ code = 13, message = "the response holds more than one message" }); }
             try decode(In, bytes)
         }
 
-        // Ends the call before the end of its request.
-        cancel :: (self: *Stream(Out, In)) {
-            if self.channel.current(self.call) != null { self.channel.finish(); }
+        // Ends the call. Where it has not ended, it resets the stream of the
+        // call.
+        close :: (self: *Stream(Out, In)) {
+            if self.call.gen == self.gen { self.call.close(); }
+        }
+
+        current :: (self: *Stream(Out, In)) -> (*Call, !Error) {
+            if self.call.gen != self.gen { raise Error.FailedPrecondition{"the call has ended"}; }
+            self.call
         }
     }
 
@@ -590,6 +729,7 @@ grpc :: scope {
             case .Closed: return Status{ code = 14, message = "the server closed the connection before it took the call" };
             case .Protocol: return Status{ code = 13, message = "the server broke HTTP/2" };
             case .Deadline: return Status{ code = 4, message = "the deadline passed before the call was done" };
+            case .Canceled: return Status{ code = 1, message = "the call was cancelled" };
             else: return Status{ code = 14, message = "the connection to the server broke" };
         }
     }

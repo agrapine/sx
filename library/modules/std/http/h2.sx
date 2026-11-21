@@ -1,8 +1,9 @@
 // HTTP/2 (RFC 9113) for a client: an H2Conn is one connection to one origin
-// that carries one request at a time, and HPACK (RFC 7541) encodes and
-// decodes its header blocks. Over TLS, the server must agree on "h2" through
-// ALPN. Without TLS, the connection speaks HTTP/2 from its first byte, by
-// prior knowledge, and its requests have the scheme http.
+// that carries many requests at one time, each on a stream of its own, and
+// HPACK (RFC 7541) encodes and decodes its header blocks. Over TLS, the server
+// must agree on "h2" through ALPN. Without TLS, the connection speaks HTTP/2
+// from its first byte, by prior knowledge, and its requests have the scheme
+// http.
 //
 //     tls : TlsClientConfig = ---;
 //     try tls.setup(.ca{roots}, alpn = .["h2"]);
@@ -11,10 +12,17 @@
 //     res := try conn.request(.{ method = "POST", authority = "api.example.com", path = "/v1/items", body = text });
 //     defer res.deinit();
 //
-// `request` sends a request whole and reads its response whole. `start`,
-// `send` and `next` take them in parts: `start` sends the head of a request,
-// each `send` adds to its body, and each `next` gives the next part of the
-// response, which is its head, bytes of its body, or its trailers.
+// `request` sends a request whole and reads its response whole. `start`
+// opens a stream for a request and gives it: each `send` of the stream adds to
+// the body of the request, and each `next` gives the next part of the
+// response, which is its head, bytes of its body, or its trailers. Each
+// stream has its own window, beside the window of the connection.
+//
+// One fiber at a time reads the frames of a connection, and gives each frame
+// to its stream. Under a scheduler, a fiber that waits on a stream while
+// another fiber reads parks until a frame for its stream comes, or until it is
+// its turn to read. With no scheduler, the caller reads frames until its own
+// stream has what it waits for.
 //
 // A request's header names are lowercase, as HTTP/2 writes them. The
 // connection answers the server's SETTINGS and PINGs, keeps to its flow
@@ -49,12 +57,15 @@ H2Err :: error {
     Reset: i64;
     // The response passed the connection's maxResponseBytes.
     TooLarge;
-    // The connection's deadline passed before a read was done, or before a
+    // The deadline of the stream passed before a read was done, or before a
     // write began. The connection can carry the next request.
     Deadline;
     // The server ended the response before the end of the request: `next`
     // gives the response.
     Answered;
+    // The task of the wait was cancelled. The connection can carry the next
+    // request.
+    Canceled;
 }
 
 H2Header :: struct {
@@ -538,9 +549,9 @@ H2Data :: struct {
     // The bytes end the response: no trailers come after them.
     end: bool;
 }
-
-// A part of a response, as `H2Conn.next` gives it. Its fields and its bytes
-// are views into the connection's buffers.
+// A part of a response, as `H2Stream.next` gives it. Its fields and its bytes
+// are views into the buffers of the stream and of its connection, good until
+// the next call on the stream, and until the fiber waits.
 H2Part :: enum {
     head: H2Head;
     data: H2Data;
@@ -548,23 +559,299 @@ H2Part :: enum {
     trailers: []H2Header;
 }
 
-// The state of the stream that the request in flight is on.
-private H2Stream :: struct {
-    id: i64;
-    sendWindow: i64;
-    // The response's status, once its head is in.
-    status: ?i64 = null;
-    // Bytes taken in that no WINDOW_UPDATE has handed back yet.
-    unacked: i64 = 0;
-    // This side ended the request.
-    sent: bool = false;
-    // The server ended the response.
-    ended: bool = false;
-    // A frame that ends the response waits in `held`.
-    answered: bool = false;
+// What a wait on a stream waits for.
+private H2Want :: enum { recv; window; }
+
+// The fields of a header block, copied out of the decoder.
+private H2Fields :: struct {
+    text: List(u8);
+    spans: List(HpackSpan);
+    views: List(H2Header);
+
+    init :: (a: Allocator) -> H2Fields {
+        .{ text = .{ allocator = a }, spans = .{ allocator = a }, views = .{ allocator = a } }
+    }
+
+    deinit :: (self: *H2Fields) {
+        self.text.deinit();
+        self.spans.deinit();
+        self.views.deinit();
+    }
+
+    // Keeps a copy of `fields` in place of the fields it held.
+    set :: (self: *H2Fields, fields: []H2Header) {
+        self.text.clear();
+        self.spans.clear();
+        self.views.clear();
+        for f in fields {
+            self.spans.append(.{ at = self.text.len, nameLen = f.name.len, valueLen = f.value.len });
+            h2Put(*self.text, f.name);
+            h2Put(*self.text, f.value);
+        }
+        for s in self.spans.items {
+            value := s.at + s.nameLen;
+            self.views.append(.{ name = self.text.items[s.at .. value], value = self.text.items[value .. value + s.valueLen] });
+        }
+    }
 }
 
-// A connection, its HPACK decoder and its buffers from `a`, the
+// One stream of an H2Conn: a request and its response. `H2Conn.start` opens
+// it, and `close` gives it back to its connection. One fiber at a time sends
+// on a stream, and one fiber at a time receives on it.
+H2Stream :: struct {
+    conn: *H2Conn;
+    id: i64 = 0;
+    // The moment on the monotonic clock, in the nanoseconds of
+    // `time.monoNs`, by which each wait of the stream must end, and before
+    // which each write must begin. Null leaves each wait on the socket to the
+    // io timeout of `open`.
+    deadline: ?i64 = null;
+    sendWindow: i64 = 0;
+    // This side ended the request.
+    sent: bool = false;
+    // The status of the response, once its head is in.
+    status: ?i64 = null;
+    head: H2Fields;
+    // The head ended the response.
+    headEnded: bool = false;
+    headTaken: bool = false;
+    trailers: H2Fields;
+    hasTrailers: bool = false;
+    // The server ended the response. `endTaken` is set once `next` gave the
+    // end.
+    ended: bool = false;
+    endTaken: bool = false;
+    // The server reset the stream with this code.
+    resetCode: ?i64 = null;
+    // The server refused the stream, or went away before it.
+    refused: bool = false;
+    // This side reset the stream.
+    canceled: bool = false;
+    // The bytes of the body that came and that the caller did not take: a
+    // DATA frame in the read buffer of the connection, which the caller's own
+    // read gave, else `inbox` from `inboxAt`.
+    view: []u8 = .[];
+    inbox: List(u8);
+    inboxAt: i64 = 0;
+    // The last bytes of those, which no WINDOW_UPDATE counts yet.
+    uncounted: i64 = 0;
+    // Bytes counted that no WINDOW_UPDATE has handed back yet.
+    unacked: i64 = 0;
+    // Goes up for each frame that gives the stream something, so that a
+    // wait knows that one came.
+    arrived: i64 = 0;
+    // The fibers that wait on the stream: one to receive, one for a window.
+    recvPark: ParkToken = .{};
+    sendPark: ParkToken = .{};
+    recvWaiting: bool = false;
+    sendWaiting: bool = false;
+
+    // The bytes that a DATA frame of the stream can take now, under both
+    // windows and the frame size of the server.
+    room :: (self: *H2Stream) -> i64 {
+        h2Min(h2Min(self.conn.sendWindow, self.sendWindow), self.conn.peerMaxFrame)
+    }
+
+    // Adds `bytes` to the body of the request, in DATA frames that keep to
+    // the windows, and ends the request where `end` is set. While a window
+    // is empty, it waits for the server to open it. Raises Answered where the
+    // server ended the response before the end of the request.
+    send :: (self: *H2Stream, bytes: []u8, end: bool) -> !H2Err {
+        conn := self.conn;
+        at := 0;
+        while true {
+            if self.ended { raise .Answered; }
+            try self.check();
+            n := bytes.len - at;
+            room := self.room();
+            if n > 0 and room <= 0 {
+                try conn.flush(self.deadline);
+                try conn.await(self, .window, 0);
+                continue;
+            }
+            if n > room { n = room; }
+            last := at + n == bytes.len;
+            if n > 0 or (last and end) {
+                conn.queueFrame(H2_DATA, if last and end then H2_FLAG_END_STREAM else 0, self.id, bytes[at .. at + n]);
+                conn.sendWindow -= n;
+                self.sendWindow -= n;
+                at += n;
+            }
+            if last { break; }
+        }
+        if end { self.sent = true; }
+        try conn.flush(self.deadline);
+    }
+
+    // Queues a DATA frame of `n` bytes, which ends the request where `end`
+    // is set, and gives its payload in the output buffer of the connection,
+    // for the caller to fill before it waits. While a window is empty, it
+    // waits for the server to open it. Gives null where the windows or the
+    // frame size take less than `n` bytes now. Raises Answered where the
+    // server ended the response before the end of the request.
+    reserve :: (self: *H2Stream, n: i64, end: bool) -> (?[]u8, !H2Err) {
+        conn := self.conn;
+        while true {
+            if self.ended { raise .Answered; }
+            try self.check();
+            if self.room() > 0 { break; }
+            try conn.flush(self.deadline);
+            try conn.await(self, .window, 0);
+        }
+        if n > self.room() { return null; }
+        head := h2FrameHead(n, H2_DATA, if end then H2_FLAG_END_STREAM else 0, self.id);
+        h2Put(*conn.outbuf, head[..]);
+        at := conn.outbuf.len;
+        conn.outbuf.ensureCapacity(at + n);
+        conn.outbuf.items.len = at + n;
+        conn.sendWindow -= n;
+        self.sendWindow -= n;
+        if end { self.sent = true; }
+        conn.outbuf.items[at .. at + n]
+    }
+
+    // Writes the frames that the connection queued.
+    flush :: (self: *H2Stream) -> !H2Err {
+        try self.conn.flush(self.deadline);
+    }
+
+    // The next part of the response. The request is done once a part ends
+    // the response and the request has ended. A `next` after the end raises
+    // Recv.
+    next :: (self: *H2Stream) -> (H2Part, !H2Err) {
+        while true {
+            if s := self.status {
+                if !self.headTaken {
+                    self.headTaken = true;
+                    if self.headEnded { self.endTaken = true; }
+                    return H2Part.head{ status = s, fields = self.head.views.items, end = self.headEnded };
+                }
+            }
+            bytes := self.pending();
+            if bytes.len > 0 {
+                last := self.ended and !self.hasTrailers;
+                try self.take(bytes.len);
+                if last { self.endTaken = true; }
+                return H2Part.data{ bytes = bytes, end = last };
+            }
+            if self.ended {
+                if self.endTaken { raise .Recv; }
+                self.endTaken = true;
+                if self.hasTrailers { return H2Part.trailers{self.trailers.views.items}; }
+                return H2Part.data{ bytes = .[], end = true };
+            }
+            try self.wait();
+        }
+        raise .Recv;
+    }
+
+    // The fields of the head of the response, after its pseudo-fields.
+    headFields :: (self: *H2Stream) -> []H2Header => self.head.views.items;
+
+    // The fields of the block that ended the response after its head.
+    trailerFields :: (self: *H2Stream) -> []H2Header => self.trailers.views.items;
+
+    // The bytes of the body that came and that the caller did not take.
+    pending :: (self: *H2Stream) -> []u8 {
+        if self.view.len > 0 { return self.view; }
+        self.inbox.items[self.inboxAt..]
+    }
+
+    // Takes the first `n` pending bytes. The bytes after them stay pending
+    // in the stream's own buffer. Hands their window back to the server
+    // once half of it is taken.
+    take :: (self: *H2Stream, n: i64) -> !H2Err {
+        counted := self.pending().len - self.uncounted;
+        if self.view.len > 0 {
+            self.view = self.view[n..];
+            self.keep();
+        } else {
+            self.inboxAt += n;
+        }
+        if n > counted {
+            self.uncounted -= n - counted;
+            try self.conn.handBackStream(self, n - counted);
+        }
+    }
+
+    // Waits until the server sends the stream more: a part of the response,
+    // its end, or a reset. Each pending byte counts as taken for the window,
+    // so that the server can send the bytes after them.
+    wait :: (self: *H2Stream) -> !H2Err {
+        self.keep();
+        try self.check();
+        if self.uncounted > 0 {
+            n := self.uncounted;
+            self.uncounted = 0;
+            try self.conn.handBackStream(self, n);
+        }
+        try self.conn.await(self, .recv, self.arrived);
+        try self.check();
+    }
+
+    // Moves the bytes of `view` into the stream's own buffer, where the next
+    // read of the connection leaves them.
+    keep :: (self: *H2Stream) {
+        if self.view.len == 0 { return; }
+        bytes := self.view;
+        self.view = .[];
+        self.hold(bytes);
+    }
+
+    // Adds `bytes` to the end of the pending bytes in the stream's own buffer.
+    hold :: (self: *H2Stream, bytes: []u8) {
+        if self.inboxAt == self.inbox.len {
+            self.inbox.clear();
+            self.inboxAt = 0;
+        } else if self.inboxAt >= 4096 and self.inboxAt * 2 >= self.inbox.len {
+            rest := self.inbox.len - self.inboxAt;
+            c.memmove(self.inbox.items.ptr, *self.inbox.items[self.inboxAt], rest);
+            self.inbox.items.len = rest;
+            self.inboxAt = 0;
+        }
+        h2Put(*self.inbox, bytes);
+    }
+
+    // Raises what ended the stream before its end: a connection that broke,
+    // a server that refused the stream or reset it, or a reset of this side.
+    check :: (self: *H2Stream) -> !H2Err {
+        if b := self.conn.broken { raise b; }
+        if self.refused { raise .Closed; }
+        if code := self.resetCode { raise .Reset{code}; }
+        if self.canceled { raise .Reset{H2_CANCEL}; }
+    }
+
+    // The wait of `want` can end.
+    ready :: (self: *H2Stream, want: H2Want, mark: i64) -> bool {
+        if self.conn.broken != null or self.refused or self.canceled or self.resetCode != null { return true; }
+        if want == .window { return self.ended or self.room() > 0; }
+        self.arrived != mark
+    }
+
+    // Resets the stream with CANCEL where either side of it is still open,
+    // and wakes the fibers that wait on it. It queues RST_STREAM and writes
+    // what the socket takes without a wait.
+    cancel :: (self: *H2Stream) {
+        if self.canceled { return; }
+        self.canceled = true;
+        conn := self.conn;
+        if !(self.sent and self.ended) and conn.broken == null and !self.refused and self.resetCode == null {
+            code := h2U32Bytes(H2_CANCEL);
+            conn.queueFrame(H2_RST_STREAM, 0, self.id, code[..]);
+            conn.flushNow();
+        }
+        conn.wake(self);
+    }
+
+    // Resets the stream where it has not ended, and gives it back to its
+    // connection.
+    close :: (self: *H2Stream) {
+        self.cancel();
+        self.conn.release(self);
+    }
+}
+
+// A connection, its HPACK decoder, its streams and its buffers from `a`, the
 // context.allocator current at `open`.
 H2Conn :: struct {
     conn: ClientConn;
@@ -577,28 +864,35 @@ H2Conn :: struct {
     // from the front of `inbuf`.
     consumed: i64 = 0;
     outbuf: List(u8) = .{};
+    // The bytes of `outbuf` before `outAt` are written.
+    outAt: i64 = 0;
+    // The length of a TLS write that waits for the socket, which its retry
+    // passes again.
+    tlsPending: ?i64 = null;
+    // A fiber writes `outbuf`.
+    flushing: bool = false;
+    // A fiber reads frames.
+    reading: bool = false;
     // The header block of the request that `start` sends.
     block: List(u8) = .{};
-    // A header block that runs on into CONTINUATION frames, gathered.
+    // A header block that runs on into CONTINUATION frames, gathered, for the
+    // stream `blockStream`; 0 where no block is open.
     fragments: List(u8) = .{};
-    // Frames that `send` read while it waited for a window, whole, for `next`
-    // to take in the order they came. The next one starts at `heldAt`.
-    held: List(u8) = .{};
-    heldAt: i64 = 0;
+    blockStream: i64 = 0;
+    blockEnd: bool = false;
+    // The open streams, and the streams given back, kept with their buffers.
+    streams: List(*H2Stream) = .{};
+    spare: List(*H2Stream) = .{};
     nextStream: i64 = 1;
-    // The stream of the request in flight.
-    stream: ?H2Stream = null;
     sendWindow: i64 = H2_DEFAULT_WINDOW;
     recvUnacked: i64 = 0;
     peerInitialWindow: i64 = H2_DEFAULT_WINDOW;
     peerMaxFrame: i64 = H2_DEFAULT_FRAME_SIZE;
     // The server sent GOAWAY: it takes no stream past `lastStream`.
     lastStream: ?i64 = null;
+    // The connection broke with this error, and carries no stream more.
+    broken: ?H2Err = null;
     maxResponseBytes: ?i64 = null;
-    // The moment on the monotonic clock, in the nanoseconds of
-    // `time.monoNs`, by which each read must be done and each write must
-    // begin. Null leaves each wait to the io timeout of `open`.
-    deadline: ?i64 = null;
     ioTimeoutMs: i64 = 0;
 
     // Opens the connection and sends the preface and this side's settings.
@@ -633,13 +927,14 @@ H2Conn :: struct {
         settings : [6]u8 = .[0, H2_SETTINGS_ENABLE_PUSH, 0, 0, 0, 0];
         h2Put(*h.outbuf, H2_PREFACE);
         h.queueFrame(H2_SETTINGS, 0, 0, settings[..]);
-        h.flush() catch |e| {
+        h.flush(null) catch |e| {
             h.close();
             raise e;
         };
         h
     }
 
+    // Closes the connection. Its streams must be closed first.
     close :: (self: *H2Conn) {
         Client.closeConn(*self.conn);
         self.decoder.deinit();
@@ -647,7 +942,17 @@ H2Conn :: struct {
         self.outbuf.deinit();
         self.block.deinit();
         self.fragments.deinit();
-        self.held.deinit();
+        for s in self.streams.items { self.free(s); }
+        for s in self.spare.items { self.free(s); }
+        self.streams.deinit();
+        self.spare.deinit();
+    }
+
+    free :: (self: *H2Conn, s: *H2Stream) {
+        s.head.deinit();
+        s.trailers.deinit();
+        s.inbox.deinit();
+        self.a.deallocBytes(s);
     }
 
     // Sends `req` on a new stream and reads its response, whose storage is
@@ -655,9 +960,8 @@ H2Conn :: struct {
     // in `headers`. A response that ends before the request does is the
     // response.
     request :: (self: *H2Conn, req: H2Request) -> (H2Response, !H2Err) {
-        self.start(req) catch |e| {
-            if e != .Answered { raise e; }
-        };
+        s := try self.start(req);
+        defer s.close();
         status := 0;
         headers : List(H2Header) = .{};
         body : List(u8) = .{};
@@ -674,7 +978,7 @@ H2Conn :: struct {
         }
         reading := true;
         while reading {
-            part := try self.next();
+            part := try s.next();
             match part {
                 case .head: |head| {
                     status = head.status;
@@ -701,14 +1005,19 @@ H2Conn :: struct {
 
     // Opens a new stream and sends the head of `req`, then its body. The
     // request ends with its body, unless `more` is set: then each `send` adds
-    // to the body, and the `send` with `end` set ends the request. A request
-    // still in flight is reset first.
-    start :: (self: *H2Conn, req: H2Request, more: bool = false) -> !H2Err {
-        if self.stream != null { try self.cancel(); }
+    // to the body, and the `send` with `end` set ends the request, and a head
+    // with no body waits in the output buffer for the first `send` or
+    // `flush`. Each wait of the stream ends by `deadline`. Where the server
+    // ends the response before the body is sent, the stream gives the
+    // response.
+    start :: (self: *H2Conn, req: H2Request, more: bool = false, deadline: ?i64 = null) -> (*H2Stream, !H2Err) {
+        if b := self.broken { raise b; }
         if self.lastStream != null or self.nextStream > H2_MAX_WINDOW { raise .Closed; }
-        id := self.nextStream;
+        s := self.newStream();
+        s.id = self.nextStream;
+        s.deadline = deadline;
+        s.sendWindow = self.peerInitialWindow;
         self.nextStream += 2;
-        self.stream = H2Stream{ id = id, sendWindow = self.peerInitialWindow };
 
         self.block.clear();
         hpackField(*self.block, ":method", req.method);
@@ -725,182 +1034,261 @@ H2Conn :: struct {
             ended := at + n == self.block.len;
             flags := if ended then H2_FLAG_END_HEADERS else 0;
             if kind == H2_HEADERS and last { flags |= H2_FLAG_END_STREAM; }
-            self.queueFrame(kind, flags, id, self.block.items[at .. at + n]);
+            self.queueFrame(kind, flags, s.id, self.block.items[at .. at + n]);
             at += n;
             kind = H2_CONTINUATION;
             if ended { break; }
         }
-        if last {
-            self.stream?!.sent = true;
-            try self.flush();
+        if last { s.sent = true; }
+        if req.body.len > 0 {
+            s.send(req.body, !more) catch |e| {
+                if e == .Answered { return s; }
+                s.close();
+                raise e;
+            };
+            return s;
+        }
+        if more { return s; }
+        s.flush() catch |e| {
+            s.close();
+            raise e;
+        };
+        s
+    }
+
+    // A stream for `start`: one given back, or a new one.
+    newStream :: (self: *H2Conn) -> *H2Stream {
+        s : *H2Stream = null;
+        if self.spare.len > 0 {
+            s = self.spare.items[self.spare.len - 1];
+            self.spare.len = self.spare.len - 1;
+            s.* = H2Stream{ conn = self, head = s.head, trailers = s.trailers, inbox = s.inbox };
+            s.inbox.clear();
+        } else {
+            s = mem.create(self.a, H2Stream);
+            s.* = H2Stream{ conn = self, head = H2Fields.init(self.a), trailers = H2Fields.init(self.a), inbox = .{ allocator = self.a } };
+        }
+        self.streams.append(s);
+        s
+    }
+
+    // Takes `s` out of the open streams.
+    release :: (self: *H2Conn, s: *H2Stream) {
+        for t, i in self.streams.items, 0.. {
+            if t != s { continue; }
+            last := self.streams.len - 1;
+            self.streams.items[i] = self.streams.items[last];
+            self.streams.len = last;
+            self.spare.append(s);
             return;
         }
-        try self.send(req.body, !more);
     }
 
-    // Adds `bytes` to the body of the request in flight, in DATA frames that
-    // keep to the windows, and ends the request where `end` is set. Where a
-    // window is shut, it reads frames until the server opens it. Raises
-    // Answered where the server ended the response before the request's end.
-    send :: (self: *H2Conn, bytes: []u8, end: bool) -> !H2Err {
-        s := *self.stream?!;
-        if s.ended or s.answered { raise .Answered; }
-        at := 0;
-        while true {
-            n := bytes.len - at;
-            room := h2Min(h2Min(self.sendWindow, s.sendWindow), self.peerMaxFrame);
-            if n > 0 and room <= 0 {
-                try self.flush();
-                try self.wait(s);
-                continue;
-            }
-            if n > room { n = room; }
-            last := at + n == bytes.len;
-            if n > 0 or (last and end) {
-                self.queueFrame(H2_DATA, if last and end then H2_FLAG_END_STREAM else 0, s.id, bytes[at .. at + n]);
-                self.sendWindow -= n;
-                s.sendWindow -= n;
-                at += n;
-            }
-            if last { break; }
-        }
-        if end { s.sent = true; }
-        try self.flush();
-    }
-
-    // Ends the request in flight, and resets its stream with CANCEL where
-    // either side of it is still open.
-    cancel :: (self: *H2Conn) -> !H2Err {
-        s := self.stream ?? { return; };
-        self.stream = null;
-        if s.sent and s.ended { return; }
-        code := h2U32Bytes(H2_CANCEL);
-        self.queueFrame(H2_RST_STREAM, 0, s.id, code[..]);
-        try self.flush();
-    }
-
-    // The next part of the response to the request in flight. Its fields and
-    // its bytes are views into the connection's buffers, good until the next
-    // `start`, `send` or `next`. The request is done once a part ends the
-    // response and the request has ended.
-    next :: (self: *H2Conn) -> (H2Part, !H2Err) {
-        part := try self.step();
-        while part == null { part = try self.step(); }
-        part?!
-    }
-
-    // Reads one frame and acts on it: the part of the response it gives,
-    // where it gives one.
-    step :: (self: *H2Conn) -> (?H2Part, !H2Err) {
-        frame := try self.nextFrame();
-        if frame.stream == 0 {
-            try self.connectionFrame(frame);
-            return null;
-        }
-        // A DATA frame takes the connection's window whichever stream it is
-        // on, and whether or not its bytes are kept.
-        if frame.kind == H2_DATA { try self.handBackConnection(frame.payload.len); }
-        s := *self.stream?!;
-        if frame.stream != s.id {
-            try self.otherStream(frame);
-            return null;
-        }
-        if frame.kind == H2_HEADERS {
-            block, end := try self.headerBlock(frame);
-            fields := try h2Regular(block);
-            if s.status == null {
-                code := try h2Status(block);
-                if code < 200 {
-                    if end { raise .Protocol; }
-                    return null;
-                }
-                s.status = code;
-                if end { self.ended(s); }
-                return H2Part.head{ status = code, fields = fields, end = end };
-            }
-            if !end { raise .Protocol; }
-            self.ended(s);
-            return H2Part.trailers{fields};
-        }
-        if frame.kind == H2_DATA {
-            data := try h2Unpad(frame);
-            if s.status == null { raise .Protocol; }
-            end := (frame.flags & H2_FLAG_END_STREAM) != 0;
-            if end {
-                self.ended(s);
-            } else {
-                try self.handBackStream(s, frame.payload.len);
-                if data.len == 0 { return null; }
-            }
-            return H2Part.data{ bytes = data, end = end };
-        }
-        if frame.kind == H2_RST_STREAM { try self.reset(frame); }
-        if frame.kind == H2_WINDOW_UPDATE {
-            s.sendWindow += try h2Increment(frame);
-        } else if frame.kind == H2_PUSH_PROMISE or frame.kind == H2_CONTINUATION {
-            raise .Protocol;
+    find :: (self: *H2Conn, id: i64) -> ?*H2Stream {
+        for s in self.streams.items {
+            if s.id == id { return s; }
         }
         null
     }
 
-    // The server ended the response on `s`. The request is done where this
-    // side ended it too.
-    ended :: (self: *H2Conn, s: *H2Stream) {
-        s.ended = true;
-        if s.sent { self.stream = null; }
+    // Waits until `s` has what `want` waits for: for .recv, a frame that
+    // gives the stream something after `mark`; for .window, room in both
+    // windows or the end of the response. One fiber at a time reads frames,
+    // and gives each to its stream. Each other fiber that waits parks until
+    // its stream has what it waits for, or until it is its turn to read.
+    await :: (self: *H2Conn, s: *H2Stream, want: H2Want, mark: i64) -> !H2Err {
+        self.pump(s, want, mark) catch |e| {
+            self.handOff();
+            raise e;
+        };
+        self.handOff();
     }
 
-    // The server reset the stream of the request in flight.
-    reset :: (self: *H2Conn, frame: H2Frame) -> !H2Err {
-        if frame.payload.len != 4 { raise .Protocol; }
-        self.stream = null;
-        code := h2U32(frame.payload, 0);
-        if code == H2_REFUSED_STREAM { raise .Closed; }
-        raise .Reset{code};
-    }
-
-    // A frame on a stream that is not the request in flight: one this side
-    // finished with. Its header blocks still go through the decoder's table.
-    otherStream :: (self: *H2Conn, frame: H2Frame) -> !H2Err {
-        if frame.kind == H2_HEADERS {
-            if frame.stream % 2 == 0 or frame.stream >= self.nextStream { raise .Protocol; }
-            try self.headerBlock(frame);
-        } else if frame.kind == H2_PUSH_PROMISE or frame.kind == H2_CONTINUATION {
-            raise .Protocol;
+    pump :: (self: *H2Conn, s: *H2Stream, want: H2Want, mark: i64) -> !H2Err {
+        while !s.ready(want, mark) {
+            if self.reading {
+                try self.park(s, want);
+                continue;
+            }
+            self.reading = true;
+            self.readOne(s, want) catch |e| {
+                self.reading = false;
+                if e != .Deadline and e != .Canceled { self.fail(e); }
+                raise e;
+            };
+            self.reading = false;
         }
     }
 
-    // Reads one frame while `send` waits for a window. The connection's
-    // frames and the window updates act at once. Each other frame waits in
-    // `held` for `next`, so that the header blocks keep their order.
-    wait :: (self: *H2Conn, s: *H2Stream) -> !H2Err {
-        frame := try self.readFrame();
+    // Parks the fiber on `s` until a frame for the stream wakes it, until it
+    // is its turn to read, or until the deadline of the stream.
+    park :: (self: *H2Conn, s: *H2Stream, want: H2Want) -> !H2Err {
+        io := context.io;
+        timer : ?TimerToken = null;
+        if d := s.deadline {
+            if io.nowNs() >= d { raise .Deadline; }
+            timer = io.armTimer(d, io.currentPark());
+        }
+        canceled := false;
+        if want == .recv {
+            s.recvWaiting = true;
+            io.suspendRaw(*s.recvPark) catch { canceled = true; };
+            s.recvWaiting = false;
+        } else {
+            s.sendWaiting = true;
+            io.suspendRaw(*s.sendPark) catch { canceled = true; };
+            s.sendWaiting = false;
+        }
+        if t := timer { io.cancelTimer(t); }
+        if canceled { raise .Canceled; }
+    }
+
+    // Wakes the fibers that wait on `s`.
+    wake :: (self: *H2Conn, s: *H2Stream) {
+        s.arrived += 1;
+        if s.recvWaiting { context.io.ready(s.recvPark); }
+        if s.sendWaiting { context.io.ready(s.sendPark); }
+    }
+
+    // Where no fiber reads frames, wakes one fiber that waits, to read them.
+    handOff :: (self: *H2Conn) {
+        if self.reading { return; }
+        for s in self.streams.items {
+            if s.recvWaiting {
+                context.io.ready(s.recvPark);
+                return;
+            }
+            if s.sendWaiting {
+                context.io.ready(s.sendPark);
+                return;
+            }
+        }
+    }
+
+    // The connection broke with `e`: each stream raises it.
+    fail :: (self: *H2Conn, e: H2Err) {
+        if self.broken != null { return; }
+        self.broken = e;
+        self.outbuf.clear();
+        self.outAt = 0;
+        self.tlsPending = null;
+        for s in self.streams.items { self.wake(s); }
+    }
+
+    // Reads one frame and gives it to its stream. A DATA frame on `s`, which
+    // the caller waits to receive, stays in the read buffer as the view of
+    // `s`.
+    readOne :: (self: *H2Conn, s: *H2Stream, want: H2Want) -> !H2Err {
+        frame := try self.readFrame(s.deadline);
+        if self.blockStream != 0 and frame.kind != H2_CONTINUATION { raise .Protocol; }
         if frame.stream == 0 {
-            try self.connectionFrame(frame);
+            try self.connectionFrame(frame, s.deadline);
+            return;
+        }
+        if frame.kind == H2_DATA {
+            try self.dataFrame(frame, if want == .recv then s else null, s.deadline);
+            return;
+        }
+        if frame.kind == H2_HEADERS or frame.kind == H2_CONTINUATION {
+            try self.headerFrame(frame);
+            return;
+        }
+        if frame.kind == H2_PUSH_PROMISE { raise .Protocol; }
+        if frame.kind == H2_RST_STREAM {
+            if frame.payload.len != 4 { raise .Protocol; }
+            t := self.find(frame.stream) ?? { return; };
+            code := h2U32(frame.payload, 0);
+            if code == H2_REFUSED_STREAM { t.refused = true; } else { t.resetCode = code; }
+            self.wake(t);
             return;
         }
         if frame.kind == H2_WINDOW_UPDATE {
-            if frame.stream == s.id { s.sendWindow += try h2Increment(frame); }
-            return;
-        }
-        if frame.kind == H2_RST_STREAM {
-            if frame.stream == s.id { try self.reset(frame); }
-            return;
-        }
-        if self.heldAt == self.held.len {
-            self.held.clear();
-            self.heldAt = 0;
-        }
-        head := h2FrameHead(frame.payload.len, frame.kind, frame.flags, frame.stream);
-        h2Put(*self.held, head[..]);
-        h2Put(*self.held, frame.payload);
-        if frame.stream == s.id and (frame.kind == H2_HEADERS or frame.kind == H2_DATA) and (frame.flags & H2_FLAG_END_STREAM) != 0 {
-            s.answered = true;
-            raise .Answered;
+            n := try h2Increment(frame);
+            t := self.find(frame.stream) ?? { return; };
+            t.sendWindow += n;
+            self.wake(t);
         }
     }
 
-    connectionFrame :: (self: *H2Conn, frame: H2Frame) -> !H2Err {
+    // A DATA frame takes the connection's window whichever stream it is on,
+    // and whether or not its bytes are kept. Its padding goes back to the
+    // stream's window at once.
+    dataFrame :: (self: *H2Conn, frame: H2Frame, reader: ?*H2Stream, deadline: ?i64) -> !H2Err {
+        try self.handBackConnection(frame.payload.len, deadline);
+        t := self.find(frame.stream) ?? { return; };
+        if t.status == null or t.ended { raise .Protocol; }
+        data := try h2Unpad(frame);
+        mine := false;
+        if r := reader { mine = r == t; }
+        if mine and t.view.len == 0 and t.inboxAt == t.inbox.len {
+            t.view = data;
+        } else {
+            t.hold(data);
+        }
+        t.uncounted += data.len;
+        if (frame.flags & H2_FLAG_END_STREAM) != 0 {
+            t.ended = true;
+        } else if frame.payload.len > data.len {
+            try self.handBackStream(t, frame.payload.len - data.len);
+        }
+        self.wake(t);
+    }
+
+    // A HEADERS frame, or a CONTINUATION frame of the block that one opened.
+    headerFrame :: (self: *H2Conn, frame: H2Frame) -> !H2Err {
+        if frame.kind == H2_CONTINUATION {
+            if self.blockStream != frame.stream { raise .Protocol; }
+            h2Put(*self.fragments, frame.payload);
+            if (frame.flags & H2_FLAG_END_HEADERS) == 0 { return; }
+            self.blockStream = 0;
+            try self.headerBlock(frame.stream, self.fragments.items, self.blockEnd);
+            return;
+        }
+        fragment := try h2Unpad(frame);
+        if (frame.flags & H2_FLAG_PRIORITY) != 0 {
+            if fragment.len < 5 { raise .Protocol; }
+            fragment = fragment[5..];
+        }
+        end := (frame.flags & H2_FLAG_END_STREAM) != 0;
+        if (frame.flags & H2_FLAG_END_HEADERS) != 0 {
+            try self.headerBlock(frame.stream, fragment, end);
+            return;
+        }
+        self.fragments.clear();
+        h2Put(*self.fragments, fragment);
+        self.blockStream = frame.stream;
+        self.blockEnd = end;
+    }
+
+    // The header block `block` of the stream `id`, whole. Each block goes
+    // through the decoder's table, on a stream this side finished with too.
+    headerBlock :: (self: *H2Conn, id: i64, block: []u8, end: bool) -> !H2Err {
+        fields := try self.decoder.fields(block);
+        t := self.find(id) ?? {
+            if id % 2 == 0 or id >= self.nextStream { raise .Protocol; }
+            return;
+        };
+        if t.ended { raise .Protocol; }
+        regular := try h2Regular(fields);
+        if t.status == null {
+            code := try h2Status(fields);
+            if code < 200 {
+                if end { raise .Protocol; }
+                return;
+            }
+            t.status = code;
+            t.head.set(regular);
+            t.headEnded = end;
+        } else {
+            if !end { raise .Protocol; }
+            t.trailers.set(regular);
+            t.hasTrailers = true;
+        }
+        if end { t.ended = true; }
+        self.wake(t);
+    }
+
+    connectionFrame :: (self: *H2Conn, frame: H2Frame, deadline: ?i64) -> !H2Err {
         if frame.kind == H2_SETTINGS {
             if (frame.flags & H2_FLAG_ACK) != 0 { return; }
             if frame.payload.len % 6 != 0 { raise .Protocol; }
@@ -910,7 +1298,10 @@ H2Conn :: struct {
                 value := h2U32(frame.payload, at + 2);
                 if id == H2_SETTINGS_INITIAL_WINDOW_SIZE {
                     if value > H2_MAX_WINDOW { raise .Protocol; }
-                    if self.stream != null { self.stream?!.sendWindow += value - self.peerInitialWindow; }
+                    for s in self.streams.items {
+                        s.sendWindow += value - self.peerInitialWindow;
+                        self.wake(s);
+                    }
                     self.peerInitialWindow = value;
                 } else if id == H2_SETTINGS_MAX_FRAME_SIZE {
                     if value < H2_DEFAULT_FRAME_SIZE or value > 0xFFFFFF { raise .Protocol; }
@@ -919,29 +1310,31 @@ H2Conn :: struct {
                 at += 6;
             }
             self.queueFrame(H2_SETTINGS, H2_FLAG_ACK, 0, .[]);
-            try self.flush();
+            try self.flush(deadline);
             return;
         }
         if frame.kind == H2_PING {
             if frame.payload.len != 8 { raise .Protocol; }
             if (frame.flags & H2_FLAG_ACK) != 0 { return; }
             self.queueFrame(H2_PING, H2_FLAG_ACK, 0, frame.payload);
-            try self.flush();
+            try self.flush(deadline);
             return;
         }
         if frame.kind == H2_WINDOW_UPDATE {
             self.sendWindow += try h2Increment(frame);
+            for s in self.streams.items {
+                if s.sendWaiting { self.wake(s); }
+            }
             return;
         }
         if frame.kind == H2_GOAWAY {
             if frame.payload.len < 8 { raise .Protocol; }
             last := h2U32(frame.payload, 0) & H2_MAX_WINDOW;
             self.lastStream = last;
-            if s := self.stream {
-                if last < s.id {
-                    self.stream = null;
-                    raise .Closed;
-                }
+            for s in self.streams.items {
+                if s.id <= last { continue; }
+                s.refused = true;
+                self.wake(s);
             }
             return;
         }
@@ -950,74 +1343,37 @@ H2Conn :: struct {
         if frame.kind <= H2_CONTINUATION { raise .Protocol; }
     }
 
-    // The fields of the header block that `frame` starts, gathered from the
-    // CONTINUATION frames that end it, and whether the block ends its
-    // stream. The fields are views into the decoder's storage, good until
-    // its next block.
-    headerBlock :: (self: *H2Conn, frame: H2Frame) -> ([]H2Header, bool, !H2Err) {
-        fragment := try h2Unpad(frame);
-        if (frame.flags & H2_FLAG_PRIORITY) != 0 {
-            if fragment.len < 5 { raise .Protocol; }
-            fragment = fragment[5..];
-        }
-        end := (frame.flags & H2_FLAG_END_STREAM) != 0;
-        if (frame.flags & H2_FLAG_END_HEADERS) != 0 {
-            fields := try self.decoder.fields(fragment);
-            return fields, end;
-        }
-        self.fragments.clear();
-        h2Put(*self.fragments, fragment);
-        while true {
-            next := try self.nextFrame();
-            if next.kind != H2_CONTINUATION or next.stream != frame.stream { raise .Protocol; }
-            h2Put(*self.fragments, next.payload);
-            if (next.flags & H2_FLAG_END_HEADERS) != 0 { break; }
-        }
-        fields := try self.decoder.fields(self.fragments.items);
-        return fields, end;
-    }
-
     // Counts `n` taken-in bytes against the connection's window, and hands
     // the window back to the server once half of it is used.
-    handBackConnection :: (self: *H2Conn, n: i64) -> !H2Err {
+    handBackConnection :: (self: *H2Conn, n: i64, deadline: ?i64) -> !H2Err {
         self.recvUnacked += n;
         if self.recvUnacked < H2_DEFAULT_WINDOW / 2 { return; }
         h2WindowUpdate(self, 0, self.recvUnacked);
         self.recvUnacked = 0;
-        try self.flush();
+        try self.flush(deadline);
     }
 
     // The same for the window of a stream that goes on.
     handBackStream :: (self: *H2Conn, stream: *H2Stream, n: i64) -> !H2Err {
         stream.unacked += n;
-        if stream.unacked < H2_DEFAULT_WINDOW / 2 { return; }
+        if stream.ended or stream.unacked < H2_DEFAULT_WINDOW / 2 { return; }
         h2WindowUpdate(self, stream.id, stream.unacked);
         stream.unacked = 0;
-        try self.flush();
+        try self.flush(stream.deadline);
     }
 
-    // The next frame for `next`: the first that `send` held, else one read
-    // off the connection.
-    nextFrame :: (self: *H2Conn) -> (H2Frame, !H2Err) {
-        if self.heldAt == self.held.len { return try self.readFrame(); }
-        head := self.held.items[self.heldAt..];
-        length := h2Length(head);
-        self.heldAt += 9 + length;
-        h2Frame(head, length)
-    }
-
-    readFrame :: (self: *H2Conn) -> (H2Frame, !H2Err) {
-        try self.fill(9);
+    readFrame :: (self: *H2Conn, deadline: ?i64) -> (H2Frame, !H2Err) {
+        try self.fill(9, deadline);
         length := h2Length(self.inbuf.items);
         if length > H2_DEFAULT_FRAME_SIZE { raise .Protocol; }
-        try self.fill(9 + length);
+        try self.fill(9 + length, deadline);
         self.consumed = 9 + length;
         h2Frame(self.inbuf.items, length)
     }
 
     // Reads until the buffer holds `n` bytes past the last frame. A read that
     // would block waits for the socket.
-    fill :: (self: *H2Conn, n: i64) -> !H2Err {
+    fill :: (self: *H2Conn, n: i64, deadline: ?i64) -> !H2Err {
         if self.consumed > 0 {
             rest := self.inbuf.len - self.consumed;
             if rest > 0 { c.memmove(self.inbuf.items.ptr, *self.inbuf.items[self.consumed], rest); }
@@ -1026,16 +1382,16 @@ H2Conn :: struct {
         }
         self.inbuf.ensureCapacity(n);
         while self.inbuf.len < n {
-            try self.bound();
+            try h2Bound(deadline);
             room := self.inbuf.cap - self.inbuf.len;
             if tls := self.conn.tls {
                 got, step := tls.read(*self.inbuf.items.ptr[self.inbuf.len], room);
                 if step == TlsStep.Done {
                     self.inbuf.items.len += got;
                 } else if step == TlsStep.WantRead {
-                    try self.waitSocket(.read, H2Err.Recv);
+                    try self.waitSocket(.read, H2Err.Recv, deadline);
                 } else if step == TlsStep.WantWrite {
-                    try self.waitSocket(.write, H2Err.Recv);
+                    try self.waitSocket(.write, H2Err.Recv, deadline);
                 } else {
                     raise .Recv;
                 }
@@ -1047,29 +1403,23 @@ H2Conn :: struct {
                     raise .Recv;
                 } else {
                     e := socket.errno();
-                    if socket.isWouldblock(e) { try self.waitSocket(.read, H2Err.Recv); }
+                    if socket.isWouldblock(e) { try self.waitSocket(.read, H2Err.Recv, deadline); }
                     else if e != posix.EINTR { raise .Recv; }
                 }
             }
         }
     }
 
-    // Raises Deadline where the deadline has passed.
-    bound :: (self: *H2Conn) -> !H2Err {
-        if d := self.deadline {
-            if d - time.monoNs() <= 0 { raise .Deadline; }
-        }
-    }
-
-    // Waits until the socket is ready for `want`, until the deadline or, without
-    // one, for at most the io timeout of `open`. A wait that the deadline ends
-    // raises Deadline, and one that the io timeout ends raises `fault`.
-    waitSocket :: (self: *H2Conn, want: FdWant, fault: H2Err) -> !H2Err {
-        end := self.deadline;
+    // Waits until the socket is ready for `want`, until `deadline` or,
+    // without one, for at most the io timeout of `open`. A wait that the
+    // deadline ends raises Deadline, one that the io timeout ends raises
+    // `fault`, and one that a cancel of the task ends raises Canceled.
+    waitSocket :: (self: *H2Conn, want: FdWant, fault: H2Err, deadline: ?i64) -> !H2Err {
+        end := deadline;
         if end == null and self.ioTimeoutMs > 0 { end = context.io.nowNs() + self.ioTimeoutMs * 1000000; }
-        w := context.io.waitFd(self.conn.fd, want, end) catch { raise fault; };
+        w := context.io.waitFd(self.conn.fd, want, end) catch { raise .Canceled; };
         if w == .ready { return; }
-        if self.deadline != null { raise .Deadline; }
+        if deadline != null { raise .Deadline; }
         raise fault;
     }
 
@@ -1081,46 +1431,75 @@ H2Conn :: struct {
 
     // Writes the frames queued. Where the deadline has passed, nothing is
     // written and the frames stay queued. A write that would block waits for
-    // the socket. A write or a wait that fails raises Send and breaks the
-    // connection: a frame can be cut, and a TLS session holds a record that
-    // only the same write can finish.
-    flush :: (self: *H2Conn) -> !H2Err {
-        if self.outbuf.len == 0 { return; }
-        try self.bound();
-        at := 0;
-        while at < self.outbuf.len {
-            want : ?FdWant = null;
-            if tls := self.conn.tls {
-                n, step := tls.write(*self.outbuf.items.ptr[at], self.outbuf.len - at);
-                if step == TlsStep.Done {
-                    at += n;
-                } else if step == TlsStep.WantRead {
-                    want = .read;
-                } else if step == TlsStep.WantWrite {
-                    want = .write;
-                } else {
-                    self.outbuf.clear();
-                    raise .Send;
-                }
-            } else {
-                n := socket.sendNoSigpipe(self.conn.fd, *self.outbuf.items.ptr[at], self.outbuf.len - at);
-                if n > 0 {
-                    at += n;
-                } else if n < 0 and socket.isWouldblock(socket.errno()) {
-                    want = .write;
-                } else if n == 0 or socket.errno() != posix.EINTR {
-                    self.outbuf.clear();
-                    raise .Send;
-                }
-            }
+    // the socket. Where another fiber writes, it writes these frames too. A
+    // write that fails, or a wait that the deadline or the io timeout ends,
+    // raises Send and breaks the connection: a frame can be cut, and a TLS
+    // session holds a record that only the same write can finish. A wait that
+    // a cancel of the task ends leaves the rest queued.
+    flush :: (self: *H2Conn, deadline: ?i64) -> !H2Err {
+        if b := self.broken { raise b; }
+        if self.flushing or self.outAt == self.outbuf.len { return; }
+        try h2Bound(deadline);
+        self.flushing = true;
+        defer { self.flushing = false; }
+        while self.outAt < self.outbuf.len {
+            want := try self.write();
             if w := want {
-                self.waitSocket(w, H2Err.Send) catch {
-                    self.outbuf.clear();
+                self.waitSocket(w, H2Err.Send, deadline) catch |e| {
+                    if e == .Canceled { raise e; }
+                    self.fail(.Send);
                     raise .Send;
                 };
             }
         }
         self.outbuf.clear();
+        self.outAt = 0;
+    }
+
+    // Writes what the socket takes of the frames queued, without a wait.
+    flushNow :: (self: *H2Conn) {
+        if self.flushing or self.broken != null { return; }
+        while self.outAt < self.outbuf.len {
+            want := self.write() catch { return; };
+            if want != null { return; }
+        }
+        self.outbuf.clear();
+        self.outAt = 0;
+    }
+
+    // One write of the queued frames: what the socket waits for where it
+    // takes nothing now. A write that fails breaks the connection.
+    write :: (self: *H2Conn) -> (?FdWant, !H2Err) {
+        if tls := self.conn.tls {
+            n := self.tlsPending ?? self.outbuf.len - self.outAt;
+            got, step := tls.write(*self.outbuf.items.ptr[self.outAt], n);
+            if step == TlsStep.Done {
+                self.tlsPending = null;
+                self.outAt += got;
+                return null;
+            }
+            self.tlsPending = n;
+            if step == TlsStep.WantRead { return .read; }
+            if step == TlsStep.WantWrite { return .write; }
+        } else {
+            n := socket.sendNoSigpipe(self.conn.fd, *self.outbuf.items.ptr[self.outAt], self.outbuf.len - self.outAt);
+            if n > 0 {
+                self.outAt += n;
+                return null;
+            }
+            e := socket.errno();
+            if n < 0 and socket.isWouldblock(e) { return .write; }
+            if n < 0 and e == posix.EINTR { return null; }
+        }
+        self.fail(.Send);
+        raise .Send;
+    }
+}
+
+// Raises Deadline where `deadline` has passed.
+private h2Bound :: (deadline: ?i64) -> !H2Err {
+    if d := deadline {
+        if d - time.monoNs() <= 0 { raise .Deadline; }
     }
 }
 
