@@ -1,0 +1,98 @@
+// The server grants windows of 2 GB and does not read for 450 ms. A call
+// sends 8 MB under a deadline of 300 ms: its write stops in a frame when the
+// deadline passes, and the call raises DeadlineExceeded. The rest of that
+// frame never goes, so the channel drops the connection, and the next call
+// opens a new one.
+@import "modules/std.sx";
+@import "modules/std/grpc.sx";
+@import "grpc/peer.sx";
+guide :: @import "grpc/guide.pb.sx";
+..io;
+
+inline if @run proto.refresh("grpc/guide.proto", "grpc/guide.pb.sx") {
+    @error("guide.pb.sx was behind: build again");
+}
+
+// Reads `n` bytes of `fd` into `scratch`, which keeps them where `n` fits in
+// it. Gives the count that came before the end of the connection.
+take :: (fd: i32, n: i64, scratch: []u8) -> i64 {
+    got := 0;
+    while got < n {
+        at := if n <= scratch.len then got else 0;
+        room := if n - got < scratch.len - at then n - got else scratch.len - at;
+        k := c.read(fd, *scratch[at], room);
+        if k <= 0 { return got; }
+        got += k;
+    }
+    got
+}
+
+// Reads frames until the client closes the connection. Gives whether the
+// connection ended inside a frame.
+endsInsideAFrame :: (fd: i32) -> bool {
+    scratch := context.allocator.alloc(u8, 65536);
+    got := take(fd, 9, scratch);
+    while got == 9 {
+        length := (scratch[0].(i64) << 16) | (scratch[1].(i64) << 8) | scratch[2].(i64);
+        if take(fd, length, scratch) < length { return true; }
+        got = take(fd, 9, scratch);
+    }
+    got > 0
+}
+
+peerMain :: (arg: *void) -> *void abi(.c) {
+    p : *Peer = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        if !p.accept() { return null; }
+        window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
+        p.write(0x4, 0, 0, window[..]);
+        increment : [4]u8 = .[0x7F, 0xFF, 0, 0];
+        p.write(0x8, 0, 0, increment[..]);
+        context.io.sleep(450) catch {};
+        p.log.write(format("connection 1 ends inside a frame: {}\n", endsInsideAFrame(p.fd)));
+        c.close(p.fd);
+
+        w := context.io.waitFd(p.listener, .read, context.io.nowMs() + 3000) catch { return null; };
+        if w == .timedOut {
+            p.log.write("no second connection\n");
+            c.close(p.listener);
+            return null;
+        }
+        if !p.accept() { return null; }
+        r := p.request() ?? { return null; };
+        if !p.body(*r) { return null; }
+        p.head(r.stream);
+        feature := guide.Feature{ name = "on a new connection" };
+        p.write(0x0, 0, r.stream, grpcFrame(*feature));
+        p.trailers(r.stream, "0", "");
+        p.close();
+    }
+    null
+}
+
+main :: () -> i32 {
+    peer := Peer.open();
+    t, te := thread.Thread.spawn(peerMain, *peer);
+    if te { return 1; }
+
+    ch := grpc.dial(peer.target()) catch |e| { print("dial: {}\n", e); return 1; };
+    bytes := context.allocator.alloc(u8, 8 << 20);
+    c.memset(bytes.ptr, 'a', bytes.len);
+    big := guide.Feature{ name = string{ ptr = bytes.ptr, len = bytes.len } };
+    push .{ grpcDeadline = grpc.within(300) } {
+        _, late := ch.unary(guide.Feature, "/guide.Guide/GetFeature", *big);
+        print("the call of 8 MB: {}\n", late);
+    }
+
+    client := guide.GuideClient{ channel = *ch };
+    push .{ grpcDeadline = grpc.within(2000) } {
+        next, e := client.getFeature(.{ latitude = 1 });
+        if e { print("the next call: {}\n", e); } else { print("the next call: {}\n", next.name); }
+    }
+    ch.close();
+
+    t.join();
+    print("peer:\n{}", peer.log.finish());
+    0
+}
