@@ -597,11 +597,9 @@ H2Conn :: struct {
     maxResponseBytes: ?i64 = null;
     // The moment on the monotonic clock, in the nanoseconds of
     // `time.monoNs`, by which each read must be done and each write must
-    // begin. Null leaves them to the io timeout of `open`.
+    // begin. Null leaves each wait to the io timeout of `open`.
     deadline: ?i64 = null;
     ioTimeoutMs: i64 = 0;
-    // The socket's timeouts were last set for a deadline.
-    timed: bool = false;
 
     // Opens the connection and sends the preface and this side's settings.
     // With `opts.tls`, the dialer must offer "h2" through ALPN, and the
@@ -1017,8 +1015,8 @@ H2Conn :: struct {
         h2Frame(self.inbuf.items, length)
     }
 
-    // Reads until the buffer holds `n` bytes past the last frame. Under a
-    // deadline, a read that times out before the deadline goes again.
+    // Reads until the buffer holds `n` bytes past the last frame. A read that
+    // would block waits for the socket.
     fill :: (self: *H2Conn, n: i64) -> !H2Err {
         if self.consumed > 0 {
             rest := self.inbuf.len - self.consumed;
@@ -1034,7 +1032,11 @@ H2Conn :: struct {
                 got, step := tls.read(*self.inbuf.items.ptr[self.inbuf.len], room);
                 if step == TlsStep.Done {
                     self.inbuf.items.len += got;
-                } else if step != TlsStep.WantRead or self.deadline == null {
+                } else if step == TlsStep.WantRead {
+                    try self.waitSocket(.read, H2Err.Recv);
+                } else if step == TlsStep.WantWrite {
+                    try self.waitSocket(.write, H2Err.Recv);
+                } else {
                     raise .Recv;
                 }
             } else {
@@ -1045,28 +1047,35 @@ H2Conn :: struct {
                     raise .Recv;
                 } else {
                     e := socket.errno();
-                    if e != posix.EINTR and (self.deadline == null or !socket.isWouldblock(e)) { raise .Recv; }
+                    if socket.isWouldblock(e) { try self.waitSocket(.read, H2Err.Recv); }
+                    else if e != posix.EINTR { raise .Recv; }
                 }
             }
         }
     }
 
-    // Bounds the next read or write by the deadline: raises Deadline where
-    // it has passed, else sets the socket's timeouts to the time left.
-    // Without a deadline, the socket has the io timeout of `open`.
+    // Raises Deadline where the deadline has passed.
     bound :: (self: *H2Conn) -> !H2Err {
         if d := self.deadline {
-            left := d - time.monoNs();
-            if left <= 0 { raise .Deadline; }
-            self.timed = true;
-            if !socket.setIoTimeoutUs(self.conn.fd, (left + 999) / 1000) { raise .Recv; }
-            return;
+            if d - time.monoNs() <= 0 { raise .Deadline; }
         }
-        if !self.timed { return; }
-        self.timed = false;
-        base : ?i64 = null;
-        if self.ioTimeoutMs > 0 { base = self.ioTimeoutMs * 1000; }
-        if !socket.setIoTimeoutUs(self.conn.fd, base) { raise .Recv; }
+    }
+
+    // Waits until the socket is ready for `want`, until the deadline or, without
+    // one, for at most the io timeout of `open`. A wait that the deadline ends
+    // raises Deadline, and one that the io timeout ends raises `fault`.
+    waitSocket :: (self: *H2Conn, want: FdWant, fault: H2Err) -> !H2Err {
+        try self.bound();
+        end : ?i64 = null;
+        if d := self.deadline {
+            end = context.io.nowMs() + (d - time.monoNs() + 999999) / 1000000;
+        } else if self.ioTimeoutMs > 0 {
+            end = context.io.nowMs() + self.ioTimeoutMs;
+        }
+        w := context.io.waitFd(self.conn.fd, want, end) catch { raise fault; };
+        if w == .ready { return; }
+        try self.bound();
+        raise fault;
     }
 
     queueFrame :: (self: *H2Conn, kind: i64, flags: i64, stream: i64, payload: []u8) {
@@ -1077,27 +1086,41 @@ H2Conn :: struct {
 
     // Writes the frames queued. Where the deadline has passed, nothing is
     // written and the frames stay queued; a write that fails breaks the
-    // connection.
+    // connection. A write that would block waits for the socket.
     flush :: (self: *H2Conn) -> !H2Err {
         if self.outbuf.len == 0 { return; }
         try self.bound();
         at := 0;
         while at < self.outbuf.len {
+            want : ?FdWant = null;
             if tls := self.conn.tls {
                 n, step := tls.write(*self.outbuf.items.ptr[at], self.outbuf.len - at);
-                if step != TlsStep.Done {
+                if step == TlsStep.Done {
+                    at += n;
+                } else if step == TlsStep.WantRead {
+                    want = .read;
+                } else if step == TlsStep.WantWrite {
+                    want = .write;
+                } else {
                     self.outbuf.clear();
                     raise .Send;
                 }
-                at += n;
             } else {
                 n := socket.sendNoSigpipe(self.conn.fd, *self.outbuf.items.ptr[at], self.outbuf.len - at);
                 if n > 0 {
                     at += n;
+                } else if n < 0 and socket.isWouldblock(socket.errno()) {
+                    want = .write;
                 } else if n == 0 or socket.errno() != posix.EINTR {
                     self.outbuf.clear();
                     raise .Send;
                 }
+            }
+            if w := want {
+                self.waitSocket(w, H2Err.Send) catch |e| {
+                    self.outbuf.clear();
+                    raise e;
+                };
             }
         }
         self.outbuf.clear();
