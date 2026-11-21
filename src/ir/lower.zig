@@ -3170,6 +3170,7 @@ pub const Lowering = struct {
         // fabricate an empty-struct stub — that surfaces as `R{}` downstream.
         // Return `.unresolved` so callers (e.g. lambda return-type inference,
         // call-site `$R` inference) treat it as not-yet-known.
+        if (node.data == .error_type_expr and node.data.error_type_expr.binder) return .unresolved;
         if (node.data == .type_expr and node.data.type_expr.is_generic) {
             // A VALUE param (`$N: u32`) named in a TYPE position is a
             // compile-time integer, so `resolveBinding` above found no TYPE

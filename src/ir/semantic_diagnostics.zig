@@ -1119,10 +1119,19 @@ pub const UnknownTypeChecker = struct {
             // here with a precise diagnostic — "unknown error set" for an
             // undeclared name, "expected an error set" for a name that resolves
             // to a non-error-set type or a value.
-            .error_type_expr => |ete| for (ete.operands) |set|
-                self.reportIfNotErrorSet(set, node.span),
+            .error_type_expr => |ete| for (ete.operands) |set| {
+                if (ete.binder or self.namesTypeParam(set, in_scope)) continue;
+                self.reportIfNotErrorSet(set, node.span);
+            },
             else => {},
         }
+    }
+
+    /// TRUE when `name` is a type parameter in scope: a channel `!E` names
+    /// the set the instance binds `E` to.
+    fn namesTypeParam(self: UnknownTypeChecker, name: []const u8, in_scope: []const ast.StructTypeParam) bool {
+        for (in_scope) |tp| if (std.mem.eql(u8, tp.name, name)) return self.isTypeParam(tp);
+        return false;
     }
 
     /// TRUE when the spelling reaches an error set over a namespace edge

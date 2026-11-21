@@ -907,6 +907,7 @@ pub fn matchTypeParam(_: *Lowering, type_node: *const Node, tp_name: []const u8)
             for (pt.args) |a| if (matchTypeParamStatic(a, tp_name)) break :blk true;
             break :blk false;
         },
+        .error_type_expr => |ete| ete.binder and std.mem.eql(u8, ete.operands[0], tp_name),
         else => false,
     };
 }
@@ -953,6 +954,7 @@ pub fn matchTypeParamStatic(type_node: *const Node, tp_name: []const u8) bool {
             for (pt.args) |a| if (matchTypeParamStatic(a, tp_name)) break :blk true;
             break :blk false;
         },
+        .error_type_expr => |ete| ete.binder and std.mem.eql(u8, ete.operands[0], tp_name),
         else => false,
     };
 }
@@ -1111,6 +1113,7 @@ fn extractBinder(self: *Lowering, type_node: *const Node, arg_ty: TypeId, tp_nam
         // body hands back.
         .tuple_type_expr => |tt| extractFromFields(self, tt.field_types, arg_ty, tp_name, from),
         .return_type_expr => |rt| extractFromFields(self, rt.field_types, arg_ty, tp_name, from),
+        .error_type_expr => |ete| if (ete.binder and std.mem.eql(u8, ete.operands[0], tp_name)) arg_ty else null,
         .parameterized_type_expr => |pt| blk: {
             // A generic-struct param head (`Box($T)`, also reached recursively
             // for a pointer-wrapped `*Box($T)`): the arg is a monomorphized

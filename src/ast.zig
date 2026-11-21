@@ -914,6 +914,9 @@ pub const ErrorTypeExpr = struct {
     /// (bare `!`); one entry = a named set or qualified member (`!IoErr.Failed`);
     /// more = a parenthesized composition (`!(A | B)`).
     operands: []const []const u8 = &.{},
+    /// `!$E`: the one operand introduces a binder that takes the channel of
+    /// the callable it is matched against.
+    binder: bool = false,
 
     /// The single operand when the channel names one set or member; null when
     /// it is inferred or composed.
