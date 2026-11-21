@@ -622,7 +622,7 @@ pub const CallResolver = struct {
                 .resolved => |owner_ty| head: {
                     if (self.l.plainStructMethod(owner_ty, cfa.field)) |method|
                         return self.plainStructMethodPlan(method, c, false);
-                    if (self.l.hasPlainStructAuthor(owner_ty))
+                    if (self.l.methodSetIsKnown(owner_ty))
                         return .{ .kind = .unresolved, .return_type = .unresolved };
                     break :head owner_ty;
                 },

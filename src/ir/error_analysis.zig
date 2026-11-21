@@ -119,7 +119,7 @@ pub const ErrorAnalysis = struct {
             },
             .field_access => |fa| {
                 if (!self.headIsBinding(enclosing_fd, fa.object)) switch (self.l.staticStructHead(fa.object)) {
-                    .resolved => |owner_ty| if (self.l.hasPlainStructAuthor(owner_ty) or self.isVariant(owner_ty, fa.field))
+                    .resolved => |owner_ty| if (self.l.methodSetIsKnown(owner_ty) or self.isVariant(owner_ty, fa.field))
                         return self.memberSelection(owner_ty, fa.field),
                     .ambiguous, .not_visible => return null,
                     .none => {},
@@ -704,7 +704,7 @@ pub const ErrorAnalysis = struct {
         if (self.l.plainStructMethod(ty, method)) |m| return m.fd;
         if (self.nominalName(ty)) |name| {
             if (self.l.genericInstanceMethod(name, method)) |gm| return gm.fd;
-            if (!self.l.hasPlainStructAuthor(ty)) {
+            if (!self.l.methodSetIsKnown(ty)) {
                 if (self.qualifiedDecl(name, method)) |fd| return fd;
             }
         }

@@ -5587,6 +5587,7 @@ pub const Lowering = struct {
     pub const reserveStructLayout = lower_nominal.reserveStructLayout;
     pub const staticStructHead = lower_nominal.staticStructHead;
     pub const hasPlainStructAuthor = lower_nominal.hasPlainStructAuthor;
+    pub const methodSetIsKnown = lower_nominal.methodSetIsKnown;
     pub const plainStructOwnerType = lower_nominal.plainStructOwnerType;
     pub const plainStructMethod = lower_nominal.plainStructMethod;
     pub const plainStructAdoptableMethod = lower_nominal.plainStructAdoptableMethod;
