@@ -2919,7 +2919,7 @@ pub const Lowering = struct {
     /// falls back to bare-leaf resolution of the whole dotted name, which is how
     /// a c_import- or library-qualified type registered under exactly that
     /// dotted name resolves.
-    fn resolveDottedType(self: *Lowering, name: []const u8, leaf_is_raw: bool, span: ast.Span) ?TypeId {
+    fn resolveDottedType(self: *Lowering, name: []const u8, prefix_is_raw: bool, leaf_is_raw: bool, span: ast.Span) ?TypeId {
         const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
         switch (self.qualifiedMemberVerdict(name)) {
             .selected => |sel| return self.selectedMemberType(sel, leaf_is_raw, span),
@@ -2953,7 +2953,7 @@ pub const Lowering = struct {
         }
         if (self.diagnostics) |d| {
             const ambiguous = if (self.current_source_file orelse self.main_file) |from|
-                self.selectNominalLeaf(prefix, self.environmentForSource(from).?, false) == .ambiguous
+                self.selectNominalLeaf(prefix, self.environmentForSource(from).?, prefix_is_raw) == .ambiguous
             else
                 false;
             if (ambiguous)
@@ -3078,9 +3078,14 @@ pub const Lowering = struct {
         if (node.data == .field_access) {
             if (self.qualifiedTypeName(node)) |qname| {
                 defer self.alloc.free(qname);
-                const leaf_is_raw = node.data.field_access.field_is_raw;
-                if (self.resolveDottedType(qname, leaf_is_raw, node.span)) |t| return t;
-                return self.resolveNominalLeaf(qname, leaf_is_raw, node.span);
+                const fa = node.data.field_access;
+                const prefix_is_raw = switch (fa.object.data) {
+                    .identifier => |id| id.is_raw,
+                    .field_access => |object| object.field_is_raw,
+                    else => unreachable,
+                };
+                if (self.resolveDottedType(qname, prefix_is_raw, fa.field_is_raw, node.span)) |t| return t;
+                return self.resolveNominalLeaf(qname, fa.field_is_raw, node.span);
             }
         }
         // A parenthesized type-list element (`-> (T, !)`, `-> (A, B)`) must
@@ -3196,7 +3201,8 @@ pub const Lowering = struct {
         // global compat maps.
         switch (node.data) {
             .type_expr => |te| {
-                if (self.resolveDottedType(te.name, te.is_raw, node.span)) |t| return t;
+                const prefix_is_raw = if (te.qualifier_is_raw.len > 0) te.qualifier_is_raw[te.qualifier_is_raw.len - 1] else false;
+                if (self.resolveDottedType(te.name, prefix_is_raw, te.is_raw, node.span)) |t| return t;
                 return self.resolveNominalLeaf(te.name, te.is_raw, node.span);
             },
             .identifier => |id| return self.resolveNominalLeaf(id.name, id.is_raw, node.span),

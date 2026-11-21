@@ -703,7 +703,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
                 return;
             }
             switch (t.binder) {
-                .none => try writeQualifiedName(t.name, t.is_raw, writer),
+                .none => try writeQualifiedName(t.name, t.qualifier_is_raw, t.is_raw, writer),
                 .sigil => {
                     try writer.writeByte('$');
                     try writer.writeAll(t.name);
@@ -756,7 +756,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try emit(a.element_type, Level.open, writer);
         },
         .parameterized_type_expr => |p| {
-            try writeQualifiedName(p.name, p.is_raw, writer);
+            try writeQualifiedName(p.name, p.qualifier_is_raw, p.is_raw, writer);
             try writer.writeByte('(');
             for (p.args, 0..) |arg, i| {
                 if (i > 0) try writer.writeAll(", ");
@@ -923,7 +923,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             if (ib.target_type_expr) |te| {
                 try emit(te, Level.open, writer);
             } else {
-                try writeQualifiedName(ib.target_type, ib.target_is_raw, writer);
+                try writeQualifiedName(ib.target_type, ib.target_qualifier_is_raw, ib.target_is_raw, writer);
                 if (ib.target_type_params.len > 0) {
                     try writer.writeByte('(');
                     for (ib.target_type_params, 0..) |tp, i| {
@@ -1076,11 +1076,14 @@ fn writeName(name: []const u8, is_raw: bool, writer: Writer) anyerror!void {
     try writer.writeAll(name);
 }
 
-/// A dotted type name whose last part carries the raw escape.
-fn writeQualifiedName(name: []const u8, last_is_raw: bool, writer: Writer) anyerror!void {
-    const leaf = if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| dot + 1 else 0;
-    try writer.writeAll(name[0..leaf]);
-    try writeName(name[leaf..], last_is_raw, writer);
+/// A dotted type name, each part with its raw escape.
+fn writeQualifiedName(name: []const u8, qualifier_is_raw: []const bool, is_raw: bool, writer: Writer) anyerror!void {
+    var parts = std.mem.splitScalar(u8, name, '.');
+    var i: usize = 0;
+    while (parts.next()) |part| : (i += 1) {
+        if (i > 0) try writer.writeByte('.');
+        try writeName(part, if (i < qualifier_is_raw.len) qualifier_is_raw[i] else is_raw, writer);
+    }
 }
 
 /// A label (`name = value` in a literal, an argument list or an env): a

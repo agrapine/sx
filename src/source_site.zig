@@ -385,7 +385,7 @@ fn walkDecl(b: *Builder, node: *const Node) anyerror!void {
             if (ib.target_type_expr) |te| {
                 try seg.appendSlice(b.alloc, try spellType(b.alloc, te));
             } else {
-                try appendQualifiedName(b.alloc, &seg, ib.target_type, ib.target_is_raw);
+                try appendQualifiedName(b.alloc, &seg, ib.target_type, ib.target_qualifier_is_raw, ib.target_is_raw);
                 if (ib.target_type_params.len > 0) {
                     try seg.append(b.alloc, '(');
                     for (ib.target_type_params, 0..) |tp, i| {
@@ -439,28 +439,31 @@ fn spellSentinel(sentinel: ?i64, buf: *[24]u8) []const u8 {
     return std.fmt.bufPrint(buf, ":{d}", .{value}) catch unreachable;
 }
 
+/// A dotted type name, each part with its raw escape.
+fn appendQualifiedName(alloc: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, qualifier_is_raw: []const bool, is_raw: bool) !void {
+    var parts = std.mem.splitScalar(u8, name, '.');
+    var i: usize = 0;
+    while (parts.next()) |part| : (i += 1) {
+        if (i > 0) try out.append(alloc, '.');
+        if (if (i < qualifier_is_raw.len) qualifier_is_raw[i] else is_raw) try out.append(alloc, '`');
+        try out.appendSlice(alloc, part);
+    }
+}
+
 /// Deterministic structural spelling of a type expression, for declaration
 /// segments. The segment is identity, not display: distinct source spellings
 /// must yield distinct strings.
-/// A dotted type name whose last part carries the raw escape.
-fn appendQualifiedName(alloc: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, last_is_raw: bool) !void {
-    const leaf = if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| dot + 1 else 0;
-    try out.appendSlice(alloc, name[0..leaf]);
-    if (last_is_raw) try out.append(alloc, '`');
-    try out.appendSlice(alloc, name[leaf..]);
-}
-
 fn spellType(alloc: std.mem.Allocator, node: *const Node) anyerror![]const u8 {
     var sentinel_buf: [24]u8 = undefined;
     switch (node.data) {
         .type_expr => |t| {
             var out = std.ArrayList(u8).empty;
-            try appendQualifiedName(alloc, &out, t.name, t.is_raw);
+            try appendQualifiedName(alloc, &out, t.name, t.qualifier_is_raw, t.is_raw);
             return out.toOwnedSlice(alloc);
         },
         .parameterized_type_expr => |p| {
             var out = std.ArrayList(u8).empty;
-            try appendQualifiedName(alloc, &out, p.name, p.is_raw);
+            try appendQualifiedName(alloc, &out, p.name, p.qualifier_is_raw, p.is_raw);
             try out.append(alloc, '(');
             for (p.args, 0..) |a, i| {
                 if (i > 0) try out.append(alloc, ',');

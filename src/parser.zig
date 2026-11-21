@@ -32,10 +32,19 @@ const TypeBodyName = struct {
     is_raw: bool,
 };
 
+/// A dotted name in type position, its parts joined into one name.
 const QualifiedName = struct {
     name: []const u8,
-    /// The last part was written with the backtick raw escape. Every other
-    /// part names a namespace, which is selected by name alone.
+    /// The last part was written with the backtick raw escape.
+    is_raw: bool,
+    /// The backtick raw escape of each part before the last, in order.
+    qualifier_is_raw: []const bool,
+};
+
+/// The name after a `.`.
+const Member = struct {
+    name: []const u8,
+    /// The name was written with the backtick raw escape.
     is_raw: bool,
 };
 
@@ -964,10 +973,11 @@ pub const Parser = struct {
             // A backtick raw identifier (`` `i32 ``) in type position is the
             // LITERAL name `i32` used as a type reference — never the builtin /
             // reserved keyword, the conformer `Self` or the `Closure` type
-            // constructor. The raw flag of the LAST part rides onto the final
+            // constructor. The raw flag of each part rides onto the final
             // `type_expr` / `parameterized_type_expr` (`` `i32(i64) ``,
-            // `` m.`i32 ``, `` *`i32 ``), so resolution skips the builtin
-            // classifier for the leaf and looks up a `` `i32 ``-declared type.
+            // `` m.`i32 ``, `` `export.Kind ``), so resolution skips the
+            // builtin classifier for a raw leaf and looks up a
+            // `` `i32 ``-declared type.
             const name_tok = self.tok;
             const qualified = try self.parseQualifiedName();
             const name = qualified.name;
@@ -986,6 +996,7 @@ pub const Parser = struct {
                     .name = name,
                     .args = try self.parseTypeArgList(),
                     .is_raw = is_raw,
+                    .qualifier_is_raw = qualified.qualifier_is_raw,
                 } });
             }
 
@@ -1000,7 +1011,7 @@ pub const Parser = struct {
             if (!is_raw and std.mem.eql(u8, name, "Self") and self.type_body_name != null) {
                 return self.failAt(self.tokens.token(name_tok).loc, "'Self' is the conformer in a constraint or interface; a type names itself '@This()'");
             }
-            return try self.createNode(start, .{ .type_expr = .{ .name = name, .is_generic = is_struct_generic, .is_raw = is_raw } });
+            return try self.createNode(start, .{ .type_expr = .{ .name = name, .is_generic = is_struct_generic, .is_raw = is_raw, .qualifier_is_raw = qualified.qualifier_is_raw } });
         }
         // Inline struct type in type position: struct { ... }
         if (self.tokens.tag(self.tok) == .kw_struct) {
@@ -1022,12 +1033,14 @@ pub const Parser = struct {
     fn parseQualifiedName(self: *Parser) anyerror!QualifiedName {
         var name = self.tokens.slice(self.tok);
         var is_raw = self.tokens.flagsOf(self.tok).is_raw;
+        var qualifier_is_raw = std.ArrayList(bool).empty;
         self.advance();
         while (self.tokens.tag(self.tok) == .dot) {
             const dot_saved = self.tok;
             self.advance();
             if (self.tokens.tag(self.tok) == .identifier or self.tokens.tag(self.tok).isKeyword()) {
                 name = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ name, self.tokens.slice(self.tok) });
+                try qualifier_is_raw.append(self.allocator, is_raw);
                 is_raw = self.tokens.flagsOf(self.tok).is_raw;
                 self.advance();
             } else {
@@ -1035,7 +1048,7 @@ pub const Parser = struct {
                 break;
             }
         }
-        return .{ .name = name, .is_raw = is_raw };
+        return .{ .name = name, .is_raw = is_raw, .qualifier_is_raw = try qualifier_is_raw.toOwnedSlice(self.allocator) };
     }
 
     /// `chan = set_ref | '(' set_ref ('|' set_ref)+ ')'` — what a `!` takes, as
@@ -2443,6 +2456,7 @@ pub const Parser = struct {
         // Nullary impl targets bind generic parameters; parameterized heads take a type expression.
         var target_type: []const u8 = "";
         var target_is_raw = false;
+        var target_qualifier_is_raw: []const bool = &.{};
         var target_type_expr: ?*Node = null;
         var target_type_params = std.ArrayList(ast.StructTypeParam).empty;
 
@@ -2465,6 +2479,7 @@ pub const Parser = struct {
             if (target_type_expr.?.data == .type_expr) {
                 target_type = target_type_expr.?.data.type_expr.name;
                 target_is_raw = target_type_expr.?.data.type_expr.is_raw;
+                target_qualifier_is_raw = target_type_expr.?.data.type_expr.qualifier_is_raw;
             }
         } else {
             if (self.tokens.tag(self.tok) != .identifier and !self.tokens.tag(self.tok).isTypeKeyword()) {
@@ -2473,6 +2488,7 @@ pub const Parser = struct {
             const target = try self.parseQualifiedName();
             target_type = target.name;
             target_is_raw = target.is_raw;
+            target_qualifier_is_raw = target.qualifier_is_raw;
 
             // Optional type params: impl Protocol for List($T)
             if (self.tokens.tag(self.tok) == .l_paren) {
@@ -2532,6 +2548,7 @@ pub const Parser = struct {
             .protocol_name = protocol_name,
             .target_type = target_type,
             .target_is_raw = target_is_raw,
+            .target_qualifier_is_raw = target_qualifier_is_raw,
             .target_type_params = try target_type_params.toOwnedSlice(self.allocator),
             .methods = try methods.toOwnedSlice(self.allocator),
             .protocol_type_args = try protocol_type_args.toOwnedSlice(self.allocator),
@@ -5825,7 +5842,7 @@ pub const Parser = struct {
     /// Returns the token text with its backtick raw escape and advances when
     /// `current` is an identifier OR an identifier-shaped keyword; null
     /// otherwise (a real syntax error there, left for the caller to report).
-    fn dotMember(self: *Parser) ?QualifiedName {
+    fn dotMember(self: *Parser) ?Member {
         const tok = self.tok;
         if (self.tokens.tag(tok) == .identifier or self.tokens.tag(tok).isKeyword()) {
             self.advance();
