@@ -418,8 +418,9 @@ pub const LLVMEmitter = struct {
     // Target configuration (stored for ABI decisions during emission)
     target_config: TargetConfig,
 
-    // Build configuration accumulated from @run blocks
-    build_config: compiler_hooks.BuildConfig,
+    // The module's build config, which the comptime evaluations of emission
+    // read and write `@BuildOptions` through.
+    build_config: *compiler_hooks.BuildConfig,
 
     // ── DWARF debug info ──────────────────────────────────
     // Emitted only when the build keeps error traces (opt_level
@@ -483,7 +484,7 @@ pub const LLVMEmitter = struct {
         mid_slot: c.LLVMValueRef, // @SX_JNI_MID_<key>: ptr (jmethodID)
     };
 
-    pub fn init(alloc: Allocator, ir_mod: *const Module, module_name: [*:0]const u8, target_config: TargetConfig) LLVMEmitter {
+    pub fn init(alloc: Allocator, ir_mod: *Module, module_name: [*:0]const u8, target_config: TargetConfig) LLVMEmitter {
         // Initialize LLVM targets
         if (target_config.triple == null) {
             llvm.initNativeTarget();
@@ -563,9 +564,7 @@ pub const LLVMEmitter = struct {
             .objc_msg_send_value = null,
             .jni_slots = std.StringHashMap(JniSlotPair).init(alloc),
             .target_config = target_config,
-            // The `@BuildOptions` type the build config snapshots, when the
-            // program declares it (every std program reaches modules/build.sx).
-            .build_config = .{ .options_ty = ir_mod.types.findByName(@constCast(&ir_mod.types).internString("@BuildOptions")) orelse .unresolved },
+            .build_config = &ir_mod.build_config,
             .di_files = std.StringHashMap(c.LLVMMetadataRef).init(alloc),
             .frame_str_cache = std.StringHashMap(c.LLVMValueRef).init(alloc),
         };
@@ -1246,7 +1245,7 @@ pub const LLVMEmitter = struct {
             // The comptime VM is the SOLE evaluator. A `@run` side-effect writes
             // its `print` output directly to fd 1 via host-FFI. A bail is a
             // build-gating error naming the reason.
-            const evaluation = comptime_vm.tryEval(self.alloc, self.ir_mod, func_id, &self.build_config, self.import_sources, null, .{});
+            const evaluation = comptime_vm.tryEval(self.alloc, self.ir_mod, func_id, self.build_config, self.import_sources, null, .{});
             defer evaluation.destroy();
             const result = evaluation.completed() orelse {
                 self.reportComptimeFailure(evaluation, "comptime `@run` ({s}) failed: {s}", .{ fname, comptime_vm.last_bail_reason orelse "<unknown>" });
@@ -1371,7 +1370,7 @@ pub const LLVMEmitter = struct {
         // The comptime VM is the SOLE evaluator. A bail is ALWAYS a
         // build-gating error naming the reason.
         sx_trace_clear();
-        const evaluation = comptime_vm.tryEval(self.alloc, self.ir_mod, func_id, &self.build_config, self.import_sources, null, .{});
+        const evaluation = comptime_vm.tryEval(self.alloc, self.ir_mod, func_id, self.build_config, self.import_sources, null, .{});
         defer evaluation.destroy();
         const gname = self.ir_mod.types.getString(global_name);
         const result = evaluation.completed() orelse {
