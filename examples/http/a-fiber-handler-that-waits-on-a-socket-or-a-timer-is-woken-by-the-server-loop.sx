@@ -1,0 +1,108 @@
+// A fiber handler that waits on a socket or on a timer parks, and the loop of
+// `http.Server` wakes it. `/wait` waits for a socket to be readable, `/poke`
+// writes to its peer, and `/slow` sleeps. The requests go in the order
+// `/slow`, `/wait`, `/poke`. `/wait` answers once `/poke` wrote, and `/slow`
+// answers last, when its timer is due. Answers that come in one tick print in
+// the order `/poke`, `/wait`, `/slow`.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+fs :: @import "modules/std/http/fiber_sched.sx";
+..io;
+
+Pair :: struct { r: i32; w: i32; }
+
+route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    p : *Pair = @reinterpret(*Pair, ctx);
+    if req.path == "/wait" {
+        w := context.io.waitFd(p.r, .read, context.io.nowMs() + 2000) catch { resp.body = "canceled"; return; };
+        b : [1]u8 = ---;
+        if w == .ready and c.read(p.r, *b[0], 1) == 1 { resp.body = "woke"; } else { resp.body = "timed out"; }
+        return;
+    }
+    if req.path == "/poke" {
+        b : [1]u8 = .[1];
+        c.write(p.w, *b[0], 1);
+        resp.body = "poked";
+        return;
+    }
+    context.io.sleep(200) catch {};
+    resp.body = "slept";
+}
+
+dialPort :: (port: i64) -> i32 {
+    fd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    if fd < 0 { return -1; }
+    addr := socket.sockaddrIn(port, 0x0100007F);
+    if socket.connect(fd, *addr, 16) != 0 { c.close(fd); return -1; }
+    if !socket.setNonblocking(fd) { c.close(fd); return -1; }
+    return fd;
+}
+
+send :: (fd: i32, path: string) {
+    req := concat("GET ", concat(path, " HTTP/1.1\r\nHost: t\r\n\r\n"));
+    c.write(fd, req.ptr, req.len);
+}
+
+// The body of the answer on `fd`, once all of it came.
+answer :: (fd: i32, buf: *[256]u8, got: *i64) -> ?string {
+    n, e := socket.readNb(fd, *buf[got.*], 256 - got.*);
+    if !e { got.* += n; }
+    s := string{ ptr = *buf[0], len = got.* };
+    i := 0;
+    while i + 3 < s.len {
+        if s[i] == 13 and s[i + 1] == 10 and s[i + 2] == 13 and s[i + 3] == 10 {
+            body := s[i + 4..];
+            if body.len >= 4 and (body[body.len - 1] == 101 or body[body.len - 1] == 116 or body[body.len - 1] == 100) { return body; }
+            return null;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+main :: () -> i32 {
+    fds : [2]i32 = ---;
+    if socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]) != 0 { return 1; }
+    pair : Pair = .{ r = fds[0], w = fds[1] };
+    runner := fs.SchedRunner.init();
+    cfg : http.Config = .{ port = 0, maxConn = 8, fibers = runner };
+    srv, se := http.Server.init(cfg, route, @reinterpret(usize, *pair));
+    if se { print("init failed\n"); return 1; }
+
+    paths : [3]string = .["/poke", "/wait", "/slow"];
+    conns : [3]i32 = ---;
+    bufs : [3][256]u8 = ---;
+    got : [3]i64 = .[0, 0, 0];
+    done : [3]bool = .[false, false, false];
+    k := 2;
+    while k >= 0 {
+        conns[k] = dialPort(srv.cfg.port);
+        if conns[k] < 0 { print("dial failed\n"); return 1; }
+        send(conns[k], paths[k]);
+        k -= 1;
+    }
+    left := 3;
+    t := 0;
+    while left > 0 and t < 5000 {
+        srv.tick(5) catch {};
+        k = 0;
+        while k < 3 {
+            if !done[k] {
+                if body := answer(conns[k], *bufs[k], *got[k]) {
+                    print("{} -> {}\n", paths[k], body);
+                    done[k] = true;
+                    left -= 1;
+                }
+            }
+            k += 1;
+        }
+        t += 1;
+    }
+    k = 0;
+    while k < 3 { c.close(conns[k]); k += 1; }
+    srv.close();
+    runner.deinit();
+    c.close(fds[0]);
+    c.close(fds[1]);
+    return 0;
+}
