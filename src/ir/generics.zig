@@ -373,7 +373,7 @@ pub const GenericResolver = struct {
         return switch (arg.data) {
             .identifier => |id| {
                 if (self.l.scope) |scope| if (scope.lookup(id.name) != null) return false;
-                return self.l.selectHeadType(id.name) == .resolved or self.l.bareNameMissWaits(id.name);
+                return self.l.selectHeadType(id.name, id.is_raw) == .resolved or self.l.bareNameMissWaits(id.name);
             },
             .field_access => self.l.isStaticTypeArg(arg),
             else => false,
@@ -441,7 +441,7 @@ pub const GenericResolver = struct {
         if (tp.is_variadic) return false;
         if (tp.constraint.data != .type_expr) return false;
         const cname = tp.constraint.data.type_expr.name;
-        return std.mem.eql(u8, cname, "Type") or self.l.isProtocolConstraint(cname, source);
+        return tp.constraint.data.type_expr.namesKind() or self.l.isProtocolConstraint(cname, source);
     }
 
     /// Whether `param` declares a type parameter (`$T: Type`, `$T: Proto`): a

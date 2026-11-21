@@ -107,6 +107,7 @@ fn aggregate(self: *Lowering, node: *const Node, jx: ast.Juxtaposition) Node.Dat
     }
     return .{ .struct_literal = .{
         .struct_name = if (jx.expr.data == .identifier) jx.expr.data.identifier.name else null,
+        .struct_name_is_raw = jx.expr.data == .identifier and jx.expr.data.identifier.is_raw,
         .type_expr = if (jx.expr.data == .identifier) null else jx.expr,
         .field_inits = inits,
         .init_block = jx.init_block,

@@ -719,8 +719,8 @@ pub const UnknownTypeChecker = struct {
         // `checkTypeNodeForUnknown` rejects the reference.
         for (params) |p| {
             if (p.type_expr.data == .type_expr) {
-                const cn = p.type_expr.data.type_expr.name;
-                if (std.mem.eql(u8, cn, "Type") or std.mem.eql(u8, cn, "type")) {
+                const te = p.type_expr.data.type_expr;
+                if (te.namesKind() or (!te.is_raw and std.mem.eql(u8, te.name, "type"))) {
                     type_vals.append(self.alloc, p.name) catch {};
                 }
             }
@@ -902,7 +902,7 @@ pub const UnknownTypeChecker = struct {
                 // builtins, and aliases — so only genuinely-undeclared names fire,
                 // mirroring the typed-array-literal head guard just below.
                 if (sl.struct_name) |sname|
-                    self.reportIfUnknownType(sname, node.span, declared, in_scope.items, type_vals.items, false);
+                    self.reportIfUnknownType(sname, node.span, declared, in_scope.items, type_vals.items, sl.struct_name_is_raw);
                 if (sl.type_expr) |th| self.checkTypeNodeForUnknown(th, declared, in_scope.items, type_vals.items, false);
                 for (sl.field_inits) |fi| self.walkBodyTypes(fi.value, declared, in_scope, type_vals);
                 if (sl.init_block) |ib| self.walkBodyTypes(ib, declared, in_scope, type_vals);
@@ -971,7 +971,7 @@ pub const UnknownTypeChecker = struct {
         if (tp.is_variadic) return true;
         if (tp.constraint.data == .type_expr) {
             const cname = tp.constraint.data.type_expr.name;
-            if (std.mem.eql(u8, cname, "Type")) return true;
+            if (tp.constraint.data.type_expr.namesKind()) return true;
             if (self.lowering) |l| {
                 const source = tp.constraint.source_file orelse self.author_source orelse self.diagnostics.current_source_file;
                 return l.isProtocolConstraint(cname, source);
@@ -1035,7 +1035,7 @@ pub const UnknownTypeChecker = struct {
                 // expr (`$K: u32`); a `$T: Type` (or any non-type-expr
                 // constraint) is a type param — identical rule to the binder.
                 const is_type_param = if (tp.constraint.data == .type_expr)
-                    std.mem.eql(u8, tp.constraint.data.type_expr.name, "Type")
+                    tp.constraint.data.type_expr.namesKind()
                 else
                     true;
                 return !is_type_param;

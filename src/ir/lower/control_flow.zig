@@ -2175,8 +2175,8 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
             // (`case []u8:` / `case *Point:` / `case ?i64:`) — resolved by
             // the same resolver every type position uses, to ONE tag.
             const cat_name: []const u8 = switch (pat.data) {
-                .identifier => |id| id.name,
-                .type_expr => |te| te.name,
+                .identifier => |id| if (id.is_raw) "" else id.name,
+                .type_expr => |te| if (te.is_raw) "" else te.name,
                 else => "",
             };
             // Boxing peels to the referent, so the tag of an `any` or of an
@@ -2248,10 +2248,10 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
 
         if (is_type_match) {
             // Type-category match: resolve category name to tag values
-            const name = switch (pat.data) {
-                .identifier => |id| id.name,
-                .type_expr => |te| te.name,
-                else => "",
+            const name: []const u8, const name_is_raw = switch (pat.data) {
+                .identifier => |id| .{ id.name, id.is_raw },
+                .type_expr => |te| .{ te.name, te.is_raw },
+                else => .{ "", false },
             };
             // Single-hop visibility + ambiguity gate: a SPECIFIC 2-flat-hop
             // type name in a type-match arm (`case COnly:`) is not bare-visible
@@ -2277,7 +2277,7 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
                     },
                 }
                 if (name.len > 0) {
-                    switch (self.headTypeGate(name, pat.span)) {
+                    switch (self.headTypeGate(name, name_is_raw, pat.span)) {
                         .ambiguous, .not_visible, .not_a_type => {
                             arm_tag_values.append(self.alloc, &.{}) catch unreachable;
                             continue;
@@ -2293,7 +2293,7 @@ pub fn lowerMatch(self: *Lowering, node: *const Node, demand: lower_stmt.TailDem
                         // types registered), which must not fall through
                         // to the type resolver's unknown-name error.
                         .proceed => {
-                            if (Lowering.isRuntimeCategoryName(name)) {
+                            if (!name_is_raw and Lowering.isRuntimeCategoryName(name)) {
                                 appendCategoryCase(self, &category_cases, name, arm_blocks.items[i]);
                                 break :blk_tv self.resolveTypeCategoryTags(name);
                             }

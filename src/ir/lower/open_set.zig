@@ -1616,14 +1616,14 @@ fn dispatchRoutine(self: *Lowering, set: *Set, method: ast.ProtocolMethodDecl, s
 fn spellsSelf(node: *const Node, depth: u8) bool {
     if (depth > 8) return false;
     return switch (node.data) {
-        .type_expr => |te| std.mem.eql(u8, te.name, "Self"),
+        .type_expr => |te| te.namesSelf(),
         .pointer_type_expr => |p| spellsSelf(p.pointee_type, depth + 1),
         .many_pointer_type_expr => |p| spellsSelf(p.element_type, depth + 1),
         .optional_type_expr => |o| spellsSelf(o.inner_type, depth + 1),
         .slice_type_expr => |sl| spellsSelf(sl.element_type, depth + 1),
         .array_type_expr => |a| spellsSelf(a.element_type, depth + 1),
         .parameterized_type_expr => |pte| blk: {
-            if (std.mem.eql(u8, pte.name, "Self")) break :blk true;
+            if (!pte.is_raw and std.mem.eql(u8, pte.name, "Self")) break :blk true;
             for (pte.args) |a| {
                 if (spellsSelf(a, depth + 1)) break :blk true;
             }

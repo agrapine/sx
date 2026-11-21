@@ -40,12 +40,12 @@ pub const StaticStructHead = union(enum) {
     none,
 };
 
-fn staticHeadInSource(self: *Lowering, name: []const u8, source: ?[]const u8) StaticStructHead {
+fn staticHeadInSource(self: *Lowering, name: []const u8, raw: bool, source: ?[]const u8) StaticStructHead {
     const from = source orelse {
         const sid = self.module.types.internString(name);
         return if (self.module.types.findByName(sid)) |ty| .{ .resolved = ty } else .none;
     };
-    return switch (self.selectNominalLeaf(name, self.environmentForSource(from).?, false)) {
+    return switch (self.selectNominalLeaf(name, self.environmentForSource(from).?, raw)) {
         .resolved => |ty| .{ .resolved = ty },
         .ambiguous => .ambiguous,
         // A privately-authored-elsewhere head is exactly as unreachable as a
@@ -59,7 +59,7 @@ fn staticSelectedHead(self: *Lowering, member: Lowering.QualifiedMember) StaticS
     const saved = self.lexicalContext();
     defer self.restoreLexicalContext(saved);
     self.setAuthorContext(member.author.id);
-    return staticHeadInSource(self, member.member, member.author.source);
+    return staticHeadInSource(self, member.member, false, member.author.source);
 }
 
 /// Resolve the nominal TypeId named by a static-call head without emitting a
@@ -73,7 +73,7 @@ pub fn staticStructHead(self: *Lowering, node: *const Node) StaticStructHead {
             // unrelated hidden type named `pkg` hijack that domain. The
             // namespace-call gate diagnoses an ambiguous alias itself.
             .target, .ambiguous => .none,
-            .none => staticHeadInSource(self, id.name, self.current_source_file),
+            .none => staticHeadInSource(self, id.name, id.is_raw, self.current_source_file),
         },
         .type_expr => |te| blk: {
             if (std.mem.indexOfScalar(u8, te.name, '.') != null) {
@@ -84,7 +84,7 @@ pub fn staticStructHead(self: *Lowering, node: *const Node) StaticStructHead {
                     .not_qualified => {},
                 }
             }
-            break :blk staticHeadInSource(self, te.name, self.current_source_file);
+            break :blk staticHeadInSource(self, te.name, te.is_raw, self.current_source_file);
         },
         .field_access => blk: {
             const path = self.qualifiedTypeName(node) orelse break :blk .none;
@@ -122,6 +122,14 @@ pub fn hasPlainStructAuthor(self: *Lowering, ty: TypeId) bool {
     return self.plain_struct_authors.contains(plainStructOwnerType(self, ty));
 }
 
+/// Whether a method `plainStructMethod` does not find on `ty` is absent: `ty`
+/// is a plain struct whose author is known, or a builtin type, whose methods
+/// are exactly its impls. A type declared with the backtick escape of a
+/// builtin's name shares that name in the `Name.method` map.
+pub fn methodSetIsKnown(self: *Lowering, ty: TypeId) bool {
+    return plainStructOwnerType(self, ty).isBuiltin() or self.hasPlainStructAuthor(ty);
+}
+
 fn selectPlainStructMethod(self: *Lowering, ty: TypeId, method: []const u8, include_protocol_defaults: bool) ?PlainStructMethod {
     const owner_ty = plainStructOwnerType(self, ty);
     if (self.plain_struct_authors.get(owner_ty)) |author| {
@@ -156,10 +164,10 @@ fn selectPlainStructMethod(self: *Lowering, ty: TypeId, method: []const u8, incl
     return selected;
 }
 
-/// An enum or a union declares no methods in its body: its methods are the
-/// ones its `impl` blocks register.
+/// An enum, a union or a builtin type declares no methods in a body: its
+/// methods are the ones its `impl` blocks register.
 fn implsOnly(self: *Lowering, ty: TypeId) bool {
-    if (ty.isBuiltin()) return false;
+    if (ty.isBuiltin()) return true;
     return switch (self.module.types.get(ty)) {
         .@"enum", .@"union" => true,
         else => false,
@@ -202,6 +210,9 @@ pub fn plainStructAdoptableMethod(self: *Lowering, ty: TypeId, method: []const u
 /// nominal id so independently monomorphized generic methods cannot collide;
 /// this key is compiler-internal and does not alter SX spelling.
 pub fn plainStructMethodName(self: *Lowering, method: PlainStructMethod) []const u8 {
+    const eff = self.accessorEffName(method.fd);
+    if (method.owner_ty.isBuiltin())
+        return std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ self.formatTypeName(method.owner_ty), eff }) catch @panic("out of memory");
     const name_id: types.StringId, const nominal_id: u32 = switch (self.module.types.get(method.owner_ty)) {
         .@"struct" => |s| .{ s.name, s.nominal_id },
         .@"enum" => |e| .{ e.name, e.nominal_id },
@@ -209,7 +220,6 @@ pub fn plainStructMethodName(self: *Lowering, method: PlainStructMethod) []const
         else => return method.fd.name,
     };
     const name = self.module.types.getString(name_id);
-    const eff = self.accessorEffName(method.fd);
     if (nominal_id == 0)
         return std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ name, eff }) catch @panic("out of memory");
     // `$` is not legal inside a user identifier, so this internal segment
@@ -691,7 +701,7 @@ pub fn buildGenericStructTemplate(self: *Lowering, sd: *const ast.StructDecl, so
         const is_type_param = tp.is_variadic or (if (tp.constraint.data == .type_expr) blk: {
             const cname = tp.constraint.data.type_expr.name;
             // "Type" or a protocol name → type param
-            break :blk std.mem.eql(u8, cname, "Type") or
+            break :blk tp.constraint.data.type_expr.namesKind() or
                 self.isProtocolConstraint(cname, author_source);
         } else false);
         tps[i] = .{

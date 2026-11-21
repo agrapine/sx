@@ -454,7 +454,7 @@ pub fn isStaticTypeRef(self: *Lowering, node: *const Node) bool {
             if (self.scope) |scope| {
                 if (scope.lookup(id.name) != null) return false;
             }
-            if (self.selectHeadType(id.name) == .not_a_type) return false;
+            if (self.selectHeadType(id.name, id.is_raw) == .not_a_type) return false;
             return self.isKnownTypeName(id.name) or
                 self.module.types.findByName(self.module.types.internString(id.name)) != null or
                 self.program_index.lookup(.type_alias, id.name) != null;
@@ -629,7 +629,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
             // ITS TypeId. A genuinely-undeclared name is NOT authored as a type
             // anywhere → `.proceed`, falling to the "unresolved type"
             // diagnostic below.
-            switch (self.headTypeGate(id.name, node.span)) {
+            switch (self.headTypeGate(id.name, id.is_raw, node.span)) {
                 .ambiguous, .not_visible, .not_a_type => return .unresolved,
                 .resolved => |tid| return tid,
                 .proceed => {},
@@ -666,7 +666,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
             if (plain and std.mem.indexOfScalar(u8, te.name, '.') != null) {
                 if (self.qualifiedNominalTypeArg(te.name, node.span)) |tid| return tid;
             }
-            switch (self.headTypeGate(te.name, node.span)) {
+            switch (self.headTypeGate(te.name, te.is_raw, node.span)) {
                 .ambiguous, .not_visible, .not_a_type => return .unresolved,
                 .resolved => |tid| if (plain) return tid,
                 .proceed => {},
@@ -866,7 +866,7 @@ fn authorsTypeName(ref: resolver_mod.RawDeclRef) bool {
         else => return Lowering.rawNamedTypePtr(ref) != null,
     };
     const rt = fd.return_type orelse return false;
-    return fd.type_params.len > 0 and rt.data == .type_expr and std.mem.eql(u8, rt.data.type_expr.name, "Type");
+    return fd.type_params.len > 0 and rt.data == .type_expr and rt.data.type_expr.namesKind();
 }
 
 /// Format a type name for function name mangling (identifier-safe).
@@ -1675,8 +1675,9 @@ pub fn headTypeLeak(self: *Lowering, name: []const u8, span: ?ast.Span) bool {
     // nominal TypeId, so it consumes only the poison-vs-proceed bit of the
     // full author outcome: `.ambiguous` / `.not_visible` (loud diagnostic
     // already emitted by `headTypeGate`) poison; `.resolved` / `.proceed`
-    // proceed to instantiation.
-    return switch (self.headTypeGate(name, span)) {
+    // proceed to instantiation. The head names a declared author, never a
+    // builtin.
+    return switch (self.headTypeGate(name, true, span)) {
         .ambiguous, .not_visible, .not_a_type => true,
         .proceed, .resolved => false,
     };
@@ -1816,8 +1817,8 @@ const HeadTypeGate = union(enum) {
     /// type of that name authored in another module.
     not_a_type,
 };
-pub fn headTypeGate(self: *Lowering, name: []const u8, span: ?ast.Span) HeadTypeGate {
-    const gate = self.selectHeadType(name);
+pub fn headTypeGate(self: *Lowering, name: []const u8, raw: bool, span: ?ast.Span) HeadTypeGate {
+    const gate = self.selectHeadType(name, raw);
     if (gate == .not_visible and self.bareNameMissWaits(name)) return gate;
     if (self.diagnostics) |d| switch (gate) {
         .ambiguous => d.addFmt(.err, span, "type '{s}' is ambiguous: it is declared in multiple flat-imported modules; qualify the reference or remove the duplicate import", .{name}),
@@ -1829,8 +1830,10 @@ pub fn headTypeGate(self: *Lowering, name: []const u8, span: ?ast.Span) HeadType
 }
 
 /// `headTypeGate`'s outcome without its diagnostics, for a position that
-/// reads the name as a type only when it denotes one.
-pub fn selectHeadType(self: *Lowering, name: []const u8) HeadTypeGate {
+/// reads the name as a type only when it denotes one. A bare builtin name is
+/// the builtin. `raw` is the backtick escape, which names a declared author.
+pub fn selectHeadType(self: *Lowering, name: []const u8, raw: bool) HeadTypeGate {
+    if (!raw) if (type_bridge.resolveTypePrimitive(name)) |builtin| return .{ .resolved = builtin };
     if (self.emitting_default_context) return .proceed;
     if (self.type_bindings) |tb| {
         if (tb.contains(name)) return .proceed;
@@ -2538,7 +2541,7 @@ pub fn lowerComptimeGenericInstanceMethod(
         for (fd.type_params) |tp| {
             if (tp.is_variadic or tp.constraint.data != .type_expr) continue;
             const constraint = tp.constraint.data.type_expr.name;
-            const needs_type = std.mem.eql(u8, constraint, "Type") or
+            const needs_type = tp.constraint.data.type_expr.namesKind() or
                 self.isProtocolConstraint(constraint, fd.body.source_file);
             if (!needs_type or combined.contains(tp.name) or m.values.contains(tp.name)) continue;
             if (self.diagnostics) |d|
@@ -2836,7 +2839,7 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
 
         // Check if this is a Type param ($T: Type) or a value param ($N: u32)
         const is_type_param = if (tp.constraint.data == .type_expr)
-            std.mem.eql(u8, tp.constraint.data.type_expr.name, "Type")
+            tp.constraint.data.type_expr.namesKind()
         else
             true; // default to type param
 

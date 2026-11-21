@@ -60,6 +60,18 @@ test "primitive descriptors" {
     try expectType("f64", "D");
 }
 
+test "a backtick-escaped primitive name is no JNI primitive" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tn = try makeTypeExpr(arena.allocator(), "i32");
+    tn.data.type_expr.is_raw = true;
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try std.testing.expectError(desc.DeriveError.UnknownPrimitive, desc.writeType(a, &buf, .{ .enclosing_path = "" }, tn));
+}
+
 test "void return is V (null type_node)" {
     const a = std.testing.allocator;
     var buf: std.ArrayList(u8) = .empty;
@@ -96,6 +108,26 @@ test "*Self resolves to enclosing class L-form" {
     defer buf.deinit(a);
     try desc.writeType(a, &buf, .{ .enclosing_path = "android/view/View" }, ptr);
     try std.testing.expectEqualStrings("Landroid/view/View;", buf.items);
+}
+
+test "*`Self resolves to the class alias Self, not the enclosing class" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var registry = desc.ClassRegistry.init(a);
+    defer registry.deinit();
+    try registry.put("Self", "android/view/Window");
+
+    const self_te = try makeTypeExpr(aa, "Self");
+    self_te.data.type_expr.is_raw = true;
+    const ptr = try makePointer(aa, self_te);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try desc.writeType(a, &buf, .{ .enclosing_path = "android/view/View", .classes = &registry }, ptr);
+    try std.testing.expectEqualStrings("Landroid/view/Window;", buf.items);
 }
 
 test "slice of primitive is array descriptor" {

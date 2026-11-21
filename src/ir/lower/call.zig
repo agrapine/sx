@@ -137,7 +137,7 @@ fn receiverMethodDecl(self: *Lowering, node: *const Node, ty: TypeId, method: []
     if (self.getStructTypeName(ty)) |sname| {
         if (self.genericInstanceMethod(sname, method)) |gm| return gm.fd;
         if (self.plainStructMethod(ty, method)) |m| return m.fd;
-        if (!self.hasPlainStructAuthor(ty)) {
+        if (!self.methodSetIsKnown(ty)) {
             const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ sname, method }) catch unreachable;
             if (self.program_index.lookup(.function, qualified)) |fd| return fd;
             if (self.resolveFuncByName(qualified) != null) return null;
@@ -300,8 +300,10 @@ fn receiverProvidesMethod(self: *Lowering, ty: TypeId, name: []const u8) bool {
     if (self.plainStructMethod(ty, name) != null) return true;
     if (self.getStructTypeName(ty)) |sname| {
         if (self.genericInstanceMethod(sname, name) != null) return true;
-        const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ sname, name }) catch return true;
-        if (self.program_index.lookup(.function, qualified) != null) return true;
+        if (!self.methodSetIsKnown(ty)) {
+            const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ sname, name }) catch return true;
+            if (self.program_index.lookup(.function, qualified) != null) return true;
+        }
     }
     if (self.receiverRuntimeClass(ty) != null) return true;
     if (self.getProtocolInfo(ty)) |pi| {
@@ -886,11 +888,11 @@ fn calleeMayHaveVariadicParam(self: *Lowering, c: *const ast.Call, sel_author: ?
                 if (self.callResolver().objectIsValue(fa.object)) {
                     const recv_ty = self.inferExprType(fa.object);
                     if (self.plainStructMethod(recv_ty, fa.field)) |method| break :blk method.fd;
-                    if (self.hasPlainStructAuthor(recv_ty)) return true;
+                    if (self.methodSetIsKnown(recv_ty)) return true;
                 } else switch (self.staticStructHead(fa.object)) {
                     .resolved => |owner_ty| {
                         if (self.plainStructMethod(owner_ty, fa.field)) |method| break :blk method.fd;
-                        if (self.hasPlainStructAuthor(owner_ty)) return true;
+                        if (self.methodSetIsKnown(owner_ty)) return true;
                     },
                     .ambiguous, .not_visible => return true,
                     .none => {},
@@ -917,7 +919,7 @@ fn calleeMayHaveVariadicParam(self: *Lowering, c: *const ast.Call, sel_author: ?
 fn comptimeTypeParamNeedsBinding(self: *Lowering, tp: ast.StructTypeParam, source: ?[]const u8) bool {
     if (tp.is_variadic or tp.constraint.data != .type_expr) return false;
     const constraint = tp.constraint.data.type_expr.name;
-    return std.mem.eql(u8, constraint, "Type") or
+    return tp.constraint.data.type_expr.namesKind() or
         self.isProtocolConstraint(constraint, source);
 }
 
@@ -1919,7 +1921,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             if (is_c_variadic) self.promoteCVariadicArgs(final_args, params.len);
                             return self.builder.call(fid, final_args, ret_ty);
                         }
-                        if (self.hasPlainStructAuthor(owner_ty))
+                        if (self.methodSetIsKnown(owner_ty))
                             return self.emitError(fa.field, c.callee.span);
                     },
                     .ambiguous, .not_visible, .none => {},
@@ -2179,7 +2181,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 // Try direct qualified name: StructName.method
                 const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ sname, fa.field }) catch fa.field;
                 const nominal_method = self.plainStructMethod(obj_ty, fa.field);
-                const nominal_author = self.hasPlainStructAuthor(obj_ty);
+                const nominal_author = self.methodSetIsKnown(obj_ty);
 
                 // Generic-struct instance method: select the body via the
                 // instance's STAMPED author (CP-4), so the dispatched method is
@@ -3645,14 +3647,14 @@ fn isReflectionCall(name: []const u8) bool {
 /// resolved only where it spells the cursor, leaving every other argument to the
 /// single resolution its own builtin performs.
 fn reflectionArgTypeForCursorCheck(self: *Lowering, a: *const Node) ?TypeId {
-    const named: []const u8 = switch (a.data) {
-        .type_expr => |te| te.name,
-        .identifier => |id| id.name,
+    const named: []const u8, const raw = switch (a.data) {
+        .type_expr => |te| .{ te.name, te.is_raw },
+        .identifier => |id| .{ id.name, id.is_raw },
         else => return if (self.isStaticTypeArg(a) and self.mentionsCursorType(a)) self.resolveTypeArg(a) else null,
     };
     if (self.scope) |s| if (s.lookup(named) != null) return null;
     const from = self.current_source_file orelse self.main_file orelse return null;
-    return switch (self.selectNominalLeaf(named, self.environmentForSource(from).?, false)) {
+    return switch (self.selectNominalLeaf(named, self.environmentForSource(from).?, raw)) {
         .resolved => |t| t,
         else => null,
     };
@@ -5654,7 +5656,7 @@ pub fn expandCallDefaults(
                     switch (self.staticStructHead(fa.object)) {
                         .resolved => |owner_ty| {
                             if (self.plainStructMethod(owner_ty, fa.field)) |method| break :blk method.fd;
-                            if (self.hasPlainStructAuthor(owner_ty)) return null;
+                            if (self.methodSetIsKnown(owner_ty)) return null;
                         },
                         // A doomed type head must not splice (and later
                         // evaluate) a default from an unrelated global winner.
@@ -5920,7 +5922,7 @@ pub fn resolveCallParamTypes(
                     if (variantParamTypes(self, owner_ty, fa.field)) |params| return params;
                     if (self.plainStructMethod(owner_ty, fa.field)) |method|
                         return astCalleeParamTypes(self, method.fd, c.args);
-                    if (self.hasPlainStructAuthor(owner_ty)) return &.{};
+                    if (self.methodSetIsKnown(owner_ty)) return &.{};
                 },
                 .ambiguous, .not_visible => return &.{},
                 .none => {},
@@ -6106,7 +6108,7 @@ pub fn resolveCallParamTypes(
                 const all = astCalleeParamTypes(self, method.fd, eff_args);
                 return if (all.len > 0) all[1..] else &.{};
             }
-            if (!self.hasPlainStructAuthor(obj_ty)) {
+            if (!self.methodSetIsKnown(obj_ty)) {
                 const qualified = std.fmt.allocPrint(self.alloc, "{s}.{s}", .{ sname, fa.field }) catch return &.{};
                 // Try already-lowered functions first
                 if (self.resolveFuncByName(qualified)) |fid| {
