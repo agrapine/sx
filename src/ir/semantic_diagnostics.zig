@@ -1119,8 +1119,13 @@ pub const UnknownTypeChecker = struct {
             // here with a precise diagnostic — "unknown error set" for an
             // undeclared name, "expected an error set" for a name that resolves
             // to a non-error-set type or a value.
-            .error_type_expr => |ete| for (ete.operands) |set| {
-                if (ete.binder or self.namesTypeParam(set, in_scope)) continue;
+            // A binder `!$E` is in scope only when a parameter type of the
+            // enclosing function spells it.
+            .error_type_expr => |ete| if (ete.binder) {
+                if (!self.namesTypeParam(ete.operands[0], in_scope))
+                    self.diagnostics.addFmt(.err, node.span, "'!${s}' introduces a binder only in a parameter type", .{ete.operands[0]});
+            } else for (ete.operands) |set| {
+                if (self.namesTypeParam(set, in_scope)) continue;
                 self.reportIfNotErrorSet(set, node.span);
             },
             else => {},
