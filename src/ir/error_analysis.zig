@@ -3,6 +3,8 @@ const ast = @import("../ast.zig");
 const lower = @import("lower.zig");
 const lower_decl = @import("lower/decl.zig");
 const lower_juxtaposition = @import("lower/juxtaposition.zig");
+const generics = @import("generics.zig");
+const GenericStructMethod = @import("lower/generic.zig").GenericStructMethod;
 const imports = @import("../imports.zig");
 
 const Node = ast.Node;
@@ -174,15 +176,16 @@ pub const ErrorAnalysis = struct {
         return self.bindingType(fd, name) != null;
     }
 
-    /// The escape a `try`ed or `return`ed call contributes: an EDGE naming each
-    /// declaration the callee may reach, the members of a callable binding's
-    /// closed channel, or `dyn` when the callee names neither. A non-failable
-    /// callee and a variant construction contribute no member.
-    fn contributeCallee(self: ErrorAnalysis, callee: *const Node, target: ?TypeId, enclosing_fd: ?*const ast.FnDecl, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool) void {
+    /// The escape a `try`ed or `return`ed call contributes: what each
+    /// declaration the callee may reach contributes, the members of a callable
+    /// binding's closed channel, or `dyn` when the callee names neither. A
+    /// non-failable callee and a variant construction contribute no member.
+    fn contributeCallee(self: ErrorAnalysis, call: ast.Call, target: ?TypeId, enclosing_fd: ?*const ast.FnDecl, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool) void {
+        const callee = call.callee;
         if (self.calleeSelection(callee, target, enclosing_fd)) |selection| switch (selection) {
             .callees => |callees| {
-                edges.append(self.l.alloc, callees.decl) catch {};
-                if (callees.unnarrowed) |ufcs| edges.append(self.l.alloc, ufcs) catch {};
+                self.contributeReached(callees.decl, call, enclosing_fd, tags, edges, dyn);
+                if (callees.unnarrowed) |ufcs| self.contributeReached(ufcs, call, enclosing_fd, tags, edges, dyn);
                 return;
             },
             .variant => return,
@@ -194,6 +197,91 @@ pub const ErrorAnalysis = struct {
             }
         }
         dyn.* = true;
+    }
+
+    /// What a call contributes through `decl`, a declaration it reaches: an
+    /// EDGE to `decl`, or the channel of the instance the call reaches when
+    /// `decl`'s written channel names a binder. That channel is `dyn` when the
+    /// call, its arguments read before body lowering, binds such a binder to
+    /// no closed error set.
+    fn contributeReached(self: ErrorAnalysis, decl: *const ast.FnDecl, call: ast.Call, enclosing_fd: ?*const ast.FnDecl, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool) void {
+        const channel = Lowering.astChannelNode(decl.return_type) orelse {
+            edges.append(self.l.alloc, decl) catch {};
+            return;
+        };
+        const operands = channel.data.error_type_expr.operands;
+        const receiver = self.dotReceiver(call.callee, enclosing_fd);
+        const instance = if (operands.len == 0) null else if (receiver) |r| self.instanceMethod(decl, call.callee.data.field_access.field, r, enclosing_fd) else null;
+        const names_binder = for (operands) |op| {
+            if (namesBinder(decl, instance, op)) break true;
+        } else false;
+        if (!names_binder) {
+            edges.append(self.l.alloc, decl) catch {};
+            return;
+        }
+        var args = std.ArrayList(*const Node).empty;
+        defer args.deinit(self.l.alloc);
+        if (receiver) |r| args.append(self.l.alloc, r) catch @panic("out of memory");
+        args.appendSlice(self.l.alloc, call.args) catch @panic("out of memory");
+        const reader = ArgumentReader{ .analysis = &self, .enclosing_fd = enclosing_fd };
+        const resolver = generics.GenericResolver{ .l = self.l, .argument_typer = .{ .context = &reader, .typeOf = ArgumentReader.typeOf } };
+        var bindings = if (instance) |gm| resolver.instanceCallBindings(gm, args.items) else resolver.buildTypeBindings(decl, args.items);
+        defer bindings.deinit();
+        for (operands) |op| {
+            if (!namesBinder(decl, instance, op)) continue;
+            const bound = bindings.get(op) orelse {
+                dyn.* = true;
+                return;
+            };
+            if (bound.isBuiltin() or self.l.module.types.get(bound) != .@"error" or self.l.channelIsOpen(bound)) {
+                dyn.* = true;
+                return;
+            }
+        }
+        var scope = generics.installTypeBindings(self.l, bindings);
+        defer scope.exit();
+        const saved = self.l.lexicalContext();
+        defer self.l.restoreLexicalContext(saved);
+        self.l.setFunctionContext(decl);
+        self.contributeChannel(self.l.resolveTypeWithBindings(channel), tags, dyn);
+    }
+
+    /// An argument read through the locals of the body under collection.
+    const ArgumentReader = struct {
+        analysis: *const ErrorAnalysis,
+        enclosing_fd: ?*const ast.FnDecl,
+
+        fn typeOf(context: *const anyopaque, arg: *const Node) TypeId {
+            const reader: *const ArgumentReader = @ptrCast(@alignCast(context));
+            return reader.analysis.receiverType(reader.enclosing_fd, arg);
+        }
+    };
+
+    fn namesBinder(decl: *const ast.FnDecl, instance: ?GenericStructMethod, name: []const u8) bool {
+        for (decl.type_params) |tp| if (std.mem.eql(u8, tp.name, name)) return true;
+        const gm = instance orelse return false;
+        return gm.bindings.contains(name);
+    }
+
+    /// `decl` as the method `method` of the generic instance `receiver` holds.
+    fn instanceMethod(self: ErrorAnalysis, decl: *const ast.FnDecl, method: []const u8, receiver: *const Node, enclosing_fd: ?*const ast.FnDecl) ?GenericStructMethod {
+        const name = self.nominalName(self.receiverType(enclosing_fd, receiver)) orelse return null;
+        const gm = self.l.genericInstanceMethod(name, method) orelse return null;
+        return if (gm.fd == decl) gm else null;
+    }
+
+    /// The receiver a dot-call passes as its first argument: the object of a
+    /// `.method(…)` callee that names no type or namespace.
+    fn dotReceiver(self: ErrorAnalysis, callee: *const Node, enclosing_fd: ?*const ast.FnDecl) ?*const Node {
+        if (callee.data != .field_access) return null;
+        const fa = callee.data.field_access;
+        if (!self.headIsBinding(enclosing_fd, fa.object)) switch (self.l.staticStructHead(fa.object)) {
+            .resolved, .ambiguous, .not_visible => return null,
+            .none => {},
+        };
+        if (fa.object.data == .identifier and self.bindingType(enclosing_fd, fa.object.data.identifier.name) == null and
+            self.qualifiedDecl(fa.object.data.identifier.name, fa.field) != null) return null;
+        return fa.object;
     }
 
     fn contributeSet(self: ErrorAnalysis, set: TypeId, tags: *std.ArrayList(u32)) void {
@@ -354,7 +442,7 @@ pub const ErrorAnalysis = struct {
 
     /// What an attempted failable fails with.
     fn contributeAttempt(self: ErrorAnalysis, node: *const Node, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
-        if (self.calledCallee(node)) |callee| return self.contributeCallee(callee, null, enclosing_fd, tags, edges, dyn);
+        if (self.madeCall(node)) |call| return self.contributeCallee(call, null, enclosing_fd, tags, edges, dyn);
         switch (node.data) {
             .try_expr => |te| self.contributeAttempt(te.operand, tags, edges, dyn, enclosing_fd),
             // A `try { … }` boundary fails with the escapes inside it.
@@ -365,12 +453,12 @@ pub const ErrorAnalysis = struct {
         }
     }
 
-    /// The callee `node` calls: a call's own, or that of the head call its
-    /// brace group fuses onto.
-    fn calledCallee(self: ErrorAnalysis, node: *const Node) ?*const Node {
+    /// The call `node` makes: the call itself, or the head call its brace
+    /// group fuses onto.
+    fn madeCall(self: ErrorAnalysis, node: *const Node) ?ast.Call {
         return switch (node.data) {
-            .call => |c| c.callee,
-            .juxtaposition => |jx| if (self.fusedCall(jx)) |c| c.callee else null,
+            .call => |c| c,
+            .juxtaposition => |jx| self.fusedCall(jx),
             else => null,
         };
     }
@@ -433,8 +521,8 @@ pub const ErrorAnalysis = struct {
                 nested.locals = &scope;
                 nested.eachTailCallee(arm.body, target, enclosing_fd, visitor);
             },
-            .call => |c| visitor.visit(self, c.callee, target, enclosing_fd),
-            .juxtaposition => |jx| if (self.fusedCall(jx)) |c| visitor.visit(self, c.callee, target, enclosing_fd),
+            .call => |c| visitor.visit(self, c, target, enclosing_fd),
+            .juxtaposition => |jx| if (self.fusedCall(jx)) |c| visitor.visit(self, c, target, enclosing_fd),
             // The env scope's value is its body's.
             .jni_env_block => |eb| self.eachTailCallee(eb.body, target, enclosing_fd, visitor),
             // Every other form hands back no call's failure: a `try`, a
@@ -537,8 +625,8 @@ pub const ErrorAnalysis = struct {
             tags: *std.ArrayList(u32),
             edges: *std.ArrayList(*const ast.FnDecl),
             dyn: *bool,
-            fn visit(v: *@This(), analysis: ErrorAnalysis, callee: *const Node, site_target: ?TypeId, fd: ?*const ast.FnDecl) void {
-                analysis.contributeCallee(callee, site_target, fd, v.tags, v.edges, v.dyn);
+            fn visit(v: *@This(), analysis: ErrorAnalysis, call: ast.Call, site_target: ?TypeId, fd: ?*const ast.FnDecl) void {
+                analysis.contributeCallee(call, site_target, fd, v.tags, v.edges, v.dyn);
             }
         }{ .tags = tags, .edges = edges, .dyn = dyn };
         self.eachTailCallee(node, target, enclosing_fd, &visitor);
@@ -649,8 +737,8 @@ pub const ErrorAnalysis = struct {
         }
         var visitor = struct {
             fails: bool,
-            fn visit(v: *@This(), analysis: ErrorAnalysis, callee: *const Node, _: ?TypeId, fd: ?*const ast.FnDecl) void {
-                if (analysis.calleeIsFailable(callee, fd)) v.fails = true;
+            fn visit(v: *@This(), analysis: ErrorAnalysis, call: ast.Call, _: ?TypeId, fd: ?*const ast.FnDecl) void {
+                if (analysis.calleeIsFailable(call.callee, fd)) v.fails = true;
             }
         }{ .fails = false };
         self.eachTailCallee(node, null, enclosing_fd, &visitor);
@@ -993,8 +1081,8 @@ pub const ErrorAnalysis = struct {
                 self.collectErrorSites(rs.tag, tags, edges, dyn, enclosing_fd);
             },
             .try_expr => |te| {
-                if (self.calledCallee(te.operand)) |callee| {
-                    self.contributeCallee(callee, null, enclosing_fd, tags, edges, dyn);
+                if (self.madeCall(te.operand)) |call| {
+                    self.contributeCallee(call, null, enclosing_fd, tags, edges, dyn);
                 } else if (te.operand.data != .block) {
                     // A `try` on a non-call — a closure / fn-pointer value, a
                     // checked assertion (`av.(T)`) — escapes through a channel
@@ -1051,7 +1139,7 @@ pub const ErrorAnalysis = struct {
                 // it contributes the callee's set exactly like a `try` edge.
                 if (v.data == .call or v.data == .juxtaposition) {
                     const target = self.resultType(enclosing_fd);
-                    if (self.calledCallee(v)) |callee| self.contributeCallee(callee, target, enclosing_fd, tags, edges, dyn);
+                    if (self.madeCall(v)) |call| self.contributeCallee(call, target, enclosing_fd, tags, edges, dyn);
                 }
                 self.collectErrorSites(v, tags, edges, dyn, enclosing_fd);
             },

@@ -717,6 +717,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
         },
         .error_type_expr => |e| {
             try writer.writeByte('!');
+            if (e.binder) try writer.writeByte('$');
             if (e.operands.len > 1) try writer.writeByte('(');
             for (e.operands, 0..) |set, i| {
                 if (i > 0) try writer.writeAll(" | ");

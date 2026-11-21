@@ -24,6 +24,7 @@ io :: scope {
         suspendRaw :: (self: *CBlocking, park: *ParkToken) -> !IoErr.Canceled {
             return;
         }
+        parkRaw :: (self: *CBlocking, park: *ParkToken) {}
         ready :: (self: *CBlocking, park: ParkToken) {}
         poll :: (self: *CBlocking, deadlineMs: i64) -> i64 { return 0; }
         nowMs :: (self: *CBlocking) -> i64 { return time.monoMs(); }
@@ -35,15 +36,17 @@ io :: scope {
         }
     }
 
+    // The worker sets the outcome once: `.canceled` is an error the worker
+    // raised after a `cancel`.
     FutureState :: enum { pending; ready; failed; canceled; }
 
     // The worker and the awaiter both own the Future; `futRelease` frees it
     // through `alloc` once `workerDone` and `consumed` are both set. A future
     // that is never awaited is never freed.
-    Future :: struct ($R: Type) {
+    Future :: struct ($R: Type, $E: Type) {
         value: R;
         state: FutureState = .pending;
-        err: IoErr;
+        err: E;
         park: ParkToken;
         task: *void = null;
         canceled: atomic.Atomic(bool);
@@ -68,7 +71,7 @@ io :: scope {
         a.deallocBytes(b);
     }
 
-    futRelease :: ufcs (f: *Future($R)) {
+    futRelease :: ufcs (f: *Future($R, $E)) {
         if f.workerDone and f.consumed {
             f.alloc.deallocBytes(f);
         }
@@ -77,10 +80,10 @@ io :: scope {
     // The Future, its box, the completion env and the persisted worker env all
     // come from `alloc`, which must outlive the future: until the worker has
     // run and `await` has consumed the result.
-    async :: ufcs (io: Io, worker: $F/() -> ($R, !), alloc: Allocator = context.allocator) -> *Future($R) {
+    async :: ufcs (io: Io, worker: $F/() -> ($R, !$E), alloc: Allocator = context.allocator) -> *Future(R, E) {
         w := mem.closure(worker, alloc);
-        raw := alloc.allocBytes(@sizeOf(Future($R)));
-        f : *Future($R) = raw.(*Future($R));
+        raw := alloc.allocBytes(@sizeOf(Future(R, E)));
+        f : *Future(R, E) = raw.(*Future(R, E));
         f.state = .pending;
         f.park = .{ handle = null };
         f.canceled = atomic.Atomic(bool).init(false);
@@ -92,7 +95,8 @@ io :: scope {
         b.workerEnv = w.env;
         b.alloc = alloc;
         b.run = mem.closure(||_{ f, w } {
-            f.value = w() catch {
+            f.value = w() catch |e| {
+                f.err = e;
                 if f.canceled.load(.acquire) { f.state = .canceled; }
                 else { f.state = .failed; }
                 context.io.ready(f.park);
@@ -109,36 +113,37 @@ io :: scope {
         return f;
     }
 
+    // Waits until the task settles, then gives back its value or the error it
+    // raised. A cancel of the awaiting task cancels the awaited one, and the
+    // wait goes on until that one settles.
     // Consumes `f`: it may be freed before `await` returns, so a second
     // `await` or a later `cancel(f)` is a use-after-free. One awaiter per future.
-    await :: ufcs (f: *Future($R)) -> ($R, !IoErr) {
-        alreadyCanceled := f.canceled.load(.acquire);
-        if f.state == .pending and !alreadyCanceled {
-            if f.park.handle != null {
-                print("io: await — future already has an awaiter (one awaiter per future in the M:1 model)\n");
-                c.abort();
-            }
-            context.io.suspendRaw(*f.park) catch {};   // cancellation surfaces via `f.canceled` below
+    await :: ufcs (f: *Future($R, $E)) -> ($R, !E) {
+        if f.state == .pending and f.park.handle != null {
+            print("io: await — future already has an awaiter (one awaiter per future in the M:1 model)\n");
+            c.abort();
         }
-        canceled := f.canceled.load(.acquire);
-        if f.state == .canceled { canceled = true; }
-        failed := f.state == .failed;
+        while f.state == .pending {
+            // The awaiter of a canceled `f` can be canceled too, and the
+            // `suspendRaw` of a canceled task raises without parking.
+            if f.canceled.load(.acquire) { context.io.parkRaw(*f.park); }
+            else { context.io.suspendRaw(*f.park) catch { cancel(f); }; }
+        }
+        ready := f.state == .ready;
         v := f.value;
+        e := f.err;
         f.consumed = true;
         futRelease(f);   // may free `f`
-        if canceled { raise IoErr.Canceled; }
-        if failed { raise IoErr.Failed; }
+        if !ready { raise e; }
         return v;
     }
 
-    // The cancel flag is sticky: a later `await` raises `.Canceled`, and a parked
-    // worker wakes to raise `.Canceled` from its suspend.
-    cancel :: ufcs (f: *Future($R)) {
-        // A settled future's fiber may already be reaped, so only a pending one is woken.
-        wasPending := f.state == .pending;
+    // The cancel flag is sticky: the worker's next suspend raises `.Canceled`,
+    // and a parked worker wakes to raise it. A settled future keeps its outcome.
+    cancel :: ufcs (f: *Future($R, $E)) {
         f.canceled.store(true, .release);
-        f.state = .canceled;
-        if wasPending { context.io.ready(.{ handle = f.task }); }
+        // A settled future's fiber may already be reaped, so only a pending one is woken.
+        if f.state == .pending { context.io.ready(.{ handle = f.task }); }
     }
 
     // A cancellation point: raises `.Canceled` when the task is cancelled while asleep.

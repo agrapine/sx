@@ -6,6 +6,7 @@ const lower = @import("lower.zig");
 const init_plan = @import("lower/init_plan.zig");
 const lower_returns = @import("lower/returns.zig");
 const lower_pack = @import("lower/pack.zig");
+const lower_generic = @import("lower/generic.zig");
 const program_index = @import("program_index.zig");
 
 const Node = ast.Node;
@@ -118,8 +119,19 @@ fn widerBinding(l: *Lowering, prev: ?TypeId, ty: TypeId) TypeId {
     };
 }
 
+/// A reading of a call's value argument that a binding routine takes in place
+/// of the lowering's, for a caller that binds the call before the body that
+/// makes it lowers.
+pub const ArgumentTyper = struct {
+    context: *const anyopaque,
+    typeOf: *const fn (context: *const anyopaque, arg: *const Node) TypeId,
+};
+
 pub const GenericResolver = struct {
     l: *Lowering,
+    argument_typer: ?ArgumentTyper = null,
+
+    pub const instanceCallBindings = lower_generic.instanceCallBindings;
 
     pub fn mangleTypeName(self: GenericResolver, ty: TypeId) []const u8 {
         if (self.l.module.types.canonicalType(ty) != ty) {
@@ -521,10 +533,13 @@ pub const GenericResolver = struct {
                                     continue;
                                 }
                             }
-                            // A guard-narrowed container argument binds through its
-                            // payload — `[]$T` against `[]i64`, not `?[]i64`.
-                            const inferred = self.l.narrowedContainerChild(args_ast[s2_arg_idx]) orelse
-                                self.argumentType(fd, &bindings, param.type_expr, args_ast[s2_arg_idx]);
+                            const inferred = if (self.argument_typer) |typer|
+                                typer.typeOf(typer.context, args_ast[s2_arg_idx])
+                            else
+                                // A guard-narrowed container argument binds through its
+                                // payload — `[]$T` against `[]i64`, not `?[]i64`.
+                                self.l.narrowedContainerChild(args_ast[s2_arg_idx]) orelse
+                                    self.argumentType(fd, &bindings, param.type_expr, args_ast[s2_arg_idx]);
                             // An argument at a binder has no target, so one a
                             // target-typed value leaves untyped binds nothing;
                             // with no target a `null` types as void.

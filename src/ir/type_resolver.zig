@@ -253,6 +253,7 @@ pub const TypeResolver = struct {
         return switch (node.data) {
             .type_expr => |te| tb.get(te.name),
             .identifier => |id| tb.get(id.name),
+            .error_type_expr => |ete| tb.get(ete.namedSet() orelse return null),
             else => null,
         };
     }

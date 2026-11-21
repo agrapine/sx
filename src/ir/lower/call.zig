@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("../../ast.zig");
+const print = @import("../../print.zig");
 const Node = ast.Node;
 const types = @import("../types.zig");
 const inst_mod = @import("../inst.zig");
@@ -329,12 +330,33 @@ pub fn ufcsGenericBindsAll(self: *Lowering, fd: *const ast.FnDecl, args_ast: []c
     defer b.deinit();
     for (fd.type_params) |tp| {
         if (b.contains(tp.name)) continue;
-        // A callable binder is decided by what its argument LOWERS to, so it
-        // discriminates no overload here.
-        if (callableBinderOf(fd, tp.name) != null) continue;
+        // A callable binder, and the channel binder its bound introduces, are
+        // decided by what the argument LOWERS to, so they discriminate no
+        // overload here.
+        if (callableBinderOf(fd, tp.name) != null or channelBinderOf(fd, tp.name) != null) continue;
         return false;
     }
     return true;
+}
+
+/// The parameter whose callable bound takes the callable's channel into the
+/// binder `name` (`$F/() -> ($R, !$E)` for `E`).
+fn channelBinderOf(fd: *const ast.FnDecl, name: []const u8) ?*const ast.Param {
+    for (fd.params) |*p| {
+        const bound = Lowering.callableBound(p.type_expr) orelse continue;
+        const ret = bound.data.function_type_expr.return_type orelse continue;
+        const fields: []const *Node = switch (ret.data) {
+            .tuple_type_expr => |tt| tt.field_types,
+            .return_type_expr => |rt| rt.field_types,
+            else => &.{ret},
+        };
+        if (fields.len == 0) continue;
+        const channel = fields[fields.len - 1];
+        if (channel.data != .error_type_expr) continue;
+        const ete = channel.data.error_type_expr;
+        if (ete.binder and std.mem.eql(u8, ete.operands[0], name)) return p;
+    }
+    return null;
 }
 
 /// The parameter whose own function-type bound is written on `name`.
@@ -3051,12 +3073,51 @@ fn callBindings(
         if (!self.genericResolver().bindsTypeArgument(tp, fd.body.source_file)) continue;
         if (bindings.contains(tp.name)) continue;
         if (integers) |values| if (values.contains(tp.name)) continue;
-        if (self.diagnostics) |d|
-            d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, fd.name });
+        if (self.diagnostics) |d| {
+            if (!reportChannellessCallable(self, d, fd, tp.name, span, args_ast, lowered))
+                d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, fd.name });
+        }
         bindings.deinit();
         return null;
     };
     return bindings;
+}
+
+/// A channel binder `!$E` that its callable argument left unbound: the
+/// argument is callable, and its result has no error channel, so it does not
+/// satisfy the bound. TRUE when reported.
+fn reportChannellessCallable(
+    self: *Lowering,
+    d: *errors.DiagnosticList,
+    fd: *const ast.FnDecl,
+    name: []const u8,
+    span: ast.Span,
+    args_ast: []const *const Node,
+    lowered_args: []Ref,
+) bool {
+    const param = channelBinderOf(fd, name) orelse return false;
+    const types_explicit = self.genericResolver().typesPassedExplicitly(fd, args_ast);
+    var arg_idx: usize = 0;
+    for (fd.params) |*p| {
+        if (isTypeParamDecl(p, fd.type_params)) {
+            if (types_explicit) arg_idx += 1;
+            continue;
+        }
+        if (p == param) break;
+        arg_idx += 1;
+    }
+    if (arg_idx >= lowered_args.len) return false;
+    const arg_ty = self.builder.getRefType(lowered_args[arg_idx]);
+    const sig = self.callableSigOf(arg_ty) orelse return false;
+    if (self.errorChannelOf(sig.ret) != null) return false;
+    var spelled = std.Io.Writer.Allocating.init(self.alloc);
+    defer spelled.deinit();
+    print.printNode(Lowering.callableBound(param.type_expr).?, &spelled.writer) catch return false;
+    const id = d.addFmtId(.err, span, "'{s}' does not satisfy the bound '{s}' on '${s}'", .{
+        self.formatTypeName(arg_ty), spelled.written(), param.type_expr.data.type_expr.name,
+    });
+    d.addHelpFmt(id, span, null, "it returns '{s}', and the bound asks for a result with an error channel", .{self.formatTypeName(sig.ret)});
+    return true;
 }
 
 /// Rebind each type parameter a callable-binder argument speaks for from the
@@ -5791,7 +5852,7 @@ fn astCalleeParamTypes(self: *Lowering, fd: *const ast.FnDecl, args: []const *co
 /// receiver first) asks of each argument, under the bindings the call
 /// instantiates the method on.
 fn instanceCalleeParamTypes(self: *Lowering, gm: lower_generic.GenericStructMethod, args: []const *const Node) []const ParamDemand {
-    var bindings = self.instanceCallBindings(gm, args);
+    var bindings = self.genericResolver().instanceCallBindings(gm, args);
     defer bindings.deinit();
     var binding_scope = generics_mod.installTypeBindings(self, bindings);
     defer binding_scope.exit();

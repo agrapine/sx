@@ -907,6 +907,7 @@ pub fn matchTypeParam(_: *Lowering, type_node: *const Node, tp_name: []const u8)
             for (pt.args) |a| if (matchTypeParamStatic(a, tp_name)) break :blk true;
             break :blk false;
         },
+        .error_type_expr => |ete| ete.binder and std.mem.eql(u8, ete.operands[0], tp_name),
         else => false,
     };
 }
@@ -953,8 +954,18 @@ pub fn matchTypeParamStatic(type_node: *const Node, tp_name: []const u8) bool {
             for (pt.args) |a| if (matchTypeParamStatic(a, tp_name)) break :blk true;
             break :blk false;
         },
+        .error_type_expr => |ete| ete.binder and std.mem.eql(u8, ete.operands[0], tp_name),
         else => false,
     };
+}
+
+/// Whether `bound` is a function-type bound whose result channel is the binder
+/// `!$tp_name`.
+fn boundBindsChannel(bound: *const Node, tp_name: []const u8) bool {
+    if (bound.data != .function_type_expr) return false;
+    const n = Lowering.astChannelNode(bound.data.function_type_expr.return_type) orelse return false;
+    const ete = n.data.error_type_expr;
+    return ete.binder and std.mem.eql(u8, ete.operands[0], tp_name);
 }
 
 /// What a binder is matched against: an argument a call passes, or a value a
@@ -997,7 +1008,12 @@ fn extractBinder(self: *Lowering, type_node: *const Node, arg_ty: TypeId, tp_nam
                 break :blk arg_ty;
             }
             for (te.protocol_constraints) |b| {
-                if (extractBinder(self, b, arg_ty, tp_name, from)) |ety| break :blk ety;
+                const ety = extractBinder(self, b, arg_ty, tp_name, from) orelse continue;
+                // A bound is not a slot: a callable's bare `!` gives its
+                // channel binder the set it converges to.
+                if (boundBindsChannel(b, tp_name)) if (self.callableSigOf(arg_ty)) |sig|
+                    break :blk self.convergedCallableChannel(sig.params, sig.ret, ety);
+                break :blk ety;
             }
             // The init's own type argument, inferred from the argument's
             // ordinary type — or, for a forwarded initializer, from its target.
@@ -1111,6 +1127,10 @@ fn extractBinder(self: *Lowering, type_node: *const Node, arg_ty: TypeId, tp_nam
         // body hands back.
         .tuple_type_expr => |tt| extractFromFields(self, tt.field_types, arg_ty, tp_name, from),
         .return_type_expr => |rt| extractFromFields(self, rt.field_types, arg_ty, tp_name, from),
+        // A field that is not an error set is no channel: `!$E` stays unbound,
+        // so the call reports the bound mismatch on the callable.
+        .error_type_expr => |ete| if (ete.binder and std.mem.eql(u8, ete.operands[0], tp_name) and
+            !arg_ty.isBuiltin() and self.module.types.get(arg_ty) == .@"error") arg_ty else null,
         .parameterized_type_expr => |pt| blk: {
             // A generic-struct param head (`Box($T)`, also reached recursively
             // for a pointer-wrapped `*Box($T)`): the arg is a monomorphized
@@ -2392,17 +2412,18 @@ pub const GenericStructMethod = struct {
 /// instance's, with what those `args` bind the method's own binders to over
 /// them. An inlined comptime method binds its own from the `args` alone; any
 /// other method's own binders take the instance's where the `args` leave them.
-pub fn instanceCallBindings(self: *Lowering, gm: GenericStructMethod, args: []const *const Node) std.StringHashMap(TypeId) {
+pub fn instanceCallBindings(resolver: GenericResolver, gm: GenericStructMethod, args: []const *const Node) std.StringHashMap(TypeId) {
     if (Lowering.hasComptimeParams(gm.fd)) {
-        var own = self.genericResolver().buildTypeBindings(gm.fd, args);
+        var own = resolver.buildTypeBindings(gm.fd, args);
         defer own.deinit();
         return gm.withOwn(&own);
     }
     if (!gm.declaresOwnBinders()) return gm.bindings.clone() catch @panic("out of memory");
+    const self = resolver.l;
     const saved_seed = self.impl_binder_seed;
     defer self.impl_binder_seed = saved_seed;
     self.impl_binder_seed = &gm.bindings;
-    var own = self.genericResolver().buildTypeBindings(gm.fd, args);
+    var own = resolver.buildTypeBindings(gm.fd, args);
     defer own.deinit();
     return gm.withOwn(&own);
 }
@@ -2414,7 +2435,7 @@ pub fn instanceCallBindings(self: *Lowering, gm: GenericStructMethod, args: []co
 /// the method has monomorphized. An unannotated method returns the routine's
 /// answer for that instance.
 pub fn genericInstanceMethodReturnType(self: *Lowering, gm: GenericStructMethod, args: []const *const Node) TypeId {
-    var bindings = instanceCallBindings(self, gm, args);
+    var bindings = self.genericResolver().instanceCallBindings(gm, args);
     defer bindings.deinit();
     var scope = generics_mod.installTypeBindings(self, bindings);
     defer scope.exit();

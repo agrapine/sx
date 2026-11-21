@@ -7340,7 +7340,19 @@ protocol method keeps the channel it is written with — `Io.suspendRaw` is
 
 A generic callability bound `$F/() -> ($R, !)` accepts any failable channel,
 named or inferred, and does not stamp `!` onto a lambda. Naming the set
-(`$F/() -> (T, !E)`) is exact, like a slot.
+(`$F/() -> (T, !E)`) is exact, like a slot. In a parameter type, `!$E`
+introduces a binder that takes the callable's channel. In a bound, a lambda's
+bare `!` gives `E` the set its shape converges to. A `Closure` or
+function-pointer slot takes the lambda's own `!`. `!E` names the error set that
+a type parameter `E` holds, and an instance that binds `E` to a type that is
+not an error set is an error:
+
+```sx
+run :: (w: $F/() -> ($R, !$E)) -> (R, !E) { return try w(); }
+```
+
+When `E` holds a channel with no static member set, `!(E | IoErr)` is that
+channel.
 
 **Arity tie-break.** A bang-less tuple whose last field is an error set
 (`(T, ErrSet)`) is structurally identical to a failable result, so a returned
@@ -7504,9 +7516,11 @@ trace** — the chain of `raise` / `try` sites the error passed through.
 IoErr :: error { Failed; Canceled }
 ```
 
-`Io.suspendRaw` is `-> !IoErr.Canceled`; `io.await` is `-> ($R, !IoErr)`. An
-async worker is a failable nullary callable
-(`io.async(context.io, || -> (i64, !IoErr) try compute(a, b))`).
+`Io.suspendRaw` is `-> !IoErr.Canceled`. An async worker is a failable nullary
+callable (`io.async(context.io, || -> (i64, !IoErr) try compute(a, b))`), and
+`io.await` is `-> ($R, !E)` over the worker's own channel `E`: it waits until
+the worker ends and gives back its value or the error it raised. A cancel is
+seen at the worker's next suspend, which raises `IoErr.Canceled` in the worker.
 
 ### ABI
 

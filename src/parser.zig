@@ -713,6 +713,14 @@ pub const Parser = struct {
         // Sema restricts it to return positions.
         if (self.tokens.tag(self.tok) == .bang) {
             self.advance(); // skip '!'
+            if (self.tokens.tag(self.tok) == .dollar) {
+                self.advance(); // skip '$'
+                if (self.tokens.tag(self.tok) != .identifier) return self.fail("expected a binder name after '!$'");
+                const one = try self.allocator.alloc([]const u8, 1);
+                one[0] = self.tokens.slice(self.tok);
+                self.advance();
+                return try self.createNode(start, .{ .error_type_expr = .{ .operands = one, .binder = true } });
+            }
             return try self.createNode(start, .{ .error_type_expr = .{ .operands = try self.parseChannel() } });
         }
 
@@ -2847,6 +2855,10 @@ pub const Parser = struct {
                 if (fte.return_type) |rt| collectGenericNames(rt, list, allocator, variadic, false);
             },
             .spread_expr => |s| collectGenericNames(s.operand, list, allocator, variadic, true),
+            .error_type_expr => |ete| if (ete.binder) {
+                for (list.items) |n| if (std.mem.eql(u8, n, ete.operands[0])) return;
+                list.append(allocator, ete.operands[0]) catch {};
+            },
             else => {},
         }
     }

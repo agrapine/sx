@@ -351,6 +351,7 @@ pub fn checkCallable(
     const want_ret = if (fte.return_type) |rt| self.resolveTypeWithBindings(rt) else TypeId.void;
     if (want_ret == .unresolved or self.module.types.sameType(want_ret, sig.ret)) return;
     if (channelOpenMatch(self, want_ret, sig.ret)) return;
+    if (boundChannelIsBinder(fte.return_type) and convergedChannelMatch(self, want_ret, sig.params, sig.ret)) return;
     reportUncallable(self, bound, spelled, param, bound_ty, "it returns '{s}', and the bound asks for '{s}'", .{ self.formatTypeName(sig.ret), self.formatTypeName(want_ret) });
 }
 
@@ -364,6 +365,20 @@ fn channelOpenMatch(self: *Lowering, want_ret: TypeId, got_ret: TypeId) bool {
     if (want != .failable or got != .failable) return false;
     if (!self.channelIsOpen(want.failable.err)) return false;
     return self.module.types.sameType(want.failable.value, got.failable.value);
+}
+
+fn boundChannelIsBinder(rt: ?*const Node) bool {
+    const n = Lowering.astChannelNode(rt) orelse return false;
+    return n.data.error_type_expr.binder;
+}
+
+/// A callable's bare `!` meets the set a `!$E` binder took from it: the set
+/// its shape converged to.
+fn convergedChannelMatch(self: *Lowering, want_ret: TypeId, params: []const TypeId, got_ret: TypeId) bool {
+    const want = self.errorChannelOf(want_ret) orelse return false;
+    const got = self.errorChannelOf(got_ret) orelse return false;
+    if (!self.module.types.sameType(self.returnValuePart(want_ret), self.returnValuePart(got_ret))) return false;
+    return self.module.types.sameType(want, self.convergedCallableChannel(params, got_ret, got));
 }
 
 /// The violation report for a callable, naming the binding by the signature it

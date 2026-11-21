@@ -2991,6 +2991,43 @@ pub const Lowering = struct {
         d.addFmt(.err, node.span, "'{s}' has no terminator value; a terminated type's element is an integer or float type", .{self.formatTypeName(elem)});
     }
 
+    /// A composed channel `!(E | IoErr)` with an operand that names a bound
+    /// type parameter: that operand gives the members of the set `E` holds.
+    /// A bound open channel has no static member set, so the composition is
+    /// that channel, the dynamic one when an operand holds it.
+    /// Null when no operand is bound, or another operand names no error set.
+    fn resolveComposedChannelWithBindings(self: *Lowering, ete: *const ast.ErrorTypeExpr, span: ast.Span) ?TypeId {
+        const tb = if (self.type_bindings) |*b| b else return null;
+        if (ete.operands.len < 2) return null;
+        for (ete.operands) |op| {
+            if (tb.contains(op)) break;
+        } else return null;
+        const table = &self.module.types;
+        var members = std.ArrayList(u32).empty;
+        defer members.deinit(table.alloc);
+        var open: ?TypeId = null;
+        for (ete.operands) |op| {
+            const bound = tb.get(op) orelse {
+                if (!type_bridge.channelOperandMembers(op, table, self, &members)) return null;
+                continue;
+            };
+            if (bound == .unresolved) return .unresolved;
+            if (bound.isBuiltin() or table.get(bound) != .@"error") {
+                if (self.diagnostics) |d| {
+                    const id = d.addFmtId(.err, span, "expected an error set after '!', found type '{s}'", .{self.formatTypeName(bound)});
+                    self.noteOpenSetInstantiation(d, id);
+                }
+                return .unresolved;
+            }
+            if (self.channelIsOpen(bound)) {
+                if (open == null or self.channelIsDyn(bound)) open = bound;
+                continue;
+            }
+            members.appendSlice(table.alloc, table.get(bound).@"error".tags) catch unreachable;
+        }
+        return open orelse table.errorSetType(.empty, members.items);
+    }
+
     /// Resolve a type node, checking type_bindings first for generic type params.
     pub fn resolveTypeWithBindings(self: *Lowering, node: *const Node) TypeId {
         const saved_context = self.lexicalContext();
@@ -3138,7 +3175,19 @@ pub const Lowering = struct {
         }
         // Generic type-param binding (`$T`, or a bare return-type `T` without
         // the `$` prefix) — owned by TypeResolver via the explicit ResolveEnv.
-        if (TypeResolver.resolveBinding(node, self.resolveEnv())) |t| return t;
+        if (TypeResolver.resolveBinding(node, self.resolveEnv())) |t| {
+            if (node.data == .error_type_expr and t != .unresolved and self.module.types.get(t) != .@"error") {
+                if (self.diagnostics) |d| {
+                    const id = d.addFmtId(.err, node.span, "expected an error set after '!', found type '{s}'", .{self.formatTypeName(t)});
+                    self.noteOpenSetInstantiation(d, id);
+                }
+                return .unresolved;
+            }
+            return t;
+        }
+        if (node.data == .error_type_expr) {
+            if (self.resolveComposedChannelWithBindings(&node.data.error_type_expr, node.span)) |t| return t;
+        }
         // Even without active type_bindings, handle parameterized types with struct templates
         if (node.data == .parameterized_type_expr) {
             return self.resolveParameterizedWithBindings(&node.data.parameterized_type_expr, node.span);
@@ -3170,6 +3219,7 @@ pub const Lowering = struct {
         // fabricate an empty-struct stub — that surfaces as `R{}` downstream.
         // Return `.unresolved` so callers (e.g. lambda return-type inference,
         // call-site `$R` inference) treat it as not-yet-known.
+        if (node.data == .error_type_expr and node.data.error_type_expr.binder) return .unresolved;
         if (node.data == .type_expr and node.data.type_expr.is_generic) {
             // A VALUE param (`$N: u32`) named in a TYPE position is a
             // compile-time integer, so `resolveBinding` above found no TYPE
@@ -5292,6 +5342,7 @@ pub const Lowering = struct {
     pub const closureShapeKey = lower_error.closureShapeKey;
     pub const returnValuePart = lower_error.returnValuePart;
     pub const shapeKeyOfCallee = lower_error.shapeKeyOfCallee;
+    pub const convergedCallableChannel = lower_error.convergedCallableChannel;
 
     // --- lower/comptime.zig (lower_comptime) ---
     pub const SelectedConst = lower_comptime.SelectedConst;
@@ -5909,7 +5960,6 @@ pub const Lowering = struct {
     pub const returnExprMintsType = lower_generic.returnExprMintsType;
     pub const genericInstanceMethod = lower_generic.genericInstanceMethod;
     pub const genericInstanceMethodReturnType = lower_generic.genericInstanceMethodReturnType;
-    pub const instanceCallBindings = lower_generic.instanceCallBindings;
     pub const genericStaticHeadMethod = lower_generic.genericStaticHeadMethod;
     pub const ensureGenericInstanceMethodLowered = lower_generic.ensureGenericInstanceMethodLowered;
     pub const lowerComptimeGenericInstanceMethod = lower_generic.lowerComptimeGenericInstanceMethod;

@@ -588,9 +588,10 @@ IoErr :: error { Failed; Canceled }
 ```
 
 `Io.suspendRaw` is `-> !IoErr.Canceled` — it fails only by cancellation,
-and its channel says so. `io.await` is `-> ($R, !IoErr)`: a cancelled future
-raises `.Canceled`, a failed one `.Failed`. An async worker is a failable
-nullary callable:
+and its channel says so. `io.await` is `-> ($R, !E)` over the worker's own
+channel: it raises the error the worker raised. A cancelled worker raises
+`.Canceled` from its next suspend. An async worker is a failable nullary
+callable:
 
 ```sx
 f := io.async(context.io, || -> (i64, !IoErr) try compute(a, b));
