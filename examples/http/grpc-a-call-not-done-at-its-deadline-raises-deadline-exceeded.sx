@@ -1,0 +1,87 @@
+// A call under grpcDeadline sends the time it has left as grpc-timeout, and
+// bounds each read and each write on the socket by it. The server here takes
+// the request and does not answer: at the deadline the call raises
+// DeadlineExceeded and resets its stream with CANCEL, and the connection
+// carries the next call. A deadline that has passed raises before the call
+// sends anything. An RST_STREAM with CANCEL from the server before the
+// deadline is Cancelled.
+@import "modules/std.sx";
+@import "modules/std/grpc.sx";
+@import "grpc/peer.sx";
+guide :: @import "grpc/guide.pb.sx";
+
+inline if @run proto.refresh("grpc/guide.proto", "grpc/guide.pb.sx") {
+    @error("guide.pb.sx was behind: build again");
+}
+
+// The milliseconds that a value of grpc-timeout spells, rounded up.
+timeoutMs :: (text: string) -> i64 {
+    n := 0;
+    for ch in text[..text.len - 1] { n = n * 10 + (ch - '0'); }
+    match text[text.len - 1] {
+        case 'n': return (n + 999999) / 1000000;
+        case 'u': return (n + 999) / 1000;
+        case 'm': return n;
+        else: return n * 1000;
+    }
+}
+
+peerMain :: (arg: *void) -> *void abi(.c) {
+    p : *Peer = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        if !p.accept() { return null; }
+        r := p.request() ?? { return null; };
+        if !p.body(*r) { return null; }
+        ms := timeoutMs(r.field("grpc-timeout") ?? "0S");
+        p.log.write(format("  grpc-timeout is more than 0 ms and at most 300 ms: {}\n", ms > 0 and ms <= 300));
+
+        r = p.request() ?? { return null; };
+        if !p.body(*r) { return null; }
+        p.head(r.stream);
+        feature := guide.Feature{ name = "after the deadline" };
+        p.write(0x0, 0, r.stream, grpcFrame(*feature));
+        p.trailers(r.stream, "0", "");
+
+        r = p.request() ?? { return null; };
+        if !p.body(*r) { return null; }
+        cancel : [4]u8 = .[0, 0, 0, 8];
+        p.write(0x3, 0, r.stream, cancel[..]);
+        p.close();
+    }
+    null
+}
+
+main :: () -> i32 {
+    peer := Peer.open();
+    t, te := thread.Thread.spawn(peerMain, *peer);
+    if te { return 1; }
+
+    ch := grpc.dial(peer.target()) catch |e| { print("dial: {}\n", e); return 1; };
+    client := guide.GuideClient{ channel = *ch };
+
+    start := time.monoNs();
+    push .{ grpcDeadline = grpc.within(300) } {
+        _, late := client.getFeature(.{ latitude = 1 });
+        print("no answer: {}\n", late);
+    }
+    print("it raised at the deadline: {}\n", time.monoNs() - start >= 300 * 1000000);
+
+    next := client.getFeature(.{ latitude = 2 }) catch |e| { print("the next call: {}\n", e); return 1; };
+    print("the next call: {}\n", next.name);
+
+    push .{ grpcDeadline = time.monoNs() - 1 } {
+        _, passed := client.getFeature(.{ latitude = 3 });
+        print("a deadline that has passed: {}\n", passed);
+    }
+
+    push .{ grpcDeadline = grpc.within(60000) } {
+        _, cancelled := client.getFeature(.{ latitude = 4 });
+        print("the server cancels: {}\n", cancelled);
+    }
+    ch.close();
+
+    t.join();
+    print("peer:\n{}", peer.log.finish());
+    0
+}
