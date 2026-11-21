@@ -3138,7 +3138,16 @@ pub const Lowering = struct {
         }
         // Generic type-param binding (`$T`, or a bare return-type `T` without
         // the `$` prefix) — owned by TypeResolver via the explicit ResolveEnv.
-        if (TypeResolver.resolveBinding(node, self.resolveEnv())) |t| return t;
+        if (TypeResolver.resolveBinding(node, self.resolveEnv())) |t| {
+            if (node.data == .error_type_expr and t != .unresolved and self.module.types.get(t) != .@"error") {
+                if (self.diagnostics) |d| {
+                    const id = d.addFmtId(.err, node.span, "expected an error set after '!', found type '{s}'", .{self.formatTypeName(t)});
+                    self.noteOpenSetInstantiation(d, id);
+                }
+                return .unresolved;
+            }
+            return t;
+        }
         // Even without active type_bindings, handle parameterized types with struct templates
         if (node.data == .parameterized_type_expr) {
             return self.resolveParameterizedWithBindings(&node.data.parameterized_type_expr, node.span);
