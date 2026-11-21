@@ -1,9 +1,13 @@
-// Sockets are BLOCKING — open a connection and call `request`. NOTE: a blocking
-// client cannot interleave a server driven by `tick` on the SAME thread; run
-// such a server on another thread (thread.Thread.spawn(... srv.run ...)) and
-// drive the client from the main thread (see the corpus example).
+// Calls are written as blocking: open a connection and call `request`. The
+// sockets do not block. Each wait for a socket goes through
+// `context.io.waitFd`, so under a scheduler a call that waits parks its fiber,
+// and with the default `io.CBlocking` it blocks its thread. A client under
+// `io.CBlocking` cannot interleave a server driven by `tick` on the SAME
+// thread; run such a server on another thread (thread.Thread.spawn(...
+// srv.run ...)) and drive the client from the main thread (see the corpus
+// example).
 //
-// The blocking surface:
+// The surface:
 //   • `recv`/`recvOn` read Content-Length, close-delimited, or chunked
 //     responses into storage from `context.allocator`, which the
 //     ClientResponse holds until `deinit` returns it. Chunk framing is
@@ -56,14 +60,11 @@ ClientErr :: error {
 // Options for `open`/`openAddr`. Zero values mean "unbounded/plaintext" —
 // the behavior.
 ClientOpts :: struct {
-    // Bound the CONNECT: the TCP connect (nonblocking connect + poll +
-    // SO_ERROR, then the fd returns to blocking) and the TLS handshake after
-    // it. Each read and write of the handshake waits at most the time left.
-    // 0 = a plain blocking connect.
+    // Bound the CONNECT: the TCP connect and the TLS handshake after it,
+    // together. 0 = unbounded.
     connectTimeoutMs: i64 = 0;
-    // Bound every subsequent read/write (SO_RCVTIMEO/SNDTIMEO — per
-    // OPERATION, not per response; an expiry surfaces as Send/Recv). 0 =
-    // unbounded.
+    // Bound each wait of a read or a write after the connect (per OPERATION,
+    // not per response; an expiry surfaces as Send/Recv). 0 = unbounded.
     ioTimeoutMs: i64 = 0;
     // Client TLS provider (e.g. tls_mbedtls.TlsClientConfig). null =
     // plaintext. The provider must outlive every connection it minted.
@@ -93,6 +94,7 @@ ClientOpts :: struct {
 ClientConn :: struct {
     fd: i32 = -1;
     tls: ?TlsConn = null;
+    ioTimeoutMs: i64 = 0;   // see ClientOpts.ioTimeoutMs
     acceptCompression: bool = true;
     // Set only after sendOn has written a complete request. recvOn uses it
     // to apply HEAD's bodyless response framing before looking at CL/TE.
@@ -106,46 +108,61 @@ private openAddr :: (a: *socket.Addr, opts: ClientOpts) -> (ClientConn, !ClientE
     conn : ClientConn = .{};
     fd := socket.socket(socket.addrFamily(a), socket.SOCK_STREAM, 0);
     if fd < 0 { raise .Connect; }
-    if !socket.setNoSigpipe(fd) { c.close(fd); raise .Connect; }
-    // The moment, on the clock of `time.monoNs`, by which the connect must be
-    // done.
+    if !socket.setNoSigpipe(fd) or !socket.setNonblocking(fd) { c.close(fd); raise .Connect; }
+    // The moment, on the clock of `context.io.nowNs`, by which the connect must
+    // be done.
     end : ?i64 = null;
-    if opts.connectTimeoutMs > 0 {
-        end = time.monoNs() + opts.connectTimeoutMs * 1000000;
-        if !socket.connectTimed(fd, a, opts.connectTimeoutMs) {
-            c.close(fd);
-            raise .Connect;
-        }
-    } else {
-        if !socket.connectBlocking(fd, a) { c.close(fd); raise .Connect; }
-    }
-    if opts.ioTimeoutMs > 0 {
-        if !socket.setIoTimeout(fd, opts.ioTimeoutMs) { c.close(fd); raise .Connect; }
-    }
+    if opts.connectTimeoutMs > 0 { end = context.io.nowNs() + opts.connectTimeoutMs * 1000000; }
+    if !connectWait(fd, a, end) { c.close(fd); raise .Connect; }
     conn.fd = fd;
+    conn.ioTimeoutMs = opts.ioTimeoutMs;
     conn.acceptCompression = opts.acceptCompression;
     conn.maxResponseBytes = opts.maxResponseBytes;
     if opts.tls != null {
         if opts.tlsHost.len == 0 { c.close(fd); raise .Tls; }
-        // Each read and write of the handshake waits at most the time that
-        // the connect has left, where that is shorter than the io timeout.
-        short := false;
-        if e := end {
-            left := (e - time.monoNs() + 999) / 1000;
-            if left <= 0 { c.close(fd); raise .Tls; }
-            short = opts.ioTimeoutMs <= 0 or left < opts.ioTimeoutMs * 1000;
-            if short and !socket.setIoTimeoutUs(fd, left) { c.close(fd); raise .Connect; }
-        }
-        tc := opts.tls.connect(fd, opts.tlsHost);
-        if tc == null { c.close(fd); raise .Tls; }
+        tc := opts.tls.connect(fd, opts.tlsHost) ?? { c.close(fd); raise .Tls; };
         conn.tls = tc;
-        if short {
-            io : ?i64 = null;
-            if opts.ioTimeoutMs > 0 { io = opts.ioTimeoutMs * 1000; }
-            if !socket.setIoTimeoutUs(fd, io) { closeConn(*conn); raise .Connect; }
-        }
+        if !handshakeWait(tc, fd, end) { closeConn(*conn); raise .Tls; }
     }
     return conn;
+}
+
+// Connects the nonblocking `fd` to `a`, and waits for the connect until
+// `end` on the clock of `context.io.nowNs`. A connect that a caught signal
+// interrupts carries on in the kernel, so it is awaited too.
+private connectWait :: (fd: i32, a: *socket.Addr, end: ?i64) -> bool {
+    if socket.connectTo(fd, a) == 0 { return true; }
+    e := socket.errno();
+    if e != posix.EINPROGRESS and e != posix.EINTR { return false; }
+    w := context.io.waitFd(fd, .write, end) catch { return false; };
+    if w == .timedOut { return false; }
+    soerr : i32 = 0;
+    solen : u32 = 4;
+    if socket.getsockopt(fd, socket.SOL_SOCKET, socket.SO_ERROR, *soerr, *solen) != 0 { return false; }
+    return soerr == 0;
+}
+
+// Drives the TLS handshake of `tc` on `fd`, and waits for each step until
+// `end` on the clock of `context.io.nowNs`.
+private handshakeWait :: (tc: TlsConn, fd: i32, end: ?i64) -> bool {
+    while true {
+        step := tc.handshake();
+        if step == TlsStep.Done { return true; }
+        if step != TlsStep.WantRead and step != TlsStep.WantWrite { return false; }
+        want : FdWant = if step == TlsStep.WantRead then .read else .write;
+        w := context.io.waitFd(fd, want, end) catch { return false; };
+        if w == .timedOut { return false; }
+    }
+    return false;
+}
+
+// Waits until `conn.fd` is ready for `want`, for at most the io timeout of the
+// connection. False when the timeout passed or the task was canceled.
+private connWait :: (conn: *ClientConn, want: FdWant) -> bool {
+    end : ?i64 = null;
+    if conn.ioTimeoutMs > 0 { end = context.io.nowNs() + conn.ioTimeoutMs * 1000000; }
+    w := context.io.waitFd(conn.fd, want, end) catch { return false; };
+    return w == .ready;
 }
 
 // Resolve `host` (DNS or numeric) and open a connection. The TLS
@@ -170,19 +187,33 @@ private closeConn :: (conn: *ClientConn) {
     }
 }
 
-// One write step through the session. Over a BLOCKING fd a Want step can
-// only mean an io-timeout expiry (EAGAIN through the TLS bio) — retrying
-// would wait the whole timeout again, forever; it is a Send failure.
+// One write step through the session. A step that would block waits for the
+// socket; a wait that the io timeout ends is a Send failure.
 private connWriteStep :: (c: *ClientConn, buf: [*]u8, len: i64) -> i64 {
-    if c.tls != null {
-        n, step := c.tls.write(buf, len);
-        if step == TlsStep.Done { return n; }
-        return -1;
+    while true {
+        if tls := c.tls {
+            n, step := tls.write(buf, len);
+            if step == TlsStep.Done { return n; }
+            if step == TlsStep.WantRead {
+                if !connWait(c, .read) { return -1; }
+            } else if step == TlsStep.WantWrite {
+                if !connWait(c, .write) { return -1; }
+            } else {
+                return -1;
+            }
+        } else {
+            n := socket.sendNoSigpipe(c.fd, buf, len);
+            if n > 0 { return n; }
+            if n == 0 { return -1; }
+            e := socket.errno();
+            if socket.isWouldblock(e) {
+                if !connWait(c, .write) { return -1; }
+            } else if e != posix.EINTR {
+                return -1;
+            }
+        }
     }
-    n := socket.sendNoSigpipe(c.fd, buf, len);
-    while n < 0 and socket.errno() == posix.EINTR { n = socket.sendNoSigpipe(c.fd, buf, len); }
-    if n <= 0 { return -1; }
-    return n;
+    return -1;
 }
 
 // `connReadStep` sentinel: the read failed because the peer RST the conn.
@@ -191,26 +222,39 @@ private connWriteStep :: (c: *ClientConn, buf: [*]u8, len: i64) -> i64 {
 private READ_RESET :i64: -2;
 
 // One read step: > 0 bytes, 0 = orderly end of stream, READ_RESET = the peer
-// reset the conn, -1 = any other fault/timeout.
+// reset the conn, -1 = any other fault/timeout. A step that would block waits
+// for the socket.
 private connReadStep :: (conn: *ClientConn, buf: [*]u8, cap: i64) -> i64 {
-    if conn.tls != null {
-        n, step := conn.tls.read(buf, cap);
-        if step == TlsStep.Done { return n; }
-        if step == TlsStep.Closed { return 0; }
-        return -1;   // Want (io timeout on a blocking fd) or Fatal
+    while true {
+        if tls := conn.tls {
+            n, step := tls.read(buf, cap);
+            if step == TlsStep.Done { return n; }
+            if step == TlsStep.Closed { return 0; }
+            if step == TlsStep.WantRead {
+                if !connWait(conn, .read) { return -1; }
+            } else if step == TlsStep.WantWrite {
+                if !connWait(conn, .write) { return -1; }
+            } else {
+                return -1;
+            }
+        } else {
+            n := c.read(conn.fd, buf, cap);
+            if n >= 0 { return n; }
+            e := socket.errno();
+            if socket.isWouldblock(e) {
+                if !connWait(conn, .read) { return -1; }
+            } else if e != posix.EINTR {
+                // READ_RESET, not a generic fault: an idle keep-alive conn the peer
+                // has closed answers the request we just wrote with an RST, and the
+                // RST discards the queued EOF — so this read reports ECONNRESET where
+                // a hair earlier it would have reported a clean 0. Same "never
+                // executed" fact; `recvOn` must not let the timing decide.
+                if socket.isConnReset(e) { return READ_RESET; }
+                return -1;
+            }
+        }
     }
-    n := c.read(conn.fd, buf, cap);
-    while n < 0 and socket.errno() == posix.EINTR { n = c.read(conn.fd, buf, cap); }
-    if n < 0 {
-        // READ_RESET, not a generic fault: an idle keep-alive conn the peer
-        // has closed answers the request we just wrote with an RST, and the
-        // RST discards the queued EOF — so this read reports ECONNRESET where
-        // a hair earlier it would have reported a clean 0. Same "never
-        // executed" fact; `recvOn` must not let the timing decide.
-        if socket.isConnReset(socket.errno()) { return READ_RESET; }
-        return -1;
-    }
-    return n;
+    return -1;
 }
 
 // One HTTP/1.1 request, as `send`, `sendOn` and `request` write it.
@@ -252,7 +296,7 @@ ClientResponse :: struct {
     }
 }
 
-// Open a blocking TCP connection to ip:port. `ip` is a packed IPv4 address in
+// Open a TCP connection to ip:port. `ip` is a packed IPv4 address in
 // the order socket.sockaddrIn wants (e.g. 0x0100007F for 127.0.0.1).
 private dial :: (ip: u32, port: i64) -> (i32, !ClientErr) {
     sa := socket.sockaddrIn(port, ip);
@@ -1283,7 +1327,7 @@ ClientPool :: struct {
 }
 
 Client :: struct {
-    // Open a blocking TCP connection to ip:port (see free `dial`).
+    // Open a TCP connection to ip:port (see free `dial`).
     dial :: (ip: u32, port: i64) -> (i32, !ClientErr) { return dial(ip, port); }
     // Send one request on an open fd (see free `send`).
     send :: (fd: i32, req: ClientRequest) -> !ClientErr { return send(fd, req); }

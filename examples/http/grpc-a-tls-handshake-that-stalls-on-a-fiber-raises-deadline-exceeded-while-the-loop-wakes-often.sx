@@ -1,0 +1,70 @@
+// Calls on a fiber of a scheduler, each on a new TLS channel with a deadline
+// of 5 ms, to a server that takes the TCP connection and does not answer the
+// handshake. Another fiber sleeps 0 ms in a loop, so the loop polls without a
+// block and a timer fires as soon as it is due. The connect timeout counts
+// whole milliseconds, and each call raises DeadlineExceeded all the same.
+//
+// aarch64-pinned (the scheduler's per-arch asm): runs end-to-end on a matching
+// host (macOS + linux), ir-only on a mismatch.
+@import "modules/std.sx";
+@import "modules/std/grpc.sx";
+@import "modules/std/sched.sx";
+tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+guide :: @import "grpc/guide.pb.sx";
+..io;
+
+inline if @run proto.refresh("grpc/guide.proto", "grpc/guide.pb.sx") {
+    @error("guide.pb.sx was behind: build again");
+}
+
+CALLS :: 10;
+
+Tally :: struct { exceeded: i64; other: ?string; done: bool; }
+
+calls :: (tally: *Tally, target: string, tls: *tlsp.TlsClientConfig) {
+    i := 0;
+    while i < CALLS {
+        ch := grpc.dial(target, .{ tls = xx tls, tlsHost = "localhost" }) catch |e| { tally.other = format("{}", e); break; };
+        client := guide.GuideClient{ channel = *ch };
+        push .{ grpcDeadline = grpc.within(5) } {
+            _, e := client.getFeature(.{});
+            text := format("{}", e);
+            if text == "Error.DeadlineExceeded{the deadline passed before the call was done}" { tally.exceeded += 1; }
+            else if tally.other == null { tally.other = text; }
+        }
+        ch.close();
+        i += 1;
+    }
+    tally.done = true;
+}
+
+main :: () -> i32 {
+    listener := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    addr, _ := socket.parseAddr("127.0.0.1", 0);
+    socket.bindTo(listener, *addr);
+    socket.listen(listener, 16);
+    target := format("127.0.0.1:{}", socket.localPort(listener)?!);
+
+    tls : tlsp.TlsClientConfig = .{};
+    tls.setup(.insecure, alpn = .["h2"]) catch { print("TLS setup failed\n"); return 1; };
+    defer tls.deinit();
+
+    tally : Tally = .{ exceeded = 0, other = null, done = false };
+    pt := *tally;
+    ptls := *tls;
+    s := sched.Scheduler.init();
+    ps := *s;
+    push .{ io = s } {
+        ps.spawn(||_{ pt, target, ptls } { calls(pt, target, ptls); });
+        ps.spawn(||_{ pt } {
+            while !pt.done { context.io.sleep(0) catch {}; }
+        });
+        ps.run();
+    }
+    s.deinit();
+    c.close(listener);
+
+    print("calls that raised DeadlineExceeded: {} of {}\n", tally.exceeded, CALLS);
+    if other := tally.other { print("another error: {}\n", other); }
+    0
+}

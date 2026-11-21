@@ -370,8 +370,9 @@ Config :: struct {
     // handler timeout (stays advisory); the win is I/O-shaped waiting.
     // Mutually exclusive with threadPoolCount > 0 (`HttpErr.Config`). The
     // runner's state must outlive the Server; its deinit is the caller's,
-    // after Server.close. Handlers must not call the scheduler's own
-    // sleep/fd-wait (the server drives fibers with a non-blocking poll).
+    // after Server.close. A handler runs with the runner as `context.io`: a
+    // wait on a socket or a timer parks its fiber, and the loop watches the
+    // runner's loop and its nearest timer to wake it.
     // STACK: a fiber handler runs on the provider's bounded fiber stack
     // (sched.sx: 128 KB, guard-paged — an overflow faults immediately,
     // never corrupts a neighbor); keep large buffers on the heap or the
@@ -728,6 +729,8 @@ private bodyChanRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
 private LISTENER_UDATA :i64: 0xFFFFFFFF;
 // The pool wake channel's udata.
 private WAKE_UDATA :i64: 0xFFFFFFFE;
+// The loop of Config.fibers, readable while a wait of a fiber is ready.
+private FIBERS_UDATA :i64: 0xFFFFFFFD;
 
 // storage for one cached IMF-fixdate (29 bytes used; struct-wrapped
 // so it can carry a `.{}` field default, like thread.MutexBuf).
@@ -1568,6 +1571,11 @@ Server :: struct {
         swe := false;
         lp.addWake(WAKE_UDATA) catch { swe = true; };
         if swe { closeListener(lfd, cfg.unixPath); raise .Loop; }
+        if cfg.fibers != null {
+            fre := false;
+            lp.addRead(cfg.fibers.loopFd(), FIBERS_UDATA) catch { fre = true; };
+            if fre { closeListener(lfd, cfg.unixPath); raise .Loop; }
+        }
 
         oa := context.allocator;
         slots : [*]Conn = mem.alloc(oa, Conn, cfg.maxConn).ptr;
@@ -1677,13 +1685,12 @@ Server :: struct {
             if self.conns[i].state != CONN_FREE { self.connClose(i); }
             i += 1;
         }
-        // the closes above faulted every live body channel and woke
-        // every parked fiber; drive them to completion NOW (a woken read
-        // returns -1, the handler unwinds, the gen check skips the moot
-        // response, the job is freed, the fiber + its env are reaped). One
-        // drive suffices — a faulted fiber has no further suspend point.
-        // Any completion marked before its conn closed was already
-        // un-marked by connClose; belt-reset the counter regardless.
+        // The closes above faulted each body channel and woke each fiber
+        // parked on one. This drive runs those fibers to their end: a woken
+        // read returns -1, the handler unwinds, the gen check skips the moot
+        // response, and the fiber is reaped. A fiber that waits on a socket
+        // or a timer through `context.io` runs here only where its socket is
+        // ready or its timer is due; else it stays parked.
         if self.cfg.fibers != null {
             self.cfg.fibers.drive();
             self.fiberDoneN = 0;
@@ -1887,6 +1894,14 @@ Server :: struct {
             left := event.remainingMs(self.dheap[0].deadline);
             if left < waitMs { waitMs = left; }
         }
+        if self.cfg.fibers != null {
+            if d := self.cfg.fibers.nextDeadlineNs() {
+                left := d - time.monoNs();
+                ms : i64 = 0;
+                if left > 0 { ms = (left + 999999) / 1000000; }
+                if ms < waitMs { waitMs = ms; }
+            }
+        }
 
         evs : [64]event.Event = ---;
         n, werr := self.loop.wait(.{ ptr = *evs[0], len = 64 }, waitMs);
@@ -1900,6 +1915,7 @@ Server :: struct {
                 self.acceptReady();
                 continue;
             }
+            if ev.udata == FIBERS_UDATA { continue; }   // the drive below wakes them
             if ev.user or ev.udata == WAKE_UDATA {
                 self.drainCompletions();
                 self.resumeBodyPumps();     // a worker drained a stalled channel

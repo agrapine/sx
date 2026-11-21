@@ -71,8 +71,11 @@ Three dispatch models, chosen by `Config`:
   The provider (`fiber_sched.sx`) wraps `std/sched` — aarch64-only (the
   context-switch asm); it is a direct import, never re-exported, so
   non-fiber programs stay portable. Fibers and a pool together are
-  rejected (`HttpErr.Config`). Handlers must not call the scheduler's own
-  `sleep`/`blockOnFd`; `resp.stream` producers follow the INLINE
+  rejected (`HttpErr.Config`). A fiber handler runs with the runner's
+  scheduler as `context.io`: `context.io.waitFd`, `context.io.sleep` and
+  a client call park the fiber, and the server's loop wakes it, because it
+  watches the scheduler's loop and its nearest timer. `resp.stream`
+  producers follow the INLINE
   lifetime contract (the fiber's stack is gone when the producer is
   pulled — `ctx` must be caller-owned). Fiber handlers run on a **128 KB
   guard-paged stack** — keep large buffers on the heap or the per-request

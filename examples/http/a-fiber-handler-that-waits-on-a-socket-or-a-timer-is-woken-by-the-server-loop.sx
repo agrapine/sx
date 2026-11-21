@@ -1,0 +1,90 @@
+// A fiber handler that waits on a socket or on a timer parks, and the loop of
+// `http.Server` wakes it. Each tick may wait 10 s. `/wait` parks until its
+// socket is readable, and main writes to that socket between two ticks.
+// `/slow` sleeps 200 ms. Each answer comes long before the bound of a tick.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+fs :: @import "modules/std/http/fiber_sched.sx";
+..io;
+
+TICK_MS :: 10000;
+
+Pair :: struct { r: i32; w: i32; parked: bool; }
+
+route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    p : *Pair = @reinterpret(*Pair, ctx);
+    if req.path == "/wait" {
+        p.parked = true;
+        w := context.io.waitFd(p.r, .read, context.io.nowNs() + 8000 * 1000000) catch { resp.body = "canceled"; return; };
+        b : [1]u8 = ---;
+        if w == .ready and c.read(p.r, *b[0], 1) == 1 { resp.body = "woke"; } else { resp.body = "timed out"; }
+        return;
+    }
+    context.io.sleep(200) catch {};
+    resp.body = "slept";
+}
+
+// A connection to `port` that sent a GET of `path`.
+request :: (port: i64, path: string) -> ?i32 {
+    fd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    if fd < 0 { return null; }
+    addr := socket.sockaddrIn(port, 0x0100007F);
+    if socket.connect(fd, *addr, 16) != 0 or !socket.setNonblocking(fd) { c.close(fd); return null; }
+    req := concat("GET ", concat(path, " HTTP/1.1\r\nHost: t\r\n\r\n"));
+    c.write(fd, req.ptr, req.len);
+    fd
+}
+
+// Ticks the server until the answer on `fd` came, and gives its body. Bytes
+// that a tick wrote can reach `fd` after the tick returns, so after each tick
+// it waits up to 50 ms for them.
+answer :: (srv: *http.Server, fd: i32) -> string {
+    buf := context.allocator.alloc(u8, 256);
+    got := 0;
+    while true {
+        srv.tick(TICK_MS) catch {};
+        w := context.io.waitFd(fd, .read, context.io.nowNs() + 50 * 1000000) catch { return "canceled"; };
+        if w == .timedOut { continue; }
+        n, e := socket.readNb(fd, *buf[got], buf.len - got);
+        if !e { got += n; }
+        s := string{ ptr = buf.ptr, len = got };
+        i := 0;
+        while i + 4 <= s.len and s[i .. i + 4] != "\r\n\r\n" { i += 1; }
+        if i + 4 <= s.len {
+            body := s[i + 4..];
+            if body == "woke" or body == "timed out" or body == "slept" or body == "canceled" { return body; }
+        }
+    }
+    ""
+}
+
+main :: () -> i32 {
+    fds : [2]i32 = ---;
+    if socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]) != 0 { return 1; }
+    pair : Pair = .{ r = fds[0], w = fds[1], parked = false };
+    runner := fs.SchedRunner.init();
+    cfg : http.Config = .{ port = 0, maxConn = 8, fibers = runner };
+    srv, se := http.Server.init(cfg, route, @reinterpret(usize, *pair));
+    if se { print("init failed\n"); return 1; }
+
+    waiter := request(srv.cfg.port, "/wait") ?? { print("dial failed\n"); return 1; };
+    while !pair.parked { srv.tick(TICK_MS) catch {}; }
+    b : [1]u8 = .[1];
+    start := time.monoMs();
+    c.write(pair.w, *b[0], 1);
+    print("/wait -> {}\n", answer(*srv, waiter));
+    print("/wait answered within 2 s of the write: {}\n", time.monoMs() - start < 2000);
+
+    sleeper := request(srv.cfg.port, "/slow") ?? { print("dial failed\n"); return 1; };
+    start = time.monoMs();
+    print("/slow -> {}\n", answer(*srv, sleeper));
+    print("/slow answered within 2 s: {}\n", time.monoMs() - start < 2000);
+
+    c.close(waiter);
+    c.close(sleeper);
+    srv.close();
+    runner.deinit();
+    c.close(fds[0]);
+    c.close(fds[1]);
+    0
+}
