@@ -3172,7 +3172,7 @@ fn addrOfTypeOperand(self: *Lowering, node: *const Node) ?TypeId {
                 if (sc.lookup(id.name) != null) return null;
             }
             if (self.program_index.contains(.global, id.name)) return null;
-            if (self.selectHeadType(id.name) == .not_a_type) return null;
+            if (self.selectHeadType(id.name, id.is_raw) == .not_a_type) return null;
             const tid = self.resolveArrayLiteralType(node);
             if (tid == .unresolved) return null;
             return self.module.types.ptrTo(tid);
@@ -3250,7 +3250,7 @@ pub fn resolveArrayLiteralType(self: *Lowering, te: *const Node) TypeId {
             // flat same-name authors are ambiguous (loud diagnostic, consistent
             // with the leaf / 0755); a single source-keyed author resolves to
             // ITS TypeId instead of a global `findByName` first-/last-wins pick.
-            switch (self.headTypeGate(id.name, te.span)) {
+            switch (self.headTypeGate(id.name, id.is_raw, te.span)) {
                 .ambiguous, .not_visible, .not_a_type => return .unresolved,
                 .resolved => |tid| return tid,
                 .proceed => {},
@@ -3259,7 +3259,10 @@ pub fn resolveArrayLiteralType(self: *Lowering, te: *const Node) TypeId {
             return self.module.types.findByName(name_id) orelse .unresolved;
         },
         .type_expr => |inner| {
-            if (self.headTypeLeak(inner.name, te.span)) return .unresolved;
+            switch (self.headTypeGate(inner.name, inner.is_raw, te.span)) {
+                .ambiguous, .not_visible, .not_a_type => return .unresolved,
+                .proceed, .resolved => {},
+            }
             return type_bridge.resolveAstType(te, &self.module.types, &self.program_index);
         },
         // Structural type heads on a typed `.[...]` literal — `[N]T`, `[]T`.
@@ -4574,13 +4577,12 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
             // declaration; any other value name / undeclared name →
             // `.proceed`, falling through below.
             const ty = blk_ty: {
-                switch (self.headTypeGate(id.name, node.span)) {
+                switch (self.headTypeGate(id.name, id.is_raw, node.span)) {
                     .ambiguous, .not_visible, .not_a_type => break :blk self.poison(.unresolved),
                     .resolved => |tid| break :blk_ty tid,
                     .proceed => {},
                 }
                 if (self.program_index.lookup(.type_alias, id.name)) |t| break :blk_ty t;
-                if (type_bridge.resolveTypePrimitive(id.name)) |t| break :blk_ty t;
                 const name_id = self.module.types.internString(id.name);
                 if (self.module.types.findByName(name_id)) |t| break :blk_ty t;
                 break :blk_ty TypeId.void;

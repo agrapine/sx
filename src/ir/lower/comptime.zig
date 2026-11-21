@@ -1039,18 +1039,19 @@ pub fn evalStaticTypeMatch(self: *Lowering, me: *const ast.MatchExpr) ?InlineMat
     const subject_tid = tb.get(sname) orelse return null;
     for (me.arms) |arm| {
         const pat = arm.pattern orelse continue; // else: handled below
-        const pname = switch (pat.data) {
-            .identifier => |id| id.name,
-            .type_expr => |te| te.name,
-            else => {
+        const pname: ?[]const u8 = switch (pat.data) {
+            .identifier => |id| if (id.is_raw) null else id.name,
+            .type_expr => |te| if (te.is_raw) null else te.name,
+            else => blk: {
                 // A composite type expression (`case ?i64:`, `case [:0]u8:`)
                 // names one type; any other pattern is a value pattern.
                 if (!type_bridge.isTypeShapedAstNode(pat, &self.module.types)) return null;
-                if (self.module.types.sameType(self.resolveTypeArg(pat), subject_tid)) return .{ .body = arm.body };
-                continue;
+                break :blk null;
             },
         };
-        if (self.staticTypeMatchesCategory(subject_tid, pname)) return .{ .body = arm.body };
+        if (pname) |name| {
+            if (self.staticTypeMatchesCategory(subject_tid, name)) return .{ .body = arm.body };
+        } else if (self.module.types.sameType(self.resolveTypeArg(pat), subject_tid)) return .{ .body = arm.body };
     }
     for (me.arms) |arm| {
         if (arm.pattern == null) return .{ .body = arm.body };
@@ -1085,15 +1086,9 @@ pub fn staticTypeMatchesCategory(self: *Lowering, tid: TypeId, name: []const u8)
     if (std.mem.eql(u8, name, "void")) return tid == .void;
     if (std.mem.eql(u8, name, "type") or std.mem.eql(u8, name, "Type")) return tid == .type_value;
     if (std.mem.eql(u8, name, "slice")) return tt.sliceInfoOf(tid) != null;
-    if (tid.isBuiltin()) {
-        // A concrete builtin ARM (`case i64:`, `case u8:`, `case f32:`):
-        // resolve the primitive spelling and compare (this
-        // returned false unconditionally, making concrete builtin arms
-        // unreachable in the static fold; `case string:` only worked by
-        // doubling as a category name).
-        if (type_bridge.resolveTypePrimitive(name)) |prim| return tid == prim;
-        return false;
-    }
+    // A builtin name (`case i64:`, `case f32:`) names that builtin.
+    if (type_bridge.resolveTypePrimitive(name)) |prim| return tid == prim;
+    if (tid.isBuiltin()) return false;
     const info = tt.get(tid);
     // `interface` and `struct` are disjoint: an interface handle is backed by a
     // struct in the type table, and only the interface word names it.

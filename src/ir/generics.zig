@@ -373,7 +373,7 @@ pub const GenericResolver = struct {
         return switch (arg.data) {
             .identifier => |id| {
                 if (self.l.scope) |scope| if (scope.lookup(id.name) != null) return false;
-                return self.l.selectHeadType(id.name) == .resolved or self.l.bareNameMissWaits(id.name);
+                return self.l.selectHeadType(id.name, id.is_raw) == .resolved or self.l.bareNameMissWaits(id.name);
             },
             .field_access => self.l.isStaticTypeArg(arg),
             else => false,

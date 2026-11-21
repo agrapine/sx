@@ -480,13 +480,13 @@ fn paramContractHead(self: *Lowering, node: *const Node) ?*const Node {
 /// same-spelled type name, so a program that declares `Struct` cannot capture
 /// `struct`. Null when the node is not a name the operator can read.
 pub fn classifyIsTarget(self: *Lowering, node: *const Node) ?IsTarget {
-    const name: ?[]const u8 = switch (node.data) {
-        .identifier => |id| id.name,
-        .type_expr => |te| te.name,
-        else => null,
+    const name: ?[]const u8, const raw = switch (node.data) {
+        .identifier => |id| .{ id.name, id.is_raw },
+        .type_expr => |te| .{ te.name, te.is_raw },
+        else => .{ null, false },
     };
     if (name) |n| {
-        if (isCategoryWord(n)) return .{ .category = n };
+        if (!raw and isCategoryWord(n)) return .{ .category = n };
         if (self.protocolResolver().resolveProtocol(n, self.current_source_file)) |p| {
             const decl_kind = p.decl.kind;
             const ty = p.ty orelse return .{ .constraint = .unresolved };
