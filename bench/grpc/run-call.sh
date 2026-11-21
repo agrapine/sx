@@ -9,7 +9,9 @@
 # on one connection. The saturated load keeps DEPTH calls in flight on each
 # of CONNS connections. The time pass measures calls a second, latency,
 # processor time and memory. The alloc pass runs again with each allocation
-# counted.
+# counted. CLIENTS names the clients that make the calls: loadgen, the load
+# generator, and sx, the client of std/grpc.sx, which makes unary calls one
+# at a time on one connection and runs the pingpong unary cells only.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -31,6 +33,7 @@ TRANSPORTS=${TRANSPORTS:-h2c tls}
 CORES=${CORES:-1 all}
 LOADS=${LOADS:-pingpong saturated}
 PASSES=${PASSES:-time alloc}
+CLIENTS=${CLIENTS:-loadgen}
 PORT=50051
 
 TLS=$ROOT/tls
@@ -51,7 +54,7 @@ SERVER_PID=
 trap '[ -z "$SERVER_PID" ] || kill "$SERVER_PID" 2>/dev/null' EXIT
 
 run_one() {
-    local impl=$1 transport=$2 cores=$3 load=$4 kind=$5 pass=$6 rep=$7
+    local impl=$1 transport=$2 cores=$3 load=$4 kind=$5 pass=$6 rep=$7 client=$8
     local cpus=0 ncores=1
     if [ "$cores" = all ]; then
         cpus=$SERVER_CPUS
@@ -90,10 +93,14 @@ run_one() {
         (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && break
         sleep 0.1
     done
-    taskset -c "$LOADGEN_CPUS" "$BIN/loadgen" --addr "127.0.0.1:$PORT" --kind "$kind" \
+    local tags=()
+    [ "$client" = loadgen ] || tags+=(--tag "client=$client")
+    local gen_bin=$BIN/loadgen
+    [ "$client" = loadgen ] || gen_bin=$BIN/client-$client
+    taskset -c "$LOADGEN_CPUS" "$gen_bin" --addr "127.0.0.1:$PORT" --kind "$kind" \
         --warmup "$WARMUP" --seconds "$secs" --server-pid "$SERVER_PID" --msg codec/data/small.pb \
         "${gen[@]}" --tag "impl=$impl" --tag "transport=$transport" --tag "cores=$ncores" \
-        --tag "load=$load" --tag "kind=$kind" --tag "pass=$pass" --tag "rep=$rep" \
+        --tag "load=$load" --tag "kind=$kind" --tag "pass=$pass" --tag "rep=$rep" "${tags[@]}" \
         --tag "start=$(date +%s)" | tee -a "$OUT"
     kill "$SERVER_PID"
     wait "$SERVER_PID" 2>/dev/null || true
@@ -109,7 +116,12 @@ for pass in $PASSES; do
                 for load in $LOADS; do
                     for kind in $KINDS; do
                         for impl in $IMPLS; do
-                            run_one "$impl" "$transport" "$cores" "$load" "$kind" "$pass" "$rep"
+                            for client in $CLIENTS; do
+                                if [ "$client" != loadgen ] && [ "$load/$kind" != pingpong/unary ]; then
+                                    continue
+                                fi
+                                run_one "$impl" "$transport" "$cores" "$load" "$kind" "$pass" "$rep" "$client"
+                            done
                         done
                     done
                 done

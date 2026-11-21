@@ -49,6 +49,7 @@ it. No run in `results/call.jsonl` saw more than 3 cores of other load.
 | grpc-go | v1.85.0 | the TLS of Go's `crypto/tls` |
 | load generator | | h2 0.4.20, tokio 1.54.1, rustls 0.23.46 with aws-lc-rs 1.19.0 |
 | sx | the checkout | `std/proto.sx` and the messages that `proto.emit` writes from `bench.proto` into `bench/grpc/codec/sx/bench.pb.sx`; built on the host for `aarch64-linux-gnu` with `--self-contained --opt 3` |
+| sx client | the checkout | `std/grpc.sx` on `http.H2Conn`, with the TLS of mbedTLS 3.6.6, and the client of `bench.Bench` in `bench.pb.sx`; built as the codec driver is |
 
 ## Run it again
 
@@ -57,6 +58,7 @@ On a macOS host with Apple silicon, from the root of the repository:
 ```sh
 zig build
 bash bench/grpc/codec/sx/build.sh
+bash bench/grpc/call/sx/build.sh
 limactl start --name=grpc-bench --mount-only "$PWD:w" bench/grpc/machine.yaml
 limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/setup.sh
 limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/build.sh
@@ -66,8 +68,9 @@ python3 bench/grpc/report.py bench/grpc/results/codec.jsonl bench/grpc/results/c
 ```
 
 The benchmark machine has no sx compiler. `bench/grpc/codec/sx/build.sh`
-builds the sx driver on the host, with the compiler that `zig build`
-makes, and `build.sh` copies it into `~/grpc-bench/bin`.
+and `bench/grpc/call/sx/build.sh` build the sx codec driver and the sx
+client on the host, with the compiler that `zig build` makes, and
+`build.sh` copies them into `~/grpc-bench/bin`.
 
 Start `bash bench/grpc/hostload.sh > hostload.log &` on the host before
 the run scripts. After `run-call.sh`, run
@@ -371,3 +374,89 @@ Stream calls, saturated, 128 in flight:
   stacks.
 - The load generator used at most 65% of its 4 cores (tonic, stream,
   TLS, 4 cores).
+
+## The sx client
+
+`bench/grpc/call/sx/main.sx` is a client of the call benchmark on
+`std/grpc.sx`. It makes the unary calls of the pingpong load through the
+client of `bench.Bench` that `proto.emit` writes, one call at a time on one
+connection, and checks each answer. It takes the flags of the load generator
+and prints its line, with the processor time, the allocations and the peak
+RSS of the client added. Each call takes its message from an arena that the
+client resets before the call.
+
+`CLIENTS` of `run-call.sh` names the clients of a run: `loadgen`, the load
+generator, and `sx`, which runs the pingpong unary cells only. A results
+file that `run-call.sh` takes is relative to `bench/grpc`.
+
+```sh
+limactl shell --workdir "$PWD" grpc-bench -- env LOADS=pingpong KINDS=unary CLIENTS="loadgen sx" \
+    bash bench/grpc/run-call.sh results/call-clients.jsonl
+python3 bench/grpc/report.py --clients bench/grpc/results/call-clients.jsonl
+```
+
+The lines of `results/call-clients.jsonl` are from 2026-11-21, in a new VM
+from the same `machine.yaml` on the host of the tables above. Each client
+ran three times in each cell, one client after the other. In the first run,
+other processes of the host used more than 3 cores in the windows of five
+cells, and those cells ran again for both clients. No run in the file saw
+more than 3 cores of other load. The client CPU is the user and system time
+of the client process in the window, divided by the calls. The server
+columns are as in the tables above.
+
+Unary calls, pingpong, 1 in flight, by client:
+
+| transport | cores | server | client | calls/s | spread | p50 µs | p99 µs | client CPU µs/call | server CPU µs/call | server allocs/call | server bytes/call |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | cpp-cq | loadgen | 15,984 | 10% | 61.1 | 76.4 | 16.89 | 34.03 | 40.0 | 21,041 |
+| h2c | 1 | cpp-cq | sx | 17,412 | 13% | 56.9 | 69.1 | 12.75 | 32.16 | 34.1 | 21,029 |
+| h2c | 1 | cpp-callback | loadgen | 18,001 | 14% | 55.6 | 67.0 | 15.78 | 37.33 | 48.0 | 21,921 |
+| h2c | 1 | cpp-callback | sx | 19,289 | 7% | 53.1 | 61.8 | 12.65 | 37.22 | 42.1 | 21,910 |
+| h2c | 1 | tonic | loadgen | 20,999 | 21% | 47.1 | 56.8 | 16.28 | 16.76 | 35.0 | 22,525 |
+| h2c | 1 | tonic | sx | 22,926 | 24% | 43.7 | 53.2 | 12.13 | 16.66 | 37.0 | 22,549 |
+| h2c | 1 | go | loadgen | 19,780 | 9% | 51.8 | 69.4 | 17.48 | 26.57 | 56.0 | 3,755 |
+| h2c | 1 | go | sx | 20,993 | 6% | 49.8 | 63.4 | 13.43 | 25.63 | 60.1 | 3,798 |
+| h2c | 4 | cpp-cq | loadgen | 10,467 | 9% | 94.0 | 114.9 | 17.39 | 58.65 | 40.0 | 21,041 |
+| h2c | 4 | cpp-cq | sx | 11,199 | 9% | 89.0 | 104.9 | 12.68 | 56.26 | 34.1 | 21,029 |
+| h2c | 4 | cpp-callback | loadgen | 13,037 | 19% | 76.0 | 106.2 | 17.64 | 82.98 | 48.0 | 21,922 |
+| h2c | 4 | cpp-callback | sx | 12,841 | 5% | 79.4 | 103.9 | 14.48 | 89.71 | 42.1 | 21,910 |
+| h2c | 4 | tonic | loadgen | 21,448 | 15% | 46.4 | 53.2 | 15.95 | 16.04 | 35.0 | 22,525 |
+| h2c | 4 | tonic | sx | 22,587 | 15% | 44.2 | 53.4 | 12.84 | 16.82 | 37.0 | 22,549 |
+| h2c | 4 | go | loadgen | 16,436 | 0% | 59.3 | 88.4 | 18.74 | 46.48 | 56.2 | 3,799 |
+| h2c | 4 | go | sx | 17,305 | 2% | 56.4 | 83.7 | 13.98 | 44.50 | 60.2 | 3,841 |
+| tls | 1 | cpp-cq | loadgen | 13,551 | 15% | 73.7 | 82.9 | 18.74 | 43.39 | 42.1 | 21,546 |
+| tls | 1 | cpp-cq | sx | 15,277 | 16% | 63.2 | 79.6 | 15.32 | 37.70 | 36.1 | 21,657 |
+| tls | 1 | cpp-callback | loadgen | 17,297 | 16% | 61.4 | 74.4 | 16.07 | 41.86 | 50.1 | 22,427 |
+| tls | 1 | cpp-callback | sx | 19,374 | 17% | 56.7 | 69.7 | 13.21 | 38.40 | 44.1 | 22,538 |
+| tls | 1 | tonic | loadgen | 20,709 | 11% | 49.8 | 60.4 | 17.00 | 18.06 | 38.0 | 22,807 |
+| tls | 1 | tonic | sx | 22,286 | 13% | 47.2 | 57.7 | 14.09 | 17.59 | 40.0 | 22,881 |
+| tls | 1 | go | loadgen | 19,541 | 9% | 52.3 | 72.3 | 18.82 | 27.62 | 55.9 | 3,747 |
+| tls | 1 | go | sx | 19,094 | 9% | 53.0 | 67.3 | 16.55 | 27.02 | 60.1 | 3,801 |
+| tls | 4 | cpp-cq | loadgen | 10,418 | 5% | 98.7 | 131.7 | 18.43 | 63.16 | 42.1 | 21,547 |
+| tls | 4 | cpp-cq | sx | 11,025 | 3% | 94.1 | 125.6 | 15.60 | 60.05 | 36.1 | 21,657 |
+| tls | 4 | cpp-callback | loadgen | 11,733 | 2% | 84.5 | 110.5 | 19.09 | 81.63 | 50.1 | 22,427 |
+| tls | 4 | cpp-callback | sx | 12,706 | 4% | 77.5 | 104.8 | 16.37 | 82.17 | 44.1 | 22,538 |
+| tls | 4 | tonic | loadgen | 21,120 | 6% | 49.3 | 60.8 | 16.56 | 17.88 | 38.0 | 22,807 |
+| tls | 4 | tonic | sx | 22,590 | 20% | 47.7 | 57.7 | 13.90 | 17.88 | 40.0 | 22,881 |
+| tls | 4 | go | loadgen | 15,891 | 2% | 61.5 | 92.9 | 20.25 | 48.30 | 56.0 | 3,801 |
+| tls | 4 | go | sx | 16,140 | 3% | 60.7 | 89.5 | 17.35 | 48.20 | 60.3 | 3,856 |
+
+The sx client, median over its runs:
+
+| allocations from context.allocator per call | their bytes per call | mallocs per call | peak RSS MiB |
+|---:|---:|---:|---:|
+| 1.00 | 54 | 0.0000 | 2.7 |
+
+- The sx client spends less processor time on a call than the load
+  generator in each of the 16 cells: 12.1 to 17.4 µs, against 15.8 to
+  20.3 µs.
+- It makes more calls a second in 14 of the 16 cells. It makes fewer over
+  cleartext against the callback server on 4 cores, and over TLS against
+  grpc-go on one core.
+- The three runs of a cell differ by up to 24%, against 15% at most in the
+  pingpong unary cells of the tables above, so a difference of less than
+  that between the two clients can be noise.
+- A call takes one allocation from context.allocator: the copy of the
+  54 bytes of the answer, which the strings of the answer are views into.
+  The client calls malloc for no call against gRPC C++ and grpc-go, and
+  about once in 10,000 calls against tonic.
