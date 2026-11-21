@@ -1,0 +1,140 @@
+// The server grants windows of 2 GB. A sender fills the socket with a body
+// that the server does not read, and a cancel of its task leaves the rest
+// queued. While the socket takes no more, stream a gets a part of 16384
+// bytes that hands its window back, and stream c reads a frame of 16384
+// other bytes: each part holds the bytes of its own stream.
+//
+// aarch64-pinned (the scheduler's per-arch asm): runs end-to-end on a matching
+// host (macOS + linux), ir-only on a mismatch.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/sched.sx";
+@import "grpc/peer.sx";
+..io;
+
+FRAME :: 16384;
+BODY :: 8 * 1024 * 1024;
+
+sendData :: (p: *Peer, stream: i64, byte: u8, flags: i64) {
+    payload := context.allocator.alloc(u8, FRAME);
+    c.memset(payload.ptr, byte, FRAME);
+    p.write(0x0, flags, stream, payload);
+}
+
+serve :: (arg: *void) -> *void abi(.c) {
+    p : *Peer = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        if !p.accept() { return null; }
+        window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
+        p.write(0x4, 0, 0, window[..]);
+        increment : [4]u8 = .[0x7F, 0xFF, 0, 0];
+        p.write(0x8, 0, 0, increment[..]);
+        a := p.request() ?? { return null; };
+        cc := p.request() ?? { return null; };
+        p.headers(a.stream, .[.{ name = ":status", value = "200" }], 0);
+        p.headers(cc.stream, .[.{ name = ":status", value = "200" }], 0);
+        sendData(p, cc.stream, 'c', 0);
+        sendData(p, a.stream, 'a', 0);
+        context.io.sleep(500) catch {};
+        sendData(p, a.stream, 'a', 0);
+        context.io.sleep(100) catch {};
+        sendData(p, cc.stream, 'c', 0x1);
+        context.io.sleep(100) catch {};
+        p.write(0x0, 0x1, a.stream, .[]);
+        p.close();
+    }
+    null
+}
+
+show :: (name: string, part: http.H2Part) {
+    match part {
+        case .head: |h| { print("{}: the head, status {}\n", name, h.status); }
+        case .data: |d| {
+            if d.bytes.len == 0 {
+                print("{}: the end\n", name);
+                return;
+            }
+            for b in d.bytes {
+                if b != d.bytes[0] {
+                    print("{}: {} bytes, not all one byte\n", name, d.bytes.len);
+                    return;
+                }
+            }
+            print("{}: {} bytes of {}{}\n", name, d.bytes.len, string{ ptr = d.bytes.ptr, len = 1 }, if d.end then ", the end" else "");
+        }
+        case .trailers: { print("{}: the trailers\n", name); }
+    }
+}
+
+showAll :: (name: string, s: *http.H2Stream) -> !http.H2Err {
+    while true {
+        part := try s.next();
+        show(name, part);
+        match part {
+            case .data: |d| { if d.end { return; } }
+            else: {}
+        }
+    }
+}
+
+main :: () -> i32 {
+    peer := Peer.open();
+    t, te := thread.Thread.spawn(serve, *peer);
+    if te { return 1; }
+
+    port := socket.localPort(peer.listener)?!;
+    conn := http.H2Conn.open("127.0.0.1", port, .{ ioTimeoutMs = 5000 }) catch |e| {
+        print("open: {}\n", e);
+        return 1;
+    };
+    pconn := *conn;
+    s := sched.Scheduler.init();
+    ps := *s;
+    push .{ io = s } {
+        ps.spawn(||_{ pconn } {
+            a := pconn.start(.{ authority = "peer", path = "/a" }) catch |e| {
+                print("a: {}\n", e);
+                return;
+            };
+            defer a.close();
+            cs := pconn.start(.{ authority = "peer", path = "/c" }) catch |e| {
+                print("c: {}\n", e);
+                return;
+            };
+            defer cs.close();
+            for _ in 0..2 {
+                part := a.next() catch |e| {
+                    print("a: {}\n", e);
+                    return;
+                };
+                show("a", part);
+            }
+            sender := context.io.async(||_{ pconn } -> (i64, !http.H2Err) {
+                b := try pconn.start(.{ method = "POST", authority = "peer", path = "/b" }, more = true);
+                defer b.close();
+                body := context.allocator.alloc(u8, BODY);
+                c.memset(body.ptr, 'b', BODY);
+                try b.send(body, false);
+                BODY
+            });
+            context.io.sleep(300) catch {};
+            sender.cancel();
+            _, se := sender.await();
+            print("the sender: {}\n", se);
+            reader := context.io.async(||_{ cs } -> (i64, !http.H2Err) {
+                try showAll("c", cs);
+                0
+            });
+            showAll("a", a) catch |e| { print("a: {}\n", e); };
+            _, re := reader.await();
+            if re { print("c: {}\n", re); }
+        });
+        ps.run();
+    }
+    conn.close();
+    s.deinit();
+    t.join();
+    print("peer:\n{}", peer.log.finish());
+    0
+}
