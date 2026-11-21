@@ -452,10 +452,11 @@ pub const ExprTyper = struct {
                 // A bare type name (alias like `Vec4`, struct name, or
                 // builtin primitive) referenced in expression position
                 // is a Type value — IR type `.type_value` (8-byte handle). A
-                // BACKTICK raw identifier (`` `string ``) is explicitly a value
-                // binding, never the reserved type — so it never resolves here as a
-                // Type (it was found in scope above, or is genuinely unresolved).
-                if (!id.is_raw and self.l.isKnownTypeName(id.name)) return .type_value;
+                // BACKTICK raw identifier (`` `string ``) is a Type value only
+                // where it names a declared type, never the builtin.
+                if (id.is_raw) {
+                    if (self.l.selectHeadType(id.name, true) == .resolved) return .type_value;
+                } else if (self.l.isKnownTypeName(id.name)) return .type_value;
                 // A function named as a value is its signature.
                 if (self.l.bareFnNameSignature(node)) |sig| return sig;
                 return .unresolved;
