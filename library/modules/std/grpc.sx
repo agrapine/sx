@@ -1,0 +1,782 @@
+// grpc — a gRPC client on HTTP/2: a channel to a server, the calls it
+// makes, their status, their deadline and their metadata. docs/grpc.md
+// says what each part does.
+//
+//     ch := try grpc.dial("localhost:50051");
+//     defer ch.close();
+//     guide := route.RouteGuideClient{ channel = *ch };
+//     feature := try guide.getFeature(.{ latitude = 409146138, longitude = -746188906 });
+//
+// A call raises the member of `grpc.Error` for each status other than OK.
+// Each message it receives is one copy from context.allocator, and the
+// message's strings are views into that copy. The deadline and the metadata
+// of a call are fields of the implicit context. A channel carries one call
+// at a time, on one thread at a time.
+grpc :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/http.sx";
+
+    // A status other than OK, with the status message as its payload.
+    Error :: error {
+        Cancelled: string;
+        Unknown: string;
+        InvalidArgument: string;
+        DeadlineExceeded: string;
+        NotFound: string;
+        AlreadyExists: string;
+        PermissionDenied: string;
+        ResourceExhausted: string;
+        FailedPrecondition: string;
+        Aborted: string;
+        OutOfRange: string;
+        Unimplemented: string;
+        Internal: string;
+        Unavailable: string;
+        DataLoss: string;
+        Unauthenticated: string;
+    }
+
+    // A field of metadata. Its name is lowercase. The value of a name that
+    // ends in "-bin" is bytes, which go as base64 on the wire.
+    Header :: http.H2Header;
+
+    // The metadata of a response: the fields of its head, and the fields
+    // that end it. Neither holds a field that HTTP/2 or gRPC keeps for
+    // itself. The names and the values are the allocator's of the list that
+    // holds them.
+    Metadata :: struct {
+        headers: List(Header) = .{};
+        trailers: List(Header) = .{};
+
+        deinit :: (self: *Metadata) {
+            free(*self.headers);
+            free(*self.trailers);
+        }
+
+        // The value of the first header that `name` names; null where none does.
+        header :: (self: *Metadata, name: string) -> ?string => first(self.headers.items, name);
+
+        // The value of the first trailer that `name` names; null where none does.
+        trailer :: (self: *Metadata, name: string) -> ?string => first(self.trailers.items, name);
+    }
+
+    // The moment on the monotonic clock, in the nanoseconds of `time.monoNs`,
+    // by which each call must be done.
+    @context.extend grpcDeadline: ?i64 = null;
+    // The metadata that each call sends.
+    @context.extend grpcOutgoing: []Header = .[];
+    // Where each call puts the metadata of its response.
+    @context.extend grpcIncoming: ?*Metadata = null;
+
+    // The moment `ms` milliseconds from now, or the deadline in force where
+    // that comes sooner.
+    within :: (ms: i64) -> i64 {
+        at := time.monoNs() + ms * 1000000;
+        if d := context.grpcDeadline {
+            if d < at { return d; }
+        }
+        at
+    }
+
+    Options :: struct {
+        // The TLS of each connection: a dialer that offers "h2" through ALPN,
+        // and that outlives the channel. With none, a connection is cleartext
+        // HTTP/2 by prior knowledge.
+        tls: ?http.TlsDialer = null;
+        // The name that the TLS dial checks the certificate of the server
+        // against, where it is not the host of the target.
+        tlsHost: ?string = null;
+        // The :authority of each call, where it is not the target.
+        authority: ?string = null;
+        // The time that a connect takes at most, in milliseconds: the TCP
+        // connect and the TLS handshake together. The deadline of a call can
+        // make it shorter.
+        connectTimeoutMs: ?i64 = 20000;
+        // The largest message that a call takes in, in bytes. A larger one
+        // raises ResourceExhausted.
+        maxMessageBytes: i64 = 4 * 1024 * 1024;
+    }
+
+    // A channel to the server at `target`: `host:port`, or `[address]:port`
+    // for an IPv6 address. A target with no port has port 443. The channel
+    // connects at its first call, and again at the call after one that broke
+    // its connection. Its buffers and its connection come from
+    // context.allocator. A target that names no host or no port raises
+    // InvalidArgument.
+    dial :: (target: string, options: Options = .{}) -> (Channel, !Error) {
+        host, port := try splitTarget(target);
+        a := context.allocator;
+        Channel{
+            host = mem.clone(a, host),
+            port = port,
+            authority = mem.clone(a, options.authority ?? target),
+            tlsHost = mem.clone(a, options.tlsHost ?? host),
+            options = options,
+            a = a,
+            fields = .{ allocator = a },
+            bin = .{ allocator = a },
+            out = .{ allocator = a },
+            gathered = .{ allocator = a },
+        }
+    }
+
+    // A status other than OK: its code and its message.
+    private Status :: struct {
+        code: i64;
+        message: string;
+    }
+
+    // Raises the member of `Error` for the status `s`.
+    private fail :: (s: Status) -> !Error {
+        match s.code {
+            case 1: raise Error.Cancelled{s.message};
+            case 3: raise Error.InvalidArgument{s.message};
+            case 4: raise Error.DeadlineExceeded{s.message};
+            case 5: raise Error.NotFound{s.message};
+            case 6: raise Error.AlreadyExists{s.message};
+            case 7: raise Error.PermissionDenied{s.message};
+            case 8: raise Error.ResourceExhausted{s.message};
+            case 9: raise Error.FailedPrecondition{s.message};
+            case 10: raise Error.Aborted{s.message};
+            case 11: raise Error.OutOfRange{s.message};
+            case 12: raise Error.Unimplemented{s.message};
+            case 13: raise Error.Internal{s.message};
+            case 14: raise Error.Unavailable{s.message};
+            case 15: raise Error.DataLoss{s.message};
+            case 16: raise Error.Unauthenticated{s.message};
+            else: raise Error.Unknown{s.message};
+        }
+    }
+
+    // A channel to one server. See `dial`.
+    Channel :: struct {
+        host: string;
+        port: i64;
+        authority: string;
+        tlsHost: string;
+        options: Options;
+        // The allocator of the channel's buffers and its connection: the
+        // context.allocator current at `dial`.
+        a: Allocator;
+        conn: ?http.H2Conn = null;
+        // The fields of the request of the call in flight.
+        fields: List(Header);
+        // The values of the "-bin" fields of the request, as base64.
+        bin: List(u8);
+        // The frame of the request message that a call sends.
+        out: List(u8);
+        // A message that runs on over more than one DATA frame, gathered.
+        gathered: List(u8);
+        call: ?Call = null;
+        // The number of the last call, which tells the stream of an earlier
+        // call from the one in flight.
+        calls: i64 = 0;
+
+        close :: (self: *Channel) {
+            self.drop();
+            self.fields.deinit();
+            self.bin.deinit();
+            self.out.deinit();
+            self.gathered.deinit();
+            mem.free(self.a, self.host);
+            mem.free(self.a, self.authority);
+            mem.free(self.a, self.tlsHost);
+        }
+
+        // Sends `req` to the method at `path`, `/package.Service/Method`, and
+        // gives the message of the response.
+        unary :: (self: *Channel, $Out: Type/proto.Message, path: string, req: *$In/proto.Message) -> (Out, !Error) {
+            self.frame(req);
+            try self.begin(path, self.out.items, false);
+            bytes := (try self.receive()) ?? {
+                self.finish();
+                raise Error.Internal{"the response holds no message"};
+            };
+            if (try self.receive()) != null {
+                self.finish();
+                raise Error.Internal{"the response holds more than one message"};
+            }
+            try decode(Out, bytes)
+        }
+
+        // Sends `req` to the method at `path`, and gives the stream of the
+        // messages of the response.
+        serverStream :: (self: *Channel, $Out: Type/proto.Message, path: string, req: *$In/proto.Message) -> (Recv(Out), !Error) {
+            self.frame(req);
+            try self.begin(path, self.out.items, false);
+            Recv(Out){ channel = self, call = self.calls }
+        }
+
+        // Opens a call to the method at `path`, which takes a stream of
+        // messages and gives one message.
+        clientStream :: (self: *Channel, $Out: Type/proto.Message, $In: Type/proto.Message, path: string) -> (Stream(Out, In), !Error) {
+            try self.begin(path, .[], true);
+            Stream(Out, In){ channel = self, call = self.calls }
+        }
+
+        // The request message `m` as a frame of gRPC in `out`: a flag byte,
+        // the length of the message, then its bytes.
+        frame :: (self: *Channel, m: *$T/proto.Message) {
+            n := m.size();
+            self.out.clear();
+            self.out.ensureCapacity(5 + n);
+            p := self.out.items.ptr;
+            p[0] = 0;
+            p[1] = (n >> 24).(u8);
+            p[2] = (n >> 16).(u8);
+            p[3] = (n >> 8).(u8);
+            p[4] = n.(u8);
+            w := proto.Writer.init(p[5 .. 5 + n]);
+            m.encode(*w);
+            self.out.items.len = 5 + n;
+        }
+
+        // Starts a call: opens its stream, and sends the head of its request
+        // and then `body`. Where `more` is set, the request goes on after
+        // `body`. A connection that the server closed to new streams gives
+        // way to a new one. A response that ends before `body` is sent is the
+        // response of the call.
+        begin :: (self: *Channel, path: string, body: []u8, more: bool) -> !Error {
+            if self.call != null { raise .FailedPrecondition{"a call is in flight on this channel"}; }
+            deadline := context.grpcDeadline;
+            timeout : [16]u8 = ---;
+            self.fields.clear();
+            self.fields.append(.{ name = "content-type", value = "application/grpc" });
+            self.fields.append(.{ name = "te", value = "trailers" });
+            if d := deadline {
+                left := d - time.monoNs();
+                if left <= 0 { raise .DeadlineExceeded{"the deadline passed before the call"}; }
+                self.fields.append(.{ name = "grpc-timeout", value = timeoutText(left, timeout[..]) });
+            }
+            self.outgoing();
+            tries := 0;
+            answered := false;
+            while true {
+                try self.connect(deadline);
+                conn := *self.conn?!;
+                conn.deadline = deadline;
+                conn.start(.{ method = "POST", authority = self.authority, path = path, headers = self.fields.items, body = body }, more) catch |e| {
+                    if e == .Answered {
+                        answered = true;
+                        break;
+                    }
+                    tries += 1;
+                    if e != .Closed or tries > 1 { try self.failed(e, deadline); }
+                    self.drop();
+                    continue;
+                };
+                break;
+            }
+            self.calls += 1;
+            self.call = Call{ deadline = deadline, incoming = context.grpcIncoming, answered = answered };
+        }
+
+        // Adds the metadata of the context to the fields of the request.
+        outgoing :: (self: *Channel) {
+            self.bin.clear();
+            room := 0;
+            for m in context.grpcOutgoing {
+                if binary(m.name) { room += (m.value.len + 2) / 3 * 4; }
+            }
+            self.bin.ensureCapacity(room);
+            for m in context.grpcOutgoing {
+                if !binary(m.name) {
+                    self.fields.append(m);
+                    continue;
+                }
+                at := self.bin.len;
+                base64(*self.bin, m.value);
+                self.fields.append(.{ name = m.name, value = self.bin.items[at..self.bin.len] });
+            }
+        }
+
+        // Opens the connection where the channel has none.
+        connect :: (self: *Channel, deadline: ?i64) -> !Error {
+            if self.conn != null { return; }
+            opts := http.ClientOpts{ tls = self.options.tls, tlsHost = self.tlsHost };
+            bound := self.options.connectTimeoutMs;
+            if d := deadline {
+                left := (d - time.monoNs() + 999999) / 1000000;
+                if bound == null or left < bound { bound = left; }
+            }
+            if b := bound { opts.connectTimeoutMs = if b > 0 then b else 1; }
+            push .{ allocator = self.a } {
+                conn := http.H2Conn.open(self.host, self.port, opts) catch |e| {
+                    try self.failed(e, deadline);
+                    return;
+                };
+                self.conn = conn;
+            }
+        }
+
+        drop :: (self: *Channel) {
+            if self.conn == null { return; }
+            self.conn?!.close();
+            self.conn = null;
+        }
+
+        // Raises the status of a call that the connection failed. The call
+        // ends. A connection that broke is closed.
+        failed :: (self: *Channel, e: http.H2Err, deadline: ?i64) -> !Error {
+            status := transportStatus(e, self.host, self.port);
+            if d := deadline {
+                if time.monoNs() >= d { status = Status{ code = 4, message = "the deadline passed before the call was done" }; }
+            }
+            broken := e == http.H2Err.Send or e == http.H2Err.Recv or e == http.H2Err.Protocol or e == http.H2Err.Connect or e == http.H2Err.Tls;
+            if self.conn != null and self.conn?!.lastStream != null { broken = true; }
+            if broken {
+                self.call = null;
+                self.gathered.clear();
+                self.drop();
+            } else {
+                self.finish();
+            }
+            try fail(status);
+        }
+
+        // Ends the call in flight, and stops its stream where the stream is
+        // open.
+        finish :: (self: *Channel) {
+            self.call = null;
+            self.gathered.clear();
+            if self.conn == null { return; }
+            conn := *self.conn?!;
+            conn.deadline = null;
+            conn.cancel() catch { self.drop(); };
+        }
+
+        // The call in flight, where it is the call numbered `n`.
+        current :: (self: *Channel, n: i64) -> ?*Call {
+            if self.call == null or self.calls != n { return null; }
+            *self.call?!
+        }
+
+        // The next message of the call in flight, one copy from
+        // context.allocator, or null where the response ended with the
+        // status OK. A status other than OK raises its member. The call ends
+        // with its response, and with each error.
+        receive :: (self: *Channel) -> (?[]u8, !Error) {
+            call := *self.call?!;
+            msg := self.cut(call) catch |e| {
+                self.finish();
+                raise e;
+            };
+            while msg == null and !call.ended {
+                try self.read(call);
+                msg = self.cut(call) catch |e| {
+                    self.finish();
+                    raise e;
+                };
+            }
+            if m := msg { return m; }
+            if self.gathered.len > 0 {
+                self.finish();
+                raise Error.Internal{"the response ends inside a message"};
+            }
+            status := call.status;
+            self.finish();
+            if s := status { try fail(s); }
+            null
+        }
+
+        read :: (self: *Channel, call: *Call) -> !Error {
+            part := self.conn?!.next() catch |e| {
+                try self.failed(e, call.deadline);
+                return;
+            };
+            match part {
+                case .head: |h| self.head(call, h);
+                case .data: |d| {
+                    call.rest = d.bytes;
+                    if d.end {
+                        call.ended = true;
+                        call.status = Status{ code = 13, message = "the response ends with no status" };
+                    }
+                }
+                case .trailers: |fields| self.status(call, fields, 200);
+            }
+        }
+
+        // The head of the response. A head that ends the response holds its
+        // status.
+        head :: (self: *Channel, call: *Call, h: http.H2Head) {
+            if h.end {
+                self.status(call, h.fields, h.status);
+                return;
+            }
+            if h.status != 200 {
+                call.ended = true;
+                call.status = httpStatus(h.status);
+                return;
+            }
+            kind := first(h.fields, "content-type") ?? "";
+            if !(kind == "application/grpc" or startsWith(kind, "application/grpc+") or startsWith(kind, "application/grpc;")) {
+                call.ended = true;
+                call.status = Status{ code = 2, message = concat("the response has the content type '", kind, "'") };
+                return;
+            }
+            if m := call.incoming { keep(*m.headers, h.fields); }
+        }
+
+        // The status of the response, from the fields of the block that ends
+        // it, or from its HTTP status where they hold none.
+        status :: (self: *Channel, call: *Call, fields: []Header, httpCode: i64) {
+            call.ended = true;
+            if m := call.incoming { keep(*m.trailers, fields); }
+            code := first(fields, "grpc-status") ?? {
+                if httpCode != 200 {
+                    call.status = httpStatus(httpCode);
+                } else {
+                    call.status = Status{ code = 2, message = "the response ends with no grpc-status" };
+                }
+                return;
+            };
+            n := number(code) ?? {
+                call.status = Status{ code = 2, message = concat("the response ends with the grpc-status '", code, "'") };
+                return;
+            };
+            if n == 0 { return; }
+            call.status = Status{ code = n, message = unescape(first(fields, "grpc-message") ?? "") };
+        }
+
+        // Cuts the next whole message out of the bytes that the call took in:
+        // one copy from context.allocator, or null where the bytes hold no
+        // whole message yet.
+        cut :: (self: *Channel, call: *Call) -> (?[]u8, !Error) {
+            if self.gathered.len == 0 and call.rest.len >= 5 {
+                n := try self.length(call.rest);
+                if call.rest.len >= 5 + n {
+                    msg := mem.clone(context.allocator, call.rest[5 .. 5 + n]);
+                    call.rest = call.rest[5 + n ..];
+                    return msg;
+                }
+            }
+            while call.rest.len > 0 {
+                if self.gathered.len < 5 {
+                    take := min(5 - self.gathered.len, call.rest.len);
+                    put(*self.gathered, call.rest[..take]);
+                    call.rest = call.rest[take..];
+                    if self.gathered.len < 5 { break; }
+                }
+                n := try self.length(self.gathered.items);
+                take := min(5 + n - self.gathered.len, call.rest.len);
+                put(*self.gathered, call.rest[..take]);
+                call.rest = call.rest[take..];
+                if self.gathered.len == 5 + n {
+                    msg := mem.clone(context.allocator, self.gathered.items[5..]);
+                    self.gathered.clear();
+                    return msg;
+                }
+            }
+            null
+        }
+
+        // The length of the message whose frame starts `bytes`.
+        length :: (self: *Channel, bytes: []u8) -> (i64, !Error) {
+            if bytes[0] != 0 { raise .Internal{"the response holds a compressed message"}; }
+            n := (bytes[1].(i64) << 24) | (bytes[2].(i64) << 16) | (bytes[3].(i64) << 8) | bytes[4].(i64);
+            if n > self.options.maxMessageBytes {
+                raise .ResourceExhausted{concat("the response holds a message of ", intToString(n), " bytes, more than the ", intToString(self.options.maxMessageBytes), " that the channel takes")};
+            }
+            n
+        }
+
+        // Adds `bytes` to the request of the call in flight, and ends the
+        // request where `end` is set. Where the server ended the response
+        // before the end of the request, the bytes go nowhere.
+        write :: (self: *Channel, call: *Call, bytes: []u8, end: bool) -> !Error {
+            if call.answered { return; }
+            self.conn?!.send(bytes, end) catch |e| {
+                if e != .Answered { try self.failed(e, call.deadline); }
+                call.answered = true;
+            };
+        }
+    }
+
+    // The state of the call in flight on a channel.
+    private Call :: struct {
+        deadline: ?i64;
+        incoming: ?*Metadata;
+        // Bytes of the last DATA part of the response, not read yet: a view
+        // into the buffers of the connection.
+        rest: []u8 = .[];
+        // The response ended. `status` is its status, null for OK.
+        ended: bool = false;
+        status: ?Status = null;
+        // The server ended the response before the end of the request: the
+        // request takes no more messages.
+        answered: bool = false;
+    }
+
+    // The messages of the response to a call that streams them from the
+    // server.
+    Recv :: struct ($T: Type) {
+        channel: *Channel;
+        // The number of the call on its channel.
+        call: i64;
+
+        // The next message of the response, from context.allocator; null
+        // where the response ended with the status OK, and for each recv
+        // after it. A status other than OK raises its member.
+        recv :: (self: *Recv(T)) -> (?T, !Error) {
+            if self.channel.current(self.call) == null { return null; }
+            bytes := (try self.channel.receive()) ?? { return null; };
+            try decode(T, bytes)
+        }
+
+        // Ends the call before the end of its response.
+        cancel :: (self: *Recv(T)) {
+            if self.channel.current(self.call) != null { self.channel.finish(); }
+        }
+    }
+
+    // A call that streams messages to the server, and takes one message
+    // back.
+    Stream :: struct ($Out: Type, $In: Type) {
+        channel: *Channel;
+        // The number of the call on its channel.
+        call: i64;
+
+        // Sends `m`. Where the server ended the call before the end of the
+        // request, `m` goes nowhere, and `finish` gives the status.
+        send :: (self: *Stream(Out, In), m: Out) -> !Error {
+            ch := self.channel;
+            call := ch.current(self.call) ?? { raise Error.FailedPrecondition{"the call has ended"}; };
+            ch.frame(*m);
+            try ch.write(call, ch.out.items, false);
+        }
+
+        // Ends the request, and gives the message of the response.
+        finish :: (self: *Stream(Out, In)) -> (In, !Error) {
+            ch := self.channel;
+            call := ch.current(self.call) ?? { raise Error.FailedPrecondition{"the call has ended"}; };
+            try ch.write(call, .[], true);
+            bytes := (try ch.receive()) ?? {
+                ch.finish();
+                raise Error.Internal{"the response holds no message"};
+            };
+            if (try ch.receive()) != null {
+                ch.finish();
+                raise Error.Internal{"the response holds more than one message"};
+            }
+            try decode(In, bytes)
+        }
+
+        // Ends the call before the end of its request.
+        cancel :: (self: *Stream(Out, In)) {
+            if self.channel.current(self.call) != null { self.channel.finish(); }
+        }
+    }
+
+    private decode :: ($T: Type/proto.Message, bytes: []u8) -> (T, !Error) {
+        m := proto.decode(T, bytes) catch |e| { raise Error.Internal{concat("the message does not decode: ", e.name)}; };
+        m
+    }
+
+    // The status of a call that a failure of HTTP/2 ended.
+    private transportStatus :: (e: http.H2Err, host: string, port: i64) -> Status {
+        match e {
+            case .Reset: |code| {
+                if code == 0x8 { return Status{ code = 1, message = "the server cancelled the stream" }; }
+                if code == 0xb { return Status{ code = 8, message = "the server reset the stream with ENHANCE_YOUR_CALM" }; }
+                if code == 0xc { return Status{ code = 7, message = "the server reset the stream with INADEQUATE_SECURITY" }; }
+                return Status{ code = 13, message = concat("the server reset the stream with the HTTP/2 error code ", intToString(code)) };
+            }
+            case .Connect: return Status{ code = 14, message = concat("no connection to ", host, ":", intToString(port)) };
+            case .Tls: return Status{ code = 14, message = concat("no TLS connection that speaks HTTP/2 to ", host, ":", intToString(port)) };
+            case .Closed: return Status{ code = 14, message = "the server closed the connection before it took the call" };
+            case .Protocol: return Status{ code = 13, message = "the server broke HTTP/2" };
+            case .Deadline: return Status{ code = 4, message = "the deadline passed before the call was done" };
+            else: return Status{ code = 14, message = "the connection to the server broke" };
+        }
+    }
+
+    // The status that an HTTP status gives where no grpc-status comes with
+    // it.
+    private httpStatus :: (status: i64) -> Status {
+        message := concat("the server answered with the HTTP status ", intToString(status));
+        code := 2;
+        if status == 400 { code = 13; }
+        if status == 401 { code = 16; }
+        if status == 403 { code = 7; }
+        if status == 404 { code = 12; }
+        if status == 429 or status == 502 or status == 503 or status == 504 { code = 14; }
+        Status{ code = code, message = message }
+    }
+
+    // `host` and `port` of a target.
+    private splitTarget :: (target: string) -> (string, i64, !Error) {
+        host := target;
+        rest := "";
+        if target.len > 0 and target[0] == '[' {
+            shut := 1;
+            while shut < target.len and target[shut] != ']' { shut += 1; }
+            if shut == target.len { raise Error.InvalidArgument{concat("the target '", target, "' opens a '[' that it does not close")}; }
+            host = target[1..shut];
+            rest = target[shut + 1..];
+            if rest.len > 0 and rest[0] != ':' { raise Error.InvalidArgument{concat("the target '", target, "' has no ':' after its address")}; }
+        } else {
+            at := 0;
+            while at < target.len and target[at] != ':' { at += 1; }
+            host = target[..at];
+            rest = target[at..];
+        }
+        if host.len == 0 { raise Error.InvalidArgument{concat("the target '", target, "' names no host")}; }
+        if rest.len == 0 { return host, 443; }
+        port := number(rest[1..]) ?? { raise Error.InvalidArgument{concat("the target '", target, "' names no port")}; };
+        if port > 65535 { raise Error.InvalidArgument{concat("the target '", target, "' names no port")}; }
+        return host, port;
+    }
+
+    // The value of grpc-timeout for `ns` nanoseconds, rounded up: at most
+    // eight digits and a unit, in `buf`.
+    private timeoutText :: (ns: i64, buf: []u8) -> string {
+        value := ns;
+        unit : u8 = 'n';
+        steps := "umSMH";
+        sizes : [5]i64 = .[1000, 1000, 1000, 60, 60];
+        for i in 0..5 {
+            if value <= 99999999 { break; }
+            value = (value + sizes[i] - 1) / sizes[i];
+            unit = steps[i];
+        }
+        n := 0;
+        v := value;
+        while true {
+            n += 1;
+            v /= 10;
+            if v == 0 { break; }
+        }
+        v = value;
+        for i in 0..n {
+            buf[n - 1 - i] = ('0' + v % 10).(u8);
+            v /= 10;
+        }
+        buf[n] = unit;
+        buf[..n + 1]
+    }
+
+    // The decimal number `text` spells; null where it spells none.
+    private number :: (text: string) -> ?i64 {
+        if text.len == 0 or text.len > 9 { return null; }
+        v := 0;
+        for ch in text {
+            if ch < '0' or ch > '9' { return null; }
+            v = v * 10 + (ch - '0');
+        }
+        v
+    }
+
+    // `text` with each %XX of it decoded, from context.allocator.
+    private unescape :: (text: string) -> string {
+        out := mem.alloc(context.allocator, u8, text.len);
+        n := 0;
+        i := 0;
+        while i < text.len {
+            if text[i] == '%' and i + 2 < text.len {
+                if hi := encoding.hexValue(text[i + 1]) {
+                    if lo := encoding.hexValue(text[i + 2]) {
+                        out[n] = ((hi << 4) | lo).(u8);
+                        n += 1;
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out[n] = text[i];
+            n += 1;
+            i += 1;
+        }
+        out[..n]
+    }
+
+    private binary :: (name: string) -> bool => name.len >= 4 and name[name.len - 4 ..] == "-bin";
+
+    // A field that HTTP/2 or gRPC keeps for itself, which metadata does not
+    // hold.
+    private reserved :: (name: string) -> bool {
+        for r in .["content-type", "user-agent", "grpc-message-type", "grpc-encoding", "grpc-message", "grpc-status", "grpc-timeout", "te"] {
+            if r == name { return true; }
+        }
+        false
+    }
+
+    // Adds a copy of each field of `fields` that metadata holds to `out`,
+    // from the allocator of `out`. The value of a "-bin" field is decoded
+    // from base64.
+    private keep :: (out: *List(Header), fields: []Header) {
+        push .{ allocator = out.allocator } {
+            for f in fields {
+                if reserved(f.name) { continue; }
+                value : string = "";
+                if binary(f.name) {
+                    value = unbase64(f.value) ?? mem.clone(context.allocator, f.value);
+                } else {
+                    value = mem.clone(context.allocator, f.value);
+                }
+                out.append(.{ name = mem.clone(context.allocator, f.name), value = value });
+            }
+        }
+    }
+
+    private free :: (list: *List(Header)) {
+        for h in list.items {
+            mem.free(list.allocator, h.name);
+            mem.free(list.allocator, h.value);
+        }
+        list.deinit();
+    }
+
+    private first :: (fields: []Header, name: string) -> ?string {
+        for f in fields {
+            if f.name == name { return f.value; }
+        }
+        null
+    }
+
+    private startsWith :: (s: string, prefix: string) -> bool => s.len >= prefix.len and s[..prefix.len] == prefix;
+
+    private min :: (a: i64, b: i64) -> i64 => if a < b then a else b;
+
+    private put :: (out: *List(u8), bytes: []u8) {
+        if bytes.len == 0 { return; }
+        out.ensureCapacity(out.len + bytes.len);
+        c.memcpy(*out.items.ptr[out.len], bytes.ptr, bytes.len);
+        out.items.len += bytes.len;
+    }
+
+    private BASE64 :: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    // Appends `bytes` as base64 with padding to `out`.
+    private base64 :: (out: *List(u8), bytes: []u8) {
+        i := 0;
+        while i + 3 <= bytes.len {
+            v := (bytes[i].(i64) << 16) | (bytes[i + 1].(i64) << 8) | bytes[i + 2].(i64);
+            out.append(BASE64[(v >> 18) & 63]);
+            out.append(BASE64[(v >> 12) & 63]);
+            out.append(BASE64[(v >> 6) & 63]);
+            out.append(BASE64[v & 63]);
+            i += 3;
+        }
+        left := bytes.len - i;
+        if left == 0 { return; }
+        v := bytes[i].(i64) << 16;
+        if left == 2 { v |= bytes[i + 1].(i64) << 8; }
+        out.append(BASE64[(v >> 18) & 63]);
+        out.append(BASE64[(v >> 12) & 63]);
+        out.append(if left == 2 then BASE64[(v >> 6) & 63] else '=');
+        out.append('=');
+    }
+
+    // The bytes that the base64 `text` encodes, with or without its padding,
+    // from context.allocator.
+    private unbase64 :: (text: string) -> ?[]u8 {
+        if text.len % 4 == 0 { return encoding.decodeBase64(text); }
+        if text.len % 4 == 1 { return null; }
+        padded := mem.alloc(context.allocator, u8, (text.len + 3) / 4 * 4);
+        defer mem.free(context.allocator, padded);
+        c.memcpy(padded.ptr, text.ptr, text.len);
+        for i in text.len..padded.len { padded[i] = '='; }
+        encoding.decodeBase64(padded)
+    }
+}

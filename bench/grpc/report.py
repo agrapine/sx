@@ -2,6 +2,11 @@
 and run-call.sh.
 
     python3 bench/grpc/report.py results/codec.jsonl results/call.jsonl
+
+With --clients, prints the table of the clients of the pingpong unary cells
+from the results of run-call.sh with CLIENTS="loadgen sx".
+
+    python3 bench/grpc/report.py --clients results/call-clients.jsonl
 """
 
 import json
@@ -14,6 +19,7 @@ DECODERS = ["upb", "upb-alias", "upb-fasttable", "upb-fasttable-alias", "protobu
             "prost", "protobuf-go", "vtprotobuf", "vtprotobuf-unsafe", "sx"]
 ENCODERS = ["upb", "protobuf-cpp", "prost", "protobuf-go", "vtprotobuf", "sx"]
 SERVERS = ["cpp-cq", "cpp-callback", "tonic", "go"]
+CLIENTS = ["loadgen", "sx"]
 
 
 def ns(v):
@@ -78,8 +84,55 @@ def calls(path):
                               f"| {m['server_hwm_kb'] / 1024:.1f} |")
 
 
+def clients(path):
+    time = defaultdict(list)
+    alloc = {}
+    for line in open(path):
+        r = json.loads(line)
+        if r["load"] != "pingpong" or r["kind"] != "unary":
+            continue
+        key = (r["transport"], r["cores"], r["impl"], r.get("client", "loadgen"))
+        if r["pass"] == "time":
+            time[key].append(r)
+        else:
+            alloc[key] = r
+    print("\nUnary calls, pingpong, 1 in flight, by client:\n")
+    print("| transport | cores | server | client | calls/s | spread | p50 µs | p99 µs | client CPU µs/call "
+          "| server CPU µs/call | server allocs/call | server bytes/call |")
+    print("|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for transport in ("h2c", "tls"):
+        cores = sorted({k[1] for k in time if k[0] == transport}, key=int)
+        for c in cores:
+            for impl in SERVERS:
+                for client in CLIENTS:
+                    key = (transport, c, impl, client)
+                    if key not in time:
+                        continue
+                    rs = sorted(time[key], key=lambda r: r["calls_per_s"])
+                    m = rs[len(rs) // 2]
+                    spread = (rs[-1]["calls_per_s"] - rs[0]["calls_per_s"]) / m["calls_per_s"]
+                    a = alloc.get(key)
+                    allocs = f"{a['allocs_per_call']:.1f}" if a else "–"
+                    abytes = f"{a['alloc_bytes_per_call']:,.0f}" if a else "–"
+                    print(f"| {transport} | {c} | {impl} | {client} | {m['calls_per_s']:,.0f} | {spread:.0%} "
+                          f"| {m['p50_us']:,.1f} | {m['p99_us']:,.1f} "
+                          f"| {m['loadgen_cpu_s'] * 1e6 / m['calls']:.2f} | {m['server_cpu_us_per_call']:.2f} "
+                          f"| {allocs} | {abytes} |")
+    sx = [r for k, rs in time.items() if k[3] == "sx" for r in rs]
+    if sx:
+        print("\nThe sx client, median over its time runs:\n")
+        print("| allocations from context.allocator per call | their bytes per call | mallocs per call | peak RSS MiB |")
+        print("|---:|---:|---:|---:|")
+        med = lambda f: statistics.median(r[f] for r in sx)
+        print(f"| {med('client_call_allocs_per_call'):.2f} | {med('client_call_alloc_bytes_per_call'):.0f} "
+              f"| {med('client_mallocs_per_call'):.4f} | {med('client_hwm_kb') / 1024:.1f} |")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) == 3 and sys.argv[1] == "--clients":
+        clients(sys.argv[2])
+    elif len(sys.argv) == 3:
+        codec(sys.argv[1])
+        calls(sys.argv[2])
+    else:
         sys.exit(__doc__)
-    codec(sys.argv[1])
-    calls(sys.argv[2])

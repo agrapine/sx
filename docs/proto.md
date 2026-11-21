@@ -5,7 +5,9 @@ for it, all in sx, with no protoc:
 
 - `proto.schema` reads proto3 files into a descriptor model.
 - `proto.emit` writes a module of sx from the model: a struct and an
-  `impl proto.Message` for each message, and an enum for each enum.
+  `impl proto.Message` for each message, an enum for each enum, and a client
+  for each service, which makes its calls through `std/grpc.sx`
+  (docs/grpc.md).
 - `proto.refresh` keeps such a module current with its `.proto` in a build.
 - `proto.Writer`, `proto.Reader`, `proto.encode` and `proto.decode` are the
   runtime that each emitted message calls.
@@ -43,8 +45,8 @@ writes the file and answers `true`. Else it answers `false`.
   build with the path, or with the file and the line of the problem.
 - `settings` is a `proto.Settings`. Its fields are `maps`, `.pairs` (the
   default) or `.hashMap`, and `service`, `.constraint` (the default) or
-  `.interface`. The emitter writes no code for a service, so `service` does
-  not change the module.
+  `.interface`. `service` is the form of the server side of a service, which
+  the emitter does not write, so it does not change the module.
 
 ## The parser
 
@@ -86,10 +88,12 @@ ones too, and each points to the message that holds it.
 ## The module
 
 The module starts with one comment line, which names the `.proto` and its
-package, and `@import "modules/std.sx";`. Then for each message of the
-`.proto` the module holds a struct and its `impl proto.Message`, and for each
-enum an enum. A message or an enum of an imported file is in the module where
-a message of the `.proto`, or a method of one of its services, holds it.
+package, and `@import "modules/std.sx";`, and `@import "modules/std/grpc.sx";`
+where the `.proto` has a service. Then for each message of the `.proto` the
+module holds a struct and its `impl proto.Message`, and for each enum an enum.
+A message or an enum of an imported file is in the module where a message of
+the `.proto`, or a method of one of its services, holds it. Last, for each
+service, the module holds a client.
 
 ```sx
 Point :: struct {
@@ -151,6 +155,38 @@ impl proto.Message for Point {
   repeated field, a map and a message that holds itself take their memory
   from `context.allocator`.
 
+## Clients
+
+The client of a service is a struct on a `grpc.Channel`, with a method for
+each method of the service that streams one way or not at all. A method that
+streams both ways has no method in the client.
+
+```sx
+RouteGuideClient :: struct {
+    channel: *grpc.Channel;
+
+    getFeature :: (self: *RouteGuideClient, req: Point) -> (Feature, !grpc.Error) {
+        self.channel.unary(Feature, "/route.RouteGuide/GetFeature", *req)
+    }
+
+    listFeatures :: (self: *RouteGuideClient, req: Rectangle) -> (grpc.Recv(Feature), !grpc.Error) {
+        self.channel.serverStream(Feature, "/route.RouteGuide/ListFeatures", *req)
+    }
+
+    recordRoute :: (self: *RouteGuideClient) -> (grpc.Stream(Point, RouteSummary), !grpc.Error) {
+        self.channel.clientStream(Point, RouteSummary, "/route.RouteGuide/RecordRoute")
+    }
+}
+```
+
+- A unary method takes the request and gives the response.
+- A method that streams from the server takes the request and gives a
+  `grpc.Recv` of the responses.
+- A method that streams from the client takes nothing and gives a
+  `grpc.Stream` of the requests and the response.
+- The path of each call is the full name of the service and the name of the
+  method: `/route.RouteGuide/GetFeature`.
+
 ## Types
 
 | `.proto` | sx |
@@ -206,9 +242,15 @@ impl proto.Message for Point {
   uses takes a trailing `_`: `List`, `HashMap`, `proto` and `mem` from std,
   `context`, and the names that `decode` binds where it names a type,
   `self`, `r`, `t`, `p` and `got` with digits. A message `self` is `self_`.
+  Where the `.proto` has a service, `grpc` and `req` are such names too.
+- The client of a service takes the name of the service and `Client`:
+  `RouteGuideClient`. A method of a client takes the name of its method with
+  the first letter made lower case: `GetFeature` is `getFeature`. A method
+  whose name maps to `channel`, the field of the client, takes a trailing
+  `_`.
 - An enum alias, a value of `allow_alias` with the number of an earlier
   value, is not written: the first name of a number is its member, and a
   value of that number reads as that member.
-- Where two declarations of the module, two fields of one message, or two
-  values of one enum map to one name, `proto.emit` raises `Invalid` at the
-  second one.
+- Where two declarations of the module, two fields of one message, two
+  values of one enum, or two methods of one client map to one name,
+  `proto.emit` raises `Invalid` at the second one.

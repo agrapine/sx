@@ -1,0 +1,192 @@
+// The peer of the gRPC examples: a cleartext HTTP/2 server written by hand.
+// It takes one connection and answers it frame by frame, as the script of an
+// example says, and logs what the client sends.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+
+PREFACE_LEN :: 24;
+
+Frame :: struct {
+    kind: i64;
+    flags: i64;
+    stream: i64;
+    payload: []u8;
+}
+
+Peer :: struct {
+    listener: i32;
+    fd: i32 = -1;
+    decoder: http.HpackDecoder;
+    log: StringBuilder;
+
+    // A peer that listens on a port of 127.0.0.1 that the kernel picks.
+    open :: () -> Peer {
+        listener := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+        addr, _ := socket.parseAddr("127.0.0.1", 0);
+        socket.bindTo(listener, *addr);
+        socket.listen(listener, 4);
+        Peer{ listener = listener, decoder = http.HpackDecoder.init(), log = StringBuilder.init() }
+    }
+
+    target :: (p: *Peer) -> string => format("127.0.0.1:{}", socket.localPort(p.listener)?!);
+
+    // Takes the next connection: reads the preface of the client, and sends
+    // the settings of the peer, which are none.
+    accept :: (p: *Peer) -> bool {
+        addr : socket.SockAddr = ---;
+        addrLen : u32 = 16;
+        p.fd = socket.accept(p.listener, *addr, *addrLen);
+        preface := p.read(PREFACE_LEN) ?? { return false; };
+        p.log.write(format("preface {}\n", string{ ptr = preface.ptr, len = 3 }));
+        p.write(0x4, 0, 0, .[]);
+        true
+    }
+
+    // Reads until the client closes the connection, and closes it.
+    close :: (p: *Peer) {
+        while p.next() != null {}
+        p.log.write("the client closed the connection\n");
+        c.close(p.fd);
+        c.close(p.listener);
+    }
+
+    read :: (p: *Peer, n: i64) -> ?[]u8 {
+        out := context.allocator.alloc(u8, n);
+        got := 0;
+        while got < n {
+            k := c.read(p.fd, *out[got], n - got);
+            if k <= 0 { return null; }
+            got += k;
+        }
+        out
+    }
+
+    frame :: (p: *Peer) -> ?Frame {
+        head := p.read(9) ?? { return null; };
+        length := (head[0].(i64) << 16) | (head[1].(i64) << 8) | head[2].(i64);
+        payload := p.read(length) ?? { return null; };
+        Frame{ kind = head[3], flags = head[4], stream = u32At(head, 5), payload = payload }
+    }
+
+    write :: (p: *Peer, kind: i64, flags: i64, stream: i64, payload: []u8) {
+        head : [9]u8 = .[
+            (payload.len >> 16).(u8), (payload.len >> 8).(u8), payload.len.(u8), kind.(u8), flags.(u8),
+            (stream >> 24).(u8), (stream >> 16).(u8), (stream >> 8).(u8), stream.(u8),
+        ];
+        socket.sendNoSigpipe(p.fd, *head[0], 9);
+        if payload.len > 0 { socket.sendNoSigpipe(p.fd, payload.ptr, payload.len); }
+    }
+
+    // The next frame of a stream. The frames of the connection and the
+    // window updates are passed over; an RST_STREAM is logged.
+    next :: (p: *Peer) -> ?Frame {
+        while f := p.frame() {
+            if f.kind == 0x3 {
+                p.log.write(format("  the client reset stream {} with the code {}\n", f.stream, u32At(f.payload, 0)));
+                continue;
+            }
+            if f.stream != 0 and f.kind != 0x8 { return f; }
+        }
+        null
+    }
+
+    // Reads the head of the next request, logs its fields, and gives its
+    // stream and its fields. The DATA frames of an earlier request on the
+    // way are passed over.
+    request :: (p: *Peer) -> ?Request {
+        f := p.next() ?? { return null; };
+        while f.kind != 0x1 { f = p.next() ?? { return null; }; }
+        fields : List(http.H2Header) = .{};
+        p.decoder.decode(f.payload, *fields) catch { return null; };
+        p.log.write(format("stream {}:", f.stream));
+        for h in fields.items {
+            value := h.value;
+            if h.name == ":authority" and value == p.target() { value = "(the target)"; }
+            if h.name == "grpc-timeout" { value = "(sent)"; }
+            p.log.write(format(" {}={}", h.name, value));
+        }
+        p.log.write("\n");
+        Request{ stream = f.stream, fields = fields.items, ended = (f.flags & 0x1) != 0 }
+    }
+
+    // Reads the body of the request on `r.stream` to its end, and logs each
+    // message of it in hexadecimal.
+    body :: (p: *Peer, r: *Request) -> bool {
+        bytes : List(u8) = .{};
+        while !r.ended {
+            f := p.next() ?? { return false; };
+            for b in f.payload { bytes.append(b); }
+            r.ended = (f.flags & 0x1) != 0;
+        }
+        at := 0;
+        while at + 5 <= bytes.len {
+            n := u32At(bytes.items, at + 1);
+            if n == 0 {
+                p.log.write("  an empty message\n");
+            } else {
+                p.log.write(format("  message {}\n", hex(bytes.items[at + 5 .. at + 5 + n])));
+            }
+            at += 5 + n;
+        }
+        p.log.write("  the request ends\n");
+        true
+    }
+
+    // A block of `fields` in a HEADERS frame, with `flags` besides
+    // END_HEADERS.
+    headers :: (p: *Peer, stream: i64, fields: []http.H2Header, flags: i64) {
+        block := http.hpackEncode(fields);
+        p.write(0x1, 0x4 | flags, stream, block);
+    }
+
+    // The head of a gRPC response.
+    head :: (p: *Peer, stream: i64) {
+        p.headers(stream, .[.{ name = ":status", value = "200" }, .{ name = "content-type", value = "application/grpc" }], 0);
+    }
+
+    // The trailers of a gRPC response with the status `code`.
+    trailers :: (p: *Peer, stream: i64, code: string, message: string) {
+        p.headers(stream, .[.{ name = "grpc-status", value = code }, .{ name = "grpc-message", value = message }], 0x1);
+    }
+}
+
+// The head of a request, as the peer read it.
+Request :: struct {
+    stream: i64;
+    fields: []http.H2Header;
+    // The request ended with its last frame.
+    ended: bool;
+
+    field :: (r: *Request, name: string) -> ?string {
+        for h in r.fields {
+            if h.name == name { return h.value; }
+        }
+        null
+    }
+}
+
+// `m` as a frame of gRPC: a flag byte, the length, and the bytes of `m`.
+grpcFrame :: (m: *$T/proto.Message) -> []u8 {
+    bytes := proto.encode(m);
+    out := context.allocator.alloc(u8, 5 + bytes.len);
+    out[0] = 0;
+    out[1] = (bytes.len >> 24).(u8);
+    out[2] = (bytes.len >> 16).(u8);
+    out[3] = (bytes.len >> 8).(u8);
+    out[4] = bytes.len.(u8);
+    for b, i in bytes, 0.. { out[5 + i] = b; }
+    out
+}
+
+u32At :: (bytes: []u8, at: i64) -> i64 {
+    (bytes[at].(i64) << 24) | (bytes[at + 1].(i64) << 16) | (bytes[at + 2].(i64) << 8) | bytes[at + 3].(i64)
+}
+
+hex :: (bytes: []u8) -> string {
+    sb := StringBuilder.init();
+    for b in bytes {
+        digits : [2]u8 = .[encoding.hexDigit(b >> 4), encoding.hexDigit(b & 0xF)];
+        sb.write(digits[..]);
+    }
+    sb.finish()
+}

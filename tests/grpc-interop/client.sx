@@ -1,0 +1,246 @@
+// The sx side of the gRPC interop run. tests/grpc_interop.sh starts a
+// grpc-go server and runs this program against it, over cleartext HTTP/2
+// and over TLS: GRPC_INTEROP_H2C and GRPC_INTEROP_TLS hold the targets, and
+// GRPC_INTEROP_CA the root that signed the certificate of the server. Each
+// call of a method of the service goes through the client that proto.emit
+// writes. The program prints a line for each check and exits with 1 where one
+// fails.
+@import "modules/std.sx";
+@import "modules/std/grpc.sx";
+tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+interop :: @import "interop.pb.sx";
+
+inline if @run proto.refresh("interop.proto", "interop.pb.sx") {
+    @error("interop.pb.sx was behind: build again");
+}
+
+Run :: struct {
+    transport: string;
+    failures: i64 = 0;
+
+    check :: (self: *Run, what: string, ok: bool) {
+        print("{} {}: {}\n", if ok then "ok  " else "FAIL", self.transport, what);
+        if !ok { self.failures += 1; }
+    }
+
+    // Checks that a call raised `e`, whose member and message `want` spells
+    // as `NotFound: text`.
+    failed :: (self: *Run, what: string, e: grpc.Error, want: string) {
+        got := if e then format("{}: {}", e.name, message(e)) else "no error";
+        self.check(concat(what, " gives ", want, " (", got, ")"), got == want);
+    }
+}
+
+message :: (e: grpc.Error) -> string {
+    match e {
+        case .Cancelled: |m| return m;
+        case .Unknown: |m| return m;
+        case .InvalidArgument: |m| return m;
+        case .DeadlineExceeded: |m| return m;
+        case .NotFound: |m| return m;
+        case .AlreadyExists: |m| return m;
+        case .PermissionDenied: |m| return m;
+        case .ResourceExhausted: |m| return m;
+        case .FailedPrecondition: |m| return m;
+        case .Aborted: |m| return m;
+        case .OutOfRange: |m| return m;
+        case .Unimplemented: |m| return m;
+        case .Internal: |m| return m;
+        case .Unavailable: |m| return m;
+        case .DataLoss: |m| return m;
+        case .Unauthenticated: |m| return m;
+    }
+}
+
+bytes :: (n: i64, seed: i64) -> []u8 {
+    out := context.allocator.alloc(u8, n);
+    for i in 0..n { out[i] = ((i * 7 + seed) % 251).(u8); }
+    out
+}
+
+unary :: (run: *Run, client: *interop.InteropClient) {
+    f := client.getFeature(.{ latitude = 409146138, longitude = -746188906 }) catch |e| {
+        run.check(format("getFeature raised {}", e), false);
+        return;
+    };
+    run.check("getFeature gives the feature", f.name == "feature at 409146138,-746188906" and f.location?!.latitude == 409146138 and f.location?!.longitude == -746188906);
+    run.check("getFeature gives its tags", f.tags.len == 2 and f.tags[0] == "park" and f.tags[1] == "näme");
+
+    _, none := client.getFeature(.{});
+    run.failed("a point with no feature", none, "NotFound: no feature at 0,0: ünïcode 100%");
+
+    _, missing := client.missing(.{ latitude = 1 });
+    run.failed("a method the server does not implement", missing, "Unimplemented: method Missing not implemented");
+
+    trace := bytes(5, 250);
+    incoming : grpc.Metadata = .{};
+    push .{ grpcOutgoing = .[.{ name = "x-token", value = "t-1" }, .{ name = "x-trace-bin", value = trace }], grpcIncoming = *incoming } {
+        _, e := client.getFeature(.{ latitude = 1, longitude = 2 });
+        if e { run.check(format("the call with metadata raised {}", e), false); }
+    }
+    run.check("the server's header carries the metadata of the call", (incoming.header("x-echo-token") ?? "") == "t-1");
+    run.check("the server's trailer carries the bytes of a -bin field", (incoming.trailer("x-echo-trace-bin") ?? "") == trace);
+
+    seen := client.getFeature(.{ latitude = -3 }) catch |e| { run.check(format("the call with no deadline raised {}", e), false); return; };
+    run.check("a call with no deadline sends none", seen.name == "no deadline");
+    push .{ grpcDeadline = grpc.within(5000) } {
+        seen = client.getFeature(.{ latitude = -3 }) catch |e| { run.check(format("the call with a deadline raised {}", e), false); return; };
+    }
+    run.check("a call with a deadline sends grpc-timeout", seen.name == "deadline");
+
+    start := time.monoNs();
+    push .{ grpcDeadline = grpc.within(200) } {
+        _, late := client.getFeature(.{ latitude = -1, longitude = 3000 });
+        run.failed("a call past its deadline", late, "DeadlineExceeded: the deadline passed before the call was done");
+    }
+    took := (time.monoNs() - start) / 1000000;
+    run.check(format("a call past its deadline of 200 ms ends within 1000 ms ({} ms)", took), took >= 200 and took < 1000);
+    after := client.getFeature(.{ latitude = 3, longitude = 4 }) catch |e| { run.check(format("the call after the deadline raised {}", e), false); return; };
+    run.check("the channel makes the next call", after.name == "feature at 3,4");
+
+    pad := bytes(200000, 1);
+    big := client.getFeature(.{ latitude = -2, pad = pad }) catch |e| { run.check(format("the large call raised {}", e), false); return; };
+    run.check("a request and a response of 200000 bytes go through", big.name == "echo" and big.blob == pad);
+
+    nope := interop.Point{ pad = pad };
+    _, unknown := client.channel.unary(interop.Feature, "/interop.Interop/Nope", *nope);
+    run.failed("a request of 200000 bytes to a method the server does not know", unknown, "Unimplemented: unknown method Nope for service interop.Interop");
+}
+
+serverStreaming :: (run: *Run, client: *interop.InteropClient) {
+    features := client.listFeatures(.{ lo = .{ latitude = 10 }, hi = .{ latitude = 15 } }) catch |e| {
+        run.check(format("listFeatures raised {}", e), false);
+        return;
+    };
+    names := StringBuilder.init();
+    while f := features.recv() catch |e| { run.check(format("recv raised {}", e), false); null } {
+        names.write(f.name);
+        names.write(" ");
+    }
+    run.check("recv gives each message, then null", names.finish() == "f0 f1 f2 f3 f4 ");
+
+    count := 0;
+    big := client.listFeatures(.{ lo = .{ latitude = 0, longitude = 40000 }, hi = .{ latitude = 3 } }) catch |e| {
+        run.check(format("listFeatures raised {}", e), false);
+        return;
+    };
+    whole := true;
+    while f := big.recv() catch |e| { run.check(format("recv of a large message raised {}", e), false); null } {
+        whole = whole and f.blob.len == 40000 and f.blob[39999] == count.(u8);
+        count += 1;
+    }
+    run.check("messages of 40000 bytes come whole", whole and count == 3);
+
+    count = 0;
+    failing := client.listFeatures(.{ lo = .{ latitude = 0 }, hi = .{ latitude = 9 }, failAfter = 2 }) catch |e| {
+        run.check(format("listFeatures raised {}", e), false);
+        return;
+    };
+    ended := false;
+    while f := failing.recv() catch |e| { run.failed("a stream that fails after two messages", e, "InvalidArgument: stopped after 2"); ended = true; null } {
+        count += 1;
+    }
+    run.check("a stream gives its messages before its status", ended and count == 2);
+
+    upside := client.listFeatures(.{ lo = .{ latitude = -1 }, hi = .{ latitude = 3 } }) catch |e| {
+        run.check(format("listFeatures raised {}", e), false);
+        return;
+    };
+    _, upsideDown := upside.recv();
+    run.failed("a stream that fails before any message", upsideDown, "OutOfRange: the rectangle is upside down");
+
+    open := client.listFeatures(.{ lo = .{ latitude = 0 }, hi = .{ latitude = 9 } }) catch |e| {
+        run.check(format("listFeatures raised {}", e), false);
+        return;
+    };
+    _, beside := client.getFeature(.{ latitude = 5, longitude = 6 });
+    run.failed("a call while a stream is open", beside, "FailedPrecondition: a call is in flight on this channel");
+    open.cancel();
+    after := client.getFeature(.{ latitude = 5, longitude = 6 }) catch |e| { run.check(format("the call after cancel raised {}", e), false); return; };
+    run.check("a call after cancel goes through", after.name == "feature at 5,6");
+}
+
+clientStreaming :: (run: *Run, client: *interop.InteropClient) {
+    route := client.recordRoute() catch |e| {
+        run.check(format("recordRoute raised {}", e), false);
+        return;
+    };
+    for i in 0..100 {
+        route.send(.{ latitude = i.(i32) }) catch |e| {
+            run.check(format("send raised {}", e), false);
+            return;
+        };
+    }
+    sum := route.finish() catch |e| {
+        run.check(format("finish raised {}", e), false);
+        return;
+    };
+    run.check("finish gives the summary of the points sent", sum.pointCount == 100 and sum.latitudeSum == 4950);
+
+    heavy := client.recordRoute() catch |e| {
+        run.check(format("recordRoute raised {}", e), false);
+        return;
+    };
+    pad := bytes(50000, 3);
+    for i in 0..10 {
+        heavy.send(.{ latitude = 1, pad = pad }) catch |e| {
+            run.check(format("send of a large message raised {}", e), false);
+            return;
+        };
+    }
+    heavySum := heavy.finish() catch |e| {
+        run.check(format("finish raised {}", e), false);
+        return;
+    };
+    run.check("ten messages of 50000 bytes go through", heavySum.pointCount == 10 and heavySum.padBytes == 500000);
+
+    early := client.recordRoute() catch |e| {
+        run.check(format("recordRoute raised {}", e), false);
+        return;
+    };
+    for i in .[1, -1, 2, 3] {
+        early.send(.{ latitude = i.(i32), pad = pad }) catch |e| {
+            run.check(format("send raised {}", e), false);
+            return;
+        };
+    }
+    _, stopped := early.finish();
+    run.failed("a stream that the server ends early", stopped, "FailedPrecondition: a point at -1");
+}
+
+calls :: (run: *Run, ch: *grpc.Channel) {
+    client := interop.InteropClient{ channel = ch };
+    arena := mem.Arena.init(context.allocator, 1 << 20);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        unary(run, *client);
+        serverStreaming(run, *client);
+        clientStreaming(run, *client);
+    }
+}
+
+main :: () -> i32 {
+    h2c := process.env("GRPC_INTEROP_H2C") ?? { print("GRPC_INTEROP_H2C is not set\n"); return 2; };
+    secure := process.env("GRPC_INTEROP_TLS") ?? { print("GRPC_INTEROP_TLS is not set\n"); return 2; };
+    caPath := process.env("GRPC_INTEROP_CA") ?? { print("GRPC_INTEROP_CA is not set\n"); return 2; };
+    failures := 0;
+
+    clear := Run{ transport = "h2c" };
+    ch := grpc.dial(h2c) catch |e| { print("dial {}: {}\n", h2c, e); return 1; };
+    calls(*clear, *ch);
+    ch.close();
+    failures += clear.failures;
+
+    roots := fs.readFile(caPath) ?? { print("cannot read {}\n", caPath); return 2; };
+    tls : tlsp.TlsClientConfig = .{};
+    tls.setup(.ca{roots}, alpn = .["h2"]) catch { print("client TLS setup failed\n"); return 1; };
+    defer tls.deinit();
+    over := Run{ transport = "tls" };
+    sch := grpc.dial(secure, .{ tls = xx *tls, tlsHost = "localhost" }) catch |e| { print("dial {}: {}\n", secure, e); return 1; };
+    calls(*over, *sch);
+    sch.close();
+    failures += over.failures;
+
+    print("{} failures\n", failures);
+    if failures > 0 then 1 else 0
+}

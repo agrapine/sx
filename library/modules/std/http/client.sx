@@ -24,6 +24,7 @@
 @import "modules/std/c.sx";
 @import "modules/std/posix.sx";
 @import "modules/std/socket.sx";
+@import "modules/std/time.sx";
 
 private HDR_ACCEPT_ENCODING :: "Accept-Encoding: gzip, deflate\r\n";
 
@@ -55,8 +56,10 @@ ClientErr :: error {
 // Options for `open`/`openAddr`. Zero values mean "unbounded/plaintext" —
 // the behavior.
 ClientOpts :: struct {
-    // Bound the CONNECT (nonblocking connect + poll + SO_ERROR, then the fd
-    // returns to blocking). 0 = a plain blocking connect.
+    // Bound the CONNECT: the TCP connect (nonblocking connect + poll +
+    // SO_ERROR, then the fd returns to blocking) and the TLS handshake after
+    // it. Each read and write of the handshake waits at most the time left.
+    // 0 = a plain blocking connect.
     connectTimeoutMs: i64 = 0;
     // Bound every subsequent read/write (SO_RCVTIMEO/SNDTIMEO — per
     // OPERATION, not per response; an expiry surfaces as Send/Recv). 0 =
@@ -104,7 +107,11 @@ private openAddr :: (a: *socket.Addr, opts: ClientOpts) -> (ClientConn, !ClientE
     fd := socket.socket(socket.addrFamily(a), socket.SOCK_STREAM, 0);
     if fd < 0 { raise .Connect; }
     if !socket.setNoSigpipe(fd) { c.close(fd); raise .Connect; }
+    // The moment, on the clock of `time.monoNs`, by which the connect must be
+    // done.
+    end : ?i64 = null;
     if opts.connectTimeoutMs > 0 {
+        end = time.monoNs() + opts.connectTimeoutMs * 1000000;
         if !socket.connectTimed(fd, a, opts.connectTimeoutMs) {
             c.close(fd);
             raise .Connect;
@@ -120,9 +127,23 @@ private openAddr :: (a: *socket.Addr, opts: ClientOpts) -> (ClientConn, !ClientE
     conn.maxResponseBytes = opts.maxResponseBytes;
     if opts.tls != null {
         if opts.tlsHost.len == 0 { c.close(fd); raise .Tls; }
+        // Each read and write of the handshake waits at most the time that
+        // the connect has left, where that is shorter than the io timeout.
+        short := false;
+        if e := end {
+            left := (e - time.monoNs() + 999) / 1000;
+            if left <= 0 { c.close(fd); raise .Tls; }
+            short = opts.ioTimeoutMs <= 0 or left < opts.ioTimeoutMs * 1000;
+            if short and !socket.setIoTimeoutUs(fd, left) { c.close(fd); raise .Connect; }
+        }
         tc := opts.tls.connect(fd, opts.tlsHost);
         if tc == null { c.close(fd); raise .Tls; }
         conn.tls = tc;
+        if short {
+            io : ?i64 = null;
+            if opts.ioTimeoutMs > 0 { io = opts.ioTimeoutMs * 1000; }
+            if !socket.setIoTimeoutUs(fd, io) { closeConn(*conn); raise .Connect; }
+        }
     }
     return conn;
 }
