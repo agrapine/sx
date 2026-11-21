@@ -435,6 +435,10 @@ pub const FfiIntrinsicCall = struct {
 pub const FieldAccess = struct {
     object: *Node,
     field: []const u8,
+    /// `field` was written with the backtick raw escape. A value member
+    /// reads the same either way. The leaf of a qualified type
+    /// (`` m.`i32 ``) is the type declared `` `i32 ``.
+    field_is_raw: bool = false,
     is_optional: bool = false,
 };
 
@@ -707,12 +711,16 @@ pub const TypeExpr = struct {
     protocol_constraints: []const *Node = &.{},
     /// Written `@This()`: `name` is the enclosing type's.
     is_this: bool = false,
-    /// True when written as a backtick raw identifier in type position
-    /// (`` `i32 ``). Such a reference is the LITERAL name `i32` used as a type —
-    /// resolution skips the builtin/reserved classifier and looks up a
-    /// `` `i32 ``-declared type (struct/enum/union/alias), else "unknown
-    /// type". A bare `i32` keeps `is_raw = false` and is the int type.
+    /// True when the last part of `name` was written as a backtick raw
+    /// identifier in type position (`` `i32 ``, `` m.`i32 ``). Such a reference
+    /// is the LITERAL name `i32` used as a type — resolution skips the
+    /// builtin/reserved classifier and looks up a `` `i32 ``-declared type
+    /// (struct/enum/union/alias), else "unknown type". A bare `i32` keeps
+    /// `is_raw = false` and is the int type.
     is_raw: bool = false,
+    /// The backtick raw escape of each part of a dotted `name` before the
+    /// last, in order (`` `export.Kind `` holds one `true`).
+    qualifier_is_raw: []const bool = &.{},
 
     /// Written `Self`, the conformer of a constraint or interface. A
     /// `` `Self `` names the type declared `` `Self ``.
@@ -859,12 +867,15 @@ pub const ArrayLiteral = struct {
 pub const ParameterizedTypeExpr = struct {
     name: []const u8, // e.g. "@Vector", or later generic struct names
     args: []const *Node, // e.g. [int_literal(3), type_expr("f32")]
-    /// True when the base name was a backtick raw identifier in type position
-    /// (`` `i32(i64) ``). Such a reference is the LITERAL name `i32` used as a
-    /// parameterized type — resolution skips the builtin parameterized
-    /// classifier (e.g. the `@Vector` intrinsic) and instantiates a
-    /// `` `i32 ``-declared generic template.
+    /// True when the last part of the base name was a backtick raw identifier
+    /// in type position (`` `i32(i64) ``, `` m.`i32(i64) ``). Such a reference
+    /// is the LITERAL name `i32` used as a parameterized type — resolution
+    /// skips the builtin parameterized classifier (e.g. the `@Vector`
+    /// intrinsic) and instantiates a `` `i32 ``-declared generic template.
     is_raw: bool = false,
+    /// The backtick raw escape of each part of a dotted `name` before the
+    /// last, in order.
+    qualifier_is_raw: []const bool = &.{},
 };
 
 pub const IndexExpr = struct {
@@ -1297,8 +1308,11 @@ pub const JniEnvBlock = struct {
 pub const ImplBlock = struct {
     protocol_name: []const u8,
     target_type: []const u8,
-    /// `target_type` was written with the backtick raw escape.
+    /// The last part of `target_type` was written with the backtick raw escape.
     target_is_raw: bool = false,
+    /// The backtick raw escape of each part of a dotted `target_type` before
+    /// the last, in order.
+    target_qualifier_is_raw: []const bool = &.{},
     target_type_params: []const StructTypeParam = &.{}, // for `impl P for List($T)`
     methods: []const *Node, // fn_decl nodes
     protocol_type_args: []const *Node = &.{}, // for `impl Into(Block) for Source` — type args on the protocol side
@@ -1307,6 +1321,11 @@ pub const ImplBlock = struct {
     /// makes the conformer callable. It names no protocol, so `protocol_name`
     /// is empty wherever this is set.
     protocol_fn_type: ?*Node = null,
+
+    /// `target_type` as the type expression it was written as.
+    pub fn targetTypeExpr(ib: ImplBlock) TypeExpr {
+        return .{ .name = ib.target_type, .is_raw = ib.target_is_raw, .qualifier_is_raw = ib.target_qualifier_is_raw };
+    }
 };
 
 // ── Expansion cloning ───────────────────────────────────────────────────
@@ -1355,6 +1374,15 @@ pub fn bareNameIsRaw(node: *const Node) bool {
         .identifier => |id| id.is_raw,
         .type_expr => |te| te.is_raw,
         else => false,
+    };
+}
+
+/// The backtick raw escape of each part before the last of the dotted bare
+/// name `node` denotes.
+pub fn bareNameQualifierIsRaw(node: *const Node) []const bool {
+    return switch (node.data) {
+        .type_expr => |te| te.qualifier_is_raw,
+        else => &.{},
     };
 }
 
@@ -1458,6 +1486,7 @@ fn substituteSpelling(node: *Node, subst: *const Substitution) void {
                 if (bareName(replacement)) |name| {
                     pt.name = name;
                     pt.is_raw = bareNameIsRaw(replacement);
+                    pt.qualifier_is_raw = bareNameQualifierIsRaw(replacement);
                 }
             }
         },
@@ -1476,6 +1505,7 @@ fn substituteSpelling(node: *Node, subst: *const Substitution) void {
                 if (bareName(replacement)) |name| {
                     ib.target_type = name;
                     ib.target_is_raw = bareNameIsRaw(replacement);
+                    ib.target_qualifier_is_raw = bareNameQualifierIsRaw(replacement);
                 }
             }
         },
