@@ -55,11 +55,11 @@ fn staticHeadInSource(self: *Lowering, name: []const u8, raw: bool, source: ?[]c
     };
 }
 
-fn staticSelectedHead(self: *Lowering, member: Lowering.QualifiedMember) StaticStructHead {
+fn staticSelectedHead(self: *Lowering, member: Lowering.QualifiedMember, raw: bool) StaticStructHead {
     const saved = self.lexicalContext();
     defer self.restoreLexicalContext(saved);
     self.setAuthorContext(member.author.id);
-    return staticHeadInSource(self, member.member, false, member.author.source);
+    return staticHeadInSource(self, member.member, raw, member.author.source);
 }
 
 /// Resolve the nominal TypeId named by a static-call head without emitting a
@@ -78,7 +78,7 @@ pub fn staticStructHead(self: *Lowering, node: *const Node) StaticStructHead {
         .type_expr => |te| blk: {
             if (std.mem.indexOfScalar(u8, te.name, '.') != null) {
                 switch (self.qualifiedMemberVerdict(te.name)) {
-                    .selected => |sel| break :blk staticSelectedHead(self, sel),
+                    .selected => |sel| break :blk staticSelectedHead(self, sel, te.is_raw),
                     .ambiguous => break :blk .ambiguous,
                     .missing => break :blk .none,
                     .not_qualified => {},
@@ -86,11 +86,11 @@ pub fn staticStructHead(self: *Lowering, node: *const Node) StaticStructHead {
             }
             break :blk staticHeadInSource(self, te.name, te.is_raw, self.current_source_file);
         },
-        .field_access => blk: {
+        .field_access => |fa| blk: {
             const path = self.qualifiedTypeName(node) orelse break :blk .none;
             defer self.alloc.free(path);
             break :blk switch (self.qualifiedMemberVerdict(path)) {
-                .selected => |sel| staticSelectedHead(self, sel),
+                .selected => |sel| staticSelectedHead(self, sel, fa.field_is_raw),
                 .ambiguous => .ambiguous,
                 .not_qualified, .missing => .none,
             };

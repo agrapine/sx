@@ -152,7 +152,7 @@ fn namespacedPrefixType(self: *Lowering, object: *const Node) ?TypeId {
         .selected => |s| s,
         else => return null,
     };
-    const ty = switch (self.selectNominalLeaf(sel.member, self.program_index.declaration(sel.author.id).environment.?, false)) {
+    const ty = switch (self.selectNominalLeaf(sel.member, self.program_index.declaration(sel.author.id).environment.?, object.data.field_access.field_is_raw)) {
         .resolved => |tid| tid,
         else => return null,
     };

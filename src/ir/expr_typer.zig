@@ -355,7 +355,7 @@ pub const ExprTyper = struct {
                     if (!self.l.identifierBindsVisibleValue(root)) {
                         switch (self.l.qualifiedMemberVerdict(path)) {
                             .selected => |sel| {
-                                const synth = Node{ .span = node.span, .data = .{ .identifier = .{ .name = node.data.field_access.field } } };
+                                const synth = Node{ .span = node.span, .data = .{ .identifier = .{ .name = fa.field, .is_raw = fa.field_is_raw } } };
                                 const saved_src = self.l.lexicalContext();
                                 self.l.setAuthorContext(sel.author.id);
                                 defer self.l.restoreLexicalContext(saved_src);
@@ -388,12 +388,13 @@ pub const ExprTyper = struct {
                                 }
                                 self.l.restoreLexicalContext(saved_src);
                                 if (global_info) |gi| return self.l.resolveFieldType(gi.ty, fa.field);
-                                switch (self.l.selectNominalLeaf(sel.member, self.l.program_index.declaration(sel.author.id).environment.?, false)) {
+                                const head_is_raw = fa.object.data.field_access.field_is_raw;
+                                switch (self.l.selectNominalLeaf(sel.member, self.l.program_index.declaration(sel.author.id).environment.?, head_is_raw)) {
                                     .resolved => |ty| if (self.l.hasVariant(ty, fa.field)) return ty,
                                     else => {},
                                 }
-                                var head = Node{ .span = fa.object.span, .data = .{ .identifier = .{ .name = fa.object.data.field_access.field } } };
-                                const stripped = Node{ .span = node.span, .data = .{ .field_access = .{ .object = &head, .field = fa.field, .is_optional = fa.is_optional } } };
+                                var head = Node{ .span = fa.object.span, .data = .{ .identifier = .{ .name = fa.object.data.field_access.field, .is_raw = head_is_raw } } };
+                                const stripped = Node{ .span = node.span, .data = .{ .field_access = .{ .object = &head, .field = fa.field, .field_is_raw = fa.field_is_raw, .is_optional = fa.is_optional } } };
                                 self.l.setAuthorContext(sel.author.id);
                                 defer self.l.restoreLexicalContext(saved_src);
                                 return self.l.inferExprType(&stripped);

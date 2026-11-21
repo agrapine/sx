@@ -664,7 +664,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
             // head, so it keeps the poison-or-proceed projection.
             const plain = !te.is_generic and te.protocol_constraints.len == 0;
             if (plain and std.mem.indexOfScalar(u8, te.name, '.') != null) {
-                if (self.qualifiedNominalTypeArg(te.name, node.span)) |tid| return tid;
+                if (self.qualifiedNominalTypeArg(te.name, te.is_raw, node.span)) |tid| return tid;
             }
             switch (self.headTypeGate(te.name, te.is_raw, node.span)) {
                 .ambiguous, .not_visible, .not_a_type => return .unresolved,
@@ -743,7 +743,7 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
                 return .unresolved;
             };
             defer self.alloc.free(path);
-            if (self.qualifiedNominalTypeArg(path, node.span)) |ty| return ty;
+            if (self.qualifiedNominalTypeArg(path, node.data.field_access.field_is_raw, node.span)) |ty| return ty;
             switch (self.qualifiedMemberVerdict(path)) {
                 .selected => {},
                 .missing => |m| {
@@ -774,12 +774,12 @@ pub fn resolveTypeArg(self: *Lowering, node: *const Node) TypeId {
 /// annotation. Null when the path is not qualified, its namespace does not
 /// answer, or the author's leaf does not resolve — each of which the caller
 /// already has a reading for.
-pub fn qualifiedNominalTypeArg(self: *Lowering, path: []const u8, span: ast.Span) ?TypeId {
+pub fn qualifiedNominalTypeArg(self: *Lowering, path: []const u8, leaf_is_raw: bool, span: ast.Span) ?TypeId {
     const sel = switch (self.qualifiedMemberVerdict(path)) {
         .selected => |s| s,
         .not_qualified, .missing, .ambiguous => return null,
     };
-    const ty = self.selectedMemberType(sel, false, span);
+    const ty = self.selectedMemberType(sel, leaf_is_raw, span);
     return if (ty == .unresolved) null else ty;
 }
 
