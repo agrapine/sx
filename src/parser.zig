@@ -26,6 +26,12 @@ const Header = struct {
     const Kind = enum { if_condition, while_condition, for_header, match_subject, push_context };
 };
 
+const TypeBodyName = struct {
+    name: []const u8,
+    /// The name was declared with the backtick raw escape.
+    is_raw: bool,
+};
+
 pub const Parser = struct {
     tokens: TokenList,
     tok: Index,
@@ -38,7 +44,7 @@ pub const Parser = struct {
     struct_type_params: []const []const u8 = &.{},
     /// The name of the struct, union, enum or member whose body is being
     /// parsed — what `@This()` spells; null outside a type body.
-    type_body_name: ?[]const u8 = null,
+    type_body_name: ?TypeBodyName = null,
     /// The statement header being parsed, with the `{` `(` `[` depth it was
     /// taken at: the header reserves exactly the group written at that depth,
     /// so `{` opens the statement body (`if x != .{1, 2} { … }`,
@@ -673,7 +679,7 @@ pub const Parser = struct {
                 try self.expect(.r_paren);
                 const owner = self.type_body_name orelse
                     return self.failAt(self.tokens.token(at_this).loc, "'@This()' names the enclosing type; there is none here");
-                return try self.createNode(start, .{ .type_expr = .{ .name = owner, .is_this = true } });
+                return try self.createNode(start, .{ .type_expr = .{ .name = owner.name, .is_this = true, .is_raw = owner.is_raw } });
             }
             const at_idx = self.tok;
             self.advance();
@@ -1420,7 +1426,7 @@ pub const Parser = struct {
 
         try self.expect(.l_brace);
         const saved_body_name = self.type_body_name;
-        self.type_body_name = name;
+        self.type_body_name = .{ .name = name, .is_raw = name_is_raw };
         defer self.type_body_name = saved_body_name;
         const members = try self.parseSetMembers(if (is_flags) .enum_flag else .enum_variant);
         try self.expect(.r_brace);
@@ -1467,7 +1473,7 @@ pub const Parser = struct {
         self.advance(); // skip 'union'
         try self.expect(.l_brace);
         const saved_body_name = self.type_body_name;
-        self.type_body_name = name;
+        self.type_body_name = .{ .name = name, .is_raw = name_is_raw };
         defer self.type_body_name = saved_body_name;
         var field_names = std.ArrayList([]const u8).empty;
         var field_name_starts = std.ArrayList(u32).empty;
@@ -1582,7 +1588,7 @@ pub const Parser = struct {
         self.struct_type_params = tp_names.items;
         defer self.struct_type_params = saved_struct_type_params;
         const saved_body_name = self.type_body_name;
-        self.type_body_name = name;
+        self.type_body_name = .{ .name = name, .is_raw = name_is_raw };
         defer self.type_body_name = saved_body_name;
 
         var field_names = std.ArrayList([]const u8).empty;
