@@ -662,6 +662,8 @@ pub const StructFieldInit = struct {
 
 pub const StructLiteral = struct {
     struct_name: ?[]const u8, // null for anonymous `.{ ... }`
+    /// `struct_name` was written with the backtick raw escape.
+    struct_name_is_raw: bool = false,
     type_expr: ?*Node = null, // for GenericType(args){ ... }
     field_inits: []const StructFieldInit,
     /// Optional self-trailing block `T{…}.{…}`, binding a pointer to the value
@@ -711,6 +713,18 @@ pub const TypeExpr = struct {
     /// `` `i32 ``-declared type (struct/enum/union/alias), else "unknown
     /// type". A bare `i32` keeps `is_raw = false` and is the int type.
     is_raw: bool = false,
+
+    /// Written `Self`, the conformer of a constraint or interface. A
+    /// `` `Self `` names the type declared `` `Self ``.
+    pub fn namesSelf(te: TypeExpr) bool {
+        return !te.is_raw and std.mem.eql(u8, te.name, "Self");
+    }
+
+    /// Written `Type`, the kind of a type parameter or of a type function's
+    /// result. A `` `Type `` names the type declared `` `Type ``.
+    pub fn namesKind(te: TypeExpr) bool {
+        return !te.is_raw and std.mem.eql(u8, te.name, "Type");
+    }
 };
 
 /// `$<pack_name>[<index>]` in type position. Resolves to the i-th
@@ -1283,6 +1297,8 @@ pub const JniEnvBlock = struct {
 pub const ImplBlock = struct {
     protocol_name: []const u8,
     target_type: []const u8,
+    /// `target_type` was written with the backtick raw escape.
+    target_is_raw: bool = false,
     target_type_params: []const StructTypeParam = &.{}, // for `impl P for List($T)`
     methods: []const *Node, // fn_decl nodes
     protocol_type_args: []const *Node = &.{}, // for `impl Into(Block) for Source` — type args on the protocol side
@@ -1330,6 +1346,15 @@ pub fn bareName(node: *const Node) ?[]const u8 {
         .identifier => |id| id.name,
         .type_expr => |te| te.name,
         else => null,
+    };
+}
+
+/// Whether the bare name `node` denotes was written with the backtick raw escape.
+pub fn bareNameIsRaw(node: *const Node) bool {
+    return switch (node.data) {
+        .identifier => |id| id.is_raw,
+        .type_expr => |te| te.is_raw,
+        else => false,
     };
 }
 
@@ -1430,19 +1455,28 @@ fn substituteSpelling(node: *Node, subst: *const Substitution) void {
     switch (node.data) {
         .parameterized_type_expr => |*pt| {
             if (subst.get(pt.name)) |replacement| {
-                if (bareName(replacement)) |name| pt.name = name;
+                if (bareName(replacement)) |name| {
+                    pt.name = name;
+                    pt.is_raw = bareNameIsRaw(replacement);
+                }
             }
         },
         .struct_literal => |*sl| {
             if (sl.struct_name) |name| {
                 if (subst.get(name)) |replacement| {
-                    if (bareName(replacement)) |replacement_name| sl.struct_name = replacement_name;
+                    if (bareName(replacement)) |replacement_name| {
+                        sl.struct_name = replacement_name;
+                        sl.struct_name_is_raw = bareNameIsRaw(replacement);
+                    }
                 }
             }
         },
         .impl_block => |*ib| {
             if (subst.get(ib.target_type)) |replacement| {
-                if (bareName(replacement)) |name| ib.target_type = name;
+                if (bareName(replacement)) |name| {
+                    ib.target_type = name;
+                    ib.target_is_raw = bareNameIsRaw(replacement);
+                }
             }
         },
         else => {},

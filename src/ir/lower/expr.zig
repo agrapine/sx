@@ -426,12 +426,12 @@ fn coerceStructInitializer(self: *Lowering, value: Ref, field: types.TypeInfo.St
 /// A bound generic parameter answers first. A driver's fold runs before the
 /// `UnknownTypeChecker`, so there the head of a literal no group can still
 /// declare reports its own miss.
-fn structLiteralHeadType(self: *Lowering, name: []const u8, span: ast.Span) TypeId {
+fn structLiteralHeadType(self: *Lowering, name: []const u8, raw: bool, span: ast.Span) TypeId {
     if (self.type_bindings) |tb| {
         if (tb.get(name)) |bound| return bound;
     }
-    const from = self.current_source_file orelse return self.resolveNominalLeaf(name, false, span);
-    const leaf = self.selectNominalLeaf(name, self.environmentForSource(from).?, false);
+    const from = self.current_source_file orelse return self.resolveNominalLeaf(name, raw, span);
+    const leaf = self.selectNominalLeaf(name, self.environmentForSource(from).?, raw);
     if (leaf != .undeclared or !self.expansion.scheduled()) return self.nominalLeafType(name, leaf, from, span);
     if (self.bareNameMissWaits(name)) return .unresolved;
     if (self.diagnostics) |d| d.addFmt(.err, span, "unknown type '{s}'", .{name});
@@ -455,13 +455,13 @@ pub fn payloadEnumHead(self: *Lowering, fa: ast.FieldAccess) ?TypeId {
         }
     }
     if (resolved == .unresolved) {
-        const obj_name: []const u8 = switch (fa.object.data) {
-            .identifier => |id| id.name,
-            .type_expr => |t| t.name,
+        const obj_name: []const u8, const obj_raw = switch (fa.object.data) {
+            .identifier => |id| .{ id.name, id.is_raw },
+            .type_expr => |t| .{ t.name, t.is_raw },
             else => return null,
         };
         if (self.current_source_file orelse self.main_file) |f| {
-            resolved = switch (self.selectNominalLeaf(obj_name, self.environmentForSource(f).?, false)) {
+            resolved = switch (self.selectNominalLeaf(obj_name, self.environmentForSource(f).?, obj_raw)) {
                 .resolved => |ty| ty,
                 else => .unresolved,
             };
@@ -597,7 +597,7 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
                 if (tb.contains(name)) break :blk true;
             }
             const from = self.current_source_file orelse self.main_file orelse break :blk false;
-            break :blk switch (self.selectNominalLeaf(name, self.environmentForSource(from).?, false)) {
+            break :blk switch (self.selectNominalLeaf(name, self.environmentForSource(from).?, sl.struct_name_is_raw)) {
                 .resolved => |lt| self.hasPlainStructAuthor(lt),
                 else => false,
             };
@@ -625,7 +625,7 @@ pub fn lowerStructLiteral(self: *Lowering, sl: *const ast.StructLiteral, span: a
         // flat-imported A's. `.pending`, and `.undeclared` outside a fold, keep
         // the empty-struct stub; `.ambiguous`/`.not_visible` surface their loud
         // diagnostic + poison.
-        structLiteralHeadType(self, name, span)
+        structLiteralHeadType(self, name, sl.struct_name_is_raw, span)
     else if (sl.type_expr) |te|
         // Generic struct literal: Pair(i32){ ... } — resolve type from type_expr
         self.resolveTypeWithBindings(te)
@@ -1457,9 +1457,9 @@ fn comptimeStructRef(self: *Lowering, name: []const u8, fields: []const lower.Lo
 
 /// The type a bare name denotes in the current source's view, where its own
 /// and flat-imported authors win over a same-name type declared elsewhere.
-pub fn typeNamedHere(self: *Lowering, name: []const u8) ?TypeId {
+pub fn typeNamedHere(self: *Lowering, name: []const u8, raw: bool) ?TypeId {
     if (self.current_source_file orelse self.main_file) |from| {
-        switch (self.selectNominalLeaf(name, self.environmentForSource(from).?, false)) {
+        switch (self.selectNominalLeaf(name, self.environmentForSource(from).?, raw)) {
             .resolved => |ty| return ty,
             else => {},
         }
@@ -1614,7 +1614,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
         const oname = fa.object.data.identifier.name;
         const shadowed = if (self.scope) |s| s.lookup(oname) != null else false;
         if (!shadowed and !self.program_index.contains(.global, oname)) {
-            if (self.typeNamedHere(oname)) |ty| {
+            if (self.typeNamedHere(oname, fa.object.data.identifier.is_raw)) |ty| {
                 if (!ty.isBuiltin() and self.isElseMember(ty, fa.field)) {
                     self.refuseBareElseMember(ty, fa.field, span);
                     return self.builder.enumInit(0, Ref.none, ty);
@@ -1679,7 +1679,7 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
         const head_name = fa.object.data.identifier.name;
         var author_tracked = false;
         if (self.current_source_file orelse self.main_file) |from| {
-            switch (self.selectNominalLeaf(head_name, self.environmentForSource(from).?, false)) {
+            switch (self.selectNominalLeaf(head_name, self.environmentForSource(from).?, fa.object.data.identifier.is_raw)) {
                 .resolved => |head_ty| {
                     if (!head_ty.isBuiltin() and self.plain_struct_authors.contains(head_ty)) {
                         author_tracked = true;

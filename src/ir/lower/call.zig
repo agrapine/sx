@@ -917,7 +917,7 @@ fn calleeMayHaveVariadicParam(self: *Lowering, c: *const ast.Call, sel_author: ?
 fn comptimeTypeParamNeedsBinding(self: *Lowering, tp: ast.StructTypeParam, source: ?[]const u8) bool {
     if (tp.is_variadic or tp.constraint.data != .type_expr) return false;
     const constraint = tp.constraint.data.type_expr.name;
-    return std.mem.eql(u8, constraint, "Type") or
+    return tp.constraint.data.type_expr.namesKind() or
         self.isProtocolConstraint(constraint, source);
 }
 
@@ -3645,14 +3645,14 @@ fn isReflectionCall(name: []const u8) bool {
 /// resolved only where it spells the cursor, leaving every other argument to the
 /// single resolution its own builtin performs.
 fn reflectionArgTypeForCursorCheck(self: *Lowering, a: *const Node) ?TypeId {
-    const named: []const u8 = switch (a.data) {
-        .type_expr => |te| te.name,
-        .identifier => |id| id.name,
+    const named: []const u8, const raw = switch (a.data) {
+        .type_expr => |te| .{ te.name, te.is_raw },
+        .identifier => |id| .{ id.name, id.is_raw },
         else => return if (self.isStaticTypeArg(a) and self.mentionsCursorType(a)) self.resolveTypeArg(a) else null,
     };
     if (self.scope) |s| if (s.lookup(named) != null) return null;
     const from = self.current_source_file orelse self.main_file orelse return null;
-    return switch (self.selectNominalLeaf(named, self.environmentForSource(from).?, false)) {
+    return switch (self.selectNominalLeaf(named, self.environmentForSource(from).?, raw)) {
         .resolved => |t| t,
         else => null,
     };

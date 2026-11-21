@@ -3058,7 +3058,7 @@ pub const Lowering = struct {
         // `self.field` access on sx-defined classes is rewritten by
         // lowerFieldAccess to go through the `__sx_state` ivar
         // (object_getIvar + struct_gep) when needed.
-        if (node.data == .type_expr and std.mem.eql(u8, node.data.type_expr.name, "Self")) {
+        if (node.data == .type_expr and node.data.type_expr.namesSelf()) {
             if (self.current_runtime_class) |fcd| {
                 if (fcd.runtime == .objc_class or fcd.runtime == .objc_protocol) {
                     return self.runtimeClassStructType(fcd);

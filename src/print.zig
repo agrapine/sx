@@ -358,7 +358,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
                 try emitObject(te, false, writer);
                 try writer.writeByte(' ');
             } else if (sl.struct_name) |name| {
-                try writer.writeAll(name);
+                try writeName(name, sl.struct_name_is_raw, writer);
                 try writer.writeByte(' ');
             } else {
                 try writer.writeByte('.');
@@ -925,7 +925,7 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             if (ib.target_type_expr) |te| {
                 try emit(te, Level.open, writer);
             } else {
-                try writer.writeAll(ib.target_type);
+                try writeName(ib.target_type, ib.target_is_raw, writer);
                 if (ib.target_type_params.len > 0) {
                     try writer.writeByte('(');
                     for (ib.target_type_params, 0..) |tp, i| {

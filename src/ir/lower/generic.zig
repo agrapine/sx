@@ -866,7 +866,7 @@ fn authorsTypeName(ref: resolver_mod.RawDeclRef) bool {
         else => return Lowering.rawNamedTypePtr(ref) != null,
     };
     const rt = fd.return_type orelse return false;
-    return fd.type_params.len > 0 and rt.data == .type_expr and std.mem.eql(u8, rt.data.type_expr.name, "Type");
+    return fd.type_params.len > 0 and rt.data == .type_expr and rt.data.type_expr.namesKind();
 }
 
 /// Format a type name for function name mangling (identifier-safe).
@@ -2538,7 +2538,7 @@ pub fn lowerComptimeGenericInstanceMethod(
         for (fd.type_params) |tp| {
             if (tp.is_variadic or tp.constraint.data != .type_expr) continue;
             const constraint = tp.constraint.data.type_expr.name;
-            const needs_type = std.mem.eql(u8, constraint, "Type") or
+            const needs_type = tp.constraint.data.type_expr.namesKind() or
                 self.isProtocolConstraint(constraint, fd.body.source_file);
             if (!needs_type or combined.contains(tp.name) or m.values.contains(tp.name)) continue;
             if (self.diagnostics) |d|
@@ -2836,7 +2836,7 @@ pub fn instantiateTypeFunction(self: *Lowering, alias_name: []const u8, template
 
         // Check if this is a Type param ($T: Type) or a value param ($N: u32)
         const is_type_param = if (tp.constraint.data == .type_expr)
-            std.mem.eql(u8, tp.constraint.data.type_expr.name, "Type")
+            tp.constraint.data.type_expr.namesKind()
         else
             true; // default to type param
 

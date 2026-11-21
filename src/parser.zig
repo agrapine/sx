@@ -950,19 +950,20 @@ pub const Parser = struct {
         if (self.tokens.tag(self.tok).isTypeKeyword() or self.isIdentLike()) {
             // A backtick raw identifier (`` `i32 ``) in type position is the
             // LITERAL name `i32` used as a type reference — never the builtin /
-            // reserved keyword. The raw flag rides the type ATOM through the
-            // SAME qualified-path / `Closure` / parameterized continuations as a
-            // bare name (so `` `i32(i64) ``, `` `i32.Inner ``, `` *`i32 `` all
-            // parse); it is threaded onto the final `type_expr` /
-            // `parameterized_type_expr` so resolution skips the builtin
-            // classifier and looks up a `` `i32 ``-declared type.
+            // reserved keyword, the conformer `Self` or the `Closure` type
+            // constructor. The raw flag rides the type ATOM through the SAME
+            // qualified-path / parameterized continuations as a bare name (so
+            // `` `i32(i64) ``, `` `i32.Inner ``, `` *`i32 `` all parse); it is
+            // threaded onto the final `type_expr` / `parameterized_type_expr`
+            // so resolution skips the builtin classifier and looks up a
+            // `` `i32 ``-declared type.
             const atom_is_raw = self.tokens.flagsOf(self.tok).is_raw;
             const name_tok = self.tok;
             const name = try self.parseQualifiedName();
 
             // Only a `Closure` IMMEDIATELY followed by `(` builds the type; a
             // bare one is an ordinary name.
-            if (std.mem.eql(u8, name, "Closure") and self.tokens.tag(self.tok) == .l_paren) {
+            if (!atom_is_raw and std.mem.eql(u8, name, "Closure") and self.tokens.tag(self.tok) == .l_paren) {
                 return self.parseClosureTypeBody(start);
             }
 
@@ -984,7 +985,7 @@ pub const Parser = struct {
                     break;
                 }
             }
-            if (std.mem.eql(u8, name, "Self") and self.type_body_name != null) {
+            if (!atom_is_raw and std.mem.eql(u8, name, "Self") and self.type_body_name != null) {
                 return self.failAt(self.tokens.token(name_tok).loc, "'Self' is the conformer in a constraint or interface; a type names itself '@This()'");
             }
             return try self.createNode(start, .{ .type_expr = .{ .name = name, .is_generic = is_struct_generic, .is_raw = atom_is_raw } });
@@ -1563,7 +1564,7 @@ pub const Parser = struct {
                 try self.expect(.colon);
                 const constraint = try self.parseTypeExpr();
                 // Bounds on the explicit form: `$T: Type/Eq/Hashable`.
-                const pc: []const *Node = if (constraint.data == .type_expr and std.mem.eql(u8, constraint.data.type_expr.name, "Type"))
+                const pc: []const *Node = if (constraint.data == .type_expr and constraint.data.type_expr.namesKind())
                     try self.parseBoundList()
                 else
                     &.{};
@@ -1885,10 +1886,10 @@ pub const Parser = struct {
             }
             const receiver_is_pointer = blk: {
                 const rtype = param_types.items[0];
-                const is_self_val = rtype.data == .type_expr and std.mem.eql(u8, rtype.data.type_expr.name, "Self");
+                const is_self_val = rtype.data == .type_expr and rtype.data.type_expr.namesSelf();
                 const is_self_ptr = rtype.data == .pointer_type_expr and
                     rtype.data.pointer_type_expr.pointee_type.data == .type_expr and
-                    std.mem.eql(u8, rtype.data.pointer_type_expr.pointee_type.data.type_expr.name, "Self");
+                    rtype.data.pointer_type_expr.pointee_type.data.type_expr.namesSelf();
                 if (!is_self_val and !is_self_ptr) {
                     return self.fail("method receiver must be typed `*Self` or `Self`");
                 }
@@ -2322,7 +2323,7 @@ pub const Parser = struct {
                 if (first.data != .pointer_type_expr) break :blk true;
                 const pointee = first.data.pointer_type_expr.pointee_type;
                 if (pointee.data != .type_expr) break :blk true;
-                break :blk !std.mem.eql(u8, pointee.data.type_expr.name, "Self");
+                break :blk !pointee.data.type_expr.namesSelf();
             };
 
             var return_type: ?*Node = null;
@@ -2427,6 +2428,7 @@ pub const Parser = struct {
 
         // Nullary impl targets bind generic parameters; parameterized heads take a type expression.
         var target_type: []const u8 = "";
+        var target_is_raw = false;
         var target_type_expr: ?*Node = null;
         var target_type_params = std.ArrayList(ast.StructTypeParam).empty;
 
@@ -2448,11 +2450,13 @@ pub const Parser = struct {
             // structural mangling, not this string.
             if (target_type_expr.?.data == .type_expr) {
                 target_type = target_type_expr.?.data.type_expr.name;
+                target_is_raw = target_type_expr.?.data.type_expr.is_raw;
             }
         } else {
             if (self.tokens.tag(self.tok) != .identifier and !self.tokens.tag(self.tok).isTypeKeyword()) {
                 return self.fail("expected type name after 'for'");
             }
+            target_is_raw = self.tokens.flagsOf(self.tok).is_raw;
             target_type = try self.parseQualifiedName();
 
             // Optional type params: impl Protocol for List($T)
@@ -2512,6 +2516,7 @@ pub const Parser = struct {
         return try self.createNode(start_pos, .{ .impl_block = .{
             .protocol_name = protocol_name,
             .target_type = target_type,
+            .target_is_raw = target_is_raw,
             .target_type_params = try target_type_params.toOwnedSlice(self.allocator),
             .methods = try methods.toOwnedSlice(self.allocator),
             .protocol_type_args = try protocol_type_args.toOwnedSlice(self.allocator),
@@ -2685,8 +2690,7 @@ pub const Parser = struct {
             if (is_variadic and is_ct_param and !isTypeSlice(param_type)) return self.failAt(param_type.span, "a pack's type must be '[]Type'");
             var is_comptime_param = false;
             if (is_ct_param and param_type.data == .type_expr) {
-                const constraint_name = param_type.data.type_expr.name;
-                if (std.mem.eql(u8, constraint_name, "Type")) {
+                if (param_type.data.type_expr.namesKind()) {
                     // Bounds on the explicit form: `$T: Type/Eq/Hashable`.
                     const pc = try self.parseBoundList();
                     param_type.data = .{ .type_expr = .{ .name = param_name, .is_generic = true, .binder = .kind, .protocol_constraints = pc } };

@@ -312,7 +312,7 @@ fn constLeaf(self: *Lowering, node: *const Node) ?ConstLeaf {
         const head = fa.object.data.identifier.name;
         if (self.scope) |scope| if (scope.lookup(head) != null) return null;
         const from = self.current_source_file orelse self.main_file orelse return null;
-        const ty = switch (self.selectNominalLeaf(head, self.environmentForSource(from).?, false)) {
+        const ty = switch (self.selectNominalLeaf(head, self.environmentForSource(from).?, fa.object.data.identifier.is_raw)) {
             .resolved => |t| t,
             else => return null,
         };

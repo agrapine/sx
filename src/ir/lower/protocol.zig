@@ -318,13 +318,13 @@ pub fn instantiateParamProtocol(self: *Lowering, pd: *const ast.ProtocolDecl, ar
         var ptypes = std.ArrayList(TypeId).empty;
         for (method.params) |p| {
             const pty = blk: {
-                if (p.data == .type_expr and std.mem.eql(u8, p.data.type_expr.name, "Self")) break :blk void_ptr_ty;
+                if (p.data == .type_expr and p.data.type_expr.namesSelf()) break :blk void_ptr_ty;
                 break :blk self.resolveTypeWithBindings(p);
             };
             ptypes.append(self.alloc, pty) catch unreachable;
         }
         const ret = if (method.return_type) |rt| blk: {
-            if (rt.data == .type_expr and std.mem.eql(u8, rt.data.type_expr.name, "Self")) {
+            if (rt.data == .type_expr and rt.data.type_expr.namesSelf()) {
                 break :blk void_ptr_ty;
             }
             break :blk self.resolveTypeWithBindings(rt);
@@ -1369,7 +1369,7 @@ pub fn resolveProtoTypeSubSelf(self: *Lowering, node: *const Node, concrete_ty: 
     _ = self.enterSignatureView(node);
     switch (node.data) {
         .type_expr => |te| {
-            if (std.mem.eql(u8, te.name, "Self")) return concrete_ty;
+            if (te.namesSelf()) return concrete_ty;
             return self.resolveTypeInEnvironment(self.environmentForSource(proto_src), node);
         },
         .pointer_type_expr => |pt| return self.module.types.ptrTo(resolveProtoTypeSubSelf(self, pt.pointee_type, concrete_ty, proto_src)),

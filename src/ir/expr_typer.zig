@@ -264,7 +264,7 @@ pub const ExprTyper = struct {
                     // authors and stays only as the untracked-head fallback.
                     var author_tracked = false;
                     if (self.l.current_source_file orelse self.l.main_file) |from| {
-                        switch (self.l.selectNominalLeaf(obj_name, self.l.environmentForSource(from).?, false)) {
+                        switch (self.l.selectNominalLeaf(obj_name, self.l.environmentForSource(from).?, fa.object.data.identifier.is_raw)) {
                             .resolved => |head_ty| {
                                 if (!head_ty.isBuiltin() and self.l.plain_struct_authors.contains(head_ty)) {
                                     author_tracked = true;
@@ -339,7 +339,7 @@ pub const ExprTyper = struct {
                     const oname = fa.object.data.identifier.name;
                     const shadowed = if (self.l.scope) |s| s.lookup(oname) != null else false;
                     if (!shadowed and !self.l.program_index.contains(.global, oname)) {
-                        if (self.l.typeNamedHere(oname)) |ty| {
+                        if (self.l.typeNamedHere(oname, fa.object.data.identifier.is_raw)) |ty| {
                             if (self.l.hasVariant(ty, fa.field)) return ty;
                         }
                     }
@@ -482,7 +482,7 @@ pub const ExprTyper = struct {
                     // (`BoxI :: Box(i64)`) infers the type it names — the
                     // global `findByName` below knows only registered type
                     // NAMES and would mint a stub under the alias spelling.
-                    const leaf: ?TypeId = if (self.l.current_source_file) |from| switch (self.l.selectNominalLeaf(name, self.l.environmentForSource(from).?, false)) {
+                    const leaf: ?TypeId = if (self.l.current_source_file) |from| switch (self.l.selectNominalLeaf(name, self.l.environmentForSource(from).?, sl.struct_name_is_raw)) {
                         .resolved => |tid| tid,
                         else => null,
                     } else null;

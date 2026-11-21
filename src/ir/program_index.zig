@@ -73,8 +73,8 @@ pub const SelfOccurrence = struct {
 /// parser folds into a flat `type_expr` name.
 pub fn typeNodeContainsSelf(node: *const Node) bool {
     return switch (node.data) {
-        .type_expr => |te| std.mem.eql(u8, te.name, "Self") or std.mem.endsWith(u8, te.name, "]Self"),
-        .identifier => |id| std.mem.eql(u8, id.name, "Self"),
+        .type_expr => |te| te.namesSelf() or std.mem.endsWith(u8, te.name, "]Self"),
+        .identifier => |id| !id.is_raw and std.mem.eql(u8, id.name, "Self"),
         .pointer_type_expr => |pt| typeNodeContainsSelf(pt.pointee_type),
         .many_pointer_type_expr => |mp| typeNodeContainsSelf(mp.element_type),
         .optional_type_expr => |opt| typeNodeContainsSelf(opt.inner_type),
