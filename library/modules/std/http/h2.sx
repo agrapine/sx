@@ -730,7 +730,7 @@ H2Stream :: struct {
             bytes := self.pending();
             if bytes.len > 0 {
                 last := self.ended and !self.hasTrailers;
-                try self.take(bytes.len);
+                self.take(bytes.len);
                 if last { self.endTaken = true; }
                 return H2Part.data{ bytes = bytes, end = last };
             }
@@ -759,8 +759,8 @@ H2Stream :: struct {
 
     // Takes the first `n` pending bytes. The bytes after them stay pending
     // in the stream's own buffer. Hands their window back to the server
-    // once half of it is taken.
-    take :: (self: *H2Stream, n: i64) -> !H2Err {
+    // once half of it is taken, without a wait.
+    take :: (self: *H2Stream, n: i64) {
         counted := self.pending().len - self.uncounted;
         if self.view.len > 0 {
             self.view = self.view[n..];
@@ -770,7 +770,7 @@ H2Stream :: struct {
         }
         if n > counted {
             self.uncounted -= n - counted;
-            try self.conn.handBackStream(self, n - counted);
+            self.conn.handBackStream(self, n - counted);
         }
     }
 
@@ -780,13 +780,11 @@ H2Stream :: struct {
     wait :: (self: *H2Stream) -> !H2Err {
         self.keep();
         try self.check();
-        // The hand-back can wait to write, and a frame for the stream can
-        // come in that wait.
         mark := self.arrived;
         if self.uncounted > 0 {
             n := self.uncounted;
             self.uncounted = 0;
-            try self.conn.handBackStream(self, n);
+            self.conn.handBackStream(self, n);
         }
         try self.conn.await(self, .recv, mark);
         try self.check();
@@ -1185,11 +1183,11 @@ H2Conn :: struct {
         frame := try self.readFrame(s.deadline);
         if self.blockStream != 0 and frame.kind != H2_CONTINUATION { raise .Protocol; }
         if frame.stream == 0 {
-            try self.connectionFrame(frame, s.deadline);
+            try self.connectionFrame(frame);
             return;
         }
         if frame.kind == H2_DATA {
-            try self.dataFrame(frame, if want == .recv then s else null, s.deadline);
+            try self.dataFrame(frame, if want == .recv then s else null);
             return;
         }
         if frame.kind == H2_HEADERS or frame.kind == H2_CONTINUATION {
@@ -1216,8 +1214,8 @@ H2Conn :: struct {
     // A DATA frame takes the connection's window whichever stream it is on,
     // and whether or not its bytes are kept. Its padding goes back to the
     // stream's window at once.
-    dataFrame :: (self: *H2Conn, frame: H2Frame, reader: ?*H2Stream, deadline: ?i64) -> !H2Err {
-        try self.handBackConnection(frame.payload.len, deadline);
+    dataFrame :: (self: *H2Conn, frame: H2Frame, reader: ?*H2Stream) -> !H2Err {
+        self.handBackConnection(frame.payload.len);
         t := self.find(frame.stream) ?? { return; };
         if t.status == null or t.ended { raise .Protocol; }
         data := try h2Unpad(frame);
@@ -1232,7 +1230,7 @@ H2Conn :: struct {
         if (frame.flags & H2_FLAG_END_STREAM) != 0 {
             t.ended = true;
         } else if frame.payload.len > data.len {
-            try self.handBackStream(t, frame.payload.len - data.len);
+            self.handBackStream(t, frame.payload.len - data.len);
         }
         self.wake(t);
     }
@@ -1291,7 +1289,9 @@ H2Conn :: struct {
         self.wake(t);
     }
 
-    connectionFrame :: (self: *H2Conn, frame: H2Frame, deadline: ?i64) -> !H2Err {
+    // A frame of the connection. Its answer is queued, and written without
+    // a wait.
+    connectionFrame :: (self: *H2Conn, frame: H2Frame) -> !H2Err {
         if frame.kind == H2_SETTINGS {
             if (frame.flags & H2_FLAG_ACK) != 0 { return; }
             if frame.payload.len % 6 != 0 { raise .Protocol; }
@@ -1313,14 +1313,14 @@ H2Conn :: struct {
                 at += 6;
             }
             self.queueFrame(H2_SETTINGS, H2_FLAG_ACK, 0, .[]);
-            try self.flush(deadline);
+            self.flushNow();
             return;
         }
         if frame.kind == H2_PING {
             if frame.payload.len != 8 { raise .Protocol; }
             if (frame.flags & H2_FLAG_ACK) != 0 { return; }
             self.queueFrame(H2_PING, H2_FLAG_ACK, 0, frame.payload);
-            try self.flush(deadline);
+            self.flushNow();
             return;
         }
         if frame.kind == H2_WINDOW_UPDATE {
@@ -1347,22 +1347,23 @@ H2Conn :: struct {
     }
 
     // Counts `n` taken-in bytes against the connection's window, and hands
-    // the window back to the server once half of it is used.
-    handBackConnection :: (self: *H2Conn, n: i64, deadline: ?i64) -> !H2Err {
+    // the window back to the server once half of it is used. The
+    // WINDOW_UPDATE is queued, and written without a wait.
+    handBackConnection :: (self: *H2Conn, n: i64) {
         self.recvUnacked += n;
         if self.recvUnacked < H2_DEFAULT_WINDOW / 2 { return; }
         h2WindowUpdate(self, 0, self.recvUnacked);
         self.recvUnacked = 0;
-        try self.flush(deadline);
+        self.flushNow();
     }
 
     // The same for the window of a stream that goes on.
-    handBackStream :: (self: *H2Conn, stream: *H2Stream, n: i64) -> !H2Err {
+    handBackStream :: (self: *H2Conn, stream: *H2Stream, n: i64) {
         stream.unacked += n;
         if stream.ended or stream.unacked < H2_DEFAULT_WINDOW / 2 { return; }
         h2WindowUpdate(self, stream.id, stream.unacked);
         stream.unacked = 0;
-        try self.flush(stream.deadline);
+        self.flushNow();
     }
 
     readFrame :: (self: *H2Conn, deadline: ?i64) -> (H2Frame, !H2Err) {
