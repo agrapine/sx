@@ -378,16 +378,20 @@ Stream calls, saturated, 128 in flight:
 ## The sx client
 
 `bench/grpc/call/sx/main.sx` is a client of the call benchmark on
-`std/grpc.sx`. It makes the unary calls of the pingpong load through the
-client of `bench.Bench` that `proto.emit` writes, one call at a time on one
-connection, and checks each answer. It takes the flags of the load generator
-and prints its line, with the processor time, the allocations and the peak
-RSS of the client added. Each call takes its message from an arena that the
-client resets before the call.
+`std/grpc.sx`. It makes unary calls and stream calls through the client of
+`bench.Bench` that `proto.emit` writes, and checks each answer. With the
+pingpong load, it makes one call at a time on one connection, with no
+scheduler. With the saturated load, it keeps 8 calls in flight on each of 16
+channels, each call on a fiber of one `sched.Scheduler` on one thread. The
+calls of a channel run side by side on its one connection. The load
+generator uses 4 threads for the same load. The client takes the flags of
+the load generator and prints its line, with the processor time, the
+allocations and the peak RSS of the client added. Each call takes its
+message from an arena of its fiber that the client resets before the call.
 
 `CLIENTS` of `run-call.sh` names the clients of a run: `loadgen`, the load
-generator, and `sx`, which runs the pingpong unary cells only. A results
-file that `run-call.sh` takes is relative to `bench/grpc`.
+generator, and `sx`. A results file that `run-call.sh` takes is relative to
+`bench/grpc`.
 
 ```sh
 limactl shell --workdir "$PWD" grpc-bench -- env LOADS=pingpong KINDS=unary CLIENTS="loadgen sx" \
@@ -460,3 +464,97 @@ The sx client, median over its runs:
   54 bytes of the answer, which the strings of the answer are views into.
   The client calls malloc for no call against gRPC C++ and grpc-go, and
   about once in 10,000 calls against tonic.
+
+### Streams and calls side by side
+
+These cells run the client of a channel with many streams: stream calls with
+one call in flight, and unary and stream calls with 128 in flight, 8 on each
+of 16 connections. The servers are tonic and grpc-go, on one core.
+
+```sh
+limactl shell --workdir "$PWD" grpc-bench -- env IMPLS="tonic go" CORES=1 LOADS=pingpong KINDS=stream \
+    CLIENTS="loadgen sx" bash bench/grpc/run-call.sh results/call-streams.jsonl
+limactl shell --workdir "$PWD" grpc-bench -- env IMPLS="tonic go" CORES=1 LOADS=saturated KINDS="unary stream" \
+    CLIENTS="loadgen sx" bash bench/grpc/run-call.sh results/call-streams.jsonl
+python3 bench/grpc/report.py --clients bench/grpc/results/call-streams.jsonl
+```
+
+The lines of `results/call-streams.jsonl` are from 2026-11-21, in a new VM
+from the same `machine.yaml` on the host of the tables above. Each client ran
+three times in each cell, one client after the other. Other processes of the
+host used at most 2 cores during the run. With 128 calls in flight, the sx
+client runs on one thread, and the load generator on 4.
+
+Stream calls, pingpong, 1 in flight, by client:
+
+| transport | cores | server | client | calls/s | spread | p50 µs | p99 µs | client CPU µs/call | server CPU µs/call | server allocs/call | server bytes/call |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | tonic | loadgen | 23,746 | 2% | 42.2 | 51.7 | 13.53 | 14.29 | 1.0 | 25 |
+| h2c | 1 | tonic | sx | 24,679 | 2% | 40.8 | 49.2 | 11.91 | 14.34 | 1.0 | 25 |
+| h2c | 1 | go | loadgen | 22,337 | 1% | 45.5 | 56.7 | 16.12 | 20.41 | 14.0 | 479 |
+| h2c | 1 | go | sx | 23,416 | 1% | 43.9 | 52.5 | 14.35 | 19.73 | 14.0 | 479 |
+| tls | 1 | tonic | loadgen | 22,703 | 1% | 44.3 | 53.8 | 14.54 | 15.06 | 3.0 | 183 |
+| tls | 1 | tonic | sx | 22,675 | 2% | 44.0 | 54.1 | 14.38 | 15.17 | 3.0 | 183 |
+| tls | 1 | go | loadgen | 21,551 | 1% | 47.1 | 58.5 | 17.69 | 20.28 | 14.0 | 481 |
+| tls | 1 | go | sx | 21,708 | 0% | 46.6 | 57.4 | 16.95 | 20.45 | 14.0 | 479 |
+
+The sx client, stream calls, pingpong, median over its time runs:
+
+| allocations from context.allocator per call | their bytes per call | mallocs per call | peak RSS MiB |
+|---:|---:|---:|---:|
+| 1.00 | 54 | 0.0000 | 2.6 |
+
+Unary calls, saturated, 128 in flight, by client:
+
+| transport | cores | server | client | calls/s | spread | p50 µs | p99 µs | client CPU µs/call | server CPU µs/call | server allocs/call | server bytes/call |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | tonic | loadgen | 157,570 | 1% | 828.9 | 1,266.7 | 5.24 | 6.35 | 35.0 | 22,613 |
+| h2c | 1 | tonic | sx | 174,708 | 1% | 743.2 | 1,160.0 | 3.79 | 5.72 | 37.0 | 22,677 |
+| h2c | 1 | go | loadgen | 123,983 | 0% | 970.2 | 2,136.1 | 3.42 | 8.05 | 54.2 | 3,758 |
+| h2c | 1 | go | sx | 131,723 | 1% | 917.0 | 1,970.0 | 2.69 | 7.59 | 58.4 | 3,810 |
+| tls | 1 | tonic | loadgen | 147,882 | 2% | 888.8 | 1,341.4 | 5.71 | 6.76 | 37.1 | 22,890 |
+| tls | 1 | tonic | sx | 161,815 | 2% | 801.6 | 1,270.0 | 4.85 | 6.18 | 39.7 | 23,004 |
+| tls | 1 | go | loadgen | 118,044 | 0% | 992.8 | 2,224.1 | 3.61 | 8.49 | 54.2 | 3,764 |
+| tls | 1 | go | sx | 116,478 | 1% | 998.2 | 2,170.0 | 3.95 | 8.59 | 58.2 | 3,802 |
+
+The sx client, unary calls, saturated, median over its time runs:
+
+| allocations from context.allocator per call | their bytes per call | mallocs per call | peak RSS MiB |
+|---:|---:|---:|---:|
+| 1.00 | 54 | 0.0001 | 13.5 |
+
+Stream calls, saturated, 128 in flight, by client:
+
+| transport | cores | server | client | calls/s | spread | p50 µs | p99 µs | client CPU µs/call | server CPU µs/call | server allocs/call | server bytes/call |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | tonic | loadgen | 384,752 | 1% | 387.3 | 525.3 | 2.56 | 2.60 | 1.0 | 80 |
+| h2c | 1 | tonic | sx | 475,268 | 1% | 277.4 | 428.6 | 2.06 | 2.10 | 1.0 | 81 |
+| h2c | 1 | go | loadgen | 449,721 | 0% | 283.4 | 1,106.9 | 1.58 | 2.22 | 12.3 | 455 |
+| h2c | 1 | go | sx | 464,399 | 2% | 249.9 | 1,050.0 | 1.99 | 2.16 | 12.3 | 455 |
+| tls | 1 | tonic | loadgen | 347,280 | 4% | 429.1 | 569.9 | 2.95 | 2.87 | 1.8 | 227 |
+| tls | 1 | tonic | sx | 284,945 | 1% | 456.1 | 714.6 | 3.51 | 3.43 | 3.0 | 231 |
+| tls | 1 | go | loadgen | 425,157 | 1% | 301.1 | 1,170.4 | 1.76 | 2.35 | 12.2 | 454 |
+| tls | 1 | go | sx | 315,724 | 1% | 384.7 | 1,130.0 | 3.02 | 3.17 | 12.2 | 455 |
+
+The sx client, stream calls, saturated, median over its time runs:
+
+| allocations from context.allocator per call | their bytes per call | mallocs per call | peak RSS MiB |
+|---:|---:|---:|---:|
+| 1.00 | 54 | 0.0000 | 13.5 |
+
+- With one stream call in flight, the sx client makes more calls a second
+  than the load generator against tonic and grpc-go over cleartext (4% and
+  5% more), and the same within 1% over TLS. It spends less processor time
+  on a call in each of the four cells.
+- With 128 unary calls in flight on one thread, the sx client makes more
+  calls a second than the load generator on 4 threads in three of the four
+  cells (6% to 11% more). Against grpc-go over TLS it makes 1% fewer.
+- With 128 stream calls in flight over cleartext, the sx client makes 24%
+  more calls a second than the load generator against tonic, and 3% more
+  against grpc-go. Over TLS it makes 18% fewer against tonic and 26% fewer
+  against grpc-go, and the server spends 19% and 35% more processor time on
+  a call. Each fiber of the sx client writes its frame when it sends it, so
+  a message can go to the server in a TLS record of its own.
+- A call takes one allocation from context.allocator, the copy of the 54
+  bytes of the answer, in each cell. With 128 calls in flight, the peak RSS
+  of the sx client is 13.5 MiB, against 2.6 MiB with one call in flight.
