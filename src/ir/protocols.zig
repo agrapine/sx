@@ -281,14 +281,14 @@ pub const ProtocolResolver = struct {
         if (ib.target_type_params.len > 0 or ib.target_type.len == 0) return null;
         if (source orelse self.l.current_source_file) |from| {
             if (std.mem.indexOfScalar(u8, ib.target_type, '.') != null) return self.l.namespacedLeafTypeFrom(ib.target_type, from);
-            return switch (self.l.selectNominalLeaf(ib.target_type, self.l.environmentForSource(from).?, false)) {
+            return switch (self.l.selectNominalLeaf(ib.target_type, self.l.environmentForSource(from).?, ib.target_is_raw)) {
                 .resolved => |ty| ty,
                 else => null,
             };
         }
         // Unit/comptime hosts may not wire source/import facts. Preserve their
         // pre-source-aware registered-type lookup without fabricating a type.
-        if (TypeResolver.resolvePrimitive(ib.target_type)) |ty| return ty;
+        if (!ib.target_is_raw) if (TypeResolver.resolvePrimitive(ib.target_type)) |ty| return ty;
         return self.l.module.types.findByName(self.l.module.types.internString(ib.target_type));
     }
 
@@ -312,7 +312,7 @@ pub const ProtocolResolver = struct {
             return !typeContainsUnresolved(table, self.l.resolveTypeInEnvironment(self.l.environmentForSource(source), target));
         }
         if (ib.target_type.len == 0 or ib.target_type_params.len > 0) return true;
-        const target: Node = .{ .span = decl.span, .data = .{ .type_expr = .{ .name = ib.target_type } } };
+        const target: Node = .{ .span = decl.span, .data = .{ .type_expr = .{ .name = ib.target_type, .is_raw = ib.target_is_raw } } };
         if (!self.l.typeNodeLeavesReady(&target, source)) return false;
         return !typeContainsUnresolved(table, self.l.resolveTypeInEnvironment(self.l.environmentForSource(source), &target));
     }
@@ -605,7 +605,7 @@ pub const ProtocolResolver = struct {
             var ptypes = std.ArrayList(TypeId).empty;
             for (method.params) |p| {
                 const pty = blk: {
-                    if (p.data == .type_expr and std.mem.eql(u8, p.data.type_expr.name, "Self")) {
+                    if (p.data == .type_expr and p.data.type_expr.namesSelf()) {
                         break :blk void_ptr_ty;
                     }
                     break :blk self.l.resolveTypeInEnvironment(self.l.declarationEnvironment(.{ .protocol_decl = pd }, pd.source_file), p);
@@ -613,7 +613,7 @@ pub const ProtocolResolver = struct {
                 ptypes.append(self.l.alloc, pty) catch unreachable;
             }
             const ret = if (method.return_type) |rt| blk: {
-                if (rt.data == .type_expr and std.mem.eql(u8, rt.data.type_expr.name, "Self")) {
+                if (rt.data == .type_expr and rt.data.type_expr.namesSelf()) {
                     break :blk void_ptr_ty;
                 }
                 break :blk self.l.resolveTypeInEnvironment(self.l.declarationEnvironment(.{ .protocol_decl = pd }, pd.source_file), rt);
@@ -966,7 +966,7 @@ pub const ProtocolResolver = struct {
             for (pd.methods) |method| {
                 if (method.default_body != null and !impl_methods.contains(method.name)) {
                     // Create a synthesized fn_decl for the default method
-                    const synth_fd = self.synthesizeDefaultMethod(method, ib.target_type);
+                    const synth_fd = self.synthesizeDefaultMethod(method, ib.target_type, ib.target_is_raw);
                     const qualified = std.fmt.allocPrint(self.l.alloc, "{s}.{s}", .{ ib.target_type, method.name }) catch continue;
                     if (!self.l.program_index.contains(.function, qualified)) {
                         self.l.program_index.registerFunction(qualified, synth_fd, self.l.declarationEnvironment(.{ .protocol_decl = pd }, pd.source_file));
@@ -1392,7 +1392,7 @@ pub const ProtocolResolver = struct {
                 break :blk type_bridge.resolveAstType(te, table, &self.l.program_index);
             break :blk self.l.resolveTypeInEnvironment(self.l.environmentForSource(source), te);
         } else if (ib.target_type.len > 0) blk: {
-            const node: Node = .{ .span = decl.span, .data = .{ .type_expr = .{ .name = ib.target_type } } };
+            const node: Node = .{ .span = decl.span, .data = .{ .type_expr = .{ .name = ib.target_type, .is_raw = ib.target_is_raw } } };
             if (ib.target_type_params.len > 0)
                 break :blk type_bridge.resolveAstType(&node, table, &self.l.program_index);
             break :blk self.l.resolveTypeInEnvironment(self.l.environmentForSource(source), &node);
@@ -1552,12 +1552,13 @@ pub const ProtocolResolver = struct {
     /// The default body's declaration for one conformer: the receiver in the
     /// form the declaration wrote it, every `Self` in the signature spelled as
     /// the conformer, and the declaration's parameter defaults.
-    fn synthesizeDefaultMethod(self: ProtocolResolver, method: ast.ProtocolMethodDecl, target_type: []const u8) *const ast.FnDecl {
+    fn synthesizeDefaultMethod(self: ProtocolResolver, method: ast.ProtocolMethodDecl, target_type: []const u8, target_is_raw: bool) *const ast.FnDecl {
         var params_list = std.ArrayList(ast.Param).empty;
         defer params_list.deinit(self.l.alloc);
 
+        const target: ast.TypeExpr = .{ .name = target_type, .is_raw = target_is_raw };
         const pointee_node = self.l.alloc.create(ast.Node) catch unreachable;
-        pointee_node.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .type_expr = .{ .name = target_type } } };
+        pointee_node.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .type_expr = target } };
         const self_type_node = if (method.receiver_is_pointer) blk: {
             const ptr = self.l.alloc.create(ast.Node) catch unreachable;
             ptr.* = .{ .span = .{ .start = 0, .end = 0 }, .data = .{ .pointer_type_expr = .{ .pointee_type = pointee_node } } };
@@ -1573,7 +1574,7 @@ pub const ProtocolResolver = struct {
             params_list.append(self.l.alloc, .{
                 .name = pname,
                 .name_span = .{ .start = 0, .end = 0 },
-                .type_expr = substSelf(self.l.alloc, pty, target_type),
+                .type_expr = substSelf(self.l.alloc, pty, target),
                 .default_expr = if (i < method.param_defaults.len) method.param_defaults[i] else null,
             }) catch unreachable;
         }
@@ -1583,7 +1584,7 @@ pub const ProtocolResolver = struct {
             .name = method.name,
             .params = self.l.alloc.dupe(ast.Param, params_list.items) catch unreachable,
             .body = method.default_body.?,
-            .return_type = if (method.return_type) |rt| substSelf(self.l.alloc, rt, target_type) else null,
+            .return_type = if (method.return_type) |rt| substSelf(self.l.alloc, rt, target) else null,
         };
         return fd;
     }
@@ -1591,16 +1592,16 @@ pub const ProtocolResolver = struct {
 
 /// `node` with every `Self` in it spelled as `target`: a copy where anything
 /// changes, the node itself where nothing does.
-fn substSelf(alloc: std.mem.Allocator, node: *const ast.Node, target: []const u8) *ast.Node {
+fn substSelf(alloc: std.mem.Allocator, node: *const ast.Node, target: ast.TypeExpr) *ast.Node {
     const mutable: *ast.Node = @constCast(node);
     if (!program_index_mod.typeNodeContainsSelf(node)) return mutable;
     const out = alloc.create(ast.Node) catch unreachable;
     out.* = node.*;
     switch (node.data) {
-        .type_expr => |te| if (std.mem.eql(u8, te.name, "Self")) {
-            out.data = .{ .type_expr = .{ .name = target } };
+        .type_expr => |te| if (te.namesSelf()) {
+            out.data = .{ .type_expr = target };
         },
-        .identifier => out.data = .{ .type_expr = .{ .name = target } },
+        .identifier => out.data = .{ .type_expr = target },
         .pointer_type_expr => |pt| out.data = .{ .pointer_type_expr = .{ .pointee_type = substSelf(alloc, pt.pointee_type, target) } },
         .many_pointer_type_expr => |mp| out.data = .{ .many_pointer_type_expr = .{ .element_type = substSelf(alloc, mp.element_type, target) } },
         .optional_type_expr => |ot| out.data = .{ .optional_type_expr = .{ .inner_type = substSelf(alloc, ot.inner_type, target) } },

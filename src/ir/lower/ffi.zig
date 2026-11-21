@@ -394,12 +394,12 @@ pub fn resolveRuntimeClassMemberType(
     fcd: *const ast.RuntimeClassDecl,
     type_node: *const ast.Node,
 ) TypeId {
-    if (type_node.data == .type_expr and std.mem.eql(u8, type_node.data.type_expr.name, "Self")) {
+    if (type_node.data == .type_expr and type_node.data.type_expr.namesSelf()) {
         return self.runtimeClassStructType(fcd);
     }
     if (type_node.data == .pointer_type_expr) {
         const pt = type_node.data.pointer_type_expr;
-        if (pt.pointee_type.data == .type_expr and std.mem.eql(u8, pt.pointee_type.data.type_expr.name, "Self")) {
+        if (pt.pointee_type.data == .type_expr and pt.pointee_type.data.type_expr.namesSelf()) {
             return self.module.types.ptrTo(self.runtimeClassStructType(fcd));
         }
     }

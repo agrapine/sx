@@ -1443,7 +1443,7 @@ const Group = struct {
         for (literal.elements, 0..) |element, i| {
             const name = ast.bareName(element).?;
             for (literal.elements[0..i], 0..) |earlier, j| {
-                if (!std.mem.eql(u8, ast.bareName(earlier).?, name)) continue;
+                if (!std.mem.eql(u8, ast.bareName(earlier).?, name) or ast.bareNameIsRaw(earlier) != ast.bareNameIsRaw(element)) continue;
                 if (diags) |d| {
                     const id = d.addFmtId(.err, element.span, "type list repeats '{s}' — each element expands its own declaration group", .{name});
                     d.addNoteFmt(id, earlier.span, "first at element {d}", .{j});

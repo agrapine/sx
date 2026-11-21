@@ -128,7 +128,7 @@ pub fn armPrefixType(self: *Lowering, object: *const Node) ?TypeId {
     }
     if (self.program_index.contains(.global, name)) return null;
     const from = self.current_source_file orelse self.main_file orelse return null;
-    const ty = switch (self.selectNominalLeaf(name, self.environmentForSource(from).?, false)) {
+    const ty = switch (self.selectNominalLeaf(name, self.environmentForSource(from).?, object.data.identifier.is_raw)) {
         .resolved => |tid| tid,
         else => return null,
     };

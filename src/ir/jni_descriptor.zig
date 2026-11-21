@@ -65,7 +65,7 @@ pub fn writeType(
     const tn = type_node.?;
     switch (tn.data) {
         .type_expr => |te| {
-            const ch = primitiveChar(te.name) orelse return DeriveError.UnknownPrimitive;
+            const ch = (if (te.is_raw) null else primitiveChar(te.name)) orelse return DeriveError.UnknownPrimitive;
             try buf.append(allocator, ch);
         },
         .slice_type_expr => |sl| {
@@ -86,10 +86,11 @@ pub fn writeType(
             // users don't have a precise Java type for the value).
             const inner = ptr.pointee_type;
             if (inner.data != .type_expr) return DeriveError.UnsupportedType;
-            const target_name = inner.data.type_expr.name;
-            const target_path: []const u8 = if (std.mem.eql(u8, target_name, "Self"))
+            const target = inner.data.type_expr;
+            const target_name = target.name;
+            const target_path: []const u8 = if (target.namesSelf())
                 ctx.enclosing_path
-            else if (std.mem.eql(u8, target_name, "void"))
+            else if (!target.is_raw and std.mem.eql(u8, target_name, "void"))
                 "java/lang/Object"
             else if (ctx.classes) |reg|
                 reg.get(target_name) orelse return DeriveError.UnknownClassAlias

@@ -161,7 +161,7 @@ pub fn fnReturnsTypeValue(fd: *const ast.FnDecl) bool {
 }
 
 fn isTypeKeyword(node: *const Node) bool {
-    return node.data == .type_expr and std.mem.eql(u8, node.data.type_expr.name, "Type");
+    return node.data == .type_expr and node.data.type_expr.namesKind();
 }
 
 /// True when `tid` transitively carries the `.unresolved` sentinel through any

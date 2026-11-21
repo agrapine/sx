@@ -385,6 +385,7 @@ fn walkDecl(b: *Builder, node: *const Node) anyerror!void {
             if (ib.target_type_expr) |te| {
                 try seg.appendSlice(b.alloc, try spellType(b.alloc, te));
             } else {
+                if (ib.target_is_raw) try seg.append(b.alloc, '`');
                 try seg.appendSlice(b.alloc, ib.target_type);
                 if (ib.target_type_params.len > 0) {
                     try seg.append(b.alloc, '(');
@@ -445,9 +446,10 @@ fn spellSentinel(sentinel: ?i64, buf: *[24]u8) []const u8 {
 fn spellType(alloc: std.mem.Allocator, node: *const Node) anyerror![]const u8 {
     var sentinel_buf: [24]u8 = undefined;
     switch (node.data) {
-        .type_expr => |t| return alloc.dupe(u8, t.name),
+        .type_expr => |t| return if (t.is_raw) std.fmt.allocPrint(alloc, "`{s}", .{t.name}) else alloc.dupe(u8, t.name),
         .parameterized_type_expr => |p| {
             var out = std.ArrayList(u8).empty;
+            if (p.is_raw) try out.append(alloc, '`');
             try out.appendSlice(alloc, p.name);
             try out.append(alloc, '(');
             for (p.args, 0..) |a, i| {
