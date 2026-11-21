@@ -547,7 +547,7 @@ main :: () {
 }
 ```
 
-`a.await()` parks the current fiber, so the coordinator is `s.spawn`ed.
+`a.await()` parks the current fiber, so the coordinator is `s.spawn`ed. `context.io.waitFd(fd, .read, deadlineMs)` waits until a descriptor is readable or writable, and `context.io.sleep(ms)` waits on the monotonic clock. Under a `Scheduler` they park the fiber, and its run loop waits on an `event.Loop` until the nearest timer. Under the default `Io` they block the thread. The HTTP client, `H2Conn` and `std/grpc` wait this way.
 
 **CLI** — `modules/std/cli.sx`: `cli.osArgs`, `cli.parse`, `cli.EX_OK` / `cli.EX_USAGE`.
 

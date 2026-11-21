@@ -50,7 +50,9 @@ number, raises `InvalidArgument`.
 - The buffers of the channel and its connection come from the
   `context.allocator` that is in force at `dial`. `close` gives them back.
 
-A channel carries one call at a time, and is used by one thread at a time. A
+A channel carries one call at a time, and is used by one thread at a time.
+Its socket does not block. Each wait goes through `context.io.waitFd`, so a
+call waits as the `Io` of its context does (see "Calls on fibers"). A
 call that starts while a stream of the channel is open raises
 `FailedPrecondition`. A caller that leaves a `Recv` or a `Stream` before its
 end calls its `cancel`, which resets its stream and ends the call.
@@ -77,6 +79,51 @@ A message that a call receives is one copy of its bytes, from the
 its bytes are views into that copy, and its repeated fields come from the
 same allocator. An arena that a caller pushes around a call gives all of it
 back at once.
+
+## Calls on fibers
+
+With the default `io.CBlocking`, a call blocks its thread while it waits for
+the server. Under a `sched.Scheduler`, a call that waits parks its fiber, and
+the other fibers of the scheduler run. A program runs the loop on one thread:
+
+1. Make a `sched.Scheduler`, and push it as `context.io`.
+2. Start each fiber that makes calls with `spawn`. A fiber gets the context
+   of its `spawn`, so its calls wait through the scheduler.
+3. Call `run`. It runs the fibers, and waits on the loop of the scheduler
+   until a socket is ready or a timer is due. It gives back when each fiber
+   is done.
+
+```sx
+@import "modules/std.sx";
+@import "modules/std/sched.sx";
+@import "modules/std/grpc.sx";
+route :: @import "gen/route.pb.sx";
+
+main :: () {
+    s := sched.Scheduler.init();
+    defer s.deinit();
+    push .{ io = s } {
+        call :: (latitude: i32) {
+            ch := grpc.dial("localhost:50051") catch { return; };
+            defer ch.close();
+            guide := route.RouteGuideClient{ channel = *ch };
+            push .{ grpcDeadline = grpc.within(300) } {
+                feature := guide.getFeature(.{ latitude = latitude, longitude = -746188906 }) catch { return; };
+                print("{}\n", feature.name);
+            }
+        }
+        s.spawn(|| { call(409146138); });
+        s.spawn(|| { call(410248224); });
+        s.run();
+    }
+}
+```
+
+The two fibers make their calls at the same time, on one thread and one
+loop. A channel stays with one fiber at a time. Two fibers that make calls at the
+same time use two channels. A fiber handler of `http.Server` with
+`Config.fibers` runs under the scheduler of its runner, so its calls park it,
+and the loop of the server wakes it.
 
 ## Status
 
