@@ -225,8 +225,8 @@ not done at its deadline raises `DeadlineExceeded`, and resets its stream. A
 write that the deadline ends leaves the rest of the queued frames on the
 connection: the fiber that reads frames writes them as the socket takes them,
 or the next write on the connection writes them first. The connection carries
-the other calls. A call whose deadline passed before it starts raises
-`DeadlineExceeded` and sends nothing.
+the other calls. A call whose deadline passes before its stream opens, its
+connect included, raises `DeadlineExceeded` and sends nothing.
 
 A cancel of the task of a call (`io.cancel`) makes the next wait of the call
 raise. The call queues RST_STREAM without a wait, and raises `Cancelled`. The
