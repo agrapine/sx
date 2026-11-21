@@ -195,8 +195,10 @@ impl proto.Message for Point {
   unknown fields, takes a trailing `_`: `size_`.
 - An enum value whose name maps to `unrecognized`, the name of the `else`
   member, takes a trailing `_`: `unrecognized_`.
-- A message or an enum whose name is `List`, `HashMap`, `proto` or `mem`,
-  names that the module uses from std, takes a trailing `_`.
+- A message or an enum whose name is a name that the code of the module
+  uses takes a trailing `_`: `List`, `HashMap`, `proto` and `mem` from std,
+  `context`, and the names that `decode` binds where it names a type,
+  `self`, `r`, `t`, `p` and `got` with digits. A message `self` is `self_`.
 - An enum alias, a value of `allow_alias` with the number of an earlier
   value, is not written: the first name of a number is its member, and a
   value of that number reads as that member.
