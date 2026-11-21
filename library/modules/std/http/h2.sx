@@ -19,10 +19,11 @@
 // stream has its own window, beside the window of the connection.
 //
 // One fiber at a time reads the frames of a connection, and gives each frame
-// to its stream. Under a scheduler, a fiber that waits on a stream while
-// another fiber reads parks until a frame for its stream comes, or until it is
-// its turn to read. With no scheduler, the caller reads frames until its own
-// stream has what it waits for.
+// to its stream. While it waits for the socket, it writes the queued frames
+// that no fiber writes. Under a scheduler, a fiber that waits on a stream
+// while another fiber reads parks until a frame for its stream comes, or until
+// it is its turn to read. With no scheduler, the caller reads frames until its
+// own stream has what it waits for.
 //
 // A request's header names are lowercase, as HTTP/2 writes them. The
 // connection answers the server's SETTINGS and PINGs, keeps to its flow
@@ -878,8 +879,10 @@ H2Conn :: struct {
     flushing: bool = false;
     // The count of the fibers that wait for the fiber that writes.
     flushWaiters: i64 = 0;
-    // A fiber reads frames.
-    reading: bool = false;
+    // The stream of the fiber that reads frames.
+    reader: ?*H2Stream = null;
+    // The wait of that fiber on the socket watches for the queued frames too.
+    readerWrites: bool = false;
     // The header block of the request that `start` sends.
     block: List(u8) = .{};
     // A header block that runs on into CONTINUATION frames, gathered, for the
@@ -1100,11 +1103,12 @@ H2Conn :: struct {
 
     // Waits until `s` has what `want` waits for: for .recv, a frame that
     // gives the stream something after `mark`; for .window, room in both
-    // windows or the end of the response. One fiber at a time reads frames,
-    // and gives each to its stream, while another fiber writes. A fiber that
-    // waits writes the frames queued where no fiber writes them, and reads
-    // where no fiber reads. Each other fiber that waits parks until its
-    // stream has what it waits for, or until it is its turn to read.
+    // windows or the end of the response. A fiber that waits reads frames
+    // where no fiber reads, and gives each to its stream, while another fiber
+    // writes. While it waits for the socket, it writes the queued frames that
+    // no fiber writes, as the socket takes them. Each other fiber that waits
+    // parks until its stream has what it waits for, or until it is its turn
+    // to read.
     await :: (self: *H2Conn, s: *H2Stream, want: H2Want, mark: i64) -> !H2Err {
         self.pump(s, want, mark) catch |e| {
             self.handOff();
@@ -1115,21 +1119,18 @@ H2Conn :: struct {
 
     pump :: (self: *H2Conn, s: *H2Stream, want: H2Want, mark: i64) -> !H2Err {
         while !s.ready(want, mark) {
-            if self.outAt < self.outbuf.len and !self.flushing {
-                try self.writeOut(self.outStart + self.outbuf.len, s.deadline);
-                continue;
-            }
-            if self.reading {
+            if self.reader != null {
+                self.flushNow();
                 try self.park(s, want);
                 continue;
             }
-            self.reading = true;
+            self.reader = s;
             self.readOne(s, want) catch |e| {
-                self.reading = false;
+                self.reader = null;
                 if e != .Deadline and e != .Canceled { self.fail(e); }
                 raise e;
             };
-            self.reading = false;
+            self.reader = null;
         }
     }
 
@@ -1159,16 +1160,26 @@ H2Conn :: struct {
     // Wakes the fibers that wait on `s`.
     wake :: (self: *H2Conn, s: *H2Stream) {
         s.arrived += 1;
+        self.rouse(s);
+    }
+
+    // Ends the wait of each fiber that waits on `s`, so that it looks again
+    // at what it waits for.
+    rouse :: (self: *H2Conn, s: *H2Stream) {
         if s.recvWaiting { context.io.ready(s.recvPark); }
         if s.sendWaiting { context.io.ready(s.sendPark); }
     }
 
-    // Where no fiber reads frames, or where frames wait and no fiber writes
-    // them, wakes one fiber that waits on the connection, to read or to
-    // write them. A fiber that waits for the fiber that writes wakes when
-    // that fiber stops.
+    // Where no fiber reads frames, wakes one fiber that waits on the
+    // connection, to read them. Where a fiber reads, and frames wait that no
+    // fiber writes, its wait on the socket starts again and watches for them
+    // too. A fiber that waits for the fiber that writes wakes when that fiber
+    // stops.
     handOff :: (self: *H2Conn) {
-        if self.reading and (self.flushing or self.outAt == self.outbuf.len) { return; }
+        if r := self.reader {
+            if !self.readerWrites and !self.flushing and self.outAt < self.outbuf.len { self.rouse(r); }
+            return;
+        }
         for s in self.streams.items {
             if s.recvWaiting {
                 context.io.ready(s.recvPark);
@@ -1191,11 +1202,12 @@ H2Conn :: struct {
         for s in self.streams.items { self.wake(s); }
     }
 
-    // Reads one frame and gives it to its stream. A DATA frame on `s`, which
-    // the caller waits to receive, stays in the read buffer as the view of
-    // `s`.
+    // Reads one frame and gives it to its stream, for the fiber that waits
+    // on `s` for `want`. A DATA frame on `s`, which the caller waits to
+    // receive, stays in the read buffer as the view of `s`. A wake of `s`
+    // that ends a wait on the socket ends the read with no frame.
     readOne :: (self: *H2Conn, s: *H2Stream, want: H2Want) -> !H2Err {
-        frame := try self.readFrame(s.deadline);
+        frame := (try self.readFrame(s, want)) ?? { return; };
         if self.blockStream != 0 and frame.kind != H2_CONTINUATION { raise .Protocol; }
         if frame.stream == 0 {
             try self.connectionFrame(frame);
@@ -1381,18 +1393,20 @@ H2Conn :: struct {
         self.flushNow();
     }
 
-    readFrame :: (self: *H2Conn, deadline: ?i64) -> (H2Frame, !H2Err) {
-        try self.fill(9, deadline);
+    // The next frame, or null where a wake of `s` ended a wait first.
+    readFrame :: (self: *H2Conn, s: *H2Stream, want: H2Want) -> (?H2Frame, !H2Err) {
+        if !(try self.fill(9, s, want)) { return null; }
         length := h2Length(self.inbuf.items);
         if length > H2_DEFAULT_FRAME_SIZE { raise .Protocol; }
-        try self.fill(9 + length, deadline);
+        if !(try self.fill(9 + length, s, want)) { return null; }
         self.consumed = 9 + length;
         h2Frame(self.inbuf.items, length)
     }
 
     // Reads until the buffer holds `n` bytes past the last frame. A read that
-    // would block waits for the socket.
-    fill :: (self: *H2Conn, n: i64, deadline: ?i64) -> !H2Err {
+    // would block waits in `readWait`. Gives false where a wake of `s` ended
+    // that wait.
+    fill :: (self: *H2Conn, n: i64, s: *H2Stream, want: H2Want) -> (bool, !H2Err) {
         if self.consumed > 0 {
             rest := self.inbuf.len - self.consumed;
             if rest > 0 { c.memmove(self.inbuf.items.ptr, *self.inbuf.items[self.consumed], rest); }
@@ -1401,16 +1415,16 @@ H2Conn :: struct {
         }
         self.inbuf.ensureCapacity(n);
         while self.inbuf.len < n {
-            try h2Bound(deadline);
+            try h2Bound(s.deadline);
             room := self.inbuf.cap - self.inbuf.len;
             if tls := self.conn.tls {
                 got, step := tls.read(*self.inbuf.items.ptr[self.inbuf.len], room);
                 if step == TlsStep.Done {
                     self.inbuf.items.len += got;
                 } else if step == TlsStep.WantRead {
-                    try self.waitSocket(.read, H2Err.Recv, deadline);
+                    if !(try self.readWait(s, want, .read)) { return false; }
                 } else if step == TlsStep.WantWrite {
-                    try self.waitSocket(.write, H2Err.Recv, deadline);
+                    if !(try self.readWait(s, want, .write)) { return false; }
                 } else {
                     raise .Recv;
                 }
@@ -1422,11 +1436,52 @@ H2Conn :: struct {
                     raise .Recv;
                 } else {
                     e := socket.errno();
-                    if socket.isWouldblock(e) { try self.waitSocket(.read, H2Err.Recv, deadline); }
-                    else if e != posix.EINTR { raise .Recv; }
+                    if socket.isWouldblock(e) {
+                        if !(try self.readWait(s, want, .read)) { return false; }
+                    } else if e != posix.EINTR {
+                        raise .Recv;
+                    }
                 }
             }
         }
+        true
+    }
+
+    // Waits until the socket is ready for `socketWant`, for the fiber that
+    // reads, which waits on `s` for `want`. First it writes what the socket
+    // takes of the queued frames that no fiber writes, and the wait watches
+    // the socket for the frames left too. Gives false where a wake of `s`
+    // ended the wait. A wait that the deadline of `s` ends raises Deadline,
+    // one that the io timeout ends raises Recv, and one that a cancel of the
+    // task ends raises Canceled.
+    readWait :: (self: *H2Conn, s: *H2Stream, want: H2Want, socketWant: FdWant) -> (bool, !H2Err) {
+        wants := FdWants{ read = socketWant == .read, write = socketWant == .write };
+        left := self.writeNow();
+        if w := left {
+            if w == .read { wants.read = true; } else { wants.write = true; }
+        }
+        end := s.deadline;
+        if end == null and self.ioTimeoutMs > 0 { end = context.io.nowNs() + self.ioTimeoutMs * 1000000; }
+        io := context.io;
+        park := io.currentPark();
+        if want == .recv {
+            s.recvPark = park;
+            s.recvWaiting = true;
+        } else {
+            s.sendPark = park;
+            s.sendWaiting = true;
+        }
+        self.readerWrites = left != null;
+        r, e := io.waitFdOrWake(self.conn.fd, wants, end);
+        self.readerWrites = false;
+        if want == .recv { s.recvWaiting = false; } else { s.sendWaiting = false; }
+        if e { raise .Canceled; }
+        if r == .woken { return false; }
+        if r == .timedOut {
+            if s.deadline != null { raise .Deadline; }
+            raise .Recv;
+        }
+        true
     }
 
     // Waits until the socket is ready for `want`, until `deadline` or,
@@ -1518,13 +1573,22 @@ H2Conn :: struct {
     }
 
     // Writes what the socket takes of the frames queued, without a wait.
+    // The fiber that reads writes the frames left as the socket takes them.
     flushNow :: (self: *H2Conn) {
-        if self.flushing or self.broken != null { return; }
+        if self.writeNow() != null { self.handOff(); }
+    }
+
+    // Writes what the socket takes of the frames queued, without a wait,
+    // where no fiber writes them. Gives what the socket waits for where
+    // frames are left.
+    writeNow :: (self: *H2Conn) -> ?FdWant {
+        if self.flushing or self.broken != null { return null; }
         while self.outAt < self.outbuf.len {
-            want := self.write() catch { return; };
-            if want != null { return; }
+            want := self.write() catch { return null; };
+            if want != null { return want; }
         }
         self.written();
+        null
     }
 
     // Each queued byte is written.
