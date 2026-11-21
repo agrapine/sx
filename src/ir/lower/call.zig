@@ -5852,7 +5852,7 @@ fn astCalleeParamTypes(self: *Lowering, fd: *const ast.FnDecl, args: []const *co
 /// receiver first) asks of each argument, under the bindings the call
 /// instantiates the method on.
 fn instanceCalleeParamTypes(self: *Lowering, gm: lower_generic.GenericStructMethod, args: []const *const Node) []const ParamDemand {
-    var bindings = self.instanceCallBindings(gm, args);
+    var bindings = self.genericResolver().instanceCallBindings(gm, args);
     defer bindings.deinit();
     var binding_scope = generics_mod.installTypeBindings(self, bindings);
     defer binding_scope.exit();

@@ -4,6 +4,7 @@ const lower = @import("lower.zig");
 const lower_decl = @import("lower/decl.zig");
 const lower_juxtaposition = @import("lower/juxtaposition.zig");
 const generics = @import("generics.zig");
+const GenericStructMethod = @import("lower/generic.zig").GenericStructMethod;
 const imports = @import("../imports.zig");
 
 const Node = ast.Node;
@@ -201,37 +202,33 @@ pub const ErrorAnalysis = struct {
     /// What a call contributes through `decl`, a declaration it reaches: an
     /// EDGE to `decl`, or the channel of the instance the call reaches when
     /// `decl`'s written channel names a binder. That channel is `dyn` when the
-    /// arguments, read before body lowering, bind such a binder to no closed
-    /// error set.
+    /// call, its arguments read before body lowering, binds such a binder to
+    /// no closed error set.
     fn contributeReached(self: ErrorAnalysis, decl: *const ast.FnDecl, call: ast.Call, enclosing_fd: ?*const ast.FnDecl, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool) void {
         const channel = Lowering.astChannelNode(decl.return_type) orelse {
             edges.append(self.l.alloc, decl) catch {};
             return;
         };
         const operands = channel.data.error_type_expr.operands;
-        var args = std.ArrayList(*const Node).empty;
-        defer args.deinit(self.l.alloc);
         const receiver = self.dotReceiver(call.callee, enclosing_fd);
-        if (receiver) |r| args.append(self.l.alloc, r) catch @panic("out of memory");
-        args.appendSlice(self.l.alloc, call.args) catch @panic("out of memory");
-        var bindings = std.StringHashMap(TypeId).init(self.l.alloc);
-        defer bindings.deinit();
-        if (operands.len > 0) if (receiver) |r| self.putInstanceBindings(decl, call.callee.data.field_access.field, r, enclosing_fd, &bindings);
+        const instance = if (operands.len == 0) null else if (receiver) |r| self.instanceMethod(decl, call.callee.data.field_access.field, r, enclosing_fd) else null;
         const names_binder = for (operands) |op| {
-            if (bindings.contains(op) or declaresBinder(decl, op)) break true;
+            if (namesBinder(decl, instance, op)) break true;
         } else false;
         if (!names_binder) {
             edges.append(self.l.alloc, decl) catch {};
             return;
         }
-        const explicit = self.l.genericResolver().typesPassedExplicitly(decl, args.items);
-        for (decl.type_params) |tp| {
-            if (bindings.contains(tp.name)) continue;
-            const bound = self.argumentBinding(decl, args.items, explicit, tp.name, enclosing_fd) orelse continue;
-            bindings.put(tp.name, bound) catch @panic("out of memory");
-        }
+        var args = std.ArrayList(*const Node).empty;
+        defer args.deinit(self.l.alloc);
+        if (receiver) |r| args.append(self.l.alloc, r) catch @panic("out of memory");
+        args.appendSlice(self.l.alloc, call.args) catch @panic("out of memory");
+        const reader = ArgumentReader{ .analysis = &self, .enclosing_fd = enclosing_fd };
+        const resolver = generics.GenericResolver{ .l = self.l, .argument_typer = .{ .context = &reader, .typeOf = ArgumentReader.typeOf } };
+        var bindings = if (instance) |gm| resolver.instanceCallBindings(gm, args.items) else resolver.buildTypeBindings(decl, args.items);
+        defer bindings.deinit();
         for (operands) |op| {
-            if (!bindings.contains(op) and !declaresBinder(decl, op)) continue;
+            if (!namesBinder(decl, instance, op)) continue;
             const bound = bindings.get(op) orelse {
                 dyn.* = true;
                 return;
@@ -249,43 +246,28 @@ pub const ErrorAnalysis = struct {
         self.contributeChannel(self.l.resolveTypeWithBindings(channel), tags, dyn);
     }
 
-    fn declaresBinder(decl: *const ast.FnDecl, name: []const u8) bool {
-        for (decl.type_params) |tp| if (std.mem.eql(u8, tp.name, name)) return true;
-        return false;
-    }
+    /// An argument read through the locals of the body under collection.
+    const ArgumentReader = struct {
+        analysis: *const ErrorAnalysis,
+        enclosing_fd: ?*const ast.FnDecl,
 
-    /// The instance bindings of `decl` when it is the method `method` of the
-    /// generic instance `receiver` holds.
-    fn putInstanceBindings(self: ErrorAnalysis, decl: *const ast.FnDecl, method: []const u8, receiver: *const Node, enclosing_fd: ?*const ast.FnDecl, bindings: *std.StringHashMap(TypeId)) void {
-        const name = self.nominalName(self.receiverType(enclosing_fd, receiver)) orelse return;
-        const gm = self.l.genericInstanceMethod(name, method) orelse return;
-        if (gm.fd != decl) return;
-        var it = gm.bindings.iterator();
-        while (it.next()) |e| bindings.put(e.key_ptr.*, e.value_ptr.*) catch @panic("out of memory");
-    }
-
-    /// The type the arguments of a call bind `decl`'s binder `name` to.
-    /// `args` are in declaration order, and a type slot takes an argument only
-    /// when the call spells its type arguments.
-    fn argumentBinding(self: ErrorAnalysis, decl: *const ast.FnDecl, args: []const *const Node, explicit: bool, name: []const u8, enclosing_fd: ?*const ast.FnDecl) ?TypeId {
-        const resolver = self.l.genericResolver();
-        var index: usize = 0;
-        for (decl.params) |*param| {
-            if (index >= args.len) return null;
-            const arg = args[index];
-            if (resolver.declaresTypeSlot(decl, param)) {
-                if (!explicit) continue;
-                index += 1;
-                if (std.mem.eql(u8, param.name, name) and resolver.argBindsType(arg)) return self.l.resolveTypeArg(arg);
-                continue;
-            }
-            index += 1;
-            if (!self.l.matchTypeParam(param.type_expr, name)) continue;
-            const read = self.receiverType(enclosing_fd, arg);
-            const arg_ty = if (read == .unresolved) self.l.bareFnNameSignature(arg) orelse continue else read;
-            if (self.l.extractTypeParam(param.type_expr, arg_ty, name)) |bound| return bound;
+        fn typeOf(context: *const anyopaque, arg: *const Node) TypeId {
+            const reader: *const ArgumentReader = @ptrCast(@alignCast(context));
+            return reader.analysis.receiverType(reader.enclosing_fd, arg);
         }
-        return null;
+    };
+
+    fn namesBinder(decl: *const ast.FnDecl, instance: ?GenericStructMethod, name: []const u8) bool {
+        for (decl.type_params) |tp| if (std.mem.eql(u8, tp.name, name)) return true;
+        const gm = instance orelse return false;
+        return gm.bindings.contains(name);
+    }
+
+    /// `decl` as the method `method` of the generic instance `receiver` holds.
+    fn instanceMethod(self: ErrorAnalysis, decl: *const ast.FnDecl, method: []const u8, receiver: *const Node, enclosing_fd: ?*const ast.FnDecl) ?GenericStructMethod {
+        const name = self.nominalName(self.receiverType(enclosing_fd, receiver)) orelse return null;
+        const gm = self.l.genericInstanceMethod(name, method) orelse return null;
+        return if (gm.fd == decl) gm else null;
     }
 
     /// The receiver a dot-call passes as its first argument: the object of a

@@ -2412,17 +2412,18 @@ pub const GenericStructMethod = struct {
 /// instance's, with what those `args` bind the method's own binders to over
 /// them. An inlined comptime method binds its own from the `args` alone; any
 /// other method's own binders take the instance's where the `args` leave them.
-pub fn instanceCallBindings(self: *Lowering, gm: GenericStructMethod, args: []const *const Node) std.StringHashMap(TypeId) {
+pub fn instanceCallBindings(resolver: GenericResolver, gm: GenericStructMethod, args: []const *const Node) std.StringHashMap(TypeId) {
     if (Lowering.hasComptimeParams(gm.fd)) {
-        var own = self.genericResolver().buildTypeBindings(gm.fd, args);
+        var own = resolver.buildTypeBindings(gm.fd, args);
         defer own.deinit();
         return gm.withOwn(&own);
     }
     if (!gm.declaresOwnBinders()) return gm.bindings.clone() catch @panic("out of memory");
+    const self = resolver.l;
     const saved_seed = self.impl_binder_seed;
     defer self.impl_binder_seed = saved_seed;
     self.impl_binder_seed = &gm.bindings;
-    var own = self.genericResolver().buildTypeBindings(gm.fd, args);
+    var own = resolver.buildTypeBindings(gm.fd, args);
     defer own.deinit();
     return gm.withOwn(&own);
 }
@@ -2434,7 +2435,7 @@ pub fn instanceCallBindings(self: *Lowering, gm: GenericStructMethod, args: []co
 /// the method has monomorphized. An unannotated method returns the routine's
 /// answer for that instance.
 pub fn genericInstanceMethodReturnType(self: *Lowering, gm: GenericStructMethod, args: []const *const Node) TypeId {
-    var bindings = instanceCallBindings(self, gm, args);
+    var bindings = self.genericResolver().instanceCallBindings(gm, args);
     defer bindings.deinit();
     var scope = generics_mod.installTypeBindings(self, bindings);
     defer scope.exit();
