@@ -132,6 +132,13 @@ fn escapeCarriesFunction(m: *const Module, ty: types_mod.TypeId, seen: *std.Arra
         .optional => |o| try escapeCarriesFunction(m, o.child, seen, alloc),
         .slice => |sl| try escapeCarriesFunction(m, sl.element, seen, alloc),
         .array => |a| try escapeCarriesFunction(m, a.element, seen, alloc),
+        .failable => |fl| try escapeCarriesFunction(m, fl.value, seen, alloc),
+        .@"enum" => |e| for (e.variants) |v| {
+            if (try escapeCarriesFunction(m, v.payload, seen, alloc)) break true;
+        } else false,
+        .@"error" => |e| for (e.tags) |member| {
+            if (try escapeCarriesFunction(m, m.types.memberPayload(member), seen, alloc)) break true;
+        } else false,
         .@"struct" => |s| blk: {
             if (s.is_protocol)
                 break :blk !(s.fields.len >= 2 and std.mem.eql(u8, m.types.getString(s.fields[1].name), "__tag"));
@@ -144,51 +151,63 @@ fn escapeCarriesFunction(m: *const Module, ty: types_mod.TypeId, seen: *std.Arra
     };
 }
 
-/// The functions a comptime global's evaluation can put in the image. Its
+/// The functions comptime evaluations can put in the image. An evaluation's
 /// result escapes as data, and the escape relocates a carried function
 /// reference to that function's symbol — so a function whose address the
 /// evaluation takes is live in the binary even though only compile-time code
 /// names it (specs.md §6.9).
-fn collectEscapedFuncs(alloc: std.mem.Allocator, m: *const Module, out: *std.ArrayList(FuncId)) !void {
-    const n = m.functions.items.len;
-    const walked = try alloc.alloc(bool, n);
-    defer alloc.free(walked);
-    @memset(walked, false);
+const Escapes = struct {
+    alloc: std.mem.Allocator,
+    m: *const Module,
+    /// The functions a walk entered: each is walked once.
+    walked: []bool,
+    queue: std.ArrayList(FuncId) = .empty,
+    seen_types: std.ArrayList(types_mod.TypeId) = .empty,
 
-    var queue: std.ArrayList(FuncId) = .empty;
-    defer queue.deinit(alloc);
-    var seen_types: std.ArrayList(types_mod.TypeId) = .empty;
-    defer seen_types.deinit(alloc);
-    for (m.globals.items) |g| {
-        const fid = g.comptime_func orelse continue;
-        if (fid.index() >= n or walked[fid.index()]) continue;
-        seen_types.clearRetainingCapacity();
-        if (!try escapeCarriesFunction(m, g.ty, &seen_types, alloc)) continue;
-        walked[fid.index()] = true;
-        try queue.append(alloc, fid);
+    fn init(alloc: std.mem.Allocator, m: *const Module) !Escapes {
+        const walked = try alloc.alloc(bool, m.functions.items.len);
+        @memset(walked, false);
+        return .{ .alloc = alloc, .m = m, .walked = walked };
     }
 
-    var head: usize = 0;
-    while (head < queue.items.len) : (head += 1) {
-        const f = &m.functions.items[queue.items[head].index()];
-        for (f.blocks.items) |blk| {
-            for (blk.insts.items) |ins| {
-                const named: ?FuncId = switch (ins.op) {
-                    .call => |c| c.callee,
-                    .func_ref => |fid| fid,
-                    .closure_create => |cc| cc.func,
-                    else => null,
-                };
-                const cid = named orelse continue;
-                if (cid.index() >= n) continue;
-                if (ins.op != .call) try out.append(alloc, cid);
-                if (walked[cid.index()]) continue;
-                walked[cid.index()] = true;
-                try queue.append(alloc, cid);
+    fn deinit(self: *Escapes) void {
+        self.alloc.free(self.walked);
+        self.queue.deinit(self.alloc);
+        self.seen_types.deinit(self.alloc);
+    }
+
+    /// Append to `out` each function the evaluation of `root`, whose result is
+    /// a `ty`, can carry into the image.
+    fn collect(self: *Escapes, root: FuncId, ty: types_mod.TypeId, out: *std.ArrayList(FuncId)) !void {
+        const n = self.walked.len;
+        if (root.index() >= n or self.walked[root.index()]) return;
+        self.seen_types.clearRetainingCapacity();
+        if (!try escapeCarriesFunction(self.m, ty, &self.seen_types, self.alloc)) return;
+        self.walked[root.index()] = true;
+        self.queue.clearRetainingCapacity();
+        try self.queue.append(self.alloc, root);
+        var head: usize = 0;
+        while (head < self.queue.items.len) : (head += 1) {
+            const f = &self.m.functions.items[self.queue.items[head].index()];
+            for (f.blocks.items) |blk| {
+                for (blk.insts.items) |ins| {
+                    const named: ?FuncId = switch (ins.op) {
+                        .call => |c| c.callee,
+                        .func_ref => |fid| fid,
+                        .closure_create => |cc| cc.func,
+                        else => null,
+                    };
+                    const cid = named orelse continue;
+                    if (cid.index() >= n) continue;
+                    if (ins.op != .call) try out.append(self.alloc, cid);
+                    if (self.walked[cid.index()]) continue;
+                    self.walked[cid.index()] = true;
+                    try self.queue.append(self.alloc, cid);
+                }
             }
         }
     }
-}
+};
 
 /// Compute the runtime-reachable set: a BFS from the roots over direct calls,
 /// plus every function whose address is taken (a `func_ref` or a closure
@@ -226,7 +245,12 @@ pub fn compute(alloc: std.mem.Allocator, m: *const Module) !Reachability {
     for (m.globals.items) |g| {
         if (g.init_val) |iv| try collectConstFuncs(iv, &from_data, alloc);
     }
-    try collectEscapedFuncs(alloc, m, &from_data);
+    var escapes = try Escapes.init(alloc, m);
+    defer escapes.deinit();
+    for (m.globals.items) |g| {
+        const fid = g.comptime_func orelse continue;
+        try escapes.collect(fid, g.ty, &from_data);
+    }
     for (from_data.items) |id| {
         if (id.index() >= n) continue;
         if (r.runtime[id.index()]) continue;
@@ -235,7 +259,7 @@ pub fn compute(alloc: std.mem.Allocator, m: *const Module) !Reachability {
     }
 
     r.has_roots = queue.items.len > 0;
-    try bfs(alloc, m, r.runtime, r.via, &queue);
+    try bfs(alloc, m, .{ .runtime = &escapes }, r.runtime, r.via, &queue);
 
     // The compile-time graph: every function a `@run` wrapper, a type builder, or
     // a registered build callback can reach. Same traversal, different roots and
@@ -247,21 +271,32 @@ pub fn compute(alloc: std.mem.Allocator, m: *const Module) !Reachability {
         r.compiler[i] = true;
         try cq.append(alloc, FuncId.fromIndex(@intCast(i)));
     }
-    try bfs(alloc, m, r.compiler, null, &cq);
+    try bfs(alloc, m, .compiler, r.compiler, null, &cq);
 
     return r;
 }
 
-/// Breadth-first over call / address-taken edges, marking `seen` and optionally
-/// recording the parent that first reached each function.
+const Graph = union(enum) {
+    /// A runtime body's call of a `@run` wrapper folds to the value the
+    /// wrapper evaluates to: the binary never makes the call, and holds the
+    /// functions that value carries.
+    runtime: *Escapes,
+    compiler,
+};
+
+/// Breadth-first over the call / address-taken edges of `graph`, marking
+/// `seen` and optionally recording the parent that first reached each function.
 fn bfs(
     alloc: std.mem.Allocator,
     m: *const Module,
+    graph: Graph,
     seen: []bool,
     via: ?[]?FuncId,
     queue: *std.ArrayList(FuncId),
 ) !void {
     const n = m.functions.items.len;
+    var carried: std.ArrayList(FuncId) = .empty;
+    defer carried.deinit(alloc);
     var head: usize = 0;
     while (head < queue.items.len) : (head += 1) {
         const cur = queue.items[head];
@@ -277,11 +312,22 @@ fn bfs(
                 };
                 const cid = callee orelse continue;
                 if (cid.index() >= n) continue;
-                if (seen[cid.index()]) continue;
-                seen[cid.index()] = true;
-                if (via) |v| v[cid.index()] = cur;
-                try queue.append(alloc, cid);
+                const named = &m.functions.items[cid.index()];
+                if (graph == .runtime and ins.op == .call and !f.isComptimeOnly() and named.comptime_role == .run_wrapper) {
+                    carried.clearRetainingCapacity();
+                    try graph.runtime.collect(cid, named.ret, &carried);
+                    for (carried.items) |id| try visit(alloc, seen, via, queue, cur, id);
+                    continue;
+                }
+                try visit(alloc, seen, via, queue, cur, cid);
             }
         }
     }
+}
+
+fn visit(alloc: std.mem.Allocator, seen: []bool, via: ?[]?FuncId, queue: *std.ArrayList(FuncId), from: FuncId, id: FuncId) !void {
+    if (seen[id.index()]) return;
+    seen[id.index()] = true;
+    if (via) |v| v[id.index()] = from;
+    try queue.append(alloc, id);
 }

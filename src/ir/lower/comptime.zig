@@ -7,6 +7,7 @@ const types = @import("../types.zig");
 const inst_mod = @import("../inst.zig");
 const parser_mod = @import("../../parser.zig");
 const comptime_vm = @import("../comptime_vm.zig");
+const compiler_hooks = @import("../compiler_hooks.zig");
 const comptime_value = @import("../comptime_value.zig");
 const program_index_mod = @import("../program_index.zig");
 const type_bridge = @import("../type_bridge.zig");
@@ -182,11 +183,7 @@ fn constDefaultOf(self: *Lowering, ty: TypeId, frame: ?*const ConstFoldFrame) ?i
 /// `Module.instance_defaults`). A default that does not fold is left out, and
 /// the evaluation that instantiates its type fails there.
 pub fn recordInstanceDefaults(self: *Lowering) void {
-    const saved_static = self.static_initializer;
-    self.static_initializer = true;
-    defer self.static_initializer = saved_static;
-    const table = &self.module.types;
-    if (table.findByName(table.internString("@BuildOptions"))) |ty| recordInstanceDefault(self, ty);
+    _ = buildConfig(self);
     for (self.module.functions.items) |*f| {
         switch (f.intrinsic orelse continue) {
             .@"@cObjectPaths", .@"@linkLibraries", .@"@buildFlags" => recordInstanceDefault(self, f.ret),
@@ -195,8 +192,41 @@ pub fn recordInstanceDefaults(self: *Lowering) void {
     }
 }
 
+/// Begin an evaluation of `func_id` that reads and writes `@BuildOptions`
+/// through the program's build config.
+pub fn evaluate(self: *Lowering, func_id: FuncId) *comptime_vm.Evaluation {
+    return comptime_vm.tryEval(self.alloc, self.module, func_id, buildConfig(self), null, self.factScheduler(), self.allowedRecovery());
+}
+
+/// The program's build config. Once `@BuildOptions` has registered, the
+/// config is bound to it, its default is recorded and the compiler fills
+/// `mainDir`, all before an evaluation can materialize the instance.
+pub fn buildConfig(self: *Lowering) *compiler_hooks.BuildConfig {
+    const config = &self.module.build_config;
+    if (config.options_ty == .unresolved) {
+        const table = &self.module.types;
+        config.options_ty = table.findByName(table.internString("@BuildOptions")) orelse return config;
+        if (self.mainDir()) |dir| config.setString(self.alloc, table, "mainDir", dir) catch |err| switch (err) {
+            error.OutOfMemory => @panic("out of memory"),
+            // A `@BuildOptions` of another shape fails its contract check.
+            error.NoSuchField => {},
+        };
+    }
+    recordInstanceDefault(self, config.options_ty);
+    return config;
+}
+
 fn recordInstanceDefault(self: *Lowering, ty: TypeId) void {
     if (self.module.instance_defaults.contains(ty)) return;
+    // The default can fold inside a global's fold, whose wait for the default
+    // context it takes no part in.
+    const saved_static = self.static_initializer;
+    const saved_wait = self.context_wait;
+    self.static_initializer = true;
+    defer {
+        self.static_initializer = saved_static;
+        self.context_wait = saved_wait;
+    }
     if (self.defaultless(ty) != null) return;
     const value = constDefaultOf(self, ty, null) orelse return;
     self.module.instance_defaults.put(self.module.alloc, ty, value) catch @panic("out of memory");
@@ -819,10 +849,11 @@ fn constAnonLiteral(self: *Lowering, sl: *const ast.StructLiteral, frame: ?*cons
 /// The default context's value at `path`, a `readsContext` node in a static
 /// initializer. Null anywhere else, where `context` is the one in force when
 /// the code runs, and for a global's read before the default context is
-/// emitted, which waits for it.
+/// emitted, which waits for it. A comptime wrapper can emit the default context
+/// before the scan settles it.
 fn staticContextValue(self: *Lowering, path: *const Node) ?lower_context_ext.ContextValue {
     if (!self.static_initializer) return null;
-    if (!self.context_settled and self.context_default_frame == null) {
+    if (!self.context_settled and self.context_default_frame == null and !self.program_index.contains(.global, "kDefaultContext")) {
         if (self.context_wait == null) self.context_wait = self.reportMark();
         return null;
     }
@@ -1493,7 +1524,7 @@ pub fn runComptimeTypeFunc(self: *Lowering, func_id: FuncId, span: ast.Span) ?Ty
     // fallback. The VM is hardened against malformed lowering-time IR (it BAILS,
     // never panics; see `comptime_vm.refTy`/`badRef`), and bails BEFORE any table
     // mutation, so a failed mint never leaves a partial type.
-    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler(), self.allowedRecovery());
+    const evaluation = evaluate(self, func_id);
     if (evaluation.state == .parked) {
         self.expansion.parkEvaluation(evaluation, "this compile-time type construction", lower_open_set.describeFact(self, evaluation.state.parked), span, self.current_source_file);
         return null;
@@ -1707,7 +1738,7 @@ pub fn evalComptimeString(self: *Lowering, expr: *const Node) ?[:0]const u8 {
     // expression. `regToValue` dupes the result string into `self.alloc`, so it
     // outlives the VM's arena.
     const ct_func_id = self.createComptimeFunction("__insert", .expansion, expr, .string);
-    const evaluation = comptime_vm.tryEval(self.alloc, self.module, ct_func_id, null, null, self.factScheduler(), self.allowedRecovery());
+    const evaluation = evaluate(self, ct_func_id);
     if (evaluation.state == .parked) {
         self.expansion.parkEvaluation(evaluation, "this `@insert`", lower_open_set.describeFact(self, evaluation.state.parked), expr.span, self.current_source_file);
         return null;
@@ -2333,7 +2364,7 @@ fn argumentValue(self: *Lowering, node: *const Node, ty: TypeId, param_name: []c
     // A recovery value the enclosing function holds has its reason reported,
     // or awaited. Any other fails the evaluation, which reports below.
     if (self.builder.holdsRecovery(func_id) and (self.expansion.awaiting() or self.crossed_recoveries != crossed)) return .refused;
-    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler(), self.allowedRecovery());
+    const evaluation = evaluate(self, func_id);
     if (evaluation.state == .parked) {
         self.expansion.parkEvaluation(evaluation, "this comptime argument", lower_open_set.describeFact(self, evaluation.state.parked), node.span, self.current_source_file);
         return .refused;
@@ -2364,7 +2395,7 @@ fn builtStruct(self: *Lowering, node: *const Node, ty: TypeId) ?*const Node {
     const func_id = self.createComptimeFunction("__ct", .expansion, node, ty);
     mute.restore();
     if (self.muted_errors != muted) return null;
-    const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler(), self.allowedRecovery());
+    const evaluation = evaluate(self, func_id);
     defer evaluation.destroy();
     if (evaluation.state == .parked) return null;
     return valueLiteral(self, evaluation.completed() orelse return null, ty, node);

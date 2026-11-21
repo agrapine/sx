@@ -632,7 +632,7 @@ const Expansion = struct {
         // recorded — the fold that resumes lowers the wrapper again.
         if (self.expansion.awaited != null) return null;
 
-        const evaluation = comptime_vm.tryEval(self.alloc, self.module, func_id, null, null, self.factScheduler(), self.allowedRecovery());
+        const evaluation = self.evaluate(func_id);
         if (evaluation.state == .parked) {
             ex.runs.put(node, .{ .parked = evaluation }) catch {};
             self.awaitFact(lower_open_set.describeFact(self, evaluation.state.parked));

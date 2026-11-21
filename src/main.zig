@@ -868,9 +868,9 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
     // binary's path, the target facts, and the CLI bundle flags (which fill a
     // field the `@run` configuration left unset), so the sx bundler has one
     // state to read.
-    if (comp.ir_emitter) |*e| {
-        const table = &comp.ir_module.?.types;
-        const bc = &e.build_config;
+    if (comp.ir_module) |mod| {
+        const table = &mod.types;
+        const bc = &mod.build_config;
         try bc.setString(allocator, table, "binaryPath", final_output);
         bc.build_hooks = &build_hooks;
         try bc.setStringIfUnset(allocator, table, "bundlePath", merged_config.bundle_path orelse merged_config.apk_path);
