@@ -1113,7 +1113,10 @@ fn extractBinder(self: *Lowering, type_node: *const Node, arg_ty: TypeId, tp_nam
         // body hands back.
         .tuple_type_expr => |tt| extractFromFields(self, tt.field_types, arg_ty, tp_name, from),
         .return_type_expr => |rt| extractFromFields(self, rt.field_types, arg_ty, tp_name, from),
-        .error_type_expr => |ete| if (ete.binder and std.mem.eql(u8, ete.operands[0], tp_name)) arg_ty else null,
+        // A field that is not an error set is no channel: `!$E` stays unbound,
+        // so the call reports the bound mismatch on the callable.
+        .error_type_expr => |ete| if (ete.binder and std.mem.eql(u8, ete.operands[0], tp_name) and
+            !arg_ty.isBuiltin() and self.module.types.get(arg_ty) == .@"error") arg_ty else null,
         .parameterized_type_expr => |pt| blk: {
             // A generic-struct param head (`Box($T)`, also reached recursively
             // for a pointer-wrapped `*Box($T)`): the arg is a monomorphized
