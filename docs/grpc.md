@@ -42,8 +42,9 @@ number, raises `InvalidArgument`.
 - `options.tlsHost` is the name that the TLS dial checks the certificate
   against, where it is not the host of the target. `options.authority` is the
   `:authority` of each call, where it is not the target.
-- `options.connectTimeoutMs` bounds each connect: 20 s by default, and no
-  bound where it is null. The deadline of a call can make the bound shorter.
+- `options.connectTimeoutMs` bounds each connect, the TCP connect and the TLS
+  handshake together: 20 s by default, and no bound where it is null. The
+  deadline of a call can make the bound shorter.
 - `options.maxMessageBytes` is the largest message that a call takes in,
   4 MiB where it is not set. A larger one raises `ResourceExhausted`.
 - The buffers of the channel and its connection come from the
