@@ -14,6 +14,7 @@
 // at a time, on one thread at a time.
 grpc :: scope {
     @import "modules/std.sx";
+    @import "modules/std/core.sx";
     @import "modules/std/http.sx";
 
     // A status other than OK, with the status message as its payload.
@@ -117,6 +118,7 @@ grpc :: scope {
             fields = .{ allocator = a },
             bin = .{ allocator = a },
             spare = .{ allocator = a },
+            waiting = .{ allocator = a },
         }
     }
 
@@ -169,6 +171,10 @@ grpc :: scope {
         bin: List(u8);
         // Calls that ended, kept with their buffers for the calls after them.
         spare: List(*Call);
+        // A call opens the connection. The calls that wait for it park on
+        // `waiting`.
+        connecting: bool = false;
+        waiting: List(ParkToken);
 
         // Closes the connections of the channel. Its calls must be done or
         // closed first.
@@ -182,6 +188,7 @@ grpc :: scope {
                 self.a.deallocBytes(call);
             }
             self.spare.deinit();
+            self.waiting.deinit();
             self.fields.deinit();
             self.bin.deinit();
             mem.free(self.a, self.host);
@@ -302,6 +309,7 @@ grpc :: scope {
         // The connection that new calls go on, opened where the channel has
         // none that takes new streams.
         connect :: (self: *Channel, deadline: ?i64) -> (*http.H2Conn, !Error) {
+            while self.connecting { try self.awaitConnect(deadline); }
             if c := self.conn {
                 if c.broken == null and c.lastStream == null { return c; }
                 self.retire(c);
@@ -318,6 +326,7 @@ grpc :: scope {
             if b := bound { opts.connectTimeoutMs = if b > 0 then b else 1; }
             p : *http.H2Conn = null;
             failure : ?http.H2Err = null;
+            self.connecting = true;
             push .{ allocator = self.a } {
                 conn, e := http.H2Conn.open(self.host, self.port, opts);
                 if e {
@@ -327,14 +336,35 @@ grpc :: scope {
                     p.* = conn;
                 }
             }
+            self.connecting = false;
+            for w in self.waiting.items { context.io.ready(w); }
+            self.waiting.clear();
             if f := failure { try fail(self.status(f, deadline)); }
-            // Another call of the channel connected while this one waited.
-            if c := self.conn {
-                self.shut(p);
-                return c;
-            }
             self.conn = p;
             p
+        }
+
+        // Parks the call until the call that opens the connection is done,
+        // or until `deadline`.
+        awaitConnect :: (self: *Channel, deadline: ?i64) -> !Error {
+            io := context.io;
+            park := io.currentPark();
+            self.waiting.append(park);
+            timer : ?TimerToken = null;
+            if d := deadline { timer = io.armTimer(d, park); }
+            canceled := false;
+            io.suspendRaw(*park) catch { canceled = true; };
+            if t := timer { io.cancelTimer(t); }
+            for w, i in self.waiting.items, 0.. {
+                if w.handle != park.handle { continue; }
+                self.waiting.items[i] = self.waiting.items[self.waiting.len - 1];
+                self.waiting.len = self.waiting.len - 1;
+                break;
+            }
+            if canceled { raise .Cancelled{"the call was cancelled"}; }
+            if d := deadline {
+                if time.monoNs() >= d { raise .DeadlineExceeded{"the deadline passed before the call was done"}; }
+            }
         }
 
         // Takes `c` from new calls. It closes once its last call ends.
