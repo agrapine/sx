@@ -61,8 +61,15 @@ at `path`.
   that holds its call as the root.
 - Each type name is resolved by the scope rules of protobuf, to a
   `proto.schema.Ref`: the index of a file in the set, and the index of a
-  message or an enum in that file. A type in a file that the file of the
-  name does not import, directly or through `import public`, is refused.
+  message or an enum in that file. The first part of a name is looked for
+  from the scope of the name outward, and the rest of the name only in the
+  nearest package, message, enum or service that the first part names.
+- The search sees only the declarations of the file of the name and of the
+  files that it imports, directly or through `import public`. It sees a
+  package where one of these files has that package or a package in it. It
+  passes over the declarations of each other file of the set. Where it finds
+  nothing, and the name names a type of a file that the file does not
+  import, the error names that file.
 - A file with no `syntax = "proto3";` is proto2 and is refused, as is an
   edition, a `required` field, a group, an extension range and a default
   value.
