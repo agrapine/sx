@@ -2993,6 +2993,8 @@ pub const Lowering = struct {
 
     /// A composed channel `!(E | IoErr)` with an operand that names a bound
     /// type parameter: that operand gives the members of the set `E` holds.
+    /// A bound open channel has no static member set, so the composition is
+    /// that channel, the dynamic one when an operand holds it.
     /// Null when no operand is bound, or another operand names no error set.
     fn resolveComposedChannelWithBindings(self: *Lowering, ete: *const ast.ErrorTypeExpr, span: ast.Span) ?TypeId {
         const tb = if (self.type_bindings) |*b| b else return null;
@@ -3003,6 +3005,7 @@ pub const Lowering = struct {
         const table = &self.module.types;
         var members = std.ArrayList(u32).empty;
         defer members.deinit(table.alloc);
+        var open: ?TypeId = null;
         for (ete.operands) |op| {
             const bound = tb.get(op) orelse {
                 if (!type_bridge.channelOperandMembers(op, table, self, &members)) return null;
@@ -3016,9 +3019,13 @@ pub const Lowering = struct {
                 }
                 return .unresolved;
             }
+            if (self.channelIsOpen(bound)) {
+                if (open == null or self.channelIsDyn(bound)) open = bound;
+                continue;
+            }
             members.appendSlice(table.alloc, table.get(bound).@"error".tags) catch unreachable;
         }
-        return table.errorSetType(.empty, members.items);
+        return open orelse table.errorSetType(.empty, members.items);
     }
 
     /// Resolve a type node, checking type_bindings first for generic type params.

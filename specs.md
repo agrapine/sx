@@ -7349,6 +7349,9 @@ is not an error set is an error:
 run :: (w: $F/() -> ($R, !$E)) -> (R, !E) { return try w(); }
 ```
 
+When `E` holds a channel with no static member set, `!(E | IoErr)` is that
+channel.
+
 **Arity tie-break.** A bang-less tuple whose last field is an error set
 (`(T, ErrSet)`) is structurally identical to a failable result, so a returned
 tuple is ambiguous between "my value list" and "a forwarded failable". The
