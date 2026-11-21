@@ -1,9 +1,9 @@
 # `std/grpc` — a gRPC client on HTTP/2
 
 `std/grpc.sx` is a gRPC client, written in sx on `http.H2Conn`. A channel
-connects to one server, and makes unary calls and calls that stream in one
-direction. The client of a service, which `proto.emit` writes (docs/proto.md),
-makes its calls through a channel.
+connects to one server, and makes unary calls, calls that stream in one
+direction and calls that stream in both directions. The client of a service,
+which `proto.emit` writes (docs/proto.md), makes its calls through a channel.
 
 ```sx
 @import "modules/std.sx";
@@ -50,12 +50,12 @@ number, raises `InvalidArgument`.
 - The buffers of the channel and its connection come from the
   `context.allocator` that is in force at `dial`. `close` gives them back.
 
-A channel carries one call at a time, and is used by one thread at a time.
-Its socket does not block. Each wait goes through `context.io.waitFd`, so a
-call waits as the `Io` of its context does (see "Calls on fibers"). A
-call that starts while a stream of the channel is open raises
-`FailedPrecondition`. A caller that leaves a `Recv` or a `Stream` before its
-end calls its `cancel`, which resets its stream and ends the call.
+A channel carries many calls at one time, each on a stream of its own on one
+connection, and is used by one thread at a time. Its socket does not block.
+Each wait goes through `context.io`, so a call waits as the `Io` of its
+context does (see "Calls on fibers"). A caller that leaves a `Recv` or a
+`Stream` before its end calls its `close`, which resets its stream and ends
+the call.
 
 ## Calls
 
@@ -70,6 +70,30 @@ end calls its `cancel`, which resets its stream and ends the call.
   of the response. Where the server ends the call before the end of the
   request, the messages sent after its end go nowhere, and `finish` raises
   the status.
+- `Channel.bidiStream(Out, In, path)` gives a `grpc.Stream(Out, In)` whose
+  `send` and `recv` run at one time: `recv` on a reader task, and `send` on
+  the fiber of the call. `closeSend` ends the request. `recv` gives null where
+  the response ended with the status OK.
+
+`recv` joins DATA frames until a message is whole, and parks while the
+response holds no whole message. `send` parks while the window of the stream
+or of the connection is empty. A message that fits in one frame is encoded
+into the output buffer of the connection, and a larger one is encoded apart
+and cut into frames.
+
+```sx
+chat := try guide.routeChat();
+defer chat.close();
+pc := *chat;
+reader := context.io.async(||_{ pc } -> (i64, !grpc.Error) {
+    n := 0;
+    while note := try pc.recv() { n += 1; }
+    n
+});
+for note in notes { try chat.send(note); }
+try chat.closeSend();
+received := try reader.await();
+```
 
 `path` is `/package.Service/Method`. The client that `proto.emit` writes
 gives each path and each type.
@@ -120,8 +144,10 @@ main :: () {
 ```
 
 The two fibers make their calls at the same time, on one thread and one
-loop. A channel stays with one fiber at a time. Two fibers that make calls at the
-same time use two channels. A fiber handler of `http.Server` with
+loop. Fibers that make calls on one channel at the same time share its
+connection. One fiber at a time reads the frames of the connection, and wakes
+the call that each frame belongs to. With no scheduler, a call reads frames
+until its own stream has what it waits for. A fiber handler of `http.Server` with
 `Config.fibers` runs under the scheduler of its runner, so its calls park it,
 and the loop of the server wakes it.
 
@@ -190,9 +216,14 @@ push .{ grpcDeadline = grpc.within(300) } {
 
 A call with a deadline sends the time it has left as `grpc-timeout`. It
 bounds each read and each write on the socket by the time left. A call that
-is not done at its deadline raises `DeadlineExceeded`, and resets its
-stream. A call whose deadline passed before it starts raises
-`DeadlineExceeded` and sends nothing.
+parks while another call reads has a timer at its deadline. A call that is
+not done at its deadline raises `DeadlineExceeded`, and resets its stream. A
+call whose deadline passed before it starts raises `DeadlineExceeded` and
+sends nothing.
+
+A cancel of the task of a call (`io.cancel`) makes the next wait of the call
+raise. The call queues RST_STREAM without a wait, and raises `Cancelled`. The
+connection carries the calls after it.
 
 ### Metadata
 
@@ -232,6 +263,8 @@ comes, and its trailers when the response ends.
 
 `bash tests/grpc_interop.sh` builds a grpc-go server, starts it over
 cleartext HTTP/2 and over TLS, and runs `tests/grpc-interop/client.sx`
-against both: unary calls, calls that stream from the server, and calls that
-stream from the client, with their statuses, deadlines and metadata. It needs
-`go`, `protoc` and `openssl`.
+against both: unary calls, calls that stream from the server, calls that
+stream from the client and calls that stream both ways, with their statuses,
+deadlines and metadata. Calls run side by side on the fibers of a scheduler,
+and a call in two directions runs with a reader task. It needs `go`, `protoc`
+and `openssl`.
