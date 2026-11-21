@@ -1,0 +1,1040 @@
+// The sx emitter: `emit` writes a module of sx from a `schema.Set`, and
+// `refresh` keeps such a module current with its .proto. docs/proto.md
+// states what the module holds for each declaration of a .proto.
+@import "modules/std/core.sx";
+@import "modules/std/list.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/fs.sx";
+@import "modules/std/writer.sx";
+@import "modules/build.sx";
+private schema :: @import "modules/std/proto/schema.sx";
+
+// How `emit` writes a service: as a constraint, or as an interface.
+ServiceForm :: enum { constraint; interface; }
+
+// How `emit` writes a map field: as a slice of `proto.Entry` pairs in the
+// order of the bytes, or as a `HashMap`.
+MapForm :: enum { pairs; hashMap; }
+
+Settings :: struct {
+    service: ServiceForm = .constraint;
+    maps: MapForm = .pairs;
+}
+
+// The module of sx for `set.files[0]`, owned, from context.allocator. It
+// holds each message and each enum of that file, and each one of another
+// file of the set that they reach. A name that two declarations map to
+// raises `Invalid`.
+emit :: (set: *schema.Set, settings: Settings = .{}) -> (string, !schema.Error) {
+    e := Emitter{ set = set, settings = settings };
+    try e.name();
+    e.module();
+    e.out.finish()
+}
+
+// Writes the module at `module` again where it is not the module that
+// `emit` writes from the .proto at `proto`, and answers whether it wrote
+// it. It runs at compile time. Both paths are relative to the file that
+// holds the call. A .proto that is not there, or that the parser refuses,
+// stops the build with the path, or with the file and the line of the
+// problem.
+refresh :: (proto: string, module: string, settings: Settings = .{}, site: @SourceSite = @caller) -> bool {
+    dir := fs.dirname(pathJoin(@buildOptions().mainDir, site.file));
+    roots : [1]string = .[ dir ];
+    set := schema.parse(pathJoin(dir, proto), roots[..]) catch |e| stop(e, site);
+    text := emit(*set, settings) catch |e| stop(e, site);
+    path := pathJoin(dir, module);
+    if old := fs.readFile(path) {
+        if old == text { return false; }
+    }
+    if !fs.writeFile(path, text) { @panic(concat("proto.refresh: cannot write ", path), site); }
+    true
+}
+
+private stop :: (e: schema.Error, site: @SourceSite) -> noreturn {
+    match e {
+        case .Invalid: |problem| @panic(concat("proto.refresh: ", problem.text()), site);
+        case .Missing: |path| @panic(concat("proto.refresh: ", path, " is not there"), site);
+    }
+}
+
+// The names that the code of a module of `emit` uses beside the names of its
+// types: names of std, `context`, and the names that `decode` binds where it
+// names a type. A type of a .proto with one of them, or with `LIST` and
+// digits, takes a trailing `_`.
+private TAKEN : [9]string : .[ "List", "HashMap", "proto", "mem", "context", "self", "r", "t", "p" ];
+
+// `decode` gathers a repeated field, and a map field of pairs, in the list
+// `LIST` and the field number: `got3`.
+private LIST :: "got";
+
+// The names that sx keeps for itself: a name of a .proto that is one of
+// them is written with the backtick escape.
+private KEYWORDS : [54]string : .[
+    "if", "else", "then", "while", "for", "break", "continue", "true", "false", "enum",
+    "struct", "union", "case", "return", "defer", "push", "ufcs", "in", "is", "xx",
+    "and", "or", "raise", "try", "catch", "error", "private", "scope", "inline", "match",
+    "impl", "abi", "extern", "export", "asm", "null", "Self", "Type", "i8", "i16",
+    "i32", "i64", "u8", "u16", "u32", "u64", "bool", "string", "void", "f32",
+    "f64", "usize", "isize", "any",
+];
+
+private MessageInfo :: struct {
+    name: string;
+    want: bool;
+    holdsSelf: bool;
+    // The sx name of each field, and of the field of each oneof.
+    fields: []string;
+    oneofFields: []string;
+    // The payload enum of each oneof.
+    oneofTypes: []string;
+}
+
+private EnumInfo :: struct {
+    name: string;
+    want: bool;
+    // The sx name of each value; null for an alias of an earlier value.
+    values: []?string;
+}
+
+// A name that the module declares, for the check that no two declarations
+// take one name.
+private Taken :: struct {
+    name: string;
+    file: i64;
+    line: i64;
+}
+
+private isKeyword :: (name: string) -> bool {
+    for k in KEYWORDS {
+        if k == name { return true; }
+    }
+    false
+}
+
+// `name` as sx writes it: with the backtick escape where it is a keyword.
+private ident :: (name: string) -> string {
+    if isKeyword(name) { return concat("`", name); }
+    name
+}
+
+private isUpper :: (c: u8) -> bool => 'A' <= c <= 'Z';
+private isLower :: (c: u8) -> bool => 'a' <= c <= 'z';
+private isDigit :: (c: u8) -> bool => '0' <= c <= '9';
+private upper :: (c: u8) -> u8 => if isLower(c) then c - 32 else c;
+private lower :: (c: u8) -> u8 => if isUpper(c) then c + 32 else c;
+
+private byte :: (sb: *StringBuilder, c: u8) {
+    b : [1]u8 = .{ c };
+    sb.write(b[..]);
+}
+
+// `user_name` as `userName`: each `_` is dropped, and the letter after it is
+// made upper case.
+private camel :: (name: string) -> string {
+    sb := StringBuilder.init();
+    up := false;
+    for c in name {
+        if c == '_' {
+            up = true;
+            continue;
+        }
+        byte(*sb, if up then upper(c) else c);
+        up = false;
+    }
+    sb.finish()
+}
+
+// `point_kind` as `PointKind`.
+private pascal :: (name: string) -> string {
+    sb := StringBuilder.init();
+    up := true;
+    for c in name {
+        if c == '_' {
+            up = true;
+            continue;
+        }
+        byte(*sb, if up then upper(c) else c);
+        up = false;
+    }
+    sb.finish()
+}
+
+// `RouteNote` as `ROUTE_NOTE`.
+private screaming :: (name: string) -> string {
+    sb := StringBuilder.init();
+    for c, i in name, 0.. {
+        if i > 0 and isUpper(c) and (isLower(name[i - 1]) or isDigit(name[i - 1])) { sb.write("_"); }
+        byte(*sb, upper(c));
+    }
+    sb.finish()
+}
+
+// The member name of the value `value` of the enum `enumName`: the prefix
+// `ENUM_NAME_` is dropped where a letter follows it, and `VERY_GOOD` is
+// written `veryGood`.
+private valueName :: (enumName: string, value: string) -> string {
+    prefix := concat(screaming(enumName), "_");
+    rest := value;
+    if value.len > prefix.len and value[0..prefix.len] == prefix {
+        c := value[prefix.len];
+        if isUpper(c) or isLower(c) { rest = value[prefix.len..value.len]; }
+    }
+    sb := StringBuilder.init();
+    up := false;
+    for c in rest {
+        if c == '_' {
+            up = sb.bytes.len > 0;
+            continue;
+        }
+        byte(*sb, if up then upper(c) else lower(c));
+        up = false;
+    }
+    out := sb.finish();
+    if out == "unrecognized" { return "unrecognized_"; }
+    out
+}
+
+private fieldName :: (name: string) -> string {
+    out := camel(name);
+    if out == "unknown" or out == "size" or out == "encode" or out == "decode" { return concat(out, "_"); }
+    out
+}
+
+private typeName :: (name: string) -> string {
+    for t in TAKEN {
+        if t == name { return concat(name, "_"); }
+    }
+    if name.len > LIST.len and name[0..LIST.len] == LIST {
+        digits := true;
+        for c in name[LIST.len..name.len] {
+            if !isDigit(c) { digits = false; }
+        }
+        if digits { return concat(name, "_"); }
+    }
+    name
+}
+
+// The varint size of the tag of field `number`.
+private tagSize :: (number: u32) -> i64 {
+    v := number << 3;
+    n : i64 = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+// `v` in hexadecimal, with two digits at least: `0x08`.
+private hexTag :: (sb: *StringBuilder, v: u64) {
+    digits := "0123456789abcdef";
+    sb.write("0x");
+    shift : u64 = 60;
+    started := false;
+    while true {
+        d := (v >> shift) & 15;
+        if d != 0 or started or shift <= 4 {
+            byte(sb, digits[d]);
+            started = true;
+        }
+        if shift == 0 { break; }
+        shift -= 4;
+    }
+}
+
+// A line of `parts`, `depth` levels in.
+private line :: (e: *Emitter, depth: i64, ..parts: []string) {
+    for 0..depth { e.out.write("    "); }
+    for p in parts { e.out.write(p); }
+    e.out.write("\n");
+}
+
+private Emitter :: struct {
+    set: *schema.Set;
+    settings: Settings;
+    out: StringBuilder = StringBuilder.init();
+    // Where the messages and the enums of each file start in `messages` and `enums`.
+    messageBase: List(i64) = .{};
+    enumBase: List(i64) = .{};
+    messages: List(MessageInfo) = .{};
+    enums: List(EnumInfo) = .{};
+    taken: List(Taken) = .{};
+
+    msg :: (e: *Emitter, r: schema.Ref) -> *MessageInfo {
+        p : *MessageInfo = *e.messages.items[e.messageBase.items[r.file] + r.index];
+        p
+    }
+
+    enm :: (e: *Emitter, r: schema.Ref) -> *EnumInfo {
+        p : *EnumInfo = *e.enums.items[e.enumBase.items[r.file] + r.index];
+        p
+    }
+
+    put :: (e: *Emitter, s: string) { e.out.write(s); }
+
+    int :: (e: *Emitter, v: i64) { writeInt(e.out, v); }
+
+    // Gives each declaration its sx name, and finds which messages and enums
+    // the module writes and which messages hold themselves.
+    name :: (e: *Emitter) -> !schema.Error {
+        for *f in e.set.files {
+            e.messageBase.append(e.messages.len);
+            e.enumBase.append(e.enums.len);
+            for *m in f.messages {
+                flat := m.name;
+                outer := m.parent;
+                while o := outer {
+                    flat = concat(f.messages[o].name, flat);
+                    outer = f.messages[o].parent;
+                }
+                info := MessageInfo{ name = typeName(flat) };
+                fields : List(string) = .{};
+                for *field in m.fields { fields.append(fieldName(field.name)); }
+                info.fields = fields.items;
+                oneofFields : List(string) = .{};
+                oneofTypes : List(string) = .{};
+                for *o in m.oneofs {
+                    oneofFields.append(fieldName(o.name));
+                    oneofTypes.append(typeName(concat(info.name, pascal(o.name))));
+                }
+                info.oneofFields = oneofFields.items;
+                info.oneofTypes = oneofTypes.items;
+                e.messages.append(info);
+            }
+            for *en in f.enums {
+                flat := en.name;
+                outer := en.parent;
+                while o := outer {
+                    flat = concat(f.messages[o].name, flat);
+                    outer = f.messages[o].parent;
+                }
+                values : List(?string) = .{};
+                for v, i in en.values, 0.. {
+                    alias := false;
+                    for w in en.values[0..i] {
+                        if w.number == v.number { alias = true; }
+                    }
+                    if alias {
+                        values.append(null);
+                    } else {
+                        values.append(valueName(en.name, v.name));
+                    }
+                }
+                e.enums.append(EnumInfo{ name = typeName(flat), values = values.items });
+            }
+        }
+        root : *schema.File = *e.set.files[0];
+        for i in 0..root.messages.len { e.wantMessage(.{ file = 0, index = i }); }
+        for i in 0..root.enums.len { e.enm(.{ file = 0, index = i }).want = true; }
+        for s in root.services {
+            for m in s.methods {
+                e.wantMessage(m.input);
+                e.wantMessage(m.output);
+            }
+        }
+        for *f, fi in e.set.files, 0.. {
+            for *m, mi in f.messages, 0.. {
+                info := e.msg(.{ file = fi, index = mi });
+                if !info.want { continue; }
+                info.holdsSelf = e.reaches(.{ file = fi, index = mi }, .{ file = fi, index = mi });
+            }
+        }
+        try e.check();
+    }
+
+    wantMessage :: (e: *Emitter, r: schema.Ref) {
+        info := e.msg(r);
+        if info.want { return; }
+        info.want = true;
+        m := e.set.message(r);
+        for field in m.fields {
+            match field.type {
+                case .message: |t| { e.wantMessage(t); }
+                case .enumeration: |t| { e.enm(t).want = true; }
+                else: {}
+            }
+        }
+    }
+
+    // Whether `from` holds `target` by value: through a field of one value,
+    // or of a oneof, at any depth.
+    reaches :: (e: *Emitter, from: schema.Ref, target: schema.Ref) -> bool {
+        seen : List(i64) = .{};
+        work : List(schema.Ref) = .{};
+        work.append(from);
+        while next := work.pop() {
+            for field in e.set.message(next).fields {
+                if field.cardinality == .repeated or field.cardinality == .map { continue; }
+                if field.type != .message { continue; }
+                t := field.type.message;
+                if t.file == target.file and t.index == target.index { return true; }
+                flat := e.messageBase.items[t.file] + t.index;
+                known := false;
+                for s in seen.items {
+                    if s == flat { known = true; }
+                }
+                if known { continue; }
+                seen.append(flat);
+                work.append(t);
+            }
+        }
+        false
+    }
+
+    // Raises where two declarations of the module, or two fields of one
+    // message, or two values of one enum, take one name.
+    check :: (e: *Emitter) -> !schema.Error {
+        for *f, fi in e.set.files, 0.. {
+            for *m, mi in f.messages, 0.. {
+                info := e.msg(.{ file = fi, index = mi });
+                if !info.want { continue; }
+                try e.take(info.name, fi, m.line);
+                for t, k in info.oneofTypes, 0.. { try e.take(t, fi, m.oneofs[k].line); }
+                names : List(Taken) = .{};
+                for field, k in m.fields, 0.. {
+                    if field.oneof == null { try e.unique(*names, info.fields[k], fi, field.line); }
+                }
+                for o, k in m.oneofs, 0.. { try e.unique(*names, info.oneofFields[k], fi, o.line); }
+                for k in 0..m.oneofs.len {
+                    members : List(Taken) = .{};
+                    for field, j in m.fields, 0.. {
+                        if field.oneof == k { try e.unique(*members, info.fields[j], fi, field.line); }
+                    }
+                }
+            }
+            for *en, ei in f.enums, 0.. {
+                info := e.enm(.{ file = fi, index = ei });
+                if !info.want { continue; }
+                try e.take(info.name, fi, en.line);
+                names : List(Taken) = .{};
+                for v, k in en.values, 0.. {
+                    if n := info.values[k] { try e.unique(*names, n, fi, v.line); }
+                }
+            }
+        }
+    }
+
+    take :: (e: *Emitter, name: string, file: i64, line: i64) -> !schema.Error => try e.unique(*e.taken, name, file, line);
+
+    unique :: (e: *Emitter, names: *List(Taken), name: string, file: i64, line: i64) -> !schema.Error {
+        for t in names.items {
+            if t.name == name {
+                raise .Invalid{ file = e.set.files[file].path, line = line, message = concat("this declaration takes the sx name '", name, "', which the declaration at ", e.set.files[t.file].path, ":", intToString(t.line), " takes") };
+            }
+        }
+        names.append(Taken{ name = name, file = file, line = line });
+    }
+
+    module :: (e: *Emitter) {
+        root : *schema.File = *e.set.files[0];
+        e.put("// The messages of ");
+        e.put(fs.basename(root.path));
+        if pkg := root.package {
+            e.put(", package ");
+            e.put(pkg);
+        }
+        e.put(", as proto.emit writes them.\n@import \"modules/std.sx\";\n");
+        for *f, fi in e.set.files, 0.. {
+            for *m, mi in f.messages, 0.. {
+                if e.msg(.{ file = fi, index = mi }).want { e.message(.{ file = fi, index = mi }); }
+            }
+            for *en, ei in f.enums, 0.. {
+                if e.enm(.{ file = fi, index = ei }).want { e.enumeration(.{ file = fi, index = ei }); }
+            }
+        }
+    }
+
+    enumeration :: (e: *Emitter, r: schema.Ref) {
+        en := e.set.enumeration(r);
+        info := e.enm(r);
+        line(e, 0, "");
+        line(e, 0, ident(info.name), " :: enum i32 {");
+        for v, k in en.values, 0.. {
+            if n := info.values[k] {
+                e.put("    ");
+                e.put(ident(n));
+                e.put(" = ");
+                e.int(v.number);
+                e.put(";\n");
+            }
+        }
+        line(e, 1, "unrecognized = else;");
+        line(e, 0, "}");
+    }
+
+    // The sx type of a value of `t`. A message that holds itself is written
+    // behind a pointer where `pointer` allows one.
+    valueType :: (e: *Emitter, t: schema.FieldType, pointer: bool) -> string {
+        match t {
+            case .scalar: |s| return scalarType(s);
+            case .enumeration: |r| return ident(e.enm(r).name);
+            case .message: |r| {
+                info := e.msg(r);
+                if pointer and info.holdsSelf { return concat("*", ident(info.name)); }
+                return ident(info.name);
+            }
+        }
+    }
+
+    // The sx type of field `f` in its struct.
+    fieldType :: (e: *Emitter, f: *schema.Field) -> string {
+        match f.cardinality {
+            case .singular: {
+                if f.type == .message { return concat("?", e.valueType(f.type, true)); }
+                return e.valueType(f.type, false);
+            }
+            case .optional: return concat("?", e.valueType(f.type, true));
+            case .repeated: return concat("[]", e.valueType(f.type, false));
+            case .map: |key| {
+                if e.settings.maps == .hashMap { return concat("HashMap(", scalarType(key), ", ", e.valueType(f.type, false), ")"); }
+                return concat("[]proto.Entry(", scalarType(key), ", ", e.valueType(f.type, false), ")");
+            }
+        }
+    }
+
+    // The zero value of `t`, as sx writes it.
+    zero :: (e: *Emitter, t: schema.FieldType) -> string {
+        match t {
+            case .scalar: |s| {
+                if s == .`bool { return "false"; }
+                if s == .`string or s == .bytes { return "\"\""; }
+                return "0";
+            }
+            case .enumeration: |r| return concat(".", ident(e.enm(r).values[0]?!));
+            case .message: |r| return concat(ident(e.msg(r).name), "{}");
+        }
+    }
+
+    message :: (e: *Emitter, r: schema.Ref) {
+        m := e.set.message(r);
+        info := e.msg(r);
+        tname := ident(info.name);
+        line(e, 0, "");
+        line(e, 0, tname, " :: struct {");
+        for *f, k in m.fields, 0.. {
+            if o := f.oneof {
+                first := true;
+                for g in m.fields[0..k] {
+                    if g.oneof == o { first = false; }
+                }
+                if first { line(e, 1, ident(info.oneofFields[o]), ": ?", ident(info.oneofTypes[o]), ";"); }
+                continue;
+            }
+            if f.cardinality == .singular and f.type == .enumeration {
+                line(e, 1, ident(info.fields[k]), ": ", e.fieldType(f), " = ", e.zero(f.type), ";");
+            } else {
+                line(e, 1, ident(info.fields[k]), ": ", e.fieldType(f), ";");
+            }
+        }
+        line(e, 1, "unknown: List(u8);");
+        line(e, 0, "}");
+        for *o, k in m.oneofs, 0.. {
+            line(e, 0, "");
+            line(e, 0, ident(info.oneofTypes[k]), " :: enum {");
+            for *f, j in m.fields, 0.. {
+                if f.oneof == k { line(e, 1, ident(info.fields[j]), ": ", e.valueType(f.type, true), ";"); }
+            }
+            line(e, 0, "}");
+        }
+        line(e, 0, "");
+        line(e, 0, "impl proto.Message for ", tname, " {");
+        e.size(m, info, tname);
+        line(e, 0, "");
+        e.encode(m, info, tname);
+        line(e, 0, "");
+        e.decode(m, info, tname);
+        line(e, 0, "}");
+    }
+
+    // The size of the value at `v` of `t`, with no tag: `proto.int32Size(v)`.
+    valueSize :: (e: *Emitter, t: schema.FieldType, v: string) -> string {
+        match t {
+            case .scalar: |s| {
+                if s == .int32 { return concat("proto.int32Size(", v, ")"); }
+                if s == .int64 { return concat("proto.int64Size(", v, ")"); }
+                if s == .uint32 or s == .uint64 { return concat("proto.varintSize(", v, ")"); }
+                if s == .sint32 { return concat("proto.sint32Size(", v, ")"); }
+                if s == .sint64 { return concat("proto.sint64Size(", v, ")"); }
+                if s == .`string or s == .bytes { return concat("proto.lenSize(", v, ".len)"); }
+                return intToString(fixedSize(t)?!);
+            }
+            case .enumeration: return concat("proto.int32Size(", v, ")");
+            case .message: return concat("proto.lenSize(", v, ".size())");
+        }
+    }
+
+    size :: (e: *Emitter, m: *schema.Message, info: *MessageInfo, tname: string) {
+        line(e, 1, "size :: (self: *", tname, ") -> i64 {");
+        line(e, 2, "n := self.unknown.len;");
+        for *f, k in m.fields, 0.. {
+            if f.oneof != null { continue; }
+            name := concat("self.", ident(info.fields[k]));
+            tag := intToString(tagSize(f.number));
+            match f.cardinality {
+                case .singular: {
+                    if f.type == .message {
+                        line(e, 2, "if ", name, " != null { n += ", tag, " + ", e.valueSize(f.type, concat(name, "?!")), "; }");
+                    } else {
+                        line(e, 2, "if ", e.present(f.type, name), " { n += ", e.fixedOr(f, tag, name), "; }");
+                    }
+                }
+                case .optional: line(e, 2, "if v := ", name, " { n += ", tag, " + ", e.valueSize(f.type, "v"), "; }");
+                case .repeated: {
+                    if e.packed(f) {
+                        if width := fixedSize(f.type) {
+                            line(e, 2, "if ", name, ".len > 0 { n += ", tag, " + proto.lenSize(", name, ".len * ", intToString(width), "); }");
+                        } else {
+                            line(e, 2, "if ", name, ".len > 0 {");
+                            line(e, 3, "body : i64 = 0;");
+                            line(e, 3, "for v in ", name, " { body += ", e.valueSize(f.type, "v"), "; }");
+                            line(e, 3, "n += ", tag, " + proto.lenSize(body);");
+                            line(e, 2, "}");
+                        }
+                    } else if width := fixedSize(f.type) {
+                        line(e, 2, "n += ", name, ".len * ", intToString(tagSize(f.number) + width), ";");
+                    } else if f.type == .message {
+                        line(e, 2, "for *v in ", name, " { n += ", tag, " + ", e.valueSize(f.type, "v"), "; }");
+                    } else {
+                        line(e, 2, "for v in ", name, " { n += ", tag, " + ", e.valueSize(f.type, "v"), "; }");
+                    }
+                }
+                case .map: |key| {
+                    keyType := schema.FieldType.scalar{key};
+                    if e.settings.maps == .hashMap {
+                        line(e, 2, "if ", name, ".len > 0 {");
+                        line(e, 3, "it := ", name, ".iterator();");
+                        line(e, 3, "while kv := it.next() { n += ", tag, " + proto.lenSize(", e.entrySize(keyType, "kv.keyPtr.*"), " + ", e.entrySize(f.type, "kv.valuePtr.*"), "); }");
+                        line(e, 2, "}");
+                    } else {
+                        line(e, 2, "for *kv in ", name, " { n += ", tag, " + proto.lenSize(", e.entrySize(keyType, "kv.key"), " + ", e.entrySize(f.type, "kv.value"), "); }");
+                    }
+                }
+            }
+        }
+        for *o, k in m.oneofs, 0.. {
+            name := concat("self.", ident(info.oneofFields[k]));
+            line(e, 2, "if ", name, " != null {");
+            line(e, 3, "match ", name, "?! {");
+            for *f, j in m.fields, 0.. {
+                if f.oneof != k { continue; }
+                member := ident(info.fields[j]);
+                value := concat(name, "?!.", member);
+                line(e, 4, "case .", member, ": n += ", intToString(tagSize(f.number)), " + ", e.valueSize(f.type, value), ";");
+            }
+            line(e, 3, "}");
+            line(e, 2, "}");
+        }
+        line(e, 2, "n");
+        line(e, 1, "}");
+    }
+
+    // The size of a key or a value in a map entry, with its tag.
+    entrySize :: (e: *Emitter, t: schema.FieldType, v: string) -> string {
+        if width := fixedSize(t) { return intToString(1 + width); }
+        concat("1 + ", e.valueSize(t, v))
+    }
+
+    // `n += <tag> + <size>`, folded where the size is fixed.
+    fixedOr :: (e: *Emitter, f: *schema.Field, tag: string, name: string) -> string {
+        if width := fixedSize(f.type) { return intToString(tagSize(f.number) + width); }
+        concat(tag, " + ", e.valueSize(f.type, name))
+    }
+
+    // Whether the value at `v` of `t` is written: whether it is not zero.
+    present :: (e: *Emitter, t: schema.FieldType, v: string) -> string {
+        match t {
+            case .scalar: |s| {
+                if s == .`bool { return v; }
+                if s == .`string or s == .bytes { return concat(v, ".len > 0"); }
+                if s == .float { return concat("@reinterpret(u32, ", v, ") != 0"); }
+                if s == .double { return concat("@reinterpret(u64, ", v, ") != 0"); }
+                return concat(v, " != 0");
+            }
+            case .enumeration: |r| return concat(v, " != ", e.zero(t));
+            case .message: return concat(v, " != null");
+        }
+    }
+
+    packed :: (e: *Emitter, f: *schema.Field) -> bool {
+        if f.type == .message { return false; }
+        if f.type == .scalar and (f.type.scalar == .`string or f.type.scalar == .bytes) { return false; }
+        f.packed ?? true
+    }
+
+    // Writes the value at `v` of `t`, and then its tag: since a Writer fills
+    // its bytes from the end, the tag lands in front of the value.
+    // `pointer`: the place holds a message that holds itself by its pointer.
+    write :: (e: *Emitter, depth: i64, t: schema.FieldType, v: string, number: u32, pointer: bool) {
+        match t {
+            case .message: |r| {
+                if pointer and e.msg(r).holdsSelf {
+                    line(e, depth, "w.message(", v, ");");
+                } else {
+                    line(e, depth, "w.message(*", v, ");");
+                }
+            }
+            else: line(e, depth, "w.", writeName(t), "(", v, ");");
+        }
+        line(e, depth, "w.tag(", intToString(number), ", .", wireName(t), ");");
+    }
+
+    // The fields from the last number to the first: a oneof's members that
+    // come one after the other in that order are written by one match.
+    encode :: (e: *Emitter, m: *schema.Message, info: *MessageInfo, tname: string) {
+        line(e, 1, "encode :: (self: *", tname, ", w: *proto.Writer) {");
+        line(e, 2, "w.raw(self.unknown.items);");
+        order : List(i64) = .{};
+        for i in 0..m.fields.len { order.append(i); }
+        for i in 1..order.len {
+            j := i;
+            while j > 0 and m.fields[order.items[j - 1]].number < m.fields[order.items[j]].number {
+                tmp := order.items[j];
+                order.items[j] = order.items[j - 1];
+                order.items[j - 1] = tmp;
+                j -= 1;
+            }
+        }
+        i := 0;
+        while i < order.len {
+            k := order.items[i];
+            f : *schema.Field = *m.fields[k];
+            if o := f.oneof {
+                end := i;
+                while end < order.len and m.fields[order.items[end]].oneof == o { end += 1; }
+                name := concat("self.", ident(info.oneofFields[o]));
+                line(e, 2, "if ", name, " != null {");
+                line(e, 3, "match ", name, "?! {");
+                for j in i..end {
+                    g : *schema.Field = *m.fields[order.items[j]];
+                    member := ident(info.fields[order.items[j]]);
+                    line(e, 4, "case .", member, ": {");
+                    e.write(5, g.type, concat(name, "?!.", member), g.number, true);
+                    line(e, 4, "}");
+                }
+                count := 0;
+                for g in m.fields {
+                    if g.oneof == o { count += 1; }
+                }
+                if end - i < count { line(e, 4, "else: {}"); }
+                line(e, 3, "}");
+                line(e, 2, "}");
+                i = end;
+                continue;
+            }
+            i += 1;
+            name := concat("self.", ident(info.fields[k]));
+            match f.cardinality {
+                case .singular: {
+                    if f.type == .message {
+                        line(e, 2, "if ", name, " != null {");
+                        e.write(3, f.type, concat(name, "?!"), f.number, true);
+                    } else {
+                        line(e, 2, "if ", e.present(f.type, name), " {");
+                        if f.type == .scalar and f.type.scalar == .`bool {
+                            e.write(3, f.type, "true", f.number, false);
+                        } else {
+                            e.write(3, f.type, name, f.number, false);
+                        }
+                    }
+                    line(e, 2, "}");
+                }
+                case .optional: {
+                    if f.type == .message {
+                        line(e, 2, "if ", name, " != null {");
+                        e.write(3, f.type, concat(name, "?!"), f.number, true);
+                    } else {
+                        line(e, 2, "if v := ", name, " {");
+                        e.write(3, f.type, "v", f.number, false);
+                    }
+                    line(e, 2, "}");
+                }
+                case .repeated: {
+                    if e.packed(f) {
+                        line(e, 2, "if ", name, ".len > 0 {");
+                        line(e, 3, "start := w.len;");
+                        line(e, 3, "i := ", name, ".len;");
+                        line(e, 3, "while i > 0 {");
+                        line(e, 4, "i -= 1;");
+                        line(e, 4, "w.", writeName(f.type), "(", name, "[i]);");
+                        line(e, 3, "}");
+                        line(e, 3, "w.varint((w.len - start).(u64));");
+                        line(e, 3, "w.tag(", intToString(f.number), ", .len);");
+                        line(e, 2, "}");
+                    } else {
+                        line(e, 2, "if ", name, ".len > 0 {");
+                        line(e, 3, "i := ", name, ".len;");
+                        line(e, 3, "while i > 0 {");
+                        line(e, 4, "i -= 1;");
+                        e.write(4, f.type, concat(name, "[i]"), f.number, false);
+                        line(e, 3, "}");
+                        line(e, 2, "}");
+                    }
+                }
+                case .map: |key| {
+                    keyType := schema.FieldType.scalar{key};
+                    line(e, 2, "if ", name, ".len > 0 {");
+                    if e.settings.maps == .hashMap {
+                        line(e, 3, "it := ", name, ".iterator();");
+                        line(e, 3, "while kv := it.next() {");
+                        line(e, 4, "start := w.len;");
+                        e.write(4, f.type, "kv.valuePtr.*", 2, false);
+                        e.write(4, keyType, "kv.keyPtr.*", 1, false);
+                    } else {
+                        line(e, 3, "i := ", name, ".len;");
+                        line(e, 3, "while i > 0 {");
+                        line(e, 4, "i -= 1;");
+                        line(e, 4, "start := w.len;");
+                        e.write(4, f.type, concat(name, "[i].value"), 2, false);
+                        e.write(4, keyType, concat(name, "[i].key"), 1, false);
+                    }
+                    line(e, 4, "w.varint((w.len - start).(u64));");
+                    line(e, 4, "w.tag(", intToString(f.number), ", .len);");
+                    line(e, 3, "}");
+                    line(e, 2, "}");
+                }
+            }
+        }
+        line(e, 1, "}");
+    }
+
+    // A case of `decode`'s match: the whole tag of field `number` with the
+    // wire type `wire`.
+    caseOf :: (e: *Emitter, depth: i64, number: u32, wire: u32) {
+        for 0..depth { e.out.write("    "); }
+        e.put("case ");
+        hexTag(*e.out, ((number << 3) | wire).(u64));
+        e.put(":");
+    }
+
+    // Reads a value of `t` into the place `into`, which is set with `=`.
+    // A message is read into the place as it is.
+    readInto :: (e: *Emitter, depth: i64, t: schema.FieldType, into: string) {
+        match t {
+            case .message: |r| {
+                if e.msg(r).holdsSelf {
+                    line(e, depth, "try r.message(", into, ");");
+                } else {
+                    line(e, depth, "try r.message(*", into, ");");
+                }
+            }
+            else: line(e, depth, into, " = try r.", readName(t), "();");
+        }
+    }
+
+    decode :: (e: *Emitter, m: *schema.Message, info: *MessageInfo, tname: string) {
+        line(e, 1, "decode :: (self: *", tname, ", r: *proto.Reader) -> !proto.Error {");
+        for *f, k in m.fields, 0.. {
+            if f.cardinality == .repeated or (f.cardinality == .map and e.settings.maps == .pairs) {
+                name := concat("self.", ident(info.fields[k]));
+                got := concat(LIST, intToString(f.number));
+                line(e, 2, got, " := proto.listOf(", name, ");");
+                line(e, 2, "defer { ", name, " = ", got, ".items; }");
+            }
+        }
+        line(e, 2, "while r.more() {");
+        line(e, 3, "t := try r.tag();");
+        if m.fields.len == 0 {
+            line(e, 3, "try r.keep(t, *self.unknown);");
+            line(e, 2, "}");
+            line(e, 1, "}");
+            return;
+        }
+        line(e, 3, "match t {");
+        for *f, k in m.fields, 0.. {
+            name := concat("self.", ident(info.fields[k]));
+            got := concat(LIST, intToString(f.number));
+            if o := f.oneof {
+                holder := concat("self.", ident(info.oneofFields[o]));
+                payload := ident(info.oneofTypes[o]);
+                member := ident(info.fields[k]);
+                e.caseOf(4, f.number, wireOf(f.type));
+                match f.type {
+                    case .message: |r| {
+                        mi := e.msg(r);
+                        e.put(" {\n");
+                        line(e, 5, "if ", holder, " == null or ", holder, "?! != .", member, " {");
+                        if mi.holdsSelf {
+                            line(e, 6, "p := mem.create(context.allocator, ", ident(mi.name), ");");
+                            line(e, 6, "p.* = ", ident(mi.name), "{};");
+                            line(e, 6, holder, " = ", payload, ".", member, "{p};");
+                        } else {
+                            line(e, 6, holder, " = ", payload, ".", member, "{};");
+                        }
+                        line(e, 5, "}");
+                        e.readInto(5, f.type, concat(holder, "?!.", member));
+                        line(e, 4, "}");
+                    }
+                    else: e.put(concat(" ", holder, " = ", payload, ".", member, "{try r.", readName(f.type), "()};\n"));
+                }
+                continue;
+            }
+            match f.cardinality {
+                case .singular: {
+                    if f.type == .message {
+                        e.singleMessage(f, name);
+                    } else {
+                        e.caseOf(4, f.number, wireOf(f.type));
+                        e.put(concat(" ", name, " = try r.", readName(f.type), "();\n"));
+                    }
+                }
+                case .optional: {
+                    if f.type == .message {
+                        e.singleMessage(f, name);
+                    } else {
+                        e.caseOf(4, f.number, wireOf(f.type));
+                        e.put(concat(" ", name, " = try r.", readName(f.type), "();\n"));
+                    }
+                }
+                case .repeated: {
+                    if f.type == .message {
+                        mi := e.msg(f.type.message);
+                        e.caseOf(4, f.number, 2);
+                        e.put(" {\n");
+                        line(e, 5, got, ".append(", ident(mi.name), "{});");
+                        line(e, 5, "try r.message(*", got, ".items[", got, ".len - 1]);");
+                        line(e, 4, "}");
+                    } else if f.type == .scalar and (f.type.scalar == .`string or f.type.scalar == .bytes) {
+                        e.caseOf(4, f.number, 2);
+                        e.put(concat(" ", got, ".append(try r.", readName(f.type), "());\n"));
+                    } else {
+                        e.caseOf(4, f.number, wireOf(f.type));
+                        e.put(concat(" ", got, ".append(try r.", readName(f.type), "());\n"));
+                        e.caseOf(4, f.number, 2);
+                        e.put(" {\n");
+                        line(e, 5, "outer := try r.open();");
+                        if width := fixedSize(f.type) {
+                            line(e, 5, got, ".ensureCapacity(", got, ".len + (r.end - r.pos) / ", intToString(width), ");");
+                        }
+                        line(e, 5, "while r.more() { ", got, ".append(try r.", readName(f.type), "()); }");
+                        line(e, 5, "r.close(outer);");
+                        line(e, 4, "}");
+                    }
+                }
+                case .map: |key| {
+                    keyType := schema.FieldType.scalar{key};
+                    e.caseOf(4, f.number, 2);
+                    e.put(" {\n");
+                    line(e, 5, "kv := proto.Entry(", scalarType(key), ", ", e.valueType(f.type, false), "){ key = ", e.zero(keyType), ", value = ", e.zero(f.type), " };");
+                    line(e, 5, "outer := try r.open();");
+                    line(e, 5, "while r.more() {");
+                    line(e, 6, "et := try r.tag();");
+                    line(e, 6, "match et {");
+                    e.caseOf(7, 1, wireOf(keyType));
+                    e.put(concat(" kv.key = try r.", readName(keyType), "();\n"));
+                    e.caseOf(7, 2, wireOf(f.type));
+                    if f.type == .message {
+                        e.put(" try r.message(*kv.value);\n");
+                    } else {
+                        e.put(concat(" kv.value = try r.", readName(f.type), "();\n"));
+                    }
+                    line(e, 7, "else: try r.skip(et);");
+                    line(e, 6, "}");
+                    line(e, 5, "}");
+                    line(e, 5, "r.close(outer);");
+                    if e.settings.maps == .hashMap {
+                        line(e, 5, name, ".put(kv.key, kv.value);");
+                    } else {
+                        line(e, 5, got, ".append(kv);");
+                    }
+                    line(e, 4, "}");
+                }
+            }
+        }
+        line(e, 4, "else: try r.keep(t, *self.unknown);");
+        line(e, 3, "}");
+        line(e, 2, "}");
+        line(e, 1, "}");
+    }
+
+    // The case of a field of one message: a second one on the wire merges
+    // into the first.
+    singleMessage :: (e: *Emitter, f: *schema.Field, name: string) {
+        mi := e.msg(f.type.message);
+        e.caseOf(4, f.number, 2);
+        e.put(" {\n");
+        if mi.holdsSelf {
+            line(e, 5, "if ", name, " == null {");
+            line(e, 6, "p := mem.create(context.allocator, ", ident(mi.name), ");");
+            line(e, 6, "p.* = ", ident(mi.name), "{};");
+            line(e, 6, name, " = p;");
+            line(e, 5, "}");
+            line(e, 5, "try r.message(", name, "?!);");
+        } else {
+            line(e, 5, "if ", name, " == null { ", name, " = ", ident(mi.name), "{}; }");
+            line(e, 5, "try r.message(*", name, "?!);");
+        }
+        line(e, 4, "}");
+    }
+}
+
+private scalarType :: (s: schema.Scalar) -> string {
+    if s == .double { return "f64"; }
+    if s == .float { return "f32"; }
+    if s == .int32 or s == .sint32 or s == .sfixed32 { return "i32"; }
+    if s == .int64 or s == .sint64 or s == .sfixed64 { return "i64"; }
+    if s == .uint32 or s == .fixed32 { return "u32"; }
+    if s == .uint64 or s == .fixed64 { return "u64"; }
+    if s == .`bool { return "bool"; }
+    "string"
+}
+
+// The bytes of a value of `t`; null where they depend on the value.
+private fixedSize :: (t: schema.FieldType) -> ?i64 {
+    if t != .scalar { return null; }
+    s := t.scalar;
+    if s == .double or s == .fixed64 or s == .sfixed64 { return 8; }
+    if s == .float or s == .fixed32 or s == .sfixed32 { return 4; }
+    if s == .`bool { return 1; }
+    null
+}
+
+private wireOf :: (t: schema.FieldType) -> u32 {
+    match t {
+        case .scalar: |s| {
+            if s == .double or s == .fixed64 or s == .sfixed64 { return 1; }
+            if s == .float or s == .fixed32 or s == .sfixed32 { return 5; }
+            if s == .`string or s == .bytes { return 2; }
+            return 0;
+        }
+        case .enumeration: return 0;
+        case .message: return 2;
+    }
+}
+
+private wireName :: (t: schema.FieldType) -> string {
+    w := wireOf(t);
+    if w == 0 { return "varint"; }
+    if w == 1 { return "fixed64"; }
+    if w == 2 { return "len"; }
+    "fixed32"
+}
+
+// The name of the method of Writer, and of Reader, for a value of `t`.
+private writeName :: (t: schema.FieldType) -> string {
+    match t {
+        case .scalar: |s| {
+            match s {
+                case .double: return "double";
+                case .float: return "float";
+                case .int32: return "int32";
+                case .int64: return "int64";
+                case .uint32: return "uint32";
+                case .uint64: return "uint64";
+                case .sint32: return "sint32";
+                case .sint64: return "sint64";
+                case .fixed32: return "fixed32";
+                case .fixed64: return "fixed64";
+                case .sfixed32: return "sfixed32";
+                case .sfixed64: return "sfixed64";
+                case .`bool: return "bool";
+                case .`string: return "str";
+                case .bytes: return "bytes";
+            }
+        }
+        case .enumeration: return "int32";
+        case .message: return "message";
+    }
+}
+
+private readName :: (t: schema.FieldType) -> string => writeName(t);

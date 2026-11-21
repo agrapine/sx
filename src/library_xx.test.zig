@@ -49,9 +49,29 @@ fn scan(a: std.mem.Allocator, io: std.Io, dir_abs: []const u8, hits: *usize) !vo
     }
 }
 
+// A string literal, a char literal or a comment holds text, not a
+// conversion.
 fn hasXxToken(line: []const u8) bool {
     var i: usize = 0;
     while (i + 2 <= line.len) : (i += 1) {
+        switch (line[i]) {
+            '"' => {
+                i += 1;
+                while (i < line.len and line[i] != '"') : (i += 1) {
+                    if (line[i] == '\\') i += 1;
+                }
+                continue;
+            },
+            '\'' => {
+                var end = i + 1;
+                if (end < line.len and line[end] == '\\') end += 1;
+                end += 1;
+                if (end < line.len and line[end] == '\'') i = end;
+                continue;
+            },
+            '/' => if (line[i + 1] == '/') return false,
+            else => {},
+        }
         if (line[i] != 'x' or line[i + 1] != 'x') continue;
         if (i > 0 and isIdent(line[i - 1])) continue;
         if (i + 2 < line.len and isIdent(line[i + 2])) continue;
