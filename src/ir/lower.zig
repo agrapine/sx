@@ -5342,6 +5342,7 @@ pub const Lowering = struct {
     pub const closureShapeKey = lower_error.closureShapeKey;
     pub const returnValuePart = lower_error.returnValuePart;
     pub const shapeKeyOfCallee = lower_error.shapeKeyOfCallee;
+    pub const convergedCallableChannel = lower_error.convergedCallableChannel;
 
     // --- lower/comptime.zig (lower_comptime) ---
     pub const SelectedConst = lower_comptime.SelectedConst;

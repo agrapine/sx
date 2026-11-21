@@ -2338,6 +2338,15 @@ pub fn returnValuePart(self: *Lowering, ret: TypeId) TypeId {
     return self.failableSuccessType(ret);
 }
 
+/// The set that the channel `chan` of a callable with `params` and `ret`
+/// stands for. A bare `!` stands for the set its shape converges to, once a
+/// literal of that shape is recorded. Every other channel stands for itself.
+pub fn convergedCallableChannel(self: *Lowering, params: []const TypeId, ret: TypeId, chan: TypeId) TypeId {
+    if (!self.channelIsPlaceholder(chan)) return chan;
+    const tags = self.shape_inferred_sets.get(self.closureShapeKey(params, self.returnValuePart(ret))) orelse return chan;
+    return self.module.types.errorSetType(.empty, tags);
+}
+
 /// Shape key of a call's callee expression when it's a closure/fn-type slot
 /// (variable, field, index — anything with a `.closure`/`.function` type),
 /// for the program-wide shape-union widening lookup. Null for non-callables.

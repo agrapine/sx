@@ -7341,9 +7341,11 @@ protocol method keeps the channel it is written with — `Io.suspendRaw` is
 A generic callability bound `$F/() -> ($R, !)` accepts any failable channel,
 named or inferred, and does not stamp `!` onto a lambda. Naming the set
 (`$F/() -> (T, !E)`) is exact, like a slot. In a parameter type, `!$E`
-introduces a binder that takes the callable's channel. `!E` names the error set
-that a type parameter `E` holds, and an instance that binds `E` to a type that
-is not an error set is an error:
+introduces a binder that takes the callable's channel. In a bound, a lambda's
+bare `!` gives `E` the set its shape converges to. A `Closure` or
+function-pointer slot takes the lambda's own `!`. `!E` names the error set that
+a type parameter `E` holds, and an instance that binds `E` to a type that is
+not an error set is an error:
 
 ```sx
 run :: (w: $F/() -> ($R, !$E)) -> (R, !E) { return try w(); }

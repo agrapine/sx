@@ -959,6 +959,15 @@ pub fn matchTypeParamStatic(type_node: *const Node, tp_name: []const u8) bool {
     };
 }
 
+/// Whether `bound` is a function-type bound whose result channel is the binder
+/// `!$tp_name`.
+fn boundBindsChannel(bound: *const Node, tp_name: []const u8) bool {
+    if (bound.data != .function_type_expr) return false;
+    const n = Lowering.astChannelNode(bound.data.function_type_expr.return_type) orelse return false;
+    const ete = n.data.error_type_expr;
+    return ete.binder and std.mem.eql(u8, ete.operands[0], tp_name);
+}
+
 /// What a binder is matched against: an argument a call passes, or a value a
 /// body hands back.
 const Source = enum { argument, returned };
@@ -999,7 +1008,12 @@ fn extractBinder(self: *Lowering, type_node: *const Node, arg_ty: TypeId, tp_nam
                 break :blk arg_ty;
             }
             for (te.protocol_constraints) |b| {
-                if (extractBinder(self, b, arg_ty, tp_name, from)) |ety| break :blk ety;
+                const ety = extractBinder(self, b, arg_ty, tp_name, from) orelse continue;
+                // A bound is not a slot: a callable's bare `!` gives its
+                // channel binder the set it converges to.
+                if (boundBindsChannel(b, tp_name)) if (self.callableSigOf(arg_ty)) |sig|
+                    break :blk self.convergedCallableChannel(sig.params, sig.ret, ety);
+                break :blk ety;
             }
             // The init's own type argument, inferred from the argument's
             // ordinary type — or, for a forwarded initializer, from its target.
