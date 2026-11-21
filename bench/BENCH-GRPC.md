@@ -480,42 +480,44 @@ python3 bench/grpc/report.py --clients bench/grpc/results/call-streams.jsonl
 ```
 
 The lines of `results/call-streams.jsonl` are from 2026-11-21, in a new VM
-from the same `machine.yaml` on the host of the tables above. Each client ran
-three times in each cell, one client after the other. Other processes of the
-host used at most 2 cores during the run. With 128 calls in flight, the sx
-client runs on one thread, and the load generator on 4.
+from the same `machine.yaml` on the Apple M2 Max host of the tables above.
+Each client ran three times in each cell, one client after the other. Other
+processes of the host used 1.1 cores at the median of the run, 2 cores at the
+90th percentile and at most 6.5 cores. `hostload.py` names two runs of the
+file that saw more than 3 cores. With 128 calls in flight, the sx client runs
+on one thread, and the load generator on 4.
 
 Stream calls, pingpong, 1 in flight, by client:
 
 | transport | cores | server | client | calls/s | spread | p50 µs | p99 µs | client CPU µs/call | server CPU µs/call | server allocs/call | server bytes/call |
 |---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| h2c | 1 | tonic | loadgen | 23,746 | 2% | 42.2 | 51.7 | 13.53 | 14.29 | 1.0 | 25 |
-| h2c | 1 | tonic | sx | 24,679 | 2% | 40.8 | 49.2 | 11.91 | 14.34 | 1.0 | 25 |
-| h2c | 1 | go | loadgen | 22,337 | 1% | 45.5 | 56.7 | 16.12 | 20.41 | 14.0 | 479 |
-| h2c | 1 | go | sx | 23,416 | 1% | 43.9 | 52.5 | 14.35 | 19.73 | 14.0 | 479 |
-| tls | 1 | tonic | loadgen | 22,703 | 1% | 44.3 | 53.8 | 14.54 | 15.06 | 3.0 | 183 |
-| tls | 1 | tonic | sx | 22,675 | 2% | 44.0 | 54.1 | 14.38 | 15.17 | 3.0 | 183 |
-| tls | 1 | go | loadgen | 21,551 | 1% | 47.1 | 58.5 | 17.69 | 20.28 | 14.0 | 481 |
-| tls | 1 | go | sx | 21,708 | 0% | 46.6 | 57.4 | 16.95 | 20.45 | 14.0 | 479 |
+| h2c | 1 | tonic | loadgen | 23,831 | 18% | 42.3 | 50.7 | 14.18 | 13.85 | 1.0 | 25 |
+| h2c | 1 | tonic | sx | 26,050 | 11% | 40.6 | 47.8 | 12.44 | 13.05 | 1.0 | 25 |
+| h2c | 1 | go | loadgen | 21,835 | 12% | 47.5 | 55.9 | 16.67 | 20.24 | 14.0 | 481 |
+| h2c | 1 | go | sx | 23,687 | 9% | 43.4 | 53.5 | 14.35 | 19.76 | 14.0 | 479 |
+| tls | 1 | tonic | loadgen | 24,108 | 21% | 43.2 | 52.4 | 13.84 | 14.58 | 3.0 | 183 |
+| tls | 1 | tonic | sx | 23,911 | 14% | 43.0 | 53.1 | 13.72 | 14.89 | 3.0 | 183 |
+| tls | 1 | go | loadgen | 22,278 | 17% | 46.1 | 57.7 | 17.29 | 20.34 | 14.0 | 481 |
+| tls | 1 | go | sx | 23,531 | 18% | 44.6 | 70.8 | 15.89 | 20.82 | 14.0 | 479 |
 
 The sx client, stream calls, pingpong, median over its time runs:
 
 | allocations from context.allocator per call | their bytes per call | mallocs per call | peak RSS MiB |
 |---:|---:|---:|---:|
-| 1.00 | 54 | 0.0000 | 2.6 |
+| 1.00 | 54 | 0.0000 | 2.7 |
 
 Unary calls, saturated, 128 in flight, by client:
 
 | transport | cores | server | client | calls/s | spread | p50 µs | p99 µs | client CPU µs/call | server CPU µs/call | server allocs/call | server bytes/call |
 |---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| h2c | 1 | tonic | loadgen | 157,570 | 1% | 828.9 | 1,266.7 | 5.24 | 6.35 | 35.0 | 22,613 |
-| h2c | 1 | tonic | sx | 174,708 | 1% | 743.2 | 1,160.0 | 3.79 | 5.72 | 37.0 | 22,677 |
-| h2c | 1 | go | loadgen | 123,983 | 0% | 970.2 | 2,136.1 | 3.42 | 8.05 | 54.2 | 3,758 |
-| h2c | 1 | go | sx | 131,723 | 1% | 917.0 | 1,970.0 | 2.69 | 7.59 | 58.4 | 3,810 |
-| tls | 1 | tonic | loadgen | 147,882 | 2% | 888.8 | 1,341.4 | 5.71 | 6.76 | 37.1 | 22,890 |
-| tls | 1 | tonic | sx | 161,815 | 2% | 801.6 | 1,270.0 | 4.85 | 6.18 | 39.7 | 23,004 |
-| tls | 1 | go | loadgen | 118,044 | 0% | 992.8 | 2,224.1 | 3.61 | 8.49 | 54.2 | 3,764 |
-| tls | 1 | go | sx | 116,478 | 1% | 998.2 | 2,170.0 | 3.95 | 8.59 | 58.2 | 3,802 |
+| h2c | 1 | tonic | loadgen | 152,656 | 5% | 817.2 | 1,435.6 | 5.52 | 6.55 | 35.0 | 22,612 |
+| h2c | 1 | tonic | sx | 157,366 | 5% | 788.5 | 1,670.0 | 4.52 | 6.35 | 37.0 | 22,683 |
+| h2c | 1 | go | loadgen | 114,103 | 1% | 1,025.0 | 2,482.2 | 3.82 | 8.73 | 54.2 | 3,762 |
+| h2c | 1 | go | sx | 115,503 | 3% | 999.1 | 2,480.0 | 3.46 | 8.66 | 58.4 | 3,808 |
+| tls | 1 | tonic | loadgen | 144,765 | 3% | 866.3 | 1,538.0 | 5.93 | 6.84 | 37.1 | 22,887 |
+| tls | 1 | tonic | sx | 148,853 | 5% | 854.1 | 1,520.0 | 5.59 | 6.72 | 39.7 | 23,005 |
+| tls | 1 | go | loadgen | 107,695 | 1% | 1,059.8 | 2,607.1 | 4.16 | 9.29 | 54.4 | 3,775 |
+| tls | 1 | go | sx | 101,556 | 1% | 1,130.0 | 2,680.0 | 4.84 | 9.83 | 58.2 | 3,802 |
 
 The sx client, unary calls, saturated, median over its time runs:
 
@@ -527,14 +529,14 @@ Stream calls, saturated, 128 in flight, by client:
 
 | transport | cores | server | client | calls/s | spread | p50 µs | p99 µs | client CPU µs/call | server CPU µs/call | server allocs/call | server bytes/call |
 |---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| h2c | 1 | tonic | loadgen | 384,752 | 1% | 387.3 | 525.3 | 2.56 | 2.60 | 1.0 | 80 |
-| h2c | 1 | tonic | sx | 475,268 | 1% | 277.4 | 428.6 | 2.06 | 2.10 | 1.0 | 81 |
-| h2c | 1 | go | loadgen | 449,721 | 0% | 283.4 | 1,106.9 | 1.58 | 2.22 | 12.3 | 455 |
-| h2c | 1 | go | sx | 464,399 | 2% | 249.9 | 1,050.0 | 1.99 | 2.16 | 12.3 | 455 |
-| tls | 1 | tonic | loadgen | 347,280 | 4% | 429.1 | 569.9 | 2.95 | 2.87 | 1.8 | 227 |
-| tls | 1 | tonic | sx | 284,945 | 1% | 456.1 | 714.6 | 3.51 | 3.43 | 3.0 | 231 |
-| tls | 1 | go | loadgen | 425,157 | 1% | 301.1 | 1,170.4 | 1.76 | 2.35 | 12.2 | 454 |
-| tls | 1 | go | sx | 315,724 | 1% | 384.7 | 1,130.0 | 3.02 | 3.17 | 12.2 | 455 |
+| h2c | 1 | tonic | loadgen | 334,402 | 6% | 415.5 | 657.4 | 2.91 | 2.99 | 1.0 | 80 |
+| h2c | 1 | tonic | sx | 361,033 | 19% | 347.3 | 713.0 | 2.70 | 2.77 | 1.0 | 81 |
+| h2c | 1 | go | loadgen | 403,879 | 3% | 303.9 | 1,229.8 | 1.81 | 2.44 | 12.3 | 455 |
+| h2c | 1 | go | sx | 375,224 | 3% | 293.7 | 1,290.0 | 2.46 | 2.65 | 12.3 | 455 |
+| tls | 1 | tonic | loadgen | 324,375 | 7% | 438.3 | 658.9 | 3.04 | 3.04 | 1.8 | 227 |
+| tls | 1 | tonic | sx | 241,624 | 8% | 498.5 | 964.4 | 4.12 | 4.00 | 3.0 | 230 |
+| tls | 1 | go | loadgen | 378,535 | 6% | 324.1 | 1,299.5 | 2.00 | 2.61 | 12.2 | 454 |
+| tls | 1 | go | sx | 277,297 | 17% | 409.1 | 1,340.0 | 3.40 | 3.54 | 12.2 | 455 |
 
 The sx client, stream calls, saturated, median over its time runs:
 
@@ -543,18 +545,18 @@ The sx client, stream calls, saturated, median over its time runs:
 | 1.00 | 54 | 0.0000 | 13.5 |
 
 - With one stream call in flight, the sx client makes more calls a second
-  than the load generator against tonic and grpc-go over cleartext (4% and
-  5% more), and the same within 1% over TLS. It spends less processor time
-  on a call in each of the four cells.
+  than the load generator in three of the four cells (6% to 9% more), and 1%
+  fewer against tonic over TLS. It spends less processor time on a call in
+  each of the four cells.
 - With 128 unary calls in flight on one thread, the sx client makes more
   calls a second than the load generator on 4 threads in three of the four
-  cells (6% to 11% more). Against grpc-go over TLS it makes 1% fewer.
-- With 128 stream calls in flight over cleartext, the sx client makes 24%
-  more calls a second than the load generator against tonic, and 3% more
-  against grpc-go. Over TLS it makes 18% fewer against tonic and 26% fewer
-  against grpc-go, and the server spends 19% and 35% more processor time on
+  cells (1% to 3% more). Against grpc-go over TLS it makes 6% fewer.
+- With 128 stream calls in flight over cleartext, the sx client makes 8%
+  more calls a second than the load generator against tonic, and 7% fewer
+  against grpc-go. Over TLS it makes 25% fewer against tonic and 27% fewer
+  against grpc-go, and the server spends 32% and 36% more processor time on
   a call. Each fiber of the sx client writes its frame when it sends it, so
   a message can go to the server in a TLS record of its own.
 - A call takes one allocation from context.allocator, the copy of the 54
   bytes of the answer, in each cell. With 128 calls in flight, the peak RSS
-  of the sx client is 13.5 MiB, against 2.6 MiB with one call in flight.
+  of the sx client is 13.5 MiB, against 2.7 MiB with one call in flight.
