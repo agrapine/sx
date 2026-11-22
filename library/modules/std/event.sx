@@ -6,20 +6,23 @@
 // registrations cost nothing — the substrate an httpz-shaped server
 // worker stands on.
 //
-// Backend: kqueue (std/net/kqueue) on darwin, epoll (std/net/epoll) on
-// linux. The whole `Loop` struct is selected per-OS by `inline if @host.os` —
-// callers never see the backend. The two backends differ enough in state
-// that they are separate structs rather than one struct with conditional
-// fields (sx has no conditional struct fields): kqueue carries only its
-// queue fd, while epoll keeps a small per-fd registration table (it has
-// ONE registration per fd with a combined interest mask, and its event
-// echoes back only a single `data` word — we stash the fd there and the
-// table maps fd → the caller's udata).
+// Backend: kqueue (std/net/kqueue) on darwin. On linux, io_uring
+// (std/net/uring), and epoll (std/net/epoll) where the kernel refuses
+// io_uring. The whole `Loop` struct is selected per-OS by `inline if @host.os`
+// — callers never see the backend. The backends differ enough in state that
+// they are separate structs rather than one struct with conditional fields
+// (sx has no conditional struct fields): kqueue carries only its queue fd,
+// io_uring keeps its ring and a table of interest indexed by fd, and epoll
+// keeps a small per-fd registration table (it has ONE registration per fd
+// with a combined interest mask, and its event echoes back only a single
+// `data` word — we stash the fd there and the table maps fd → the caller's
+// udata).
 //
 // Interest is per direction: read and write are registered and removed
 // independently. On kqueue these are independent EVFILT_* filters; on
-// epoll the Loop composes the combined EPOLLIN/EPOLLOUT mask internally
-// and issues EPOLL_CTL_ADD/MOD/DEL. The typical server pattern: read
+// io_uring each direction is a poll of its own; on epoll the Loop composes
+// the combined EPOLLIN/EPOLLOUT mask internally and issues
+// EPOLL_CTL_ADD/MOD/DEL. The typical server pattern: read
 // interest for a connection's whole life, write interest only while a
 // partial response is pending.
 //
@@ -28,13 +31,16 @@
 // deadline math the caller does with `deadlineIn`/`expired` between
 // waits, passing the nearest deadline as `wait`'s timeout.
 //
-// The two backends behave identically apart from `nbytes`: kqueue reports the
-// pending byte count, epoll reports 0. examples/event/1632 exercises the whole
-// facade surface (addRead/write, addWake/wake, wait, del_*, EOF) on the
-// kqueue path; examples/event/1633 corpus-locks the layout-sensitive epoll ABI.
-// A Loop example pulls in the std barrel — an ~18k-line IR dump that churns on
-// any unrelated std change — so the epoll runtime path is not corpus-snapshotted
-// and is exercised by a static aarch64-linux build run under a Linux VM.
+// `nbytes` differs: kqueue reports the pending byte count, io_uring and
+// epoll report 0. On io_uring an interest change reaches the kernel at the
+// next `wait` or `flush`, and a fd that stays ready can report at a later
+// wait than on epoll (see the io_uring backend).
+// examples/event/1632 exercises the whole facade surface (addRead/write,
+// addWake/wake, wait, del_*, EOF) on the kqueue path; examples/event/1633
+// corpus-locks the layout-sensitive epoll ABI. A Loop example pulls in the std
+// barrel — an ~18k-line IR dump that churns on any unrelated std change — so
+// the linux runtime paths are not corpus-snapshotted and are exercised by a
+// static aarch64-linux build run under a Linux VM.
 
 event :: scope {
     @import "modules/std/core.sx";
@@ -43,7 +49,7 @@ event :: scope {
     @import "modules/std/socket.sx";
     kqb  :: @import "modules/std/net/kqueue.sx";
     @import "modules/std/time.sx";
-    // The epoll backend is imported INSIDE the `inline if @host.os == .linux`
+    // The linux backends are imported INSIDE the `inline if @host.os == .linux`
     // branch below, never unconditionally. event.sx rides the std.sx barrel,
     // so an unconditional `@import "epoll.sx"` would register epoll's types
     // into EVERY std program's type table on darwin too — drifting every `.ir`
@@ -63,7 +69,7 @@ event :: scope {
     //   err  — the registration itself failed asynchronously;
     //   user — a cross-thread wake() (see addWake), no fd attached;
     //   nbytes — bytes readable / writable-buffer space (backend estimate;
-    //            kqueue reports it, epoll does not → 0 on linux);
+    //            kqueue reports it, io_uring and epoll do not → 0 on linux);
     //   udata  — the word given at registration, verbatim.
     Event :: struct {
         fd: i32 = -1;
@@ -79,8 +85,440 @@ event :: scope {
     inline if @host.os == .linux {
 
     ep :: @import "modules/std/net/epoll.sx";
+    ur :: @import "modules/std/net/uring.sx";
+    @import "modules/std/atomic.sx";
 
-    // ── epoll backend (linux) ──────────────────────────────────────────────
+    // ── io_uring backend (linux) ───────────────────────────────────────────
+    // Interest is a one-shot POLL_ADD for each (fd, direction). A poll that
+    // completes reports its event, and the next wait arms it again while the
+    // interest stays, so a fd that stays ready reports again at a later wait.
+    // An add only records the interest and marks the fd. The next wait (or
+    // `flush`) arms a POLL_ADD for every marked fd, and hands the queued
+    // entries to the kernel in the same io_uring_enter that waits. A wait
+    // that finds completions already in the ring gives them without a system
+    // call, and its armed polls go to the kernel at the first wait that finds
+    // none. Thus, unlike epoll, a fd that stays ready is not reported by a
+    // wait that finds the completion of another fd in the ring.
+    //
+    // A del queues the POLL_REMOVE of the poll in flight at once: the fd can
+    // be closed and its number given to a new file before the next wait, and
+    // the removal reaches the kernel before the poll of the new file. A poll
+    // in flight holds a reference to its file, so a fd closed without a del
+    // stays open until its poll completes. A poll that fails (the fd was
+    // closed before the wait armed it) reports `err` and drops the interest.
+    //
+    // Each poll carries a tag in its user_data: the kind in bits 0..1, the fd
+    // in bits 2..33 and a sequence number above. A completion whose tag is
+    // not the one in flight for its fd (a removed or replaced poll) is
+    // dropped.
+    TAG_READ   :u64: 0;
+    TAG_WRITE  :u64: 1;
+    TAG_WAKE   :u64: 2;
+    TAG_REMOVE :u64: 3;
+
+    // The kernel adds the timeout of a wait to its clock in an i64 of
+    // nanoseconds, so a longer wait goes to the kernel in parts.
+    MAX_WAIT_NS :i64: 1 << 62;
+
+    // The interest of one fd and the polls it has in flight.
+    Watch :: struct {
+        udata: i64 = 0;
+        read: bool = false;
+        write: bool = false;
+        readTag: ?u64 = null;
+        writeTag: ?u64 = null;
+        marked: bool = false;    // in `Ring.marked`
+    }
+
+    Ring :: struct {
+        fd: i32;
+        region: *void = null;       // the submission and completion rings
+        regionLen: i64 = 0;
+        sqesMap: *void = null;
+        sqes: [*]ur.Sqe = null;
+        sqesLen: i64 = 0;
+        sqHead: *atomic.Atomic(u32) = null;
+        sqTail: *atomic.Atomic(u32) = null;
+        sqFlags: *atomic.Atomic(u32) = null;
+        sqMask: u32 = 0;
+        sqEntries: u32 = 0;
+        cqHead: *atomic.Atomic(u32) = null;
+        cqTail: *atomic.Atomic(u32) = null;
+        cqMask: u32 = 0;
+        cqes: [*]ur.Cqe = null;
+        tail: u32 = 0;              // the submission tail this process wrote
+        removeFlags: u8 = 0;
+        seq: u64 = 0;
+        // Indexed by fd.
+        watches: List(Watch) = .{};
+        marked: List(i32) = .{};
+        // The entries that wait for room in the submission queue, oldest
+        // first.
+        backlog: List(ur.Sqe) = .{};
+        wakeFd: ?i32 = null;        // eventfd, created by addWake
+        wakeUdata: i64 = 0;
+        wakeTag: ?u64 = null;
+
+        // A ring of 256 submissions and 4096 completions, or null where the
+        // kernel refuses io_uring or lacks a feature the ring needs.
+        init :: () -> ?Ring {
+            p : ur.Params = .{};
+            fd := ur.setup(256, 4096, ur.IORING_SETUP_COOP_TASKRUN | ur.IORING_SETUP_TASKRUN_FLAG, *p)
+                ?? ur.setup(256, 4096, 0, *p)
+                ?? { return null; };
+            need := ur.IORING_FEAT_SINGLE_MMAP | ur.IORING_FEAT_NODROP | ur.IORING_FEAT_EXT_ARG;
+            if (p.features & need) != need { c.close(fd); return null; }
+            sqLen := p.sqOff.array.(i64) + p.sqEntries.(i64) * 4;
+            cqLen := p.cqOff.cqes.(i64) + p.cqEntries.(i64) * @sizeOf(ur.Cqe);
+            regionLen := if sqLen > cqLen then sqLen else cqLen;
+            region := ur.mapRegion(fd, regionLen, ur.IORING_OFF_SQ_RING) ?? { c.close(fd); return null; };
+            sqesLen := p.sqEntries.(i64) * @sizeOf(ur.Sqe);
+            sqesMap := ur.mapRegion(fd, sqesLen, ur.IORING_OFF_SQES) ?? {
+                ur.munmap(region, regionLen);
+                c.close(fd);
+                return null;
+            };
+            r : Ring = .{
+                fd = fd, region = region, regionLen = regionLen,
+                sqesMap = sqesMap, sqes = sqesMap.([*]ur.Sqe), sqesLen = sqesLen,
+                sqHead = ringAt(region, p.sqOff.head).(*atomic.Atomic(u32)),
+                sqTail = ringAt(region, p.sqOff.tail).(*atomic.Atomic(u32)),
+                sqFlags = ringAt(region, p.sqOff.flags).(*atomic.Atomic(u32)),
+                sqMask = ringAt(region, p.sqOff.ringMask).(*u32).*,
+                sqEntries = p.sqEntries,
+                cqHead = ringAt(region, p.cqOff.head).(*atomic.Atomic(u32)),
+                cqTail = ringAt(region, p.cqOff.tail).(*atomic.Atomic(u32)),
+                cqMask = ringAt(region, p.cqOff.ringMask).(*u32).*,
+                cqes = ringAt(region, p.cqOff.cqes).([*]ur.Cqe),
+            };
+            if (p.features & ur.IORING_FEAT_CQE_SKIP) != 0 { r.removeFlags = ur.IOSQE_CQE_SKIP_SUCCESS; }
+            // Slot i of the submission array names entry i, for good.
+            arr := ringAt(region, p.sqOff.array).([*]u32);
+            i : u32 = 0;
+            while i < p.sqEntries {
+                arr[i.(i64)] = i;
+                i += 1;
+            }
+            r.tail = r.sqTail.load(.relaxed);
+            return r;
+        }
+
+        // Removes every poll in flight before the ring closes: the kernel
+        // tears a closed ring down later, and until then a poll holds its
+        // file open (a listener keeps its port). Where the enter fails, the
+        // teardown of the ring removes the polls.
+        close :: (self: *Ring) {
+            fd : i32 = 0;
+            while fd.(i64) < self.watches.len {
+                self.delRead(fd);
+                self.delWrite(fd);
+                fd += 1;
+            }
+            if t := self.wakeTag { self.pollRemove(t); }
+            self.submit(0, ur.IORING_ENTER_GETEVENTS, null) catch {};
+            ur.munmap(self.sqesMap, self.sqesLen);
+            ur.munmap(self.region, self.regionLen);
+            c.close(self.fd);
+            if w := self.wakeFd { c.close(w); }
+            self.watches.deinit();
+            self.marked.deinit();
+            self.backlog.deinit();
+        }
+
+        // The watch of `fd`, made where the table does not reach it yet.
+        watchOf :: (self: *Ring, fd: i32) -> *Watch {
+            while self.watches.len <= fd.(i64) { self.watches.append(Watch{}); }
+            return *self.watches.items[fd.(i64)];
+        }
+
+        mark :: (self: *Ring, fd: i32) {
+            w : *Watch = *self.watches.items[fd.(i64)];
+            if w.marked { return; }
+            w.marked = true;
+            self.marked.append(fd);
+        }
+
+        addRead :: (self: *Ring, fd: i32, udata: i64) -> !Error {
+            if fd < 0 { raise .Register; }
+            w := self.watchOf(fd);
+            w.udata = udata;
+            w.read = true;
+            self.mark(fd);
+            return;
+        }
+        delRead :: (self: *Ring, fd: i32) {
+            if fd < 0 or fd.(i64) >= self.watches.len { return; }
+            w : *Watch = *self.watches.items[fd.(i64)];
+            w.read = false;
+            if t := w.readTag {
+                self.pollRemove(t);
+                w.readTag = null;
+            }
+        }
+        addWrite :: (self: *Ring, fd: i32, udata: i64) -> !Error {
+            if fd < 0 { raise .Register; }
+            w := self.watchOf(fd);
+            w.udata = udata;
+            w.write = true;
+            self.mark(fd);
+            return;
+        }
+        delWrite :: (self: *Ring, fd: i32) {
+            if fd < 0 or fd.(i64) >= self.watches.len { return; }
+            w : *Watch = *self.watches.items[fd.(i64)];
+            w.write = false;
+            if t := w.writeTag {
+                self.pollRemove(t);
+                w.writeTag = null;
+            }
+        }
+
+        addWake :: (self: *Ring, udata: i64) -> !Error {
+            if self.wakeFd == null {
+                fd := ep.eventfd(0, ep.EFD_CLOEXEC | ep.EFD_NONBLOCK);
+                if fd < 0 { raise .Register; }
+                self.wakeFd = fd;
+            }
+            self.wakeUdata = udata;
+            return;
+        }
+
+        // Thread-safe: writing the eventfd counter is atomic.
+        wake :: (self: *Ring) {
+            if fd := self.wakeFd {
+                one : u64 = 1;
+                c.write(fd, @reinterpret([*]u8, *one), 8);
+            }
+        }
+
+        nextTag :: (self: *Ring, kind: u64, fd: i32) -> u64 {
+            self.seq += 1;
+            return (self.seq << 34) | (fd.(u32).(u64) << 2) | kind;
+        }
+
+        // Writes `e` into the next free submission entry. Where the queue is
+        // full, `e` goes to the backlog, and `submit` moves it into the queue
+        // once the kernel took the entries before it.
+        push :: (self: *Ring, e: ur.Sqe) {
+            if self.backlog.len > 0 or self.tail - self.sqHead.load(.acquire) == self.sqEntries {
+                self.backlog.append(e);
+                return;
+            }
+            self.sqes[(self.tail & self.sqMask).(i64)] = e;
+            self.tail += 1;
+        }
+
+        // Moves backlog entries, oldest first, into the free submission
+        // entries.
+        fill :: (self: *Ring) {
+            k : i64 = 0;
+            while k < self.backlog.len and self.tail - self.sqHead.load(.acquire) != self.sqEntries {
+                self.sqes[(self.tail & self.sqMask).(i64)] = self.backlog.items[k];
+                self.tail += 1;
+                k += 1;
+            }
+            if k == 0 { return; }
+            rest := self.backlog.len - k;
+            if rest > 0 {
+                c.memmove(*self.backlog.items.ptr[0], *self.backlog.items.ptr[k], rest * @sizeOf(ur.Sqe));
+            }
+            self.backlog.len = rest;
+        }
+
+        pollAdd :: (self: *Ring, fd: i32, events: u32, tag: u64) {
+            self.push(ur.Sqe{ opcode = ur.IORING_OP_POLL_ADD, fd = fd, opFlags = events, userData = tag });
+        }
+
+        pollRemove :: (self: *Ring, tag: u64) {
+            self.push(ur.Sqe{ opcode = ur.IORING_OP_POLL_REMOVE, flags = self.removeFlags, fd = -1, addr = tag, userData = TAG_REMOVE });
+        }
+
+        // Arms a poll for each marked fd whose interest has no poll in
+        // flight, and for the wake channel.
+        arm :: (self: *Ring) {
+            i : i64 = 0;
+            while i < self.marked.len {
+                fd := self.marked.items[i];
+                w : *Watch = *self.watches.items[fd.(i64)];
+                w.marked = false;
+                if w.read and w.readTag == null {
+                    t := self.nextTag(TAG_READ, fd);
+                    self.pollAdd(fd, ur.POLLIN | ur.POLLRDHUP, t);
+                    w.readTag = t;
+                }
+                if w.write and w.writeTag == null {
+                    t := self.nextTag(TAG_WRITE, fd);
+                    self.pollAdd(fd, ur.POLLOUT, t);
+                    w.writeTag = t;
+                }
+                i += 1;
+            }
+            self.marked.len = 0;
+            if self.wakeTag == null {
+                if fd := self.wakeFd {
+                    t := self.nextTag(TAG_WAKE, fd);
+                    self.pollAdd(fd, ur.POLLIN, t);
+                    self.wakeTag = t;
+                }
+            }
+        }
+
+        // True when an entry waits to go to the kernel.
+        queued :: (self: *Ring) -> bool {
+            return self.backlog.len > 0 or self.tail != self.sqHead.load(.acquire);
+        }
+
+        // Hands the queued entries to the kernel. With
+        // IORING_ENTER_GETEVENTS in `flags`, the last enter also waits until
+        // `minComplete` completions are in the ring or `ts` passes. An entry
+        // the kernel did not take stays queued.
+        submit :: (self: *Ring, minComplete: u32, flags: u32, ts: ?*ur.KernelTimespec) -> !ur.EnterError {
+            arg : ur.GeteventsArg = .{};
+            if t := ts { arg.ts = @reinterpret(usize, t).(u64); }
+            ext : u32 = if (flags & ur.IORING_ENTER_GETEVENTS) != 0 then ur.IORING_ENTER_EXT_ARG else 0;
+            while self.backlog.len > 0 {
+                self.fill();
+                self.sqTail.store(self.tail, .release);
+                ur.enter(self.fd, self.tail - self.sqHead.load(.acquire), 0, 0, *arg) catch |e| match e {
+                    case .Interrupted: {}
+                    else: { raise e; }
+                };
+            }
+            self.sqTail.store(self.tail, .release);
+            try ur.enter(self.fd, self.tail - self.sqHead.load(.acquire), minComplete, flags | ext, *arg);
+            return;
+        }
+
+        // Moves completions from the ring into `out`, and gives back how many
+        // events it wrote.
+        reap :: (self: *Ring, out: []Event) -> i64 {
+            head := self.cqHead.load(.relaxed);
+            tail := self.cqTail.load(.acquire);
+            n : i64 = 0;
+            while head != tail and n < out.len {
+                cqe := self.cqes[(head & self.cqMask).(i64)];
+                head += 1;
+                kind := cqe.userData & 3;
+                fd := ((cqe.userData >> 2) & 0xffffffff).(u32).(i32);
+                if kind == TAG_REMOVE { continue; }
+                if kind == TAG_WAKE {
+                    if !inFlight(self.wakeTag, cqe.userData) { continue; }
+                    self.wakeTag = null;
+                    drain : u64 = 0;
+                    c.read(fd, @reinterpret([*]u8, *drain), 8);
+                    out[n] = Event{ fd = fd, udata = self.wakeUdata, user = true };
+                    n += 1;
+                    continue;
+                }
+                if fd.(i64) >= self.watches.len { continue; }
+                w : *Watch = *self.watches.items[fd.(i64)];
+                e : Event = .{ fd = fd, udata = w.udata };
+                if kind == TAG_READ {
+                    if !inFlight(w.readTag, cqe.userData) { continue; }
+                    w.readTag = null;
+                    if cqe.res < 0 { w.read = false; }
+                } else {
+                    if !inFlight(w.writeTag, cqe.userData) { continue; }
+                    w.writeTag = null;
+                    if cqe.res < 0 { w.write = false; }
+                }
+                self.mark(fd);
+                if cqe.res < 0 {
+                    e.err = true;
+                } else {
+                    res := cqe.res.(u32);
+                    if (res & ur.POLLIN) != 0  { e.readable = true; }
+                    if (res & ur.POLLOUT) != 0 { e.writable = true; }
+                    if (res & (ur.POLLHUP | ur.POLLRDHUP)) != 0 { e.eof = true; }
+                    if (res & ur.POLLERR) != 0 { e.err = true; }
+                }
+                out[n] = e;
+                n += 1;
+            }
+            self.cqHead.store(head, .release);
+            return n;
+        }
+
+        // An entry that an interrupted or busy enter did not take goes to
+        // the kernel at the next wait or flush.
+        flush :: (self: *Ring) -> !Error {
+            self.arm();
+            if !self.queued() { return; }
+            self.submit(0, 0, null) catch |e| match e {
+                case .Failed: { raise .Wait; }
+                else: {}
+            };
+            return;
+        }
+
+        // The kernel also ends a wait at a signal and at a completion that
+        // `reap` drops (the cancel of a removed poll), so the wait goes on
+        // until `timeoutMs` passed.
+        wait :: (self: *Ring, out: []Event, timeoutMs: i64) -> (i64, !Error) {
+            self.arm();
+            n := self.reap(out);
+            if n > 0 { return n; }
+            if timeoutMs == 0 {
+                // This wait makes no other system call, so it enters the
+                // kernel where a completion waits as task work or for room
+                // in the completion ring.
+                if (self.sqFlags.load(.relaxed) & (ur.IORING_SQ_TASKRUN | ur.IORING_SQ_CQ_OVERFLOW)) != 0 {
+                    self.submit(0, ur.IORING_ENTER_GETEVENTS, null) catch |e| match e {
+                        case .Failed: { raise .Wait; }
+                        else: {}
+                    };
+                } else {
+                    if !self.queued() { return 0; }
+                    self.submit(0, 0, null) catch |e| match e {
+                        case .Failed: { raise .Wait; }
+                        else: {}
+                    };
+                }
+                return self.reap(out);
+            }
+            deadline : ?i64 = null;
+            left : i64 = 0;
+            if timeoutMs > 0 {
+                now := time.monoNs();
+                left = if timeoutMs > (i64.max - now) / 1000000 then i64.max - now else timeoutMs * 1000000;
+                deadline = now + left;
+            }
+            ts : ur.KernelTimespec = .{};
+            while true {
+                tsp : ?*ur.KernelTimespec = null;
+                if deadline != null {
+                    part := if left > MAX_WAIT_NS then MAX_WAIT_NS else left;
+                    ts = ur.KernelTimespec{ sec = part / 1000000000, nsec = part % 1000000000 };
+                    tsp = *ts;
+                }
+                self.submit(1, ur.IORING_ENTER_GETEVENTS, tsp) catch |e| match e {
+                    case .Failed: { raise .Wait; }
+                    else: {}
+                };
+                n = self.reap(out);
+                if n > 0 { return n; }
+                if d := deadline {
+                    left = d - time.monoNs();
+                    if left <= 0 { return 0; }
+                }
+            }
+            return 0;
+        }
+    }
+
+    // True when `tag` is the poll in flight.
+    inFlight :: (tag: ?u64, userData: u64) -> bool {
+        if t := tag { return t == userData; }
+        return false;
+    }
+
+    // The address `off` bytes into the ring mapping.
+    ringAt :: (region: *void, off: u32) -> *void {
+        bytes := region.([*]u8);
+        return *bytes[off.(i64)];
+    }
+
+    // ── epoll backend (linux, where the kernel refuses io_uring) ──────────
     // epoll reports a single 64-bit `data` per event and carries ONE
     // registration per fd, so the Loop keeps a tiny table: each `Reg` records
     // the fd's current combined interest mask and the caller's udata. The fd
@@ -100,19 +538,19 @@ event :: scope {
         udata: i64 = 0;
     }
 
-    Loop :: struct {
+    EpollLoop :: struct {
         epfd: i32 = -1;
         wakeFd: i32 = -1;        // eventfd, lazily created by addWake
         wakeUdata: i64 = 0;
-        regs: List(Reg);
+        regs: List(Reg) = .{};
 
-        init :: () -> (Loop, !Error) {
+        init :: () -> (EpollLoop, !Error) {
             e := ep.epCreate();
             if e < 0 { raise .Init; }
-            return Loop{ epfd = e, regs = .{} };
+            return EpollLoop{ epfd = e };
         }
 
-        close :: (self: *Loop) {
+        close :: (self: *EpollLoop) {
             if self.epfd >= 0 { c.close(self.epfd); }
             if self.wakeFd >= 0 { c.close(self.wakeFd); }
             self.regs.deinit();
@@ -120,71 +558,59 @@ event :: scope {
             self.wakeFd = -1;
         }
 
-        // The epoll descriptor. It is readable while an event is pending, so
-        // another loop can watch this one.
-        fd :: (self: *Loop) -> i32 {
-            return self.epfd;
-        }
-
-        // Index of the registration for `fd`, or -1. Linear scan — fd counts in
-        // the M:1 / per-worker model are small (mirrors the scheduler's waiter
-        // lists).
-        regIndex :: (self: *Loop, fd: i32) -> i64 {
+        // Index of the registration for `fd`, or null. A linear scan: a loop
+        // of the M:1 / per-worker model watches few fds.
+        regIndex :: (self: *EpollLoop, fd: i32) -> ?i64 {
             i := 0;
             while i < self.regs.len {
                 if self.regs.items[i].fd == fd { return i; }
                 i += 1;
             }
-            return -1;
+            return null;
         }
 
         // Drive `fd`'s registration to interest `mask`: ADD a new fd, MOD an
         // existing one, or DEL (and forget) when the mask drops to zero. The
         // table is kept in lockstep with the kernel. True on success.
-        applyMask :: (self: *Loop, fd: i32, mask: u32, udata: i64) -> bool {
-            idx := self.regIndex(fd);
-            if mask == 0 {
-                if idx < 0 { return true; }
-                ok := ep.epCtl(self.epfd, ep.EPOLL_CTL_DEL, fd, 0);
-                // swap-remove the forgotten reg (order is irrelevant).
-                self.regs.items[idx] = self.regs.items[self.regs.len - 1];
-                self.regs.len = self.regs.len - 1;
-                return ok;
-            }
-            if idx >= 0 {
+        applyMask :: (self: *EpollLoop, fd: i32, mask: u32, udata: i64) -> bool {
+            if idx := self.regIndex(fd) {
+                if mask == 0 {
+                    ok := ep.epCtl(self.epfd, ep.EPOLL_CTL_DEL, fd, 0);
+                    // swap-remove the forgotten reg (order is irrelevant).
+                    self.regs.items[idx] = self.regs.items[self.regs.len - 1];
+                    self.regs.len = self.regs.len - 1;
+                    return ok;
+                }
                 self.regs.items[idx].mask = mask;
                 self.regs.items[idx].udata = udata;
                 return ep.epCtl(self.epfd, ep.EPOLL_CTL_MOD, fd, mask);
             }
+            if mask == 0 { return true; }
             self.regs.append(Reg{ fd = fd, mask = mask, udata = udata });
             return ep.epCtl(self.epfd, ep.EPOLL_CTL_ADD, fd, mask);
         }
 
         // Read interest also arms EPOLLRDHUP so a peer half-close surfaces as
         // `Event.eof` — matching kqueue's EV_EOF, which comes for free.
-        addRead :: (self: *Loop, fd: i32, udata: i64) -> !Error {
-            idx := self.regIndex(fd);
+        addRead :: (self: *EpollLoop, fd: i32, udata: i64) -> !Error {
             mask := ep.EPOLLIN | ep.EPOLLRDHUP;
-            if idx >= 0 { mask = self.regs.items[idx].mask | ep.EPOLLIN | ep.EPOLLRDHUP; }
+            if idx := self.regIndex(fd) { mask = self.regs.items[idx].mask | mask; }
             if !self.applyMask(fd, mask, udata) { raise .Register; }
             return;
         }
-        delRead :: (self: *Loop, fd: i32) {
-            idx := self.regIndex(fd);
-            if idx < 0 { return; }
+        delRead :: (self: *EpollLoop, fd: i32) {
+            idx := self.regIndex(fd) ?? { return; };
             mask := self.regs.items[idx].mask & ~(ep.EPOLLIN | ep.EPOLLRDHUP);
             self.applyMask(fd, mask, self.regs.items[idx].udata);
         }
-        addWrite :: (self: *Loop, fd: i32, udata: i64) -> !Error {
-            idx := self.regIndex(fd);
+        addWrite :: (self: *EpollLoop, fd: i32, udata: i64) -> !Error {
             mask := ep.EPOLLOUT;
-            if idx >= 0 { mask = self.regs.items[idx].mask | ep.EPOLLOUT; }
+            if idx := self.regIndex(fd) { mask = self.regs.items[idx].mask | mask; }
             if !self.applyMask(fd, mask, udata) { raise .Register; }
             return;
         }
-        delWrite :: (self: *Loop, fd: i32) {
-            idx := self.regIndex(fd);
-            if idx < 0 { return; }
+        delWrite :: (self: *EpollLoop, fd: i32) {
+            idx := self.regIndex(fd) ?? { return; };
             mask := self.regs.items[idx].mask & ~ep.EPOLLOUT;
             self.applyMask(fd, mask, self.regs.items[idx].udata);
         }
@@ -193,7 +619,7 @@ event :: scope {
         // from any thread writes the 8-byte counter, making wait() return an
         // Event carrying `udata` with `.user` set. (kqueue uses EVFILT_USER;
         // epoll's idiom is eventfd.) One registration serves the Loop's life.
-        addWake :: (self: *Loop, udata: i64) -> !Error {
+        addWake :: (self: *EpollLoop, udata: i64) -> !Error {
             if self.wakeFd < 0 {
                 self.wakeFd = ep.eventfd(0, ep.EFD_CLOEXEC | ep.EFD_NONBLOCK);
                 if self.wakeFd < 0 { raise .Register; }
@@ -204,7 +630,7 @@ event :: scope {
         }
 
         // Thread-safe: writing the eventfd counter is atomic.
-        wake :: (self: *Loop) {
+        wake :: (self: *EpollLoop) {
             if self.wakeFd < 0 { return; }
             one : u64 = 1;
             c.write(self.wakeFd, @reinterpret([*]u8, *one), 8);
@@ -212,7 +638,7 @@ event :: scope {
 
         // Fill `out` with ready events, waiting at most `timeoutMs`
         // (negative = forever). Returns the count; 0 is a timeout.
-        wait :: (self: *Loop, out: []Event, timeoutMs: i64) -> (i64, !Error) {
+        wait :: (self: *EpollLoop, out: []Event, timeoutMs: i64) -> (i64, !Error) {
             raw : [64]ep.EpollEvent = ---;
             cap : i64 = 64;
             if out.len < cap { cap = out.len; }
@@ -232,8 +658,7 @@ event :: scope {
                     e.user = true;
                     e.udata = self.wakeUdata;
                 } else {
-                    idx := self.regIndex(fd);
-                    if idx >= 0 { e.udata = self.regs.items[idx].udata; }
+                    if idx := self.regIndex(fd) { e.udata = self.regs.items[idx].udata; }
                     if ep.evReadable(evr) { e.readable = true; }
                     if ep.evWritable(evr) { e.writable = true; }
                     if ep.evEof(evr)      { e.eof = true; }
@@ -246,6 +671,86 @@ event :: scope {
         }
     }
 
+    // The linux Loop runs on io_uring. Where the kernel refuses
+    // io_uring_setup (the sysctl `kernel.io_uring_disabled`, a seccomp filter
+    // such as the default one of Docker, a kernel older than 5.11), it runs
+    // on epoll.
+    Loop :: struct {
+        ring: ?Ring = null;
+        poller: EpollLoop = .{};
+
+        init :: () -> (Loop, !Error) {
+            if r := Ring.init() { return Loop{ ring = r }; }
+            p := try EpollLoop.init();
+            return Loop{ poller = p };
+        }
+
+        close :: (self: *Loop) {
+            if self.ring != null {
+                self.ring?!.close();
+                self.ring = null;
+                return;
+            }
+            self.poller.close();
+        }
+
+        // The ring or epoll descriptor. It is readable while an event is
+        // pending, so another loop can watch this one.
+        fd :: (self: *Loop) -> i32 {
+            if self.ring != null { return self.ring?!.fd; }
+            return self.poller.epfd;
+        }
+
+        addRead :: (self: *Loop, fd: i32, udata: i64) -> !Error {
+            if self.ring != null { try self.ring?!.addRead(fd, udata); return; }
+            try self.poller.addRead(fd, udata);
+            return;
+        }
+        delRead :: (self: *Loop, fd: i32) {
+            if self.ring != null { self.ring?!.delRead(fd); return; }
+            self.poller.delRead(fd);
+        }
+        addWrite :: (self: *Loop, fd: i32, udata: i64) -> !Error {
+            if self.ring != null { try self.ring?!.addWrite(fd, udata); return; }
+            try self.poller.addWrite(fd, udata);
+            return;
+        }
+        delWrite :: (self: *Loop, fd: i32) {
+            if self.ring != null { self.ring?!.delWrite(fd); return; }
+            self.poller.delWrite(fd);
+        }
+
+        addWake :: (self: *Loop, udata: i64) -> !Error {
+            if self.ring != null { try self.ring?!.addWake(udata); return; }
+            try self.poller.addWake(udata);
+            return;
+        }
+
+        // Thread-safe, and safe on a copy of the Loop.
+        wake :: (self: *Loop) {
+            if self.ring != null { self.ring?!.wake(); return; }
+            self.poller.wake();
+        }
+
+        // Hands every interest change to the kernel now. A loop that another
+        // loop watches through `fd` flushes before the other loop waits:
+        // until then its new interest reports nothing.
+        flush :: (self: *Loop) -> !Error {
+            if self.ring != null { try self.ring?!.flush(); }
+            return;
+        }
+
+        // Fill `out` with ready events, waiting at most `timeoutMs`
+        // (negative = forever). Returns the count; 0 is a timeout.
+        wait :: (self: *Loop, out: []Event, timeoutMs: i64) -> (i64, !Error) {
+            if self.ring != null {
+                n := try self.ring?!.wait(out, timeoutMs);
+                return n;
+            }
+            n := try self.poller.wait(out, timeoutMs);
+            return n;
+        }
+    }
     } else {
 
     // ── kqueue backend (darwin) ────────────────────────────────────────────
@@ -300,6 +805,11 @@ event :: scope {
         wake :: (self: *Loop) {
             ch : kqb.Kevent = .{ ident = 0, filter = kqb.EVFILT_USER, fflags = kqb.NOTE_TRIGGER, udata = self.wakeUdata.(usize) };
             kqb.kqApply(self.kq, ch);
+        }
+
+        // kevent applies each interest change at once.
+        flush :: (self: *Loop) -> !Error {
+            return;
         }
 
         // Fill `out` with ready events, waiting at most `timeoutMs`
