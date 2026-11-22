@@ -296,7 +296,7 @@ registerRouteGuide :: (server: *grpc.Server, service: *$T/RouteGuide) {
   `context`, and the names that `decode` binds where it names a type,
   `self`, `r`, `t`, `p` and `got` with digits. A message `self` is `self_`.
   Where the `.proto` has a service, `grpc`, `req`, `res`, `call`, `service`,
-  `requests` and `responses` are such names too.
+  `requests`, `responses`, `server` and `T` are such names too.
 - The client of a service takes the name of the service and `Client`:
   `RouteGuideClient`. The contract takes the name of the service, and the
   register function `register` and the name of the service:
