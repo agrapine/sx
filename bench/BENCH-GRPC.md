@@ -591,13 +591,10 @@ The sx client, stream calls, saturated, median over its time runs:
 ## x86-64
 
 The fiber switch of `std/sched` has an x86-64 form, so the sx server and the
-sx client also run on x86-64 Linux. Before that form, the sx compiler stopped
-at the aarch64 asm of `sched.sx` (`expected ']' in brackets expression`) when
-it built `call/sx/server.sx` or `call/sx/main.sx` for `x86_64-linux-gnu`. The
-cells of this section are from 2026-11-22, on one x86-64 Linux machine.
-`results/call-x86-64.jsonl` and `results/call-clients-x86-64.jsonl` hold
-their lines. Compare them with each other, not with the tables of the aarch64
-VM above.
+sx client also run on x86-64 Linux. The cells of this section are from
+2026-11-22, on one x86-64 Linux machine. `results/call-x86-64.jsonl` and
+`results/call-clients-x86-64.jsonl` hold their lines. Compare them with each
+other, not with the tables of the aarch64 VM above.
 
 | | |
 |---|---|
@@ -627,12 +624,12 @@ these runs counted interrupt time as other load. The softirq time of the
 loopback traffic of the benchmark (0.7 to 1.4 cores in the cleartext stream
 cells with 128 calls in flight on 4 server cores) is not in the cgroup of the
 container. The `hostload.sh` of the checkout leaves interrupt time out.
-`hostload.py` named 62 runs, which ran again. Five of the
-second runs were named again, all in the cleartext stream cells with 128 calls
-in flight on 4 server cores, and ran a third time. One of the third runs was
-named (3.2 cores, with 1.3 cores of interrupt time). The files hold the last
-run of each. The runs of a cell differ by 10.3% at most. The codec benchmark did
-not run on this machine.
+`hostload.py` named 62 runs, which ran again. Five of the second runs were
+named again, all in the cleartext stream cells with 128 calls in flight on 4
+server cores, and ran a third time. One of the third runs was named (3.2
+cores, with 1.3 cores of interrupt time). The files hold the last run of each.
+The runs of a cell differ by 10.3% at most. The codec benchmark did not run on
+this machine.
 
 ### Servers
 
