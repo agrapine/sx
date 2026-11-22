@@ -28,9 +28,21 @@ TlsErr :: error {
 // thunk reads its fd and issues one raw nonblocking read/write, translating
 // the result into the byte count OR an mbedTLS WANT_* sentinel. EINTR is
 // retried in-thunk (a readiness loop has nothing else to do with it).
+// A record of a gathered write goes to `held`, and the records held go out
+// before any other record.
 
 private tlsBioSend :: (ctx: *void, buf: [*]u8, len: usize) -> i32 abi(.c) {
     s : *TlsSession = ctx.(*TlsSession);
+    if s.gather {
+        n := s.held.len;
+        s.held.ensureCapacity(n + len.(i64));
+        c.memcpy(*s.held.items.ptr[n], buf, len.(i64));
+        s.held.items.len = n + len.(i64);
+        return len.(i32);
+    }
+    step := s.sendHeld();
+    if step == http.TlsStep.WantWrite { return mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE; }
+    if step != http.TlsStep.Done { return -1; }
     while true {
         n := socket.sendNoSigpipe(s.fd, buf, len.(i64));
         if n >= 0 { return n.(i32); }
@@ -63,7 +75,38 @@ private TlsSession :: struct {
     ssl: mbedtls.SslContext;
     fd:  i32 = -1;
     a:   Allocator;
+    // The records of a gathered write that the socket has not taken, from
+    // `heldAt` on, and, while the write waits for its retry, the count of
+    // the caller's bytes that they carry.
+    held: List(u8);
+    heldAt: i64 = 0;
+    heldBytes: ?i64 = null;
+    // mbedTLS writes the records of a gathered write.
+    gather: bool = false;
+
+    // Sends the records held. WantWrite where the socket takes no more of
+    // them, Fatal where the send fails.
+    sendHeld :: (self: *TlsSession) -> http.TlsStep {
+        while self.heldAt < self.held.len {
+            n := socket.sendNoSigpipe(self.fd, *self.held.items.ptr[self.heldAt], self.held.len - self.heldAt);
+            if n > 0 {
+                self.heldAt += n;
+                continue;
+            }
+            e := socket.errno();
+            if n < 0 and e == posix.EINTR { continue; }
+            if n < 0 and socket.isWouldblock(e) { return http.TlsStep.WantWrite; }
+            return http.TlsStep.Fatal;
+        }
+        self.heldAt = 0;
+        if self.held.cap > TLS_HELD_KEPT { self.held.deinit(); } else { self.held.clear(); }
+        http.TlsStep.Done
+    }
 }
+
+// A session keeps the buffer of `held` between writes up to this size, to
+// which the records of a full window of 65535 bytes grow it.
+private TLS_HELD_KEPT :: 131072;
 
 impl http.TlsConn for TlsSession {
     handshake :: (self: *TlsSession) -> http.TlsStep {
@@ -89,12 +132,44 @@ impl http.TlsConn for TlsSession {
         return 0, http.TlsStep.Fatal;
     }
 
+    // Bytes past what one record carries go in one gathered write: each
+    // record of them goes to `held`, and one send takes the records. Where
+    // the socket takes less, the call gives WantWrite, and its retry, with
+    // the same bytes, sends the records left before it gives their count.
+    // One record carries less than 16384 bytes under TLS 1.3, and under a
+    // max_fragment_length that the two ends agree on.
     write :: (self: *TlsSession, buf: [*]u8, len: i64) -> (i64, http.TlsStep) {
-        r := mbedtls.mbedtls_ssl_write(*self.ssl, buf, len.(usize));
-        if r > 0 { return r, http.TlsStep.Done; }
-        if r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ  { return 0, http.TlsStep.WantRead; }
-        if r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE { return 0, http.TlsStep.WantWrite; }
-        return 0, http.TlsStep.Fatal;
+        if n := self.heldBytes {
+            step := self.sendHeld();
+            if step != http.TlsStep.Done { return 0, step; }
+            self.heldBytes = null;
+            return n, http.TlsStep.Done;
+        }
+        if len <= mbedtls.mbedtls_ssl_get_max_out_record_payload(*self.ssl).(i64) {
+            r := mbedtls.mbedtls_ssl_write(*self.ssl, buf, len.(usize));
+            if r > 0 { return r, http.TlsStep.Done; }
+            if r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ  { return 0, http.TlsStep.WantRead; }
+            if r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE { return 0, http.TlsStep.WantWrite; }
+            return 0, http.TlsStep.Fatal;
+        }
+        self.gather = true;
+        taken : i64 = 0;
+        r : i32 = 0;
+        while taken < len {
+            r = mbedtls.mbedtls_ssl_write(*self.ssl, *buf[taken], (len - taken).(usize));
+            if r <= 0 { break; }
+            taken += r;
+        }
+        self.gather = false;
+        if taken == 0 {
+            if r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ  { return 0, http.TlsStep.WantRead; }
+            return 0, http.TlsStep.Fatal;
+        }
+        step := self.sendHeld();
+        if step == http.TlsStep.Done { return taken, http.TlsStep.Done; }
+        if step != http.TlsStep.WantWrite { return 0, step; }
+        self.heldBytes = taken;
+        return 0, http.TlsStep.WantWrite;
     }
 
     // The agreed ALPN protocol, borrowed from mbedTLS's session state.
@@ -111,6 +186,7 @@ impl http.TlsConn for TlsSession {
         // free the mbedTLS session, then free our own heap storage.
         _ := mbedtls.mbedtls_ssl_close_notify(*self.ssl);
         mbedtls.mbedtls_ssl_free(*self.ssl);
+        self.held.deinit();
         a := self.a;
         mem.free(a, self);
     }
@@ -486,6 +562,10 @@ impl http.TlsAcceptor for TlsServer {
         }
         s.fd = fd;
         s.a  = self.a;
+        s.held = .{ allocator = self.a };
+        s.heldAt = 0;
+        s.heldBytes = null;
+        s.gather = false;
         mbedtls.mbedtls_ssl_set_bio(*s.ssl, s, tlsBioSend, tlsBioRecv, null);
         return s;
     }
@@ -767,6 +847,10 @@ impl http.TlsDialer for TlsClientConfig {
         }
         s.fd = fd;
         s.a  = self.a;
+        s.held = .{ allocator = self.a };
+        s.heldAt = 0;
+        s.heldBytes = null;
+        s.gather = false;
         mbedtls.mbedtls_ssl_set_bio(*s.ssl, s, tlsBioSend, tlsBioRecv, null);
         return s;
     }

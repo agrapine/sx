@@ -1,0 +1,187 @@
+// An HTTP/2 connection writes all the frames it has ready in one call. Each
+// side speaks over a datagram socket pair here, so that each write of the
+// side is one datagram of its peer, which prints the frames of each.
+//   - The client: three fibers each send a request on a stream of one
+//     H2Conn. The first fiber that writes lets the other two queue their
+//     frames, and the frames of the three streams leave in one write, behind
+//     the preface and the settings.
+//   - The server: the handlers that a read of three requests makes ready
+//     answer first, and their frames leave in one write with the
+//     acknowledgement of the client's settings.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/http/h2_server.sx";
+@import "modules/std/sched.sx";
+
+KINDS :: .["DATA", "HEADERS", "PRIORITY", "RST_STREAM", "SETTINGS", "PUSH_PROMISE", "PING", "GOAWAY", "WINDOW_UPDATE", "CONTINUATION"];
+
+// The two ends of a nonblocking datagram socket pair.
+pair :: () -> [2]i32 {
+    fds : [2]i32 = .[-1, -1];
+    socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM, 0, *fds[0]);
+    socket.setNonblocking(fds[0]);
+    socket.setNonblocking(fds[1]);
+    fds
+}
+
+// The next datagram of `fd`, in `buf`.
+nextDatagram :: (fd: i32, buf: []u8) -> []u8 {
+    while true {
+        n := c.read(fd, buf.ptr, buf.len);
+        if n > 0 { return buf[0 .. n]; }
+        context.io.waitFd(fd, .read, null) catch { return buf[0 .. 0]; };
+    }
+    buf[0 .. 0]
+}
+
+// Prints the frames of the write `n`, and gives the count of the streams
+// that they end.
+printWrite :: (n: i64, bytes: []u8) -> i64 {
+    print("  write {}:", n);
+    at := 0;
+    if bytes.len >= http.H2_PREFACE.len and bytes[0 .. 3] == "PRI" {
+        print(" preface");
+        at = http.H2_PREFACE.len;
+    }
+    ended := 0;
+    while at + 9 <= bytes.len {
+        length := http.h2Length(bytes[at ..]);
+        kind := bytes[at + 3].(i64);
+        flags := bytes[at + 4].(i64);
+        stream := http.h2U32(bytes, at + 5);
+        print(" {}", KINDS[kind]);
+        if stream != 0 { print(" {}", stream); }
+        if kind == http.H2_SETTINGS and (flags & http.H2_FLAG_ACK) != 0 { print(" ack"); }
+        if (kind == http.H2_DATA or kind == http.H2_HEADERS) and (flags & http.H2_FLAG_END_STREAM) != 0 { ended += 1; }
+        at += 9 + length;
+    }
+    print("\n");
+    ended
+}
+
+// Reads the writes of a side until they end three streams.
+takeWrites :: (fd: i32) {
+    buf : [4096]u8 = ---;
+    ended := 0;
+    writes := 0;
+    while ended < 3 {
+        bytes := nextDatagram(fd, buf[..]);
+        writes += 1;
+        ended += printWrite(writes, bytes);
+    }
+}
+
+putFrame :: (out: *List(u8), kind: i64, flags: i64, stream: i64, payload: []u8) {
+    head := http.h2FrameHead(payload.len, kind, flags, stream);
+    http.h2Put(out, head[..]);
+    http.h2Put(out, payload);
+}
+
+Call :: struct {
+    conn: *http.H2Conn;
+    path: string;
+}
+
+// A request with a body on a stream of its own, and the status of its
+// response.
+call :: (arg: *void) {
+    cl : *Call = arg;
+    s := cl.conn.start(.{ method = "POST", authority = "peer", path = cl.path }, true) catch |e| {
+        print("{}: {}\n", cl.path, e);
+        return;
+    };
+    defer s.close();
+    s.send("ping", true) catch |e| {
+        print("{}: {}\n", cl.path, e);
+        return;
+    };
+    part := s.next() catch |e| {
+        print("{}: {}\n", cl.path, e);
+        return;
+    };
+    match part {
+        case .head: |head| { print("{}: status {}\n", cl.path, head.status); }
+        case .data: { print("{}: data\n", cl.path); }
+        case .trailers: { print("{}: trailers\n", cl.path); }
+    }
+}
+
+// The server of the client: it prints the client's writes, then answers
+// each stream with a head that ends it, in one datagram.
+clientPeer :: (arg: *void) {
+    fd := arg.(*i32).*;
+    takeWrites(fd);
+    out : List(u8) = .{};
+    status : [1]u8 = .[0x88];
+    for id in .[1, 3, 5] { putFrame(*out, http.H2_HEADERS, http.H2_FLAG_END_HEADERS | http.H2_FLAG_END_STREAM, id, status[..]); }
+    socket.writeNb(fd, out.items.ptr, out.len) catch |e| {
+        print("peer: {}\n", e);
+        return;
+    };
+}
+
+answer :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    resp.body = "pong";
+}
+
+ended :: (ctx: usize, slot: i64, gen: i64) {}
+
+ServerPeer :: struct {
+    fd: i32;
+    conn: *H2ServerConn;
+}
+
+// The client of the server: the preface, its settings and three requests in
+// one datagram. It prints the server's writes, then stops the server.
+serverPeer :: (arg: *void) {
+    p : *ServerPeer = arg;
+    out : List(u8) = .{};
+    http.h2Put(*out, http.H2_PREFACE);
+    putFrame(*out, http.H2_SETTINGS, 0, 0, .[]);
+    // :method GET, :scheme http, :path /, and :authority peer.
+    block : [9]u8 = .[0x82, 0x86, 0x84, 0x01, 0x04, 'p', 'e', 'e', 'r'];
+    for id in .[1, 3, 5] { putFrame(*out, http.H2_HEADERS, http.H2_FLAG_END_HEADERS | http.H2_FLAG_END_STREAM, id, block[..]); }
+    socket.writeNb(p.fd, out.items.ptr, out.len) catch |e| {
+        print("peer: {}\n", e);
+        return;
+    };
+    takeWrites(p.fd);
+    p.conn.stop();
+    p.conn.kick();
+}
+
+main :: () -> i64 {
+    s := sched.Scheduler.init();
+    ps := *s;
+    push .{ io = s } {
+        print("client:\n");
+        fds := pair();
+        h := http.H2Conn{ conn = .{ fd = fds[0] }, a = context.allocator, decoder = http.HpackDecoder.init(), scheme = "http" };
+        h.inbuf.ensureCapacity(9 + http.H2_DEFAULT_FRAME_SIZE);
+        http.h2Put(*h.outbuf, http.H2_PREFACE);
+        h.queueFrame(http.H2_SETTINGS, 0, 0, .[]);
+        peerFd := fds[1];
+        context.io.spawnRaw(@reinterpret(*void, clientPeer), *peerFd, .{});
+        calls : [3]Call = .[.{ conn = *h, path = "/one" }, .{ conn = *h, path = "/two" }, .{ conn = *h, path = "/three" }];
+        for i in 0..3 { context.io.spawnRaw(@reinterpret(*void, call), *calls[i], .{}); }
+        ps.run();
+        h.close();
+        c.close(fds[1]);
+
+        print("server:\n");
+        sfds := pair();
+        opts := H2ServeOpts{
+            handler = answer, appCtx = 0, maxStreams = 100, idleTimeoutMs = 0, writeTimeoutMs = 0,
+            streamBody = false, maxBody = 1024, maxHeaderBlock = 16384, serverName = "",
+            ended = ended, endedCtx = 0, slot = 0, gen = 0,
+        };
+        conn := H2ServerConn.open(context.allocator, sfds[0], null, opts, "");
+        peer := ServerPeer{ fd = sfds[1], conn = conn };
+        context.io.spawnRaw(@reinterpret(*void, h2ServeConn), conn, .{});
+        context.io.spawnRaw(@reinterpret(*void, serverPeer), *peer, .{});
+        ps.run();
+        c.close(sfds[1]);
+    }
+    s.deinit();
+    0
+}
