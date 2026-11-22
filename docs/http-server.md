@@ -358,6 +358,11 @@ handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
   sets it and wakes the fiber. The next `req.read` or `resp.write` raises
   `BodyErr.Canceled`, and so does a wait through `context.io` (a sleep, a
   socket, a client call). `BodyErr.Closed` is a connection that broke.
+- `req.setDeadline(at)` bounds the later `req.read` and `resp.write` of the
+  stream by the moment `at` of `time.monoNs`. A read or a write at or after
+  it raises `BodyErr.Deadline`, and one that parks wakes at `at` to raise
+  it. `req.setDeadline(null)` takes the bound away, so that the rest of the
+  response goes out after the handler.
 - A handler runs with the runner's scheduler as `context.io`, so it can call
   another service and wait for it while the other streams go on.
 
