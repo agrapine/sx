@@ -12,13 +12,15 @@
 // the next fiber it spawns, up to `KEEP_STACKS` kept stacks.
 //
 // The primitives it stands on, corpus-pinned by examples/concurrency/1807-1809:
-//   - `swapContext` (aarch64 `abi(.naked)`, 13-slot save area: x19..x28, fp,
-//     lr, sp) saves the callee-saved registers + SP into `*from` and loads them
-//     from `*to`, then `ret`s onto `to`'s stack.
-//   - the `fibTramp` first-entry trampoline (a naked sx fn): x19 holds the
-//     bootstrapped `*Fiber` and x20 = `&fibDispatch`; it moves the fiber to x0
-//     and `br`s through x20 to the C-ABI `fibDispatch`, which calls the body
-//     then switches back to the scheduler.
+//   - `swapContext` (`abi(.naked)`) saves the callee-saved registers and the
+//     stack pointer into `*from`, loads them from `*to`, and continues on
+//     `to`'s stack. aarch64 keeps x19..x28, fp, lr and sp. x86-64 keeps rbx,
+//     rbp, r12..r15, rsp, the resume address, the MXCSR and the x87 control
+//     word.
+//   - the `fibTramp` first-entry trampoline (a naked sx fn): two callee-saved
+//     registers of the first context hold the `*Fiber` and `&fibDispatch`. It
+//     moves the fiber to the first C-ABI argument register and enters the C-ABI
+//     `fibDispatch`, which calls the body then switches back to the scheduler.
 //   - guarded stacks from `ownAllocator`: `[GUARD | usable]` at a GUARD-aligned
 //     offset of the block, the GUARD page `mprotect`'d PROT_NONE, 16-aligned
 //     top returned as the bootstrapped SP.
@@ -26,10 +28,6 @@
 // Timers read the monotonic clock of `time.monoNs`. A fiber that waits on a
 // file descriptor or a timer parks, and the run loop waits on its `event.Loop`
 // until the nearest timer.
-//
-// aarch64-pinned (macOS + linux): the `swapContext` asm + the 13-slot save
-// area are per-arch. Runs end-to-end on a matching aarch64 host, ir-only on an
-// arch mismatch.
 sched :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/io.sx";
@@ -55,7 +53,7 @@ sched :: scope {
 
     PROT_NONE :: 0;
     PROT_RW   :: 3;          // PROT_READ | PROT_WRITE
-    GUARD     :: 16384;      // one 16 KB page (aarch64-macOS)
+    GUARD     :: 16384;      // one 16 KB page of aarch64-macOS, four 4 KB pages of x86-64
     STACK     :: 131072;     // 128 KB usable per fiber
     // The most stacks of done fibers that a scheduler keeps. A stack past
     // it goes back to `ownAllocator`.
@@ -66,9 +64,6 @@ sched :: scope {
     MAXEV     :: 64;
 
     // --- core types ------------------------------------------------------------
-
-    // Saved context: x19..x28 (10), x29/fp, x30/lr, sp — 13 u64 slots.
-    FiberCtx :: struct { regs: [13]u64; }
 
     // A guarded stack: an `ownAllocator` block, the PROT_NONE guard page
     // inside it, and the 16-aligned top of the usable span above the guard.
@@ -181,9 +176,9 @@ sched :: scope {
         }
 
         // Spawn a fiber running `body`. Heap-allocates the `Fiber`, takes a kept
-        // stack or makes a guarded one, bootstraps the saved context (x19 =
-        // *Fiber, fp = 0, lr = trampoline, sp = stack top), enqueues it ready
-        // (FIFO), returns the `*Fiber`.
+        // stack or makes a guarded one, bootstraps the saved context (the
+        // `*Fiber`, `&fibDispatch`, fp = 0, resume address = trampoline, sp =
+        // stack top), enqueues it ready (FIFO), returns the `*Fiber`.
         // `body` is persisted once through `mem.closure(body, alloc)` — an already-erased
         // body passes through unchanged — and `reapFiber` releases that environment
         // through the same `alloc`. The `Fiber` struct itself stays on
@@ -208,11 +203,12 @@ sched :: scope {
             self.nSpawned = self.nSpawned + 1;
 
             f.stack = self.keptStacks.pop() ?? newStack(self, STACK);
-            f.ctx.regs[0]  = @reinterpret(usize, f);             // x19 = self (→ x0 in the tramp)
-            f.ctx.regs[1]  = @reinterpret(u64, fibDispatch);  // x20 = dispatch entry (tramp `br`s to it)
-            f.ctx.regs[10] = 0;                // fp
-            f.ctx.regs[11] = @reinterpret(u64, fibTramp);     // lr → trampoline
-            f.ctx.regs[12] = f.stack.top;      // sp
+            f.ctx.regs[CTX_FIBER] = @reinterpret(usize, f);
+            f.ctx.regs[CTX_ENTRY] = @reinterpret(u64, fibDispatch);
+            f.ctx.regs[CTX_FP] = 0;
+            f.ctx.regs[CTX_PC] = @reinterpret(u64, fibTramp);
+            f.ctx.regs[CTX_SP] = f.stack.top;
+            inline if @host.arch == .x86_64 { f.ctx.regs[CTX_FPU] = FPU_INIT; }
 
             f.state = .ready;
             enqueue(self, f);
@@ -659,51 +655,117 @@ sched :: scope {
 
     // --- the context switch (naked) + first-entry trampoline -------------------
 
-    // x0 = from, x1 = to (read straight from the ABI registers — a naked fn has no
-    // frame, so its params are never spilled). SP-in ≠ SP-out by design.
-    swapContext :: (from: *FiberCtx, to: *FiberCtx) abi(.naked) {
-        asm volatile {
-            @string ASM
-            stp x19, x20, [x0, #0]
-            stp x21, x22, [x0, #16]
-            stp x23, x24, [x0, #32]
-            stp x25, x26, [x0, #48]
-            stp x27, x28, [x0, #64]
-            stp x29, x30, [x0, #80]
-            mov x9, sp
-            str x9, [x0, #96]
-            ldp x19, x20, [x1, #0]
-            ldp x21, x22, [x1, #16]
-            ldp x23, x24, [x1, #32]
-            ldp x25, x26, [x1, #48]
-            ldp x27, x28, [x1, #64]
-            ldp x29, x30, [x1, #80]
-            ldr x9, [x1, #96]
-            mov sp, x9
-            ret
-ASM
-        };
-    }
+    // `FiberCtx` is the saved context of one fiber, or of the scheduler loop.
+    // The first context of a fiber holds the `*Fiber` in slot `CTX_FIBER` and
+    // `&fibDispatch` in slot `CTX_ENTRY`, both callee-saved registers, which
+    // `swapContext` loads on the first entry. `CTX_FP`, `CTX_PC` and `CTX_SP`
+    // are the frame pointer, the resume address and the stack pointer.
+    // SP-in ≠ SP-out of `swapContext` by design. A naked fn has no frame, so
+    // the asm reads `from` and `to` straight from the C-ABI argument registers.
+    inline if @host.arch == .x86_64 {
+        // rbx, rbp, r12..r15, rsp, the resume address, then the MXCSR in bits
+        // 0..31 and the x87 control word in bits 32..47 of slot `CTX_FPU`.
+        FiberCtx :: struct { regs: [9]u64; }
+        CTX_FIBER :: 0;
+        CTX_FP    :: 1;
+        CTX_ENTRY :: 2;
+        CTX_SP    :: 6;
+        CTX_PC    :: 7;
+        CTX_FPU   :: 8;
+        // The MXCSR and x87 control word that a new thread starts with: all
+        // floating-point exceptions masked, round to nearest, x87 extended
+        // precision.
+        FPU_INIT  : u64 : 0x037F_0000_1F80;
 
-    // First-entry trampoline: a fiber's bootstrapped LR points here, with x19 =
-    // `*Fiber` and x20 = `&fibDispatch` (both preset in the saved context by
-    // `spawn`, both callee-saved so `swapContext` restores them on first entry).
-    // Move the fiber to x0 and tail-branch to dispatch via the REGISTER (x20) — so
-    // there is no hand-written global-asm symbol and nothing here needs per-OS
-    // symbol naming (`_fibTramp` on darwin vs `fibTramp` on linux) or a `bl` to a
-    // named export. As a naked sx fn `fibTramp`'s own symbol is emitted with the
-    // platform-correct name automatically, so `spawn`'s `fibTramp` resolves on
-    // every target. This register-indirect bootstrap replaced an OS-conditional
-    // global `asm` block (a top-level `asm` wrapped in an `inline if` is dropped in
-    // this module's context) and sidesteps the hand-written
-    // symbol entirely, which is cleaner regardless.
-    fibTramp :: () abi(.naked) {
-        asm volatile {
-            @string T
-        mov x0, x19
-        br x20
+        // rdi = from, rsi = to. The saved rsp is the one past the return
+        // address, and the resume address is that return address: a resumed
+        // context goes on as if its call of `swapContext` returned.
+        swapContext :: (from: *FiberCtx, to: *FiberCtx) abi(.naked) {
+            asm volatile {
+                @string ASM
+                movq %rbx, 0(%rdi)
+                movq %rbp, 8(%rdi)
+                movq %r12, 16(%rdi)
+                movq %r13, 24(%rdi)
+                movq %r14, 32(%rdi)
+                movq %r15, 40(%rdi)
+                leaq 8(%rsp), %rax
+                movq %rax, 48(%rdi)
+                movq (%rsp), %rax
+                movq %rax, 56(%rdi)
+                stmxcsr 64(%rdi)
+                fnstcw 68(%rdi)
+                movq 0(%rsi), %rbx
+                movq 8(%rsi), %rbp
+                movq 16(%rsi), %r12
+                movq 24(%rsi), %r13
+                movq 32(%rsi), %r14
+                movq 40(%rsi), %r15
+                ldmxcsr 64(%rsi)
+                fldcw 68(%rsi)
+                movq 48(%rsi), %rsp
+                jmpq *56(%rsi)
+ASM
+            };
+        }
+
+        // The first entry runs on the 16-aligned stack top, so the `call`
+        // gives `fibDispatch` the entry alignment of the ABI. `fibDispatch`
+        // never returns.
+        fibTramp :: () abi(.naked) {
+            asm volatile {
+                @string T
+                movq %rbx, %rdi
+                callq *%r12
+                ud2
 T
-        };
+            };
+        }
+    } else {
+        // x19..x28, x29/fp, x30/lr, sp.
+        FiberCtx :: struct { regs: [13]u64; }
+        CTX_FIBER :: 0;
+        CTX_ENTRY :: 1;
+        CTX_FP    :: 10;
+        CTX_PC    :: 11;
+        CTX_SP    :: 12;
+
+        // x0 = from, x1 = to.
+        swapContext :: (from: *FiberCtx, to: *FiberCtx) abi(.naked) {
+            asm volatile {
+                @string ASM
+                stp x19, x20, [x0, #0]
+                stp x21, x22, [x0, #16]
+                stp x23, x24, [x0, #32]
+                stp x25, x26, [x0, #48]
+                stp x27, x28, [x0, #64]
+                stp x29, x30, [x0, #80]
+                mov x9, sp
+                str x9, [x0, #96]
+                ldp x19, x20, [x1, #0]
+                ldp x21, x22, [x1, #16]
+                ldp x23, x24, [x1, #32]
+                ldp x25, x26, [x1, #48]
+                ldp x27, x28, [x1, #64]
+                ldp x29, x30, [x1, #80]
+                ldr x9, [x1, #96]
+                mov sp, x9
+                ret
+ASM
+            };
+        }
+
+        // The first entry `ret`s here through lr. A tail branch through the
+        // register (x20) needs no named symbol, so the trampoline has no per-OS
+        // symbol spelling (`_fibTramp` on darwin, `fibTramp` on linux).
+        fibTramp :: () abi(.naked) {
+            asm volatile {
+                @string T
+                mov x0, x19
+                br x20
+T
+            };
+        }
     }
 
     // The ONE place that runs a fiber body. Reached only from `fibTramp` on first
@@ -711,8 +773,8 @@ T
     // and switches back to the scheduler — never returns past the final switch.
     //
     // `abi(.c)` is MANDATORY, not decorative: it pins this fn to the **C ABI**
-    // (first real arg `self` in x0). The trampoline hands the fiber over in x0
-    // (`mov x0, x19; br x20`), which is exactly C-ABI. Drop the `abi(.c)` and the
+    // (first real arg `self` in x0 or rdi). The trampoline hands the fiber over
+    // in that register, which is exactly C-ABI. Drop the `abi(.c)` and the
     // fn reverts to sx's INTERNAL calling convention, which reserves x0 for the
     // implicit `context` pointer and shifts `self` to x1 — so the trampoline's x0
     // would land in the context slot and `self` would be read from a garbage x1. On
@@ -771,7 +833,7 @@ T
             c.abort();
         }
         top : u64 = @reinterpret(usize, *block[pad + GUARD + size]);
-        return .{ block = block, guard = guard, top = top - (top % 16) };   // 16-byte aligned stack top (AAPCS)
+        return .{ block = block, guard = guard, top = top - (top % 16) };   // 16-byte aligned stack top (AAPCS, System V)
     }
 
     // The guard page is writable again before its block returns to
