@@ -211,8 +211,9 @@ main :: () -> ! {
   closure decodes the request, calls the method of the impl, and encodes
   the response.
 - `run` serves calls until `stop`. `stop` makes `run` give back once the
-  calls that are open end. Another thread, or a handler, can call it.
-  `close` closes the server after `run`.
+  calls that are open end, or after 5 s, when it closes the calls that
+  remain. Another thread, or a handler, can call it. `close` closes the
+  server after `run`.
 - `options.maxMessageBytes` is the largest message that a call takes in,
   4 MiB where it is not set. A larger one ends the call with
   `ResourceExhausted`. `options.maxStreams` is the number of calls that one
