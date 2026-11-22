@@ -91,16 +91,18 @@ event :: scope {
     // Interest is a one-shot POLL_ADD for each (fd, direction). A poll that
     // completes reports its event, and the next wait arms it again while the
     // interest stays, so a fd that is still ready reports again: the same
-    // level-triggered reading as epoll. add/del only record the interest
-    // and mark the fd. The next wait (or `flush`) turns every marked fd into
-    // a POLL_ADD or a POLL_REMOVE, and hands them to the kernel in the same
+    // level-triggered reading as epoll. An add only records the interest and
+    // marks the fd. The next wait (or `flush`) arms a POLL_ADD for every
+    // marked fd, and hands the queued entries to the kernel in the same
     // io_uring_enter that waits. A completion already in the ring is read
     // without a system call.
     //
-    // A poll in flight holds a reference to its file: a fd closed without a
-    // del stays open until the poll completes or the next wait removes it.
-    // A poll that fails (the fd was closed before the wait armed it) reports
-    // `err` and drops the interest.
+    // A del queues the POLL_REMOVE of the poll in flight at once: the fd can
+    // be closed and its number given to a new file before the next wait, and
+    // the removal reaches the kernel before the poll of the new file. A poll
+    // in flight holds a reference to its file, so a fd closed without a del
+    // stays open until its poll completes. A poll that fails (the fd was
+    // closed before the wait armed it) reports `err` and drops the interest.
     //
     // Each poll carries a tag in its user_data: the kind in bits 0..1, the fd
     // in bits 2..33 and a sequence number above. A completion whose tag is
@@ -110,6 +112,10 @@ event :: scope {
     TAG_WRITE  :u64: 1;
     TAG_WAKE   :u64: 2;
     TAG_REMOVE :u64: 3;
+
+    // The kernel adds the timeout of a wait to its clock in an i64 of
+    // nanoseconds, so a longer wait goes to the kernel in parts.
+    MAX_WAIT_NS :i64: 1 << 62;
 
     // The interest of one fd and the polls it has in flight.
     Watch :: struct {
@@ -122,7 +128,7 @@ event :: scope {
     }
 
     Ring :: struct {
-        fd: i32 = -1;
+        fd: i32;
         region: *void = null;       // the submission and completion rings
         regionLen: i64 = 0;
         sqesMap: *void = null;
@@ -143,9 +149,11 @@ event :: scope {
         // Indexed by fd.
         watches: List(Watch) = .{};
         marked: List(i32) = .{};
-        wakeFd: i32 = -1;           // eventfd, created by addWake
+        // The entries that wait for room in the submission queue, oldest
+        // first.
+        backlog: List(ur.Sqe) = .{};
+        wakeFd: ?i32 = null;        // eventfd, created by addWake
         wakeUdata: i64 = 0;
-        wakeOn: bool = false;
         wakeTag: ?u64 = null;
 
         // A ring of 256 submissions and 4096 completions, or null where the
@@ -194,30 +202,24 @@ event :: scope {
 
         // Removes every poll in flight before the ring closes: the kernel
         // tears a closed ring down later, and until then a poll holds its
-        // file open (a listener keeps its port).
+        // file open (a listener keeps its port). Where the enter fails, the
+        // teardown of the ring removes the polls.
         close :: (self: *Ring) {
-            if self.fd >= 0 {
-                fd : i32 = 0;
-                while fd.(i64) < self.watches.len {
-                    w : *Watch = *self.watches.items[fd.(i64)];
-                    w.read = false;
-                    w.write = false;
-                    self.mark(fd);
-                    fd += 1;
-                }
-                self.wakeOn = false;
-                self.arm();
-                if t := self.wakeTag { self.pollRemove(t); }
-                self.submit(0, ur.IORING_ENTER_GETEVENTS, null);
-                ur.munmap(self.sqesMap, self.sqesLen);
-                ur.munmap(self.region, self.regionLen);
-                c.close(self.fd);
+            fd : i32 = 0;
+            while fd.(i64) < self.watches.len {
+                self.delRead(fd);
+                self.delWrite(fd);
+                fd += 1;
             }
-            if self.wakeFd >= 0 { c.close(self.wakeFd); }
+            if t := self.wakeTag { self.pollRemove(t); }
+            self.submit(0, ur.IORING_ENTER_GETEVENTS, null) catch {};
+            ur.munmap(self.sqesMap, self.sqesLen);
+            ur.munmap(self.region, self.regionLen);
+            c.close(self.fd);
+            if w := self.wakeFd { c.close(w); }
             self.watches.deinit();
             self.marked.deinit();
-            self.fd = -1;
-            self.wakeFd = -1;
+            self.backlog.deinit();
         }
 
         // The watch of `fd`, made where the table does not reach it yet.
@@ -243,8 +245,12 @@ event :: scope {
         }
         delRead :: (self: *Ring, fd: i32) {
             if fd < 0 or fd.(i64) >= self.watches.len { return; }
-            self.watches.items[fd.(i64)].read = false;
-            self.mark(fd);
+            w : *Watch = *self.watches.items[fd.(i64)];
+            w.read = false;
+            if t := w.readTag {
+                self.pollRemove(t);
+                w.readTag = null;
+            }
         }
         addWrite :: (self: *Ring, fd: i32, udata: i64) -> !Error {
             if fd < 0 { raise .Register; }
@@ -256,25 +262,30 @@ event :: scope {
         }
         delWrite :: (self: *Ring, fd: i32) {
             if fd < 0 or fd.(i64) >= self.watches.len { return; }
-            self.watches.items[fd.(i64)].write = false;
-            self.mark(fd);
+            w : *Watch = *self.watches.items[fd.(i64)];
+            w.write = false;
+            if t := w.writeTag {
+                self.pollRemove(t);
+                w.writeTag = null;
+            }
         }
 
         addWake :: (self: *Ring, udata: i64) -> !Error {
-            if self.wakeFd < 0 {
-                self.wakeFd = ep.eventfd(0, ep.EFD_CLOEXEC | ep.EFD_NONBLOCK);
-                if self.wakeFd < 0 { raise .Register; }
+            if self.wakeFd == null {
+                fd := ep.eventfd(0, ep.EFD_CLOEXEC | ep.EFD_NONBLOCK);
+                if fd < 0 { raise .Register; }
+                self.wakeFd = fd;
             }
             self.wakeUdata = udata;
-            self.wakeOn = true;
             return;
         }
 
         // Thread-safe: writing the eventfd counter is atomic.
         wake :: (self: *Ring) {
-            if self.wakeFd < 0 { return; }
-            one : u64 = 1;
-            c.write(self.wakeFd, @reinterpret([*]u8, *one), 8);
+            if fd := self.wakeFd {
+                one : u64 = 1;
+                c.write(fd, @reinterpret([*]u8, *one), 8);
+            }
         }
 
         nextTag :: (self: *Ring, kind: u64, fd: i32) -> u64 {
@@ -282,12 +293,33 @@ event :: scope {
             return (self.seq << 34) | (fd.(u32).(u64) << 2) | kind;
         }
 
-        // Writes `e` into the next free submission entry. A full queue goes
-        // to the kernel first.
+        // Writes `e` into the next free submission entry. Where the queue is
+        // full, `e` goes to the backlog, and `submit` moves it into the queue
+        // once the kernel took the entries before it.
         push :: (self: *Ring, e: ur.Sqe) {
-            if self.tail - self.sqHead.load(.acquire) == self.sqEntries { self.submit(0, 0, null); }
+            if self.backlog.len > 0 or self.tail - self.sqHead.load(.acquire) == self.sqEntries {
+                self.backlog.append(e);
+                return;
+            }
             self.sqes[(self.tail & self.sqMask).(i64)] = e;
             self.tail += 1;
+        }
+
+        // Moves backlog entries, oldest first, into the free submission
+        // entries.
+        fill :: (self: *Ring) {
+            k : i64 = 0;
+            while k < self.backlog.len and self.tail - self.sqHead.load(.acquire) != self.sqEntries {
+                self.sqes[(self.tail & self.sqMask).(i64)] = self.backlog.items[k];
+                self.tail += 1;
+                k += 1;
+            }
+            if k == 0 { return; }
+            rest := self.backlog.len - k;
+            if rest > 0 {
+                c.memmove(*self.backlog.items.ptr[0], *self.backlog.items.ptr[k], rest * @sizeOf(ur.Sqe));
+            }
+            self.backlog.len = rest;
         }
 
         pollAdd :: (self: *Ring, fd: i32, events: u32, tag: u64) {
@@ -298,9 +330,8 @@ event :: scope {
             self.push(ur.Sqe{ opcode = ur.IORING_OP_POLL_REMOVE, flags = self.removeFlags, fd = -1, addr = tag, userData = TAG_REMOVE });
         }
 
-        // Turns the interest of every marked fd into polls: arms a poll the
-        // interest wants and the fd has not in flight, removes one it has in
-        // flight and the interest dropped.
+        // Arms a poll for each marked fd whose interest has no poll in
+        // flight, and for the wake channel.
         arm :: (self: *Ring) {
             i : i64 = 0;
             while i < self.marked.len {
@@ -311,41 +342,48 @@ event :: scope {
                     t := self.nextTag(TAG_READ, fd);
                     self.pollAdd(fd, ur.POLLIN | ur.POLLRDHUP, t);
                     w.readTag = t;
-                } else if !w.read {
-                    if t := w.readTag { self.pollRemove(t); w.readTag = null; }
                 }
                 if w.write and w.writeTag == null {
                     t := self.nextTag(TAG_WRITE, fd);
                     self.pollAdd(fd, ur.POLLOUT, t);
                     w.writeTag = t;
-                } else if !w.write {
-                    if t := w.writeTag { self.pollRemove(t); w.writeTag = null; }
                 }
                 i += 1;
             }
             self.marked.len = 0;
-            if self.wakeOn and self.wakeTag == null {
-                t := self.nextTag(TAG_WAKE, self.wakeFd);
-                self.pollAdd(self.wakeFd, ur.POLLIN, t);
-                self.wakeTag = t;
+            if self.wakeTag == null {
+                if fd := self.wakeFd {
+                    t := self.nextTag(TAG_WAKE, fd);
+                    self.pollAdd(fd, ur.POLLIN, t);
+                    self.wakeTag = t;
+                }
             }
         }
 
-        // Publishes the submission tail and enters the kernel: it takes every
-        // new submission, and with GETEVENTS waits for `minComplete`
-        // completions or until `ts`. Gives back the negated errno of a failed
-        // enter, or 0.
-        submit :: (self: *Ring, minComplete: u32, flags: u32, ts: ?*ur.KernelTimespec) -> i64 {
-            self.sqTail.store(self.tail, .release);
+        // True when an entry waits to go to the kernel.
+        queued :: (self: *Ring) -> bool {
+            return self.backlog.len > 0 or self.tail != self.sqHead.load(.acquire);
+        }
+
+        // Hands the queued entries to the kernel. With
+        // IORING_ENTER_GETEVENTS in `flags`, the last enter also waits until
+        // `minComplete` completions are in the ring or `ts` passes. An entry
+        // the kernel did not take stays queued.
+        submit :: (self: *Ring, minComplete: u32, flags: u32, ts: ?*ur.KernelTimespec) -> !ur.EnterError {
             arg : ur.GeteventsArg = .{};
             if t := ts { arg.ts = @reinterpret(usize, t).(u64); }
             ext : u32 = if (flags & ur.IORING_ENTER_GETEVENTS) != 0 then ur.IORING_ENTER_EXT_ARG else 0;
-            while true {
-                pending := self.tail - self.sqHead.load(.acquire);
-                r := ur.enter(self.fd, pending, minComplete, flags | ext, *arg);
-                if r != -ur.EINTR_UR { return if r < 0 then r else 0; }
+            while self.backlog.len > 0 {
+                self.fill();
+                self.sqTail.store(self.tail, .release);
+                ur.enter(self.fd, self.tail - self.sqHead.load(.acquire), 0, 0, *arg) catch |e| match e {
+                    case .Interrupted: {}
+                    else: { raise e; }
+                };
             }
-            return 0;
+            self.sqTail.store(self.tail, .release);
+            try ur.enter(self.fd, self.tail - self.sqHead.load(.acquire), minComplete, flags | ext, *arg);
+            return;
         }
 
         // Moves completions from the ring into `out`, and gives back how many
@@ -364,8 +402,8 @@ event :: scope {
                     if !inFlight(self.wakeTag, cqe.userData) { continue; }
                     self.wakeTag = null;
                     drain : u64 = 0;
-                    c.read(self.wakeFd, @reinterpret([*]u8, *drain), 8);
-                    out[n] = Event{ fd = self.wakeFd, udata = self.wakeUdata, user = true };
+                    c.read(fd, @reinterpret([*]u8, *drain), 8);
+                    out[n] = Event{ fd = fd, udata = self.wakeUdata, user = true };
                     n += 1;
                     continue;
                 }
@@ -398,32 +436,63 @@ event :: scope {
             return n;
         }
 
+        // An entry that an interrupted or busy enter did not take goes to
+        // the kernel at the next wait or flush.
         flush :: (self: *Ring) -> !Error {
             self.arm();
-            if self.tail != self.sqHead.load(.acquire) {
-                if self.submit(0, 0, null) < 0 { raise .Wait; }
-            }
+            if !self.queued() { return; }
+            self.submit(0, 0, null) catch |e| match e {
+                case .Failed: { raise .Wait; }
+                else: {}
+            };
             return;
         }
 
+        // The kernel also ends a wait at a signal and at a completion that
+        // `reap` drops (the cancel of a removed poll), so the wait goes on
+        // until `timeoutMs` passed.
         wait :: (self: *Ring, out: []Event, timeoutMs: i64) -> (i64, !Error) {
             self.arm();
             n := self.reap(out);
             if n > 0 { return n; }
             if timeoutMs == 0 {
                 if (self.sqFlags.load(.relaxed) & ur.IORING_SQ_TASKRUN) != 0 {
-                    if self.submit(0, ur.IORING_ENTER_GETEVENTS, null) < 0 { raise .Wait; }
+                    self.submit(0, ur.IORING_ENTER_GETEVENTS, null) catch |e| match e {
+                        case .Failed: { raise .Wait; }
+                        else: {}
+                    };
                 } else {
-                    if self.tail == self.sqHead.load(.acquire) { return 0; }
-                    if self.submit(0, 0, null) < 0 { raise .Wait; }
+                    if !self.queued() { return 0; }
+                    self.submit(0, 0, null) catch |e| match e {
+                        case .Failed: { raise .Wait; }
+                        else: {}
+                    };
                 }
                 return self.reap(out);
             }
-            ts : ur.KernelTimespec = .{ sec = timeoutMs / 1000, nsec = (timeoutMs % 1000) * 1000000 };
-            tsp : ?*ur.KernelTimespec = if timeoutMs < 0 then null else *ts;
-            r := self.submit(1, ur.IORING_ENTER_GETEVENTS, tsp);
-            if r < 0 and r != -ur.ETIME_UR and r != -ur.EBUSY_UR { raise .Wait; }
-            return self.reap(out);
+            deadline : ?i64 = null;
+            if timeoutMs > 0 {
+                now := time.monoNs();
+                deadline = if timeoutMs > (i64.max - now) / 1000000 then i64.max else now + timeoutMs * 1000000;
+            }
+            ts : ur.KernelTimespec = .{};
+            while true {
+                tsp : ?*ur.KernelTimespec = null;
+                if d := deadline {
+                    left := d - time.monoNs();
+                    if left <= 0 { return 0; }
+                    if left > MAX_WAIT_NS { left = MAX_WAIT_NS; }
+                    ts = ur.KernelTimespec{ sec = left / 1000000000, nsec = left % 1000000000 };
+                    tsp = *ts;
+                }
+                self.submit(1, ur.IORING_ENTER_GETEVENTS, tsp) catch |e| match e {
+                    case .Failed: { raise .Wait; }
+                    else: {}
+                };
+                n = self.reap(out);
+                if n > 0 { return n; }
+            }
+            return 0;
         }
     }
 
@@ -615,7 +684,11 @@ event :: scope {
         }
 
         close :: (self: *Loop) {
-            if self.ring != null { self.ring?!.close(); return; }
+            if self.ring != null {
+                self.ring?!.close();
+                self.ring = null;
+                return;
+            }
             self.poller.close();
         }
 
