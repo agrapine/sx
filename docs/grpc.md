@@ -245,6 +245,25 @@ it is the first. It parks the fiber while the window of the stream or of
 the connection is empty. A message of the request is one copy from the
 `context.allocator` of the call, and its strings are views into that copy.
 
+The arena of the call holds each message until the call ends. A handler of
+a long stream pushes an arena of its own around each message, and resets it
+after the message, so that the memory of the call does not grow with its
+messages:
+
+```sx
+routeChat :: (self: *Guide, requests: grpc.Recv(route.RouteNote), responses: grpc.Send(route.RouteNote)) -> !grpc.Error {
+    scratch := mem.Arena.init(context.allocator, 4096);
+    defer scratch.deinit();
+    while true {
+        push .{ allocator = scratch } {
+            note := (try requests.recv()) ?? { break; };
+            try responses.send(note);
+        }
+        scratch.reset();
+    }
+}
+```
+
 Each method of the contract has a default body that raises `Unimplemented`,
 so an impl holds only the methods that it serves. The contract is a
 `constraint`, and the register function takes a pointer to the impl, whose
