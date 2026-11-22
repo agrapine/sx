@@ -7,8 +7,9 @@
 // scheduler loop via `yieldNow` (re-enqueued, round-robin), `yield`
 // (idle until no other fiber is ready) or `suspendSelf` (parked off-queue
 // until an external `wake`). When a body
-// returns, the fiber reaches `.done`, and its stack and heap `Fiber` return to
-// the scheduler's allocator.
+// returns, the fiber reaches `.done`, and its heap `Fiber` returns to the
+// scheduler's allocator. The scheduler keeps its stack, guard page armed, for
+// the next fiber it spawns, up to `KEEP_STACKS` kept stacks.
 //
 // The primitives it stands on, corpus-pinned by examples/concurrency/1807-1809:
 //   - `swapContext` (aarch64 `abi(.naked)`, 13-slot save area: x19..x28, fp,
@@ -56,6 +57,9 @@ sched :: scope {
     PROT_RW   :: 3;          // PROT_READ | PROT_WRITE
     GUARD     :: 16384;      // one 16 KB page (aarch64-macOS)
     STACK     :: 131072;     // 128 KB usable per fiber
+    // The most stacks of done fibers that a scheduler keeps. A stack past
+    // it goes back to `ownAllocator`.
+    KEEP_STACKS :: 128;
 
     // Max fd events drained per loop wait. A wait that fills it leaves the
     // rest for the next wait.
@@ -65,6 +69,14 @@ sched :: scope {
 
     // Saved context: x19..x28 (10), x29/fp, x30/lr, sp — 13 u64 slots.
     FiberCtx :: struct { regs: [13]u64; }
+
+    // A guarded stack: an `ownAllocator` block, the PROT_NONE guard page
+    // inside it, and the 16-aligned top of the usable span above the guard.
+    Stack :: struct {
+        block: []u8;
+        guard: *u8;
+        top: u64;
+    }
 
     // An idle fiber runs again once no other fiber is ready.
     FiberState :: enum { ready; running; suspended; idle; done; }
@@ -77,8 +89,7 @@ sched :: scope {
         bodyAlloc: Allocator;
         state: FiberState;
         sched: *Scheduler;
-        stack: []u8;          // the `ownAllocator` block holding the guard and the stack
-        stackGuard: *u8;      // the PROT_NONE page inside `stack`
+        stack: Stack;
         id: i64;
         next: *Fiber;          // intrusive FIFO ready-queue link
         // The dynamic `context` in force when this fiber was SPAWNED, captured by
@@ -144,6 +155,9 @@ sched :: scope {
         timers: List(Timer);
         nextTimer: u64;
         fdWaiters: List(FdWaiter);
+        // The stacks of done fibers, guard pages armed. `spawn` takes the
+        // last one kept.
+        keptStacks: List(Stack);
         // Opened at the first wait, so a scheduler that never waits holds no
         // descriptor.
         loop: ?event.Loop;
@@ -162,14 +176,14 @@ sched :: scope {
                 idleHead = null, idleTail = null,
                 ownAllocator = context.allocator,
                 nextId = 0, nSpawned = 0, nSuspended = 0,
-                timers = .{}, nextTimer = 1, fdWaiters = .{}, loop = null
+                timers = .{}, nextTimer = 1, fdWaiters = .{}, keptStacks = .{}, loop = null
             };
         }
 
-        // Spawn a fiber running `body`. Heap-allocates the `Fiber` and a guarded
-        // stack, bootstraps the saved context (x19 = *Fiber, fp = 0, lr =
-        // trampoline, sp = stack top), enqueues it ready (FIFO), returns the
-        // `*Fiber`.
+        // Spawn a fiber running `body`. Heap-allocates the `Fiber`, takes a kept
+        // stack or makes a guarded one, bootstraps the saved context (x19 =
+        // *Fiber, fp = 0, lr = trampoline, sp = stack top), enqueues it ready
+        // (FIFO), returns the `*Fiber`.
         // `body` is persisted once through `mem.closure(body, alloc)` — an already-erased
         // body passes through unchanged — and `reapFiber` releases that environment
         // through the same `alloc`. The `Fiber` struct itself stays on
@@ -193,12 +207,12 @@ sched :: scope {
             self.nextId = self.nextId + 1;
             self.nSpawned = self.nSpawned + 1;
 
-            top := bootStack(self, f, STACK);
+            f.stack = self.keptStacks.pop() ?? newStack(self, STACK);
             f.ctx.regs[0]  = @reinterpret(usize, f);             // x19 = self (→ x0 in the tramp)
             f.ctx.regs[1]  = @reinterpret(u64, fibDispatch);  // x20 = dispatch entry (tramp `br`s to it)
             f.ctx.regs[10] = 0;                // fp
             f.ctx.regs[11] = @reinterpret(u64, fibTramp);     // lr → trampoline
-            f.ctx.regs[12] = top;              // sp
+            f.ctx.regs[12] = f.stack.top;      // sp
 
             f.state = .ready;
             enqueue(self, f);
@@ -435,9 +449,9 @@ sched :: scope {
         // scheduler itself) may be used afterward; doing so is a use-after-free, the
         // universal deinit contract. Idempotent: a second `deinit` is a no-op.
         //
-        // Frees every fiber still on the ready queue (spawned but never run), the
-        // timer and waiter lists, and closes the loop. A fiber that is parked is in
-        // no queue, so the scheduler cannot reach it to reap it.
+        // Frees every fiber still on the ready queue (spawned but never run), each
+        // kept stack, the timer and waiter lists, and closes the loop. A fiber that
+        // is parked is in no queue, so the scheduler cannot reach it to reap it.
         deinit :: (self: *Scheduler) {
             f := self.readyHead;
             while f != null {
@@ -448,6 +462,8 @@ sched :: scope {
             self.readyHead = null;
             self.readyTail = null;
 
+            for s in self.keptStacks.items { freeStack(self, s); }
+            self.keptStacks.deinit();
             self.timers.deinit();
             self.fdWaiters.deinit();
 
@@ -735,9 +751,8 @@ T
     // --- guarded stack bootstrap ----------------------------------------------
 
     // Fund a [guard | usable-stack] span at a GUARD-aligned offset of a block
-    // from `ownAllocator`, mprotect the guard page PROT_NONE, and return the
-    // 16-aligned stack top (the bootstrapped SP).
-    bootStack :: (self: *Scheduler, f: *Fiber, size: i64) -> u64 {
+    // from `ownAllocator`, and mprotect the guard page PROT_NONE.
+    newStack :: (self: *Scheduler, size: i64) -> Stack {
         block := mem.alloc(self.ownAllocator, u8, GUARD + GUARD + size);
         if block.ptr == null {
             print("sched: out of memory allocating a {}-byte fiber stack\n", block.len);
@@ -746,18 +761,27 @@ T
         // mprotect takes a page-aligned address; the offset is read from the
         // block's address.
         pad := ((GUARD - @reinterpret(usize, block.ptr) % GUARD) % GUARD).(i64);
-        f.stack = block;
-        f.stackGuard = *block[pad];
+        guard := *block[pad];
         // Guard-arm: turn the guard page unwritable so overflow faults at the
         // boundary. The guard is mandatory; a stack handed out without it would
         // silently corrupt a neighbor on overflow, so a failed mprotect is fatal,
         // not ignorable.
-        if c.mprotect(f.stackGuard, GUARD, PROT_NONE) != 0 {
+        if c.mprotect(guard, GUARD, PROT_NONE) != 0 {
             print("sched: mprotect(PROT_NONE) failed to arm the stack guard page\n");
             c.abort();
         }
         top : u64 = @reinterpret(usize, *block[pad + GUARD + size]);
-        return top - (top % 16);   // 16-byte aligned stack top (AAPCS)
+        return .{ block = block, guard = guard, top = top - (top % 16) };   // 16-byte aligned stack top (AAPCS)
+    }
+
+    // The guard page is writable again before its block returns to
+    // `ownAllocator`.
+    freeStack :: (self: *Scheduler, s: Stack) {
+        if c.mprotect(s.guard, GUARD, PROT_RW) != 0 {
+            print("sched: mprotect(PROT_RW) failed to disarm the stack guard page\n");
+            c.abort();
+        }
+        mem.free(self.ownAllocator, s.block);
     }
 
     // --- fiber reap -------------------------------------------------------------
@@ -765,8 +789,8 @@ T
     // Reclaim a finished (`.done`) or leftover fiber. Frees, in order: the body
     // closure's ENV (`body.env` — the environment `spawn` persisted through
     // `bodyAlloc`; `null` for a capture-free body, so the free is a no-op then),
-    // then the guarded stack, then the `Fiber` struct itself. The guard page is
-    // writable again before its block returns to `ownAllocator`.
+    // then the `Fiber` struct itself. The scheduler keeps the stack while it
+    // keeps fewer than `KEEP_STACKS`, and frees it otherwise.
     // MUST be the LAST use of `f` — `f` is dangling after.
     // (The body's env outlives the body's execution but dies WITH the fiber: the
     // body has returned by the time a `.done` fiber is reaped, so nothing reads the
@@ -774,11 +798,11 @@ T
     reapFiber :: (self: *Scheduler, f: *Fiber) {
         removeTimersOf(self, f);
         f.bodyAlloc.deallocBytes(f.body.env);
-        if c.mprotect(f.stackGuard, GUARD, PROT_RW) != 0 {
-            print("sched: mprotect(PROT_RW) failed to disarm the stack guard page\n");
-            c.abort();
+        if self.keptStacks.len < KEEP_STACKS {
+            self.keptStacks.append(f.stack);
+        } else {
+            freeStack(self, f.stack);
         }
-        mem.free(self.ownAllocator, f.stack);
         self.ownAllocator.deallocBytes(f);
     }
 
