@@ -9,8 +9,7 @@ are from 2026-11-20, and their raw results are in `bench/grpc/results/`.
 ## The machine
 
 The benchmark machine is a Linux aarch64 VM, `bench/grpc/machine.yaml`.
-It is aarch64 because the fiber context switch in `std/sched.sx` is
-written for aarch64 only.
+The cells of [x86-64](#x86-64) come from an x86-64 Linux machine.
 
 | | |
 |---|---|
@@ -89,6 +88,32 @@ remove the old files first. `run-codec.sh` takes about 6 minutes and
 `run-call.sh` about 27 minutes. Environment variables of `run-call.sh`
 select a part of the matrix, for example
 `IMPLS=tonic TRANSPORTS=h2c CORES=1 bash bench/grpc/run-call.sh /tmp/t.jsonl`.
+
+On an x86-64 Linux host, the benchmark machine is a container from
+`bench/grpc/machine-x86-64.Dockerfile`. It runs on the kernel of the host,
+with no emulation, and it also builds the sx compiler. Its user has uid 1000,
+so uid 1000 must be able to write the checkout. The default seccomp profile
+of Docker blocks io_uring, so the container runs without it. From the root of
+the repository:
+
+```sh
+docker build -t grpc-bench -f bench/grpc/machine-x86-64.Dockerfile bench/grpc
+docker run -d --name grpc-bench --security-opt seccomp=unconfined -v "$PWD:$PWD" -w "$PWD" \
+    grpc-bench sleep infinity
+docker exec grpc-bench zig build -Doptimize=ReleaseFast -Dllvm-prefix=/usr/lib/llvm-22
+docker exec -e TARGET=x86_64-linux-gnu grpc-bench bash bench/grpc/codec/sx/build.sh
+docker exec -e TARGET=x86_64-linux-gnu grpc-bench bash bench/grpc/call/sx/build.sh
+docker exec grpc-bench bash bench/grpc/setup.sh
+docker exec grpc-bench bash bench/grpc/build.sh
+bash bench/grpc/hostload.sh \
+    "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' grpc-bench).scope" > hostload.log &
+docker exec -e SERVER_CPUS=0,2,4,6 -e LOADGEN_CPUS=8,10,12,14 grpc-bench \
+    bash bench/grpc/run-call.sh results/call-x86-64.jsonl
+```
+
+`SERVER_CPUS` and `LOADGEN_CPUS` name one thread of each of 8 performance
+cores of the host of [x86-64](#x86-64). On another host, name CPUs of cores
+that are not shared.
 
 ## Codec benchmark
 
@@ -562,3 +587,266 @@ The sx client, stream calls, saturated, median over its time runs:
 - A call takes one allocation from context.allocator, the copy of the 54
   bytes of the answer, in each cell. With 128 calls in flight, the peak RSS
   of the sx client is 13.5 MiB, against 2.7 MiB with one call in flight.
+
+## x86-64
+
+The fiber switch of `std/sched` has an x86-64 form, so the sx server and the
+sx client also run on x86-64 Linux. The cells of this section are from
+2026-11-22, on one x86-64 Linux machine. `results/call-x86-64.jsonl` and
+`results/call-clients-x86-64.jsonl` hold their lines. Compare them with each
+other, not with the tables of the aarch64 VM above.
+
+| | |
+|---|---|
+| host | Intel Core i9-12900K (8 performance cores with 2 threads each, 8 efficiency cores), 64 GiB, Arch Linux, Linux 6.18.3-arch1-1 |
+| machine | a container from `machine-x86-64.Dockerfile`: Docker 29.1.3, Ubuntu 26.04.1 LTS, glibc 2.43, on the kernel of the host |
+| C and C++ compiler | clang 21.1.8, CMake 4.2.3 (`Release`: `-O3 -DNDEBUG`) |
+| Go, Rust and the libraries | the versions of [Versions](#versions), from `setup.sh` and `Cargo.lock` |
+| sx | the checkout, built for `x86_64-linux-gnu` with `--self-contained --opt 3` by a compiler that the container built with zig 0.16.0 and LLVM 22.1.2 |
+
+The runs are as in [Call benchmark](#call-benchmark), with these changes:
+
+- A server on all cores runs on CPUs 0, 2, 4 and 6. The load generator and
+  the sx client run on CPUs 8, 10, 12 and 14. Each of these CPUs is one
+  thread of a performance core of its own. A server on one core runs on
+  CPU 0.
+- The time pass ran three times. Each time, the server cells ran first, and
+  then the client cells. The allocation pass ran once, after the time
+  passes, for the server cells only.
+- The client cells use one server core and the servers cpp-callback, tonic
+  and go. In each cell, the load generator ran first and the sx client
+  second.
+
+The host is a desktop. During the runs, a game and the desktop session used
+about 2 to 3 cores. `hostload.sh` gave 1.8 cores of other load at the median
+of its samples and 2.9 cores at the 90th percentile. The `hostload.sh` of
+these runs counted interrupt time as other load. The softirq time of the
+loopback traffic of the benchmark (0.7 to 1.4 cores in the cleartext stream
+cells with 128 calls in flight on 4 server cores) is not in the cgroup of the
+container. The `hostload.sh` of the checkout leaves interrupt time out.
+`hostload.py` named 62 runs, which ran again. Five of the second runs were
+named again, all in the cleartext stream cells with 128 calls in flight on 4
+server cores, and ran a third time. One of the third runs was named (3.2
+cores, with 1.3 cores of interrupt time). The files hold the last run of each.
+The runs of a cell differ by 10.3% at most. The codec benchmark did not run on
+this machine.
+
+### Servers
+
+Unary calls, pingpong, 1 in flight:
+
+| transport | cores | server | calls/s | spread | p50 µs | p99 µs | CPU µs/call | allocs/call | bytes/call | peak RSS MiB |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | cpp-cq | 45,204 | 5% | 21.1 | 37.5 | 17.83 | 40.0 | 21,040 | 15.3 |
+| h2c | 1 | cpp-callback | 46,136 | 4% | 21.1 | 31.5 | 20.55 | 48.0 | 21,921 | 14.3 |
+| h2c | 1 | tonic | 89,166 | 4% | 10.9 | 15.0 | 5.83 | 35.0 | 22,533 | 4.4 |
+| h2c | 1 | go | 54,377 | 4% | 17.2 | 39.9 | 13.24 | 56.0 | 3,755 | 21.5 |
+| h2c | 1 | sx | 115,160 | 3% | 8.4 | 11.8 | 3.82 | 11.0 | 99,125 | 3.0 |
+| h2c | 4 | cpp-cq | 47,053 | 3% | 20.5 | 35.8 | 20.02 | 40.0 | 21,040 | 20.1 |
+| h2c | 4 | cpp-callback | 50,774 | 4% | 19.2 | 26.1 | 24.58 | 48.0 | 21,921 | 14.3 |
+| h2c | 4 | tonic | 88,845 | 2% | 10.9 | 15.3 | 5.90 | 35.0 | 22,533 | 4.5 |
+| h2c | 4 | go | 49,522 | 5% | 19.3 | 38.1 | 25.16 | 56.1 | 3,788 | 23.2 |
+| h2c | 4 | sx | 115,219 | 4% | 8.4 | 11.6 | 3.78 | 11.0 | 99,125 | 4.8 |
+| tls | 1 | cpp-cq | 35,623 | 6% | 26.2 | 49.8 | 22.51 | 42.1 | 21,546 | 17.2 |
+| tls | 1 | cpp-callback | 38,091 | 2% | 25.5 | 37.5 | 25.15 | 50.1 | 22,427 | 15.9 |
+| tls | 1 | tonic | 81,541 | 4% | 11.8 | 16.3 | 6.30 | 38.0 | 22,815 | 5.8 |
+| tls | 1 | go | 50,500 | 3% | 18.2 | 44.7 | 13.94 | 56.0 | 3,755 | 22.3 |
+| tls | 1 | sx | 95,489 | 5% | 9.9 | 15.4 | 5.26 | 11.0 | 99,125 | 3.3 |
+| tls | 4 | cpp-cq | 37,487 | 5% | 25.1 | 59.0 | 24.81 | 42.1 | 21,546 | 21.6 |
+| tls | 4 | cpp-callback | 39,032 | 7% | 24.3 | 45.2 | 30.23 | 50.1 | 22,427 | 16.1 |
+| tls | 4 | tonic | 80,397 | 6% | 11.9 | 17.9 | 6.44 | 38.0 | 22,815 | 6.1 |
+| tls | 4 | go | 44,690 | 9% | 20.9 | 46.7 | 27.66 | 55.9 | 3,771 | 24.3 |
+| tls | 4 | sx | 94,147 | 8% | 9.9 | 16.3 | 5.38 | 11.0 | 99,125 | 5.2 |
+
+Stream calls, pingpong, 1 in flight:
+
+| transport | cores | server | calls/s | spread | p50 µs | p99 µs | CPU µs/call | allocs/call | bytes/call | peak RSS MiB |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | cpp-cq | 62,454 | 4% | 15.4 | 27.9 | 12.27 | 20.0 | 1,772 | 15.2 |
+| h2c | 1 | cpp-callback | 68,709 | 2% | 14.6 | 21.0 | 13.51 | 24.0 | 1,996 | 13.9 |
+| h2c | 1 | tonic | 141,518 | 3% | 6.9 | 9.6 | 3.43 | 1.0 | 25 | 4.4 |
+| h2c | 1 | go | 98,076 | 5% | 9.6 | 16.5 | 6.57 | 14.0 | 479 | 21.5 |
+| h2c | 1 | sx | 153,391 | 4% | 6.4 | 8.6 | 3.02 | 0.0 | 0 | 3.0 |
+| h2c | 4 | cpp-cq | 63,966 | 4% | 15.3 | 22.1 | 14.70 | 20.0 | 1,772 | 19.5 |
+| h2c | 4 | cpp-callback | 73,778 | 1% | 13.3 | 18.3 | 16.18 | 24.0 | 1,996 | 13.7 |
+| h2c | 4 | tonic | 118,082 | 4% | 8.3 | 11.0 | 7.49 | 1.0 | 25 | 4.5 |
+| h2c | 4 | go | 79,334 | 4% | 12.1 | 18.9 | 12.96 | 14.0 | 486 | 22.7 |
+| h2c | 4 | sx | 154,233 | 4% | 6.3 | 9.0 | 3.05 | 0.0 | 0 | 4.8 |
+| tls | 1 | cpp-cq | 48,195 | 4% | 19.5 | 35.3 | 16.18 | 22.1 | 2,199 | 17.1 |
+| tls | 1 | cpp-callback | 51,930 | 4% | 18.6 | 29.9 | 17.91 | 26.1 | 2,423 | 15.6 |
+| tls | 1 | tonic | 123,277 | 4% | 7.8 | 12.0 | 3.96 | 3.0 | 183 | 6.1 |
+| tls | 1 | go | 85,509 | 4% | 10.8 | 19.2 | 7.39 | 14.0 | 479 | 22.1 |
+| tls | 1 | sx | 126,223 | 5% | 7.5 | 11.7 | 4.29 | 0.0 | 0 | 3.3 |
+| tls | 4 | cpp-cq | 48,947 | 4% | 19.7 | 33.5 | 19.08 | 22.1 | 2,199 | 21.4 |
+| tls | 4 | cpp-callback | 55,112 | 4% | 17.6 | 30.2 | 20.50 | 26.1 | 2,423 | 15.6 |
+| tls | 4 | tonic | 102,402 | 3% | 9.5 | 14.0 | 8.32 | 3.0 | 183 | 5.9 |
+| tls | 4 | go | 70,661 | 3% | 13.6 | 22.0 | 14.10 | 14.0 | 483 | 23.7 |
+| tls | 4 | sx | 127,200 | 7% | 7.5 | 11.4 | 4.31 | 0.0 | 0 | 5.2 |
+
+Unary calls, saturated, 128 in flight:
+
+| transport | cores | server | calls/s | spread | p50 µs | p99 µs | CPU µs/call | allocs/call | bytes/call | peak RSS MiB |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | cpp-cq | 62,379 | 3% | 2,222.1 | 3,827.7 | 15.13 | 40.4 | 21,035 | 46.5 |
+| h2c | 1 | cpp-callback | 99,052 | 2% | 981.0 | 6,881.3 | 9.23 | 46.9 | 21,790 | 19.0 |
+| h2c | 1 | tonic | 208,865 | 3% | 623.1 | 930.3 | 4.21 | 35.0 | 22,625 | 5.8 |
+| h2c | 1 | go | 132,164 | 1% | 892.4 | 1,992.7 | 7.37 | 54.4 | 3,771 | 23.5 |
+| h2c | 1 | sx | 830,353 | 4% | 153.1 | 179.3 | 1.11 | 11.0 | 99,126 | 4.7 |
+| h2c | 4 | cpp-cq | 280,683 | 4% | 402.7 | 1,474.6 | 12.09 | 38.9 | 20,924 | 32.0 |
+| h2c | 4 | cpp-callback | 336,068 | 1% | 140.2 | 3,833.9 | 10.40 | 46.8 | 21,785 | 19.5 |
+| h2c | 4 | tonic | 642,155 | 4% | 196.4 | 424.2 | 5.63 | 35.0 | 22,625 | 6.5 |
+| h2c | 4 | go | 350,067 | 2% | 299.8 | 1,208.3 | 10.23 | 54.4 | 3,859 | 27.8 |
+| h2c | 4 | sx | 1,731,232 | 7% | 69.4 | 111.0 | 1.16 | 11.0 | 99,126 | 6.8 |
+| tls | 1 | cpp-cq | 48,150 | 7% | 2,781.2 | 4,669.4 | 19.77 | 42.0 | 21,505 | 49.0 |
+| tls | 1 | cpp-callback | 74,034 | 3% | 1,285.1 | 8,921.1 | 12.62 | 49.6 | 22,344 | 21.5 |
+| tls | 1 | tonic | 195,102 | 5% | 669.2 | 1,003.5 | 4.54 | 37.4 | 22,898 | 7.3 |
+| tls | 1 | go | 124,034 | 2% | 916.0 | 2,101.2 | 7.87 | 54.4 | 3,774 | 24.2 |
+| tls | 1 | sx | 585,790 | 3% | 212.6 | 391.4 | 1.60 | 11.0 | 99,117 | 5.9 |
+| tls | 4 | cpp-cq | 225,548 | 2% | 513.5 | 1,679.4 | 15.34 | 40.6 | 21,394 | 34.9 |
+| tls | 4 | cpp-callback | 266,811 | 1% | 191.5 | 3,819.5 | 13.59 | 48.7 | 22,263 | 21.7 |
+| tls | 4 | tonic | 603,832 | 3% | 208.6 | 453.1 | 6.02 | 37.3 | 22,901 | 8.3 |
+| tls | 4 | go | 324,633 | 3% | 325.6 | 1,203.2 | 11.14 | 54.4 | 3,877 | 28.0 |
+| tls | 4 | sx | 1,689,992 | 5% | 72.6 | 119.1 | 1.73 | 11.0 | 99,125 | 7.9 |
+
+Stream calls, saturated, 128 in flight:
+
+| transport | cores | server | calls/s | spread | p50 µs | p99 µs | CPU µs/call | allocs/call | bytes/call | peak RSS MiB |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | cpp-cq | 116,279 | 2% | 1,130.5 | 1,935.4 | 7.77 | 19.0 | 1,650 | 19.4 |
+| h2c | 1 | cpp-callback | 172,524 | 3% | 583.2 | 4,057.1 | 5.03 | 23.1 | 1,907 | 17.9 |
+| h2c | 1 | tonic | 556,803 | 1% | 271.6 | 329.0 | 1.43 | 1.0 | 80 | 7.0 |
+| h2c | 1 | go | 522,294 | 0% | 193.3 | 1,051.6 | 1.76 | 12.2 | 454 | 23.6 |
+| h2c | 1 | sx | 2,331,725 | 5% | 49.7 | 79.2 | 0.33 | 0.0 | 0 | 6.2 |
+| h2c | 4 | cpp-cq | 485,533 | 2% | 214.9 | 947.2 | 6.88 | 18.4 | 1,603 | 24.1 |
+| h2c | 4 | cpp-callback | 580,666 | 1% | 179.1 | 1,032.2 | 6.07 | 22.8 | 1,896 | 18.3 |
+| h2c | 4 | tonic | 1,519,064 | 3% | 81.9 | 190.0 | 2.15 | 1.0 | 83 | 7.3 |
+| h2c | 4 | go | 1,155,102 | 3% | 91.7 | 539.1 | 2.90 | 12.3 | 467 | 23.9 |
+| h2c | 4 | sx | 5,107,815 | 2% | 24.2 | 41.5 | 0.42 | 0.0 | 0 | 8.3 |
+| tls | 1 | cpp-cq | 77,529 | 3% | 1,774.6 | 2,877.4 | 11.99 | 20.7 | 2,042 | 22.4 |
+| tls | 1 | cpp-callback | 112,647 | 2% | 879.1 | 6,180.9 | 8.03 | 25.7 | 2,411 | 20.9 |
+| tls | 1 | tonic | 490,959 | 1% | 308.2 | 374.3 | 1.65 | 1.9 | 227 | 8.5 |
+| tls | 1 | go | 492,154 | 1% | 205.3 | 1,151.0 | 1.88 | 12.2 | 454 | 24.1 |
+| tls | 1 | sx | 1,359,459 | 3% | 91.9 | 129.0 | 0.64 | 0.0 | 0 | 7.4 |
+| tls | 4 | cpp-cq | 348,925 | 1% | 330.5 | 1,028.6 | 9.73 | 20.2 | 1,997 | 27.0 |
+| tls | 4 | cpp-callback | 419,622 | 2% | 247.0 | 1,328.1 | 8.65 | 24.5 | 2,323 | 21.9 |
+| tls | 4 | tonic | 1,365,635 | 3% | 91.0 | 210.6 | 2.44 | 2.2 | 234 | 9.3 |
+| tls | 4 | go | 1,131,086 | 3% | 94.1 | 551.9 | 2.97 | 12.3 | 464 | 27.0 |
+| tls | 4 | sx | 4,266,851 | 10% | 29.9 | 47.6 | 0.75 | 0.0 | 0 | 9.3 |
+
+### Clients
+
+Unary calls, pingpong, 1 in flight, by client:
+
+| transport | cores | server | client | calls/s | spread | p50 µs | p99 µs | client CPU µs/call | server CPU µs/call | server allocs/call | server bytes/call |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | cpp-callback | loadgen | 45,239 | 1% | 21.3 | 34.0 | 5.13 | 20.82 | – | – |
+| h2c | 1 | cpp-callback | sx | 45,796 | 2% | 21.4 | 33.2 | 3.36 | 20.79 | – | – |
+| h2c | 1 | tonic | loadgen | 88,241 | 2% | 10.9 | 15.7 | 4.58 | 5.87 | – | – |
+| h2c | 1 | tonic | sx | 102,987 | 2% | 9.4 | 14.0 | 3.07 | 5.86 | – | – |
+| h2c | 1 | go | loadgen | 53,834 | 4% | 17.2 | 40.8 | 5.94 | 13.23 | – | – |
+| h2c | 1 | go | sx | 62,712 | 3% | 14.8 | 34.8 | 4.15 | 12.53 | – | – |
+| tls | 1 | cpp-callback | loadgen | 37,006 | 4% | 25.9 | 44.1 | 5.89 | 25.45 | – | – |
+| tls | 1 | cpp-callback | sx | 39,955 | 4% | 24.2 | 38.7 | 4.91 | 23.78 | – | – |
+| tls | 1 | tonic | loadgen | 81,503 | 5% | 11.8 | 17.2 | 5.03 | 6.36 | – | – |
+| tls | 1 | tonic | sx | 86,426 | 4% | 11.2 | 16.3 | 4.37 | 6.46 | – | – |
+| tls | 1 | go | loadgen | 49,642 | 3% | 18.3 | 46.2 | 6.89 | 13.94 | – | – |
+| tls | 1 | go | sx | 51,893 | 3% | 18.0 | 39.4 | 5.97 | 13.95 | – | – |
+
+The sx client, unary calls, pingpong, median over its time runs:
+
+| allocations from context.allocator per call | their bytes per call | mallocs per call | peak RSS MiB |
+|---:|---:|---:|---:|
+| 1.00 | 54 | 0.0000 | 2.9 |
+
+Stream calls, pingpong, 1 in flight, by client:
+
+| transport | cores | server | client | calls/s | spread | p50 µs | p99 µs | client CPU µs/call | server CPU µs/call | server allocs/call | server bytes/call |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | cpp-callback | loadgen | 68,478 | 3% | 14.5 | 21.7 | 3.56 | 13.52 | – | – |
+| h2c | 1 | cpp-callback | sx | 69,374 | 2% | 14.4 | 20.8 | 2.65 | 13.49 | – | – |
+| h2c | 1 | tonic | loadgen | 142,075 | 2% | 6.9 | 9.1 | 3.10 | 3.41 | – | – |
+| h2c | 1 | tonic | sx | 158,304 | 2% | 6.2 | 8.5 | 2.41 | 3.42 | – | – |
+| h2c | 1 | go | loadgen | 96,692 | 3% | 9.7 | 17.3 | 4.24 | 6.58 | – | – |
+| h2c | 1 | go | sx | 104,705 | 2% | 9.0 | 15.8 | 3.34 | 6.42 | – | – |
+| tls | 1 | cpp-callback | loadgen | 52,890 | 2% | 18.4 | 27.9 | 4.12 | 17.70 | – | – |
+| tls | 1 | cpp-callback | sx | 57,482 | 2% | 16.9 | 27.0 | 4.04 | 16.25 | – | – |
+| tls | 1 | tonic | loadgen | 124,035 | 4% | 7.8 | 11.2 | 3.64 | 3.92 | – | – |
+| tls | 1 | tonic | sx | 122,842 | 3% | 7.9 | 11.7 | 3.65 | 4.02 | – | – |
+| tls | 1 | go | loadgen | 84,269 | 6% | 10.8 | 20.2 | 5.17 | 7.45 | – | – |
+| tls | 1 | go | sx | 86,343 | 5% | 10.8 | 18.9 | 5.05 | 7.37 | – | – |
+
+The sx client, stream calls, pingpong, median over its time runs:
+
+| allocations from context.allocator per call | their bytes per call | mallocs per call | peak RSS MiB |
+|---:|---:|---:|---:|
+| 1.00 | 54 | 0.0000 | 2.9 |
+
+Unary calls, saturated, 128 in flight, by client:
+
+| transport | cores | server | client | calls/s | spread | p50 µs | p99 µs | client CPU µs/call | server CPU µs/call | server allocs/call | server bytes/call |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | cpp-callback | loadgen | 99,161 | 2% | 966.7 | 6,762.5 | 4.54 | 9.24 | – | – |
+| h2c | 1 | cpp-callback | sx | 98,212 | 2% | 1,190.0 | 7,160.0 | 3.52 | 9.29 | – | – |
+| h2c | 1 | tonic | loadgen | 206,876 | 2% | 624.6 | 969.7 | 3.52 | 4.23 | – | – |
+| h2c | 1 | tonic | sx | 196,307 | 5% | 650.1 | 1,190.0 | 2.55 | 4.47 | – | – |
+| h2c | 1 | go | loadgen | 130,414 | 3% | 898.6 | 2,035.7 | 3.16 | 7.47 | – | – |
+| h2c | 1 | go | sx | 134,174 | 4% | 926.4 | 1,980.0 | 1.40 | 7.29 | – | – |
+| tls | 1 | cpp-callback | loadgen | 74,173 | 3% | 1,299.5 | 9,093.1 | 5.20 | 12.59 | – | – |
+| tls | 1 | cpp-callback | sx | 83,150 | 3% | 1,150.0 | 8,650.0 | 4.62 | 11.14 | – | – |
+| tls | 1 | tonic | loadgen | 195,689 | 2% | 669.7 | 998.9 | 3.78 | 4.52 | – | – |
+| tls | 1 | tonic | sx | 192,499 | 4% | 682.9 | 1,030.0 | 3.09 | 4.65 | – | – |
+| tls | 1 | go | loadgen | 124,459 | 1% | 915.5 | 2,087.9 | 3.36 | 7.84 | – | – |
+| tls | 1 | go | sx | 125,194 | 2% | 932.1 | 2,050.0 | 1.95 | 7.81 | – | – |
+
+The sx client, unary calls, saturated, median over its time runs:
+
+| allocations from context.allocator per call | their bytes per call | mallocs per call | peak RSS MiB |
+|---:|---:|---:|---:|
+| 1.00 | 54 | 0.0000 | 4.9 |
+
+Stream calls, saturated, 128 in flight, by client:
+
+| transport | cores | server | client | calls/s | spread | p50 µs | p99 µs | client CPU µs/call | server CPU µs/call | server allocs/call | server bytes/call |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | cpp-callback | loadgen | 171,236 | 1% | 574.5 | 4,284.4 | 3.21 | 5.07 | – | – |
+| h2c | 1 | cpp-callback | sx | 168,707 | 4% | 590.6 | 4,090.0 | 2.88 | 5.12 | – | – |
+| h2c | 1 | tonic | loadgen | 551,464 | 1% | 272.9 | 337.9 | 1.50 | 1.45 | – | – |
+| h2c | 1 | tonic | sx | 577,464 | 2% | 261.1 | 326.1 | 1.09 | 1.41 | – | – |
+| h2c | 1 | go | loadgen | 515,233 | 2% | 198.3 | 1,109.0 | 0.92 | 1.79 | – | – |
+| h2c | 1 | go | sx | 517,779 | 4% | 255.6 | 1,100.0 | 0.69 | 1.78 | – | – |
+| tls | 1 | cpp-callback | loadgen | 112,627 | 2% | 866.8 | 6,373.4 | 3.87 | 8.04 | – | – |
+| tls | 1 | cpp-callback | sx | 137,606 | 3% | 716.7 | 5,230.0 | 3.78 | 6.55 | – | – |
+| tls | 1 | tonic | loadgen | 489,661 | 3% | 309.0 | 374.8 | 1.69 | 1.65 | – | – |
+| tls | 1 | tonic | sx | 506,331 | 4% | 296.7 | 410.2 | 1.56 | 1.67 | – | – |
+| tls | 1 | go | loadgen | 491,838 | 1% | 204.8 | 1,132.5 | 1.00 | 1.88 | – | – |
+| tls | 1 | go | sx | 477,055 | 1% | 253.7 | 1,140.0 | 1.04 | 1.94 | – | – |
+
+The sx client, stream calls, saturated, median over its time runs:
+
+| allocations from context.allocator per call | their bytes per call | mallocs per call | peak RSS MiB |
+|---:|---:|---:|---:|
+| 1.00 | 54 | 0.0000 | 4.7 |
+
+### Reading the x86-64 numbers
+
+- The sx server gives the most calls a second in each of the 16 cells. With
+  one call in flight, it gives 1.02 to 1.31 times the calls of the fastest
+  other server, tonic in each cell. With 128 calls in flight, it gives 2.70
+  to 4.19 times.
+- With 128 calls in flight, the p99 of the sx server is 0.19 to 0.39 times
+  the lowest p99 of the other servers, and its processor time for one call
+  0.20 to 0.39 times the lowest. With one call in flight, its p99 is 0.76 to
+  0.97 times the lowest, and its processor time for one call 0.41 to 1.08
+  times.
+- With 128 calls in flight on 4 server cores, the sx server used 2.0 to 3.4
+  of its 4 cores. In its unary cells, the load generator used 3.7 to 3.8 of
+  its 4 cores. The load generator limits these cells, so the sx server can
+  give more calls a second than they show.
+- The sx server calls malloc 11 times for each unary call, for 99,125 bytes.
+  It calls malloc for no stream call. Its peak RSS is 3.0 to 9.3 MiB.
+- The sx client spends less processor time on a call than the load generator
+  in 22 of the 24 cells. It spends more in two TLS stream cells: 3.65
+  against 3.64 µs against tonic with one call in flight, and 1.04 against
+  1.00 µs against grpc-go with 128 calls in flight. It makes 0.95 to 1.22
+  times the calls a second of the load generator. With 128 calls in flight,
+  the sx client runs on one thread and the load generator on 4.

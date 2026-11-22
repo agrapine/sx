@@ -979,7 +979,12 @@ pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, ex
         }
     } else {
         // Unix: cc-style linker flags
-        try argv.appendSlice(allocator, &.{ target_config.getLinker(), output_obj, "-o", output_bin });
+        try argv.append(allocator, target_config.getLinker());
+        // The host cc links for the host arch unless told the target's.
+        if (target_config.isMacOS() and target_config.triple != null) {
+            try argv.appendSlice(allocator, &.{ "-arch", if (target_config.isAarch64()) "arm64" else "x86_64" });
+        }
+        try argv.appendSlice(allocator, &.{ output_obj, "-o", output_bin });
         for (extra_objects) |eo| try argv.append(allocator, eo);
 
         if (target_config.sysroot) |sr| {

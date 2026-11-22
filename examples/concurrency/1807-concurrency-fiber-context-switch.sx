@@ -1,10 +1,12 @@
 // The stackful context switch, in pure sx over the
 // `abi(.naked)` primitive. `swapContext(from, to)` saves the callee-saved
-// registers + SP/LR into `*from` and loads them from `*to`, then `ret`s onto
-// `to`'s stack (SP-in ≠ SP-out by design — why it must be `.naked`, not `.c`).
-// A fiber is bootstrapped by hand: its saved context starts with SP = the top
-// of a fresh `allocBytes` stack, LR = a global-asm trampoline, and x19 = the
-// `*Fiber` (the trampoline moves it to x0 and `bl`s the exported entry).
+// registers, SP and the resume address into `*from`, loads them from `*to`,
+// and continues on `to`'s stack (SP-in ≠ SP-out by design — why it must be
+// `.naked`, not `.c`). A fiber is bootstrapped by hand: its saved context
+// starts with SP = the top of a fresh `allocBytes` stack, the resume address =
+// a naked trampoline, and two callee-saved registers = the `*Fiber` and the
+// body (the trampoline moves the fiber to the first argument register and
+// calls the body).
 //
 // This is the foundational switch + an indirect survival harness:
 //   - a 2-fiber ping-pong (A ⇄ B, 3 rounds each) — resume-mid-stack across
@@ -14,19 +16,107 @@
 //   - a deep recursive chain (64 frames) suspended at the bottom and resumed —
 //     every frame's stack-local is verified on the unwind.
 //
-// It does NOT scribble every callee-saved GP (x19-x28) + FP (d8-d15) register
-// with sentinels and check them in asm — 1808 is that gate. This harness
+// It does NOT scribble every callee-saved register with sentinels and check
+// them in asm — 1808 is that gate. This harness
 // exercises preservation indirectly, through compiler-allocated live values,
 // which catches a broken SP/LR or a dropped callee-saved register but not a
 // specific register the allocator did not use.
 //
-// aarch64-pinned (the asm + the 13-slot save area are per-arch); runs
-// end-to-end here, ir-only on a mismatch. The x86_64 sibling + `mmap` guard-
-// page stacks are covered by 1809.
+// The switch has an aarch64 and an x86-64 form. `mmap` guard-page stacks are
+// covered by 1809.
 @import "modules/std.sx";
 
-// Saved context: x19..x28 (10), x29/fp, x30/lr, sp — 13 u64 slots.
-FiberCtx :: struct { regs: [13]u64; }
+inline if @host.arch == .x86_64 {
+    // rbx, rbp, r12..r15, rsp, the resume address.
+    FiberCtx :: struct { regs: [8]u64; }
+    CTX_FIBER :: 0;
+    CTX_FP    :: 1;
+    CTX_ENTRY :: 2;
+    CTX_SP    :: 6;
+    CTX_PC    :: 7;
+
+    // rdi = from, rsi = to. The saved rsp is the one past the return address,
+    // and the resume address is that return address.
+    swapContext :: (from: *FiberCtx, to: *FiberCtx) abi(.naked) {
+        asm volatile {
+            @string ASM
+            movq %rbx, 0(%rdi)
+            movq %rbp, 8(%rdi)
+            movq %r12, 16(%rdi)
+            movq %r13, 24(%rdi)
+            movq %r14, 32(%rdi)
+            movq %r15, 40(%rdi)
+            leaq 8(%rsp), %rax
+            movq %rax, 48(%rdi)
+            movq (%rsp), %rax
+            movq %rax, 56(%rdi)
+            movq 0(%rsi), %rbx
+            movq 8(%rsi), %rbp
+            movq 16(%rsi), %r12
+            movq 24(%rsi), %r13
+            movq 32(%rsi), %r14
+            movq 40(%rsi), %r15
+            movq 48(%rsi), %rsp
+            jmpq *56(%rsi)
+ASM
+        };
+    }
+
+    // First entry: rbx holds the `*Fiber`, r12 the body.
+    fibTramp :: () abi(.naked) {
+        asm volatile {
+            @string T
+            movq %rbx, %rdi
+            callq *%r12
+            ud2
+T
+        };
+    }
+} else {
+    // x19..x28, x29/fp, x30/lr, sp.
+    FiberCtx :: struct { regs: [13]u64; }
+    CTX_FIBER :: 0;
+    CTX_ENTRY :: 1;
+    CTX_FP    :: 10;
+    CTX_PC    :: 11;
+    CTX_SP    :: 12;
+
+    // x0 = from, x1 = to.
+    swapContext :: (from: *FiberCtx, to: *FiberCtx) abi(.naked) {
+        asm volatile {
+            @string ASM
+            stp x19, x20, [x0, #0]
+            stp x21, x22, [x0, #16]
+            stp x23, x24, [x0, #32]
+            stp x25, x26, [x0, #48]
+            stp x27, x28, [x0, #64]
+            stp x29, x30, [x0, #80]
+            mov x9, sp
+            str x9, [x0, #96]
+            ldp x19, x20, [x1, #0]
+            ldp x21, x22, [x1, #16]
+            ldp x23, x24, [x1, #32]
+            ldp x25, x26, [x1, #48]
+            ldp x27, x28, [x1, #64]
+            ldp x29, x30, [x1, #80]
+            ldr x9, [x1, #96]
+            mov sp, x9
+            ret
+ASM
+        };
+    }
+
+    // First entry: x19 holds the `*Fiber`, x20 the body.
+    fibTramp :: () abi(.naked) {
+        asm volatile {
+            @string T
+            mov x0, x19
+            blr x20
+            brk #0
+T
+        };
+    }
+}
 
 Fiber :: struct {
     ctx: FiberCtx;
@@ -41,45 +131,6 @@ Fiber :: struct {
     depthFail: i64;
 }
 
-// The switch: x0 = from, x1 = to (read straight from the ABI registers — a
-// naked fn has no frame, so its params are never spilled).
-swapContext :: (from: *FiberCtx, to: *FiberCtx) abi(.naked) {
-    asm volatile {
-        @string ASM
-        stp x19, x20, [x0, #0]
-        stp x21, x22, [x0, #16]
-        stp x23, x24, [x0, #32]
-        stp x25, x26, [x0, #48]
-        stp x27, x28, [x0, #64]
-        stp x29, x30, [x0, #80]
-        mov x9, sp
-        str x9, [x0, #96]
-        ldp x19, x20, [x1, #0]
-        ldp x21, x22, [x1, #16]
-        ldp x23, x24, [x1, #32]
-        ldp x25, x26, [x1, #48]
-        ldp x27, x28, [x1, #64]
-        ldp x29, x30, [x1, #80]
-        ldr x9, [x1, #96]
-        mov sp, x9
-        ret
-ASM
-    };
-}
-
-// First-entry trampoline: a fiber's bootstrapped LR points here. x19 holds the
-// `*Fiber` (preset in the saved context); move it to x0 and call the body.
-asm {
-    @string T
-.global _fib_tramp
-_fib_tramp:
-    mov x0, x19
-    bl _fib_body
-    brk #0
-T,
-};
-
-fib_tramp :: () extern;
 
 // Descend `depth` frames, yield to the spawner at the bottom, then on resume
 // verify every frame's stack-local survived the switch.
@@ -94,7 +145,7 @@ descend :: (self: *Fiber, depth: i64) -> i64 {
     return bad;
 }
 
-fibBody :: (self: *Fiber) export "fib_body" {
+fibBody :: (self: *Fiber) abi(.c) {
     if self.mode == 1 {
         self.depthFail = descend(self, 64);
         swapContext(*self.ctx, self.finish);
@@ -116,11 +167,12 @@ STACK :: 131072;
 boot :: (f: *Fiber) {
     base : *void = context.allocator.allocBytes(STACK);
     top : u64 = (@reinterpret(usize, base).(u64)) + STACK;
-    top = top - (top % 16);          // 16-byte aligned stack top (AAPCS)
-    f.ctx.regs[0]  = @reinterpret(usize, f).(u64);           // x19 = self
-    f.ctx.regs[10] = 0;              // fp
-    f.ctx.regs[11] = @reinterpret(u64, fib_tramp);   // lr → trampoline
-    f.ctx.regs[12] = top;            // sp
+    top = top - (top % 16);          // 16-byte aligned stack top (AAPCS, System V)
+    f.ctx.regs[CTX_FIBER] = @reinterpret(usize, f).(u64);
+    f.ctx.regs[CTX_ENTRY] = @reinterpret(u64, fibBody);
+    f.ctx.regs[CTX_FP] = 0;
+    f.ctx.regs[CTX_PC] = @reinterpret(u64, fibTramp);
+    f.ctx.regs[CTX_SP] = top;
     f.canaryFail = 0;
     f.depthFail = 0;
 }

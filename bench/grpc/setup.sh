@@ -15,6 +15,10 @@ VTPROTOBUF_VERSION=v0.6.1-0.20240319094008-0393e58bdf10
 
 ROOT=${GRPC_BENCH_ROOT:-$HOME/grpc-bench}
 JOBS=$(nproc)
+case $(uname -m) in
+    aarch64) GO_ARCH=arm64 ;;
+    x86_64) GO_ARCH=amd64 ;;
+esac
 mkdir -p "$ROOT/src" "$ROOT/build" "$ROOT/opt"
 
 sudo apt-get update -qq
@@ -22,7 +26,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     build-essential clang lld cmake ninja-build git pkg-config python3 curl unzip util-linux openssl
 
 if [ ! -x "$ROOT/opt/go/bin/go" ]; then
-    curl -sSL "https://go.dev/dl/go$GO_VERSION.linux-arm64.tar.gz" | tar -xz -C "$ROOT/opt"
+    curl -sSL "https://go.dev/dl/go$GO_VERSION.linux-$GO_ARCH.tar.gz" | tar -xz -C "$ROOT/opt"
 fi
 
 if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
