@@ -610,13 +610,20 @@ pub fn adoptsDeclarePlaceholder(existing: types.TypeInfo, incoming: types.TypeIn
 /// first source is recorded while the name still has one author, since a group
 /// decided later can declare the second.
 pub fn shadowNominalId(self: *Lowering, name_id: types.StringId) u32 {
-    const src = self.current_source_file orelse self.main_file orelse "";
-    const gop = self.nominal_name_authors.getOrPut(name_id) catch return 0;
+    return self.authorNominalId(name_id, self.current_source_file orelse self.main_file);
+}
+
+/// `shadowNominalId` for an author of `name_id` that `src` declares. A null
+/// `src` is a lowering with no source file.
+pub fn authorNominalId(self: *Lowering, name_id: types.StringId, src: ?[]const u8) u32 {
+    const gop = self.nominal_name_authors.getOrPut(name_id) catch @panic("out of memory");
     if (!gop.found_existing) {
         gop.value_ptr.* = src;
         return 0;
     }
-    if (std.mem.eql(u8, gop.value_ptr.*, src)) return 0;
+    const first = gop.value_ptr.*;
+    if (first == null and src == null) return 0;
+    if (first != null and src != null and std.mem.eql(u8, first.?, src.?)) return 0;
     if (!self.nameHasMultipleTypeAuthors(self.module.types.getString(name_id))) return 0;
     self.next_nominal_id += 1;
     return self.next_nominal_id;
