@@ -1,0 +1,165 @@
+// `http.Server` serves HTTP/2 to a client that opens with the cleartext
+// preface. The server runs on a thread of its own with fiber handlers, and
+// the handler of each stream runs on a fiber of its own. The client opens
+// one connection and checks:
+//   - streams at one time, each answered with its own body;
+//   - a body larger than the windows, read in parts and written back in
+//     parts;
+//   - a stream the client resets, whose handler's next read raises;
+//   - a stream past the limit of SETTINGS, which the server refuses;
+//   - trailers after the body;
+//   - requests of HTTP/1.1 on the same server, where the parts a handler
+//     writes join the body.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+fs :: @import "modules/std/http/fiber_sched.sx";
+
+State :: struct {
+    srv: *http.Server = null;
+    held: i64 = 0;
+    canceled: i64 = 0;
+}
+
+route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    st : *State = @reinterpret(*State, ctx);
+    if req.path == "/echo" {
+        got : List(u8) = .{};
+        buf : [4096]u8 = ---;
+        while true {
+            n := req.read(buf[..]) catch { return; };
+            if n == 0 { break; }
+            for b in buf[0 .. n] { got.append(b); }
+        }
+        at := 0;
+        while at < got.len {
+            n := if got.len - at < 10000 then got.len - at else 10000;
+            resp.write(got.items[at .. at + n]) catch { return; };
+            at += n;
+        }
+        resp.addTrailer("x-total", format("{}", got.len));
+        return;
+    }
+    if req.path == "/hold" {
+        st.held += 1;
+        buf : [256]u8 = ---;
+        while true {
+            n := req.read(buf[..]) catch |e| {
+                if e == http.BodyErr.Canceled { st.canceled += 1; }
+                st.held -= 1;
+                return;
+            };
+            if n == 0 { break; }
+        }
+        st.held -= 1;
+        resp.body = "held";
+        return;
+    }
+    if req.path == "/stats" {
+        resp.body = format("held {} canceled {} version {}", st.held, st.canceled, req.version);
+        return;
+    }
+    resp.body = format("{} {}", req.method, req.path);
+}
+
+serverMain :: (arg: *void) -> *void abi(.c) {
+    st : *State = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        st.srv.run();
+    }
+    null
+}
+
+body :: (s: *http.H2Stream) -> (string, string) {
+    out : List(u8) = .{};
+    trailer := "";
+    while true {
+        part := s.next() catch |e| { return format("error {}", @errorName(e)), ""; };
+        match part {
+            case .head: |h| { if h.end { break; } }
+            case .data: |d| {
+                for b in d.bytes { out.append(b); }
+                if d.end { break; }
+            }
+            case .trailers: |t| {
+                for f in t { if f.name == "x-total" { trailer = mem.clone(context.allocator, f.value); } }
+                break;
+            }
+        }
+    }
+    return string{ ptr = out.items.ptr, len = out.len }, trailer;
+}
+
+main :: () -> i32 {
+    runner := fs.SchedRunner.init();
+    st : State = .{};
+    cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = runner, streamRequestBody = true, h2MaxStreams = 4 };
+    srv, se := http.Server.init(cfg, route, @reinterpret(usize, *st));
+    if se { print("init failed\n"); return 1; }
+    st.srv = *srv;
+    t, te := thread.Thread.spawn(serverMain, *st);
+    if te { return 1; }
+
+    conn := http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ ioTimeoutMs = 5000 }) catch |e| {
+        print("open: {}\n", @errorName(e));
+        return 1;
+    };
+
+    // Three streams at one time.
+    a := conn.start(.{ authority = "t", path = "/a" }) catch { print("start a\n"); return 1; };
+    b := conn.start(.{ authority = "t", path = "/b" }) catch { print("start b\n"); return 1; };
+    d := conn.start(.{ method = "POST", authority = "t", path = "/c", body = "x" }) catch { print("start c\n"); return 1; };
+    tb, _ := body(b);
+    ta, _ := body(a);
+    tc, _ := body(d);
+    print("/a -> {}\n/b -> {}\n/c -> {}\n", ta, tb, tc);
+    a.close();
+    b.close();
+    d.close();
+
+    // A body of 1 MiB, larger than both windows, echoed in parts.
+    big := context.allocator.alloc(u8, 1048576);
+    for i in 0..big.len { big[i] = ('a' + i % 26).(u8); }
+    e := conn.start(.{ method = "POST", authority = "t", path = "/echo" }, true) catch { print("start echo\n"); return 1; };
+    e.send(big, true) catch |err| { print("send: {}\n", @errorName(err)); return 1; };
+    echoed, total := body(e);
+    print("/echo -> {} bytes, same {}, trailer x-total {}\n", echoed.len, echoed == string{ ptr = big.ptr, len = big.len }, total);
+    e.close();
+
+    // Four held streams fill the limit; the fifth is refused.
+    held : [4]*http.H2Stream = ---;
+    for i in 0..4 {
+        held[i] = conn.start(.{ method = "POST", authority = "t", path = "/hold" }, true) catch { print("start hold\n"); return 1; };
+        held[i].send("part", false) catch {};
+    }
+    over := conn.start(.{ method = "POST", authority = "t", path = "/hold" }, true) catch { print("start over\n"); return 1; };
+    over.send("part", false) catch {};
+    _, oe := over.next();
+    print("fifth stream -> {}\n", if oe then @errorName(oe) else "answered");
+    over.close();
+
+    // The client resets the four held streams.
+    for i in 0..4 { held[i].cancel(); held[i].close(); }
+    stats := "";
+    for _ in 0..200 {
+        res := conn.request(.{ authority = "t", path = "/stats" }) catch |err| { print("stats: {}\n", @errorName(err)); return 1; };
+        stats = mem.clone(context.allocator, string{ ptr = res.body.ptr, len = res.body.len });
+        res.deinit();
+        if stats == "held 0 canceled 4 version HTTP/2" { break; }
+        c.usleep(10000);
+    }
+    print("/stats -> {}\n", stats);
+    conn.close();
+
+    // HTTP/1.1 on the same server.
+    r1 := http.Client.fetch("GET", format("http://127.0.0.1:{}/one", srv.cfg.port), "", "", .{}) catch |err| { print("http1: {}\n", @errorName(err)); return 1; };
+    print("HTTP/1.1 /one -> {} {}\n", r1.status, r1.body);
+    r2 := http.Client.fetch("POST", format("http://127.0.0.1:{}/echo", srv.cfg.port), "", "written in parts", .{}) catch |err| { print("http1: {}\n", @errorName(err)); return 1; };
+    print("HTTP/1.1 /echo -> {} {}\n", r2.status, r2.body);
+
+    srv.stop();
+    t.join();
+    srv.close();
+    runner.deinit();
+    0
+}

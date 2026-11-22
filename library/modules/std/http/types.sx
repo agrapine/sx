@@ -11,6 +11,23 @@ ContentCoding :: enum {
     deflate;
 }
 
+// The error of a read or a write of a handler that runs while its request
+// goes on.
+BodyErr :: error {
+    // The peer reset the stream, or the server ended the connection.
+    Canceled;
+    // The connection broke before the read or the write was done.
+    Closed;
+}
+
+// The stream of an HTTP/2 request. A handler reads the request body in parts
+// and writes the response in parts through it, while the handler runs. Each
+// call parks the handler's fiber while it must wait.
+BodyStream :: interface {
+    read :: (self: *Self, dst: []u8) -> (i64, !BodyErr);
+    write :: (self: *Self, resp: *Response, bytes: []u8) -> !BodyErr;
+}
+
 // One parsed request, viewed in place over the connection's read
 // buffer — valid for the duration of the handler call only.
 Request :: struct {
@@ -46,6 +63,17 @@ Request :: struct {
     // readBody's cursor over an ACCUMULATED `body`, so handler code stays
     // mode-agnostic (readBody serves both models).
     bodyOff: i64 = 0;
+    // The HTTP/2 stream of the request; null over HTTP/1.
+    stream: ?BodyStream = null;
+
+    // Reads the next bytes of the body into `dst`, and gives their count; 0
+    // at the end of the body. Over HTTP/2 the fiber parks until bytes come.
+    read :: (self: *Request, dst: []u8) -> (i64, !BodyErr) {
+        if s := self.stream { return try s.read(dst); }
+        n := self.readBody(dst.ptr, dst.len);
+        if n < 0 { raise .Closed; }
+        n
+    }
 
     // Read up to `cap` body bytes into `dst`. Streamed model: pulls from
     // the server, BLOCKING the worker until bytes are buffered, the body
@@ -124,6 +152,11 @@ Response :: struct {
     // carrying only `extraHeaders`, and the connection then leaves the server
     // (see Upgrade).
     upgrade: ?Upgrade = null;
+    // Preformatted "Name: value\r\n" lines sent after the body. Over HTTP/1
+    // the server does not send them.
+    trailers: string = "";
+    // The HTTP/2 stream of the response; null over HTTP/1.
+    stream: ?BodyStream = null;
 
     // ── helpers (add only what's missing) ────────────────────────────
     setStatus :: (self: *Response, status: i64) { self.status = status; }
@@ -143,6 +176,23 @@ Response :: struct {
         self.producerCtx = ctx;
     }
     disableCompression :: (self: *Response) { self.allowCompression = false; }
+    // Appends one "Name: value\r\n" line to the trailers, as addHeader does
+    // to the headers.
+    addTrailer :: (self: *Response, name: string, value: string) {
+        line := concat(name, concat(": ", concat(value, "\r\n")));
+        self.trailers = concat(self.trailers, line);
+    }
+    // Sends `bytes` as the next part of the body. Over HTTP/2 the head goes
+    // first, and the fiber parks while the flow-control windows or the
+    // socket hold the bytes back. Over HTTP/1 the bytes join `body`, which
+    // the server sends after the handler ends.
+    write :: (self: *Response, bytes: []u8) -> !BodyErr {
+        if s := self.stream {
+            try s.write(self, bytes);
+            return;
+        }
+        self.body = concat(self.body, bytes);
+    }
 }
 
 // A connection leaving the server after its 101: the socket (nonblocking),

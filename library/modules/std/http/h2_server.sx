@@ -1,0 +1,935 @@
+// HTTP/2 (RFC 9113) for http.Server: an H2ServerConn serves one connection
+// that agreed on HTTP/2. Its own fiber reads and writes the socket, and it
+// runs the handler of each stream on a fiber of its own, spawned through
+// `context.io` with the stream's cancel flag. A RST_STREAM from the peer sets
+// the flag and wakes the handler's fiber, so that its next read, write or
+// wait raises. The frames, HPACK and flow control are those of h2.sx.
+@import "modules/std/core.sx";
+@import "modules/std/list.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/c.sx";
+@import "modules/std/socket.sx";
+@import "modules/std/time.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/http/types.sx";
+@import "modules/std/http/tls.sx";
+@import "modules/std/http/h2.sx";
+
+// What http.Server gives an HTTP/2 connection.
+H2ServeOpts :: struct {
+    handler: (*Request, *Response, usize) -> void;
+    appCtx: usize;
+    // The streams that can be open at one time, which SETTINGS announces.
+    maxStreams: i64;
+    // A connection with no open stream ends after this much time. 0 keeps it.
+    idleTimeoutMs: i64;
+    // A connection whose queued frames make no progress for this much time
+    // ends.
+    writeTimeoutMs: i64;
+    // The handler reads the body in parts. Otherwise the server reads the
+    // whole body, to `maxBody` bytes, before the handler runs.
+    streamBody: bool;
+    maxBody: i64;
+    // The largest header block a request can have.
+    maxHeaderBlock: i64;
+    serverName: string;
+    // Called on the connection's fiber when the connection ends by itself.
+    // The fd is the server's to close then.
+    ended: (ctx: usize, slot: i64, gen: i64) -> void;
+    endedCtx: usize;
+    slot: i64;
+    gen: i64;
+}
+
+// Queued bytes above which a writing handler parks until the connection's
+// fiber writes them.
+private H2S_OUT_HIGH :: 262144;
+
+// The bytes one read of the socket asks for.
+private H2S_READ :: 65536;
+
+// Bytes read and not yet taken above which the connection reads no more.
+private H2S_IN_MAX :: 1048576;
+
+// One stream of an H2ServerConn: a request and its response.
+H2ServerStream :: struct {
+    conn: *H2ServerConn;
+    id: i64;
+    canceled: atomic.Atomic(bool);
+    // The handler's fiber, until the handler ends.
+    task: *void = null;
+    // Where the handler parks to wait for bytes or for a window.
+    park: ParkToken = .{};
+    waitRecv: bool = false;
+    waitSend: bool = false;
+    method: string = "";
+    path: string = "";
+    authority: string = "";
+    headersRaw: List(u8);
+    // Bytes of the body that came and that the handler did not read, from
+    // `inAt` on.
+    inbox: List(u8);
+    inAt: i64 = 0;
+    recvEnded: bool = false;
+    // The bytes the peer can still send under the window of the stream.
+    recvWindow: i64 = H2_DEFAULT_WINDOW;
+    // Bytes read that no WINDOW_UPDATE hands back yet.
+    unacked: i64 = 0;
+    sendWindow: i64 = H2_DEFAULT_WINDOW;
+    headSent: bool = false;
+    sendEnded: bool = false;
+    // The peer reset the stream.
+    reset: bool = false;
+}
+
+// One HTTP/2 connection of http.Server, from `a`, the server's own
+// allocator.
+H2ServerConn :: struct {
+    a: Allocator;
+    fd: i32;
+    tls: ?TlsConn = null;
+    opts: H2ServeOpts;
+    decoder: HpackDecoder;
+    inbuf: List(u8);
+    inAt: i64 = 0;
+    out: List(u8);
+    outAt: i64 = 0;
+    // The length of a TLS write that waits for the socket, which its retry
+    // passes again.
+    tlsPending: ?i64 = null;
+    streams: List(*H2ServerStream);
+    fragments: List(u8);
+    blockStream: ?i64 = null;
+    blockEnd: bool = false;
+    // The highest stream the peer opened.
+    lastStream: i64 = 0;
+    sendWindow: i64 = H2_DEFAULT_WINDOW;
+    peerInitialWindow: i64 = H2_DEFAULT_WINDOW;
+    peerMaxFrame: i64 = H2_DEFAULT_FRAME_SIZE;
+    recvUnacked: i64 = 0;
+    prefaceSeen: bool = false;
+    // The connection's own fiber.
+    task: ParkToken = .{};
+    // The last write waits for the socket to take bytes.
+    writeBlocked: bool = false;
+    // The server closed the slot: the fiber closes the fd and ends.
+    stopping: bool = false;
+    // The server stops: GOAWAY goes out, and the connection ends once its
+    // last stream ends.
+    draining: bool = false;
+    goawaySent: bool = false;
+    // The connection ended: no read or write goes to the socket.
+    dead: bool = false;
+    // The connection's fiber and each handler's fiber hold one.
+    refs: i64 = 1;
+    lastActiveNs: i64 = 0;
+    lastWriteNs: i64 = 0;
+    // The error code of the GOAWAY that ends the connection.
+    errorCode: i64 = H2_NO_ERROR;
+
+    // The connection of `fd` and its TLS session, which it owns from now
+    // on. `initial` holds the bytes the server read before it knew the
+    // protocol.
+    open :: (a: Allocator, fd: i32, tls: ?TlsConn, opts: H2ServeOpts, initial: []u8) -> *H2ServerConn {
+        h := mem.create(a, H2ServerConn);
+        h.* = H2ServerConn{
+            a = a, fd = fd, tls = tls, opts = opts,
+            decoder = HpackDecoder.init(a),
+            inbuf = .{ allocator = a }, out = .{ allocator = a },
+            streams = .{ allocator = a }, fragments = .{ allocator = a },
+        };
+        h.inbuf.ensureCapacity(H2S_READ + initial.len);
+        h2Put(*h.inbuf, initial);
+        h
+    }
+
+    // The server closed the slot of the connection.
+    stop :: (self: *H2ServerConn) {
+        self.stopping = true;
+        self.kick();
+    }
+
+    // The server stops: the connection sends GOAWAY and ends once its last
+    // stream ends.
+    drain :: (self: *H2ServerConn) {
+        self.draining = true;
+        self.kick();
+    }
+
+    // Wakes the connection's fiber to write the queued frames or to see a
+    // change of state.
+    kick :: (self: *H2ServerConn) {
+        if self.task.handle != null { context.io.ready(self.task); }
+    }
+
+    pending :: (self: *H2ServerConn) -> i64 => self.out.len - self.outAt;
+
+    // The body of the connection's fiber.
+    serve :: (self: *H2ServerConn) {
+        self.task = context.io.currentPark();
+        settings : [12]u8 = ---;
+        put16(settings[..], 0, H2_SETTINGS_MAX_CONCURRENT_STREAMS);
+        put32(settings[..], 2, self.opts.maxStreams);
+        put16(settings[..], 6, H2_SETTINGS_INITIAL_WINDOW_SIZE);
+        put32(settings[..], 8, H2_DEFAULT_WINDOW);
+        self.queueFrame(H2_SETTINGS, 0, 0, settings[..]);
+        self.lastActiveNs = time.monoNs();
+        self.lastWriteNs = self.lastActiveNs;
+        moreToRead := false;
+        while !self.stopping {
+            self.process() catch {
+                if self.errorCode == H2_NO_ERROR { self.errorCode = H2_PROTOCOL_ERROR; }
+                self.goaway(self.errorCode);
+                self.write();
+                break;
+            };
+            if self.draining and !self.goawaySent { self.goaway(H2_NO_ERROR); }
+            if !self.write() { break; }
+            if self.goawaySent and self.streams.len == 0 and self.pending() == 0 { break; }
+            // Input that waits to be taken bounds what the next read takes.
+            room := self.inbuf.len - self.inAt < H2S_IN_MAX;
+            wants : FdWants = .{ read = room, write = self.writeBlocked };
+            deadline : ?i64 = null;
+            if self.pending() > 0 and self.opts.writeTimeoutMs > 0 {
+                deadline = self.lastWriteNs + self.opts.writeTimeoutMs * 1000000;
+            } else if self.streams.len == 0 and self.opts.idleTimeoutMs > 0 {
+                deadline = self.lastActiveNs + self.opts.idleTimeoutMs * 1000000;
+            }
+            // Where a read filled its room, the wait ends at once, so that
+            // the other fibers run before the next read.
+            limit := deadline;
+            if moreToRead and room { limit = time.monoNs(); }
+            r := context.io.waitFdOrWake(self.fd, wants, limit) catch { break; };
+            if self.stopping { break; }
+            if r == .timedOut and !(moreToRead and room) {
+                if d := deadline {
+                    if time.monoNs() >= d {
+                        if self.pending() == 0 {
+                            self.goaway(H2_NO_ERROR);
+                            self.write();
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            if !room { continue; }
+            got := self.read() ?? { break; };
+            moreToRead = got;
+        }
+        self.end();
+    }
+
+    // Reads what the socket holds into `inbuf`. True where the read filled
+    // its room, so that more can wait in the socket or in the TLS session.
+    // Null where the connection ended.
+    read :: (self: *H2ServerConn) -> ?bool {
+        if self.inAt > 0 {
+            rest := self.inbuf.len - self.inAt;
+            if rest > 0 { c.memmove(self.inbuf.items.ptr, *self.inbuf.items.ptr[self.inAt], rest); }
+            self.inbuf.items.len = rest;
+            self.inAt = 0;
+        }
+        self.inbuf.ensureCapacity(self.inbuf.len + H2S_READ);
+        dst := *self.inbuf.items.ptr[self.inbuf.len];
+        n : i64 = 0;
+        if tls := self.tls {
+            got, step := tls.read(dst, H2S_READ);
+            if step == TlsStep.WantRead { return false; }
+            if step == TlsStep.WantWrite {
+                self.writeBlocked = true;
+                return false;
+            }
+            if step != TlsStep.Done { return null; }
+            n = got;
+        } else {
+            got, e := socket.readNb(self.fd, dst, H2S_READ);
+            if e == .WouldBlock { return false; }
+            if e { return null; }
+            n = got;
+        }
+        self.inbuf.items.len += n;
+        self.lastActiveNs = time.monoNs();
+        n == H2S_READ
+    }
+
+    // Writes the queued frames until the socket takes no more. False where
+    // the connection broke.
+    write :: (self: *H2ServerConn) -> bool {
+        self.writeBlocked = false;
+        if self.dead { return false; }
+        wrote := false;
+        while self.pending() > 0 {
+            len := self.tlsPending ?? self.pending();
+            src := *self.out.items.ptr[self.outAt];
+            n : i64 = 0;
+            if tls := self.tls {
+                got, step := tls.write(src, len);
+                if step == TlsStep.WantWrite or step == TlsStep.WantRead {
+                    self.tlsPending = len;
+                    self.writeBlocked = step == TlsStep.WantWrite;
+                    break;
+                }
+                if step != TlsStep.Done { return false; }
+                self.tlsPending = null;
+                n = got;
+            } else {
+                got, e := socket.writeNb(self.fd, src, len);
+                if e == .WouldBlock {
+                    self.writeBlocked = true;
+                    break;
+                }
+                if e { return false; }
+                n = got;
+            }
+            self.outAt += n;
+            wrote = true;
+        }
+        if self.outAt == self.out.len {
+            self.out.items.len = 0;
+            self.outAt = 0;
+        } else if self.outAt >= H2S_OUT_HIGH and self.tlsPending == null {
+            rest := self.pending();
+            c.memmove(self.out.items.ptr, *self.out.items.ptr[self.outAt], rest);
+            self.out.items.len = rest;
+            self.outAt = 0;
+        }
+        if wrote {
+            self.lastWriteNs = time.monoNs();
+            if self.pending() < H2S_OUT_HIGH { self.wakeSenders(); }
+        }
+        true
+    }
+
+    // Wakes each handler that waits for a window or for room in `out`.
+    wakeSenders :: (self: *H2ServerConn) {
+        for s in self.streams.items {
+            if s.waitSend { context.io.ready(s.park); }
+        }
+    }
+
+    // Takes each whole frame in `inbuf`.
+    process :: (self: *H2ServerConn) -> !H2Err {
+        if !self.prefaceSeen {
+            have := self.inbuf.len - self.inAt;
+            n := h2Min(have, H2_PREFACE.len);
+            got := string{ ptr = *self.inbuf.items.ptr[self.inAt], len = n };
+            if got != H2_PREFACE[0 .. n] { raise .Protocol; }
+            if have < H2_PREFACE.len { return; }
+            self.inAt += H2_PREFACE.len;
+            self.prefaceSeen = true;
+        }
+        while self.inbuf.len - self.inAt >= 9 {
+            head := self.inbuf.items[self.inAt ..];
+            length := h2Length(head);
+            if length > H2_DEFAULT_FRAME_SIZE {
+                self.errorCode = H2_FRAME_SIZE_ERROR;
+                raise .Protocol;
+            }
+            if head.len < 9 + length { return; }
+            // A stream past the limit waits while the handler of a reset
+            // stream unwinds: its end frees a place for it.
+            if head[3].(i64) == H2_HEADERS and self.blockStream == null and self.streams.len >= self.opts.maxStreams and self.unwinding() {
+                if (h2U32(head, 5) & H2_MAX_WINDOW) > self.lastStream { return; }
+            }
+            frame := h2Frame(head, length);
+            self.inAt += 9 + length;
+            try self.frame(frame);
+        }
+    }
+
+    frame :: (self: *H2ServerConn, frame: H2Frame) -> !H2Err {
+        if open := self.blockStream {
+            if frame.kind != H2_CONTINUATION or frame.stream != open { raise .Protocol; }
+        }
+        if frame.kind == H2_DATA {
+            try self.dataFrame(frame);
+            return;
+        }
+        if frame.kind == H2_HEADERS or frame.kind == H2_CONTINUATION {
+            try self.headerFrame(frame);
+            return;
+        }
+        if frame.stream == 0 {
+            try self.connectionFrame(frame);
+            return;
+        }
+        if frame.kind == H2_RST_STREAM {
+            if frame.payload.len != 4 {
+                self.errorCode = H2_FRAME_SIZE_ERROR;
+                raise .Protocol;
+            }
+            if frame.stream > self.lastStream { raise .Protocol; }
+            s := self.find(frame.stream) ?? { return; };
+            s.reset = true;
+            s.recvEnded = true;
+            s.canceled.store(true, .release);
+            if s.task != null { context.io.ready(.{ handle = s.task }); }
+            return;
+        }
+        if frame.kind == H2_WINDOW_UPDATE {
+            n := try h2Increment(frame);
+            s := self.find(frame.stream) ?? { return; };
+            s.sendWindow += n;
+            if s.sendWindow > H2_MAX_WINDOW {
+                self.resetStream(s.id, H2_FLOW_CONTROL_ERROR);
+                self.cancel(s);
+                return;
+            }
+            if s.waitSend { context.io.ready(s.park); }
+            return;
+        }
+        if frame.kind == H2_PUSH_PROMISE or frame.kind == H2_SETTINGS or frame.kind == H2_PING or frame.kind == H2_GOAWAY {
+            raise .Protocol;
+        }
+    }
+
+    dataFrame :: (self: *H2ServerConn, frame: H2Frame) -> !H2Err {
+        if frame.stream == 0 { raise .Protocol; }
+        self.recvUnacked += frame.payload.len;
+        if self.recvUnacked >= H2_DEFAULT_WINDOW / 2 {
+            self.windowUpdate(0, self.recvUnacked);
+            self.recvUnacked = 0;
+        }
+        bytes := try h2Unpad(frame);
+        s := self.find(frame.stream) ?? {
+            if frame.stream > self.lastStream { raise .Protocol; }
+            return;
+        };
+        if s.recvEnded {
+            self.resetStream(s.id, H2_STREAM_CLOSED);
+            self.cancel(s);
+            return;
+        }
+        if frame.payload.len > s.recvWindow {
+            self.resetStream(s.id, H2_FLOW_CONTROL_ERROR);
+            self.cancel(s);
+            return;
+        }
+        s.recvWindow -= frame.payload.len;
+        s.unacked += frame.payload.len - bytes.len;
+        if s.inAt > 0 and s.inAt == s.inbox.len {
+            s.inbox.items.len = 0;
+            s.inAt = 0;
+        }
+        h2Put(*s.inbox, bytes);
+        if (frame.flags & H2_FLAG_END_STREAM) != 0 { s.recvEnded = true; }
+        if s.waitRecv { context.io.ready(s.park); }
+    }
+
+    headerFrame :: (self: *H2ServerConn, frame: H2Frame) -> !H2Err {
+        if frame.stream == 0 { raise .Protocol; }
+        if frame.kind == H2_CONTINUATION {
+            open := self.blockStream ?? { raise .Protocol; };
+            if open != frame.stream { raise .Protocol; }
+            h2Put(*self.fragments, frame.payload);
+            if self.fragments.len > self.opts.maxHeaderBlock { raise .Protocol; }
+            if (frame.flags & H2_FLAG_END_HEADERS) == 0 { return; }
+            self.blockStream = null;
+            try self.headerBlock(frame.stream, self.fragments.items, self.blockEnd);
+            return;
+        }
+        fragment := try h2Unpad(frame);
+        if (frame.flags & H2_FLAG_PRIORITY) != 0 {
+            if fragment.len < 5 { raise .Protocol; }
+            fragment = fragment[5..];
+        }
+        end := (frame.flags & H2_FLAG_END_STREAM) != 0;
+        if (frame.flags & H2_FLAG_END_HEADERS) != 0 {
+            try self.headerBlock(frame.stream, fragment, end);
+            return;
+        }
+        self.fragments.items.len = 0;
+        h2Put(*self.fragments, fragment);
+        self.blockStream = frame.stream;
+        self.blockEnd = end;
+    }
+
+    // The header block `block` of the stream `id`, whole. Each block goes
+    // through the decoder's table, on a stream that ended too.
+    headerBlock :: (self: *H2ServerConn, id: i64, block: []u8, end: bool) -> !H2Err {
+        fields := try self.decoder.fields(block);
+        if t := self.find(id) {
+            if !end or t.recvEnded { raise .Protocol; }
+            t.recvEnded = true;
+            if t.waitRecv { context.io.ready(t.park); }
+            return;
+        }
+        if id <= self.lastStream { return; }
+        if id % 2 == 0 { raise .Protocol; }
+        self.lastStream = id;
+        if self.goawaySent or self.streams.len >= self.opts.maxStreams {
+            self.resetStream(id, H2_REFUSED_STREAM);
+            return;
+        }
+        s := mem.create(self.a, H2ServerStream);
+        s.* = H2ServerStream{
+            conn = self, id = id, canceled = atomic.Atomic(bool).init(false),
+            headersRaw = .{ allocator = self.a }, inbox = .{ allocator = self.a },
+            recvEnded = end, sendWindow = self.peerInitialWindow,
+        };
+        valid := true;
+        regular := false;
+        for f in fields {
+            if !h2Pseudo(f.name) {
+                regular = true;
+                h2Put(*s.headersRaw, f.name);
+                h2Put(*s.headersRaw, ": ");
+                h2Put(*s.headersRaw, f.value);
+                h2Put(*s.headersRaw, "\r\n");
+                continue;
+            }
+            if regular { valid = false; }
+            if f.name == ":method" { s.method = mem.clone(self.a, f.value); }
+            else if f.name == ":path" { s.path = mem.clone(self.a, f.value); }
+            else if f.name == ":authority" { s.authority = mem.clone(self.a, f.value); }
+            else if f.name != ":scheme" { valid = false; }
+        }
+        if !valid or s.method.len == 0 or s.path.len == 0 {
+            freeStream(s);
+            self.resetStream(id, H2_PROTOCOL_ERROR);
+            return;
+        }
+        self.streams.append(s);
+        self.refs += 1;
+        s.task = context.io.spawnRaw(@reinterpret(*void, h2RunStream), s, .{ cancelFlag = *s.canceled });
+    }
+
+    connectionFrame :: (self: *H2ServerConn, frame: H2Frame) -> !H2Err {
+        if frame.kind == H2_SETTINGS {
+            if (frame.flags & H2_FLAG_ACK) != 0 { return; }
+            if frame.payload.len % 6 != 0 {
+                self.errorCode = H2_FRAME_SIZE_ERROR;
+                raise .Protocol;
+            }
+            at := 0;
+            while at < frame.payload.len {
+                id := (frame.payload[at].(i64) << 8) | frame.payload[at + 1].(i64);
+                value := h2U32(frame.payload, at + 2);
+                if id == H2_SETTINGS_INITIAL_WINDOW_SIZE {
+                    if value > H2_MAX_WINDOW {
+                        self.errorCode = H2_FLOW_CONTROL_ERROR;
+                        raise .Protocol;
+                    }
+                    for s in self.streams.items {
+                        s.sendWindow += value - self.peerInitialWindow;
+                        if s.waitSend { context.io.ready(s.park); }
+                    }
+                    self.peerInitialWindow = value;
+                } else if id == H2_SETTINGS_MAX_FRAME_SIZE {
+                    if value < H2_DEFAULT_FRAME_SIZE or value > 0xFFFFFF { raise .Protocol; }
+                    self.peerMaxFrame = value;
+                }
+                at += 6;
+            }
+            self.queueFrame(H2_SETTINGS, H2_FLAG_ACK, 0, .[]);
+            return;
+        }
+        if frame.kind == H2_PING {
+            if frame.payload.len != 8 {
+                self.errorCode = H2_FRAME_SIZE_ERROR;
+                raise .Protocol;
+            }
+            if (frame.flags & H2_FLAG_ACK) != 0 { return; }
+            self.queueFrame(H2_PING, H2_FLAG_ACK, 0, frame.payload);
+            return;
+        }
+        if frame.kind == H2_WINDOW_UPDATE {
+            self.sendWindow += try h2Increment(frame);
+            if self.sendWindow > H2_MAX_WINDOW {
+                self.errorCode = H2_FLOW_CONTROL_ERROR;
+                raise .Protocol;
+            }
+            self.wakeSenders();
+            return;
+        }
+        if frame.kind == H2_GOAWAY {
+            self.draining = true;
+            return;
+        }
+        if frame.kind <= H2_CONTINUATION { raise .Protocol; }
+    }
+
+    // A handler runs whose stream was canceled.
+    unwinding :: (self: *H2ServerConn) -> bool {
+        for s in self.streams.items {
+            if s.canceled.load(.acquire) { return true; }
+        }
+        false
+    }
+
+    find :: (self: *H2ServerConn, id: i64) -> ?*H2ServerStream {
+        for s in self.streams.items {
+            if s.id == id { return s; }
+        }
+        null
+    }
+
+    // Sets the cancel flag of `s`, and wakes its handler.
+    cancel :: (self: *H2ServerConn, s: *H2ServerStream) {
+        s.recvEnded = true;
+        s.canceled.store(true, .release);
+        if s.task != null { context.io.ready(.{ handle = s.task }); }
+    }
+
+    queueFrame :: (self: *H2ServerConn, kind: i64, flags: i64, stream: i64, payload: []u8) {
+        head := h2FrameHead(payload.len, kind, flags, stream);
+        h2Put(*self.out, head[..]);
+        h2Put(*self.out, payload);
+    }
+
+    // Queues the header block `block` of the stream `id`, in a HEADERS frame
+    // and the CONTINUATION frames that the peer's frame size needs.
+    queueBlock :: (self: *H2ServerConn, id: i64, block: []u8, end: bool) {
+        at := 0;
+        first := true;
+        while true {
+            n := h2Min(block.len - at, self.peerMaxFrame);
+            last := at + n == block.len;
+            flags := if last then H2_FLAG_END_HEADERS else 0;
+            if first and end { flags |= H2_FLAG_END_STREAM; }
+            kind := if first then H2_HEADERS else H2_CONTINUATION;
+            self.queueFrame(kind, flags, id, block[at .. at + n]);
+            at += n;
+            first = false;
+            if last { break; }
+        }
+    }
+
+    resetStream :: (self: *H2ServerConn, id: i64, code: i64) {
+        payload := h2U32Bytes(code);
+        self.queueFrame(H2_RST_STREAM, 0, id, payload[..]);
+    }
+
+    windowUpdate :: (self: *H2ServerConn, id: i64, n: i64) {
+        payload := h2U32Bytes(n);
+        self.queueFrame(H2_WINDOW_UPDATE, 0, id, payload[..]);
+    }
+
+    goaway :: (self: *H2ServerConn, code: i64) {
+        if self.goawaySent { return; }
+        self.goawaySent = true;
+        payload : [8]u8 = ---;
+        put32(payload[..], 0, self.lastStream);
+        put32(payload[..], 4, code);
+        self.queueFrame(H2_GOAWAY, 0, 0, payload[..]);
+    }
+
+    // The end of the connection's fiber: each handler is canceled, and the
+    // session and the buffers go.
+    end :: (self: *H2ServerConn) {
+        self.dead = true;
+        for s in self.streams.items { self.cancel(s); }
+        if tls := self.tls { tls.close(); }
+        self.tls = null;
+        if self.stopping {
+            c.close(self.fd);
+        } else {
+            done := self.opts.ended;
+            done(self.opts.endedCtx, self.opts.slot, self.opts.gen);
+        }
+        self.decoder.deinit();
+        self.inbuf.deinit();
+        self.out.deinit();
+        self.fragments.deinit();
+        self.task = .{};
+        self.release();
+    }
+
+    release :: (self: *H2ServerConn) {
+        self.refs -= 1;
+        if self.refs > 0 { return; }
+        self.streams.deinit();
+        a := self.a;
+        a.deallocBytes(self);
+    }
+
+    // The handler of `s` ended.
+    finish :: (self: *H2ServerConn, s: *H2ServerStream) {
+        for t, i in self.streams.items, 0.. {
+            if t != s { continue; }
+            self.streams.items[i] = self.streams.items[self.streams.len - 1];
+            self.streams.items.len -= 1;
+            break;
+        }
+        if !self.dead {
+            if !s.recvEnded and !s.reset { self.resetStream(s.id, H2_NO_ERROR); }
+            self.kick();
+        }
+        freeStream(s);
+        self.release();
+    }
+}
+
+// The entry of the connection's fiber; `arg` is the *H2ServerConn.
+h2ServeConn :: (arg: *void) {
+    h : *H2ServerConn = arg;
+    h.serve();
+}
+
+private freeStream :: (s: *H2ServerStream) {
+    a := s.conn.a;
+    s.headersRaw.deinit();
+    s.inbox.deinit();
+    if s.method.len > 0 { mem.free(a, s.method); }
+    if s.path.len > 0 { mem.free(a, s.path); }
+    if s.authority.len > 0 { mem.free(a, s.authority); }
+    a.deallocBytes(s);
+}
+
+private put16 :: (dst: []u8, at: i64, v: i64) {
+    dst[at] = (v >> 8).(u8);
+    dst[at + 1] = v.(u8);
+}
+
+private put32 :: (dst: []u8, at: i64, v: i64) {
+    dst[at] = (v >> 24).(u8);
+    dst[at + 1] = (v >> 16).(u8);
+    dst[at + 2] = (v >> 8).(u8);
+    dst[at + 3] = v.(u8);
+}
+
+impl BodyStream for H2ServerStream {
+    read :: (self: *H2ServerStream, dst: []u8) -> (i64, !BodyErr) {
+        while true {
+            try self.check();
+            avail := self.inbox.len - self.inAt;
+            if avail > 0 {
+                n := h2Min(avail, dst.len);
+                c.memcpy(dst.ptr, *self.inbox.items.ptr[self.inAt], n);
+                self.inAt += n;
+                if self.inAt == self.inbox.len {
+                    self.inbox.items.len = 0;
+                    self.inAt = 0;
+                }
+                self.unacked += n;
+                if !self.recvEnded and self.unacked >= H2_DEFAULT_WINDOW / 2 {
+                    self.conn.windowUpdate(self.id, self.unacked);
+                    self.recvWindow += self.unacked;
+                    self.unacked = 0;
+                    self.conn.kick();
+                }
+                return n;
+            }
+            if self.recvEnded or dst.len == 0 { return 0; }
+            self.waitRecv = true;
+            context.io.suspendRaw(*self.park) catch {
+                self.waitRecv = false;
+                raise .Canceled;
+            };
+            self.waitRecv = false;
+        }
+        0
+    }
+
+    write :: (self: *H2ServerStream, resp: *Response, bytes: []u8) -> !BodyErr {
+        try self.check();
+        if !self.headSent { self.sendHead(resp, null, false); }
+        try self.sendData(bytes, false);
+    }
+}
+
+// Raises Canceled where the stream was reset or the server ended the
+// connection, and Closed where the connection broke.
+private check :: ufcs (self: *H2ServerStream) -> !BodyErr {
+    if self.canceled.load(.acquire) { raise .Canceled; }
+    if self.conn.dead { raise .Closed; }
+}
+
+// Parks the handler until the connection's fiber wakes it for a window or
+// for room in the queue.
+private parkSend :: ufcs (self: *H2ServerStream) -> !BodyErr {
+    self.waitSend = true;
+    context.io.suspendRaw(*self.park) catch {
+        self.waitSend = false;
+        raise .Canceled;
+    };
+    self.waitSend = false;
+}
+
+// Queues `bytes` in DATA frames that keep to both windows and to the peer's
+// frame size, and ends the stream where `end` is set.
+private sendData :: ufcs (self: *H2ServerStream, bytes: []u8, end: bool) -> !BodyErr {
+    at := 0;
+    while true {
+        try self.check();
+        conn := self.conn;
+        left := bytes.len - at;
+        if left == 0 and !end { return; }
+        if conn.pending() >= H2S_OUT_HIGH {
+            try self.parkSend();
+            continue;
+        }
+        room := h2Min(h2Min(self.sendWindow, conn.sendWindow), conn.peerMaxFrame);
+        if left > 0 and room <= 0 {
+            try self.parkSend();
+            continue;
+        }
+        n := h2Min(left, room);
+        last := end and n == left;
+        conn.queueFrame(H2_DATA, if last then H2_FLAG_END_STREAM else 0, self.id, bytes[at .. at + n]);
+        self.sendWindow -= n;
+        conn.sendWindow -= n;
+        at += n;
+        conn.kick();
+        if last {
+            self.sendEnded = true;
+            return;
+        }
+    }
+}
+
+// Queues the head of `resp`, with a content-length where `length` holds one.
+private sendHead :: ufcs (self: *H2ServerStream, resp: *Response, length: ?i64, end: bool) {
+    block : List(u8) = .{};
+    digits : [20]u8 = ---;
+    hpackField(*block, ":status", decimal(resp.status, digits[..]));
+    if resp.contentType.len > 0 { hpackField(*block, "content-type", resp.contentType); }
+    if n := length {
+        lenDigits : [20]u8 = ---;
+        hpackField(*block, "content-length", decimal(n, lenDigits[..]));
+    }
+    if self.conn.opts.serverName.len > 0 { hpackField(*block, "server", self.conn.opts.serverName); }
+    lines(*block, resp.extraHeaders);
+    self.conn.queueBlock(self.id, block.items, end);
+    block.deinit();
+    self.headSent = true;
+    if end { self.sendEnded = true; }
+    self.conn.kick();
+}
+
+// Appends each "Name: value\r\n" line of `text` to `block` as a field whose
+// name is lowercase. A field of HTTP/1 framing or of the connection is left
+// out.
+private lines :: (block: *List(u8), text: string) {
+    i := 0;
+    while i < text.len {
+        s := i;
+        while i < text.len and text[i] != '\n' { i += 1; }
+        e := i;
+        i += 1;
+        if e > s and text[e - 1] == '\r' { e -= 1; }
+        colon := s;
+        while colon < e and text[colon] != ':' { colon += 1; }
+        if colon == s or colon >= e { continue; }
+        name := mem.clone(context.allocator, string{ ptr = *text.ptr[s], len = colon - s });
+        for ch, k in name, 0.. {
+            if ch >= 'A' and ch <= 'Z' { name[k] = ch + ' '; }
+        }
+        v := colon + 1;
+        while v < e and (text[v] == ' ' or text[v] == '\t') { v += 1; }
+        if name == "connection" or name == "keep-alive" or name == "proxy-connection" or name == "transfer-encoding" or name == "upgrade" {
+            continue;
+        }
+        hpackField(block, name, string{ ptr = *text.ptr[v], len = e - v });
+    }
+}
+
+// The decimal text of a non-negative `n`, in `dst`.
+private decimal :: (n: i64, dst: []u8) -> string {
+    at := dst.len;
+    v := n;
+    while true {
+        at -= 1;
+        dst[at] = ('0' + v % 10).(u8);
+        v /= 10;
+        if v == 0 { break; }
+    }
+    string{ ptr = *dst.ptr[at], len = dst.len - at }
+}
+
+// Sends the rest of `resp` after its handler ended: its head where no write
+// sent it, its body, and its trailers, and ends the stream.
+private sendRest :: ufcs (self: *H2ServerStream, resp: *Response, headOnly: bool) -> !BodyErr {
+    try self.check();
+    if resp.streamed and resp.producer != null {
+        if !self.headSent { self.sendHead(resp, null, false); }
+        piece := mem.alloc(context.allocator, u8, 16384);
+        off : i64 = 0;
+        produce := resp.producer;
+        while true {
+            n := produce(resp.producerCtx, off, piece.ptr, piece.len);
+            if n < 0 {
+                self.conn.resetStream(self.id, H2_INTERNAL_ERROR);
+                self.sendEnded = true;
+                self.reset = true;
+                self.conn.kick();
+                return;
+            }
+            if n == 0 { break; }
+            off += n;
+            if !headOnly { try self.sendData(piece[0 .. n], false); }
+        }
+    }
+    body := if headOnly then "" else resp.body;
+    if !self.headSent {
+        if resp.trailers.len == 0 {
+            self.sendHead(resp, resp.body.len, body.len == 0);
+            if body.len > 0 { try self.sendData(body, true); }
+            return;
+        }
+        self.sendHead(resp, null, false);
+    }
+    if resp.trailers.len == 0 {
+        try self.sendData(body, true);
+        return;
+    }
+    if body.len > 0 { try self.sendData(body, false); }
+    try self.check();
+    block : List(u8) = .{};
+    lines(*block, resp.trailers);
+    self.conn.queueBlock(self.id, block.items, true);
+    block.deinit();
+    self.sendEnded = true;
+    self.conn.kick();
+}
+
+private H2_INTERNAL_ERROR :: 0x2;
+
+// The entry of a handler's fiber; `arg` is the *H2ServerStream.
+private h2RunStream :: (arg: *void) {
+    s : *H2ServerStream = arg;
+    conn := s.conn;
+    arena := mem.Arena.init(conn.a, 65536);
+    push .{ allocator = arena } {
+        req : Request = .{
+            method = s.method, path = s.path, version = "HTTP/2",
+            authority = s.authority,
+            headersRaw = string{ ptr = s.headersRaw.items.ptr, len = s.headersRaw.len },
+            stream = s,
+        };
+        resp : Response = .{ stream = s };
+        run := true;
+        if !conn.opts.streamBody {
+            body : List(u8) = .{};
+            piece : [16384]u8 = ---;
+            while true {
+                n := req.read(piece[..]) catch { run = false; break; };
+                if n == 0 { break; }
+                if body.len + n > conn.opts.maxBody {
+                    resp = Response{ status = 413, body = reasonFor(413), stream = s };
+                    run = false;
+                    break;
+                }
+                h2Put(*body, piece[0 .. n]);
+            }
+            req.body = string{ ptr = body.items.ptr, len = body.len };
+            req.stream = null;
+        }
+        if run {
+            h := conn.opts.handler;
+            h(*req, *resp, conn.opts.appCtx);
+        }
+        if up := resp.upgrade {
+            drop := up.drop;
+            drop(up.state);
+            resp = Response{ status = 500, body = reasonFor(500), stream = s };
+        }
+        if !s.canceled.load(.acquire) and !conn.dead and !s.sendEnded {
+            s.sendRest(*resp, s.method == "HEAD") catch {};
+        }
+    }
+    arena.deinit();
+    s.task = null;
+    conn.finish(s);
+}

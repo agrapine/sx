@@ -9,6 +9,8 @@
 @import "modules/std/fs.sx";
 
 @import "modules/std/http/wire.sx";
+@import "modules/std/http/h2.sx";
+@import "modules/std/http/h2_server.sx";
 
 private IMF_DATE_LEN :: 29;
 
@@ -383,6 +385,22 @@ Config :: struct {
     // loop pulls them after the fiber is reaped — ctx must be
     // caller-owned; the fiber's stack is gone by then).
     fibers: ?FiberRunner = null;
+    // HTTP/2. With `fibers` set, a connection that agrees on "h2" through
+    // ALPN, or that opens with the preface of HTTP/2 in cleartext, is served
+    // as HTTP/2: the connection runs on a fiber of its own, and the handler
+    // of each stream runs on a fiber of its own, with a cancel flag that a
+    // RST_STREAM of the peer sets. timeoutKeepaliveMs and requestCount do not
+    // apply to such a connection.
+    // The streams one connection can have open at one time, which SETTINGS
+    // announces. A stream past it is refused, so it bounds the fibers that
+    // one peer can cause.
+    h2MaxStreams: i64 = 100;
+    // A connection with no open stream ends after this much time; 0 keeps
+    // it open.
+    h2IdleTimeoutMs: i64 = 300000;
+    // A connection whose queued frames make no progress for this much time
+    // ends; 0 waits without a bound.
+    h2WriteTimeoutMs: i64 = 30000;
 }
 
 private READ_BUF_INITIAL :: 16384;
@@ -429,6 +447,8 @@ private CONN_TLS_HANDSHAKE :u8: 5;// negotiating TLS before the first request:
 private CONN_LINGER    :u8: 6;   // error response fully sent + SHUT_WR done:
                          // reading + discarding inbound until EOF or the
                          // linger deadline, then close. Owes nothing.
+private CONN_H2        :u8: 8;   // an HTTP/2 connection: its own fiber
+                         // reads and writes the socket (see H2ServerConn)
 private CONN_BODY      :u8: 7;   // headers dispatched to a pool worker, body
                          // still STREAMING: the loop keeps reading, decodes
                          // the framing incrementally and pushes the decoded
@@ -546,6 +566,10 @@ private Conn :: struct {
     fiberH: usize = 0;
     fiberDone: bool = false;
     fiberEarly: bool = false;
+    // CONN_H2: the connection, until it ends. h2Ended marks a connection
+    // that ended by itself, whose slot the loop closes after the drive.
+    h2: *H2ServerConn = null;
+    h2Ended: bool = false;
     served: i64 = 0;
     closeAfter: bool = false;
     writeArmed: bool = false;
@@ -1180,6 +1204,17 @@ private runHandlerJob :: (arg: usize) {
     a.deallocBytes(job);
 }
 
+// The `ended` of an HTTP/2 connection: `ctx` is the *Server. The loop closes
+// the slot after the drive.
+private h2SlotEnded :: (ctx: usize, slot: i64, gen: i64) {
+    srv : *Server = @reinterpret(*Server, ctx);
+    conn: *Conn = *srv.conns[slot];
+    if conn.gen != gen or conn.state != CONN_H2 { return; }
+    conn.h2 = null;
+    conn.h2Ended = true;
+    srv.h2EndedN += 1;
+}
+
 // writeMore runs on the loop stack in finalizeFibers, outside this bounded fiber stack.
 private runFiberJob :: (arg: usize) {
     job : *HandlerJob = @reinterpret(*HandlerJob, arg);
@@ -1334,6 +1369,8 @@ Server :: struct {
     // how many fibers have completed (serialized, awaiting attach).
     // Gates finalizeFibers' scan after each drive.
     fiberDoneN: i64 = 0;
+    // how many HTTP/2 connections ended by themselves (see Conn.h2Ended).
+    h2EndedN: i64 = 0;
     // set by both fiber spawn sites. finalizeFibers can
     // DISPATCH a new fiber (writeMore → serveBuffered → tryServeOne on
     // pipelined bytes) after this tick's drive already ran — without the
@@ -1425,6 +1462,7 @@ Server :: struct {
         c: *Conn = *self.conns[slot];
         if c.state == CONN_FREE { return 0; }
         if c.state == CONN_HANDLING { return c.handlerDeadline; }
+        if c.state == CONN_H2 { return 0; }
         return c.deadline;
     }
 
@@ -1774,6 +1812,19 @@ Server :: struct {
         // (a re-close of an already-free slot — close()'s teardown sweep
         // tolerates them — must not corrupt the list with a cycle).
         wasActive := conn.state != CONN_FREE;
+        // The fiber of an HTTP/2 connection owns its socket and its TLS
+        // session, and closes the fd once it ends.
+        if conn.h2 != null {
+            conn.h2.stop();
+            conn.h2 = null;
+            self.stClosed += 1;
+            self.emit(EventKind.CLOSE, slot, 0);
+            conn.fd = -1;
+        }
+        if conn.h2Ended {
+            conn.h2Ended = false;
+            self.h2EndedN -= 1;
+        }
         // TLS: tear down the per-connection TLS session first,
         // while the fd is still open so close() can attempt a best-effort
         // close_notify. close() frees the session's own state; idempotent
@@ -1828,8 +1879,10 @@ Server :: struct {
         dropSwitch(conn.switched);
         conn.switched = null;
         if conn.fd >= 0 {
-            self.loop.delRead(conn.fd);
-            if conn.writeArmed { self.loop.delWrite(conn.fd); }
+            if conn.state != CONN_H2 {
+                self.loop.delRead(conn.fd);
+                if conn.writeArmed { self.loop.delWrite(conn.fd); }
+            }
             c.close(conn.fd);
             // A real connection occupied this slot — count the close and
             // surface it. Slots swept while already CONN_FREE (close()'s
@@ -1982,6 +2035,7 @@ Server :: struct {
                 self.fiberSpawned = false;
                 self.cfg.fibers.drive();
                 self.finalizeFibers();
+                self.finalizeH2();
                 if !self.fiberSpawned { break; }
             }
         }
@@ -1992,6 +2046,48 @@ Server :: struct {
     // drainCompletions does for pool completions, minus the queue (the
     // fiber tail already serialized into the conn's wbuf same-thread).
     // Gated on the counter; runs right after each drive.
+    // close the slot of each HTTP/2 connection that ended by itself.
+    finalizeH2 :: (self: *Server) {
+        if self.h2EndedN == 0 { return; }
+        i : i64 = 0;
+        while i < self.cfg.maxConn {
+            if self.conns[i].h2Ended { self.connClose(i); }
+            i += 1;
+        }
+    }
+
+    // hand the connection of `slot` to an HTTP/2 connection on a fiber of
+    // its own, with the bytes it read so far.
+    startH2 :: (self: *Server, slot: i64) {
+        c: *Conn = *self.conns[slot];
+        self.loop.delRead(c.fd);
+        if c.writeArmed {
+            self.loop.delWrite(c.fd);
+            c.writeArmed = false;
+        }
+        c.state = CONN_H2;
+        c.deadline = 0;
+        maxBody := if self.cfg.maxBody > 0 then self.cfg.maxBody else self.cfg.readBufCap;
+        opts := H2ServeOpts{
+            handler = self.handler, appCtx = self.ctx,
+            maxStreams = self.cfg.h2MaxStreams,
+            idleTimeoutMs = self.cfg.h2IdleTimeoutMs,
+            writeTimeoutMs = self.cfg.h2WriteTimeoutMs,
+            streamBody = self.cfg.streamRequestBody, maxBody = maxBody,
+            maxHeaderBlock = self.cfg.readBufCap,
+            serverName = self.cfg.serverName,
+            ended = h2SlotEnded, endedCtx = @reinterpret(usize, self),
+            slot = slot, gen = c.gen,
+        };
+        initial := string{ ptr = c.readBuf, len = c.readLen };
+        c.h2 = H2ServerConn.open(self.ownAlloc, c.fd, c.tls, opts, initial);
+        c.tls = null;
+        c.readLen = 0;
+        c.resetParse();
+        self.cfg.fibers.spawn(@reinterpret(*void, h2ServeConn), c.h2);
+        self.fiberSpawned = true;
+    }
+
     finalizeFibers :: (self: *Server) {
         if self.fiberDoneN == 0 { return; }
         i : i64 = 0;
@@ -2154,6 +2250,8 @@ Server :: struct {
             c := self.conns[i];
             if c.state == CONN_KEEPALIVE or c.state == CONN_TLS_HANDSHAKE or c.state == CONN_LINGER or (c.state == CONN_READING and c.readLen == 0) {
                 self.connClose(i);
+            } else if c.h2 != null {
+                c.h2.drain();
             }
             i += 1;
         }
@@ -2168,7 +2266,7 @@ Server :: struct {
         while i < self.cfg.maxConn {
             c := self.conns[i];
             st := c.state;
-            if st == CONN_WRITING or st == CONN_HANDLING or st == CONN_BODY { n += 1; }
+            if st == CONN_WRITING or st == CONN_HANDLING or st == CONN_BODY or st == CONN_H2 { n += 1; }
             else if st == CONN_READING and c.readLen > 0 { n += 1; }
             i += 1;
         }
@@ -2331,6 +2429,15 @@ Server :: struct {
         }
         if step == TlsStep.WantRead { return; }   // read watch stays armed
         if step == TlsStep.Done {
+            if self.cfg.fibers != null {
+                if proto := c.tls.alpn() {
+                    if proto == "h2" {
+                        c.readLen = 0;
+                        self.startH2(slot);
+                        return;
+                    }
+                }
+            }
             c.state = CONN_READING;
             c.readLen = 0;
             self.setDeadline(slot, self.cfg.timeoutRequestMs);
@@ -2954,6 +3061,15 @@ Server :: struct {
     tryServeOne :: (self: *Server, slot: i64) -> bool {
         conn: *Conn = *self.conns[slot];
         buf := string{ ptr = conn.readBuf, len = conn.readLen };
+
+        // the cleartext preface of HTTP/2, on the first request.
+        if self.cfg.fibers != null and conn.tls == null and conn.served == 0 {
+            n := if buf.len < H2_PREFACE.len then buf.len else H2_PREFACE.len;
+            if n > 0 and buf[0 .. n] == H2_PREFACE[0 .. n] {
+                if n == H2_PREFACE.len { self.startH2(slot); }
+                return false;
+            }
+        }
 
         // headers complete? Resume the terminator scan where the last
         // cycle left off (scanPos bytes are known clean; back up 3 so a
