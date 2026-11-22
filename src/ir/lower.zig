@@ -997,7 +997,7 @@ pub const Lowering = struct {
     /// same-name SHADOW and gets a fresh id from `next_nominal_id`, so the two
     /// authors intern to DISTINCT TypeIds. `nominal_name_authors` records each
     /// name's first author source to make that decision.
-    nominal_name_authors: std.AutoHashMap(types.StringId, []const u8),
+    nominal_name_authors: std.AutoHashMap(types.StringId, ?[]const u8),
     next_nominal_id: u32 = 0,
     /// Printable declaration-name disambiguators.
     decl_identity_first: std.StringHashMap(*const anyopaque),
@@ -2140,7 +2140,7 @@ pub const Lowering = struct {
             .global_decl_infos = std.AutoHashMap(*const ast.VarDecl, GlobalInfo).init(module.alloc),
             .lowered_fids = std.AutoHashMap(FuncId, void).init(module.alloc),
             .speculative_signatures = std.AutoHashMap(FuncId, *const ast.FnDecl).init(module.alloc),
-            .nominal_name_authors = std.AutoHashMap(types.StringId, []const u8).init(module.alloc),
+            .nominal_name_authors = std.AutoHashMap(types.StringId, ?[]const u8).init(module.alloc),
             .struct_instances = instances.Cache(TypeId).init(module.alloc),
             .type_function_instances = instances.Cache(TypeId).init(module.alloc),
             .type_function_mints = std.AutoHashMap(TypeId, instances.Key).init(module.alloc),
@@ -5676,6 +5676,7 @@ pub const Lowering = struct {
     pub const existingFirstAuthorSlot = lower_nominal.existingFirstAuthorSlot;
     pub const adoptsForwardStructStub = lower_nominal.adoptsForwardStructStub;
     pub const shadowNominalId = lower_nominal.shadowNominalId;
+    pub const authorNominalId = lower_nominal.authorNominalId;
     pub const declIdentityName = lower_nominal.declIdentityName;
     pub const nameHasTypeAuthor = lower_nominal.nameHasTypeAuthor;
     pub const nameHasMultipleTypeAuthors = lower_nominal.nameHasMultipleTypeAuthors;
