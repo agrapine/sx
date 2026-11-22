@@ -1,0 +1,85 @@
+// A grpc-timeout whose moment lies past i64.max nanoseconds of time.monoNs
+// gives the handler of grpc.Server no deadline. The gRPC spec allows eight
+// digits, so 99999999H is a grpc-timeout, and the call ends with status 0.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/grpc.sx";
+guide :: @import "grpc/guide.pb.sx";
+
+inline if @run proto.refresh("grpc/guide.proto", "grpc/guide.pb.sx") {
+    @error("guide.pb.sx was behind: build again");
+}
+
+Atlas :: struct {
+    noDeadline: bool = false;
+}
+
+impl guide.Guide for Atlas {
+    getFeature :: (self: *Atlas, req: guide.Point) -> (guide.Feature, !grpc.Error) {
+        self.noDeadline = context.grpcDeadline == null;
+        guide.Feature{ name = "far" }
+    }
+}
+
+serveMain :: (arg: *void) -> *void abi(.c) {
+    server : *grpc.Server = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        server.run();
+    }
+    null
+}
+
+main :: () -> i32 {
+    atlas := Atlas{};
+    server := grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1" }) catch |e| { print("init: {}\n", e); return 1; };
+    guide.registerGuide(*server, *atlas);
+    t, te := thread.Thread.spawn(serveMain, *server);
+    if te { return 1; }
+
+    conn := http.H2Conn.open("127.0.0.1", server.port(), .{ ioTimeoutMs = 5000 }) catch |e| { print("open: {}\n", e); return 1; };
+    p := guide.Point{ latitude = 1 };
+    n := p.size();
+    frame := mem.alloc(context.allocator, u8, 5 + n);
+    frame[4] = n.(u8);
+    w := proto.Writer.init(frame[5 ..]);
+    p.encode(*w);
+    s := conn.start(.{ method = "POST", authority = "atlas", path = "/guide.Guide/GetFeature", headers = .[
+        .{ name = "content-type", value = "application/grpc" },
+        .{ name = "te", value = "trailers" },
+        .{ name = "grpc-timeout", value = "99999999H" },
+    ] }, true) catch |e| { print("start: {}\n", e); return 1; };
+    s.send(frame, true) catch |e| { print("send: {}\n", e); return 1; };
+    bytes := 0;
+    done := false;
+    while !done {
+        part := s.next() catch |e| { print("next: {}\n", e); return 1; };
+        match part {
+            case .head: |h| {
+                for f in h.fields {
+                    if f.name == "grpc-status" { print("grpc-status in the head: {}\n", f.value); }
+                }
+                done = h.end;
+            }
+            case .data: |d| {
+                bytes += d.bytes.len;
+                done = d.end;
+            }
+            case .trailers: |fields| {
+                for f in fields {
+                    if f.name == "grpc-status" { print("grpc-status in the trailers: {}\n", f.value); }
+                }
+                done = true;
+            }
+        }
+    }
+    print("the response holds a message: {}\n", bytes > 0);
+    s.close();
+    conn.close();
+
+    server.stop();
+    t.join();
+    server.close();
+    print("the handler has no deadline: {}\n", atlas.noDeadline);
+    0
+}

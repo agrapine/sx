@@ -294,11 +294,13 @@ the interface. The impl must outlive the server in both forms.
 Before a handler runs, the server pushes the deadline of the caller, from
 its `grpc-timeout`, as `grpcDeadline`, and the metadata of the caller as
 `grpcIncoming`: a `grpc.Metadata` whose `headers` hold the fields of the
-request. A call that the handler makes ends by the same deadline. The
-server does not push `grpcOutgoing`, so a call that the handler makes does
-not send the metadata of the caller on. A call that the handler makes adds
-the metadata of its response to the same `Metadata`, after the fields of
-the caller, unless the handler pushes a `grpcIncoming` of its own around it.
+request. A `grpc-timeout` whose moment lies past `i64.max` nanoseconds
+of `time.monoNs` gives no deadline. A call that the handler makes ends by
+the same deadline. The server does not push `grpcOutgoing`, so a call that
+the handler makes does not send the metadata of the caller on. A call that
+the handler makes adds the metadata of its response to the same
+`Metadata`, after the fields of the caller, unless the handler pushes a
+`grpcIncoming` of its own around it.
 
 ```sx
 getFeature :: (self: *Guide, req: route.Point) -> (route.Feature, !grpc.Error) {
