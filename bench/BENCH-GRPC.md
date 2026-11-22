@@ -622,11 +622,12 @@ The runs are as in [Call benchmark](#call-benchmark), with these changes:
 
 The host is a desktop. During the runs, a game and the desktop session used
 about 2 to 3 cores. `hostload.sh` gave 1.8 cores of other load at the median
-of its samples and 2.9 cores at the 90th percentile. It counted interrupt time
-as other load, and the softirq time of the loopback traffic of the benchmark
-(0.7 to 1.4 cores in the cleartext stream cells with 128 calls in flight on 4
-server cores) is not in the cgroup of the container. `hostload.sh` now leaves
-interrupt time out. `hostload.py` named 62 runs, which ran again. Five of the
+of its samples and 2.9 cores at the 90th percentile. The `hostload.sh` of
+these runs counted interrupt time as other load. The softirq time of the
+loopback traffic of the benchmark (0.7 to 1.4 cores in the cleartext stream
+cells with 128 calls in flight on 4 server cores) is not in the cgroup of the
+container. The `hostload.sh` of the checkout leaves interrupt time out.
+`hostload.py` named 62 runs, which ran again. Five of the
 second runs were named again, all in the cleartext stream cells with 128 calls
 in flight on 4 server cores, and ran a third time. One of the third runs was
 named (3.2 cores, with 1.3 cores of interrupt time). The files hold the last
