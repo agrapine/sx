@@ -1,0 +1,89 @@
+// The fiber that writes the frames of an H2Conn lets the other ready fibers
+// run before it writes. Where the deadline of its stream passes while they
+// run, it writes nothing and raises Deadline. Here the other fiber runs past
+// that deadline. The close of the stream then writes its frames, with the
+// RST_STREAM that cancels it, in one datagram of the socket pair.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/sched.sx";
+
+KINDS :: .["DATA", "HEADERS", "PRIORITY", "RST_STREAM", "SETTINGS", "PUSH_PROMISE", "PING", "GOAWAY", "WINDOW_UPDATE", "CONTINUATION"];
+
+// Prints the frames of the write `n`.
+printWrite :: (n: i64, bytes: []u8) {
+    print("write {}:", n);
+    at := 0;
+    if bytes.len >= http.H2_PREFACE.len and bytes[0 .. 3] == "PRI" {
+        print(" preface");
+        at = http.H2_PREFACE.len;
+    }
+    while at + 9 <= bytes.len {
+        length := http.h2Length(bytes[at ..]);
+        stream := http.h2U32(bytes, at + 5);
+        print(" {}", KINDS[bytes[at + 3].(i64)]);
+        if stream != 0 { print(" {}", stream); }
+        at += 9 + length;
+    }
+    print("\n");
+}
+
+Call :: struct {
+    conn: *http.H2Conn;
+    deadline: i64;
+}
+
+// A request with a body, under a deadline 100 ms away.
+call :: (arg: *void) {
+    cl : *Call = arg;
+    cl.deadline = time.monoNs() + 100000000;
+    s := cl.conn.start(.{ method = "POST", authority = "peer", path = "/" }, true, cl.deadline) catch |e| {
+        print("start: {}\n", e);
+        return;
+    };
+    defer s.close();
+    s.send("ping", true) catch |e| {
+        print("send: {}\n", e);
+        return;
+    };
+    s.next() catch |e| {
+        print("next: {}\n", e);
+        return;
+    };
+    print("answered\n");
+}
+
+// Runs until the deadline of the call has passed.
+busy :: (arg: *void) {
+    cl : *Call = arg;
+    while time.monoNs() <= cl.deadline {}
+}
+
+main :: () -> i64 {
+    s := sched.Scheduler.init();
+    ps := *s;
+    push .{ io = s } {
+        fds : [2]i32 = .[-1, -1];
+        socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM, 0, *fds[0]);
+        socket.setNonblocking(fds[0]);
+        socket.setNonblocking(fds[1]);
+        h := http.H2Conn{ conn = .{ fd = fds[0] }, a = context.allocator, decoder = http.HpackDecoder.init(), scheme = "http" };
+        http.h2Put(*h.outbuf, http.H2_PREFACE);
+        h.queueFrame(http.H2_SETTINGS, 0, 0, .[]);
+        cl := Call{ conn = *h, deadline = 0 };
+        context.io.spawnRaw(@reinterpret(*void, call), *cl, .{});
+        context.io.spawnRaw(@reinterpret(*void, busy), *cl, .{});
+        ps.run();
+        buf : [4096]u8 = ---;
+        writes := 0;
+        while true {
+            n := c.read(fds[1], *buf[0], buf.len);
+            if n <= 0 { break; }
+            writes += 1;
+            printWrite(writes, buf[0 .. n]);
+        }
+        h.close();
+        c.close(fds[1]);
+    }
+    s.deinit();
+    0
+}
