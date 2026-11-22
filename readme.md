@@ -528,7 +528,7 @@ While `fluent.UiRoot.speaking` is set, which the app hands on as it does `reduce
 
 **C-variadic** — a trailing `..` on an `abi(.c)` / `extern` / `export` signature. Read with `@VaList` / `@vaStart` / `@vaArg` / `@vaEnd` / `@vaCopy`. Promotions apply (`f32` → `f64`). See specs.
 
-**Async** — `io.async` / `io.await` / `io.sleep`, dot-callable after `..io;`. Default `Io` is blocking. A `Scheduler` as `context.io` is fibers (aarch64, M:1):
+**Async** — `io.async` / `io.await` / `io.sleep`, dot-callable after `..io;`. Default `Io` is blocking. A `Scheduler` as `context.io` is fibers (aarch64 and x86-64, M:1):
 
 ```sx
 @import "modules/std.sx";

@@ -9,8 +9,6 @@ are from 2026-11-20, and their raw results are in `bench/grpc/results/`.
 ## The machine
 
 The benchmark machine is a Linux aarch64 VM, `bench/grpc/machine.yaml`.
-It is aarch64 because the fiber context switch in `std/sched.sx` is
-written for aarch64 only.
 
 | | |
 |---|---|
