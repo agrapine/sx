@@ -529,6 +529,19 @@ fn hostMatchesTarget(value: []const u8) bool {
     return std.mem.eql(u8, os, @tagName(builtin.os.tag));
 }
 
+/// True when the host runs a binary built for `value` through Rosetta: an
+/// x86_64 macOS binary on an aarch64 macOS host with Rosetta installed.
+fn rosettaRunsTarget(io: std.Io, value: []const u8) bool {
+    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return false;
+    const triple = expandTargetShorthand(value);
+    const dash = std.mem.indexOfScalar(u8, triple, '-') orelse return false;
+    if (!std.mem.eql(u8, normalizeArch(triple[0..dash]), "x86_64")) return false;
+    const os = tripleOsName(triple) orelse return false;
+    if (!std.mem.eql(u8, os, "macos")) return false;
+    std.Io.Dir.access(.cwd(), io, "/Library/Apple/usr/libexec/oah/libRosettaRuntime", .{}) catch return false;
+    return true;
+}
+
 /// True when `name` (a `host_os` directive / `categoryHostOs` value) names the
 /// running host's OS. `darwin` is accepted as an alias for `macos`.
 fn hostOsMatches(name: []const u8) bool {
@@ -906,9 +919,13 @@ fn runOne(
 
     // An example pinned to a non-host target cannot execute here; it routes
     // to ir-only mode (verify via `sx ir` only — see the first arm below).
+    // An `aot` example for x86_64 macOS runs under Rosetta on an aarch64 Mac.
     // Without a `target`, `compile_only` routes there for the same reason:
     // running it needs host resources the suite cannot assume.
-    const ir_only = !simulator_bundle and (if (cfg.target) |t| !hostMatchesTarget(t) else cfg.compile_only);
+    const ir_only = !simulator_bundle and (if (cfg.target) |t|
+        !(hostMatchesTarget(t) or (is_aot and rosettaRunsTarget(io, t)))
+    else
+        cfg.compile_only);
 
     // Android `.apk` smoke test: self-contained build+inspect branch. We
     // cross-compile for aarch64-linux-android (can't run on the host), so
