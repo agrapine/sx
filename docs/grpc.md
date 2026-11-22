@@ -187,9 +187,9 @@ feature := guide.getFeature(point) catch |e| match e {
   gives the code that the HTTP status maps to: 400 is `Internal`, 401
   `Unauthenticated`, 403 `PermissionDenied`, 404 `Unimplemented`, 429, 502,
   503 and 504 `Unavailable`, and any other status `Unknown`.
-- A head with the status 200 and a content type that is not
-  `application/grpc` gives `Unknown`. A stream that ends with no status gives
-  `Internal`.
+- A head with the status 200 and no content type, or a content type that is
+  not `application/grpc`, gives `Unknown`. A stream that ends with no status
+  gives `Internal`.
 - A connection that fails gives `Unavailable`. A stream that the server
   resets gives `Cancelled` for the HTTP/2 code CANCEL, `ResourceExhausted`
   for ENHANCE_YOUR_CALM, `PermissionDenied` for INADEQUATE_SECURITY, and
