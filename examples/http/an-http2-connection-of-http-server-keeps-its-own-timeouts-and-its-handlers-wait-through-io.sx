@@ -1,0 +1,131 @@
+// An HTTP/2 connection of `http.Server` keeps its own timeouts, and the
+// handler of each stream waits through the `Io` of its context:
+//   - a handler that sleeps through `context.io` parks its fiber, and another
+//     stream of the connection is answered while it sleeps;
+//   - a reset of the stream ends the handler's sleep with Canceled;
+//   - the keep-alive timeout and the request count of HTTP/1.1 do not apply:
+//     requests come after gaps longer than the keep-alive timeout, and more
+//     of them than the request count;
+//   - the connection ends once it has no open stream for h2IdleTimeoutMs.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+fsched :: @import "modules/std/http/fiber_sched.sx";
+..io;
+
+State :: struct {
+    ioCanceled: i64 = 0;
+    sleeping: i64 = 0;
+}
+
+route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    st : *State = @reinterpret(*State, ctx);
+    if req.path == "/slow" {
+        context.io.sleep(400) catch { return; };
+        resp.body = "slow";
+        return;
+    }
+    if req.path == "/sleepy" {
+        st.sleeping += 1;
+        context.io.sleep(5000) catch {
+            st.ioCanceled += 1;
+            st.sleeping -= 1;
+            return;
+        };
+        st.sleeping -= 1;
+        resp.body = "woke";
+        return;
+    }
+    if req.path == "/stats" {
+        resp.body = format("sleeping {} canceled {}", st.sleeping, st.ioCanceled);
+        return;
+    }
+    resp.body = "fast";
+}
+
+serverMain :: (arg: *void) -> *void abi(.c) {
+    srv : *http.Server = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        srv.run();
+    }
+    null
+}
+
+text :: (s: *http.H2Stream) -> string {
+    out : List(u8) = .{};
+    while true {
+        part := s.next() catch |e| { return @errorName(e); };
+        match part {
+            case .head: |h| { if h.end { break; } }
+            case .data: |d| {
+                for b in d.bytes { out.append(b); }
+                if d.end { break; }
+            }
+            case .trailers: { break; }
+        }
+    }
+    string{ ptr = out.items.ptr, len = out.len }
+}
+
+get :: (conn: *http.H2Conn, path: string) -> string {
+    res := conn.request(.{ authority = "t", path = path }) catch |e| { return @errorName(e); };
+    out := mem.clone(context.allocator, string{ ptr = res.body.ptr, len = res.body.len });
+    res.deinit();
+    out
+}
+
+main :: () -> i32 {
+    runner := fsched.SchedRunner.init();
+    st : State = .{};
+    cfg : http.Config = .{
+        port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = runner,
+        timeoutKeepaliveMs = 100, requestCount = 2, h2IdleTimeoutMs = 600,
+    };
+    srv, se := http.Server.init(cfg, route, @reinterpret(usize, *st));
+    if se { print("init failed\n"); return 1; }
+    t, te := thread.Thread.spawn(serverMain, *srv);
+    if te { return 1; }
+
+    conn := http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ ioTimeoutMs = 5000 }) catch |e| {
+        print("open: {}\n", @errorName(e));
+        return 1;
+    };
+
+    start := time.monoMs();
+    slow := conn.start(.{ authority = "t", path = "/slow" }) catch { print("start slow\n"); return 1; };
+    fast := conn.start(.{ authority = "t", path = "/fast" }) catch { print("start fast\n"); return 1; };
+    print("/fast -> {}, before /slow woke: {}\n", text(fast), time.monoMs() - start < 300);
+    print("/slow -> {}\n", text(slow));
+    fast.close();
+    slow.close();
+
+    sleepy := conn.start(.{ authority = "t", path = "/sleepy" }) catch { print("start sleepy\n"); return 1; };
+    stats := "";
+    for _ in 0..200 {
+        stats = get(*conn, "/stats");
+        if stats == "sleeping 1 canceled 0" { break; }
+        c.usleep(10000);
+    }
+    sleepy.cancel();
+    sleepy.close();
+    for _ in 0..200 {
+        stats = get(*conn, "/stats");
+        if stats == "sleeping 0 canceled 1" { break; }
+        c.usleep(10000);
+    }
+    print("after the reset of /sleepy: {}\n", stats);
+
+    for i in 0..4 {
+        c.usleep(250000);
+        print("request {} after 250 ms -> {}\n", i + 1, get(*conn, "/fast"));
+    }
+    c.usleep(1500000);
+    print("a request after the idle timeout fails: {}\n", get(*conn, "/fast") != "fast");
+    conn.close();
+
+    srv.stop();
+    t.join();
+    srv.close();
+    runner.deinit();
+    0
+}
