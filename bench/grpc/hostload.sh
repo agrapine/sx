@@ -9,10 +9,12 @@
 #   bash bench/grpc/hostload.sh /sys/fs/cgroup/system.slice/docker-<id>.scope > hostload.log &
 if [ "$(uname -s)" = Linux ]; then
     hz=$(getconf CLK_TCK)
-    # The time, the busy time of all processors and the time of the cgroup, in µs.
+    # The time, the process time of all processors and the time of the cgroup,
+    # in µs. The process time leaves out interrupt time: the loopback traffic
+    # of the benchmark runs in softirq time, which the cgroup does not hold.
     sample() {
         echo "$(date +%s.%N)" \
-            "$(awk -v hz="$hz" '/^cpu / { printf "%.0f", ($2 + $3 + $4 + $7 + $8 + $9) * 1e6 / hz }' /proc/stat)" \
+            "$(awk -v hz="$hz" '/^cpu / { printf "%.0f", ($2 + $3 + $4) * 1e6 / hz }' /proc/stat)" \
             "$(awk '/^usage_usec/ { print $2 }' "$1/cpu.stat")"
     }
     prev=$(sample "$1")
