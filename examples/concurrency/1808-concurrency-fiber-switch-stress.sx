@@ -2,7 +2,12 @@
 // checked for survival. A run or snapshot test cannot catch this: a switch that
 // drops a register still "happens to print right".
 //
-// `swapContext` here saves the COMPLETE AAPCS64 callee-saved set: the integer
+// On x86-64, `swapContext` saves the System V callee-saved set: rbx, rbp,
+// r12-r15 and rsp, and the control bits of the MXCSR and the x87 control word.
+// The sentinels there are distinct values in the six registers and a distinct
+// rounding mode in the MXCSR and the x87 control word of each fiber.
+//
+// On aarch64, `swapContext` saves the COMPLETE AAPCS64 callee-saved set: the integer
 // regs x19-x28 + x29(fp) + x30(lr) + sp, AND the FP regs d8-d15. Per AAPCS64
 // §6.1.2 only the LOW 64 bits of v8-v15 are callee-saved, so `d8-d15` is exactly
 // sufficient (q8-q15 is not required). x18 is the Apple platform register —
@@ -24,13 +29,7 @@
 // swapped. fp=0 bootstrap means unwinders/signal handlers can't walk past a
 // fiber's trampoline (no CFI for the swap). These matter at the N×M:1 / signals
 // stages, not for the single-thread switch this gate proves.
-//
-// aarch64-pinned (per-arch asm + 21-slot save area); runs end-to-end here,
-// ir-only on a mismatch.
 @import "modules/std.sx";
-
-// 21 slots: [0..9]=x19..x28 [10]=fp [11]=lr [12]=sp [13..20]=d8..d15.
-FiberCtx :: struct { regs: [21]u64; }
 
 Fiber :: struct {
     ctx: FiberCtx;
@@ -40,187 +39,351 @@ Fiber :: struct {
     mismatches: i64;
 }
 
-// The complete switch: save callee-saved (x19-x28, fp, lr, sp, d8-d15) into
-// *from, load from *to, ret onto to's stack. x0=from, x1=to (read straight from
-// the ABI registers — a naked fn has no frame). `export`ed so scribbleVerify
-// can reach it by symbol with `bl`.
-swapContext :: (from: *FiberCtx, to: *FiberCtx) abi(.naked) export "swap_context" {
-    asm volatile {
-        @string ASM
-        stp x19, x20, [x0, #0]
-        stp x21, x22, [x0, #16]
-        stp x23, x24, [x0, #32]
-        stp x25, x26, [x0, #48]
-        stp x27, x28, [x0, #64]
-        stp x29, x30, [x0, #80]
-        mov x9, sp
-        str x9, [x0, #96]
-        stp d8, d9,   [x0, #104]
-        stp d10, d11, [x0, #120]
-        stp d12, d13, [x0, #136]
-        stp d14, d15, [x0, #152]
-        ldp x19, x20, [x1, #0]
-        ldp x21, x22, [x1, #16]
-        ldp x23, x24, [x1, #32]
-        ldp x25, x26, [x1, #48]
-        ldp x27, x28, [x1, #64]
-        ldp x29, x30, [x1, #80]
-        ldr x9, [x1, #96]
-        mov sp, x9
-        ldp d8, d9,   [x1, #104]
-        ldp d10, d11, [x1, #120]
-        ldp d12, d13, [x1, #136]
-        ldp d14, d15, [x1, #152]
-        ret
+inline if @host.arch == .x86_64 {
+    // [0]=rbx [1]=rbp [2..5]=r12..r15 [6]=rsp [7]=resume address
+    // [8]=MXCSR (bits 0..31) | x87 control word (bits 32..47).
+    FiberCtx :: struct { regs: [9]u64; }
+    CTX_FIBER :: 0;
+    CTX_FP    :: 1;
+    CTX_ENTRY :: 2;
+    CTX_SP    :: 6;
+    CTX_PC    :: 7;
+    CTX_FPU   :: 8;
+    // All floating-point exceptions masked, round to nearest.
+    FPU_INIT  : u64 : 0x037F_0000_1F80;
+
+    // The complete switch. rdi = from, rsi = to. The saved rsp is the one
+    // past the return address, and the resume address is that return address.
+    swapContext :: (from: *FiberCtx, to: *FiberCtx) abi(.naked) {
+        asm volatile {
+            @string ASM
+            movq %rbx, 0(%rdi)
+            movq %rbp, 8(%rdi)
+            movq %r12, 16(%rdi)
+            movq %r13, 24(%rdi)
+            movq %r14, 32(%rdi)
+            movq %r15, 40(%rdi)
+            leaq 8(%rsp), %rax
+            movq %rax, 48(%rdi)
+            movq (%rsp), %rax
+            movq %rax, 56(%rdi)
+            stmxcsr 64(%rdi)
+            fnstcw 68(%rdi)
+            movq 0(%rsi), %rbx
+            movq 8(%rsi), %rbp
+            movq 16(%rsi), %r12
+            movq 24(%rsi), %r13
+            movq 32(%rsi), %r14
+            movq 40(%rsi), %r15
+            ldmxcsr 64(%rsi)
+            fldcw 68(%rsi)
+            movq 48(%rsi), %rsp
+            jmpq *56(%rsi)
 ASM
-    };
-}
+        };
+    }
 
-// Load sentinel base+1..+10 into x19-x28 and base+11..+18 into d8-d15, yield to
-// `peer`, and on resume count the registers that did NOT survive. Naked, so it
-// honors its caller's ABI by hand: a 176-byte frame saves the CALLER's
-// callee-saved (which it clobbers) + base (x2 is not preserved across the swap);
-// after the swap it reloads base, compares every reg, restores the caller's
-// regs, and returns the mismatch count in x0. The original return address is
-// saved (frame+88) before the `bl` and reloaded after — the swap round-trips
-// sp+lr, so execution resumes right after the `bl` on the same frame.
-scribbleVerify :: (selfCtx: *FiberCtx, peer: *FiberCtx, base: u64) -> i64 abi(.naked) export "scribble_verify" {
-    asm volatile {
-        @string SV
-        sub sp, sp, #176
-        stp x19, x20, [sp, #0]
-        stp x21, x22, [sp, #16]
-        stp x23, x24, [sp, #32]
-        stp x25, x26, [sp, #48]
-        stp x27, x28, [sp, #64]
-        stp x29, x30, [sp, #80]
-        stp d8, d9,   [sp, #96]
-        stp d10, d11, [sp, #112]
-        stp d12, d13, [sp, #128]
-        stp d14, d15, [sp, #144]
-        str x2, [sp, #160]
-        add x19, x2, #1
-        add x20, x2, #2
-        add x21, x2, #3
-        add x22, x2, #4
-        add x23, x2, #5
-        add x24, x2, #6
-        add x25, x2, #7
-        add x26, x2, #8
-        add x27, x2, #9
-        add x28, x2, #10
-        add x9, x2, #11
-        fmov d8, x9
-        add x9, x2, #12
-        fmov d9, x9
-        add x9, x2, #13
-        fmov d10, x9
-        add x9, x2, #14
-        fmov d11, x9
-        add x9, x2, #15
-        fmov d12, x9
-        add x9, x2, #16
-        fmov d13, x9
-        add x9, x2, #17
-        fmov d14, x9
-        add x9, x2, #18
-        fmov d15, x9
-        bl _swap_context
-        ldr x2, [sp, #160]
-        mov x10, #0
-        add x9, x2, #1
-        cmp x19, x9
-        cinc x10, x10, ne
-        add x9, x2, #2
-        cmp x20, x9
-        cinc x10, x10, ne
-        add x9, x2, #3
-        cmp x21, x9
-        cinc x10, x10, ne
-        add x9, x2, #4
-        cmp x22, x9
-        cinc x10, x10, ne
-        add x9, x2, #5
-        cmp x23, x9
-        cinc x10, x10, ne
-        add x9, x2, #6
-        cmp x24, x9
-        cinc x10, x10, ne
-        add x9, x2, #7
-        cmp x25, x9
-        cinc x10, x10, ne
-        add x9, x2, #8
-        cmp x26, x9
-        cinc x10, x10, ne
-        add x9, x2, #9
-        cmp x27, x9
-        cinc x10, x10, ne
-        add x9, x2, #10
-        cmp x28, x9
-        cinc x10, x10, ne
-        add x9, x2, #11
-        fmov x11, d8
-        cmp x11, x9
-        cinc x10, x10, ne
-        add x9, x2, #12
-        fmov x11, d9
-        cmp x11, x9
-        cinc x10, x10, ne
-        add x9, x2, #13
-        fmov x11, d10
-        cmp x11, x9
-        cinc x10, x10, ne
-        add x9, x2, #14
-        fmov x11, d11
-        cmp x11, x9
-        cinc x10, x10, ne
-        add x9, x2, #15
-        fmov x11, d12
-        cmp x11, x9
-        cinc x10, x10, ne
-        add x9, x2, #16
-        fmov x11, d13
-        cmp x11, x9
-        cinc x10, x10, ne
-        add x9, x2, #17
-        fmov x11, d14
-        cmp x11, x9
-        cinc x10, x10, ne
-        add x9, x2, #18
-        fmov x11, d15
-        cmp x11, x9
-        cinc x10, x10, ne
-        ldp x19, x20, [sp, #0]
-        ldp x21, x22, [sp, #16]
-        ldp x23, x24, [sp, #32]
-        ldp x25, x26, [sp, #48]
-        ldp x27, x28, [sp, #64]
-        ldp x29, x30, [sp, #80]
-        ldp d8, d9,   [sp, #96]
-        ldp d10, d11, [sp, #112]
-        ldp d12, d13, [sp, #128]
-        ldp d14, d15, [sp, #144]
-        mov x0, x10
-        add sp, sp, #176
-        ret
+    // Load sentinel base+1..+6 into rbx, rbp, r12-r15 and the rounding mode
+    // (base >> 12) & 3 into the MXCSR and the x87 control word, yield to
+    // `peer` through `swap` (rcx), and on resume count the registers that did
+    // NOT survive. Naked, so it honors its caller's ABI by hand: it pushes the
+    // caller's callee-saved registers, and keeps base and the caller's MXCSR
+    // and control word in a 24-byte frame. The swap resumes it right after the
+    // `call` with that frame in place. The MXCSR compare masks the sticky
+    // exception flags (bits 0..5).
+    scribbleVerify :: (selfCtx: *FiberCtx, peer: *FiberCtx, base: u64, swap: u64) -> i64 abi(.naked) {
+        asm volatile {
+            @string SV
+            pushq %rbx
+            pushq %rbp
+            pushq %r12
+            pushq %r13
+            pushq %r14
+            pushq %r15
+            subq $24, %rsp
+            movq %rdx, 0(%rsp)
+            stmxcsr 8(%rsp)
+            fnstcw 12(%rsp)
+            leaq 1(%rdx), %rbx
+            leaq 2(%rdx), %rbp
+            leaq 3(%rdx), %r12
+            leaq 4(%rdx), %r13
+            leaq 5(%rdx), %r14
+            leaq 6(%rdx), %r15
+            movq %rdx, %r9
+            shrq $12, %r9
+            andl $3, %r9d
+            movl %r9d, %r10d
+            shll $13, %r10d
+            orl $0x1F80, %r10d
+            movl %r10d, 16(%rsp)
+            ldmxcsr 16(%rsp)
+            movl %r9d, %r11d
+            shll $10, %r11d
+            orl $0x037F, %r11d
+            movw %r11w, 20(%rsp)
+            fldcw 20(%rsp)
+            callq *%rcx
+            movq 0(%rsp), %rdx
+            xorl %eax, %eax
+            leaq 1(%rdx), %r8
+            xorq %rbx, %r8
+            negq %r8
+            adcq $0, %rax
+            leaq 2(%rdx), %r8
+            xorq %rbp, %r8
+            negq %r8
+            adcq $0, %rax
+            leaq 3(%rdx), %r8
+            xorq %r12, %r8
+            negq %r8
+            adcq $0, %rax
+            leaq 4(%rdx), %r8
+            xorq %r13, %r8
+            negq %r8
+            adcq $0, %rax
+            leaq 5(%rdx), %r8
+            xorq %r14, %r8
+            negq %r8
+            adcq $0, %rax
+            leaq 6(%rdx), %r8
+            xorq %r15, %r8
+            negq %r8
+            adcq $0, %rax
+            movq %rdx, %r9
+            shrq $12, %r9
+            andl $3, %r9d
+            movl %r9d, %r10d
+            shll $13, %r10d
+            orl $0x1F80, %r10d
+            stmxcsr 16(%rsp)
+            movl 16(%rsp), %r8d
+            andl $0xFFC0, %r8d
+            xorl %r10d, %r8d
+            negq %r8
+            adcq $0, %rax
+            movl %r9d, %r11d
+            shll $10, %r11d
+            orl $0x037F, %r11d
+            fnstcw 20(%rsp)
+            movzwl 20(%rsp), %r8d
+            xorl %r11d, %r8d
+            negq %r8
+            adcq $0, %rax
+            ldmxcsr 8(%rsp)
+            fldcw 12(%rsp)
+            addq $24, %rsp
+            popq %r15
+            popq %r14
+            popq %r13
+            popq %r12
+            popq %rbp
+            popq %rbx
+            retq
 SV
-    };
+        };
+    }
+
+    // First entry: rbx holds the `*Fiber`, r12 the body.
+    fibTramp :: () abi(.naked) {
+        asm volatile {
+            @string T
+            movq %rbx, %rdi
+            callq *%r12
+            ud2
+T
+        };
+    }
+} else {
+    // 21 slots: [0..9]=x19..x28 [10]=fp [11]=lr [12]=sp [13..20]=d8..d15.
+    FiberCtx :: struct { regs: [21]u64; }
+    CTX_FIBER :: 0;
+    CTX_ENTRY :: 1;
+    CTX_FP    :: 10;
+    CTX_PC    :: 11;
+    CTX_SP    :: 12;
+
+    // The complete switch: save callee-saved (x19-x28, fp, lr, sp, d8-d15)
+    // into *from, load from *to, ret onto to's stack. x0=from, x1=to (read
+    // straight from the ABI registers — a naked fn has no frame).
+    swapContext :: (from: *FiberCtx, to: *FiberCtx) abi(.naked) {
+        asm volatile {
+            @string ASM
+            stp x19, x20, [x0, #0]
+            stp x21, x22, [x0, #16]
+            stp x23, x24, [x0, #32]
+            stp x25, x26, [x0, #48]
+            stp x27, x28, [x0, #64]
+            stp x29, x30, [x0, #80]
+            mov x9, sp
+            str x9, [x0, #96]
+            stp d8, d9,   [x0, #104]
+            stp d10, d11, [x0, #120]
+            stp d12, d13, [x0, #136]
+            stp d14, d15, [x0, #152]
+            ldp x19, x20, [x1, #0]
+            ldp x21, x22, [x1, #16]
+            ldp x23, x24, [x1, #32]
+            ldp x25, x26, [x1, #48]
+            ldp x27, x28, [x1, #64]
+            ldp x29, x30, [x1, #80]
+            ldr x9, [x1, #96]
+            mov sp, x9
+            ldp d8, d9,   [x1, #104]
+            ldp d10, d11, [x1, #120]
+            ldp d12, d13, [x1, #136]
+            ldp d14, d15, [x1, #152]
+            ret
+ASM
+        };
+    }
+
+    // Load sentinel base+1..+10 into x19-x28 and base+11..+18 into d8-d15,
+    // yield to `peer` through `swap` (x3), and on resume count the registers
+    // that did NOT survive. Naked, so it honors its caller's ABI by hand: a
+    // 176-byte frame saves the CALLER's callee-saved (which it clobbers) + base
+    // (x2 is not preserved across the swap); after the swap it reloads base,
+    // compares every reg, restores the caller's regs, and returns the mismatch
+    // count in x0. The original return address is saved (frame+88) before the
+    // `blr` and reloaded after — the swap round-trips sp+lr, so execution
+    // resumes right after the `blr` on the same frame.
+    scribbleVerify :: (selfCtx: *FiberCtx, peer: *FiberCtx, base: u64, swap: u64) -> i64 abi(.naked) {
+        asm volatile {
+            @string SV
+            sub sp, sp, #176
+            stp x19, x20, [sp, #0]
+            stp x21, x22, [sp, #16]
+            stp x23, x24, [sp, #32]
+            stp x25, x26, [sp, #48]
+            stp x27, x28, [sp, #64]
+            stp x29, x30, [sp, #80]
+            stp d8, d9,   [sp, #96]
+            stp d10, d11, [sp, #112]
+            stp d12, d13, [sp, #128]
+            stp d14, d15, [sp, #144]
+            str x2, [sp, #160]
+            add x19, x2, #1
+            add x20, x2, #2
+            add x21, x2, #3
+            add x22, x2, #4
+            add x23, x2, #5
+            add x24, x2, #6
+            add x25, x2, #7
+            add x26, x2, #8
+            add x27, x2, #9
+            add x28, x2, #10
+            add x9, x2, #11
+            fmov d8, x9
+            add x9, x2, #12
+            fmov d9, x9
+            add x9, x2, #13
+            fmov d10, x9
+            add x9, x2, #14
+            fmov d11, x9
+            add x9, x2, #15
+            fmov d12, x9
+            add x9, x2, #16
+            fmov d13, x9
+            add x9, x2, #17
+            fmov d14, x9
+            add x9, x2, #18
+            fmov d15, x9
+            blr x3
+            ldr x2, [sp, #160]
+            mov x10, #0
+            add x9, x2, #1
+            cmp x19, x9
+            cinc x10, x10, ne
+            add x9, x2, #2
+            cmp x20, x9
+            cinc x10, x10, ne
+            add x9, x2, #3
+            cmp x21, x9
+            cinc x10, x10, ne
+            add x9, x2, #4
+            cmp x22, x9
+            cinc x10, x10, ne
+            add x9, x2, #5
+            cmp x23, x9
+            cinc x10, x10, ne
+            add x9, x2, #6
+            cmp x24, x9
+            cinc x10, x10, ne
+            add x9, x2, #7
+            cmp x25, x9
+            cinc x10, x10, ne
+            add x9, x2, #8
+            cmp x26, x9
+            cinc x10, x10, ne
+            add x9, x2, #9
+            cmp x27, x9
+            cinc x10, x10, ne
+            add x9, x2, #10
+            cmp x28, x9
+            cinc x10, x10, ne
+            add x9, x2, #11
+            fmov x11, d8
+            cmp x11, x9
+            cinc x10, x10, ne
+            add x9, x2, #12
+            fmov x11, d9
+            cmp x11, x9
+            cinc x10, x10, ne
+            add x9, x2, #13
+            fmov x11, d10
+            cmp x11, x9
+            cinc x10, x10, ne
+            add x9, x2, #14
+            fmov x11, d11
+            cmp x11, x9
+            cinc x10, x10, ne
+            add x9, x2, #15
+            fmov x11, d12
+            cmp x11, x9
+            cinc x10, x10, ne
+            add x9, x2, #16
+            fmov x11, d13
+            cmp x11, x9
+            cinc x10, x10, ne
+            add x9, x2, #17
+            fmov x11, d14
+            cmp x11, x9
+            cinc x10, x10, ne
+            add x9, x2, #18
+            fmov x11, d15
+            cmp x11, x9
+            cinc x10, x10, ne
+            ldp x19, x20, [sp, #0]
+            ldp x21, x22, [sp, #16]
+            ldp x23, x24, [sp, #32]
+            ldp x25, x26, [sp, #48]
+            ldp x27, x28, [sp, #64]
+            ldp x29, x30, [sp, #80]
+            ldp d8, d9,   [sp, #96]
+            ldp d10, d11, [sp, #112]
+            ldp d12, d13, [sp, #128]
+            ldp d14, d15, [sp, #144]
+            mov x0, x10
+            add sp, sp, #176
+            ret
+SV
+        };
+    }
+
+    // First entry: x19 holds the `*Fiber`, x20 the body.
+    fibTramp :: () abi(.naked) {
+        asm volatile {
+            @string T
+            mov x0, x19
+            blr x20
+            brk #0
+T
+        };
+    }
 }
 
-asm {
-    @string T
-.global _fib_tramp
-_fib_tramp:
-    mov x0, x19
-    bl _fib_body
-    brk #0
-T,
-};
-
-fib_tramp :: () extern;
-
-fibBody :: (self: *Fiber) export "fib_body" {
-    self.mismatches = scribbleVerify(*self.ctx, self.peer, self.base);
+fibBody :: (self: *Fiber) abi(.c) {
+    self.mismatches = scribbleVerify(*self.ctx, self.peer, self.base, @reinterpret(u64, swapContext));
     swapContext(*self.ctx, self.next);
 }
 
@@ -230,14 +393,19 @@ boot :: (f: *Fiber) {
     base : *void = context.allocator.allocBytes(STACK);
     top : u64 = (@reinterpret(usize, base).(u64)) + STACK;
     top = top - (top % 16);
-    f.ctx.regs[0]  = @reinterpret(usize, f).(u64);            // x19 = self
-    f.ctx.regs[10] = 0;              // fp
-    f.ctx.regs[11] = @reinterpret(u64, fib_tramp);   // lr → trampoline
-    f.ctx.regs[12] = top;            // sp
-    // Zero the FP save slots so the first switch-to loads 0 (not garbage) into
-    // d8-d15 — removes the first-entry foot-gun.
-    i := 13;
-    while i < 21 { f.ctx.regs[i] = 0; i = i + 1; }
+    f.ctx.regs[CTX_FIBER] = @reinterpret(usize, f).(u64);
+    f.ctx.regs[CTX_ENTRY] = @reinterpret(u64, fibBody);
+    f.ctx.regs[CTX_FP] = 0;
+    f.ctx.regs[CTX_PC] = @reinterpret(u64, fibTramp);
+    f.ctx.regs[CTX_SP] = top;
+    // The first switch-to loads defined values (not garbage) into the FP state:
+    // d8-d15 zero on aarch64, the default MXCSR and x87 control word on x86-64.
+    inline if @host.arch == .x86_64 {
+        f.ctx.regs[CTX_FPU] = FPU_INIT;
+    } else {
+        i := 13;
+        while i < 21 { f.ctx.regs[i] = 0; i = i + 1; }
+    }
     f.mismatches = -1;
 }
 
