@@ -506,6 +506,60 @@ H2Frame :: struct {
     payload: []u8;
 }
 
+// ── Flow control ────────────────────────────────────────────────────────
+
+// The flow control (RFC 9113 §6.9) of a connection or of one stream, as this
+// side keeps it.
+H2Window :: struct {
+    // The bytes this side can still send under the window of the peer. A
+    // SETTINGS frame of the peer can take it below 0.
+    send: i64 = H2_DEFAULT_WINDOW;
+    // Bytes taken in that no WINDOW_UPDATE handed back yet.
+    unacked: i64 = 0;
+
+    // Counts `n` bytes taken in. Gives the increment of the WINDOW_UPDATE
+    // that hands them back once half of the window is used, and null before.
+    handBack :: (self: *H2Window, n: i64) -> ?i64 {
+        self.unacked += n;
+        if self.unacked < H2_DEFAULT_WINDOW / 2 { return null; }
+        back := self.unacked;
+        self.unacked = 0;
+        back
+    }
+}
+
+// The flow control of one connection: the window of the connection, and the
+// send window that each new stream starts from.
+H2Flow :: struct {
+    conn: H2Window = .{};
+    // The SETTINGS_INITIAL_WINDOW_SIZE of the peer.
+    initial: i64 = H2_DEFAULT_WINDOW;
+
+    // Takes a SETTINGS_INITIAL_WINDOW_SIZE of the peer. Gives the change
+    // that the send window of each open stream takes. Raises where `value`
+    // is larger than the largest window.
+    setInitial :: (self: *H2Flow, value: i64) -> (i64, !H2Err) {
+        if value > H2_MAX_WINDOW { raise .Protocol; }
+        change := value - self.initial;
+        self.initial = value;
+        change
+    }
+
+    // The bytes a DATA frame of `stream` can take now, under the window of
+    // the stream, the window of the connection and the frame size `maxFrame`
+    // of the peer. 0 where a window is 0 or below 0.
+    room :: (self: *H2Flow, stream: *H2Window, maxFrame: i64) -> i64 {
+        n := h2Min(h2Min(self.conn.send, stream.send), maxFrame);
+        if n < 0 then 0 else n
+    }
+
+    // Counts a DATA frame of `n` bytes on `stream` against both windows.
+    spend :: (self: *H2Flow, stream: *H2Window, n: i64) {
+        self.conn.send -= n;
+        stream.send -= n;
+    }
+}
+
 // A response's status, its fields, names lowercase, and its body, all from
 // `a`.
 H2Response :: struct {
@@ -614,7 +668,7 @@ H2Stream :: struct {
     // which each write must begin. Null leaves each wait on the socket to the
     // io timeout of `open`.
     deadline: ?i64 = null;
-    sendWindow: i64 = 0;
+    window: H2Window = .{};
     // This side ended the request.
     sent: bool = false;
     // The status of the response, once its head is in.
@@ -643,8 +697,6 @@ H2Stream :: struct {
     inboxAt: i64 = 0;
     // The last bytes of those, which no WINDOW_UPDATE counts yet.
     uncounted: i64 = 0;
-    // Bytes counted that no WINDOW_UPDATE has handed back yet.
-    unacked: i64 = 0;
     // Goes up for each frame that gives the stream something, so that a
     // wait knows that one came.
     arrived: i64 = 0;
@@ -658,9 +710,7 @@ H2Stream :: struct {
 
     // The bytes that a DATA frame of the stream can take now, under both
     // windows and the frame size of the server.
-    room :: (self: *H2Stream) -> i64 {
-        h2Min(h2Min(self.conn.sendWindow, self.sendWindow), self.conn.peerMaxFrame)
-    }
+    room :: (self: *H2Stream) -> i64 => self.conn.flow.room(*self.window, self.conn.peerMaxFrame);
 
     // Adds `bytes` to the body of the request, in DATA frames that keep to
     // the windows, and ends the request where `end` is set. While a window
@@ -674,7 +724,7 @@ H2Stream :: struct {
             try self.check();
             n := bytes.len - at;
             room := self.room();
-            if n > 0 and room <= 0 {
+            if n > 0 and room == 0 {
                 try conn.flush(self);
                 try conn.await(self, .window, 0);
                 continue;
@@ -683,8 +733,7 @@ H2Stream :: struct {
             last := at + n == bytes.len;
             if n > 0 or (last and end) {
                 conn.queueFrame(H2_DATA, if last and end then H2_FLAG_END_STREAM else 0, self.id, bytes[at .. at + n]);
-                conn.sendWindow -= n;
-                self.sendWindow -= n;
+                conn.flow.spend(*self.window, n);
                 at += n;
             }
             if last { break; }
@@ -714,8 +763,7 @@ H2Stream :: struct {
         at := conn.outbuf.len;
         conn.outbuf.ensureCapacity(at + n);
         conn.outbuf.items.len = at + n;
-        conn.sendWindow -= n;
-        self.sendWindow -= n;
+        conn.flow.spend(*self.window, n);
         if end { self.sent = true; }
         conn.outbuf.items[at .. at + n]
     }
@@ -901,9 +949,7 @@ H2Conn :: struct {
     streams: List(*H2Stream) = .{};
     spare: List(*H2Stream) = .{};
     nextStream: i64 = 1;
-    sendWindow: i64 = H2_DEFAULT_WINDOW;
-    recvUnacked: i64 = 0;
-    peerInitialWindow: i64 = H2_DEFAULT_WINDOW;
+    flow: H2Flow = .{};
     peerMaxFrame: i64 = H2_DEFAULT_FRAME_SIZE;
     // The server sent GOAWAY: it takes no stream past `lastStream`.
     lastStream: ?i64 = null;
@@ -1033,7 +1079,7 @@ H2Conn :: struct {
         s := self.newStream();
         s.id = self.nextStream;
         s.deadline = deadline;
-        s.sendWindow = self.peerInitialWindow;
+        s.window = .{ send = self.flow.initial };
         self.nextStream += 2;
 
         self.block.clear();
@@ -1240,7 +1286,7 @@ H2Conn :: struct {
         if frame.kind == H2_WINDOW_UPDATE {
             n := try h2Increment(frame);
             t := self.find(frame.stream) ?? { return; };
-            t.sendWindow += n;
+            t.window.send += n;
             self.wake(t);
         }
     }
@@ -1335,12 +1381,11 @@ H2Conn :: struct {
                 id := (frame.payload[at].(i64) << 8) | frame.payload[at + 1].(i64);
                 value := h2U32(frame.payload, at + 2);
                 if id == H2_SETTINGS_INITIAL_WINDOW_SIZE {
-                    if value > H2_MAX_WINDOW { raise .Protocol; }
+                    change := try self.flow.setInitial(value);
                     for s in self.streams.items {
-                        s.sendWindow += value - self.peerInitialWindow;
+                        s.window.send += change;
                         self.wake(s);
                     }
-                    self.peerInitialWindow = value;
                 } else if id == H2_SETTINGS_MAX_FRAME_SIZE {
                     if value < H2_DEFAULT_FRAME_SIZE or value > 0xFFFFFF { raise .Protocol; }
                     self.peerMaxFrame = value;
@@ -1359,7 +1404,7 @@ H2Conn :: struct {
             return;
         }
         if frame.kind == H2_WINDOW_UPDATE {
-            self.sendWindow += try h2Increment(frame);
+            self.flow.conn.send += try h2Increment(frame);
             for s in self.streams.items {
                 if s.sendWaiting { self.wake(s); }
             }
@@ -1385,19 +1430,16 @@ H2Conn :: struct {
     // the window back to the server once half of it is used. The
     // WINDOW_UPDATE is queued, and written without a wait.
     handBackConnection :: (self: *H2Conn, n: i64) {
-        self.recvUnacked += n;
-        if self.recvUnacked < H2_DEFAULT_WINDOW / 2 { return; }
-        h2WindowUpdate(self, 0, self.recvUnacked);
-        self.recvUnacked = 0;
+        back := self.flow.conn.handBack(n) ?? { return; };
+        h2WindowUpdate(self, 0, back);
         self.flushNow();
     }
 
     // The same for the window of a stream that goes on.
     handBackStream :: (self: *H2Conn, stream: *H2Stream, n: i64) {
-        stream.unacked += n;
-        if stream.ended or stream.unacked < H2_DEFAULT_WINDOW / 2 { return; }
-        h2WindowUpdate(self, stream.id, stream.unacked);
-        stream.unacked = 0;
+        if stream.ended { return; }
+        back := stream.window.handBack(n) ?? { return; };
+        h2WindowUpdate(self, stream.id, back);
         self.flushNow();
     }
 

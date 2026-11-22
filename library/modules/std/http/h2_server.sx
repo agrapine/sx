@@ -73,9 +73,7 @@ H2ServerStream :: struct {
     recvEnded: bool = false;
     // The bytes the peer can still send under the window of the stream.
     recvWindow: i64 = H2_DEFAULT_WINDOW;
-    // Bytes read that no WINDOW_UPDATE hands back yet.
-    unacked: i64 = 0;
-    sendWindow: i64 = H2_DEFAULT_WINDOW;
+    window: H2Window = .{};
     headSent: bool = false;
     sendEnded: bool = false;
     // The peer reset the stream.
@@ -103,10 +101,8 @@ H2ServerConn :: struct {
     blockEnd: bool = false;
     // The highest stream the peer opened.
     lastStream: i64 = 0;
-    sendWindow: i64 = H2_DEFAULT_WINDOW;
-    peerInitialWindow: i64 = H2_DEFAULT_WINDOW;
+    flow: H2Flow = .{};
     peerMaxFrame: i64 = H2_DEFAULT_FRAME_SIZE;
-    recvUnacked: i64 = 0;
     prefaceSeen: bool = false;
     // The connection's own fiber.
     task: ParkToken = .{};
@@ -370,8 +366,8 @@ H2ServerConn :: struct {
         if frame.kind == H2_WINDOW_UPDATE {
             n := try h2Increment(frame);
             s := self.find(frame.stream) ?? { return; };
-            s.sendWindow += n;
-            if s.sendWindow > H2_MAX_WINDOW {
+            s.window.send += n;
+            if s.window.send > H2_MAX_WINDOW {
                 self.resetStream(s.id, H2_FLOW_CONTROL_ERROR);
                 self.cancel(s);
                 return;
@@ -386,11 +382,7 @@ H2ServerConn :: struct {
 
     dataFrame :: (self: *H2ServerConn, frame: H2Frame) -> !H2Err {
         if frame.stream == 0 { raise .Protocol; }
-        self.recvUnacked += frame.payload.len;
-        if self.recvUnacked >= H2_DEFAULT_WINDOW / 2 {
-            self.windowUpdate(0, self.recvUnacked);
-            self.recvUnacked = 0;
-        }
+        if back := self.flow.conn.handBack(frame.payload.len) { self.windowUpdate(0, back); }
         bytes := try h2Unpad(frame);
         s := self.find(frame.stream) ?? {
             if frame.stream > self.lastStream { raise .Protocol; }
@@ -407,13 +399,13 @@ H2ServerConn :: struct {
             return;
         }
         s.recvWindow -= frame.payload.len;
-        s.unacked += frame.payload.len - bytes.len;
         if s.inAt > 0 and s.inAt == s.inbox.len {
             s.inbox.items.len = 0;
             s.inAt = 0;
         }
         h2Put(*s.inbox, bytes);
         if (frame.flags & H2_FLAG_END_STREAM) != 0 { s.recvEnded = true; }
+        s.handBack(frame.payload.len - bytes.len);
         if s.waitRecv { context.io.ready(s.park); }
     }
 
@@ -466,7 +458,7 @@ H2ServerConn :: struct {
         s.* = H2ServerStream{
             conn = self, id = id, canceled = atomic.Atomic(bool).init(false),
             headersRaw = .{ allocator = self.a }, inbox = .{ allocator = self.a },
-            recvEnded = end, sendWindow = self.peerInitialWindow,
+            recvEnded = end, window = .{ send = self.flow.initial },
         };
         valid := true;
         regular := false;
@@ -507,15 +499,14 @@ H2ServerConn :: struct {
                 id := (frame.payload[at].(i64) << 8) | frame.payload[at + 1].(i64);
                 value := h2U32(frame.payload, at + 2);
                 if id == H2_SETTINGS_INITIAL_WINDOW_SIZE {
-                    if value > H2_MAX_WINDOW {
+                    change := self.flow.setInitial(value) catch {
                         self.errorCode = H2_FLOW_CONTROL_ERROR;
                         raise .Protocol;
-                    }
+                    };
                     for s in self.streams.items {
-                        s.sendWindow += value - self.peerInitialWindow;
+                        s.window.send += change;
                         if s.waitSend { context.io.ready(s.park); }
                     }
-                    self.peerInitialWindow = value;
                 } else if id == H2_SETTINGS_MAX_FRAME_SIZE {
                     if value < H2_DEFAULT_FRAME_SIZE or value > 0xFFFFFF { raise .Protocol; }
                     self.peerMaxFrame = value;
@@ -535,8 +526,8 @@ H2ServerConn :: struct {
             return;
         }
         if frame.kind == H2_WINDOW_UPDATE {
-            self.sendWindow += try h2Increment(frame);
-            if self.sendWindow > H2_MAX_WINDOW {
+            self.flow.conn.send += try h2Increment(frame);
+            if self.flow.conn.send > H2_MAX_WINDOW {
                 self.errorCode = H2_FLOW_CONTROL_ERROR;
                 raise .Protocol;
             }
@@ -702,13 +693,7 @@ impl BodyStream for H2ServerStream {
                     self.inbox.items.len = 0;
                     self.inAt = 0;
                 }
-                self.unacked += n;
-                if !self.recvEnded and self.unacked >= H2_DEFAULT_WINDOW / 2 {
-                    self.conn.windowUpdate(self.id, self.unacked);
-                    self.recvWindow += self.unacked;
-                    self.unacked = 0;
-                    self.conn.kick();
-                }
+                self.handBack(n);
                 return n;
             }
             if self.recvEnded or dst.len == 0 { return 0; }
@@ -736,6 +721,16 @@ private check :: ufcs (self: *H2ServerStream) -> !BodyErr {
     if self.conn.dead { raise .Closed; }
 }
 
+// Counts `n` bytes of the stream taken in, and hands the window back to the
+// peer once half of it is used, while the peer can still send.
+private handBack :: ufcs (self: *H2ServerStream, n: i64) {
+    if self.recvEnded { return; }
+    back := self.window.handBack(n) ?? { return; };
+    self.conn.windowUpdate(self.id, back);
+    self.recvWindow += back;
+    self.conn.kick();
+}
+
 // Parks the handler until the connection's fiber wakes it for a window or
 // for room in the queue.
 private parkSend :: ufcs (self: *H2ServerStream) -> !BodyErr {
@@ -760,16 +755,15 @@ private sendData :: ufcs (self: *H2ServerStream, bytes: []u8, end: bool) -> !Bod
             try self.parkSend();
             continue;
         }
-        room := h2Min(h2Min(self.sendWindow, conn.sendWindow), conn.peerMaxFrame);
-        if left > 0 and room <= 0 {
+        room := conn.flow.room(*self.window, conn.peerMaxFrame);
+        if left > 0 and room == 0 {
             try self.parkSend();
             continue;
         }
         n := h2Min(left, room);
         last := end and n == left;
         conn.queueFrame(H2_DATA, if last then H2_FLAG_END_STREAM else 0, self.id, bytes[at .. at + n]);
-        self.sendWindow -= n;
-        conn.sendWindow -= n;
+        conn.flow.spend(*self.window, n);
         at += n;
         conn.kick();
         if last {
