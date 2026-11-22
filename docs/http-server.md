@@ -311,8 +311,8 @@ other `websocket-*` examples.
 
 With `Config.fibers` set, `http.Server` serves HTTP/2 (RFC 9113) on a
 connection that agrees on `h2` through ALPN, or that opens with the cleartext
-preface of HTTP/2 (prior knowledge). Every other connection is HTTP/1.x, as
-before. Over TLS, offer both protocols:
+preface of HTTP/2 (prior knowledge). Every other connection is HTTP/1.x.
+Over TLS, offer both protocols:
 
 ```sx
 ts.setAlpn(.["h2", "http/1.1"]);
