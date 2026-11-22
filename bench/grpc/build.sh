@@ -1,6 +1,7 @@
 #!/bin/bash
-# Builds the codec drivers, the servers, the load generator, the sx client
-# and the allocation counter of bench/BENCH-GRPC.md into $GRPC_BENCH_ROOT/bin.
+# Builds the codec drivers, the servers, the load generator, the sx client,
+# the sx server and the allocation counter of bench/BENCH-GRPC.md into
+# $GRPC_BENCH_ROOT/bin.
 # Run it inside the benchmark machine after bench/grpc/setup.sh:
 #   bash bench/grpc/build.sh
 set -euo pipefail
@@ -41,11 +42,13 @@ if [ ! -x codec/sx/codec-sx ]; then
 fi
 cp codec/sx/codec-sx "$BIN/"
 
-if [ ! -x call/sx/client-sx ]; then
-    echo "build call/sx/client-sx on the host first: bash bench/grpc/call/sx/build.sh" >&2
-    exit 1
-fi
-cp call/sx/client-sx "$BIN/"
+for f in client-sx server-sx; do
+    if [ ! -x "call/sx/$f" ]; then
+        echo "build call/sx/$f on the host first: bash bench/grpc/call/sx/build.sh" >&2
+        exit 1
+    fi
+    cp "call/sx/$f" "$BIN/"
+done
 
 cmake -S call/cpp -B "$ROOT/build/call-cpp" "${CMAKE_COMMON[@]}" -DGRPC_PREFIX="$ROOT/opt/grpc"
 cmake --build "$ROOT/build/call-cpp"

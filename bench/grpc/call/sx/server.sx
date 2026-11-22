@@ -1,0 +1,106 @@
+// The sx server of the call benchmark: bench/BENCH-GRPC.md. It serves
+// bench.Bench through registerBench, which proto.emit writes into
+// bench.pb.sx. Unary answers the message it receives. Stream answers each
+// message it receives with that message. It runs one grpc.Server on each of
+// `--loops` threads, all on one port with SO_REUSEPORT.
+@import "modules/std.sx";
+@import "modules/std/grpc.sx";
+tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+bench :: @import "../../codec/sx/bench.pb.sx";
+
+inline if @run proto.refresh("../../proto/bench.proto", "../../codec/sx/bench.pb.sx") {
+    @error("bench.pb.sx was behind: build again");
+}
+
+USAGE :: "usage: server-sx [--addr host:port] [--loops n] [--tls-cert pem --tls-key pem]";
+
+Echo :: struct {}
+
+impl bench.Bench for Echo {
+    unary :: (self: *Echo, req: bench.Small) -> (bench.Small, !grpc.Error) => req;
+
+    stream :: (self: *Echo, requests: grpc.Recv(bench.Small), responses: grpc.Send(bench.Small)) -> !grpc.Error {
+        while m := try requests.recv() { try responses.send(m); }
+    }
+}
+
+// One loop: its thread and the options of its server.
+Loop :: struct {
+    options: grpc.ServerOptions;
+    echo: *Echo;
+    thread: thread.Thread = .{};
+}
+
+serveLoop :: (arg: *void) -> *void abi(.c) {
+    l : *Loop = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        server := grpc.Server.init(l.options) catch |e| {
+            print("server-sx: {}\n", e);
+            c.exit(1);
+            return null;
+        };
+        bench.registerBench(*server, l.echo);
+        server.run();
+        server.close();
+    }
+    null
+}
+
+main :: () -> i32 {
+    options := grpc.ServerOptions{ bindAddr = "127.0.0.1", reusePort = true, maxConnections = 1024 };
+    count := 1;
+    cert : ?string = null;
+    key : ?string = null;
+    args := cli.osArgs();
+    i := 1;
+    while i + 1 < args.len {
+        flag := args[i];
+        value := args[i + 1];
+        i += 2;
+        if flag == "--addr" {
+            at := 0;
+            while at < value.len and value[at] != ':' { at += 1; }
+            if at == value.len { print("{}\n", USAGE); return 2; }
+            options.bindAddr = value[..at];
+            options.port = number(value[at + 1 ..]) ?? { print("{}\n", USAGE); return 2; };
+        } else if flag == "--loops" {
+            count = number(value) ?? { print("{}\n", USAGE); return 2; };
+        } else if flag == "--tls-cert" {
+            cert = value;
+        } else if flag == "--tls-key" {
+            key = value;
+        } else {
+            print("{}\n", USAGE);
+            return 2;
+        }
+    }
+    if i != args.len or count < 1 { print("{}\n", USAGE); return 2; }
+
+    ts : tlsp.TlsServer = .{};
+    if certPath := cert {
+        keyPath := key ?? { print("{}\n", USAGE); return 2; };
+        ts.setupFiles(certPath, keyPath, context.allocator) catch { print("server-sx: TLS setup failed\n"); return 1; };
+        ts.setAlpn(.["h2"]);
+        options.tls = *ts;
+    }
+
+    echo := Echo{};
+    loops := mem.alloc(context.allocator, Loop, count);
+    for *l in loops {
+        l.* = Loop{ options = options, echo = *echo };
+        l.thread = thread.Thread.spawn(serveLoop, l) catch { print("server-sx: cannot start a thread\n"); return 1; };
+    }
+    for *l in loops { l.thread.join(); }
+    0
+}
+
+number :: (text: string) -> ?i64 {
+    if text.len == 0 { return null; }
+    v := 0;
+    for ch in text {
+        if ch < '0' or ch > '9' { return null; }
+        v = v * 10 + (ch - '0');
+    }
+    v
+}
