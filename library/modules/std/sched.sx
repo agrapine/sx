@@ -65,7 +65,8 @@ sched :: scope {
     // Saved context: x19..x28 (10), x29/fp, x30/lr, sp — 13 u64 slots.
     FiberCtx :: struct { regs: [13]u64; }
 
-    FiberState :: enum { ready; running; suspended; done; }
+    // An idle fiber runs again once no other fiber is ready.
+    FiberState :: enum { ready; running; suspended; idle; done; }
 
     Fiber :: struct {
         ctx: FiberCtx;
@@ -132,6 +133,9 @@ sched :: scope {
         current: *Fiber;            // running fiber; null while in the scheduler loop
         readyHead: *Fiber;
         readyTail: *Fiber;
+        // The idle fibers, in the order they went idle.
+        idleHead: *Fiber;
+        idleTail: *Fiber;
         ownAllocator: Allocator;   // captured at init — fibers outlive their spawn scope
         nextId: i64;
         nSpawned: i64;
@@ -154,6 +158,7 @@ sched :: scope {
             // `swapContext` before ever being read.
             return Scheduler{
                 current = null, readyHead = null, readyTail = null,
+                idleHead = null, idleTail = null,
                 ownAllocator = context.allocator,
                 nextId = 0, nSpawned = 0, nSuspended = 0,
                 timers = .{}, nextTimer = 1, fdWaiters = .{}, loop = null
@@ -334,22 +339,38 @@ sched :: scope {
             return self.timers.items[idx].deadlineNs;
         }
 
-        // Runs every ready fiber until each is done or parked.
+        // Runs every ready fiber until each is done or parked. Once no fiber
+        // is ready, the idle fibers are ready again, and run.
         runReady :: (self: *Scheduler) {
-            while self.readyHead != null {
-                f := dequeue(self);
-                self.current = f;
-                f.state = .running;
-                swapContext(*self.schedCtx, *f.ctx);   // returns here when f yields / suspends / finishes
-                self.current = null;
-                if f.state == .done {
-                    // We've switched OFF f's stack already (the final swap landed
-                    // here), so the stack is free to unmap and the body is dead.
-                    reapFiber(self, f);
-                } else if f.state == .ready {
-                    enqueue(self, f);
+            while true {
+                while self.readyHead != null {
+                    f := dequeue(self);
+                    self.current = f;
+                    f.state = .running;
+                    swapContext(*self.schedCtx, *f.ctx);   // returns here when f yields / suspends / finishes
+                    self.current = null;
+                    if f.state == .done {
+                        // We've switched OFF f's stack already (the final swap landed
+                        // here), so the stack is free to unmap and the body is dead.
+                        reapFiber(self, f);
+                    } else if f.state == .ready {
+                        enqueue(self, f);
+                    } else if f.state == .idle {
+                        if self.idleTail == null { self.idleHead = f; } else { self.idleTail.next = f; }
+                        self.idleTail = f;
+                    }
+                    // .suspended: leave it parked (not in any queue; `wake` re-adds it).
                 }
-                // .suspended: leave it parked (not in any queue; `wake` re-adds it).
+                if self.idleHead == null { return; }
+                f := self.idleHead;
+                while f != null {
+                    f.state = .ready;
+                    f = f.next;
+                }
+                self.readyHead = self.idleHead;
+                self.readyTail = self.idleTail;
+                self.idleHead = null;
+                self.idleTail = null;
             }
         }
 
@@ -532,6 +553,16 @@ sched :: scope {
             if park.handle == null { return; }
             f : *Fiber = park.handle.(*Fiber);
             self.wake(f);
+        }
+
+        // The running fiber goes idle: it goes on once no other fiber is
+        // ready. Outside a fiber, or where no other fiber is ready, it goes on
+        // at once.
+        yield :: (self: *Scheduler) {
+            cur := self.current;
+            if cur == null or self.readyHead == null { return; }
+            cur.state = .idle;
+            swapContext(*cur.ctx, *self.schedCtx);
         }
 
         // Runs every ready fiber, waits for timers and descriptors until
