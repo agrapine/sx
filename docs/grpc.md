@@ -1,9 +1,11 @@
-# `std/grpc` — a gRPC client on HTTP/2
+# `std/grpc` — gRPC on HTTP/2
 
-`std/grpc.sx` is a gRPC client, written in sx on `http.H2Conn`. A channel
-connects to one server, and makes unary calls, calls that stream in one
-direction and calls that stream in both directions. The client of a service,
-which `proto.emit` writes (docs/proto.md), makes its calls through a channel.
+`std/grpc.sx` is a gRPC client and a gRPC server, written in sx. A channel
+connects to one server on `http.H2Conn`, and makes unary calls, calls that
+stream in one direction and calls that stream in both directions. The
+client of a service, which `proto.emit` writes (docs/proto.md), makes its
+calls through a channel. A `grpc.Server` serves the methods of services on
+`http.Server`, each call on a fiber of its own (see "Servers").
 
 ```sx
 @import "modules/std.sx";
@@ -155,6 +157,219 @@ stream has what it waits for. A fiber handler of `http.Server` with
 `Config.fibers` runs under the scheduler of its runner, so its calls park it,
 and the loop of the server wakes it.
 
+## Servers
+
+A `grpc.Server` serves services over HTTP/2, cleartext or TLS. For each
+service of a `.proto`, `proto.emit` writes a contract and a register
+function. An impl of the contract serves the methods of the service, and
+the register function adds it to a server.
+
+```sx
+@import "modules/std.sx";
+@import "modules/std/grpc.sx";
+route :: @import "gen/route.pb.sx";
+
+Guide :: struct { features: []route.Feature; }
+
+impl route.RouteGuide for Guide {
+    getFeature :: (self: *Guide, req: route.Point) -> (route.Feature, !grpc.Error) {
+        for f in self.features {
+            if f.location?!.latitude == req.latitude { return f; }
+        }
+        raise grpc.Error.NotFound{"no feature there"};
+    }
+
+    listFeatures :: (self: *Guide, req: route.Rectangle, responses: grpc.Send(route.Feature)) -> !grpc.Error {
+        for f in self.features { try responses.send(f); }
+    }
+
+    recordRoute :: (self: *Guide, requests: grpc.Recv(route.Point)) -> (route.RouteSummary, !grpc.Error) {
+        n := 0;
+        while p := try requests.recv() { n += 1; }
+        route.RouteSummary{ pointCount = n.(i32) }
+    }
+}
+
+main :: () -> ! {
+    guide := Guide{ features = load() };
+    server := try grpc.Server.init(.{ port = 50051, intercept = logging });
+    defer server.close();
+    route.registerRouteGuide(*server, *guide);
+    server.run();
+}
+```
+
+- `grpc.Server.init(options)` listens on `options.port`, and on
+  `options.bindAddr` where it is not "". A port of 0 takes a port that the
+  kernel chooses, which `port()` gives. A port that the server cannot
+  listen on raises `Unavailable`.
+- With `options.tls`, each connection is TLS. The acceptor must offer `h2`
+  through ALPN, and must outlive the server. Without it, each connection is
+  cleartext HTTP/2 by prior knowledge.
+- `add(path, kind, run)` serves each call to `path` with the closure `run`.
+  The register function calls it once for each method of the service. Its
+  closure decodes the request, calls the method of the impl, and encodes
+  the response.
+- `run` serves calls until `stop`. `stop` makes `run` give back once the
+  calls that are open end. Another thread, or a handler, can call it.
+  `close` closes the server after `run`.
+- `options.maxMessageBytes` is the largest message that a call takes in,
+  4 MiB where it is not set. A larger one ends the call with
+  `ResourceExhausted`. `options.maxStreams` is the number of calls that one
+  connection can have open at one time, 100 where it is not set.
+- The buffers of the server and its methods come from the
+  `context.allocator` that is in force at `init`. Each call runs with an
+  arena of its own as `context.allocator`. The arena is given back when the
+  call ends, with the messages of the call.
+- A call to a path that the server has no method for ends with
+  `Unimplemented`, and so does a call of a method that the impl leaves out.
+
+### The contract
+
+The contract of a service has a method for each method of the service. A
+handler takes the request, a `grpc.Recv` of the requests, a `grpc.Send` of
+the responses, or both of the last two:
+
+| method | handler |
+|---|---|
+| unary | `(self, req: In) -> (Out, !grpc.Error)` |
+| streams from the server | `(self, req: In, responses: grpc.Send(Out)) -> !grpc.Error` |
+| streams from the client | `(self, requests: grpc.Recv(In)) -> (Out, !grpc.Error)` |
+| streams both ways | `(self, requests: grpc.Recv(In), responses: grpc.Send(Out)) -> !grpc.Error` |
+
+`requests.recv()` gives the next message of the request, and null at its
+end. It parks the fiber of the call while no whole message came.
+`responses.send(m)` sends a message, after the head of the response where
+it is the first. It parks the fiber while the window of the stream or of
+the connection is empty. A message of the request is one copy from the
+`context.allocator` of the call, and its strings are views into that copy.
+
+Each method of the contract has a default body that raises `Unimplemented`,
+so an impl holds only the methods that it serves. The contract is a
+`constraint`, and the register function takes a pointer to the impl, whose
+methods it calls directly. Where `proto.refresh` asks for
+`service = .interface`, the contract is an `interface`, and the register
+function takes a value of it (`xx *guide`), whose methods it calls through
+the interface. The impl must outlive the server in both forms.
+
+### The status of a call
+
+- A handler that returns ends the call with `grpc-status 0` in the
+  trailers.
+- A handler that raises a member of `grpc.Error` ends the call with the
+  code of the member as `grpc-status`, and its payload as `grpc-message`,
+  with each byte outside `' '` to `'~'`, and each `%`, as `%XX`.
+- Where the response holds no message, the status goes in the head of the
+  response, which ends the stream: the call is one HEADERS frame.
+- A RST_STREAM from the caller makes the next `recv` or `send` of the
+  handler raise `Cancelled`, and so does each wait through `context.io`.
+  The server sends nothing more on the stream.
+- The deadline of the caller makes a `recv` or a `send` at or after it
+  raise `DeadlineExceeded`, and a `recv` or a `send` that parks wakes at
+  the deadline to raise it. A handler that does not `recv` or `send` sees
+  the deadline in `context.grpcDeadline`.
+
+### The context of a handler
+
+Before a handler runs, the server pushes the deadline of the caller, from
+its `grpc-timeout`, as `grpcDeadline`, and the metadata of the caller as
+`grpcIncoming`: a `grpc.Metadata` whose `headers` hold the fields of the
+request. A call that the handler makes ends by the same deadline. The
+server does not push `grpcOutgoing`, so a call that the handler makes does
+not send the metadata of the caller on. A call that the handler makes adds
+the metadata of its response to the same `Metadata`, after the fields of
+the caller, unless the handler pushes a `grpcIncoming` of its own around it.
+
+```sx
+getFeature :: (self: *Guide, req: route.Point) -> (route.Feature, !grpc.Error) {
+    token := context.grpcIncoming?!.header("authorization") ?? {
+        raise grpc.Error.Unauthenticated{"no token"};
+    };
+    stock := try self.stock.check(.{ id = req.latitude });   // ends by the deadline of the caller
+    …
+}
+```
+
+### Headers and trailers
+
+`grpc.header(name, value)` adds a field to the head of the response of the
+call, and `grpc.trailer(name, value)` adds one to the block that ends it.
+The value of a name that ends in `-bin` is bytes, which go as base64. The
+head goes with the first message of the response. A header added after it
+goes nowhere. Where the response holds no message, the headers and the
+trailers go in its one head, with the status.
+
+```sx
+grpc.header("x-served-by", "atlas");
+grpc.trailer("x-cost", "3");
+```
+
+### Interceptors
+
+`options.intercept` is one function around each call, unary or streaming:
+
+```sx
+logging :: (info: *grpc.Info, next: grpc.Next) -> !grpc.Error {
+    start := time.monoNs();
+    next() catch |e| {
+        log.warn("{} {}: {}", info.path, info.kind, e);
+        raise e;
+    };
+    log.info("{} in {} us", info.path, (time.monoNs() - start) / 1000);
+}
+```
+
+`info.path` is the path of the call, `info.kind` its `grpc.Kind`
+(`.unary`, `.serverStream`, `.clientStream` or `.bidiStream`),
+`info.deadline` the deadline of the caller, and `info.incoming` its
+metadata. `next()` runs the handler, and raises what the handler raises.
+The interceptor ends the call with what it gives: it can raise without a
+call of `next`, so that the handler does not run, or raise another member
+than the handler. The interceptor runs in the context of the handler, with
+`grpcDeadline` and `grpcIncoming` pushed.
+
+### One loop on each core
+
+A `grpc.Server` is one `http.Server`: one loop on one thread, which runs
+each call on a fiber of its own. A program serves on each core with one
+server on each of its threads, each with `reusePort`, so that the kernel
+shares the connections of the port between them:
+
+```sx
+serve :: (arg: *void) -> *void abi(.c) {
+    guide : *Guide = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        server := grpc.Server.init(.{ port = 50051, reusePort = true }) catch { return null; };
+        route.registerRouteGuide(*server, guide);
+        server.run();
+        server.close();
+    }
+    null
+}
+
+main :: () {
+    guide := Guide{ features = load() };
+    threads : [8]thread.Thread = ---;
+    for i in 0..8 { threads[i] = thread.Thread.spawn(serve, *guide) catch { return; }; }
+    for *t in threads { t.join(); }
+}
+```
+
+Each loop runs its calls one at a time on its own thread: a call runs until
+it parks, and no other call of that loop runs while it computes. The loops
+run at the same time. An impl that every loop calls is called from several
+threads at one time, so it holds to these rules:
+
+- Its fields are read-only while the servers run, or each field that a
+  method changes is an atomic, or is behind a `thread.Mutex`.
+- A method does not hold a mutex while it parks: in a `recv`, a `send`, a
+  call, or a wait through `context.io`. Another call of the same loop can
+  wait for the mutex, and that loop cannot run the call that holds it.
+- What a call allocates comes from the `context.allocator` of the call. A
+  value that outlives the call comes from an allocator that each thread can
+  use.
+
 ## Status
 
 A status other than OK raises the member of `grpc.Error` for its code. The
@@ -268,10 +483,18 @@ comes, and its trailers when the response ends.
 
 ## The interop run
 
-`bash tests/grpc_interop.sh` builds a grpc-go server, starts it over
-cleartext HTTP/2 and over TLS, and runs `tests/grpc-interop/client.sx`
-against both: unary calls, calls that stream from the server, calls that
+`bash tests/grpc_interop.sh` runs three pairs of a client and a server, each
+over cleartext HTTP/2 and over TLS:
+
+1. `tests/grpc-interop/client.sx` against a grpc-go server.
+2. `tests/grpc-interop/client.sx` against `tests/grpc-interop/server.sx`, an
+   sx server that serves the impl that the register function adds.
+3. The grpc-go client of `tests/grpc-interop/goclient` against the sx
+   server.
+
+Each pair makes unary calls, calls that stream from the server, calls that
 stream from the client and calls that stream both ways, with their statuses,
-deadlines and metadata. Calls run side by side on the fibers of a scheduler,
-and a call in two directions runs with a reader task. It needs `go`, `protoc`
-and `openssl`.
+deadlines and metadata. A call of the method that the impl of the sx server
+leaves out ends with `Unimplemented`. In the first two pairs, calls run side
+by side on the fibers of a scheduler, and a call in two directions runs with
+a reader task. It needs `go`, `protoc` and `openssl`.

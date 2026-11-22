@@ -5,9 +5,10 @@ for it, all in sx, with no protoc:
 
 - `proto.schema` reads proto3 files into a descriptor model.
 - `proto.emit` writes a module of sx from the model: a struct and an
-  `impl proto.Message` for each message, an enum for each enum, and a client
-  for each service, which makes its calls through `std/grpc.sx`
-  (docs/grpc.md).
+  `impl proto.Message` for each message, an enum for each enum, and for each
+  service a client, which makes its calls through `std/grpc.sx`
+  (docs/grpc.md), a contract and a register function, which serve it on a
+  `grpc.Server`.
 - `proto.refresh` keeps such a module current with its `.proto` in a build.
 - `proto.Writer`, `proto.Reader`, `proto.encode` and `proto.decode` are the
   runtime that each emitted message calls.
@@ -45,8 +46,7 @@ writes the file and answers `true`. Else it answers `false`.
   build with the path, or with the file and the line of the problem.
 - `settings` is a `proto.Settings`. Its fields are `maps`, `.pairs` (the
   default) or `.hashMap`, and `service`, `.constraint` (the default) or
-  `.interface`. `service` is the form of the server side of a service, which
-  the emitter does not write, so it does not change the module.
+  `.interface`: the form of the contract of each service.
 
 ## The parser
 
@@ -93,7 +93,7 @@ where the `.proto` has a service. Then for each message of the `.proto` the
 module holds a struct and its `impl proto.Message`, and for each enum an enum.
 A message or an enum of an imported file is in the module where a message of
 the `.proto`, or a method of one of its services, holds it. Last, for each
-service, the module holds a client.
+service, the module holds a client, a contract and a register function.
 
 ```sx
 Point :: struct {
@@ -192,6 +192,54 @@ RouteGuideClient :: struct {
 - The path of each call is the full name of the service and the name of the
   method: `/route.RouteGuide/GetFeature`.
 
+## Services
+
+The contract of a service has a method for each method of the service, whose
+default body raises `Unimplemented`. It is a constraint, or an interface
+where `settings.service` is `.interface`. The register function adds an impl
+of the contract to a `grpc.Server` (docs/grpc.md).
+
+```sx
+RouteGuide :: constraint {
+    getFeature :: (self: *Self, req: Point) -> (Feature, !grpc.Error) {
+        raise grpc.Error.Unimplemented{"method GetFeature not implemented"};
+    }
+
+    listFeatures :: (self: *Self, req: Rectangle, responses: grpc.Send(Feature)) -> !grpc.Error {
+        raise grpc.Error.Unimplemented{"method ListFeatures not implemented"};
+    }
+
+    recordRoute :: (self: *Self, requests: grpc.Recv(Point)) -> (RouteSummary, !grpc.Error) {
+        raise grpc.Error.Unimplemented{"method RecordRoute not implemented"};
+    }
+
+    routeChat :: (self: *Self, requests: grpc.Recv(RouteNote), responses: grpc.Send(RouteNote)) -> !grpc.Error {
+        raise grpc.Error.Unimplemented{"method RouteChat not implemented"};
+    }
+}
+
+registerRouteGuide :: (server: *grpc.Server, service: *$T/RouteGuide) {
+    server.add("/route.RouteGuide/GetFeature", .unary, |call: *grpc.ServerCall|_{ service } -> !grpc.Error {
+        res := try service.getFeature(try call.request(Point));
+        try call.write(*res);
+    });
+    server.add("/route.RouteGuide/ListFeatures", .serverStream, |call: *grpc.ServerCall|_{ service } -> !grpc.Error {
+        try service.listFeatures(try call.request(Rectangle), call.send(Feature));
+    });
+    …
+}
+```
+
+- A unary method takes the request and gives the response.
+- A method that streams from the server takes the request and a
+  `grpc.Send` of the responses.
+- A method that streams from the client takes a `grpc.Recv` of the
+  requests and gives the response.
+- A method that streams both ways takes a `grpc.Recv` of the requests and
+  a `grpc.Send` of the responses.
+- The register function of the interface form takes a value of the
+  contract, `service: RouteGuide`, in place of the pointer to an impl.
+
 ## Types
 
 | `.proto` | sx |
@@ -247,15 +295,19 @@ RouteGuideClient :: struct {
   uses takes a trailing `_`: `List`, `HashMap`, `proto` and `mem` from std,
   `context`, and the names that `decode` binds where it names a type,
   `self`, `r`, `t`, `p` and `got` with digits. A message `self` is `self_`.
-  Where the `.proto` has a service, `grpc` and `req` are such names too.
+  Where the `.proto` has a service, `grpc`, `req`, `res`, `call`, `service`,
+  `requests` and `responses` are such names too.
 - The client of a service takes the name of the service and `Client`:
-  `RouteGuideClient`. A method of a client takes the name of its method with
-  the first letter made lower case: `GetFeature` is `getFeature`. A method
-  whose name maps to `channel`, the field of the client, takes a trailing
-  `_`.
+  `RouteGuideClient`. The contract takes the name of the service, and the
+  register function `register` and the name of the service:
+  `registerRouteGuide`. A method of a client and of a contract takes the
+  name of its method with the first letter made lower case: `GetFeature` is
+  `getFeature`. A method whose name maps to `channel`, the field of the
+  client, takes a trailing `_` in both.
 - An enum alias, a value of `allow_alias` with the number of an earlier
   value, is not written: the first name of a number is its member, and a
   value of that number reads as that member.
 - Where two declarations of the module, two fields of one message, two
-  values of one enum, or two methods of one client map to one name,
-  `proto.emit` raises `Invalid` at the second one.
+  values of one enum, or two methods of one service map to one name,
+  `proto.emit` raises `Invalid` at the second one. The client, the contract
+  and the register function of a service are declarations of the module.

@@ -1,0 +1,118 @@
+// The sx server of the gRPC interop run: tests/grpc_interop.sh. It serves
+// interop.Interop through the register function that proto.emit writes,
+// over cleartext HTTP/2 and over TLS, with the certificate and the key that
+// GRPC_INTEROP_CERT and GRPC_INTEROP_KEY name. It leaves Missing out, so
+// that a call of it ends with Unimplemented. It prints the two ports that it
+// listens on, one to a line: cleartext first.
+@import "modules/std.sx";
+@import "modules/std/grpc.sx";
+tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+interop :: @import "interop.pb.sx";
+
+inline if @run proto.refresh("interop.proto", "interop.pb.sx") {
+    @error("interop.pb.sx was behind: build again");
+}
+
+Interop :: struct {}
+
+// Sends the x-token of the request back as a header, and its x-trace-bin
+// as a trailer.
+echo :: () {
+    incoming := context.grpcIncoming?!;
+    if v := incoming.header("x-token") { grpc.header("x-echo-token", v); }
+    if v := incoming.header("x-trace-bin") { grpc.trailer("x-echo-trace-bin", v); }
+}
+
+impl interop.Interop for Interop {
+    getFeature :: (self: *Interop, req: interop.Point) -> (interop.Feature, !grpc.Error) {
+        echo();
+        if req.latitude == 0 and req.longitude == 0 { raise grpc.Error.NotFound{"no feature at 0,0: ünïcode 100%"}; }
+        if req.latitude == -1 {
+            wake := time.monoNs() + req.longitude.(i64) * 1000000;
+            if d := context.grpcDeadline {
+                if d < wake {
+                    context.io.sleepUntil(d) catch { raise grpc.Error.Cancelled{"the call was cancelled"}; };
+                    raise grpc.Error.DeadlineExceeded{"context deadline exceeded"};
+                }
+            }
+            context.io.sleepUntil(wake) catch { raise grpc.Error.Cancelled{"the call was cancelled"}; };
+            return interop.Feature{ name = "slept" };
+        }
+        if req.latitude == -2 { return interop.Feature{ name = "echo", blob = req.pad }; }
+        if req.latitude == -3 {
+            return interop.Feature{ name = if context.grpcDeadline != null then "deadline" else "no deadline" };
+        }
+        tags := context.allocator.alloc(string, 2);
+        tags[0] = "park";
+        tags[1] = "näme";
+        interop.Feature{
+            name = format("feature at {},{}", req.latitude, req.longitude),
+            location = req,
+            tags = tags,
+        }
+    }
+
+    listFeatures :: (self: *Interop, req: interop.Rectangle, responses: grpc.Send(interop.Feature)) -> !grpc.Error {
+        echo();
+        lo := req.lo ?? interop.Point{};
+        hi := req.hi ?? interop.Point{};
+        if lo.latitude < 0 { raise grpc.Error.OutOfRange{"the rectangle is upside down"}; }
+        for i in 0..(hi.latitude - lo.latitude).(i64) {
+            if req.failAfter > 0 and i == req.failAfter.(i64) { raise grpc.Error.InvalidArgument{format("stopped after {}", i)}; }
+            f := interop.Feature{ name = format("f{}", i), location = interop.Point{ latitude = lo.latitude + i.(i32) } };
+            if lo.longitude > 0 {
+                blob := context.allocator.alloc(u8, lo.longitude.(i64));
+                for k in 0..blob.len { blob[k] = i.(u8); }
+                f.blob = blob;
+            }
+            try responses.send(f);
+        }
+    }
+
+    recordRoute :: (self: *Interop, requests: grpc.Recv(interop.Point)) -> (interop.Summary, !grpc.Error) {
+        sum := interop.Summary{};
+        while p := try requests.recv() {
+            if p.latitude == -1 { raise grpc.Error.FailedPrecondition{"a point at -1"}; }
+            sum.pointCount += 1;
+            sum.latitudeSum += p.latitude.(i64);
+            sum.padBytes += p.pad.len.(i32);
+        }
+        sum
+    }
+
+    routeChat :: (self: *Interop, requests: grpc.Recv(interop.Point), responses: grpc.Send(interop.Point)) -> !grpc.Error {
+        while p := try requests.recv() { try responses.send(p); }
+    }
+}
+
+serveMain :: (arg: *void) -> *void abi(.c) {
+    server : *grpc.Server = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        server.run();
+    }
+    null
+}
+
+main :: () -> i32 {
+    certPath := process.env("GRPC_INTEROP_CERT") ?? { print("GRPC_INTEROP_CERT is not set\n"); return 2; };
+    keyPath := process.env("GRPC_INTEROP_KEY") ?? { print("GRPC_INTEROP_KEY is not set\n"); return 2; };
+    ts : tlsp.TlsServer = .{};
+    ts.setupFiles(certPath, keyPath, context.allocator) catch { print("server TLS setup failed\n"); return 1; };
+    ts.setAlpn(.["h2"]);
+
+    service := Interop{};
+    clear := grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1" }) catch |e| { print("{}\n", e); return 1; };
+    defer clear.close();
+    interop.registerInterop(*clear, *service);
+    secure := grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1", tls = *ts }) catch |e| { print("{}\n", e); return 1; };
+    defer secure.close();
+    interop.registerInterop(*secure, *service);
+
+    print("{}\n{}\n", clear.port(), secure.port());
+    t, te := thread.Thread.spawn(serveMain, *secure);
+    if te { return 1; }
+    clear.run();
+    t.join();
+    0
+}
