@@ -1,0 +1,89 @@
+// `Server.stop` and `Server.close` run on a thread outside the fibers, and
+// each wakes the fiber of an HTTP/2 connection it ends.
+//   - A stop sends GOAWAY to an idle HTTP/2 connection, and the connection
+//     ends at once: `run` returns long before `shutdownTimeoutMs`.
+//   - A connection whose stream is open past `shutdownTimeoutMs` stays after
+//     `run` returns. A close ends it and cancels the handler of the stream.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+fsched :: @import "modules/std/http/fiber_sched.sx";
+..io;
+
+State :: struct {
+    srv: *http.Server = null;
+    canceled: bool = false;
+}
+
+route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    st : *State = @reinterpret(*State, ctx);
+    if req.path == "/slow" {
+        context.io.sleep(10000) catch {
+            st.canceled = true;
+            return;
+        };
+    }
+    resp.body = req.path;
+}
+
+serverMain :: (arg: *void) -> *void abi(.c) {
+    st : *State = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } { st.srv.run(); }
+    null
+}
+
+main :: () -> i32 {
+    {
+        runner := fsched.SchedRunner.init();
+        st : State = .{};
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = runner, shutdownTimeoutMs = 5000 };
+        srv, se := http.Server.init(cfg, route, @reinterpret(usize, *st));
+        if se { return 1; }
+        st.srv = *srv;
+        t, te := thread.Thread.spawn(serverMain, *st);
+        if te { return 1; }
+        conn := http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ ioTimeoutMs = 3000 }) catch { return 1; };
+        res := conn.request(.{ authority = "t", path = "/one" }) catch { return 1; };
+        print("idle connection: one -> {}\n", res.body);
+        res.deinit();
+        start := time.monoMs();
+        srv.stop();
+        t.join();
+        print("run returned within 1 s of the stop: {}\n", time.monoMs() - start < 1000);
+        start = time.monoMs();
+        r2, e2 := conn.request(.{ authority = "t", path = "/after" });
+        failed := false;
+        if e2 { failed = true; } else { r2.deinit(); }
+        print("a request after the stop fails within 1 s: {}\n", failed and time.monoMs() - start < 1000);
+        conn.close();
+        srv.close();
+        runner.deinit();
+    }
+    {
+        runner := fsched.SchedRunner.init();
+        st : State = .{};
+        cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = runner, shutdownTimeoutMs = 300 };
+        srv, se := http.Server.init(cfg, route, @reinterpret(usize, *st));
+        if se { return 1; }
+        st.srv = *srv;
+        t, te := thread.Thread.spawn(serverMain, *st);
+        if te { return 1; }
+        conn := http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ ioTimeoutMs = 3000 }) catch { return 1; };
+        s := conn.start(.{ authority = "t", path = "/slow" }) catch { return 1; };
+        c.usleep(50000);
+        srv.stop();
+        t.join();
+        print("open stream: canceled before the close: {}\n", st.canceled);
+        srv.close();
+        print("open stream: canceled by the close: {}\n", st.canceled);
+        start := time.monoMs();
+        _, e := s.next();
+        failed := false;
+        if e { failed = true; }
+        print("the open stream fails within 1 s: {}\n", failed and time.monoMs() - start < 1000);
+        s.close();
+        conn.close();
+        runner.deinit();
+    }
+    0
+}

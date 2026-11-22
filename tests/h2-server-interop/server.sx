@@ -1,0 +1,100 @@
+// The sx side of the HTTP/2 server interop run: `http.Server` with fiber
+// handlers, on cleartext and on TLS that offers "h2" and "http/1.1". It
+// prints the two ports, one line each, and serves until it is killed.
+//   /echo  writes back each part of the body as it reads it, then a trailer
+//          with the count of bytes;
+//   /big   writes the count of bytes that its query names, in parts;
+//   /hold  reads until the body ends, or until its stream is reset;
+//   /stats gives the count of /hold handlers that run and that a reset ended.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+fsched :: @import "modules/std/http/fiber_sched.sx";
+
+State :: struct {
+    held: i64 = 0;
+    canceled: i64 = 0;
+}
+
+route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    st : *State = @reinterpret(*State, ctx);
+    resp.contentType = "application/octet-stream";
+    if req.path == "/echo" {
+        buf : [8192]u8 = ---;
+        total := 0;
+        while true {
+            n := req.read(buf[..]) catch { return; };
+            if n == 0 { break; }
+            total += n;
+            resp.write(buf[0 .. n]) catch { return; };
+        }
+        resp.addTrailer("x-total", format("{}", total));
+        return;
+    }
+    if req.path.len > 5 and req.path[0 .. 5] == "/big?" {
+        want := 0;
+        for ch in req.path[5..] { want = want * 10 + (ch - '0'); }
+        piece : [8192]u8 = ---;
+        for i in 0..piece.len { piece[i] = ('a' + i % 26).(u8); }
+        sent := 0;
+        while sent < want {
+            n := if want - sent < piece.len then want - sent else piece.len;
+            resp.write(piece[0 .. n]) catch { return; };
+            sent += n;
+        }
+        return;
+    }
+    if req.path == "/hold" {
+        st.held += 1;
+        buf : [256]u8 = ---;
+        while true {
+            n := req.read(buf[..]) catch |e| {
+                if e == http.BodyErr.Canceled { st.canceled += 1; }
+                st.held -= 1;
+                return;
+            };
+            if n == 0 { break; }
+        }
+        st.held -= 1;
+        resp.body = "held";
+        return;
+    }
+    if req.path == "/stats" {
+        resp.body = format("held {} canceled {}", st.held, st.canceled);
+        return;
+    }
+    resp.body = format("{} {} {}", req.method, req.path, req.version);
+}
+
+serverMain :: (arg: *void) -> *void abi(.c) {
+    srv : *http.Server = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        srv.run();
+    }
+    null
+}
+
+main :: () -> i32 {
+    cert := process.env("H2_INTEROP_CERT") ?? { print("H2_INTEROP_CERT is not set\n"); return 1; };
+    key := process.env("H2_INTEROP_KEY") ?? { print("H2_INTEROP_KEY is not set\n"); return 1; };
+    ts : tlsp.TlsServer = .{};
+    ts.setupFiles(cert, key, context.allocator) catch { print("TLS setup failed\n"); return 1; };
+    ts.setAlpn(.["h2", "http/1.1"]);
+    st : State = .{};
+    runner := fsched.SchedRunner.init();
+    plainCfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 64, fibers = runner, streamRequestBody = true };
+    plain, pe := http.Server.init(plainCfg, route, @reinterpret(usize, *st));
+    if pe { print("init failed\n"); return 1; }
+    tlsCfg := plainCfg;
+    tlsCfg.tls = *ts;
+    secure, te := http.Server.init(tlsCfg, route, @reinterpret(usize, *st));
+    if te { print("init failed\n"); return 1; }
+    print("{}\n{}\n", plain.cfg.port, secure.cfg.port);
+    // Both servers run on this thread's runner, one tick each in turn.
+    while true {
+        plain.tick(5) catch {};
+        secure.tick(5) catch {};
+    }
+    0
+}

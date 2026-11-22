@@ -1,4 +1,5 @@
 @import "modules/std/core.sx";
+@import "modules/std/list.sx";
 @import "modules/std/fmt.sx";    // concat (Response.addHeader)
 @import "modules/std/c.sx";
 @import "modules/std/http/tls.sx";
@@ -9,6 +10,23 @@
 ContentCoding :: enum {
     gzip;
     deflate;
+}
+
+// The error of a read or a write of a handler that runs while its request
+// goes on.
+BodyErr :: error {
+    // The peer reset the stream, or the server ended the connection.
+    Canceled;
+    // The connection broke before the read or the write was done.
+    Closed;
+}
+
+// The stream of an HTTP/2 request. A handler reads the request body in parts
+// and writes the response in parts through it, while the handler runs. Each
+// call parks the handler's fiber while it must wait.
+BodyStream :: interface {
+    read :: (self: *Self, dst: []u8) -> (i64, !BodyErr);
+    write :: (self: *Self, resp: *Response, bytes: []u8) -> !BodyErr;
 }
 
 // One parsed request, viewed in place over the connection's read
@@ -46,13 +64,30 @@ Request :: struct {
     // readBody's cursor over an ACCUMULATED `body`, so handler code stays
     // mode-agnostic (readBody serves both models).
     bodyOff: i64 = 0;
+    // The HTTP/2 stream of the request; null over HTTP/1.
+    stream: ?BodyStream = null;
+
+    // Reads the next bytes of the body into `dst`, and gives their count; 0
+    // at the end of the body. Over HTTP/2 the fiber parks until bytes come.
+    read :: (self: *Request, dst: []u8) -> (i64, !BodyErr) {
+        if s := self.stream { return try s.read(dst); }
+        n := self.readBody(dst.ptr, dst.len);
+        if n < 0 { raise .Closed; }
+        n
+    }
 
     // Read up to `cap` body bytes into `dst`. Streamed model: pulls from
     // the server, BLOCKING the worker until bytes are buffered, the body
-    // ends, or the connection faults. Accumulated model: copies the next
-    // piece of `body`. Returns > 0 = bytes read, 0 = end of body,
-    // -1 = connection fault (streamed only).
+    // ends, or the connection faults. Over HTTP/2 it reads through `stream`
+    // as `read` does. Accumulated model: copies the next piece of `body`.
+    // Returns > 0 = bytes read, 0 = end of body, -1 = connection fault or
+    // reset stream (streamed only).
     readBody :: (self: *Request, dst: [*]u8, cap: i64) -> i64 {
+        if s := self.stream {
+            n, e := s.read(dst[0 .. cap]);
+            if e { return -1; }
+            return n;
+        }
         if self.bodyReadFn != null {
             f := self.bodyReadFn;
             return f(self.bodyReadCtx, dst, cap);
@@ -124,6 +159,16 @@ Response :: struct {
     // carrying only `extraHeaders`, and the connection then leaves the server
     // (see Upgrade).
     upgrade: ?Upgrade = null;
+    // Preformatted "Name: value\r\n" lines sent after the body. Over HTTP/1
+    // the server does not send them.
+    trailers: string = "";
+    // The HTTP/2 stream of the response; null over HTTP/1.
+    stream: ?BodyStream = null;
+    // Over HTTP/1, the buffer that `write` joins the parts of the body in;
+    // `body` views it after a `write`. A `write` adds to it in place while
+    // `body` is its whole content. Else the `write` starts a new buffer from
+    // `body`, under context.allocator.
+    joined: List(u8) = .{};
 
     // ── helpers (add only what's missing) ────────────────────────────
     setStatus :: (self: *Response, status: i64) { self.status = status; }
@@ -143,6 +188,38 @@ Response :: struct {
         self.producerCtx = ctx;
     }
     disableCompression :: (self: *Response) { self.allowCompression = false; }
+    // Appends one "Name: value\r\n" line to the trailers, as addHeader does
+    // to the headers.
+    addTrailer :: (self: *Response, name: string, value: string) {
+        line := concat(name, concat(": ", concat(value, "\r\n")));
+        self.trailers = concat(self.trailers, line);
+    }
+    // Sends `bytes` as the next part of the body. Over HTTP/2 the head goes
+    // first, and the fiber parks while the flow-control windows or the
+    // socket hold the bytes back. Over HTTP/1 the bytes join `body`, which
+    // the server sends after the handler ends.
+    write :: (self: *Response, bytes: []u8) -> !BodyErr {
+        if s := self.stream {
+            try s.write(self, bytes);
+            return;
+        }
+        if bytes.len == 0 { return; }
+        if self.body.ptr != self.joined.items.ptr or self.body.len != self.joined.len {
+            fresh : List(u8) = .{};
+            joinTo(*fresh, self.body);
+            self.joined.deinit();
+            self.joined = fresh;
+        }
+        joinTo(*self.joined, bytes);
+        self.body = self.joined.items;
+    }
+}
+
+private joinTo :: (out: *List(u8), bytes: []u8) {
+    if bytes.len == 0 { return; }
+    out.ensureCapacity(out.len + bytes.len);
+    c.memcpy(*out.items.ptr[out.len], bytes.ptr, bytes.len);
+    out.items.len += bytes.len;
 }
 
 // A connection leaving the server after its 101: the socket (nonblocking),

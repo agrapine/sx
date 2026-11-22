@@ -307,6 +307,80 @@ other `websocket-*` examples.
 
 ---
 
+## HTTP/2
+
+With `Config.fibers` set, `http.Server` serves HTTP/2 (RFC 9113) on a
+connection that agrees on `h2` through ALPN, or that opens with the cleartext
+preface of HTTP/2 (prior knowledge). Every other connection is HTTP/1.x.
+Over TLS, offer both protocols:
+
+```sx
+ts.setAlpn(.["h2", "http/1.1"]);
+cfg : http.Config = .{ …, tls = *ts, fibers = runner, streamRequestBody = true };
+```
+
+An HTTP/2 connection leaves the loop's own read and write watches. A fiber of
+its own reads and writes the socket through `context.io`, and the handler of
+each stream runs on a fiber of its own. The frames, HPACK and flow control
+are those of the client in `std/http/h2.sx`. The handler is the same
+`(req, resp, ctx)` handler as for HTTP/1.x. `req.version` is `"HTTP/2"`, and
+`req.headersRaw` holds the regular fields of the request as
+`name: value\r\n` lines, so `findHeader` works.
+
+A handler reads the body in parts and writes the response in parts while it
+runs:
+
+```sx
+handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    buf : [8192]u8 = ---;
+    while true {
+        n := req.read(buf[..]) catch { return; };   // parks until bytes come
+        if n == 0 { break; }
+        resp.write(buf[0 .. n]) catch { return; };  // parks on a full window
+    }
+    resp.addTrailer("x-count", "1");
+}
+```
+
+- `req.read` gives the next bytes of the body, and 0 at its end. It parks the
+  fiber until bytes come, and hands the window of the stream back to the peer
+  as the handler takes the bytes. With `streamRequestBody` false, the server
+  reads the whole body, to `maxBody`, before the handler runs, and
+  `req.body` holds it.
+- `resp.write` sends the head first, then the bytes in DATA frames that keep to
+  the windows of the stream and of the connection. It parks the fiber while a
+  window is empty or while the connection holds 256 KiB of frames that the
+  socket did not take yet. After the handler returns, the server sends
+  `resp.body`, then the trailers of `resp.addTrailer`, and ends the stream.
+  Over HTTP/1.x, `resp.write` adds the bytes to `resp.body`, and the server
+  sends no trailers.
+- Each handler's fiber starts with a cancel flag. A RST_STREAM from the peer
+  sets it and wakes the fiber. The next `req.read` or `resp.write` raises
+  `BodyErr.Canceled`, and so does a wait through `context.io` (a sleep, a
+  socket, a client call). `BodyErr.Closed` is a connection that broke.
+- A handler runs with the runner's scheduler as `context.io`, so it can call
+  another service and wait for it while the other streams go on.
+
+The server announces `SETTINGS_MAX_CONCURRENT_STREAMS` from `h2MaxStreams`
+(default 100). A stream past it gets RST_STREAM REFUSED_STREAM and no fiber,
+so `h2MaxStreams` bounds the fibers that one peer can cause. A reset stream
+counts until its handler ends. A new stream waits while a reset handler
+unwinds, so that it is not refused.
+
+An HTTP/2 connection has its own timeouts. `timeoutKeepaliveMs` and
+`requestCount` do not apply to it. A connection with no open stream ends,
+with GOAWAY, after `h2IdleTimeoutMs` (default 300000; 0 keeps it). A
+connection whose queued frames make no progress for `h2WriteTimeoutMs`
+(default 30000) ends. `Server.stop` sends GOAWAY to each HTTP/2 connection,
+which ends once its last stream ends, within `shutdownTimeoutMs`.
+
+`tests/h2_server_interop.sh` runs the HTTP/2 client of Go's `net/http`
+against the server, over cleartext and TLS: many streams on one connection,
+bodies of megabytes both ways, flow control, and a reset stream. See also
+`examples/http/an-http-server-serves-http2-*.sx`.
+
+---
+
 ## Negotiated response compression
 
 Response compression is off by default. Enable it explicitly:
@@ -648,6 +722,7 @@ rejected/timeout/5xx counters for abuse or saturation.
 | `shutdownTimeoutMs` | graceful-drain bound |
 | `onEvent`, `onEventCtx` | observability hook |
 | `compressResponses`, `compressMinSize`, `compressLevel` | negotiated gzip/deflate policy (off by default) |
+| `h2MaxStreams`, `h2IdleTimeoutMs`, `h2WriteTimeoutMs` | HTTP/2 stream limit and timeouts (needs `fibers`) |
 
 ---
 

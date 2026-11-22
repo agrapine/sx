@@ -1,0 +1,117 @@
+// A SETTINGS_INITIAL_WINDOW_SIZE of the peer can make the send window of an
+// open stream negative (RFC 9113 §6.9.2). The handler of the stream wrote
+// 1000 bytes, and the peer then lowers the initial window to 999: the window
+// of the stream is -1 when the handler returns. The server ends the stream
+// with a DATA frame of no bytes and END_STREAM, which uses no window.
+//
+// The peer is a raw client that writes its own frames.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+fsched :: @import "modules/std/http/fiber_sched.sx";
+
+route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    part : [1000]u8 = ---;
+    for i in 0..part.len { part[i] = 'a'; }
+    resp.write(part[..]) catch { return; };
+    buf : [64]u8 = ---;
+    while true {
+        n := req.read(buf[..]) catch { return; };
+        if n == 0 { break; }
+    }
+}
+
+serverMain :: (arg: *void) -> *void abi(.c) {
+    srv : *http.Server = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } { srv.run(); }
+    null
+}
+
+Frame :: struct {
+    kind: i64;
+    flags: i64;
+    stream: i64;
+    payload: []u8;
+}
+
+readExact :: (fd: i32, n: i64) -> ?[]u8 {
+    out := context.allocator.alloc(u8, n);
+    got := 0;
+    while got < n {
+        k := c.read(fd, *out[got], n - got);
+        if k <= 0 { return null; }
+        got += k;
+    }
+    out
+}
+
+readFrame :: (fd: i32) -> ?Frame {
+    head := readExact(fd, 9) ?? { return null; };
+    length := (head[0].(i64) << 16) | (head[1].(i64) << 8) | head[2].(i64);
+    payload := readExact(fd, length) ?? { return null; };
+    Frame{
+        kind = head[3], flags = head[4],
+        stream = (head[5].(i64) << 24) | (head[6].(i64) << 16) | (head[7].(i64) << 8) | head[8].(i64),
+        payload = payload,
+    }
+}
+
+writeFrame :: (fd: i32, kind: i64, flags: i64, stream: i64, payload: []u8) {
+    head : [9]u8 = .[
+        (payload.len >> 16).(u8), (payload.len >> 8).(u8), payload.len.(u8), kind.(u8), flags.(u8),
+        (stream >> 24).(u8), (stream >> 16).(u8), (stream >> 8).(u8), stream.(u8),
+    ];
+    c.write(fd, head[..].ptr, 9);
+    if payload.len > 0 { c.write(fd, payload.ptr, payload.len); }
+}
+
+main :: () -> i32 {
+    runner := fsched.SchedRunner.init();
+    cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = runner, streamRequestBody = true };
+    srv, se := http.Server.init(cfg, route, 0);
+    if se { return 1; }
+    t, te := thread.Thread.spawn(serverMain, *srv);
+    if te { return 1; }
+
+    fd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    addr := socket.sockaddrIn(srv.cfg.port, 0x0100007F);
+    if socket.connect(fd, *addr, 16) != 0 { print("connect failed\n"); return 1; }
+    socket.setIoTimeout(fd, 5000);
+
+    preface := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    c.write(fd, preface.ptr, preface.len);
+    writeFrame(fd, 0x4, 0, 0, .[]);
+    fields : [4]http.H2Header = .[
+        .{ name = ":method", value = "POST" }, .{ name = ":scheme", value = "http" },
+        .{ name = ":path", value = "/w" }, .{ name = ":authority", value = "t" },
+    ];
+    writeFrame(fd, 0x1, 0x4, 1, http.hpackEncode(fields[..]));
+
+    got := 0;
+    while got < 1000 {
+        f := readFrame(fd) ?? { print("the connection ended before the first 1000 bytes\n"); return 1; };
+        if f.kind == 0x0 and f.stream == 1 { got += f.payload.len; }
+    }
+    print("stream 1 got {} bytes\n", got);
+
+    settings : [6]u8 = .[0, 0x4, 0, 0, 0x3, 0xE7];
+    writeFrame(fd, 0x4, 0, 0, settings[..]);
+    writeFrame(fd, 0x0, 0x1, 1, .[]);
+
+    while true {
+        f := readFrame(fd) ?? { print("the connection ended before stream 1 did\n"); break; };
+        if f.stream != 1 { continue; }
+        if f.kind == 0x0 and (f.flags & 0x1) != 0 {
+            print("stream 1 ended with a DATA frame of {} bytes\n", f.payload.len);
+            break;
+        }
+        if f.kind == 0x3 { print("stream 1 was reset\n"); break; }
+    }
+    c.close(fd);
+
+    srv.stop();
+    t.join();
+    srv.close();
+    runner.deinit();
+    0
+}
