@@ -1,12 +1,17 @@
-// The sx client of the call benchmark: bench/BENCH-GRPC.md. It makes unary
-// calls on a bench.Bench server through the client that proto.emit writes
-// into bench.pb.sx, one call at a time on one connection, first for a warmup
-// and then for a measured window. It prints one JSON line with the fields of
-// the load generator's line, and the processor time, the allocations and the
-// peak RSS of this client. It takes the flags of the load generator, and only
-// the pingpong load: --conns 1, --depth 1 and --threads 1.
+// The sx client of the call benchmark: bench/BENCH-GRPC.md. It makes calls
+// on a bench.Bench server through the client that proto.emit writes into
+// bench.pb.sx, first for a warmup and then for a measured window. It prints
+// one JSON line with the fields of the load generator's line, and the
+// processor time, the allocations and the peak RSS of this client. It takes
+// the flags of the load generator. `--kind unary` makes unary calls, and
+// `--kind stream` sends each message on a stream that stays open and waits
+// for its answer. `--conns` channels each keep `--depth` calls in flight on
+// one connection, each on a fiber of one scheduler on one thread
+// (`--threads 1`). The pingpong load, one connection and one call in flight,
+// runs with no scheduler.
 @import "modules/std.sx";
 @import "modules/std/grpc.sx";
+@import "modules/std/sched.sx";
 tlsp :: @import "modules/std/http/tls_mbedtls.sx";
 bench :: @import "../../codec/sx/bench.pb.sx";
 
@@ -14,7 +19,7 @@ inline if @run proto.refresh("../../proto/bench.proto", "../../codec/sx/bench.pb
     @error("bench.pb.sx was behind: build again");
 }
 
-USAGE :: "usage: client-sx --msg <file> [--addr host:port] [--kind unary] [--conns 1] [--depth 1] [--threads 1] [--warmup s] [--seconds s] [--tls-ca pem] [--server-pid pid] [--alloc-file path] [--tag key=value]...";
+USAGE :: "usage: client-sx --msg <file> [--addr host:port] [--kind unary|stream] [--conns n] [--depth n] [--threads 1] [--warmup s] [--seconds s] [--tls-ca pem] [--server-pid pid] [--alloc-file path] [--tag key=value]...";
 
 // The latency histogram: three runs of RUN bins each, of 100 ns, 10 µs and
 // 1 ms. The last bin holds each call of 10 s or more.
@@ -46,6 +51,9 @@ Config :: struct {
     port: i64 = 50051;
     warmup: f64 = 3.0;
     seconds: f64 = 10.0;
+    stream: bool = false;
+    conns: i64 = 1;
+    depth: i64 = 1;
     tlsCa: ?string = null;
     serverPid: ?string = null;
     allocFile: ?string = null;
@@ -68,8 +76,15 @@ parseArgs :: () -> ?Config {
             cfg.host = value[..at];
             cfg.port = number(value[at + 1 ..]) ?? { return null; };
         } else if flag == "--kind" {
-            if value != "unary" { return null; }
-        } else if flag == "--conns" or flag == "--depth" or flag == "--threads" {
+            if value != "unary" and value != "stream" { return null; }
+            cfg.stream = value == "stream";
+        } else if flag == "--conns" {
+            cfg.conns = number(value) ?? { return null; };
+            if cfg.conns < 1 { return null; }
+        } else if flag == "--depth" {
+            cfg.depth = number(value) ?? { return null; };
+            if cfg.depth < 1 { return null; }
+        } else if flag == "--threads" {
             if value != "1" { return null; }
         } else if flag == "--warmup" {
             cfg.warmup = seconds(value) ?? { return null; };
@@ -183,23 +198,14 @@ take :: (cfg: *Config) -> Snapshot {
     s
 }
 
-// The allocations of the client: from the heap, and from the arena of each
-// call. They are counted next to the calls, so that the reads of /proc of a
+// The allocations of the client: from the heap, and from the arenas of the
+// calls. They are counted next to the calls, so that the reads of /proc of a
 // snapshot are not among them.
 Counts :: struct {
-    heapAllocs: i64;
-    heapBytes: i64;
-    callAllocs: i64;
-    callBytes: i64;
-}
-
-count :: (heap: *mem.TrackingAllocator, calls: *mem.TrackingAllocator) -> Counts {
-    Counts{
-        heapAllocs = heap.allocCount.load(.relaxed),
-        heapBytes = heap.totalAllocBytes.load(.relaxed),
-        callAllocs = calls.allocCount.load(.relaxed),
-        callBytes = calls.totalAllocBytes.load(.relaxed),
-    }
+    heapAllocs: i64 = 0;
+    heapBytes: i64 = 0;
+    callAllocs: i64 = 0;
+    callBytes: i64 = 0;
 }
 
 // The latency in µs at which `q` of the calls are done.
@@ -212,6 +218,122 @@ quantile :: (hist: []i64, total: i64, q: f64) -> f64 {
         if seen >= want { return binEnd(i).(f64) / 1000.0; }
     }
     binEnd(BINS - 1).(f64) / 1000.0
+}
+
+// One call in flight: its client, and the arena that each of its calls
+// takes its message from.
+Slot :: struct {
+    client: *bench.BenchClient;
+    block: []u8;
+    arena: mem.BufAlloc;
+    calls: mem.TrackingAllocator;
+}
+
+// What the slots share: the message, the window, the latencies of the calls
+// in the window, and the snapshots at its ends.
+Run :: struct {
+    cfg: *Config;
+    heap: *mem.TrackingAllocator;
+    slots: []Slot;
+    msg: bench.Small;
+    windowStart: i64;
+    windowEnd: i64;
+    hist: []i64;
+    total: i64 = 0;
+    errors: i64 = 0;
+    failed: bool = false;
+    before: ?Snapshot = null;
+    after: ?Snapshot = null;
+    beforeAt: i64 = 0;
+    afterAt: i64 = 0;
+    counted: Counts = .{};
+    counts: Counts = .{};
+
+    count :: (r: *Run) -> Counts {
+        c := Counts{ heapAllocs = r.heap.allocCount.load(.relaxed), heapBytes = r.heap.totalAllocBytes.load(.relaxed) };
+        for *s in r.slots {
+            c.callAllocs += s.calls.allocCount.load(.relaxed);
+            c.callBytes += s.calls.totalAllocBytes.load(.relaxed);
+        }
+        c
+    }
+
+    // Takes the snapshot of an end of the window that the clock passed.
+    // It reports whether the window ended.
+    mark :: (r: *Run, now: i64) -> bool {
+        if r.before == null and now >= r.windowStart {
+            r.before = take(r.cfg);
+            r.counted = r.count();
+            r.beforeAt = time.monoNs();
+        }
+        if now < r.windowEnd { return false; }
+        if r.after == null {
+            r.counts = r.count();
+            r.after = take(r.cfg);
+            r.afterAt = time.monoNs();
+        }
+        true
+    }
+
+    record :: (r: *Run, answer: *bench.Small, start: i64, done: i64) {
+        if answer.message != r.msg.message or answer.id != r.msg.id { r.errors += 1; }
+        if start < r.windowStart or done > r.windowEnd { return; }
+        r.hist[bin(done - start)] += 1;
+        r.total += 1;
+    }
+}
+
+// Makes unary calls until the end of the window.
+unaryCalls :: (r: *Run, slot: *Slot) {
+    while !r.mark(time.monoNs()) {
+        start := time.monoNs();
+        slot.arena.reset();
+        push .{ allocator = slot.calls } {
+            answer := slot.client.unary(r.msg) catch |e| {
+                print("unary: {}\n", e);
+                r.failed = true;
+                return;
+            };
+            r.record(*answer, start, time.monoNs());
+        }
+    }
+}
+
+// Sends each message on one stream and waits for its answer, until the end
+// of the window.
+streamCalls :: (r: *Run, slot: *Slot) {
+    chat := slot.client.stream() catch |e| {
+        print("stream: {}\n", e);
+        r.failed = true;
+        return;
+    };
+    defer chat.close();
+    while !r.mark(time.monoNs()) {
+        start := time.monoNs();
+        slot.arena.reset();
+        push .{ allocator = slot.calls } {
+            chat.send(r.msg) catch |e| {
+                print("send: {}\n", e);
+                r.failed = true;
+                return;
+            };
+            got := chat.recv() catch |e| {
+                print("recv: {}\n", e);
+                r.failed = true;
+                return;
+            };
+            answer := got ?? {
+                print("the stream ended\n");
+                r.failed = true;
+                return;
+            };
+            r.record(*answer, start, time.monoNs());
+        }
+    }
+}
+
+calls :: (r: *Run, slot: *Slot) {
+    if r.cfg.stream { streamCalls(r, slot); } else { unaryCalls(r, slot); }
 }
 
 main :: () -> i32 {
@@ -232,54 +354,58 @@ main :: () -> i32 {
             options.tls = xx *tls;
             options.tlsHost = "localhost";
         }
-        ch := grpc.dial(format("{}:{}", cfg.host, cfg.port), options) catch |e| { print("dial: {}\n", e); return 1; };
-        client := bench.BenchClient{ channel = *ch };
+        channels := mem.alloc(context.allocator, grpc.Channel, cfg.conns);
+        clients := mem.alloc(context.allocator, bench.BenchClient, cfg.conns);
+        for i in 0..cfg.conns {
+            channels[i] = grpc.dial(format("{}:{}", cfg.host, cfg.port), options) catch |e| { print("dial: {}\n", e); return 1; };
+            clients[i] = bench.BenchClient{ channel = *channels[i] };
+        }
+        inFlight := cfg.conns * cfg.depth;
+        slots := mem.alloc(context.allocator, Slot, inFlight);
+        for i in 0..inFlight {
+            block := mem.alloc(context.allocator, u8, BLOCK);
+            slots[i] = Slot{ client = *clients[i / cfg.depth], block = block, arena = mem.BufAlloc.init(block.ptr, BLOCK), calls = ---, };
+            slots[i].calls = mem.TrackingAllocator.init(slots[i].arena);
+        }
 
         hist := mem.alloc(context.allocator, i64, BINS);
         for i in 0..BINS { hist[i] = 0; }
-        block := mem.alloc(context.allocator, u8, BLOCK);
-        arena := mem.BufAlloc.init(block.ptr, BLOCK);
-        calls := mem.TrackingAllocator.init(arena);
-
         start := time.monoNs();
-        warmupEnd := start + (cfg.warmup * 1000000000.0).(i64);
-        errors := 0;
-        while time.monoNs() < warmupEnd {
-            arena.reset();
-            push .{ allocator = calls } {
-                answer := client.unary(msg) catch |e| { print("unary: {}\n", e); return 1; };
-                if answer.message != msg.message or answer.id != msg.id { errors += 1; }
+        windowStart := start + (cfg.warmup * 1000000000.0).(i64);
+        r := Run{
+            cfg = *cfg, heap = *heap, slots = slots, msg = msg, hist = hist,
+            windowStart = windowStart, windowEnd = windowStart + (cfg.seconds * 1000000000.0).(i64),
+        };
+        pr := *r;
+        if inFlight == 1 {
+            calls(pr, *slots[0]);
+        } else {
+            s := sched.Scheduler.init();
+            ps := *s;
+            push .{ io = s } {
+                for i in 0..inFlight {
+                    slot := *slots[i];
+                    ps.spawn(||_{ pr, slot } { calls(pr, slot); });
+                }
+                ps.run();
             }
+            s.deinit();
         }
-
-        before := take(*cfg);
-        counted := count(*heap, *calls);
-        windowStart := time.monoNs();
-        windowEnd := windowStart + (cfg.seconds * 1000000000.0).(i64);
-        total := 0;
-        now := windowStart;
-        while now < windowEnd {
-            arena.reset();
-            push .{ allocator = calls } {
-                answer := client.unary(msg) catch |e| { print("unary: {}\n", e); return 1; };
-                if answer.message != msg.message or answer.id != msg.id { errors += 1; }
-            }
-            done := time.monoNs();
-            hist[bin(done - now)] += 1;
-            total += 1;
-            now = done;
-        }
-        window := (now - windowStart).(f64) / 1000000000.0;
-        counts := count(*heap, *calls);
-        after := take(*cfg);
+        if r.failed { return 1; }
+        before := r.before ?? { print("the window did not start\n"); return 1; };
+        after := r.after ?? { print("the window did not end\n"); return 1; };
+        total := r.total;
         if total == 0 { print("no call completed\n"); return 1; }
         n := total.(f64);
+        window := (r.afterAt - r.beforeAt).(f64) / 1000000000.0;
+        counted := r.counted;
+        counts := r.counts;
 
         out := StringBuilder.init();
         out.write("{");
         for t in cfg.tags.items { out.write(t); }
-        out.write(format("\"in_flight\":1,\"calls\":{},\"seconds\":{},\"calls_per_s\":{},", total, window, n / window));
-        out.write(format("\"p50_us\":{},\"p99_us\":{},\"p999_us\":{},\"errors\":{},", quantile(hist, total, 0.5), quantile(hist, total, 0.99), quantile(hist, total, 0.999), errors));
+        out.write(format("\"in_flight\":{},\"calls\":{},\"seconds\":{},\"calls_per_s\":{},", inFlight, total, window, n / window));
+        out.write(format("\"p50_us\":{},\"p99_us\":{},\"p999_us\":{},\"errors\":{},", quantile(hist, total, 0.5), quantile(hist, total, 0.99), quantile(hist, total, 0.999), r.errors));
         out.write(format("\"loadgen_cpu_s\":{},\"client_cpu_us_per_call\":{},", after.ownCpu - before.ownCpu, (after.ownCpu - before.ownCpu) * 1000000.0 / n));
         out.write(format("\"client_mallocs_per_call\":{},\"client_malloc_bytes_per_call\":{},", (counts.heapAllocs - counted.heapAllocs).(f64) / n, (counts.heapBytes - counted.heapBytes).(f64) / n));
         out.write(format("\"client_call_allocs_per_call\":{},\"client_call_alloc_bytes_per_call\":{},", (counts.callAllocs - counted.callAllocs).(f64) / n, (counts.callBytes - counted.callBytes).(f64) / n));
@@ -294,7 +420,7 @@ main :: () -> i32 {
         }
         out.write("}");
         print("{}\n", out.finish());
-        ch.close();
+        for i in 0..cfg.conns { channels[i].close(); }
     }
     0
 }

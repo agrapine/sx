@@ -3,12 +3,15 @@
 // and over TLS: GRPC_INTEROP_H2C and GRPC_INTEROP_TLS hold the targets, and
 // GRPC_INTEROP_CA the root that signed the certificate of the server. Each
 // call of a method of the service goes through the client that proto.emit
-// writes. The program prints a line for each check and exits with 1 where one
-// fails.
+// writes. The calls in two directions and the calls side by side run on the
+// fibers of a scheduler too. The program prints a line for each check and
+// exits with 1 where one fails.
 @import "modules/std.sx";
 @import "modules/std/grpc.sx";
+@import "modules/std/sched.sx";
 tlsp :: @import "modules/std/http/tls_mbedtls.sx";
 interop :: @import "interop.pb.sx";
+..io;
 
 inline if @run proto.refresh("interop.proto", "interop.pb.sx") {
     @error("interop.pb.sx was behind: build again");
@@ -153,11 +156,13 @@ serverStreaming :: (run: *Run, client: *interop.InteropClient) {
         run.check(format("listFeatures raised {}", e), false);
         return;
     };
-    _, beside := client.getFeature(.{ latitude = 5, longitude = 6 });
-    run.failed("a call while a stream is open", beside, "FailedPrecondition: a call is in flight on this channel");
-    open.cancel();
-    after := client.getFeature(.{ latitude = 5, longitude = 6 }) catch |e| { run.check(format("the call after cancel raised {}", e), false); return; };
-    run.check("a call after cancel goes through", after.name == "feature at 5,6");
+    beside := client.getFeature(.{ latitude = 5, longitude = 6 }) catch |e| { run.check(format("the call beside a stream raised {}", e), false); return; };
+    run.check("a call while a stream is open goes through", beside.name == "feature at 5,6");
+    head := open.recv() catch |e| { run.check(format("recv after the call beside raised {}", e), false); return; };
+    run.check("the open stream gives its message after the call beside it", head != null and head.name == "f0");
+    open.close();
+    after := client.getFeature(.{ latitude = 5, longitude = 6 }) catch |e| { run.check(format("the call after close raised {}", e), false); return; };
+    run.check("a call after close goes through", after.name == "feature at 5,6");
 }
 
 clientStreaming :: (run: *Run, client: *interop.InteropClient) {
@@ -208,6 +213,86 @@ clientStreaming :: (run: *Run, client: *interop.InteropClient) {
     run.failed("a stream that the server ends early", stopped, "FailedPrecondition: a point at -1");
 }
 
+bothWays :: (run: *Run, client: *interop.InteropClient) {
+    chat := client.routeChat() catch |e| {
+        run.check(format("routeChat raised {}", e), false);
+        return;
+    };
+    defer chat.close();
+    echoed := true;
+    for i in 0..5 {
+        chat.send(.{ latitude = i.(i32) }) catch |e| {
+            run.check(format("send raised {}", e), false);
+            return;
+        };
+        got := chat.recv() catch |e| {
+            run.check(format("recv raised {}", e), false);
+            return;
+        };
+        echoed = echoed and got != null and got.latitude == i;
+    }
+    chat.closeSend() catch |e| {
+        run.check(format("closeSend raised {}", e), false);
+        return;
+    };
+    last := chat.recv() catch |e| {
+        run.check(format("recv after closeSend raised {}", e), false);
+        return;
+    };
+    run.check("routeChat answers each message before the request ends, then ends", echoed and last == null);
+}
+
+Tally :: struct {
+    run: *Run;
+    client: *interop.InteropClient;
+    answered: i64 = 0;
+}
+
+// A call in two directions with a reader task, beside unary calls on other
+// fibers, all on the one connection of the channel.
+onFibers :: (run: *Run, client: *interop.InteropClient) {
+    tally := Tally{ run = run, client = client };
+    pt := *tally;
+    s := sched.Scheduler.init();
+    ps := *s;
+    push .{ io = s } {
+        ps.spawn(||_{ pt } {
+            chat := pt.client.routeChat() catch |e| {
+                pt.run.check(format("routeChat on a fiber raised {}", e), false);
+                return;
+            };
+            pc := *chat;
+            reader := context.io.async(||_{ pc } -> (i64, !grpc.Error) {
+                sum := 0;
+                while p := try pc.recv() { sum += p.latitude; }
+                sum
+            });
+            for i in 0..100 {
+                chat.send(.{ latitude = i.(i32) }) catch |e| { pt.run.check(format("send on a fiber raised {}", e), false); };
+            }
+            chat.closeSend() catch |e| { pt.run.check(format("closeSend on a fiber raised {}", e), false); };
+            sum := reader.await() catch |e| {
+                pt.run.check(format("the reader task raised {}", e), false);
+                -1
+            };
+            pt.run.check("a reader task receives each message that routeChat answers while a fiber sends", sum == 4950);
+            chat.close();
+        });
+        for k in 0..8 {
+            ps.spawn(||_{ pt, k } {
+                f := pt.client.getFeature(.{ latitude = k.(i32), longitude = 7 }) catch |e| {
+                    pt.run.check(format("a call beside the others raised {}", e), false);
+                    return;
+                };
+                if f.name == format("feature at {},7", k) { pt.answered += 1; }
+            });
+        }
+        ps.run();
+    }
+    s.deinit();
+    run.check("eight unary calls on eight fibers go through side by side", tally.answered == 8);
+}
+
 calls :: (run: *Run, ch: *grpc.Channel) {
     client := interop.InteropClient{ channel = ch };
     arena := mem.Arena.init(context.allocator, 1 << 20);
@@ -216,6 +301,8 @@ calls :: (run: *Run, ch: *grpc.Channel) {
         unary(run, *client);
         serverStreaming(run, *client);
         clientStreaming(run, *client);
+        bothWays(run, *client);
+        onFibers(run, *client);
     }
 }
 

@@ -10,8 +10,8 @@
 # of CONNS connections. The time pass measures calls a second, latency,
 # processor time and memory. The alloc pass runs again with each allocation
 # counted. CLIENTS names the clients that make the calls: loadgen, the load
-# generator, and sx, the client of std/grpc.sx, which makes unary calls one
-# at a time on one connection and runs the pingpong unary cells only.
+# generator, and sx, the client of std/grpc.sx, which keeps the calls of the
+# saturated load in flight on the fibers of one thread.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -63,8 +63,10 @@ run_one() {
     local args=(--addr "127.0.0.1:$PORT") gen=() envs=()
     if [ "$load" = pingpong ]; then
         gen+=(--conns 1 --depth 1 --threads 1)
-    else
+    elif [ "$client" = loadgen ]; then
         gen+=(--conns "$CONNS" --depth "$DEPTH" --threads "$LOADGEN_THREADS")
+    else
+        gen+=(--conns "$CONNS" --depth "$DEPTH" --threads 1)
     fi
     if [ "$transport" = tls ]; then
         args+=(--tls-cert "$TLS/cert.pem" --tls-key "$TLS/key.pem")
@@ -117,9 +119,6 @@ for pass in $PASSES; do
                     for kind in $KINDS; do
                         for impl in $IMPLS; do
                             for client in $CLIENTS; do
-                                if [ "$client" != loadgen ] && [ "$load/$kind" != pingpong/unary ]; then
-                                    continue
-                                fi
                                 run_one "$impl" "$transport" "$cores" "$load" "$kind" "$pass" "$rep" "$client"
                             done
                         done

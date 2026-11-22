@@ -1,0 +1,97 @@
+// The server grants windows of 2 GB, reads the request of a unary call and
+// the head of a client stream, and does not read for 1500 ms. The client
+// stream sends until the socket takes no more, and its write waits. The
+// server answers the unary call at 200 ms: a fiber reads the answer while
+// the write waits, and the unary call ends before its deadline of 1000 ms.
+// The client stream sends until the unary call ends, then finishes once the
+// server reads again.
+//
+// aarch64-pinned (the scheduler's per-arch asm): runs end-to-end on a matching
+// host (macOS + linux), ir-only on a mismatch.
+@import "modules/std.sx";
+@import "modules/std/grpc.sx";
+@import "modules/std/sched.sx";
+@import "grpc/peer.sx";
+guide :: @import "grpc/guide.pb.sx";
+..io;
+
+inline if @run proto.refresh("grpc/guide.proto", "grpc/guide.pb.sx") {
+    @error("guide.pb.sx was behind: build again");
+}
+
+serve :: (arg: *void) -> *void abi(.c) {
+    p : *Peer = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        if !p.accept() { return null; }
+        window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
+        p.write(0x4, 0, 0, window[..]);
+        increment : [4]u8 = .[0x7F, 0xFF, 0, 0];
+        p.write(0x8, 0, 0, increment[..]);
+        unary := p.request() ?? { return null; };
+        if !p.body(*unary) { return null; }
+        route := p.request() ?? { return null; };
+        context.io.sleep(200) catch {};
+        p.head(unary.stream);
+        feature := guide.Feature{ name = "answered while the client stream waits to write" };
+        p.write(0x0, 0, unary.stream, grpcFrame(*feature));
+        p.trailers(unary.stream, "0", "");
+        context.io.sleep(1300) catch {};
+        while true {
+            f := p.next() ?? { return null; };
+            if f.stream == route.stream and (f.flags & 0x1) != 0 { break; }
+        }
+        p.log.write("  the client stream ends\n");
+        p.head(route.stream);
+        summary := guide.Summary{ pointCount = 1 };
+        p.write(0x0, 0, route.stream, grpcFrame(*summary));
+        p.trailers(route.stream, "0", "");
+        p.close();
+    }
+    null
+}
+
+main :: () -> i32 {
+    peer := Peer.open();
+    t, te := thread.Thread.spawn(serve, *peer);
+    if te { return 1; }
+
+    ch := grpc.dial(peer.target()) catch { return 1; };
+    client := guide.GuideClient{ channel = *ch };
+    pc := *client;
+    done := false;
+    pd := *done;
+    s := sched.Scheduler.init();
+    ps := *s;
+    push .{ io = s } {
+        ps.spawn(||_{ pc, pd } {
+            push .{ grpcDeadline = grpc.within(1000) } {
+                feature, e := pc.getFeature(.{ latitude = 1 });
+                if e { print("the unary call: {}\n", e); } else { print("the unary call: {}\n", feature.name); }
+            }
+            pd.* = true;
+        });
+        ps.spawn(||_{ pc, pd } {
+            context.io.sleep(50) catch {};
+            route := pc.recordRoute() catch |e| {
+                print("the client stream: {}\n", e);
+                return;
+            };
+            defer route.close();
+            while !pd.* {
+                route.send(.{ latitude = 2 }) catch |e| {
+                    print("the client stream: {}\n", e);
+                    return;
+                };
+            }
+            summary, e := route.finish();
+            if e { print("the client stream: {}\n", e); } else { print("the client stream: {} point\n", summary.pointCount); }
+        });
+        ps.run();
+    }
+    ch.close();
+    s.deinit();
+    t.join();
+    print("peer:\n{}", peer.log.finish());
+    0
+}

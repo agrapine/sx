@@ -271,15 +271,7 @@ sched :: scope {
                 print("sched: waitFd() called outside a fiber (no running fiber)\n");
                 c.abort();
             }
-            if !hasFdWaiter(self, fd, want) {
-                lp := self.loopRef();
-                e := if want == .read then lp.addRead(fd, fd.(i64)) else lp.addWrite(fd, fd.(i64));
-                if e {
-                    print("sched: the loop refused a wait on fd {}\n", fd);
-                    c.abort();
-                }
-            }
-            self.fdWaiters.append(FdWaiter{ fd = fd, want = want, fiber = cur });
+            addFdWaiter(self, fd, want, cur);
             cur.fdReady = false;
             id : ?u64 = null;
             if d := deadlineNs { id = addTimer(self, d, cur); }
@@ -292,6 +284,28 @@ sched :: scope {
             if cur.fdReady { return .ready; }
             leaveFdWait(self, cur);
             return .timedOut;
+        }
+
+        // Parks the running fiber until the loop reports `fd` ready for one
+        // of `wants`, or until the clock of `time.monoNs` reaches
+        // `deadlineNs`, or until any other wake of the fiber.
+        wakeOnFd :: (self: *Scheduler, fd: i32, wants: FdWants, deadlineNs: ?i64) -> FdWake {
+            cur := self.current;
+            if cur == null {
+                print("sched: waitFdOrWake() called outside a fiber (no running fiber)\n");
+                c.abort();
+            }
+            if wants.read { addFdWaiter(self, fd, .read, cur); }
+            if wants.write { addFdWaiter(self, fd, .write, cur); }
+            cur.fdReady = false;
+            id : ?u64 = null;
+            if d := deadlineNs { id = addTimer(self, d, cur); }
+            self.suspendSelf();
+            if t := id { removeTimerId(self, t); }
+            leaveFdWait(self, cur);
+            if cur.fdReady { return .ready; }
+            if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
+            return .woken;
         }
 
         // The scheduler's loop, opened at its first use.
@@ -535,6 +549,13 @@ sched :: scope {
         waitFd :: (self: *Scheduler, fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled) {
             if self.fiberCanceled(self.current) { raise .Canceled; }
             r := self.waitOnFd(fd, want, deadlineNs);
+            if self.fiberCanceled(self.current) { raise .Canceled; }
+            return r;
+        }
+
+        waitFdOrWake :: (self: *Scheduler, fd: i32, wants: FdWants, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
+            if self.fiberCanceled(self.current) { raise .Canceled; }
+            r := self.wakeOnFd(fd, wants, deadlineNs);
             if self.fiberCanceled(self.current) { raise .Canceled; }
             return r;
         }
@@ -844,8 +865,21 @@ T
         if want == .read { lp.delRead(fd); } else { lp.delWrite(fd); }
     }
 
-    // Removes the waiter of `f`, which leaves its wait before the loop reported
-    // its descriptor.
+    // Adds `f` as a fiber that waits for `fd` to be ready for `want`, and
+    // registers (fd, want) with the loop where no other fiber waits on it.
+    addFdWaiter :: (self: *Scheduler, fd: i32, want: FdWant, f: *Fiber) {
+        if !hasFdWaiter(self, fd, want) {
+            lp := self.loopRef();
+            e := if want == .read then lp.addRead(fd, fd.(i64)) else lp.addWrite(fd, fd.(i64));
+            if e {
+                print("sched: the loop refused a wait on fd {}\n", fd);
+                c.abort();
+            }
+        }
+        self.fdWaiters.append(FdWaiter{ fd = fd, want = want, fiber = f });
+    }
+
+    // Removes each waiter of `f` that the loop did not report.
     leaveFdWait :: (self: *Scheduler, f: *Fiber) {
         i := 0;
         while i < self.fdWaiters.len {
@@ -853,9 +887,9 @@ T
             if w.fiber == f {
                 removeFdWaiter(self, i);
                 release(self, w.fd, w.want);
-                return;
+            } else {
+                i = i + 1;
             }
-            i = i + 1;
         }
     }
 

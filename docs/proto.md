@@ -158,8 +158,7 @@ impl proto.Message for Point {
 ## Clients
 
 The client of a service is a struct on a `grpc.Channel`, with a method for
-each method of the service that streams one way or not at all. A method that
-streams both ways has no method in the client.
+each method of the service.
 
 ```sx
 RouteGuideClient :: struct {
@@ -176,6 +175,10 @@ RouteGuideClient :: struct {
     recordRoute :: (self: *RouteGuideClient) -> (grpc.Stream(Point, RouteSummary), !grpc.Error) {
         self.channel.clientStream(Point, RouteSummary, "/route.RouteGuide/RecordRoute")
     }
+
+    routeChat :: (self: *RouteGuideClient) -> (grpc.Stream(RouteNote, RouteNote), !grpc.Error) {
+        self.channel.bidiStream(RouteNote, RouteNote, "/route.RouteGuide/RouteChat")
+    }
 }
 ```
 
@@ -184,6 +187,8 @@ RouteGuideClient :: struct {
   `grpc.Recv` of the responses.
 - A method that streams from the client takes nothing and gives a
   `grpc.Stream` of the requests and the response.
+- A method that streams both ways takes nothing and gives a `grpc.Stream`
+  of the requests and the responses.
 - The path of each call is the full name of the service and the name of the
   method: `/route.RouteGuide/GetFeature`.
 
