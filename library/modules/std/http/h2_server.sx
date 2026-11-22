@@ -78,6 +78,8 @@ H2ServerStream :: struct {
     sendEnded: bool = false;
     // The peer reset the stream.
     reset: bool = false;
+    // A read or a write at or after it raises Deadline.
+    deadline: ?i64 = null;
 }
 
 // One HTTP/2 connection of http.Server, from `a`, the server's own
@@ -697,11 +699,10 @@ impl BodyStream for H2ServerStream {
             }
             if self.recvEnded or dst.len == 0 { return 0; }
             self.waitRecv = true;
-            context.io.suspendRaw(*self.park) catch {
-                self.waitRecv = false;
-                raise .Canceled;
-            };
+            canceled := false;
+            self.wait() catch { canceled = true; };
             self.waitRecv = false;
+            if canceled { raise .Canceled; }
         }
         0
     }
@@ -711,13 +712,30 @@ impl BodyStream for H2ServerStream {
         if !self.headSent { self.sendHead(resp, null, false); }
         try self.sendData(bytes, false);
     }
+
+    setDeadline :: (self: *H2ServerStream, deadlineNs: ?i64) {
+        self.deadline = deadlineNs;
+    }
+
+    check :: (self: *H2ServerStream) -> !BodyErr {
+        if self.canceled.load(.acquire) { raise .Canceled; }
+        if self.conn.dead { raise .Closed; }
+        if d := self.deadline {
+            if time.monoNs() >= d { raise .Deadline; }
+        }
+    }
 }
 
-// Raises Canceled where the stream was reset or the server ended the
-// connection, and Closed where the connection broke.
-private check :: ufcs (self: *H2ServerStream) -> !BodyErr {
-    if self.canceled.load(.acquire) { raise .Canceled; }
-    if self.conn.dead { raise .Closed; }
+// Parks the handler until a wake, or until the deadline of the stream.
+private wait :: ufcs (self: *H2ServerStream) -> !IoErr.Canceled {
+    io := context.io;
+    timer : ?TimerToken = null;
+    if d := self.deadline { timer = io.armTimer(d, io.currentPark()); }
+    io.suspendRaw(*self.park) catch |e| {
+        if t := timer { io.cancelTimer(t); }
+        raise e;
+    };
+    if t := timer { io.cancelTimer(t); }
 }
 
 // Counts `n` bytes of the stream taken in, and hands the window back to the
@@ -734,11 +752,10 @@ private handBack :: ufcs (self: *H2ServerStream, n: i64) {
 // for room in the queue.
 private parkSend :: ufcs (self: *H2ServerStream) -> !BodyErr {
     self.waitSend = true;
-    context.io.suspendRaw(*self.park) catch {
-        self.waitSend = false;
-        raise .Canceled;
-    };
+    canceled := false;
+    self.wait() catch { canceled = true; };
     self.waitSend = false;
+    if canceled { raise .Canceled; }
 }
 
 // Queues `bytes` in DATA frames that keep to both windows and to the peer's

@@ -27,7 +27,7 @@ WARMUP=${WARMUP:-2}
 MEASURE=${MEASURE:-5}
 ALLOC_MEASURE=${ALLOC_MEASURE:-3}
 REPS=${REPS:-1 2 3}
-IMPLS=${IMPLS:-cpp-cq cpp-callback tonic go}
+IMPLS=${IMPLS:-cpp-cq cpp-callback tonic go sx}
 KINDS=${KINDS:-unary stream}
 TRANSPORTS=${TRANSPORTS:-h2c tls}
 CORES=${CORES:-1 all}
@@ -78,6 +78,7 @@ run_one() {
         cpp-callback) cmd=("$BIN/server-cpp" --api callback "${args[@]}") ;;
         tonic) cmd=("$BIN/server-tonic" "${args[@]}") ;;
         go) cmd=("$BIN/server-go" "${args[@]}") ;;
+        sx) cmd=("$BIN/server-sx" --loops "$ncores" "${args[@]}") ;;
         *) echo "unknown implementation $impl" >&2; exit 2 ;;
     esac
     if [ "$pass" = alloc ]; then

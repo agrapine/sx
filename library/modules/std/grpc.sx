@@ -1,14 +1,21 @@
-// grpc — a gRPC client on HTTP/2: a channel to a server, the calls it
-// makes, their status, their deadline and their metadata. docs/grpc.md
-// says what each part does.
+// grpc — gRPC on HTTP/2: a channel to a server and the calls it makes, a
+// server that serves the methods of services on http.Server, and the
+// status, the deadline and the metadata of a call. docs/grpc.md says what
+// each part does.
 //
 //     ch := try grpc.dial("localhost:50051");
 //     defer ch.close();
 //     guide := route.RouteGuideClient{ channel = *ch };
 //     feature := try guide.getFeature(.{ latitude = 409146138, longitude = -746188906 });
 //
-// A call raises the member of `grpc.Error` for each status other than OK.
-// Each message it receives is one copy from context.allocator, and the
+//     server := try grpc.Server.init(.{ port = 50051 });
+//     defer server.close();
+//     route.registerRouteGuide(*server, *atlas);
+//     server.run();
+//
+// A call raises the member of `grpc.Error` for each status other than OK,
+// and a handler raises one to end its call with that status. Each message
+// that a call receives is one copy from context.allocator, and the
 // message's strings are views into that copy. The deadline and the metadata
 // of a call are fields of the implicit context. A channel carries many calls
 // at one time, each on a stream of its own, on one thread at a time.
@@ -16,6 +23,7 @@ grpc :: scope {
     @import "modules/std.sx";
     @import "modules/std/core.sx";
     @import "modules/std/http.sx";
+    fibers :: @import "modules/std/http/fiber_sched.sx";
 
     // A status other than OK, with the status message as its payload.
     Error :: error {
@@ -218,7 +226,7 @@ grpc :: scope {
             call.active += 1;
             defer call.leave();
             try call.write(req, true);
-            Recv(Out){ call = call, gen = call.gen }
+            Recv(Out){ from = .client{ call = call, gen = call.gen } }
         }
 
         // Opens a call to the method at `path`, which takes a stream of
@@ -654,31 +662,55 @@ grpc :: scope {
         p[4] = n.(u8);
     }
 
-    // The messages of the response to a call that streams them from the
-    // server.
+    // The messages that a call receives: the response to a call that streams
+    // them from the server, or the request of a call that a server serves.
     Recv :: struct ($T: Type) {
-        call: *Call;
-        // The `gen` of the call when it started.
-        gen: i64;
+        from: Source;
 
-        // The next message of the response, from context.allocator; null
-        // where the response ended with the status OK, and for each recv
-        // after it. A status other than OK raises its member. It waits while
-        // the response holds no message.
+        // The next message, from context.allocator; null where the messages
+        // ended with the status OK, and for each recv after it. A status
+        // other than OK raises its member. It waits while no whole message
+        // came.
         recv :: (self: *Recv(T)) -> (?T, !Error) {
-            if self.call.gen != self.gen { return null; }
-            call := self.call;
-            call.active += 1;
-            defer call.leave();
-            bytes := (try call.receive()) ?? { return null; };
-            try decode(T, bytes)
+            match self.from {
+                case .client: |leg| {
+                    if leg.call.gen != leg.gen { return null; }
+                    call := leg.call;
+                    call.active += 1;
+                    defer call.leave();
+                    bytes := (try call.receive()) ?? { return null; };
+                    return try decode(T, bytes);
+                }
+                case .server: |call| {
+                    bytes := (try call.next()) ?? { return null; };
+                    return try decode(T, bytes);
+                }
+            }
         }
 
-        // Ends the call. Where its response has not ended, it resets the
-        // stream of the call.
+        // Ends the call of a client. Where its response has not ended, it
+        // resets the stream of the call. A Recv of a call that a server
+        // serves ends with its handler.
         close :: (self: *Recv(T)) {
-            if self.call.gen == self.gen { self.call.close(); }
+            match self.from {
+                case .client: |leg| {
+                    if leg.call.gen == leg.gen { leg.call.close(); }
+                }
+                case .server: {}
+            }
         }
+    }
+
+    // Where the messages of a Recv come from.
+    private Source :: enum {
+        client: Leg;
+        server: *ServerCall;
+    }
+
+    // A call of a client, and its `gen` when it started.
+    private Leg :: struct {
+        call: *Call;
+        gen: i64;
     }
 
     // A call that streams messages to the server: it takes one message
@@ -956,5 +988,465 @@ grpc :: scope {
         c.memcpy(padded.ptr, text.ptr, text.len);
         for i in text.len..padded.len { padded[i] = '='; }
         encoding.decodeBase64(padded)
+    }
+
+    // The kinds of a method: one message or a stream of them, each way.
+    Kind :: enum { unary; serverStream; clientStream; bidiStream; }
+
+    // A call that a server serves, as its interceptor sees it.
+    Info :: struct {
+        // `/package.Service/Method`.
+        path: string;
+        kind: Kind;
+        // The deadline of the caller, on the clock of `time.monoNs`; null
+        // where the caller sent none.
+        deadline: ?i64;
+        // The metadata of the caller, in `headers`.
+        incoming: *Metadata;
+    }
+
+    // The rest of a call: an interceptor calls it to run the handler.
+    Next :: Closure() -> !Error;
+
+    // The function around each call that a server serves.
+    Interceptor :: (*Info, Next) -> !Error;
+
+    ServerOptions :: struct {
+        // The port to listen on. 0 takes a port that the kernel chooses,
+        // which `Server.port` gives.
+        port: i64 = 50051;
+        // The address to listen on, as a numeric literal. With "", the
+        // server listens on each IPv4 address.
+        bindAddr: string = "";
+        // Listens with SO_REUSEPORT, so that the servers of several threads
+        // share the port.
+        reusePort: bool = false;
+        // The TLS of each connection: an acceptor that offers "h2" through
+        // ALPN, and that outlives the server. With none, a connection is
+        // cleartext HTTP/2.
+        tls: ?http.TlsAcceptor = null;
+        // The function around each call.
+        intercept: ?Interceptor = null;
+        // The largest message that a call takes in, in bytes. A larger one
+        // ends the call with ResourceExhausted.
+        maxMessageBytes: i64 = 4 * 1024 * 1024;
+        // The calls that one connection can have open at one time.
+        maxStreams: i64 = 100;
+        // The connections that the server holds open at one time.
+        maxConnections: i64 = 256;
+    }
+
+    // A method that a server serves: its path, its kind, and the closure
+    // that serves each call of it.
+    private Method :: struct {
+        path: string;
+        kind: Kind;
+        run: Closure(*ServerCall) -> !Error;
+    }
+
+    // The part of a server that the loop of its http.Server points to.
+    private Core :: struct {
+        a: Allocator;
+        options: ServerOptions;
+        runner: fibers.SchedRunner;
+        http: http.Server = ---;
+        methods: List(Method);
+    }
+
+    // A gRPC server: one http.Server with one loop on one thread, which
+    // serves each call on a fiber of its own. See docs/grpc.md.
+    Server :: struct {
+        core: *Core;
+
+        // A server that listens as `options` says. Its buffers and its
+        // methods come from context.allocator. A port that it cannot listen
+        // on raises Unavailable.
+        init :: (options: ServerOptions = .{}) -> (Server, !Error) {
+            a := context.allocator;
+            core := mem.create(a, Core);
+            core.* = Core{ a = a, options = options, runner = fibers.SchedRunner.init(), methods = .{ allocator = a } };
+            cfg : http.Config = .{
+                port = options.port, bindAddr = options.bindAddr, reusePort = options.reusePort,
+                tls = options.tls, fibers = *core.runner, streamRequestBody = true,
+                h2MaxStreams = options.maxStreams, maxConn = options.maxConnections,
+            };
+            srv, e := http.Server.init(cfg, serve, @reinterpret(usize, core));
+            if e {
+                core.runner.deinit();
+                core.methods.deinit();
+                a.deallocBytes(core);
+                raise Error.Unavailable{concat("the server cannot listen on port ", intToString(options.port))};
+            }
+            core.http = srv;
+            Server{ core = core }
+        }
+
+        // The port that the server listens on.
+        port :: (self: *Server) -> i64 => self.core.http.cfg.port;
+
+        // Serves each call to `path` with `run`. The register function that
+        // proto.emit writes adds each method of a service.
+        add :: (self: *Server, path: string, kind: Kind, run: $F/(*ServerCall) -> !Error) {
+            core := self.core;
+            core.methods.append(Method{ path = mem.clone(core.a, path), kind = kind, run = mem.closure(run, core.a) });
+        }
+
+        // Serves calls until `stop`.
+        run :: (self: *Server) {
+            self.core.http.run();
+        }
+
+        // Makes `run` give back once the calls that are open end, or after
+        // 5 s, when it closes the calls that remain. Another thread, or a
+        // handler, can call it.
+        stop :: (self: *Server) {
+            self.core.http.stop();
+        }
+
+        // Closes the server and its connections, after `run`.
+        close :: (self: *Server) {
+            core := self.core;
+            core.http.close();
+            core.runner.deinit();
+            for m in core.methods.items {
+                mem.free(core.a, m.path);
+                mem.free(core.a, m.run);
+            }
+            core.methods.deinit();
+            core.a.deallocBytes(core);
+        }
+    }
+
+    // The messages that a handler sends: the stream of the response of a
+    // call that streams from the server.
+    Send :: struct ($T: Type) {
+        call: *ServerCall;
+
+        // Sends `m`, after the head of the response where it is the first.
+        // It waits while the window of the stream or of the connection is
+        // empty.
+        send :: (self: *Send(T), m: T) -> !Error {
+            try self.call.write(*m);
+        }
+    }
+
+    // A call that a server serves: the request that it reads, and the
+    // response that it writes. The register function that proto.emit
+    // writes gives it to each handler as a Recv, a Send or a message.
+    ServerCall :: struct {
+        req: *http.Request;
+        resp: *http.Response;
+        info: Info = ---;
+        incoming: Metadata = .{};
+        // The fields of `trailer`, as "name: value\r\n" lines.
+        trailers: string = "";
+        max: i64;
+        // The bytes of the request that came, from `at` on.
+        inbox: List(u8) = .{};
+        at: i64 = 0;
+        recvEnded: bool = false;
+        // A message of the response, prefixed and encoded.
+        out: List(u8) = .{};
+        // The response holds a message, after its head.
+        answered: bool = false;
+
+        // The one message of the request of a unary call, or of a call that
+        // streams from the server.
+        request :: (self: *ServerCall, $T: Type/proto.Message) -> (T, !Error) {
+            bytes := (try self.next()) ?? { raise Error.Internal{"the request holds no message"}; };
+            if (try self.next()) != null { raise Error.Internal{"the request holds more than one message"}; }
+            try decode(T, bytes)
+        }
+
+        // A Recv of the messages of the request.
+        recv :: (self: *ServerCall, $T: Type/proto.Message) -> Recv(T) => Recv(T){ from = .server{self} };
+
+        // A Send of the messages of the response.
+        send :: (self: *ServerCall, $T: Type/proto.Message) -> Send(T) => Send(T){ call = self };
+
+        // The bytes of the next message of the request, one copy from
+        // context.allocator, or null at the end of the request.
+        next :: (self: *ServerCall) -> (?[]u8, !Error) {
+            self.req.check() catch |e| { try fault(e); };
+            while true {
+                avail := self.inbox.len - self.at;
+                if avail >= 5 {
+                    p := self.inbox.items[self.at .. self.inbox.len];
+                    if p[0] != 0 { raise Error.Unimplemented{"the server takes no compressed message"}; }
+                    n := (p[1].(i64) << 24) | (p[2].(i64) << 16) | (p[3].(i64) << 8) | p[4].(i64);
+                    if n > self.max {
+                        raise Error.ResourceExhausted{concat("the request holds a message of ", intToString(n), " bytes, more than the ", intToString(self.max), " that the server takes")};
+                    }
+                    if avail >= 5 + n {
+                        msg := mem.clone(context.allocator, p[5 .. 5 + n]);
+                        self.at += 5 + n;
+                        return msg;
+                    }
+                    self.room(5 + n);
+                } else {
+                    self.room(5);
+                }
+                if self.recvEnded {
+                    if avail > 0 { raise Error.Internal{"the request ends inside a message"}; }
+                    return null;
+                }
+                free := self.inbox.items.ptr[self.inbox.len .. self.inbox.cap];
+                k := self.req.read(free) catch |e| { try fault(e); 0 };
+                if k == 0 { self.recvEnded = true; }
+                self.inbox.items.len += k;
+            }
+            null
+        }
+
+        // Makes room in `inbox` for `want` bytes from `at` on, and for a
+        // read of at least 16 KiB.
+        room :: (self: *ServerCall, want: i64) {
+            avail := self.inbox.len - self.at;
+            if self.at > 0 {
+                if avail > 0 { c.memmove(self.inbox.items.ptr, *self.inbox.items.ptr[self.at], avail); }
+                self.inbox.items.len = avail;
+                self.at = 0;
+            }
+            need := if want > avail + 16384 then want else avail + 16384;
+            self.inbox.ensureCapacity(need);
+        }
+
+        // Sends `m`, after the head of the response where it is the first.
+        write :: (self: *ServerCall, m: *$T/proto.Message) -> !Error {
+            n := m.size();
+            self.out.clear();
+            self.out.ensureCapacity(5 + n);
+            p := self.out.items.ptr;
+            prefix(p[0 .. 5 + n], n);
+            w := proto.Writer.init(p[5 .. 5 + n]);
+            m.encode(*w);
+            self.out.items.len = 5 + n;
+            self.answered = true;
+            self.resp.write(self.out.items) catch |e| { try fault(e); };
+        }
+
+        // Ends the call with `failure`, or with the status OK where it is
+        // null: the status goes in the trailers, or in the head where the
+        // response holds no message.
+        end :: (self: *ServerCall, failure: ?Error) {
+            self.req.setDeadline(null);
+            code := 0;
+            message := "";
+            if f := failure {
+                st := statusOf(f);
+                code = st.code;
+                message = st.message;
+            }
+            resp := self.resp;
+            if !self.answered {
+                resp.addHeader("grpc-status", intToString(code));
+                if message.len > 0 { resp.addHeader("grpc-message", escape(message)); }
+                resp.extraHeaders = concat(resp.extraHeaders, self.trailers);
+                return;
+            }
+            resp.addTrailer("grpc-status", intToString(code));
+            if message.len > 0 { resp.addTrailer("grpc-message", escape(message)); }
+            resp.trailers = concat(resp.trailers, self.trailers);
+        }
+    }
+
+    // The call that the fiber serves, for `header` and `trailer`.
+    @context.extend grpcServing: ?*ServerCall = null;
+
+    // Adds the field `name: value` to the head of the response of the call
+    // that the fiber serves. The value of a name that ends in "-bin" is
+    // bytes, which go as base64. A field added after the first message of
+    // the response, or outside a call that a server serves, goes nowhere.
+    header :: (name: string, value: string) {
+        call := context.grpcServing ?? { return; };
+        if call.answered { return; }
+        call.resp.addHeader(name, wire(name, value));
+    }
+
+    // Adds the field `name: value` to the trailers of the response of the
+    // call that the fiber serves. The value of a name that ends in "-bin" is
+    // bytes, which go as base64. Outside a call that a server serves, the
+    // field goes nowhere.
+    trailer :: (name: string, value: string) {
+        call := context.grpcServing ?? { return; };
+        call.trailers = concat(call.trailers, name, ": ", wire(name, value), "\r\n");
+    }
+
+    // `value` as the field `name` sends it, from context.allocator.
+    private wire :: (name: string, value: string) -> string {
+        if !binary(name) { return value; }
+        out : List(u8) = .{};
+        base64(*out, value);
+        out.items
+    }
+
+    // Raises the member of `Error` that a failure of the stream of a served
+    // call gives.
+    private fault :: (e: http.BodyErr) -> !Error {
+        match e {
+            case .Deadline: raise Error.DeadlineExceeded{"the deadline passed before the call was done"};
+            case .Canceled: raise Error.Cancelled{"the caller cancelled the call"};
+            case .Closed: raise Error.Unavailable{"the connection to the caller broke"};
+        }
+    }
+
+    // The handler of the http.Server of a gRPC server: it runs the method
+    // at the path of the request on the fiber of its stream.
+    private serve :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+        core : *Core = @reinterpret(*Core, ctx);
+        if req.stream == null {
+            resp.status = 505;
+            resp.body = "gRPC takes HTTP/2";
+            return;
+        }
+        if req.method != "POST" {
+            resp.status = 405;
+            resp.body = "a gRPC request has the method POST";
+            return;
+        }
+        call := ServerCall{ req = req, resp = resp, max = core.options.maxMessageBytes };
+        kind := "";
+        deadline : ?i64 = null;
+        fields : List(Header) = .{};
+        each(req.headersRaw, *fields);
+        for f in fields.items {
+            if f.name == "content-type" { kind = f.value; }
+            if f.name == "grpc-timeout" { deadline = deadlineOf(f.value, time.monoNs()); }
+        }
+        if !(kind == "application/grpc" or startsWith(kind, "application/grpc+") or startsWith(kind, "application/grpc;")) {
+            resp.status = 415;
+            resp.body = "a gRPC request has the content type application/grpc";
+            return;
+        }
+        resp.contentType = "application/grpc";
+        resp.allowCompression = false;
+        keep(*call.incoming.headers, fields.items);
+        req.setDeadline(deadline);
+        call.info = Info{ path = req.path, kind = .unary, deadline = deadline, incoming = *call.incoming };
+        failure : ?Error = null;
+        method : ?*Method = null;
+        for *m in core.methods.items {
+            if m.path == req.path {
+                method = m;
+                break;
+            }
+        }
+        if m := method {
+            call.info.kind = m.kind;
+            run := m.run;
+            pc := *call;
+            next := ||_{ run, pc } -> !Error { try run(pc); };
+            push .{ grpcDeadline = deadline, grpcIncoming = *call.incoming, grpcServing = *call } {
+                if hook := core.options.intercept {
+                    hook(*call.info, *next) catch |e| { failure = e; };
+                } else {
+                    next() catch |e| { failure = e; };
+                }
+            }
+        } else {
+            unknown(core, req.path) catch |e| { failure = e; };
+        }
+        call.end(failure);
+    }
+
+    // Raises the status of a call to a path that the server has no method
+    // for.
+    private unknown :: (core: *Core, path: string) -> !Error {
+        cut := path.len;
+        while cut > 1 and path[cut - 1] != '/' { cut -= 1; }
+        if path.len < 2 or path[0] != '/' or cut <= 1 { raise Error.Unimplemented{concat("malformed method name: '", path, "'")}; }
+        service := path[1 .. cut - 1];
+        for m in core.methods.items {
+            if startsWith(m.path, path[..cut]) {
+                raise Error.Unimplemented{concat("unknown method ", path[cut..], " for service ", service)};
+            }
+        }
+        raise Error.Unimplemented{concat("unknown service ", service)};
+    }
+
+    // Adds a field for each "name: value\r\n" line of `raw` to `out`, as
+    // views into `raw`.
+    private each :: (raw: string, out: *List(Header)) {
+        i := 0;
+        while i < raw.len {
+            s := i;
+            while i < raw.len and raw[i] != '\n' { i += 1; }
+            e := i;
+            i += 1;
+            if e > s and raw[e - 1] == '\r' { e -= 1; }
+            colon := s;
+            while colon < e and raw[colon] != ':' { colon += 1; }
+            if colon == s or colon >= e { continue; }
+            v := colon + 1;
+            while v < e and (raw[v] == ' ' or raw[v] == '\t') { v += 1; }
+            out.append(.{ name = raw[s .. colon], value = raw[v .. e] });
+        }
+    }
+
+    // The moment that a grpc-timeout of `text` gives from `now`, on the clock
+    // of `time.monoNs`; null where `text` is not one, and where the moment
+    // lies past i64.max, which the clock does not reach.
+    private deadlineOf :: (text: string, now: i64) -> ?i64 {
+        if text.len < 2 { return null; }
+        n := number(text[..text.len - 1]) ?? { return null; };
+        unit : i64 = 0;
+        match text[text.len - 1] {
+            case 'H': unit = 3600000000000;
+            case 'M': unit = 60000000000;
+            case 'S': unit = 1000000000;
+            case 'm': unit = 1000000;
+            case 'u': unit = 1000;
+            case 'n': unit = 1;
+            else: return null;
+        }
+        if n > (i64.max - now) / unit { return null; }
+        now + n * unit
+    }
+
+    // The code and the message of `e`.
+    private statusOf :: (e: Error) -> Status {
+        match e {
+            case .Cancelled: |m| return Status{ code = 1, message = m };
+            case .Unknown: |m| return Status{ code = 2, message = m };
+            case .InvalidArgument: |m| return Status{ code = 3, message = m };
+            case .DeadlineExceeded: |m| return Status{ code = 4, message = m };
+            case .NotFound: |m| return Status{ code = 5, message = m };
+            case .AlreadyExists: |m| return Status{ code = 6, message = m };
+            case .PermissionDenied: |m| return Status{ code = 7, message = m };
+            case .ResourceExhausted: |m| return Status{ code = 8, message = m };
+            case .FailedPrecondition: |m| return Status{ code = 9, message = m };
+            case .Aborted: |m| return Status{ code = 10, message = m };
+            case .OutOfRange: |m| return Status{ code = 11, message = m };
+            case .Unimplemented: |m| return Status{ code = 12, message = m };
+            case .Internal: |m| return Status{ code = 13, message = m };
+            case .Unavailable: |m| return Status{ code = 14, message = m };
+            case .DataLoss: |m| return Status{ code = 15, message = m };
+            case .Unauthenticated: |m| return Status{ code = 16, message = m };
+        }
+    }
+
+    // `text` as a grpc-message: each byte outside ' ' to '~', and each '%',
+    // as %XX. From context.allocator.
+    private escape :: (text: string) -> string {
+        n := 0;
+        for ch in text {
+            if ch < ' ' or ch > '~' or ch == '%' { n += 3; } else { n += 1; }
+        }
+        if n == text.len { return text; }
+        out := mem.alloc(context.allocator, u8, n);
+        hex := "0123456789ABCDEF";
+        at := 0;
+        for ch in text {
+            if ch < ' ' or ch > '~' or ch == '%' {
+                out[at] = '%';
+                out[at + 1] = hex[ch >> 4];
+                out[at + 2] = hex[ch & 15];
+                at += 3;
+            } else {
+                out[at] = ch;
+                at += 1;
+            }
+        }
+        out
     }
 }

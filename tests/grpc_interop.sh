@@ -1,10 +1,14 @@
 #!/bin/bash
-# The gRPC interop run of std/grpc.sx. Builds the grpc-go server of
-# tests/grpc-interop/server, starts it over cleartext HTTP/2 and over TLS,
-# and runs tests/grpc-interop/client.sx against both. The client exits with 1
-# where a check fails. It is not part of `zig build test`: it needs go,
-# protoc and openssl on PATH, and the Go modules, which the first run
-# downloads.
+# The gRPC interop run of std/grpc.sx, over cleartext HTTP/2 and over TLS:
+#   1. tests/grpc-interop/client.sx against the grpc-go server of
+#      tests/grpc-interop/server.
+#   2. tests/grpc-interop/client.sx against the sx server of
+#      tests/grpc-interop/server.sx.
+#   3. The grpc-go client of tests/grpc-interop/goclient against the sx
+#      server.
+# Each client exits with 1 where a check fails, and the run stops there. It
+# is not part of `zig build test`: it needs go, protoc and openssl on PATH,
+# and the Go modules, which the first run downloads.
 #
 # Usage: bash tests/grpc_interop.sh
 # Everything it builds goes under $GRPC_INTEROP_ROOT (default
@@ -26,12 +30,14 @@ mkdir -p "$GOBIN" "$ROOT/tls"
 BUILD=$ROOT/build
 rm -rf "$BUILD"
 mkdir -p "$BUILD/pb"
+mkdir -p "$BUILD/goclient"
 cp tests/grpc-interop/server/main.go tests/grpc-interop/server/go.mod tests/grpc-interop/server/go.sum "$BUILD/"
+cp tests/grpc-interop/goclient/main.go "$BUILD/goclient/"
 protoc -I tests/grpc-interop \
     --go_out="$BUILD/pb" --go_opt=paths=source_relative \
     --go-grpc_out="$BUILD/pb" --go-grpc_opt=paths=source_relative \
     tests/grpc-interop/interop.proto
-(cd "$BUILD" && go build -o "$GOBIN/interop-server" .)
+(cd "$BUILD" && go build -o "$GOBIN/interop-server" . && go build -o "$GOBIN/interop-client" ./goclient)
 
 TLS=$ROOT/tls
 if [ ! -f "$TLS/cert.pem" ]; then
@@ -45,17 +51,41 @@ if [ ! -f "$TLS/cert.pem" ]; then
         -days 3650 -extfile "$TLS/leaf.ext" -out "$TLS/cert.pem" 2>/dev/null
 fi
 
-PORTS=$ROOT/ports
-rm -f "$PORTS"
-"$GOBIN/interop-server" -cert "$TLS/cert.pem" -key "$TLS/key.pem" > "$PORTS" &
-SERVER_PID=$!
-trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
-for _ in $(seq 100); do
-    [ "$(wc -l < "$PORTS")" -ge 2 ] && break
-    sleep 0.1
-done
+PIDS=()
+trap 'for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done' EXIT
 
-GRPC_INTEROP_H2C="127.0.0.1:$(sed -n 1p "$PORTS")" \
-GRPC_INTEROP_TLS="127.0.0.1:$(sed -n 2p "$PORTS")" \
+# Starts a server that prints its cleartext port and its TLS port, one to a
+# line, into the file $1.
+start() {
+    local ports=$1
+    shift
+    rm -f "$ports"
+    "$@" > "$ports" &
+    PIDS+=($!)
+    for _ in $(seq 100); do
+        [ -f "$ports" ] && [ "$(wc -l < "$ports")" -ge 2 ] && return
+        sleep 0.1
+    done
+    echo "the server $1 printed no ports" >&2
+    exit 1
+}
+
+GO_PORTS=$ROOT/go-ports
+start "$GO_PORTS" "$GOBIN/interop-server" -cert "$TLS/cert.pem" -key "$TLS/key.pem"
+echo "== the sx client and the grpc-go server"
+GRPC_INTEROP_H2C="127.0.0.1:$(sed -n 1p "$GO_PORTS")" \
+GRPC_INTEROP_TLS="127.0.0.1:$(sed -n 2p "$GO_PORTS")" \
 GRPC_INTEROP_CA="$TLS/ca.pem" \
     "$SX" run tests/grpc-interop/client.sx
+
+"$SX" build tests/grpc-interop/server.sx -o "$ROOT/bin/interop-server-sx"
+SX_PORTS=$ROOT/sx-ports
+GRPC_INTEROP_CERT="$TLS/cert.pem" GRPC_INTEROP_KEY="$TLS/key.pem" start "$SX_PORTS" "$ROOT/bin/interop-server-sx"
+echo "== the sx client and the sx server"
+GRPC_INTEROP_H2C="127.0.0.1:$(sed -n 1p "$SX_PORTS")" \
+GRPC_INTEROP_TLS="127.0.0.1:$(sed -n 2p "$SX_PORTS")" \
+GRPC_INTEROP_CA="$TLS/ca.pem" \
+    "$SX" run tests/grpc-interop/client.sx
+
+echo "== the grpc-go client and the sx server"
+"$GOBIN/interop-client" -h2c "127.0.0.1:$(sed -n 1p "$SX_PORTS")" -tls "127.0.0.1:$(sed -n 2p "$SX_PORTS")" -ca "$TLS/ca.pem"

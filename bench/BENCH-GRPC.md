@@ -50,6 +50,7 @@ it. No run in `results/call.jsonl` saw more than 3 cores of other load.
 | load generator | | h2 0.4.20, tokio 1.54.1, rustls 0.23.46 with aws-lc-rs 1.19.0 |
 | sx | the checkout | `std/proto.sx` and the messages that `proto.emit` writes from `bench.proto` into `bench/grpc/codec/sx/bench.pb.sx`; built on the host for `aarch64-linux-gnu` with `--self-contained --opt 3` |
 | sx client | the checkout | `std/grpc.sx` on `http.H2Conn`, with the TLS of mbedTLS 3.6.6, and the client of `bench.Bench` in `bench.pb.sx`; built as the codec driver is |
+| sx server | the checkout | `grpc.Server` of `std/grpc.sx` on `http.Server`, with the TLS of mbedTLS 3.6.6, and the impl of `bench.Bench` that `registerBench` of `bench.pb.sx` adds; built as the codec driver is |
 
 ## Run it again
 
@@ -201,6 +202,7 @@ The servers are in `bench/grpc/call/`:
 | cpp-callback | gRPC C++, the callback API |
 | tonic | tonic on the multi-thread tokio runtime, `tcp_nodelay` on |
 | go | grpc-go |
+| sx | `grpc.Server` of `std/grpc.sx` on `http.Server`: one server and one loop on each core, on one port with `SO_REUSEPORT`, and a fiber for each call |
 
 The load generator, `bench/grpc/call/loadgen`, is Rust on `h2` and
 tokio, with one current-thread runtime for each thread. One server runs
@@ -224,7 +226,7 @@ Each run has a warmup of 2 s and a measured window of 5 s. The latency of
 each call goes into an HDR histogram. The processor time of a call is the
 user and system time of the server process in the window (from
 `/proc/<pid>/stat`), divided by the calls. The peak RSS is the server's
-`VmHWM`. A second pass of 3 s counts allocations. For C++ and Rust, an
+`VmHWM`. A second pass of 3 s counts allocations. For C++, Rust and sx, an
 `LD_PRELOAD` library (`call/alloc/count.c`) counts each `malloc`,
 `calloc`, `realloc` and `memalign` and the bytes it asks for. grpc-go
 reads `runtime/metrics`. Its count is `/gc/heap/allocs:objects` plus

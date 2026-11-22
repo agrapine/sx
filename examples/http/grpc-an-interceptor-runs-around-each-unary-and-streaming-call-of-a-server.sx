@@ -1,0 +1,91 @@
+// The interceptor of a grpc.Server runs around each call, unary or
+// streaming: it sees the path, the kind and the metadata of the call, runs
+// the handler through `next`, and gives the status of the call. One that
+// raises without a call of `next` ends the call before the handler runs.
+@import "modules/std.sx";
+@import "modules/std/grpc.sx";
+guide :: @import "grpc/guide.pb.sx";
+
+inline if @run proto.refresh("grpc/guide.proto", "grpc/guide.pb.sx") {
+    @error("guide.pb.sx was behind: build again");
+}
+
+Atlas :: struct {}
+
+impl guide.Guide for Atlas {
+    getFeature :: (self: *Atlas, req: guide.Point) -> (guide.Feature, !grpc.Error) {
+        if req.latitude == 0 { raise grpc.Error.NotFound{"no feature at latitude 0"}; }
+        guide.Feature{ name = "a feature" }
+    }
+
+    listFeatures :: (self: *Atlas, req: guide.Rectangle, responses: grpc.Send(guide.Feature)) -> !grpc.Error {
+        try responses.send(.{ name = "one" });
+        try responses.send(.{ name = "two" });
+    }
+}
+
+// What the interceptor saw, by the kind of the call: the calls that it ran,
+// and the calls whose handler raised.
+ran : [4]i64 = .[0, 0, 0, 0];
+raised : [4]i64 = .[0, 0, 0, 0];
+refused := 0;
+
+guard :: (info: *grpc.Info, next: grpc.Next) -> !grpc.Error {
+    if (info.incoming.header("x-key") ?? "") != "open" {
+        refused += 1;
+        raise grpc.Error.PermissionDenied{concat("no key for ", info.path)};
+    }
+    k := info.kind.(i64);
+    ran[k] += 1;
+    next() catch |e| {
+        raised[k] += 1;
+        raise e;
+    };
+}
+
+serveMain :: (arg: *void) -> *void abi(.c) {
+    server : *grpc.Server = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        server.run();
+    }
+    null
+}
+
+main :: () -> i32 {
+    atlas := Atlas{};
+    server := grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1", intercept = guard }) catch |e| { print("init: {}\n", e); return 1; };
+    guide.registerGuide(*server, *atlas);
+    t, te := thread.Thread.spawn(serveMain, *server);
+    if te { return 1; }
+
+    ch := grpc.dial(format("127.0.0.1:{}", server.port())) catch |e| { print("dial: {}\n", e); return 1; };
+    client := guide.GuideClient{ channel = *ch };
+
+    _, bare := client.getFeature(.{ latitude = 1 });
+    print("a call with no key: {}\n", bare);
+    push .{ grpcOutgoing = .[.{ name = "x-key", value = "open" }] } {
+        f := client.getFeature(.{ latitude = 1 }) catch |e| { print("getFeature: {}\n", e); return 1; };
+        print("getFeature: {}\n", f.name);
+        _, none := client.getFeature(.{});
+        print("getFeature at 0: {}\n", none);
+        features := client.listFeatures(.{}) catch |e| { print("listFeatures: {}\n", e); return 1; };
+        while g := features.recv() catch |e| { print("recv: {}\n", e); null } {
+            print("listFeatures: {}\n", g.name);
+        }
+        chat := client.routeChat() catch |e| { print("routeChat: {}\n", e); return 1; };
+        chat.closeSend() catch |e| { print("closeSend: {}\n", e); return 1; };
+        _, left := chat.recv();
+        print("routeChat: {}\n", left);
+    }
+
+    ch.close();
+    server.stop();
+    t.join();
+    server.close();
+    print("refused {}\n", refused);
+    for name, k in .["unary", "serverStream", "clientStream", "bidiStream"], 0.. {
+        print("{}: ran {}, raised {}\n", name, ran[k], raised[k]);
+    }
+    0
+}

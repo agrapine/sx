@@ -23,8 +23,9 @@ Settings :: struct {
 
 // The module of sx for `set.files[0]`, owned, from context.allocator. It
 // holds each message and each enum of that file, each one of another file
-// of the set that they reach, and a client for each service of the file. A
-// name that two declarations map to raises `Invalid`.
+// of the set that they reach, and a client, a contract and a register
+// function for each service of the file. A name that two declarations map
+// to raises `Invalid`.
 emit :: (set: *schema.Set, settings: Settings = .{}) -> (string, !schema.Error) {
     e := Emitter{ set = set, settings = settings };
     try e.name();
@@ -64,9 +65,9 @@ private stop :: (e: schema.Error, site: @SourceSite) -> noreturn {
 // digits, takes a trailing `_`.
 private TAKEN : [9]string : .[ "List", "HashMap", "proto", "mem", "context", "self", "r", "t", "p" ];
 
-// The names that the code of a client uses beside them, taken in a module
-// whose .proto has a service.
-private CLIENT_TAKEN : [2]string : .[ "grpc", "req" ];
+// The names that the code of a client and of a service uses beside them,
+// taken in a module whose .proto has a service.
+private SERVICE_TAKEN : [9]string : .[ "grpc", "req", "res", "call", "service", "requests", "responses", "server", "T" ];
 
 // The field of a client that holds its channel. A method whose name maps to
 // it takes a trailing `_`.
@@ -107,6 +108,9 @@ private EnumInfo :: struct {
 
 private ClientInfo :: struct {
     name: string;
+    // The names of the contract of the service and of its register function.
+    contract: string;
+    register: string;
     // The sx name of each method.
     methods: []string;
 }
@@ -229,7 +233,7 @@ private typeName :: (name: string, client: bool) -> string {
         if t == name { return concat(name, "_"); }
     }
     if client {
-        for t in CLIENT_TAKEN {
+        for t in SERVICE_TAKEN {
             if t == name { return concat(name, "_"); }
         }
     }
@@ -364,7 +368,12 @@ private Emitter :: struct {
                 e.wantMessage(m.output);
                 methods.append(methodName(m.name));
             }
-            e.clients.append(ClientInfo{ name = typeName(concat(s.name, "Client"), true), methods = methods.items });
+            e.clients.append(ClientInfo{
+                name = typeName(concat(s.name, "Client"), true),
+                contract = typeName(s.name, true),
+                register = typeName(concat("register", s.name), true),
+                methods = methods.items,
+            });
         }
         for *f, fi in e.set.files, 0.. {
             for *m, mi in f.messages, 0.. {
@@ -449,6 +458,8 @@ private Emitter :: struct {
         for *s, si in e.set.files[0].services, 0.. {
             info : *ClientInfo = *e.clients.items[si];
             try e.take(info.name, 0, s.line);
+            try e.take(info.contract, 0, s.line);
+            try e.take(info.register, 0, s.line);
             names : List(Taken) = .{};
             for m, k in s.methods, 0.. {
                 try e.unique(*names, info.methods[k], 0, m.line);
@@ -470,7 +481,7 @@ private Emitter :: struct {
     module :: (e: *Emitter) {
         root : *schema.File = *e.set.files[0];
         client := root.services.len > 0;
-        e.put(if client then "// The messages and the clients of " else "// The messages of ");
+        e.put(if client then "// The messages, the clients and the services of " else "// The messages of ");
         e.put(fs.basename(root.path));
         if pkg := root.package {
             e.put(", package ");
@@ -489,7 +500,68 @@ private Emitter :: struct {
         for *s, si in root.services, 0.. {
             info : *ClientInfo = *e.clients.items[si];
             e.client(s, info);
+            e.contract(s, info);
+            e.register(s, info);
         }
+    }
+
+    // The contract of the service `s`: a constraint, or an interface where
+    // the settings ask for one, with a method for each method of the
+    // service. The default body of each method raises Unimplemented.
+    contract :: (e: *Emitter, s: *schema.Service, info: *ClientInfo) {
+        line(e, 0, "");
+        line(e, 0, ident(info.contract), if e.settings.service == .interface then " :: interface {" else " :: constraint {");
+        for m, k in s.methods, 0.. {
+            if k > 0 { line(e, 0, ""); }
+            input := ident(e.msg(m.input).name);
+            output := ident(e.msg(m.output).name);
+            name := ident(info.methods[k]);
+            if m.clientStreaming and m.serverStreaming {
+                line(e, 1, name, " :: (self: *Self, requests: grpc.Recv(", input, "), responses: grpc.Send(", output, ")) -> !grpc.Error {");
+            } else if m.clientStreaming {
+                line(e, 1, name, " :: (self: *Self, requests: grpc.Recv(", input, ")) -> (", output, ", !grpc.Error) {");
+            } else if m.serverStreaming {
+                line(e, 1, name, " :: (self: *Self, req: ", input, ", responses: grpc.Send(", output, ")) -> !grpc.Error {");
+            } else {
+                line(e, 1, name, " :: (self: *Self, req: ", input, ") -> (", output, ", !grpc.Error) {");
+            }
+            line(e, 2, "raise grpc.Error.Unimplemented{\"method ", m.name, " not implemented\"};");
+            line(e, 1, "}");
+        }
+        line(e, 0, "}");
+    }
+
+    // The register function of the service `s`: it adds each method of the
+    // service to a `grpc.Server`, served by an impl of the contract.
+    register :: (e: *Emitter, s: *schema.Service, info: *ClientInfo) {
+        contract := ident(info.contract);
+        line(e, 0, "");
+        if e.settings.service == .interface {
+            line(e, 0, ident(info.register), " :: (server: *grpc.Server, service: ", contract, ") {");
+        } else {
+            line(e, 0, ident(info.register), " :: (server: *grpc.Server, service: *$T/", contract, ") {");
+        }
+        for m, k in s.methods, 0.. {
+            input := ident(e.msg(m.input).name);
+            output := ident(e.msg(m.output).name);
+            name := ident(info.methods[k]);
+            path := concat("\"/", s.fullName, "/", m.name, "\"");
+            kind := if m.clientStreaming and m.serverStreaming then ".bidiStream" else if m.clientStreaming then ".clientStream" else if m.serverStreaming then ".serverStream" else ".unary";
+            line(e, 1, "server.add(", path, ", ", kind, ", |call: *grpc.ServerCall|_{ service } -> !grpc.Error {");
+            if m.clientStreaming and m.serverStreaming {
+                line(e, 2, "try service.", name, "(call.recv(", input, "), call.send(", output, "));");
+            } else if m.clientStreaming {
+                line(e, 2, "res := try service.", name, "(call.recv(", input, "));");
+                line(e, 2, "try call.write(*res);");
+            } else if m.serverStreaming {
+                line(e, 2, "try service.", name, "(try call.request(", input, "), call.send(", output, "));");
+            } else {
+                line(e, 2, "res := try service.", name, "(try call.request(", input, "));");
+                line(e, 2, "try call.write(*res);");
+            }
+            line(e, 1, "});");
+        }
+        line(e, 0, "}");
     }
 
     // The client of the service `s`: a struct on a `grpc.Channel`, with a
