@@ -5,5 +5,6 @@
 #   bash bench/grpc/codec/sx/build.sh
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
-./zig-out/bin/sx build --target aarch64-linux-gnu --self-contained --opt 3 \
+TARGET=${TARGET:-aarch64-linux-gnu}
+./zig-out/bin/sx build --target "$TARGET" --self-contained --opt 3 \
     bench/grpc/codec/sx/main.sx -o bench/grpc/codec/sx/codec-sx

@@ -6,7 +6,8 @@
 #   bash bench/grpc/call/sx/build.sh
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
-./zig-out/bin/sx build --target aarch64-linux-gnu --self-contained --opt 3 \
+TARGET=${TARGET:-aarch64-linux-gnu}
+./zig-out/bin/sx build --target "$TARGET" --self-contained --opt 3 \
     bench/grpc/call/sx/main.sx -o bench/grpc/call/sx/client-sx
-./zig-out/bin/sx build --target aarch64-linux-gnu --self-contained --opt 3 \
+./zig-out/bin/sx build --target "$TARGET" --self-contained --opt 3 \
     bench/grpc/call/sx/server.sx -o bench/grpc/call/sx/server-sx
