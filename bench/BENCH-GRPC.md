@@ -829,7 +829,7 @@ The sx client, stream calls, saturated, median over its time runs:
 
 ### Reading the x86-64 numbers
 
-- The sx server gives the most calls a second in each of the 32 cells. With
+- The sx server gives the most calls a second in each of the 16 cells. With
   one call in flight, it gives 1.02 to 1.31 times the calls of the fastest
   other server, tonic in each cell. With 128 calls in flight, it gives 2.70
   to 4.19 times.
