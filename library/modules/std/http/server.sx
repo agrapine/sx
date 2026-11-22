@@ -566,9 +566,10 @@ private Conn :: struct {
     fiberH: usize = 0;
     fiberDone: bool = false;
     fiberEarly: bool = false;
-    // CONN_H2: the connection, until it ends. h2Ended marks a connection
-    // that ended by itself, whose slot the loop closes after the drive.
-    h2: *H2ServerConn = null;
+    // CONN_H2: the connection and its fiber, until it ends. h2Ended marks a
+    // connection that ended by itself, whose slot the loop closes after the
+    // drive.
+    h2: ?H2Fiber = null;
     h2Ended: bool = false;
     served: i64 = 0;
     closeAfter: bool = false;
@@ -1204,6 +1205,15 @@ private runHandlerJob :: (arg: usize) {
     a.deallocBytes(job);
 }
 
+// An HTTP/2 connection of a slot, and the handle of the fiber that serves it.
+// The loop thread runs outside the fibers, where `context.io` wakes no fiber:
+// it wakes that fiber through `Config.fibers` after each change it makes to
+// the connection.
+private H2Fiber :: struct {
+    conn: *H2ServerConn;
+    fiber: usize;
+}
+
 // The `ended` of an HTTP/2 connection: `ctx` is the *Server. The loop closes
 // the slot after the drive.
 private h2SlotEnded :: (ctx: usize, slot: i64, gen: i64) {
@@ -1814,8 +1824,9 @@ Server :: struct {
         wasActive := conn.state != CONN_FREE;
         // The fiber of an HTTP/2 connection owns its socket and its TLS
         // session, and closes the fd once it ends.
-        if conn.h2 != null {
-            conn.h2.stop();
+        if h := conn.h2 {
+            h.conn.stop();
+            self.cfg.fibers.wake(h.fiber);
             conn.h2 = null;
             self.stClosed += 1;
             self.emit(EventKind.CLOSE, slot, 0);
@@ -2076,11 +2087,18 @@ Server :: struct {
             slot = slot, gen = c.gen,
         };
         initial := string{ ptr = c.readBuf, len = c.readLen };
-        c.h2 = H2ServerConn.open(self.ownAlloc, c.fd, c.tls, opts, initial);
+        h2 := H2ServerConn.open(self.ownAlloc, c.fd, c.tls, opts, initial);
         c.tls = null;
         c.readLen = 0;
         c.resetParse();
-        self.cfg.fibers.spawn(@reinterpret(*void, h2ServeConn), c.h2);
+        // The fiber and the fibers of its streams take the allocator of
+        // their spawn. `close` can run them after `run` and its scope
+        // returned, so they take the server's own allocator.
+        fiber : usize = 0;
+        push .{ allocator = self.ownAlloc } {
+            fiber = self.cfg.fibers.spawn(@reinterpret(*void, h2ServeConn), h2);
+        }
+        c.h2 = H2Fiber{ conn = h2, fiber = fiber };
         self.fiberSpawned = true;
     }
 
@@ -2250,8 +2268,9 @@ Server :: struct {
             c := self.conns[i];
             if c.state == CONN_KEEPALIVE or c.state == CONN_TLS_HANDSHAKE or c.state == CONN_LINGER or (c.state == CONN_READING and c.readLen == 0) {
                 self.connClose(i);
-            } else if c.h2 != null {
-                c.h2.drain();
+            } else if h := c.h2 {
+                h.conn.drain();
+                self.cfg.fibers.wake(h.fiber);
             }
             i += 1;
         }
