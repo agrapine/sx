@@ -108,6 +108,9 @@ run_one() {
     kill "$SERVER_PID"
     wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=
+    # A server on io_uring gives its port back after it exits, once the
+    # kernel tears its ring down.
+    while ss -Htln "sport = :$PORT" | grep -q .; do sleep 0.01; done
 }
 
 for pass in $PASSES; do
