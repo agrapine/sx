@@ -727,10 +727,53 @@ test "emit: abiCoerceParamType coerces C-ABI structs by size bucket" {
     try std.testing.expect(arm.abiCoerceParamType(sl, arm.toLLVMType(sl)) == arm.cached_ptr);
     // Scalars pass through unchanged.
     try std.testing.expect(arm.abiCoerceParamType(.i32, arm.toLLVMType(.i32)) == arm.toLLVMType(.i32));
-    // A flat float struct is its LLVM struct off AArch64, and an HFA `[k x base]` on it.
-    try std.testing.expect(x86.abiCoerceParamType(hfa_f, x86.toLLVMType(hfa_f)) == x86.toLLVMType(hfa_f));
+    // AArch64 uses HFA `[k x base]`; System V AMD64 packs eightbytes into
+    // `<2 x float>` / `{ <2 x float>, <2 x float> }` / `{ double, double }`.
+    const vec2f = internStruct(&module, "Vec2f", &.{ .f32, .f32 });
+    const dquad = internStruct(&module, "DQuad", &.{ .f64, .f64, .f64, .f64 });
+    const x86_v2f = cc.LLVMVectorType(x86.cached_f32, 2);
+    var x86_v4f_elems = [_]cc.LLVMTypeRef{ x86_v2f, x86_v2f };
+    const x86_v4f = cc.LLVMStructTypeInContext(x86.context, &x86_v4f_elems, 2, 0);
+    try std.testing.expect(x86.abiCoerceParamType(vec2f, x86.toLLVMType(vec2f)) == x86_v2f);
+    try std.testing.expect(x86.abiCoerceParamType(hfa_f, x86.toLLVMType(hfa_f)) == x86_v4f);
+    try std.testing.expect(x86.needsByval(dquad, x86.toLLVMType(dquad), true));
+    try std.testing.expect(!arm.needsByval(dquad, arm.toLLVMType(dquad), true));
     try std.testing.expect(arm.abiCoerceParamType(hfa_f, arm.toLLVMType(hfa_f)) == cc.LLVMArrayType2(arm.cached_f32, 4));
     try std.testing.expect(arm.abiCoerceParamType(hfa_d, arm.toLLVMType(hfa_d)) == cc.LLVMArrayType2(arm.cached_f64, 2));
+}
+
+test "emit: System V AMD64 classifies unions, mixed aggregates, and register exhaustion" {
+    const alloc = std.testing.allocator;
+    var module = Module.init(alloc);
+    defer module.deinit();
+
+    const union_fi = module.types.intern(.{ .@"union" = .{ .name = str(&module, "FI"), .fields = ownedFields(&module, &.{ .f32, .i32 }) } });
+    const f32x2 = module.types.arrayOf(.f32, 2);
+    const union_hu = module.types.intern(.{ .@"union" = .{ .name = str(&module, "HU"), .fields = ownedFields(&module, &.{ .f32, f32x2 }) } });
+    const mixed = internStruct(&module, "Mixed", &.{ .i64, .f64 });
+    const three_f = internStruct(&module, "ThreeF", &.{ .f32, .f32, .f32 });
+
+    var x86 = LLVMEmitter.init(alloc, &module, "test_sysv_abi", .{ .triple = "x86_64-linux-gnu" });
+    defer x86.deinit();
+
+    const v2f = cc.LLVMVectorType(x86.cached_f32, 2);
+    var mixed_elems = [_]cc.LLVMTypeRef{ x86.cached_i64, x86.cached_f64 };
+    const mixed_expected = cc.LLVMStructTypeInContext(x86.context, &mixed_elems, 2, 0);
+    var three_f_elems = [_]cc.LLVMTypeRef{ v2f, x86.cached_f32 };
+    const three_f_expected = cc.LLVMStructTypeInContext(x86.context, &three_f_elems, 2, 0);
+
+    try std.testing.expect(x86.abiCoerceParamType(union_fi, x86.toLLVMType(union_fi)) == x86.cached_i32);
+    try std.testing.expect(x86.abiCoerceParamType(union_hu, x86.toLLVMType(union_hu)) == v2f);
+    try std.testing.expect(x86.abiCoerceParamType(mixed, x86.toLLVMType(mixed)) == mixed_expected);
+    try std.testing.expect(x86.abiCoerceParamType(three_f, x86.toLLVMType(three_f)) == three_f_expected);
+
+    // Exhausting SSE registers forces a two-eightbyte SSE aggregate to pass indirectly.
+    var budget = x86.abiLowering().initRegBudget(false);
+    for (0..7) |_| {
+        _ = x86.abiLowering().classifyParam(.f64, x86.cached_f64, true, &budget);
+    }
+    try std.testing.expect(x86.abiLowering().classifyParam(three_f, x86.toLLVMType(three_f), true, &budget) == .indirect);
+    try std.testing.expect(x86.abiLowering().classifyParam(union_hu, x86.toLLVMType(union_hu), true, &budget) == .direct);
 }
 
 // Default ABI must pack ≤8-byte non-HFA structs (Color-shaped

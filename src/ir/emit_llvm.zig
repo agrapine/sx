@@ -1923,13 +1923,20 @@ pub const LLVMEmitter = struct {
         const param_count: c_uint = @intCast(func.params.len + sret_offset);
         const param_types = self.alloc.alloc(c.LLVMTypeRef, func.params.len + sret_offset) catch unreachable;
         defer self.alloc.free(param_types);
+        const byval_types = self.alloc.alloc(?c.LLVMTypeRef, func.params.len) catch unreachable;
+        defer self.alloc.free(byval_types);
         if (uses_sret) param_types[0] = self.cached_ptr;
+        var reg_budget = self.abiLowering().initRegBudget(uses_sret);
         for (func.params, 0..) |param, j| {
             const llvm_ty = self.toLLVMType(param.ty);
-            param_types[j + sret_offset] = if (needs_c_abi)
-                self.abiCoerceParamTypeEx(param.ty, llvm_ty, func.is_extern)
-            else
-                self.abiCoerceDefaultParamType(param.ty, llvm_ty);
+            byval_types[j] = null;
+            if (needs_c_abi) {
+                const cross = self.abiLowering().classifyParam(param.ty, llvm_ty, func.is_extern, &reg_budget);
+                param_types[j + sret_offset] = cross.llvmType(self.cached_ptr);
+                if (cross == .indirect) byval_types[j] = llvm_ty;
+            } else {
+                param_types[j + sret_offset] = self.abiCoerceDefaultParamType(param.ty, llvm_ty);
+            }
         }
 
         const is_var_arg: c_int = if (func.is_c_variadic) 1 else 0;
@@ -1949,6 +1956,12 @@ pub const LLVMEmitter = struct {
             const sret_attr = c.LLVMCreateTypeAttribute(self.context, sret_kind, raw_ret_ty);
             const param1_idx: c.LLVMAttributeIndex = @bitCast(@as(i32, 1));
             c.LLVMAddAttributeAtIndex(llvm_func, param1_idx, sret_attr);
+        }
+        if (needs_c_abi and self.abiLowering().usesLlvmByvalAttr()) {
+            for (byval_types, 0..) |maybe_raw, j| {
+                const raw_ty = maybe_raw orelse continue;
+                self.markByvalParam(llvm_func, @intCast(j + sret_offset + 1), raw_ty);
+            }
         }
 
         // Set linkage. Every function that reaches here is runtime-reachable (the
@@ -1999,10 +2012,9 @@ pub const LLVMEmitter = struct {
             }
         }
 
-        // A C-ABI aggregate `needsByval` selects passes as a pointer to a copy
-        // the callee owns, with no LLVM `byval` attribute: `byval` lowers the
-        // copy onto the stack, where clang's AArch64 and Win64 callees expect
-        // the pointer in a register.
+        // On AArch64 and Win64, an indirect C-ABI aggregate passes as a plain
+        // pointer in a register (no LLVM `byval`). On System V AMD64 it carries
+        // `byval(<T>) align N` above so LLVM copies it on the stack.
 
         self.func_map.put(func_idx, llvm_func) catch unreachable;
     }
@@ -2066,9 +2078,11 @@ pub const LLVMEmitter = struct {
             const entry_key = makeBlockKey(func_idx, 0);
             const entry_bb = self.block_map.get(entry_key) orelse unreachable;
             c.LLVMPositionBuilderAtEnd(self.builder, entry_bb);
+            var reg_budget = self.abiLowering().initRegBudget(fn_uses_sret);
             for (func.params, 0..) |param, pi| {
                 const raw_llvm_ty = self.toLLVMType(param.ty);
-                if (!self.isMemoryResident(param.ty) and self.needsByval(param.ty, raw_llvm_ty, func.is_extern)) {
+                const cross = self.abiLowering().classifyParam(param.ty, raw_llvm_ty, func.is_extern, &reg_budget);
+                if (!self.isMemoryResident(param.ty) and cross == .indirect) {
                     const ptr_val = c.LLVMGetParam(llvm_func, @intCast(pi + param_sret_offset));
                     const loaded = c.LLVMBuildLoad2(self.builder, raw_llvm_ty, ptr_val, "byval.load");
                     self.ref_map.put(@intCast(pi), loaded) catch unreachable;
@@ -2764,6 +2778,29 @@ pub const LLVMEmitter = struct {
         c.LLVMAddCallSiteAttribute(call, param1_idx, c.LLVMCreateTypeAttribute(self.context, sret_kind, ret_llvm));
     }
 
+    /// Mark parameter `param_idx_1based` of `llvm_func` with `byval(<raw_llvm>) align N`.
+    pub fn markByvalParam(self: *LLVMEmitter, llvm_func: c.LLVMValueRef, param_idx_1based: u32, raw_llvm: c.LLVMTypeRef) void {
+        const idx: c.LLVMAttributeIndex = @bitCast(param_idx_1based);
+        if (c.LLVMGetAttributeCountAtIndex(llvm_func, idx) > 0) return;
+        const byval_kind = c.LLVMGetEnumAttributeKindForName("byval", 5);
+        const align_kind = c.LLVMGetEnumAttributeKindForName("align", 5);
+        const dl = c.LLVMGetModuleDataLayout(self.llvm_module);
+        const abi_align: u64 = @max(@as(u64, 8), c.LLVMABIAlignmentOfType(dl, raw_llvm));
+        c.LLVMAddAttributeAtIndex(llvm_func, idx, c.LLVMCreateTypeAttribute(self.context, byval_kind, raw_llvm));
+        c.LLVMAddAttributeAtIndex(llvm_func, idx, c.LLVMCreateEnumAttribute(self.context, align_kind, abi_align));
+    }
+
+    /// Mark argument `arg_idx_1based` of `call` with `byval(<raw_llvm>) align N`.
+    pub fn markByvalCallArg(self: *LLVMEmitter, call: c.LLVMValueRef, arg_idx_1based: u32, raw_llvm: c.LLVMTypeRef) void {
+        const idx: c.LLVMAttributeIndex = @bitCast(arg_idx_1based);
+        const byval_kind = c.LLVMGetEnumAttributeKindForName("byval", 5);
+        const align_kind = c.LLVMGetEnumAttributeKindForName("align", 5);
+        const dl = c.LLVMGetModuleDataLayout(self.llvm_module);
+        const abi_align: u64 = @max(@as(u64, 8), c.LLVMABIAlignmentOfType(dl, raw_llvm));
+        c.LLVMAddCallSiteAttribute(call, idx, c.LLVMCreateTypeAttribute(self.context, byval_kind, raw_llvm));
+        c.LLVMAddCallSiteAttribute(call, idx, c.LLVMCreateEnumAttribute(self.context, align_kind, abi_align));
+    }
+
     // ── Comparison helpers ────────────────────────────────────────────
 
     /// The discriminant of a payload-carrying error channel; any other value
@@ -3318,6 +3355,19 @@ pub const LLVMEmitter = struct {
                 }
             }
         }
+        // Struct ↔ Vector (C ABI coercion: e.g. { float, float } ↔ <2 x float>).
+        // Checked before scalar → vector splat.
+        if ((val_kind == c.LLVMStructTypeKind and param_kind == c.LLVMVectorTypeKind) or
+            (val_kind == c.LLVMVectorTypeKind and param_kind == c.LLVMStructTypeKind))
+        {
+            return self.bitPunViaStack(val, param_ty, "abi.vec");
+        }
+        // Struct ↔ Float/Double (C ABI coercion: e.g. { float } ↔ float, { double } ↔ double).
+        if ((val_kind == c.LLVMStructTypeKind and (param_kind == c.LLVMFloatTypeKind or param_kind == c.LLVMDoubleTypeKind)) or
+            ((val_kind == c.LLVMFloatTypeKind or val_kind == c.LLVMDoubleTypeKind) and param_kind == c.LLVMStructTypeKind))
+        {
+            return self.bitPunViaStack(val, param_ty, "abi.fp");
+        }
         // Scalar → Vector (splat: broadcast scalar to all lanes)
         if (param_kind == c.LLVMVectorTypeKind or param_kind == c.LLVMScalableVectorTypeKind) {
             const vec_elem_ty = c.LLVMGetElementType(param_ty);
@@ -3372,15 +3422,18 @@ pub const LLVMEmitter = struct {
             _ = c.LLVMBuildStore(self.builder, val, tmp);
             return c.LLVMBuildLoad2(self.builder, param_ty, tmp, "abi.ret.coerce.arr");
         }
-        // Struct → Struct of the same size (a wasm32 union and the struct of
-        // its one member), through memory.
+        // Struct → Struct (C ABI coerced layouts, e.g. wasm32 single-member
+        // union or SysV AMD64 `{ <2 x float>, <2 x float> }` / `{ i64, i32 }`).
         if (val_kind == c.LLVMStructTypeKind and param_kind == c.LLVMStructTypeKind) {
             const dl = c.LLVMGetModuleDataLayout(self.llvm_module);
-            if (c.LLVMABISizeOfType(dl, val_ty) == c.LLVMABISizeOfType(dl, param_ty)) {
+            const val_size = c.LLVMABISizeOfType(dl, val_ty);
+            const param_size = c.LLVMABISizeOfType(dl, param_ty);
+            if (val_size == param_size) {
                 const tmp = self.buildEntryAlloca(val_ty, "abi.pun");
                 _ = c.LLVMBuildStore(self.builder, val, tmp);
                 return c.LLVMBuildLoad2(self.builder, param_ty, tmp, "abi.pun.ld");
             }
+            return self.bitPunViaStack(val, param_ty, "abi.pun.ld");
         }
         // Array → Ptr (array decay: alloca + GEP to first element)
         if (val_kind == c.LLVMArrayTypeKind and param_kind == c.LLVMPointerTypeKind) {
@@ -3395,6 +3448,23 @@ pub const LLVMEmitter = struct {
             return c.LLVMBuildIntToPtr(self.builder, val, param_ty, "ca.itp");
         }
         return val;
+    }
+
+    fn bitPunViaStack(self: *LLVMEmitter, val: c.LLVMValueRef, dst_ty: c.LLVMTypeRef, name: [*:0]const u8) c.LLVMValueRef {
+        const src_ty = c.LLVMTypeOf(val);
+        const dl = c.LLVMGetModuleDataLayout(self.llvm_module);
+        const src_size = c.LLVMABISizeOfType(dl, src_ty);
+        const dst_size = c.LLVMABISizeOfType(dl, dst_ty);
+        const src_align = c.LLVMABIAlignmentOfType(dl, src_ty);
+        const dst_align = c.LLVMABIAlignmentOfType(dl, dst_ty);
+        const alloc_ty = if (dst_size >= src_size) dst_ty else src_ty;
+        const tmp = self.buildEntryAlloca(alloc_ty, "abi.pun");
+        c.LLVMSetAlignment(tmp, @max(src_align, dst_align));
+        if (dst_size > src_size) {
+            _ = c.LLVMBuildStore(self.builder, c.LLVMConstNull(alloc_ty), tmp);
+        }
+        _ = c.LLVMBuildStore(self.builder, val, tmp);
+        return c.LLVMBuildLoad2(self.builder, dst_ty, tmp, name);
     }
 
     /// Look up the IR type of a Ref in the current function (for store coercion).
@@ -3447,7 +3517,7 @@ pub const LLVMEmitter = struct {
         return .{ .e = self };
     }
 
-    fn abiLowering(self: *LLVMEmitter) llvm_abi.AbiLowering {
+    pub fn abiLowering(self: *LLVMEmitter) llvm_abi.AbiLowering {
         return .{ .e = self };
     }
 
