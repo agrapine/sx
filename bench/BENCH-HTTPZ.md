@@ -9,6 +9,23 @@ one host/session; re-baseline before drawing deltas. **Never bench
 while another compiler build runs on the machine** — a concurrent
 `zig build` depresses a reading by up to 30%.
 
+## Board
+
+```sh
+./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+.sx-tmp/report --board http bench/results/httpz.jsonl
+```
+
+### 2026-07-02, Apple M5 Max
+
+fiber handler model
+
+| implementation | close each request | requests/s | against sx inline | keep-alive | requests/s | against sx inline |
+|---|---|---:|---:|---|---:|---:|
+| **sx inline** | `████████████████████████` | **38.7 k/s** | **sx inline** | `████████████████████████` | **218 k/s** | **sx inline** |
+| sx pool(4) |  | — |  | `██████████████▎` | 129 k/s | −88.9 k/s |
+| zig |  | — |  | `████▏` | 37.8 k/s | −180 k/s |
+
 ## 2026-07-02 — perf pass, Apple M5 Max, macOS 25.4.0
 
 | scenario | baseline | + TCP_NODELAY | + O(1) slot/deadline | + single-pass serialization | final |

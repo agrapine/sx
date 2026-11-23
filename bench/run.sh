@@ -15,6 +15,9 @@ REQUESTS=${1:-50000}
 CONCURRENCY=${2:-50}
 WARMUP=1000
 BENCH_FAILURES=0
+BENCH_DATE=$(date -u '+%Y-%m-%d')
+BENCH_LABEL=${BENCH_LABEL:-$(git rev-parse --short HEAD 2>/dev/null || echo run)}
+HTTPZ_RESULTS=${HTTPZ_RESULTS:-bench/results/httpz.jsonl}
 SX_PORT=8080
 SXP_PORT=8082          # sx, pool mode
 ZIG_PORT=8081
@@ -32,9 +35,12 @@ trap cleanup EXIT
 
 if ! command -v ab >/dev/null 2>&1; then echo "need ApacheBench (ab) on PATH"; exit 1; fi
 
+CPU=$( (sysctl -n machdep.cpu.brand_string 2>/dev/null) || (grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2) || echo '?')
+CPU=$(printf '%s' "$CPU" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
 echo -e "${BOLD}=== std/http benchmark ===${RESET}"
 echo "host:    $(uname -msr)"
-echo "cpu:     $( (sysctl -n machdep.cpu.brand_string 2>/dev/null) || (grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2) || echo '?')"
+echo "cpu:     $CPU"
 echo "ab:      $(ab -V 2>/dev/null | head -1)"
 echo "load:    ${REQUESTS} requests @ concurrency ${CONCURRENCY} (warmup ${WARMUP})"
 echo ""
@@ -84,7 +90,22 @@ stop_rss_monitor() {
     fi
 }
 
-# $1 label  $2 port  $3 color  $4 extra-ab-args  $5 server-pid
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+append_result() {
+    local scenario=$1 rps=$2
+    mkdir -p "$(dirname "$HTTPZ_RESULTS")"
+    printf '{"date":"%s","cpu":"%s","run":"%s","scenario":"%s","requests_per_s":%s}\n' \
+        "$(json_escape "$BENCH_DATE")" \
+        "$(json_escape "$CPU")" \
+        "$(json_escape "$BENCH_LABEL")" \
+        "$(json_escape "$scenario")" \
+        "$rps" >> "$HTTPZ_RESULTS"
+}
+
+# $1 label  $2 port  $3 color  $4 extra-ab-args  $5 server-pid  $6 scenario
 run_bench() {
     echo -e "${BOLD}${3}--- $1 (port $2) ---${RESET}"
     start_rss_monitor "$5"
@@ -96,6 +117,11 @@ run_bench() {
     echo "$ab_output" | grep -E 'Requests per second|Time per request|Transfer rate|Failed requests|Complete requests|Total transferred' || true
     if [ "$ab_status" -ne 0 ]; then
         echo "$ab_output" | tail -5
+    else
+        rps=$(printf '%s\n' "$ab_output" | awk '/Requests per second:/ { print $4; exit }')
+        if [ -n "$rps" ]; then
+            append_result "$6" "$rps"
+        fi
     fi
     stop_rss_monitor
     if [ "$ab_status" -ne 0 ]; then
@@ -107,30 +133,30 @@ run_bench() {
 
 # sx, inline mode, plain (Connection: close per ab default)
 PORT=$SX_PORT .sx-tmp/sx-server >/dev/null 2>&1 & SX_PID=$!; wait_for_port $SX_PORT
-run_bench "sx inline — plain"      $SX_PORT "$GREEN" ""   "$SX_PID"
-run_bench "sx inline — keep-alive" $SX_PORT "$GREEN" "-k" "$SX_PID"
+run_bench "sx inline — plain"      $SX_PORT "$GREEN" ""   "$SX_PID" "inline plain"
+run_bench "sx inline — keep-alive" $SX_PORT "$GREEN" "-k" "$SX_PID" "inline keep-alive"
 kill "$SX_PID" 2>/dev/null; wait "$SX_PID" 2>/dev/null || true; SX_PID=""; sleep 0.3
 
 # sx, pool mode (4 workers)
 PORT=$SXP_PORT SX_HTTP_POOL=4 .sx-tmp/sx-server >/dev/null 2>&1 & SXP_PID=$!; wait_for_port $SXP_PORT
-run_bench "sx pool(4) — keep-alive" $SXP_PORT "$GREEN" "-k" "$SXP_PID"
+run_bench "sx pool(4) — keep-alive" $SXP_PORT "$GREEN" "-k" "$SXP_PID" "pool(4) keep-alive"
 kill "$SXP_PID" 2>/dev/null; wait "$SXP_PID" 2>/dev/null || true; SXP_PID=""; sleep 0.3
 
 if [ "$HAVE_ZIG" = 1 ]; then
     .sx-tmp/zig-server >/dev/null 2>&1 & ZIG_PID=$!; wait_for_port $ZIG_PORT
-    run_bench "zig baseline — keep-alive" $ZIG_PORT "$CYAN" "-k" "$ZIG_PID"
+    run_bench "zig baseline — keep-alive" $ZIG_PORT "$CYAN" "-k" "$ZIG_PID" "zig keep-alive"
     kill "$ZIG_PID" 2>/dev/null; wait "$ZIG_PID" 2>/dev/null || true; ZIG_PID=""
 fi
 
 if [ "$HAVE_GO" = 1 ]; then
     PORT=$GO_PORT .sx-tmp/go-server >/dev/null 2>&1 & GO_PID=$!; wait_for_port $GO_PORT
-    run_bench "go baseline — keep-alive" $GO_PORT "$CYAN" "-k" "$GO_PID"
+    run_bench "go baseline — keep-alive" $GO_PORT "$CYAN" "-k" "$GO_PID" "go keep-alive"
     kill "$GO_PID" 2>/dev/null; wait "$GO_PID" 2>/dev/null || true; GO_PID=""
 fi
 
 if [ "$HAVE_RUST" = 1 ]; then
     PORT=$RUST_PORT bench/rust-http-server/target/release/rust-http-server >/dev/null 2>&1 & RUST_PID=$!; wait_for_port $RUST_PORT
-    run_bench "rust baseline — keep-alive" $RUST_PORT "$CYAN" "-k" "$RUST_PID"
+    run_bench "rust baseline — keep-alive" $RUST_PORT "$CYAN" "-k" "$RUST_PID" "rust keep-alive"
     kill "$RUST_PID" 2>/dev/null; wait "$RUST_PID" 2>/dev/null || true; RUST_PID=""
 fi
 

@@ -16,18 +16,20 @@ BENCH_BASELINE_REPO="${BENCH_BASELINE_REPO:-}"
 BENCH_BASELINE_STDLIB_REF="${BENCH_BASELINE_STDLIB_REF:-HEAD}"
 BENCH_ENFORCE_BASELINE="${BENCH_ENFORCE_BASELINE:-1}"
 BENCHMARK_MARKDOWN="${BENCHMARK_MARKDOWN:-docs/benchmarks/compression.md}"
+BENCHMARK_JSONL="${BENCHMARK_JSONL:-docs/benchmarks/compression.jsonl}"
 
 BASELINE_NOISE_PERCENT=1
 BASELINE_NOISE_NS=10000
 MINIZ_COMMIT=77d0dce8627735138c51770d1799a1ef48f2117d
 
 SCRATCH_ROOT=.sx-tmp/bench-compress
-mkdir -p "$SCRATCH_ROOT" "$(dirname "$BENCHMARK_MARKDOWN")"
+mkdir -p "$SCRATCH_ROOT" "$(dirname "$BENCHMARK_MARKDOWN")" "$(dirname "$BENCHMARK_JSONL")"
 LOCK_DIR="$SCRATCH_ROOT/lock"
 RUN_DIR=$(mktemp -d "$SCRATCH_ROOT/run.XXXXXX")
 SX_ENCODE="$RUN_DIR/sx-encode"
 SX_DECODE="$RUN_DIR/sx-decode"
 SX_EXACT="$RUN_DIR/sx-exact"
+REPORT_BIN="$RUN_DIR/report"
 C_BENCH="$RUN_DIR/miniz-c"
 BASELINE_ENCODE="$RUN_DIR/baseline-encode"
 BASELINE_DECODE="$RUN_DIR/baseline-decode"
@@ -405,6 +407,31 @@ policy_assert "large aggregate gain offsets a regression" "$(baseline_gate_statu
 policy_assert "percentage gain boundary does not offset" "$(baseline_gate_status 1 -10000 -10001)" FAIL
 policy_assert "absolute gain boundary does not offset" "$(baseline_gate_status 1 -10001 -10000)" FAIL
 
+write_jsonl() {
+    local jsonl_tmp="${BENCHMARK_JSONL}.tmp.$$"
+    local corpus level input packed encode_ns decode_ns
+    {
+        for corpus in repetitive incompressible; do
+            for level in 1 6 9; do
+                input=$(read_metric "$SX_LOG" "$corpus" "$level" input)
+                packed=$(read_metric "$SX_LOG" "$corpus" "$level" packed)
+                encode_ns=$(read_metric "$SX_LOG" "$corpus" "$level" encode_ns)
+                decode_ns=$(read_metric "$SX_LOG" "$corpus" "$level" decode_ns)
+                printf '{"impl":"sx","corpus":"%s","level":%s,"input":%s,"packed":%s,"encode_ns":%s,"decode_ns":%s}\n' \
+                    "$corpus" "$level" "$input" "$packed" "$encode_ns" "$decode_ns"
+                input=$(read_metric "$C_LOG" "$corpus" "$level" input)
+                packed=$(read_metric "$C_LOG" "$corpus" "$level" packed)
+                encode_ns=$(read_metric "$C_LOG" "$corpus" "$level" encode_ns)
+                decode_ns=$(read_metric "$C_LOG" "$corpus" "$level" decode_ns)
+                printf '{"impl":"miniz","corpus":"%s","level":%s,"input":%s,"packed":%s,"encode_ns":%s,"decode_ns":%s}\n' \
+                    "$corpus" "$level" "$input" "$packed" "$encode_ns" "$decode_ns"
+            done
+        done
+    } > "$jsonl_tmp"
+    mv "$jsonl_tmp" "$BENCHMARK_JSONL"
+    echo "jsonl results: $BENCHMARK_JSONL"
+}
+
 write_markdown() {
     local report_tmp="${BENCHMARK_MARKDOWN}.tmp.$$"
     local overall_status=PASS corpus level sx_input sx_packed sx_encode sx_decode c_encode c_decode identity
@@ -463,6 +490,15 @@ write_markdown() {
         cat "$SX_EXACT_LOG"
         echo '```'
         echo "</details>"
+        echo
+        echo "## Board"
+        echo
+        echo '```sh'
+        echo './zig-out/bin/sx build bench/report.sx -o .sx-tmp/report'
+        echo '.sx-tmp/report --board zlib docs/benchmarks/compression.jsonl'
+        echo '```'
+        echo
+        "$REPORT_BIN" --board zlib "$BENCHMARK_JSONL"
         echo
         echo "## Latency and exact output"
         echo
@@ -577,6 +613,7 @@ stage="building current SX public-codec benchmarks"
 env SX_STDLIB_PATH="$ROOT/library" "$FROZEN_SX_BIN" build --opt 3 --cpu "$BENCH_CPU" -o "$SX_ENCODE" tests/bench_compress_encode.sx
 env SX_STDLIB_PATH="$ROOT/library" "$FROZEN_SX_BIN" build --opt 3 --cpu "$BENCH_CPU" -o "$SX_DECODE" tests/bench_compress_decode.sx
 env SX_STDLIB_PATH="$ROOT/library" "$FROZEN_SX_BIN" build --opt 3 --cpu "$BENCH_CPU" -o "$SX_EXACT" tests/bench_compress_exact.sx
+env SX_STDLIB_PATH="$ROOT/library" "$FROZEN_SX_BIN" build -o "$REPORT_BIN" bench/report.sx
 
 baseline_available=0
 baseline_label=""
@@ -765,6 +802,9 @@ if [[ "$sx_frozen_hash_before" != "$sx_frozen_hash_after" ||
     echo "source after:  $sx_source_hash_after" >&2
     exit 2
 fi
+
+stage="writing benchmark JSONL"
+write_jsonl
 
 stage="writing benchmark Markdown"
 write_markdown
