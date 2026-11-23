@@ -1925,6 +1925,23 @@ pub const Ops = struct {
                     self.e.mapRef(c.LLVMBuildCall2(self.e.builder, self.e.getMathF64Type(), f, &args, 1, @tagName(bi.builtin)));
                 }
             },
+            .clz, .ctz, .pop_count => {
+                const val = self.e.resolveRef(bi.args[0]);
+                var overloads = [_]c.LLVMTypeRef{c.LLVMTypeOf(val)};
+                const name: []const u8 = switch (bi.builtin) {
+                    .clz => "llvm.ctlz",
+                    .ctz => "llvm.cttz",
+                    else => "llvm.ctpop",
+                };
+                const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                // A zero input is defined: its count is the width.
+                var args = [_]c.LLVMValueRef{ val, c.LLVMConstInt(self.e.cached_i1, 0, 0) };
+                const arity: c_uint = if (bi.builtin == .pop_count) 1 else 2;
+                const count = c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, arity, @tagName(bi.builtin));
+                self.e.mapRef(c.LLVMBuildZExtOrBitCast(self.e.builder, count, self.e.cached_i64, "count"));
+            },
             .type_name => {
                 // Dynamic `type_name(t)` at runtime: resolve the TypeId
                 // the arg denotes (reading an `Any`'s runtime type-tag,

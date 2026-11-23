@@ -2760,6 +2760,17 @@ pub const Vm = struct {
                 };
                 return floatWord(ins_ty, y);
             },
+            .clz, .ctz, .pop_count => {
+                if (bi.args.len < 1) return self.failMsg("comptime bit scan: missing argument");
+                const layout = try self.intLayout(try self.refTy(ref_types, bi.args[0]));
+                const bits = layout.storageWord(frame.get(bi.args[0].index()));
+                return switch (bi.builtin) {
+                    .clz => @as(Reg, @clz(bits)) - (64 - @as(Reg, layout.width)),
+                    .ctz => if (bits == 0) layout.width else @ctz(bits),
+                    .pop_count => @popCount(bits),
+                    else => unreachable,
+                };
+            },
             else => return null, // not modeled on the VM yet → caller bails
         }
     }

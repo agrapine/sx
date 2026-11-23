@@ -623,6 +623,9 @@ pub const BuiltinId = enum(u16) {
     cos,
     floor,
     exp,
+    clz,
+    ctz,
+    pop_count,
     @"@sizeOf",
     @"@alignOf",
     // Comptime-only reflection builtins. `tryLowerReflectionCall`
