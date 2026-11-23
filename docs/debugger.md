@@ -279,7 +279,7 @@ traces and DWARF can never disagree:
 **Producer (compile time)**
 
 1. `lower.zig` reaches a failure site — `lowerRaise`, `lowerTry`'s
-   propagation branch, `lowerFailableCoalesce`, or `lowerDestructureDecl` — and
+   propagation branch, or `lowerIntCastIntrinsic` — and
    (when `tracesEnabled()`) emits the niladic `.trace_frame` op via
    `placeholderTraceFrame()`, whose result feeds a separate `sx_trace_push`
    call via `emitTracePush()`. Absorbing sites emit `emitTraceClear()` →
