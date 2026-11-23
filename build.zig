@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const math = @import("math");
+const build_zon = @import("build.zig.zon");
 
 pub fn build(b: *std.Build) void {
     // On a macOS host the default target names the host's macOS version. That
@@ -15,8 +16,18 @@ pub fn build(b: *std.Build) void {
         .os_version_min = .{ .semver = host_os.version_range.semver.min },
         .os_version_max = .{ .semver = host_os.version_range.semver.max },
     } else .{};
-    const target = b.standardTargetOptions(.{ .default_target = default_target });
+    var target_query = b.standardTargetOptionsQueryOnly(.{ .default_target = default_target });
+    if (builtin.os.tag == .macos and target_query.os_tag == null) {
+        target_query.os_tag = .macos;
+        target_query.os_version_min = .{ .semver = host_os.version_range.semver.min };
+        target_query.os_version_max = .{ .semver = host_os.version_range.semver.max };
+    }
+    const target = b.resolveTargetQuery(target_query);
     const optimize = b.standardOptimizeOption(.{});
+    const sx_version = b.option([]const u8, "version", "Compiler version string") orelse build_zon.version;
+    const build_opts = b.addOptions();
+    build_opts.addOption([]const u8, "version", sx_version);
+    const build_opts_mod = build_opts.createModule();
 
     const static_llvm = b.option(bool, "static-llvm", "Statically link LLVM (self-contained binary, no LLVM needed at runtime)") orelse false;
     const llvm_prefix = b.option([]const u8, "llvm-prefix", "Path to LLVM installation") orelse "/opt/homebrew/opt/llvm@22";
@@ -268,9 +279,11 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "sx", .module = mod },
+                .{ .name = "build_options", .module = build_opts_mod },
             },
         }),
     });
+    mod.addImport("build_options", build_opts_mod);
 
     // Nothing in the Zig sources calls these C entry points — the JIT resolves
     // them via dlsym at comptime, and AOT output picks them up via an
@@ -292,7 +305,13 @@ pub fn build(b: *std.Build) void {
     }) |sym| {
         exe.forceUndefinedSymbol(b.fmt("{s}{s}", .{ u_prefix, sym }));
     }
-    if (target_os == .linux) exe.rdynamic = true;
+    if (target_os == .linux) {
+        exe.rdynamic = true;
+        exe.root_module.addRPathSpecial("$ORIGIN/../lib");
+    } else if (target_os == .macos) {
+        exe.headerpad_max_install_names = true;
+        exe.root_module.addRPathSpecial("@loader_path/../lib");
+    }
 
     b.installArtifact(exe);
 

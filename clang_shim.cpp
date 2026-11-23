@@ -28,6 +28,13 @@
 #include <optional>
 #include <string>
 #include <vector>
+#if defined(__APPLE__) || defined(__linux__)
+#include <limits.h>
+#include <unistd.h>
+#endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Header parsing via clang C++ AST                                    */
@@ -146,6 +153,42 @@ public:
     }
 };
 
+static std::string findClangResourceDir() {
+    std::string exe_path;
+#ifdef __APPLE__
+    char raw[PATH_MAX];
+    uint32_t size = sizeof(raw);
+    if (_NSGetExecutablePath(raw, &size) == 0) {
+        char resolved[PATH_MAX];
+        exe_path = realpath(raw, resolved) ? resolved : raw;
+    }
+#elif defined(__linux__)
+    char buf[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        exe_path = buf;
+    }
+#endif
+    if (!exe_path.empty()) {
+        size_t slash = exe_path.rfind('/');
+        if (slash != std::string::npos) {
+            std::string bundled = exe_path.substr(0, slash) + "/../lib/clang/22";
+#if defined(__APPLE__) || defined(__linux__)
+            std::string probe = bundled + "/include/stddef.h";
+            if (access(probe.c_str(), F_OK) == 0) {
+                return bundled;
+            }
+#endif
+        }
+    }
+#ifdef SX_LLVM_PREFIX
+    return std::string(SX_LLVM_PREFIX) + "/lib/clang/22";
+#else
+    return "";
+#endif
+}
+
 /// Build a CompilerInstance from user args + filename using the Driver.
 /// Returns nullptr on failure (sets out_error).
 static std::unique_ptr<clang::CompilerInstance>
@@ -172,16 +215,15 @@ buildCompilerInstance(const char *filename,
     driver_args.push_back("-c");
     driver_args.push_back("-w");
 
-#ifdef SX_LLVM_PREFIX
-    static std::string resource_dir = std::string(SX_LLVM_PREFIX) + "/lib/clang/22";
-    driver_args.push_back("-resource-dir");
-    driver_args.push_back(resource_dir.c_str());
+    static std::string resource_dir = findClangResourceDir();
+    if (!resource_dir.empty()) {
+        driver_args.push_back("-resource-dir");
+        driver_args.push_back(resource_dir.c_str());
+    }
 
-    // On macOS, ensure system SDK headers are found
 #ifdef __APPLE__
     driver_args.push_back("-isysroot");
     driver_args.push_back("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk");
-#endif
 #endif
 
     for (const auto *f : extra_flags)

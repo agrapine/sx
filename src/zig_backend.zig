@@ -14,6 +14,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 extern "c" fn _NSGetExecutablePath(buf: [*]u8, len: *u32) c_int;
+extern "c" fn realpath(path: [*:0]const u8, resolved: ?[*]u8) ?[*:0]u8;
 extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
 
 /// Trace discovery when `SX_DEBUG_ZIG` is set (mirrors `SX_DEBUG_STDLIB`).
@@ -36,6 +37,13 @@ fn selfExePath(buf: []u8) ![]const u8 {
         .macos, .ios => {
             var len: u32 = @intCast(buf.len);
             if (_NSGetExecutablePath(buf.ptr, &len) != 0) return error.PathBufferTooSmall;
+            var resolved: [4096]u8 = undefined;
+            if (realpath(@ptrCast(buf.ptr), &resolved)) |ptr| {
+                const span = std.mem.span(ptr);
+                if (span.len > buf.len) return error.PathBufferTooSmall;
+                @memcpy(buf[0..span.len], span);
+                return buf[0..span.len];
+            }
             return std.mem.sliceTo(buf[0..buf.len], 0);
         },
         .linux => {
