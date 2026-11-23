@@ -7,6 +7,12 @@ With --clients, prints a table of the clients of each load and kind of call
 from the results of run-call.sh with CLIENTS="loadgen sx".
 
     python3 bench/grpc/report.py --clients results/call-clients.jsonl
+
+With --bar, prints each cell of sx beside the fastest other implementation of
+that cell, from the results of run-codec.sh, of run-call.sh, and of run-call.sh
+with CLIENTS="loadgen sx".
+
+    python3 bench/grpc/report.py --bar results/codec.jsonl results/call.jsonl results/call-clients.jsonl
 """
 
 import json
@@ -131,9 +137,78 @@ def clients(path):
                       f"| {med('client_mallocs_per_call'):.4f} | {med('client_hwm_kb') / 1024:.1f} |")
 
 
+def median_run(rs):
+    return sorted(rs, key=lambda r: r["calls_per_s"])[len(rs) // 2]
+
+
+def bar(codec_path, call_path, clients_path):
+    runs = defaultdict(list)
+    for line in open(codec_path):
+        r = json.loads(line)
+        runs[r["op"], r["shape"], r["impl"]].append(r["ns"])
+    held = total = 0
+    print("\nThe sx codec beside the fastest other codec of each cell:\n")
+    print("| operation | shape | sx ns | fastest other | its ns | speed of sx / its speed |")
+    print("|---|---|---:|---|---:|---:|")
+    for op, impls in (("decode", DECODERS), ("encode", ENCODERS)):
+        for shape in SHAPES:
+            sx = statistics.median(runs[op, shape, "sx"])
+            best, ns_best = min(((i, statistics.median(runs[op, shape, i])) for i in impls
+                                 if i != "sx" and runs[op, shape, i]), key=lambda c: c[1])
+            held += sx < ns_best
+            total += 1
+            print(f"| {op} | {shape} | {ns(sx)} | {best} | {ns(ns_best)} | {ns_best / sx:.2f} |")
+
+    time = defaultdict(list)
+    for line in open(call_path):
+        r = json.loads(line)
+        if r["pass"] == "time":
+            time[r["kind"], r["load"], r["transport"], r["cores"], r["impl"]].append(r)
+    print("\nThe sx server beside the fastest other server of each cell:\n")
+    print("| kind | load | transport | cores | sx calls/s | fastest other | its calls/s | sx / it |")
+    print("|---|---|---|---:|---:|---|---:|---:|")
+    for kind in ("unary", "stream"):
+        for load in ("pingpong", "saturated"):
+            for transport in ("h2c", "tls"):
+                for c in sorted({k[3] for k in time}, key=int):
+                    sx = median_run(time[kind, load, transport, c, "sx"])["calls_per_s"]
+                    best, cps = max(((i, median_run(time[kind, load, transport, c, i])["calls_per_s"])
+                                     for i in SERVERS if i != "sx"), key=lambda o: o[1])
+                    held += sx > cps
+                    total += 1
+                    print(f"| {kind} | {load} | {transport} | {c} | {sx:,.0f} | {best} | {cps:,.0f} | {sx / cps:.2f} |")
+
+    time = defaultdict(list)
+    for line in open(clients_path):
+        r = json.loads(line)
+        if r["pass"] == "time":
+            time[r["kind"], r["load"], r["transport"], r["impl"], r.get("client", "loadgen")].append(r)
+    print("\nThe sx client beside the load generator, against each server on one core:\n")
+    print("| kind | load | transport | server | sx calls/s | load generator calls/s | sx / it "
+          "| sx CPU µs/call | load generator CPU µs/call |")
+    print("|---|---|---|---|---:|---:|---:|---:|---:|")
+    for kind in ("unary", "stream"):
+        for load in ("pingpong", "saturated"):
+            for transport in ("h2c", "tls"):
+                for impl in SERVERS:
+                    if (kind, load, transport, impl, "sx") not in time:
+                        continue
+                    sx = median_run(time[kind, load, transport, impl, "sx"])
+                    gen = median_run(time[kind, load, transport, impl, "loadgen"])
+                    held += sx["calls_per_s"] > gen["calls_per_s"]
+                    total += 1
+                    print(f"| {kind} | {load} | {transport} | {impl} | {sx['calls_per_s']:,.0f} "
+                          f"| {gen['calls_per_s']:,.0f} | {sx['calls_per_s'] / gen['calls_per_s']:.2f} "
+                          f"| {sx['loadgen_cpu_s'] * 1e6 / sx['calls']:.2f} "
+                          f"| {gen['loadgen_cpu_s'] * 1e6 / gen['calls']:.2f} |")
+    print(f"\nsx is faster than each other implementation in {held} of {total} cells.")
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--clients":
         clients(sys.argv[2])
+    elif len(sys.argv) == 5 and sys.argv[1] == "--bar":
+        bar(sys.argv[2], sys.argv[3], sys.argv[4])
     elif len(sys.argv) == 3:
         codec(sys.argv[1])
         calls(sys.argv[2])
