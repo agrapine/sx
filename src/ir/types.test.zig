@@ -1091,3 +1091,12 @@ test "integer any tags distinguish types sharing ABI slots" {
     try std.testing.expectEqual(@as(u8, 40), table.integerLayout(padded).?.width);
     try std.testing.expect(table.integerLayout(.bool) == null);
 }
+
+test "FloatText formats positive and negative NaN without a sign" {
+    var pos_buf: [16]u8 = undefined;
+    var neg_buf: [16]u8 = undefined;
+    const pos = try std.fmt.bufPrint(&pos_buf, "{f}", .{types.FloatText{ .value = std.math.nan(f64) }});
+    const neg = try std.fmt.bufPrint(&neg_buf, "{f}", .{types.FloatText{ .value = -std.math.nan(f64) }});
+    try std.testing.expectEqualStrings("nan", pos);
+    try std.testing.expectEqualStrings("nan", neg);
+}
