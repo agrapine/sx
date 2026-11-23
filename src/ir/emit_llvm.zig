@@ -1208,7 +1208,7 @@ pub const LLVMEmitter = struct {
                 std.debug.print("  {s} at {s}:{d}:{d}\n", .{ fname, file, line, col });
             }
         }
-        std.debug.print("help: handle it at the `@run` site — `@run <expr> catch |e| {{ ... }}` or `@run <expr> ?? <default>`\n", .{});
+        std.debug.print("help: handle it at the `@run` site — `@run <expr> catch |e| {{ ... }}`\n", .{});
     }
 
     /// Report a bailed evaluation: located at its arithmetic fault when it

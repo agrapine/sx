@@ -1096,7 +1096,6 @@ pub const Analyzer = struct {
             },
             .null_coalesce => |nc| {
                 const opt_ty = self.inferExprType(nc.lhs);
-                if (opt_ty.failableSuccess()) |success| return success;
                 if (opt_ty.isOptional()) return self.resolveTypeNameStr(opt_ty.optional_type.child_name, opt_ty.optional_type.is_raw);
                 return self.inferExprType(nc.rhs);
             },

@@ -68,8 +68,8 @@ pub fn emitTracePush(self: *Lowering, frame: Ref) void {
     _ = self.builder.emit(.{ .call = .{ .callee = fids.push, .args = args } }, .void);
 }
 
-/// Emit a trace-buffer clear at an absorbing site (`catch` / `?? value` /
-/// destructure). No-op when traces are disabled.
+/// Emit a trace-buffer clear at an absorbing site (`catch` / destructure).
+/// No-op when traces are disabled.
 pub fn emitTraceClear(self: *Lowering) void {
     if (!self.tracesEnabled()) return;
     const fids = self.getTraceFids();
@@ -1611,15 +1611,6 @@ pub fn lowerCatch(self: *Lowering, ce_in: *const ast.CatchExpr, span: ast.Span) 
     var ce_rewritten = ce_in.*;
     ce_rewritten.operand = @constCast(attempted.node);
     const ce: *const ast.CatchExpr = &ce_rewritten;
-    // A failable `??` chain operand (`(a ?? b) catch |e| …`) routes
-    // its total failure to the catch handler — not the function — via the
-    // chain-fail target. A chain's value type is non-failable
-    // `T`, so it wouldn't pass the `errorChannelOf` check below.
-    if (ce.operand.data == .null_coalesce and
-        self.coalesceIsFailable(&ce.operand.data.null_coalesce))
-    {
-        return self.lowerCatchOverChain(ce, span);
-    }
 
     const attempt = lowerAttempt(self, attempted, span, true);
     if (attempt.recovery) |value| return self.recoveryAt(value, .unresolved);
@@ -1680,87 +1671,16 @@ pub fn lowerCatch(self: *Lowering, ce_in: *const ast.CatchExpr, span: ast.Span) 
     return self.builder.blockParam(merge_bb, 0, succ_ty);
 }
 
-/// The channel a failable `??` chain ending in `last` fails with: none when
-/// `last` absorbs every failure.
-fn chainFailure(self: *Lowering, last: *const Node) ?TypeId {
-    if (!self.operandIsFailableLike(last)) return null;
-    return self.errorChannelOf(self.inferExprType(last));
-}
-
 /// The channel a `catch` hands its handler, typed without lowering its
 /// operand: none where the operand has no channel a type states.
 pub fn caughtChannel(self: *Lowering, ce: *const ast.CatchExpr) ?TypeId {
-    const attempted = catchAttempted(ce);
-    if (attempted.node.data != .null_coalesce or !self.coalesceIsFailable(&attempted.node.data.null_coalesce))
-        return self.errorChannelOf(attemptType(self, attempted));
-    var operands = std.ArrayList(*const Node).empty;
-    defer operands.deinit(self.alloc);
-    self.flattenCoalesceChain(&attempted.node.data.null_coalesce, &operands);
-    return chainFailure(self, operands.items[operands.items.len - 1]);
-}
-
-/// `(failable ??-chain) catch [e] BODY`. The chain's operands
-/// route per the chain rules; its TOTAL failure (the final operand failing)
-/// is redirected to the catch handler via `chain_fail_target` rather than
-/// propagating to the function. `e` binds the final error tag; the handler's
-/// value (or divergence) joins the chain's success value at the merge.
-pub fn lowerCatchOverChain(self: *Lowering, ce: *const ast.CatchExpr, span: ast.Span) Ref {
-    const chain = &ce.operand.data.null_coalesce;
-
-    var operands = std.ArrayList(*const Node).empty;
-    defer operands.deinit(self.alloc);
-    self.flattenCoalesceChain(chain, &operands);
-
-    // The error tag reaching the handler is the final operand's. A
-    // value-terminator last operand means the chain can't fail — nothing for
-    // `catch` to absorb. A `try` is such a terminator, and its own failure
-    // leaves past the `catch`.
-    const err_set = chainFailure(self, operands.items[operands.items.len - 1]) orelse {
-        if (self.diagnostics) |d|
-            d.addFmt(.err, span, "`catch` here is redundant — the `??` chain ends in a value terminator, so no failure reaches the `catch`", .{});
-        return self.builder.constInt(0, .void);
-    };
-
-    const succ_ty = self.coalesceChainSuccessType(chain);
-    const has_value = succ_ty != .void;
-
-    const handle_bb = self.freshBlockWithParams("catch.handle", &.{err_set});
-    const merge_bb = if (has_value)
-        self.freshBlockWithParams("catch.merge", &.{succ_ty})
-    else
-        self.freshBlock("catch.merge");
-
-    // Lower the chain with its total failure routed to the handler.
-    const saved = self.chain_fail_target;
-    self.chain_fail_target = .{ .bb = handle_bb, .set = err_set };
-    const chain_val = self.lowerExpr(ce.operand);
-    self.chain_fail_target = saved;
-    // Chain success → merge with its value (the buffer was already cleared
-    // at the succeeding operand inside the chain).
-    if (has_value) {
-        const cv = self.coerceToType(chain_val, self.builder.getRefType(chain_val), succ_ty);
-        self.builder.br(merge_bb, &.{cv});
-    } else {
-        self.builder.br(merge_bb, &.{});
-    }
-
-    // Handler: bind the final tag, run the body. The buffer still holds the
-    // chain's frames (handler may inspect them); absorb on non-diverging exit.
-    self.builder.switchToBlock(handle_bb);
-    const tag = self.builder.blockParam(handle_bb, 0, err_set);
-    const body_val = self.runCatchBody(ce, tag, err_set, if (has_value) succ_ty else null);
-    if (!self.currentBlockHasTerminator()) {
-        self.finishCatchHandler(body_val, succ_ty, merge_bb, span);
-    }
-
-    self.builder.switchToBlock(merge_bb);
-    return if (has_value) self.builder.blockParam(merge_bb, 0, succ_ty) else self.builder.constInt(0, .void);
+    return self.errorChannelOf(attemptType(self, catchAttempted(ce)));
 }
 
 /// Close a non-terminated `catch` handler block. `succ_ty` is the catch's
-/// result type (`.void` for a pure-failable / void-chain catch — the merge
-/// block then has no parameter). A `body_val` typed `noreturn` (e.g. a
-/// `process.exit` / other noreturn call, which is NOT an IR terminator)
+/// result type (`.void` — the merge block then has no parameter). A
+/// `body_val` typed `noreturn` (e.g. a `process.exit` / other noreturn call,
+/// which is NOT an IR terminator)
 /// diverges: close with `unreachable` and skip the merge edge so its
 /// "value" never reaches a phi. Otherwise clear the absorbed trace and
 /// branch to the merge (coercing the body value, or diagnosing a missing /
@@ -1828,7 +1748,6 @@ pub fn runCatchBody(self: *Lowering, ce: *const ast.CatchExpr, err_val: Ref, err
 /// be ⊆ the caller's named set. An open caller absorbs everything — no check.
 /// A dynamic callee has no static member set. A closure/fn-type SLOT widens
 /// against the shape-keyed union.
-/// Shared by `try` propagation and a failable `??` chain's final operand.
 pub fn checkEscapeWidening(self: *Lowering, callee_node: *const Node, callee_set: TypeId, caller_set: TypeId, span: ast.Span) void {
     if (self.channelIsOpen(caller_set)) return;
     if (!self.channelIsOpen(callee_set)) {
@@ -1850,32 +1769,6 @@ pub fn checkEscapeWidening(self: *Lowering, callee_node: *const Node, callee_set
     }
 }
 
-/// Structural test: does this `??` default a FAILABLE left operand (a value
-/// terminator or a chain), rather than an optional? True when the left
-/// operand is failable-like — an error-channel-typed expression, a checked
-/// assertion, or a nested failable `??` chain that can fail: its last operand
-/// is failable-like too, where a value terminator makes the chain a value. A
-/// `try` is never one: its failure has gone to its own target, and `??` takes
-/// the value it succeeds with. Kept separate from `inferExprType`: a chain's
-/// *value* type is its success type `T` (non-failable), so the chain-ness of
-/// a nested chain is structural, not type-derived.
-pub fn coalesceIsFailable(self: *Lowering, nc: *const ast.NullCoalesce) bool {
-    return self.operandIsFailableLike(nc.lhs);
-}
-
-pub fn operandIsFailableLike(self: *Lowering, node: *const Node) bool {
-    if (node.data == .try_expr) return false;
-    if (node.data == .null_coalesce) {
-        const nc = &node.data.null_coalesce;
-        return self.coalesceIsFailable(nc) and self.operandIsFailableLike(nc.rhs);
-    }
-    // A postfix assertion on a type-erased receiver is failable BY SHAPE
-    // (its inferred type is the asserted T until a consumer marks it —
-    // see desugarErasedAssert).
-    if (self.isErasedAssertNode(node)) return true;
-    return self.errorChannelOf(self.inferExprType(node)) != null;
-}
-
 /// True iff `node` is `expr.(T)` in the checked-assertion shape: an `any`
 /// receiver, or a protocol receiver whose target is a concrete downcast
 /// (the typeId word makes it the any assertion over the
@@ -1885,7 +1778,7 @@ pub fn isErasedAssertNode(self: *Lowering, node: *const Node) bool {
     const pc = &node.data.postfix_cast;
     // `.(?T)` is the SOFT assertion — a plain `?T` VALUE (null on
     // mismatch), not a failable; it lowers in the postfix_cast arm and
-    // is never claimed by try/or/catch.
+    // is never claimed by try/catch.
     if (pc.type_expr.data == .optional_type_expr) return false;
     // Chained form `o?.(T)`: the failable shape when the receiver is
     // `?any` (chain-null is a value; a present mismatch is the error).
@@ -1898,7 +1791,7 @@ pub fn isErasedAssertNode(self: *Lowering, node: *const Node) bool {
     const rt = self.inferExprType(pc.operand);
     if (rt == .any) {
         // `.(@Any)` on an `any` is the raw-view retrieval — never
-        // fails, so it is not claimable by try/or/catch. Name-based like
+        // fails, so it is not claimable by try/catch. Name-based like
         // the @Protocol exemption below (this predicate runs
         // speculatively and must not resolve or diagnose).
         const tname: []const u8 = switch (pc.type_expr.data) {
@@ -1930,12 +1823,12 @@ pub fn isErasedAssertNode(self: *Lowering, node: *const Node) bool {
     return false;
 }
 
-/// Mark a DIRECT assertion operand of a graceful consumer (`try` /
-/// failable-`??` operand / `catch`) as consumed, so it types and lowers as
-/// the failable `(T, !CastError)` the ordinary error-channel machinery
-/// consumes. Looks through a `try` marker. Returns null for every other
-/// shape — including assertions NESTED inside the operand expression,
-/// which stay in the unconsumed (panic) form by design.
+/// Mark a DIRECT assertion operand of a graceful consumer (`try` / `catch`)
+/// as consumed, so it types and lowers as the failable `(T, !CastError)` the
+/// ordinary error-channel machinery consumes. Looks through a `try` marker.
+/// Returns null for every other shape — including assertions NESTED inside
+/// the operand expression, which stay in the unconsumed (panic) form by
+/// design.
 pub fn desugarErasedAssert(self: *Lowering, node: *const Node) ?*const Node {
     if (node.data == .try_expr) {
         const inner = self.desugarErasedAssert(node.data.try_expr.operand) orelse return null;
@@ -1971,175 +1864,6 @@ pub fn desugarErasedAssert(self: *Lowering, node: *const Node) ?*const Node {
     marked.* = node.*;
     marked.data.postfix_cast.consumed = true;
     return marked;
-}
-
-/// The success (value) type of a failable `??` chain: descend to the
-/// leftmost operand and take its failable success type (`void` for a
-/// pure-`-> !` chain). All operands share this type.
-pub fn coalesceChainSuccessType(self: *Lowering, nc: *const ast.NullCoalesce) TypeId {
-    var lhs = nc.lhs;
-    while (lhs.data == .null_coalesce and self.coalesceIsFailable(&lhs.data.null_coalesce)) {
-        lhs = lhs.data.null_coalesce.lhs;
-    }
-    const ft = self.inferExprType(lhs);
-    const fset = self.errorChannelOf(ft) orelse return .unresolved;
-    return if (ft == fset) .void else self.failableSuccessType(ft);
-}
-
-/// Flatten a failable `??` chain into its operands, left-to-right. `??` is
-/// right-associative, so `a ?? b ?? c` nests as `a ?? (b ?? c)`; both spines
-/// are walked, so an explicitly parenthesized `(a ?? b) ?? c` collects the
-/// same `[a, b, c]`. A nested `??` that is not itself failable stops the walk
-/// and stands as one operand.
-pub fn flattenCoalesceChain(self: *Lowering, nc: *const ast.NullCoalesce, list: *std.ArrayList(*const Node)) void {
-    flattenCoalesceOperand(self, nc.lhs, list);
-    flattenCoalesceOperand(self, nc.rhs, list);
-}
-
-fn flattenCoalesceOperand(self: *Lowering, node: *const Node, list: *std.ArrayList(*const Node)) void {
-    if (node.data == .null_coalesce and self.coalesceIsFailable(&node.data.null_coalesce)) {
-        self.flattenCoalesceChain(&node.data.null_coalesce, list);
-        return;
-    }
-    // Chain operands that are direct assertions (`av.(T) ?? d`) are
-    // marked consumed here, so every consumer of the flattened list sees
-    // an ordinary failable.
-    list.append(self.alloc, self.desugarErasedAssert(node) orelse node) catch unreachable;
-}
-
-/// Lower a failable `??`: a value-terminator (`lhs ?? value`) or
-/// a chain (`a ?? b ?? …`, possibly with a trailing value
-/// terminator). Left-to-right, short-circuit: each failable operand's
-/// failure routes to the next operand; the final operand either absorbs
-/// (value terminator) or propagates to the enclosing error exit. Each failed
-/// attempt pushes a trace frame; an absorbing resolution (any operand
-/// succeeding, or the value terminator) clears the buffer; total failure
-/// preserves the frames for the caller.
-pub fn lowerFailableCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
-    const span = nc.lhs.span;
-
-    var operands = std.ArrayList(*const Node).empty;
-    defer operands.deinit(self.alloc);
-    self.flattenCoalesceChain(nc, &operands);
-    const last_idx = operands.items.len - 1;
-    const last_is_value = !self.operandIsFailableLike(operands.items[last_idx]);
-
-    // The chain's total-failure routing. An absorbing consumer (`catch`)
-    // sets this so the final operand's failure reaches the handler; cleared
-    // while lowering operands so a nested operand doesn't inherit it.
-    const fail_target = self.chain_fail_target;
-    self.chain_fail_target = null;
-    defer self.chain_fail_target = fail_target;
-
-    const first_ty = self.inferExprType(operands.items[0]);
-    const first_set = self.errorChannelOf(first_ty) orelse {
-        if (self.diagnostics) |d| d.addFmt(.err, span, "the left operand of a failable `??` must be failable; got '{s}'", .{self.formatTypeName(first_ty)});
-        return self.builder.constInt(0, .void);
-    };
-    const has_value = first_ty != first_set;
-    const succ_ty = if (has_value) self.failableSuccessType(first_ty) else TypeId.void;
-
-    // Pure-failable LHS (`-> !`): it succeeds with `void`, so its terminator
-    // is a `void` or diverging expression (`?? try other()`, `?? return`).
-    if (!has_value and last_is_value) {
-        const term_ty = self.inferExprType(operands.items[last_idx]);
-        if (term_ty != .void and term_ty != .noreturn) {
-            if (self.diagnostics) |d| d.addFmt(.err, span, "`?? value` requires a value-carrying failable (`-> (T, !)`) — a `-> !` has no success value to fall back to; use `catch` to absorb the error", .{});
-            return self.builder.constInt(0, .void);
-        }
-    }
-
-    var exit: ?ErrorExit = null;
-    if (!last_is_value and fail_target == null) {
-        exit = errorExit(self);
-        if (exit == null) {
-            if (self.diagnostics) |d| d.add(.err, if (has_value)
-                "a failable `??` chain propagates on total failure, so it is only valid inside a failable function — add a value terminator (`… ?? value`) or wrap with `catch`"
-            else
-                "a pure failable `??` chain propagates on total failure, so it is only valid inside a failable function — use `catch` to handle the error", span);
-            return self.builder.constInt(0, .void);
-        }
-    }
-
-    const merge_bb = if (has_value)
-        self.freshBlockWithParams("orc.merge", &.{succ_ty})
-    else
-        self.freshBlock("orc.merge");
-
-    for (operands.items, 0..) |operand, i| {
-        const is_last = i == last_idx;
-
-        if (is_last and last_is_value) {
-            // Value terminator: absorbs every prior failure.
-            self.emitTraceClear();
-            const saved = self.target_type;
-            self.target_type = succ_ty;
-            const v = self.lowerExpr(operand);
-            self.target_type = saved;
-            if (self.expressionDiverged(v)) break;
-            if (!has_value) {
-                self.builder.br(merge_bb, &.{});
-                break;
-            }
-            const vc = self.coerceToType(v, self.builder.getRefType(v), succ_ty);
-            self.builder.br(merge_bb, &.{vc});
-            break;
-        }
-
-        const attempted: Attempted = .{ .node = operand, .boundary = false };
-        const marked = !is_last or fail_target != null;
-        const attempt = lowerAttempt(self, attempted, operand.span, marked);
-        if (attempt.recovery) |value| return self.recoveryAt(value, .unresolved);
-        const op_ty = attempt.ty;
-        const op_set = self.errorChannelOf(op_ty) orelse {
-            if (self.diagnostics) |d| d.addFmt(.err, operand.span, "operand of a failable `??` chain must be failable; got '{s}'", .{self.formatTypeName(op_ty)});
-            return self.poison(.unresolved);
-        };
-        const op_value_carrying = op_ty != op_set;
-
-        // Widening applies only when the final failure escapes to the
-        // error exit (no absorbing consumer); a `catch` target absorbs it.
-        if (is_last and fail_target == null) self.checkEscapeWidening(attempted.node, op_set, exit.?.set, operand.span);
-
-        const result = attempt.ref.?;
-        const err_val = if (op_value_carrying) self.extractErrorSlot(result, op_ty, op_set) else result;
-        const err_ty = self.builder.getRefType(err_val);
-        const is_err = self.builder.emit(.{ .cmp_ne = .{ .lhs = err_val, .rhs = self.builder.constInt(0, err_ty) } }, .bool);
-
-        const ok_bb = self.freshBlock("orc.ok");
-        const fail_bb = self.freshBlock(if (is_last) "orc.prop" else "orc.next");
-        self.builder.condBr(is_err, fail_bb, &.{}, ok_bb, &.{});
-
-        // Success: the chain resolved here — clear the buffer, merge value.
-        self.builder.switchToBlock(ok_bb);
-        self.emitTraceClear();
-        if (has_value) {
-            const sv = self.extractSuccessValue(result, op_ty, succ_ty);
-            const svc = self.coerceToType(sv, self.builder.getRefType(sv), succ_ty);
-            self.builder.br(merge_bb, &.{svc});
-        } else {
-            self.builder.br(merge_bb, &.{});
-        }
-
-        // Failure: push a trace frame, then either route to the next operand
-        // (same block — no function exit) or, for the final operand, resolve
-        // the total failure: to an absorbing consumer (`catch`) if one set a
-        // target, else propagate to the enclosing error exit.
-        self.builder.switchToBlock(fail_bb);
-        self.emitTracePush(self.placeholderTraceFrame());
-        if (is_last) {
-            if (fail_target) |t| {
-                const ec = self.coerceToType(err_val, self.builder.getRefType(err_val), t.set);
-                self.builder.br(t.bb, &.{ec});
-            } else {
-                emitErrorExit(self, exit.?, err_val);
-            }
-        }
-        // else: fall through — the next operand is lowered in fail_bb.
-    }
-
-    self.builder.switchToBlock(merge_bb);
-    return if (has_value) self.builder.blockParam(merge_bb, 0, succ_ty) else self.builder.constInt(0, .void);
 }
 
 // ── whole-program inferred-error-set convergence ──────────

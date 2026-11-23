@@ -1097,7 +1097,6 @@ pub const Lowering = struct {
     trace_push_fid: ?FuncId = null, // extern `sx_trace_push` (from library/vendors/sx_trace_runtime/sx_trace.c)
     trace_clear_fid: ?FuncId = null, // extern `sx_trace_clear`
     needs_trace_runtime: bool = false, // set when lowering emits a trace push/clear; signals Compilation to auto-link sx_trace.c
-    chain_fail_target: ?ChainFailTarget = null, // when set, a failable `??` chain routes its TOTAL failure here (an absorbing consumer like `catch`) instead of propagating to the function
     marked_error_expr: ?struct { node: *const Node, pure_only: bool } = null,
     /// A written lambda literal's env struct, interned once for the typer and
     /// the lowering alike, keyed by the literal.
@@ -1581,12 +1580,6 @@ pub const Lowering = struct {
     /// operand failed, exits. `fail_bb` takes the error tag as its lone
     /// parameter; `defer_base` is the cleanup floor the boundary owns.
     pub const ErrorBoundary = struct { chan: TypeId, fail_bb: BlockId, defer_base: usize };
-
-    /// Where a failable `??` chain's TOTAL failure routes when the
-    /// chain is the operand of an absorbing consumer (`catch`). `bb` is a block
-    /// with a single parameter typed `set` (the error tag); the chain branches
-    /// there with its final error instead of propagating to the function.
-    const ChainFailTarget = struct { bb: BlockId, set: TypeId };
 
     /// Pack-variadic impl entry — `impl Proto(Args...) for Closure(Prefix..., ..$pack) -> $ret`.
     /// Matches any concrete closure source whose first `prefix_len` param types
@@ -5316,17 +5309,11 @@ pub const Lowering = struct {
     pub const emitErrorReturn = lower_error.emitErrorReturn;
     pub const diagTryNotFailable = lower_error.diagTryNotFailable;
     pub const lowerCatch = lower_error.lowerCatch;
-    pub const lowerCatchOverChain = lower_error.lowerCatchOverChain;
     pub const finishCatchHandler = lower_error.finishCatchHandler;
     pub const runCatchBody = lower_error.runCatchBody;
     pub const checkEscapeWidening = lower_error.checkEscapeWidening;
-    pub const coalesceIsFailable = lower_error.coalesceIsFailable;
-    pub const operandIsFailableLike = lower_error.operandIsFailableLike;
     pub const isErasedAssertNode = lower_error.isErasedAssertNode;
     pub const desugarErasedAssert = lower_error.desugarErasedAssert;
-    pub const coalesceChainSuccessType = lower_error.coalesceChainSuccessType;
-    pub const flattenCoalesceChain = lower_error.flattenCoalesceChain;
-    pub const lowerFailableCoalesce = lower_error.lowerFailableCoalesce;
     pub const astChannelNode = lower_error.astChannelNode;
     pub const astChannelIsInferred = lower_error.astChannelIsInferred;
     pub const declaredChannelTags = lower_error.declaredChannelTags;
