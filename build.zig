@@ -292,6 +292,7 @@ pub fn build(b: *std.Build) void {
     }) |sym| {
         exe.forceUndefinedSymbol(b.fmt("{s}{s}", .{ u_prefix, sym }));
     }
+    if (target_os == .linux) exe.rdynamic = true;
 
     b.installArtifact(exe);
 
@@ -358,6 +359,7 @@ pub fn build(b: *std.Build) void {
     const mod_tests = b.addTest(.{
         .root_module = mod,
     });
+    if (target_os == .linux) mod_tests.rdynamic = true;
     const run_mod_tests = b.addRunArtifact(mod_tests);
     run_mod_tests.setEnvironmentVariable("SX_STDLIB_PATH", library_dir);
     // src/corpus_run.test.zig spawns the installed `sx` binary per example, so

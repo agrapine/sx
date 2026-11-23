@@ -320,6 +320,16 @@ fn selectZigLinker(allocator: std.mem.Allocator, tc: TargetConfig) !?[]const u8 
     }
 }
 
+fn hasStaticLinkFlag(flags: []const []const u8) bool {
+    for (flags) |flag| {
+        var it = std.mem.tokenizeScalar(u8, flag, ' ');
+        while (it.next()) |part| {
+            if (std.mem.eql(u8, part, "-static")) return true;
+        }
+    }
+    return false;
+}
+
 /// Build the `zig cc` link argv (shared across macOS/Linux/Windows). zig cc is
 /// a clang-compatible driver, so `-o`/`-L`/`-l`/`-framework`/extra objects all
 /// pass through. `-static` is added only for musl (the portable Linux path);
@@ -346,7 +356,11 @@ fn emitZigLinkArgv(
     } else {
         const ztriple = try tc.zigTargetTriple(allocator);
         try argv.appendSlice(allocator, &.{ "-target", ztriple });
-        if (std.mem.indexOf(u8, ztriple, "musl") != null) try argv.append(allocator, "-static");
+        if (std.mem.indexOf(u8, ztriple, "musl") != null) {
+            try argv.append(allocator, "-static");
+        } else if (tc.isLinux() and !hasStaticLinkFlag(tc.extra_link_flags)) {
+            try argv.append(allocator, "-rdynamic");
+        }
     }
     try argv.appendSlice(allocator, &.{ output_obj, "-o", output_bin });
     for (extra_objects) |eo| try argv.append(allocator, eo);
@@ -983,6 +997,9 @@ pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, ex
         // The host cc links for the host arch unless told the target's.
         if (target_config.isMacOS() and target_config.triple != null) {
             try argv.appendSlice(allocator, &.{ "-arch", if (target_config.isAarch64()) "arm64" else "x86_64" });
+        }
+        if (target_config.isLinux() and !hasStaticLinkFlag(target_config.extra_link_flags)) {
+            try argv.append(allocator, "-rdynamic");
         }
         try argv.appendSlice(allocator, &.{ output_obj, "-o", output_bin });
         for (extra_objects) |eo| try argv.append(allocator, eo);

@@ -140,9 +140,9 @@ var free_list: ?*Task = null;
 /// register the switch clobbers: an unpinned operand can land in the link
 /// register itself, and the reload then reads the other fiber's slot.
 noinline fn switchTo(save: *fiber.Context, target: *fiber.Context) void {
-    var s: fiber.Switch = .{ .old = save, .new = target };
     switch (comptime builtin.cpu.arch) {
         .aarch64 => {
+            var s: fiber.Switch = .{ .old = save, .new = target };
             var lr: usize = undefined;
             asm volatile ("str x30, [%[p]]"
                 :
@@ -155,6 +155,7 @@ noinline fn switchTo(save: *fiber.Context, target: *fiber.Context) void {
                 : .{ .x30 = true, .memory = true });
         },
         .riscv64 => {
+            var s: fiber.Switch = .{ .old = save, .new = target };
             var ra: usize = undefined;
             asm volatile ("sd ra, 0(%[p])"
                 :
@@ -166,7 +167,86 @@ noinline fn switchTo(save: *fiber.Context, target: *fiber.Context) void {
                 : [p] "{x5}" (&ra),
                 : .{ .x1 = true, .memory = true });
         },
+        .x86_64 => {
+            // std.Io.fiber.contextSwitch lists `rsi` as both operand and
+            // clobber, which lets LLVM drop the setup move in ReleaseSmall.
+            var old_reg: *fiber.Context = save;
+            var new_reg: *fiber.Context = target;
+            asm volatile (
+                \\ leaq 0f(%%rip), %%rdx
+                \\ movq %%rsp, 0(%%rax)
+                \\ movq %%rbp, 8(%%rax)
+                \\ movq %%rdx, 16(%%rax)
+                \\ movq 0(%%rcx), %%rsp
+                \\ movq 8(%%rcx), %%rbp
+                \\ jmpq *16(%%rcx)
+                \\0:
+                : [old] "+{rax}" (old_reg),
+                  [new] "+{rcx}" (new_reg),
+                :
+                : .{
+                  .rdx = true,
+                  .rbx = true,
+                  .rsi = true,
+                  .rdi = true,
+                  .r8 = true,
+                  .r9 = true,
+                  .r10 = true,
+                  .r11 = true,
+                  .r12 = true,
+                  .r13 = true,
+                  .r14 = true,
+                  .r15 = true,
+                  .mm0 = true,
+                  .mm1 = true,
+                  .mm2 = true,
+                  .mm3 = true,
+                  .mm4 = true,
+                  .mm5 = true,
+                  .mm6 = true,
+                  .mm7 = true,
+                  .zmm0 = true,
+                  .zmm1 = true,
+                  .zmm2 = true,
+                  .zmm3 = true,
+                  .zmm4 = true,
+                  .zmm5 = true,
+                  .zmm6 = true,
+                  .zmm7 = true,
+                  .zmm8 = true,
+                  .zmm9 = true,
+                  .zmm10 = true,
+                  .zmm11 = true,
+                  .zmm12 = true,
+                  .zmm13 = true,
+                  .zmm14 = true,
+                  .zmm15 = true,
+                  .zmm16 = true,
+                  .zmm17 = true,
+                  .zmm18 = true,
+                  .zmm19 = true,
+                  .zmm20 = true,
+                  .zmm21 = true,
+                  .zmm22 = true,
+                  .zmm23 = true,
+                  .zmm24 = true,
+                  .zmm25 = true,
+                  .zmm26 = true,
+                  .zmm27 = true,
+                  .zmm28 = true,
+                  .zmm29 = true,
+                  .zmm30 = true,
+                  .zmm31 = true,
+                  .fpsr = true,
+                  .fpcr = true,
+                  .mxcsr = true,
+                  .rflags = true,
+                  .dirflag = true,
+                  .memory = true,
+                });
+        },
         else => {
+            var s: fiber.Switch = .{ .old = save, .new = target };
             _ = fiber.contextSwitch(&s);
         },
     }

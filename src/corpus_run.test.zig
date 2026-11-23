@@ -1152,7 +1152,8 @@ fn runOne(
     // --- update mode: rewrite only the snapshots that are missing or differ,
     // so a matching one keeps its bytes ---
     if (mode == .update) {
-        const write_exit = exp_exit != act_exit;
+        const preserve_runtime_exit = ir_only and exp_err.len == 0 and act_err.len == 0 and act_exit == 0 and exp_exit != null;
+        const write_exit = !preserve_runtime_exit and exp_exit != act_exit;
         const write_out = out_differs or (!ir_only and out_raw == null);
         const write_err = err_differs or err_raw == null;
         out.updated = write_exit or write_out or write_err or ir_differs;
@@ -1166,10 +1167,11 @@ fn runOne(
     }
 
     // --- verify against stored snapshot ---
-    const want_exit = exp_exit orelse {
+    const recorded_exit = exp_exit orelse {
         out.failure = try std.fmt.allocPrint(results_gpa, "{s}: unparseable expected exit '{s}'", .{ name, exit_text.? });
         return;
     };
+    const want_exit = expectedExit(ir_only, recorded_exit, exp_err);
 
     var diag: std.ArrayList(u8) = .empty;
     if (act_exit != want_exit)
@@ -1183,6 +1185,14 @@ fn runOne(
 
     if (diag.items.len > 0)
         out.failure = try std.fmt.allocPrint(results_gpa, "{s}:\n{s}", .{ name, diag.items });
+}
+
+/// `sx ir` compiles without running `main`, so in `ir_only` mode a valid
+/// program exits 0 even when its recorded `.exit` holds a runtime exit code.
+/// Negative compile-error tests carry diagnostics on stderr and match their
+/// recorded exit code.
+fn expectedExit(ir_only: bool, recorded_exit: u32, exp_err: []const u8) u32 {
+    return if (ir_only and exp_err.len == 0) 0 else recorded_exit;
 }
 
 /// runOne with the error channel folded into the outcome slot, so a worker
@@ -1761,6 +1771,51 @@ test "hostMatchesTarget: host arch+os matches, cross-arch does not" {
 
     // `arm64` normalizes to `aarch64`.
     try std.testing.expect(normalizeArch("arm64").len == "aarch64".len);
+}
+
+test "ir_only: valid cross-target example expects compile exit 0 and preserves runtime .exit" {
+    try std.testing.expectEqual(@as(u32, 0), expectedExit(true, 42, ""));
+    try std.testing.expectEqual(@as(u32, 1), expectedExit(true, 1, "error: bad"));
+    try std.testing.expectEqual(@as(u32, 42), expectedExit(false, 42, ""));
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = test_io();
+
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const root = try SandboxPath.own(a, "corpus-ironly-exit", .{});
+    const root_abs = try root.abs(a, repo_root);
+    defer root.remove(a, io, repo_root);
+
+    const corpus_abs = try std.fmt.allocPrint(a, "{s}/corpus", .{root_abs});
+    try std.Io.Dir.createDirPath(.cwd(), io, try std.fmt.allocPrint(a, "{s}/cat/expected", .{corpus_abs}));
+    const files = [_][2][]const u8{
+        .{ "cat/rt.sx", "main :: () -> i32 { 42 }\n" },
+        .{ "cat/expected/rt.build", "{ \"target\": \"x86_64-windows-msvc\", \"compile_only\": true }\n" },
+        .{ "cat/expected/rt.exit", "42\n" },
+        .{ "cat/expected/rt.stdout", "\n" },
+        .{ "cat/expected/rt.stderr", "\n" },
+    };
+    for (files) |f| try std.Io.Dir.writeFile(.cwd(), io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ corpus_abs, f[0] }),
+        .data = f[1],
+    });
+
+    var failures: std.ArrayList([]const u8) = .empty;
+    defer failures.deinit(std.testing.allocator);
+    defer for (failures.items) |f| std.testing.allocator.free(f);
+
+    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, &failures);
+    try std.testing.expectEqual(@as(usize, 1), verified.ran);
+    try std.testing.expectEqual(@as(usize, 0), failures.items.len);
+
+    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .update, &failures);
+    try std.testing.expectEqual(@as(usize, 1), updated.ran);
+    try std.testing.expectEqual(@as(usize, 0), failures.items.len);
+
+    const exit_path = try std.fmt.allocPrint(a, "{s}/cat/expected/rt.exit", .{corpus_abs});
+    try std.testing.expectEqualStrings("42\n", try std.Io.Dir.readFileAlloc(.cwd(), io, exit_path, a, .limited(MAX_OUTPUT)));
 }
 
 /// True when the `--time` stage table at the end of `stderr_raw` contains

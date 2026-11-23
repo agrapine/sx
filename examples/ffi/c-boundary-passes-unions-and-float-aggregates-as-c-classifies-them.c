@@ -1,4 +1,5 @@
 typedef float v4f __attribute__((ext_vector_type(4)));
+typedef unsigned char v4b __attribute__((ext_vector_type(4)));
 
 union FI { float f; int i; };
 union HU { float a; float b[2]; };
@@ -6,6 +7,7 @@ union Big { long long a[3]; double d; };
 struct PA { float a[2]; };
 struct P2 { float x, y; };
 struct V2 { v4f a; v4f b; };
+struct V4B { v4b v; };
 
 int readFI(union FI u) { return u.i; }
 
@@ -44,4 +46,25 @@ int callSxReadFI(int i) {
     union FI u;
     u.i = i;
     return sxReadFI(u);
+}
+
+int packV4B(struct V4B x) {
+    return x.v[0] + x.v[1] * 10 + x.v[2] * 100 + x.v[3] * 1000;
+}
+
+struct V4B makeV4B(unsigned char base) {
+    struct V4B x;
+    x.v = (v4b){ base, (unsigned char)(base + 1), (unsigned char)(base + 2), (unsigned char)(base + 3) };
+    return x;
+}
+
+int sxPackV4B(struct V4B x);
+
+int callSxPackV4B(unsigned char base) {
+    struct V4B x;
+    x.v[0] = base;
+    x.v[1] = (unsigned char)(base + 1);
+    x.v[2] = (unsigned char)(base + 2);
+    x.v[3] = (unsigned char)(base + 3);
+    return sxPackV4B(x);
 }

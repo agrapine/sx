@@ -14,13 +14,14 @@ const LLVMEmitter = emit.LLVMEmitter;
 /// abiCoerceDefaultParamType, needsByval, materializeByvalArg}` are thin
 /// wrappers delegating here.
 ///
-/// On ARM64 (and x86_64), the C calling convention coerces small aggregate
-/// arguments for register passing:
-///   - String/slice {ptr, i64} → ptr (extract raw pointer)
+/// C calling convention aggregate coercion:
+///   - String/slice {ptr, i64} → ptr when `is_extern_c_api`
 ///   - AArch64 homogeneous float or short-vector aggregate → `[k x base]`
-///   - x86_64 struct of one to four floats or doubles → as-is (LLVM handles it)
-///   - Any other struct or union ≤ 8 bytes → i64, 9–16 bytes → `[2 x i64]`
-///     (`i128` on AArch64 when 16-byte aligned)
+///   - System V AMD64 (Linux/macOS x86-64): eightbyte classification into
+///     integer / SSE scalar, `<2 x float>`, `{ lo, hi }`, `<N x T>`, or
+///     indirect `byval` / `sret` (>16 B or insufficient parameter registers)
+///   - Win64 and non-HFA AArch64: ≤8 B → `i64`, 9–16 B → `[2 x i64]` (`i128`
+///     on AArch64 when 16-byte aligned), >16 B → indirect pointer
 ///
 /// The default sx ABI applies the same ≤8-byte non-HFA → i64 packing (see
 /// `abiCoerceDefaultParamType`) so `{i8×4}` values like UI `Color` are not
@@ -30,9 +31,38 @@ pub const AbiLowering = struct {
 
     /// How a C-boundary value crosses: as an LLVM type, or as a pointer to a
     /// copy the callee owns, returning through `sret`.
-    const Crossing = union(enum) {
+    pub const Crossing = union(enum) {
         direct: c.LLVMTypeRef,
         indirect,
+
+        pub fn llvmType(self: Crossing, ptr_ty: c.LLVMTypeRef) c.LLVMTypeRef {
+            return switch (self) {
+                .direct => |ty| ty,
+                .indirect => ptr_ty,
+            };
+        }
+    };
+
+    /// Remaining GP and SSE parameter registers for System V AMD64.
+    pub const RegBudget = struct {
+        gp: u8 = 6,
+        sse: u8 = 8,
+
+        pub fn init(uses_sret: bool) RegBudget {
+            return .{ .gp = if (uses_sret) 5 else 6, .sse = 8 };
+        }
+
+        pub fn takeGp(self: *RegBudget, n: u8) void {
+            self.gp -|= n;
+        }
+    };
+
+    const SysVClass = enum { no_class, integer, sse, sseup, memory };
+
+    const SysVEightbytes = struct {
+        cls: [2]SysVClass = .{ .no_class, .no_class },
+        has_f64: [2]bool = .{ false, false },
+        vec16_ty: ?c.LLVMTypeRef = null,
     };
 
     /// An AAPCS64 homogeneous aggregate: `k` leaves of one `base`, which cross
@@ -50,6 +80,19 @@ pub const AbiLowering = struct {
         vector: bool,
     };
 
+    pub fn isSysVX86_64(self: AbiLowering) bool {
+        return self.e.target_config.isX86_64() and !self.e.target_config.isWindows();
+    }
+
+    pub fn usesLlvmByvalAttr(self: AbiLowering) bool {
+        return self.isSysVX86_64();
+    }
+
+    pub fn initRegBudget(self: AbiLowering, uses_sret: bool) RegBudget {
+        _ = self;
+        return RegBudget.init(uses_sret);
+    }
+
     pub fn abiCoerceParamType(self: AbiLowering, ir_ty: TypeId, llvm_ty: c.LLVMTypeRef) c.LLVMTypeRef {
         return self.abiCoerceParamTypeEx(ir_ty, llvm_ty, true);
     }
@@ -60,34 +103,38 @@ pub const AbiLowering = struct {
     /// `string` to mean `char *` and the length is dropped. When
     /// false (sx-internal `abi(.c)` like block trampolines), the
     /// full slice shape is preserved and goes through the general
-    /// struct-coerce path (16-byte slice → `[2 x i64]`, lands in two
-    /// registers on AArch64 — the true C ABI for a 16-byte
-    /// aggregate). Without the split, sx-to-sx calls through a
-    /// `(*Block, string) -> void abi(.c)` fn-pointer mismatched
-    /// the caller's `{ptr, i64}` value against the trampoline's
-    /// collapsed `ptr` param.
+    /// struct-coerce path.
     pub fn abiCoerceParamTypeEx(self: AbiLowering, ir_ty: TypeId, llvm_ty: c.LLVMTypeRef, is_extern_c_api: bool) c.LLVMTypeRef {
-        return switch (self.crossing(ir_ty, llvm_ty, is_extern_c_api)) {
-            .direct => |ty| ty,
-            .indirect => self.e.cached_ptr,
-        };
+        return self.crossing(ir_ty, llvm_ty, is_extern_c_api, null).llvmType(self.e.cached_ptr);
+    }
+
+    /// Classify one C-ABI parameter, updating `budget` on System V AMD64 so
+    /// aggregates that would split between registers and stack pass `byval`.
+    pub fn classifyParam(self: AbiLowering, ir_ty: TypeId, llvm_ty: c.LLVMTypeRef, is_extern_c_api: bool, budget: *RegBudget) Crossing {
+        return self.crossing(ir_ty, llvm_ty, is_extern_c_api, budget);
     }
 
     /// Whether a C-boundary value of `ir_ty` passes as a pointer to a copy the
     /// callee owns, and returns through `sret`. `is_extern_c_api` is
     /// `abiCoerceParamTypeEx`'s: an extern's slice is the pointer it collapses to.
     pub fn needsByval(self: AbiLowering, ir_ty: TypeId, raw_llvm_ty: c.LLVMTypeRef, is_extern_c_api: bool) bool {
-        return self.crossing(ir_ty, raw_llvm_ty, is_extern_c_api) == .indirect;
+        return self.crossing(ir_ty, raw_llvm_ty, is_extern_c_api, null) == .indirect;
     }
 
-    fn crossing(self: AbiLowering, ir_ty: TypeId, llvm_ty: c.LLVMTypeRef, is_extern_c_api: bool) Crossing {
+    fn crossing(self: AbiLowering, ir_ty: TypeId, llvm_ty: c.LLVMTypeRef, is_extern_c_api: bool, budget: ?*RegBudget) Crossing {
         // A C `va_list` parameter is one pointer-shaped word on every supported
         // target — the size buckets below would classify the cursor's storage
         // instead, and land on `byval` where clang passes a plain pointer.
-        if (self.e.ir_mod.types.isCVariadicCursor(ir_ty)) return .{ .direct = self.e.cached_ptr };
+        if (self.e.ir_mod.types.isCVariadicCursor(ir_ty)) {
+            if (budget) |b| b.gp -|= 1;
+            return .{ .direct = self.e.cached_ptr };
+        }
         if (self.e.isMemoryResident(ir_ty)) return .indirect;
         const info = self.e.ir_mod.types.get(ir_ty);
-        if (is_extern_c_api and info == .slice) return .{ .direct = self.e.cached_ptr };
+        if (is_extern_c_api and info == .slice) {
+            if (budget) |b| b.gp -|= 1;
+            return .{ .direct = self.e.cached_ptr };
+        }
 
         if (self.e.target_config.isWasm32()) {
             // WASM32: usize/isize are pointer-sized (i32 on wasm32).
@@ -100,6 +147,10 @@ pub const AbiLowering = struct {
             }
             if (self.wasmPassesIndirectly(llvm_ty)) return .indirect;
             return .{ .direct = llvm_ty };
+        }
+
+        if (self.isSysVX86_64()) {
+            return self.sysvCrossing(ir_ty, llvm_ty, budget);
         }
 
         const aarch64 = self.e.target_config.isAarch64();
@@ -120,6 +171,211 @@ pub const AbiLowering = struct {
             return .{ .direct = c.LLVMArrayType2(self.e.cached_i64, 2) };
         }
         return .indirect;
+    }
+
+    fn sysvCrossing(self: AbiLowering, ir_ty: TypeId, llvm_ty: c.LLVMTypeRef, budget: ?*RegBudget) Crossing {
+        const info = self.e.ir_mod.types.get(ir_ty);
+        if (info != .@"union" and c.LLVMGetTypeKind(llvm_ty) != c.LLVMStructTypeKind) {
+            if (budget) |b| {
+                switch (c.LLVMGetTypeKind(llvm_ty)) {
+                    c.LLVMFloatTypeKind, c.LLVMDoubleTypeKind, c.LLVMVectorTypeKind => b.sse -|= 1,
+                    c.LLVMVoidTypeKind => {},
+                    else => b.gp -|= 1,
+                }
+            }
+            return .{ .direct = llvm_ty };
+        }
+
+        const dl = c.LLVMGetModuleDataLayout(self.e.llvm_module);
+        const size = c.LLVMABISizeOfType(dl, llvm_ty);
+        if (size == 0) return .{ .direct = llvm_ty };
+        if (size > 16) return .indirect;
+
+        var ebs = SysVEightbytes{};
+        self.sysvClassifyType(ir_ty, 0, &ebs);
+        if (ebs.cls[0] == .memory or ebs.cls[1] == .memory) return .indirect;
+        if (ebs.cls[1] == .sseup and ebs.cls[0] != .sse) ebs.cls[1] = .sse;
+
+        var need_gp: u8 = 0;
+        var need_sse: u8 = 0;
+        var coerced: c.LLVMTypeRef = undefined;
+
+        if (ebs.cls[0] == .sse and ebs.cls[1] == .sseup) {
+            need_sse = 1;
+            coerced = ebs.vec16_ty orelse c.LLVMVectorType(self.e.cached_f64, 2);
+        } else if (size <= 8) {
+            const c0 = if (ebs.cls[0] == .no_class) SysVClass.integer else ebs.cls[0];
+            if (c0 == .sse) need_sse = 1 else need_gp = 1;
+            coerced = self.sysvEightbyteType(c0, ebs.has_f64[0], size);
+        } else {
+            const c0 = if (ebs.cls[0] == .no_class) SysVClass.integer else ebs.cls[0];
+            const c1 = if (ebs.cls[1] == .no_class) SysVClass.integer else ebs.cls[1];
+            if (c0 == .sse) need_sse += 1 else need_gp += 1;
+            if (c1 == .sse) need_sse += 1 else need_gp += 1;
+            var elems = [_]c.LLVMTypeRef{
+                self.sysvEightbyteType(c0, ebs.has_f64[0], 8),
+                self.sysvEightbyteType(c1, ebs.has_f64[1], size - 8),
+            };
+            coerced = c.LLVMStructTypeInContext(self.e.context, &elems, 2, 0);
+        }
+
+        if (budget) |b| {
+            if (need_gp > b.gp or need_sse > b.sse) return .indirect;
+            b.gp -= need_gp;
+            b.sse -= need_sse;
+        }
+        return .{ .direct = coerced };
+    }
+
+    fn mergeSysVClass(slot: *SysVClass, incoming: SysVClass) void {
+        if (slot.* == incoming or incoming == .no_class) return;
+        if (slot.* == .no_class) {
+            slot.* = incoming;
+            return;
+        }
+        if (slot.* == .memory or incoming == .memory) {
+            slot.* = .memory;
+            return;
+        }
+        if (slot.* == .integer or incoming == .integer) {
+            slot.* = .integer;
+            return;
+        }
+        slot.* = .sse;
+    }
+
+    fn mergeSysVInteger(ebs: *SysVEightbytes, offset: u64, size: u64) void {
+        if (size == 0) return;
+        const first: usize = @intCast(offset / 8);
+        const last: usize = @intCast((offset + size - 1) / 8);
+        if (last >= 2) {
+            ebs.cls[0] = .memory;
+            return;
+        }
+        for (first..last + 1) |idx| mergeSysVClass(&ebs.cls[idx], .integer);
+    }
+
+    fn sysvEightbyteType(self: AbiLowering, cls: SysVClass, has_f64: bool, bytes: u64) c.LLVMTypeRef {
+        return switch (cls) {
+            .sse => if (bytes <= 4)
+                self.e.cached_f32
+            else if (has_f64)
+                self.e.cached_f64
+            else
+                c.LLVMVectorType(self.e.cached_f32, 2),
+            else => if (bytes <= 1)
+                self.e.cached_i8
+            else if (bytes <= 2)
+                self.e.cached_i16
+            else if (bytes <= 4)
+                self.e.cached_i32
+            else
+                self.e.cached_i64,
+        };
+    }
+
+    fn sysvClassifyType(self: AbiLowering, ty: TypeId, offset: u64, ebs: *SysVEightbytes) void {
+        const dl = c.LLVMGetModuleDataLayout(self.e.llvm_module);
+        const info = self.e.ir_mod.types.get(ty);
+        switch (info) {
+            .void => {},
+            .f32 => {
+                if (offset < 16) mergeSysVClass(&ebs.cls[@intCast(offset / 8)], .sse);
+            },
+            .f64 => {
+                if (offset < 16) {
+                    const idx: usize = @intCast(offset / 8);
+                    mergeSysVClass(&ebs.cls[idx], .sse);
+                    ebs.has_f64[idx] = true;
+                }
+            },
+            .signed, .unsigned, .bool, .pointer, .many_pointer, .function, .@"error", .type_value => {
+                mergeSysVInteger(ebs, offset, c.LLVMABISizeOfType(dl, self.e.toLLVMType(ty)));
+            },
+            .vector => self.sysvClassifyLLVM(self.e.toLLVMType(ty), offset, ebs),
+            .array => |a| {
+                const elem_llvm = self.e.fieldLLVMType(a.element);
+                const stride = c.LLVMABISizeOfType(dl, elem_llvm);
+                for (0..a.storageLen()) |i| {
+                    self.sysvClassifyType(a.element, offset + i * stride, ebs);
+                }
+            },
+            .@"struct" => |s| {
+                const struct_llvm = self.e.toLLVMType(ty);
+                if (c.LLVMGetTypeKind(struct_llvm) == c.LLVMStructTypeKind and
+                    c.LLVMCountStructElementTypes(struct_llvm) == s.fields.len)
+                {
+                    for (s.fields, 0..) |f, i| {
+                        const foff = c.LLVMOffsetOfElement(dl, struct_llvm, @intCast(i));
+                        self.sysvClassifyType(f.ty, offset + foff, ebs);
+                    }
+                } else {
+                    self.sysvClassifyLLVM(struct_llvm, offset, ebs);
+                }
+            },
+            .@"union" => |u| {
+                for (u.fields) |f| {
+                    self.sysvClassifyType(f.ty, offset, ebs);
+                }
+            },
+            else => {
+                self.sysvClassifyLLVM(self.e.toLLVMType(ty), offset, ebs);
+            },
+        }
+    }
+
+    fn sysvClassifyLLVM(self: AbiLowering, llvm_ty: c.LLVMTypeRef, offset: u64, ebs: *SysVEightbytes) void {
+        const dl = c.LLVMGetModuleDataLayout(self.e.llvm_module);
+        switch (c.LLVMGetTypeKind(llvm_ty)) {
+            c.LLVMVoidTypeKind => {},
+            c.LLVMFloatTypeKind => {
+                if (offset < 16) mergeSysVClass(&ebs.cls[@intCast(offset / 8)], .sse);
+            },
+            c.LLVMDoubleTypeKind => {
+                if (offset < 16) {
+                    const idx: usize = @intCast(offset / 8);
+                    mergeSysVClass(&ebs.cls[idx], .sse);
+                    ebs.has_f64[idx] = true;
+                }
+            },
+            c.LLVMVectorTypeKind => {
+                const vs = c.LLVMABISizeOfType(dl, llvm_ty);
+                if (vs == 0) return;
+                if (vs <= 4) {
+                    mergeSysVInteger(ebs, offset, vs);
+                } else if (vs == 16 and offset == 0) {
+                    mergeSysVClass(&ebs.cls[0], .sse);
+                    mergeSysVClass(&ebs.cls[1], .sseup);
+                    if (ebs.vec16_ty == null) ebs.vec16_ty = llvm_ty;
+                } else if (offset + vs <= 16 and offset / 8 == (offset + vs - 1) / 8) {
+                    const idx: usize = @intCast(offset / 8);
+                    mergeSysVClass(&ebs.cls[idx], .sse);
+                    ebs.has_f64[idx] = true;
+                } else {
+                    ebs.cls[0] = .memory;
+                }
+            },
+            c.LLVMStructTypeKind => {
+                const n = c.LLVMCountStructElementTypes(llvm_ty);
+                var i: c_uint = 0;
+                while (i < n) : (i += 1) {
+                    const foff = c.LLVMOffsetOfElement(dl, llvm_ty, i);
+                    self.sysvClassifyLLVM(c.LLVMStructGetTypeAtIndex(llvm_ty, i), offset + foff, ebs);
+                }
+            },
+            c.LLVMArrayTypeKind => {
+                const elem = c.LLVMGetElementType(llvm_ty);
+                const stride = c.LLVMABISizeOfType(dl, elem);
+                const len = c.LLVMGetArrayLength2(llvm_ty);
+                var i: u64 = 0;
+                while (i < len) : (i += 1) {
+                    self.sysvClassifyLLVM(elem, offset + i * stride, ebs);
+                }
+            },
+            else => {
+                mergeSysVInteger(ebs, offset, c.LLVMABISizeOfType(dl, llvm_ty));
+            },
+        }
     }
 
     /// Default (sx-internal) ABI param coercion. Packs ≤8-byte non-HFA
