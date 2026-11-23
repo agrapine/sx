@@ -235,49 +235,6 @@ handles everything raised inside it.
 
 ---
 
-## Defaults and chains with `??`
-
-`??` provides a value when a failable call fails, or chains to another
-attempt.
-
-### Fall back to a default value
-
-```sx
-port := parsePort(s) ?? 8080;     // if parsing fails, port = 8080
-```
-
-The error is absorbed; `port` is a plain `i32`.
-
-### Chain attempts — first success wins
-
-```sx
-v := fetchLocal(key) ?? try fetchRemote(key);
-// try local; if it fails, try remote; if that fails too, propagate
-```
-
-A bare attempt hands its failure to the next operand. The `try` on the last
-one propagates its failure. Mix in a terminator to never fail:
-
-```sx
-v := fetchLocal(key) ?? fetchRemote(key) ?? defaultValue;
-// try both; fall back to default if both fail — never propagates
-```
-
-> `??` is the same operator sx uses for an optional's default. It binds
-> looser than `try`, and attempts operands left-to-right.
-
-### Default the optional a `try` succeeds with
-
-```sx
-s := try findSkill(db, name) ?? { continue; };
-// a failure propagates; a missing skill skips to the next iteration
-```
-
-A `try` is never an attempt of a chain: its failure propagates, and `??`
-defaults the optional it succeeds with.
-
----
-
 ## Handling with `catch`
 
 `catch` handles an error inline and produces a value (or diverts
@@ -334,6 +291,42 @@ v, n := parsePair(s) catch |e| {
   log.warn("parse failed: {}", e);
   .{0, 0}
 };
+```
+
+### Chain attempts — first success wins
+
+The body of a `catch` is a whole expression, so a `catch` in it takes the
+next attempt: `a() catch b() catch 0` is `a() catch (b() catch 0)`. A
+bare attempt hands its failure to the next `catch`. End the chain with a
+`try` to propagate the last failure:
+
+```sx
+v := fetchLocal(key) catch try fetchRemote(key);
+// try local; if it fails, try remote; if that fails too, propagate
+```
+
+or with a value, so that the chain never fails:
+
+```sx
+v := fetchLocal(key) catch fetchRemote(key) catch defaultValue;
+// try both; fall back to the default if both fail — never propagates
+```
+
+When the last attempt propagates, the return trace still holds the frames
+of the attempts that failed before it.
+
+### A failable optional
+
+A failable whose value is an optional has two defaults: `catch` for the
+failure and `??` for `null`. `??` defaults optionals only, and `try`
+binds tighter than `??`:
+
+```sx
+s := try findSkill(db, name) ?? { continue; };
+// a failure propagates; a missing skill skips to the next iteration
+
+s := (findSkill(db, name) catch null) ?? { continue; };
+// a failure becomes null, so both skip to the next iteration
 ```
 
 ### Comparing errors
@@ -653,16 +646,15 @@ parseConfig :: (src: string) -> (Config, !ParseErr) {
 
 - **Add `!` when a function can fail.** Use a named set for public
   contracts, bare `!` for internal helpers.
-- **`raise` to fail, `try` to propagate, `catch` to handle, `??` to
-  fall back.**
-- **Every failable call needs a marker** (`try` / `catch` / `??` /
+- **`raise` to fail, `try` to propagate, `catch` to handle or fall
+  back.**
+- **Every failable call needs a marker** (`try` / `catch` /
   destructure). If you forget, the compiler tells you exactly where.
 - **Put the context in the payload** — a member with a payload carries
   the offending byte, offset, or path with it.
 - **`defer` runs on every exit.** For "undo only on failure", guard it
   with an `if` on a success flag.
-- **Cleanup can't propagate** — absorb failable cleanup with `catch` /
-  `??`.
+- **Cleanup can't propagate** — absorb failable cleanup with `catch`.
 - **Values widen, slots don't** — a `Closure` field holds exactly the
   channel it declares.
 - **Traces are free in release** (compiled out) and automatic in debug.

@@ -447,8 +447,6 @@ pub const ErrorAnalysis = struct {
             .try_expr => |te| self.contributeAttempt(te.operand, tags, edges, dyn, enclosing_fd),
             // A `try { … }` boundary fails with the escapes inside it.
             .block => self.collectErrorSites(node, tags, edges, dyn, enclosing_fd),
-            // A `??` chain fails with its last operand.
-            .null_coalesce => |nc| self.contributeAttempt(nc.rhs, tags, edges, dyn, enclosing_fd),
             else => dyn.* = true,
         }
     }
@@ -525,8 +523,8 @@ pub const ErrorAnalysis = struct {
             .juxtaposition => |jx| if (self.fusedCall(jx)) |c| visitor.visit(self, c, target, enclosing_fd),
             // The env scope's value is its body's.
             .jni_env_block => |eb| self.eachTailCallee(eb.body, target, enclosing_fd, visitor),
-            // Every other form hands back no call's failure: a `try`, a
-            // `catch` and a `??` route it where they are collected.
+            // Every other form hands back no call's failure: a `try` and a
+            // `catch` route it where they are collected.
             .root,
             .fn_decl,
             .int_literal,
@@ -630,119 +628,6 @@ pub const ErrorAnalysis = struct {
             }
         }{ .tags = tags, .edges = edges, .dyn = dyn };
         self.eachTailCallee(node, target, enclosing_fd, &visitor);
-    }
-
-    /// Does this `??` operand hand back a failure rather than an optional?
-    /// The collect-time reading of `operandIsFailableLike`: this pass runs
-    /// before body lowering, so no local carries a type yet.
-    fn operandFails(self: ErrorAnalysis, node: *const Node, enclosing_fd: ?*const ast.FnDecl) bool {
-        switch (node.data) {
-            .null_coalesce => |inner| return self.operandFails(inner.lhs, enclosing_fd) and self.operandFails(inner.rhs, enclosing_fd),
-            // A checked assertion is failable by shape; `.(?T)` is the soft
-            // form, a plain optional value.
-            .postfix_cast => |pc| return pc.type_expr.data != .optional_type_expr,
-            // Every other form fails when a call it hands back does.
-            .root,
-            .fn_decl,
-            .block,
-            .int_literal,
-            .float_literal,
-            .bool_literal,
-            .string_literal,
-            .char_literal,
-            .identifier,
-            .enum_literal,
-            .binary_op,
-            .chained_comparison,
-            .unary_op,
-            .call,
-            .field_access,
-            .if_expr,
-            .match_expr,
-            .match_arm,
-            .const_decl,
-            .var_decl,
-            .assignment,
-            .multi_assign,
-            .destructure_decl,
-            .enum_decl,
-            .struct_decl,
-            .struct_literal,
-            .union_decl,
-            .error_set_decl,
-            .lambda,
-            .type_expr,
-            .param,
-            .defer_stmt,
-            .push_stmt,
-            .comptime_expr,
-            .error_directive,
-            .insert_expr,
-            .return_expr,
-            .import_decl,
-            .namespace_decl,
-            .scope_decl,
-            .spread_decl,
-            .array_type_expr,
-            .slice_type_expr,
-            .array_literal,
-            .parameterized_type_expr,
-            .index_expr,
-            .slice_expr,
-            .pointer_type_expr,
-            .many_pointer_type_expr,
-            .optional_type_expr,
-            .error_type_expr,
-            .raise_expr,
-            .try_expr,
-            .catch_expr,
-            .caller_site,
-            .pack_index_type_expr,
-            .comptime_pack_ref,
-            .force_unwrap,
-            .deref_expr,
-            .null_literal,
-            .while_expr,
-            .for_expr,
-            .spread_expr,
-            .named_arg,
-            .trailing_block,
-            .juxtaposition,
-            .self_block,
-            .break_expr,
-            .continue_expr,
-            .undef_literal,
-            .default_value,
-            .inferred_type,
-            .intrinsic_expr,
-            .library_decl,
-            .framework_decl,
-            .function_type_expr,
-            .closure_type_expr,
-            .tuple_type_expr,
-            .return_type_expr,
-            .tuple_literal,
-            .ufcs_alias,
-            .c_import_decl,
-            .protocol_decl,
-            .open_set_decl,
-            .impl_block,
-            .ffi_intrinsic_call,
-            .runtime_class_decl,
-            .jni_env_block,
-            .asm_expr,
-            .asm_global,
-            .context_extend_decl,
-            => {},
-        }
-        var visitor = struct {
-            fails: bool,
-            fn visit(v: *@This(), analysis: ErrorAnalysis, call: ast.Call, _: ?TypeId, fd: ?*const ast.FnDecl) void {
-                if (analysis.calleeIsFailable(call.callee, fd)) v.fails = true;
-            }
-        }{ .fails = false };
-        self.eachTailCallee(node, null, enclosing_fd, &visitor);
-        return visitor.fails;
     }
 
     /// Does a call through this callee spelling carry an error channel? Read
@@ -1165,7 +1050,10 @@ pub const ErrorAnalysis = struct {
             .unary_op => |u| self.collectErrorSites(u.operand, tags, edges, dyn, enclosing_fd),
             .deref_expr => |d| self.collectErrorSites(d.operand, tags, edges, dyn, enclosing_fd),
             .force_unwrap => |fu| self.collectErrorSites(fu.operand, tags, edges, dyn, enclosing_fd),
-            .null_coalesce => |nc| self.collectCoalesce(&nc, tags, edges, dyn, enclosing_fd, false),
+            .null_coalesce => |nc| {
+                self.collectErrorSites(nc.lhs, tags, edges, dyn, enclosing_fd);
+                self.collectErrorSites(nc.rhs, tags, edges, dyn, enclosing_fd);
+            },
             .field_access => |fa| self.collectErrorSites(fa.object, tags, edges, dyn, enclosing_fd),
             .index_expr => |ix| {
                 self.collectErrorSites(ix.object, tags, edges, dyn, enclosing_fd);
@@ -1283,45 +1171,12 @@ pub const ErrorAnalysis = struct {
         }
     }
 
-    /// A `??` chain routes each operand's failure to the operand that follows,
-    /// so every operand but the last is absorbed. The last one propagates,
-    /// unless `absorbed` — a `catch` over the chain takes its total failure.
-    fn collectCoalesce(self: ErrorAnalysis, nc: *const ast.NullCoalesce, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl, absorbed: bool) void {
-        self.collectLink(nc.lhs, tags, edges, dyn, enclosing_fd);
-        // `??` is right-associative, so the chain continues down the rhs.
-        if (nc.rhs.data == .null_coalesce) {
-            self.collectCoalesce(&nc.rhs.data.null_coalesce, tags, edges, dyn, enclosing_fd, absorbed);
-            return;
-        }
-        if (absorbed) {
-            self.collectLink(nc.rhs, tags, edges, dyn, enclosing_fd);
-            return;
-        }
-        self.collectErrorSites(nc.rhs, tags, edges, dyn, enclosing_fd);
-        // The last operand of a chain that routes failure is a tail: its calls
-        // escape. An optional `??` routes no failure, and a value terminator
-        // (a `try` among them, collected above) ends the chain, so neither
-        // adds one.
-        if (self.operandFails(nc.lhs, enclosing_fd) and self.operandFails(nc.rhs, enclosing_fd))
-            self.contributeTailCall(nc.rhs, self.successType(enclosing_fd, nc.lhs), tags, edges, dyn, enclosing_fd);
-    }
-
-    /// A `??` operand whose failure the chain routes onward. A `try` is a
-    /// value, not a link, so its failure escapes.
-    fn collectLink(self: ErrorAnalysis, node: *const Node, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
-        if (node.data == .try_expr)
-            self.collectErrorSites(node, tags, edges, dyn, enclosing_fd)
-        else
-            self.collectAbsorbed(node, tags, edges, dyn, enclosing_fd);
-    }
-
     /// An operand whose failure a fallback absorbs: its own attempt goes
     /// nowhere, while a `try` nested inside it re-raises before the fallback
     /// runs and still escapes. A `try { … }` boundary owns every escape
     /// inside it.
     fn collectAbsorbed(self: ErrorAnalysis, node: *const Node, tags: *std.ArrayList(u32), edges: *std.ArrayList(*const ast.FnDecl), dyn: *bool, enclosing_fd: ?*const ast.FnDecl) void {
         switch (node.data) {
-            .null_coalesce => |nc| self.collectCoalesce(&nc, tags, edges, dyn, enclosing_fd, true),
             .try_expr => |te| if (te.operand.data != .block) self.collectAbsorbed(te.operand, tags, edges, dyn, enclosing_fd),
             // Every other form's own attempt is absorbed, and what it holds
             // escapes.
@@ -1382,6 +1237,7 @@ pub const ErrorAnalysis = struct {
             .pack_index_type_expr,
             .comptime_pack_ref,
             .force_unwrap,
+            .null_coalesce,
             .deref_expr,
             .postfix_cast,
             .null_literal,

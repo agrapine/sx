@@ -54,9 +54,9 @@ test "sema: intCast exposes its error channel and handlers retain the integer ty
         \\    result := @intCast(u8, n);
         \\    caught := @intCast(u8, n) catch |err| { 7 };
         \\    propagated := try @intCast(u8, n);
-        \\    defaulted := @intCast(u8, n) ?? 7;
+        \\    defaulted := @intCast(u8, n) catch 7;
         \\    value, failure := @intCast(u8, n);
-        \\    bits := @intCast(@int(3, .unsigned), n) ?? 0;
+        \\    bits := @intCast(@int(3, .unsigned), n) catch 0;
         \\}
     ;
     var parser = try Parser.init(alloc, source);

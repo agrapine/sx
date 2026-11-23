@@ -635,12 +635,6 @@ pub const ExprTyper = struct {
             },
             .chained_comparison => |cc| self.comparisonType(cc.operands),
             .null_coalesce => |nc| blk: {
-                // A failable `??` (value-terminator or chain) yields the
-                // chain's success type (the error is absorbed/propagated).
-                // Detected structurally — a nested chain types as its
-                // non-failable success type `T`, so a type-only check would
-                // miss it.
-                if (self.l.coalesceIsFailable(&nc)) break :blk self.l.coalesceChainSuccessType(&nc);
                 // `opt ?? default` — result is the inner type when lhs is
                 // optional (the unwrap path's value), else falls back to
                 // the rhs's type. Without this arm pack-fn callers

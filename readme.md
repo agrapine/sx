@@ -540,7 +540,7 @@ main :: () {
     push .{ io = s } {
         s.spawn(|| {
             a := context.io.async(|| -> (i64, !) { try context.io.sleep(10); 1 });
-            print("{}\n", a.await() ?? 0);
+            print("{}\n", a.await() catch 0);
         });
         s.run();
     }

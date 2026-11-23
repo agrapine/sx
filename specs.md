@@ -272,7 +272,7 @@ usage := \\usage: sx <file>
 
 > Note: `enum` is used for both payload-less and payload-bearing sum types (payload enums). `union` is reserved for C-style unions (memory overlays).
 
-> Note: `raise`, `try`, `catch`, and `error` are the error-handling keywords. `??` supplies a failable's default, alongside its optional one. See [§12 Error Handling](#12-error-handling).
+> Note: `raise`, `try`, `catch`, and `error` are the error-handling keywords. See [§12 Error Handling](#12-error-handling).
 
 > Note: `private` is the file-local visibility modifier for module-scope
 > declarations and struct fields — see
@@ -301,7 +301,7 @@ usage := \\usage: sx <file>
 | `>>`     | right shift (arithmetic for signed, logical for unsigned) |
 | `and`    | logical AND (short-circuit) |
 | `or`     | logical OR (short-circuit)  |
-| `??`     | default: optional payload or failable success |
+| `??`     | default: optional payload |
 | `?!`     | force-unwrap optional |
 | `!`      | logical NOT (prefix) |
 | `in`     | membership test (tuples)    |
@@ -2373,8 +2373,8 @@ a := x ?? 0;           // 42
 b := y ?? 99;          // 99
 ```
 A default may diverge (`y ?? { return; }`, `y ?? @panic("no y")`); the
-result is then the payload. The same operator defaults a failable LHS — see
-[§12 Error Handling](#12-error-handling).
+result is then the payload. The left operand is an optional: a failable takes
+its default with `catch` ([§12 Error Handling](#12-error-handling)).
 
 #### Safe Unwrap (`if val := expr`)
 Binds the payload to a variable if present:
@@ -3341,7 +3341,7 @@ compile-time integer destination and an integer operand, including `@int`
 widths. It evaluates the operand once in its own type, then checks the
 destination's minimum and maximum before converting. `IntCastError :: error
 { OutOfRange }` is a payload-free prelude error set. The result uses ordinary
-error handling (`try`, `catch`, `??`, or destructuring), even when the value
+error handling (`try`, `catch`, or destructuring), even when the value
 fits; an unhandled result is a compile error. `or` is a boolean operator.
 
 A directly known out-of-range constant (literal, named constant, or constant
@@ -3454,7 +3454,7 @@ On an **`any` receiver** the assertion has three temperaments:
 - **`.(T)` consumed via the error channel = graceful**: the assertion is
   failable `(T, !CastError)`; `try av.(i64)` propagates (`CastError.mismatch`
   merges into an inferred `!` caller and is accepted by any named channel
-  holding it), `av.(i64) ?? 0` falls back,
+  holding it), `av.(i64) catch 0` falls back,
   `av.(i64) catch |e| { … }` binds the error. Only a DIRECT assertion operand
   is consumed — an assertion nested in a call argument stays unconsumed.
 - **`.(T)` unconsumed = panic on mismatch**: `v := av.(i64);` yields the
@@ -3489,6 +3489,8 @@ assertion with the same three temperaments, each judging only a PRESENT
 payload: `try o?.(i64)` is `(?i64, !CastError)` (null → null, match →
 value, present mismatch → raises), unconsumed `o?.(i64)` panics only on a
 present mismatch, and `o?.(?i64)` conflates chain-null and mismatch-null.
+`??` consumes no assertion: `o?.(i64) ?? 0` defaults the null of the
+unconsumed form, and a present mismatch panics.
 An optional TARGET flattens — `ap?.(?i64)` is `?i64`, one null level, never
 `??i64`. An unchained `.(T)` on an optional receiver is a compile error
 pointing at `?.(T)` / unwrap-first, and `x?.(T)` on a non-optional receiver
@@ -4457,7 +4459,7 @@ Because a box holds the member, **no `any` holds a set value**, and each asserti
 form answers from its own contract. `av.(View)` states that a box holds one, which
 nothing can make true, so it is refused where it is written — through a type
 parameter instantiated at a set, through a `?any` chain, and in the consumed forms
-(`try av.(View)`, `av.(View) ?? …`), which are that same assertion with a failure
+(`try av.(View)`, `av.(View) catch …`), which are that same assertion with a failure
 channel. `av.(?View)` is a question, not a statement, so it stays total and
 answers `null` for every box, as does the chained `o?.(?View)`: generic code that
 probes keeps working when it is instantiated at a set. An **optional** of a set is
@@ -4769,7 +4771,7 @@ Everything in `sx` is expression-oriented where possible.
 | 4 | `\|` | bitwise OR |
 | 3 | `and` | logical AND (short-circuit) |
 | 2 | `or` | logical OR (short-circuit) |
-| 1 (lowest) | `??` | default: optional payload (§2) / failable success (§12); right-associative |
+| 1 (lowest) | `??` | default: optional payload (§2); right-associative |
 
 `try` is a unary prefix in the same tier as `xx` / `*` / `-` / `!` / `~`
 (tighter than every binary operator, including `??`), and so is a jump
@@ -7199,7 +7201,7 @@ v := try {
 
 ### `catch`
 
-Expression form — a fallback, as `??` is. It handles the
+Expression form — the fallback of a failable. It handles the
 error inline. `catch` is followed by an optional binding in **pipes**
 (`catch |e|`) — like a match-arm payload capture — and then one expression: a
 value, a jump, a `match` or a block.
@@ -7236,8 +7238,6 @@ v, n := parse(s) catch |e| {
   log.warn("parse failed: {}", e);
   .{0, 0}                               // tuple body for a multi-value failable
 };
-
-v := (foo() ?? boo()) catch return 0;          // catch over a `??` chain
 ```
 
 **Body type rule.** The body must produce the failable's success tuple type,
@@ -7260,32 +7260,28 @@ x := mustInit() catch |e| { 0 };              // ERROR: nothing to bind
 Give the callee a value channel (`-> (T, !E)`) where the handled expression
 must produce a result.
 
-### `??` (default / chain)
-
-Expression form — the operator that defaults an optional (§2 Optional Types)
-also defaults a failable. A failable LHS is a bare failable expression, never
-a `try` (§`try`). On a failable LHS the RHS shape decides the result:
-
-- **value of the success type** — terminate; the chain becomes
-  non-failable; on LHS failure the result is the RHS value (LHS error
-  discarded);
-- **bare failable** — chain; on LHS failure, attempt the RHS. It is allowed
-  only when its error path hits a marker downstream (see the path-marker rule).
-
-`??` is **right-associative**; operands are attempted left-to-right with
-short-circuit.
+**Chains.** As the body is a whole expression, a `catch` in it takes the next
+attempt: `a() catch b() catch 0` is `a() catch (b() catch 0)`. Attempts run
+left to right and stop at the first success. A bare attempt in a body
+hands its failure to the `catch` after it, and the chain ends in a value, a
+jump, or a `try`, which propagates the last failure. A binding takes the error
+of the attempt on its left: in `a() catch b() catch |e| 0`, `e` is the error of
+`b()`.
 
 ```sx
-v := parseDigit(s) ?? 0;                         // value terminator → non-failable
-v := foo() ?? try boo();                         // foo fails → try boo; boo fails → propagate
-v := foo() ?? boo() ?? 0;                        // bare operands, 0 absorbs all
-v, n := parsePair(s) ?? .{0, 0};                 // tuple terminator (multi-value)
+v := foo() catch try boo();          // foo fails → try boo; boo fails → propagate
+v := foo() catch boo() catch 0;      // foo, then boo; 0 absorbs both
+mustInit() catch try mustOther();    // a pure failable falls back to another attempt
 ```
 
-A **void** failable (`-> !`) succeeds with no value, so its terminator is a
-`void` or diverging expression: `mustInit() ?? try mustOther()` falls back to
-another attempt, and `mustInit() ?? 0` is rejected. `mustInit() catch {}`
-absorbs.
+A handler runs with the frames of its attempt still in the return trace, so a
+chain that propagates keeps the frame of each failed attempt
+(§Return traces).
+
+**Failable optionals.** `??` defaults an optional only (§2 Optional Types). A
+failable whose value is an optional takes each default with its own operator:
+`try find(k) ?? continue` propagates the error and defaults `null`, and
+`(find(k) catch null) ?? continue` turns the error into `null` first.
 
 `or` / `and` are logical operators over booleans; a failable operand is a type
 error there (`parse(s) or 0` names no bool).
@@ -7294,20 +7290,19 @@ error there (`parse(s) or 0` names no bool).
 
 A failable expression `X` may appear **bare** (no `try`) iff its error path
 passes through at least one explicit marker before reaching the enclosing
-boundary. The markers are: a `try` keyword, a `catch` handler, a `??` value
-terminator, a destructure binding (`v, err := X`), or forwarding the expression
-as the enclosing body's own result. Otherwise `try` (or one of the other
-markers directly on `X`) is required. A pure failable has only its error result,
-so binding it to a name (`err := check()`) counts as a destructure. A direct
-condition such as `if check() { … }` requires `catch`.
+boundary. The markers are: a `try` keyword, a `catch` handler, a destructure
+binding (`v, err := X`), or forwarding the expression as the enclosing body's
+own result. Otherwise `try` (or one of the other markers directly on `X`) is
+required. A pure failable has only its error result, so binding it to a name
+(`err := check()`) counts as a destructure. A direct condition such as
+`if check() { … }` requires `catch`.
 
 ```sx
-a := parse(s) ?? 0;          // OK — terminator on the path
 a := parse(s) catch |e| {...}; // OK — catch marks
 v, err := failable();        // OK — destructure marks
-a := foo() ?? try boo();     // OK — the terminator ends foo's path, try marks boo
+a := foo() catch try boo();  // OK — catch marks foo, try marks boo
 
-a := foo() ?? boo();         // ERROR — no marker on the way to the boundary
+a := foo() catch boo();      // ERROR — no marker on boo's way to the boundary
 a := foo();                  // ERROR — bare, no marker downstream
 ```
 
@@ -7481,7 +7476,7 @@ defer if e != null log.warn("attempt failed: {}", e);
 
 **Restrictions.** `raise` / `try` / `return` / `break` / `continue` are rejected
 inside a `defer` body — a cleanup body has no control-transfer target. A failable
-call in cleanup is absorbed locally (`close(h) catch {};` or `flush(buf) ?? 0`).
+call in cleanup is absorbed locally (`close(h) catch {};` or `flush(buf) catch 0`).
 
 ### Discard rejection & flow-check
 
@@ -7503,8 +7498,7 @@ trace** — the chain of `raise` / `try` sites the error passed through.
 
 - **Storage:** a thread-local fixed-cap ring (32 frames; newest survive on
   overflow). `raise` and each failing `try` push a frame; every absorbing site
-  (`catch`, a succeeding chain attempt, a value terminator, a destructure)
-  clears the buffer.
+  (a `catch` whose handler completes, a destructure) clears the buffer.
 - **Resolution is in-process — no DWARF, no OS symbolizer.** A runtime frame is
   a pointer to a compile-time-interned `Frame { file, line, col, func, lineText }`
   stamped at the push site; the formatter reads it directly (deterministic,

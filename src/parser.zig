@@ -7243,12 +7243,16 @@ test "catch body is a match over the binding" {
     try std.testing.expectEqualStrings("e", v.data.catch_expr.body.data.match_expr.subject.data.identifier.name);
 }
 
-test "catch over a parenthesized ??-chain" {
+test "a `catch` body takes the next `catch`: a() catch b() catch 0 => a() catch (b() catch 0)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := (foo() ?? boo()) catch |e| { }; }");
+    const v = try e02FirstValue(arena.allocator(), "f :: () { v := a() catch b() catch 0; }");
     try std.testing.expect(v.data == .catch_expr);
-    try std.testing.expect(v.data.catch_expr.operand.data == .null_coalesce);
+    try std.testing.expect(v.data.catch_expr.operand.data == .call);
+    const body = v.data.catch_expr.body;
+    try std.testing.expect(body.data == .catch_expr);
+    try std.testing.expect(body.data.catch_expr.operand.data == .call);
+    try std.testing.expect(body.data.catch_expr.body.data == .int_literal);
 }
 
 test "a `catch` without a binding takes a body without braces" {
@@ -7437,24 +7441,6 @@ test "try in statement position (propagate, discard value)" {
     const s = try e02FirstStmt(arena.allocator(), "f :: () { try must_init(); }");
     try std.testing.expect(s.data == .try_expr);
     try std.testing.expect(s.data.try_expr.operand.data == .call);
-}
-
-test "try over a parenthesized ??-chain: try (foo() ?? boo())" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := try (foo() ?? boo()); }");
-    // Distinct from `try foo() ?? try boo()`: here `try` wraps the whole chain.
-    try std.testing.expect(v.data == .try_expr);
-    try std.testing.expect(v.data.try_expr.operand.data == .null_coalesce);
-}
-
-test "?? value-terminator: parse(s) ?? 0" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const v = try e02FirstValue(arena.allocator(), "f :: () { v := parse(s) ?? 0; }");
-    try std.testing.expect(v.data == .null_coalesce);
-    try std.testing.expect(v.data.null_coalesce.lhs.data == .call);
-    try std.testing.expect(v.data.null_coalesce.rhs.data == .int_literal);
 }
 
 test "full failable function parses end-to-end (every failable form)" {

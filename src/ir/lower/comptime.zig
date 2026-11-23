@@ -1268,9 +1268,9 @@ pub fn lowerComptimeGlobal(self: *Lowering, declaration: @import("../../imports.
 }
 
 /// The wrapper a global's `@run expr` initializer runs. It returns `declared`,
-/// else `expr`'s own type. A failable `@run` (bare, no `catch`/`??`) keeps its
-/// error channel on the return so emit can halt on an escaping error; a handled
-/// `@run … catch/?? …` arrives already non-failable.
+/// else `expr`'s own type. A failable `@run` (bare, no `catch`) keeps its error
+/// channel on the return so emit can halt on an escaping error; a handled
+/// `@run … catch …` arrives already non-failable.
 pub fn createRunInitializer(self: *Lowering, name: []const u8, expr: *const Node, declared: ?TypeId) FuncId {
     const expr_ty = self.inferExprType(expr);
     const channel = self.errorChannelOf(expr_ty);
