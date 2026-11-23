@@ -752,11 +752,15 @@ test "emit: System V AMD64 classifies unions, mixed aggregates, and register exh
     const union_hu = module.types.intern(.{ .@"union" = .{ .name = str(&module, "HU"), .fields = ownedFields(&module, &.{ .f32, f32x2 }) } });
     const mixed = internStruct(&module, "Mixed", &.{ .i64, .f64 });
     const three_f = internStruct(&module, "ThreeF", &.{ .f32, .f32, .f32 });
+    const vec4_u8 = internStruct(&module, "Vec4U8", &.{module.types.vectorOf(.u8, 4)});
+    const vec2_i32 = internStruct(&module, "Vec2I32", &.{module.types.vectorOf(.i32, 2)});
+    const vec4_f32 = internStruct(&module, "Vec4F32", &.{module.types.vectorOf(.f32, 4)});
 
     var x86 = LLVMEmitter.init(alloc, &module, "test_sysv_abi", .{ .triple = "x86_64-linux-gnu" });
     defer x86.deinit();
 
     const v2f = cc.LLVMVectorType(x86.cached_f32, 2);
+    const v4f = cc.LLVMVectorType(x86.cached_f32, 4);
     var mixed_elems = [_]cc.LLVMTypeRef{ x86.cached_i64, x86.cached_f64 };
     const mixed_expected = cc.LLVMStructTypeInContext(x86.context, &mixed_elems, 2, 0);
     var three_f_elems = [_]cc.LLVMTypeRef{ v2f, x86.cached_f32 };
@@ -766,6 +770,9 @@ test "emit: System V AMD64 classifies unions, mixed aggregates, and register exh
     try std.testing.expect(x86.abiCoerceParamType(union_hu, x86.toLLVMType(union_hu)) == v2f);
     try std.testing.expect(x86.abiCoerceParamType(mixed, x86.toLLVMType(mixed)) == mixed_expected);
     try std.testing.expect(x86.abiCoerceParamType(three_f, x86.toLLVMType(three_f)) == three_f_expected);
+    try std.testing.expect(x86.abiCoerceParamType(vec4_u8, x86.toLLVMType(vec4_u8)) == x86.cached_i32);
+    try std.testing.expect(x86.abiCoerceParamType(vec2_i32, x86.toLLVMType(vec2_i32)) == x86.cached_f64);
+    try std.testing.expect(x86.abiCoerceParamType(vec4_f32, x86.toLLVMType(vec4_f32)) == v4f);
 
     // Exhausting SSE registers forces a two-eightbyte SSE aggregate to pass indirectly.
     var budget = x86.abiLowering().initRegBudget(false);

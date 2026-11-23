@@ -244,6 +244,17 @@ pub const AbiLowering = struct {
         slot.* = .sse;
     }
 
+    fn mergeSysVInteger(ebs: *SysVEightbytes, offset: u64, size: u64) void {
+        if (size == 0) return;
+        const first: usize = @intCast(offset / 8);
+        const last: usize = @intCast((offset + size - 1) / 8);
+        if (last >= 2) {
+            ebs.cls[0] = .memory;
+            return;
+        }
+        for (first..last + 1) |idx| mergeSysVClass(&ebs.cls[idx], .integer);
+    }
+
     fn sysvEightbyteType(self: AbiLowering, cls: SysVClass, has_f64: bool, bytes: u64) c.LLVMTypeRef {
         return switch (cls) {
             .sse => if (bytes <= 4)
@@ -279,32 +290,9 @@ pub const AbiLowering = struct {
                 }
             },
             .signed, .unsigned, .bool, .pointer, .many_pointer, .function, .@"error", .type_value => {
-                const sz = c.LLVMABISizeOfType(dl, self.e.toLLVMType(ty));
-                if (sz == 0) return;
-                const first: usize = @intCast(offset / 8);
-                const last: usize = @intCast((offset + sz - 1) / 8);
-                if (last >= 2) {
-                    ebs.cls[0] = .memory;
-                    return;
-                }
-                for (first..last + 1) |idx| mergeSysVClass(&ebs.cls[idx], .integer);
+                mergeSysVInteger(ebs, offset, c.LLVMABISizeOfType(dl, self.e.toLLVMType(ty)));
             },
-            .vector => {
-                const vec_llvm = self.e.toLLVMType(ty);
-                const vs = c.LLVMABISizeOfType(dl, vec_llvm);
-                if (vs == 0) return;
-                if (vs == 16 and offset == 0) {
-                    mergeSysVClass(&ebs.cls[0], .sse);
-                    mergeSysVClass(&ebs.cls[1], .sseup);
-                    if (ebs.vec16_ty == null) ebs.vec16_ty = vec_llvm;
-                } else if (offset + vs <= 16 and offset / 8 == (offset + vs - 1) / 8) {
-                    const idx: usize = @intCast(offset / 8);
-                    mergeSysVClass(&ebs.cls[idx], .sse);
-                    ebs.has_f64[idx] = true;
-                } else {
-                    ebs.cls[0] = .memory;
-                }
-            },
+            .vector => self.sysvClassifyLLVM(self.e.toLLVMType(ty), offset, ebs),
             .array => |a| {
                 const elem_llvm = self.e.fieldLLVMType(a.element);
                 const stride = c.LLVMABISizeOfType(dl, elem_llvm);
@@ -353,7 +341,9 @@ pub const AbiLowering = struct {
             c.LLVMVectorTypeKind => {
                 const vs = c.LLVMABISizeOfType(dl, llvm_ty);
                 if (vs == 0) return;
-                if (vs == 16 and offset == 0) {
+                if (vs <= 4) {
+                    mergeSysVInteger(ebs, offset, vs);
+                } else if (vs == 16 and offset == 0) {
                     mergeSysVClass(&ebs.cls[0], .sse);
                     mergeSysVClass(&ebs.cls[1], .sseup);
                     if (ebs.vec16_ty == null) ebs.vec16_ty = llvm_ty;
@@ -383,15 +373,7 @@ pub const AbiLowering = struct {
                 }
             },
             else => {
-                const sz = c.LLVMABISizeOfType(dl, llvm_ty);
-                if (sz == 0) return;
-                const first: usize = @intCast(offset / 8);
-                const last: usize = @intCast((offset + sz - 1) / 8);
-                if (last >= 2) {
-                    ebs.cls[0] = .memory;
-                    return;
-                }
-                for (first..last + 1) |idx| mergeSysVClass(&ebs.cls[idx], .integer);
+                mergeSysVInteger(ebs, offset, c.LLVMABISizeOfType(dl, llvm_ty));
             },
         }
     }
