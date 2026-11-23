@@ -736,6 +736,20 @@ pub const FoldMark = struct {
     refusals: usize,
 };
 
+/// A top-level nominal author's location: its declaring environment when
+/// import facts are wired, else its source file.
+pub const NominalAuthor = struct {
+    environment: ?imports_mod.EnvironmentId,
+    source: ?[]const u8,
+
+    pub fn eql(a: NominalAuthor, b: NominalAuthor) bool {
+        if (a.environment != null and b.environment != null) return a.environment.? == b.environment.?;
+        if (a.source == null and b.source == null) return true;
+        if (a.source != null and b.source != null) return std.mem.eql(u8, a.source.?, b.source.?);
+        return false;
+    }
+};
+
 pub const Lowering = struct {
     module: *Module,
     builder: Builder,
@@ -991,13 +1005,13 @@ pub const Lowering = struct {
     /// ends.
     speculative_signatures: std.AutoHashMap(FuncId, *const ast.FnDecl),
     local_fn_counter: u32 = 0, // unique counter for mangling local function names
-    /// Per-declaration nominal identity bookkeeping. The FIRST source to
+    /// Per-declaration nominal identity bookkeeping. The FIRST author to
     /// register a given top-level type NAME keeps `nominal_id = 0` (structural);
-    /// a later registration of the same name from a DIFFERENT source is a
-    /// same-name SHADOW and gets a fresh id from `next_nominal_id`, so the two
-    /// authors intern to DISTINCT TypeIds. `nominal_name_authors` records each
-    /// name's first author source to make that decision.
-    nominal_name_authors: std.AutoHashMap(types.StringId, ?[]const u8),
+    /// a later registration of the same name from a DIFFERENT environment or
+    /// source is a same-name SHADOW and gets a fresh id from `next_nominal_id`,
+    /// so the two authors intern to DISTINCT TypeIds. `nominal_name_authors`
+    /// records each name's first author to make that decision.
+    nominal_name_authors: std.AutoHashMap(types.StringId, NominalAuthor),
     next_nominal_id: u32 = 0,
     /// Printable declaration-name disambiguators.
     decl_identity_first: std.StringHashMap(*const anyopaque),
@@ -2133,7 +2147,7 @@ pub const Lowering = struct {
             .global_decl_infos = std.AutoHashMap(*const ast.VarDecl, GlobalInfo).init(module.alloc),
             .lowered_fids = std.AutoHashMap(FuncId, void).init(module.alloc),
             .speculative_signatures = std.AutoHashMap(FuncId, *const ast.FnDecl).init(module.alloc),
-            .nominal_name_authors = std.AutoHashMap(types.StringId, ?[]const u8).init(module.alloc),
+            .nominal_name_authors = std.AutoHashMap(types.StringId, NominalAuthor).init(module.alloc),
             .struct_instances = instances.Cache(TypeId).init(module.alloc),
             .type_function_instances = instances.Cache(TypeId).init(module.alloc),
             .type_function_mints = std.AutoHashMap(TypeId, instances.Key).init(module.alloc),
@@ -5658,6 +5672,7 @@ pub const Lowering = struct {
     pub const reserveShadowUnionSlot = lower_nominal.reserveShadowUnionSlot;
     pub const reserveShadowErrorSetSlot = lower_nominal.reserveShadowErrorSetSlot;
     pub const reserveShadowProtocolSlot = lower_nominal.reserveShadowProtocolSlot;
+    pub const reserveShadowOpenSetSlot = lower_nominal.reserveShadowOpenSetSlot;
     pub const topLevelTypeDecl = lower_nominal.topLevelTypeDecl;
     pub const reserveShadowSlot = lower_nominal.reserveShadowSlot;
     pub const reserveLocalTypeSlot = lower_nominal.reserveLocalTypeSlot;
@@ -5677,6 +5692,7 @@ pub const Lowering = struct {
     pub const qualifiedMemberMissing = lower_nominal.qualifiedMemberMissing;
     pub const bareVisibleStructDecl = lower_nominal.bareVisibleStructDecl;
     pub const bareVisibleStructTemplate = lower_nominal.bareVisibleStructTemplate;
+    pub const unregisteredGenericStructTemplate = lower_nominal.unregisteredGenericStructTemplate;
     pub const registerGenericStructAlias = lower_nominal.registerGenericStructAlias;
 
     // --- lower/protocol.zig (lower_protocol) ---

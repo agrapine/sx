@@ -6036,8 +6036,9 @@ error: 'intern' runs only at compile time — it cannot be called from the
 ```
 
 ### I/O
-- `print(fmt: string, ..args: []any)` — formatted print. Parses `{}` placeholders in the format string and substitutes arguments. When all argument types are statically known, the compiler specializes the call at compile time (no `any` boxing).
+- `print(fmt: string, ..args: []any)` — formatted print. Parses `{}` and `{:spec}` placeholders in the format string and substitutes arguments (`format` uses the same placeholders and returns an owned string from `context.allocator`). When all argument types are statically known, the compiler specializes the call at compile time (no `any` boxing).
 - `{}` writes a float as the fewest digits that read back as it, an `f32` among the `f32`s: `2.0`, `0.1`, `123.45`, and `1e30` or `1.2e-7` for an integer of more than seventeen digits or a value below `0.000001`. A NaN is `nan` and an infinity `inf` or `-inf`. `json` writes a finite float as the same text.
+- `{:spec}` formats numeric arguments with grammar `[,][.N][f|%]` (`{:}` is `{}`). `,` inserts thousands commas in the integer part (`{:,}` keeps the default rendering). `f` writes fixed decimal places with exact round-half-to-even rounding from the binary value (`N` defaults to 6, up to 1,000,000, and `.N` requires `f` or `%`). `%` multiplies a float by `100.0` in `f64` (widening `f32` first) and an integer by 100 exactly, formats the result with `f` rules, and appends `%` (an overflowing float product writes `inf%` or `-inf%`, and a NaN writes `nan%`). A malformed specifier or a non-numeric static argument is a compile error, and a non-numeric `any` panics at runtime. `Writer` exposes the same renderers as `writeGrouped(w, val)`, `writeFixed(w, val, prec, grouped = false)`, and `writePercent(w, val, prec, grouped = false)`.
 
 ### Math
 - `@sqrt(x: $T) -> T` — square root (maps to LLVM intrinsic)
