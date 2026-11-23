@@ -212,6 +212,9 @@ pub const entries = [_]Contract{
     .{ .name = "@cos", .module = "modules/math/scalar.sx" },
     .{ .name = "@floor", .module = "modules/math/scalar.sx" },
     .{ .name = "@exp", .module = "modules/math/scalar.sx" },
+    .{ .name = "@clz", .module = "modules/std/core.sx" },
+    .{ .name = "@ctz", .module = "modules/std/core.sx" },
+    .{ .name = "@popCount", .module = "modules/std/core.sx" },
     // Fat-value ABI views. Nullary `@Slice` is this declared struct; `@Slice(T, Len)`
     // is still the type constructor (`isTypeConstructor`).
     .{

@@ -102,6 +102,10 @@ pub const Id = enum(u16) {
     @"@cos",
     @"@floor",
     @"@exp",
+    // ── std/core.sx — bit scans ─────────────────────────────────────────────
+    @"@clz",
+    @"@ctz",
+    @"@popCount",
     // ── std/atomic.sx ───────────────────────────────────────────────────────
     @"@atomicLoad",
     @"@atomicStore",
@@ -230,6 +234,12 @@ pub const entries = [_]Entry{
     .{ .id = .@"@cos", .module = scalar, .name = "@cos", .mode = .lower, .arity = 1 },
     .{ .id = .@"@floor", .module = scalar, .name = "@floor", .mode = .lower, .arity = 1 },
     .{ .id = .@"@exp", .module = scalar, .name = "@exp", .mode = .lower, .arity = 1 },
+
+    // ── bit scans: lowered to a `call_builtin` the LLVM backend maps to
+    // `llvm.ctlz` / `llvm.cttz` / `llvm.ctpop`, which the VM evaluates too.
+    .{ .id = .@"@clz", .module = core, .name = "@clz", .mode = .lower, .arity = 1, .ret = .i64 },
+    .{ .id = .@"@ctz", .module = core, .name = "@ctz", .mode = .lower, .arity = 1, .ret = .i64 },
+    .{ .id = .@"@popCount", .module = core, .name = "@popCount", .mode = .lower, .arity = 1, .ret = .i64 },
 
     // ── atomics: lowered to dedicated atomic IR ops. `.lower`, yet they DO
     // evaluate at comptime — the VM interprets the ops they lower to.

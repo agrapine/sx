@@ -1133,6 +1133,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
         if (self.tryLowerAtomicIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
         if (self.tryLowerVolatileIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
         if (self.tryLowerCursorIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
+        if (self.tryLowerBitScanIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
     }
     // Qualified intrinsic spelling is legal too. Only dispatch a compiler
     // recognizer after the full namespace path selected the exact declaration
@@ -1144,6 +1145,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             if (self.tryLowerAtomicIntrinsic(sf.decl.name, c)) |ref| return ref;
             if (self.tryLowerVolatileIntrinsic(sf.decl.name, c)) |ref| return ref;
             if (self.tryLowerCursorIntrinsic(sf.decl.name, c)) |ref| return ref;
+            if (self.tryLowerBitScanIntrinsic(sf.decl.name, c)) |ref| return ref;
         }
     }
 
@@ -1557,7 +1559,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             // Check builtins first (these are handled natively by interpreter and emitter)
             if (resolveBuiltin(id.name)) |bid| {
                 const ret_ty: TypeId = switch (bid) {
-                    .@"@sizeOf", .@"@alignOf" => .i64,
+                    .@"@sizeOf", .@"@alignOf", .clz, .ctz, .pop_count => .i64,
                     .sqrt, .sin, .cos, .floor, .exp => blk: {
                         // Math builtins: return type matches argument type ($T -> T)
                         if (c.args.len > 0) {
@@ -2908,6 +2910,9 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
         .@"@cos" => .cos,
         .@"@floor" => .floor,
         .@"@exp" => .exp,
+        .@"@clz" => .clz,
+        .@"@ctz" => .ctz,
+        .@"@popCount" => .pop_count,
         .@"@sizeOf" => .@"@sizeOf",
         .@"@alignOf" => .@"@alignOf",
 
@@ -3245,6 +3250,9 @@ fn isAtomicIntrinsic(name: []const u8) bool {
         .@"@cos",
         .@"@floor",
         .@"@exp",
+        .@"@clz",
+        .@"@ctz",
+        .@"@popCount",
         .@"@volatileLoad",
         .@"@volatileStore",
         .@"@isComptime",
@@ -3499,6 +3507,9 @@ fn isVolatileIntrinsic(name: []const u8) bool {
         .@"@cos",
         .@"@floor",
         .@"@exp",
+        .@"@clz",
+        .@"@ctz",
+        .@"@popCount",
         .@"@atomicLoad",
         .@"@atomicStore",
         .@"@atomicFetchAdd",
@@ -3583,6 +3594,33 @@ pub fn tryLowerVolatileIntrinsic(self: *Lowering, name: []const u8, c: *const as
     return Ref.none; // store has a void result
 }
 
+/// `@clz` / `@ctz` / `@popCount`: one integer of any width, counted within
+/// that width. The operand keeps its own type, so a non-integer is diagnosed
+/// at the call.
+pub fn tryLowerBitScanIntrinsic(self: *Lowering, name: []const u8, c: *const ast.Call) ?Ref {
+    const id = intrinsics.findByName(name) orelse return null;
+    const bid: inst_mod.BuiltinId = switch (id) {
+        .@"@clz" => .clz,
+        .@"@ctz" => .ctz,
+        .@"@popCount" => .pop_count,
+        else => return null,
+    };
+    if (c.args.len != 1) {
+        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "{s} expects 1 argument", .{name});
+        return self.poison(.unresolved);
+    }
+    const saved_target = self.target_type;
+    self.target_type = null;
+    const val = self.lowerExpr(c.args[0]);
+    self.target_type = saved_target;
+    const ty = self.builder.getRefType(val);
+    if (self.module.types.integerLayout(ty) == null) {
+        if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "{s} expects an integer, got '{s}'", .{ name, self.formatTypeName(ty) });
+        return self.poison(.unresolved);
+    }
+    return self.builder.callBuiltin(bid, &.{val}, .i64);
+}
+
 /// Strength rank of an atomic ordering, for the compare-exchange rule that the
 /// failure ordering may not be stronger than the success ordering.
 /// relaxed=0 < acquire=release=1 < acqRel=2 < seqCst=3.
@@ -3653,13 +3691,16 @@ fn isReflectionCall(name: []const u8) bool {
         .@"@callPtr",
         => true,
 
-        // Lowered elsewhere: math -> `call_builtin`, atomics -> atomic ops,
-        // volatile -> volatile load/store ops.
+        // Lowered elsewhere: math and bit scans -> `call_builtin`, atomics ->
+        // atomic ops, volatile -> volatile load/store ops.
         .@"@sqrt",
         .@"@sin",
         .@"@cos",
         .@"@floor",
         .@"@exp",
+        .@"@clz",
+        .@"@ctz",
+        .@"@popCount",
         .@"@atomicLoad",
         .@"@atomicStore",
         .@"@atomicFetchAdd",

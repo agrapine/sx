@@ -732,6 +732,9 @@ pub const Server = struct {
             .{ .label = "@cos", .detail = "(x: $T) -> T" },
             .{ .label = "@floor", .detail = "(x: $T) -> T" },
             .{ .label = "@exp", .detail = "(x: $T) -> T" },
+            .{ .label = "@clz", .detail = "(x: $T) -> i64 — leading zero bits" },
+            .{ .label = "@ctz", .detail = "(x: $T) -> i64 — trailing zero bits" },
+            .{ .label = "@popCount", .detail = "(x: $T) -> i64 — set bits" },
         };
         for (&keywords) |kw| {
             try items.append(self.allocator, .{
@@ -1255,6 +1258,9 @@ pub const Server = struct {
             .{ .name = "@cos", .label = "@cos(x: $T) -> T", .params = &.{"x: $T"} },
             .{ .name = "@floor", .label = "@floor(x: $T) -> T", .params = &.{"x: $T"} },
             .{ .name = "@exp", .label = "@exp(x: $T) -> T", .params = &.{"x: $T"} },
+            .{ .name = "@clz", .label = "@clz(x: $T) -> i64", .params = &.{"x: $T"} },
+            .{ .name = "@ctz", .label = "@ctz(x: $T) -> i64", .params = &.{"x: $T"} },
+            .{ .name = "@popCount", .label = "@popCount(x: $T) -> i64", .params = &.{"x: $T"} },
             .{ .name = "print", .label = "print(fmt: string, args: ..any)", .params = &.{ "fmt: string", "args: ..any" } },
         };
         for (&builtin_sigs) |b| {

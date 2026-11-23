@@ -6100,6 +6100,7 @@ An `any` is accepted because it can hold either a value or a `Type`. `@typeName`
 
 ### Integers
 - `@int($N: int, .signed | .unsigned) -> Type` — returns the integer type of width `N` (1 to 64); `@int(8, .signed)` is `i8`
+- `@clz(x: $T) -> i64` / `@ctz(x: $T) -> i64` / `@popCount(x: $T) -> i64` — the leading zero bits, the trailing zero bits and the set bits of the integer `x`, counted within the width of `T`: `@clz(0x10.(u8))` is 3, and a negative `x` counts its two's-complement bits (`@popCount(-1.(i8))` is 8). An `x` of 0 has as many leading and as many trailing zero bits as `T` is wide (`@clz(0.(u64))` and `@ctz(0.(u64))` are 64), and no set bits. They lower to `llvm.ctlz`, `llvm.cttz` and `llvm.ctpop`, and the evaluator gives the same counts. An `x` that is not an integer is a compile-time error. `modules/std/core.sx` declares them.
 
 ---
 
