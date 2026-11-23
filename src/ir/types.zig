@@ -182,6 +182,10 @@ pub const FloatText = struct {
     value: f64,
 
     pub fn format(self: FloatText, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (std.math.isNan(self.value)) {
+            try writer.writeAll("nan");
+            return;
+        }
         var decimal_buf: [std.fmt.float.bufferSize(.decimal, f64)]u8 = undefined;
         var scientific_buf: [std.fmt.float.bufferSize(.scientific, f64)]u8 = undefined;
         const decimal = std.fmt.float.render(&decimal_buf, self.value, .{ .mode = .decimal }) catch unreachable;

@@ -572,7 +572,62 @@ pub const Ops = struct {
             self.e.mapRef(c.LLVMGetUndef(llvm_ty));
             return;
         }
+        if (self.e.abiLowering().isSysVX86_64()) {
+            self.e.mapRef(self.emitSysVX86VaArg(cursor, llvm_ty));
+            return;
+        }
         self.e.mapRef(c.LLVMBuildVAArg(self.e.builder, cursor, llvm_ty, "va_arg"));
+    }
+
+    // System V AMD64 `va_list` layout:
+    //   struct { u32 gp_offset; u32 fp_offset; ptr overflow_arg_area; ptr reg_save_area; }
+    // Lowered explicitly in IR because LLVM's X86 `-O0` `va_arg` lowering reads
+    // an uninitialized stack slot when the cursor is a function parameter.
+    fn emitSysVX86VaArg(self: Ops, cursor: c.LLVMValueRef, llvm_ty: c.LLVMTypeRef) c.LLVMValueRef {
+        const kind = c.LLVMGetTypeKind(llvm_ty);
+        const is_fp = kind == c.LLVMFloatTypeKind or kind == c.LLVMDoubleTypeKind;
+        const off_byte: u64 = if (is_fp) 4 else 0;
+        const max_off: u64 = if (is_fp) 160 else 40;
+        const step: u64 = if (is_fp) 16 else 8;
+
+        const cur_bb = c.LLVMGetInsertBlock(self.e.builder);
+        const cur_fn = c.LLVMGetBasicBlockParent(cur_bb);
+        const reg_bb = c.LLVMAppendBasicBlockInContext(self.e.context, cur_fn, "va.reg");
+        const mem_bb = c.LLVMAppendBasicBlockInContext(self.e.context, cur_fn, "va.mem");
+        const end_bb = c.LLVMAppendBasicBlockInContext(self.e.context, cur_fn, "va.end");
+
+        var off_idx = [_]c.LLVMValueRef{c.LLVMConstInt(self.e.cached_i64, off_byte, 0)};
+        const off_ptr = c.LLVMBuildInBoundsGEP2(self.e.builder, self.e.cached_i8, cursor, &off_idx, 1, "va.offp");
+        const cur_off = c.LLVMBuildLoad2(self.e.builder, self.e.cached_i32, off_ptr, "va.off");
+        const fits = c.LLVMBuildICmp(self.e.builder, c.LLVMIntULE, cur_off, c.LLVMConstInt(self.e.cached_i32, max_off, 0), "va.fits");
+        _ = c.LLVMBuildCondBr(self.e.builder, fits, reg_bb, mem_bb);
+
+        c.LLVMPositionBuilderAtEnd(self.e.builder, reg_bb);
+        var rsa_idx = [_]c.LLVMValueRef{c.LLVMConstInt(self.e.cached_i64, 16, 0)};
+        const rsa_ptr = c.LLVMBuildInBoundsGEP2(self.e.builder, self.e.cached_i8, cursor, &rsa_idx, 1, "va.rsap");
+        const rsa = c.LLVMBuildLoad2(self.e.builder, self.e.cached_ptr, rsa_ptr, "va.rsa");
+        const off64 = c.LLVMBuildZExt(self.e.builder, cur_off, self.e.cached_i64, "va.off64");
+        var reg_idx = [_]c.LLVMValueRef{off64};
+        const reg_addr = c.LLVMBuildInBoundsGEP2(self.e.builder, self.e.cached_i8, rsa, &reg_idx, 1, "va.regaddr");
+        const next_off = c.LLVMBuildAdd(self.e.builder, cur_off, c.LLVMConstInt(self.e.cached_i32, step, 0), "va.nextoff");
+        _ = c.LLVMBuildStore(self.e.builder, next_off, off_ptr);
+        _ = c.LLVMBuildBr(self.e.builder, end_bb);
+
+        c.LLVMPositionBuilderAtEnd(self.e.builder, mem_bb);
+        var ovf_idx = [_]c.LLVMValueRef{c.LLVMConstInt(self.e.cached_i64, 8, 0)};
+        const ovf_ptr = c.LLVMBuildInBoundsGEP2(self.e.builder, self.e.cached_i8, cursor, &ovf_idx, 1, "va.ovfp");
+        const ovf = c.LLVMBuildLoad2(self.e.builder, self.e.cached_ptr, ovf_ptr, "va.ovf");
+        var adv_idx = [_]c.LLVMValueRef{c.LLVMConstInt(self.e.cached_i64, 8, 0)};
+        const next_ovf = c.LLVMBuildInBoundsGEP2(self.e.builder, self.e.cached_i8, ovf, &adv_idx, 1, "va.nextovf");
+        _ = c.LLVMBuildStore(self.e.builder, next_ovf, ovf_ptr);
+        _ = c.LLVMBuildBr(self.e.builder, end_bb);
+
+        c.LLVMPositionBuilderAtEnd(self.e.builder, end_bb);
+        const phi = c.LLVMBuildPhi(self.e.builder, self.e.cached_ptr, "va.addr");
+        var vals = [_]c.LLVMValueRef{ reg_addr, ovf };
+        var bbs = [_]c.LLVMBasicBlockRef{ reg_bb, mem_bb };
+        c.LLVMAddIncoming(phi, &vals, &bbs, 2);
+        return c.LLVMBuildLoad2(self.e.builder, llvm_ty, phi, "va_arg");
     }
 
     // The C boundary. A `va_list` parameter is one pointer-shaped word on every
@@ -901,6 +956,9 @@ pub const Ops = struct {
         defer self.e.alloc.free(param_types);
         const call_args = self.e.alloc.alloc(c.LLVMValueRef, total_params) catch unreachable;
         defer self.e.alloc.free(call_args);
+        const byval_types = self.e.alloc.alloc(?c.LLVMTypeRef, total_params) catch unreachable;
+        defer self.e.alloc.free(byval_types);
+        @memset(byval_types, null);
 
         var sret_slot: c.LLVMValueRef = null;
         if (uses_sret) {
@@ -915,6 +973,8 @@ pub const Ops = struct {
         // sel (loaded SEL — opaque ptr)
         param_types[sret_off + 1] = self.e.cached_ptr;
         call_args[sret_off + 1] = self.e.coerceArg(self.e.resolveRef(msg.sel), self.e.cached_ptr);
+        var reg_budget = self.e.abiLowering().initRegBudget(uses_sret);
+        reg_budget.takeGp(2);
         // additional args take their IR types, with ABI
         // coercion applied so structs / strings decay the
         // same way they do for any C extern call.
@@ -922,16 +982,14 @@ pub const Ops = struct {
             const raw_ty = self.e.argIRTypeOrFail(arg_ref);
             const raw_llvm = self.e.toLLVMType(raw_ty);
             const slot = i + 2 + sret_off;
-            // Large non-HFA structs (MTLRegion, MTLScissorRect, ...) pass by
-            // reference: caller copy + ptr — same marshaling as the abi(.c)
-            // fn-pointer path. coerceArg can't spill these
-            // (its struct→ptr arm is the 2-field fat-pointer decay only).
-            if (self.e.needsByval(raw_ty, raw_llvm, true)) {
+            const cross = self.e.abiLowering().classifyParam(raw_ty, raw_llvm, true, &reg_budget);
+            if (cross == .indirect) {
                 param_types[slot] = self.e.cached_ptr;
                 call_args[slot] = self.e.materializeByvalArg(self.e.resolveRef(arg_ref), raw_ty);
+                byval_types[slot] = raw_llvm;
                 continue;
             }
-            const coerced_ty = self.e.abiCoerceParamType(raw_ty, raw_llvm);
+            const coerced_ty = cross.direct;
             param_types[slot] = coerced_ty;
             call_args[slot] = self.e.coerceArg(self.e.resolveRef(arg_ref), coerced_ty);
         }
@@ -939,6 +997,12 @@ pub const Ops = struct {
         const fn_ty = c.LLVMFunctionType(ret_ty, param_types.ptr, @intCast(total_params), 0);
         const call_label: [*:0]const u8 = if (instruction.ty == .void or uses_sret) "" else "objc.msg";
         var result = c.LLVMBuildCall2(self.e.builder, fn_ty, msg_send, call_args.ptr, @intCast(total_params), call_label);
+        if (self.e.abiLowering().usesLlvmByvalAttr()) {
+            for (byval_types, 0..) |maybe_raw, slot| {
+                const raw_ty = maybe_raw orelse continue;
+                self.e.markByvalCallArg(result, @intCast(slot + 1), raw_ty);
+            }
+        }
         if (uses_sret) {
             // Tag the call's arg 0 (sret slot) with the sret
             // attribute so the AArch64 / SysV backends route
@@ -1613,6 +1677,9 @@ pub const Ops = struct {
         const total_args = call_op.args.len + sret_off;
         const args = self.e.alloc.alloc(c.LLVMValueRef, total_args) catch unreachable;
         defer self.e.alloc.free(args);
+        const byval_types = self.e.alloc.alloc(?c.LLVMTypeRef, total_args) catch unreachable;
+        defer self.e.alloc.free(byval_types);
+        @memset(byval_types, null);
         var sret_slot: c.LLVMValueRef = null;
         if (callee_uses_sret) {
             sret_slot = self.e.residentSlot(callee_func.ret);
@@ -1630,6 +1697,7 @@ pub const Ops = struct {
             const param_types = self.e.alloc.alloc(c.LLVMTypeRef, param_count) catch unreachable;
             defer self.e.alloc.free(param_types);
             c.LLVMGetParamTypes(fn_ty, param_types.ptr);
+            var reg_budget = self.e.abiLowering().initRegBudget(callee_uses_sret);
             for (0..@min(args.len, param_count)) |j| {
                 // The sret slot is already a properly-typed pointer; skip coercion.
                 if (callee_uses_sret and j == 0) continue;
@@ -1638,8 +1706,10 @@ pub const Ops = struct {
                 if (callee_needs_c_abi and fn_param_idx < callee_func.params.len) {
                     const ir_ty = callee_func.params[fn_param_idx].ty;
                     const raw_struct = self.e.toLLVMType(ir_ty);
-                    if (self.e.needsByval(ir_ty, raw_struct, callee_func.is_extern)) {
+                    const cross = self.e.abiLowering().classifyParam(ir_ty, raw_struct, callee_func.is_extern, &reg_budget);
+                    if (cross == .indirect) {
                         args[j] = self.e.materializeByvalArg(args[j], ir_ty);
+                        byval_types[j] = raw_struct;
                         continue;
                     }
                 }
@@ -1651,6 +1721,12 @@ pub const Ops = struct {
         const call_is_void_like = instruction.ty == .void or instruction.ty == .noreturn;
         const call_label: [*:0]const u8 = if (call_is_void_like or callee_uses_sret) "" else "call";
         var result = c.LLVMBuildCall2(self.e.builder, fn_ty, callee, args.ptr, arg_count, call_label);
+        if (callee_needs_c_abi and self.e.abiLowering().usesLlvmByvalAttr()) {
+            for (byval_types, 0..) |maybe_raw, j| {
+                const raw_ty = maybe_raw orelse continue;
+                self.e.markByvalCallArg(result, @intCast(j + 1), raw_ty);
+            }
+        }
         if (callee_uses_sret) {
             // Mirror the function-decl `sret(<T>)` attribute on the call site so the
             // LLVM backend lowers arg 0 via x8 (AAPCS64) / hidden ptr (SysV AMD64).
@@ -1758,8 +1834,12 @@ pub const Ops = struct {
 
         const param_tys = self.e.alloc.alloc(c.LLVMTypeRef, total_args) catch unreachable;
         defer self.e.alloc.free(param_tys);
+        const byval_types = self.e.alloc.alloc(?c.LLVMTypeRef, total_args) catch unreachable;
+        defer self.e.alloc.free(byval_types);
+        @memset(byval_types, null);
         if (uses_sret) param_tys[0] = self.e.cached_ptr;
         if (fn_params) |fp| {
+            var reg_budget = self.e.abiLowering().initRegBudget(uses_sret);
             for (0..call_op.args.len) |i| {
                 const j = i + sret_off;
                 // Slots 0..fp_ctx_slots are the implicit __sx_ctx
@@ -1772,27 +1852,24 @@ pub const Ops = struct {
                 const fp_idx = i - fp_ctx_slots;
                 if (fp_idx < fp.len) {
                     const raw_struct = self.e.toLLVMType(fp[fp_idx]);
-                    if (fp_is_c_abi and self.e.needsByval(fp[fp_idx], raw_struct, false)) {
-                        args[j] = self.e.materializeByvalArg(args[j], fp[fp_idx]);
-                        param_tys[j] = self.e.cached_ptr;
-                        continue;
-                    }
-                    var llvm_pty = raw_struct;
                     if (fp_is_c_abi) {
-                        // Mirror declareFunction's C-ABI classification for an
-                        // sx-defined abi(.c) callee. is_extern_c_api=false is
-                        // the fn-pointer contract (the block-trampoline
-                        // convention): fat string/slice preserved, ≤8 B
-                        // non-HFA structs → i64, 9–16 B → [2 x i64].
-                        llvm_pty = self.e.abiCoerceParamTypeEx(fp[fp_idx], raw_struct, false);
+                        const cross = self.e.abiLowering().classifyParam(fp[fp_idx], raw_struct, false, &reg_budget);
+                        if (cross == .indirect) {
+                            args[j] = self.e.materializeByvalArg(args[j], fp[fp_idx]);
+                            param_tys[j] = self.e.cached_ptr;
+                            byval_types[j] = raw_struct;
+                            continue;
+                        }
+                        param_tys[j] = cross.direct;
+                        args[j] = self.e.coerceArg(args[j], cross.direct);
                     } else {
                         // A default-conv callee is declared with the
                         // default-ABI packing (≤8-byte non-HFA structs →
                         // i64); the indirect call type must match it.
-                        llvm_pty = self.e.abiCoerceDefaultParamType(fp[fp_idx], raw_struct);
+                        const llvm_pty = self.e.abiCoerceDefaultParamType(fp[fp_idx], raw_struct);
+                        param_tys[j] = llvm_pty;
+                        args[j] = self.e.coerceArg(args[j], llvm_pty);
                     }
-                    param_tys[j] = llvm_pty;
-                    args[j] = self.e.coerceArg(args[j], llvm_pty);
                 } else {
                     param_tys[j] = c.LLVMTypeOf(args[j]);
                 }
@@ -1811,6 +1888,12 @@ pub const Ops = struct {
         const fn_ty = c.LLVMFunctionType(ret_ty, param_tys.ptr, named_count, if (fp_is_c_variadic) 1 else 0);
         const icall_void_like = instruction.ty == .void or instruction.ty == .noreturn;
         var result = c.LLVMBuildCall2(self.e.builder, fn_ty, callee, args.ptr, arg_count, if (icall_void_like or uses_sret) "" else "icall");
+        if (fp_is_c_abi and self.e.abiLowering().usesLlvmByvalAttr()) {
+            for (byval_types, 0..) |maybe_raw, j| {
+                const raw_ty = maybe_raw orelse continue;
+                self.e.markByvalCallArg(result, @intCast(j + 1), raw_ty);
+            }
+        }
 
         if (uses_sret) {
             // Mirror the decl-side `sret(<T>)` attribute on the call site so
