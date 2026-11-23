@@ -7,6 +7,8 @@
 //   `shortest(f)` — the FEWEST decimal digits whose value `toF64` maps
 //     back to exactly `f`. `shortest32` is the same naming among the f32s.
 //     `text(t, f, single)` spells those digits.
+//   `fixed(out, f, p)` — `round_even(f * 10^p)` for fixed-decimal output;
+//     `fixedU64(f, p)` handles the single-word fast path.
 //
 // Composed, they are the identity on every finite double, subnormals and
 // -0.0 included: the digits `shortest` picks name a decimal inside `f`'s
@@ -203,6 +205,72 @@ Nat :: struct {
         r := k;
         while r >= POW5_STEP { self.mulSmall(POW5[POW5_STEP]); r -= POW5_STEP; }
         if r > 0 { self.mulSmall(POW5[r]); }
+    }
+
+    bit :: (self: *Nat, b: i64) -> bool {
+        w := b / LIMB_BITS;
+        if w >= self.n { return false; }
+        ((self.limbs[w] >> (b % LIMB_BITS)) & 1) != 0
+    }
+
+    // Whether any bit below position `count` is set.
+    hasLowBits :: (self: *Nat, count: i64) -> bool {
+        if count <= 0 or self.n == 0 { return false; }
+        full := count / LIMB_BITS;
+        limit := if full < self.n then full else self.n;
+        i := 0;
+        while i < limit {
+            if self.limbs[i] != 0 { return true; }
+            i += 1;
+        }
+        rem := count % LIMB_BITS;
+        if full < self.n and rem > 0 {
+            return (self.limbs[full] & ((1 << rem) - 1)) != 0;
+        }
+        false
+    }
+
+    shr :: (self: *Nat, k: i64) {
+        if self.n == 0 or k == 0 { return; }
+        words := k / LIMB_BITS;
+        if words >= self.n {
+            self.n = 0;
+            return;
+        }
+        bits := k % LIMB_BITS;
+        newN := self.n - words;
+        if bits == 0 {
+            i := 0;
+            while i < newN {
+                self.limbs[i] = self.limbs[i + words];
+                i += 1;
+            }
+        } else {
+            inv := LIMB_BITS - bits;
+            i := 0;
+            while i < newN {
+                lo := self.limbs[i + words] >> bits;
+                hi := if i + words + 1 < self.n then (self.limbs[i + words + 1] << inv) & LIMB_MASK else 0;
+                self.limbs[i] = lo | hi;
+                i += 1;
+            }
+        }
+        self.n = newN;
+        while self.n > 0 and self.limbs[self.n - 1] == 0 { self.n -= 1; }
+    }
+
+    // Divides `self` by `d` (0 < d <= LIMB_BASE) and returns the remainder.
+    divSmall :: (self: *Nat, d: i64) -> i64 {
+        rem := 0;
+        i := self.n;
+        while i > 0 {
+            i -= 1;
+            cur := rem * LIMB_BASE + self.limbs[i];
+            self.limbs[i] = cur / d;
+            rem = cur % d;
+        }
+        while self.n > 0 and self.limbs[self.n - 1] == 0 { self.n -= 1; }
+        rem
     }
 }
 
@@ -580,6 +648,112 @@ text :: (t: *FloatText, f: f64, single: bool) {
         }
         t.len = j;
     }
+}
+
+// Significant decimal digits of `round_even(f * 10^p)` for a finite positive
+// f64: non-zero digits occupy `bytes[start..FIXED_BUF]` (empty when rounded to
+// zero), followed conceptually by `trailZeros` zeros. 776 bytes hold the 767
+// significant digits of `(2^53 - 1) * 5^1074` with room for 8-digit blocks.
+private FIXED_BUF :: 776;
+
+FixedDigits :: struct {
+    bytes: [FIXED_BUF]u8;
+    start: i64;
+    trailZeros: i64;
+
+    digits :: (self: *FixedDigits) -> string { self.bytes[self.start..] }
+}
+
+// Exact `round_even(f * 10^p)` in one 64-bit word when `p <= 4` and `e < -p`,
+// where `m * 5^p < 2^63` holds for every 53-bit significand `m`. Returns null
+// when the multi-limb path is needed. `f` must be finite and strictly positive.
+fixedU64 :: (f: f64, p: i64) -> ?u64 {
+    if p > 4 { return null; }
+    bits := floatBits(f);
+    ebits := (bits >> 52) & 0x7FF;
+    frac := bits & 0xFFFFFFFFFFFFF;
+    m := if ebits == 0 then frac else frac + (1 << 52);
+    e := if ebits == 0 then 0 - 1074 else ebits - 1075;
+    if e >= 0 { return null; }
+    k := 0 - e;
+    if p >= k { return null; }
+    s := k - p;
+    // `m * 5^p < 2^63 <= 2^(s - 1)`, so the ratio is strictly below 1/2.
+    if s >= 64 { return 0; }
+    prod := m.(u64) * POW5[p].(u64);
+    q := prod >> s.(u64);
+    half := (prod >> (s - 1).(u64)) & 1;
+    sticky := (prod & ((1.(u64) << (s - 1).(u64)) - 1)) != 0;
+    if half != 0 and (sticky or (q & 1) != 0) { q += 1; }
+    q
+}
+
+// Writes `n`'s decimal digits back-to-front at the tail of `out`, returning the
+// start index (equal to `out.len` when `n` is zero).
+private natToDigits :: (n: *Nat, out: []u8) -> i64 {
+    pos := out.len;
+    while !n.isZero() {
+        chunk := n.divSmall(100000000);
+        if !n.isZero() {
+            pos -= 8;
+            eight(out, pos, chunk);
+        } else {
+            v := chunk;
+            while v != 0 {
+                pos -= 1;
+                out[pos] = ((v % 10) + '0').(u8);
+                v = v / 10;
+            }
+        }
+    }
+    pos
+}
+
+// Sets `out` to the exact `round_even(f * 10^p)` digits for finite positive `f`
+// and non-negative `p`.
+fixed :: (out: *FixedDigits, f: f64, p: i64) {
+    bits := floatBits(f);
+    ebits := (bits >> 52) & 0x7FF;
+    frac := bits & 0xFFFFFFFFFFFFF;
+    m := if ebits == 0 then frac else frac + (1 << 52);
+    e := if ebits == 0 then 0 - 1074 else ebits - 1075;
+    tz := @ctz(m);
+    m = m >> tz;
+    e += tz;
+
+    n : Nat = ---;
+    if e >= 0 {
+        n.set(m);
+        n.shl(e);
+        out.start = natToDigits(*n, out.bytes[..]);
+        out.trailZeros = p;
+        return;
+    }
+    k := 0 - e;
+    if p >= k {
+        n.set(m);
+        n.mulPow5(k);
+        out.start = natToDigits(*n, out.bytes[..]);
+        out.trailZeros = p - k;
+        return;
+    }
+    s := k - p;
+    // `1217360 / 2^19 > log2(5)`, so `m * 5^p < 2^maxBits` strictly.
+    maxBits := intBitLen(m) + ((p * 1217360) >> 19) + 1;
+    if maxBits <= s - 1 {
+        out.start = FIXED_BUF;
+        out.trailZeros = 0;
+        return;
+    }
+    n.set(m);
+    n.mulPow5(p);
+    half := n.bit(s - 1);
+    sticky := n.hasLowBits(s - 1);
+    odd := n.bit(s);
+    n.shr(s);
+    if half and (sticky or odd) { n.addSmall(1); }
+    out.start = natToDigits(*n, out.bytes[..]);
+    out.trailZeros = 0;
 }
 
 // The least power of ten POW10 holds; the greatest is 10^324.
