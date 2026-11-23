@@ -114,8 +114,6 @@ pub const ExprTyper = struct {
         return table.sliceOfLen(element, table.lenTypeOf(receiver));
     }
 
-    /// The type of an arithmetic, bitwise or shift `bop` whose operands infer
-    /// as `lhs` and `rhs`.
     /// A comparison with a vector operand is a `@Vector(N, bool)` of its
     /// lanes; any other comparison is a `bool`.
     fn comparisonType(self: ExprTyper, operands: []const *Node) TypeId {
@@ -128,6 +126,8 @@ pub const ExprTyper = struct {
         return .bool;
     }
 
+    /// The type of an arithmetic, bitwise or shift `bop` whose operands infer
+    /// as `lhs` and `rhs`.
     pub fn operationType(self: ExprTyper, bop: ast.BinaryOp, lhs: TypeId, rhs: TypeId) TypeId {
         const lhs_operand = self.l.operandType(lhs);
         const rhs_operand = self.l.operandType(rhs);
