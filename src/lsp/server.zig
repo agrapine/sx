@@ -735,6 +735,7 @@ pub const Server = struct {
             .{ .label = "@clz", .detail = "(x: $T) -> i64 — leading zero bits" },
             .{ .label = "@ctz", .detail = "(x: $T) -> i64 — trailing zero bits" },
             .{ .label = "@popCount", .detail = "(x: $T) -> i64 — set bits" },
+            .{ .label = "@bitMask", .detail = "(lanes: @Vector(N, bool)) -> @int(N, .unsigned) — bit i is lane i" },
         };
         for (&keywords) |kw| {
             try items.append(self.allocator, .{
@@ -1261,6 +1262,7 @@ pub const Server = struct {
             .{ .name = "@clz", .label = "@clz(x: $T) -> i64", .params = &.{"x: $T"} },
             .{ .name = "@ctz", .label = "@ctz(x: $T) -> i64", .params = &.{"x: $T"} },
             .{ .name = "@popCount", .label = "@popCount(x: $T) -> i64", .params = &.{"x: $T"} },
+            .{ .name = "@bitMask", .label = "@bitMask(lanes: @Vector(N, bool)) -> @int(N, .unsigned)", .params = &.{"lanes: @Vector(N, bool)"} },
             .{ .name = "print", .label = "print(fmt: string, args: ..any)", .params = &.{ "fmt: string", "args: ..any" } },
         };
         for (&builtin_sigs) |b| {

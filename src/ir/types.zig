@@ -1843,6 +1843,13 @@ pub const TypeTable = struct {
         return self.intern(.{ .vector = .{ .element = element, .length = length } });
     }
 
+    /// A `@Vector(N, bool)`, the value of a comparison of vectors.
+    pub fn isBoolVector(self: *const TypeTable, ty: TypeId) bool {
+        if (ty.isBuiltin()) return false;
+        const info = self.get(ty);
+        return info == .vector and info.vector.element == .bool;
+    }
+
     /// Construct (and intern) a heterogeneous pack type from an ordered
     /// element-type list. `elements.len == 0` yields the empty pack.
     pub fn packType(self: *TypeTable, elements: []const TypeId) TypeId {

@@ -6193,7 +6193,8 @@ fn lowerBinaryValues(self: *Lowering, op: ast.BinaryOp.Op, lhs_value: Ref, lhs_t
     switch (op) {
         .eq, .neq, .lt, .lte, .gt, .gte => {
             const span = ast.Span{ .start = lhs_span.start, .end = rhs_span.end };
-            return lowerComparison(self, op, lhs, rhs, span) orelse self.poison(.bool);
+            const lanes = self.isVectorType(refTypeOr(self, lhs, ty)) or self.isVectorType(refTypeOr(self, rhs, rhs_ty));
+            return lowerComparison(self, op, lhs, rhs, span) orelse self.poison(if (lanes) .unresolved else .bool);
         },
         else => {
             const span: ast.Span = .{ .start = lhs_span.start, .end = rhs_span.end };
@@ -6649,7 +6650,21 @@ pub fn lowerChainedComparison(self: *Lowering, cc: *const ast.ChainedComparison)
         const lhs = refs.items[i];
         const rhs = refs.items[i + 1];
         const cmp = lowerBinaryValues(self, cmp_op, lhs, self.builder.getRefType(lhs), cc.operands[i].span, rhs, self.builder.getRefType(rhs), cc.operands[i + 1].span);
-        result = if (result) |acc| self.builder.emit(.{ .bool_and = .{ .lhs = acc, .rhs = cmp } }, .bool) else cmp;
+        const acc = result orelse {
+            result = cmp;
+            continue;
+        };
+        // A chain over vectors ands its lane-wise comparisons lane by lane.
+        const acc_ty = self.builder.getRefType(acc);
+        const cmp_ty = self.builder.getRefType(cmp);
+        if (!self.module.types.sameType(acc_ty, cmp_ty)) {
+            if (acc_ty == .unresolved or cmp_ty == .unresolved) return self.poison(.bool);
+            if (self.diagnostics) |d| d.addFmt(.err, cc.operands[i + 1].span, "cannot chain a comparison of type '{s}' with one of type '{s}'", .{
+                self.formatTypeName(acc_ty), self.formatTypeName(cmp_ty),
+            });
+            return self.poison(.bool);
+        }
+        result = self.builder.emit(.{ .bool_and = .{ .lhs = acc, .rhs = cmp } }, acc_ty);
     }
     return result.?;
 }
@@ -6676,9 +6691,10 @@ fn untypedChainPeer(self: *Lowering, operands: []const *Node, i: usize) ?TypeId 
 
 /// The type an untyped integer compared with a peer of `peer_ty` takes: the
 /// peer's numeric type, seen through `?` — `n == 0` with `n: ?usize` is a
-/// usize compare, not signed-vs-unsigned.
+/// usize compare, not signed-vs-unsigned — or a vector peer's lane type.
 fn comparePeerType(self: *Lowering, peer_ty: TypeId) ?TypeId {
-    return self.integerContext(peer_ty) orelse self.floatContext(peer_ty);
+    const ty = if (self.isVectorType(peer_ty)) self.module.types.get(peer_ty).vector.element else peer_ty;
+    return self.integerContext(ty) orelse self.floatContext(ty);
 }
 
 /// The type an untyped integer `operand` takes beside a typed peer of
@@ -6704,6 +6720,7 @@ fn constIntOf(self: *Lowering, val: Ref) ?i64 {
 fn lowerComparison(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, rhs: Ref, span: ast.Span) ?Ref {
     const lhs_ty = self.builder.getRefType(lhs);
     const rhs_ty = self.builder.getRefType(rhs);
+    if (self.isVectorType(lhs_ty) or self.isVectorType(rhs_ty)) return lowerLaneComparison(self, op, lhs, lhs_ty, rhs, rhs_ty, span);
     switch (self.coercionResolver().classifyCompare(lhs_ty, rhs_ty)) {
         .type => |meet_ty| {
             const l = coerceCompareOperand(self, lhs, lhs_ty, meet_ty);
@@ -6750,15 +6767,43 @@ fn lowerComparison(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, rhs: Ref, spa
 }
 
 fn compareValues(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, rhs: Ref) Ref {
+    return compareAs(self, op, lhs, rhs, .bool);
+}
+
+/// `lhs op rhs` whose value is of type `ty`: `bool`, or a vector of bool with
+/// the lanes of the operands.
+fn compareAs(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, rhs: Ref, ty: TypeId) Ref {
+    const bin: inst_mod.BinOp = .{ .lhs = lhs, .rhs = rhs };
     return switch (op) {
-        .eq => self.builder.cmpEq(lhs, rhs),
-        .neq => self.builder.emit(.{ .cmp_ne = .{ .lhs = lhs, .rhs = rhs } }, .bool),
-        .lt => self.builder.cmpLt(lhs, rhs),
-        .lte => self.builder.emit(.{ .cmp_le = .{ .lhs = lhs, .rhs = rhs } }, .bool),
-        .gt => self.builder.cmpGt(lhs, rhs),
-        .gte => self.builder.emit(.{ .cmp_ge = .{ .lhs = lhs, .rhs = rhs } }, .bool),
+        .eq => self.builder.emit(.{ .cmp_eq = bin }, ty),
+        .neq => self.builder.emit(.{ .cmp_ne = bin }, ty),
+        .lt => self.builder.emit(.{ .cmp_lt = bin }, ty),
+        .lte => self.builder.emit(.{ .cmp_le = bin }, ty),
+        .gt => self.builder.emit(.{ .cmp_gt = bin }, ty),
+        .gte => self.builder.emit(.{ .cmp_ge = bin }, ty),
         else => unreachable,
     };
+}
+
+/// A comparison with a vector operand compares lane by lane: its value is a
+/// vector of bool with one lane for each lane of the operands. A scalar
+/// operand converts to the lane type and is splatted across the vector.
+fn lowerLaneComparison(self: *Lowering, op: ast.BinaryOp.Op, lhs: Ref, lhs_ty: TypeId, rhs: Ref, rhs_ty: TypeId, span: ast.Span) ?Ref {
+    if (self.isVectorType(lhs_ty) and self.isVectorType(rhs_ty) and !self.module.types.sameType(lhs_ty, rhs_ty)) {
+        if (self.diagnostics) |d| {
+            d.addFmt(.err, span, "cannot compare values of type '{s}' and '{s}'", .{ self.formatTypeName(lhs_ty), self.formatTypeName(rhs_ty) });
+        }
+        return null;
+    }
+    const met = meetArithOperands(self, op, lhs, lhs_ty, rhs, rhs_ty, span) orelse return null;
+    if (!self.isVectorType(met.ty) or !self.module.types.sameType(self.builder.getRefType(met.lhs), self.builder.getRefType(met.rhs))) {
+        if (self.diagnostics) |d| {
+            d.addFmt(.err, span, "cannot compare values of type '{s}' and '{s}'", .{ self.formatTypeName(lhs_ty), self.formatTypeName(rhs_ty) });
+        }
+        return null;
+    }
+    const lanes = self.module.types.get(met.ty).vector.length;
+    return compareAs(self, op, met.lhs, met.rhs, self.module.types.vectorOf(.bool, lanes));
 }
 
 /// `lhs op rhs` for operands known to differ, `lhs_less` telling which is less.

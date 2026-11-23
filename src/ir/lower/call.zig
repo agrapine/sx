@@ -2913,6 +2913,7 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
         .@"@clz" => .clz,
         .@"@ctz" => .ctz,
         .@"@popCount" => .pop_count,
+        .@"@bitMask" => .bit_mask,
         .@"@sizeOf" => .@"@sizeOf",
         .@"@alignOf" => .@"@alignOf",
 
@@ -3253,6 +3254,7 @@ fn isAtomicIntrinsic(name: []const u8) bool {
         .@"@clz",
         .@"@ctz",
         .@"@popCount",
+        .@"@bitMask",
         .@"@volatileLoad",
         .@"@volatileStore",
         .@"@isComptime",
@@ -3510,6 +3512,7 @@ fn isVolatileIntrinsic(name: []const u8) bool {
         .@"@clz",
         .@"@ctz",
         .@"@popCount",
+        .@"@bitMask",
         .@"@atomicLoad",
         .@"@atomicStore",
         .@"@atomicFetchAdd",
@@ -3595,14 +3598,16 @@ pub fn tryLowerVolatileIntrinsic(self: *Lowering, name: []const u8, c: *const as
 }
 
 /// `@clz` / `@ctz` / `@popCount`: one integer of any width, counted within
-/// that width. The operand keeps its own type, so a non-integer is diagnosed
-/// at the call.
+/// that width. `@bitMask`: one `@Vector(N, bool)`, its lanes as the bits of an
+/// `@int(N, .unsigned)`. The operand keeps its own type, so a wrong one is
+/// diagnosed at the call.
 pub fn tryLowerBitScanIntrinsic(self: *Lowering, name: []const u8, c: *const ast.Call) ?Ref {
     const id = intrinsics.findByName(name) orelse return null;
     const bid: inst_mod.BuiltinId = switch (id) {
         .@"@clz" => .clz,
         .@"@ctz" => .ctz,
         .@"@popCount" => .pop_count,
+        .@"@bitMask" => .bit_mask,
         else => return null,
     };
     if (c.args.len != 1) {
@@ -3614,11 +3619,28 @@ pub fn tryLowerBitScanIntrinsic(self: *Lowering, name: []const u8, c: *const ast
     const val = self.lowerExpr(c.args[0]);
     self.target_type = saved_target;
     const ty = self.builder.getRefType(val);
+    if (bid == .bit_mask) {
+        if (ty == .unresolved) return self.poison(.unresolved);
+        const mask_ty = self.bitMaskType(ty) orelse {
+            if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "{s} expects a '@Vector(N, bool)' of 1 to 64 lanes, got '{s}'", .{ name, self.formatTypeName(ty) });
+            return self.poison(.unresolved);
+        };
+        return self.builder.callBuiltin(bid, &.{val}, mask_ty);
+    }
     if (self.module.types.integerLayout(ty) == null) {
         if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "{s} expects an integer, got '{s}'", .{ name, self.formatTypeName(ty) });
         return self.poison(.unresolved);
     }
     return self.builder.callBuiltin(bid, &.{val}, .i64);
+}
+
+/// The type `@bitMask` of a `ty` gives: `@int(N, .unsigned)` for a
+/// `@Vector(N, bool)` of 1 to 64 lanes; null for any other `ty`.
+pub fn bitMaskType(self: *Lowering, ty: TypeId) ?TypeId {
+    if (!self.module.types.isBoolVector(ty)) return null;
+    const lanes = self.module.types.get(ty).vector.length;
+    if (lanes > 64) return null;
+    return self.module.types.internInteger(@intCast(lanes), false);
 }
 
 /// Strength rank of an atomic ordering, for the compare-exchange rule that the
@@ -3701,6 +3723,7 @@ fn isReflectionCall(name: []const u8) bool {
         .@"@clz",
         .@"@ctz",
         .@"@popCount",
+        .@"@bitMask",
         .@"@atomicLoad",
         .@"@atomicStore",
         .@"@atomicFetchAdd",

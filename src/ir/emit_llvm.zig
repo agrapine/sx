@@ -2347,7 +2347,7 @@ pub const LLVMEmitter = struct {
             .bit_and => |bin| self.ops().emitBitAnd(bin),
             .bit_or => |bin| self.ops().emitBitOr(bin),
             .bit_xor => |bin| self.ops().emitBitXor(bin),
-            .bit_not => |un| self.ops().emitBitNot(un),
+            .bit_not => |un| self.ops().emitBitNot(instruction, un),
             .shl => |bin| self.ops().emitShl(bin),
             .shr => |bin| self.ops().emitShr(instruction, bin),
 
@@ -2466,7 +2466,7 @@ pub const LLVMEmitter = struct {
 
             // ── Vector ops ───────────────────────────────────────────
             .vec_splat => |un| self.ops().emitVecSplat(instruction, un),
-            .vec_extract => |bin| self.ops().emitVecExtract(bin),
+            .vec_extract => |bin| self.ops().emitVecExtract(instruction, bin),
             .vec_insert => |tri| self.ops().emitVecInsert(tri),
 
             // ── Block params ─────────────────────────────────────────
@@ -2875,7 +2875,21 @@ pub const LLVMEmitter = struct {
         return self.channelTag(val, chan);
     }
 
-    pub fn emitCmp(self: *LLVMEmitter, bin: ir_inst.BinOp, _: TypeId, int_pred: c_uint, float_pred: c_uint) void {
+    /// A float, or a vector of floats: compared with `fcmp`.
+    fn isFloatLanes(ty: c.LLVMTypeRef) bool {
+        const lane = if (c.LLVMGetTypeKind(ty) == c.LLVMVectorTypeKind) c.LLVMGetElementType(ty) else ty;
+        const kind = c.LLVMGetTypeKind(lane);
+        return kind == c.LLVMFloatTypeKind or kind == c.LLVMDoubleTypeKind;
+    }
+
+    /// A comparison of vectors gives an `<N x i1>`; its `@Vector(N, bool)`
+    /// holds a byte for each lane.
+    fn mapCompare(self: *LLVMEmitter, result: c.LLVMValueRef, ty: TypeId) void {
+        if (c.LLVMGetTypeKind(c.LLVMTypeOf(result)) != c.LLVMVectorTypeKind) return self.mapRef(result);
+        self.mapRef(c.LLVMBuildZExt(self.builder, result, self.toLLVMType(ty), "lanes"));
+    }
+
+    pub fn emitCmp(self: *LLVMEmitter, bin: ir_inst.BinOp, ty: TypeId, int_pred: c_uint, float_pred: c_uint) void {
         var lhs = self.resolveRef(bin.lhs);
         var rhs = self.resolveRef(bin.rhs);
         // A memory-resident operand compares by the tag word heading it.
@@ -2949,15 +2963,14 @@ pub const LLVMEmitter = struct {
         } else if (kind == c.LLVMIntegerTypeKind and rhs_kind == c.LLVMPointerTypeKind) {
             lhs = c.LLVMConstNull(rhs_ty);
         }
-        const result_kind = c.LLVMGetTypeKind(c.LLVMTypeOf(lhs));
-        const result = if (result_kind == c.LLVMFloatTypeKind or result_kind == c.LLVMDoubleTypeKind)
+        const result = if (isFloatLanes(c.LLVMTypeOf(lhs)))
             c.LLVMBuildFCmp(self.builder, @intCast(float_pred), lhs, rhs, "fcmp")
         else
             c.LLVMBuildICmp(self.builder, @intCast(int_pred), lhs, rhs, "icmp");
-        self.mapRef(result);
+        self.mapCompare(result, ty);
     }
 
-    pub fn emitCmpOrdered(self: *LLVMEmitter, bin: ir_inst.BinOp, _: TypeId, signed_pred: c_uint, unsigned_pred: c_uint, float_pred: c_uint) void {
+    pub fn emitCmpOrdered(self: *LLVMEmitter, bin: ir_inst.BinOp, ty: TypeId, signed_pred: c_uint, unsigned_pred: c_uint, float_pred: c_uint) void {
         var lhs = self.resolveRef(bin.lhs);
         var rhs = self.resolveRef(bin.rhs);
         const lhs_ty = c.LLVMTypeOf(lhs);
@@ -2975,13 +2988,13 @@ pub const LLVMEmitter = struct {
                 if (lw < rw) lhs = self.emitConversion(lhs, self.getRefIRType(bin.lhs).?, self.getRefIRType(bin.rhs).?, rhs_ty) else if (rw < lw) rhs = self.emitConversion(rhs, self.getRefIRType(bin.rhs).?, self.getRefIRType(bin.lhs).?, lhs_ty);
             }
         }
-        const result = if (kind == c.LLVMFloatTypeKind or kind == c.LLVMDoubleTypeKind)
+        const result = if (isFloatLanes(lhs_ty))
             c.LLVMBuildFCmp(self.builder, @intCast(float_pred), lhs, rhs, "fcmp")
         else if (is_unsigned)
             c.LLVMBuildICmp(self.builder, @intCast(unsigned_pred), lhs, rhs, "icmp")
         else
             c.LLVMBuildICmp(self.builder, @intCast(signed_pred), lhs, rhs, "icmp");
-        self.mapRef(result);
+        self.mapCompare(result, ty);
     }
 
     /// Sequence comparison via memcmp: the lengths, then `len * elem_size`

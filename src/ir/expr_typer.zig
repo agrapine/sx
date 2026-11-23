@@ -114,6 +114,18 @@ pub const ExprTyper = struct {
         return table.sliceOfLen(element, table.lenTypeOf(receiver));
     }
 
+    /// A comparison with a vector operand is a `@Vector(N, bool)` of its
+    /// lanes; any other comparison is a `bool`.
+    fn comparisonType(self: ExprTyper, operands: []const *Node) TypeId {
+        for (operands) |operand| {
+            const ty = self.l.inferExprType(operand);
+            if (ty.isBuiltin()) continue;
+            const info = self.l.module.types.get(ty);
+            if (info == .vector) return self.l.module.types.vectorOf(.bool, info.vector.length);
+        }
+        return .bool;
+    }
+
     /// The type of an arithmetic, bitwise or shift `bop` whose operands infer
     /// as `lhs` and `rhs`.
     pub fn operationType(self: ExprTyper, bop: ast.BinaryOp, lhs: TypeId, rhs: TypeId) TypeId {
@@ -145,16 +157,7 @@ pub const ExprTyper = struct {
             .char_literal => .i64,
             .null_literal => .void,
             .binary_op => |bop| switch (bop.op) {
-                .eq, .neq, .lt, .lte, .gt, .gte => blk: {
-                    const lhs_ty = self.l.inferExprType(bop.lhs);
-                    if (!lhs_ty.isBuiltin()) {
-                        const info = self.l.module.types.get(lhs_ty);
-                        if (info == .vector) {
-                            break :blk self.l.module.types.vectorOf(.bool, info.vector.length);
-                        }
-                    }
-                    break :blk .bool;
-                },
+                .eq, .neq, .lt, .lte, .gt, .gte => self.comparisonType(&.{ bop.lhs, bop.rhs }),
                 .and_op, .or_op, .in_op, .is_op => .bool,
                 else => self.operationType(bop, self.l.inferExprType(bop.lhs), self.l.inferExprType(bop.rhs)),
             },
@@ -630,7 +633,7 @@ pub const ExprTyper = struct {
                 const set = self.l.castErrorSet();
                 break :blk if (set == .unresolved) set else self.l.module.types.internFailable(v, set);
             },
-            .chained_comparison => .bool,
+            .chained_comparison => |cc| self.comparisonType(cc.operands),
             .null_coalesce => |nc| blk: {
                 // A failable `??` (value-terminator or chain) yields the
                 // chain's success type (the error is absorbed/propagated).
