@@ -1453,18 +1453,18 @@ const Attempt = struct { ty: TypeId, ref: ?Ref, recovery: ?Ref = null };
 /// no lowered ref; the caller diagnoses its type. An operand inferred
 /// `.unresolved` is lowered before it is checked, so a recovery value its own
 /// site reported passes through.
-fn lowerAttempt(self: *Lowering, a: Attempted, span: ast.Span, marked: bool) Attempt {
+fn lowerAttempt(self: *Lowering, a: Attempted, span: ast.Span) Attempt {
     if (a.boundary) {
         const ref = lowerTryBoundary(self, a.node, span);
         return .{ .ty = self.builder.getRefType(ref), .ref = ref };
     }
     const ty = self.inferExprType(a.node);
     if (ty == .unresolved) {
-        const ref = if (marked) self.lowerMarkedExpr(a.node, false) else self.lowerExpr(a.node);
+        const ref = self.lowerMarkedExpr(a.node, false);
         return .{ .ty = ty, .ref = null, .recovery = if (self.isRecovery(ref)) ref else null };
     }
     if (self.errorChannelOf(ty) == null) return .{ .ty = ty, .ref = null };
-    return .{ .ty = ty, .ref = if (marked) self.lowerMarkedExpr(a.node, false) else self.lowerExpr(a.node) };
+    return .{ .ty = ty, .ref = self.lowerMarkedExpr(a.node, false) };
 }
 
 /// Where an error leaving the current position goes: the innermost
@@ -1513,7 +1513,7 @@ pub fn lowerTry(self: *Lowering, operand_in: *const Node, span: ast.Span) Ref {
 
     // (2) The operand must be failable. This is the sole failable-operand
     //     check (the parser imposes none).
-    const attempt = lowerAttempt(self, attempted, span, true);
+    const attempt = lowerAttempt(self, attempted, span);
     if (attempt.recovery) |value| return self.recoveryAt(value, .unresolved);
     const op_ty = attempt.ty;
     const callee_set = self.errorChannelOf(op_ty) orelse {
@@ -1612,7 +1612,7 @@ pub fn lowerCatch(self: *Lowering, ce_in: *const ast.CatchExpr, span: ast.Span) 
     ce_rewritten.operand = @constCast(attempted.node);
     const ce: *const ast.CatchExpr = &ce_rewritten;
 
-    const attempt = lowerAttempt(self, attempted, span, true);
+    const attempt = lowerAttempt(self, attempted, span);
     if (attempt.recovery) |value| return self.recoveryAt(value, .unresolved);
     const op_ty = attempt.ty;
     const err_set = self.errorChannelOf(op_ty) orelse {
@@ -1677,14 +1677,13 @@ pub fn caughtChannel(self: *Lowering, ce: *const ast.CatchExpr) ?TypeId {
     return self.errorChannelOf(attemptType(self, catchAttempted(ce)));
 }
 
-/// Close a non-terminated `catch` handler block. `succ_ty` is the catch's
-/// result type (`.void` — the merge block then has no parameter). A
+/// Close a non-terminated `catch` handler block. `succ_ty` is the value type
+/// of a value-carrying catch, which `merge_bb` takes as its one parameter. A
 /// `body_val` typed `noreturn` (e.g. a `process.exit` / other noreturn call,
-/// which is NOT an IR terminator)
-/// diverges: close with `unreachable` and skip the merge edge so its
-/// "value" never reaches a phi. Otherwise clear the absorbed trace and
-/// branch to the merge (coercing the body value, or diagnosing a missing /
-/// void value for a value-carrying catch).
+/// which is NOT an IR terminator) diverges: close with `unreachable` and skip
+/// the merge edge so its "value" never reaches a phi. Otherwise clear the
+/// absorbed trace and branch to the merge with the body value coerced to
+/// `succ_ty`, diagnosing a missing or void one.
 pub fn finishCatchHandler(self: *Lowering, body_val: ?Ref, succ_ty: TypeId, merge_bb: BlockId, span: ast.Span) void {
     if (body_val) |v| {
         if (self.builder.getRefType(v) == .noreturn) {
@@ -1693,10 +1692,6 @@ pub fn finishCatchHandler(self: *Lowering, body_val: ?Ref, succ_ty: TypeId, merg
         }
     }
     self.emitTraceClear();
-    if (succ_ty == .void) {
-        self.builder.br(merge_bb, &.{});
-        return;
-    }
     const bv: Ref = blk: {
         if (body_val) |v| {
             const vty = self.builder.getRefType(v);
