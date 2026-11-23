@@ -4160,12 +4160,14 @@ pub const Lowering = struct {
         return self.untypedOperandTypeAt(op, operand, peer_ty);
     }
 
-    /// The type an untyped operand of an arithmetic or bitwise `op` takes from
-    /// a peer of `peer_ty`: an integer takes a numeric peer's type or a vector
-    /// peer's lane type, and a float takes a vector peer's float lane type.
+    /// The type an untyped operand of an arithmetic or bitwise `op`, or of a
+    /// comparison with a vector, takes from a peer of `peer_ty`: an integer
+    /// takes a numeric peer's type or a vector peer's lane type, and a float
+    /// takes a vector peer's float lane type.
     pub fn untypedOperandTypeAt(self: *Lowering, op: ast.BinaryOp.Op, operand: *const Node, peer_ty: TypeId) ?TypeId {
         switch (op) {
             .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor => {},
+            .eq, .neq, .lt, .lte, .gt, .gte => if (!self.isVectorType(peer_ty)) return null,
             else => return null,
         }
         const kind = program_index_mod.untypedConst(operand, self) orelse return null;
@@ -5887,6 +5889,7 @@ pub const Lowering = struct {
     pub const tryLowerAtomicIntrinsic = lower_call.tryLowerAtomicIntrinsic;
     pub const tryLowerVolatileIntrinsic = lower_call.tryLowerVolatileIntrinsic;
     pub const tryLowerBitScanIntrinsic = lower_call.tryLowerBitScanIntrinsic;
+    pub const bitMaskType = lower_call.bitMaskType;
     pub const runtimeBinding = lower_binding.runtimeBinding;
     pub const traceFrameType = lower_binding.traceFrameType;
     pub const isMetaMember = lower_binding.isMetaMember;

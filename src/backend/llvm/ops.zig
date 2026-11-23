@@ -327,8 +327,14 @@ pub const Ops = struct {
         self.e.mapRef(c.LLVMBuildXor(self.e.builder, lhs, rhs, "xor"));
     }
 
-    pub fn emitBitNot(self: Ops, un: UnaryOp) void {
+    pub fn emitBitNot(self: Ops, instruction: *const Inst, un: UnaryOp) void {
         const operand = self.e.resolveRef(un.operand);
+        // A bool lane is a byte, 0 or 1: its complement flips the low bit only.
+        if (self.e.ir_mod.types.isBoolVector(instruction.ty)) {
+            const ones = c.LLVMConstAllOnes(c.LLVMVectorType(self.e.cached_i1, c.LLVMGetVectorSize(c.LLVMTypeOf(operand))));
+            const low = c.LLVMBuildZExt(self.e.builder, ones, c.LLVMTypeOf(operand), "ones");
+            return self.e.mapRef(c.LLVMBuildXor(self.e.builder, operand, low, "not"));
+        }
         self.e.mapRef(c.LLVMBuildNot(self.e.builder, operand, "not"));
     }
 
@@ -1942,6 +1948,13 @@ pub const Ops = struct {
                 const count = c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, arity, @tagName(bi.builtin));
                 self.e.mapRef(c.LLVMBuildZExtOrBitCast(self.e.builder, count, self.e.cached_i64, "count"));
             },
+            .bit_mask => {
+                const lanes = self.e.resolveRef(bi.args[0]);
+                const set = c.LLVMBuildICmp(self.e.builder, c.LLVMIntNE, lanes, c.LLVMConstNull(c.LLVMTypeOf(lanes)), "lanes");
+                const width = c.LLVMGetVectorSize(c.LLVMTypeOf(lanes));
+                const bits = c.LLVMBuildBitCast(self.e.builder, set, c.LLVMIntTypeInContext(self.e.context, width), "mask");
+                self.e.mapRef(c.LLVMBuildZExtOrBitCast(self.e.builder, bits, self.e.toLLVMType(instruction.ty), "mask"));
+            },
             .type_name => {
                 // Dynamic `type_name(t)` at runtime: resolve the TypeId
                 // the arg denotes (reading an `Any`'s runtime type-tag,
@@ -2296,7 +2309,7 @@ pub const Ops = struct {
                 // Vector: use ExtractElement with an index
                 const idx = c.LLVMConstInt(self.e.cached_i32, @intCast(fa.field_index), 0);
                 const result = c.LLVMBuildExtractElement(self.e.builder, base, idx, "ve");
-                self.e.mapRef(result);
+                self.e.mapRef(self.e.coerceArg(result, self.e.toLLVMType(instruction.ty)));
             } else if (base_ty_kind == c.LLVMStructTypeKind or base_ty_kind == c.LLVMArrayTypeKind) {
                 // Validate field index is in bounds
                 const n_fields = if (base_ty_kind == c.LLVMStructTypeKind) c.LLVMCountStructElementTypes(base_ty) else 0;
@@ -2562,7 +2575,8 @@ pub const Ops = struct {
             // Vector — use extractelement
             // Coerce index to i32 if needed
             const idx32 = self.e.coerceArg(idx, self.e.cached_i32);
-            self.e.mapRef(c.LLVMBuildExtractElement(self.e.builder, base, idx32, "ve"));
+            const lane = c.LLVMBuildExtractElement(self.e.builder, base, idx32, "ve");
+            self.e.mapRef(self.e.coerceArg(lane, self.e.toLLVMType(instruction.ty)));
         } else if (kind == c.LLVMArrayTypeKind) {
             // Fixed-size array value — alloca, store, GEP, load
             const tmp = self.e.buildEntryAlloca(base_ty, "ig.tmp");
@@ -3221,8 +3235,8 @@ pub const Ops = struct {
 
     // ── Vector ops ─────────────────────────────────────────
     pub fn emitVecSplat(self: Ops, instruction: *const Inst, un: UnaryOp) void {
-        const scalar = self.e.resolveRef(un.operand);
         const vec_ty = self.e.toLLVMType(instruction.ty);
+        const scalar = self.e.coerceArg(self.e.resolveRef(un.operand), c.LLVMGetElementType(vec_ty));
         const vec_len = c.LLVMGetVectorSize(vec_ty);
         // Build a splat: insertelement into undef for each lane
         var result = c.LLVMGetUndef(vec_ty);
@@ -3234,16 +3248,17 @@ pub const Ops = struct {
         self.e.mapRef(result);
     }
 
-    pub fn emitVecExtract(self: Ops, bin: BinOp) void {
+    pub fn emitVecExtract(self: Ops, instruction: *const Inst, bin: BinOp) void {
         const vec = self.e.resolveRef(bin.lhs);
         const idx = self.e.resolveRef(bin.rhs);
-        self.e.mapRef(c.LLVMBuildExtractElement(self.e.builder, vec, idx, "vext"));
+        const lane = c.LLVMBuildExtractElement(self.e.builder, vec, idx, "vext");
+        self.e.mapRef(self.e.coerceArg(lane, self.e.toLLVMType(instruction.ty)));
     }
 
     pub fn emitVecInsert(self: Ops, tri: TriOp) void {
         const vec = self.e.resolveRef(tri.a);
         const idx = self.e.resolveRef(tri.b);
-        const val = self.e.resolveRef(tri.c);
+        const val = self.e.coerceArg(self.e.resolveRef(tri.c), c.LLVMGetElementType(c.LLVMTypeOf(vec)));
         self.e.mapRef(c.LLVMBuildInsertElement(self.e.builder, vec, val, idx, "vins"));
     }
 

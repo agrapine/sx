@@ -106,6 +106,8 @@ pub const Id = enum(u16) {
     @"@clz",
     @"@ctz",
     @"@popCount",
+    // ── std/core.sx — lane mask ─────────────────────────────────────────────
+    @"@bitMask",
     // ── std/atomic.sx ───────────────────────────────────────────────────────
     @"@atomicLoad",
     @"@atomicStore",
@@ -240,6 +242,10 @@ pub const entries = [_]Entry{
     .{ .id = .@"@clz", .module = core, .name = "@clz", .mode = .lower, .arity = 1, .ret = .i64 },
     .{ .id = .@"@ctz", .module = core, .name = "@ctz", .mode = .lower, .arity = 1, .ret = .i64 },
     .{ .id = .@"@popCount", .module = core, .name = "@popCount", .mode = .lower, .arity = 1, .ret = .i64 },
+
+    // ── lane mask: a `call_builtin` the LLVM backend maps to a bitcast of the
+    // `<N x i1>` to an `iN`. Its result type is `@int(N, .unsigned)`.
+    .{ .id = .@"@bitMask", .module = core, .name = "@bitMask", .mode = .lower, .arity = 1 },
 
     // ── atomics: lowered to dedicated atomic IR ops. `.lower`, yet they DO
     // evaluate at comptime — the VM interprets the ops they lower to.

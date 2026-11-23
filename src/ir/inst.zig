@@ -626,6 +626,7 @@ pub const BuiltinId = enum(u16) {
     clz,
     ctz,
     pop_count,
+    bit_mask,
     @"@sizeOf",
     @"@alignOf",
     // Comptime-only reflection builtins. `tryLowerReflectionCall`

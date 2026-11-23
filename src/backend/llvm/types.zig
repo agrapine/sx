@@ -170,7 +170,9 @@ pub const TypeLowering = struct {
             },
             .array => |arr| c.LLVMArrayType2(self.fieldLLVMType(arr.element), arr.storageLen()),
             .vector => |vec| {
-                const elem = self.toLLVMType(vec.element);
+                // A bool lane is a byte, 0 or 1, as a `bool` is stored: an
+                // `<N x i1>` would pack the lanes into bits in memory.
+                const elem = if (vec.element == .bool) self.e.cached_i8 else self.toLLVMType(vec.element);
                 return c.LLVMVectorType(elem, vec.length);
             },
             .any => self.e.getAnyStructType(),

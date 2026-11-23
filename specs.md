@@ -2577,6 +2577,13 @@ scaled := v * 2.0;  // [2.0, 6.0, 4.0]
 neg := -v;           // [-1.0, -3.0, -2.0]
 ```
 
+**Comparison**: `==`, `!=`, `<`, `<=`, `>` and `>=` on two vectors of one type compare lane by lane. The value is a `@Vector(N, bool)` with one bool for each lane, never one `bool`. A scalar operand converts to the lane type and is broadcast, as in arithmetic. A chain (`lo <= v <= hi`) ands its comparisons lane by lane. Unsigned lanes compare unsigned, float lanes compare as floats. The comparison lowers to one `icmp` or `fcmp` on the LLVM vector. A `@Vector(N, bool)` holds one byte for each lane in memory, 0 or 1, as a `bool` does, and `&`, `|`, `^` and `~` on it work lane by lane. `@bitMask` turns it into an integer with one bit for each lane (§Vectors, builtins).
+```sx
+bytes : @Vector(4, u8) = .[0x41, 0xc3, 0x3a, 0xa9];
+high := bytes >= 0x80;   // [false, true, false, true]
+@bitMask(high)           // 0b1010, an @int(4, .unsigned)
+```
+
 **Element access**: `.x`, `.y`, `.z`, `.w` (aliases `.r`, `.g`, `.b`, `.a`) extract single components. A string of those letters is a shuffle: one letter is a scalar; two or more letters on a `@Vector` yield `@Vector(N, T)` in letter order. Position letters (`xyzw`) and colour letters (`rgba`) are two sets — a name uses one set (`v.xy`, `v.rgba`; not `v.xr`). Letters may repeat on a read (`v.xx`). A letter past the receiver's length is a compile error.
 ```sx
 v.x     // first element
@@ -6091,6 +6098,7 @@ An `any` is accepted because it can hold either a value or a `Type`. `@typeName`
 
 ### Vectors
 - `@Vector($N: int, $T: Type) -> Type` — returns an LLVM vector type of `N` elements of type `T`
+- `@bitMask(lanes: @Vector(N, bool)) -> @int(N, .unsigned)` — the lanes of a vector of bool as the bits of an integer: bit i is lane i, so lane 0 is the lowest bit. `N` is 1 to 64. With `@ctz` it gives the first lane that is true: `@ctz(@bitMask(bytes == ':'))`. It lowers to a bitcast of the `<N x i1>` to an `iN`, with no loop over the lanes. An argument that is not a `@Vector(N, bool)` of 1 to 64 lanes is a compile-time error. `modules/std/core.sx` declares it.
 
 ### Arrays
 - `@Array($N: int, $T: Type) -> Type` — returns the fixed array type `[N]T`

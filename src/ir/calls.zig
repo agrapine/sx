@@ -205,6 +205,7 @@ pub const CallResolver = struct {
                         break :blk TypeId.f64;
                     },
                     .@"@sizeOf", .@"@alignOf", .clz, .ctz, .pop_count => .i64,
+                    .bit_mask => if (c.args.len == 1) self.l.bitMaskType(self.l.inferExprType(c.args[0])) orelse .unresolved else .unresolved,
                     else => .unresolved,
                 };
                 return .{ .kind = .builtin, .return_type = rt, .target = .{ .builtin = bid } };
