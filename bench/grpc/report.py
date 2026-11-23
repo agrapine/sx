@@ -12,7 +12,8 @@ With --bar, prints each cell of sx beside the fastest other implementation of
 that cell, from the results of run-codec.sh, of run-call.sh, and of run-call.sh
 with CLIENTS="loadgen sx".
 
-    python3 bench/grpc/report.py --bar results/codec.jsonl results/call.jsonl results/call-clients.jsonl
+    python3 bench/grpc/report.py --bar results/codec-x86-64.jsonl results/call-x86-64.jsonl \
+        results/call-clients-x86-64.jsonl
 """
 
 import json
@@ -182,25 +183,26 @@ def bar(codec_path, call_path, clients_path):
     for line in open(clients_path):
         r = json.loads(line)
         if r["pass"] == "time":
-            time[r["kind"], r["load"], r["transport"], r["impl"], r.get("client", "loadgen")].append(r)
-    print("\nThe sx client beside the load generator, against each server on one core:\n")
-    print("| kind | load | transport | server | sx calls/s | load generator calls/s | sx / it "
+            time[r["kind"], r["load"], r["transport"], r["cores"], r["impl"], r.get("client", "loadgen")].append(r)
+    print("\nThe sx client beside the load generator, against each server:\n")
+    print("| kind | load | transport | cores | server | sx calls/s | load generator calls/s | sx / it "
           "| sx CPU µs/call | load generator CPU µs/call |")
-    print("|---|---|---|---|---:|---:|---:|---:|---:|")
+    print("|---|---|---|---:|---|---:|---:|---:|---:|---:|")
     for kind in ("unary", "stream"):
         for load in ("pingpong", "saturated"):
             for transport in ("h2c", "tls"):
-                for impl in SERVERS:
-                    if (kind, load, transport, impl, "sx") not in time:
-                        continue
-                    sx = median_run(time[kind, load, transport, impl, "sx"])
-                    gen = median_run(time[kind, load, transport, impl, "loadgen"])
-                    held += sx["calls_per_s"] > gen["calls_per_s"]
-                    total += 1
-                    print(f"| {kind} | {load} | {transport} | {impl} | {sx['calls_per_s']:,.0f} "
-                          f"| {gen['calls_per_s']:,.0f} | {sx['calls_per_s'] / gen['calls_per_s']:.2f} "
-                          f"| {sx['loadgen_cpu_s'] * 1e6 / sx['calls']:.2f} "
-                          f"| {gen['loadgen_cpu_s'] * 1e6 / gen['calls']:.2f} |")
+                for c in sorted({k[3] for k in time}, key=int):
+                    for impl in SERVERS:
+                        if (kind, load, transport, c, impl, "sx") not in time:
+                            continue
+                        sx = median_run(time[kind, load, transport, c, impl, "sx"])
+                        gen = median_run(time[kind, load, transport, c, impl, "loadgen"])
+                        held += sx["calls_per_s"] > gen["calls_per_s"]
+                        total += 1
+                        print(f"| {kind} | {load} | {transport} | {c} | {impl} | {sx['calls_per_s']:,.0f} "
+                              f"| {gen['calls_per_s']:,.0f} | {sx['calls_per_s'] / gen['calls_per_s']:.2f} "
+                              f"| {sx['loadgen_cpu_s'] * 1e6 / sx['calls']:.2f} "
+                              f"| {gen['loadgen_cpu_s'] * 1e6 / gen['calls']:.2f} |")
     print(f"\nsx is faster than each other implementation in {held} of {total} cells.")
 
 

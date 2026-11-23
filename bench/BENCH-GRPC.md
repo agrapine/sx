@@ -62,34 +62,34 @@ The sx server beside the fastest other server of each cell:
 | stream | saturated | tls | 1 | 1,366,048 | tonic | 489,086 | 2.79 |
 | stream | saturated | tls | 4 | 4,315,807 | tonic | 1,358,004 | 3.18 |
 
-The sx client beside the load generator, against each server on one core:
+The sx client beside the load generator, against each server:
 
-| kind | load | transport | server | sx calls/s | load generator calls/s | sx / it | sx CPU µs/call | load generator CPU µs/call |
-|---|---|---|---|---:|---:|---:|---:|---:|
-| unary | pingpong | h2c | cpp-callback | 46,261 | 44,771 | 1.03 | 3.20 | 5.36 |
-| unary | pingpong | h2c | tonic | 101,485 | 88,393 | 1.15 | 3.05 | 4.59 |
-| unary | pingpong | h2c | go | 62,873 | 51,891 | 1.21 | 4.07 | 6.21 |
-| unary | pingpong | tls | cpp-callback | 40,290 | 37,490 | 1.07 | 4.57 | 5.65 |
-| unary | pingpong | tls | tonic | 85,803 | 79,817 | 1.07 | 4.36 | 5.19 |
-| unary | pingpong | tls | go | 52,737 | 49,772 | 1.06 | 5.84 | 6.83 |
-| unary | saturated | h2c | cpp-callback | 97,019 | 96,182 | 1.01 | 3.46 | 4.66 |
-| unary | saturated | h2c | tonic | 201,654 | 206,627 | 0.98 | 2.44 | 3.50 |
-| unary | saturated | h2c | go | 132,933 | 129,724 | 1.02 | 1.32 | 3.19 |
-| unary | saturated | tls | cpp-callback | 81,176 | 72,874 | 1.11 | 4.83 | 5.43 |
-| unary | saturated | tls | tonic | 191,380 | 193,080 | 0.99 | 3.06 | 3.89 |
-| unary | saturated | tls | go | 123,683 | 122,704 | 1.01 | 1.91 | 3.36 |
-| stream | pingpong | h2c | cpp-callback | 67,764 | 67,250 | 1.01 | 2.86 | 3.66 |
-| stream | pingpong | h2c | tonic | 157,303 | 140,581 | 1.12 | 2.43 | 3.13 |
-| stream | pingpong | h2c | go | 104,374 | 97,053 | 1.08 | 3.37 | 4.27 |
-| stream | pingpong | tls | cpp-callback | 57,906 | 51,670 | 1.12 | 3.94 | 4.37 |
-| stream | pingpong | tls | tonic | 122,988 | 121,493 | 1.01 | 3.61 | 3.67 |
-| stream | pingpong | tls | go | 84,877 | 85,566 | 0.99 | 5.14 | 5.10 |
-| stream | saturated | h2c | cpp-callback | 168,888 | 168,284 | 1.00 | 2.90 | 3.26 |
-| stream | saturated | h2c | tonic | 577,930 | 549,819 | 1.05 | 1.10 | 1.53 |
-| stream | saturated | h2c | go | 515,298 | 516,960 | 1.00 | 0.68 | 0.89 |
-| stream | saturated | tls | cpp-callback | 134,686 | 111,219 | 1.21 | 3.83 | 3.90 |
-| stream | saturated | tls | tonic | 500,548 | 487,291 | 1.03 | 1.59 | 1.71 |
-| stream | saturated | tls | go | 473,046 | 481,594 | 0.98 | 1.08 | 1.04 |
+| kind | load | transport | cores | server | sx calls/s | load generator calls/s | sx / it | sx CPU µs/call | load generator CPU µs/call |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|
+| unary | pingpong | h2c | 1 | cpp-callback | 46,261 | 44,771 | 1.03 | 3.20 | 5.36 |
+| unary | pingpong | h2c | 1 | tonic | 101,485 | 88,393 | 1.15 | 3.05 | 4.59 |
+| unary | pingpong | h2c | 1 | go | 62,873 | 51,891 | 1.21 | 4.07 | 6.21 |
+| unary | pingpong | tls | 1 | cpp-callback | 40,290 | 37,490 | 1.07 | 4.57 | 5.65 |
+| unary | pingpong | tls | 1 | tonic | 85,803 | 79,817 | 1.07 | 4.36 | 5.19 |
+| unary | pingpong | tls | 1 | go | 52,737 | 49,772 | 1.06 | 5.84 | 6.83 |
+| unary | saturated | h2c | 1 | cpp-callback | 97,019 | 96,182 | 1.01 | 3.46 | 4.66 |
+| unary | saturated | h2c | 1 | tonic | 201,654 | 206,627 | 0.98 | 2.44 | 3.50 |
+| unary | saturated | h2c | 1 | go | 132,933 | 129,724 | 1.02 | 1.32 | 3.19 |
+| unary | saturated | tls | 1 | cpp-callback | 81,176 | 72,874 | 1.11 | 4.83 | 5.43 |
+| unary | saturated | tls | 1 | tonic | 191,380 | 193,080 | 0.99 | 3.06 | 3.89 |
+| unary | saturated | tls | 1 | go | 123,683 | 122,704 | 1.01 | 1.91 | 3.36 |
+| stream | pingpong | h2c | 1 | cpp-callback | 67,764 | 67,250 | 1.01 | 2.86 | 3.66 |
+| stream | pingpong | h2c | 1 | tonic | 157,303 | 140,581 | 1.12 | 2.43 | 3.13 |
+| stream | pingpong | h2c | 1 | go | 104,374 | 97,053 | 1.08 | 3.37 | 4.27 |
+| stream | pingpong | tls | 1 | cpp-callback | 57,906 | 51,670 | 1.12 | 3.94 | 4.37 |
+| stream | pingpong | tls | 1 | tonic | 122,988 | 121,493 | 1.01 | 3.61 | 3.67 |
+| stream | pingpong | tls | 1 | go | 84,877 | 85,566 | 0.99 | 5.14 | 5.10 |
+| stream | saturated | h2c | 1 | cpp-callback | 168,888 | 168,284 | 1.00 | 2.90 | 3.26 |
+| stream | saturated | h2c | 1 | tonic | 577,930 | 549,819 | 1.05 | 1.10 | 1.53 |
+| stream | saturated | h2c | 1 | go | 515,298 | 516,960 | 1.00 | 0.68 | 0.89 |
+| stream | saturated | tls | 1 | cpp-callback | 134,686 | 111,219 | 1.21 | 3.83 | 3.90 |
+| stream | saturated | tls | 1 | tonic | 500,548 | 487,291 | 1.03 | 1.59 | 1.71 |
+| stream | saturated | tls | 1 | go | 473,046 | 481,594 | 0.98 | 1.08 | 1.04 |
 
 - sx holds the bar in 44 of the 50 cells, and not in the other 6.
 - The sx server holds it in each of its 16 cells: 1.04 to 1.32 times the
