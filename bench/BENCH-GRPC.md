@@ -957,7 +957,7 @@ The sx client, stream calls, saturated, median over its time runs:
   time of the next decoder, upb with its fast-table decoder and with strings
   that point into the input. On packed numbers the protobuf C++ runtime
   decodes fastest: 1,217 ns against 1,806 ns for sx.
-- sx encodes fastest in each of the five shapes, in 0.56 to 0.94 times the
+- sx encodes fastest in each of the five shapes, in 0.57 to 0.94 times the
   time of the next encoder. It encodes large in 25,199 ns, against 44,575 ns
   for the protobuf C++ runtime.
 - The three runs of a codec cell differ by 3.1% at most, except two cells of
