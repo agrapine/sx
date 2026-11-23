@@ -1635,9 +1635,7 @@ pub fn lowerCatch(self: *Lowering, ce_in: *const ast.CatchExpr, span: ast.Span) 
         // The handler can inspect the trace (`trace.printCurrent()`); the
         // absorption clear fires once it completes WITHOUT re-raising (a
         // fall-through). A diverging body (`raise` / `return`) keeps /
-        // discards the buffer on its own path (reconciles
-        // §clear-points "cleared before body" with §catch-over-or
-        // "frames still in the buffer when the body runs").
+        // discards the buffer on its own path.
         if (!self.currentBlockHasTerminator()) {
             self.emitTraceClear();
             self.builder.br(merge_bb, &.{});
