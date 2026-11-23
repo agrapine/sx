@@ -3976,7 +3976,7 @@ pub fn lowerNullCoalesce(self: *Lowering, nc: *const ast.NullCoalesce) Ref {
     if (lhs_ty != .unresolved and !lhs_is_optional) {
         if (self.diagnostics) |d|
             d.addFmt(.err, nc.lhs.span, "left operand of '??' must be an optional, but has type '{s}'", .{self.formatTypeName(lhs_ty)});
-        return lhs; // placeholder — hasErrors() aborts before codegen
+        return self.poison(.unresolved);
     }
 
     const inner_ty = self.resolveOptionalInner(lhs_ty);
