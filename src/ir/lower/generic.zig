@@ -1776,6 +1776,10 @@ pub fn selectGenericStructHead(self: *Lowering, name: []const u8, qualified_path
         if (self.bareVisibleStructTemplate(name)) |vt| return .{ .template = vt };
         return .{ .template = tmpl.* };
     }
+    if (self.unregisteredGenericStructTemplate(name)) |vt| {
+        if (self.headTypeLeak(name, span)) return .poisoned;
+        return .{ .template = vt };
+    }
     return .not_generic;
 }
 

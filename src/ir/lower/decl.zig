@@ -3341,12 +3341,38 @@ fn resolveBuiltinAliasChain(
     return resolveBuiltinAliasChain(self, next, depth + 1);
 }
 
+fn resolvePendingGenericAlias(self: *Lowering, cd: *const ast.ConstDecl, source: []const u8) ?TypeId {
+    const tmpl, const args = switch (cd.value.data) {
+        .call => |*call_data| switch (self.selectGenericStructCallee(call_data.callee, call_data.callee.span)) {
+            .template => |t| .{ t, call_data.args },
+            .poisoned, .not_generic => return null,
+        },
+        .parameterized_type_expr => |*pt| blk: {
+            const pt_qualified = std.mem.indexOfScalar(u8, pt.name, '.') != null;
+            const base_name = if (std.mem.lastIndexOfScalar(u8, pt.name, '.')) |dot| pt.name[dot + 1 ..] else pt.name;
+            break :blk switch (self.selectGenericStructHead(base_name, if (pt_qualified) pt.name else null, pt_qualified, cd.value.span)) {
+                .template => |t| .{ t, pt.args },
+                .poisoned, .not_generic => return null,
+            };
+        },
+        else => return null,
+    };
+    for (args, 0..) |arg, i| {
+        if (i < tmpl.type_params.len and !tmpl.type_params[i].is_type_param) continue;
+        if (!typeNodeLeavesReady(self, arg, source)) return null;
+    }
+    self.registerGenericStructAlias(cd, &tmpl, args);
+    return self.program_index.get(.type_alias, self.declId(.{ .const_decl = cd }, source));
+}
+
 fn resolvePendingAliasType(self: *Lowering, author: resolver_mod.RawAuthor, alias_name: []const u8) ?TypeId {
+    if (self.held_decls.contains(author.id)) return null;
     if (resolveBuiltinAliasChain(self, author, 0)) |tid| {
         self.putTypeAlias(self.declId(author.raw, author.source), alias_name, tid);
         return tid;
     }
     const terminal = self.followAliasChain(author) orelse return null;
+    if (self.held_decls.contains(terminal.id)) return null;
 
     if (terminal.raw == .protocol_decl) {
         const pd = terminal.raw.protocol_decl;
@@ -3379,6 +3405,16 @@ fn resolvePendingAliasType(self: *Lowering, author: resolver_mod.RawAuthor, alia
             if (self.namedRefTid(terminal.raw, terminal_name)) |named| break :blk named;
             if (self.program_index.get(.type_alias, terminal.id)) |ty| break :blk ty;
             const cd = terminal.raw.const_decl;
+            if (cd.value.data == .call or cd.value.data == .parameterized_type_expr) {
+                const entry = self.resolving_type_aliases.getOrPut(terminal.id) catch @panic("out of memory");
+                if (entry.found_existing) return null;
+                defer _ = self.resolving_type_aliases.remove(terminal.id);
+                const saved_context = self.lexicalContext();
+                self.setAuthorContext(terminal.id);
+                defer self.restoreLexicalContext(saved_context);
+                if (resolvePendingGenericAlias(self, cd, terminal.source)) |ty| break :blk ty;
+                return null;
+            }
             if (!isCompositeAliasRhs(cd.value.data) and !addrOfAliasRhs(cd.value)) return null;
             const entry = self.resolving_type_aliases.getOrPut(terminal.id) catch @panic("out of memory");
             if (entry.found_existing) return null;
@@ -3634,14 +3670,12 @@ fn constWrappedNamedTypeRef(cd: *const ast.ConstDecl) ?resolver_mod.RawDeclRef {
 /// `struct #compiler`, a protocol-backed struct, a generic instance) or before
 /// it registers; a genuine same-name SHADOW always registers through
 /// `internNamedTypeDecl` and so is in `type_decl_tids`, never reaching the
-/// fallback. ENUM, UNION and nullary PROTOCOL declarations register through
-/// `internNamedTypeDecl`, keyed by the raw-facts decl pointer. Before that, a
-/// reference resolves to the slot the declaration registers in
-/// (`unregisteredAuthorSlot`). A type of another kind that holds the name, such
-/// as an error set another file declares, is another declaration's: the
-/// reference gets a forward stub, which the declaration adopts. Error-set and
-/// open-set declarations likewise prefer their per-decl slots; a runtime class
-/// resolves only through the slot `reserveRuntimeClassType` gave it.
+/// fallback. ENUM, UNION, OPEN-SET and nullary PROTOCOL declarations register
+/// through `internNamedTypeDecl`, keyed by the raw-facts decl pointer. Before
+/// that, a reference resolves to the slot the declaration registers in
+/// (`unregisteredAuthorSlot`). Error-set declarations prefer their per-decl
+/// slots; a runtime class resolves only through the slot
+/// `reserveRuntimeClassType` gave it.
 pub fn namedRefTid(self: *Lowering, ref: resolver_mod.RawDeclRef, name: []const u8) ?TypeId {
     const table = &self.module.types;
     return switch (ref) {
@@ -3654,34 +3688,39 @@ pub fn namedRefTid(self: *Lowering, ref: resolver_mod.RawDeclRef, name: []const 
         // `type_decl_tids` entry) falls back to the name lookup.
         .error_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
         .protocol_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse unregisteredAuthorSlot(self, ref, name)),
-        .open_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
+        .open_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse unregisteredAuthorSlot(self, ref, name)),
         .runtime_class_decl => |d| table.type_decl_tids.get(@ptrCast(d)),
         .const_decl => |d| if (constWrappedNamedTypeRef(d)) |inner| self.namedRefTid(inner, name) else null,
         .fn_decl, .var_decl, .namespace_decl => null,
     };
 }
 
-/// The slot that the enum, union or nullary protocol declaration `ref` of
-/// `name` registers in, before it registers. Its nominal id is decided here,
-/// as registration decides it for the file that declares it
-/// (`authorNominalId`): a same-name type of another file that registered first
-/// is never its slot, and one that registers later is the shadow. A fresh id
-/// gets its slot reserved here. Id 0 makes it the first author of the name,
-/// and its slot is the one it takes as such, when that slot exists. A
-/// parameterized protocol registers no slot and gets that first-author slot.
+/// The slot that the enum, union, open-set or nullary protocol declaration
+/// `ref` of `name` registers in, before it registers. Its nominal id is decided
+/// here for its declaring environment (`authorNominalId`), so a same-name type
+/// of another file or scope that registered first is never its slot, and one
+/// that registers later is the shadow. An existing first-author stub or
+/// `meta.declare` placeholder is returned unchanged; a `meta.define` collision
+/// stays deferred to registration. Otherwise the slot is reserved here so a
+/// forward alias or reference binds directly to the declaration's slot.
 fn unregisteredAuthorSlot(self: *Lowering, ref: resolver_mod.RawDeclRef, name: []const u8) ?TypeId {
     const table = &self.module.types;
     const name_id = table.internString(name);
     const info: types.TypeInfo = switch (ref) {
-        .enum_decl => .{ .@"enum" = .{ .name = name_id, .variants = &.{} } },
+        .enum_decl, .open_set_decl => .{ .@"enum" = .{ .name = name_id, .variants = &.{} } },
         .union_decl => .{ .@"union" = .{ .name = name_id, .fields = &.{} } },
         .protocol_decl => .{ .@"struct" = .{ .name = name_id, .fields = &.{}, .is_protocol = true } },
         else => unreachable,
     };
     if (ref == .protocol_decl and ref.protocol_decl.type_params.len > 0) return Lowering.existingFirstAuthorSlot(table, name_id, info);
     const author = self.declIdOf(ref) orelse return Lowering.existingFirstAuthorSlot(table, name_id, info);
-    const nominal_id = self.authorNominalId(name_id, self.program_index.declaration(author).source orelse self.main_file);
-    if (nominal_id == 0) return Lowering.existingFirstAuthorSlot(table, name_id, info);
+    if (self.held_decls.contains(author)) return null;
+    const decl = self.program_index.declaration(author);
+    const nominal_id = self.authorNominalId(name_id, decl.environment, decl.source orelse self.main_file);
+    if (nominal_id == 0) {
+        if (Lowering.existingFirstAuthorSlot(table, name_id, info)) |existing| return existing;
+        if (table.findByName(name_id)) |defined| if (table.meta_defined.contains(defined)) return null;
+    }
     const reserved = table.internNominal(info, nominal_id);
     table.type_decl_tids.put(Lowering.rawNamedTypePtr(ref).?, reserved) catch @panic("out of memory");
     return reserved;
