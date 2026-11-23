@@ -2781,7 +2781,6 @@ pub const LLVMEmitter = struct {
     /// Mark parameter `param_idx_1based` of `llvm_func` with `byval(<raw_llvm>) align N`.
     pub fn markByvalParam(self: *LLVMEmitter, llvm_func: c.LLVMValueRef, param_idx_1based: u32, raw_llvm: c.LLVMTypeRef) void {
         const idx: c.LLVMAttributeIndex = @bitCast(param_idx_1based);
-        if (c.LLVMGetAttributeCountAtIndex(llvm_func, idx) > 0) return;
         const byval_kind = c.LLVMGetEnumAttributeKindForName("byval", 5);
         const align_kind = c.LLVMGetEnumAttributeKindForName("align", 5);
         const dl = c.LLVMGetModuleDataLayout(self.llvm_module);
