@@ -117,13 +117,15 @@ pub fn registerSetDecl(self: *Lowering, decl: *const ast.OpenSetDecl, node: *con
     const options = readOptions(self, decl, node) orelse return;
     const table = &self.module.types;
     const name_id = table.internString(decl.name);
-    const ty = table.internNominal(.{ .@"enum" = .{
+    const decl_key: *const anyopaque = @ptrCast(decl);
+    const nominal_id: u32 = if (table.type_decl_tids.get(decl_key)) |id| Lowering.nominalIdOf(table.get(id)) else self.shadowNominalId(name_id);
+    const info: types.TypeInfo = .{ .@"enum" = .{
         .name = name_id,
         .variants = &.{},
         .tag_type = tag_type,
         .layout = backingType(self, 0, effectiveAlign(self, options.alignment)),
-    } }, self.shadowNominalId(name_id));
-    table.type_decl_tids.put(@ptrCast(decl), ty) catch {};
+    } };
+    const ty = self.internNamedTypeDecl(.{ .open_set_decl = decl }, name_id, info, nominal_id);
     protocols.refuseParamDefaults(self, decl.methods, "an open set's");
     self.open_sets.put(decl, .{
         .decl = decl,

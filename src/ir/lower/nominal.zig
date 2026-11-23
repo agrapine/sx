@@ -419,6 +419,16 @@ pub fn reserveShadowProtocolSlot(self: *Lowering, pd: *const ast.ProtocolDecl) v
     table.type_decl_tids.put(decl_key, reserved) catch {};
 }
 
+pub fn reserveShadowOpenSetSlot(self: *Lowering, osd: *const ast.OpenSetDecl) void {
+    const table = &self.module.types;
+    const decl_key: *const anyopaque = @ptrCast(osd);
+    if (table.type_decl_tids.contains(decl_key)) return;
+    const name_id = table.internString(osd.name);
+    const nominal_id = self.shadowNominalId(name_id);
+    const reserved = table.internNominal(.{ .@"enum" = .{ .name = name_id, .variants = &.{} } }, nominal_id);
+    table.type_decl_tids.put(decl_key, reserved) catch {};
+}
+
 /// A top-level NAMED type decl the genuine-shadow scan tracks, KIND-tagged so
 /// same-name authors of DIFFERENT kinds (a `struct Foo` and an `enum Foo`) are
 /// NOT mistaken for one shadow group. Carries the stable decl pointer (the
@@ -430,6 +440,7 @@ const ShadowTypeDecl = union(enum) {
     @"union": *const ast.UnionDecl,
     @"error": *const ast.ErrorSetDecl,
     protocol: *const ast.ProtocolDecl,
+    open_set: *const ast.OpenSetDecl,
 
     pub fn key(self: ShadowTypeDecl) *const anyopaque {
         return switch (self) {
@@ -462,6 +473,7 @@ pub fn topLevelTypeDecl(decl: *const Node) ?ShadowTypeDecl {
         .union_decl => .{ .@"union" = &decl.data.union_decl },
         .error_set_decl => .{ .@"error" = &decl.data.error_set_decl },
         .protocol_decl => .{ .protocol = &decl.data.protocol_decl },
+        .open_set_decl => .{ .open_set = &decl.data.open_set_decl },
         .const_decl => |cd| switch (cd.value.data) {
             .struct_decl => .{ .@"struct" = &cd.value.data.struct_decl },
             .enum_decl => .{ .@"enum" = &cd.value.data.enum_decl },
@@ -481,6 +493,7 @@ pub fn reserveShadowSlot(self: *Lowering, td: ShadowTypeDecl) void {
         .@"union" => |ud| self.reserveShadowUnionSlot(ud),
         .@"error" => |esd| self.reserveShadowErrorSetSlot(esd),
         .protocol => |pd| self.reserveShadowProtocolSlot(pd),
+        .open_set => |osd| self.reserveShadowOpenSetSlot(osd),
     }
 }
 
@@ -496,7 +509,7 @@ pub fn reserveLocalTypeSlot(self: *Lowering, decl: *const Node) void {
         .@"struct" => .{ .@"struct" = .{ .name = name_id, .fields = &.{} } },
         .@"enum" => .{ .@"enum" = .{ .name = name_id, .variants = &.{} } },
         .@"union" => .{ .@"union" = .{ .name = name_id, .fields = &.{} } },
-        .@"error", .protocol => return,
+        .@"error", .protocol, .open_set => return,
     };
     self.next_nominal_id += 1;
     table.type_decl_tids.put(td.key(), table.internNominal(empty, self.next_nominal_id)) catch @panic("out of memory");
@@ -610,20 +623,19 @@ pub fn adoptsDeclarePlaceholder(existing: types.TypeInfo, incoming: types.TypeIn
 /// first source is recorded while the name still has one author, since a group
 /// decided later can declare the second.
 pub fn shadowNominalId(self: *Lowering, name_id: types.StringId) u32 {
-    return self.authorNominalId(name_id, self.current_source_file orelse self.main_file);
+    return self.authorNominalId(name_id, self.current_environment, self.current_source_file orelse self.main_file);
 }
 
-/// `shadowNominalId` for an author of `name_id` that `src` declares. A null
-/// `src` is a lowering with no source file.
-pub fn authorNominalId(self: *Lowering, name_id: types.StringId, src: ?[]const u8) u32 {
+/// `shadowNominalId` for an author of `name_id` in `env` / `src`. Two scopes
+/// of one file hold distinct environments and get distinct nominal ids.
+pub fn authorNominalId(self: *Lowering, name_id: types.StringId, env: ?imports.EnvironmentId, src: ?[]const u8) u32 {
+    const author: lower.NominalAuthor = .{ .environment = env, .source = src };
     const gop = self.nominal_name_authors.getOrPut(name_id) catch @panic("out of memory");
     if (!gop.found_existing) {
-        gop.value_ptr.* = src;
+        gop.value_ptr.* = author;
         return 0;
     }
-    const first = gop.value_ptr.*;
-    if (first == null and src == null) return 0;
-    if (first != null and src != null and std.mem.eql(u8, first.?, src.?)) return 0;
+    if (gop.value_ptr.eql(author)) return 0;
     if (!self.nameHasMultipleTypeAuthors(self.module.types.getString(name_id))) return 0;
     self.next_nominal_id += 1;
     return self.next_nominal_id;
@@ -977,50 +989,41 @@ pub fn aliasedFnDecl(self: *Lowering, cd: *const ast.ConstDecl, from: []const u8
     return Lowering.fnDeclOfRaw(terminal.raw);
 }
 
-/// The bare-VISIBLE single generic-struct author of `name` (its `StructDecl` +
-/// defining source) when that author is NOT the one the global last-wins
-/// `struct_template_map` already holds — the non-transitive selection for a
-/// bare generic head / alias / static-method head whose visible author (own or
-/// a single 1-hop flat import) is shadowed in the global map by a NON-visible
-/// (≥2-flat-hop) same-name template. Exposing the decl (not just a
-/// rebuilt template) lets a static-method head source-pin the METHOD body too,
-/// not only the type layout. Null — caller uses the global map unchanged
-/// (byte-identical) — when: no source context; the single visible author IS the
-/// canonical map author (the common single-author case, matched by source
-/// file); or the visible picture is not a clean single generic-struct author
-/// (own non-generic shadow, or ≥2 flat authors whose ambiguity `headTypeLeak`
-/// has already diagnosed + poisoned before this is consulted).
-pub fn bareVisibleStructDecl(self: *Lowering, name: []const u8) ?VisibleStructAuthor {
+fn visibleGenericStructDecl(self: *Lowering, name: []const u8) ?VisibleStructAuthor {
     if (self.emitting_default_context) return null;
+    if (self.program_index.decl_table == null or self.program_index.flat_import_graph == null) return null;
     const from = self.current_source_file orelse return null;
-    const canon = self.program_index.lookup(.struct_template, name) orelse return null;
-    const canon_src = canon.source_file orelse "";
 
     var res_walk = self.resolver();
     const set = res_walk.collectVisibleAuthors(name, self.environmentForSource(from).?, .user_bare_flat);
     defer if (set.flat.len > 0) self.alloc.free(set.flat);
 
-    // Own author wins — must be a generic struct to count.
     if (set.own) |own| {
-        const sd = structDeclOfRaw(own.raw) orelse return null; // alias / fn / other → skip
+        const sd = structDeclOfRaw(own.raw) orelse return null;
         if (sd.type_params.len == 0) return null;
-        if (std.mem.eql(u8, from, canon_src)) return null;
         return .{ .sd = sd, .source = from };
     }
 
-    // Single flat-import generic-struct author.
     var picked: ?*const ast.StructDecl = null;
     var picked_src: []const u8 = "";
     for (set.flat) |fa| {
         const sd = structDeclOfRaw(fa.raw) orelse continue;
         if (sd.type_params.len == 0) continue;
-        if (picked != null) return null; // ≥2 visible authors
+        if (picked != null) return null;
         picked = sd;
         picked_src = fa.source;
     }
     const sd = picked orelse return null;
-    if (std.mem.eql(u8, picked_src, canon_src)) return null;
     return .{ .sd = sd, .source = picked_src };
+}
+
+/// The bare-visible generic-struct author of `name` when its declaration
+/// differs from the canonical entry in `struct_template`.
+pub fn bareVisibleStructDecl(self: *Lowering, name: []const u8) ?VisibleStructAuthor {
+    const canon = self.program_index.lookup(.struct_template, name) orelse return null;
+    const v = visibleGenericStructDecl(self, name) orelse return null;
+    if (v.sd == canon.decl) return null;
+    return v;
 }
 
 /// The rebuilt, source-pinned generic struct TEMPLATE of the single bare-VISIBLE
@@ -1029,6 +1032,14 @@ pub fn bareVisibleStructDecl(self: *Lowering, name: []const u8) ?VisibleStructAu
 /// returns null (caller keeps the global map, byte-identical).
 pub fn bareVisibleStructTemplate(self: *Lowering, name: []const u8) ?StructTemplate {
     const v = self.bareVisibleStructDecl(name) orelse return null;
+    return self.buildGenericStructTemplate(v.sd, v.source);
+}
+
+/// The template of a visible generic struct named `name` that `scanDecls` has
+/// not registered yet. A declaration held on an undecided group stays deferred.
+pub fn unregisteredGenericStructTemplate(self: *Lowering, name: []const u8) ?StructTemplate {
+    const v = visibleGenericStructDecl(self, name) orelse return null;
+    if (self.declIdOf(.{ .struct_decl = v.sd })) |id| if (self.held_decls.contains(id)) return null;
     return self.buildGenericStructTemplate(v.sd, v.source);
 }
 
