@@ -231,13 +231,18 @@ main() {
     fi
 
     install_parent="$(dirname "$install_dir")"
-    mkdir -p "$install_parent" "$bin_dir"
+    mkdir -p "$install_parent"
 
     STAGE_DIR="$(mktemp -d "${install_parent}/.sx-install.XXXXXX")"
     tar -xzf "$archive_path" --strip-components=1 -C "$STAGE_DIR"
 
     [ -x "${STAGE_DIR}/bin/sx" ] || die "archive does not contain bin/sx"
     [ -f "${STAGE_DIR}/library/modules/std.sx" ] || die "archive does not contain library/modules/std.sx"
+
+    "${STAGE_DIR}/bin/sx" --version >/dev/null \
+        || die "staged sx binary failed to run"
+
+    mkdir -p "$bin_dir"
 
     if [ -e "$install_dir" ] || [ -L "$install_dir" ]; then
         BACKUP_DIR="${install_parent}/.sx-backup.$$"
@@ -248,7 +253,7 @@ main() {
     mv "$STAGE_DIR" "$install_dir"
     STAGE_DIR=""
 
-    if [ -n "$BACKUP_DIR" ] && [ -e "$BACKUP_DIR" ]; then
+    if [ -n "$BACKUP_DIR" ] && { [ -e "$BACKUP_DIR" ] || [ -L "$BACKUP_DIR" ]; }; then
         rm -rf "$BACKUP_DIR"
         BACKUP_DIR=""
     fi

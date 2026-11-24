@@ -40,12 +40,17 @@ sha256_file() {
 make_archive() {
     local ver="$1"
     local out_dir="$2"
+    local exit_code="${3:-0}"
     local stem="sx-${ver}-${PLATFORM}"
     local stage="$TMP_DIR/stage-${ver}"
     rm -rf "$stage"
     mkdir -p "$stage/$stem/bin" "$stage/$stem/library/modules"
     cat > "$stage/$stem/bin/sx" <<EOF
 #!/bin/sh
+if [ "${exit_code}" -ne 0 ]; then
+    printf 'cannot execute sx %s\n' '${ver}' >&2
+    exit ${exit_code}
+fi
 if [ "\${1:-}" = "--version" ]; then
     printf 'sx %s\n' '${ver}'
     exit 0
@@ -63,6 +68,7 @@ EOF
 SITE="$TMP_DIR/site"
 make_archive "0.1.0" "$SITE/releases/download/v0.1.0"
 make_archive "0.2.0" "$SITE/releases/latest/download"
+make_archive "0.3.0" "$SITE/releases/download/v0.3.0" 127
 
 PORT_FILE="$TMP_DIR/port"
 python3 - "$SITE" "$PORT_FILE" <<'PY' &
@@ -119,6 +125,15 @@ if HOME="$HOME_A" SX_RELEASE_URL="$BASE_URL" sh "$INSTALL_SH" >/dev/null 2>&1; t
     echo "FAIL: install.sh exited 0 when platform was absent from SHA256SUMS" >&2
     exit 1
 fi
+
+# Broken binary aborts before replacing the existing install.
+if HOME="$HOME_A" SX_RELEASE_URL="$BASE_URL" sh "$INSTALL_SH" --version 0.3.0 >/dev/null 2>"$TMP_DIR/broken.err"; then
+    echo "FAIL: install.sh exited 0 when staged binary failed to run" >&2
+    exit 1
+fi
+[ -f "$HOME_A/.local/sx/MARKER_0.1.0" ]
+[ ! -e "$HOME_A/.local/sx/MARKER_0.3.0" ]
+[ "$("$HOME_A/.local/bin/sx" --version)" = "sx 0.1.0" ]
 
 # Piped execution via sh < install.sh.
 HOME_B="$TMP_DIR/home-b"
