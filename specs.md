@@ -2218,8 +2218,8 @@ val := mp[2];             // 30
 - `*T` / `[*]T` → `*void`
 - `*void` → `*T` or unterminated `[*]T`
 - `[*:X]T` → `[*]T` (drop the terminator guarantee)
-- An ObjC or JNI class pointer → a pointer to a class its `extends =` chain
-  reaches
+- An ObjC or JNI class pointer → a pointer to a class, interface, or protocol
+  its `extends =` and `implements =` declarations reach
 
 `*T` → `[*]T` requires `.([*]T)`. Recovering a C-convention function
 from `*void` requires `.((Args) -> Result abi(.c))`. Other code-pointer

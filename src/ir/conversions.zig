@@ -60,7 +60,7 @@ pub const CoercionResolver = struct {
         single_to_many,
         array_ptr_to_many_ptr,
         many_drop_terminator,
-        runtime_upcast, // *Child → *Ancestor along a runtime class's `extends =` chain
+        runtime_upcast, // *Child → *Ancestor along a runtime class's `extends =` / `implements =` graph
         void_to_c_function,
         widen, // same kind, dst wider
         narrow, // same kind, dst narrower
@@ -369,19 +369,44 @@ pub const CoercionResolver = struct {
         return null;
     }
 
-    /// `dst_ty` is an Obj-C or JNI class `src_ty`'s `extends =` chain reaches.
+    fn runtimeFamily(kind: ast.RuntimeKind) ?enum { objc, jni } {
+        return switch (kind) {
+            .objc_class, .objc_protocol => .objc,
+            .jni_class, .jni_interface => .jni,
+            else => null,
+        };
+    }
+
+    /// `dst_ty` is an Obj-C or JNI class, interface, or protocol that
+    /// `src_ty`'s `extends =` and `implements =` declarations reach.
     fn runtimeAncestor(self: CoercionResolver, src_ty: TypeId, dst_ty: TypeId) bool {
-        var current = self.l.program_index.runtimeClassOf(src_ty) orelse return false;
+        const start = self.l.program_index.runtimeClassOf(src_ty) orelse return false;
         const target = self.l.program_index.runtimeClassOf(dst_ty) orelse return false;
-        if (current.runtime != target.runtime) return false;
-        if (current.runtime != .objc_class and current.runtime != .jni_class) return false;
-        while (true) {
-            const parent = for (current.members) |member| {
-                if (member == .extends) break member.extends;
-            } else return false;
-            current = self.l.program_index.lookup(.runtime_class, parent) orelse return false;
-            if (current == target) return true;
+        const family = runtimeFamily(start.runtime) orelse return false;
+        if (runtimeFamily(target.runtime) != family) return false;
+
+        var pending: std.ArrayList(*const ast.RuntimeClassDecl) = .empty;
+        defer pending.deinit(self.l.alloc);
+        var seen: std.AutoHashMapUnmanaged(*const ast.RuntimeClassDecl, void) = .{};
+        defer seen.deinit(self.l.alloc);
+        pending.append(self.l.alloc, start) catch return false;
+        seen.put(self.l.alloc, start, {}) catch return false;
+
+        while (pending.pop()) |current| {
+            for (current.members) |member| {
+                const alias = switch (member) {
+                    .extends => |a| a,
+                    .implements => |a| a,
+                    else => continue,
+                };
+                const next = self.l.program_index.lookup(.runtime_class, alias) orelse continue;
+                if (runtimeFamily(next.runtime) != family) continue;
+                if (next == target) return true;
+                const gop = seen.getOrPut(self.l.alloc, next) catch return false;
+                if (!gop.found_existing) pending.append(self.l.alloc, next) catch return false;
+            }
         }
+        return false;
     }
 
     /// The `xx`-operator head decision for `lowerXX`. `.coerce` defers to the
