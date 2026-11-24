@@ -394,6 +394,11 @@ const BuildConfig = struct {
     /// corpus build's default `--opt`, the libc calls it makes do not.
     expect_symbols: ?[]const []const u8 = null,
 
+    /// Pass `--self-contained` to `sx build` (requires `aot`). Cross-target
+    /// self-contained builds link on non-matching hosts without running the
+    /// output binary.
+    self_contained: bool = false,
+
     /// Run this example OUTSIDE the worker pool, sequentially after the
     /// parallel batch drains. For wall-clock-sensitive examples (socket read
     /// deadlines, stream pacing) that are correct on an idle machine but can
@@ -907,6 +912,10 @@ fn runOne(
         }
     }
     const is_aot = cfg.aot;
+    if (cfg.self_contained and !is_aot) {
+        out.failure = try std.fmt.allocPrint(results_gpa, "{s}: `self_contained` requires `aot`", .{name});
+        return;
+    }
 
     // An iOS simulator bundle cannot execute here, but it builds here: the AOT
     // arm below builds and inspects it without running it.
@@ -920,12 +929,15 @@ fn runOne(
     // An example pinned to a non-host target cannot execute here; it routes
     // to ir-only mode (verify via `sx ir` only — see the first arm below).
     // An `aot` example for x86_64 macOS runs under Rosetta on an aarch64 Mac.
-    // Without a `target`, `compile_only` routes there for the same reason:
+    // A `self_contained` AOT example still links on non-matching hosts without
+    // executing. Without a `target`, `compile_only` routes to ir-only because
     // running it needs host resources the suite cannot assume.
-    const ir_only = !simulator_bundle and (if (cfg.target) |t|
-        !(hostMatchesTarget(t) or (is_aot and rosettaRunsTarget(io, t)))
+    const target_runs_here = if (cfg.target) |t|
+        (hostMatchesTarget(t) or (is_aot and rosettaRunsTarget(io, t)))
     else
-        cfg.compile_only);
+        !cfg.compile_only;
+    const cross_self_contained = cfg.self_contained and is_aot and !target_runs_here;
+    const ir_only = !simulator_bundle and !cross_self_contained and !target_runs_here;
 
     // Android `.apk` smoke test: self-contained build+inspect branch. We
     // cross-compile for aarch64-linux-android (can't run on the host), so
@@ -1031,8 +1043,12 @@ fn runOne(
         // unresolved exported symbol) surfaces as a non-zero exit with the
         // linker error on stderr.
         const bin_path = try (try SandboxPath.own(a, "aot_{s}", .{name})).abs(a, repo_root);
+        var build_argv: std.ArrayList([]const u8) = .empty;
+        try build_argv.appendSlice(a, &.{ corpus_paths.sx_exe, "build", rel_path, "-o", bin_path });
+        if (cfg.target) |t| try build_argv.appendSlice(a, &.{ "--target", t });
+        if (cfg.self_contained) try build_argv.append(a, "--self-contained");
         const build_res = std.process.run(a, io, .{
-            .argv = try withTarget(a, &.{ corpus_paths.sx_exe, "build", rel_path, "-o", bin_path }, cfg.target),
+            .argv = build_argv.items,
             .cwd = .{ .path = repo_root },
             .timeout = deadline(io),
         }) catch |err| {
@@ -1053,6 +1069,14 @@ fn runOne(
                 out.failure = try results_gpa.dupe(u8, lacks);
                 return;
             }
+            if (try symbolFailure(a, io, repo_root, name, cfg, bin_path)) |wrong| {
+                out.failure = try results_gpa.dupe(u8, wrong);
+                return;
+            }
+        } else if (cross_self_contained) {
+            act_exit = 0;
+            act_out = "";
+            act_err = "";
             if (try symbolFailure(a, io, repo_root, name, cfg, bin_path)) |wrong| {
                 out.failure = try results_gpa.dupe(u8, wrong);
                 return;
@@ -1145,16 +1169,17 @@ fn runOne(
     const exp_out = trimNl(try normalizeStd(a, out_raw orelse ""));
     const exp_err = trimNl(try normalizeStd(a, err_raw orelse ""));
     const exp_ir: ?[]const u8 = if (ir_raw) |raw| trimNl(try normalizeIr(a, raw)) else null;
-    const out_differs = !ir_only and !std.mem.eql(u8, act_out, exp_out);
+    const no_exec = ir_only or cross_self_contained;
+    const out_differs = !no_exec and !std.mem.eql(u8, act_out, exp_out);
     const err_differs = !std.mem.eql(u8, act_err, exp_err);
     const ir_differs = if (exp_ir) |e| !std.mem.eql(u8, act_ir.?, e) else false;
 
     // --- update mode: rewrite only the snapshots that are missing or differ,
     // so a matching one keeps its bytes ---
     if (mode == .update) {
-        const preserve_runtime_exit = ir_only and exp_err.len == 0 and act_err.len == 0 and act_exit == 0 and exp_exit != null;
+        const preserve_runtime_exit = no_exec and exp_err.len == 0 and act_err.len == 0 and act_exit == 0 and exp_exit != null;
         const write_exit = !preserve_runtime_exit and exp_exit != act_exit;
-        const write_out = out_differs or (!ir_only and out_raw == null);
+        const write_out = out_differs or (!no_exec and out_raw == null);
         const write_err = err_differs or err_raw == null;
         out.updated = write_exit or write_out or write_err or ir_differs;
         if (!out.updated) return;
@@ -1171,7 +1196,7 @@ fn runOne(
         out.failure = try std.fmt.allocPrint(results_gpa, "{s}: unparseable expected exit '{s}'", .{ name, exit_text.? });
         return;
     };
-    const want_exit = expectedExit(ir_only, recorded_exit, exp_err);
+    const want_exit = expectedExit(no_exec, recorded_exit, exp_err);
 
     var diag: std.ArrayList(u8) = .empty;
     if (act_exit != want_exit)
@@ -1723,11 +1748,17 @@ test "parseBuildConfig: defaults, fields, unknown key" {
     const empty = try parseBuildConfig(a, "{}");
     try std.testing.expect(!empty.aot);
     try std.testing.expect(empty.target == null);
+    try std.testing.expect(!empty.self_contained);
     try std.testing.expect(!empty.serial);
 
     const aot = try parseBuildConfig(a, "{ \"aot\": true }");
     try std.testing.expect(aot.aot);
     try std.testing.expect(aot.target == null);
+
+    const sc = try parseBuildConfig(a, "{ \"aot\": true, \"target\": \"macos\", \"self_contained\": true }");
+    try std.testing.expect(sc.aot);
+    try std.testing.expectEqualStrings("macos", sc.target.?);
+    try std.testing.expect(sc.self_contained);
 
     const tgt = try parseBuildConfig(a, "{ \"target\": \"x86_64-linux\" }");
     try std.testing.expect(!tgt.aot);
@@ -1815,6 +1846,49 @@ test "ir_only: valid cross-target example expects compile exit 0 and preserves r
     try std.testing.expectEqual(@as(usize, 0), failures.items.len);
 
     const exit_path = try std.fmt.allocPrint(a, "{s}/cat/expected/rt.exit", .{corpus_abs});
+    try std.testing.expectEqualStrings("42\n", try std.Io.Dir.readFileAlloc(.cwd(), io, exit_path, a, .limited(MAX_OUTPUT)));
+}
+
+test "self_contained: a cross-target AOT example links without executing and preserves .exit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = test_io();
+
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir) orelse ".";
+    const root = try SandboxPath.own(a, "corpus-self-contained-cross", .{});
+    const root_abs = try root.abs(a, repo_root);
+    defer root.remove(a, io, repo_root);
+
+    const cross_target = if (builtin.os.tag == .macos) "x86_64-linux-musl" else "macos";
+    const corpus_abs = try std.fmt.allocPrint(a, "{s}/corpus", .{root_abs});
+    try std.Io.Dir.createDirPath(.cwd(), io, try std.fmt.allocPrint(a, "{s}/cat/expected", .{corpus_abs}));
+    const build_json = try std.fmt.allocPrint(a, "{{ \"aot\": true, \"target\": \"{s}\", \"self_contained\": true }}\n", .{cross_target});
+    const files = [_][2][]const u8{
+        .{ "cat/cross.sx", "main :: () -> i32 { 42 }\n" },
+        .{ "cat/expected/cross.build", build_json },
+        .{ "cat/expected/cross.exit", "42\n" },
+        .{ "cat/expected/cross.stdout", "runtime output\n" },
+        .{ "cat/expected/cross.stderr", "\n" },
+    };
+    for (files) |f| try std.Io.Dir.writeFile(.cwd(), io, .{
+        .sub_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ corpus_abs, f[0] }),
+        .data = f[1],
+    });
+
+    var failures: std.ArrayList([]const u8) = .empty;
+    defer failures.deinit(std.testing.allocator);
+    defer for (failures.items) |f| std.testing.allocator.free(f);
+
+    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, &failures);
+    try std.testing.expectEqual(@as(usize, 1), verified.ran);
+    try std.testing.expectEqual(@as(usize, 0), failures.items.len);
+
+    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .update, &failures);
+    try std.testing.expectEqual(@as(usize, 1), updated.ran);
+    try std.testing.expectEqual(@as(usize, 0), failures.items.len);
+
+    const exit_path = try std.fmt.allocPrint(a, "{s}/cat/expected/cross.exit", .{corpus_abs});
     try std.testing.expectEqualStrings("42\n", try std.Io.Dir.readFileAlloc(.cwd(), io, exit_path, a, .limited(MAX_OUTPUT)));
 }
 
