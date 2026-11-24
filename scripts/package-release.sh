@@ -229,12 +229,25 @@ bundle_macos_libs() {
             install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$lib"
         done < <(otool -L "$lib" | tail -n +2 | awk '{print $1}')
 
+        local has_loader_path=0
         while IFS= read -r rpath; do
             [ -n "$rpath" ] || continue
             case "$rpath" in
-                @loader_path) ;;
+                @loader_path)
+                    if [ "$has_loader_path" -eq 0 ]; then
+                        has_loader_path=1
+                    else
+                        install_name_tool -delete_rpath "$rpath" "$lib"
+                    fi
+                    ;;
                 @loader_path/../lib)
-                    install_name_tool -rpath "$rpath" "@loader_path" "$lib" ;;
+                    if [ "$has_loader_path" -eq 0 ]; then
+                        install_name_tool -rpath "$rpath" "@loader_path" "$lib"
+                        has_loader_path=1
+                    else
+                        install_name_tool -delete_rpath "$rpath" "$lib"
+                    fi
+                    ;;
                 *)
                     install_name_tool -delete_rpath "$rpath" "$lib" ;;
             esac
@@ -374,7 +387,7 @@ esac
 ARCHIVE_FILE="$OUT_DIR/${ARCHIVE_STEM}.tar.gz"
 CHECKSUM_FILE="${ARCHIVE_FILE}.sha256"
 
-tar -czf "$ARCHIVE_FILE" -C "$STAGE_PARENT" "$ARCHIVE_STEM"
+COPYFILE_DISABLE=1 tar -czf "$ARCHIVE_FILE" -C "$STAGE_PARENT" "$ARCHIVE_STEM"
 
 if command -v sha256sum >/dev/null 2>&1; then
     (cd "$OUT_DIR" && sha256sum "$(basename "$ARCHIVE_FILE")") > "$CHECKSUM_FILE"
