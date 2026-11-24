@@ -1,0 +1,225 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+      - '[0-9]*.[0-9]*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (for example, 0.1.0). Builds archives without publishing a release.'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: '0.16.0'
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            os: macos-15
+            zig_arch: aarch64-macos
+            zig_sha256: b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489
+          - platform: darwin-x86_64
+            os: macos-15-intel
+            zig_arch: x86_64-macos
+            zig_sha256: 0387557ed1877bc6a2e1802c8391953baddba76081876301c522f52977b52ba7
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            zig_arch: x86_64-linux
+            zig_sha256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            zig_arch: aarch64-linux
+            zig_sha256: ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            raw="${{ inputs.version }}"
+          else
+            raw="${GITHUB_REF_NAME}"
+          fi
+          ver="${raw#v}"
+          echo "tag=${raw}" >> "$GITHUB_OUTPUT"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Zig
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="zig-${{ matrix.zig_arch }}-${ZIG_VERSION}"
+          url="https://ziglang.org/download/${ZIG_VERSION}/${name}.tar.xz"
+          curl -fsSL "$url" -o "${RUNNER_TEMP}/zig.tar.xz"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "${RUNNER_TEMP}/zig.tar.xz" | awk '{print $1}')"
+          else
+            actual="$(shasum -a 256 "${RUNNER_TEMP}/zig.tar.xz" | awk '{print $1}')"
+          fi
+          if [ "$actual" != "${{ matrix.zig_sha256 }}" ]; then
+            echo "error: Zig archive SHA256 mismatch (expected ${{ matrix.zig_sha256 }}, got $actual)" >&2
+            exit 1
+          fi
+          tar -xf "${RUNNER_TEMP}/zig.tar.xz" -C "${RUNNER_TEMP}"
+          rm -f "${RUNNER_TEMP}/zig.tar.xz"
+          echo "${RUNNER_TEMP}/${name}" >> "$GITHUB_PATH"
+          "${RUNNER_TEMP}/${name}/zig" version
+
+      - name: Install LLVM 22 (macOS arm64)
+        if: matrix.platform == 'darwin-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install llvm@22
+          echo "LLVM_PREFIX=$(brew --prefix llvm@22)" >> "$GITHUB_ENV"
+
+      # Homebrew provides no Intel macOS bottle for llvm@22. Conda-forge ships prebuilt osx-64 binaries.
+      - name: Install LLVM 22 (macOS x86_64)
+        if: matrix.platform == 'darwin-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/mamba"
+          curl -fsSL "https://micro.mamba.pm/api/micromamba/osx-64/latest" \
+            | tar -xj -C "${RUNNER_TEMP}/mamba" --strip-components=1 bin/micromamba
+          "${RUNNER_TEMP}/mamba/micromamba" create -y -p "${RUNNER_TEMP}/llvm22" \
+            --platform osx-64 -c conda-forge --override-channels \
+            "llvmdev=22.1.*" "clangdev=22.1.*" "libclang-cpp=22.1.*" "clang-22=22.1.*"
+          echo "LLVM_PREFIX=${RUNNER_TEMP}/llvm22" >> "$GITHUB_ENV"
+
+      - name: Install LLVM 22 (Linux)
+        if: startsWith(matrix.platform, 'linux-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg patchelf binutils g++ libzstd-dev zlib1g-dev
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm-22-dev libclang-22-dev libclang-cpp22-dev libclang-common-22-dev
+          echo "LLVM_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          ./scripts/package-release.sh \
+            --version "${{ steps.meta.outputs.version }}" \
+            --platform "${{ matrix.platform }}" \
+            --llvm-prefix "${LLVM_PREFIX}" \
+            --out-dir dist
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: |
+            dist/sx-*.tar.gz
+            dist/sx-*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Assemble checksums and publish release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Assemble and check SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ver="${{ inputs.version }}"
+          else
+            ver="${GITHUB_REF_NAME}"
+          fi
+          ver="${ver#v}"
+          cd dist
+          for plat in darwin-arm64 darwin-x86_64 linux-arm64 linux-x86_64; do
+            archive="sx-${ver}-${plat}.tar.gz"
+            test -f "$archive"
+            test -f "${archive}.sha256"
+            sha256sum -c "${archive}.sha256"
+          done
+          LC_ALL=C sha256sum sx-*.tar.gz > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Test install.sh against Linux archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          mkdir -p "$stage/releases/latest/download" "$stage/home" "$stage/work"
+          cp dist/sx-*-linux-x86_64.tar.gz dist/SHA256SUMS "$stage/releases/latest/download/"
+          HOME="$stage/home" SX_RELEASE_URL="file://$stage/releases" sh ./scripts/install.sh
+          printf '@import "modules/std.sx";\nmain :: () { print("installed ok\\n"); }\n' > "$stage/work/hello.sx"
+          out="$(cd "$stage/work" && env -u SX_STDLIB_PATH "$stage/home/.local/bin/sx" run hello.sx)"
+          [ "$out" = "installed ok" ]
+          printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' \
+            "$(basename dist/sx-*-linux-x86_64.tar.gz)" > "$stage/releases/latest/download/SHA256SUMS"
+          if HOME="$stage/home" SX_RELEASE_URL="file://$stage/releases" sh ./scripts/install.sh; then
+            echo "error: install.sh succeeded despite checksum mismatch" >&2
+            exit 1
+          fi
+
+      - name: Upload SHA256SUMS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" \
+              dist/sx-*.tar.gz dist/sx-*.tar.gz.sha256 dist/SHA256SUMS \
+              --clobber
+          else
+            extra_args=()
+            case "$tag" in
+              *-*) extra_args+=(--prerelease) ;;
+            esac
+            gh release create "$tag" \
+              --title "$tag" \
+              --generate-notes \
+              "${extra_args[@]}" \
+              dist/sx-*.tar.gz dist/sx-*.tar.gz.sha256 dist/SHA256SUMS
+          fi
