@@ -285,7 +285,7 @@ test "conversions: ObjC upcasts follow declared ancestors" {
     try std.testing.expect(!l.conversionAvailable(tt.ptrTo(layer_ty), tt.ptrTo(child_ty), .implicit));
 }
 
-test "conversions: a JNI class upcasts to the classes it extends" {
+test "conversions: a JNI class upcasts to the classes it extends and interfaces it implements" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var module = ir_mod.Module.init(arena.allocator());
@@ -293,16 +293,26 @@ test "conversions: a JNI class upcasts to the classes it extends" {
     var l = Lowering.init(&module);
     const tt = &module.types;
     const view = ast.RuntimeClassDecl{ .name = "View", .runtime_path = "android/view/View", .runtime = .jni_class, .is_extern = true };
-    const surface = ast.RuntimeClassDecl{ .name = "SurfaceView", .runtime_path = "android/view/SurfaceView", .runtime = .jni_class, .is_extern = true, .members = &.{.{ .extends = "View" }} };
-    const editor = ast.RuntimeClassDecl{ .name = "SxTextView", .runtime_path = "co/example/SxTextView", .runtime = .jni_class, .members = &.{.{ .extends = "SurfaceView" }} };
+    const runnable = ast.RuntimeClassDecl{ .name = "Runnable", .runtime_path = "java/lang/Runnable", .runtime = .jni_class, .is_extern = true };
+    const listener = ast.RuntimeClassDecl{ .name = "Listener", .runtime_path = "co/example/Listener", .runtime = .jni_interface, .is_extern = true };
+    const surface = ast.RuntimeClassDecl{ .name = "SurfaceView", .runtime_path = "android/view/SurfaceView", .runtime = .jni_class, .is_extern = true, .members = &.{ .{ .extends = "View" }, .{ .implements = "Runnable" } } };
+    const editor = ast.RuntimeClassDecl{ .name = "SxTextView", .runtime_path = "co/example/SxTextView", .runtime = .jni_class, .members = &.{ .{ .extends = "SurfaceView" }, .{ .implements = "Listener" } } };
     l.registerRuntimeClassDecl(&view);
+    l.registerRuntimeClassDecl(&runnable);
+    l.registerRuntimeClassDecl(&listener);
     l.registerRuntimeClassDecl(&surface);
     l.registerRuntimeClassDecl(&editor);
-    const view_ty = tt.intern(.{ .@"struct" = .{ .name = tt.internString(view.name), .fields = &.{} } });
-    const editor_ty = tt.intern(.{ .@"struct" = .{ .name = tt.internString(editor.name), .fields = &.{} } });
+    const view_ty = l.runtimeClassStructType(&view);
+    const runnable_ty = l.runtimeClassStructType(&runnable);
+    const listener_ty = l.runtimeClassStructType(&listener);
+    const editor_ty = l.runtimeClassStructType(&editor);
     const cr = CoercionResolver{ .l = &l };
     try std.testing.expectEqual(Plan.runtime_upcast, cr.classify(tt.ptrTo(editor_ty), tt.ptrTo(view_ty)));
+    try std.testing.expectEqual(Plan.runtime_upcast, cr.classify(tt.ptrTo(editor_ty), tt.ptrTo(runnable_ty)));
+    try std.testing.expectEqual(Plan.runtime_upcast, cr.classify(tt.ptrTo(editor_ty), tt.ptrTo(listener_ty)));
     try std.testing.expectEqual(Plan.none, cr.classify(tt.ptrTo(view_ty), tt.ptrTo(editor_ty)));
+    try std.testing.expectEqual(Plan.none, cr.classify(tt.ptrTo(runnable_ty), tt.ptrTo(editor_ty)));
+    try std.testing.expectEqual(Plan.none, cr.classify(tt.ptrTo(listener_ty), tt.ptrTo(runnable_ty)));
 }
 
 test "conversions: a failable welds only into a channel holding its members" {

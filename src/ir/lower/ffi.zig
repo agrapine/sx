@@ -376,6 +376,7 @@ pub fn lowerRuntimeMethodCall(
     };
 
     const args_owned = self.alloc.dupe(Ref, method_args) catch unreachable;
+    coerceRuntimeMethodArgs(self, found.fcd, method, args_owned);
     return emitJniMsgSend(self, env_ref, .{ .instance = .{ .receiver = target, .cache_key = cache_key } }, name_ref, sig_ref, args_owned, ret_ty);
 }
 
@@ -716,6 +717,7 @@ fn lowerJniConstructorCall(
     const sig_ref = self.builder.constString(sig_sid);
 
     const args_owned = self.alloc.dupe(Ref, method_args) catch unreachable;
+    coerceRuntimeMethodArgs(self, fcd, method, args_owned);
     const dispatch: inst_mod.JniMsgSend.Dispatch = .{ .constructor = self.alloc.dupe(u8, fcd.runtime_path) catch fcd.runtime_path };
     return emitJniMsgSend(self, env_ref, dispatch, name_ref, sig_ref, args_owned, ret_ty);
 }
@@ -766,6 +768,28 @@ fn lowerJniClassMethodCall(
     return emitJniMsgSend(self, env_ref, dispatch, name_ref, sig_ref, args_owned, ret_ty);
 }
 
+/// A runtime-class method and the class whose declaration carries it, the
+/// class its `Self` names.
+pub const DeclaredMethod = struct { fcd: *const ast.RuntimeClassDecl, method: ast.RuntimeMethodDecl };
+
+/// The method `super.<method_name>(...)` calls from a bodied method of
+/// `fcd`: the enclosing method when the names match, else the method of that
+/// name `fcd`'s `@JniClass(…) extern` parent declares.
+pub fn superMethod(self: *Lowering, fcd: *const ast.RuntimeClassDecl, method_name: []const u8) ?DeclaredMethod {
+    if (self.current_runtime_method) |em| {
+        if (std.mem.eql(u8, em.name, method_name)) return .{ .fcd = fcd, .method = em };
+    }
+    const parent = for (fcd.members) |m| switch (m) {
+        .extends => |alias| if (self.program_index.lookup(.runtime_class, alias)) |pf| break pf else continue,
+        else => {},
+    } else return null;
+    for (parent.members) |pm| switch (pm) {
+        .method => |pmd| if (std.mem.eql(u8, pmd.name, method_name)) return .{ .fcd = parent, .method = pmd },
+        else => {},
+    };
+    return null;
+}
+
 /// Lower `super.method(args)` inside a sx-defined `@JniClass` bodied
 /// method. Resolves the parent class from the enclosing fcd's
 /// `extends =` clause (default `android.app.Activity` for a `main = true`
@@ -806,32 +830,7 @@ pub fn lowerSuperCall(
         else => {},
     };
 
-    // Resolve method signature. Same-name fast path reuses the
-    // enclosing method's descriptor; cross-method super calls require
-    // the parent class to be declared via `@JniClass(…) extern`.
-    var descriptor: []const u8 = "";
-    var resolved_method: ?ast.RuntimeMethodDecl = null;
-    if (self.current_runtime_method) |em| {
-        if (std.mem.eql(u8, em.name, method_name)) {
-            resolved_method = em;
-        }
-    }
-    if (resolved_method == null) {
-        const parent_fcd = blk: for (fcd.members) |m| switch (m) {
-            .extends => |alias| if (self.program_index.lookup(.runtime_class, alias)) |pf| break :blk pf else continue,
-            else => {},
-        } else null;
-        if (parent_fcd) |pf| {
-            for (pf.members) |pm| switch (pm) {
-                .method => |pmd| if (std.mem.eql(u8, pmd.name, method_name)) {
-                    resolved_method = pmd;
-                    break;
-                },
-                else => {},
-            };
-        }
-    }
-    const method = resolved_method orelse {
+    const declaring = superMethod(self, fcd, method_name) orelse {
         if (self.diagnostics) |d| d.addFmt(.err, span, "no method '{s}' found for `super.{s}(...)` — declare the parent class via `@JniClass(…) extern` to make cross-method super calls available", .{ method_name, method_name });
         return self.poison(.unresolved);
     };
@@ -840,10 +839,10 @@ pub fn lowerSuperCall(
     // for `*Self` resolution).
     var registry = jniClassRegistry(self);
     defer registry.deinit();
-    descriptor = jni_descriptor.deriveMethod(self.alloc, .{
+    const descriptor = jni_descriptor.deriveMethod(self.alloc, .{
         .enclosing_path = parent_path,
         .classes = &registry,
-    }, method) catch |err| {
+    }, declaring.method) catch |err| {
         if (self.diagnostics) |d| d.addFmt(.err, span, "super-call descriptor derivation failed for '{s}.{s}': {s}", .{ parent_path, method_name, @errorName(err) });
         return self.poison(.unresolved);
     };
@@ -863,9 +862,10 @@ pub fn lowerSuperCall(
     const sig_sid = self.module.types.internString(descriptor);
     const sig_ref = self.builder.constString(sig_sid);
 
-    const ret_ty = if (method.return_type) |rt| self.resolveType(rt) else .void;
+    const ret_ty = if (declaring.method.return_type) |rt| self.resolveType(rt) else .void;
 
     const args_owned = self.alloc.dupe(Ref, method_args) catch unreachable;
+    coerceRuntimeMethodArgs(self, declaring.fcd, declaring.method, args_owned);
     const dispatch: inst_mod.JniMsgSend.Dispatch = .{ .nonvirtual = .{
         .receiver = self_ref,
         .class_path = self.alloc.dupe(u8, parent_path) catch parent_path,
