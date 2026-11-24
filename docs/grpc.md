@@ -53,7 +53,7 @@ number, raises `InvalidArgument`.
 - `options.encoding` sets the outgoing message encoding (`.identity` by
   default, or `.gzip`). Every request sends `grpc-accept-encoding: gzip`, and
   the channel decompresses a response with `grpc-encoding: gzip`.
-- `options.keepaliveIntervalMs` turns on HTTP/2 keepalive PINGs when set.
+- `options.keepaliveIntervalMs` enables HTTP/2 keepalive PINGs when set.
   The connection sends a `PING` after that many milliseconds with no inbound
   traffic, and closes if no `PING ACK` arrives within
   `options.keepaliveTimeoutMs` (20 s by default).
@@ -256,7 +256,7 @@ main :: () -> ! {
   sending its first message with `grpc.setEncoding`. The server decompresses
   a request with `grpc-encoding: gzip`. An unsupported `grpc-encoding` ends
   the call with `Unimplemented` and `grpc-accept-encoding: gzip`.
-- `options.keepaliveIntervalMs` turns on HTTP/2 keepalive PINGs when set.
+- `options.keepaliveIntervalMs` enables HTTP/2 keepalive PINGs when set.
   A connection sends a `PING` after that many milliseconds with no inbound
   traffic, and closes if no `PING ACK` arrives within
   `options.keepaliveTimeoutMs` (20 s by default).

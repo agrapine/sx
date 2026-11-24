@@ -1181,3 +1181,57 @@ The sx client, stream calls, saturated, median over its time runs:
 - With 128 calls in flight, the sx client runs on one thread and the load
   generator on 4. The sx client used 0.18 to 0.80 of its one core. The
   server used 0.80 to 0.98 of its one core with each of the two clients.
+
+## Server pooling, direct HTTP/2 headers, and dynamic HPACK
+
+This section compares the sx server and client of commit `b74f6864` against
+commit `631f4b3f`. One ReleaseFast `sx` compiler built both binaries on the
+host (`--target aarch64-linux-gnu --self-contained --opt 3`). Both binaries
+ran interleaved in one VM from `machine.yaml` on an Apple M5 Max host
+(18 cores, 64 GiB, macOS 26.7.3). Compare these two builds only with each
+other, not with the M2 Max or x86-64 tables above.
+
+Each cell ran three interleaved reps (five interleaved reps on the 4-core
+saturated server cells) plus one allocation pass. `hostload.sh` logged host
+CPU load during every run, and flagged pairs ran again. In the final dataset
+of 192 runs, 190 runs saw at most 3 cores of other host load, and 2 baseline
+runs saw 3.11 cores on the 18-core host.
+
+### Server cells (`sx` against `loadgen`)
+
+| transport | cores | load | kind | base calls/s | head calls/s | head / base | base CPU µs | head CPU µs | base allocs/call | head allocs/call | base bytes/call | head bytes/call | head peak RSS MiB |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| h2c | 1 | pingpong | unary | 28,693 | 28,737 | 1.00 | 11.35 | 10.46 | 11.0 | 0.0 | 99,157 | 0 | 4.7 |
+| h2c | 4 | pingpong | unary | 29,084 | 29,127 | 1.00 | 11.41 | 10.36 | 11.0 | 0.0 | 99,158 | 0 | 11.0 |
+| tls | 1 | pingpong | unary | 29,098 | 29,300 | 1.01 | 12.44 | 11.19 | 11.0 | 0.0 | 99,158 | 0 | 4.9 |
+| tls | 4 | pingpong | unary | 28,214 | 28,244 | 1.00 | 12.76 | 11.76 | 11.0 | 0.0 | 99,158 | 0 | 11.2 |
+| h2c | 1 | saturated | unary | 804,163 | 999,720 | 1.24 | 1.24 | 0.98 | 11.0 | 0.0 | 99,160 | 0 | 6.5 |
+| h2c | 4 | saturated | unary | 1,076,695 | 1,207,482 | 1.12 | 1.94 | 1.67 | 11.0 | 0.0 | 99,159 | 0 | 12.6 |
+| tls | 1 | saturated | unary | 595,973 | 827,581 | 1.39 | 1.58 | 1.20 | 11.0 | 0.0 | 99,158 | 0 | 6.8 |
+| tls | 4 | saturated | unary | 1,023,617 | 1,230,410 | 1.20 | 2.35 | 1.81 | 11.0 | 0.0 | 99,158 | 0 | 13.2 |
+| h2c | 1 | pingpong | stream | 30,748 | 30,782 | 1.00 | 10.46 | 10.01 | 0.0 | 0.0 | 0 | 0 | 4.7 |
+| h2c | 4 | pingpong | stream | 31,456 | 30,940 | 0.98 | 10.24 | 9.70 | 0.0 | 0.0 | 0 | 0 | 11.0 |
+| tls | 1 | pingpong | stream | 30,188 | 30,340 | 1.01 | 12.03 | 10.74 | 0.0 | 0.0 | 0 | 0 | 4.9 |
+| tls | 4 | pingpong | stream | 29,953 | 30,917 | 1.03 | 11.87 | 10.61 | 0.0 | 0.0 | 0 | 0 | 11.2 |
+| h2c | 1 | saturated | stream | 1,658,748 | 1,742,662 | 1.05 | 0.59 | 0.57 | 0.0 | 0.0 | 0 | 0 | 7.0 |
+| h2c | 4 | saturated | stream | 1,570,774 | 1,603,932 | 1.02 | 1.44 | 1.38 | 0.0 | 0.0 | 0 | 0 | 13.1 |
+| tls | 1 | saturated | stream | 1,255,899 | 1,255,526 | 1.00 | 0.79 | 0.80 | 0.0 | 0.0 | 0 | 0 | 7.3 |
+| tls | 4 | saturated | stream | 1,489,296 | 1,677,773 | 1.13 | 1.73 | 1.49 | 0.0 | 0.0 | 0 | 0 | 13.6 |
+
+### Client cells (`sx` client against `tonic`, 1 server core)
+
+| transport | load | kind | base calls/s | head calls/s | head / base | base client CPU µs | head client CPU µs | base server CPU µs | head server CPU µs |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| h2c | pingpong | unary | 28,034 | 27,964 | 1.00 | 9.92 | 10.16 | 13.41 | 13.37 |
+| tls | pingpong | unary | 25,970 | 26,010 | 1.00 | 11.78 | 11.69 | 14.56 | 14.46 |
+| h2c | saturated | unary | 194,121 | 199,805 | 1.03 | 3.06 | 3.11 | 5.14 | 5.00 |
+| tls | saturated | unary | 183,234 | 187,975 | 1.03 | 3.87 | 3.81 | 5.46 | 5.31 |
+| h2c | pingpong | stream | 31,107 | 30,994 | 1.00 | 9.39 | 9.55 | 10.48 | 10.58 |
+| tls | pingpong | stream | 28,957 | 28,876 | 1.00 | 10.84 | 10.87 | 11.74 | 11.57 |
+| h2c | saturated | stream | 513,126 | 513,505 | 1.00 | 1.54 | 1.55 | 1.95 | 1.93 |
+| tls | saturated | stream | 429,780 | 431,098 | 1.00 | 2.21 | 2.24 | 2.33 | 2.32 |
+
+- Unary server calls drop from 11.0 heap allocations (99.2 KiB) per call to 0.0 allocations per call across every unary cell.
+- Saturated unary server throughput rises by 24% on 1 core over h2c, 39% on 1 core over TLS, 12% on 4 cores over h2c, and 20% on 4 cores over TLS. Server CPU per call drops by 14% to 24% on saturated unary cells and by 4% to 11% on every pingpong cell.
+- Saturated unary client throughput against tonic rises by 3% over h2c and TLS because dynamic HPACK encoding shrinks request header blocks.
+- An ablation on 1-core h2c saturated unary measured each step in order: pooling (`679k` to `822k/s`), direct H2 headers and fewer copies (`926k/s`), dynamic HPACK and nibble Huffman (`964k/s`), and the shared server event loop (`1,000k/s`). Larger HTTP/2 flow-control windows (1 MiB stream, 4 MiB connection) lowered throughput to `976k/s`, so the windows remain at 65,535 bytes. Vendored mbedTLS `-O2` beat `-Os` in 9 of 10 interleaved TLS stream reps (+0.95%) and 4 of 5 TLS unary reps (+0.29%), while `-O3` ran slower than `-O2`.
