@@ -26,6 +26,12 @@ H2ServeOpts :: struct {
     // A connection whose queued frames make no progress for this much time
     // ends.
     writeTimeoutMs: i64;
+    // Send a PING after this many milliseconds with no inbound traffic. Null
+    // disables keepalive PINGs.
+    keepaliveIntervalMs: ?i64 = null;
+    // Close the connection when a keepalive PING gets no ACK within this
+    // many milliseconds.
+    keepaliveTimeoutMs: i64 = 20000;
     // The handler reads the body in parts. Otherwise the server reads the
     // whole body, to `maxBody` bytes, before the handler runs.
     streamBody: bool;
@@ -65,11 +71,20 @@ H2ServerStream :: struct {
     method: string = "";
     path: string = "";
     authority: string = "";
-    headersRaw: List(u8);
+    // Backing bytes for `method`, `path` and `authority`.
+    meta: List(u8);
+    // Decoded regular request headers.
+    head: H2Fields;
+    // Uncopied view into `conn.inbuf` while `inbox` is empty.
+    view: []u8 = .[];
     // Bytes of the body that came and that the handler did not read, from
     // `inAt` on.
     inbox: List(u8);
     inAt: i64 = 0;
+    // Pending body bytes not yet counted toward stream WINDOW_UPDATE.
+    uncounted: i64 = 0;
+    // Per-stream handler arena, reset on reuse.
+    arena: mem.Arena;
     recvEnded: bool = false;
     // The bytes the peer can still send under the window of the stream.
     recvWindow: i64 = H2_DEFAULT_WINDOW;
@@ -90,6 +105,7 @@ H2ServerConn :: struct {
     tls: ?TlsConn = null;
     opts: H2ServeOpts;
     decoder: HpackDecoder;
+    encoder: HpackEncoder;
     inbuf: List(u8);
     inAt: i64 = 0;
     out: List(u8);
@@ -98,6 +114,8 @@ H2ServerConn :: struct {
     // passes again.
     tlsPending: ?i64 = null;
     streams: List(*H2ServerStream);
+    spare: List(*H2ServerStream);
+    block: List(u8);
     fragments: List(u8);
     blockStream: ?i64 = null;
     blockEnd: bool = false;
@@ -126,6 +144,9 @@ H2ServerConn :: struct {
     refs: i64 = 1;
     lastActiveNs: i64 = 0;
     lastWriteNs: i64 = 0;
+    pingDeadlineNs: ?i64 = null;
+    pingSeq: u64 = 0;
+    pingPayload: [8]u8 = .[0, 0, 0, 0, 0, 0, 0, 0];
     // The error code of the GOAWAY that ends the connection.
     errorCode: i64 = H2_NO_ERROR;
 
@@ -137,8 +158,10 @@ H2ServerConn :: struct {
         h.* = H2ServerConn{
             a = a, fd = fd, tls = tls, opts = opts,
             decoder = HpackDecoder.init(a),
+            encoder = HpackEncoder.init(a),
             inbuf = .{ allocator = a }, out = .{ allocator = a },
-            streams = .{ allocator = a }, fragments = .{ allocator = a },
+            streams = .{ allocator = a }, spare = .{ allocator = a },
+            block = .{ allocator = a }, fragments = .{ allocator = a },
         };
         h.inbuf.ensureCapacity(H2S_READ + initial.len);
         h2Put(*h.inbuf, initial);
@@ -201,12 +224,38 @@ H2ServerConn :: struct {
             // Input that waits to be taken bounds what the next read takes.
             room := self.inbuf.len - self.inAt < H2S_IN_MAX;
             wants : FdWants = .{ read = room, write = self.writeBlocked };
-            deadline : ?i64 = null;
+            writeDeadline : ?i64 = null;
+            idleDeadline : ?i64 = null;
+            kaDeadline : ?i64 = null;
             if self.pending() > 0 and self.opts.writeTimeoutMs > 0 {
-                deadline = self.lastWriteNs + self.opts.writeTimeoutMs * 1000000;
+                writeDeadline = self.lastWriteNs + self.opts.writeTimeoutMs * 1000000;
             } else if self.streams.len == 0 and self.opts.idleTimeoutMs > 0 {
-                deadline = self.lastActiveNs + self.opts.idleTimeoutMs * 1000000;
+                idleDeadline = self.lastActiveNs + self.opts.idleTimeoutMs * 1000000;
             }
+            if kaInterval := self.opts.keepaliveIntervalMs {
+                if kaInterval > 0 {
+                    now := time.monoNs();
+                    if pd := self.pingDeadlineNs {
+                        if now >= pd {
+                            self.goaway(H2_NO_ERROR);
+                            self.write();
+                            break;
+                        }
+                        kaDeadline = pd;
+                    } else {
+                        nextPing := self.lastActiveNs + kaInterval * 1000000;
+                        if now >= nextPing {
+                            self.sendKeepalivePing(now);
+                            if !self.write() { break; }
+                            wants.write = self.writeBlocked;
+                            kaDeadline = self.pingDeadlineNs;
+                        } else {
+                            kaDeadline = nextPing;
+                        }
+                    }
+                }
+            }
+            deadline := h2Earliest(h2Earliest(writeDeadline, idleDeadline), kaDeadline);
             if moreToRead and room {
                 // Where a read filled its room, the other fibers run before
                 // the next read. A sleep that ends at once lets them run
@@ -217,12 +266,26 @@ H2ServerConn :: struct {
                 r := context.io.waitFdOrWake(self.fd, wants, deadline) catch { break; };
                 if self.stopping { break; }
                 if r == .timedOut {
-                    if d := deadline {
-                        if time.monoNs() >= d {
-                            if self.pending() == 0 {
+                    now := time.monoNs();
+                    if wd := writeDeadline {
+                        if now >= wd { break; }
+                    }
+                    if kd := kaDeadline {
+                        if now >= kd {
+                            if self.pingDeadlineNs != null {
                                 self.goaway(H2_NO_ERROR);
                                 self.write();
+                                break;
                             }
+                            self.sendKeepalivePing(now);
+                            if !self.write() { break; }
+                            continue;
+                        }
+                    }
+                    if id := idleDeadline {
+                        if now >= id {
+                            self.goaway(H2_NO_ERROR);
+                            self.write();
                             break;
                         }
                     }
@@ -240,6 +303,14 @@ H2ServerConn :: struct {
     // the read filled its room, or a TLS session gave bytes, which it can
     // hold past what the socket reports. Null where the connection ended.
     read :: (self: *H2ServerConn) -> ?bool {
+        for s in self.streams.items {
+            if s.view.len > 0 {
+                s.inbox.items.len = 0;
+                s.inAt = 0;
+                h2Put(*s.inbox, s.view);
+                s.view = .[];
+            }
+        }
         if self.inAt > 0 {
             rest := self.inbuf.len - self.inAt;
             if rest > 0 { c.memmove(self.inbuf.items.ptr, *self.inbuf.items.ptr[self.inAt], rest); }
@@ -422,11 +493,28 @@ H2ServerConn :: struct {
             return;
         }
         s.recvWindow -= frame.payload.len;
-        if s.inAt > 0 and s.inAt == s.inbox.len {
-            s.inbox.items.len = 0;
-            s.inAt = 0;
+        if bytes.len > 0 {
+            if s.view.len == 0 and s.inAt == s.inbox.len {
+                s.view = bytes;
+            } else {
+                if s.view.len > 0 {
+                    s.inbox.items.len = 0;
+                    s.inAt = 0;
+                    h2Put(*s.inbox, s.view);
+                    s.view = .[];
+                } else if s.inAt > 0 and s.inAt == s.inbox.len {
+                    s.inbox.items.len = 0;
+                    s.inAt = 0;
+                } else if s.inAt >= 4096 and s.inAt * 2 >= s.inbox.len {
+                    rest := s.inbox.len - s.inAt;
+                    c.memmove(s.inbox.items.ptr, *s.inbox.items.ptr[s.inAt], rest);
+                    s.inbox.items.len = rest;
+                    s.inAt = 0;
+                }
+                h2Put(*s.inbox, bytes);
+            }
+            s.uncounted += bytes.len;
         }
-        h2Put(*s.inbox, bytes);
         if (frame.flags & H2_FLAG_END_STREAM) != 0 { s.recvEnded = true; }
         s.handBack(frame.payload.len - bytes.len);
         if s.waitRecv { context.io.ready(s.park); }
@@ -477,37 +565,108 @@ H2ServerConn :: struct {
             self.resetStream(id, H2_REFUSED_STREAM);
             return;
         }
-        s := mem.create(self.a, H2ServerStream);
-        s.* = H2ServerStream{
-            conn = self, id = id, canceled = atomic.Atomic(bool).init(false),
-            headersRaw = .{ allocator = self.a }, inbox = .{ allocator = self.a },
-            recvEnded = end, window = .{ send = self.flow.initial },
-        };
+        s := self.takeStream(id, end);
         valid := true;
         regular := false;
-        for f in fields {
+        regStart := fields.len;
+        methodOff := 0;
+        methodLen := 0;
+        pathOff := 0;
+        pathLen := 0;
+        authOff := 0;
+        authLen := 0;
+        for f, i in fields, 0.. {
             if !h2Pseudo(f.name) {
-                regular = true;
-                h2Put(*s.headersRaw, f.name);
-                h2Put(*s.headersRaw, ": ");
-                h2Put(*s.headersRaw, f.value);
-                h2Put(*s.headersRaw, "\r\n");
+                if !regular {
+                    regular = true;
+                    regStart = i;
+                }
                 continue;
             }
             if regular { valid = false; }
-            if f.name == ":method" { s.method = mem.clone(self.a, f.value); }
-            else if f.name == ":path" { s.path = mem.clone(self.a, f.value); }
-            else if f.name == ":authority" { s.authority = mem.clone(self.a, f.value); }
-            else if f.name != ":scheme" { valid = false; }
+            if f.name == ":method" {
+                methodOff = s.meta.len;
+                methodLen = f.value.len;
+                h2Put(*s.meta, f.value);
+            } else if f.name == ":path" {
+                pathOff = s.meta.len;
+                pathLen = f.value.len;
+                h2Put(*s.meta, f.value);
+            } else if f.name == ":authority" {
+                authOff = s.meta.len;
+                authLen = f.value.len;
+                h2Put(*s.meta, f.value);
+            } else if f.name != ":scheme" {
+                valid = false;
+            }
         }
+        if methodLen > 0 { s.method = s.meta.items[methodOff .. methodOff + methodLen]; }
+        if pathLen > 0 { s.path = s.meta.items[pathOff .. pathOff + pathLen]; }
+        if authLen > 0 { s.authority = s.meta.items[authOff .. authOff + authLen]; }
         if !valid or s.method.len == 0 or s.path.len == 0 {
-            freeStream(s);
+            self.recycleStream(s);
             self.resetStream(id, H2_PROTOCOL_ERROR);
             return;
         }
+        if regStart < fields.len { s.head.set(fields[regStart..]); }
         self.streams.append(s);
         self.refs += 1;
         s.task = context.io.spawnRaw(@reinterpret(*void, h2RunStream), s, .{ cancelFlag = *s.canceled });
+    }
+
+    takeStream :: (self: *H2ServerConn, id: i64, end: bool) -> *H2ServerStream {
+        s : *H2ServerStream = null;
+        if self.spare.len > 0 {
+            s = self.spare.items[self.spare.len - 1];
+            self.spare.items.len -= 1;
+            s.* = H2ServerStream{
+                conn = self, id = id, canceled = atomic.Atomic(bool).init(false),
+                meta = s.meta, head = s.head, inbox = s.inbox, arena = s.arena,
+                recvEnded = end, window = .{ send = self.flow.initial },
+            };
+        } else {
+            s = mem.create(self.a, H2ServerStream);
+            s.* = H2ServerStream{
+                conn = self, id = id, canceled = atomic.Atomic(bool).init(false),
+                meta = .{ allocator = self.a }, head = H2Fields.init(self.a),
+                inbox = .{ allocator = self.a }, arena = mem.Arena.init(self.a, 65536),
+                recvEnded = end, window = .{ send = self.flow.initial },
+            };
+        }
+        s
+    }
+
+    recycleStream :: (self: *H2ServerConn, s: *H2ServerStream) {
+        if self.dead {
+            freeStream(s);
+            return;
+        }
+        s.view = .[];
+        if s.arena.first != null and s.arena.first.cap > 131072 {
+            s.arena.deinit();
+            s.arena = mem.Arena.init(self.a, 65536);
+        } else {
+            s.arena.reset();
+        }
+        if s.inbox.cap > 65536 {
+            s.inbox.deinit();
+            s.inbox = .{ allocator = self.a };
+        } else {
+            s.inbox.clear();
+        }
+        if s.head.text.cap > 16384 or s.head.views.cap > 256 {
+            s.head.deinit();
+            s.head = H2Fields.init(self.a);
+        } else {
+            s.head.clear();
+        }
+        if s.meta.cap > 4096 {
+            s.meta.deinit();
+            s.meta = .{ allocator = self.a };
+        } else {
+            s.meta.clear();
+        }
+        self.spare.append(s);
     }
 
     connectionFrame :: (self: *H2ServerConn, frame: H2Frame) -> !H2Err {
@@ -521,7 +680,9 @@ H2ServerConn :: struct {
             while at < frame.payload.len {
                 id := (frame.payload[at].(i64) << 8) | frame.payload[at + 1].(i64);
                 value := h2U32(frame.payload, at + 2);
-                if id == H2_SETTINGS_INITIAL_WINDOW_SIZE {
+                if id == H2_SETTINGS_HEADER_TABLE_SIZE {
+                    self.encoder.setPeerMax(value);
+                } else if id == H2_SETTINGS_INITIAL_WINDOW_SIZE {
                     change := self.flow.setInitial(value) catch {
                         self.errorCode = H2_FLOW_CONTROL_ERROR;
                         raise .Protocol;
@@ -544,7 +705,12 @@ H2ServerConn :: struct {
                 self.errorCode = H2_FRAME_SIZE_ERROR;
                 raise .Protocol;
             }
-            if (frame.flags & H2_FLAG_ACK) != 0 { return; }
+            if (frame.flags & H2_FLAG_ACK) != 0 {
+                if self.pingDeadlineNs != null and h2BytesEq(frame.payload, self.pingPayload[..]) {
+                    self.pingDeadlineNs = null;
+                }
+                return;
+            }
             self.queueFrame(H2_PING, H2_FLAG_ACK, 0, frame.payload);
             return;
         }
@@ -620,6 +786,14 @@ H2ServerConn :: struct {
         self.queueFrame(H2_WINDOW_UPDATE, 0, id, payload[..]);
     }
 
+    sendKeepalivePing :: (self: *H2ServerConn, now: i64) {
+        self.pingSeq += 1;
+        h2PutU64(self.pingPayload[..], self.pingSeq);
+        self.queueFrame(H2_PING, 0, 0, self.pingPayload[..]);
+        timeoutMs := if self.opts.keepaliveTimeoutMs > 0 then self.opts.keepaliveTimeoutMs else 1;
+        self.pingDeadlineNs = now + timeoutMs * 1000000;
+    }
+
     goaway :: (self: *H2ServerConn, code: i64) {
         if self.goawaySent { return; }
         self.goawaySent = true;
@@ -633,7 +807,12 @@ H2ServerConn :: struct {
     // session and the buffers go.
     end :: (self: *H2ServerConn) {
         self.dead = true;
-        for s in self.streams.items { self.cancel(s); }
+        for s in self.streams.items {
+            s.view = .[];
+            self.cancel(s);
+        }
+        for s in self.spare.items { freeStream(s); }
+        self.spare.clear();
         if tls := self.tls { tls.close(); }
         self.tls = null;
         if self.stopping {
@@ -643,8 +822,10 @@ H2ServerConn :: struct {
             done(self.opts.endedCtx, self.opts.slot, self.opts.gen);
         }
         self.decoder.deinit();
+        self.encoder.deinit();
         self.inbuf.deinit();
         self.out.deinit();
+        self.block.deinit();
         self.fragments.deinit();
         self.task = .{};
         self.release();
@@ -653,6 +834,7 @@ H2ServerConn :: struct {
     release :: (self: *H2ServerConn) {
         self.refs -= 1;
         if self.refs > 0 { return; }
+        self.spare.deinit();
         self.streams.deinit();
         a := self.a;
         a.deallocBytes(self);
@@ -670,7 +852,7 @@ H2ServerConn :: struct {
             if !s.recvEnded and !s.reset { self.resetStream(s.id, H2_NO_ERROR); }
             self.kick();
         }
-        freeStream(s);
+        self.recycleStream(s);
         self.release();
     }
 }
@@ -683,11 +865,10 @@ h2ServeConn :: (arg: *void) {
 
 private freeStream :: (s: *H2ServerStream) {
     a := s.conn.a;
-    s.headersRaw.deinit();
+    s.arena.deinit();
+    s.meta.deinit();
+    s.head.deinit();
     s.inbox.deinit();
-    if s.method.len > 0 { mem.free(a, s.method); }
-    if s.path.len > 0 { mem.free(a, s.path); }
-    if s.authority.len > 0 { mem.free(a, s.authority); }
     a.deallocBytes(s);
 }
 
@@ -706,33 +887,92 @@ private put32 :: (dst: []u8, at: i64, v: i64) {
 impl BodyStream for H2ServerStream {
     read :: (self: *H2ServerStream, dst: []u8) -> (i64, !BodyErr) {
         while true {
-            try self.check();
-            avail := self.inbox.len - self.inAt;
-            if avail > 0 {
-                n := h2Min(avail, dst.len);
-                c.memcpy(dst.ptr, *self.inbox.items.ptr[self.inAt], n);
-                self.inAt += n;
-                if self.inAt == self.inbox.len {
-                    self.inbox.items.len = 0;
-                    self.inAt = 0;
-                }
-                self.handBack(n);
+            bytes, ended := try self.peek();
+            if bytes.len > 0 {
+                n := h2Min(bytes.len, dst.len);
+                c.memcpy(dst.ptr, bytes.ptr, n);
+                self.consume(n);
                 return n;
             }
-            if self.recvEnded or dst.len == 0 { return 0; }
-            self.waitRecv = true;
-            canceled := false;
-            self.wait() catch { canceled = true; };
-            self.waitRecv = false;
-            if canceled { raise .Canceled; }
+            if ended or dst.len == 0 { return 0; }
+            try self.waitData();
         }
         0
+    }
+
+    peek :: (self: *H2ServerStream) -> ([]u8, bool, !BodyErr) {
+        try self.check();
+        if self.view.len > 0 { return self.view, self.recvEnded; }
+        return self.inbox.items[self.inAt..], self.recvEnded;
+    }
+
+    consume :: (self: *H2ServerStream, n: i64) {
+        if n <= 0 { return; }
+        pending := if self.view.len > 0 then self.view.len else self.inbox.len - self.inAt;
+        counted := pending - self.uncounted;
+        if self.view.len > 0 {
+            self.view = self.view[n..];
+        } else {
+            self.inAt += n;
+            if self.inAt == self.inbox.len {
+                self.inbox.items.len = 0;
+                self.inAt = 0;
+            }
+        }
+        if n > counted {
+            delta := n - counted;
+            self.uncounted -= delta;
+            self.handBack(delta);
+        }
+    }
+
+    waitData :: (self: *H2ServerStream) -> !BodyErr {
+        try self.check();
+        if self.uncounted > 0 {
+            n := self.uncounted;
+            self.uncounted = 0;
+            self.handBack(n);
+        }
+        self.waitRecv = true;
+        canceled := false;
+        self.wait() catch { canceled = true; };
+        self.waitRecv = false;
+        if canceled { raise .Canceled; }
+        try self.check();
     }
 
     write :: (self: *H2ServerStream, resp: *Response, bytes: []u8) -> !BodyErr {
         try self.check();
         if !self.headSent { self.sendHead(resp, null, false); }
         try self.sendData(bytes, false);
+    }
+
+    reserve :: (self: *H2ServerStream, resp: *Response, n: i64) -> (?[]u8, !BodyErr) {
+        try self.check();
+        if !self.headSent { self.sendHead(resp, null, false); }
+        while true {
+            try self.check();
+            conn := self.conn;
+            if conn.pending() >= H2S_OUT_HIGH {
+                try self.parkSend();
+                continue;
+            }
+            room := conn.flow.room(*self.window, conn.peerMaxFrame);
+            if room == 0 {
+                try self.parkSend();
+                continue;
+            }
+            if n > room { return null; }
+            head := h2FrameHead(n, H2_DATA, 0, self.id);
+            h2Put(*conn.out, head[..]);
+            at := conn.out.len;
+            conn.out.ensureCapacity(at + n);
+            conn.out.items.len = at + n;
+            conn.flow.spend(*self.window, n);
+            conn.kick();
+            return conn.out.items[at .. at + n];
+        }
+        null
     }
 
     setDeadline :: (self: *H2ServerStream, deadlineNs: ?i64) {
@@ -813,27 +1053,53 @@ private sendData :: ufcs (self: *H2ServerStream, bytes: []u8, end: bool) -> !Bod
 
 // Queues the head of `resp`, with a content-length where `length` holds one.
 private sendHead :: ufcs (self: *H2ServerStream, resp: *Response, length: ?i64, end: bool) {
-    block : List(u8) = .{};
-    digits : [20]u8 = ---;
-    hpackField(*block, ":status", decimal(resp.status, digits[..]));
-    if resp.contentType.len > 0 { hpackField(*block, "content-type", resp.contentType); }
+    conn := self.conn;
+    conn.block.clear();
+    conn.encoder.beginBlock(*conn.block);
+    if resp.status == 200 {
+        conn.block.append(0x88);
+    } else {
+        digits : [20]u8 = ---;
+        conn.encoder.field(*conn.block, ":status", decimal(resp.status, digits[..]));
+    }
+    if resp.contentType.len > 0 { conn.encoder.field(*conn.block, "content-type", resp.contentType); }
     if n := length {
         lenDigits : [20]u8 = ---;
-        hpackField(*block, "content-length", decimal(n, lenDigits[..]));
+        conn.encoder.field(*conn.block, "content-length", decimal(n, lenDigits[..]), false);
     }
-    if self.conn.opts.serverName.len > 0 { hpackField(*block, "server", self.conn.opts.serverName); }
-    lines(*block, resp.extraHeaders);
-    self.conn.queueBlock(self.id, block.items, end);
-    block.deinit();
+    if conn.opts.serverName.len > 0 { conn.encoder.field(*conn.block, "server", conn.opts.serverName); }
+    for h in resp.h2Headers.items { emitH2Field(*conn.encoder, *conn.block, h.name, h.value); }
+    if resp.extraHeaders.len > 0 { lines(*conn.encoder, *conn.block, resp.extraHeaders); }
+    conn.queueBlock(self.id, conn.block.items, end);
     self.headSent = true;
     if end { self.sendEnded = true; }
-    self.conn.kick();
+    conn.kick();
+}
+
+// Appends one field to `block`, lowercasing `name` only when it holds ASCII
+// uppercase bytes, and omitting HTTP/1 framing fields.
+private emitH2Field :: (enc: *HpackEncoder, block: *List(u8), name: string, value: string) {
+    key := name;
+    for ch in name {
+        if ch >= 'A' and ch <= 'Z' {
+            lower := mem.clone(context.allocator, name);
+            for b, k in lower, 0.. {
+                if b >= 'A' and b <= 'Z' { lower[k] = b + ' '; }
+            }
+            key = lower;
+            break;
+        }
+    }
+    if key == "connection" or key == "keep-alive" or key == "proxy-connection" or key == "transfer-encoding" or key == "upgrade" {
+        return;
+    }
+    enc.field(block, key, value);
 }
 
 // Appends each "Name: value\r\n" line of `text` to `block` as a field whose
 // name is lowercase. A field of HTTP/1 framing or of the connection is left
 // out.
-private lines :: (block: *List(u8), text: string) {
+private lines :: (enc: *HpackEncoder, block: *List(u8), text: string) {
     i := 0;
     while i < text.len {
         s := i;
@@ -851,7 +1117,7 @@ private lines :: (block: *List(u8), text: string) {
         if name == "connection" or name == "keep-alive" or name == "proxy-connection" or name == "transfer-encoding" or name == "upgrade" {
             continue;
         }
-        hpackField(block, name, string{ ptr = *text.ptr[v], len = e - v });
+        enc.field(block, name, string{ ptr = *text.ptr[v], len = e - v });
     }
 }
 
@@ -909,27 +1175,30 @@ private sendRest :: ufcs (self: *H2ServerStream, resp: *Response, headOnly: bool
             if !headOnly { try self.sendData(piece[0 .. n], false); }
         }
     }
+    hasTrailers := resp.trailers.len > 0 or resp.h2Trailers.len > 0;
     body := if headOnly then "" else resp.body;
     if !self.headSent {
-        if resp.trailers.len == 0 {
+        if !hasTrailers {
             self.sendHead(resp, resp.body.len, body.len == 0);
             if body.len > 0 { try self.sendData(body, true); }
             return;
         }
         self.sendHead(resp, null, false);
     }
-    if resp.trailers.len == 0 {
+    if !hasTrailers {
         try self.sendData(body, true);
         return;
     }
     if body.len > 0 { try self.sendData(body, false); }
     try self.check();
-    block : List(u8) = .{};
-    lines(*block, resp.trailers);
-    self.conn.queueBlock(self.id, block.items, true);
-    block.deinit();
+    conn := self.conn;
+    conn.block.clear();
+    conn.encoder.beginBlock(*conn.block);
+    for h in resp.h2Trailers.items { emitH2Field(*conn.encoder, *conn.block, h.name, h.value); }
+    if resp.trailers.len > 0 { lines(*conn.encoder, *conn.block, resp.trailers); }
+    conn.queueBlock(self.id, conn.block.items, true);
     self.sendEnded = true;
-    self.conn.kick();
+    conn.kick();
 }
 
 private H2_INTERNAL_ERROR :: 0x2;
@@ -938,21 +1207,20 @@ private H2_INTERNAL_ERROR :: 0x2;
 private h2RunStream :: (arg: *void) {
     s : *H2ServerStream = arg;
     conn := s.conn;
-    arena := mem.Arena.init(conn.a, 65536);
-    push .{ allocator = arena } {
+    push .{ allocator = s.arena } {
         req : Request = .{
             method = s.method, path = s.path, version = "HTTP/2",
             authority = s.authority,
-            headersRaw = string{ ptr = s.headersRaw.items.ptr, len = s.headersRaw.len },
+            headers = s.head.views.items,
             stream = s,
         };
         resp : Response = .{ stream = s };
         run := true;
         if !conn.opts.streamBody {
             body : List(u8) = .{};
-            piece : [16384]u8 = ---;
+            piece := mem.alloc(context.allocator, u8, 16384);
             while true {
-                n := req.read(piece[..]) catch { run = false; break; };
+                n := req.read(piece) catch { run = false; break; };
                 if n == 0 { break; }
                 if body.len + n > conn.opts.maxBody {
                     resp = Response{ status = 413, body = reasonFor(413), stream = s };
@@ -977,7 +1245,6 @@ private h2RunStream :: (arg: *void) {
             s.sendRest(*resp, s.method == "HEAD") catch {};
         }
     }
-    arena.deinit();
     s.task = null;
     conn.finish(s);
 }

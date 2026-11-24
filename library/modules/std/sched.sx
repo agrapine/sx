@@ -6,10 +6,10 @@
 // corruption. Fibers cooperate: a running fiber hands control back to the
 // scheduler loop via `yieldNow` (re-enqueued, round-robin), `yield`
 // (idle until no other fiber is ready) or `suspendSelf` (parked off-queue
-// until an external `wake`). When a body
-// returns, the fiber reaches `.done`, and its heap `Fiber` returns to the
-// scheduler's allocator. The scheduler keeps its stack, guard page armed, for
-// the next fiber it spawns, up to `KEEP_STACKS` kept stacks.
+// until an external `wake`). When a body returns, the fiber reaches `.done`.
+// The scheduler keeps up to `KEEP_STACKS` done `Fiber`s on a free list with
+// their guard pages armed for reuse, and returns any excess fiber and stack
+// to `ownAllocator`.
 //
 // The primitives it stands on, corpus-pinned by examples/concurrency/1807-1809:
 //   - `swapContext` (`abi(.naked)`) saves the callee-saved registers and the
@@ -55,8 +55,8 @@ sched :: scope {
     PROT_RW   :: 3;          // PROT_READ | PROT_WRITE
     GUARD     :: 16384;      // one 16 KB page of aarch64-macOS, four 4 KB pages of x86-64
     STACK     :: 131072;     // 128 KB usable per fiber
-    // The most stacks of done fibers that a scheduler keeps. A stack past
-    // it goes back to `ownAllocator`.
+    // Max done fibers (with armed stacks) kept on the free list for reuse.
+    // Excess fibers and stacks return to `ownAllocator`.
     KEEP_STACKS :: 128;
 
     // Max fd events drained per loop wait. A wait that fills it leaves the
@@ -76,17 +76,22 @@ sched :: scope {
     // An idle fiber runs again once no other fiber is ready.
     FiberState :: enum { ready; running; suspended; idle; done; }
 
+    EntryFn :: (*void) -> void;
+
     Fiber :: struct {
         ctx: FiberCtx;
         body: Closure() -> void;
         // The allocator `spawn` persisted `body` through, so `reapFiber` releases
         // the environment from where it came.
         bodyAlloc: Allocator;
+        // Direct entry for `spawnEntry` / `spawnRaw`, avoiding a closure env allocation.
+        rawEntry: ?EntryFn = null;
+        rawArg: *void = null;
         state: FiberState;
         sched: *Scheduler;
         stack: Stack;
         id: i64;
-        next: *Fiber;          // intrusive FIFO ready-queue link
+        next: *Fiber;          // intrusive FIFO ready-queue or free-list link
         // The dynamic `context` in force when this fiber was SPAWNED, captured by
         // value. `fibDispatch` re-pushes it around the body so the fiber runs under
         // its spawner's context — not the static `kDefaultContext` the `abi(.c)`
@@ -150,12 +155,15 @@ sched :: scope {
         timers: List(Timer);
         nextTimer: u64;
         fdWaiters: List(FdWaiter);
-        // The stacks of done fibers, guard pages armed. `spawn` takes the
-        // last one kept.
-        keptStacks: List(Stack);
+        // Done fibers kept with their guarded stacks armed for reuse.
+        freeHead: *Fiber;
+        freeCount: i64;
         // Opened at the first wait, so a scheduler that never waits holds no
         // descriptor.
         loop: ?event.Loop;
+        // Optional borrowed loop shared with an outer loop such as http.Server.
+        sharedLoop: ?*event.Loop;
+        sharedUdata: i64;
 
         // Construct a scheduler BY VALUE (allocator value-return convention).
         // Captures the current `context.allocator` into `ownAllocator` — fibers and
@@ -171,47 +179,30 @@ sched :: scope {
                 idleHead = null, idleTail = null,
                 ownAllocator = context.allocator,
                 nextId = 0, nSpawned = 0, nSuspended = 0,
-                timers = .{}, nextTimer = 1, fdWaiters = .{}, keptStacks = .{}, loop = null
+                timers = .{}, nextTimer = 1, fdWaiters = .{}, freeHead = null, freeCount = 0,
+                loop = null, sharedLoop = null, sharedUdata = 0
             };
         }
 
-        // Spawn a fiber running `body`. Heap-allocates the `Fiber`, takes a kept
-        // stack or makes a guarded one, bootstraps the saved context (the
-        // `*Fiber`, `&fibDispatch`, fp = 0, resume address = trampoline, sp =
-        // stack top), enqueues it ready (FIFO), returns the `*Fiber`.
-        // `body` is persisted once through `mem.closure(body, alloc)` — an already-erased
-        // body passes through unchanged — and `reapFiber` releases that environment
-        // through the same `alloc`. The `Fiber` struct itself stays on
-        // `ownAllocator`: it outlives the spawn scope.
+        // Spawn a fiber running `body`. Takes a pooled fiber or allocates one
+        // with a guarded stack, bootstraps the saved context, enqueues it ready
+        // (FIFO), and returns the `*Fiber`.
         spawn :: (self: *Scheduler, body: $F/() -> void, alloc: Allocator = context.allocator) -> *Fiber {
-            f := mem.create(self.ownAllocator, Fiber);
-            if f == null {
-                print("sched: out of memory allocating a Fiber\n");
-                c.abort();
-            }
+            f := takeFiber(self);
+            f.rawEntry = null;
+            f.rawArg = null;
             f.body = mem.closure(body, alloc);
             f.bodyAlloc = alloc;
-            f.sched = self;
-            f.id = self.nextId;
-            f.next = null;
-            f.cancelFlag = null;
-            f.fdReady = false;
-            // Snapshot the spawn-time dynamic context (see `Fiber.dctx`).
-            // `fibDispatch` re-pushes it so the body inherits it.
-            f.dctx = context;
-            self.nextId = self.nextId + 1;
-            self.nSpawned = self.nSpawned + 1;
+            initFiber(self, f, null);
+            return f;
+        }
 
-            f.stack = self.keptStacks.pop() ?? newStack(self, STACK);
-            f.ctx.regs[CTX_FIBER] = @reinterpret(usize, f);
-            f.ctx.regs[CTX_ENTRY] = @reinterpret(u64, fibDispatch);
-            f.ctx.regs[CTX_FP] = 0;
-            f.ctx.regs[CTX_PC] = @reinterpret(u64, fibTramp);
-            f.ctx.regs[CTX_SP] = f.stack.top;
-            inline if @host.arch == .x86_64 { f.ctx.regs[CTX_FPU] = FPU_INIT; }
-
-            f.state = .ready;
-            enqueue(self, f);
+        // Spawn a fiber running `entry(arg)` with no closure allocation.
+        spawnEntry :: (self: *Scheduler, entry: EntryFn, arg: *void, cancelFlag: *void = null) -> *Fiber {
+            f := takeFiber(self);
+            f.rawEntry = entry;
+            f.rawArg = arg;
+            initFiber(self, f, cancelFlag);
             return f;
         }
 
@@ -318,14 +309,15 @@ sched :: scope {
             if d := deadlineNs { id = addTimer(self, d, cur); }
             self.suspendSelf();
             if t := id { removeTimerId(self, t); }
-            leaveFdWait(self, cur);
+            if !cur.fdReady or (wants.read and wants.write) { leaveFdWait(self, cur); }
             if cur.fdReady { return .ready; }
             if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
             return .woken;
         }
 
-        // The scheduler's loop, opened at its first use.
+        // The scheduler's loop, borrowed from an outer loop or opened at its first use.
         loopRef :: (self: *Scheduler) -> *event.Loop {
+            if lp := self.sharedLoop { return lp; }
             if self.loop == null {
                 lp, e := event.Loop.init();
                 if e {
@@ -335,6 +327,22 @@ sched :: scope {
                 self.loop = lp;
             }
             return *self.loop?!;
+        }
+
+        attachLoop :: (self: *Scheduler, lp: *event.Loop, udata: i64) -> bool {
+            if self.loop != null { return false; }
+            self.sharedLoop = lp;
+            self.sharedUdata = udata;
+            return true;
+        }
+
+        detachLoop :: (self: *Scheduler) {
+            self.sharedLoop = null;
+        }
+
+        onFdEvent :: (self: *Scheduler, ev: event.Event) {
+            if ev.readable or ev.eof or ev.err { fireFd(self, ev.fd, .read); }
+            if ev.writable or ev.err or (ev.eof and !ev.readable) { fireFd(self, ev.fd, .write); }
         }
 
         // The descriptor of the scheduler's loop. It is readable while a wait
@@ -445,9 +453,10 @@ sched :: scope {
         // scheduler itself) may be used afterward; doing so is a use-after-free, the
         // universal deinit contract. Idempotent: a second `deinit` is a no-op.
         //
-        // Frees every fiber still on the ready queue (spawned but never run), each
-        // kept stack, the timer and waiter lists, and closes the loop. A fiber that
-        // is parked is in no queue, so the scheduler cannot reach it to reap it.
+        // Frees every fiber still on the ready queue (spawned but never run), every
+        // pooled fiber and stack on the free list, the timer and waiter lists, and
+        // closes the loop. A fiber that is parked is in no queue, so the scheduler
+        // cannot reach it to reap it.
         deinit :: (self: *Scheduler) {
             f := self.readyHead;
             while f != null {
@@ -458,8 +467,15 @@ sched :: scope {
             self.readyHead = null;
             self.readyTail = null;
 
-            for s in self.keptStacks.items { freeStack(self, s); }
-            self.keptStacks.deinit();
+            f = self.freeHead;
+            while f != null {
+                nxt := f.next;
+                freeStack(self, f.stack);
+                self.ownAllocator.deallocBytes(f);
+                f = nxt;
+            }
+            self.freeHead = null;
+            self.freeCount = 0;
             self.timers.deinit();
             self.fdWaiters.deinit();
 
@@ -501,23 +517,11 @@ sched :: scope {
         // driver loop runs is a use-after-free (the `async` layer keeps it alive by
         // owning it on the heap `Future`).
         spawnRaw :: (self: *Scheduler, entry: *void, arg: *void, opts: SpawnOpts) -> *void {
-            // A null entry would jump to 0x0 once the fiber runs — bail loudly at the
-            // spawn site (where the caller is) instead of crashing deep in the loop.
-            // (A non-fn garbage pointer is undetectable — the caller owns that.)
             if entry == null {
                 print("sched: spawnRaw called with a null entry function\n");
                 c.abort();
             }
-            // A written env makes the body a value, so `spawn`'s `closure` funds its
-            // one heap copy from the allocator `spawn` holds.
-            f := self.spawn(||_{ entry, arg } {
-                entryFn := @reinterpret((*void) -> void, entry);
-                entryFn(arg);
-            });
-            // Stash the cancel-flag back-ref: `suspendRaw` consults it on
-            // this fiber to raise `IoErr.Canceled`. `null` for an uncancellable spawn.
-            f.cancelFlag = opts.cancelFlag;
-            return f;
+            return self.spawnEntry(@reinterpret(EntryFn, entry), arg, opts.cancelFlag);
         }
 
         // Park the running fiber until a matching `ready`. `IoErr.Canceled` is
@@ -584,6 +588,12 @@ sched :: scope {
         // fibers that still wait. The loop takes the waits of the fibers
         // before `poll` returns, so a loop that watches `loopFd` sees them.
         poll :: (self: *Scheduler, deadlineNs: i64) -> i64 {
+            if self.sharedLoop != null {
+                fireTimers(self);
+                self.runReady();
+                if fireTimers(self) > 0 { self.runReady(); }
+                return self.nSuspended;
+            }
             self.runReady();
             if self.waitOnce(deadlineNs) > 0 { self.runReady(); }
             if self.loop != null {
@@ -801,13 +811,52 @@ T
     // and any `data` pointee, must stay alive until the fiber is reaped. A container
     // a fiber makes keeps the inherited `context.allocator`, which must outlive it.
     fibDispatch :: (self: *Fiber) abi(.c) {
-        // Run the body under the context captured at spawn (`Fiber.dctx`), so the
-        // fiber inherits its spawner's `context` — notably `context.io` resolves to a
-        // fiber-backed scheduler installed as `context.io`, not the static
-        // `kDefaultContext` this `abi(.c)` frame would otherwise leave in force.
-        push self.dctx { self.body(); }
+        push self.dctx {
+            if entry := self.rawEntry {
+                entry(self.rawArg);
+            } else {
+                self.body();
+            }
+        }
         self.state = .done;
         swapContext(*self.ctx, *self.sched.schedCtx);
+    }
+
+    takeFiber :: (self: *Scheduler) -> *Fiber {
+        if self.freeHead != null {
+            f := self.freeHead;
+            self.freeHead = f.next;
+            self.freeCount -= 1;
+            return f;
+        }
+        f := mem.create(self.ownAllocator, Fiber);
+        if f == null {
+            print("sched: out of memory allocating a Fiber\n");
+            c.abort();
+        }
+        f.stack = newStack(self, STACK);
+        return f;
+    }
+
+    initFiber :: (self: *Scheduler, f: *Fiber, cancelFlag: *void) {
+        f.sched = self;
+        f.id = self.nextId;
+        f.next = null;
+        f.cancelFlag = cancelFlag;
+        f.fdReady = false;
+        f.dctx = context;
+        self.nextId = self.nextId + 1;
+        self.nSpawned = self.nSpawned + 1;
+
+        f.ctx.regs[CTX_FIBER] = @reinterpret(usize, f);
+        f.ctx.regs[CTX_ENTRY] = @reinterpret(u64, fibDispatch);
+        f.ctx.regs[CTX_FP] = 0;
+        f.ctx.regs[CTX_PC] = @reinterpret(u64, fibTramp);
+        f.ctx.regs[CTX_SP] = f.stack.top;
+        inline if @host.arch == .x86_64 { f.ctx.regs[CTX_FPU] = FPU_INIT; }
+
+        f.state = .ready;
+        enqueue(self, f);
     }
 
     // --- guarded stack bootstrap ----------------------------------------------
@@ -848,24 +897,25 @@ T
 
     // --- fiber reap -------------------------------------------------------------
 
-    // Reclaim a finished (`.done`) or leftover fiber. Frees, in order: the body
-    // closure's ENV (`body.env` — the environment `spawn` persisted through
-    // `bodyAlloc`; `null` for a capture-free body, so the free is a no-op then),
-    // then the `Fiber` struct itself. The scheduler keeps the stack while it
-    // keeps fewer than `KEEP_STACKS`, and frees it otherwise.
-    // MUST be the LAST use of `f` — `f` is dangling after.
-    // (The body's env outlives the body's execution but dies WITH the fiber: the
-    // body has returned by the time a `.done` fiber is reaped, so nothing reads the
-    // captures again.)
+    // Reclaims a finished (`.done`) or leftover fiber. Drops its timers and
+    // frees `body.env` through `bodyAlloc` for closure-backed fibers. Keeps
+    // `f` and its armed stack on the free list while `freeCount < KEEP_STACKS`,
+    // and frees both through `ownAllocator` otherwise. `f` must not be used
+    // after this call.
     reapFiber :: (self: *Scheduler, f: *Fiber) {
-        removeTimersOf(self, f);
-        f.bodyAlloc.deallocBytes(f.body.env);
-        if self.keptStacks.len < KEEP_STACKS {
-            self.keptStacks.append(f.stack);
+        if self.timers.len > 0 { removeTimersOf(self, f); }
+        if f.rawEntry == null { f.bodyAlloc.deallocBytes(f.body.env); }
+        f.rawEntry = null;
+        f.rawArg = null;
+        f.cancelFlag = null;
+        if self.freeCount < KEEP_STACKS {
+            f.next = self.freeHead;
+            self.freeHead = f;
+            self.freeCount += 1;
         } else {
             freeStack(self, f.stack);
+            self.ownAllocator.deallocBytes(f);
         }
-        self.ownAllocator.deallocBytes(f);
     }
 
     // --- intrusive FIFO ready-queue -------------------------------------------
@@ -995,7 +1045,8 @@ T
     addFdWaiter :: (self: *Scheduler, fd: i32, want: FdWant, f: *Fiber) {
         if !hasFdWaiter(self, fd, want) {
             lp := self.loopRef();
-            e := if want == .read then lp.addRead(fd, fd.(i64)) else lp.addWrite(fd, fd.(i64));
+            udata := if self.sharedLoop != null then self.sharedUdata else fd.(i64);
+            e := if want == .read then lp.addRead(fd, udata) else lp.addWrite(fd, udata);
             if e {
                 print("sched: the loop refused a wait on fd {}\n", fd);
                 c.abort();

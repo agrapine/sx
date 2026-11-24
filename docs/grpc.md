@@ -48,7 +48,17 @@ number, raises `InvalidArgument`.
   handshake together: 20 s by default, and no bound where it is null. The
   deadline of a call can make the bound shorter.
 - `options.maxMessageBytes` is the largest message that a call takes in,
-  4 MiB where it is not set. A larger one raises `ResourceExhausted`.
+  4 MiB where it is not set. A larger one raises `ResourceExhausted`. For
+  compressed messages, the bound applies to the decompressed payload.
+- `options.encoding` sets the outgoing message encoding (`.identity` by
+  default, or `.gzip`). Every request sends `grpc-accept-encoding: gzip`, and
+  the channel decompresses a response with `grpc-encoding: gzip`.
+- `options.keepaliveIntervalMs` enables HTTP/2 keepalive PINGs when set.
+  The connection sends a `PING` after that many milliseconds with no inbound
+  traffic, and closes if no `PING ACK` arrives within
+  `options.keepaliveTimeoutMs` (20 s by default).
+- `options.intercept` is one function around each unary and streaming call
+  (see "Client interceptors").
 - The buffers of the channel and its connection come from the
   `context.allocator` that is in force at `dial`. `close` gives them back.
 
@@ -105,6 +115,28 @@ A message that a call receives is one copy of its bytes, from the
 its bytes are views into that copy, and its repeated fields come from the
 same allocator. An arena that a caller pushes around a call gives all of it
 back at once.
+
+### Client interceptors
+
+`options.intercept` is one function around each client call, unary or
+streaming:
+
+```sx
+auth :: (info: *grpc.ClientInfo, next: grpc.Next) -> !grpc.Error {
+    push .{ grpcOutgoing = .[.{ name = "authorization", value = token }] } {
+        try next();
+    }
+}
+```
+
+`info.path` is the path of the call, `info.kind` its `grpc.Kind` (`.unary`,
+`.serverStream`, `.clientStream` or `.bidiStream`), `info.authority` the
+channel authority, `info.deadline` the deadline in force, and `info.incoming`
+the response metadata pointer in force (or null). `next()` runs the unary call
+or opens the stream, and raises what the call raises. An interceptor can push
+`grpcOutgoing`, `grpcDeadline` or `grpcIncoming` around `next()`, raise without
+calling `next()` to reject the call before it opens a stream, or transform an
+error raised by `next()`.
 
 ## Calls on fibers
 
@@ -216,7 +248,19 @@ main :: () -> ! {
   server after `run`.
 - `options.maxMessageBytes` is the largest message that a call takes in,
   4 MiB where it is not set. A larger one ends the call with
-  `ResourceExhausted`. `options.maxStreams` is the number of calls that one
+  `ResourceExhausted`. For compressed requests, the bound applies to the
+  decompressed payload.
+- `options.encoding` sets the default outgoing response encoding (`.identity`
+  by default, or `.gzip` when the client advertises `gzip` in
+  `grpc-accept-encoding`). A handler can select the response encoding before
+  sending its first message with `grpc.setEncoding`. The server decompresses
+  a request with `grpc-encoding: gzip`. An unsupported `grpc-encoding` ends
+  the call with `Unimplemented` and `grpc-accept-encoding: gzip`.
+- `options.keepaliveIntervalMs` enables HTTP/2 keepalive PINGs when set.
+  A connection sends a `PING` after that many milliseconds with no inbound
+  traffic, and closes if no `PING ACK` arrives within
+  `options.keepaliveTimeoutMs` (20 s by default).
+- `options.maxStreams` is the number of calls that one
   connection can have open at one time, 100 where it is not set.
 - The buffers of the server and its methods come from the
   `context.allocator` that is in force at `init`. Each call runs with an
@@ -488,7 +532,8 @@ and values come from the allocator of the list, the `context.allocator` in
 force where the `Metadata` is made, and `deinit` gives them back. The value
 of a `-bin` field is decoded from base64. Neither list holds a field that HTTP/2 or gRPC keeps for
 itself: a pseudo-header, `content-type`, `user-agent`, `te`, `grpc-status`,
-`grpc-message`, `grpc-message-type`, `grpc-encoding` or `grpc-timeout`. Where
+`grpc-message`, `grpc-message-type`, `grpc-encoding`, `grpc-accept-encoding`
+or `grpc-timeout`. Where
 the response has no body, its one block of fields is the trailers.
 
 ```sx
@@ -516,7 +561,7 @@ over cleartext HTTP/2 and over TLS:
 
 Each pair makes unary calls, calls that stream from the server, calls that
 stream from the client and calls that stream both ways, with their statuses,
-deadlines and metadata. A call of the method that the impl of the sx server
+deadlines, metadata and gzip compression. A call of the method that the impl of the sx server
 leaves out ends with `Unimplemented`. In the first two pairs, calls run side
 by side on the fibers of a scheduler, and a call in two directions runs with
 a reader task. It needs `go`, `protoc` and `openssl`.

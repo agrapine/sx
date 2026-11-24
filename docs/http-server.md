@@ -323,9 +323,9 @@ An HTTP/2 connection leaves the loop's own read and write watches. A fiber of
 its own reads and writes the socket through `context.io`, and the handler of
 each stream runs on a fiber of its own. The frames, HPACK and flow control
 are those of the client in `std/http/h2.sx`. The handler is the same
-`(req, resp, ctx)` handler as for HTTP/1.x. `req.version` is `"HTTP/2"`, and
-`req.headersRaw` holds the regular fields of the request as
-`name: value\r\n` lines, so `findHeader` works.
+`(req, resp, ctx)` handler as for HTTP/1.x. `req.version` is `"HTTP/2"`.
+`req.headers` holds the regular fields of the request with lowercase names,
+and `req.headersRaw` is empty. `findHeader` and `countHeader` read either.
 
 A handler reads the body in parts and writes the response in parts while it
 runs:

@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	_ "google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
@@ -52,6 +53,9 @@ func (server) GetFeature(ctx context.Context, p *pb.Point) (*pb.Feature, error) 
 		}
 	case p.Latitude == -2:
 		return &pb.Feature{Name: "echo", Blob: p.Pad}, nil
+	case p.Latitude == -4:
+		_ = grpc.SetSendCompressor(ctx, "gzip")
+		return &pb.Feature{Name: "gzip-echo", Blob: p.Pad}, nil
 	case p.Latitude == -3:
 		if _, ok := ctx.Deadline(); ok {
 			return &pb.Feature{Name: "deadline"}, nil
