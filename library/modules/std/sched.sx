@@ -6,10 +6,10 @@
 // corruption. Fibers cooperate: a running fiber hands control back to the
 // scheduler loop via `yieldNow` (re-enqueued, round-robin), `yield`
 // (idle until no other fiber is ready) or `suspendSelf` (parked off-queue
-// until an external `wake`). When a body
-// returns, the fiber reaches `.done`, and its heap `Fiber` returns to the
-// scheduler's allocator. The scheduler keeps its stack, guard page armed, for
-// the next fiber it spawns, up to `KEEP_STACKS` kept stacks.
+// until an external `wake`). When a body returns, the fiber reaches `.done`.
+// The scheduler keeps up to `KEEP_STACKS` done `Fiber`s on a free list with
+// their guard pages armed for reuse, and returns any excess fiber and stack
+// to `ownAllocator`.
 //
 // The primitives it stands on, corpus-pinned by examples/concurrency/1807-1809:
 //   - `swapContext` (`abi(.naked)`) saves the callee-saved registers and the
@@ -55,8 +55,8 @@ sched :: scope {
     PROT_RW   :: 3;          // PROT_READ | PROT_WRITE
     GUARD     :: 16384;      // one 16 KB page of aarch64-macOS, four 4 KB pages of x86-64
     STACK     :: 131072;     // 128 KB usable per fiber
-    // The most stacks of done fibers that a scheduler keeps. A stack past
-    // it goes back to `ownAllocator`.
+    // Max done fibers (with armed stacks) kept on the free list for reuse.
+    // Excess fibers and stacks return to `ownAllocator`.
     KEEP_STACKS :: 128;
 
     // Max fd events drained per loop wait. A wait that fills it leaves the
@@ -453,9 +453,10 @@ sched :: scope {
         // scheduler itself) may be used afterward; doing so is a use-after-free, the
         // universal deinit contract. Idempotent: a second `deinit` is a no-op.
         //
-        // Frees every fiber still on the ready queue (spawned but never run), each
-        // kept stack, the timer and waiter lists, and closes the loop. A fiber that
-        // is parked is in no queue, so the scheduler cannot reach it to reap it.
+        // Frees every fiber still on the ready queue (spawned but never run), every
+        // pooled fiber and stack on the free list, the timer and waiter lists, and
+        // closes the loop. A fiber that is parked is in no queue, so the scheduler
+        // cannot reach it to reap it.
         deinit :: (self: *Scheduler) {
             f := self.readyHead;
             while f != null {
@@ -896,15 +897,11 @@ T
 
     // --- fiber reap -------------------------------------------------------------
 
-    // Reclaim a finished (`.done`) or leftover fiber. Frees, in order: the body
-    // closure's ENV (`body.env` — the environment `spawn` persisted through
-    // `bodyAlloc`; `null` for a capture-free body, so the free is a no-op then),
-    // then the `Fiber` struct itself. The scheduler keeps the stack while it
-    // keeps fewer than `KEEP_STACKS`, and frees it otherwise.
-    // MUST be the LAST use of `f` — `f` is dangling after.
-    // (The body's env outlives the body's execution but dies WITH the fiber: the
-    // body has returned by the time a `.done` fiber is reaped, so nothing reads the
-    // captures again.)
+    // Reclaims a finished (`.done`) or leftover fiber. Drops its timers and
+    // frees `body.env` through `bodyAlloc` for closure-backed fibers. Keeps
+    // `f` and its armed stack on the free list while `freeCount < KEEP_STACKS`,
+    // and frees both through `ownAllocator` otherwise. `f` must not be used
+    // after this call.
     reapFiber :: (self: *Scheduler, f: *Fiber) {
         if self.timers.len > 0 { removeTimersOf(self, f); }
         if f.rawEntry == null { f.bodyAlloc.deallocBytes(f.body.env); }
