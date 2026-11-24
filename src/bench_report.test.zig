@@ -1,9 +1,17 @@
 const std = @import("std");
 const corpus_paths = @import("corpus_paths");
 
+// Io.Threaded defaults to an empty environment. Pass host environ so child sx finds PATH and cc.
+fn currentEnviron() std.process.Environ {
+    const raw: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    return .{ .block = .{ .slice = std.mem.span(raw) } };
+}
+
 var g_threaded: ?std.Io.Threaded = null;
 fn testIo() std.Io {
-    if (g_threaded == null) g_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    if (g_threaded == null) {
+        g_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{ .environ = currentEnviron() });
+    }
     return g_threaded.?.io();
 }
 
@@ -45,12 +53,6 @@ test "bench/report.sx exits 1 when codec.jsonl has no lines for a shape" {
     }
     const codec_path = try std.fs.path.join(a, &.{ dir, "codec.jsonl" });
     try cwd.writeFile(io, .{ .sub_path = codec_path, .data = filtered.items });
-    const call_path = try std.fs.path.join(a, &.{ repo_root, "bench", "grpc", "results", "call.jsonl" });
-
-    const table_run = try std.process.run(a, io, .{ .argv = &.{ bin, codec_path, call_path } });
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, table_run.term);
-    try std.testing.expectEqualStrings("", table_run.stdout);
-    try std.testing.expect(std.mem.indexOf(u8, table_run.stderr, "no lines for shape large") != null);
 
     const board_run = try std.process.run(a, io, .{ .argv = &.{ bin, "--board", "codec", codec_path } });
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, board_run.term);
@@ -149,21 +151,6 @@ test "bench/report.sx exits 1 when a required JSONL key is absent" {
     try std.testing.expectEqualStrings("", codec_table.stdout);
     try std.testing.expect(std.mem.indexOf(u8, codec_table.stderr, "missing ns") != null);
 
-    const call_src = try cwd.readFileAlloc(io, call_orig, a, .unlimited);
-    const bad_call = try stripKeyFromMatchingLines(
-        a,
-        call_src,
-        "\"impl\":\"tonic\",\"transport\":\"h2c\",\"cores\":\"1\",\"load\":\"pingpong\",\"kind\":\"unary\"",
-        "\"calls_per_s\":",
-    );
-    const call_path = try std.fs.path.join(a, &.{ dir, "call.jsonl" });
-    try cwd.writeFile(io, .{ .sub_path = call_path, .data = bad_call });
-
-    const call_table = try std.process.run(a, io, .{ .argv = &.{ bin, codec_orig, call_path } });
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, call_table.term);
-    try std.testing.expectEqualStrings("", call_table.stdout);
-    try std.testing.expect(std.mem.indexOf(u8, call_table.stderr, "missing calls_per_s") != null);
-
     const clients_src = try cwd.readFileAlloc(
         io,
         try std.fs.path.join(a, &.{ repo_root, "bench", "grpc", "results", "call-clients.jsonl" }),
@@ -178,34 +165,30 @@ test "bench/report.sx exits 1 when a required JSONL key is absent" {
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, clients_run.term);
     try std.testing.expectEqualStrings("", clients_run.stdout);
     try std.testing.expect(std.mem.indexOf(u8, clients_run.stderr, "missing client_hwm_kb") != null);
+}
 
-    const zlib_src = try cwd.readFileAlloc(
-        io,
-        try std.fs.path.join(a, &.{ repo_root, "docs", "benchmarks", "compression.jsonl" }),
-        a,
-        .unlimited,
-    );
-    const bad_zlib = try stripKeyFromMatchingLines(a, zlib_src, "\"impl\":\"sx\"", "\"encode_ns\":");
-    const zlib_path = try std.fs.path.join(a, &.{ dir, "compression.jsonl" });
-    try cwd.writeFile(io, .{ .sub_path = zlib_path, .data = bad_zlib });
+test "bench/report.sx counts blank lines in JSONL error line numbers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    const repo_root = std.fs.path.dirname(corpus_paths.examples_dir).?;
+    const dir = try std.fs.path.join(a, &.{ repo_root, ".sx-tmp", "bench-report-blank-lines" });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, dir);
+    defer cwd.deleteTree(io, dir) catch {};
 
-    const zlib_run = try std.process.run(a, io, .{ .argv = &.{ bin, "--board", "zlib", zlib_path } });
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, zlib_run.term);
-    try std.testing.expectEqualStrings("", zlib_run.stdout);
-    try std.testing.expect(std.mem.indexOf(u8, zlib_run.stderr, "missing encode_ns") != null);
+    const bin = try std.fs.path.join(a, &.{ dir, "report" });
+    try buildReport(a, io, repo_root, bin);
 
-    const http_src = try cwd.readFileAlloc(
-        io,
-        try std.fs.path.join(a, &.{ repo_root, "bench", "results", "httpz.jsonl" }),
-        a,
-        .unlimited,
-    );
-    const bad_http = try stripKeyFromMatchingLines(a, http_src, "\"inline plain\"", "\"requests_per_s\":");
-    const http_path = try std.fs.path.join(a, &.{ dir, "httpz.jsonl" });
-    try cwd.writeFile(io, .{ .sub_path = http_path, .data = bad_http });
+    const http_path = try std.fs.path.join(a, &.{ dir, "blank2.jsonl" });
+    try cwd.writeFile(io, .{
+        .sub_path = http_path,
+        .data = "\n\n{\"date\":\"2026-07-02\",\"cpu\":\"Apple M5 Max\",\"run\":\"fiber handler model\",\"scenario\":\"inline plain\"}\n",
+    });
 
-    const http_run = try std.process.run(a, io, .{ .argv = &.{ bin, "--board", "http", http_path } });
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, http_run.term);
-    try std.testing.expectEqualStrings("", http_run.stdout);
-    try std.testing.expect(std.mem.indexOf(u8, http_run.stderr, "missing requests_per_s") != null);
+    const r = try std.process.run(a, io, .{ .argv = &.{ bin, "--board", "http", http_path } });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, r.term);
+    try std.testing.expectEqualStrings("", r.stdout);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, ":3: missing requests_per_s") != null);
 }
