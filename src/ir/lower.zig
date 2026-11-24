@@ -5836,6 +5836,7 @@ pub const Lowering = struct {
     pub const lowerObjcStaticCall = lower_ffi.lowerObjcStaticCall;
     pub const lowerRuntimeStaticCall = lower_ffi.lowerRuntimeStaticCall;
     pub const lowerSuperCall = lower_ffi.lowerSuperCall;
+    pub const superMethod = lower_ffi.superMethod;
     pub const registerRuntimeClassDecl = lower_ffi.registerRuntimeClassDecl;
     pub const resolveObjcParentName = lower_ffi.resolveObjcParentName;
     pub const declareObjcDefinedStateIvarGlobal = lower_ffi.declareObjcDefinedStateIvarGlobal;

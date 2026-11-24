@@ -5979,6 +5979,17 @@ fn coerceDemands(self: *Lowering, tys: []const TypeId) []const ParamDemand {
     return out;
 }
 
+/// The slots a runtime-class method's written arguments fill, `Self` naming
+/// the class `fcd`. An instance method's leading `*Self` is bound by the
+/// receiver, not written at the call site.
+fn runtimeMethodDemands(self: *Lowering, fcd: *const ast.RuntimeClassDecl, md: ast.RuntimeMethodDecl) []const ParamDemand {
+    const start: usize = if (md.is_static) 0 else 1;
+    if (md.params.len <= start) return &.{};
+    const out = self.alloc.alloc(ParamDemand, md.params.len - start) catch return &.{};
+    for (md.params[start..], out) |p_node, *d| d.* = .{ .coerce = self.resolveRuntimeClassMemberType(fcd, p_node) };
+    return out;
+}
+
 fn variantParamTypes(self: *Lowering, ty: TypeId, name: []const u8) ?[]const ParamDemand {
     if (ty.isBuiltin()) return null;
     const info = self.module.types.get(ty);
@@ -6022,6 +6033,12 @@ pub fn resolveCallParamTypes(
         // Args map directly to all declared params (no receiver prepend).
         if (qualified_selected) return astCalleeParamTypes(self, sel_author.?.decl, c.args);
 
+        if (fa.object.data == .identifier and std.mem.eql(u8, fa.object.data.identifier.name, "super")) {
+            const fcd = self.current_runtime_class orelse return &.{};
+            const found = self.superMethod(fcd, fa.field) orelse return &.{};
+            return runtimeMethodDemands(self, found.fcd, found.method);
+        }
+
         if (fa.object.data == .call and self.isTypeReturningCallNode(fa.object)) {
             if (variantParamTypes(self, self.resolveTypeArg(fa.object), fa.field)) |params| return params;
         }
@@ -6054,14 +6071,8 @@ pub fn resolveCallParamTypes(
             }
         }
 
-        // Runtime-class class method (`Alias.method(args)`): the written
-        // args supply every declared param.
         if (self.findRuntimeClassMethod(fa.object, fa.field)) |found| {
-            const demands = self.alloc.alloc(ParamDemand, found.method.params.len) catch return &.{};
-            for (found.method.params, demands) |p_node, *d| {
-                d.* = .{ .coerce = self.resolveRuntimeClassMemberType(found.fcd, p_node) };
-            }
-            return demands;
+            return runtimeMethodDemands(self, found.fcd, found.method);
         }
 
         // Namespace/static call: `Type.method(args)` where `Type` is a type
@@ -6194,19 +6205,10 @@ pub fn resolveCallParamTypes(
         // casts inside e.g. a `BOOL`-returning method body.
         if (self.receiverRuntimeClass(obj_ty)) |fcd| {
             if (self.findRuntimeMethodInChain(fcd, fa.field)) |found| {
-                const md = found.method;
                 const saved_fc = self.current_runtime_class;
                 defer self.current_runtime_class = saved_fc;
                 self.current_runtime_class = found.fcd;
-                const user_param_start: usize = if (md.is_static) 0 else 1;
-                if (md.params.len > user_param_start) {
-                    var demands = std.ArrayList(ParamDemand).empty;
-                    for (md.params[user_param_start..]) |p_node| {
-                        demands.append(self.alloc, .{ .coerce = self.resolveType(p_node) }) catch unreachable;
-                    }
-                    return demands.items;
-                }
-                return &.{};
+                return runtimeMethodDemands(self, found.fcd, found.method);
             }
         }
         if (self.getStructTypeName(obj_ty)) |sname| {
