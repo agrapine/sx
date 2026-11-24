@@ -4,20 +4,15 @@ const math = @import("math");
 const build_zon = @import("build.zig.zon");
 
 pub fn build(b: *std.Build) void {
+    var target_query = b.standardTargetOptionsQueryOnly(.{});
     // On a macOS host the default target names the host's macOS version. That
     // makes it non-native, so zig compiles sx, the shims and its libc++
     // against the macOS libc zig bundles instead of the host SDK. Zig 0.16.0
     // cannot compile its libc++ against the macOS 27.2 SDK: in C++20 that
     // math.h leaves INFINITY to a `__need_infinity_nan` the bundled float.h
     // does not know.
-    const host_os = b.graph.host.result.os;
-    const default_target: std.Target.Query = if (builtin.os.tag == .macos) .{
-        .os_tag = .macos,
-        .os_version_min = .{ .semver = host_os.version_range.semver.min },
-        .os_version_max = .{ .semver = host_os.version_range.semver.max },
-    } else .{};
-    var target_query = b.standardTargetOptionsQueryOnly(.{ .default_target = default_target });
     if (builtin.os.tag == .macos and target_query.os_tag == null) {
+        const host_os = b.graph.host.result.os;
         target_query.os_tag = .macos;
         target_query.os_version_min = .{ .semver = host_os.version_range.semver.min };
         target_query.os_version_max = .{ .semver = host_os.version_range.semver.max };
