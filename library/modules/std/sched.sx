@@ -161,6 +161,9 @@ sched :: scope {
         // Opened at the first wait, so a scheduler that never waits holds no
         // descriptor.
         loop: ?event.Loop;
+        // Optional borrowed loop shared with an outer loop such as http.Server.
+        sharedLoop: ?*event.Loop;
+        sharedUdata: i64;
 
         // Construct a scheduler BY VALUE (allocator value-return convention).
         // Captures the current `context.allocator` into `ownAllocator` — fibers and
@@ -176,7 +179,8 @@ sched :: scope {
                 idleHead = null, idleTail = null,
                 ownAllocator = context.allocator,
                 nextId = 0, nSpawned = 0, nSuspended = 0,
-                timers = .{}, nextTimer = 1, fdWaiters = .{}, freeHead = null, freeCount = 0, loop = null
+                timers = .{}, nextTimer = 1, fdWaiters = .{}, freeHead = null, freeCount = 0,
+                loop = null, sharedLoop = null, sharedUdata = 0
             };
         }
 
@@ -305,14 +309,15 @@ sched :: scope {
             if d := deadlineNs { id = addTimer(self, d, cur); }
             self.suspendSelf();
             if t := id { removeTimerId(self, t); }
-            leaveFdWait(self, cur);
+            if !cur.fdReady or (wants.read and wants.write) { leaveFdWait(self, cur); }
             if cur.fdReady { return .ready; }
             if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
             return .woken;
         }
 
-        // The scheduler's loop, opened at its first use.
+        // The scheduler's loop, borrowed from an outer loop or opened at its first use.
         loopRef :: (self: *Scheduler) -> *event.Loop {
+            if lp := self.sharedLoop { return lp; }
             if self.loop == null {
                 lp, e := event.Loop.init();
                 if e {
@@ -322,6 +327,22 @@ sched :: scope {
                 self.loop = lp;
             }
             return *self.loop?!;
+        }
+
+        attachLoop :: (self: *Scheduler, lp: *event.Loop, udata: i64) -> bool {
+            if self.loop != null { return false; }
+            self.sharedLoop = lp;
+            self.sharedUdata = udata;
+            return true;
+        }
+
+        detachLoop :: (self: *Scheduler) {
+            self.sharedLoop = null;
+        }
+
+        onFdEvent :: (self: *Scheduler, ev: event.Event) {
+            if ev.readable or ev.eof or ev.err { fireFd(self, ev.fd, .read); }
+            if ev.writable or ev.err or (ev.eof and !ev.readable) { fireFd(self, ev.fd, .write); }
         }
 
         // The descriptor of the scheduler's loop. It is readable while a wait
@@ -566,6 +587,12 @@ sched :: scope {
         // fibers that still wait. The loop takes the waits of the fibers
         // before `poll` returns, so a loop that watches `loopFd` sees them.
         poll :: (self: *Scheduler, deadlineNs: i64) -> i64 {
+            if self.sharedLoop != null {
+                fireTimers(self);
+                self.runReady();
+                if fireTimers(self) > 0 { self.runReady(); }
+                return self.nSuspended;
+            }
             self.runReady();
             if self.waitOnce(deadlineNs) > 0 { self.runReady(); }
             if self.loop != null {
@@ -1021,7 +1048,8 @@ T
     addFdWaiter :: (self: *Scheduler, fd: i32, want: FdWant, f: *Fiber) {
         if !hasFdWaiter(self, fd, want) {
             lp := self.loopRef();
-            e := if want == .read then lp.addRead(fd, fd.(i64)) else lp.addWrite(fd, fd.(i64));
+            udata := if self.sharedLoop != null then self.sharedUdata else fd.(i64);
+            e := if want == .read then lp.addRead(fd, udata) else lp.addWrite(fd, udata);
             if e {
                 print("sched: the loop refused a wait on fd {}\n", fd);
                 c.abort();

@@ -756,6 +756,8 @@ private LISTENER_UDATA :i64: 0xFFFFFFFF;
 private WAKE_UDATA :i64: 0xFFFFFFFE;
 // The loop of Config.fibers, readable while a wait of a fiber is ready.
 private FIBERS_UDATA :i64: 0xFFFFFFFD;
+// Direct fd readiness events for fibers sharing `Server.loop`.
+private FIBER_FD_UDATA :i64: 0xFFFFFFFC;
 
 // storage for one cached IMF-fixdate (29 bytes used; struct-wrapped
 // so it can carry a `.{}` field default, like thread.MutexBuf).
@@ -1381,6 +1383,7 @@ Server :: struct {
     fiberDoneN: i64 = 0;
     // how many HTTP/2 connections ended by themselves (see Conn.h2Ended).
     h2EndedN: i64 = 0;
+    fibersAttached: bool = false;
     // set by both fiber spawn sites. finalizeFibers can
     // DISPATCH a new fiber (writeMore → serveBuffered → tryServeOne on
     // pipelined bytes) after this tick's drive already ran — without the
@@ -1619,11 +1622,6 @@ Server :: struct {
         swe := false;
         lp.addWake(WAKE_UDATA) catch { swe = true; };
         if swe { closeListener(lfd, cfg.unixPath); raise .Loop; }
-        if cfg.fibers != null {
-            fre := false;
-            lp.addRead(cfg.fibers.loopFd(), FIBERS_UDATA) catch { fre = true; };
-            if fre { closeListener(lfd, cfg.unixPath); raise .Loop; }
-        }
 
         oa := context.allocator;
         slots : [*]Conn = mem.alloc(oa, Conn, cfg.maxConn).ptr;
@@ -1741,6 +1739,7 @@ Server :: struct {
         // ready or its timer is due; else it stays parked.
         if self.cfg.fibers != null {
             self.cfg.fibers.drive();
+            self.cfg.fibers.detachLoop();
             self.fiberDoneN = 0;
         }
         i = 0;
@@ -1945,11 +1944,20 @@ Server :: struct {
         conn.streamDone = false;
     }
 
+    ensureFibersAttached :: (self: *Server) {
+        if self.fibersAttached or self.cfg.fibers == null { return; }
+        self.fibersAttached = true;
+        if !self.cfg.fibers.attachLoop(*self.loop, FIBER_FD_UDATA) {
+            self.loop.addRead(self.cfg.fibers.loopFd(), FIBERS_UDATA) catch {};
+        }
+    }
+
     // ── the tick: one bounded loop iteration ─────────────────────────
     //
     // Waits at most `maxWaitMs` (sooner when a connection deadline is
     // nearer), services every ready fd, then evicts expired connections.
     tick :: (self: *Server, maxWaitMs: i64) -> !HttpErr {
+        self.ensureFibersAttached();
         // The nearest wake-up hint is the heap min — O(1), not a
         // full-slot scan. A stale top (recycled slot, extended
         // deadline) only wakes the loop early; the sweep discards it.
@@ -1980,6 +1988,10 @@ Server :: struct {
                 continue;
             }
             if ev.udata == FIBERS_UDATA { continue; }   // the drive below wakes them
+            if ev.udata == FIBER_FD_UDATA {
+                self.cfg.fibers.onFdEvent(ev);
+                continue;
+            }
             if ev.user or ev.udata == WAKE_UDATA {
                 self.drainCompletions();
                 self.resumeBodyPumps();     // a worker drained a stalled channel
