@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
@@ -98,6 +99,10 @@ func unary(r *run, c pb.InteropClient) {
 	big := pad(200000, 1)
 	f, err = c.GetFeature(ctx, &pb.Point{Latitude: -2, Pad: big})
 	r.check("a request and a response of 200000 bytes go through", err == nil && f.Name == "echo" && bytes.Equal(f.Blob, big))
+
+	gz := pad(20000, 5)
+	f, err = c.GetFeature(ctx, &pb.Point{Latitude: -4, Pad: gz}, grpc.UseCompressor(gzip.Name))
+	r.check(fmt.Sprintf("a gzip-compressed request and response go through (%v)", err), err == nil && f.Name == "gzip-echo" && bytes.Equal(f.Blob, gz))
 }
 
 func unknown(r *run, conn *grpc.ClientConn) {

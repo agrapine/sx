@@ -1,0 +1,97 @@
+// gRPC supports gzip message compression on client and server via
+// grpc-encoding and grpc-accept-encoding, and enforces maxMessageBytes on the
+// decompressed payload.
+@import "modules/std.sx";
+@import "modules/std/grpc.sx";
+guide :: @import "grpc/guide.pb.sx";
+
+inline if @run proto.refresh("grpc/guide.proto", "grpc/guide.pb.sx") {
+    @error("guide.pb.sx was behind: build again");
+}
+
+Atlas :: struct {}
+
+impl guide.Guide for Atlas {
+    getFeature :: (self: *Atlas, req: guide.Point) -> (guide.Feature, !grpc.Error) {
+        n := req.longitude.(i64);
+        if n <= 0 { n = 64; }
+        name := context.allocator.alloc(u8, n);
+        for i in 0..n { name[i] = ('a' + (i % 4)).(u8); }
+        guide.Feature{ name = name, location = req }
+    }
+
+    listFeatures :: (self: *Atlas, req: guide.Rectangle, responses: grpc.Send(guide.Feature)) -> !grpc.Error {
+        for i in 0..3 {
+            try responses.send(.{ name = format("compressed-feature-{}", i) });
+        }
+    }
+
+    recordRoute :: (self: *Atlas, requests: grpc.Recv(guide.Point)) -> (guide.Summary, !grpc.Error) {
+        count : i32 = 0;
+        while p := try requests.recv() { count += 1; }
+        guide.Summary{ pointCount = count }
+    }
+}
+
+serveMain :: (arg: *void) -> *void abi(.c) {
+    server : *grpc.Server = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } { server.run(); }
+    null
+}
+
+main :: () -> i32 {
+    atlas := Atlas{};
+    server := grpc.Server.init(.{ port = 0, bindAddr = "127.0.0.1", encoding = .gzip, maxMessageBytes = 256 }) catch |e| {
+        print("init: {}\n", e);
+        return 1;
+    };
+    guide.registerGuide(*server, *atlas);
+    t, te := thread.Thread.spawn(serveMain, *server);
+    if te { return 1; }
+
+    addr := format("127.0.0.1:{}", server.port());
+
+    ch := grpc.dial(addr, .{ encoding = .gzip }) catch |e| { print("dial: {}\n", e); return 1; };
+    client := guide.GuideClient{ channel = *ch };
+
+    // Gzip request + gzip response round trip (unary and server streaming).
+    f := client.getFeature(.{ latitude = 11, longitude = 1000 }) catch |e| { print("unary: {}\n", e); return 1; };
+    print("unary gzip: len={}, lat={}\n", f.name.len, f.location?!.latitude);
+
+    stream := client.listFeatures(.{}) catch |e| { print("list: {}\n", e); return 1; };
+    while item := stream.recv() catch |e| { print("recv: {}\n", e); null } {
+        print("stream gzip: {}\n", item.name);
+    }
+
+    // Client enforces maxMessageBytes on the decompressed response payload:
+    // 2000 repetitive bytes compress to < 64 bytes on the wire.
+    smallClient := grpc.dial(addr, .{ encoding = .gzip, maxMessageBytes = 128 }) catch |e| { print("dial small: {}\n", e); return 1; };
+    sc := guide.GuideClient{ channel = *smallClient };
+    _, tooBigResp := sc.getFeature(.{ latitude = 1, longitude = 2000 });
+    print("client decompressed limit: {}\n", @errorName(tooBigResp));
+    smallClient.close();
+
+    // Server enforces maxMessageBytes (256) on the decompressed request payload:
+    // a 2000-byte repetitive Feature sent via unary compresses to < 64 bytes.
+    bigName := context.allocator.alloc(u8, 2000);
+    for i in 0..2000 { bigName[i] = 'z'; }
+    bigReq := guide.Feature{ name = bigName };
+    _, tooBigReq := ch.unary(guide.Feature, "/guide.Guide/GetFeature", *bigReq);
+    print("server decompressed limit: {}\n", @errorName(tooBigReq));
+
+    // Server rejects an unknown grpc-encoding with Unimplemented.
+    rawCh := grpc.dial(addr) catch |e| { print("dial raw: {}\n", e); return 1; };
+    rawClient := guide.GuideClient{ channel = *rawCh };
+    push .{ grpcOutgoing = .[.{ name = "grpc-encoding", value = "zstd" }] } {
+        _, badEnc := rawClient.getFeature(.{ latitude = 1 });
+        print("unknown encoding: {}\n", @errorName(badEnc));
+    }
+    rawCh.close();
+
+    ch.close();
+    server.stop();
+    t.join();
+    server.close();
+    0
+}

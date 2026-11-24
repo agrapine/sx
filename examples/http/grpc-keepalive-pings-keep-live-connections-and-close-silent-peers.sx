@@ -1,0 +1,170 @@
+// HTTP/2 keepalive PINGs keep live connections open during slow calls and
+// close connections whose peer stops answering PINGs.
+@import "modules/std.sx";
+@import "modules/std/grpc.sx";
+guide :: @import "grpc/guide.pb.sx";
+
+inline if @run proto.refresh("grpc/guide.proto", "grpc/guide.pb.sx") {
+    @error("guide.pb.sx was behind: build again");
+}
+
+SlowAtlas :: struct {}
+
+impl guide.Guide for SlowAtlas {
+    getFeature :: (self: *SlowAtlas, req: guide.Point) -> (guide.Feature, !grpc.Error) {
+        if req.longitude > 0 {
+            context.io.sleepUntil(time.monoNs() + req.longitude.(i64) * 1000000) catch {
+                raise grpc.Error.Cancelled{"cancelled"};
+            };
+        }
+        guide.Feature{ name = "alive", location = req }
+    }
+}
+
+serveMain :: (arg: *void) -> *void abi(.c) {
+    server : *grpc.Server = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } { server.run(); }
+    null
+}
+
+SilentPeer :: struct {
+    listener: i32;
+    sawPing: bool = false;
+    closed: bool = false;
+}
+
+readExact :: (fd: i32, n: i64) -> ?[]u8 {
+    out := context.allocator.alloc(u8, n);
+    got := 0;
+    while got < n {
+        k := c.read(fd, *out[got], n - got);
+        if k <= 0 { return null; }
+        got += k;
+    }
+    out
+}
+
+writeFrame :: (fd: i32, kind: i64, flags: i64, stream: i64, payload: []u8) {
+    head : [9]u8 = .[
+        (payload.len >> 16).(u8), (payload.len >> 8).(u8), payload.len.(u8), kind.(u8), flags.(u8),
+        (stream >> 24).(u8), (stream >> 16).(u8), (stream >> 8).(u8), stream.(u8),
+    ];
+    socket.sendNoSigpipe(fd, *head[0], 9);
+    if payload.len > 0 { socket.sendNoSigpipe(fd, payload.ptr, payload.len); }
+}
+
+// Accepts one HTTP/2 connection, sends SETTINGS, reads incoming frames without
+// acknowledging PINGs, and records whether the client sent a PING and closed.
+silentServerMain :: (arg: *void) -> *void abi(.c) {
+    p : *SilentPeer = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        addr : socket.SockAddr = ---;
+        addrLen : u32 = 16;
+        fd := socket.accept(p.listener, *addr, *addrLen);
+        if fd < 0 { return null; }
+        socket.setIoTimeout(fd, 2000);
+        if readExact(fd, 24) == null { c.close(fd); return null; }
+        writeFrame(fd, 0x4, 0, 0, .[]);
+        while true {
+            head := readExact(fd, 9) ?? {
+                p.closed = true;
+                break;
+            };
+            length := (head[0].(i64) << 16) | (head[1].(i64) << 8) | head[2].(i64);
+            kind := head[3].(i64);
+            flags := head[4].(i64);
+            if length > 0 {
+                if readExact(fd, length) == null {
+                    p.closed = true;
+                    break;
+                }
+            }
+            if kind == 0x6 and (flags & 0x1) == 0 {
+                p.sawPing = true;
+            }
+        }
+        c.close(fd);
+    }
+    null
+}
+
+main :: () -> i32 {
+    atlas := SlowAtlas{};
+    server := grpc.Server.init(.{
+        port = 0, bindAddr = "127.0.0.1",
+        keepaliveIntervalMs = 80, keepaliveTimeoutMs = 120,
+    }) catch |e| { print("init: {}\n", e); return 1; };
+    guide.registerGuide(*server, *atlas);
+    st, ste := thread.Thread.spawn(serveMain, *server);
+    if ste { return 1; }
+
+    // 1. Live slow call outlasts keepalive interval + timeout because both sides ACK PINGs.
+    ch := grpc.dial(format("127.0.0.1:{}", server.port()), .{
+        keepaliveIntervalMs = 80, keepaliveTimeoutMs = 120,
+    }) catch |e| { print("dial: {}\n", e); return 1; };
+    client := guide.GuideClient{ channel = *ch };
+    f := client.getFeature(.{ latitude = 1, longitude = 300 }) catch |e| { print("live call: {}\n", e); return 1; };
+    print("live slow call: {}\n", f.name);
+    ch.close();
+
+    // 2. Server closes a silent client that never answers its keepalive PING.
+    cfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    saddr := socket.sockaddrIn(server.port(), 0x0100007F);
+    if socket.connect(cfd, *saddr, 16) != 0 { print("raw connect failed\n"); return 1; }
+    socket.setIoTimeout(cfd, 2000);
+    preface := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    socket.sendNoSigpipe(cfd, preface.ptr, preface.len);
+    writeFrame(cfd, 0x4, 0, 0, .[]);
+    serverPinged := false;
+    serverClosed := false;
+    while true {
+        head := readExact(cfd, 9) ?? {
+            serverClosed = true;
+            break;
+        };
+        length := (head[0].(i64) << 16) | (head[1].(i64) << 8) | head[2].(i64);
+        kind := head[3].(i64);
+        flags := head[4].(i64);
+        if length > 0 {
+            if readExact(cfd, length) == null {
+                serverClosed = true;
+                break;
+            }
+        }
+        if kind == 0x6 and (flags & 0x1) == 0 {
+            serverPinged = true;
+        }
+    }
+    c.close(cfd);
+    print("server pinged silent client: {}, closed: {}\n", serverPinged, serverClosed);
+
+    server.stop();
+    st.join();
+    server.close();
+
+    // 3. Client closes a silent server that never answers its keepalive PING.
+    listener := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    laddr, _ := socket.parseAddr("127.0.0.1", 0);
+    socket.bindTo(listener, *laddr);
+    socket.listen(listener, 4);
+    lport := socket.localPort(listener)?!;
+    peer := SilentPeer{ listener = listener };
+    pt, pte := thread.Thread.spawn(silentServerMain, *peer);
+    if pte { return 1; }
+
+    deadCh := grpc.dial(format("127.0.0.1:{}", lport), .{
+        keepaliveIntervalMs = 80, keepaliveTimeoutMs = 80,
+    }) catch |e| { print("dial silent: {}\n", e); return 1; };
+    deadClient := guide.GuideClient{ channel = *deadCh };
+    start := time.monoNs();
+    _, deadErr := deadClient.getFeature(.{ latitude = 1 });
+    took := (time.monoNs() - start) / 1000000;
+    deadCh.close();
+    pt.join();
+    c.close(listener);
+    print("client silent server: {}, timely: {}, peer saw ping: {}, closed: {}\n",
+        @errorName(deadErr), took >= 140 and took < 1500, peer.sawPing, peer.closed);
+    0
+}
