@@ -482,6 +482,7 @@ pub fn discoverStdlibPaths(allocator: std.mem.Allocator) ![]const []const u8 {
 const builtin = @import("builtin");
 
 extern "c" fn _NSGetExecutablePath(buf: [*]u8, len: *u32) c_int;
+extern "c" fn realpath(path: [*:0]const u8, resolved: ?[*]u8) ?[*:0]u8;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 extern "c" fn getcwd(buf: [*]u8, size: usize) ?[*:0]u8;
 
@@ -503,8 +504,12 @@ pub fn selfExePath(allocator: std.mem.Allocator) ![]const u8 {
         .macos, .ios => {
             var len: u32 = buf.len;
             if (_NSGetExecutablePath(&buf, &len) != 0) return error.PathBufferTooSmall;
-            const span = std.mem.sliceTo(&buf, 0);
-            return try allocator.dupe(u8, span);
+            const raw = std.mem.sliceTo(&buf, 0);
+            var resolved: [4096]u8 = undefined;
+            if (realpath(@ptrCast(&buf), &resolved)) |ptr| {
+                return try allocator.dupe(u8, std.mem.span(ptr));
+            }
+            return try allocator.dupe(u8, raw);
         },
         .linux => {
             // Zig 0.16 moved the filesystem API to the io-based `std.Io.Dir`

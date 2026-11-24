@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const corpus_paths = @import("corpus_paths");
 
 var g_threaded: ?std.Io.Threaded = null;
@@ -36,6 +37,46 @@ test "sx without arguments prints usage and exits 0" {
     const r = try runSx(arena.allocator(), &.{});
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
     try std.testing.expect(std.mem.startsWith(u8, r.stderr, "Usage: sx "));
+}
+
+test "--version and -V print the compiler version to stdout and exit 0" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const expected = "sx " ++ build_options.version ++ "\n";
+    for ([_][]const u8{ "--version", "-V" }) |flag| {
+        const r = try runSx(arena.allocator(), &.{flag});
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+        try std.testing.expectEqualStrings(expected, r.stdout);
+        try std.testing.expectEqualStrings("", r.stderr);
+    }
+}
+
+test "a symlinked sx finds its sibling library outside the repository" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dirbuf: [4096]u8 = undefined;
+    const dirlen = try tmp.dir.realPath(io, &dirbuf);
+    const abs_tmp = dirbuf[0..dirlen];
+
+    try tmp.dir.createDirPath(io, "bin");
+    try tmp.dir.symLink(io, corpus_paths.sx_exe, "bin/sx", .{});
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sample.sx",
+        .data = "@import \"modules/std.sx\";\nmain :: () { print(\"ok\\n\"); }\n",
+    });
+
+    const link_sx = try std.fs.path.join(a, &.{ abs_tmp, "bin", "sx" });
+    const r = try std.process.run(a, io, .{
+        .argv = &.{ link_sx, "run", "sample.sx" },
+        .cwd = .{ .path = abs_tmp },
+    });
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+    try std.testing.expectEqualStrings("ok\n", r.stdout);
 }
 
 test "--uses-non-exempt-encryption writes ITSAppUsesNonExemptEncryption into the bundle's Info.plist" {

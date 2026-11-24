@@ -1,5 +1,6 @@
 const std = @import("std");
 const sx = @import("sx");
+const build_options = @import("build_options");
 
 pub fn main(init: std.process.Init) !void {
     const allocator = sx.heap.allocator;
@@ -16,6 +17,12 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const command = args[1];
+
+    if (std.mem.eql(u8, command, "--version") or std.mem.eql(u8, command, "-V")) {
+        const line = "sx " ++ build_options.version ++ "\n";
+        _ = std.c.write(1, line.ptr, line.len);
+        return;
+    }
 
     // LSP subcommand doesn't need a file argument
     if (std.mem.eql(u8, command, "lsp")) {
@@ -517,6 +524,7 @@ fn printUsage() void {
         \\  --cache             Enable build caching
         \\  --emit-obj          Keep the debuggable object (DWARF; implies -O0) for lldb/gdb
         \\  --time              Show compilation timing breakdown
+        \\  --version, -V       Print compiler version
         \\
     , .{});
 }
