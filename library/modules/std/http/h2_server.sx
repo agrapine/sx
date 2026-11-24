@@ -65,11 +65,15 @@ H2ServerStream :: struct {
     method: string = "";
     path: string = "";
     authority: string = "";
+    // Backing bytes for `method`, `path` and `authority`.
+    meta: List(u8);
     headersRaw: List(u8);
     // Bytes of the body that came and that the handler did not read, from
     // `inAt` on.
     inbox: List(u8);
     inAt: i64 = 0;
+    // Per-stream handler arena, reset on reuse.
+    arena: mem.Arena;
     recvEnded: bool = false;
     // The bytes the peer can still send under the window of the stream.
     recvWindow: i64 = H2_DEFAULT_WINDOW;
@@ -98,6 +102,7 @@ H2ServerConn :: struct {
     // passes again.
     tlsPending: ?i64 = null;
     streams: List(*H2ServerStream);
+    spare: List(*H2ServerStream);
     fragments: List(u8);
     blockStream: ?i64 = null;
     blockEnd: bool = false;
@@ -138,7 +143,7 @@ H2ServerConn :: struct {
             a = a, fd = fd, tls = tls, opts = opts,
             decoder = HpackDecoder.init(a),
             inbuf = .{ allocator = a }, out = .{ allocator = a },
-            streams = .{ allocator = a }, fragments = .{ allocator = a },
+            streams = .{ allocator = a }, spare = .{ allocator = a }, fragments = .{ allocator = a },
         };
         h.inbuf.ensureCapacity(H2S_READ + initial.len);
         h2Put(*h.inbuf, initial);
@@ -477,14 +482,15 @@ H2ServerConn :: struct {
             self.resetStream(id, H2_REFUSED_STREAM);
             return;
         }
-        s := mem.create(self.a, H2ServerStream);
-        s.* = H2ServerStream{
-            conn = self, id = id, canceled = atomic.Atomic(bool).init(false),
-            headersRaw = .{ allocator = self.a }, inbox = .{ allocator = self.a },
-            recvEnded = end, window = .{ send = self.flow.initial },
-        };
+        s := self.takeStream(id, end);
         valid := true;
         regular := false;
+        methodOff := 0;
+        methodLen := 0;
+        pathOff := 0;
+        pathLen := 0;
+        authOff := 0;
+        authLen := 0;
         for f in fields {
             if !h2Pseudo(f.name) {
                 regular = true;
@@ -495,19 +501,87 @@ H2ServerConn :: struct {
                 continue;
             }
             if regular { valid = false; }
-            if f.name == ":method" { s.method = mem.clone(self.a, f.value); }
-            else if f.name == ":path" { s.path = mem.clone(self.a, f.value); }
-            else if f.name == ":authority" { s.authority = mem.clone(self.a, f.value); }
-            else if f.name != ":scheme" { valid = false; }
+            if f.name == ":method" {
+                methodOff = s.meta.len;
+                methodLen = f.value.len;
+                h2Put(*s.meta, f.value);
+            } else if f.name == ":path" {
+                pathOff = s.meta.len;
+                pathLen = f.value.len;
+                h2Put(*s.meta, f.value);
+            } else if f.name == ":authority" {
+                authOff = s.meta.len;
+                authLen = f.value.len;
+                h2Put(*s.meta, f.value);
+            } else if f.name != ":scheme" {
+                valid = false;
+            }
         }
+        if methodLen > 0 { s.method = s.meta.items[methodOff .. methodOff + methodLen]; }
+        if pathLen > 0 { s.path = s.meta.items[pathOff .. pathOff + pathLen]; }
+        if authLen > 0 { s.authority = s.meta.items[authOff .. authOff + authLen]; }
         if !valid or s.method.len == 0 or s.path.len == 0 {
-            freeStream(s);
+            self.recycleStream(s);
             self.resetStream(id, H2_PROTOCOL_ERROR);
             return;
         }
         self.streams.append(s);
         self.refs += 1;
         s.task = context.io.spawnRaw(@reinterpret(*void, h2RunStream), s, .{ cancelFlag = *s.canceled });
+    }
+
+    takeStream :: (self: *H2ServerConn, id: i64, end: bool) -> *H2ServerStream {
+        s : *H2ServerStream = null;
+        if self.spare.len > 0 {
+            s = self.spare.items[self.spare.len - 1];
+            self.spare.items.len -= 1;
+            s.* = H2ServerStream{
+                conn = self, id = id, canceled = atomic.Atomic(bool).init(false),
+                meta = s.meta, headersRaw = s.headersRaw, inbox = s.inbox, arena = s.arena,
+                recvEnded = end, window = .{ send = self.flow.initial },
+            };
+        } else {
+            s = mem.create(self.a, H2ServerStream);
+            s.* = H2ServerStream{
+                conn = self, id = id, canceled = atomic.Atomic(bool).init(false),
+                meta = .{ allocator = self.a }, headersRaw = .{ allocator = self.a },
+                inbox = .{ allocator = self.a }, arena = mem.Arena.init(self.a, 65536),
+                recvEnded = end, window = .{ send = self.flow.initial },
+            };
+        }
+        s
+    }
+
+    recycleStream :: (self: *H2ServerConn, s: *H2ServerStream) {
+        if self.dead {
+            freeStream(s);
+            return;
+        }
+        if s.arena.first != null and s.arena.first.cap > 131072 {
+            s.arena.deinit();
+            s.arena = mem.Arena.init(self.a, 65536);
+        } else {
+            s.arena.reset();
+        }
+        if s.inbox.cap > 65536 {
+            s.inbox.deinit();
+            s.inbox = .{ allocator = self.a };
+        } else {
+            s.inbox.clear();
+        }
+        if s.headersRaw.cap > 16384 {
+            s.headersRaw.deinit();
+            s.headersRaw = .{ allocator = self.a };
+        } else {
+            s.headersRaw.clear();
+        }
+        if s.meta.cap > 4096 {
+            s.meta.deinit();
+            s.meta = .{ allocator = self.a };
+        } else {
+            s.meta.clear();
+        }
+        self.spare.append(s);
     }
 
     connectionFrame :: (self: *H2ServerConn, frame: H2Frame) -> !H2Err {
@@ -634,6 +708,8 @@ H2ServerConn :: struct {
     end :: (self: *H2ServerConn) {
         self.dead = true;
         for s in self.streams.items { self.cancel(s); }
+        for s in self.spare.items { freeStream(s); }
+        self.spare.clear();
         if tls := self.tls { tls.close(); }
         self.tls = null;
         if self.stopping {
@@ -653,6 +729,7 @@ H2ServerConn :: struct {
     release :: (self: *H2ServerConn) {
         self.refs -= 1;
         if self.refs > 0 { return; }
+        self.spare.deinit();
         self.streams.deinit();
         a := self.a;
         a.deallocBytes(self);
@@ -670,7 +747,7 @@ H2ServerConn :: struct {
             if !s.recvEnded and !s.reset { self.resetStream(s.id, H2_NO_ERROR); }
             self.kick();
         }
-        freeStream(s);
+        self.recycleStream(s);
         self.release();
     }
 }
@@ -683,11 +760,10 @@ h2ServeConn :: (arg: *void) {
 
 private freeStream :: (s: *H2ServerStream) {
     a := s.conn.a;
+    s.arena.deinit();
+    s.meta.deinit();
     s.headersRaw.deinit();
     s.inbox.deinit();
-    if s.method.len > 0 { mem.free(a, s.method); }
-    if s.path.len > 0 { mem.free(a, s.path); }
-    if s.authority.len > 0 { mem.free(a, s.authority); }
     a.deallocBytes(s);
 }
 
@@ -938,8 +1014,7 @@ private H2_INTERNAL_ERROR :: 0x2;
 private h2RunStream :: (arg: *void) {
     s : *H2ServerStream = arg;
     conn := s.conn;
-    arena := mem.Arena.init(conn.a, 65536);
-    push .{ allocator = arena } {
+    push .{ allocator = s.arena } {
         req : Request = .{
             method = s.method, path = s.path, version = "HTTP/2",
             authority = s.authority,
@@ -977,7 +1052,6 @@ private h2RunStream :: (arg: *void) {
             s.sendRest(*resp, s.method == "HEAD") catch {};
         }
     }
-    arena.deinit();
     s.task = null;
     conn.finish(s);
 }
