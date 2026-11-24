@@ -4,6 +4,12 @@
 @import "modules/std/c.sx";
 @import "modules/std/http/tls.sx";
 
+// A name/value header field, names lowercase on HTTP/2.
+H2Header :: struct {
+    name: string;
+    value: string;
+}
+
 // A content coding the blocking client can decode transparently. Identity is
 // represented by the absence of a value (`?ContentCoding = null`), so response
 // metadata cannot disagree through redundant bool/string fields.
@@ -28,7 +34,11 @@ BodyErr :: error {
 // call parks the handler's fiber while it must wait.
 BodyStream :: interface {
     read :: (self: *Self, dst: []u8) -> (i64, !BodyErr);
+    peek :: (self: *Self) -> ([]u8, bool, !BodyErr);
+    consume :: (self: *Self, n: i64);
+    waitData :: (self: *Self) -> !BodyErr;
     write :: (self: *Self, resp: *Response, bytes: []u8) -> !BodyErr;
+    reserve :: (self: *Self, resp: *Response, n: i64) -> (?[]u8, !BodyErr);
     setDeadline :: (self: *Self, deadlineNs: ?i64);
     check :: (self: *Self) -> !BodyErr;
 }
@@ -51,6 +61,8 @@ Request :: struct {
     // holds the routable path regardless of the target form.
     authority: string = "";
     headersRaw: string = "";   // the raw header block (no request line)
+    // Decoded request headers over HTTP/2, names lowercase; empty over HTTP/1.
+    headers: []H2Header = .[];
     body: string = "";
     keepAlive: bool = true;
     // The per-request handler budget in ms (Config.handlerTimeoutMs;
@@ -180,6 +192,9 @@ Response :: struct {
     // Preformatted "Name: value\r\n" lines sent after the body. Over HTTP/1
     // the server does not send them.
     trailers: string = "";
+    // Structured HTTP/2 response headers and trailers appended by addHeader/addTrailer.
+    h2Headers: List(H2Header) = .{};
+    h2Trailers: List(H2Header) = .{};
     // The HTTP/2 stream of the response; null over HTTP/1.
     stream: ?BodyStream = null;
     // Over HTTP/1, the buffer that `write` joins the parts of the body in;
@@ -191,10 +206,13 @@ Response :: struct {
     // ── helpers (add only what's missing) ────────────────────────────
     setStatus :: (self: *Response, status: i64) { self.status = status; }
     setContentType :: (self: *Response, ct: string) { self.contentType = ct; }
-    // Append one preformatted "Name: value\r\n" header line. Concats
-    // through the current context allocator (the per-request arena), so
-    // the result lives exactly as long as the response build.
+    // Append one header field. Over HTTP/2 it appends directly to `h2Headers`;
+    // over HTTP/1 it concatenates a "Name: value\r\n" line into `extraHeaders`.
     addHeader :: (self: *Response, name: string, value: string) {
+        if self.stream != null {
+            self.h2Headers.append(.{ name = name, value = value });
+            return;
+        }
         line := concat(name, concat(": ", concat(value, "\r\n")));
         self.extraHeaders = concat(self.extraHeaders, line);
     }
@@ -206,9 +224,12 @@ Response :: struct {
         self.producerCtx = ctx;
     }
     disableCompression :: (self: *Response) { self.allowCompression = false; }
-    // Appends one "Name: value\r\n" line to the trailers, as addHeader does
-    // to the headers.
+    // Append one trailer field. Over HTTP/2 it appends directly to `h2Trailers`.
     addTrailer :: (self: *Response, name: string, value: string) {
+        if self.stream != null {
+            self.h2Trailers.append(.{ name = name, value = value });
+            return;
+        }
         line := concat(name, concat(": ", concat(value, "\r\n")));
         self.trailers = concat(self.trailers, line);
     }
@@ -265,9 +286,15 @@ Upgrade :: struct {
     state: *void = null;
 }
 
-// Case-insensitive header lookup in `headersRaw`: the value, borrowed from
-// it; "" when absent. `name` must be lowercase.
+// Case-insensitive header lookup in `headers` or `headersRaw`: the value,
+// borrowed from the request; "" when absent. `name` must be lowercase.
 findHeader :: (req: *Request, name: string) -> string {
+    if req.headers.len > 0 {
+        for h in req.headers {
+            if h.name == name { return h.value; }
+        }
+        return "";
+    }
     h := req.headersRaw;
     i := 0;
     while i < h.len {
@@ -298,9 +325,15 @@ findHeader :: (req: *Request, name: string) -> string {
 }
 
 // Count case-insensitive occurrences of a header `name` (lowercase) in
-// the raw header block. >1 Content-Length is a request-smuggling vector,
-// so the parser rejects it; this is the detector.
+// `headers` or the raw header block.
 countHeader :: (req: *Request, name: string) -> i64 {
+    if req.headers.len > 0 {
+        n := 0;
+        for h in req.headers {
+            if h.name == name { n += 1; }
+        }
+        return n;
+    }
     h := req.headersRaw;
     n := 0;
     i := 0;
