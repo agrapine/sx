@@ -143,6 +143,67 @@ exact corpus=incompressible level=10 strategy=fixed packed=1048752
 ```
 </details>
 
+## Board
+
+```sh
+./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+.sx-tmp/report --board zlib docs/benchmarks/compression.jsonl
+```
+
+### repetitive, level 1
+
+1,048,576 bytes in, 32,890 bytes out.
+
+| implementation | encode | time | against sx | decode | time | against sx |
+|---|---|---:|---:|---|---:|---:|
+| **sx** | `██████████████████████` | **440 µs** | **sx** | `███████████████████████▋` | **413 µs** | **sx** |
+| miniz | `████████████████████████` | 479 µs | +39.0 µs | `████████████████████████` | 420 µs | same |
+
+### repetitive, level 6
+
+1,048,576 bytes in, 5,658 bytes out.
+
+| implementation | encode | time | against sx | decode | time | against sx |
+|---|---|---:|---:|---|---:|---:|
+| **sx** | `████████████████████████` | **1,568 µs** | **sx** | `████████████████████████` | **296 µs** | **sx** |
+| miniz | `██████████████████████` | 1,436 µs | **−132 µs** | `███████████████████████▋` | 292 µs | same |
+
+### repetitive, level 9
+
+1,048,576 bytes in, 5,655 bytes out.
+
+| implementation | encode | time | against sx | decode | time | against sx |
+|---|---|---:|---:|---|---:|---:|
+| **sx** | `████████████████████████` | **1,566 µs** | **sx** | `████████████████████████` | **296 µs** | **sx** |
+| miniz | `██████████████████████` | 1,439 µs | **−127 µs** | `███████████████████████▋` | 291 µs | same |
+
+### incompressible, level 1
+
+1,048,576 bytes in, 1,049,567 bytes out.
+
+| implementation | encode | time | against sx | decode | time | against sx |
+|---|---|---:|---:|---|---:|---:|
+| **sx** | `████████████████████████` | **2,660 µs** | **sx** | `████████████████████████` | **2,220 µs** | **sx** |
+| miniz | `██████████████████████▉` | 2,539 µs | **−121 µs** | `███████████████████████▌` | 2,176 µs | same |
+
+### incompressible, level 6
+
+1,048,576 bytes in, 1,048,752 bytes out.
+
+| implementation | encode | time | against sx | decode | time | against sx |
+|---|---|---:|---:|---|---:|---:|
+| **sx** | `████████████████████▋` | **14.2 ms** | **sx** | `███████████████████████▍` | **281 µs** | **sx** |
+| miniz | `████████████████████████` | 16.5 ms | +2.3 ms | `████████████████████████` | 289 µs | same |
+
+### incompressible, level 9
+
+1,048,576 bytes in, 1,048,752 bytes out.
+
+| implementation | encode | time | against sx | decode | time | against sx |
+|---|---|---:|---:|---|---:|---:|
+| **sx** | `████████████████████▊` | **14.3 ms** | **sx** | `███████████████████████▍` | **281 µs** | **sx** |
+| miniz | `████████████████████████` | 16.5 ms | +2.2 ms | `████████████████████████` | 289 µs | same |
+
 ## Latency and exact output
 
 Speedup is `C time / SX time`; values above 1.000x mean SX is faster.

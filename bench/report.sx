@@ -1,0 +1,1267 @@
+// Prints benchmark tables and comparison boards from JSONL result files.
+//
+//   report <codec.jsonl> <call.jsonl>
+//   report --clients <call-clients.jsonl>
+//   report --bar <codec.jsonl> <call.jsonl> <call-clients.jsonl>
+//   report --board <codec|calls|client|client-streams|zlib|http> [--level <n>] <results.jsonl>
+
+@import "modules/std.sx";
+
+USAGE :: "usage:\n  report <codec.jsonl> <call.jsonl>\n  report --clients <call-clients.jsonl>\n  report --bar <codec.jsonl> <call.jsonl> <call-clients.jsonl>\n  report --board <codec|calls|client|client-streams|zlib|http> [--level <n>] <results.jsonl>\n";
+
+SHAPES : [5]string : .["small", "nested", "numbers", "strings", "large"];
+SHAPE_CONTENTS : [5]string : .[
+    "six scalars and a string of 25 bytes",
+    "two Branch and eight repeated Branch, each with a Leaf",
+    "four packed fields, 1,024 numbers",
+    "128 strings of 1 to 64 bytes",
+    "a Small, 1,000 Records and 16 KiB of bytes",
+];
+
+DECODERS : [10]string : .[
+    "upb", "upb-alias", "upb-fasttable", "upb-fasttable-alias", "protobuf-cpp",
+    "prost", "protobuf-go", "vtprotobuf", "vtprotobuf-unsafe", "sx",
+];
+ENCODERS : [6]string : .["upb", "protobuf-cpp", "prost", "protobuf-go", "vtprotobuf", "sx"];
+CODEC_BOARD_ROWS : [10]string : .[
+    "sx", "upb", "upb-alias", "upb-fasttable", "upb-fasttable-alias",
+    "protobuf-cpp", "prost", "protobuf-go", "vtprotobuf", "vtprotobuf-unsafe",
+];
+
+SERVERS : [5]string : .["cpp-cq", "cpp-callback", "tonic", "go", "sx"];
+CALL_BOARD_ROWS : [5]string : .["sx", "cpp-cq", "cpp-callback", "tonic", "go"];
+CLIENTS : [2]string : .["loadgen", "sx"];
+CLIENT_BOARD_ROWS : [2]string : .["sx", "loadgen"];
+TRANSPORTS : [2]string : .["h2c", "tls"];
+LOADS : [2]string : .["pingpong", "saturated"];
+KINDS : [2]string : .["unary", "stream"];
+
+EIGHTHS : [8]string : .["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+
+Direction :: enum {
+    lowerIsBetter;
+    higherIsBetter;
+}
+
+Unit :: enum {
+    ns;
+    us;
+    ms;
+    perSec;
+    mib;
+}
+
+Metric :: struct {
+    unit: Unit;
+    direction: Direction;
+    header: string;
+}
+
+Column :: struct {
+    name: string;
+    metric: Metric;
+}
+
+// `values` is indexed by `col * rows.len + row`.
+Block :: struct {
+    name: string;
+    line: string;
+    values: []?f64;
+}
+
+Board :: struct {
+    baseline: string;
+    rows: []string;
+    columns: []Column;
+    blocks: []Block;
+}
+
+ScaledUnit :: struct {
+    text: string;
+    scale: f64;
+}
+
+ColScale :: struct {
+    max: f64;
+    unit: ScaledUnit;
+}
+
+stepUnit :: (unit: Unit, maxVal: f64) -> ScaledUnit {
+    match unit {
+        case .ns: {
+            if maxVal >= 10000000.0 { return .{ text = "ms", scale = 1000000.0 }; }
+            if maxVal >= 10000.0 { return .{ text = "µs", scale = 1000.0 }; }
+            return .{ text = "ns", scale = 1.0 };
+        }
+        case .us: {
+            if maxVal >= 10000.0 { return .{ text = "ms", scale = 1000.0 }; }
+            return .{ text = "µs", scale = 1.0 };
+        }
+        case .ms: {
+            return .{ text = "ms", scale = 1.0 };
+        }
+        case .perSec: {
+            if maxVal >= 10000000.0 { return .{ text = "M/s", scale = 1000000.0 }; }
+            if maxVal >= 10000.0 { return .{ text = "k/s", scale = 1000.0 }; }
+            return .{ text = "/s", scale = 1.0 };
+        }
+        case .mib: {
+            if maxVal >= 10000.0 { return .{ text = "GiB", scale = 1024.0 }; }
+            return .{ text = "MiB", scale = 1.0 };
+        }
+    }
+}
+
+writeBar :: (w: Writer, val: f64, maxVal: f64, width: i64) {
+    if maxVal <= 0.0 or val <= 0.0 { return; }
+    eighths := (val / maxVal * (width * 8).(f64) + 0.5).(i64);
+    if eighths <= 0 { return; }
+    full := eighths / 8;
+    rem := eighths % 8;
+    w.write("`");
+    for 0..full { w.write("█"); }
+    if rem > 0 { w.write(EIGHTHS[rem]); }
+    w.write("`");
+}
+
+formatBoardNumber :: (val: f64, unit: string) -> string {
+    if val < 100.0 then format("{:,.1f} {}", val, unit) else format("{:,.0f} {}", val, unit)
+}
+
+writeBoard :: (w: Writer, board: *Board, headingLevel: i64) {
+    width := 48 / board.columns.len;
+    baseRow : ?i64 = null;
+    for r, ri in board.rows, 0.. {
+        if r == board.baseline { baseRow = ri; break; }
+    }
+
+    for block, bi in board.blocks, 0.. {
+        if bi > 0 { w.write("\n"); }
+        for 0..headingLevel { w.write("#"); }
+        w.write(format(" {}\n\n{}\n\n", block.name, block.line));
+
+        colScale := mem.alloc(context.allocator, ?ColScale, board.columns.len);
+        colBase := mem.alloc(context.allocator, ?f64, board.columns.len);
+        for col, ci in board.columns, 0.. {
+            mx : ?f64 = null;
+            for ri in 0..board.rows.len {
+                if v := block.values[ci * board.rows.len + ri] {
+                    if cur := mx {
+                        if v > cur { mx = v; }
+                    } else {
+                        mx = v;
+                    }
+                }
+            }
+            if m := mx {
+                colScale[ci] = .{ max = m, unit = stepUnit(col.metric.unit, m) };
+            } else {
+                colScale[ci] = null;
+            }
+            if bri := baseRow {
+                colBase[ci] = block.values[ci * board.rows.len + bri];
+            } else {
+                colBase[ci] = null;
+            }
+        }
+
+        w.write("| implementation");
+        for col in board.columns {
+            w.write(format(" | {} | {} | against {}", col.name, col.metric.header, board.baseline));
+        }
+        w.write(" |\n|---|");
+        for 0..board.columns.len {
+            w.write("---|---:|---:|");
+        }
+        w.write("\n");
+
+        for rowName, ri in board.rows, 0.. {
+            isBase := rowName == board.baseline;
+            if isBase {
+                w.write(format("| **{}**", rowName));
+            } else {
+                w.write(format("| {}", rowName));
+            }
+            for col, ci in board.columns, 0.. {
+                cell := block.values[ci * board.rows.len + ri];
+                if val := cell {
+                    scale := colScale[ci]?!;
+                    su := scale.unit;
+                    w.write(" | ");
+                    writeBar(w, val, scale.max, width);
+                    valText := formatBoardNumber(val / su.scale, su.text);
+                    if isBase {
+                        w.write(format(" | **{}** | **{}**", valText, board.baseline));
+                    } else {
+                        w.write(format(" | {} | ", valText));
+                        if base := colBase[ci] {
+                            diff := val - base;
+                            absDiff := if diff < 0.0 then 0.0 - diff else diff;
+                            absBase := if base < 0.0 then 0.0 - base else base;
+                            if absDiff <= 0.03 * absBase {
+                                w.write("same");
+                            } else {
+                                sign := if diff > 0.0 then "+" else "−";
+                                delta := concat(sign, formatBoardNumber(absDiff / su.scale, su.text));
+                                better := if col.metric.direction == .higherIsBetter then diff > 0.0 else diff < 0.0;
+                                if better {
+                                    w.write(format("**{}**", delta));
+                                } else {
+                                    w.write(delta);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if isBase {
+                        w.write(" |  | not measured | ");
+                    } else {
+                        w.write(" |  | — | ");
+                    }
+                }
+            }
+            w.write(" |\n");
+        }
+    }
+}
+
+formatNs :: (v: f64) -> string {
+    if v < 100.0 then format("{:.1f}", v) else format("{:,.0f}", v)
+}
+
+fail :: (msg: string) -> noreturn {
+    w := FdWriter.init(.stderr);
+    w.write(msg);
+    w.write("\n");
+    process.exit(1)
+}
+
+failUsage :: () -> noreturn {
+    w := FdWriter.init(.stderr);
+    w.write(USAGE);
+    process.exit(2)
+}
+
+parsePositiveInt :: (text: string) -> ?i64 {
+    if text.len == 0 { return null; }
+    v : i64 = 0;
+    for ch in text {
+        if ch < '0' or ch > '9' { return null; }
+        d := (ch - '0').(i64);
+        if v > (i64.max - d) / 10 { return null; }
+        v = v * 10 + d;
+    }
+    if v <= 0 { return null; }
+    v
+}
+
+Line :: struct {
+    number: i64;
+    text: string;
+}
+
+readLines :: (path: string) -> []Line {
+    src := fs.readFile(path) ?? { fail(format("cannot read {}", path)); };
+    lines : List(Line) = .{};
+    start := 0;
+    lineNum : i64 = 1;
+    i := 0;
+    while i <= src.len {
+        if i == src.len or src[i] == '\n' {
+            end := i;
+            if end > start and src[end - 1] == '\r' { end -= 1; }
+            if end > start { lines.append(.{ number = lineNum, text = src[start..end] }); }
+            start = i + 1;
+            lineNum += 1;
+        }
+        i += 1;
+    }
+    lines.items
+}
+
+medianF64 :: (xs: []f64) -> f64 {
+    copy := mem.clone(context.allocator, xs);
+    for i in 1..copy.len {
+        j := i;
+        while j > 0 and copy[j - 1] > copy[j] {
+            t := copy[j];
+            copy[j] = copy[j - 1];
+            copy[j - 1] = t;
+            j -= 1;
+        }
+    }
+    mid := copy.len / 2;
+    if copy.len % 2 == 1 { return copy[mid]; }
+    (copy[mid - 1] + copy[mid]) / 2.0
+}
+
+sortInts :: (xs: []i64) {
+    for i in 1..xs.len {
+        j := i;
+        while j > 0 and xs[j - 1] > xs[j] {
+            t := xs[j];
+            xs[j] = xs[j - 1];
+            xs[j - 1] = t;
+            j -= 1;
+        }
+    }
+}
+
+capitalizeKind :: (kind: string) -> string {
+    if kind == "unary" { return "Unary"; }
+    if kind == "stream" { return "Stream"; }
+    kind
+}
+
+require :: (v: ?$T, path: string, line: i64, key: string) -> T {
+    v ?? { fail(format("{}:{}: missing {}", path, line, key)); }
+}
+
+CodecRowJson :: struct {
+    op: ?string = null;
+    shape: ?string = null;
+    `impl: ?string = null;
+    ns: ?f64 = null;
+    bytes: ?i64 = null;
+}
+
+CodecRow :: struct {
+    op: string;
+    shape: string;
+    imp: string;
+    ns: f64;
+    bytes: i64;
+}
+
+CallRowJson :: struct {
+    load: ?string = null;
+    kind: ?string = null;
+    transport: ?string = null;
+    cores: ?string = null;
+    `impl: ?string = null;
+    client: string = "loadgen";
+    pass: ?string = null;
+    in_flight: ?i64 = null;
+    calls: ?i64 = null;
+    calls_per_s: ?f64 = null;
+    p50_us: ?f64 = null;
+    p99_us: ?f64 = null;
+    loadgen_cpu_s: ?f64 = null;
+    server_cpu_us_per_call: ?f64 = null;
+    server_hwm_kb: ?i64 = null;
+    allocs_per_call: ?f64 = null;
+    alloc_bytes_per_call: ?f64 = null;
+    client_call_allocs_per_call: ?f64 = null;
+    client_call_alloc_bytes_per_call: ?f64 = null;
+    client_mallocs_per_call: ?f64 = null;
+    client_hwm_kb: ?i64 = null;
+}
+
+ClientStats :: struct {
+    call_allocs_per_call: f64;
+    call_alloc_bytes_per_call: f64;
+    mallocs_per_call: f64;
+    hwm_kb: i64;
+}
+
+CallRow :: struct {
+    in_flight: i64;
+    calls: i64;
+    calls_per_s: f64;
+    p50_us: f64;
+    p99_us: f64;
+    loadgen_cpu_s: f64;
+    server_cpu_us_per_call: f64;
+    server_hwm_kb: i64;
+    allocs_per_call: ?f64;
+    alloc_bytes_per_call: ?f64;
+    client_stats: ?ClientStats;
+}
+
+ZlibRowJson :: struct {
+    `impl: ?string = null;
+    corpus: ?string = null;
+    level: ?i64 = null;
+    input: ?i64 = null;
+    packed: ?i64 = null;
+    encode_ns: ?i64 = null;
+    decode_ns: ?i64 = null;
+}
+
+ZlibRow :: struct {
+    imp: string;
+    corpus: string;
+    level: i64;
+    input: i64;
+    packed: i64;
+    encode_ns: i64;
+    decode_ns: i64;
+}
+
+HttpRowJson :: struct {
+    date: ?string = null;
+    cpu: ?string = null;
+    run: ?string = null;
+    scenario: ?string = null;
+    requests_per_s: ?f64 = null;
+}
+
+HttpRow :: struct {
+    date: string;
+    cpu: string;
+    run: string;
+    scenario: string;
+    requests_per_s: f64;
+}
+
+CodecKey :: struct {
+    op: string;
+    shape: string;
+    imp: string;
+}
+
+CodecData :: struct {
+    runs: HashMap(CodecKey, List(f64)) = .{};
+    sizes: HashMap(string, i64) = .{};
+}
+
+loadCodec :: (path: string) -> CodecData {
+    data : CodecData = .{};
+    lines := readLines(path);
+    for line in lines {
+        raw := json.parse(CodecRowJson, line.text) catch |e| {
+            fail(format("{}:{}: JSON parse error: {}", path, line.number, e));
+        };
+        row := CodecRow{
+            op = require(raw.op, path, line.number, "op"),
+            shape = require(raw.shape, path, line.number, "shape"),
+            imp = require(raw.`impl, path, line.number, "impl"),
+            ns = require(raw.ns, path, line.number, "ns"),
+            bytes = require(raw.bytes, path, line.number, "bytes"),
+        };
+        key := CodecKey{ op = row.op, shape = row.shape, imp = row.imp };
+        entry := data.runs.getOrPutValue(key, .{});
+        entry.valuePtr.append(row.ns);
+        data.sizes.put(row.shape, row.bytes);
+    }
+    data
+}
+
+codecMedian :: (data: *CodecData, op: string, shape: string, imp: string) -> ?f64 {
+    key := CodecKey{ op = op, shape = shape, imp = imp };
+    if list := data.runs.getPtr(key) {
+        if list.len > 0 { return medianF64(list.items); }
+    }
+    null
+}
+
+writeCodecTable :: (w: Writer, data: *CodecData, path: string, op: string, title: string, impls: []string) {
+    sizes := mem.alloc(context.allocator, i64, SHAPES.len);
+    for shape, si in SHAPES, 0.. {
+        sizes[si] = data.sizes.get(shape) ?? { fail(format("{}: no lines for shape {}", path, shape)); };
+    }
+
+    w.write(format("\n{}, ns for one message (median of the runs):\n\n| shape | bytes", title));
+    for imp in impls { w.write(format(" | {}", imp)); }
+    w.write(" |\n|---|---:|");
+    for 0..impls.len { w.write("---:|"); }
+    w.write("\n");
+
+    for shape, si in SHAPES, 0.. {
+        vals := mem.alloc(context.allocator, ?f64, impls.len);
+        best : ?f64 = null;
+        for imp, i in impls, 0.. {
+            v := codecMedian(data, op, shape, imp);
+            vals[i] = v;
+            if x := v {
+                if b := best {
+                    if x < b { best = x; }
+                } else {
+                    best = x;
+                }
+            }
+        }
+        w.write(format("| {} | {:,}", shape, sizes[si]));
+        for v in vals {
+            if x := v {
+                s := formatNs(x);
+                if b := best {
+                    if x == b { w.write(format(" | **{}**", s)); }
+                    else { w.write(format(" | {}", s)); }
+                } else {
+                    w.write(format(" | {}", s));
+                }
+            } else {
+                w.write(" | –");
+            }
+        }
+        w.write(" |\n");
+    }
+}
+
+writeCodecTables :: (w: Writer, data: *CodecData, path: string) {
+    writeCodecTable(w, data, path, "decode", "Decode", DECODERS[..]);
+    writeCodecTable(w, data, path, "encode", "Encode", ENCODERS[..]);
+}
+
+CallKey :: struct {
+    load: string;
+    kind: string;
+    transport: string;
+    cores: i64;
+    imp: string;
+    client: string;
+}
+
+CallData :: struct {
+    time: IndexMap(CallKey, List(CallRow)) = .{};
+    alloc: HashMap(CallKey, CallRow) = .{};
+}
+
+loadCalls :: (path: string) -> CallData {
+    data : CallData = .{};
+    lines := readLines(path);
+    for line in lines {
+        raw := json.parse(CallRowJson, line.text) catch |e| {
+            fail(format("{}:{}: JSON parse error: {}", path, line.number, e));
+        };
+        load := require(raw.load, path, line.number, "load");
+        kind := require(raw.kind, path, line.number, "kind");
+        transport := require(raw.transport, path, line.number, "transport");
+        coresText := require(raw.cores, path, line.number, "cores");
+        cores := parsePositiveInt(coresText) ?? {
+            fail(format("{}:{}: invalid cores '{}'", path, line.number, coresText));
+        };
+        imp := require(raw.`impl, path, line.number, "impl");
+        pass := require(raw.pass, path, line.number, "pass");
+        clientStats : ?ClientStats = null;
+        if raw.client == "sx" {
+            clientStats = ClientStats{
+                call_allocs_per_call = require(raw.client_call_allocs_per_call, path, line.number, "client_call_allocs_per_call"),
+                call_alloc_bytes_per_call = require(raw.client_call_alloc_bytes_per_call, path, line.number, "client_call_alloc_bytes_per_call"),
+                mallocs_per_call = require(raw.client_mallocs_per_call, path, line.number, "client_mallocs_per_call"),
+                hwm_kb = require(raw.client_hwm_kb, path, line.number, "client_hwm_kb"),
+            };
+        }
+        row := CallRow{
+            in_flight = require(raw.in_flight, path, line.number, "in_flight"),
+            calls = require(raw.calls, path, line.number, "calls"),
+            calls_per_s = require(raw.calls_per_s, path, line.number, "calls_per_s"),
+            p50_us = require(raw.p50_us, path, line.number, "p50_us"),
+            p99_us = require(raw.p99_us, path, line.number, "p99_us"),
+            loadgen_cpu_s = require(raw.loadgen_cpu_s, path, line.number, "loadgen_cpu_s"),
+            server_cpu_us_per_call = require(raw.server_cpu_us_per_call, path, line.number, "server_cpu_us_per_call"),
+            server_hwm_kb = require(raw.server_hwm_kb, path, line.number, "server_hwm_kb"),
+            allocs_per_call = raw.allocs_per_call,
+            alloc_bytes_per_call = raw.alloc_bytes_per_call,
+            client_stats = clientStats,
+        };
+        key := CallKey{
+            load = load,
+            kind = kind,
+            transport = transport,
+            cores = cores,
+            imp = imp,
+            client = raw.client,
+        };
+        if pass == "time" {
+            entry := data.time.getOrPutValue(key, .{});
+            entry.valuePtr.append(row);
+        } else {
+            data.alloc.put(key, row);
+        }
+    }
+    data
+}
+
+sortedRunsByCallsPerS :: (runs: []CallRow) -> []CallRow {
+    copy := mem.clone(context.allocator, runs);
+    for i in 1..copy.len {
+        j := i;
+        while j > 0 and copy[j - 1].calls_per_s > copy[j].calls_per_s {
+            t := copy[j];
+            copy[j] = copy[j - 1];
+            copy[j - 1] = t;
+            j -= 1;
+        }
+    }
+    copy
+}
+
+medianCallRun :: (data: *CallData, key: CallKey) -> ?CallRow {
+    if list := data.time.getPtr(key) {
+        if list.len > 0 {
+            rs := sortedRunsByCallsPerS(list.items);
+            return rs[rs.len / 2];
+        }
+    }
+    null
+}
+
+distinctCores :: (data: *CallData, load: ?string, kind: ?string, transport: ?string) -> []i64 {
+    seen : HashMap(i64, bool) = .{};
+    out : List(i64) = .{};
+    for i in 0..data.time.len {
+        k := data.time.keyAt(i);
+        if l := load { if k.load != l { continue; } }
+        if kd := kind { if k.kind != kd { continue; } }
+        if tr := transport { if k.transport != tr { continue; } }
+        if !seen.contains(k.cores) {
+            seen.put(k.cores, true);
+            out.append(k.cores);
+        }
+    }
+    sortInts(out.items);
+    out.items
+}
+
+writeCallTables :: (w: Writer, data: *CallData) {
+    for load in LOADS {
+        for kind in KINDS {
+            inFlight : ?i64 = null;
+            for i in 0..data.time.len {
+                k := data.time.keyAt(i);
+                if k.load == load and k.kind == kind {
+                    list := data.time.valAt(i);
+                    if list.len > 0 {
+                        inFlight = list.items[0].in_flight;
+                        break;
+                    }
+                }
+            }
+            flight := inFlight ?? { continue; };
+            cores := distinctCores(data, load, kind, null);
+            w.write(format("\n{} calls, {}, {} in flight:\n\n", capitalizeKind(kind), load, flight));
+            w.write("| transport | cores | server | calls/s | spread | p50 µs | p99 µs | CPU µs/call | allocs/call | bytes/call | peak RSS MiB |\n");
+            w.write("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+
+            for transport in TRANSPORTS {
+                for c in cores {
+                    for imp in SERVERS {
+                        key := CallKey{ load = load, kind = kind, transport = transport, cores = c, imp = imp, client = "loadgen" };
+                        list := data.time.getPtr(key) ?? { continue; };
+                        rs := sortedRunsByCallsPerS(list.items);
+                        m := rs[rs.len / 2];
+                        spread := (rs[rs.len - 1].calls_per_s - rs[0].calls_per_s) / m.calls_per_s;
+                        allocs := "–";
+                        abytes := "–";
+                        if a := data.alloc.get(key) {
+                            if av := a.allocs_per_call { allocs = format("{:.1f}", av); }
+                            if ab := a.alloc_bytes_per_call { abytes = format("{:,.0f}", ab); }
+                        }
+                        w.write(format("| {} | {} | {} | {:,.0f} | {:.0%} | {:,.1f} | {:,.1f} | {:.2f} | {} | {} | {:.1f} |\n",
+                            transport, c, imp,
+                            m.calls_per_s,
+                            spread,
+                            m.p50_us,
+                            m.p99_us,
+                            m.server_cpu_us_per_call,
+                            allocs, abytes,
+                            m.server_hwm_kb.(f64) / 1024.0));
+                    }
+                }
+            }
+        }
+    }
+}
+
+writeClientTables :: (w: Writer, path: string) {
+    data := loadCalls(path);
+    flights : [2]string : .["1 in flight", "128 in flight"];
+    for load, li in LOADS, 0.. {
+        for kind in KINDS {
+            hasAny := false;
+            for i in 0..data.time.len {
+                k := data.time.keyAt(i);
+                if k.load == load and k.kind == kind { hasAny = true; break; }
+            }
+            if !hasAny { continue; }
+            w.write(format("\n{} calls, {}, {}, by client:\n\n", capitalizeKind(kind), load, flights[li]));
+            w.write("| transport | cores | server | client | calls/s | spread | p50 µs | p99 µs | client CPU µs/call | server CPU µs/call | server allocs/call | server bytes/call |\n");
+            w.write("|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+
+            for transport in TRANSPORTS {
+                cores := distinctCores(*data, load, kind, transport);
+                for c in cores {
+                    for imp in SERVERS {
+                        for client in CLIENTS {
+                            key := CallKey{ load = load, kind = kind, transport = transport, cores = c, imp = imp, client = client };
+                            list := data.time.getPtr(key) ?? { continue; };
+                            rs := sortedRunsByCallsPerS(list.items);
+                            m := rs[rs.len / 2];
+                            spread := (rs[rs.len - 1].calls_per_s - rs[0].calls_per_s) / m.calls_per_s;
+                            allocs := "–";
+                            abytes := "–";
+                            if a := data.alloc.get(key) {
+                                if av := a.allocs_per_call { allocs = format("{:.1f}", av); }
+                                if ab := a.alloc_bytes_per_call { abytes = format("{:,.0f}", ab); }
+                            }
+                            clientCpu := m.loadgen_cpu_s * 1000000.0 / m.calls.(f64);
+                            w.write(format("| {} | {} | {} | {} | {:,.0f} | {:.0%} | {:,.1f} | {:,.1f} | {:.2f} | {:.2f} | {} | {} |\n",
+                                transport, c, imp, client,
+                                m.calls_per_s,
+                                spread,
+                                m.p50_us,
+                                m.p99_us,
+                                clientCpu,
+                                m.server_cpu_us_per_call,
+                                allocs, abytes));
+                        }
+                    }
+                }
+            }
+
+            callAllocs : List(f64) = .{};
+            callBytes : List(f64) = .{};
+            mallocs : List(f64) = .{};
+            hwms : List(f64) = .{};
+            for i in 0..data.time.len {
+                k := data.time.keyAt(i);
+                if k.load == load and k.kind == kind and k.client == "sx" {
+                    list := data.time.valAt(i);
+                    for r in list.items {
+                        cs := r.client_stats?!;
+                        callAllocs.append(cs.call_allocs_per_call);
+                        callBytes.append(cs.call_alloc_bytes_per_call);
+                        mallocs.append(cs.mallocs_per_call);
+                        hwms.append(cs.hwm_kb.(f64));
+                    }
+                }
+            }
+            if callAllocs.len > 0 {
+                w.write(format("\nThe sx client, {} calls, {}, median over its time runs:\n\n", kind, load));
+                w.write("| allocations from context.allocator per call | their bytes per call | mallocs per call | peak RSS MiB |\n");
+                w.write("|---:|---:|---:|---:|\n");
+                w.write(format("| {:.2f} | {:.0f} | {:.4f} | {:.1f} |\n",
+                    medianF64(callAllocs.items),
+                    medianF64(callBytes.items),
+                    medianF64(mallocs.items),
+                    medianF64(hwms.items) / 1024.0));
+            }
+        }
+    }
+}
+
+BestImpl :: struct {
+    imp: string;
+    val: f64;
+}
+
+writeBarTables :: (w: Writer, codecPath: string, callPath: string, clientsPath: string) {
+    cdata := loadCodec(codecPath);
+    held := 0;
+    total := 0;
+
+    w.write("\nThe sx codec beside the fastest other codec of each cell:\n\n");
+    w.write("| operation | shape | sx ns | fastest other | its ns | speed of sx / its speed |\n");
+    w.write("|---|---|---:|---|---:|---:|\n");
+    for pass in 0..2 {
+        op := if pass == 0 then "decode" else "encode";
+        impls := if pass == 0 then DECODERS[..] else ENCODERS[..];
+        for shape in SHAPES {
+            sx := codecMedian(*cdata, op, shape, "sx") ?? { fail(format("missing sx {} {}", op, shape)); };
+            best : ?BestImpl = null;
+            for imp in impls {
+                if imp == "sx" { continue; }
+                if v := codecMedian(*cdata, op, shape, imp) {
+                    if cur := best {
+                        if v < cur.val { best = .{ imp = imp, val = v }; }
+                    } else {
+                        best = .{ imp = imp, val = v };
+                    }
+                }
+            }
+            b := best ?? { fail(format("missing baseline other codec for {} {}", op, shape)); };
+            if sx < b.val { held += 1; }
+            total += 1;
+            w.write(format("| {} | {} | {} | {} | {} | {:.2f} |\n",
+                op, shape, formatNs(sx), b.imp, formatNs(b.val), b.val / sx));
+        }
+    }
+
+    sdata := loadCalls(callPath);
+    scors := distinctCores(*sdata, null, null, null);
+    w.write("\nThe sx server beside the fastest other server of each cell:\n\n");
+    w.write("| kind | load | transport | cores | sx calls/s | fastest other | its calls/s | sx / it |\n");
+    w.write("|---|---|---|---:|---:|---|---:|---:|\n");
+    for kind in KINDS {
+        for load in LOADS {
+            for transport in TRANSPORTS {
+                for c in scors {
+                    sxKey := CallKey{ load = load, kind = kind, transport = transport, cores = c, imp = "sx", client = "loadgen" };
+                    sxRun := medianCallRun(*sdata, sxKey) ?? { fail(format("missing sx server {} {} {} {}", kind, load, transport, c)); };
+                    sx := sxRun.calls_per_s;
+                    best : ?BestImpl = null;
+                    for imp in SERVERS {
+                        if imp == "sx" { continue; }
+                        k := CallKey{ load = load, kind = kind, transport = transport, cores = c, imp = imp, client = "loadgen" };
+                        if r := medianCallRun(*sdata, k) {
+                            if cur := best {
+                                if r.calls_per_s > cur.val { best = .{ imp = imp, val = r.calls_per_s }; }
+                            } else {
+                                best = .{ imp = imp, val = r.calls_per_s };
+                            }
+                        }
+                    }
+                    b := best ?? { fail("missing other server"); };
+                    if sx > b.val { held += 1; }
+                    total += 1;
+                    w.write(format("| {} | {} | {} | {} | {:,.0f} | {} | {:,.0f} | {:.2f} |\n",
+                        kind, load, transport, c,
+                        sx, b.imp, b.val,
+                        sx / b.val));
+                }
+            }
+        }
+    }
+
+    cldata := loadCalls(clientsPath);
+    ccors := distinctCores(*cldata, null, null, null);
+    w.write("\nThe sx client beside the load generator, against each server:\n\n");
+    w.write("| kind | load | transport | cores | server | sx calls/s | load generator calls/s | sx / it | sx CPU µs/call | load generator CPU µs/call |\n");
+    w.write("|---|---|---|---:|---|---:|---:|---:|---:|---:|\n");
+    for kind in KINDS {
+        for load in LOADS {
+            for transport in TRANSPORTS {
+                for c in ccors {
+                    for imp in SERVERS {
+                        sxKey := CallKey{ load = load, kind = kind, transport = transport, cores = c, imp = imp, client = "sx" };
+                        sx := medianCallRun(*cldata, sxKey) ?? { continue; };
+                        genKey := CallKey{ load = load, kind = kind, transport = transport, cores = c, imp = imp, client = "loadgen" };
+                        gen := medianCallRun(*cldata, genKey) ?? { fail("missing loadgen run"); };
+                        if sx.calls_per_s > gen.calls_per_s { held += 1; }
+                        total += 1;
+                        sxCpu := sx.loadgen_cpu_s * 1000000.0 / sx.calls.(f64);
+                        genCpu := gen.loadgen_cpu_s * 1000000.0 / gen.calls.(f64);
+                        w.write(format("| {} | {} | {} | {} | {} | {:,.0f} | {:,.0f} | {:.2f} | {:.2f} | {:.2f} |\n",
+                            kind, load, transport, c, imp,
+                            sx.calls_per_s,
+                            gen.calls_per_s,
+                            sx.calls_per_s / gen.calls_per_s,
+                            sxCpu,
+                            genCpu));
+                    }
+                }
+            }
+        }
+    }
+    w.write(format("\nsx is faster than each other implementation in {} of {} cells.\n", held, total));
+}
+
+isCodecEncoder :: (imp: string) -> bool {
+    for e in ENCODERS {
+        if e == imp { return true; }
+    }
+    false
+}
+
+buildCodecBoard :: (path: string) -> Board {
+    data := loadCodec(path);
+    cols := mem.alloc(context.allocator, Column, 2);
+    cols[0] = .{ name = "decode", metric = .{ unit = .ns, direction = .lowerIsBetter, header = "time" } };
+    cols[1] = .{ name = "encode", metric = .{ unit = .ns, direction = .lowerIsBetter, header = "time" } };
+
+    blocks := mem.alloc(context.allocator, Block, SHAPES.len);
+    for shape, si in SHAPES, 0.. {
+        vals := mem.alloc(context.allocator, ?f64, cols.len * CODEC_BOARD_ROWS.len);
+        for imp, ri in CODEC_BOARD_ROWS, 0.. {
+            vals[0 * CODEC_BOARD_ROWS.len + ri] = codecMedian(*data, "decode", shape, imp);
+            if isCodecEncoder(imp) {
+                vals[1 * CODEC_BOARD_ROWS.len + ri] = codecMedian(*data, "encode", shape, imp);
+            } else {
+                vals[1 * CODEC_BOARD_ROWS.len + ri] = null;
+            }
+        }
+        sz := data.sizes.get(shape) ?? { fail(format("{}: no lines for shape {}", path, shape)); };
+        blocks[si] = .{
+            name = shape,
+            line = format("{:,} bytes: {}.", sz, SHAPE_CONTENTS[si]),
+            values = vals,
+        };
+    }
+
+    .{
+        baseline = "sx",
+        rows = CODEC_BOARD_ROWS[..],
+        columns = cols,
+        blocks = blocks,
+    }
+}
+
+buildCallsBoard :: (path: string) -> Board {
+    data := loadCalls(path);
+    cols := mem.alloc(context.allocator, Column, 4);
+    m := Metric{ unit = .perSec, direction = .higherIsBetter, header = "calls/s" };
+    cols[0] = .{ name = "h2c on 1 core", metric = m };
+    cols[1] = .{ name = "h2c on 4 cores", metric = m };
+    cols[2] = .{ name = "TLS on 1 core", metric = m };
+    cols[3] = .{ name = "TLS on 4 cores", metric = m };
+
+    colTransports : [4]string : .["h2c", "h2c", "tls", "tls"];
+    colCores : [4]i64 : .[1, 4, 1, 4];
+
+    blockKinds : [4]string : .["unary", "stream", "unary", "stream"];
+    blockLoads : [4]string : .["pingpong", "pingpong", "saturated", "saturated"];
+    blockLines : [4]string : .[
+        "1 in flight: one HTTP/2 stream for each call.",
+        "1 in flight: one message and its answer on an open stream.",
+        "128 in flight: 8 calls on each of 16 connections.",
+        "128 in flight: 8 streams on each of 16 connections.",
+    ];
+
+    blocks := mem.alloc(context.allocator, Block, 4);
+    for bi in 0..4 {
+        vals := mem.alloc(context.allocator, ?f64, 4 * CALL_BOARD_ROWS.len);
+        for ci in 0..4 {
+            for imp, ri in CALL_BOARD_ROWS, 0.. {
+                key := CallKey{
+                    load = blockLoads[bi],
+                    kind = blockKinds[bi],
+                    transport = colTransports[ci],
+                    cores = colCores[ci],
+                    imp = imp,
+                    client = "loadgen",
+                };
+                if r := medianCallRun(*data, key) {
+                    vals[ci * CALL_BOARD_ROWS.len + ri] = r.calls_per_s;
+                } else {
+                    vals[ci * CALL_BOARD_ROWS.len + ri] = null;
+                }
+            }
+        }
+        blocks[bi] = .{
+            name = format("{} {}", blockKinds[bi], blockLoads[bi]),
+            line = blockLines[bi],
+            values = vals,
+        };
+    }
+
+    .{
+        baseline = "sx",
+        rows = CALL_BOARD_ROWS[..],
+        columns = cols,
+        blocks = blocks,
+    }
+}
+
+buildClientBoard :: (path: string) -> Board {
+    data := loadCalls(path);
+    cols := mem.alloc(context.allocator, Column, 4);
+    m := Metric{ unit = .us, direction = .lowerIsBetter, header = "client CPU" };
+    cols[0] = .{ name = "h2c on 1 core", metric = m };
+    cols[1] = .{ name = "h2c on 4 cores", metric = m };
+    cols[2] = .{ name = "TLS on 1 core", metric = m };
+    cols[3] = .{ name = "TLS on 4 cores", metric = m };
+
+    colTransports : [4]string : .["h2c", "h2c", "tls", "tls"];
+    colCores : [4]i64 : .[1, 4, 1, 4];
+
+    blockServers : [4]string : .["cpp-cq", "cpp-callback", "tonic", "go"];
+    blockLines : [4]string : .[
+        "gRPC C++, completion-queue API.",
+        "gRPC C++, callback API.",
+        "Rust, multi-thread tokio runtime.",
+        "grpc-go.",
+    ];
+
+    blocks := mem.alloc(context.allocator, Block, 4);
+    for bi in 0..4 {
+        vals := mem.alloc(context.allocator, ?f64, 4 * CLIENT_BOARD_ROWS.len);
+        for ci in 0..4 {
+            for client, ri in CLIENT_BOARD_ROWS, 0.. {
+                key := CallKey{
+                    load = "pingpong",
+                    kind = "unary",
+                    transport = colTransports[ci],
+                    cores = colCores[ci],
+                    imp = blockServers[bi],
+                    client = client,
+                };
+                if r := medianCallRun(*data, key) {
+                    vals[ci * CLIENT_BOARD_ROWS.len + ri] = r.loadgen_cpu_s * 1000000.0 / r.calls.(f64);
+                } else {
+                    vals[ci * CLIENT_BOARD_ROWS.len + ri] = null;
+                }
+            }
+        }
+        blocks[bi] = .{
+            name = blockServers[bi],
+            line = blockLines[bi],
+            values = vals,
+        };
+    }
+
+    .{
+        baseline = "sx",
+        rows = CLIENT_BOARD_ROWS[..],
+        columns = cols,
+        blocks = blocks,
+    }
+}
+
+buildClientStreamsBoard :: (path: string) -> Board {
+    data := loadCalls(path);
+    cols := mem.alloc(context.allocator, Column, 4);
+    m := Metric{ unit = .perSec, direction = .higherIsBetter, header = "calls/s" };
+    cols[0] = .{ name = "tonic over h2c", metric = m };
+    cols[1] = .{ name = "tonic over TLS", metric = m };
+    cols[2] = .{ name = "go over h2c", metric = m };
+    cols[3] = .{ name = "go over TLS", metric = m };
+
+    colServers : [4]string : .["tonic", "tonic", "go", "go"];
+    colTransports : [4]string : .["h2c", "tls", "h2c", "tls"];
+
+    blockKinds : [3]string : .["stream", "unary", "stream"];
+    blockLoads : [3]string : .["pingpong", "saturated", "saturated"];
+    blockLines : [3]string : .[
+        "1 in flight: one message and its answer on an open stream.",
+        "128 in flight: 8 calls on each of 16 connections.",
+        "128 in flight: 8 streams on each of 16 connections.",
+    ];
+
+    blocks := mem.alloc(context.allocator, Block, 3);
+    for bi in 0..3 {
+        vals := mem.alloc(context.allocator, ?f64, 4 * CLIENT_BOARD_ROWS.len);
+        for ci in 0..4 {
+            for client, ri in CLIENT_BOARD_ROWS, 0.. {
+                key := CallKey{
+                    load = blockLoads[bi],
+                    kind = blockKinds[bi],
+                    transport = colTransports[ci],
+                    cores = 1,
+                    imp = colServers[ci],
+                    client = client,
+                };
+                if r := medianCallRun(*data, key) {
+                    vals[ci * CLIENT_BOARD_ROWS.len + ri] = r.calls_per_s;
+                } else {
+                    vals[ci * CLIENT_BOARD_ROWS.len + ri] = null;
+                }
+            }
+        }
+        blocks[bi] = .{
+            name = format("{} {}", blockKinds[bi], blockLoads[bi]),
+            line = blockLines[bi],
+            values = vals,
+        };
+    }
+
+    .{
+        baseline = "sx",
+        rows = CLIENT_BOARD_ROWS[..],
+        columns = cols,
+        blocks = blocks,
+    }
+}
+
+ZlibKey :: struct {
+    corpus: string;
+    level: i64;
+}
+
+ZlibGroup :: struct {
+    input: i64;
+    packed: i64;
+    sxEncode: ?f64 = null;
+    sxDecode: ?f64 = null;
+    minizEncode: ?f64 = null;
+    minizDecode: ?f64 = null;
+}
+
+ZLIB_ROWS : [2]string : .["sx", "miniz"];
+
+buildZlibBoard :: (path: string) -> Board {
+    groups : IndexMap(ZlibKey, ZlibGroup) = .{};
+    lines := readLines(path);
+    for line in lines {
+        raw := json.parse(ZlibRowJson, line.text) catch |e| {
+            fail(format("{}:{}: JSON parse error: {}", path, line.number, e));
+        };
+        row := ZlibRow{
+            imp = require(raw.`impl, path, line.number, "impl"),
+            corpus = require(raw.corpus, path, line.number, "corpus"),
+            level = require(raw.level, path, line.number, "level"),
+            input = require(raw.input, path, line.number, "input"),
+            packed = require(raw.packed, path, line.number, "packed"),
+            encode_ns = require(raw.encode_ns, path, line.number, "encode_ns"),
+            decode_ns = require(raw.decode_ns, path, line.number, "decode_ns"),
+        };
+        key := ZlibKey{ corpus = row.corpus, level = row.level };
+        entry := groups.getOrPutValue(key, .{ input = row.input, packed = row.packed });
+        g := entry.valuePtr;
+        g.input = row.input;
+        g.packed = row.packed;
+        if row.imp == "sx" {
+            g.sxEncode = row.encode_ns.(f64);
+            g.sxDecode = row.decode_ns.(f64);
+        } else if row.imp == "miniz" {
+            g.minizEncode = row.encode_ns.(f64);
+            g.minizDecode = row.decode_ns.(f64);
+        }
+    }
+
+    cols := mem.alloc(context.allocator, Column, 2);
+    m := Metric{ unit = .ns, direction = .lowerIsBetter, header = "time" };
+    cols[0] = .{ name = "encode", metric = m };
+    cols[1] = .{ name = "decode", metric = m };
+
+    blocks := mem.alloc(context.allocator, Block, groups.len);
+    for i in 0..groups.len {
+        k := groups.keyAt(i);
+        g := groups.valAt(i);
+        vals := mem.alloc(context.allocator, ?f64, 4);
+        vals[0] = g.sxEncode;
+        vals[1] = g.minizEncode;
+        vals[2] = g.sxDecode;
+        vals[3] = g.minizDecode;
+        blocks[i] = .{
+            name = format("{}, level {}", k.corpus, k.level),
+            line = format("{:,} bytes in, {:,} bytes out.", g.input, g.packed),
+            values = vals,
+        };
+    }
+
+    .{
+        baseline = "sx",
+        rows = ZLIB_ROWS[..],
+        columns = cols,
+        blocks = blocks,
+    }
+}
+
+HttpKey :: struct {
+    date: string;
+    cpu: string;
+    run: string;
+}
+
+HttpGroup :: struct {
+    values: [6]?f64 = .[null, null, null, null, null, null];
+}
+
+HTTP_ROWS : [3]string : .["sx inline", "sx pool(4)", "zig"];
+
+buildHttpBoard :: (path: string) -> Board {
+    groups : IndexMap(HttpKey, HttpGroup) = .{};
+    lines := readLines(path);
+    for line in lines {
+        raw := json.parse(HttpRowJson, line.text) catch |e| {
+            fail(format("{}:{}: JSON parse error: {}", path, line.number, e));
+        };
+        row := HttpRow{
+            date = require(raw.date, path, line.number, "date"),
+            cpu = require(raw.cpu, path, line.number, "cpu"),
+            run = require(raw.run, path, line.number, "run"),
+            scenario = require(raw.scenario, path, line.number, "scenario"),
+            requests_per_s = require(raw.requests_per_s, path, line.number, "requests_per_s"),
+        };
+        key := HttpKey{ date = row.date, cpu = row.cpu, run = row.run };
+        entry := groups.getOrPutValue(key, .{});
+        g := entry.valuePtr;
+        if row.scenario == "inline plain" { g.values[0] = row.requests_per_s; }
+        else if row.scenario == "inline keep-alive" { g.values[3] = row.requests_per_s; }
+        else if row.scenario == "pool(4) keep-alive" { g.values[4] = row.requests_per_s; }
+        else if row.scenario == "zig keep-alive" { g.values[5] = row.requests_per_s; }
+    }
+
+    cols := mem.alloc(context.allocator, Column, 2);
+    m := Metric{ unit = .perSec, direction = .higherIsBetter, header = "requests/s" };
+    cols[0] = .{ name = "close each request", metric = m };
+    cols[1] = .{ name = "keep-alive", metric = m };
+
+    blocks := mem.alloc(context.allocator, Block, groups.len);
+    for bi in 0..groups.len {
+        gi := groups.len - 1 - bi;
+        k := groups.keyAt(gi);
+        g := groups.valAt(gi);
+        vals := mem.alloc(context.allocator, ?f64, 6);
+        for j in 0..6 { vals[j] = g.values[j]; }
+        blocks[bi] = .{
+            name = format("{}, {}", k.date, k.cpu),
+            line = k.run,
+            values = vals,
+        };
+    }
+
+    .{
+        baseline = "sx inline",
+        rows = HTTP_ROWS[..],
+        columns = cols,
+        blocks = blocks,
+    }
+}
+
+main :: () -> i32 {
+    arena := mem.Arena.init(context.allocator, 65536);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        args := cli.osArgs();
+        out := FdWriter.init(.stdout);
+
+        if args.len == 3 and args[1] == "--clients" {
+            writeClientTables(out, args[2]);
+            return 0;
+        }
+        if args.len == 5 and args[1] == "--bar" {
+            writeBarTables(out, args[2], args[3], args[4]);
+            return 0;
+        }
+        if args.len >= 4 and args[1] == "--board" {
+            kind := args[2];
+            levelOpt : ?i64 = null;
+            path : string = ---;
+            if args.len == 4 {
+                path = args[3];
+            } else if args.len == 6 and args[3] == "--level" {
+                lv := parsePositiveInt(args[4]) ?? { failUsage(); };
+                if lv < 1 or lv > 6 { failUsage(); }
+                levelOpt = lv;
+                path = args[5];
+            } else {
+                failUsage();
+            }
+
+            if kind == "codec" {
+                b := buildCodecBoard(path);
+                writeBoard(out, *b, levelOpt ?? 3);
+                return 0;
+            }
+            if kind == "calls" {
+                b := buildCallsBoard(path);
+                writeBoard(out, *b, levelOpt ?? 3);
+                return 0;
+            }
+            if kind == "client" {
+                b := buildClientBoard(path);
+                writeBoard(out, *b, levelOpt ?? 3);
+                return 0;
+            }
+            if kind == "client-streams" {
+                b := buildClientStreamsBoard(path);
+                writeBoard(out, *b, levelOpt ?? 4);
+                return 0;
+            }
+            if kind == "zlib" {
+                b := buildZlibBoard(path);
+                writeBoard(out, *b, levelOpt ?? 3);
+                return 0;
+            }
+            if kind == "http" {
+                b := buildHttpBoard(path);
+                writeBoard(out, *b, levelOpt ?? 3);
+                return 0;
+            }
+            failUsage();
+        }
+        if args.len == 3 and (args[1].len == 0 or args[1][0] != '-') {
+            cdata := loadCodec(args[1]);
+            sdata := loadCalls(args[2]);
+            writeCodecTables(out, *cdata, args[1]);
+            writeCallTables(out, *sdata);
+            return 0;
+        }
+
+        failUsage();
+    }
+    0
+}

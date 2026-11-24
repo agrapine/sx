@@ -22,7 +22,8 @@ commit a33a8adf. A ratio above 1.00 means that sx is faster:
   has no client of gRPC C++ or of grpc-go.
 
 ```sh
-python3 bench/grpc/report.py --bar bench/grpc/results/codec-x86-64.jsonl \
+./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+.sx-tmp/report --bar bench/grpc/results/codec-x86-64.jsonl \
     bench/grpc/results/call-x86-64.jsonl bench/grpc/results/call-clients-x86-64.jsonl
 ```
 
@@ -138,14 +139,14 @@ it. No run in `results/call.jsonl` saw more than 3 cores of other load.
 
 | implementation | version | notes |
 |---|---|---|
-| upb | protobuf 36.2 | built from the protobuf source tree, once with its fast-table decoder (`UPB_ENABLE_FASTTABLE`) and once without |
-| protobuf C++ runtime | 36.2 | |
-| prost | 0.14.6 | |
-| `google.golang.org/protobuf` | v1.36.12 | |
-| vtprotobuf | v0.6.1-0.20240319094008-0393e58bdf10 | generated with `features=marshal+unmarshal+size+unmarshal_unsafe` |
-| gRPC C++ | 1.85.3 | with the protobuf 35.1 and the BoringSSL (commit 3adc3d1) of its own source tree |
-| tonic | 0.14.9 | tonic-prost 0.14.9, hyper 1.12.0, h2 0.4.20, tokio 1.54.1, rustls 0.23.46 with aws-lc-rs 1.19.0 |
-| grpc-go | v1.85.0 | the TLS of Go's `crypto/tls` |
+| [upb](https://github.com/protocolbuffers/protobuf/tree/main/upb) | protobuf 36.2 | built from the protobuf source tree, once with its fast-table decoder (`UPB_ENABLE_FASTTABLE`) and once without |
+| [protobuf C++ runtime](https://github.com/protocolbuffers/protobuf) | 36.2 | |
+| [prost](https://github.com/tokio-rs/prost) | 0.14.6 | |
+| [`google.golang.org/protobuf`](https://github.com/protocolbuffers/protobuf-go) | v1.36.12 | |
+| [vtprotobuf](https://github.com/planetscale/vtprotobuf) | v0.6.1-0.20240319094008-0393e58bdf10 | generated with `features=marshal+unmarshal+size+unmarshal_unsafe` |
+| [gRPC C++](https://github.com/grpc/grpc) | 1.85.3 | with the protobuf 35.1 and the BoringSSL (commit 3adc3d1) of its own source tree |
+| [tonic](https://github.com/hyperium/tonic) | 0.14.9 | tonic-prost 0.14.9, hyper 1.12.0, h2 0.4.20, tokio 1.54.1, rustls 0.23.46 with aws-lc-rs 1.19.0 |
+| [grpc-go](https://github.com/grpc/grpc-go) | v1.85.0 | the TLS of Go's `crypto/tls` |
 | load generator | | h2 0.4.20, tokio 1.54.1, rustls 0.23.46 with aws-lc-rs 1.19.0 |
 | sx | the checkout | `std/proto.sx` and the messages that `proto.emit` writes from `bench.proto` into `bench/grpc/codec/sx/bench.pb.sx`; built on the host for `aarch64-linux-gnu` with `--self-contained --opt 3` |
 | sx client | the checkout | `std/grpc.sx` on `http.H2Conn`, with the TLS of mbedTLS 3.6.6, and the client of `bench.Bench` in `bench.pb.sx`; built as the codec driver is |
@@ -157,6 +158,7 @@ On a macOS host with Apple silicon, from the root of the repository:
 
 ```sh
 zig build
+./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
 bash bench/grpc/codec/sx/build.sh
 bash bench/grpc/call/sx/build.sh
 limactl start --name=grpc-bench --mount-only "$PWD:w" bench/grpc/machine.yaml
@@ -164,7 +166,7 @@ limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/setup.sh
 limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/build.sh
 limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/run-codec.sh
 limactl shell --workdir "$PWD" grpc-bench -- bash bench/grpc/run-call.sh
-python3 bench/grpc/report.py bench/grpc/results/codec.jsonl bench/grpc/results/call.jsonl
+.sx-tmp/report bench/grpc/results/codec.jsonl bench/grpc/results/call.jsonl
 ```
 
 The benchmark machine has no sx compiler. `bench/grpc/codec/sx/build.sh`
@@ -201,6 +203,7 @@ docker build -t grpc-bench -f bench/grpc/machine-x86-64.Dockerfile bench/grpc
 docker run -d --name grpc-bench --security-opt seccomp=unconfined -v "$PWD:$PWD" -w "$PWD" \
     grpc-bench sleep infinity
 docker exec grpc-bench zig build -Doptimize=ReleaseFast -Dllvm-prefix=/usr/lib/llvm-22
+docker exec grpc-bench ./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
 docker exec -e TARGET=x86_64-linux-gnu grpc-bench bash bench/grpc/codec/sx/build.sh
 docker exec -e TARGET=x86_64-linux-gnu grpc-bench bash bench/grpc/call/sx/build.sh
 docker exec grpc-bench bash bench/grpc/setup.sh
@@ -212,7 +215,7 @@ docker exec -e SERVER_CPUS=0,2,4,6 -e LOADGEN_CPUS=8,10,12,14 grpc-bench \
     bash bench/grpc/run-call.sh results/call-x86-64.jsonl
 docker exec -e LOADGEN_CPUS=8,10,12,14 -e IMPLS="cpp-callback tonic go" -e CORES=1 -e PASSES=time \
     -e CLIENTS="loadgen sx" grpc-bench bash bench/grpc/run-call.sh results/call-clients-x86-64.jsonl
-python3 bench/grpc/report.py --bar bench/grpc/results/codec-x86-64.jsonl \
+docker exec grpc-bench .sx-tmp/report --bar bench/grpc/results/codec-x86-64.jsonl \
     bench/grpc/results/call-x86-64.jsonl bench/grpc/results/call-clients-x86-64.jsonl
 ```
 
@@ -237,9 +240,9 @@ that are not shared.
 A decode reads the input into a new message. An encode writes a decoded
 message. Each encoder checks that its output is the input, byte for
 byte. Each driver runs on CPU 0, and measures an operation in 15
-batches of about 100 ms. A run gives the median batch. The tables give
-the median of three runs, in ns for one message. The fastest
-implementation of a row is in bold.
+batches of about 100 ms. A run gives the median batch. The board gives
+the median of three runs for each shape, compared against sx. Values
+better than sx are in bold.
 
 | column | decode | encode |
 |---|---|---|
@@ -268,25 +271,95 @@ Each decoder except the two of vtprotobuf checks that a proto3 string
 is valid UTF-8. The code that vtprotobuf generates copies the bytes of a
 string without a check.
 
-Decode, ns for one message (median of the runs):
+```sh
+./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+.sx-tmp/report --board codec bench/grpc/results/codec.jsonl
+```
 
-| shape | bytes | upb | upb-alias | upb-fasttable | upb-fasttable-alias | protobuf-cpp | prost | protobuf-go | vtprotobuf | vtprotobuf-unsafe | sx |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| small | 54 | 46.2 | 45.2 | 30.4 | **28.3** | 86.0 | 47.8 | 147 | 77.0 | 57.6 | 31.4 |
-| nested | 223 | 434 | 417 | 307 | **270** | 663 | 521 | 1,778 | 1,005 | 879 | 328 |
-| numbers | 3,672 | 2,626 | 2,625 | 2,614 | 2,613 | **1,843** | 2,801 | 3,645 | 3,674 | 3,679 | 2,193 |
-| strings | 4,523 | 1,391 | 1,154 | 1,070 | **795** | 4,257 | 4,218 | 6,111 | 4,244 | 1,787 | 1,342 |
-| large | 114,754 | 113,403 | 109,394 | 91,960 | **84,845** | 128,754 | 204,339 | 332,036 | 239,156 | 181,834 | 107,554 |
+### small
 
-Encode, ns for one message (median of the runs):
+54 bytes: six scalars and a string of 25 bytes.
 
-| shape | bytes | upb | protobuf-cpp | prost | protobuf-go | vtprotobuf | sx |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| small | 54 | 47.6 | 15.0 | 16.7 | 89.9 | **14.0** | 22.8 |
-| nested | 223 | 383 | **173** | 308 | 905 | 186 | 278 |
-| numbers | 3,672 | **1,413** | 1,617 | 2,888 | 3,327 | 2,900 | 2,207 |
-| strings | 4,523 | **348** | 1,022 | 692 | 2,134 | 535 | 395 |
-| large | 114,754 | 81,203 | **51,760** | 67,710 | 185,823 | 53,708 | 53,113 |
+| implementation | decode | time | against sx | encode | time | against sx |
+|---|---|---:|---:|---|---:|---:|
+| **sx** | `█████▏` | **31.4 ns** | **sx** | `██████▏` | **22.8 ns** | **sx** |
+| upb | `███████▌` | 46.2 ns | +14.8 ns | `████████████▊` | 47.6 ns | +24.9 ns |
+| upb-alias | `███████▍` | 45.2 ns | +13.8 ns |  | — |  |
+| upb-fasttable | `█████` | 30.4 ns | **−1.0 ns** |  | — |  |
+| upb-fasttable-alias | `████▋` | 28.3 ns | **−3.1 ns** |  | — |  |
+| protobuf-cpp | `██████████████` | 86.0 ns | +54.6 ns | `████` | 15.0 ns | **−7.7 ns** |
+| prost | `███████▉` | 47.8 ns | +16.4 ns | `████▌` | 16.7 ns | **−6.0 ns** |
+| protobuf-go | `████████████████████████` | 147 ns | +115 ns | `████████████████████████` | 89.9 ns | +67.2 ns |
+| vtprotobuf | `████████████▋` | 77.0 ns | +45.7 ns | `███▊` | 14.0 ns | **−8.8 ns** |
+| vtprotobuf-unsafe | `█████████▍` | 57.6 ns | +26.2 ns |  | — |  |
+
+### nested
+
+223 bytes: two Branch and eight repeated Branch, each with a Leaf.
+
+| implementation | decode | time | against sx | encode | time | against sx |
+|---|---|---:|---:|---|---:|---:|
+| **sx** | `████▍` | **328 ns** | **sx** | `███████▍` | **278 ns** | **sx** |
+| upb | `█████▉` | 434 ns | +106 ns | `██████████▏` | 383 ns | +105 ns |
+| upb-alias | `█████▋` | 417 ns | +89.2 ns |  | — |  |
+| upb-fasttable | `████▏` | 307 ns | **−20.9 ns** |  | — |  |
+| upb-fasttable-alias | `███▋` | 270 ns | **−57.6 ns** |  | — |  |
+| protobuf-cpp | `█████████` | 663 ns | +335 ns | `████▋` | 173 ns | **−105 ns** |
+| prost | `███████` | 521 ns | +193 ns | `████████▏` | 308 ns | +29.5 ns |
+| protobuf-go | `████████████████████████` | 1,778 ns | +1,450 ns | `████████████████████████` | 905 ns | +627 ns |
+| vtprotobuf | `█████████████▋` | 1,005 ns | +677 ns | `████▉` | 186 ns | **−92.2 ns** |
+| vtprotobuf-unsafe | `███████████▉` | 879 ns | +551 ns |  | — |  |
+
+### numbers
+
+3,672 bytes: four packed fields, 1,024 numbers.
+
+| implementation | decode | time | against sx | encode | time | against sx |
+|---|---|---:|---:|---|---:|---:|
+| **sx** | `██████████████▎` | **2,193 ns** | **sx** | `███████████████▉` | **2,207 ns** | **sx** |
+| upb | `█████████████████▏` | 2,626 ns | +432 ns | `██████████▎` | 1,413 ns | **−794 ns** |
+| upb-alias | `█████████████████▏` | 2,625 ns | +432 ns |  | — |  |
+| upb-fasttable | `█████████████████` | 2,614 ns | +421 ns |  | — |  |
+| upb-fasttable-alias | `█████████████████` | 2,613 ns | +420 ns |  | — |  |
+| protobuf-cpp | `████████████` | 1,843 ns | **−350 ns** | `███████████▋` | 1,617 ns | **−590 ns** |
+| prost | `██████████████████▎` | 2,801 ns | +608 ns | `████████████████████▉` | 2,888 ns | +681 ns |
+| protobuf-go | `███████████████████████▊` | 3,645 ns | +1,452 ns | `████████████████████████` | 3,327 ns | +1,119 ns |
+| vtprotobuf | `████████████████████████` | 3,674 ns | +1,480 ns | `████████████████████▉` | 2,900 ns | +693 ns |
+| vtprotobuf-unsafe | `████████████████████████` | 3,679 ns | +1,486 ns |  | — |  |
+
+### strings
+
+4,523 bytes: 128 strings of 1 to 64 bytes.
+
+| implementation | decode | time | against sx | encode | time | against sx |
+|---|---|---:|---:|---|---:|---:|
+| **sx** | `█████▎` | **1,342 ns** | **sx** | `████▌` | **395 ns** | **sx** |
+| upb | `█████▌` | 1,391 ns | +49.1 ns | `███▉` | 348 ns | **−47.2 ns** |
+| upb-alias | `████▌` | 1,154 ns | **−187 ns** |  | — |  |
+| upb-fasttable | `████▎` | 1,070 ns | **−271 ns** |  | — |  |
+| upb-fasttable-alias | `███▏` | 795 ns | **−547 ns** |  | — |  |
+| protobuf-cpp | `████████████████▊` | 4,257 ns | +2,915 ns | `███████████▌` | 1,022 ns | +628 ns |
+| prost | `████████████████▋` | 4,218 ns | +2,876 ns | `███████▊` | 692 ns | +298 ns |
+| protobuf-go | `████████████████████████` | 6,111 ns | +4,770 ns | `████████████████████████` | 2,134 ns | +1,739 ns |
+| vtprotobuf | `████████████████▋` | 4,244 ns | +2,902 ns | `██████` | 535 ns | +140 ns |
+| vtprotobuf-unsafe | `███████` | 1,787 ns | +445 ns |  | — |  |
+
+### large
+
+114,754 bytes: a Small, 1,000 Records and 16 KiB of bytes.
+
+| implementation | decode | time | against sx | encode | time | against sx |
+|---|---|---:|---:|---|---:|---:|
+| **sx** | `███████▊` | **108 µs** | **sx** | `██████▉` | **53.1 µs** | **sx** |
+| upb | `████████▎` | 113 µs | +5.8 µs | `██████████▌` | 81.2 µs | +28.1 µs |
+| upb-alias | `███████▉` | 109 µs | same |  | — |  |
+| upb-fasttable | `██████▋` | 92.0 µs | **−15.6 µs** |  | — |  |
+| upb-fasttable-alias | `██████▏` | 84.8 µs | **−22.7 µs** |  | — |  |
+| protobuf-cpp | `█████████▎` | 129 µs | +21.2 µs | `██████▋` | 51.8 µs | same |
+| prost | `██████████████▊` | 204 µs | +96.8 µs | `████████▊` | 67.7 µs | +14.6 µs |
+| protobuf-go | `████████████████████████` | 332 µs | +224 µs | `████████████████████████` | 186 µs | +133 µs |
+| vtprotobuf | `█████████████████▎` | 239 µs | +132 µs | `██████▉` | 53.7 µs | same |
+| vtprotobuf-unsafe | `█████████████▏` | 182 µs | +74.3 µs |  | — |  |
 
 ### Emitted messages
 
@@ -368,6 +441,59 @@ and of each 16-byte block, not the bytes that the code asks for. Each
 cell has three runs, and the tables give the run with the median calls
 a second. The spread is the difference between the fastest and the
 slowest of the three runs, divided by the median.
+
+```sh
+./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+.sx-tmp/report --board calls bench/grpc/results/call.jsonl
+```
+
+### unary pingpong
+
+1 in flight: one HTTP/2 stream for each call.
+
+| implementation | h2c on 1 core | calls/s | against sx | h2c on 4 cores | calls/s | against sx | TLS on 1 core | calls/s | against sx | TLS on 4 cores | calls/s | against sx |
+|---|---|---:|---:|---|---:|---:|---|---:|---:|---|---:|---:|
+| **sx** |  | not measured |  |  | not measured |  |  | not measured |  |  | not measured |  |
+| cpp-cq | `█████████▎` | 16.6 k/s |  | `█████▉` | 10.6 k/s |  | `████████▉` | 15.0 k/s |  | `█████▉` | 10.0 k/s |  |
+| cpp-callback | `██████████▌` | 18.7 k/s |  | `███████▍` | 13.4 k/s |  | `█████████▋` | 16.2 k/s |  | `██████▉` | 11.8 k/s |  |
+| tonic | `████████████` | 21.4 k/s |  | `████████████` | 21.9 k/s |  | `████████████` | 20.3 k/s |  | `████████████` | 20.7 k/s |  |
+| go | `██████████▌` | 18.8 k/s |  | `█████████` | 16.4 k/s |  | `██████████▉` | 18.4 k/s |  | `█████████▎` | 15.8 k/s |  |
+
+### stream pingpong
+
+1 in flight: one message and its answer on an open stream.
+
+| implementation | h2c on 1 core | calls/s | against sx | h2c on 4 cores | calls/s | against sx | TLS on 1 core | calls/s | against sx | TLS on 4 cores | calls/s | against sx |
+|---|---|---:|---:|---|---:|---:|---|---:|---:|---|---:|---:|
+| **sx** |  | not measured |  |  | not measured |  |  | not measured |  |  | not measured |  |
+| cpp-cq | `█████████▎` | 18.6 k/s |  | `██████▌` | 12.0 k/s |  | `████████▋` | 16.5 k/s |  | `██████▎` | 10.7 k/s |  |
+| cpp-callback | `██████████▍` | 20.7 k/s |  | `███████▊` | 14.4 k/s |  | `█████████▌` | 18.1 k/s |  | `████████` | 13.8 k/s |  |
+| tonic | `████████████` | 24.0 k/s |  | `████████████` | 22.3 k/s |  | `████████████` | 22.9 k/s |  | `████████████` | 20.6 k/s |  |
+| go | `███████████▏` | 22.4 k/s |  | `███████████▊` | 21.9 k/s |  | `███████████▍` | 21.8 k/s |  | `███████████▉` | 20.4 k/s |  |
+
+### unary saturated
+
+128 in flight: 8 calls on each of 16 connections.
+
+| implementation | h2c on 1 core | calls/s | against sx | h2c on 4 cores | calls/s | against sx | TLS on 1 core | calls/s | against sx | TLS on 4 cores | calls/s | against sx |
+|---|---|---:|---:|---|---:|---:|---|---:|---:|---|---:|---:|
+| **sx** |  | not measured |  |  | not measured |  |  | not measured |  |  | not measured |  |
+| cpp-cq | `████▋` | 63.5 k/s |  | `██████▊` | 224 k/s |  | `███▊` | 47.5 k/s |  | `█████▌` | 176 k/s |  |
+| cpp-callback | `█████▎` | 71.3 k/s |  | `███████▍` | 245 k/s |  | `████▎` | 54.1 k/s |  | `██████` | 194 k/s |  |
+| tonic | `████████████` | 163 k/s |  | `████████████` | 400 k/s |  | `████████████` | 151 k/s |  | `████████████` | 384 k/s |  |
+| go | `█████████▏` | 124 k/s |  | `███████▍` | 246 k/s |  | `█████████▍` | 118 k/s |  | `███████` | 224 k/s |  |
+
+### stream saturated
+
+128 in flight: 8 streams on each of 16 connections.
+
+| implementation | h2c on 1 core | calls/s | against sx | h2c on 4 cores | calls/s | against sx | TLS on 1 core | calls/s | against sx | TLS on 4 cores | calls/s | against sx |
+|---|---|---:|---:|---|---:|---:|---|---:|---:|---|---:|---:|
+| **sx** |  | not measured |  |  | not measured |  |  | not measured |  |  | not measured |  |
+| cpp-cq | `██▋` | 101 k/s |  | `████▏` | 300 k/s |  | `██` | 68.3 k/s |  | `███▍` | 227 k/s |  |
+| cpp-callback | `███▍` | 128 k/s |  | `█████▏` | 372 k/s |  | `██▍` | 83.3 k/s |  | `████` | 270 k/s |  |
+| tonic | `██████████▍` | 392 k/s |  | `████████████` | 877 k/s |  | `██████████` | 353 k/s |  | `████████████` | 811 k/s |  |
+| go | `████████████` | 456 k/s |  | `██████████▋` | 777 k/s |  | `████████████` | 422 k/s |  | `███████████` | 746 k/s |  |
 
 Unary calls, pingpong, 1 in flight:
 
@@ -528,7 +654,9 @@ generator, and `sx`. A results file that `run-call.sh` takes is relative to
 ```sh
 limactl shell --workdir "$PWD" grpc-bench -- env LOADS=pingpong KINDS=unary CLIENTS="loadgen sx" \
     bash bench/grpc/run-call.sh results/call-clients.jsonl
-python3 bench/grpc/report.py --clients bench/grpc/results/call-clients.jsonl
+./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+.sx-tmp/report --board client bench/grpc/results/call-clients.jsonl
+.sx-tmp/report --clients bench/grpc/results/call-clients.jsonl
 ```
 
 The lines of `results/call-clients.jsonl` are from 2026-11-21, in a new VM
@@ -539,6 +667,42 @@ cells, and those cells ran again for both clients. No run in the file saw
 more than 3 cores of other load. The client CPU is the user and system time
 of the client process in the window, divided by the calls. The server
 columns are as in the tables above.
+
+### cpp-cq
+
+gRPC C++, completion-queue API.
+
+| implementation | h2c on 1 core | client CPU | against sx | h2c on 4 cores | client CPU | against sx | TLS on 1 core | client CPU | against sx | TLS on 4 cores | client CPU | against sx |
+|---|---|---:|---:|---|---:|---:|---|---:|---:|---|---:|---:|
+| **sx** | `█████████` | **12.8 µs** | **sx** | `████████▊` | **12.7 µs** | **sx** | `█████████▊` | **15.3 µs** | **sx** | `██████████▏` | **15.6 µs** | **sx** |
+| loadgen | `████████████` | 16.9 µs | +4.1 µs | `████████████` | 17.4 µs | +4.7 µs | `████████████` | 18.7 µs | +3.4 µs | `████████████` | 18.4 µs | +2.8 µs |
+
+### cpp-callback
+
+gRPC C++, callback API.
+
+| implementation | h2c on 1 core | client CPU | against sx | h2c on 4 cores | client CPU | against sx | TLS on 1 core | client CPU | against sx | TLS on 4 cores | client CPU | against sx |
+|---|---|---:|---:|---|---:|---:|---|---:|---:|---|---:|---:|
+| **sx** | `█████████▋` | **12.6 µs** | **sx** | `█████████▉` | **14.5 µs** | **sx** | `█████████▉` | **13.2 µs** | **sx** | `██████████▎` | **16.4 µs** | **sx** |
+| loadgen | `████████████` | 15.8 µs | +3.1 µs | `████████████` | 17.6 µs | +3.2 µs | `████████████` | 16.1 µs | +2.9 µs | `████████████` | 19.1 µs | +2.7 µs |
+
+### tonic
+
+Rust, multi-thread tokio runtime.
+
+| implementation | h2c on 1 core | client CPU | against sx | h2c on 4 cores | client CPU | against sx | TLS on 1 core | client CPU | against sx | TLS on 4 cores | client CPU | against sx |
+|---|---|---:|---:|---|---:|---:|---|---:|---:|---|---:|---:|
+| **sx** | `████████▉` | **12.1 µs** | **sx** | `█████████▋` | **12.8 µs** | **sx** | `██████████` | **14.1 µs** | **sx** | `██████████▏` | **13.9 µs** | **sx** |
+| loadgen | `████████████` | 16.3 µs | +4.2 µs | `████████████` | 15.9 µs | +3.1 µs | `████████████` | 17.0 µs | +2.9 µs | `████████████` | 16.6 µs | +2.7 µs |
+
+### go
+
+grpc-go.
+
+| implementation | h2c on 1 core | client CPU | against sx | h2c on 4 cores | client CPU | against sx | TLS on 1 core | client CPU | against sx | TLS on 4 cores | client CPU | against sx |
+|---|---|---:|---:|---|---:|---:|---|---:|---:|---|---:|---:|
+| **sx** | `█████████▎` | **13.4 µs** | **sx** | `█████████` | **14.0 µs** | **sx** | `██████████▌` | **16.5 µs** | **sx** | `██████████▎` | **17.3 µs** | **sx** |
+| loadgen | `████████████` | 17.5 µs | +4.0 µs | `████████████` | 18.7 µs | +4.8 µs | `████████████` | 18.8 µs | +2.3 µs | `████████████` | 20.3 µs | +2.9 µs |
 
 Unary calls, pingpong, 1 in flight, by client:
 
@@ -608,7 +772,9 @@ limactl shell --workdir "$PWD" grpc-bench -- env IMPLS="tonic go" CORES=1 LOADS=
     CLIENTS="loadgen sx" bash bench/grpc/run-call.sh results/call-streams.jsonl
 limactl shell --workdir "$PWD" grpc-bench -- env IMPLS="tonic go" CORES=1 LOADS=saturated KINDS="unary stream" \
     CLIENTS="loadgen sx" bash bench/grpc/run-call.sh results/call-streams.jsonl
-python3 bench/grpc/report.py --clients bench/grpc/results/call-streams.jsonl
+./zig-out/bin/sx build bench/report.sx -o .sx-tmp/report
+.sx-tmp/report --board client-streams bench/grpc/results/call-streams.jsonl
+.sx-tmp/report --clients bench/grpc/results/call-streams.jsonl
 ```
 
 The lines of `results/call-streams.jsonl` are from 2026-11-21, in a new VM
@@ -618,6 +784,33 @@ processes of the host used 1.1 cores at the median of the run, 2 cores at the
 90th percentile and at most 6.5 cores. `hostload.py` names two runs of the
 file that saw more than 3 cores. With 128 calls in flight, the sx client runs
 on one thread, and the load generator on 4.
+
+#### stream pingpong
+
+1 in flight: one message and its answer on an open stream.
+
+| implementation | tonic over h2c | calls/s | against sx | tonic over TLS | calls/s | against sx | go over h2c | calls/s | against sx | go over TLS | calls/s | against sx |
+|---|---|---:|---:|---|---:|---:|---|---:|---:|---|---:|---:|
+| **sx** | `████████████` | **26.0 k/s** | **sx** | `███████████▉` | **23.9 k/s** | **sx** | `████████████` | **23.7 k/s** | **sx** | `████████████` | **23.5 k/s** | **sx** |
+| loadgen | `███████████` | 23.8 k/s | −2.2 k/s | `████████████` | 24.1 k/s | same | `███████████` | 21.8 k/s | −1.9 k/s | `███████████▍` | 22.3 k/s | −1.3 k/s |
+
+#### unary saturated
+
+128 in flight: 8 calls on each of 16 connections.
+
+| implementation | tonic over h2c | calls/s | against sx | tonic over TLS | calls/s | against sx | go over h2c | calls/s | against sx | go over TLS | calls/s | against sx |
+|---|---|---:|---:|---|---:|---:|---|---:|---:|---|---:|---:|
+| **sx** | `████████████` | **157 k/s** | **sx** | `████████████` | **149 k/s** | **sx** | `████████████` | **116 k/s** | **sx** | `███████████▍` | **102 k/s** | **sx** |
+| loadgen | `███████████▋` | 153 k/s | same | `███████████▋` | 145 k/s | same | `███████████▉` | 114 k/s | same | `████████████` | 108 k/s | **+6.1 k/s** |
+
+#### stream saturated
+
+128 in flight: 8 streams on each of 16 connections.
+
+| implementation | tonic over h2c | calls/s | against sx | tonic over TLS | calls/s | against sx | go over h2c | calls/s | against sx | go over TLS | calls/s | against sx |
+|---|---|---:|---:|---|---:|---:|---|---:|---:|---|---:|---:|
+| **sx** | `████████████` | **361 k/s** | **sx** | `█████████` | **242 k/s** | **sx** | `███████████▏` | **375 k/s** | **sx** | `████████▊` | **277 k/s** | **sx** |
+| loadgen | `███████████▏` | 334 k/s | −26.6 k/s | `████████████` | 324 k/s | **+82.8 k/s** | `████████████` | 404 k/s | **+28.7 k/s** | `████████████` | 379 k/s | **+101 k/s** |
 
 Stream calls, pingpong, 1 in flight, by client:
 
