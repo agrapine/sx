@@ -145,6 +145,29 @@ CLANG_INCLUDE_SRC="${LLVM_PREFIX}/lib/clang/22/include"
 mkdir -p "$STAGE/lib/clang/22"
 cp -R "$CLANG_INCLUDE_SRC" "$STAGE/lib/clang/22/include"
 
+normalize_macos_version() {
+    local ver="$1"
+    if [[ "$ver" =~ ^[0-9]+$ ]]; then
+        printf '%s.0\n' "$ver"
+    elif [[ "$ver" =~ ^([0-9]+\.[0-9]+)\.0$ ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+    else
+        printf '%s\n' "$ver"
+    fi
+}
+
+expected_macos_minos() {
+    local triple="$1"
+    case "$triple" in
+        *macos.*)
+            local rest="${triple#*macos.}"
+            rest="${rest%%...*}"
+            rest="${rest%%-*}"
+            normalize_macos_version "$rest"
+            ;;
+    esac
+}
+
 resolve_macos_dep() {
     local dep="$1"
     local origin_dir="$2"
@@ -260,12 +283,28 @@ bundle_macos_libs() {
     done
     codesign --force --sign - "$bin" >/dev/null 2>&1
 
-    # Verify no build-host library paths remain and every @rpath target is bundled.
+    # Verify LC_RPATH, deployment floor, and that every @rpath target is bundled.
     otool -l "$bin" | awk '$1 == "cmd" && $2 == "LC_RPATH" {found=1; next} found && $1 == "path" {print $2; found=0}' \
         | grep -qx '@loader_path/../lib' || {
         echo "error: $bin is missing LC_RPATH @loader_path/../lib" >&2
         exit 1
     }
+
+    local want_minos
+    want_minos="$(expected_macos_minos "$ZIG_TARGET")"
+    if [ -n "$want_minos" ]; then
+        local actual_minos
+        actual_minos="$(otool -l "$bin" | awk '
+            $1 == "cmd" && $2 == "LC_BUILD_VERSION" { in_bv = 1; next }
+            in_bv && $1 == "cmd" { in_bv = 0 }
+            in_bv && $1 == "minos" { print $2; exit }
+        ')"
+        actual_minos="$(normalize_macos_version "$actual_minos")"
+        if [ "$actual_minos" != "$want_minos" ]; then
+            echo "error: $bin has minos '${actual_minos:-missing}', expected '${want_minos}'" >&2
+            exit 1
+        fi
+    fi
 
     for target in "$bin" "$STAGE/lib"/*.dylib; do
         [ -f "$target" ] || continue
