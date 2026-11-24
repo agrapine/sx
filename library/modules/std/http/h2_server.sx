@@ -26,6 +26,12 @@ H2ServeOpts :: struct {
     // A connection whose queued frames make no progress for this much time
     // ends.
     writeTimeoutMs: i64;
+    // Send a PING after this many milliseconds with no inbound traffic. 0
+    // disables keepalive PINGs.
+    keepaliveIntervalMs: i64 = 0;
+    // Close the connection when a keepalive PING gets no ACK within this
+    // many milliseconds.
+    keepaliveTimeoutMs: i64 = 20000;
     // The handler reads the body in parts. Otherwise the server reads the
     // whole body, to `maxBody` bytes, before the handler runs.
     streamBody: bool;
@@ -138,6 +144,10 @@ H2ServerConn :: struct {
     refs: i64 = 1;
     lastActiveNs: i64 = 0;
     lastWriteNs: i64 = 0;
+    pingInFlight: bool = false;
+    pingDeadlineNs: i64 = 0;
+    pingSeq: u64 = 0;
+    pingPayload: [8]u8 = .[0, 0, 0, 0, 0, 0, 0, 0];
     // The error code of the GOAWAY that ends the connection.
     errorCode: i64 = H2_NO_ERROR;
 
@@ -215,12 +225,36 @@ H2ServerConn :: struct {
             // Input that waits to be taken bounds what the next read takes.
             room := self.inbuf.len - self.inAt < H2S_IN_MAX;
             wants : FdWants = .{ read = room, write = self.writeBlocked };
-            deadline : ?i64 = null;
+            writeDeadline : ?i64 = null;
+            idleDeadline : ?i64 = null;
+            kaDeadline : ?i64 = null;
             if self.pending() > 0 and self.opts.writeTimeoutMs > 0 {
-                deadline = self.lastWriteNs + self.opts.writeTimeoutMs * 1000000;
+                writeDeadline = self.lastWriteNs + self.opts.writeTimeoutMs * 1000000;
             } else if self.streams.len == 0 and self.opts.idleTimeoutMs > 0 {
-                deadline = self.lastActiveNs + self.opts.idleTimeoutMs * 1000000;
+                idleDeadline = self.lastActiveNs + self.opts.idleTimeoutMs * 1000000;
             }
+            if self.opts.keepaliveIntervalMs > 0 {
+                now := time.monoNs();
+                if self.pingInFlight {
+                    if now >= self.pingDeadlineNs {
+                        self.goaway(H2_NO_ERROR);
+                        self.write();
+                        break;
+                    }
+                    kaDeadline = self.pingDeadlineNs;
+                } else {
+                    nextPing := self.lastActiveNs + self.opts.keepaliveIntervalMs * 1000000;
+                    if now >= nextPing {
+                        self.sendKeepalivePing(now);
+                        if !self.write() { break; }
+                        wants.write = self.writeBlocked;
+                        kaDeadline = self.pingDeadlineNs;
+                    } else {
+                        kaDeadline = nextPing;
+                    }
+                }
+            }
+            deadline := h2Earliest(h2Earliest(writeDeadline, idleDeadline), kaDeadline);
             if moreToRead and room {
                 // Where a read filled its room, the other fibers run before
                 // the next read. A sleep that ends at once lets them run
@@ -231,12 +265,26 @@ H2ServerConn :: struct {
                 r := context.io.waitFdOrWake(self.fd, wants, deadline) catch { break; };
                 if self.stopping { break; }
                 if r == .timedOut {
-                    if d := deadline {
-                        if time.monoNs() >= d {
-                            if self.pending() == 0 {
+                    now := time.monoNs();
+                    if wd := writeDeadline {
+                        if now >= wd { break; }
+                    }
+                    if kd := kaDeadline {
+                        if now >= kd {
+                            if self.pingInFlight {
                                 self.goaway(H2_NO_ERROR);
                                 self.write();
+                                break;
                             }
+                            self.sendKeepalivePing(now);
+                            if !self.write() { break; }
+                            continue;
+                        }
+                    }
+                    if id := idleDeadline {
+                        if now >= id {
+                            self.goaway(H2_NO_ERROR);
+                            self.write();
                             break;
                         }
                     }
@@ -656,7 +704,12 @@ H2ServerConn :: struct {
                 self.errorCode = H2_FRAME_SIZE_ERROR;
                 raise .Protocol;
             }
-            if (frame.flags & H2_FLAG_ACK) != 0 { return; }
+            if (frame.flags & H2_FLAG_ACK) != 0 {
+                if self.pingInFlight and h2BytesEq(frame.payload, self.pingPayload[..]) {
+                    self.pingInFlight = false;
+                }
+                return;
+            }
             self.queueFrame(H2_PING, H2_FLAG_ACK, 0, frame.payload);
             return;
         }
@@ -730,6 +783,15 @@ H2ServerConn :: struct {
     windowUpdate :: (self: *H2ServerConn, id: i64, n: i64) {
         payload := h2U32Bytes(n);
         self.queueFrame(H2_WINDOW_UPDATE, 0, id, payload[..]);
+    }
+
+    sendKeepalivePing :: (self: *H2ServerConn, now: i64) {
+        self.pingSeq += 1;
+        h2PutU64(self.pingPayload[..], self.pingSeq);
+        self.queueFrame(H2_PING, 0, 0, self.pingPayload[..]);
+        self.pingInFlight = true;
+        timeoutMs := if self.opts.keepaliveTimeoutMs > 0 then self.opts.keepaliveTimeoutMs else 1;
+        self.pingDeadlineNs = now + timeoutMs * 1000000;
     }
 
     goaway :: (self: *H2ServerConn, code: i64) {
@@ -1156,9 +1218,9 @@ private h2RunStream :: (arg: *void) {
         run := true;
         if !conn.opts.streamBody {
             body : List(u8) = .{};
-            piece : [16384]u8 = ---;
+            piece := mem.alloc(context.allocator, u8, 16384);
             while true {
-                n := req.read(piece[..]) catch { run = false; break; };
+                n := req.read(piece) catch { run = false; break; };
                 if n == 0 { break; }
                 if body.len + n > conn.opts.maxBody {
                     resp = Response{ status = 413, body = reasonFor(413), stream = s };

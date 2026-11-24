@@ -1199,6 +1199,13 @@ H2Conn :: struct {
     broken: ?H2Err = null;
     maxResponseBytes: ?i64 = null;
     ioTimeoutMs: i64 = 0;
+    keepaliveIntervalMs: i64 = 0;
+    keepaliveTimeoutMs: i64 = 20000;
+    lastRecvNs: i64 = 0;
+    pingInFlight: bool = false;
+    pingDeadlineNs: i64 = 0;
+    pingSeq: u64 = 0;
+    pingPayload: [8]u8 = .[0, 0, 0, 0, 0, 0, 0, 0];
 
     // Opens the connection and sends the preface and this side's settings.
     // With `opts.tls`, the dialer must offer "h2" through ALPN, and the
@@ -1228,6 +1235,9 @@ H2Conn :: struct {
             scheme = scheme,
             maxResponseBytes = opts.maxResponseBytes,
             ioTimeoutMs = opts.ioTimeoutMs,
+            keepaliveIntervalMs = opts.h2KeepaliveIntervalMs,
+            keepaliveTimeoutMs = opts.h2KeepaliveTimeoutMs,
+            lastRecvNs = if opts.h2KeepaliveIntervalMs > 0 then time.monoNs() else 0,
         };
         h.inbuf.ensureCapacity(9 + H2_DEFAULT_FRAME_SIZE);
         settings : [6]u8 = .[0, H2_SETTINGS_ENABLE_PUSH, 0, 0, 0, 0];
@@ -1645,7 +1655,12 @@ H2Conn :: struct {
         }
         if frame.kind == H2_PING {
             if frame.payload.len != 8 { raise .Protocol; }
-            if (frame.flags & H2_FLAG_ACK) != 0 { return; }
+            if (frame.flags & H2_FLAG_ACK) != 0 {
+                if self.pingInFlight and h2BytesEq(frame.payload, self.pingPayload[..]) {
+                    self.pingInFlight = false;
+                }
+                return;
+            }
             self.queueFrame(H2_PING, H2_FLAG_ACK, 0, frame.payload);
             self.flushNow();
             return;
@@ -1714,11 +1729,13 @@ H2Conn :: struct {
         self.inbuf.ensureCapacity(n);
         while self.inbuf.len < n {
             try h2Bound(s.deadline);
+            if self.pingInFlight and time.monoNs() >= self.pingDeadlineNs { raise .Recv; }
             room := self.inbuf.cap - self.inbuf.len;
             if tls := self.conn.tls {
                 got, step := tls.read(*self.inbuf.items.ptr[self.inbuf.len], room);
                 if step == TlsStep.Done {
                     self.inbuf.items.len += got;
+                    if self.keepaliveIntervalMs > 0 { self.lastRecvNs = time.monoNs(); }
                 } else if step == TlsStep.WantRead {
                     if !(try self.readWait(s, want, .read)) { return false; }
                 } else if step == TlsStep.WantWrite {
@@ -1730,6 +1747,7 @@ H2Conn :: struct {
                 got := c.read(self.conn.fd, *self.inbuf.items.ptr[self.inbuf.len], room);
                 if got > 0 {
                     self.inbuf.items.len += got;
+                    if self.keepaliveIntervalMs > 0 { self.lastRecvNs = time.monoNs(); }
                 } else if got == 0 {
                     raise .Recv;
                 } else {
@@ -1745,6 +1763,30 @@ H2Conn :: struct {
         true
     }
 
+    // Advances keepalive PING state and returns the next keepalive deadline,
+    // or null when keepalive is disabled.
+    keepaliveDeadline :: (self: *H2Conn) -> (?i64, !H2Err) {
+        if self.keepaliveIntervalMs <= 0 { return null; }
+        now := time.monoNs();
+        if self.lastRecvNs == 0 { self.lastRecvNs = now; }
+        if self.pingInFlight {
+            if now >= self.pingDeadlineNs { raise .Recv; }
+            return self.pingDeadlineNs;
+        }
+        nextPing := self.lastRecvNs + self.keepaliveIntervalMs * 1000000;
+        if now >= nextPing {
+            self.pingSeq += 1;
+            h2PutU64(self.pingPayload[..], self.pingSeq);
+            self.queueFrame(H2_PING, 0, 0, self.pingPayload[..]);
+            self.pingInFlight = true;
+            timeoutMs := if self.keepaliveTimeoutMs > 0 then self.keepaliveTimeoutMs else 1;
+            self.pingDeadlineNs = now + timeoutMs * 1000000;
+            self.flushNow();
+            return self.pingDeadlineNs;
+        }
+        nextPing
+    }
+
     // Waits until the socket is ready for `socketWant`, for the fiber that
     // reads, which waits on `s` for `want`. First it writes what the socket
     // takes of the queued frames that no fiber writes, and the wait watches
@@ -1756,6 +1798,7 @@ H2Conn :: struct {
     // a cancel of the task ends raises Canceled.
     readWait :: (self: *H2Conn, s: *H2Stream, want: H2Want, socketWant: FdWant) -> (bool, !H2Err) {
         mark := s.arrived;
+        kaEnd := try self.keepaliveDeadline();
         wants := FdWants{ read = socketWant == .read, write = socketWant == .write };
         left := self.writeNow();
         if w := left {
@@ -1763,6 +1806,7 @@ H2Conn :: struct {
         }
         end := s.deadline;
         if end == null and self.ioTimeoutMs > 0 { end = context.io.nowNs() + self.ioTimeoutMs * 1000000; }
+        waitEnd := h2Earliest(end, kaEnd);
         io := context.io;
         park := io.currentPark();
         if want == .recv {
@@ -1773,12 +1817,22 @@ H2Conn :: struct {
             s.sendWaiting = true;
         }
         self.readerWrites = left != null;
-        r, e := io.waitFdOrWake(self.conn.fd, wants, end);
+        r, e := io.waitFdOrWake(self.conn.fd, wants, waitEnd);
         self.readerWrites = false;
         if want == .recv { s.recvWaiting = false; } else { s.sendWaiting = false; }
         if e { raise .Canceled; }
         if s.arrived != mark { return false; }
         if r == .timedOut {
+            if eEnd := end {
+                if time.monoNs() >= eEnd {
+                    if s.deadline != null { raise .Deadline; }
+                    raise .Recv;
+                }
+            }
+            if self.keepaliveIntervalMs > 0 {
+                try self.keepaliveDeadline();
+                return true;
+            }
             if s.deadline != null { raise .Deadline; }
             raise .Recv;
         }
@@ -1790,10 +1844,22 @@ H2Conn :: struct {
     // deadline ends raises Deadline, one that the io timeout ends raises
     // `fault`, and one that a cancel of the task ends raises Canceled.
     waitSocket :: (self: *H2Conn, want: FdWant, fault: H2Err, deadline: ?i64) -> !H2Err {
+        kaEnd := self.keepaliveDeadline() catch { raise fault; };
         end := deadline;
         if end == null and self.ioTimeoutMs > 0 { end = context.io.nowNs() + self.ioTimeoutMs * 1000000; }
-        w := context.io.waitFd(self.conn.fd, want, end) catch { raise .Canceled; };
+        waitEnd := h2Earliest(end, kaEnd);
+        w := context.io.waitFd(self.conn.fd, want, waitEnd) catch { raise .Canceled; };
         if w == .ready { return; }
+        if eEnd := end {
+            if time.monoNs() >= eEnd {
+                if deadline != null { raise .Deadline; }
+                raise fault;
+            }
+        }
+        if self.keepaliveIntervalMs > 0 {
+            _ = self.keepaliveDeadline() catch { raise fault; };
+            return;
+        }
         if deadline != null { raise .Deadline; }
         raise fault;
     }
@@ -1977,6 +2043,33 @@ h2U32 :: (bytes: []u8, at: i64) -> i64 {
 }
 
 h2U32Bytes :: (v: i64) -> [4]u8 => .[(v >> 24).(u8), (v >> 16).(u8), (v >> 8).(u8), v.(u8)];
+
+h2PutU64 :: (dst: []u8, v: u64) {
+    dst[0] = (v >> 56).(u8);
+    dst[1] = (v >> 48).(u8);
+    dst[2] = (v >> 40).(u8);
+    dst[3] = (v >> 32).(u8);
+    dst[4] = (v >> 24).(u8);
+    dst[5] = (v >> 16).(u8);
+    dst[6] = (v >> 8).(u8);
+    dst[7] = v.(u8);
+}
+
+h2BytesEq :: (a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false; }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false; }
+    }
+    true
+}
+
+h2Earliest :: (a: ?i64, b: ?i64) -> ?i64 {
+    if x := a {
+        if y := b { return if x < y then x else y; }
+        return x;
+    }
+    b
+}
 
 h2Increment :: (frame: H2Frame) -> (i64, !H2Err) {
     if frame.payload.len != 4 { raise .Protocol; }
