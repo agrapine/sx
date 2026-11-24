@@ -177,38 +177,93 @@ private HUFFMAN_LENGTHS : [257]u8 : .[
 
 private HUFFMAN_MAX_LENGTH :: 30;
 private HUFFMAN_EOS :: 256;
+private HUFFMAN_FAIL_STATE : u32 : 256;
+private HUFFMAN_EMIT : u32 : 0x20000;
 
-// The canonical code's decoding tables: per length, the first code, how many
-// symbols have it, and where they start among the symbols ordered by length.
-private Huffman :: struct {
-    first: [31]i64;
-    count: [31]i64;
-    offset: [31]i64;
-    symbols: [257]i64;
-}
-
-private huffmanTables :: () -> Huffman {
-    h : Huffman = ---;
-    at := 0;
-    code := 0;
-    for n in 0..HUFFMAN_MAX_LENGTH + 1 {
-        h.first[n] = code;
-        h.offset[n] = at;
-        h.count[n] = 0;
-        for sym in 0..257 {
-            if HUFFMAN_LENGTHS[sym] == n {
-                h.symbols[at] = sym;
-                at += 1;
-                h.count[n] += 1;
-            }
-        }
-        code = (code + h.count[n]) << 1;
+// 4-bit nibble DFA for RFC 7541 Appendix B Huffman decoding.
+// The 257 leaves form 256 internal nodes (0..255). Nodes 0..7 are the 0..7-bit
+// all-ones prefix spine from the root, so valid end-of-string padding is
+// `state <= 7`. State 256 is a sticky error state entered on EOS.
+// Entry bits: 0..8 = next state, 9..16 = emitted byte, 17 = emit flag.
+private huffmanDfaTable :: () -> [257 * 16]u32 {
+    child0 : [256]i32 = ---;
+    child1 : [256]i32 = ---;
+    for i in 0..256 {
+        child0[i] = -999;
+        child1[i] = -999;
     }
-    h
+    for k in 0..7 {
+        child1[k] = (k + 1).(i32);
+    }
+    nextNode : i32 = 8;
+    code : i64 = 0;
+    for n in 1..HUFFMAN_MAX_LENGTH + 1 {
+        for sym in 0..257 {
+            if HUFFMAN_LENGTHS[sym] != n { continue; }
+            node : i32 = 0;
+            b := n - 1;
+            while b > 0 {
+                bit := (code >> b) & 1;
+                if bit == 0 {
+                    if child0[node] == -999 {
+                        child0[node] = nextNode;
+                        nextNode += 1;
+                    }
+                    node = child0[node];
+                } else {
+                    if child1[node] == -999 {
+                        child1[node] = nextNode;
+                        nextNode += 1;
+                    }
+                    node = child1[node];
+                }
+                b -= 1;
+            }
+            if (code & 1) == 0 {
+                child0[node] = -(sym + 1).(i32);
+            } else {
+                child1[node] = -(sym + 1).(i32);
+            }
+            code += 1;
+        }
+        code <<= 1;
+    }
+
+    table : [257 * 16]u32 = ---;
+    for s in 0..256 {
+        for nib in 0..16 {
+            cur : i32 = s.(i32);
+            emit : u32 = 0;
+            sym : u32 = 0;
+            failed := false;
+            bitIdx := 3;
+            while bitIdx >= 0 {
+                bit := (nib >> bitIdx) & 1;
+                nxt := if bit == 0 then child0[cur] else child1[cur];
+                if nxt < 0 {
+                    leaf := -nxt - 1;
+                    if leaf == HUFFMAN_EOS {
+                        failed = true;
+                        break;
+                    }
+                    emit = HUFFMAN_EMIT;
+                    sym = leaf.(u32);
+                    cur = 0;
+                } else {
+                    cur = nxt;
+                }
+                bitIdx -= 1;
+            }
+            table[s * 16 + nib] = if failed then HUFFMAN_FAIL_STATE else cur.(u32) | (sym << 9) | emit;
+        }
+    }
+    for nib in 0..16 {
+        table[256 * 16 + nib] = HUFFMAN_FAIL_STATE;
+    }
+    table
 }
 
-private HUFFMAN : Huffman : @run huffmanTables();
-
+private HUFFMAN_DFA : [257 * 16]u32 : @run huffmanDfaTable();
 
 // Appends the text `bytes` codes to `out`. Padding is the top bits of EOS,
 // all ones, shorter than a byte; EOS itself never codes a byte.
@@ -217,27 +272,22 @@ private huffmanDecode :: (bytes: []u8, out: *List(u8)) -> !H2Err {
     out.ensureCapacity(out.len + bytes.len * 8 / 5 + 1);
     p := out.items.ptr;
     n := out.len;
-    code := 0;
-    bits := 0;
+    state : i64 = 0;
     for byte in bytes {
-        bit := 7;
-        while bit >= 0 {
-            code = (code << 1) | ((byte >> bit) & 1);
-            bits += 1;
-            bit -= 1;
-            if bits > HUFFMAN_MAX_LENGTH { raise .Protocol; }
-            index := code - HUFFMAN.first[bits];
-            if index >= 0 and index < HUFFMAN.count[bits] {
-                sym := HUFFMAN.symbols[HUFFMAN.offset[bits] + index];
-                if sym == HUFFMAN_EOS { raise .Protocol; }
-                p[n] = sym.(u8);
-                n += 1;
-                code = 0;
-                bits = 0;
-            }
+        e1 := HUFFMAN_DFA[(state << 4) | (byte >> 4).(i64)];
+        if (e1 & HUFFMAN_EMIT) != 0 {
+            p[n] = ((e1 >> 9) & 0xFF).(u8);
+            n += 1;
         }
+        state = (e1 & 0x1FF).(i64);
+        e2 := HUFFMAN_DFA[(state << 4) | (byte & 0x0F).(i64)];
+        if (e2 & HUFFMAN_EMIT) != 0 {
+            p[n] = ((e2 >> 9) & 0xFF).(u8);
+            n += 1;
+        }
+        state = (e2 & 0x1FF).(i64);
     }
-    if bits > 7 or code != (1 << bits) - 1 { raise .Protocol; }
+    if state > 7 { raise .Protocol; }
     out.items.len = n;
 }
 
@@ -432,10 +482,13 @@ hpackEncode :: (fields: []H2Header) -> string {
     out.items
 }
 
-// Appends one field to `out`, as `hpackEncode` writes it.
-hpackField :: (out: *List(u8), name: string, value: string) {
-    nameIndex := 0;
-    // Bit i is set where the name of entry i + 1 is as long as `name`.
+private StaticMatch :: struct {
+    exact: ?i64 = null;
+    nameIdx: ?i64 = null;
+}
+
+private hpackStaticMatch :: (name: string, value: string) -> StaticMatch {
+    res : StaticMatch = .{};
     candidates : u64 = 0;
     if name.len <= HPACK_STATIC_NAME_MAX {
         lengths : @Vector(64, u8) = ---;
@@ -447,15 +500,174 @@ hpackField :: (out: *List(u8), name: string, value: string) {
         candidates &= candidates - 1;
         s := HPACK_STATIC[i - 1];
         if s.name != name { continue; }
-        if nameIndex == 0 { nameIndex = i; }
+        if res.nameIdx == null { res.nameIdx = i; }
         if s.value == value {
-            hpackWriteInt(out, i, 7, 0x80);
-            return;
+            res.exact = i;
+            return res;
         }
     }
+    res
+}
+
+// Appends one field to `out`, as `hpackEncode` writes it.
+hpackField :: (out: *List(u8), name: string, value: string) {
+    m := hpackStaticMatch(name, value);
+    if i := m.exact {
+        hpackWriteInt(out, i, 7, 0x80);
+        return;
+    }
+    nameIndex := m.nameIdx ?? 0;
     hpackWriteInt(out, nameIndex, 4, 0x00);
     if nameIndex == 0 { hpackWriteString(out, name); }
     hpackWriteString(out, value);
+}
+
+private HpackEncEntry :: struct {
+    name: string;
+    value: string;
+}
+
+private hpackNoIndex :: (name: string) -> bool {
+    name == "authorization" or name == "cookie" or name == "set-cookie"
+        or name == "grpc-timeout" or name == "grpc-message"
+        or name == "content-length" or name == "date"
+}
+
+// Stateful HPACK encoder with a dynamic table, newest entry last.
+HpackEncoder :: struct {
+    entries: List(HpackEncEntry) = .{};
+    size: i64 = 0;
+    maxSize: i64 = HPACK_TABLE_SIZE;
+    hasPendingMax: bool = false;
+    pendingMin: i64 = HPACK_TABLE_SIZE;
+    pendingMax: i64 = HPACK_TABLE_SIZE;
+
+    init :: (a: Allocator = context.allocator) -> HpackEncoder => .{ entries = .{ allocator = a } };
+
+    deinit :: (self: *HpackEncoder) {
+        a := self.entries.allocator;
+        for e in self.entries.items {
+            mem.free(a, e.name);
+            mem.free(a, e.value);
+        }
+        self.entries.deinit();
+    }
+
+    // Applies a peer SETTINGS_HEADER_TABLE_SIZE change, capped to HPACK_TABLE_SIZE.
+    setPeerMax :: (self: *HpackEncoder, peerMax: i64) {
+        limit := h2Min(peerMax, HPACK_TABLE_SIZE);
+        if !self.hasPendingMax {
+            if limit == self.maxSize { return; }
+            self.hasPendingMax = true;
+            self.pendingMin = limit;
+            self.pendingMax = limit;
+            return;
+        }
+        if limit < self.pendingMin { self.pendingMin = limit; }
+        self.pendingMax = limit;
+    }
+
+    // Emits any pending dynamic table size updates at the start of a header block.
+    beginBlock :: (self: *HpackEncoder, out: *List(u8)) {
+        if !self.hasPendingMax { return; }
+        self.hasPendingMax = false;
+        if self.pendingMin < self.pendingMax {
+            self.maxSize = self.pendingMin;
+            self.evictFor(0);
+            hpackWriteInt(out, self.pendingMin, 5, 0x20);
+        }
+        self.maxSize = self.pendingMax;
+        self.evictFor(0);
+        hpackWriteInt(out, self.pendingMax, 5, 0x20);
+    }
+
+    // Appends one field to `out`, indexing reusable fields in the dynamic table.
+    field :: (self: *HpackEncoder, out: *List(u8), name: string, value: string, index: bool = true) {
+        n := self.entries.len;
+        dynNameIdx : ?i64 = null;
+        if name.len > 0 and name[0] != ':' {
+            k := n - 1;
+            while k >= 0 {
+                e := self.entries.items[k];
+                if e.name.len == name.len and e.name == name {
+                    idx := HPACK_STATIC.len + (n - k);
+                    if e.value.len == value.len and e.value == value {
+                        hpackWriteInt(out, idx, 7, 0x80);
+                        return;
+                    }
+                    if dynNameIdx == null { dynNameIdx = idx; }
+                }
+                k -= 1;
+            }
+            m := hpackStaticMatch(name, value);
+            if i := m.exact {
+                out.append((0x80 | i).(u8));
+                return;
+            }
+            nameIdx := m.nameIdx ?? dynNameIdx ?? 0;
+            self.writeLiteral(out, nameIdx, name, value, index);
+            return;
+        }
+        m := hpackStaticMatch(name, value);
+        if i := m.exact {
+            out.append((0x80 | i).(u8));
+            return;
+        }
+        k := n - 1;
+        while k >= 0 {
+            e := self.entries.items[k];
+            if e.name.len == name.len and e.name == name {
+                idx := HPACK_STATIC.len + (n - k);
+                if e.value.len == value.len and e.value == value {
+                    hpackWriteInt(out, idx, 7, 0x80);
+                    return;
+                }
+                if m.nameIdx == null and dynNameIdx == null { dynNameIdx = idx; }
+            }
+            k -= 1;
+        }
+        nameIdx := m.nameIdx ?? dynNameIdx ?? 0;
+        self.writeLiteral(out, nameIdx, name, value, index);
+    }
+
+    writeLiteral :: (self: *HpackEncoder, out: *List(u8), nameIdx: i64, name: string, value: string, index: bool) {
+        entrySize := name.len + value.len + HPACK_ENTRY_OVERHEAD;
+        if index and self.maxSize > 0 and entrySize <= self.maxSize / 2 and !hpackNoIndex(name) {
+            hpackWriteInt(out, nameIdx, 6, 0x40);
+            if nameIdx == 0 { hpackWriteString(out, name); }
+            hpackWriteString(out, value);
+            self.insert(name, value, entrySize);
+            return;
+        }
+        hpackWriteInt(out, nameIdx, 4, 0x00);
+        if nameIdx == 0 { hpackWriteString(out, name); }
+        hpackWriteString(out, value);
+    }
+
+    insert :: (self: *HpackEncoder, name: string, value: string, entrySize: i64) {
+        self.evictFor(entrySize);
+        if entrySize > self.maxSize { return; }
+        a := self.entries.allocator;
+        self.entries.append(.{ name = mem.clone(a, name), value = mem.clone(a, value) });
+        self.size += entrySize;
+    }
+
+    evictFor :: (self: *HpackEncoder, room: i64) {
+        a := self.entries.allocator;
+        drop := 0;
+        while drop < self.entries.len and self.size + room > self.maxSize {
+            e := self.entries.items[drop];
+            self.size -= e.name.len + e.value.len + HPACK_ENTRY_OVERHEAD;
+            mem.free(a, e.name);
+            mem.free(a, e.value);
+            drop += 1;
+        }
+        if drop > 0 {
+            rest := self.entries.len - drop;
+            if rest > 0 { c.memmove(self.entries.items.ptr, *self.entries.items[drop], rest * @sizeOf(HpackEncEntry)); }
+            self.entries.len = rest;
+        }
+    }
 }
 
 private hpackWriteInt :: (out: *List(u8), v: i64, prefix: i64, flags: u8) {
@@ -499,10 +711,11 @@ H2_FLAG_END_HEADERS :: 0x4;
 H2_FLAG_PADDED      :: 0x8;
 H2_FLAG_PRIORITY    :: 0x20;
 
-H2_SETTINGS_ENABLE_PUSH         :: 0x2;
+H2_SETTINGS_HEADER_TABLE_SIZE      :: 0x1;
+H2_SETTINGS_ENABLE_PUSH            :: 0x2;
 H2_SETTINGS_MAX_CONCURRENT_STREAMS :: 0x3;
-H2_SETTINGS_INITIAL_WINDOW_SIZE :: 0x4;
-H2_SETTINGS_MAX_FRAME_SIZE      :: 0x5;
+H2_SETTINGS_INITIAL_WINDOW_SIZE    :: 0x4;
+H2_SETTINGS_MAX_FRAME_SIZE         :: 0x5;
 
 H2_NO_ERROR           :: 0x0;
 H2_PROTOCOL_ERROR     :: 0x1;
@@ -944,6 +1157,7 @@ H2Conn :: struct {
     conn: ClientConn;
     a: Allocator;
     decoder: HpackDecoder;
+    encoder: HpackEncoder = .{};
     // "https" over TLS, "http" over cleartext.
     scheme: string;
     inbuf: List(u8) = .{};
@@ -1010,6 +1224,7 @@ H2Conn :: struct {
             conn = conn,
             a = context.allocator,
             decoder = HpackDecoder.init(context.allocator),
+            encoder = HpackEncoder.init(context.allocator),
             scheme = scheme,
             maxResponseBytes = opts.maxResponseBytes,
             ioTimeoutMs = opts.ioTimeoutMs,
@@ -1029,6 +1244,7 @@ H2Conn :: struct {
     close :: (self: *H2Conn) {
         Client.closeConn(*self.conn);
         self.decoder.deinit();
+        self.encoder.deinit();
         self.inbuf.deinit();
         self.outbuf.deinit();
         self.block.deinit();
@@ -1111,11 +1327,12 @@ H2Conn :: struct {
         self.nextStream += 2;
 
         self.block.clear();
-        hpackField(*self.block, ":method", req.method);
-        hpackField(*self.block, ":scheme", self.scheme);
-        hpackField(*self.block, ":authority", req.authority);
-        hpackField(*self.block, ":path", req.path);
-        for h in req.headers { hpackField(*self.block, h.name, h.value); }
+        self.encoder.beginBlock(*self.block);
+        self.encoder.field(*self.block, ":method", req.method);
+        self.encoder.field(*self.block, ":scheme", self.scheme);
+        self.encoder.field(*self.block, ":authority", req.authority);
+        self.encoder.field(*self.block, ":path", req.path);
+        for h in req.headers { self.encoder.field(*self.block, h.name, h.value); }
 
         last := !more and req.body.len == 0;
         at := 0;
@@ -1408,7 +1625,9 @@ H2Conn :: struct {
             while at < frame.payload.len {
                 id := (frame.payload[at].(i64) << 8) | frame.payload[at + 1].(i64);
                 value := h2U32(frame.payload, at + 2);
-                if id == H2_SETTINGS_INITIAL_WINDOW_SIZE {
+                if id == H2_SETTINGS_HEADER_TABLE_SIZE {
+                    self.encoder.setPeerMax(value);
+                } else if id == H2_SETTINGS_INITIAL_WINDOW_SIZE {
                     change := try self.flow.setInitial(value);
                     for s in self.streams.items {
                         s.window.send += change;

@@ -97,6 +97,7 @@ H2ServerConn :: struct {
     tls: ?TlsConn = null;
     opts: H2ServeOpts;
     decoder: HpackDecoder;
+    encoder: HpackEncoder;
     inbuf: List(u8);
     inAt: i64 = 0;
     out: List(u8);
@@ -146,6 +147,7 @@ H2ServerConn :: struct {
         h.* = H2ServerConn{
             a = a, fd = fd, tls = tls, opts = opts,
             decoder = HpackDecoder.init(a),
+            encoder = HpackEncoder.init(a),
             inbuf = .{ allocator = a }, out = .{ allocator = a },
             streams = .{ allocator = a }, spare = .{ allocator = a },
             block = .{ allocator = a }, fragments = .{ allocator = a },
@@ -626,7 +628,9 @@ H2ServerConn :: struct {
             while at < frame.payload.len {
                 id := (frame.payload[at].(i64) << 8) | frame.payload[at + 1].(i64);
                 value := h2U32(frame.payload, at + 2);
-                if id == H2_SETTINGS_INITIAL_WINDOW_SIZE {
+                if id == H2_SETTINGS_HEADER_TABLE_SIZE {
+                    self.encoder.setPeerMax(value);
+                } else if id == H2_SETTINGS_INITIAL_WINDOW_SIZE {
                     change := self.flow.setInitial(value) catch {
                         self.errorCode = H2_FLOW_CONTROL_ERROR;
                         raise .Protocol;
@@ -753,6 +757,7 @@ H2ServerConn :: struct {
             done(self.opts.endedCtx, self.opts.slot, self.opts.gen);
         }
         self.decoder.deinit();
+        self.encoder.deinit();
         self.inbuf.deinit();
         self.out.deinit();
         self.block.deinit();
@@ -974,16 +979,21 @@ private sendData :: ufcs (self: *H2ServerStream, bytes: []u8, end: bool) -> !Bod
 private sendHead :: ufcs (self: *H2ServerStream, resp: *Response, length: ?i64, end: bool) {
     conn := self.conn;
     conn.block.clear();
-    digits : [20]u8 = ---;
-    hpackField(*conn.block, ":status", decimal(resp.status, digits[..]));
-    if resp.contentType.len > 0 { hpackField(*conn.block, "content-type", resp.contentType); }
+    conn.encoder.beginBlock(*conn.block);
+    if resp.status == 200 {
+        conn.block.append(0x88);
+    } else {
+        digits : [20]u8 = ---;
+        conn.encoder.field(*conn.block, ":status", decimal(resp.status, digits[..]));
+    }
+    if resp.contentType.len > 0 { conn.encoder.field(*conn.block, "content-type", resp.contentType); }
     if n := length {
         lenDigits : [20]u8 = ---;
-        hpackField(*conn.block, "content-length", decimal(n, lenDigits[..]));
+        conn.encoder.field(*conn.block, "content-length", decimal(n, lenDigits[..]), false);
     }
-    if conn.opts.serverName.len > 0 { hpackField(*conn.block, "server", conn.opts.serverName); }
-    for h in resp.h2Headers.items { emitH2Field(*conn.block, h.name, h.value); }
-    if resp.extraHeaders.len > 0 { lines(*conn.block, resp.extraHeaders); }
+    if conn.opts.serverName.len > 0 { conn.encoder.field(*conn.block, "server", conn.opts.serverName); }
+    for h in resp.h2Headers.items { emitH2Field(*conn.encoder, *conn.block, h.name, h.value); }
+    if resp.extraHeaders.len > 0 { lines(*conn.encoder, *conn.block, resp.extraHeaders); }
     conn.queueBlock(self.id, conn.block.items, end);
     self.headSent = true;
     if end { self.sendEnded = true; }
@@ -992,7 +1002,7 @@ private sendHead :: ufcs (self: *H2ServerStream, resp: *Response, length: ?i64, 
 
 // Appends one field to `block`, lowercasing `name` only when it holds ASCII
 // uppercase bytes, and omitting HTTP/1 framing fields.
-private emitH2Field :: (block: *List(u8), name: string, value: string) {
+private emitH2Field :: (enc: *HpackEncoder, block: *List(u8), name: string, value: string) {
     key := name;
     for ch in name {
         if ch >= 'A' and ch <= 'Z' {
@@ -1007,13 +1017,13 @@ private emitH2Field :: (block: *List(u8), name: string, value: string) {
     if key == "connection" or key == "keep-alive" or key == "proxy-connection" or key == "transfer-encoding" or key == "upgrade" {
         return;
     }
-    hpackField(block, key, value);
+    enc.field(block, key, value);
 }
 
 // Appends each "Name: value\r\n" line of `text` to `block` as a field whose
 // name is lowercase. A field of HTTP/1 framing or of the connection is left
 // out.
-private lines :: (block: *List(u8), text: string) {
+private lines :: (enc: *HpackEncoder, block: *List(u8), text: string) {
     i := 0;
     while i < text.len {
         s := i;
@@ -1031,7 +1041,7 @@ private lines :: (block: *List(u8), text: string) {
         if name == "connection" or name == "keep-alive" or name == "proxy-connection" or name == "transfer-encoding" or name == "upgrade" {
             continue;
         }
-        hpackField(block, name, string{ ptr = *text.ptr[v], len = e - v });
+        enc.field(block, name, string{ ptr = *text.ptr[v], len = e - v });
     }
 }
 
@@ -1107,8 +1117,9 @@ private sendRest :: ufcs (self: *H2ServerStream, resp: *Response, headOnly: bool
     try self.check();
     conn := self.conn;
     conn.block.clear();
-    for h in resp.h2Trailers.items { emitH2Field(*conn.block, h.name, h.value); }
-    if resp.trailers.len > 0 { lines(*conn.block, resp.trailers); }
+    conn.encoder.beginBlock(*conn.block);
+    for h in resp.h2Trailers.items { emitH2Field(*conn.encoder, *conn.block, h.name, h.value); }
+    if resp.trailers.len > 0 { lines(*conn.encoder, *conn.block, resp.trailers); }
     conn.queueBlock(self.id, conn.block.items, true);
     self.sendEnded = true;
     conn.kick();
