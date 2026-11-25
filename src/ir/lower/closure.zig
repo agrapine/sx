@@ -882,6 +882,68 @@ pub fn lowerLambdaTyped(self: *Lowering, lam: *const ast.Lambda, kind: LambdaKin
     return self.builder.closureCreate(func_id, Ref.none, closure_ty);
 }
 
+const lifted_callee = "__lifted";
+
+/// `value`, a callable with no channel, as the callable a `!$E` bound calls: a
+/// unique lambda that holds `value` as its env and returns its result as the
+/// success of `(R, !error {})`. `sig` is the signature `value` is callable at.
+pub fn liftChannelless(self: *Lowering, value: Ref, sig: CallableSig, span: ast.Span) Ref {
+    const callee_ty = self.builder.getRefType(value);
+    const env_ty = self.lifted_callables.get(callee_ty) orelse liftedEnv(self, callee_ty, sig, span);
+    if (!self.unique_lambdas.contains(env_ty)) lowerLiftedFunction(self, env_ty);
+    return lambdaEnvValue(self, env_ty, &.{.{ .name = lifted_callee, .ty = callee_ty, .ref = value, .is_alloca = false }});
+}
+
+/// The env type of the lifted callable over `callee_ty`, and the literal
+/// `|a0, …| { return __lifted(a0, …); }` its function lowers from.
+fn liftedEnv(self: *Lowering, callee_ty: TypeId, sig: CallableSig, span: ast.Span) TypeId {
+    const src = self.current_source_file;
+    const params = self.alloc.alloc(ast.Param, sig.params.len) catch @panic("out of memory");
+    const args = self.alloc.alloc(*Node, sig.params.len) catch @panic("out of memory");
+    for (params, args, 0..) |*p, *a, i| {
+        const name = std.fmt.allocPrint(self.alloc, "__a{d}", .{i}) catch @panic("out of memory");
+        p.* = .{ .name = name, .name_span = span, .type_expr = self.synthNode(.{ .inferred_type = {} }, span, src) };
+        a.* = self.synthNode(.{ .identifier = .{ .name = name } }, span, src);
+    }
+    const callee = self.synthNode(.{ .identifier = .{ .name = lifted_callee } }, span, src);
+    const call = self.synthNode(.{ .call = .{ .callee = callee, .args = args } }, span, src);
+    const ret = self.synthNode(.{ .return_expr = .{ .value = call } }, span, src);
+    const stmts = self.alloc.dupe(*Node, &.{ret}) catch @panic("out of memory");
+    const body = self.synthNode(.{ .block = .{ .stmts = stmts } }, span, src);
+    const lam = self.alloc.create(ast.Lambda) catch @panic("out of memory");
+    lam.* = .{ .params = params, .return_type = null, .body = body };
+
+    const fields = self.alloc.dupe(types.TypeInfo.StructInfo.Field, &.{.{
+        .name = self.module.types.internString(lifted_callee),
+        .ty = callee_ty,
+    }}) catch @panic("out of memory");
+    const env_name = std.fmt.allocPrint(self.alloc, "__lift_{d}", .{self.block_counter}) catch @panic("out of memory");
+    self.block_counter += 1;
+    const env_ty = self.module.types.intern(.{ .@"struct" = .{
+        .name = self.module.types.internString(env_name),
+        .fields = fields,
+    } });
+    const ret_ty = self.module.types.internFailable(sig.ret, self.module.types.emptyErrorSet());
+    self.env_lambdas.put(env_ty, lam) catch @panic("out of memory");
+    self.env_lambda_sigs.put(env_ty, .{ .params = sig.params, .ret = ret_ty }) catch @panic("out of memory");
+    self.lifted_callables.put(callee_ty, env_ty) catch @panic("out of memory");
+    return env_ty;
+}
+
+/// The function of a lifted callable. It reads no binding of the site that
+/// lifts it, so one function serves every site.
+fn lowerLiftedFunction(self: *Lowering, env_ty: TypeId) void {
+    var guard = Lowering.NestedBodyGuard.enterCached(self);
+    defer guard.restore();
+    const saved_target = self.target_type;
+    self.target_type = null;
+    defer self.target_type = saved_target;
+    const name = std.fmt.allocPrint(self.alloc, "__lift_{d}", .{self.block_counter}) catch @panic("out of memory");
+    self.block_counter += 1;
+    const fnp = lowerLambdaFunction(self, self.env_lambdas.get(env_ty).?, name, env_ty, self.env_lambda_sigs.get(env_ty).?, .literal);
+    self.unique_lambdas.put(env_ty, .{ .func = .{ .lowered = fnp.func_id }, .params = fnp.user_params, .ret = fnp.ret_ty }) catch @panic("out of memory");
+}
+
 fn lambdaEnvValue(self: *Lowering, env_ty: TypeId, captures: []const CaptureInfo) Ref {
     const env = self.builder.alloca(env_ty);
     for (captures, 0..) |cap, i| {

@@ -1,7 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("../../ast.zig");
-const print = @import("../../print.zig");
 const Node = ast.Node;
 const types = @import("../types.zig");
 const inst_mod = @import("../inst.zig");
@@ -3073,12 +3072,8 @@ fn callBindings(
     integers: ?*const std.StringHashMap(lower.BoundInteger),
 ) ?std.StringHashMap(TypeId) {
     var bindings = self.genericResolver().buildTypeBindings(fd, args_ast);
+    liftChannellessCallables(self, fd, span, args_ast, lowered);
     bindCallableBinders(self, fd, args_ast, lowered, &bindings);
-    for (fd.type_params) |tp| {
-        if (!refuseChannellessCallable(self, fd, tp.name, span, args_ast, lowered)) continue;
-        bindings.deinit();
-        return null;
-    }
     for ([2]bool{ false, true }) |init_round| for (fd.type_params) |tp| {
         if (init_plan.isInitBinder(fd, tp.name) != init_round) continue;
         if (!self.genericResolver().bindsTypeArgument(tp, fd.body.source_file)) continue;
@@ -3093,18 +3088,10 @@ fn callBindings(
     return bindings;
 }
 
-/// A channel binder `!$E` whose callable argument has a result with no error
-/// channel: `E` takes the empty set from it, and the callable is still not
-/// the failable the bound calls. TRUE when refused.
-fn refuseChannellessCallable(
-    self: *Lowering,
-    fd: *const ast.FnDecl,
-    name: []const u8,
-    span: ast.Span,
-    args_ast: []const *const Node,
-    lowered_args: []Ref,
-) bool {
-    const param = channelBinderOf(fd, name) orelse return false;
+/// A callable argument with no error channel, at a bound that takes the
+/// channel into a binder (`$F/() -> ($R, !$E)`), is lifted: the bound calls
+/// it as `(R, !error {})`, with its result as the success.
+fn liftChannellessCallables(self: *Lowering, fd: *const ast.FnDecl, span: ast.Span, args_ast: []const *const Node, lowered: []Ref) void {
     const types_explicit = self.genericResolver().typesPassedExplicitly(fd, args_ast);
     var arg_idx: usize = 0;
     for (fd.params) |*p| {
@@ -3112,22 +3099,19 @@ fn refuseChannellessCallable(
             if (types_explicit) arg_idx += 1;
             continue;
         }
-        if (p == param) break;
-        arg_idx += 1;
+        defer arg_idx += 1;
+        if (arg_idx >= lowered.len) return;
+        if (!boundTakesChannel(p)) continue;
+        const sig = self.callableSigOf(self.builder.getRefType(lowered[arg_idx])) orelse continue;
+        if (self.errorChannelOf(sig.ret) != null) continue;
+        lowered[arg_idx] = lower_closure.liftChannelless(self, lowered[arg_idx], sig, span);
     }
-    if (arg_idx >= lowered_args.len) return false;
-    const arg_ty = self.builder.getRefType(lowered_args[arg_idx]);
-    const sig = self.callableSigOf(arg_ty) orelse return false;
-    if (self.errorChannelOf(sig.ret) != null) return false;
-    const d = self.diagnostics orelse return true;
-    var spelled = std.Io.Writer.Allocating.init(self.alloc);
-    defer spelled.deinit();
-    print.printNode(Lowering.callableBound(param.type_expr).?, &spelled.writer) catch @panic("out of memory");
-    const id = d.addFmtId(.err, span, "'{s}' does not satisfy the bound '{s}' on '${s}'", .{
-        self.formatTypeName(arg_ty), spelled.written(), param.type_expr.data.type_expr.name,
-    });
-    d.addHelpFmt(id, span, null, "it returns '{s}', and the bound asks for a result with an error channel", .{self.formatTypeName(sig.ret)});
-    return true;
+}
+
+fn boundTakesChannel(p: *const ast.Param) bool {
+    const bound = Lowering.callableBound(p.type_expr) orelse return false;
+    const channel = Lowering.astChannelNode(bound.data.function_type_expr.return_type) orelse return false;
+    return channel.data.error_type_expr.binder;
 }
 
 /// Rebind each type parameter a callable-binder argument speaks for from the

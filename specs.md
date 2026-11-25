@@ -7365,13 +7365,14 @@ named or inferred, and does not stamp `!` onto a lambda. Naming the set
 (`$F/() -> (T, !E)`) is exact, like a slot. In a parameter type, `!$E`
 introduces a binder that takes the callable's channel. Against `($R, !$E)`, a
 pure failable `() -> !X` binds `R` to `void` and `E` to `X`. A callable with no
-channel binds `E` to the empty set: a lambda with no written return takes the
-channel `!error {}` (`|| 7` is `() -> (i64, !error {})`), and a callable written
-with a result that has no channel is refused, as at a slot. In a bound, a lambda's
-bare `!` gives `E` the set its shape converges to. A `Closure` or
-function-pointer slot takes the lambda's own `!`. `!E` names the error set that
-a type parameter `E` holds, and an instance that binds `E` to a type that is
-not an error set is an error:
+channel binds `E` to the empty set. A lambda with no written return takes the
+channel `!error {}` (`|| 7` is `() -> (i64, !error {})`). The call passes any
+other such callable inside a unique lambda that holds it and gives its result
+as the success of `(R, !error {})`: `seven :: () -> i64` binds `R` to `i64`.
+In a bound, a lambda's bare `!` gives `E` the set its shape converges to. A
+`Closure` or function-pointer slot takes the lambda's own `!`. `!E` names the
+error set that a type parameter `E` holds, and an instance that binds `E` to a
+type that is not an error set is an error:
 
 ```sx
 run :: (w: $F/() -> ($R, !$E)) -> (R, !E) { return try w(); }
