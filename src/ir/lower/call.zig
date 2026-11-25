@@ -3074,14 +3074,18 @@ fn callBindings(
 ) ?std.StringHashMap(TypeId) {
     var bindings = self.genericResolver().buildTypeBindings(fd, args_ast);
     bindCallableBinders(self, fd, args_ast, lowered, &bindings);
+    for (fd.type_params) |tp| {
+        if (!refuseChannellessCallable(self, fd, tp.name, span, args_ast, lowered)) continue;
+        bindings.deinit();
+        return null;
+    }
     for ([2]bool{ false, true }) |init_round| for (fd.type_params) |tp| {
         if (init_plan.isInitBinder(fd, tp.name) != init_round) continue;
         if (!self.genericResolver().bindsTypeArgument(tp, fd.body.source_file)) continue;
         if (bindings.contains(tp.name)) continue;
         if (integers) |values| if (values.contains(tp.name)) continue;
         if (self.diagnostics) |d| {
-            if (!reportChannellessCallable(self, d, fd, tp.name, span, args_ast, lowered))
-                d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, fd.name });
+            d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, fd.name });
         }
         bindings.deinit();
         return null;
@@ -3089,12 +3093,11 @@ fn callBindings(
     return bindings;
 }
 
-/// A channel binder `!$E` that its callable argument left unbound: the
-/// argument is callable, and its result has no error channel, so it does not
-/// satisfy the bound. TRUE when reported.
-fn reportChannellessCallable(
+/// A channel binder `!$E` whose callable argument has a result with no error
+/// channel: `E` takes the empty set from it, and the callable is still not
+/// the failable the bound calls. TRUE when refused.
+fn refuseChannellessCallable(
     self: *Lowering,
-    d: *errors.DiagnosticList,
     fd: *const ast.FnDecl,
     name: []const u8,
     span: ast.Span,
@@ -3116,9 +3119,10 @@ fn reportChannellessCallable(
     const arg_ty = self.builder.getRefType(lowered_args[arg_idx]);
     const sig = self.callableSigOf(arg_ty) orelse return false;
     if (self.errorChannelOf(sig.ret) != null) return false;
+    const d = self.diagnostics orelse return true;
     var spelled = std.Io.Writer.Allocating.init(self.alloc);
     defer spelled.deinit();
-    print.printNode(Lowering.callableBound(param.type_expr).?, &spelled.writer) catch return false;
+    print.printNode(Lowering.callableBound(param.type_expr).?, &spelled.writer) catch @panic("out of memory");
     const id = d.addFmtId(.err, span, "'{s}' does not satisfy the bound '{s}' on '${s}'", .{
         self.formatTypeName(arg_ty), spelled.written(), param.type_expr.data.type_expr.name,
     });

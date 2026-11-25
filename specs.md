@@ -3679,6 +3679,12 @@ name : type = ---;
 
 The `:=` operator creates a mutable binding. The type is inferred unless explicitly annotated.
 
+A `void` value binds no name: `x := f()` over a `-> void` `f` is a compile
+error. In an instance that binds a type parameter to `void`, a `void`
+initializer is a value of that parameter's type, and the name holds it:
+`v := job() catch |e| { raise e; }` over `job: Closure() -> (R, !E)` at
+`R = void`.
+
 `name : type;` is `name : type = @default;`, in a body and at module scope:
 the binding holds [`@default`](#default) of its type, and a type with no
 default value is refused as `@default` refuses it. A module global's default
@@ -6992,6 +6998,15 @@ two values *and* an error, with no tuple-in-a-wrapper. A single-value failable i
 `-> (T, !)`; an error-only failable is `-> !`. The error channel always rides
 inside the `(…, !)` list — there is no bare `-> T !` spelling.
 
+A `void` value fills no slot, so `(void, !E)` is the error-only `!E`, and in it
+`return EXPR;` of a `void` value is the success, as `return;` is:
+
+```sx
+run :: ($R: Type, job: Closure() -> (R, !DbErr)) -> (R, !DbErr) {
+  return try job();   // R = void: `run` is `-> !DbErr`
+}
+```
+
 This section is the canonical surface reference.
 
 ### Error sets
@@ -7252,7 +7267,8 @@ element types. A non-diverging body that produces no value is a compile error.
 its `catch` yields nothing: it stands as a statement, and binding it is a
 compile error whatever its body — there is nothing to bind. The result cannot
 initialize `:=`, a typed mutable declaration (`name: T =`), or a body-local
-constant declaration (`name ::` or `name: T :`).
+constant declaration (`name ::` or `name: T :`), apart from the `void` value of
+a generic instance ([§Variable Binding](#variable-binding-mutable)).
 
 ```sx
 mustInit() catch |e| { log.warn("{}", e); };  // OK — statement
@@ -7347,7 +7363,11 @@ protocol method keeps the channel it is written with — `Io.suspendRaw` is
 A generic callability bound `$F/() -> ($R, !)` accepts any failable channel,
 named or inferred, and does not stamp `!` onto a lambda. Naming the set
 (`$F/() -> (T, !E)`) is exact, like a slot. In a parameter type, `!$E`
-introduces a binder that takes the callable's channel. In a bound, a lambda's
+introduces a binder that takes the callable's channel. Against `($R, !$E)`, a
+pure failable `() -> !X` binds `R` to `void` and `E` to `X`. A callable with no
+channel binds `E` to the empty set: a lambda with no written return takes the
+channel `!error {}` (`|| 7` is `() -> (i64, !error {})`), and a callable written
+with a result that has no channel is refused, as at a slot. In a bound, a lambda's
 bare `!` gives `E` the set its shape converges to. A `Closure` or
 function-pointer slot takes the lambda's own `!`. `!E` names the error set that
 a type parameter `E` holds, and an instance that binds `E` to a type that is

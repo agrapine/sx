@@ -959,7 +959,10 @@ pub const TypeTable = struct {
         return self.internAnonStruct(fields);
     }
 
+    /// The failable `(value, !err)`. A `void` value is no slot, so
+    /// `(void, !E)` is the pure failable `!E`: the error set itself.
     pub fn internFailable(self: *TypeTable, value: TypeId, err: TypeId) TypeId {
+        if (value == .void) return err;
         return self.intern(.{ .failable = .{ .value = value, .err = err } });
     }
 
@@ -990,24 +993,26 @@ pub const TypeTable = struct {
     pub fn internFieldsAsProductOrFailable(self: *TypeTable, field_ids: []const TypeId, names: ?[]const StringId) TypeId {
         const n = field_ids.len;
         if (n > 0 and !field_ids[n - 1].isBuiltin() and self.get(field_ids[n - 1]) == .@"error") {
-            const err = field_ids[n - 1];
-            const n_vals = n - 1;
-            const value: TypeId = if (n_vals == 0)
-                .void
-            else if (n_vals == 1)
-                field_ids[0]
-            else
-                self.internProduct(field_ids[0..n_vals], if (names) |ns| ns[0..n_vals] else null);
-            return self.internFailable(value, err);
+            return self.internFailableFields(field_ids[0 .. n - 1], field_ids[n - 1], if (names) |ns| ns[0 .. n - 1] else null);
         }
         return self.internProduct(field_ids, names);
+    }
+
+    /// The failable over the value fields `values` and the channel `err`: no
+    /// value field is the pure failable, one is that value, more are a product.
+    pub fn internFailableFields(self: *TypeTable, values: []const TypeId, err: TypeId, names: ?[]const StringId) TypeId {
+        const value: TypeId = switch (values.len) {
+            0 => .void,
+            1 => values[0],
+            else => self.internProduct(values, names),
+        };
+        return self.internFailable(value, err);
     }
 
     /// Value slots of a failable: an anonymous product (`-> (A, B, !)`)
     /// flattens to its fields; a named struct or any other success type is
     /// one slot.
     pub fn failableValueSlotCount(self: *const TypeTable, f: TypeInfo.FailableInfo) usize {
-        if (f.value == .void) return 0;
         if (self.isAnonStruct(f.value)) return self.get(f.value).@"struct".fields.len;
         return 1;
     }

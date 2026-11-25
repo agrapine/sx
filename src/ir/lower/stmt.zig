@@ -1018,6 +1018,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
         // Asked on the LOWERED type, so every shape a block can arrive through
         // is covered — a bare name, an `if` that yields one, anything.
         if (self.rejectBlockBinding(val, vd.name, ty)) return;
+        if (bindVoidInInstance(self, vd.name, ref, ty)) return;
         if (rejectVoidInitializer(self, val, vd.name, ty, errs_before)) return;
         const slot = self.takeLiteralStorage(ref) orelse self.builder.alloca(ty);
         // An initializer that reported an error and yielded no value leaves its
@@ -1056,6 +1057,21 @@ fn bindDivergingInitializer(self: *Lowering, name: []const u8, ref: Ref) bool {
         scope.put(name, .{ .ref = ref, .ty = .unresolved, .is_alloca = false });
     }
     return true;
+}
+
+/// In an instance that binds a type parameter to `void`, a `void` initializer
+/// is a value of that parameter's type, and the name holds it with no slot.
+/// TRUE when bound.
+fn bindVoidInInstance(self: *Lowering, name: []const u8, ref: Ref, ty: TypeId) bool {
+    if (ty != .void) return false;
+    const bindings = self.type_bindings orelse return false;
+    var bound = bindings.valueIterator();
+    while (bound.next()) |t| {
+        if (t.* != .void) continue;
+        if (self.scope) |scope| scope.put(name, .{ .ref = ref, .ty = .void, .is_alloca = false });
+        return true;
+    }
+    return false;
 }
 
 fn rejectVoidInitializer(
@@ -1306,6 +1322,7 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
     if (cd.type_annotation) |ta| {
         if (rejectVoidAnnotation(self, ta, cd.name, ty, "a constant binds a value")) return;
     }
+    if (annotated == null and bindVoidInInstance(self, cd.name, ref, ref_ty)) return;
     if (rejectVoidInitializer(self, cd.value, cd.name, ref_ty, errs_before)) return;
 
     if (cd.type_annotation != null) {
@@ -1644,11 +1661,14 @@ pub fn lowerReturn(self: *Lowering, rs: *const ast.ReturnExpr, span: ast.Span) v
             self.lowerFailableSuccessReturn(ref, exit_ty, rs.value.?.span);
         } else if (!exit_ty.isBuiltin() and self.module.types.get(exit_ty) == .@"error") {
             // PURE failable (`-> !` / `-> !Named`, ret type IS the error set)
-            // returning a value: the pure→pure forward path. Set compat is
-            // checked; a value-carrying failable result is rejected (its
-            // value slots have nowhere to go — the plain coerce silently
-            // truncated the tuple into a garbage tag).
-            retPureFailable(self, ref, exit_ty, rs.value.?.span);
+            // returning a value: a `void` value (`return try g();`) is the
+            // success, as a bare `return;` is. Any other value takes the
+            // pure→pure forward path. Set compat is checked; a value-carrying
+            // failable result is rejected, as its value slots have nowhere to go.
+            if (self.builder.getRefType(ref) == .void)
+                emitBodyExit(self, null, exit_ty, .return_like)
+            else
+                retPureFailable(self, ref, exit_ty, rs.value.?.span);
         } else {
             // Coerce return value to match the return type (e.g., ?i32 → i32).
             // Reject an un-coercible value instead of bit-welding
