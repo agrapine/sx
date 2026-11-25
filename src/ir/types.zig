@@ -1981,10 +1981,13 @@ pub const TypeTable = struct {
         return self.internString(spelling.items);
     }
 
+    /// The spelling of the set with no members.
+    pub const empty_set_spelling = "error {}";
+
     /// The error body over `member_ids`. Identity is the member set —
     /// sorted and deduped here — and the display spelling is derived from it.
-    /// `spelling` names a MEMBER-LESS channel, which has no members to derive
-    /// one from.
+    /// With no members, `spelling` identifies the body, and `.empty` is the
+    /// empty set.
     pub fn errorSetInfo(self: *TypeTable, spelling: StringId, member_ids: []const u32) TypeInfo {
         const sorted = self.slice_arena.allocator().dupe(u32, member_ids) catch unreachable;
         std.mem.sort(u32, sorted, {}, std.sort.asc(u32));
@@ -1995,7 +1998,12 @@ pub const TypeTable = struct {
             n += 1;
         }
         const owned = sorted[0..n];
-        const name = if (n == 0) spelling else self.errorSetDisplayName(owned);
+        const name = if (n > 0)
+            self.errorSetDisplayName(owned)
+        else if (spelling == .empty)
+            self.internString(empty_set_spelling)
+        else
+            spelling;
         return .{ .@"error" = .{ .name = name, .tags = owned } };
     }
 
@@ -2439,9 +2447,8 @@ pub const TypeTable = struct {
     }
 
     /// The channel `id` as a type writes it: `!Set`. A `|` spelling groups as
-    /// `!(A | B)` so the bang binds the whole channel. A member-less channel is
-    /// identified by a spelling that is not a legal type name and already
-    /// carries its own `!`.
+    /// `!(A | B)` so the bang binds the whole channel. The spelling of an open
+    /// channel carries its own `!`.
     pub fn channelName(self: *const TypeTable, alloc: std.mem.Allocator, id: TypeId, leaf: ?Leaf) []const u8 {
         const name = self.formatTypeName(alloc, id, leaf);
         if (name.len > 0 and name[0] == '!') return name;

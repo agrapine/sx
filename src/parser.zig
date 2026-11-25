@@ -1475,15 +1475,12 @@ pub const Parser = struct {
         } });
     }
 
-    /// `'error' '{' set_members '}'` — an inline set, from the keyword through
-    /// its closing brace. It holds at least one member.
+    /// `'error' '{' set_members? '}'` — an inline set, from the keyword through
+    /// its closing brace.
     fn parseErrorSetBody(self: *Parser) anyerror!SetMembers {
         self.advance(); // skip 'error'
         try self.expect(.l_brace);
         const members = try self.parseSetMembers(.error_member);
-        if (members.names.len == 0) {
-            return self.fail("an error set holds at least one member");
-        }
         try self.expect(.r_brace);
         return members;
     }
@@ -6850,13 +6847,15 @@ test "parse error-set decl: a trailing `;` closes the last member" {
     try std.testing.expectEqual(@as(usize, 0), decl.data.error_set_decl.tag_types.len);
 }
 
-test "parse error-set decl: empty `error { }` is rejected" {
-    const source = "E :: error { }";
+test "parse error-set decl: `error {}` holds no member" {
+    const source = "E :: error {}";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var parser = try Parser.init(arena.allocator(), source);
-    try std.testing.expectError(error.ParseError, parser.parse());
-    try std.testing.expectEqualStrings("an error set holds at least one member", parser.err_msg.?);
+    const root = try parser.parse();
+    const decl = root.data.root.decls[0];
+    try std.testing.expect(decl.data == .error_set_decl);
+    try std.testing.expectEqual(@as(usize, 0), decl.data.error_set_decl.tag_names.len);
 }
 
 test "parse error-set composition: an inline set is a `|` operand" {

@@ -250,16 +250,7 @@ pub fn ensurePlainStructMethodLowered(self: *Lowering, method: PlainStructMethod
 }
 
 /// Register a `Foo :: error { A, B }` declaration as an error-set type.
-/// Rejects an empty set here (sema gate) since type_bridge has no
-/// diagnostics; non-empty sets are interned via type_bridge.
 pub fn registerErrorSetDecl(self: *Lowering, node: *const Node) void {
-    const esd = node.data.error_set_decl;
-    if (esd.tag_names.len == 0) {
-        if (self.diagnostics) |diags| {
-            diags.addFmt(.err, node.span, "error set '{s}' must declare at least one tag", .{esd.name});
-        }
-        return;
-    }
     internErrorSetSlot(self, &node.data.error_set_decl);
     registerPayloadShapes(self, &node.data.error_set_decl);
 }
@@ -315,7 +306,6 @@ fn internErrorSetSlot(self: *Lowering, esd: *const ast.ErrorSetDecl) void {
 /// first. A set reserving under a name a `meta.define` filled is refused; a
 /// body-local set never reserves, so it stays a type of its own.
 pub fn reserveShadowErrorSetSlot(self: *Lowering, esd: *const ast.ErrorSetDecl) void {
-    if (esd.tag_names.len == 0) return; // the empty-set diagnostic is registration's
     const table = &self.module.types;
     if (!table.type_decl_tids.contains(@ptrCast(esd)))
         _ = refusesMetaDefinedName(self, .{ .error_set_decl = esd }, table.internString(esd.name));

@@ -7008,7 +7008,8 @@ FooError :: error {
 ```
 
 A member's identity is the pair `(set, tag)`, so `FooError.A` and `BooError.A`
-are different members. An empty `error { }` is rejected.
+are different members. `error {}` is the empty set: it interns no member, so
+every `error {}` is one type.
 
 An inline `error { … }` is legal in a declaration — standalone or as an operand
 of `|`. A channel spelling takes no inline set.
@@ -7553,7 +7554,7 @@ error_decl      = IDENT '::' set_operand ('|' set_operand)* end
 set_ref         = IDENT ('.' IDENT)*          // a named set or a qualified member; each
                   // leading IDENT may be an import binding (`png.Error.Bad`)
 set_operand     = set_ref
-                | 'error' '{' set_members '}' // at least one member; `error { }` is rejected
+                | 'error' '{' set_members? '}'
 const_decl      = IDENT '::' expr end
                 | IDENT ':' type ':' expr end
 at_fn_decl      = AT_IDENT '::' '(' params? ')' ('->' ret_type)? end
