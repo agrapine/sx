@@ -3680,10 +3680,19 @@ name : type = ---;
 The `:=` operator creates a mutable binding. The type is inferred unless explicitly annotated.
 
 A `void` value binds no name: `x := f()` over a `-> void` `f` is a compile
-error. In an instance that binds a type parameter to `void`, a `void`
-initializer is a value of that parameter's type, and the name holds it:
-`v := job() catch |e| { raise e; }` over `job: Closure() -> (R, !E)` at
-`R = void`.
+error. A `void` value whose written type is a type parameter that the instance
+binds to `void` is a value of that parameter's type: the result of a callable
+parameter written `-> R` or `-> (R, !E)`, a field written `value: T`, or a name
+bound by this rule. `:=`, `::` and a declaration annotated with the parameter
+bind it with no storage, and `=` of such a value writes a `:=` name:
+
+```sx
+twice :: ($R: Type, job: Closure() -> (R, !E)) -> (R, !E) {
+  v := try job();   // R = void: `v` holds the void value
+  v = try job();
+  return v;
+}
+```
 
 `name : type;` is `name : type = @default;`, in a body and at module scope:
 the binding holds [`@default`](#default) of its type, and a type with no
@@ -7267,8 +7276,9 @@ element types. A non-diverging body that produces no value is a compile error.
 its `catch` yields nothing: it stands as a statement, and binding it is a
 compile error whatever its body — there is nothing to bind. The result cannot
 initialize `:=`, a typed mutable declaration (`name: T =`), or a body-local
-constant declaration (`name ::` or `name: T :`), apart from the `void` value of
-a generic instance ([§Variable Binding](#variable-binding-mutable)).
+constant declaration (`name ::` or `name: T :`). A callee written
+`-> (R, !E)` keeps its value channel in an instance at `R = void`: its `catch`
+gives the `void` value of `R` ([§Variable Binding](#variable-binding-mutable)).
 
 ```sx
 mustInit() catch |e| { log.warn("{}", e); };  // OK — statement

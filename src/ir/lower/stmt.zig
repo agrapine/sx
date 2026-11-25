@@ -767,6 +767,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
         // Explicit type annotation — resolve type first, then lower value
         _ = self.rejectMultiReturnValueType(ta, "variable");
         const ty = self.resolveType(ta);
+        if (vd.value) |val| if (ty == .void and bindVoidAnnotated(self, ta, vd.name, val, .void_local)) return;
         if (rejectVoidAnnotation(self, ta, vd.name, ty, "a variable holds a value")) return;
         _ = self.refuseCursorSignature(ty, ta.span);
         const slot = self.builder.alloca(ty);
@@ -1018,7 +1019,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
         // Asked on the LOWERED type, so every shape a block can arrive through
         // is covered — a bare name, an `if` that yields one, anything.
         if (self.rejectBlockBinding(val, vd.name, ty)) return;
-        if (bindVoidInInstance(self, vd.name, ref, ty)) return;
+        if (bindVoidInInstance(self, vd.name, val, ref, ty, .void_local)) return;
         if (rejectVoidInitializer(self, val, vd.name, ty, errs_before)) return;
         const slot = self.takeLiteralStorage(ref) orelse self.builder.alloca(ty);
         // An initializer that reported an error and yielded no value leaves its
@@ -1060,18 +1061,115 @@ fn bindDivergingInitializer(self: *Lowering, name: []const u8, ref: Ref) bool {
 }
 
 /// In an instance that binds a type parameter to `void`, a `void` initializer
-/// is a value of that parameter's type, and the name holds it with no slot.
-/// TRUE when bound.
-fn bindVoidInInstance(self: *Lowering, name: []const u8, ref: Ref, ty: TypeId) bool {
-    if (ty != .void) return false;
-    const bindings = self.type_bindings orelse return false;
-    var bound = bindings.valueIterator();
-    while (bound.next()) |t| {
-        if (t.* != .void) continue;
-        if (self.scope) |scope| scope.put(name, .{ .ref = ref, .ty = .void, .is_alloca = false });
+/// whose written type is that parameter is a value of it, and the name holds
+/// it with no slot. TRUE when bound.
+fn bindVoidInInstance(self: *Lowering, name: []const u8, val: *const Node, ref: Ref, ty: TypeId, origin: Binding.Origin) bool {
+    if (ty != .void or !voidOfTypeParam(self, val)) return false;
+    if (self.scope) |scope| scope.put(name, .{ .ref = ref, .ty = .void, .is_alloca = false, .origin = origin });
+    return true;
+}
+
+/// `name: T = value` or `name: T : value`, where `T` is a type parameter the
+/// instance binds to `void`: the name holds the `void` value. TRUE when bound.
+fn bindVoidAnnotated(self: *Lowering, ta: *const Node, name: []const u8, value: *const Node, origin: Binding.Origin) bool {
+    if (!voidTypeParam(self, ta)) return false;
+    const saved_target = self.target_type;
+    const saved_fbv = self.force_block_value;
+    self.target_type = .void;
+    self.force_block_value = true;
+    const ref = self.lowerMarkedExpr(value, true);
+    self.target_type = saved_target;
+    self.force_block_value = saved_fbv;
+    if (bindDivergingInitializer(self, name, ref)) return true;
+    if (bindRecovery(self, name, ref, .void)) return true;
+    const ref_ty = self.builder.getRefType(ref);
+    if (ref_ty != .void) {
+        _ = self.checkAssignable(ref_ty, .void, value.span, "initialize", name);
+        bindVoidPlaceholder(self, name);
         return true;
     }
-    return false;
+    if (self.scope) |scope| scope.put(name, .{ .ref = ref, .ty = .void, .is_alloca = false, .origin = origin });
+    return true;
+}
+
+/// Whether `node`'s type, as the generic body writes it, is a type parameter
+/// the instance binds to `void`: a name bound by this rule, a call of a
+/// callable parameter whose written result has it as its value (also under
+/// `try` and `catch`), or a field whose written type is a type parameter of
+/// its struct.
+fn voidOfTypeParam(self: *Lowering, node: *const Node) bool {
+    return switch (node.data) {
+        .try_expr => |t| voidOfTypeParam(self, t.operand),
+        .catch_expr => |c| voidOfTypeParam(self, c.operand),
+        .identifier => |id| {
+            const b = (self.scope orelse return false).lookup(id.name) orelse return false;
+            return b.ty == .void and (b.origin == .void_local or b.origin == .local_const);
+        },
+        .call => |c| {
+            if (c.callee.data != .identifier) return false;
+            const p = instanceParam(self, c.callee.data.identifier.name) orelse return false;
+            const result = writtenResult(p.type_expr) orelse return false;
+            return voidTypeParam(self, writtenValue(result) orelse return false);
+        },
+        .field_access => |fa| {
+            var obj_ty = self.inferExprType(fa.object);
+            if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .pointer) obj_ty = self.module.types.get(obj_ty).pointer.pointee;
+            if (obj_ty.isBuiltin() or self.module.types.get(obj_ty) != .@"struct") return false;
+            const sd = self.struct_instance_author.get(self.module.types.getString(self.module.types.get(obj_ty).@"struct".name)) orelse return false;
+            for (sd.field_names, sd.field_types) |field, written| {
+                if (!std.mem.eql(u8, field, fa.field)) continue;
+                const w = written orelse return false;
+                if (w.data != .type_expr) return false;
+                for (sd.type_params) |tp| if (std.mem.eql(u8, tp.name, w.data.type_expr.name)) return true;
+                return false;
+            }
+            return false;
+        },
+        else => false,
+    };
+}
+
+/// The parameter of the instance's declaration that `name` reads, or null
+/// when a local shadows it or the body is not an instance's.
+fn instanceParam(self: *Lowering, name: []const u8) ?*const ast.Param {
+    const fd = self.current_fn_decl orelse return null;
+    var scope = self.scope;
+    while (scope) |s| : (scope = s.parent) {
+        if (!s.map.contains(name)) continue;
+        if (s.parent != null) return null;
+        for (fd.params) |*p| if (std.mem.eql(u8, p.name, name)) return p;
+        return null;
+    }
+    return null;
+}
+
+/// The result a callable parameter type is written with.
+fn writtenResult(ty: *const Node) ?*const Node {
+    return switch (ty.data) {
+        .closure_type_expr => |ct| ct.return_type,
+        .function_type_expr => |ft| ft.return_type,
+        .type_expr => (Lowering.callableBound(ty) orelse return null).data.function_type_expr.return_type,
+        else => null,
+    };
+}
+
+/// The one value a written result carries: the result itself, or the value
+/// beside its channel (`(R, !E)`). Null for any other list.
+fn writtenValue(result: *const Node) ?*const Node {
+    const fields: []const *Node = switch (result.data) {
+        .tuple_type_expr => |tt| tt.field_types,
+        .return_type_expr => |rt| rt.field_types,
+        else => return result,
+    };
+    if (fields.len == 2 and fields[1].data == .error_type_expr) return fields[0];
+    return null;
+}
+
+/// Whether `ty` is written as a type parameter the instance binds to `void`.
+fn voidTypeParam(self: *Lowering, ty: *const Node) bool {
+    if (ty.data != .type_expr) return false;
+    const bindings = self.type_bindings orelse return false;
+    return (bindings.get(ty.data.type_expr.name) orelse return false) == .void;
 }
 
 fn rejectVoidInitializer(
@@ -1304,6 +1402,7 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
 
     const errs_before: usize = if (self.diagnostics) |d| d.errorCount() else 0;
     const annotated: ?TypeId = if (cd.type_annotation) |ta| self.resolveType(ta) else null;
+    if (annotated == .void and bindVoidAnnotated(self, cd.type_annotation.?, cd.name, cd.value, .local_const)) return;
     if (annotated == null) {
         if (untypedIntegerValue(self, cd.value)) |v| {
             if (self.scope) |scope| {
@@ -1322,7 +1421,7 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
     if (cd.type_annotation) |ta| {
         if (rejectVoidAnnotation(self, ta, cd.name, ty, "a constant binds a value")) return;
     }
-    if (annotated == null and bindVoidInInstance(self, cd.name, ref, ref_ty)) return;
+    if (annotated == null and bindVoidInInstance(self, cd.name, cd.value, ref, ref_ty, .local_const)) return;
     if (rejectVoidInitializer(self, cd.value, cd.name, ref_ty, errs_before)) return;
 
     if (cd.type_annotation != null) {
@@ -1991,6 +2090,7 @@ fn diagNonstoreBindingAssign(self: *Lowering, span: ast.Span, name: []const u8, 
         .pack_elem_alias => d.addFmt(.err, span, "cannot {s} immutable capture '{s}' — a pack-element alias is read-only; copy it into a `:=` local to mutate", .{ verb, name }),
         .reflected_member_alias => d.addFmt(.err, span, "cannot {s} immutable capture '{s}' — a reflected member is read-only; copy it into a `:=` local to mutate", .{ verb, name }),
         .other => d.addFmt(.err, span, "cannot {s} '{s}' — it names a binding with no storable location; copy it into a `:=` local to mutate", .{ verb, name }),
+        .void_local => d.addFmt(.err, span, "cannot {s} '{s}' — it holds a 'void' value, which has no storage; only `=` of a 'void' value writes it", .{ verb, name }),
     }
 }
 
@@ -2762,6 +2862,11 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
             var nonstore_binding: ?Binding = null;
             if (self.scope) |scope| {
                 if (scope.lookup(id.name)) |binding| {
+                    if (binding.origin == .void_local and asgn.op == .assign) {
+                        const val_ty = self.builder.getRefType(val);
+                        if (val_ty != .void) _ = self.checkAssignable(val_ty, .void, asgn.value.span, "reassign", id.name);
+                        return;
+                    }
                     if (!binding.is_alloca) nonstore_binding = binding;
                     if (binding.is_alloca) {
                         handled = true;

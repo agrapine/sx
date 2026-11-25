@@ -396,6 +396,10 @@ pub const Binding = struct {
         /// `inline for field in @typeInfo(T).<kind>.fields` member alias
         /// (`alias_node` is also set).
         reflected_member_alias,
+        /// `x := v` of a `void` value whose written type is a type parameter
+        /// the instance binds to `void`. It holds no storage: an assignment
+        /// of a `void` value evaluates the value and stores nothing.
+        void_local,
     };
 
     /// Null until `Scope.put` introduces the binding; a binding value moved
