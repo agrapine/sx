@@ -1671,10 +1671,25 @@ pub const Ops = struct {
         const callee_uses_sret = !std.mem.eql(u8, self.e.ir_mod.types.getString(callee_func.name), "main") and
             self.e.returnsThroughSret(callee_func.ret, callee_needs_c_abi, callee_func.is_extern);
 
+        // An argument of a `void` param passes nothing. `param_tys[j]` is the
+        // IR type of the param passed argument j fills, null past the params.
+        const passed_refs = self.e.alloc.alloc(Ref, call_op.args.len) catch unreachable;
+        defer self.e.alloc.free(passed_refs);
+        const param_tys = self.e.alloc.alloc(?TypeId, call_op.args.len) catch unreachable;
+        defer self.e.alloc.free(param_tys);
+        var passed: usize = 0;
+        for (call_op.args, 0..) |arg_ref, i| {
+            const param_ty: ?TypeId = if (i < callee_func.params.len) callee_func.params[i].ty else null;
+            if (param_ty == .void) continue;
+            passed_refs[passed] = arg_ref;
+            param_tys[passed] = param_ty;
+            passed += 1;
+        }
+
         // When the callee uses sret, prepend an alloca for the result.
-        // Index alignment: actual_args[0] = sret_slot; actual_args[i+1] = sx arg i.
+        // Index alignment: actual_args[0] = sret_slot; actual_args[j+1] = passed arg j.
         const sret_off: usize = if (callee_uses_sret) 1 else 0;
-        const total_args = call_op.args.len + sret_off;
+        const total_args = passed + sret_off;
         const args = self.e.alloc.alloc(c.LLVMValueRef, total_args) catch unreachable;
         defer self.e.alloc.free(args);
         const byval_types = self.e.alloc.alloc(?c.LLVMTypeRef, total_args) catch unreachable;
@@ -1685,7 +1700,7 @@ pub const Ops = struct {
             sret_slot = self.e.residentSlot(callee_func.ret);
             args[0] = sret_slot;
         }
-        for (call_op.args, 0..) |arg_ref, j| {
+        for (passed_refs[0..passed], 0..) |arg_ref, j| {
             args[j + sret_off] = self.e.resolveRef(arg_ref);
         }
         const arg_count: c_uint = @intCast(total_args);
@@ -1701,10 +1716,8 @@ pub const Ops = struct {
             for (0..@min(args.len, param_count)) |j| {
                 // The sret slot is already a properly-typed pointer; skip coercion.
                 if (callee_uses_sret and j == 0) continue;
-                const fn_param_idx = j - sret_off;
                 // Materialize byval args before coercion so we pass a ptr instead of the struct value.
-                if (callee_needs_c_abi and fn_param_idx < callee_func.params.len) {
-                    const ir_ty = callee_func.params[fn_param_idx].ty;
+                if (callee_needs_c_abi) if (param_tys[j - sret_off]) |ir_ty| {
                     const raw_struct = self.e.toLLVMType(ir_ty);
                     const cross = self.e.abiLowering().classifyParam(ir_ty, raw_struct, callee_func.is_extern, &reg_budget);
                     if (cross == .indirect) {
@@ -1712,7 +1725,7 @@ pub const Ops = struct {
                         byval_types[j] = raw_struct;
                         continue;
                     }
-                }
+                };
                 args[j] = self.e.coerceArg(args[j], param_types[j]);
             }
         }
@@ -1812,7 +1825,20 @@ pub const Ops = struct {
             (!fp_is_c_abi and self.e.isMemoryResident(ret_ir));
         const sret_off: usize = if (uses_sret) 1 else 0;
 
-        const total_args = call_op.args.len + sret_off;
+        // An argument of a `void` param passes nothing. `passed_at[j]` is the
+        // index in `call_op.args` of passed argument j.
+        const passed_at = self.e.alloc.alloc(usize, call_op.args.len) catch unreachable;
+        defer self.e.alloc.free(passed_at);
+        var passed: usize = 0;
+        for (0..call_op.args.len) |i| {
+            if (fn_params) |fp| {
+                if (i >= fp_ctx_slots and i - fp_ctx_slots < fp.len and fp[i - fp_ctx_slots] == .void) continue;
+            }
+            passed_at[passed] = i;
+            passed += 1;
+        }
+
+        const total_args = passed + sret_off;
         const arg_count: c_uint = @intCast(total_args);
         const args = self.e.alloc.alloc(c.LLVMValueRef, total_args) catch unreachable;
         defer self.e.alloc.free(args);
@@ -1821,8 +1847,8 @@ pub const Ops = struct {
             sret_slot = self.e.residentSlot(ret_ir);
             args[0] = sret_slot;
         }
-        for (call_op.args, 0..) |arg_ref, j| {
-            args[j + sret_off] = self.e.resolveRef(arg_ref);
+        for (passed_at[0..passed], 0..) |i, j| {
+            args[j + sret_off] = self.e.resolveRef(call_op.args[i]);
         }
 
         const ret_ty = if (uses_sret)
@@ -1840,8 +1866,8 @@ pub const Ops = struct {
         if (uses_sret) param_tys[0] = self.e.cached_ptr;
         if (fn_params) |fp| {
             var reg_budget = self.e.abiLowering().initRegBudget(uses_sret);
-            for (0..call_op.args.len) |i| {
-                const j = i + sret_off;
+            for (passed_at[0..passed], 0..) |i, passed_j| {
+                const j = passed_j + sret_off;
                 // Slots 0..fp_ctx_slots are the implicit __sx_ctx
                 // (passed as opaque ptr; not in fp).
                 if (i < fp_ctx_slots) {
@@ -1875,14 +1901,14 @@ pub const Ops = struct {
                 }
             }
         } else {
-            for (0..call_op.args.len) |i| {
-                param_tys[i + sret_off] = c.LLVMTypeOf(args[i + sret_off]);
+            for (0..passed) |j| {
+                param_tys[j + sret_off] = c.LLVMTypeOf(args[j + sret_off]);
             }
         }
         // A variadic type names only its fixed prefix; the call still passes
         // every argument.
         const named_count: c_uint = if (fp_is_c_variadic)
-            @intCast(fn_params.?.len + sret_off)
+            @intCast(passedParamCount(fn_params.?) + sret_off)
         else
             arg_count;
         const fn_ty = c.LLVMFunctionType(ret_ty, param_tys.ptr, named_count, if (fp_is_c_variadic) 1 else 0);
@@ -2223,7 +2249,19 @@ pub const Ops = struct {
 
         const has_ctx = self.e.ir_mod.has_implicit_ctx;
         const user_args_offset_in_op: usize = if (has_ctx) 1 else 0;
-        const user_args_count: usize = call_op.args.len -| user_args_offset_in_op;
+        const user_args = call_op.args[@min(user_args_offset_in_op, call_op.args.len)..];
+        // An argument of a `void` param passes nothing. `passed_at[j]` is the
+        // index in `user_args` of passed user argument j.
+        const passed_at = self.e.alloc.alloc(usize, user_args.len) catch unreachable;
+        defer self.e.alloc.free(passed_at);
+        var user_args_count: usize = 0;
+        for (0..user_args.len) |i| {
+            if (closure_params) |cp| {
+                if (i < cp.len and cp[i] == .void) continue;
+            }
+            passed_at[user_args_count] = i;
+            user_args_count += 1;
+        }
         const uses_sret = self.e.isMemoryResident(instruction.ty);
         const ctx_slots: usize = (if (has_ctx) @as(usize, 1) else 0) + (if (uses_sret) @as(usize, 1) else 0);
         const total_args = ctx_slots + 1 + user_args_count; // [sret?] + [ctx?] + env + user_args
@@ -2236,8 +2274,8 @@ pub const Ops = struct {
             args[ctx_slots - 1] = self.e.resolveRef(call_op.args[0]); // ctx
         }
         args[ctx_slots] = env_ptr;
-        for (0..user_args_count) |j| {
-            args[ctx_slots + 1 + j] = self.e.resolveRef(call_op.args[user_args_offset_in_op + j]);
+        for (passed_at[0..user_args_count], 0..) |i, j| {
+            args[ctx_slots + 1 + j] = self.e.resolveRef(user_args[i]);
         }
 
         // Build function type using declared param types (not arg types).
@@ -2249,8 +2287,8 @@ pub const Ops = struct {
         for (param_tys[0..ctx_slots]) |*ty| ty.* = self.e.cached_ptr; // sret, __sx_ctx
         param_tys[ctx_slots] = self.e.cached_ptr; // env
         if (closure_params) |cp| {
-            for (0..user_args_count) |j| {
-                const param_ir_ty = if (j < cp.len) cp[j] else null;
+            for (passed_at[0..user_args_count], 0..) |i, j| {
+                const param_ir_ty = if (i < cp.len) cp[i] else null;
                 if (param_ir_ty) |pty| {
                     // The trampoline's declared signature carries the
                     // default-ABI packing (≤8-byte non-HFA structs → i64);
@@ -3361,3 +3399,12 @@ pub const Ops = struct {
         self.e.mapRef(phi);
     }
 };
+
+/// The LLVM params a function type of `params` takes: a `void` param has none.
+fn passedParamCount(params: []const TypeId) usize {
+    var n: usize = 0;
+    for (params) |p| {
+        if (p != .void) n += 1;
+    }
+    return n;
+}

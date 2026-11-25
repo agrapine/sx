@@ -643,6 +643,7 @@ pub fn buildPackSliceValue(self: *Lowering, arg_types: []const TypeId) Ref {
     return self.builder.load(slice_slot, ty_slice_ty);
 }
 
+/// A `void` element has no slot: its entry in `slot_refs` is its value.
 pub fn materialisePackSlice(
     self: *Lowering,
     scope: *Scope,
@@ -669,7 +670,7 @@ pub fn materialisePackSlice(
     const array_slot = self.builder.alloca(array_ty);
 
     for (slot_refs, arg_types, 0..) |slot, ty, i| {
-        const val = self.builder.load(slot, ty);
+        const val = if (ty == .void) slot else self.builder.load(slot, ty);
         const boxed = if (ty == .any) val else self.boxAnyOf(val, ty, null);
         const idx_ref = self.builder.constInt(@intCast(i), .i64);
         const elem_ptr = self.builder.emit(.{ .index_gep = .{ .lhs = array_slot, .rhs = idx_ref } }, any_ptr_ty);
@@ -1577,6 +1578,12 @@ pub fn monomorphizePackFn(
             continue;
         }
         const pty = self.resolveDeclParamType(fd, i);
+        if (pty == .void) {
+            self.bindVoidParam(p.name, p.type_expr, Ref.fromIndex(param_idx));
+            param_idx += 1;
+            ct_arg_idx += 1;
+            continue;
+        }
         const slot = self.builder.alloca(pty);
         self.builder.store(slot, Ref.fromIndex(param_idx));
         scope.put(p.name, .{ .ref = slot, .ty = pty, .is_alloca = true });
@@ -1591,6 +1598,12 @@ pub fn monomorphizePackFn(
     defer pack_param_slots.deinit(self.alloc);
     for (arg_types, 0..) |ty, i| {
         const synth_name = frame.names[i];
+        if (ty == .void) {
+            self.bindVoidParam(synth_name, null, Ref.fromIndex(param_idx));
+            pack_param_slots.append(self.alloc, Ref.fromIndex(param_idx)) catch return null;
+            param_idx += 1;
+            continue;
+        }
         const slot = self.builder.alloca(ty);
         self.builder.store(slot, Ref.fromIndex(param_idx));
         scope.put(synth_name, .{ .ref = slot, .ty = ty, .is_alloca = true });

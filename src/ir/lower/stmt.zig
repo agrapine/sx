@@ -1068,6 +1068,25 @@ fn bindVoidOfTypeParam(self: *Lowering, name: []const u8, val: *const Node, ref:
     return true;
 }
 
+/// A parameter of type `void`. Written as a type parameter bound to `void`, or
+/// with no written type (`written` null or inferred), it holds the `void`
+/// value `value` with no slot. Written `void` it is refused.
+pub fn bindVoidParam(self: *Lowering, name: []const u8, written: ?*const Node, value: Ref) void {
+    if (written) |w| if (refuseVoidParam(self, name, w)) {
+        bindVoidPlaceholder(self, name);
+        return;
+    };
+    if (self.scope) |scope| scope.put(name, .{ .ref = value, .ty = .void, .is_alloca = false, .origin = .void_local });
+}
+
+/// Refuses a parameter of type `void` that is written `void` rather than as a
+/// type parameter bound to `void`. TRUE when refused.
+pub fn refuseVoidParam(self: *Lowering, name: []const u8, written: *const Node) bool {
+    if (written.data == .inferred_type or voidTypeParam(self, written)) return false;
+    if (self.diagnostics) |d| d.addFmt(.err, written.span, "'{s}' cannot be declared 'void' — a parameter holds a value", .{name});
+    return true;
+}
+
 /// `name: T = value` or `name: T : value`, where `T` is a type parameter the
 /// instance binds to `void`: the name holds the `void` value. TRUE when bound.
 fn bindVoidAnnotated(self: *Lowering, ta: *const Node, name: []const u8, value: *const Node, origin: Binding.Origin) bool {
