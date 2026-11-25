@@ -6103,6 +6103,7 @@ pub const Lowering = struct {
     pub const lowerSliceExpr = lower_expr.lowerSliceExpr;
     pub const lowerTupleLiteral = lower_expr.lowerTupleLiteral;
     pub const lowerDerefExpr = lower_expr.lowerDerefExpr;
+    pub const derefPointee = lower_expr.derefPointee;
     pub const diagProvenUnwrap = lower_expr.diagProvenUnwrap;
     pub const lowerForceUnwrap = lower_expr.lowerForceUnwrap;
     pub const forceUnwrapPlace = lower_expr.forceUnwrapPlace;

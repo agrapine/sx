@@ -1908,9 +1908,12 @@ pub fn recoveryRoot(self: *Lowering, target: *const Node) ?Binding {
 
 /// `--x` on a target that names no slot: a literal, an accessor property, a
 /// runtime-index field view — everything `resolveMutablePlace` answers null for.
-pub fn diagDecrementTarget(self: *Lowering, ty: TypeId, span: ast.Span) Ref {
-    if (self.diagnostics) |d|
-        d.add(.err, "pre-decrement needs an addressable storage place", span);
+/// A target whose resolution reported an error after `errors_before` was
+/// counted is not reported again.
+pub fn diagDecrementTarget(self: *Lowering, ty: TypeId, span: ast.Span, errors_before: usize) Ref {
+    if (self.diagnostics) |d| {
+        if (d.errorCount() == errors_before) d.add(.err, "pre-decrement needs an addressable storage place", span);
+    }
     return self.poison(ty);
 }
 
@@ -2920,15 +2923,8 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
         },
         .deref_expr => |de| {
             const ptr = self.lowerExpr(de.operand);
+            const pointee_ty = self.derefPointee(&de, ptr) orelse return;
             if (asgn.op == .assign) {
-                const pointee_ty = blk: {
-                    const ptr_ty = self.inferExprType(de.operand);
-                    if (!ptr_ty.isBuiltin()) {
-                        const info = self.module.types.get(ptr_ty);
-                        if (info == .pointer) break :blk info.pointer.pointee;
-                    }
-                    break :blk ptr_ty;
-                };
                 const val_ty = self.builder.getRefType(val);
                 if (formation_target) |target| {
                     const formed = self.formationWriteValue(val, val_ty, target, asgn.value) orelse return;
@@ -2944,15 +2940,7 @@ pub fn lowerAssignment(self: *Lowering, asgn: *const ast.Assignment, formation_t
                     val;
                 self.builder.store(ptr, store_val);
             } else {
-                const pointee_ty = self.inferExprType(de.operand);
-                const elem_ty = blk: {
-                    if (!pointee_ty.isBuiltin()) {
-                        const info = self.module.types.get(pointee_ty);
-                        if (info == .pointer) break :blk info.pointer.pointee;
-                    }
-                    break :blk pointee_ty;
-                };
-                self.storeOrCompound(ptr, val, asgn.op, elem_ty);
+                self.storeOrCompound(ptr, val, asgn.op, pointee_ty);
             }
         },
         .call => {
@@ -3055,15 +3043,7 @@ pub fn resolveMutablePlace(self: *Lowering, target: *const Node) ?Place {
         },
         .deref_expr => |de| {
             const ptr = self.lowerExpr(de.operand);
-            const operand_ty = self.inferExprType(de.operand);
-            const elem_ty = blk: {
-                if (!operand_ty.isBuiltin()) {
-                    const info = self.module.types.get(operand_ty);
-                    if (info == .pointer) break :blk info.pointer.pointee;
-                }
-                break :blk operand_ty;
-            };
-            return .{ .slot = .{ .ptr = ptr, .ty = elem_ty } };
+            return .{ .slot = .{ .ptr = ptr, .ty = self.derefPointee(&de, ptr) orelse return null } };
         },
         .force_unwrap => {
             if (!self.exprHasAddressableStorage(target)) return null;
@@ -3664,7 +3644,10 @@ pub fn lowerExprAsPtr(self: *Lowering, node: *const Node) Ref {
             return self.builder.emit(.{ .index_gep = .{ .lhs = base, .rhs = idx } }, ptr_ty);
         },
         .deref_expr => |de| {
-            return self.lowerExpr(de.operand);
+            const ptr = self.lowerExpr(de.operand);
+            _ = self.derefPointee(&de, ptr) orelse
+                return if (self.isTypelessRecovery(ptr)) ptr else self.poison(.unresolved);
+            return ptr;
         },
         .force_unwrap => if (self.exprHasAddressableStorage(node)) return self.forceUnwrapPlace(node),
         else => {},
@@ -4229,14 +4212,7 @@ pub fn lowerMultiAssign(self: *Lowering, ma: *const ast.MultiAssign) void {
             },
             .deref_expr => |de| {
                 const ptr = self.lowerExpr(de.operand);
-                const pointee_ty = blk: {
-                    const ptr_ty = self.inferExprType(de.operand);
-                    if (!ptr_ty.isBuiltin()) {
-                        const info = self.module.types.get(ptr_ty);
-                        if (info == .pointer) break :blk info.pointer.pointee;
-                    }
-                    break :blk ptr_ty;
-                };
+                const pointee_ty = self.derefPointee(&de, ptr) orelse continue;
                 const val_ty = self.builder.getRefType(val);
                 if (!self.checkAssignable(val_ty, pointee_ty, ma.values[i].span, "assign", "target")) continue;
                 const store_val = if (val_ty != pointee_ty and val_ty != .void and pointee_ty != .void)

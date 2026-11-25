@@ -3864,23 +3864,30 @@ pub fn lowerTupleLiteral(self: *Lowering, tl: *const ast.TupleLiteral) Ref {
 
 pub fn lowerDerefExpr(self: *Lowering, de: *const ast.DerefExpr) Ref {
     const ptr = self.lowerExpr(de.operand);
-    // Resolve pointee type from the pointer type.
+    const pointee = derefPointee(self, de, ptr) orelse
+        return if (self.isTypelessRecovery(ptr)) ptr else self.poison(.unresolved);
+    return self.builder.emit(.{ .deref = .{ .operand = ptr } }, pointee);
+}
+
+/// The type `de` reads or writes through `ptr`, its lowered operand: the
+/// pointee of a `*T`. Any other operand is refused, and gives null; a
+/// typeless recovery operand already reported its error.
+pub fn derefPointee(self: *Lowering, de: *const ast.DerefExpr, ptr: Ref) ?TypeId {
     const ptr_ty = self.inferExprType(de.operand);
     if (!ptr_ty.isBuiltin()) {
         const info = self.module.types.get(ptr_ty);
-        if (info == .pointer) {
-            return self.builder.emit(.{ .deref = .{ .operand = ptr } }, info.pointer.pointee);
+        if (info == .pointer) return info.pointer.pointee;
+    }
+    if (self.isTypelessRecovery(ptr)) return null;
+    if (self.diagnostics) |d| {
+        const name = self.formatTypeName(ptr_ty);
+        if (!ptr_ty.isBuiltin() and self.module.types.get(ptr_ty) == .many_pointer) {
+            d.addFmt(.err, de.operand.span, "cannot dereference with `.*`: '{s}' is a many-pointer — index an element instead (e.g. `p[0]`)", .{name});
+        } else {
+            d.addFmt(.err, de.operand.span, "cannot dereference with `.*`: '{s}' is not a pointer", .{name});
         }
     }
-    if (self.isTypelessRecovery(ptr)) return ptr;
-    // Operand isn't a pointer — `.*` is invalid. Diagnose here instead of
-    // emitting a `.deref` with an `.unresolved` result type, which would
-    // otherwise slip through to emit_llvm's "unresolved type reached LLVM
-    // emission" panic with no source location.
-    if (self.diagnostics) |d| {
-        d.addFmt(.err, de.operand.span, "cannot dereference with `.*`: '{s}' is not a pointer", .{self.formatTypeName(ptr_ty)});
-    }
-    return ptr;
+    return null;
 }
 
 /// Reject using an un-narrowed optional directly as a binary-op operand.
@@ -4727,20 +4734,21 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 if (self.diagConstRootWrite(uop.operand) or self.diagContextRootWrite(uop.operand) or
                     self.diagEnclosingRootWrite(uop.operand) or self.diagNonstoreRootWrite(uop.operand))
                     break :blk self.poison(self.inferExprType(uop.operand));
+                const errors_before = if (self.diagnostics) |d| d.errorCount() else 0;
                 // Through a binding of a recovery value, the target's index
                 // and member path lowers, and only a typed root's place is
                 // checked.
                 if (self.recoveryRoot(uop.operand)) |root| {
                     const place = self.resolveMutablePlace(uop.operand);
                     if (root.ty != .unresolved) {
-                        const p = place orelse break :blk self.diagDecrementTarget(self.inferExprType(uop.operand), node.span);
+                        const p = place orelse break :blk self.diagDecrementTarget(self.inferExprType(uop.operand), node.span, errors_before);
                         const ty = Lowering.placeType(p);
                         if (!self.isIntEx(ty)) break :blk self.diagDecrementNonInteger(ty, node.span);
                     }
                     break :blk self.poison(self.inferExprType(uop.operand));
                 }
                 const place = self.resolveMutablePlace(uop.operand) orelse
-                    break :blk self.diagDecrementTarget(self.inferExprType(uop.operand), node.span);
+                    break :blk self.diagDecrementTarget(self.inferExprType(uop.operand), node.span, errors_before);
                 const ty = Lowering.placeType(place);
                 if (!self.isIntEx(ty)) break :blk self.diagDecrementNonInteger(ty, node.span);
                 break :blk self.lowerPlaceRmw(place, .sub_assign, self.builder.constInt(1, ty));
