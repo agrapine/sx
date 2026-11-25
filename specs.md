@@ -2200,7 +2200,8 @@ op : ?*Vec2 = null;    // same layout; deref demands proof of presence
 ```
 
 **Many-pointer**: `[*]T` supports indexing for buffers of unknown size. An
-index is the only way to step a pointer — `+` / `-` have no pointer form.
+index is the only way to step a pointer — `+` / `-` have no pointer form, and
+`.*` does not apply: `mp[0]` reads or writes the first element.
 `mp[lo..hi]` views `hi - lo` elements as a slice; a `[*:X]T` also slices
 open-ended (§Subslicing).
 ```sx
