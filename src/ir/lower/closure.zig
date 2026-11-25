@@ -496,8 +496,12 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
     // `resolveParamType` alone would drop it and default each to i64.
     for (lam.params, 0..) |p, i| {
         const pty = signature.params[user_param_base + i].ty;
-        const slot = self.builder.alloca(pty);
         const param_ref = Ref.fromIndex(user_param_base_lam + @as(u32, @intCast(i)));
+        if (pty == .void) {
+            self.bindVoidParam(p.name, p.type_expr, param_ref);
+            continue;
+        }
+        const slot = self.builder.alloca(pty);
         self.builder.store(slot, param_ref);
         lambda_scope.put(p.name, .{ .ref = slot, .ty = pty, .is_alloca = true });
     }

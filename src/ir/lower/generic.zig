@@ -206,6 +206,11 @@ pub fn monomorphizeFunction(self: *Lowering, fd: *const ast.FnDecl, mangled_name
                 param_idx += 1;
                 continue;
             }
+            if (pty == .void) {
+                self.bindVoidParam(p.name, p.type_expr, param_ref);
+                param_idx += 1;
+                continue;
+            }
             const slot = self.builder.alloca(pty);
             self.builder.store(slot, param_ref);
             scope.put(p.name, .{ .ref = slot, .ty = pty, .is_alloca = true });

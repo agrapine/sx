@@ -1918,25 +1918,30 @@ pub const LLVMEmitter = struct {
         // does not expand `{i8×4}` (e.g. Color) into four i8 args that mis-spill
         // when a second such param overflows the integer registers. A
         // memory-resident param is the address of its storage in both.
-        // When uses_sret, prepend the sret pointer at index 0.
+        // When uses_sret, prepend the sret pointer at index 0. A `void` param
+        // has no slot.
         const sret_offset: usize = if (uses_sret) 1 else 0;
-        const param_count: c_uint = @intCast(func.params.len + sret_offset);
-        const param_types = self.alloc.alloc(c.LLVMTypeRef, func.params.len + sret_offset) catch unreachable;
+        const passed = passedParamCount(func.params);
+        const param_count: c_uint = @intCast(passed + sret_offset);
+        const param_types = self.alloc.alloc(c.LLVMTypeRef, passed + sret_offset) catch unreachable;
         defer self.alloc.free(param_types);
-        const byval_types = self.alloc.alloc(?c.LLVMTypeRef, func.params.len) catch unreachable;
+        const byval_types = self.alloc.alloc(?c.LLVMTypeRef, passed) catch unreachable;
         defer self.alloc.free(byval_types);
         if (uses_sret) param_types[0] = self.cached_ptr;
         var reg_budget = self.abiLowering().initRegBudget(uses_sret);
-        for (func.params, 0..) |param, j| {
+        var slot: usize = 0;
+        for (func.params) |param| {
+            if (param.ty == .void) continue;
             const llvm_ty = self.toLLVMType(param.ty);
-            byval_types[j] = null;
+            byval_types[slot] = null;
             if (needs_c_abi) {
                 const cross = self.abiLowering().classifyParam(param.ty, llvm_ty, func.is_extern, &reg_budget);
-                param_types[j + sret_offset] = cross.llvmType(self.cached_ptr);
-                if (cross == .indirect) byval_types[j] = llvm_ty;
+                param_types[slot + sret_offset] = cross.llvmType(self.cached_ptr);
+                if (cross == .indirect) byval_types[slot] = llvm_ty;
             } else {
-                param_types[j + sret_offset] = self.abiCoerceDefaultParamType(param.ty, llvm_ty);
+                param_types[slot + sret_offset] = self.abiCoerceDefaultParamType(param.ty, llvm_ty);
             }
+            slot += 1;
         }
 
         const is_var_arg: c_int = if (func.is_c_variadic) 1 else 0;
@@ -2044,16 +2049,20 @@ pub const LLVMEmitter = struct {
         // slot 0 (declareFunction's sret_offset), so IR param i is LLVM param
         // i+1 — mapping without the shift would hand the body the sret
         // pointer as its first argument. Must mirror declareFunction's
-        // classification exactly.
+        // classification exactly. A `void` param has no LLVM param.
         const needs_c_abi_sig = func.is_extern or func.call_conv == .c;
         const fn_uses_sret = !self.current_func_is_main and self.returnsThroughSret(func.ret, needs_c_abi_sig, func.is_extern);
-        const param_sret_offset: usize = if (fn_uses_sret) 1 else 0;
         self.indexRefTypes(func);
         self.undef_refs.clearRetainingCapacity();
         self.param_slots.clearRetainingCapacity();
-        for (0..func.params.len) |pi| {
-            const param_val = c.LLVMGetParam(llvm_func, @intCast(pi + param_sret_offset));
-            self.mapRef(param_val);
+        var llvm_param: usize = if (fn_uses_sret) 1 else 0;
+        for (func.params) |param| {
+            if (param.ty == .void) {
+                self.mapRef(self.undefOf(.void));
+                continue;
+            }
+            self.mapRef(c.LLVMGetParam(llvm_func, @intCast(llvm_param)));
+            llvm_param += 1;
         }
 
         // A block the entry cannot reach is never emitted: a folded probe's
@@ -2080,10 +2089,11 @@ pub const LLVMEmitter = struct {
             c.LLVMPositionBuilderAtEnd(self.builder, entry_bb);
             var reg_budget = self.abiLowering().initRegBudget(fn_uses_sret);
             for (func.params, 0..) |param, pi| {
+                if (param.ty == .void) continue;
                 const raw_llvm_ty = self.toLLVMType(param.ty);
                 const cross = self.abiLowering().classifyParam(param.ty, raw_llvm_ty, func.is_extern, &reg_budget);
                 if (!self.isMemoryResident(param.ty) and cross == .indirect) {
-                    const ptr_val = c.LLVMGetParam(llvm_func, @intCast(pi + param_sret_offset));
+                    const ptr_val = self.ref_map.get(@intCast(pi)).?;
                     const loaded = c.LLVMBuildLoad2(self.builder, raw_llvm_ty, ptr_val, "byval.load");
                     self.ref_map.put(@intCast(pi), loaded) catch unreachable;
                 }
@@ -2096,7 +2106,7 @@ pub const LLVMEmitter = struct {
             const entry_bb = self.block_map.get(makeBlockKey(func_idx, 0)) orelse unreachable;
             c.LLVMPositionBuilderAtEnd(self.builder, entry_bb);
             for (func.params, 0..) |param, pi| {
-                if (self.isMemoryResident(param.ty)) continue;
+                if (param.ty == .void or self.isMemoryResident(param.ty)) continue;
                 const passed = self.ref_map.get(@intCast(pi)).?;
                 const own = self.toLLVMType(param.ty);
                 if (c.LLVMTypeOf(passed) != own) self.ref_map.put(@intCast(pi), self.coerceArg(passed, own)) catch unreachable;
@@ -3953,6 +3963,15 @@ pub const LLVMEmitter = struct {
 };
 
 // ── Type classification helpers ─────────────────────────────────────
+
+/// The LLVM params `params` take: a `void` param has none.
+fn passedParamCount(params: []const Function.Param) usize {
+    var n: usize = 0;
+    for (params) |p| {
+        if (p.ty != .void) n += 1;
+    }
+    return n;
+}
 
 fn isFloatType(ty: TypeId) bool {
     return ty == .f32 or ty == .f64;

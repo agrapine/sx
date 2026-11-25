@@ -3681,11 +3681,14 @@ name : type = ---;
 The `:=` operator creates a mutable binding. The type is inferred unless explicitly annotated.
 
 A `void` value binds no name: `x := f()` over a `-> void` `f` is a compile
-error. A `void` value whose written type is a type parameter bound to `void` is
-a value of that parameter's type: the result of a call whose callee is written
-`-> R` or `-> (R, !E)` with `R` a type parameter, a field written `value: T`,
-or a name bound by this rule. `:=`, `::` and a declaration annotated with the
-parameter bind it with no storage, and `=` of such a value writes a `:=` name:
+error, and so is a parameter written `void`. A `void` value whose written type
+is a type parameter bound to `void` is a value of that parameter's type: the
+result of a call whose callee is written `-> R` or `-> (R, !E)` with `R` a type
+parameter, a field written `value: T`, or a name bound by this rule. `:=`, `::`
+and a declaration annotated with the parameter bind it with no storage, and `=`
+of such a value writes a `:=` name. A parameter of type `void` that is not
+written `void`, such as `v: T` or a lambda parameter with no written type, holds
+the `void` value with no storage, as a `:=` name does:
 
 ```sx
 twice :: ($R: Type, job: Closure() -> (R, !E)) -> (R, !E) {

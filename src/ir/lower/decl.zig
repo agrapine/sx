@@ -4082,6 +4082,8 @@ pub fn declareFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8)
         // its concrete type and calls monomorphize, so every kind takes part.
         if (!p.is_pack and !p.is_comptime)
             _ = self.refuseValuelessProtocol(pty, p.type_expr.span, "declare a parameter of type");
+        // A body refuses its own `void` params as it binds them.
+        if (is_extern_decl and pty == .void) _ = self.refuseVoidParam(p.name, p.type_expr);
         _ = self.refuseCursorParam(pty, p.type_expr.span, ast.isEffectiveCSignature(fd));
         _ = self.refuseCursorSignature(pty, p.type_expr.span);
         params.append(self.alloc, .{
@@ -4488,6 +4490,10 @@ pub fn lowerFunctionBodyInto(self: *Lowering, fd: *const ast.FnDecl, fid: FuncId
             scope.put(p.name, .{ .ref = self.bindBoundaryCursorParam(param_ref, pty), .ty = pty, .is_alloca = true, .borrowed_cursor = true });
             continue;
         }
+        if (pty == .void) {
+            self.bindVoidParam(p.name, p.type_expr, param_ref);
+            continue;
+        }
         const slot = self.builder.alloca(pty);
         self.builder.store(slot, param_ref);
         scope.put(p.name, .{ .ref = slot, .ty = pty, .is_alloca = true });
@@ -4660,6 +4666,10 @@ pub fn lowerFunction(self: *Lowering, fd: *const ast.FnDecl, name: []const u8, i
         const param_ref = Ref.fromIndex(@intCast(i + user_param_base_lf));
         if (self.module.types.isCVariadicCursor(pty)) {
             scope.put(p.name, .{ .ref = self.bindBoundaryCursorParam(param_ref, pty), .ty = pty, .is_alloca = true, .borrowed_cursor = true });
+            continue;
+        }
+        if (pty == .void) {
+            self.bindVoidParam(p.name, p.type_expr, param_ref);
             continue;
         }
         const slot = self.builder.alloca(pty);
