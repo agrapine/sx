@@ -2391,6 +2391,7 @@ test "lower: match arms with incompatible result types are diagnosed, not a mixe
 
     var lowering = Lowering.init(&module);
     lowering.diagnostics = &diags;
+    lowering.installRecovery();
     lowering.lowerFunction(&fd, "main", false);
 
     var found = false;

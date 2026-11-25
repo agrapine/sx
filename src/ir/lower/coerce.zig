@@ -1933,6 +1933,19 @@ fn refusedCoercion(self: *Lowering, dst_ty: TypeId) Ref {
     return self.poison(dst_ty);
 }
 
+/// A coercion no plan models: a poison at `dst_ty` when refused, or when an
+/// earlier error stands. A cast with no target (explicit, to `.unresolved`)
+/// keeps its value, as does a coercion to or from `.unresolved` while no error
+/// stands. A `noreturn` source never continues, so it takes an undefined
+/// `dst_ty`.
+fn unmodeledCoercion(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mode: CoerceMode) Ref {
+    if (src_ty == .noreturn and dst_ty != .unresolved) return self.builder.constUndef(dst_ty);
+    if (diagnoseUnmodeledCoercion(self, src_ty, dst_ty, mode)) return refusedCoercion(self, dst_ty);
+    const untargeted = mode == .explicit and dst_ty == .unresolved;
+    if (self.externalErrorsExist() and !untargeted) return refusedCoercion(self, dst_ty);
+    return val;
+}
+
 pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mode: CoerceMode) Ref {
     if (self.isRecovery(val)) return self.recoveryAt(val, dst_ty);
     if (mode == .implicit) {
@@ -1977,10 +1990,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
             .bitcast = .{ .operand = val, .from = src_ty, .to = dst_ty },
         }, dst_ty),
         .integer_retype, .error_set_retype => return self.builder.emit(.{ .bitcast = .{ .operand = val, .from = src_ty, .to = dst_ty } }, dst_ty),
-        .none => {
-            if (diagnoseUnmodeledCoercion(self, src_ty, dst_ty, mode)) return refusedCoercion(self, dst_ty);
-            return val;
-        },
+        .none => return unmodeledCoercion(self, val, src_ty, dst_ty, mode),
         .failable_retype => {
             const src = self.module.types.get(src_ty).failable;
             const dst = self.module.types.get(dst_ty).failable;
@@ -2245,10 +2255,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
             return self.builder.emit(.{ .bitcast = .{ .operand = as_backing, .from = backing, .to = dst_ty } }, dst_ty);
         },
         .error_to_int => {
-            if (mode == .implicit) {
-                if (diagnoseUnmodeledCoercion(self, src_ty, dst_ty, mode)) return refusedCoercion(self, dst_ty);
-                return val;
-            }
+            if (mode == .implicit) return unmodeledCoercion(self, val, src_ty, dst_ty, mode);
             const tag = self.builder.enumTag(val, .i32);
             return self.coerceMode(tag, .i32, dst_ty, mode);
         },
@@ -2258,10 +2265,7 @@ pub fn coerceMode(self: *Lowering, val: Ref, src_ty: TypeId, dst_ty: TypeId, mod
             return self.coerceMode(as_backing, backing, dst_ty, mode);
         },
         .single_to_many, .void_to_c_function => {
-            if (mode == .implicit) {
-                if (diagnoseUnmodeledCoercion(self, src_ty, dst_ty, mode)) return refusedCoercion(self, dst_ty);
-                return val;
-            }
+            if (mode == .implicit) return unmodeledCoercion(self, val, src_ty, dst_ty, mode);
             return self.builder.emit(.{ .bitcast = .{ .operand = val, .from = src_ty, .to = dst_ty } }, dst_ty);
         },
         .ptr_to_void, .void_to_ptr, .many_to_single, .array_ptr_to_many_ptr, .many_drop_terminator, .runtime_upcast => return self.builder.emit(.{ .bitcast = .{ .operand = val, .from = src_ty, .to = dst_ty } }, dst_ty),
