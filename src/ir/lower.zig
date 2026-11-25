@@ -5920,6 +5920,7 @@ pub const Lowering = struct {
     pub const userParamTypes = lower_call.userParamTypes;
     pub const resolveCallParamTypes = lower_call.resolveCallParamTypes;
     pub const writtenParamTypes = lower_call.writtenParamTypes;
+    pub const writtenCallee = lower_call.writtenCallee;
     pub const callableLocalShadow = lower_call.callableLocalShadow;
 
     // --- lower/cvariadic.zig (lower_cvariadic) ---

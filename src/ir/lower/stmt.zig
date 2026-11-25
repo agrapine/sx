@@ -1019,7 +1019,7 @@ pub fn lowerVarDecl(self: *Lowering, vd: *const ast.VarDecl) void {
         // Asked on the LOWERED type, so every shape a block can arrive through
         // is covered — a bare name, an `if` that yields one, anything.
         if (self.rejectBlockBinding(val, vd.name, ty)) return;
-        if (bindVoidInInstance(self, vd.name, val, ref, ty, .void_local)) return;
+        if (bindVoidOfTypeParam(self, vd.name, val, ref, ty, .void_local)) return;
         if (rejectVoidInitializer(self, val, vd.name, ty, errs_before)) return;
         const slot = self.takeLiteralStorage(ref) orelse self.builder.alloca(ty);
         // An initializer that reported an error and yielded no value leaves its
@@ -1060,10 +1060,9 @@ fn bindDivergingInitializer(self: *Lowering, name: []const u8, ref: Ref) bool {
     return true;
 }
 
-/// In an instance that binds a type parameter to `void`, a `void` initializer
-/// whose written type is that parameter is a value of it, and the name holds
-/// it with no slot. TRUE when bound.
-fn bindVoidInInstance(self: *Lowering, name: []const u8, val: *const Node, ref: Ref, ty: TypeId, origin: Binding.Origin) bool {
+/// A `void` initializer whose written type is a type parameter bound to `void`
+/// is a value of it, and the name holds it with no slot. TRUE when bound.
+fn bindVoidOfTypeParam(self: *Lowering, name: []const u8, val: *const Node, ref: Ref, ty: TypeId, origin: Binding.Origin) bool {
     if (ty != .void or !voidOfTypeParam(self, val)) return false;
     if (self.scope) |scope| scope.put(name, .{ .ref = ref, .ty = .void, .is_alloca = false, .origin = origin });
     return true;
@@ -1092,11 +1091,10 @@ fn bindVoidAnnotated(self: *Lowering, ta: *const Node, name: []const u8, value: 
     return true;
 }
 
-/// Whether `node`'s type, as the generic body writes it, is a type parameter
-/// the instance binds to `void`: a name bound by this rule, a call of a
-/// callable parameter whose written result has it as its value (also under
-/// `try` and `catch`), or a field whose written type is a type parameter of
-/// its struct.
+/// Whether `node`'s type, as it is written, is a type parameter bound to
+/// `void`: a name bound by this rule, a call whose callee writes its result
+/// value as a type parameter (also under `try` and `catch`), or a field whose
+/// written type is a type parameter of its struct.
 fn voidOfTypeParam(self: *Lowering, node: *const Node) bool {
     return switch (node.data) {
         .try_expr => |t| voidOfTypeParam(self, t.operand),
@@ -1105,28 +1103,62 @@ fn voidOfTypeParam(self: *Lowering, node: *const Node) bool {
             const b = (self.scope orelse return false).lookup(id.name) orelse return false;
             return b.ty == .void and (b.origin == .void_local or b.origin == .local_const);
         },
-        .call => |c| {
-            if (c.callee.data != .identifier) return false;
-            const p = instanceParam(self, c.callee.data.identifier.name) orelse return false;
-            const result = writtenResult(p.type_expr) orelse return false;
-            return voidTypeParam(self, writtenValue(result) orelse return false);
-        },
-        .field_access => |fa| {
-            var obj_ty = self.inferExprType(fa.object);
-            if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .pointer) obj_ty = self.module.types.get(obj_ty).pointer.pointee;
-            if (obj_ty.isBuiltin() or self.module.types.get(obj_ty) != .@"struct") return false;
-            const sd = self.struct_instance_author.get(self.module.types.getString(self.module.types.get(obj_ty).@"struct".name)) orelse return false;
-            for (sd.field_names, sd.field_types) |field, written| {
-                if (!std.mem.eql(u8, field, fa.field)) continue;
-                const w = written orelse return false;
-                if (w.data != .type_expr) return false;
-                for (sd.type_params) |tp| if (std.mem.eql(u8, tp.name, w.data.type_expr.name)) return true;
-                return false;
-            }
-            return false;
+        .call => |*c| voidCallResult(self, c),
+        .field_access => |*fa| {
+            const field = writtenField(self, fa) orelse return false;
+            return namesTypeParam(field.written, field.type_params);
         },
         else => false,
     };
+}
+
+/// Whether the callee of `c` writes its result value as a type parameter: one
+/// of the instance (a callable parameter), of the generic struct that holds
+/// the callee (a callable field or a method), or of the callee itself (a
+/// generic function).
+fn voidCallResult(self: *Lowering, c: *const ast.Call) bool {
+    switch (c.callee.data) {
+        .identifier => |id| if (instanceParam(self, id.name)) |p| {
+            const result = writtenResult(p.type_expr) orelse return false;
+            return voidTypeParam(self, writtenValue(result) orelse return false);
+        },
+        .field_access => |*fa| if (writtenField(self, fa)) |field| {
+            const result = writtenResult(field.written) orelse return false;
+            return namesTypeParam(writtenValue(result) orelse return false, field.type_params);
+        },
+        else => {},
+    }
+    const callee = self.writtenCallee(c) orelse return false;
+    const value = writtenValue(callee.fd.return_type orelse return false) orelse return false;
+    if (namesTypeParam(value, callee.fd.type_params)) return true;
+    const instance = callee.instance orelse return false;
+    return value.data == .type_expr and instance.get(value.data.type_expr.name) == TypeId.void;
+}
+
+/// A field of a generic struct instance: the type it is written with, and the
+/// struct's type parameters that type can name.
+const WrittenField = struct {
+    written: *const Node,
+    type_params: []const ast.StructTypeParam,
+};
+
+fn writtenField(self: *Lowering, fa: *const ast.FieldAccess) ?WrittenField {
+    var obj_ty = self.inferExprType(fa.object);
+    if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .pointer) obj_ty = self.module.types.get(obj_ty).pointer.pointee;
+    if (obj_ty.isBuiltin() or self.module.types.get(obj_ty) != .@"struct") return null;
+    const sd = self.struct_instance_author.get(self.module.types.getString(self.module.types.get(obj_ty).@"struct".name)) orelse return null;
+    for (sd.field_names, sd.field_types) |field, written| {
+        if (!std.mem.eql(u8, field, fa.field)) continue;
+        return .{ .written = written orelse return null, .type_params = sd.type_params };
+    }
+    return null;
+}
+
+/// Whether `ty` is written as one of `params`.
+fn namesTypeParam(ty: *const Node, params: []const ast.StructTypeParam) bool {
+    if (ty.data != .type_expr) return false;
+    for (params) |tp| if (std.mem.eql(u8, tp.name, ty.data.type_expr.name)) return true;
+    return false;
 }
 
 /// The parameter of the instance's declaration that `name` reads, or null
@@ -1421,7 +1453,7 @@ pub fn lowerConstDecl(self: *Lowering, cd: *const ast.ConstDecl) void {
     if (cd.type_annotation) |ta| {
         if (rejectVoidAnnotation(self, ta, cd.name, ty, "a constant binds a value")) return;
     }
-    if (annotated == null and bindVoidInInstance(self, cd.name, cd.value, ref, ref_ty, .local_const)) return;
+    if (annotated == null and bindVoidOfTypeParam(self, cd.name, cd.value, ref, ref_ty, .local_const)) return;
     if (rejectVoidInitializer(self, cd.value, cd.name, ref_ty, errs_before)) return;
 
     if (cd.type_annotation != null) {
