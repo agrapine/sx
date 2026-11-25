@@ -396,6 +396,10 @@ pub const Binding = struct {
         /// `inline for field in @typeInfo(T).<kind>.fields` member alias
         /// (`alias_node` is also set).
         reflected_member_alias,
+        /// `x := v` of a `void` value whose written type is a type parameter
+        /// the instance binds to `void`. It holds no storage: an assignment
+        /// of a `void` value evaluates the value and stores nothing.
+        void_local,
     };
 
     /// Null until `Scope.put` introduces the binding; a binding value moved
@@ -804,6 +808,10 @@ pub const Lowering = struct {
     /// The env struct a `|…|_{ … }` literal IS, mapped to the function it calls.
     /// A type answers here exactly when it is some literal's own unique type.
     unique_lambdas: std.AutoHashMap(TypeId, lower_closure.UniqueLambda),
+    /// The unique lambda that calls a callable of the key type and returns its
+    /// result as the success of `(R, !error {})`: the callable a `!$E` bound
+    /// takes from a callable with no channel.
+    lifted_callables: std.AutoHashMap(TypeId, TypeId),
     /// Lambdas and compile-time evaluation wrappers whose body ended while
     /// the current fold attempt awaited.
     awaited_bodies: std.ArrayList(FuncId) = .empty,
@@ -2193,6 +2201,7 @@ pub const Lowering = struct {
             .enum_instance_bindings = std.AutoHashMap(TypeId, DeclSubstitution.Instance).init(module.alloc),
             .struct_const_by_tid = std.AutoHashMap(StructConstTidKey, StructConstInfo).init(module.alloc),
             .unique_lambdas = std.AutoHashMap(TypeId, lower_closure.UniqueLambda).init(module.alloc),
+            .lifted_callables = std.AutoHashMap(TypeId, TypeId).init(module.alloc),
             .callable_nominals = std.AutoHashMap(TypeId, lower_protocol.CallableNominal).init(module.alloc),
             .persist_trampolines = std.AutoHashMap(TypeId, inst_mod.FuncId).init(module.alloc),
             .open_sets = std.AutoHashMap(*const ast.OpenSetDecl, lower_open_set.Set).init(module.alloc),
@@ -5911,6 +5920,7 @@ pub const Lowering = struct {
     pub const userParamTypes = lower_call.userParamTypes;
     pub const resolveCallParamTypes = lower_call.resolveCallParamTypes;
     pub const writtenParamTypes = lower_call.writtenParamTypes;
+    pub const writtenCallee = lower_call.writtenCallee;
     pub const callableLocalShadow = lower_call.callableLocalShadow;
 
     // --- lower/cvariadic.zig (lower_cvariadic) ---

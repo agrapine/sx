@@ -959,7 +959,10 @@ pub const TypeTable = struct {
         return self.internAnonStruct(fields);
     }
 
+    /// The failable `(value, !err)`. A `void` value is no slot, so
+    /// `(void, !E)` is the pure failable `!E`: the error set itself.
     pub fn internFailable(self: *TypeTable, value: TypeId, err: TypeId) TypeId {
+        if (value == .void) return err;
         return self.intern(.{ .failable = .{ .value = value, .err = err } });
     }
 
@@ -990,24 +993,26 @@ pub const TypeTable = struct {
     pub fn internFieldsAsProductOrFailable(self: *TypeTable, field_ids: []const TypeId, names: ?[]const StringId) TypeId {
         const n = field_ids.len;
         if (n > 0 and !field_ids[n - 1].isBuiltin() and self.get(field_ids[n - 1]) == .@"error") {
-            const err = field_ids[n - 1];
-            const n_vals = n - 1;
-            const value: TypeId = if (n_vals == 0)
-                .void
-            else if (n_vals == 1)
-                field_ids[0]
-            else
-                self.internProduct(field_ids[0..n_vals], if (names) |ns| ns[0..n_vals] else null);
-            return self.internFailable(value, err);
+            return self.internFailableFields(field_ids[0 .. n - 1], field_ids[n - 1], if (names) |ns| ns[0 .. n - 1] else null);
         }
         return self.internProduct(field_ids, names);
+    }
+
+    /// The failable over the value fields `values` and the channel `err`: no
+    /// value field is the pure failable, one is that value, more are a product.
+    pub fn internFailableFields(self: *TypeTable, values: []const TypeId, err: TypeId, names: ?[]const StringId) TypeId {
+        const value: TypeId = switch (values.len) {
+            0 => .void,
+            1 => values[0],
+            else => self.internProduct(values, names),
+        };
+        return self.internFailable(value, err);
     }
 
     /// Value slots of a failable: an anonymous product (`-> (A, B, !)`)
     /// flattens to its fields; a named struct or any other success type is
     /// one slot.
     pub fn failableValueSlotCount(self: *const TypeTable, f: TypeInfo.FailableInfo) usize {
-        if (f.value == .void) return 0;
         if (self.isAnonStruct(f.value)) return self.get(f.value).@"struct".fields.len;
         return 1;
     }
@@ -1981,10 +1986,13 @@ pub const TypeTable = struct {
         return self.internString(spelling.items);
     }
 
+    /// The spelling of the set with no members.
+    pub const empty_set_spelling = "error {}";
+
     /// The error body over `member_ids`. Identity is the member set —
     /// sorted and deduped here — and the display spelling is derived from it.
-    /// `spelling` names a MEMBER-LESS channel, which has no members to derive
-    /// one from.
+    /// With no members, `spelling` identifies the body, and `.empty` is the
+    /// empty set.
     pub fn errorSetInfo(self: *TypeTable, spelling: StringId, member_ids: []const u32) TypeInfo {
         const sorted = self.slice_arena.allocator().dupe(u32, member_ids) catch unreachable;
         std.mem.sort(u32, sorted, {}, std.sort.asc(u32));
@@ -1995,7 +2003,12 @@ pub const TypeTable = struct {
             n += 1;
         }
         const owned = sorted[0..n];
-        const name = if (n == 0) spelling else self.errorSetDisplayName(owned);
+        const name = if (n > 0)
+            self.errorSetDisplayName(owned)
+        else if (spelling == .empty)
+            self.internString(empty_set_spelling)
+        else
+            spelling;
         return .{ .@"error" = .{ .name = name, .tags = owned } };
     }
 
@@ -2017,6 +2030,11 @@ pub const TypeTable = struct {
     /// identifier name, so this cannot collide with a user-declared set — nor
     /// with the bare-`!` placeholder a written fn-type spelling carries.
     pub const dyn_channel_spelling = "!dyn";
+
+    /// The set with no members, `error {}`.
+    pub fn emptyErrorSet(self: *TypeTable) TypeId {
+        return self.errorSetType(.empty, &.{});
+    }
 
     /// The channel of a declaration whose body escapes through a channel that
     /// cannot be named: member-less, identified by its spelling alone.
@@ -2439,9 +2457,8 @@ pub const TypeTable = struct {
     }
 
     /// The channel `id` as a type writes it: `!Set`. A `|` spelling groups as
-    /// `!(A | B)` so the bang binds the whole channel. A member-less channel is
-    /// identified by a spelling that is not a legal type name and already
-    /// carries its own `!`.
+    /// `!(A | B)` so the bang binds the whole channel. The spelling of an open
+    /// channel carries its own `!`.
     pub fn channelName(self: *const TypeTable, alloc: std.mem.Allocator, id: TypeId, leaf: ?Leaf) []const u8 {
         const name = self.formatTypeName(alloc, id, leaf);
         if (name.len > 0 and name[0] == '!') return name;

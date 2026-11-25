@@ -3685,8 +3685,10 @@ pub fn namedRefTid(self: *Lowering, ref: resolver_mod.RawDeclRef, name: []const 
         // Error sets carry per-decl nominal identity, so prefer
         // the own author's reserved TypeId over the name-keyed first-author
         // `findByName`. A set that was not decl-registered (no
-        // `type_decl_tids` entry) falls back to the name lookup.
-        .error_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse table.findByName(table.internString(name))),
+        // `type_decl_tids` entry) falls back to the name lookup; one with no
+        // members is the empty set, which no name keys.
+        .error_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse
+            if (d.tag_names.len == 0) table.errorSetType(.empty, &.{}) else table.findByName(table.internString(name))),
         .protocol_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse unregisteredAuthorSlot(self, ref, name)),
         .open_set_decl => |d| (table.type_decl_tids.get(@ptrCast(d)) orelse unregisteredAuthorSlot(self, ref, name)),
         .runtime_class_decl => |d| table.type_decl_tids.get(@ptrCast(d)),

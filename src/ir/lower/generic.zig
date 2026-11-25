@@ -1162,12 +1162,16 @@ fn extractBinder(self: *Lowering, type_node: *const Node, arg_ty: TypeId, tp_nam
     };
 }
 
-/// Extract a type param from the fields of a result list. Two arg shapes bind:
-///   - a failable or product arg (`() -> i64 !E`, `(i64, string)`): match
-///     field-wise against the list.
-///   - a bare value (`() -> i64` ∅-widened into a failable slot): match the
-///     list's FIRST value field against the whole arg type.
+/// Extract a type param from the fields of a result list. A list that ends in
+/// a channel matches as a failable (`extractFromFailableFields`). Any other
+/// list binds from two arg shapes:
+///   - a failable or product arg (`(i64, string)`): match field-wise against
+///     the list.
+///   - a bare value: match the list's FIRST field against the whole arg type.
 fn extractFromFields(self: *Lowering, field_types: []const *Node, arg_ty: TypeId, tp_name: []const u8, from: Source) ?TypeId {
+    if (field_types.len > 0 and field_types[field_types.len - 1].data == .error_type_expr) {
+        return extractFromFailableFields(self, field_types[0 .. field_types.len - 1], field_types[field_types.len - 1], arg_ty, tp_name, from);
+    }
     if (!arg_ty.isBuiltin()) {
         const info = self.module.types.get(arg_ty);
         if (info == .failable) {
@@ -1188,6 +1192,32 @@ fn extractFromFields(self: *Lowering, field_types: []const *Node, arg_ty: TypeId
     }
     if (field_types.len > 0) return extractBinder(self, field_types[0], arg_ty, tp_name, from);
     return null;
+}
+
+/// Extract a type param from a failable result list `(values..., !chan)`. The
+/// arg is a value and a channel: a failable `(V, !E)` is `V` and `E`, a pure
+/// failable `!E` is `void` and `E`, and any other type `T` is `T` and the
+/// empty set. One value field takes the whole value; more take the fields of
+/// a product value.
+fn extractFromFailableFields(self: *Lowering, values: []const *Node, chan: *const Node, arg_ty: TypeId, tp_name: []const u8, from: Source) ?TypeId {
+    const types_ = &self.module.types;
+    const value: TypeId, const err: TypeId = if (arg_ty == .unresolved)
+        .{ arg_ty, arg_ty }
+    else if (arg_ty.isBuiltin())
+        .{ arg_ty, types_.emptyErrorSet() }
+    else switch (types_.get(arg_ty)) {
+        .failable => |f| .{ f.value, f.err },
+        .@"error" => .{ .void, arg_ty },
+        else => .{ arg_ty, types_.emptyErrorSet() },
+    };
+    if (values.len == 1) {
+        if (extractBinder(self, values[0], value, tp_name, from)) |ety| return ety;
+    } else if (values.len > 1 and types_.productLen(value) == values.len) {
+        for (values, 0..) |vt, i| {
+            if (extractBinder(self, vt, types_.productFieldType(value, i), tp_name, from)) |ety| return ety;
+        }
+    }
+    return extractBinder(self, chan, err, tp_name, from);
 }
 
 /// Mangle a TypeId into its mono-key fragment. Thin delegation to the

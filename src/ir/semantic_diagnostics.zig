@@ -529,6 +529,7 @@ pub const UnknownTypeChecker = struct {
                     if (cd.value.data == .fn_decl) self.harvestScopeDecls(cd.value.data.fn_decl.body, out);
                 },
                 .struct_decl => |sd| out.put(sd.name, {}) catch {},
+                .error_set_decl => |esd| out.put(esd.name, {}) catch {},
                 .fn_decl => |fd| self.harvestScopeDecls(fd.body, out),
                 else => {},
             }

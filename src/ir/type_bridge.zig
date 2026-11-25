@@ -885,8 +885,8 @@ pub fn buildUnionInfo(ud: *const ast.UnionDecl, table: *TypeTable, inner: anytyp
 
 /// The error body of `Foo :: error { A, B }`. The declaration owns its
 /// members, so two sets listing the same spelling own two different members,
-/// and each member carries the payload type it declares. The caller (lowering)
-/// rejects an empty set, so this only sees non-empty declarations.
+/// and each member carries the payload type it declares. A declaration with
+/// no members owns none, so every one of them is the empty set.
 pub fn errorSetDeclInfo(esd: *const ast.ErrorSetDecl, table: *TypeTable, inner: anytype) TypeInfo {
     return errorSetDeclInfoOwned(esd, table, inner, esd.name);
 }
@@ -909,7 +909,7 @@ pub fn errorSetDeclInfoOwned(esd: *const ast.ErrorSetDecl, table: *TypeTable, in
         }
         member_ids.append(alloc, member) catch unreachable;
     }
-    return table.errorSetInfo(name_id, member_ids.items);
+    return table.errorSetInfo(.empty, member_ids.items);
 }
 
 pub fn internErrorSetDecl(esd: *const ast.ErrorSetDecl, table: *TypeTable, inner: anytype) TypeId {
@@ -980,6 +980,7 @@ fn channelHeadErrorSet(head: []const u8, table: *TypeTable, inner: anytype) ?Typ
 /// placeholder keyed by the channel's own spelling, refined per failable
 /// function by the whole-program SCC pass.
 pub fn resolveErrorType(ete: *const ast.ErrorTypeExpr, table: *TypeTable, inner: anytype) TypeId {
+    if (ete.empty_set) return table.emptyErrorSet();
     if (ete.namedSet()) |name| {
         if (inner.namespacedErrorSetType(name)) |set| {
             return set;

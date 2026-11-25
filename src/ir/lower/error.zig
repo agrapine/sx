@@ -1880,7 +1880,8 @@ pub fn astChannelNode(rt: ?*const Node) ?*const Node {
 /// True when a signature's error channel is written bare `!`.
 pub fn astChannelIsInferred(rt: ?*const Node) bool {
     const n = astChannelNode(rt) orelse return false;
-    return n.data.error_type_expr.operands.len == 0;
+    const ete = n.data.error_type_expr;
+    return ete.operands.len == 0 and !ete.empty_set;
 }
 
 /// The members a declaration's WRITTEN channel carries. Empty for a bare `!`,

@@ -1,7 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("../../ast.zig");
-const print = @import("../../print.zig");
 const Node = ast.Node;
 const types = @import("../types.zig");
 const inst_mod = @import("../inst.zig");
@@ -3073,6 +3072,7 @@ fn callBindings(
     integers: ?*const std.StringHashMap(lower.BoundInteger),
 ) ?std.StringHashMap(TypeId) {
     var bindings = self.genericResolver().buildTypeBindings(fd, args_ast);
+    liftChannellessCallables(self, fd, span, args_ast, lowered);
     bindCallableBinders(self, fd, args_ast, lowered, &bindings);
     for ([2]bool{ false, true }) |init_round| for (fd.type_params) |tp| {
         if (init_plan.isInitBinder(fd, tp.name) != init_round) continue;
@@ -3080,8 +3080,7 @@ fn callBindings(
         if (bindings.contains(tp.name)) continue;
         if (integers) |values| if (values.contains(tp.name)) continue;
         if (self.diagnostics) |d| {
-            if (!reportChannellessCallable(self, d, fd, tp.name, span, args_ast, lowered))
-                d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, fd.name });
+            d.addFmt(.err, span, "cannot infer generic type parameter '{s}' for '{s}' from this call's arguments", .{ tp.name, fd.name });
         }
         bindings.deinit();
         return null;
@@ -3089,19 +3088,10 @@ fn callBindings(
     return bindings;
 }
 
-/// A channel binder `!$E` that its callable argument left unbound: the
-/// argument is callable, and its result has no error channel, so it does not
-/// satisfy the bound. TRUE when reported.
-fn reportChannellessCallable(
-    self: *Lowering,
-    d: *errors.DiagnosticList,
-    fd: *const ast.FnDecl,
-    name: []const u8,
-    span: ast.Span,
-    args_ast: []const *const Node,
-    lowered_args: []Ref,
-) bool {
-    const param = channelBinderOf(fd, name) orelse return false;
+/// A callable argument with no error channel, at a bound that takes the
+/// channel into a binder (`$F/() -> ($R, !$E)`), is lifted: the bound calls
+/// it as `(R, !error {})`, with its result as the success.
+fn liftChannellessCallables(self: *Lowering, fd: *const ast.FnDecl, span: ast.Span, args_ast: []const *const Node, lowered: []Ref) void {
     const types_explicit = self.genericResolver().typesPassedExplicitly(fd, args_ast);
     var arg_idx: usize = 0;
     for (fd.params) |*p| {
@@ -3109,21 +3099,19 @@ fn reportChannellessCallable(
             if (types_explicit) arg_idx += 1;
             continue;
         }
-        if (p == param) break;
-        arg_idx += 1;
+        defer arg_idx += 1;
+        if (arg_idx >= lowered.len) return;
+        if (!boundTakesChannel(p)) continue;
+        const sig = self.callableSigOf(self.builder.getRefType(lowered[arg_idx])) orelse continue;
+        if (self.errorChannelOf(sig.ret) != null) continue;
+        lowered[arg_idx] = lower_closure.liftChannelless(self, lowered[arg_idx], sig, span);
     }
-    if (arg_idx >= lowered_args.len) return false;
-    const arg_ty = self.builder.getRefType(lowered_args[arg_idx]);
-    const sig = self.callableSigOf(arg_ty) orelse return false;
-    if (self.errorChannelOf(sig.ret) != null) return false;
-    var spelled = std.Io.Writer.Allocating.init(self.alloc);
-    defer spelled.deinit();
-    print.printNode(Lowering.callableBound(param.type_expr).?, &spelled.writer) catch return false;
-    const id = d.addFmtId(.err, span, "'{s}' does not satisfy the bound '{s}' on '${s}'", .{
-        self.formatTypeName(arg_ty), spelled.written(), param.type_expr.data.type_expr.name,
-    });
-    d.addHelpFmt(id, span, null, "it returns '{s}', and the bound asks for a result with an error channel", .{self.formatTypeName(sig.ret)});
-    return true;
+}
+
+fn boundTakesChannel(p: *const ast.Param) bool {
+    const bound = Lowering.callableBound(p.type_expr) orelse return false;
+    const channel = Lowering.astChannelNode(bound.data.function_type_expr.return_type) orelse return false;
+    return channel.data.error_type_expr.binder;
 }
 
 /// Rebind each type parameter a callable-binder argument speaks for from the
@@ -6376,30 +6364,84 @@ pub fn resolveCallParamTypes(
     return &.{};
 }
 
+/// How lowering a call selects its callee by name: a free function's author,
+/// a namespace member, or a module global that holds a callable value.
+const CalleeSelection = struct {
+    qualified: CallResolver.QualifiedCall,
+    bare: Lowering.BareCallee,
+
+    /// Null when the call names a namespace member that selects nothing.
+    fn of(self: *Lowering, c: *const ast.Call) ?CalleeSelection {
+        const resolver = self.callResolver();
+        const qualified = resolver.classifyQualifiedCall(c);
+        const bare: Lowering.BareCallee = switch (qualified) {
+            .never_qualified, .value_receiver => resolver.selectedFreeAuthor(c),
+            .type_prefix, .func, .callable_value => .none,
+            .non_callable, .missing, .not_visible, .ambiguous => return null,
+        };
+        return .{ .qualified = qualified, .bare = bare };
+    }
+
+    fn author(sel: *CalleeSelection) ?*SelectedFunc {
+        return switch (sel.bare) {
+            .func => |*sf| sf,
+            else => switch (sel.qualified) {
+                .func => |*sf| sf,
+                else => null,
+            },
+        };
+    }
+
+    fn callable(sel: CalleeSelection) ?GlobalInfo {
+        return switch (sel.qualified) {
+            .callable_value => |cv| cv.global,
+            else => null,
+        };
+    }
+
+    fn authorDeclines(sel: CalleeSelection) bool {
+        return sel.bare == .ambiguous or sel.bare == .not_callable;
+    }
+
+    fn callee(sel: *CalleeSelection, self: *Lowering, c: *const ast.Call) ?NamedCallee {
+        return namedCalleeDecl(self, c, sel.author(), sel.qualified == .func, sel.callable(), sel.authorDeclines());
+    }
+};
+
+/// The declaration a call reaches, with the bindings of the generic struct
+/// instance when it is a method of one.
+pub const WrittenCallee = struct {
+    fd: *const ast.FnDecl,
+    instance: ?std.StringHashMap(TypeId) = null,
+};
+
+/// The declaration `c` calls, as lowering `c` selects it, read before or after
+/// `c` lowers: a function, a ufcs function, a method or a callable nominal's
+/// `call`. Null for a callee with no declaration: a closure or function-pointer
+/// value, a builtin or a protocol method.
+pub fn writtenCallee(self: *Lowering, c: *const ast.Call) ?WrittenCallee {
+    if (c.callee.data == .field_access) {
+        const fa = c.callee.data.field_access;
+        if (self.callResolver().objectIsValue(fa.object)) {
+            if (self.getStructTypeName(self.inferExprType(fa.object))) |sname| {
+                if (self.genericInstanceMethod(sname, fa.field)) |gm| return .{ .fd = gm.fd, .instance = gm.bindings };
+            }
+        }
+    }
+    var sel = CalleeSelection.of(self, c) orelse return null;
+    const callee = sel.callee(self, c) orelse return null;
+    return .{ .fd = callee.fd };
+}
+
 /// The type of the parameter each written argument of `c` binds, as lowering
 /// `c` resolves it, read before `c` lowers: null for an argument no parameter
 /// types, and in place of the list when the callee resolves to no signature.
 pub fn writtenParamTypes(self: *Lowering, c: *const ast.Call) ?[]const ?TypeId {
-    const resolver = self.callResolver();
-    var qualified = resolver.classifyQualifiedCall(c);
-    var bare: Lowering.BareCallee = switch (qualified) {
-        .never_qualified, .value_receiver => resolver.selectedFreeAuthor(c),
-        .type_prefix, .func, .callable_value => .none,
-        .non_callable, .missing, .not_visible, .ambiguous => return null,
-    };
-    const sel_author: ?*SelectedFunc = switch (bare) {
-        .func => |*sf| sf,
-        else => switch (qualified) {
-            .func => |*sf| sf,
-            else => null,
-        },
-    };
-    const qualified_callable: ?GlobalInfo = switch (qualified) {
-        .callable_value => |cv| cv.global,
-        else => null,
-    };
-    const author_declines = bare == .ambiguous or bare == .not_callable;
-    const callee = namedCalleeDecl(self, c, sel_author, qualified == .func, qualified_callable, author_declines);
+    var sel = CalleeSelection.of(self, c) orelse return null;
+    const sel_author = sel.author();
+    const qualified_callable = sel.callable();
+    const author_declines = sel.authorDeclines();
+    const callee = sel.callee(self, c);
     const off = if (callee) |nc| nc.receiver_params else 0;
     // Declaration order past the receiver. A pack or comptime call binds its
     // fixed parameters from the declaration. A shadowing author's come from its
@@ -6410,8 +6452,8 @@ pub fn writtenParamTypes(self: *Lowering, c: *const ast.Call) ?[]const ?TypeId {
             for (fixed, off..) |*d, i| d.* = if (Lowering.isPackParam(nc.fd.params[i])) .none else lower_bound.paramDemand(self, nc.fd, i);
             break :demands fixed;
         };
-        if (c.callee.data == .identifier and bare == .func) break :demands astCalleeParamTypes(self, bare.func.decl, c.args);
-        break :demands self.resolveCallParamTypes(c, sel_author, qualified == .func, qualified_callable, author_declines);
+        if (c.callee.data == .identifier and sel.bare == .func) break :demands astCalleeParamTypes(self, sel.bare.func.decl, c.args);
+        break :demands self.resolveCallParamTypes(c, sel_author, sel.qualified == .func, qualified_callable, author_declines);
     };
     if (callee == null and demands.len == 0) return null;
     const params = self.alloc.alloc(?TypeId, c.args.len) catch unreachable;

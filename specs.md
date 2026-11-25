@@ -3680,6 +3680,21 @@ name : type = ---;
 
 The `:=` operator creates a mutable binding. The type is inferred unless explicitly annotated.
 
+A `void` value binds no name: `x := f()` over a `-> void` `f` is a compile
+error. A `void` value whose written type is a type parameter bound to `void` is
+a value of that parameter's type: the result of a call whose callee is written
+`-> R` or `-> (R, !E)` with `R` a type parameter, a field written `value: T`,
+or a name bound by this rule. `:=`, `::` and a declaration annotated with the
+parameter bind it with no storage, and `=` of such a value writes a `:=` name:
+
+```sx
+twice :: ($R: Type, job: Closure() -> (R, !E)) -> (R, !E) {
+  v := try job();   // R = void: `v` holds the void value
+  v = try job();
+  return v;
+}
+```
+
 `name : type;` is `name : type = @default;`, in a body and at module scope:
 the binding holds [`@default`](#default) of its type, and a type with no
 default value is refused as `@default` refuses it. A module global's default
@@ -6993,6 +7008,15 @@ two values *and* an error, with no tuple-in-a-wrapper. A single-value failable i
 `-> (T, !)`; an error-only failable is `-> !`. The error channel always rides
 inside the `(…, !)` list — there is no bare `-> T !` spelling.
 
+A `void` value fills no slot, so `(void, !E)` is the error-only `!E`, and in it
+`return EXPR;` of a `void` value is the success, as `return;` is:
+
+```sx
+run :: ($R: Type, job: Closure() -> (R, !DbErr)) -> (R, !DbErr) {
+  return try job();   // R = void: `run` is `-> !DbErr`
+}
+```
+
 This section is the canonical surface reference.
 
 ### Error sets
@@ -7009,10 +7033,11 @@ FooError :: error {
 ```
 
 A member's identity is the pair `(set, tag)`, so `FooError.A` and `BooError.A`
-are different members. An empty `error { }` is rejected.
+are different members. `error {}` is the empty set: it interns no member, so
+every `error {}` is one type. The prelude names it `Infallible`.
 
 An inline `error { … }` is legal in a declaration — standalone or as an operand
-of `|`. A channel spelling takes no inline set.
+of `|`. A channel spelling takes no inline set but the empty one: `-> !error {}`.
 
 ```sx
 Extended :: FooError | error { Extra: string };
@@ -7252,7 +7277,9 @@ element types. A non-diverging body that produces no value is a compile error.
 its `catch` yields nothing: it stands as a statement, and binding it is a
 compile error whatever its body — there is nothing to bind. The result cannot
 initialize `:=`, a typed mutable declaration (`name: T =`), or a body-local
-constant declaration (`name ::` or `name: T :`).
+constant declaration (`name ::` or `name: T :`). A callee written
+`-> (R, !E)` keeps its value channel in an instance at `R = void`: its `catch`
+gives the `void` value of `R` ([§Variable Binding](#variable-binding-mutable)).
 
 ```sx
 mustInit() catch |e| { log.warn("{}", e); };  // OK — statement
@@ -7347,11 +7374,16 @@ protocol method keeps the channel it is written with — `Io.suspendRaw` is
 A generic callability bound `$F/() -> ($R, !)` accepts any failable channel,
 named or inferred, and does not stamp `!` onto a lambda. Naming the set
 (`$F/() -> (T, !E)`) is exact, like a slot. In a parameter type, `!$E`
-introduces a binder that takes the callable's channel. In a bound, a lambda's
-bare `!` gives `E` the set its shape converges to. A `Closure` or
-function-pointer slot takes the lambda's own `!`. `!E` names the error set that
-a type parameter `E` holds, and an instance that binds `E` to a type that is
-not an error set is an error:
+introduces a binder that takes the callable's channel. Against `($R, !$E)`, a
+pure failable `() -> !X` binds `R` to `void` and `E` to `X`. A callable with no
+channel binds `E` to the empty set. A lambda with no written return takes the
+channel `!error {}` (`|| 7` is `() -> (i64, !error {})`). The call passes any
+other such callable inside a unique lambda that holds it and gives its result
+as the success of `(R, !error {})`: `seven :: () -> i64` binds `R` to `i64`.
+In a bound, a lambda's bare `!` gives `E` the set its shape converges to. A
+`Closure` or function-pointer slot takes the lambda's own `!`. `!E` names the
+error set that a type parameter `E` holds, and an instance that binds `E` to a
+type that is not an error set is an error:
 
 ```sx
 run :: (w: $F/() -> ($R, !$E)) -> (R, !E) { return try w(); }
@@ -7554,7 +7586,7 @@ error_decl      = IDENT '::' set_operand ('|' set_operand)* end
 set_ref         = IDENT ('.' IDENT)*          // a named set or a qualified member; each
                   // leading IDENT may be an import binding (`png.Error.Bad`)
 set_operand     = set_ref
-                | 'error' '{' set_members '}' // at least one member; `error { }` is rejected
+                | 'error' '{' set_members? '}'
 const_decl      = IDENT '::' expr end
                 | IDENT ':' type ':' expr end
 at_fn_decl      = AT_IDENT '::' '(' params? ')' ('->' ret_type)? end
@@ -7571,6 +7603,7 @@ fn_decl         = IDENT '::' '(' params? ')' ('->' ret_type)? block
 ret_type        = type      // the multi-return signature `(A, B)` is a return type only
 chan            = set_ref
                 | '(' set_ref ('|' set_ref)+ ')'   // a composition is parenthesized under `!`
+                | 'error' '{' '}'                  // the empty set
 enum_decl       = IDENT '::' 'enum' '{' set_members '}'
 set_members     = set_member (';' set_member)* ';'?
 set_member      = IDENT ('=' (expr | 'else'))? (':' type ('=' expr)?)?

@@ -230,15 +230,8 @@ pub const TypeResolver = struct {
         }
         const last_is_err = field_types.len > 0 and field_types[field_types.len - 1].data == .error_type_expr;
         if (last_is_err) {
-            const err = field_ids.items[field_ids.items.len - 1];
             const n_vals = field_ids.items.len - 1;
-            const value: TypeId = if (n_vals == 0)
-                .void
-            else if (n_vals == 1)
-                field_ids.items[0]
-            else
-                table.internProduct(field_ids.items[0..n_vals], if (name_ids) |ns| ns[0..n_vals] else null);
-            return table.internFailable(value, err);
+            return table.internFailableFields(field_ids.items[0..n_vals], field_ids.items[n_vals], if (name_ids) |ns| ns[0..n_vals] else null);
         }
         return table.internFieldsAsProductOrFailable(field_ids.items, name_ids);
     }
