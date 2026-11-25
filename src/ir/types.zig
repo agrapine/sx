@@ -2026,6 +2026,11 @@ pub const TypeTable = struct {
     /// with the bare-`!` placeholder a written fn-type spelling carries.
     pub const dyn_channel_spelling = "!dyn";
 
+    /// The set with no members, `error {}`.
+    pub fn emptyErrorSet(self: *TypeTable) TypeId {
+        return self.errorSetType(.empty, &.{});
+    }
+
     /// The channel of a declaration whose body escapes through a channel that
     /// cannot be named: member-less, identified by its spelling alone.
     pub fn dynErrorChannel(self: *TypeTable) TypeId {

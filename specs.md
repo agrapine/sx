@@ -7009,10 +7009,10 @@ FooError :: error {
 
 A member's identity is the pair `(set, tag)`, so `FooError.A` and `BooError.A`
 are different members. `error {}` is the empty set: it interns no member, so
-every `error {}` is one type.
+every `error {}` is one type. The prelude names it `Infallible`.
 
 An inline `error { … }` is legal in a declaration — standalone or as an operand
-of `|`. A channel spelling takes no inline set.
+of `|`. A channel spelling takes no inline set but the empty one: `-> !error {}`.
 
 ```sx
 Extended :: FooError | error { Extra: string };
@@ -7571,6 +7571,7 @@ fn_decl         = IDENT '::' '(' params? ')' ('->' ret_type)? block
 ret_type        = type      // the multi-return signature `(A, B)` is a return type only
 chan            = set_ref
                 | '(' set_ref ('|' set_ref)+ ')'   // a composition is parenthesized under `!`
+                | 'error' '{' '}'                  // the empty set
 enum_decl       = IDENT '::' 'enum' '{' set_members '}'
 set_members     = set_member (';' set_member)* ';'?
 set_member      = IDENT ('=' (expr | 'else'))? (':' type ('=' expr)?)?

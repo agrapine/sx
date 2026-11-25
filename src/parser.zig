@@ -721,6 +721,16 @@ pub const Parser = struct {
                 self.advance();
                 return try self.createNode(start, .{ .error_type_expr = .{ .operands = one, .binder = true } });
             }
+            // The empty set is the one inline set a channel takes.
+            if (self.tokens.tag(self.tok) == .kw_error) {
+                self.advance(); // skip 'error'
+                try self.expect(.l_brace);
+                if (self.tokens.tag(self.tok) != .r_brace) {
+                    return self.fail("a channel takes no inline set with members — declare the set and write `!Set`");
+                }
+                self.advance(); // skip '}'
+                return try self.createNode(start, .{ .error_type_expr = .{ .empty_set = true } });
+            }
             return try self.createNode(start, .{ .error_type_expr = .{ .operands = try self.parseChannel() } });
         }
 
@@ -5030,6 +5040,18 @@ pub const Parser = struct {
                 if (self.tokens.tag(self.tok) != .l_brace) continue;
                 // On an unterminated type brace group, park at `.eof` so the
                 // outer scan ends without finding a body.
+                if (self.tokens.scanBalanced(self.tok, .l_brace, .r_brace)) |brace_close| {
+                    self.tok = self.tokens.next(brace_close);
+                } else {
+                    self.tok = self.tokens.last();
+                }
+                continue;
+            }
+            // The channel `!error {}`: its brace group belongs to the type.
+            if (self.tokens.tag(self.tok) == .bang and self.tokens.tag(self.tokens.next(self.tok)) == .kw_error) {
+                self.advance(); // '!'
+                self.advance(); // 'error'
+                if (self.tokens.tag(self.tok) != .l_brace) continue;
                 if (self.tokens.scanBalanced(self.tok, .l_brace, .r_brace)) |brace_close| {
                     self.tok = self.tokens.next(brace_close);
                 } else {

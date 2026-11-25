@@ -980,6 +980,7 @@ fn channelHeadErrorSet(head: []const u8, table: *TypeTable, inner: anytype) ?Typ
 /// placeholder keyed by the channel's own spelling, refined per failable
 /// function by the whole-program SCC pass.
 pub fn resolveErrorType(ete: *const ast.ErrorTypeExpr, table: *TypeTable, inner: anytype) TypeId {
+    if (ete.empty_set) return table.emptyErrorSet();
     if (ete.namedSet()) |name| {
         if (inner.namespacedErrorSetType(name)) |set| {
             return set;

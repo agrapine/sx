@@ -911,12 +911,15 @@ pub const OptionalTypeExpr = struct {
 /// restricts it to return positions.
 pub const ErrorTypeExpr = struct {
     /// The set references `!` takes, as written: empty = the inferred channel
-    /// (bare `!`); one entry = a named set or qualified member (`!IoErr.Failed`);
-    /// more = a parenthesized composition (`!(A | B)`).
+    /// (bare `!`) or the empty set (`empty_set`); one entry = a named set or
+    /// qualified member (`!IoErr.Failed`); more = a parenthesized composition
+    /// (`!(A | B)`).
     operands: []const []const u8 = &.{},
     /// `!$E`: the one operand introduces a binder that takes the channel of
     /// the callable it is matched against.
     binder: bool = false,
+    /// `!error {}`: the channel is the empty set, and it takes no operand.
+    empty_set: bool = false,
 
     /// The single operand when the channel names one set or member; null when
     /// it is inferred or composed.
