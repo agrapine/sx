@@ -1221,7 +1221,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
         // shadows the top-level fn entirely: the call targets
         // the local, so the program-fn visibility gate must not fire.
         // An intrinsic is a compiler feature, not a library export, so import
-        // visibility does not gate it — the same reason `@sizeOf` / `@sqrt` /
+        // visibility does not gate it — the same reason `@sizeOf` / `@mathSqrt` /
         // `@atomicLoad` resolve with no import (their folds run before this
         // check). The evaluate-mode intrinsics DO reach here, because the VM
         // services them as ordinary declared calls; exempting them keeps every

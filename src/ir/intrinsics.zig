@@ -30,9 +30,9 @@ const types = @import("types.zig");
 const TypeId = types.TypeId;
 
 /// How an intrinsic call is dispatched. This describes DISPATCH, not
-/// stage-availability — the two are independent. `@sqrt` and `@atomicLoad` are
+/// stage-availability — the two are independent. `@mathSqrt` and `@atomicLoad` are
 /// both `.lower`. The VM interprets the atomic ops `@atomicLoad` lowers to,
-/// and evaluates the `call_builtin` that `@sqrt` lowers to.
+/// and evaluates the `call_builtin` that `@mathSqrt` lowers to.
 pub const Mode = enum {
     /// Handled at lowering — folded to a constant, or lowered to IR ops.
     lower,

@@ -6063,8 +6063,8 @@ error: 'intern' runs only at compile time — it cannot be called from the
 
 ### Math
 - `modules/std/math.sx` (`math :: scope`, explicit import) provides scalar/vector math and 3D linear algebra:
-  - Hardware-backed LLVM intrinsics (`f32`, `f64`, and float `@Vector`; `math.abs` also accepts signed integers and signed-int vectors via `llvm.abs`; matching `@run` comptime evaluation for scalars): `math.sqrt`, `math.abs`, `math.floor`, `math.ceil`, `math.trunc`, `math.round`, `math.copySign`, `math.fma`.
-  - Overflow-detecting, checked, and saturating integer arithmetic (hardware LLVM intrinsics `llvm.{s,u}{add,sub,mul}.with.overflow` and `llvm.{s,u}{add,sub}.sat`, with matching `@run` comptime evaluation for scalars): `math.addOverflow`, `math.subOverflow`, `math.mulOverflow` (return `(T, bool)` wrapping result + overflow flag), `math.checkedAdd`, `math.checkedSub`, `math.checkedMul` (return `?T`, `null` on overflow), `math.saturatingAdd`, `math.saturatingSub` (clamp to `[T.min, T.max]`; accept scalar integers and integer `@Vector(N, T)`), and `math.saturatingMul` (scalar integers).
+  - Hardware-backed LLVM intrinsics (`f32`, `f64`, and float `@Vector`; `math.abs` also accepts signed integers and signed-int vectors via `llvm.abs`; matching `@run` comptime evaluation for scalars and vectors): `math.sqrt`, `math.abs`, `math.floor`, `math.ceil`, `math.trunc`, `math.round`, `math.copySign`, `math.fma`.
+  - Overflow-detecting, checked, and saturating integer arithmetic (hardware LLVM intrinsics `llvm.{s,u}{add,sub,mul}.with.overflow` and `llvm.{s,u}{add,sub}.sat`, with matching `@run` comptime evaluation for scalars and vectors): `math.addOverflow`, `math.subOverflow`, `math.mulOverflow` (return `(T, bool)` wrapping result + overflow flag), `math.checkedAdd`, `math.checkedSub`, `math.checkedMul` (return `?T`, `null` on overflow), `math.saturatingAdd`, `math.saturatingSub` (clamp to `[T.min, T.max]`; accept scalar integers and integer `@Vector(N, T)`), and `math.saturatingMul` (scalar integers).
   - Transcendentals: `math.sin`, `math.cos`, `math.tan`, `math.asin`, `math.acos`, `math.atan`, `math.atan2`, `math.exp`, `math.exp2`, `math.log`, `math.log2`, `math.log10`, `math.pow`, `math.hypot`, `math.toRadians`, `math.toDegrees`.
   - IEEE-754 classification & generic helpers: `math.isNaN`, `math.isInf`, `math.isFinite`, `math.min`, `math.max`, `math.clamp`, `math.lerp`, `math.sign`, plus untyped constants `math.PI`, `math.TAU`, `math.E`, `math.SQRT2`, `math.DEG2RAD`, `math.RAD2DEG`.
   - Linear algebra: `math.Vec2`, `math.Vec3`, `math.Vec4`, `math.Quat`, `math.Mat4` (with `at`/`set`/`row`/`col`/`fromRows`/`fromCols`/`transpose`/`toRowMajor`/`fromRowMajor`, SIMD `mul`, `lookAt`), and `math.ClipSpace` (`OPENGL`, `ZERO_TO_ONE`, `REVERSE_Z`, `VULKAN`) passed to `Mat4.ortho` and `Mat4.perspective`.
@@ -6130,9 +6130,9 @@ An `any` is accepted because it can hold either a value or a `Type`. `@typeName`
 - `@Slice($T: Type, $Len: Type) -> Type` — returns the fat-pointer type `{ptr, Len}`; `@Slice(T, i64)` is `[]T`
 - `modules/std/slice.sx` (`slice :: scope`, explicit import) provides generic sequence, search, trimming, splitting, transformation, and sorting algorithms over `[]$T` (and therefore `string`, since `string` is `[]u8`):
   - Access & compare: `slice.first`, `slice.last`, `slice.equal`, `slice.compare` (lexicographical `< 0`/`0`/`> 0`, `c.memcmp` fast path for `u8`/`string`), `slice.startsWith`, `slice.endsWith`.
-  - Search & count: `slice.indexOf`, `slice.lastIndexOf` (16-byte SIMD fast paths at runtime for `u8`/`string`, scalar fallback at `@run`), `slice.indexOfSlice`, `slice.lastIndexOfSlice`, `slice.contains`, `slice.containsSlice`, `slice.count`, `slice.countSlice`.
+  - Search & count: `slice.indexOf`, `slice.lastIndexOf` (16-byte SIMD fast paths for `u8`/`string`), `slice.indexOfSlice`, `slice.lastIndexOfSlice`, `slice.contains`, `slice.containsSlice`, `slice.count`, `slice.countSlice`.
   - Zero-allocation trimming & splitting: `slice.trim`, `slice.trimLeft`, `slice.trimRight`, `slice.trimPrefix`, `slice.trimSuffix`, `slice.split` (`SplitIter`), `slice.splitScalar` (`SplitScalarIter`).
-  - Allocating builders (`context.allocator` by default): `slice.join`, `slice.concat`, `slice.repeat`, `slice.replace`.
+  - Allocating builders (`context.allocator`): `slice.join`, `slice.concat`, `slice.repeat`, `slice.replace`.
   - In-place transforms & sorting: `slice.reverse`, `slice.rotateLeft`, `slice.rotateRight`, `slice.isSorted`, `slice.isSortedBy`, `slice.sort` (in-place introsort: $O(n \log n)$ worst-case, $O(1)$ space, handles numeric types and `string`), `slice.sortBy`, `slice.binarySearch`, `slice.binarySearchBy`, `slice.lowerBound`, `slice.upperBound`, `slice.partitionPoint`.
 - `modules/std/ascii.sx` (`ascii :: scope`, explicit import) provides zero-table ASCII byte predicates (`ascii.isAscii`, `isSpace`, `isDigit`, `isHexDigit`, `isAlpha`, `isAlnum`, `isUpper`, `isLower`, `isPrintable`, `isControl`, `toLowerByte`, `toUpperByte`) and text helpers (`ascii.trimSpace`, `trimSpaceLeft`, `trimSpaceRight`, `lines` zero-alloc `\n`/`\r\n` iterator, `equalIgnoreCase`, `toLower`, `toUpper`, `toLowerInPlace`, `toUpperInPlace`).
 - `modules/std/strconv.sx` (`strconv :: scope`, explicit import) provides zero-allocation string ↔ number/bool conversion with typed `strconv.ParseError` (`.Empty`, `.InvalidSyntax`, `.Overflow`, `.InvalidBase`):
@@ -6628,7 +6628,8 @@ modules/std/          mem.sx (CAllocator, GPA, Arena, TrackingAllocator),
                       fs.sx, assets.sx, process.sx, socket.sx, json.sx, cli.sx, hash.sx,
                       password.sx (a second block of the hash scope),
                       random.sx, xml.sx, log.sx, trace.sx, test.sx,
-                      bits.sx, simd.sx, endian.sx, math.sx (and math/ submodules)
+                      bits.sx, simd.sx, endian.sx, math.sx (and math/ submodules),
+                      slice.sx, ascii.sx, strconv.sx, unicode.sx (and unicode/ submodules)
 modules/ffi/          objc.sx, objc_block.sx, opengl.sx, quartzcore.sx,
                       raylib.sx, sdl3.sx
 modules/build.sx      @BuildOptions — compile-time build configuration (§10.5)
