@@ -1545,7 +1545,7 @@ pub const Lowering = struct {
             const candidate = contracts.candidatePath(self.alloc, root, "modules/test_runner.sx") catch continue;
             if (imports_mod.sameFileIdentity(self.alloc, f, candidate)) return true;
         }
-        return std.mem.endsWith(u8, f, "modules/test_runner.sx");
+        return false;
     }
 
     pub fn isTestRunnerFn(self: *const Lowering, fd: *const ast.FnDecl) bool {
