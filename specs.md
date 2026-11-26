@@ -65,8 +65,7 @@ i32 := 2.5;                         // ERROR: 'i32' is a reserved type name and 
 
 A width the aliases do not name is an ordinary identifier: `i2 := 42;` binds a
 value, while `x : i7 = 0` is `unknown type 'i7'` — that width is spelled
-`@int(7, .signed)`. (`u7`, `u15`, `u31`, and `u63` are ordinary stdlib type
-aliases exported by `std.sx`, not reserved keywords.)
+`@int(7, .signed)`.
 
 There is no exception for the stdlib. `string` is a language primitive, the
 type `[]u8` under its own name — resolved by name, declared nowhere, never
@@ -505,10 +504,6 @@ c := vstack(1.0) {
 - `@int(N, .signed)` / `@int(N, .unsigned)` — the integer type of width `N`, for
   `N` in 1..=64. `N` is any compile-time integer. The constructor and the
   spelling name one type: `@int(8, .signed)` IS `i8`.
-- `u7` / `u15` / `u31` / `u63` — stdlib prelude aliases (`modules/std/core.sx`,
-  re-exported by `modules/std.sx`) for `@int(7, .unsigned)`, `@int(15, .unsigned)`,
-  `@int(31, .unsigned)`, and `@int(63, .unsigned)`. Their optionals store `null`
-  in the spare high bit.
 - `f32` — 32-bit floating point
 - `f64` — 64-bit floating point
 - `bool` — boolean (`true` / `false`)
