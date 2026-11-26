@@ -7534,9 +7534,12 @@ prove the error slot is null (path-sensitive flow-check).
 A failable that reaches the function boundary unhandled carries a **return
 trace** — the chain of `raise` / `try` sites the error passed through.
 
-- **Storage:** a thread-local fixed-cap ring (32 frames; newest survive on
-  overflow). `raise` and each failing `try` push a frame; every absorbing site
-  (a `catch` whose handler completes, a destructure) clears the buffer.
+- **Storage:** a fixed-cap ring (32 frames; newest survive on overflow).
+  `raise` and each failing `try` push a frame; every absorbing site (a `catch`
+  whose handler completes, a destructure) clears the buffer. Each OS thread
+  has its own ring, and each fiber has its own `trace.Ring`: the scheduler
+  makes it the thread's active ring while the fiber runs, so a fiber keeps its
+  trace while other fibers run and on the thread that resumes it.
 - **Resolution is in-process — no DWARF, no OS symbolizer.** A runtime frame is
   a pointer to a compile-time-interned `Frame { file, line, col, func, lineText }`
   stamped at the push site; the formatter reads it directly (deterministic,
@@ -7560,8 +7563,10 @@ IoErr :: error { Failed; Canceled }
 `Io.suspendRaw` is `-> !IoErr.Canceled`. An async worker is a failable nullary
 callable (`io.async(context.io, || -> (i64, !IoErr) try compute(a, b))`), and
 `io.await` is `-> ($R, !E)` over the worker's own channel `E`: it waits until
-the worker ends and gives back its value or the error it raised. A cancel is
-seen at the worker's next suspend, which raises `IoErr.Canceled` in the worker.
+the worker ends and gives back its value or the error it raised. The return
+trace of that error starts with the worker's frames, then the frame of the
+`raise` in `await`. A cancel is seen at the worker's next suspend, which raises
+`IoErr.Canceled` in the worker.
 
 ### ABI
 

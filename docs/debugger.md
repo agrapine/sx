@@ -252,8 +252,8 @@ both the trace path and the DWARF path.
 | [`src/ir/interp.zig`](../src/ir/interp.zig) | Comptime IR interpreter. The `.trace_frame` op yields a packed `(func_id, span.start)`; the separate `sx_trace_push` call op runs as an extern call (dlsym); `.trace_resolve` recovers comptime frames |
 | [`src/errors.zig`](../src/errors.zig) | `SourceLoc.compute(source, offset) → {line, col}`; the `import_sources` map type |
 | [`src/ir/inst.zig`](../src/ir/inst.zig) | `Inst.span`, `Function.source_file`, the `Op` union (home of the `.trace_frame` op) |
-| [`library/vendors/sx_trace_runtime/sx_trace.c`](../library/vendors/sx_trace_runtime/sx_trace.c) | the thread-local ring buffer + `sx_trace_report_unhandled` |
-| [`library/modules/trace.sx`](../library/modules/trace.sx) | the formatter (`toString` / `printCurrent`) |
+| [`library/vendors/sx_trace_runtime/sx_trace.c`](../library/vendors/sx_trace_runtime/sx_trace.c) | the ring buffers (one per OS thread, and the active ring `sx_trace_swap` sets) + `sx_trace_report_unhandled` |
+| [`library/modules/trace.sx`](../library/modules/trace.sx) | the formatter (`toString` / `printCurrent`); `trace.Ring`, the ring of a fiber or a task |
 | [`src/llvm_api.zig`](../src/llvm_api.zig) | binds `llvm-c/Core.h` + `llvm-c/DebugInfo.h` |
 | [`src/target.zig`](../src/target.zig) | `TargetConfig.opt_level` (the gate) + `is_aot` |
 
