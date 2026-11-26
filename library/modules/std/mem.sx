@@ -142,75 +142,130 @@ mem :: scope {
     }
 
     ArenaChunk :: struct {
-        next: *ArenaChunk;
+        next: ?*ArenaChunk;
+        // The bytes of the chunk, this header included. Fixed at creation.
         cap: i64;
+        // The bytes past the header that allocations reserved. It grows past
+        // `cap` once the chunk is full: each thread that tries the full chunk
+        // adds its size and then moves on.
+        endIndex: atomic.Atomic(i64);
+
+        bytes :: (chunk: *ArenaChunk, at: i64) -> *void {
+            buf : [*]u8 = @reinterpret([*]u8, chunk);
+            *buf[@sizeOf(ArenaChunk) + at]
+        }
     }
 
+    // `allocBytes` is safe from any thread when the parent allocator is safe:
+    // the chunk list is lock-free, and an allocation costs one atomic add.
+    // `reset`, `deinit`, `capacity` and `used` are not thread-safe.
     Arena :: struct {
-        first: *ArenaChunk;
-        endIndex: i64;
+        // The newest chunk. Its `next` chain holds the older chunks.
+        head: atomic.Atomic(?*ArenaChunk);
         parent: Allocator;
 
-        addChunk :: (a: *Arena, minSize: i64) {
-            prevCap := if a.first != null then a.first.cap else 0;
-            needed := minSize + 16 + 16;
-            len := (prevCap + needed) * 3 / 2;
-            raw := a.parent.allocBytes(len);
-            chunk : *ArenaChunk = raw.(*ArenaChunk);
-            chunk.next = a.first;
-            chunk.cap = len;
-            a.first = chunk;
-            a.endIndex = 0;
-        }
-
         init :: (parentAlloc: Allocator, size: i64) -> Arena {
-            self : Arena = .{ first = null, endIndex = 0, parent = parentAlloc };
-            self.addChunk(size);
+            self : Arena = .{ head = atomic.Atomic(?*ArenaChunk).init(null), parent = parentAlloc };
+            if chunk := self.newChunk(0, size) {
+                chunk.next = null;
+                chunk.endIndex.store(0, .relaxed);
+                self.head.store(chunk, .relaxed);
+            }
             self
         }
 
-        reset :: (a: *Arena) {
-            if a.first != null {
-                it := a.first.next;
-                while it != null {
-                    next := it.next;
-                    a.parent.deallocBytes(it);
-                    it = next;
-                }
-                a.first.next = null;
+        // A chunk with room for `size` bytes past its header, its `endIndex`
+        // and `next` unset. Null when the parent has no memory.
+        newChunk :: (a: *Arena, prevCap: i64, size: i64) -> ?*ArenaChunk {
+            len := (prevCap + @sizeOf(ArenaChunk) + size + 16) * 3 / 2;
+            raw := a.parent.allocBytes(len);
+            if raw == null { return null; }
+            chunk := raw.(*ArenaChunk);
+            chunk.cap = len;
+            chunk
+        }
+
+        // The bytes of all chunks, headers included.
+        capacity :: (a: *Arena) -> i64 {
+            total : i64 = 0;
+            it := a.head.load(.relaxed);
+            while chunk := it {
+                total += chunk.cap;
+                it = chunk.next;
             }
-            a.endIndex = 0;
+            total
+        }
+
+        // The bytes that allocations took from all chunks. A full chunk
+        // counts as full.
+        used :: (a: *Arena) -> i64 {
+            total : i64 = 0;
+            it := a.head.load(.relaxed);
+            while chunk := it {
+                room := chunk.cap - @sizeOf(ArenaChunk);
+                at := chunk.endIndex.load(.relaxed);
+                total += if at < room then at else room;
+                it = chunk.next;
+            }
+            total
+        }
+
+        // Keeps the newest chunk and frees the others.
+        reset :: (a: *Arena) {
+            if first := a.head.load(.relaxed) {
+                it := first.next;
+                while chunk := it {
+                    it = chunk.next;
+                    a.parent.deallocBytes(chunk);
+                }
+                first.next = null;
+                first.endIndex.store(0, .relaxed);
+            }
         }
 
         deinit :: (a: *Arena) {
-            it := a.first;
-            while it != null {
-                next := it.next;
-                a.parent.deallocBytes(it);
-                it = next;
+            it := a.head.load(.relaxed);
+            while chunk := it {
+                it = chunk.next;
+                a.parent.deallocBytes(chunk);
             }
-            a.first = null;
-            a.endIndex = 0;
+            a.head.store(null, .relaxed);
         }
     }
 
     impl Allocator for Arena {
         allocBytes :: (self: *Arena, size: i64) -> *void {
             aligned := (size + 7) & (0 - 8);
-            if self.first != null {
-                usable := self.first.cap - 16;
-                if self.endIndex + aligned <= usable {
-                    buf : [*]u8 = @reinterpret([*]u8, self.first);
-                    ptr := *buf[16 + self.endIndex];
-                    self.endIndex = self.endIndex + aligned;
-                    return ptr;
+            first := self.head.load(.acquire);
+            spare : ?*ArenaChunk = null;
+            while true {
+                prevCap : i64 = 0;
+                if chunk := first {
+                    at := chunk.endIndex.fetchAdd(aligned, .acquire);
+                    if at + aligned <= chunk.cap - @sizeOf(ArenaChunk) {
+                        if s := spare { self.parent.deallocBytes(s); }
+                        return chunk.bytes(at);
+                    }
+                    prevCap = chunk.cap;
+                }
+                if s := spare {
+                    if s.cap - @sizeOf(ArenaChunk) < aligned {
+                        self.parent.deallocBytes(s);
+                        spare = null;
+                    }
+                }
+                if spare == null { spare = self.newChunk(prevCap, aligned); }
+                fresh := spare ?? { break; };
+                fresh.endIndex.store(aligned, .relaxed);
+                fresh.next = first;
+                if won := self.head.compareExchange(first, fresh, .release, .acquire) {
+                    first = won;
+                } else {
+                    return fresh.bytes(0);
                 }
             }
-            self.addChunk(aligned);
-            buf : [*]u8 = @reinterpret([*]u8, self.first);
-            ptr := *buf[16 + self.endIndex];
-            self.endIndex = self.endIndex + aligned;
-            ptr
+            // The parent has no memory.
+            null
         }
         deallocBytes :: (self: *Arena, ptr: *void) {}
     }

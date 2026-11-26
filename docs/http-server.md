@@ -120,8 +120,10 @@ allocator and **never shares allocator state across threads**.
 - **The Server's constructing allocator must be thread-safe in pool mode**
   (`GPA`/malloc — never an `Arena`). The pool worker hand-off and the
   completion path touch it from multiple threads.
-- **`GPA` is thread-safe** (malloc/free, atomic counters). **`Arena` and every
-  other context-flowing allocator is not** — never share one across threads.
+- **`GPA` is thread-safe** (malloc/free, atomic counters). **`Arena`
+  allocates from any thread** when its parent is thread-safe. Its `reset` and
+  `deinit` are not thread-safe. **Every other context-flowing allocator is not
+  thread-safe** — never share one across threads.
 - Connection read buffers live across ticks and are **reused** connection-to-
   connection (a buffer pool); they're freed at `Server.close()`.
 - Streamed-response scratch is a single bounded buffer reused per chunk and
