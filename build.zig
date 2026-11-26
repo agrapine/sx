@@ -295,6 +295,7 @@ pub fn build(b: *std.Build) void {
         "sx_trace_frame_at",
         "sx_trace_truncated",
         "sx_trace_report_unhandled",
+        "sx_trace_swap",
         "sx_jni_env_tl_get",
         "sx_jni_env_tl_set",
     }) |sym| {

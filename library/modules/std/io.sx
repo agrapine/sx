@@ -7,9 +7,11 @@ io :: scope {
     @import "modules/std/time.sx";
     @import "modules/std/posix.sx";
     @import "modules/std/socket.sx";
+    @import "modules/std/trace.sx";
 
     // Runs each task inline to completion, so its futures are born `.ready`.
-    // Each wait blocks the thread.
+    // Each wait blocks the thread. A task records its error return trace in a
+    // ring of its own, apart from the trace of its caller.
     CBlocking :: struct {}
 
     // The default context borrows this global's storage.
@@ -20,7 +22,10 @@ io :: scope {
     impl Io for CBlocking {
         spawnRaw :: (self: *CBlocking, entry: *void, arg: *void, opts: SpawnOpts) -> *void {
             entryFn := @reinterpret((*void) -> void, entry);
+            ring : trace.Ring = .{};
+            outer := trace.swap(*ring);
             entryFn(arg);
+            trace.swap(outer);
             return null;
         }
         // Never parks: with no scheduler, nothing would wake the caller.
@@ -98,6 +103,9 @@ io :: scope {
         alloc: Allocator;
         workerDone: bool = false;
         consumed: bool = false;
+        // The return trace of the error the worker raised, for `await` to
+        // push again before it raises that error.
+        returnTrace: trace.Ring;
     }
 
     // `spawnRaw`'s argument. `run` captures the worker by value, so
@@ -135,12 +143,14 @@ io :: scope {
         f.alloc = alloc;
         f.workerDone = false;
         f.consumed = false;
+        f.returnTrace = .{};
         braw := alloc.allocBytes(@sizeOf(ThunkBox));
         b : *ThunkBox = braw.(*ThunkBox);
         b.workerEnv = w.env;
         b.alloc = alloc;
         b.run = mem.closure(||_{ f, w } {
             f.value = w() catch |e| {
+                trace.save(*f.returnTrace);
                 f.err = e;
                 if f.canceled.load(.acquire) { f.state = .canceled; }
                 else { f.state = .failed; }
@@ -177,6 +187,7 @@ io :: scope {
         ready := f.state == .ready;
         v := f.value;
         e := f.err;
+        if !ready { trace.replay(*f.returnTrace); }
         f.consumed = true;
         futRelease(f);   // may free `f`
         if !ready { raise e; }
