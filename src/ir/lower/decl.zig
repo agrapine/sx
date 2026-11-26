@@ -530,12 +530,13 @@ pub fn injectComptimeConstants(self: *Lowering) void {
 
     const ptr_size: i64 = if (tc.isWasm32()) 4 else 8;
 
-    const fields = self.alloc.alloc(Lowering.ComptimeValue.Field, 5) catch return;
+    const fields = self.alloc.alloc(Lowering.ComptimeValue.Field, 6) catch return;
     fields[0] = .{ .name = "os", .value = targetEnumValue(self, "OperatingSystem", os_variant) };
     fields[1] = .{ .name = "arch", .value = targetEnumValue(self, "Architecture", arch_variant) };
     fields[2] = .{ .name = "pointerSize", .value = .{ .int_val = ptr_size } };
     fields[3] = .{ .name = "isSimulator", .value = .{ .bool_val = tc.isIOSSimulator() } };
     fields[4] = .{ .name = "errorTraces", .value = .{ .bool_val = self.tracesEnabled() } };
+    fields[5] = .{ .name = "safety", .value = .{ .bool_val = tc.opt_level == .none or tc.opt_level == .less } };
     self.comptime_constants.put("@host", .{ .struct_val = fields }) catch {};
 }
 

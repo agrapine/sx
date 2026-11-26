@@ -6297,6 +6297,7 @@ is an ordinary type reference to that declaration.
 | `@host.pointerSize` | `i64` | Pointer width in bytes (8 for 64-bit, 4 for wasm32) |
 | `@host.isSimulator` | `bool` | `true` on an iOS Simulator target |
 | `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt 0` and `--opt 1`) |
+| `@host.safety` | `bool` | `true` where std keeps its runtime safety checks (`--opt 0` and `--opt 1`) |
 
 These are used with `inline if` for compile-time conditional compilation:
 
