@@ -1272,6 +1272,16 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
         else
             self.program_index.lookup(.function, early_name);
         if (early_fd) |fd| {
+            const shadowed = if (self.scope) |scope| scope.lookup(c.callee.data.identifier.name) != null else false;
+            if (fd.body.data == .intrinsic_expr and !shadowed) {
+                if (self.tryLowerReflectionCall(fd.name, c)) |ref| return ref;
+                if (self.tryLowerAtomicIntrinsic(fd.name, c)) |ref| return ref;
+                if (self.tryLowerVolatileIntrinsic(fd.name, c)) |ref| return ref;
+                if (self.tryLowerCursorIntrinsic(fd.name, c)) |ref| return ref;
+                if (self.tryLowerBitIntrinsic(fd.name, c)) |ref| return ref;
+                if (self.tryLowerSimdIntrinsic(fd.name, c)) |ref| return ref;
+                if (self.tryLowerMathIntrinsic(fd.name, c)) |ref| return ref;
+            }
             if (isPackFn(fd)) {
                 // Protocol packs (`..$xs/P`) and comptime type-packs
                 // (`..$args`) both monomorphize per call shape.
@@ -1285,7 +1295,6 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             // Only if the name is NOT shadowed by a local variable (closure, fn ptr, etc.).
             // A selected author is never generic (`isPlainFreeFn` excludes
             // `type_params > 0`), so this branch fires only on the winner.
-            const shadowed = if (self.scope) |scope| scope.lookup(c.callee.data.identifier.name) != null else false;
             if (fd.type_params.len > 0 and !shadowed) {
                 if (typeFunctionCallValue(self, c.callee.data.identifier.name, fd, c)) |ty| return ty;
                 if (self.expandSpreadArgNodes(c.args)) |expanded| {
