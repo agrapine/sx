@@ -7548,7 +7548,7 @@ trace** — the chain of `raise` / `try` sites the error passed through.
   in-memory IR/source tables.
 - **Mode.** On by default in debug; release no-ops the push points.
   **Comptime (`@run`) is always traced.**
-- **Formatting** lives in `library/modules/trace.sx` (`trace.printCurrent()`),
+- **Formatting** lives in `library/modules/std/trace.sx` (`trace.printCurrent()`),
   rendering `func at file:line:col` per frame plus the source line and a `^`
   caret. DWARF line-info is emitted (debug, strippable) so `lldb` / `gdb`
   can step sx source — that is a debugger artifact, separate from trace

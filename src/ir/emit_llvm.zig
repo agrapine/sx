@@ -458,7 +458,7 @@ pub const LLVMEmitter = struct {
     // i32 col, string func }`. Hand-built here (not looked up from a sx
     // `TypeId`) so traces work even when the program doesn't import the
     // module that declares `Frame`. The layout MUST stay in lockstep with
-    // `Frame` in `library/modules/trace.sx` (sx-side reader) and `SxFrame`
+    // `Frame` in `library/modules/std/trace.sx` (sx-side reader) and `SxFrame`
     // in `sx_trace.c` (the failable-main reporter).
     frame_struct_type: ?c.LLVMTypeRef = null,
     // Interns the `{ptr,i64}` string constants the `Frame` globals embed,
