@@ -1,7 +1,5 @@
-// Idiomatic std.compress + raw DEFLATE/zlib/gzip facade coverage.
-// The fixtures are byte-for-byte outputs from pinned miniz 3.1.2.
-
 @import "modules/std.sx";
+@import "modules/std/test.sx";
 
 PLAIN : string : "fixed fixed fixed fixed fixed fixed!";
 
@@ -282,14 +280,131 @@ testGzipMetadata :: (alloc: Allocator) -> bool {
     ok
 }
 
-main :: () -> i32 {
+// The fixtures are byte-for-byte outputs from pinned miniz 3.1.2.
+@test("compress matches miniz bytes, raises its errors, streams, and keeps gzip metadata") {
     alloc := mem.GPA.init();
-    if !testExactAndBuffers(alloc) { print("std.compress exact/buffer failure\n"); return 1; }
-    if !testFixedStrategyExact(alloc) { print("std.compress fixed-strategy failure\n"); return 1; }
-    if !testPrefixAndErrors(alloc) { print("std.compress error-contract failure\n"); return 1; }
-    if !testStreaming(alloc) { print("std.compress streaming failure\n"); return 1; }
-    if !testGzipMetadata(alloc) { print("std.compress gzip-metadata failure\n"); return 1; }
-    if alloc.allocCount.load(.relaxed) != 0 { print("std.compress leaked {} allocations\n", alloc.allocCount.load(.relaxed)); return 1; }
-    print("std.compress ok\n");
-    0
+    try test.expect(testExactAndBuffers(alloc), "std.compress exact/buffer failure");
+    try test.expect(testFixedStrategyExact(alloc), "std.compress fixed-strategy failure");
+    try test.expect(testPrefixAndErrors(alloc), "std.compress error-contract failure");
+    try test.expect(testStreaming(alloc), "std.compress streaming failure");
+    try test.expect(testGzipMetadata(alloc), "std.compress gzip-metadata failure");
+    try test.expectEqual(alloc.allocCount.load(.relaxed), 0);
+}
+
+LIFECYCLE_PLAIN :: "public zlib lifecycle coverage payload — repeats repeats repeats repeats";
+
+sameText :: (a: string, b: string) -> bool {
+    if a.len != b.len { return false; }
+    i := 0;
+    while i < a.len { if a[i] != b[i] { return false; } i += 1; }
+    true
+}
+
+testChecksumVectors :: () -> bool {
+    // Adler-32: empty input is the seed itself; "abc" is the classic 0x024d0127.
+    if zlib.checksum("") != 1 { return false; }
+    if zlib.checksum("abc") != 0x024d0127 { return false; }
+    // Incremental equals one-shot.
+    partial := zlib.checksum("ab");
+    if zlib.checksum("c", partial) != zlib.checksum("abc") { return false; }
+    // CRC-32: empty input is 0; "123456789" is the canonical 0xcbf43926.
+    if gzip.checksum("") != 0 { return false; }
+    if gzip.checksum("123456789") != 0xcbf43926 { return false; }
+    partialCrc := gzip.checksum("12345");
+    if gzip.checksum("6789", partialCrc) != 0xcbf43926 { return false; }
+    true
+}
+
+testZlibLifecycle :: (alloc: Allocator) -> bool {
+    encoder := zlib.Encoder.init(.{ level = 9 }, alloc) catch { return false; };
+    outBuf : [1024]u8 = ---;
+    made := 0;
+    progress := encoder.flush(LIFECYCLE_PLAIN, outBuf[..], .finish) catch { encoder.deinit(); return false; };
+    if progress.status != .done or progress.consumed != LIFECYCLE_PLAIN.len { encoder.deinit(); return false; }
+    made = progress.produced;
+    first := outBuf[..made];
+
+    // reset() re-arms the same state for a second stream.
+    encoder.reset(.{ level = 9 }) catch { encoder.deinit(); return false; };
+    secondBuf : [1024]u8 = ---;
+    progress2 := encoder.flush(LIFECYCLE_PLAIN, secondBuf[..], .finish) catch { encoder.deinit(); return false; };
+    encoder.deinit();
+    if progress2.status != .done { return false; }
+    if !sameText(first, secondBuf[..progress2.produced]) { return false; }
+
+    // Decoder round-trip + reset for a second pass.
+    decoder := zlib.Decoder.init(4096, alloc) catch { return false; };
+    plainBuf : [1024]u8 = ---;
+    dp := decoder.read(first, plainBuf[..]) catch { decoder.deinit(); return false; };
+    if dp.status != .done or !sameText(plainBuf[..dp.produced], LIFECYCLE_PLAIN) { decoder.deinit(); return false; }
+    decoder.reset() catch { decoder.deinit(); return false; };
+    dp2 := decoder.read(first, plainBuf[..]) catch { decoder.deinit(); return false; };
+    decoder.deinit();
+    if dp2.status != .done or !sameText(plainBuf[..dp2.produced], LIFECYCLE_PLAIN) { return false; }
+    true
+}
+
+testZlibBoundAndLevels :: (alloc: Allocator) -> bool {
+    limit := zlib.bound(LIFECYCLE_PLAIN.len) catch { return false; };
+    level := 0;
+    while level <= 10 {
+        packed := zlib.encode(LIFECYCLE_PLAIN, .{ level = level }, alloc) catch { return false; };
+        fits := packed.len <= limit;
+        round := zlib.decode(packed, 4096, alloc) catch { alloc.deallocBytes(packed.ptr); return false; };
+        good := fits and sameText(round, LIFECYCLE_PLAIN);
+        alloc.deallocBytes(packed.ptr);
+        alloc.deallocBytes(round.ptr);
+        if !good { return false; }
+        level += 1;
+    }
+    badLevel := false;
+    rejected := zlib.encode(LIFECYCLE_PLAIN, .{ level = 11 }, alloc) catch |e| {
+        badLevel = e == .InvalidOptions;
+        ""
+    };
+    if !badLevel and rejected.ptr != null { alloc.deallocBytes(rejected.ptr); }
+    badLevel
+}
+
+testPublicChecksumFailure :: (alloc: Allocator) -> bool {
+    packed := zlib.encode(LIFECYCLE_PLAIN, .{ level = 6 }, alloc) catch { return false; };
+    // Corrupt one payload byte past the 2-byte zlib header: the public
+    // decode must fail loudly (checksum or stream error), never return
+    // wrong bytes.
+    mutable := packed;
+    mutable[8] = mutable[8] ^ 0xff;
+    corrupted := false;
+    round := zlib.decode(mutable, 4096, alloc) catch |e| {
+        corrupted = e == .ChecksumMismatch or e == .InvalidData or e == .UnexpectedEnd;
+        ""
+    };
+    if !corrupted and round.ptr != null { alloc.deallocBytes(round.ptr); }
+    alloc.deallocBytes(packed.ptr);
+    corrupted
+}
+
+testGzipTruncation :: (alloc: Allocator) -> bool {
+    packed := gzip.encode(LIFECYCLE_PLAIN, .{ level = 6 }, .{}, alloc) catch { return false; };
+    truncated := false;
+    round := gzip.decode(packed[..packed.len - 5], 4096, alloc) catch |e| {
+        truncated = e == .UnexpectedEnd or e == .InvalidData or e == .ChecksumMismatch;
+        ""
+    };
+    if !truncated and round.ptr != null { alloc.deallocBytes(round.ptr); }
+    alloc.deallocBytes(packed.ptr);
+    truncated
+}
+
+// Each step runs under a GPA that must end with no allocation live.
+@test("zlib and gzip lifecycle, levels, bounds, and checksums") {
+    gpa := mem.GPA.init();
+    push .{ allocator = gpa } {
+        alloc := context.allocator;
+        try test.expect(testChecksumVectors(), "checksum vectors failed");
+        try test.expect(testZlibLifecycle(alloc), "zlib lifecycle failed");
+        try test.expect(testZlibBoundAndLevels(alloc), "zlib bound/levels failed");
+        try test.expect(testPublicChecksumFailure(alloc), "public checksum failure failed");
+        try test.expect(testGzipTruncation(alloc), "gzip truncation failed");
+    }
+    try test.expectEqual(gpa.allocCount.load(.relaxed), 0);
 }
