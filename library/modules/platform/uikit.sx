@@ -183,6 +183,7 @@ UIView :: @ObjcClass("UIView", extends = UIResponder) extern {
     superview             :: (self: *Self) -> *UIView;
     isFirstResponder      :: (self: *Self) -> BOOL;
     addGestureRecognizer  :: (self: *Self, recognizer: *void);
+    addInteraction        :: (self: *Self, interaction: *void);
     convertRect_fromView  :: (self: *Self, rect: CGRect, view: *void) -> CGRect;
     setMultipleTouchEnabled :: (self: *Self, enabled: BOOL);
     // The elements VoiceOver reads inside the view, in reading order.
@@ -369,6 +370,44 @@ UITextContentTypeUsername    : *NSString extern;
 UITextContentTypePassword    : *NSString extern;
 UITextContentTypeOneTimeCode : *NSString extern;
 
+// ── Pasteboard, edit menu and key commands ──────────────
+
+UIPasteboard :: @ObjcClass("UIPasteboard", extends = NSObject) extern {
+    generalPasteboard :: () -> *UIPasteboard;
+    // Nil while it holds no string.
+    text       :: (self: *Self) -> ?*NSString @ObjcMethod(selector = "string");
+    setString  :: (self: *Self, text: *NSString);
+    // Whether it holds a string. Unlike a read, the question shows the user
+    // no paste banner.
+    hasStrings :: (self: *Self) -> BOOL;
+}
+
+// The edit menu of a view from iOS 16. It shows the standard edit actions
+// that the responder chain takes.
+UIEditMenuInteraction :: @ObjcClass("UIEditMenuInteraction", extends = NSObject) extern {
+    alloc            :: () -> *UIEditMenuInteraction;
+    initWithDelegate :: (self: *Self, delegate: ?*void) -> *UIEditMenuInteraction;
+    presentEditMenuWithConfiguration :: (self: *Self, configuration: *UIEditMenuConfiguration);
+}
+
+UIEditMenuConfiguration :: @ObjcClass("UIEditMenuConfiguration", extends = NSObject) extern {
+    // The menu points at `sourcePoint`, in the view's points.
+    configurationWithIdentifier_sourcePoint :: (identifier: ?*void, sourcePoint: CGPoint) -> *UIEditMenuConfiguration;
+}
+
+// The edit menu before iOS 16.
+UIMenuController :: @ObjcClass("UIMenuController", extends = NSObject) extern {
+    sharedMenuController  :: () -> *UIMenuController;
+    showMenuFromView_rect :: (self: *Self, view: *UIView, rect: CGRect);
+}
+
+UIKeyCommand :: @ObjcClass("UIKeyCommand", extends = NSObject) extern {
+    keyCommandWithInput_modifierFlags_action :: (input: *NSString, flags: i64, action: *void) -> *UIKeyCommand;
+}
+
+// UIKeyModifierCommand: the ⌘ key.
+UI_KEY_MODIFIER_COMMAND :: 0x100000;
+
 // ── Accessibility ───────────────────────────────────────
 
 UIAccessibilityIsVoiceOverRunning :: () -> BOOL extern;
@@ -468,6 +507,15 @@ UIKitPlatform :: struct {
 
     // A share sheet `share` built, presented at the next tick.
     pendingShare: ?*UIActivityViewController = null;
+
+    // The pasteboard the clipboard reads and writes: the general one, which
+    // `init` takes.
+    pasteboard: ?*UIPasteboard = null;
+    // The view's edit menu from iOS 16. Without it, UIMenuController shows
+    // the menu.
+    editMenu: ?*UIEditMenuInteraction = null;
+    // The view's key commands, made at UIKit's first query.
+    editKeys: ?*NSArray = null;
 
     // Whether VoiceOver runs, as UIKit last said.
     voiceOver: bool = false;
@@ -611,6 +659,7 @@ impl Platform for UIKitPlatform {
         self.inputDelegate = null;
         self.tokenizer = null;
         self.traits = .{};
+        self.pasteboard = UIPasteboard.generalPasteboard();
 
         // iOS apps start with CWD=/. chdir to the bundle's resourcePath so the
         // game's relative `fopen("assets/...")` calls find their data — must
@@ -1211,6 +1260,12 @@ impl Platform for UIKitPlatform {
         pan.setCancelsTouchesInView(0);
         glView.addGestureRecognizer(pan);
 
+        if objc_getClass("UIEditMenuInteraction".ptr) != null {
+            menu := UIEditMenuInteraction.alloc().initWithDelegate(null);
+            glView.addInteraction(menu);
+            self.editMenu = menu;
+        }
+
         center := NSNotificationCenter.defaultCenter();
         center.addObserver_selector_name_object(
             glView, sel_registerName("sxKeyboardFrame:".ptr),
@@ -1361,8 +1416,9 @@ impl Platform for UIKitPlatform {
             touch := all.objectAtIndex(i);
             pointer := PointerId{ value = self.nextPointer };
             self.nextPointer += 1;
-            self.touches.append(.{ touch = touch, pointer = pointer });
-            self.events.append(.input(.pointerDown(uikitPointer(pointer, uikitTouchLocation(touch, view)))));
+            at := uikitTouchLocation(touch, view);
+            self.touches.append(.{ touch = touch, pointer = pointer, onField = self.onFocusedField(at) });
+            self.events.append(.input(.pointerDown(uikitPointer(pointer, at))));
             i += 1;
         }
     }
@@ -1382,13 +1438,19 @@ impl Platform for UIKitPlatform {
         }
     }
 
+    // A touch that begins and ends on the focused field shows the edit menu
+    // at the caret.
     pushTouchUp :: (self: *UIKitPlatform, view: *void, touches: *void) {
         all := touches.(*NSSet).allObjects();
         i : u64 = 0;
         while i < all.count() {
             touch := all.objectAtIndex(i);
-            if pointer := self.takeTouch(touch) {
-                self.events.append(.input(.pointerUp(uikitPointer(pointer, uikitTouchLocation(touch, view)))));
+            if held := self.takeTouch(touch) {
+                at := uikitTouchLocation(touch, view);
+                self.events.append(.input(.pointerUp(uikitPointer(held.pointer, at))));
+                if held.onField and self.onFocusedField(at) {
+                    if session := self.session { self.showEditMenu(session.caretFrame); }
+                }
             }
             i += 1;
         }
@@ -1399,11 +1461,18 @@ impl Platform for UIKitPlatform {
         i : u64 = 0;
         while i < all.count() {
             touch := all.objectAtIndex(i);
-            if pointer := self.takeTouch(touch) {
-                self.events.append(.input(.pointerCancel(uikitPointer(pointer, uikitTouchLocation(touch, view)))));
+            if held := self.takeTouch(touch) {
+                self.events.append(.input(.pointerCancel(uikitPointer(held.pointer, uikitTouchLocation(touch, view)))));
             }
             i += 1;
         }
+    }
+
+    // Whether `at`, in the view's points, is on the field whose session the
+    // text IMPs edit.
+    onFocusedField :: (self: *UIKitPlatform, at: Point) -> bool {
+        session := self.session ?? return false;
+        session.fieldFrame.contains(at)
     }
 
     // The index of `touch` among the touches on the view.
@@ -1414,12 +1483,12 @@ impl Platform for UIKitPlatform {
         null
     }
 
-    // The pointer `touch` is, which the view lets go of.
-    takeTouch :: (self: *UIKitPlatform, touch: *void) -> ?PointerId {
+    // The touch on the view that `touch` is, which the view lets go of.
+    takeTouch :: (self: *UIKitPlatform, touch: *void) -> ?UikitTouch {
         at := self.touchAt(touch) ?? return null;
-        pointer := self.touches.items[at].pointer;
+        held := self.touches.items[at];
         self.touches.swapRemove(at);
-        pointer
+        held
     }
 
     hasText :: (self: *UIKitPlatform) -> bool {
@@ -1532,6 +1601,91 @@ impl Platform for UIKitPlatform {
             };
         }
         null
+    }
+
+    // ── The edit menu and the editing chords ───────────────────────────
+    // UIKit sends the view's standard edit actions from the system edit menu
+    // and from the view's key commands. Before it offers an action, it asks
+    // the view if it takes the action. Each action edits the focused field's
+    // session as the field's own keys do, and does nothing while a mark is
+    // live. A secure field gives nothing to the pasteboard. Paste reads the
+    // pasteboard inside the action that the user started, so iOS asks the
+    // user no leave to paste.
+
+    // Whether the view takes `edit` now: cut and copy a selection, paste a
+    // string the pasteboard holds, and select all of a text that is not all
+    // selected.
+    canEdit :: (self: *UIKitPlatform, edit: UikitEdit) -> bool {
+        session := self.session ?? return false;
+        self.editable(session, edit)
+    }
+
+    editable :: (self: *UIKitPlatform, session: *TextInputSession, edit: UikitEdit) -> bool {
+        if session.isComposing() { return false; }
+        match edit {
+            case .cut: session.hasSelection() and !self.traits.secure;
+            case .copy: session.hasSelection() and !self.traits.secure;
+            case .paste: {
+                board := self.pasteboard ?? return false;
+                board.hasStrings() != 0
+            }
+            case .selectAll: session.anchor > 0 or session.caret < session.committed.len;
+        }
+    }
+
+    // Select all shows the edit menu again, over the field.
+    edit :: (self: *UIKitPlatform, edit: UikitEdit) {
+        session := self.session ?? return;
+        if !self.editable(session, edit) { return; }
+        match edit {
+            case .copy: { self.setClipboardText(session.selectedText()); }
+            case .cut: {
+                self.setClipboardText(session.selectedText());
+                self.notifyTextWillChange();
+                session.deleteBackward();
+                self.notifyTextDidChange();
+            }
+            case .paste: {
+                if text := self.clipboardText() {
+                    self.notifyTextWillChange();
+                    session.insert(text);
+                    self.notifyTextDidChange();
+                    context.allocator.free(text);
+                }
+            }
+            case .selectAll: {
+                self.notifyTextWillChange();
+                session.select(0, session.committed.len);
+                self.notifyTextDidChange();
+                self.showEditMenu(session.fieldFrame);
+            }
+        }
+    }
+
+    // Shows the system edit menu over the top edge of `target`, a frame in
+    // the view's points. UIKit puts in it the edit actions the view takes.
+    showEditMenu :: (self: *UIKitPlatform, target: Frame) {
+        if menu := self.editMenu {
+            at := CGPoint{ x = (target.origin.x + target.size.width / 2.0).(f64), y = target.origin.y.(f64) };
+            menu.presentEditMenuWithConfiguration(UIEditMenuConfiguration.configurationWithIdentifier_sourcePoint(null, at));
+            return;
+        }
+        view := self.glView ?? return;
+        UIMenuController.sharedMenuController().showMenuFromView_rect(view, uikitRect(target));
+    }
+
+    // ⌘ and the key of each edit send the edit. Made at the first query and
+    // kept: UIKit asks for the commands at each key press.
+    editKeyCommands :: (self: *UIKitPlatform) -> *NSArray {
+        if made := self.editKeys { return made; }
+        list := NSMutableArray.alloc().initWithCapacity(UIKIT_EDITS.len.(u64));
+        for edit in UIKIT_EDITS {
+            list.addObject(UIKeyCommand.keyCommandWithInput_modifierFlags_action(
+                nsstring(uikitEditKey(edit)), UI_KEY_MODIFIER_COMMAND, sel_registerName(uikitEditSelector(edit).ptr)));
+        }
+        made : *NSArray = list;
+        self.editKeys = made;
+        made
     }
 
     // ── Accessibility ──────────────────────────────────────────────────
@@ -1664,6 +1818,56 @@ impl Platform for UIKitPlatform {
     }
 }
 
+impl Clipboard for UIKitPlatform {
+    clipboardText :: (self: *UIKitPlatform) -> ?string {
+        board := self.pasteboard ?? return null;
+        held := board.text() ?? return null;
+        context.allocator.clone(held.UTF8String()[0..])
+    }
+
+    setClipboardText :: (self: *UIKitPlatform, text: string) {
+        if board := self.pasteboard { board.setString(nsstring(text)); }
+    }
+}
+
+// The standard edit actions the view takes.
+UikitEdit :: enum {
+    cut;
+    copy;
+    paste;
+    selectAll;
+}
+
+UIKIT_EDITS :: .[UikitEdit.cut, UikitEdit.copy, UikitEdit.paste, UikitEdit.selectAll];
+
+uikitEditSelector :: (edit: UikitEdit) -> string {
+    match edit {
+        case .cut: "cut:";
+        case .copy: "copy:";
+        case .paste: "paste:";
+        case .selectAll: "selectAll:";
+    }
+}
+
+// The key a hardware keyboard sends the edit with, under ⌘.
+uikitEditKey :: (edit: UikitEdit) -> string {
+    match edit {
+        case .cut: "x";
+        case .copy: "c";
+        case .paste: "v";
+        case .selectAll: "a";
+    }
+}
+
+// The edit the action selector names; null for an action that is not an
+// edit the view takes.
+uikitEditOf :: (action: *void) -> ?UikitEdit {
+    for edit in UIKIT_EDITS {
+        if sel_registerName(uikitEditSelector(edit).ptr) == action { return edit; }
+    }
+    null
+}
+
 // The NSUserDefaults key the background fetch's interval is kept under.
 UIKIT_FETCH_INTERVAL_KEY :: "sx.backgroundFetchInterval";
 
@@ -1727,10 +1931,12 @@ uikitRect :: (f: Frame) -> CGRect {
     }
 }
 
-// A touch on the view, and the pointer it is.
+// A touch on the view, the pointer it is, and whether it began on the
+// focused field.
 UikitTouch :: struct {
     touch: *void;
     pointer: PointerId;
+    onField: bool;
 }
 
 // A touch's pointer event; timestamps ride the process monotonic clock.
