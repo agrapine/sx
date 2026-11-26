@@ -1,0 +1,127 @@
+@import "modules/std.sx";
+@import "modules/std/tui.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/test.sx";
+
+// Formats like `print`, into `out` in place of stdout.
+emit :: (out: *StringBuilder, $fmt: string, ..$args) {
+    @insert buildFormat(fmt, "out");
+}
+
+// Sets the peer's size once next waits.
+resizing :: (arg: *void) -> *void abi(.c) {
+    r : *tui.Resizer = arg.(*tui.Resizer);
+    c.usleep(20000);
+    r.resize(.{ rows = 3, cols = 24 });
+    return null;
+}
+
+// What the peer was sent since the last call.
+sent :: (fd: c.Fd) -> string {
+    sb := StringBuilder.init();
+    buf : [512]u8 = ---;
+    while true {
+        n := c.read(fd, buf[0 ..].ptr, buf.len);
+        if n <= 0 { break; }
+        for i in 0 .. n.(i64) {
+            if buf[i] == 0x1b { sb.write("\\e"); } else { sb.write(buf[i .. i + 1]); }
+        }
+    }
+    sb.finish()
+}
+
+draw :: (s: *tui.Session, screen: *tui.Screen) {
+    cv := screen.frame(s);
+    size := format("{}x{}", s.size.cols, s.size.rows);
+    defer mem.free(context.allocator, size);
+    cv.bar(0, "peer", size, term.INVERSE);
+    cv.put(1, 1, "q quits", term.DIM);
+    screen.show(s);
+}
+
+// A tui.Session on a peer terminal: a terminal in another process, reached
+// here through a pipe that carries its keys and one that carries what it
+// shows. The session is interactive at the size its caller gives and writes
+// styles when asked, so a tui.Screen frame reaches the peer whole and styled.
+// A size set from another thread while next waits arrives as .resize, keys
+// decode as a terminal's do, ctrl-z among them, and input ending is .Closed.
+// The session enters no raw mode and takes no signal: it opens beside a
+// session on a pseudo-terminal and beside another peer, and once it closes,
+// SIGTERM still reaches the terminal session. ESC shows as \e.
+@test("a peer session takes its size from its caller", serial = true) {
+    out := StringBuilder.init();
+    // In a process group of its own, a stop halts this program and not the one
+    // that runs it.
+    c.setpgid(0, 0);
+    master := term.posix_openpt(process.O_RDWR | term.O_NOCTTY);
+    if master < 0 or term.grantpt(master) != 0 or term.unlockpt(master) != 0 { try test.fail("no pty"); return; }
+    slave := c.open(term.ptsname(master)?!, process.O_RDWR | term.O_NOCTTY);
+    local := tui.Session.open(slave, slave) catch |e| { try test.fail(@errorName(e)); return; };
+
+    keys : [2]c.Fd = ---;
+    shown : [2]c.Fd = ---;
+    c.pipe(*keys);
+    c.pipe(*shown);
+    socket.setNonblocking(shown[0]);
+    s := tui.Session.openPeer(keys[0], shown[1], .{ rows = 2, cols = 16 }, color = true) catch |e| { try test.fail(@errorName(e)); return; };
+    emit(*out, "peer: interactive {}, color {}, {} rows by {} columns\n", s.interactive, s.color, s.size.rows, s.size.cols);
+    {
+        got := sent(shown[0]);
+        emit(*out, "opened: {}\n", got);
+        mem.free(context.allocator, got);
+    }
+
+    otherKeys : [2]c.Fd = ---;
+    otherShown : [2]c.Fd = ---;
+    c.pipe(*otherKeys);
+    c.pipe(*otherShown);
+    other := tui.Session.openPeer(otherKeys[0], otherShown[1], .{ rows = 30, cols = 100 }, color = false) catch |e| { try test.fail(@errorName(e)); return; };
+    emit(*out, "another peer: color {}, {} rows by {} columns\n", other.color, other.size.rows, other.size.cols);
+    other.close();
+
+    screen := tui.Screen.open(*s);
+    draw(*s, *screen);
+    {
+        got := sent(shown[0]);
+        emit(*out, "frame: {}\n", got);
+        mem.free(context.allocator, got);
+    }
+
+    r := s.resizer()?!;
+    resizer := thread.Thread.spawn(resizing, *r) catch |e| { try test.fail(@errorName(e)); return; };
+    ev := s.next() catch |e| { try test.fail(@errorName(e)); return; };
+    resizer.join();
+    emit(*out, "{}: {} rows by {} columns\n", ev, s.size.rows, s.size.cols);
+    draw(*s, *screen);
+    {
+        got := sent(shown[0]);
+        emit(*out, "frame: {}\n", got);
+        mem.free(context.allocator, got);
+    }
+
+    typed := "\x1b[Aq\x1a";
+    c.write(keys[1], typed.ptr, typed.len);
+    c.close(keys[1]);
+    while true {
+        k := s.next() catch |e| {
+            emit(*out, "then {}\n", e);
+            break;
+        };
+        emit(*out, "{}\n", k);
+    }
+    screen.close(*s);
+    s.close();
+    {
+        got := sent(shown[0]);
+        emit(*out, "closed: {}\n", got);
+        mem.free(context.allocator, got);
+    }
+
+    c.kill(process.getpid(), process.SIGTERM);
+    after := local.next() catch |e| { try test.fail(@errorName(e)); return; };
+    emit(*out, "the terminal session: {}, resizer {}\n", after, local.resizer());
+    local.close();
+    text := out.finish();
+    defer mem.free(context.allocator, text);
+    try test.expectEqual(text, "peer: interactive true, color true, 2 rows by 16 columns\nopened: \\e[?2004h\nanother peer: color false, 30 rows by 100 columns\nframe: \\e[?1049h\\e[?25l\\e[?2026h\\e[0m\\e[2J\\e[1;1H\\e[0;7m peer      16x2 \\e[0m\\e[2;1H \\e[0;2mq quits\\e[0m        \\e[?2026l\n.resize: 3 rows by 24 columns\nframe: \\e[?2026h\\e[0m\\e[2J\\e[1;1H\\e[0;7m peer              24x3 \\e[0m\\e[2;1H \\e[0;2mq quits\\e[0m                \\e[3;1H                        \\e[?2026l\n.key(.up)\n.key(.char(113))\n.key(.ctrl(122))\nthen SessionErr.Closed\nclosed: \\e[?1049l\\e[?25h\\e[?2004l\nthe terminal session: .signal(15), resizer null\n");
+}
