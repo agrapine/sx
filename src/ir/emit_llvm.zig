@@ -1719,6 +1719,18 @@ pub const LLVMEmitter = struct {
                 if (!exact) return self.packedConst(elem_vals, offsets, self.ir_mod.types.typeSizeBytes(ty));
                 return c.LLVMConstArray2(llvm_elem_ty, elem_vals.ptr, @intCast(elem_vals.len));
             }
+            if (info == .vector) {
+                const elem_ty = info.vector.element;
+                const elem_vals = self.alloc.alloc(c.LLVMValueRef, fields.len) catch unreachable;
+                defer self.alloc.free(elem_vals);
+                for (fields, elem_vals) |fv, *out| {
+                    out.* = if (elem_ty == .bool)
+                        c.LLVMConstInt(self.cached_i8, @intFromBool(fv.asBool() orelse false), 0)
+                    else
+                        self.valueToLLVMConst(fv, elem_ty, global_name);
+                }
+                return c.LLVMConstVector(elem_vals.ptr, @intCast(elem_vals.len));
+            }
             if (info == .@"enum" and info.@"enum".layout == null) return self.variantConst(info.@"enum", ty, fields, global_name);
             if (info == .@"error") return self.channelConst(ty, fields, global_name);
             if (info == .@"union") return self.unionConst(ty, fields, global_name);
