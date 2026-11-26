@@ -11,8 +11,17 @@ extern fn sx_trace_clear() void;
 extern fn sx_trace_len() u32;
 extern fn sx_trace_truncated() u32;
 extern fn sx_trace_frame_at(i: u32) u64;
+extern fn sx_trace_swap(ring: *Ring) *Ring;
 
 const CAP: u32 = 32;
+
+/// `SxTraceRing` in sx_trace.c.
+const Ring = extern struct {
+    frames: [CAP]u64,
+    count: u32,
+    head: u32,
+    truncated: u32,
+};
 
 test "trace buffer: push / len / frame_at oldest-to-newest" {
     sx_trace_clear();
@@ -70,5 +79,22 @@ test "trace buffer: exactly CAP frames, no truncation" {
     try std.testing.expectEqual(@as(u32, 0), sx_trace_truncated());
     try std.testing.expectEqual(@as(u64, 0), sx_trace_frame_at(0));
     try std.testing.expectEqual(@as(u64, (CAP - 1) * 100), sx_trace_frame_at(CAP - 1));
+    sx_trace_clear();
+}
+
+test "trace buffer: a swapped-in ring takes the pushes, and the swapped-out ring keeps its frames" {
+    sx_trace_clear();
+    sx_trace_push(1);
+    var ring = std.mem.zeroes(Ring);
+    const outer = sx_trace_swap(&ring);
+    try std.testing.expectEqual(@as(u32, 0), sx_trace_len());
+    sx_trace_push(2);
+    sx_trace_push(3);
+    try std.testing.expectEqual(&ring, sx_trace_swap(outer));
+    try std.testing.expectEqual(@as(u32, 1), sx_trace_len());
+    try std.testing.expectEqual(@as(u64, 1), sx_trace_frame_at(0));
+    try std.testing.expectEqual(@as(u32, 2), ring.count);
+    try std.testing.expectEqual(@as(u64, 2), ring.frames[0]);
+    try std.testing.expectEqual(@as(u64, 3), ring.frames[1]);
     sx_trace_clear();
 }

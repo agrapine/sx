@@ -1,12 +1,18 @@
-// Error return-trace buffer (ERR step E3.1).
+// Error return-trace buffer.
 //
-// Thread-local fixed-cap ring of trace frames. A `raise` pushes one frame at
-// the raise site; a `try` pushes one on its failure path; absorbing sites
-// (`catch` / `or value` / destructure) clear it. The frame is an opaque
-// `uint64_t` — the formatter (E3.3) dispatches on build context: at runtime a
-// frame is a return-address PC (resolved via DWARF), at comptime it is a packed
+// A fixed-cap ring of trace frames. A `raise` pushes one frame at the raise
+// site; a `try` pushes one on its failure path; absorbing sites (`catch` /
+// `or value` / destructure) clear it. The frame is an opaque `uint64_t` — the
+// formatter dispatches on build context: at runtime a frame is a
+// pointer to an interned `SxFrame`, at comptime it is a packed
 // `(func_id, ir_offset)` (resolved via the interpreter's IR tables). The buffer
 // neither knows nor cares which; it just stores u64s.
+//
+// Each OS thread owns one ring, and every operation acts on the thread's
+// ACTIVE ring: its own, or the ring `sx_trace_swap` made active. A fiber
+// scheduler makes a fiber's own ring active while the fiber runs, so a fiber
+// keeps its trace when another fiber runs, and takes it to the thread that
+// resumes it.
 //
 // Lives in a separately-linked C helper (NOT an emitted `thread_local` IR
 // global) for the same reason as `sx_jni_env_tl.c`: LLVM ORC JIT's default
@@ -26,47 +32,76 @@
 
 #define SX_TRACE_CAP 32
 
-// Ring storage. `count` is the logical length (saturating at CAP); `head` is
-// the index of the next write. When count == CAP the ring has wrapped and
-// `frame_at(0)` is the oldest *surviving* frame (at `head`), not slot 0.
-static _Thread_local uint64_t sx_trace_frames[SX_TRACE_CAP];
-static _Thread_local uint32_t sx_trace_count; // surviving frame count, ≤ CAP
-static _Thread_local uint32_t sx_trace_head;  // next write slot (mod CAP)
-static _Thread_local uint32_t sx_trace_truncated_flag; // 0/1: did any frame get overwritten
+// `count` is the logical length (saturating at CAP); `head` is the index of
+// the next write. When count == CAP the ring has wrapped and `frame_at(0)` is
+// the oldest *surviving* frame (at `head`), not slot 0. The layout MUST match
+// `Ring` in library/modules/std/trace.sx.
+typedef struct {
+    uint64_t frames[SX_TRACE_CAP];
+    uint32_t count;
+    uint32_t head;
+    uint32_t truncated; // 0/1: did any frame get overwritten
+} SxTraceRing;
+
+static _Thread_local SxTraceRing sx_trace_own;
+// Null until the thread's first `sx_trace_swap`: the thread's own ring is the
+// active one.
+static _Thread_local SxTraceRing *sx_trace_active;
+
+// The thread's active ring. A fiber that parks can resume on another OS thread,
+// so no caller may keep a thread-local address across a call that can switch
+// fibers: every operation reads it here, once, and never parks while it holds
+// it. `noinline` keeps an optimizer from moving the thread-local read into a
+// caller and reusing it after a switch.
+__attribute__((noinline)) static SxTraceRing *sx_trace_ring(void) {
+    SxTraceRing *r = sx_trace_active;
+    return r ? r : &sx_trace_own;
+}
+
+// Make `ring` (non-null) the calling thread's active ring, and return the ring
+// that was active, for the caller to make active again.
+SxTraceRing *sx_trace_swap(SxTraceRing *ring) {
+    SxTraceRing *prev = sx_trace_ring();
+    sx_trace_active = ring;
+    return prev;
+}
 
 void sx_trace_push(uint64_t frame) {
-    sx_trace_frames[sx_trace_head] = frame;
-    sx_trace_head = (sx_trace_head + 1u) % SX_TRACE_CAP;
-    if (sx_trace_count < SX_TRACE_CAP) {
-        sx_trace_count += 1u;
+    SxTraceRing *r = sx_trace_ring();
+    r->frames[r->head] = frame;
+    r->head = (r->head + 1u) % SX_TRACE_CAP;
+    if (r->count < SX_TRACE_CAP) {
+        r->count += 1u;
     } else {
         // Ring full: the write above overwrote the oldest frame.
-        sx_trace_truncated_flag = 1u;
+        r->truncated = 1u;
     }
 }
 
 void sx_trace_clear(void) {
-    sx_trace_count = 0u;
-    sx_trace_head = 0u;
-    sx_trace_truncated_flag = 0u;
+    SxTraceRing *r = sx_trace_ring();
+    r->count = 0u;
+    r->head = 0u;
+    r->truncated = 0u;
 }
 
 uint32_t sx_trace_len(void) {
-    return sx_trace_count;
+    return sx_trace_ring()->count;
 }
 
 uint32_t sx_trace_truncated(void) {
-    return sx_trace_truncated_flag;
+    return sx_trace_ring()->truncated;
 }
 
 // Frame `i` in oldest-to-newest order, 0-based over the surviving frames.
 // Out-of-range returns 0 (a frame value of 0 is never a valid PC / packed id).
 uint64_t sx_trace_frame_at(uint32_t i) {
-    if (i >= sx_trace_count) return 0u;
+    SxTraceRing *r = sx_trace_ring();
+    if (i >= r->count) return 0u;
     // When wrapped (count == CAP), the oldest surviving frame is at `head`;
     // otherwise frames start at slot 0.
-    uint32_t base = (sx_trace_count == SX_TRACE_CAP) ? sx_trace_head : 0u;
-    return sx_trace_frames[(base + i) % SX_TRACE_CAP];
+    uint32_t base = (r->count == SX_TRACE_CAP) ? r->head : 0u;
+    return r->frames[(base + i) % SX_TRACE_CAP];
 }
 
 // A compiled trace frame (ERR E3.0 slice 3a) is a pointer to an interned
