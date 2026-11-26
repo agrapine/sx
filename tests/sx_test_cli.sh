@@ -174,4 +174,20 @@ echo "$out" | grep -q "1 passed" || fail "unexpected standalone output: $out"
 prod_out=$("$TMP/app_prod") || fail "prod binary exited non-zero"
 [[ "$prod_out" == "prod-main-ok" ]] || fail "expected prod-main-ok, got '$prod_out'"
 
+# 9. Leading static skips do not prevent subsequent tests from running
+cat > "$TMP/skip_order.sx" << 'EOF'
+@import "modules/std.sx";
+
+@test("first skip", skip = "x") {}
+@test("second skip", skip = "y") {}
+@test("runs after skips") {
+    try test.fail("reached after skips");
+}
+EOF
+out=$("$SX" test --jobs 1 "$TMP/skip_order.sx" 2>&1)
+rc=$?
+[[ $rc -ne 0 ]] || fail "failing test after static skips must exit non-zero: $out"
+echo "$out" | grep -q "1 failed" || fail "expected 1 failed after static skips: $out"
+echo "$out" | grep -q "2 skipped" || fail "expected 2 skipped: $out"
+
 echo "sx test CLI checks passed"
