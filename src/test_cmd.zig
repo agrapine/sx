@@ -128,40 +128,7 @@ pub fn run(
                 std.debug.print("error: --target requires a value\n", .{});
                 return error.CompileError;
             }
-            const raw = raw_args[i];
-            const expanded = if (std.mem.eql(u8, raw, "wasm") or std.mem.eql(u8, raw, "wasm32") or std.mem.eql(u8, raw, "emscripten"))
-                "wasm32-unknown-emscripten"
-            else if (std.mem.eql(u8, raw, "wasm64"))
-                "wasm64-unknown-emscripten"
-            else if (std.mem.eql(u8, raw, "macos") or std.mem.eql(u8, raw, "macos-arm"))
-                try main.macosTripleForArch(allocator, "aarch64")
-            else if (std.mem.eql(u8, raw, "macos-x86"))
-                try main.macosTripleForArch(allocator, "x86_64")
-            else if (std.mem.eql(u8, raw, "linux") or std.mem.eql(u8, raw, "linux-x86"))
-                "x86_64-linux-gnu"
-            else if (std.mem.eql(u8, raw, "linux-arm"))
-                "aarch64-linux-gnu"
-            else if (std.mem.eql(u8, raw, "linux-musl"))
-                "x86_64-linux-musl"
-            else if (std.mem.eql(u8, raw, "linux-musl-arm"))
-                "aarch64-linux-musl"
-            else if (std.mem.eql(u8, raw, "windows"))
-                "x86_64-windows-msvc"
-            else if (std.mem.eql(u8, raw, "windows-gnu"))
-                "x86_64-windows-gnu"
-            else if (std.mem.eql(u8, raw, "ios") or std.mem.eql(u8, raw, "ios-arm"))
-                "arm64-apple-ios15.0"
-            else if (std.mem.eql(u8, raw, "ios-sim") or std.mem.eql(u8, raw, "ios-sim-arm"))
-                "arm64-apple-ios15.0-simulator"
-            else if (std.mem.eql(u8, raw, "ios-sim-x86"))
-                "x86_64-apple-ios15.0-simulator"
-            else if (std.mem.eql(u8, raw, "android") or std.mem.eql(u8, raw, "android-arm64"))
-                "aarch64-linux-android21"
-            else if (std.mem.eql(u8, raw, "android-x86_64"))
-                "x86_64-linux-android21"
-            else
-                raw;
-            target_config.triple = (try allocator.dupeZ(u8, expanded)).ptr;
+            target_config.triple = (try sx.target.expandTargetTriple(allocator, raw_args[i])).ptr;
         } else if (std.mem.eql(u8, arg, "--cpu")) {
             i += 1;
             if (i >= raw_args.len) {

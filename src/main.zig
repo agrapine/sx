@@ -55,41 +55,7 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("error: --target requires a value\n", .{});
                 std.process.exit(1);
             }
-            const raw = args[i];
-            // Shorthand aliases for common targets
-            const expanded = if (std.mem.eql(u8, raw, "wasm") or std.mem.eql(u8, raw, "wasm32") or std.mem.eql(u8, raw, "emscripten"))
-                "wasm32-unknown-emscripten"
-            else if (std.mem.eql(u8, raw, "wasm64"))
-                "wasm64-unknown-emscripten"
-            else if (std.mem.eql(u8, raw, "macos") or std.mem.eql(u8, raw, "macos-arm"))
-                try macosTripleForArch(allocator, "aarch64")
-            else if (std.mem.eql(u8, raw, "macos-x86"))
-                try macosTripleForArch(allocator, "x86_64")
-            else if (std.mem.eql(u8, raw, "linux") or std.mem.eql(u8, raw, "linux-x86"))
-                "x86_64-linux-gnu"
-            else if (std.mem.eql(u8, raw, "linux-arm"))
-                "aarch64-linux-gnu"
-            else if (std.mem.eql(u8, raw, "linux-musl"))
-                "x86_64-linux-musl"
-            else if (std.mem.eql(u8, raw, "linux-musl-arm"))
-                "aarch64-linux-musl"
-            else if (std.mem.eql(u8, raw, "windows"))
-                "x86_64-windows-msvc"
-            else if (std.mem.eql(u8, raw, "windows-gnu"))
-                "x86_64-windows-gnu"
-            else if (std.mem.eql(u8, raw, "ios") or std.mem.eql(u8, raw, "ios-arm"))
-                "arm64-apple-ios15.0"
-            else if (std.mem.eql(u8, raw, "ios-sim") or std.mem.eql(u8, raw, "ios-sim-arm"))
-                "arm64-apple-ios15.0-simulator"
-            else if (std.mem.eql(u8, raw, "ios-sim-x86"))
-                "x86_64-apple-ios15.0-simulator"
-            else if (std.mem.eql(u8, raw, "android") or std.mem.eql(u8, raw, "android-arm64"))
-                "aarch64-linux-android21"
-            else if (std.mem.eql(u8, raw, "android-x86_64"))
-                "x86_64-linux-android21"
-            else
-                raw;
-            target_config.triple = (try allocator.dupeZ(u8, expanded)).ptr;
+            target_config.triple = (try sx.target.expandTargetTriple(allocator, args[i])).ptr;
         } else if (std.mem.eql(u8, arg, "--cpu")) {
             i += 1;
             if (i >= args.len) {
@@ -471,24 +437,6 @@ fn compileCForBuild(allocator: std.mem.Allocator, io: std.Io, comp: *sx.core.Com
 
     const obj_bufs = try sx.c_import.compileCToObjects(allocator, io, c_infos, comp.target_config, .linked_build);
     return try sx.c_import.writeCObjectFiles(allocator, io, obj_bufs, tmp_dir);
-}
-
-/// Build an Apple Darwin triple for `arch` (e.g. "aarch64" / "x86_64") using
-/// the host's OS version suffix from `LLVMGetDefaultTargetTriple()`. Without
-/// the version suffix, the emitted object file carries no platform load
-/// command and `ld` warns "no platform load command found ... assuming: macOS".
-/// Falls back to "darwin" if the host triple doesn't start with darwin (e.g.
-/// when sx is cross-built on Linux for macOS).
-pub fn macosTripleForArch(allocator: std.mem.Allocator, arch: []const u8) ![]const u8 {
-    const host = sx.llvm_api.c.LLVMGetDefaultTargetTriple();
-    defer sx.llvm_api.c.LLVMDisposeMessage(host);
-    const span = std.mem.span(host);
-    var it = std.mem.splitScalar(u8, span, '-');
-    _ = it.next();
-    _ = it.next();
-    const os_part = it.next() orelse "darwin";
-    const os_suffix = if (std.mem.startsWith(u8, os_part, "darwin")) os_part else "darwin";
-    return std.fmt.allocPrint(allocator, "{s}-apple-{s}", .{ arch, os_suffix });
 }
 
 pub fn parseOptLevel(s: []const u8) ?sx.target.TargetConfig.OptLevel {
