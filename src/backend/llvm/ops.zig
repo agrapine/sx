@@ -2025,27 +2025,157 @@ pub const Ops = struct {
     pub fn emitCallBuiltin(self: Ops, instruction: *const Inst, bi: BuiltinCall) void {
         // Builtins that map to libc functions or LLVM intrinsics
         switch (bi.builtin) {
-            .sqrt, .sin, .cos, .floor, .exp => {
+            .math_sqrt,
+            .math_floor,
+            .math_ceil,
+            .math_trunc,
+            .math_round,
+            .math_sin,
+            .math_cos,
+            .math_exp,
+            .math_exp2,
+            .math_log,
+            .math_log2,
+            .math_log10,
+            => {
                 const val = self.e.resolveRef(bi.args[0]);
                 const val_ty = c.LLVMTypeOf(val);
-                const val_kind = c.LLVMGetTypeKind(val_ty);
-                if (val_kind == c.LLVMFloatTypeKind) {
-                    const f = self.e.getOrDeclareMathF32(bi.builtin);
+                var overloads = [_]c.LLVMTypeRef{val_ty};
+                const name: []const u8 = switch (bi.builtin) {
+                    .math_sqrt => "llvm.sqrt",
+                    .math_floor => "llvm.floor",
+                    .math_ceil => "llvm.ceil",
+                    .math_trunc => "llvm.trunc",
+                    .math_round => "llvm.round",
+                    .math_sin => "llvm.sin",
+                    .math_cos => "llvm.cos",
+                    .math_exp => "llvm.exp",
+                    .math_exp2 => "llvm.exp2",
+                    .math_log => "llvm.log",
+                    .math_log2 => "llvm.log2",
+                    .math_log10 => "llvm.log10",
+                    else => unreachable,
+                };
+                const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                var args = [_]c.LLVMValueRef{val};
+                self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 1, @tagName(bi.builtin)));
+            },
+            .math_abs => {
+                const val = self.e.resolveRef(bi.args[0]);
+                const val_ty = c.LLVMTypeOf(val);
+                const elem_ty = if (c.LLVMGetTypeKind(val_ty) == c.LLVMVectorTypeKind) c.LLVMGetElementType(val_ty) else val_ty;
+                const elem_kind = c.LLVMGetTypeKind(elem_ty);
+                var overloads = [_]c.LLVMTypeRef{val_ty};
+                if (elem_kind == c.LLVMFloatTypeKind or elem_kind == c.LLVMDoubleTypeKind) {
+                    const name = "llvm.fabs";
+                    const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                    const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                    const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
                     var args = [_]c.LLVMValueRef{val};
-                    self.e.mapRef(c.LLVMBuildCall2(self.e.builder, self.e.getMathF32Type(), f, &args, 1, @tagName(bi.builtin)));
+                    self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 1, "fabs"));
                 } else {
-                    const coerced = if (val_kind != c.LLVMDoubleTypeKind) self.e.coerceArg(val, self.e.cached_f64) else val;
-                    const f = self.e.getOrDeclareMathF64(bi.builtin);
-                    var args = [_]c.LLVMValueRef{coerced};
-                    self.e.mapRef(c.LLVMBuildCall2(self.e.builder, self.e.getMathF64Type(), f, &args, 1, @tagName(bi.builtin)));
+                    const name = "llvm.abs";
+                    const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                    const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                    const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                    var args = [_]c.LLVMValueRef{ val, c.LLVMConstInt(self.e.cached_i1, 0, 0) };
+                    self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 2, "iabs"));
                 }
             },
-            .clz, .ctz, .pop_count => {
+            .math_copysign, .math_pow => {
+                const a = self.e.resolveRef(bi.args[0]);
+                const b = self.e.resolveRef(bi.args[1]);
+                const val_ty = c.LLVMTypeOf(a);
+                var overloads = [_]c.LLVMTypeRef{val_ty};
+                const name: []const u8 = if (bi.builtin == .math_copysign) "llvm.copysign" else "llvm.pow";
+                const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                var args = [_]c.LLVMValueRef{ a, b };
+                self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 2, @tagName(bi.builtin)));
+            },
+            .math_fma => {
+                const a = self.e.resolveRef(bi.args[0]);
+                const b = self.e.resolveRef(bi.args[1]);
+                const d = self.e.resolveRef(bi.args[2]);
+                const val_ty = c.LLVMTypeOf(a);
+                var overloads = [_]c.LLVMTypeRef{val_ty};
+                const name = "llvm.fma";
+                const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                var args = [_]c.LLVMValueRef{ a, b, d };
+                self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 3, "fma"));
+            },
+            .math_tan, .math_asin, .math_acos, .math_atan => {
+                const val = self.e.resolveRef(bi.args[0]);
+                const is_f32 = c.LLVMGetTypeKind(c.LLVMTypeOf(val)) == c.LLVMFloatTypeKind;
+                const f = self.e.getOrDeclareLibmUnary(bi.builtin, is_f32);
+                var args = [_]c.LLVMValueRef{val};
+                self.e.mapRef(c.LLVMBuildCall2(self.e.builder, self.e.getLibmUnaryType(is_f32), f, &args, 1, @tagName(bi.builtin)));
+            },
+            .math_atan2 => {
+                const y = self.e.resolveRef(bi.args[0]);
+                const x = self.e.resolveRef(bi.args[1]);
+                const is_f32 = c.LLVMGetTypeKind(c.LLVMTypeOf(y)) == c.LLVMFloatTypeKind;
+                const f = self.e.getOrDeclareLibmBinary(bi.builtin, is_f32);
+                var args = [_]c.LLVMValueRef{ y, x };
+                self.e.mapRef(c.LLVMBuildCall2(self.e.builder, self.e.getLibmBinaryType(is_f32), f, &args, 2, "atan2"));
+            },
+            .math_add_overflow, .math_sub_overflow, .math_mul_overflow => {
+                const a = self.e.resolveRef(bi.args[0]);
+                const b = self.e.resolveRef(bi.args[1]);
+                const val_ty = c.LLVMTypeOf(a);
+                const arg_ir_ty = self.e.ir_mod.types.get(instruction.ty).@"struct".fields[0].ty;
+                const signed = self.e.ir_mod.types.integerLayout(arg_ir_ty).?.signed;
+                const name: []const u8 = switch (bi.builtin) {
+                    .math_add_overflow => if (signed) "llvm.sadd.with.overflow" else "llvm.uadd.with.overflow",
+                    .math_sub_overflow => if (signed) "llvm.ssub.with.overflow" else "llvm.usub.with.overflow",
+                    .math_mul_overflow => if (signed) "llvm.smul.with.overflow" else "llvm.umul.with.overflow",
+                    else => unreachable,
+                };
+                var overloads = [_]c.LLVMTypeRef{val_ty};
+                const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                var args = [_]c.LLVMValueRef{ a, b };
+                const pair = c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 2, "ov.pair");
+                const val = c.LLVMBuildExtractValue(self.e.builder, pair, 0, "ov.val");
+                const flag = c.LLVMBuildExtractValue(self.e.builder, pair, 1, "ov.flag");
+                var result = c.LLVMGetUndef(self.e.toLLVMType(instruction.ty));
+                result = c.LLVMBuildInsertValue(self.e.builder, result, val, 0, "ov.r0");
+                result = c.LLVMBuildInsertValue(self.e.builder, result, flag, 1, "ov.r1");
+                self.e.mapRef(result);
+            },
+            .math_saturating_add, .math_saturating_sub => {
+                const a = self.e.resolveRef(bi.args[0]);
+                const b = self.e.resolveRef(bi.args[1]);
+                const val_ty = c.LLVMTypeOf(a);
+                const elem_ir_ty = if (!instruction.ty.isBuiltin() and self.e.ir_mod.types.get(instruction.ty) == .vector)
+                    self.e.ir_mod.types.get(instruction.ty).vector.element
+                else
+                    instruction.ty;
+                const signed = self.e.ir_mod.types.integerLayout(elem_ir_ty).?.signed;
+                const name: []const u8 = switch (bi.builtin) {
+                    .math_saturating_add => if (signed) "llvm.sadd.sat" else "llvm.uadd.sat",
+                    .math_saturating_sub => if (signed) "llvm.ssub.sat" else "llvm.usub.sat",
+                    else => unreachable,
+                };
+                var overloads = [_]c.LLVMTypeRef{val_ty};
+                const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                var args = [_]c.LLVMValueRef{ a, b };
+                self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 2, @tagName(bi.builtin)));
+            },
+            .bit_leading_zeros, .bit_trailing_zeros, .bit_count_ones => {
                 const val = self.e.resolveRef(bi.args[0]);
                 var overloads = [_]c.LLVMTypeRef{c.LLVMTypeOf(val)};
                 const name: []const u8 = switch (bi.builtin) {
-                    .clz => "llvm.ctlz",
-                    .ctz => "llvm.cttz",
+                    .bit_leading_zeros => "llvm.ctlz",
+                    .bit_trailing_zeros => "llvm.cttz",
                     else => "llvm.ctpop",
                 };
                 const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
@@ -2053,16 +2183,118 @@ pub const Ops = struct {
                 const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
                 // A zero input is defined: its count is the width.
                 var args = [_]c.LLVMValueRef{ val, c.LLVMConstInt(self.e.cached_i1, 0, 0) };
-                const arity: c_uint = if (bi.builtin == .pop_count) 1 else 2;
+                const arity: c_uint = if (bi.builtin == .bit_count_ones) 1 else 2;
                 const count = c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, arity, @tagName(bi.builtin));
                 self.e.mapRef(c.LLVMBuildZExtOrBitCast(self.e.builder, count, self.e.cached_i64, "count"));
             },
-            .bit_mask => {
+            .bit_byte_swap => {
+                const val = self.e.resolveRef(bi.args[0]);
+                const val_ty = c.LLVMTypeOf(val);
+                if (c.LLVMGetIntTypeWidth(val_ty) == 8) {
+                    self.e.mapRef(val);
+                } else {
+                    var overloads = [_]c.LLVMTypeRef{val_ty};
+                    const name = "llvm.bswap";
+                    const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                    const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                    const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                    var args = [_]c.LLVMValueRef{val};
+                    self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 1, "bswap"));
+                }
+            },
+            .bit_reverse => {
+                const val = self.e.resolveRef(bi.args[0]);
+                var overloads = [_]c.LLVMTypeRef{c.LLVMTypeOf(val)};
+                const name = "llvm.bitreverse";
+                const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                var args = [_]c.LLVMValueRef{val};
+                self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 1, "bitrev"));
+            },
+            .bit_rotate_left, .bit_rotate_right => {
+                const val = self.e.resolveRef(bi.args[0]);
+                const amt = self.e.resolveRef(bi.args[1]);
+                var overloads = [_]c.LLVMTypeRef{c.LLVMTypeOf(val)};
+                const name: []const u8 = if (bi.builtin == .bit_rotate_left) "llvm.fshl" else "llvm.fshr";
+                const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                var args = [_]c.LLVMValueRef{ val, val, amt };
+                self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 3, @tagName(bi.builtin)));
+            },
+            .simd_mask => {
                 const lanes = self.e.resolveRef(bi.args[0]);
                 const set = c.LLVMBuildICmp(self.e.builder, c.LLVMIntNE, lanes, c.LLVMConstNull(c.LLVMTypeOf(lanes)), "lanes");
                 const width = c.LLVMGetVectorSize(c.LLVMTypeOf(lanes));
                 const bits = c.LLVMBuildBitCast(self.e.builder, set, c.LLVMIntTypeInContext(self.e.context, width), "mask");
                 self.e.mapRef(c.LLVMBuildZExtOrBitCast(self.e.builder, bits, self.e.toLLVMType(instruction.ty), "mask"));
+            },
+            .simd_select => {
+                const cond = self.e.resolveRef(bi.args[0]);
+                const a = self.e.resolveRef(bi.args[1]);
+                const b = self.e.resolveRef(bi.args[2]);
+                const mask = c.LLVMBuildICmp(self.e.builder, c.LLVMIntNE, cond, c.LLVMConstNull(c.LLVMTypeOf(cond)), "sel.m");
+                self.e.mapRef(c.LLVMBuildSelect(self.e.builder, mask, a, b, "vsel"));
+            },
+            .simd_min, .simd_max => {
+                const a = self.e.resolveRef(bi.args[0]);
+                const b = self.e.resolveRef(bi.args[1]);
+                const vec_ty = c.LLVMTypeOf(a);
+                const elem = self.e.ir_mod.types.get(instruction.ty).vector.element;
+                const is_min = bi.builtin == .simd_min;
+                const name: []const u8 = if (elem == .f32 or elem == .f64)
+                    (if (is_min) "llvm.minnum" else "llvm.maxnum")
+                else if (self.e.ir_mod.types.integerLayout(elem).?.signed)
+                    (if (is_min) "llvm.smin" else "llvm.smax")
+                else
+                    (if (is_min) "llvm.umin" else "llvm.umax");
+                var overloads = [_]c.LLVMTypeRef{vec_ty};
+                const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                var args = [_]c.LLVMValueRef{ a, b };
+                self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 2, @tagName(bi.builtin)));
+            },
+            .simd_reduce_add => {
+                const vec = self.e.resolveRef(bi.args[0]);
+                const vec_ty = c.LLVMTypeOf(vec);
+                const elem = instruction.ty;
+                var overloads = [_]c.LLVMTypeRef{vec_ty};
+                if (elem == .f32 or elem == .f64) {
+                    const name = "llvm.vector.reduce.fadd";
+                    const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                    const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                    const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                    const neg_zero = c.LLVMConstReal(self.e.toLLVMType(elem), -0.0);
+                    var args = [_]c.LLVMValueRef{ neg_zero, vec };
+                    self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 2, "vred.fadd"));
+                } else {
+                    const name = "llvm.vector.reduce.add";
+                    const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                    const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                    const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                    var args = [_]c.LLVMValueRef{vec};
+                    self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 1, "vred.add"));
+                }
+            },
+            .simd_reduce_min, .simd_reduce_max => {
+                const vec = self.e.resolveRef(bi.args[0]);
+                const vec_ty = c.LLVMTypeOf(vec);
+                const elem = instruction.ty;
+                const is_min = bi.builtin == .simd_reduce_min;
+                const name: []const u8 = if (elem == .f32 or elem == .f64)
+                    (if (is_min) "llvm.vector.reduce.fmin" else "llvm.vector.reduce.fmax")
+                else if (self.e.ir_mod.types.integerLayout(elem).?.signed)
+                    (if (is_min) "llvm.vector.reduce.smin" else "llvm.vector.reduce.smax")
+                else
+                    (if (is_min) "llvm.vector.reduce.umin" else "llvm.vector.reduce.umax");
+                var overloads = [_]c.LLVMTypeRef{vec_ty};
+                const id = c.LLVMLookupIntrinsicID(name.ptr, name.len);
+                const decl = c.LLVMGetIntrinsicDeclaration(self.e.llvm_module, id, &overloads, overloads.len);
+                const fn_ty = c.LLVMIntrinsicGetType(self.e.context, id, &overloads, overloads.len);
+                var args = [_]c.LLVMValueRef{vec};
+                self.e.mapRef(c.LLVMBuildCall2(self.e.builder, fn_ty, decl, &args, 1, @tagName(bi.builtin)));
             },
             .type_name => {
                 // Dynamic `type_name(t)` at runtime: resolve the TypeId
@@ -3359,14 +3591,10 @@ pub const Ops = struct {
         const vec_ty = self.e.toLLVMType(instruction.ty);
         const scalar = self.e.coerceArg(self.e.resolveRef(un.operand), c.LLVMGetElementType(vec_ty));
         const vec_len = c.LLVMGetVectorSize(vec_ty);
-        // Build a splat: insertelement into undef for each lane
-        var result = c.LLVMGetUndef(vec_ty);
-        var i: c_uint = 0;
-        while (i < vec_len) : (i += 1) {
-            const idx_val = c.LLVMConstInt(self.e.cached_i32, i, 0);
-            result = c.LLVMBuildInsertElement(self.e.builder, result, scalar, idx_val, "splat");
-        }
-        self.e.mapRef(result);
+        const undef = c.LLVMGetUndef(vec_ty);
+        const first = c.LLVMBuildInsertElement(self.e.builder, undef, scalar, c.LLVMConstInt(self.e.cached_i32, 0, 0), "splat.ins");
+        const mask = c.LLVMConstNull(c.LLVMVectorType(self.e.cached_i32, vec_len));
+        self.e.mapRef(c.LLVMBuildShuffleVector(self.e.builder, first, undef, mask, "splat"));
     }
 
     pub fn emitVecExtract(self: Ops, instruction: *const Inst, bin: BinOp) void {
