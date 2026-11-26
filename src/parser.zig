@@ -4795,7 +4795,7 @@ pub const Parser = struct {
         const name_span = ast.Span{ .start = self.tokens.start(self.tok), .end = self.tokens.end(self.tok) };
         const inner_name = raw_name[1 .. raw_name.len - 1];
         unescape.checkString(inner_name) catch |err| return self.fail(unescape.escapeReason(err, .string));
-        const name = unescape.unescapeString(self.allocator, inner_name) catch inner_name;
+        const name = try unescape.unescapeString(self.allocator, inner_name);
         self.advance();
 
         var stage: ast.TestStage = .runtime;
@@ -4868,7 +4868,7 @@ pub const Parser = struct {
                     const sraw = self.tokens.slice(self.tok);
                     const sinner = sraw[1 .. sraw.len - 1];
                     unescape.checkString(sinner) catch |err| return self.fail(unescape.escapeReason(err, .string));
-                    skip = unescape.unescapeString(self.allocator, sinner) catch sinner;
+                    skip = try unescape.unescapeString(self.allocator, sinner);
                     self.advance();
                 } else {
                     return self.fail("expected a string reason or 'null' for '@test' skip");
