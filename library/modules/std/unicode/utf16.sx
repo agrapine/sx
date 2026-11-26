@@ -1,0 +1,161 @@
+// UTF-16 encoding and decoding with surrogate pair support (`unicode.utf16.*`),
+// for Win32 / Cocoa / JNI / Web interoperability.
+@import "modules/std/core.sx";
+private utf8 :: @import "modules/std/unicode/utf8.sx";
+
+private isHighSurrogate :: (u: u16) -> bool => 0xD800 <= u <= 0xDBFF;
+private isLowSurrogate  :: (u: u16) -> bool => 0xDC00 <= u <= 0xDFFF;
+
+// Exact number of UTF-16 code units needed to encode UTF-8 `s` (lossy for malformed UTF-8).
+lenFromUtf8 :: (s: string) -> i64 {
+    units : i64 = 0;
+    i : i64 = 0;
+    while i < s.len {
+        d := utf8.decodeLossy(s[i..]);
+        units += if d.cp >= 0x10000 then 2 else 1;
+        i += d.len;
+    }
+    units
+}
+
+// Exact number of UTF-8 bytes needed to decode UTF-16 `units` (lossy: unpaired surrogates -> U+FFFD = 3 bytes).
+utf8Len :: (units: []u16) -> i64 {
+    bytes : i64 = 0;
+    i : i64 = 0;
+    while i < units.len {
+        u := units[i];
+        if isHighSurrogate(u) {
+            if i + 1 < units.len and isLowSurrogate(units[i + 1]) {
+                bytes += 4;
+                i += 2;
+                continue;
+            }
+            bytes += 3;
+            i += 1;
+        } else if isLowSurrogate(u) {
+            bytes += 3;
+            i += 1;
+        } else if u < 0x80 {
+            bytes += 1;
+            i += 1;
+        } else if u < 0x800 {
+            bytes += 2;
+            i += 1;
+        } else {
+            bytes += 3;
+            i += 1;
+        }
+    }
+    bytes
+}
+
+// Encode UTF-8 `s` as UTF-16 into caller-supplied `out`, returning the written slice,
+// or `null` if `out` is too small. Malformed UTF-8 bytes become U+FFFD.
+encode :: (s: string, out: []u16) -> ?[]u16 {
+    n : i64 = 0;
+    i : i64 = 0;
+    while i < s.len {
+        d := utf8.decodeLossy(s[i..]);
+        if d.cp >= 0x10000 {
+            if n + 2 > out.len { return null; }
+            v := d.cp - 0x10000;
+            out[n] = (0xD800 + (v >> 10)).(u16);
+            out[n + 1] = (0xDC00 + (v & 0x3FF)).(u16);
+            n += 2;
+        } else {
+            if n + 1 > out.len { return null; }
+            out[n] = d.cp.(u16);
+            n += 1;
+        }
+        i += d.len;
+    }
+    out[..n]
+}
+
+// Encode UTF-8 `s` into a newly allocated `[]u16` from `alloc`.
+encodeAlloc :: (s: string, alloc: Allocator = context.allocator) -> []u16 {
+    need := lenFromUtf8(s);
+    bytes := need * 2;
+    raw := alloc.allocBytes(if bytes == 0 then 2 else bytes);
+    if raw == null { @panic("unicode.utf16.encodeAlloc: out of memory", @SourceSite{}); }
+    out : []u16 = .{ ptr = raw.([*]u16), len = need };
+    _ := encode(s, out);
+    out
+}
+
+// Strictly decode UTF-16 `units` into UTF-8 buffer `out`. Returns `null` on any
+// unpaired surrogate or if `out` is too small.
+decode :: (units: []u16, out: []u8) -> ?string {
+    pos : i64 = 0;
+    i : i64 = 0;
+    while i < units.len {
+        u := units[i];
+        cp : u32 = 0;
+        if isHighSurrogate(u) {
+            if i + 1 >= units.len or !isLowSurrogate(units[i + 1]) { return null; }
+            hi := (u - 0xD800).(u32);
+            lo := (units[i + 1] - 0xDC00).(u32);
+            cp = 0x10000 + (hi << 10) + lo;
+            i += 2;
+        } else if isLowSurrogate(u) {
+            return null;
+        } else {
+            cp = u.(u32);
+            i += 1;
+        }
+        written := utf8.encode(cp, out[pos..]) ?? return null;
+        pos += written.len;
+    }
+    out[..pos]
+}
+
+// Lossily decode UTF-16 `units` into UTF-8 buffer `out`, replacing unpaired
+// surrogates with U+FFFD. Returns `null` only if `out` is too small.
+decodeLossy :: (units: []u16, out: []u8) -> ?string {
+    pos : i64 = 0;
+    i : i64 = 0;
+    while i < units.len {
+        u := units[i];
+        cp : u32 = utf8.REPLACEMENT;
+        if isHighSurrogate(u) {
+            if i + 1 < units.len and isLowSurrogate(units[i + 1]) {
+                hi := (u - 0xD800).(u32);
+                lo := (units[i + 1] - 0xDC00).(u32);
+                cp = 0x10000 + (hi << 10) + lo;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if isLowSurrogate(u) {
+            i += 1;
+        } else {
+            cp = u.(u32);
+            i += 1;
+        }
+        written := utf8.encode(cp, out[pos..]) ?? return null;
+        pos += written.len;
+    }
+    out[..pos]
+}
+
+// Strictly decode UTF-16 `units` into an owned UTF-8 `string`, returning `null`
+// on any unpaired surrogate.
+decodeAlloc :: (units: []u16, alloc: Allocator = context.allocator) -> ?string {
+    need := utf8Len(units);
+    raw := alloc.allocBytes(if need == 0 then 1 else need);
+    if raw == null { @panic("unicode.utf16.decodeAlloc: out of memory", @SourceSite{}); }
+    buf := string{ ptr = raw.([*]u8), len = need };
+    if res := decode(units, buf) { return res; }
+    alloc.deallocBytes(raw);
+    null
+}
+
+// Lossily decode UTF-16 `units` into an owned UTF-8 `string` (unpaired surrogates -> U+FFFD).
+decodeLossyAlloc :: (units: []u16, alloc: Allocator = context.allocator) -> string {
+    need := utf8Len(units);
+    raw := alloc.allocBytes(if need == 0 then 1 else need);
+    if raw == null { @panic("unicode.utf16.decodeLossyAlloc: out of memory", @SourceSite{}); }
+    buf := string{ ptr = raw.([*]u8), len = need };
+    _ := decodeLossy(units, buf);
+    buf
+}

@@ -1,0 +1,362 @@
+// UTF-8 encoding, decoding, validation, boundary checks, counting, and
+// zero-allocation scalar iteration (`unicode.utf8.*`).
+@import "modules/std/core.sx";
+@import "modules/std/bits.sx";
+@import "modules/std/simd.sx";
+
+// Unicode replacement character (U+FFFD).
+REPLACEMENT : u32 : 0xFFFD;
+
+// One decoded Unicode scalar and the number of UTF-8 bytes it consumed.
+Decoded :: struct {
+    cp: u32;
+    len: i64;
+}
+
+// True iff `cp` is a valid Unicode scalar value (`0..=0x10FFFF`, excluding surrogates).
+isValidScalar :: (cp: u32) -> bool => cp <= 0x10FFFF and !(0xD800 <= cp <= 0xDFFF);
+
+// UTF-8 byte length (1..4) of `cp`, or `null` if `cp` is not a valid scalar.
+byteLen :: (cp: u32) -> ?i64 {
+    if cp < 0x80 { return 1; }
+    if cp < 0x800 { return 2; }
+    if 0xD800 <= cp <= 0xDFFF or cp > 0x10FFFF { return null; }
+    if cp < 0x10000 { return 3; }
+    4
+}
+
+// Expected UTF-8 sequence length (1..4) from its leading byte, or `null` if invalid.
+seqLen :: (lead: u8) -> ?i64 {
+    if lead < 0x80 { return 1; }
+    if 0xC2 <= lead <= 0xDF { return 2; }
+    if 0xE0 <= lead <= 0xEF { return 3; }
+    if 0xF0 <= lead <= 0xF4 { return 4; }
+    null
+}
+
+// True iff `index` is a valid UTF-8 character boundary in `s` (`0` and `s.len` are always valid).
+isCharBoundary :: (s: []u8, index: i64) -> bool {
+    if index < 0 or index > s.len { return false; }
+    if index == 0 or index == s.len { return true; }
+    (s[index] & 0xC0) != 0x80
+}
+
+// Largest UTF-8 character boundary `<= index`, clamped to `0..=s.len`.
+floorCharBoundary :: (s: []u8, index: i64) -> i64 {
+    if index <= 0 { return 0; }
+    if index >= s.len { return s.len; }
+    i := index;
+    while i > 0 and (s[i] & 0xC0) == 0x80 {
+        i -= 1;
+    }
+    i
+}
+
+// Smallest UTF-8 character boundary `>= index`, clamped to `0..=s.len`.
+ceilCharBoundary :: (s: []u8, index: i64) -> i64 {
+    if index <= 0 { return 0; }
+    if index >= s.len { return s.len; }
+    i := index;
+    while i < s.len and (s[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    i
+}
+
+// Encode Unicode scalar `cp` into the front of `out`, returning the written slice.
+// Returns `null` if `cp` is not a valid scalar or `out` is too small.
+encode :: (cp: u32, out: []u8) -> ?string {
+    n := byteLen(cp) ?? return null;
+    if out.len < n { return null; }
+    if n == 1 {
+        out[0] = cp.(u8);
+    } else if n == 2 {
+        out[0] = (0xC0 | (cp >> 6)).(u8);
+        out[1] = (0x80 | (cp & 0x3F)).(u8);
+    } else if n == 3 {
+        out[0] = (0xE0 | (cp >> 12)).(u8);
+        out[1] = (0x80 | ((cp >> 6) & 0x3F)).(u8);
+        out[2] = (0x80 | (cp & 0x3F)).(u8);
+    } else {
+        out[0] = (0xF0 | (cp >> 18)).(u8);
+        out[1] = (0x80 | ((cp >> 12) & 0x3F)).(u8);
+        out[2] = (0x80 | ((cp >> 6) & 0x3F)).(u8);
+        out[3] = (0x80 | (cp & 0x3F)).(u8);
+    }
+    out[..n]
+}
+
+// Strictly decode the first UTF-8 scalar in `s` (RFC 3629: rejects overlong forms,
+// surrogates, truncated sequences, and values > U+10FFFF).
+decode :: (s: []u8) -> ?Decoded {
+    if s.len == 0 { return null; }
+    b0 := s[0];
+    if b0 < 0x80 { return Decoded{ cp = b0.(u32), len = 1 }; }
+    if b0 < 0xC2 { return null; }
+    if b0 < 0xE0 {
+        if s.len < 2 { return null; }
+        b1 := s[1];
+        if (b1 & 0xC0) != 0x80 { return null; }
+        cp := ((b0 & 0x1F).(u32) << 6) | (b1 & 0x3F).(u32);
+        return Decoded{ cp = cp, len = 2 };
+    }
+    if b0 < 0xF0 {
+        if s.len < 3 { return null; }
+        b1 := s[1];
+        b2 := s[2];
+        lo : u8 = if b0 == 0xE0 then 0xA0 else 0x80;
+        hi : u8 = if b0 == 0xED then 0x9F else 0xBF;
+        if !(lo <= b1 <= hi) or (b2 & 0xC0) != 0x80 { return null; }
+        cp := ((b0 & 0x0F).(u32) << 12) | ((b1 & 0x3F).(u32) << 6) | (b2 & 0x3F).(u32);
+        return Decoded{ cp = cp, len = 3 };
+    }
+    if b0 < 0xF5 {
+        if s.len < 4 { return null; }
+        b1 := s[1];
+        b2 := s[2];
+        b3 := s[3];
+        lo : u8 = if b0 == 0xF0 then 0x90 else 0x80;
+        hi : u8 = if b0 == 0xF4 then 0x8F else 0xBF;
+        if !(lo <= b1 <= hi) or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80 { return null; }
+        cp := ((b0 & 0x07).(u32) << 18) | ((b1 & 0x3F).(u32) << 12) | ((b2 & 0x3F).(u32) << 6) | (b3 & 0x3F).(u32);
+        return Decoded{ cp = cp, len = 4 };
+    }
+    null
+}
+
+// Decode the first UTF-8 scalar in `s`, yielding `(U+FFFD, 1)` on an invalid byte
+// (or `(U+FFFD, 0)` when `s` is empty).
+decodeLossy :: (s: []u8) -> Decoded {
+    if s.len == 0 { return Decoded{ cp = REPLACEMENT, len = 0 }; }
+    decode(s) ?? Decoded{ cp = REPLACEMENT, len = 1 }
+}
+
+// Strictly decode the last UTF-8 scalar in `s`.
+decodeLast :: (s: []u8) -> ?Decoded {
+    if s.len == 0 { return null; }
+    lastByte := s[s.len - 1];
+    if lastByte < 0x80 { return Decoded{ cp = lastByte.(u32), len = 1 }; }
+    start := s.len - 1;
+    minStart := if s.len > 4 then s.len - 4 else 0;
+    while start > minStart and (s[start] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    d := decode(s[start..]) ?? return null;
+    if d.len != s.len - start { return null; }
+    d
+}
+
+// Decode the last UTF-8 scalar in `s`, yielding `(U+FFFD, 1)` on an invalid byte
+// (or `(U+FFFD, 0)` when `s` is empty).
+decodeLastLossy :: (s: []u8) -> Decoded {
+    if s.len == 0 { return Decoded{ cp = REPLACEMENT, len = 0 }; }
+    decodeLast(s) ?? Decoded{ cp = REPLACEMENT, len = 1 }
+}
+
+private seqLenAt :: (p: [*]u8, n: i64, at: i64, lead: u8) -> ?i64 {
+    if lead < 0xC2 {
+        return null;
+    } else if lead < 0xE0 {
+        if n - at < 2 or (p[at + 1] & 0xC0) != 0x80 { return null; }
+        return 2;
+    } else if lead < 0xF0 {
+        lo : u8 = if lead == 0xE0 then 0xA0 else 0x80;
+        hi : u8 = if lead == 0xED then 0x9F else 0xBF;
+        if n - at < 3 or !(lo <= p[at + 1] <= hi) or (p[at + 2] & 0xC0) != 0x80 { return null; }
+        return 3;
+    } else if lead < 0xF5 {
+        lo : u8 = if lead == 0xF0 then 0x90 else 0x80;
+        hi : u8 = if lead == 0xF4 then 0x8F else 0xBF;
+        if n - at < 4 or !(lo <= p[at + 1] <= hi) or (p[at + 2] & 0xC0) != 0x80 or (p[at + 3] & 0xC0) != 0x80 { return null; }
+        return 4;
+    }
+    null
+}
+
+private validBlock :: (p: [*]u8, n: i64, from: i64, at: i64, mask: u16) -> ?i64 {
+    end := at + 16;
+    i := from;
+    while i < end {
+        b := p[i];
+        if b < 0x80 {
+            rest := mask >> (i - at).(u16);
+            if (rest & 2) != 0 {
+                i += 1;
+            } else if rest == 0 {
+                i = end;
+            } else {
+                i += bits.trailingZeros(rest);
+            }
+        } else {
+            i += seqLenAt(p, n, i, b) ?? return null;
+        }
+    }
+    i
+}
+
+// True iff `bytes` is well-formed UTF-8 (RFC 3629).
+// Uses a 16-byte SIMD ASCII fast path at runtime and scalar validation at `@run`.
+valid :: (bytes: []u8) -> bool {
+    p := bytes.ptr;
+    n := bytes.len;
+    i : i64 = 0;
+    if @isComptime() or n < 16 {
+        while i < n {
+            b := p[i];
+            if b < 0x80 {
+                i += 1;
+            } else {
+                i += seqLenAt(p, n, i, b) ?? return false;
+            }
+        }
+        return true;
+    }
+    while i + 16 <= n {
+        lanes := simd.load(@Vector(16, u8), *p[i]);
+        mask := simd.mask(lanes >= 0x80);
+        if mask == 0 {
+            i += 16;
+            continue;
+        }
+        i = validBlock(p, n, i, i, mask) ?? return false;
+    }
+    if i == n { return true; }
+    lanes := simd.load(@Vector(16, u8), *p[n - 16]);
+    mask := simd.mask(lanes >= 0x80);
+    if (mask >> (i - (n - 16)).(u16)) == 0 { return true; }
+    validBlock(p, n, i, n - 16, mask) != null
+}
+
+// Number of UTF-8 code points in valid UTF-8 `s` (counts non-continuation bytes).
+// Uses a 16-byte SIMD scan at runtime (`i8 >= -64`) and scalar loop at `@run`.
+count :: (s: []u8) -> i64 {
+    p := s.ptr;
+    n := s.len;
+    total : i64 = 0;
+    i : i64 = 0;
+    if !@isComptime() {
+        while i + 16 <= n {
+            lanes := simd.load(@Vector(16, i8), *p[i]);
+            total += simd.countTrue(lanes >= -64);
+            i += 16;
+        }
+    }
+    while i < n {
+        if (p[i] & 0xC0) != 0x80 { total += 1; }
+        i += 1;
+    }
+    total
+}
+
+// Byte index of the `n`-th Unicode scalar in `s` (0-based), or `null` if out of range.
+nthByteIndex :: (s: []u8, n: i64) -> ?i64 {
+    if n < 0 { return null; }
+    seen : i64 = 0;
+    i : i64 = 0;
+    while i < s.len {
+        if seen == n { return i; }
+        d := decodeLossy(s[i..]);
+        i += d.len;
+        seen += 1;
+    }
+    null
+}
+
+// Zero-allocation forward/backward iterator over Unicode scalars (`u32`).
+CodePointIter :: struct {
+    bytes: []u8;
+    pos: i64 = 0;
+    end: i64 = 0;
+
+    // Next scalar from the front (`U+FFFD` on malformed bytes).
+    next :: (self: *CodePointIter) -> ?u32 {
+        if self.pos >= self.end { return null; }
+        d := decodeLossy(self.bytes[self.pos..self.end]);
+        self.pos += d.len;
+        d.cp
+    }
+
+    // Next scalar from the front, returning `null` on EOF or malformed UTF-8.
+    nextStrict :: (self: *CodePointIter) -> ?u32 {
+        if self.pos >= self.end { return null; }
+        d := decode(self.bytes[self.pos..self.end]) ?? return null;
+        self.pos += d.len;
+        d.cp
+    }
+
+    // Next scalar from the back (`U+FFFD` on malformed bytes).
+    nextBack :: (self: *CodePointIter) -> ?u32 {
+        if self.pos >= self.end { return null; }
+        d := decodeLastLossy(self.bytes[self.pos..self.end]);
+        self.end -= d.len;
+        d.cp
+    }
+
+    remaining :: (self: *CodePointIter) -> string => self.bytes[self.pos..self.end];
+}
+
+codePoints :: (s: string) -> CodePointIter => .{ bytes = s, pos = 0, end = s.len };
+
+// Zero-allocation iterator yielding each 1..4 byte UTF-8 scalar slice.
+SliceIter :: struct {
+    bytes: []u8;
+    pos: i64 = 0;
+
+    next :: (self: *SliceIter) -> ?string {
+        if self.pos >= self.bytes.len { return null; }
+        d := decodeLossy(self.bytes[self.pos..]);
+        start := self.pos;
+        self.pos += d.len;
+        self.bytes[start..self.pos]
+    }
+
+    remaining :: (self: *SliceIter) -> string => self.bytes[self.pos..];
+}
+
+slices :: (s: string) -> SliceIter => .{ bytes = s, pos = 0 };
+
+// ── UTF-8 scalar predicate helpers ──────────────────────────────────────────
+
+trimLeftFunc :: (s: string, pred: $F/(u32) -> bool) -> string {
+    pos : i64 = 0;
+    while pos < s.len {
+        d := decodeLossy(s[pos..]);
+        if !pred(d.cp) { break; }
+        pos += d.len;
+    }
+    s[pos..]
+}
+
+trimRightFunc :: (s: string, pred: $F/(u32) -> bool) -> string {
+    end := s.len;
+    while end > 0 {
+        d := decodeLastLossy(s[..end]);
+        if !pred(d.cp) { break; }
+        end -= d.len;
+    }
+    s[..end]
+}
+
+trimFunc :: (s: string, pred: $F/(u32) -> bool) -> string => trimRightFunc(trimLeftFunc(s, pred), pred);
+
+// Byte offset of the first scalar satisfying `pred`, or `null`.
+indexFunc :: (s: string, pred: $F/(u32) -> bool) -> ?i64 {
+    pos : i64 = 0;
+    while pos < s.len {
+        d := decodeLossy(s[pos..]);
+        if pred(d.cp) { return pos; }
+        pos += d.len;
+    }
+    null
+}
+
+// Byte offset of the last scalar satisfying `pred`, or `null`.
+lastIndexFunc :: (s: string, pred: $F/(u32) -> bool) -> ?i64 {
+    end := s.len;
+    while end > 0 {
+        d := decodeLastLossy(s[..end]);
+        end -= d.len;
+        if pred(d.cp) { return end; }
+    }
+    null
+}

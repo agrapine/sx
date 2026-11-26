@@ -1814,10 +1814,24 @@ pub fn substituteComptimeNodes(self: *Lowering, node: *const Node, cpn: std.Stri
 /// Comptime params are substituted, `@insert` expressions are evaluated.
 /// `order` is the written order of a named call's argument positions.
 pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
+    return lowerComptimeCallWithReceiver(self, fd, call_node, order, false);
+}
+
+pub fn lowerComptimeUfcsCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
+    return lowerComptimeCallWithReceiver(self, fd, call_node, order, true);
+}
+
+fn lowerComptimeCallWithReceiver(
+    self: *Lowering,
+    fd: *const ast.FnDecl,
+    call_node: *const ast.Call,
+    order: ?[]const usize,
+    first_arg_is_receiver: bool,
+) Ref {
     var own = self.genericResolver().buildTypeBindings(fd, call_node.args);
     defer own.deinit();
     if (!self.body_local_fns.contains(fd))
-        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, false, .{ .types = .{ .own = own }, .values = null }, call_node.callee.span);
+        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, first_arg_is_receiver, .{ .types = .{ .own = own }, .values = null }, call_node.callee.span);
     const site = declarationSite(self, fd);
     const declared_at: lower.DeclSubstitution.Instance = if (site) |at| self.local_fn_bindings.get(at.mangled).? else .{ .types = null, .values = null };
     var declared = if (declared_at.types) |in_force| in_force.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
@@ -1825,7 +1839,7 @@ pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *con
     var it = own.iterator();
     while (it.next()) |binding| declared.put(binding.key_ptr.*, binding.value_ptr.*) catch @panic("out of memory");
     const bindings: BodyBindings = .{ .types = .{ .own = declared }, .values = declared_at.values };
-    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = if (site) |at| at.scope else null }, false, bindings, call_node.callee.span);
+    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = if (site) |at| at.scope else null }, first_arg_is_receiver, bindings, call_node.callee.span);
 }
 
 const DeclarationSite = struct { scope: *Scope, mangled: []const u8 };

@@ -724,18 +724,6 @@ pub const Server = struct {
             .{ .label = "@This", .detail = "() -> Type — the enclosing struct, union, enum or member" },
             .{ .label = "@sizeOf", .detail = "(T | tp: Type) -> i64" },
             .{ .label = "@alignOf", .detail = "(T | tp: Type) -> i64" },
-            .{ .label = "malloc", .detail = "(size: i64) -> *void" },
-            .{ .label = "memcpy", .detail = "(dst: *void, src: *void, size: i64) -> *void" },
-            .{ .label = "memset", .detail = "(dst: *void, val: i64, size: i64) -> void" },
-            .{ .label = "@sqrt", .detail = "(x: $T) -> T" },
-            .{ .label = "@sin", .detail = "(x: $T) -> T" },
-            .{ .label = "@cos", .detail = "(x: $T) -> T" },
-            .{ .label = "@floor", .detail = "(x: $T) -> T" },
-            .{ .label = "@exp", .detail = "(x: $T) -> T" },
-            .{ .label = "@clz", .detail = "(x: $T) -> i64 — leading zero bits" },
-            .{ .label = "@ctz", .detail = "(x: $T) -> i64 — trailing zero bits" },
-            .{ .label = "@popCount", .detail = "(x: $T) -> i64 — set bits" },
-            .{ .label = "@bitMask", .detail = "(lanes: @Vector(N, bool)) -> @int(N, .unsigned) — bit i is lane i" },
         };
         for (&keywords) |kw| {
             try items.append(self.allocator, .{
@@ -1251,18 +1239,6 @@ pub const Server = struct {
             .{ .name = "@This", .label = "@This() -> Type", .params = &.{} },
             .{ .name = "@sizeOf", .label = "@sizeOf($T: Type) -> i64", .params = &.{"$T: Type"} },
             .{ .name = "@alignOf", .label = "@alignOf($T: Type) -> i64", .params = &.{"$T: Type"} },
-            .{ .name = "malloc", .label = "malloc(size: i64) -> *void", .params = &.{"size: i64"} },
-            .{ .name = "memcpy", .label = "memcpy(dst: *void, src: *void, size: i64) -> *void", .params = &.{ "dst: *void", "src: *void", "size: i64" } },
-            .{ .name = "memset", .label = "memset(dst: *void, val: i64, size: i64) -> void", .params = &.{ "dst: *void", "val: i64", "size: i64" } },
-            .{ .name = "@sqrt", .label = "@sqrt(x: $T) -> T", .params = &.{"x: $T"} },
-            .{ .name = "@sin", .label = "@sin(x: $T) -> T", .params = &.{"x: $T"} },
-            .{ .name = "@cos", .label = "@cos(x: $T) -> T", .params = &.{"x: $T"} },
-            .{ .name = "@floor", .label = "@floor(x: $T) -> T", .params = &.{"x: $T"} },
-            .{ .name = "@exp", .label = "@exp(x: $T) -> T", .params = &.{"x: $T"} },
-            .{ .name = "@clz", .label = "@clz(x: $T) -> i64", .params = &.{"x: $T"} },
-            .{ .name = "@ctz", .label = "@ctz(x: $T) -> i64", .params = &.{"x: $T"} },
-            .{ .name = "@popCount", .label = "@popCount(x: $T) -> i64", .params = &.{"x: $T"} },
-            .{ .name = "@bitMask", .label = "@bitMask(lanes: @Vector(N, bool)) -> @int(N, .unsigned)", .params = &.{"lanes: @Vector(N, bool)"} },
             .{ .name = "print", .label = "print(fmt: string, args: ..any)", .params = &.{ "fmt: string", "args: ..any" } },
         };
         for (&builtin_sigs) |b| {

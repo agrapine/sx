@@ -1,0 +1,634 @@
+// Generic slice algorithms, searching, trimming, splitting, in-place mutation,
+// and sorting (`slice.*`). Because `string` is `[]u8`, every function here
+// operates directly on strings as well as arbitrary `[]T` slices.
+//
+// Explicit import: std.sx does not flat-import this module.
+slice :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/bits.sx";
+    @import "modules/std/simd.sx";
+
+    // ── Element comparison helpers ──────────────────────────────────────────
+
+    private elemEqual :: (a: $T, b: T) -> bool {
+        inline match T {
+            case string: return mem.equal(a, b);
+            case slice:  return mem.equal(a, b);
+            else:        return a == b;
+        }
+    }
+
+    private defaultLess :: (a: $T, b: T) -> bool {
+        inline match T {
+            case string: return compare(a, b) < 0;
+            else:        return a < b;
+        }
+    }
+
+    // ── Access & comparison ─────────────────────────────────────────────────
+
+    first :: (s: []$T) -> ?T {
+        if s.len == 0 { return null; }
+        s[0]
+    }
+
+    last :: (s: []$T) -> ?T {
+        if s.len == 0 { return null; }
+        s[s.len - 1]
+    }
+
+    // Element-wise equality (uses `c.memcmp` for standard integer/bool slices).
+    equal :: (a: []$T, b: []T) -> bool => mem.equal(a, b);
+
+    // Lexicographical comparison: returns -1 if `a < b`, 0 if `a == b`, 1 if `a > b`.
+    // For `u8` / `string`, uses `c.memcmp` (unsigned byte order == UTF-8 code point order).
+    compare :: (a: []$T, b: []T) -> i32 {
+        minLen := if a.len < b.len then a.len else b.len;
+        inline match T {
+            case u8: {
+                if minLen > 0 {
+                    r := c.memcmp(a.ptr, b.ptr, minLen);
+                    if r < 0 { return -1; }
+                    if r > 0 { return 1; }
+                }
+            }
+            else: {
+                i : i64 = 0;
+                while i < minLen {
+                    if defaultLess(a[i], b[i]) { return -1; }
+                    if defaultLess(b[i], a[i]) { return 1; }
+                    i += 1;
+                }
+            }
+        }
+        if a.len < b.len { return -1; }
+        if a.len > b.len { return 1; }
+        0
+    }
+
+    startsWith :: (s: []$T, prefix: []T) -> bool {
+        if prefix.len > s.len { return false; }
+        mem.equal(s[..prefix.len], prefix)
+    }
+
+    endsWith :: (s: []$T, suffix: []T) -> bool {
+        if suffix.len > s.len { return false; }
+        mem.equal(s[s.len - suffix.len..], suffix)
+    }
+
+    // ── Search & count ──────────────────────────────────────────────────────
+
+    // Index of the first occurrence of `needle` in `s`, or `null`.
+    // Uses a 16-byte SIMD scan at runtime for `u8` / `string`.
+    indexOf :: (s: []$T, needle: T) -> ?i64 {
+        inline match T {
+            case u8: {
+                if !@isComptime() and s.len >= 16 {
+                    splat := simd.splat(@Vector(16, u8), needle);
+                    p := s.ptr;
+                    n := s.len;
+                    i : i64 = 0;
+                    while i + 16 <= n {
+                        chunk := simd.load(@Vector(16, u8), *p[i]);
+                        m := simd.mask(chunk == splat);
+                        if m != 0 { return i + bits.trailingZeros(m); }
+                        i += 16;
+                    }
+                    while i < n {
+                        if p[i] == needle { return i; }
+                        i += 1;
+                    }
+                    return null;
+                }
+            }
+            else: {}
+        }
+        i : i64 = 0;
+        while i < s.len {
+            if elemEqual(s[i], needle) { return i; }
+            i += 1;
+        }
+        null
+    }
+
+    // Index of the last occurrence of `needle` in `s`, or `null`.
+    // Uses a 16-byte reverse SIMD scan at runtime for `u8` / `string`.
+    lastIndexOf :: (s: []$T, needle: T) -> ?i64 {
+        inline match T {
+            case u8: {
+                if !@isComptime() and s.len >= 16 {
+                    splat := simd.splat(@Vector(16, u8), needle);
+                    p := s.ptr;
+                    i := s.len;
+                    while i >= 16 {
+                        i -= 16;
+                        chunk := simd.load(@Vector(16, u8), *p[i]);
+                        m := simd.mask(chunk == splat);
+                        if m != 0 { return i + 15 - bits.leadingZeros(m); }
+                    }
+                    while i > 0 {
+                        i -= 1;
+                        if p[i] == needle { return i; }
+                    }
+                    return null;
+                }
+            }
+            else: {}
+        }
+        i := s.len;
+        while i > 0 {
+            i -= 1;
+            if elemEqual(s[i], needle) { return i; }
+        }
+        null
+    }
+
+    // Index of the first occurrence of subslice `needle` in `s`, or `null`.
+    // An empty `needle` matches at index 0.
+    indexOfSlice :: (s: []$T, needle: []T) -> ?i64 {
+        if needle.len == 0 { return 0; }
+        if needle.len > s.len { return null; }
+        if needle.len == 1 { return indexOf(s, needle[0]); }
+        firstElem := needle[0];
+        tail := needle[1..];
+        limit := s.len - needle.len + 1;
+        pos : i64 = 0;
+        while pos < limit {
+            off := indexOf(s[pos..limit], firstElem) ?? return null;
+            cand := pos + off;
+            if mem.equal(s[cand + 1 .. cand + needle.len], tail) { return cand; }
+            pos = cand + 1;
+        }
+        null
+    }
+
+    // Index of the last occurrence of subslice `needle` in `s`, or `null`.
+    // An empty `needle` matches at `s.len`.
+    lastIndexOfSlice :: (s: []$T, needle: []T) -> ?i64 {
+        if needle.len == 0 { return s.len; }
+        if needle.len > s.len { return null; }
+        if needle.len == 1 { return lastIndexOf(s, needle[0]); }
+        firstElem := needle[0];
+        tail := needle[1..];
+        end := s.len - needle.len + 1;
+        while end > 0 {
+            cand := lastIndexOf(s[..end], firstElem) ?? return null;
+            if mem.equal(s[cand + 1 .. cand + needle.len], tail) { return cand; }
+            end = cand;
+        }
+        null
+    }
+
+    contains :: (s: []$T, needle: T) -> bool => indexOf(s, needle) != null;
+
+    containsSlice :: (s: []$T, needle: []T) -> bool => indexOfSlice(s, needle) != null;
+
+    count :: (s: []$T, needle: T) -> i64 {
+        total : i64 = 0;
+        pos : i64 = 0;
+        while pos < s.len {
+            off := indexOf(s[pos..], needle) ?? break;
+            total += 1;
+            pos += off + 1;
+        }
+        total
+    }
+
+    // Non-overlapping occurrences of `needle` in `s`. An empty `needle` returns `s.len + 1`.
+    countSlice :: (s: []$T, needle: []T) -> i64 {
+        if needle.len == 0 { return s.len + 1; }
+        if needle.len > s.len { return 0; }
+        if needle.len == 1 { return count(s, needle[0]); }
+        total : i64 = 0;
+        pos : i64 = 0;
+        while pos + needle.len <= s.len {
+            off := indexOfSlice(s[pos..], needle) ?? break;
+            total += 1;
+            pos += off + needle.len;
+        }
+        total
+    }
+
+    // ── Zero-allocation trimming & splitting ────────────────────────────────
+
+    trimLeft :: (s: []$T, cutset: []T) -> []T {
+        start : i64 = 0;
+        while start < s.len and contains(cutset, s[start]) {
+            start += 1;
+        }
+        s[start..]
+    }
+
+    trimRight :: (s: []$T, cutset: []T) -> []T {
+        end := s.len;
+        while end > 0 and contains(cutset, s[end - 1]) {
+            end -= 1;
+        }
+        s[..end]
+    }
+
+    trim :: (s: []$T, cutset: []T) -> []T => trimRight(trimLeft(s, cutset), cutset);
+
+    trimPrefix :: (s: []$T, prefix: []T) -> []T {
+        if startsWith(s, prefix) { return s[prefix.len..]; }
+        s
+    }
+
+    trimSuffix :: (s: []$T, suffix: []T) -> []T {
+        if endsWith(s, suffix) { return s[..s.len - suffix.len]; }
+        s
+    }
+
+    // Zero-allocation iterator over `s` split on subslice delimiter `sep`.
+    SplitIter :: struct ($T: Type) {
+        rest: []T;
+        sep: []T;
+        done: bool = false;
+
+        next :: (self: *SplitIter(T)) -> ?[]T {
+            if self.done { return null; }
+            if self.sep.len == 0 {
+                if self.rest.len == 0 {
+                    self.done = true;
+                    return null;
+                }
+                item := self.rest[..1];
+                self.rest = self.rest[1..];
+                if self.rest.len == 0 { self.done = true; }
+                return item;
+            }
+            if idx := indexOfSlice(self.rest, self.sep) {
+                part := self.rest[..idx];
+                self.rest = self.rest[idx + self.sep.len..];
+                return part;
+            }
+            part := self.rest;
+            self.rest = self.rest[self.rest.len..];
+            self.done = true;
+            part
+        }
+
+        remaining :: (self: *SplitIter(T)) -> []T => self.rest;
+    }
+
+    split :: (s: []$T, sep: []T) -> SplitIter(T) => .{ rest = s, sep = sep };
+
+    // Zero-allocation iterator over `s` split on a single-element delimiter `sep`.
+    SplitScalarIter :: struct ($T: Type) {
+        rest: []T;
+        sep: T;
+        done: bool = false;
+
+        next :: (self: *SplitScalarIter(T)) -> ?[]T {
+            if self.done { return null; }
+            if idx := indexOf(self.rest, self.sep) {
+                part := self.rest[..idx];
+                self.rest = self.rest[idx + 1..];
+                return part;
+            }
+            part := self.rest;
+            self.rest = self.rest[self.rest.len..];
+            self.done = true;
+            part
+        }
+
+        remaining :: (self: *SplitScalarIter(T)) -> []T => self.rest;
+    }
+
+    splitScalar :: (s: []$T, sep: T) -> SplitScalarIter(T) => .{ rest = s, sep = sep };
+
+    // ── Allocating builders (`context.allocator` by default) ────────────────
+
+    private allocOwned :: ($T: Type, count: i64, alloc: Allocator) -> []T {
+        bytes := count * @sizeOf(T);
+        raw := alloc.allocBytes(if bytes == 0 then 1 else bytes);
+        if raw == null { @panic("slice: out of memory", @SourceSite{}); }
+        .{ ptr = raw.([*]T), len = count }
+    }
+
+    // Join `parts` with `sep` between adjacent elements into a single owned slice.
+    join :: (parts: [][]$T, sep: []T, alloc: Allocator = context.allocator) -> []T {
+        if parts.len == 0 { return allocOwned(T, 0, alloc); }
+        total : i64 = (parts.len - 1) * sep.len;
+        for p in parts { total += p.len; }
+        out := allocOwned(T, total, alloc);
+        pos : i64 = 0;
+        for p, i in parts, 0.. {
+            if i > 0 and sep.len > 0 {
+                mem.copy(out[pos .. pos + sep.len], sep);
+                pos += sep.len;
+            }
+            if p.len > 0 {
+                mem.copy(out[pos .. pos + p.len], p);
+                pos += p.len;
+            }
+        }
+        out
+    }
+
+    // Concatenate `parts` end-to-end into a single owned slice.
+    concat :: (parts: [][]$T, alloc: Allocator = context.allocator) -> []T {
+        total : i64 = 0;
+        for p in parts { total += p.len; }
+        out := allocOwned(T, total, alloc);
+        pos : i64 = 0;
+        for p in parts {
+            if p.len > 0 {
+                mem.copy(out[pos .. pos + p.len], p);
+                pos += p.len;
+            }
+        }
+        out
+    }
+
+    // Repeat `s` `n` times into an owned slice (`n <= 0` returns an empty owned slice).
+    repeat :: (s: []$T, n: i64, alloc: Allocator = context.allocator) -> []T {
+        if n <= 0 or s.len == 0 { return allocOwned(T, 0, alloc); }
+        total := s.len * n;
+        out := allocOwned(T, total, alloc);
+        // Copy once, then double with memcpy for O(log n) copy calls.
+        mem.copy(out[..s.len], s);
+        filled := s.len;
+        while filled < total {
+            step := if filled <= total - filled then filled else total - filled;
+            mem.copy(out[filled .. filled + step], out[..step]);
+            filled += step;
+        }
+        out
+    }
+
+    // Replace every non-overlapping occurrence of `old` with `new` into an owned slice.
+    // If `old` is empty or absent, returns an owned copy of `s`.
+    replace :: (s: []$T, old: []T, new: []T, alloc: Allocator = context.allocator) -> []T {
+        if old.len == 0 or s.len == 0 {
+            out := allocOwned(T, s.len, alloc);
+            if s.len > 0 { mem.copy(out, s); }
+            return out;
+        }
+        hits := countSlice(s, old);
+        if hits == 0 {
+            out := allocOwned(T, s.len, alloc);
+            mem.copy(out, s);
+            return out;
+        }
+        total := s.len + hits * (new.len - old.len);
+        out := allocOwned(T, total, alloc);
+        srcPos : i64 = 0;
+        dstPos : i64 = 0;
+        while srcPos < s.len {
+            if off := indexOfSlice(s[srcPos..], old) {
+                if off > 0 {
+                    mem.copy(out[dstPos .. dstPos + off], s[srcPos .. srcPos + off]);
+                    dstPos += off;
+                }
+                if new.len > 0 {
+                    mem.copy(out[dstPos .. dstPos + new.len], new);
+                    dstPos += new.len;
+                }
+                srcPos += off + old.len;
+            } else {
+                rem := s.len - srcPos;
+                mem.copy(out[dstPos .. dstPos + rem], s[srcPos..]);
+                break;
+            }
+        }
+        out
+    }
+
+    // ── In-place transforms ─────────────────────────────────────────────────
+
+    reverse :: (s: []$T) {
+        if s.len <= 1 { return; }
+        lo : i64 = 0;
+        hi := s.len - 1;
+        while lo < hi {
+            tmp := s[lo];
+            s[lo] = s[hi];
+            s[hi] = tmp;
+            lo += 1;
+            hi -= 1;
+        }
+    }
+
+    // Rotate elements left by `k` positions in place (`O(n)` time, `O(1)` space).
+    rotateLeft :: (s: []$T, k: i64) {
+        if s.len <= 1 { return; }
+        shift := k % s.len;
+        if shift < 0 { shift += s.len; }
+        if shift == 0 { return; }
+        reverse(s[..shift]);
+        reverse(s[shift..]);
+        reverse(s);
+    }
+
+    // Rotate elements right by `k` positions in place (`O(n)` time, `O(1)` space).
+    rotateRight :: (s: []$T, k: i64) {
+        if s.len <= 1 { return; }
+        shift := k % s.len;
+        if shift < 0 { shift += s.len; }
+        if shift == 0 { return; }
+        rotateLeft(s, s.len - shift);
+    }
+
+    // ── Sorting (in-place introsort: O(n log n) worst-case, O(1) space) ─────
+
+    isSortedBy :: (s: []$T, less: $F/(T, T) -> bool) -> bool {
+        i : i64 = 1;
+        while i < s.len {
+            if less(s[i], s[i - 1]) { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    isSorted :: (s: []$T) -> bool => isSortedBy(s, |a, b| defaultLess(a, b));
+
+    private insertionSortBy :: (s: []$T, less: $F/(T, T) -> bool) {
+        i : i64 = 1;
+        while i < s.len {
+            key := s[i];
+            j := i;
+            while j > 0 and less(key, s[j - 1]) {
+                s[j] = s[j - 1];
+                j -= 1;
+            }
+            s[j] = key;
+            i += 1;
+        }
+    }
+
+    private siftDownBy :: (s: []$T, rootStart: i64, end: i64, less: $F/(T, T) -> bool) {
+        root := rootStart;
+        while true {
+            child := root * 2 + 1;
+            if child >= end { break; }
+            if child + 1 < end and less(s[child], s[child + 1]) {
+                child += 1;
+            }
+            if !less(s[root], s[child]) { break; }
+            tmp := s[root];
+            s[root] = s[child];
+            s[child] = tmp;
+            root = child;
+        }
+    }
+
+    private heapSortBy :: (s: []$T, less: $F/(T, T) -> bool) {
+        n := s.len;
+        if n <= 1 { return; }
+        start := (n - 2) / 2;
+        while start >= 0 {
+            siftDownBy(s, start, n, less);
+            start -= 1;
+        }
+        end := n - 1;
+        while end > 0 {
+            tmp := s[0];
+            s[0] = s[end];
+            s[end] = tmp;
+            siftDownBy(s, 0, end, less);
+            end -= 1;
+        }
+    }
+
+    private introsortBy :: (s: []$T, depthLimit: i64, less: $F/(T, T) -> bool) {
+        cur := s;
+        depth := depthLimit;
+        while cur.len > 16 {
+            if depth == 0 {
+                heapSortBy(cur, less);
+                return;
+            }
+            depth -= 1;
+
+            // Median-of-3 pivot placed at `mid`.
+            mid := cur.len / 2;
+            lastIdx := cur.len - 1;
+            if less(cur[mid], cur[0]) {
+                tmp := cur[0]; cur[0] = cur[mid]; cur[mid] = tmp;
+            }
+            if less(cur[lastIdx], cur[0]) {
+                tmp := cur[0]; cur[0] = cur[lastIdx]; cur[lastIdx] = tmp;
+            }
+            if less(cur[lastIdx], cur[mid]) {
+                tmp := cur[mid]; cur[mid] = cur[lastIdx]; cur[lastIdx] = tmp;
+            }
+            pivot := cur[mid];
+
+            // Hoare partition: elements <= pivot on left (`0..=j`), >= pivot on right (`j+1..`).
+            i : i64 = -1;
+            j := cur.len;
+            while true {
+                i += 1;
+                while less(cur[i], pivot) { i += 1; }
+                j -= 1;
+                while less(pivot, cur[j]) { j -= 1; }
+                if i >= j { break; }
+                tmp := cur[i];
+                cur[i] = cur[j];
+                cur[j] = tmp;
+            }
+            splitAt := j + 1;
+
+            // Recurse on the smaller half, loop on the larger half (O(log n) stack).
+            left := cur[..splitAt];
+            right := cur[splitAt..];
+            if left.len < right.len {
+                introsortBy(left, depth, less);
+                cur = right;
+            } else {
+                introsortBy(right, depth, less);
+                cur = left;
+            }
+        }
+        insertionSortBy(cur, less);
+    }
+
+    // Sort `s` in place according to strict weak order `less(a, b)`.
+    sortBy :: (s: []$T, less: $F/(T, T) -> bool) {
+        if s.len <= 1 { return; }
+        depth := 2 * (63 - bits.leadingZeros(s.len));
+        introsortBy(s, depth, less);
+    }
+
+    // Sort `s` in place in ascending order (supports numeric types and `string`).
+    sort :: (s: []$T) {
+        sortBy(s, |a, b| defaultLess(a, b));
+    }
+
+    // ── Binary search & partition point ─────────────────────────────────────
+
+    // Index of the first element in `s` for which `pred(elem)` is `false`
+    // (assuming all `true` elements precede all `false` elements).
+    partitionPoint :: (s: []$T, pred: $F/(T) -> bool) -> i64 {
+        lo : i64 = 0;
+        hi := s.len;
+        while lo < hi {
+            mid := lo + ((hi - lo) >> 1);
+            if pred(s[mid]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    // First index in sorted `s` where `s[i] >= target` (or `s.len` if all `< target`).
+    lowerBound :: (s: []$T, target: T) -> i64 {
+        lo : i64 = 0;
+        hi := s.len;
+        while lo < hi {
+            mid := lo + ((hi - lo) >> 1);
+            if defaultLess(s[mid], target) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    // First index in sorted `s` where `s[i] > target` (or `s.len` if all `<= target`).
+    upperBound :: (s: []$T, target: T) -> i64 {
+        lo : i64 = 0;
+        hi := s.len;
+        while lo < hi {
+            mid := lo + ((hi - lo) >> 1);
+            if !defaultLess(target, s[mid]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    // Index of an element equal to `target` in sorted `s`, or `null`.
+    binarySearch :: (s: []$T, target: T) -> ?i64 {
+        i := lowerBound(s, target);
+        if i < s.len and !defaultLess(target, s[i]) { return i; }
+        null
+    }
+
+    // Binary search sorted `s` using `cmp(elem)` returning `< 0` if `elem < target`,
+    // `0` if equal, `> 0` if `elem > target`.
+    binarySearchBy :: (s: []$T, cmp: $F/(T) -> i32) -> ?i64 {
+        lo : i64 = 0;
+        hi := s.len;
+        while lo < hi {
+            mid := lo + ((hi - lo) >> 1);
+            ord := cmp(s[mid]);
+            if ord < 0 {
+                lo = mid + 1;
+            } else if ord > 0 {
+                hi = mid;
+            } else {
+                return mid;
+            }
+        }
+        null
+    }
+}

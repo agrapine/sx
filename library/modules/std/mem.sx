@@ -196,7 +196,7 @@ mem :: scope {
 
     impl Allocator for Arena {
         allocBytes :: (self: *Arena, size: i64) -> *void {
-            aligned := (size + 7) & (0 - 8);
+            aligned := alignUp(size, 8);
             if self.first != null {
                 usable := self.first.cap - 16;
                 if self.endIndex + aligned <= usable {
@@ -231,7 +231,7 @@ mem :: scope {
 
     impl Allocator for BufAlloc {
         allocBytes :: (self: *BufAlloc, size: i64) -> *void {
-            aligned := (size + 7) & (0 - 8);
+            aligned := alignUp(size, 8);
             if self.pos + aligned > self.len {
                 return null;
             }
@@ -281,5 +281,130 @@ mem :: scope {
             self.parent.deallocBytes(ptr);
             self.deallocCount.fetchAdd(1, .relaxed);
         }
+    }
+
+    // ── Volatile memory access ──────────────────────────────────────────────
+    //
+    // A volatile access is emitted exactly as written: the optimizer may not
+    // elide it, duplicate it, fuse it with a neighbour, or move it across
+    // another volatile access. Volatile is NOT atomic — sharing data between
+    // threads is `atomic.Atomic($T)`'s job (`modules/std/atomic.sx`).
+    //
+    // Compiler intrinsics. Prefer `mem.volatileLoad`, `mem.volatileStore`, or
+    // `mem.Volatile($T)`.
+    // Binds to LLVM `load volatile`.
+    @volatileLoad  :: ($T: Type, address: *T) -> T;
+    // Binds to LLVM `store volatile`.
+    @volatileStore :: ($T: Type, address: *T, value: T);
+
+    // One typed volatile load through `ptr`. `T` must have storage.
+    volatileLoad :: (ptr: *$T) -> T => @volatileLoad(T, ptr);
+
+    // One typed volatile store of `value` through `ptr`. `T` must have storage.
+    volatileStore :: (ptr: *$T, value: T) { @volatileStore(T, ptr, value); }
+
+    // Transparent 1-field wrapper for volatile storage (mirrors `atomic.Atomic`).
+    Volatile :: struct ($T: Type) {
+        value: T;
+
+        init :: (v: T) -> Volatile(T) => .{ value = v };
+
+        load :: (self: *Volatile(T)) -> T => @volatileLoad(T, *self.value);
+
+        store :: (self: *Volatile(T), v: T) {
+            @volatileStore(T, *self.value, v);
+        }
+    }
+
+    // ── Typed slice & value memory operations ───────────────────────────────
+
+    // Copy `min(dst.len, src.len)` elements from non-overlapping `src` into `dst`.
+    // Returns the number of elements copied.
+    copy :: (dst: []$T, src: []T) -> i64 {
+        n := if dst.len < src.len then dst.len else src.len;
+        if n > 0 { c.memcpy(dst.ptr, src.ptr, n * @sizeOf(T)); }
+        n
+    }
+
+    // Copy `min(dst.len, src.len)` elements from possibly-overlapping `src` into `dst`.
+    // Returns the number of elements copied.
+    move :: (dst: []$T, src: []T) -> i64 {
+        n := if dst.len < src.len then dst.len else src.len;
+        if n > 0 { c.memmove(dst.ptr, src.ptr, n * @sizeOf(T)); }
+        n
+    }
+
+    // Set every element of `dst` to `value`. Uses `c.memset` for 1-byte types.
+    fill :: (dst: []$T, value: T) {
+        if dst.len == 0 { return; }
+        inline match T {
+            case u8:   c.memset(dst.ptr, value.(i64), dst.len);
+            case i8:   c.memset(dst.ptr, @reinterpret(u8, value).(i64), dst.len);
+            case bool: c.memset(dst.ptr, if value then 1 else 0, dst.len);
+            else: {
+                for i in 0..dst.len { dst[i] = value; }
+            }
+        }
+    }
+
+    // Zero all bytes of every element in `dst`.
+    zero :: (dst: []$T) {
+        if dst.len > 0 { c.memset(dst.ptr, 0, dst.len * @sizeOf(T)); }
+    }
+
+    // Zero all bytes of the value at `ptr`.
+    zeroValue :: (ptr: *$T) {
+        if @sizeOf(T) > 0 { c.memset(ptr, 0, @sizeOf(T)); }
+    }
+
+    // Element-wise equality of two slices. Uses `c.memcmp` for integer/bool
+    // slices and `a[i] == b[i]` for floats, strings, and aggregates.
+    equal :: (a: []$T, b: []T) -> bool {
+        if a.len != b.len { return false; }
+        if a.len == 0 { return true; }
+        inline match T {
+            case u8:    return c.memcmp(a.ptr, b.ptr, a.len) == 0;
+            case i8:    return c.memcmp(a.ptr, b.ptr, a.len) == 0;
+            case bool:  return c.memcmp(a.ptr, b.ptr, a.len) == 0;
+            case u16:   return c.memcmp(a.ptr, b.ptr, a.len * 2) == 0;
+            case i16:   return c.memcmp(a.ptr, b.ptr, a.len * 2) == 0;
+            case u32:   return c.memcmp(a.ptr, b.ptr, a.len * 4) == 0;
+            case i32:   return c.memcmp(a.ptr, b.ptr, a.len * 4) == 0;
+            case u64:   return c.memcmp(a.ptr, b.ptr, a.len * 8) == 0;
+            case i64:   return c.memcmp(a.ptr, b.ptr, a.len * 8) == 0;
+            case usize: return c.memcmp(a.ptr, b.ptr, a.len * @sizeOf(usize)) == 0;
+            case isize: return c.memcmp(a.ptr, b.ptr, a.len * @sizeOf(isize)) == 0;
+            else: {
+                for i in 0..a.len {
+                    if a[i] != b[i] { return false; }
+                }
+                return true;
+            }
+        }
+    }
+
+    // Exchange the values at `a` and `b`.
+    swap :: (a: *$T, b: *T) {
+        tmp := a.*;
+        a.* = b.*;
+        b.* = tmp;
+    }
+
+    // ── Alignment helpers (power-of-two `align`) ────────────────────────────
+
+    // Round `value` up to the next multiple of power-of-two `align`.
+    alignUp :: (value: $T, align: T) -> T {
+        mask := align - 1;
+        (value + mask) & ~mask
+    }
+
+    // Round `value` down to the previous multiple of power-of-two `align`.
+    alignDown :: (value: $T, align: T) -> T {
+        value & ~(align - 1)
+    }
+
+    // True iff `value` is a multiple of power-of-two `align`.
+    isAligned :: (value: $T, align: T) -> bool {
+        (value & (align - 1)) == 0
     }
 }

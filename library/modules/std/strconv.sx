@@ -1,0 +1,630 @@
+// Zero-allocation string <-> number/bool conversion (`strconv.*`).
+//
+// - Integer parsing supports every integer width 1..=64 (signed & unsigned),
+//   bases 2..=36 (default 10), and base 0 (`0x`/`0b`/`0o` auto-detection) with
+//   hardware overflow checks (`math.*Overflow`).
+// - Float parsing (`f32` and `f64`) uses Clinger's exact single-instruction fast
+//   path with arbitrary-precision round-to-nearest-even fallback (`decimal.toF64`
+//   / `decimal.toF32`, zero double-rounding), plus C99 hex floats (`0x1.8p+3`)
+//   and case-insensitive `inf`/`infinity`/`nan`.
+// - Buffer formatting writes directly into a caller-owned `[]u8` with zero heap
+//   allocations.
+//
+// Explicit import: std.sx does not flat-import this module.
+strconv :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/bits.sx";
+    @import "modules/std/math.sx";
+    @import "modules/std/ascii.sx";
+    private decimal :: @import "modules/std/internal/decimal.sx";
+
+    ParseError :: error {
+        Empty;
+        InvalidSyntax;
+        Overflow;
+        InvalidBase;
+    }
+
+    // ── Digit helpers ───────────────────────────────────────────────────────
+
+    private digitValue :: (b: u8) -> i64 {
+        if '0' <= b <= '9' { return (b - '0').(i64); }
+        if 'a' <= b <= 'z' { return (b - 'a').(i64) + 10; }
+        if 'A' <= b <= 'Z' { return (b - 'A').(i64) + 10; }
+        return 255;
+    }
+
+    private hexDigitValue :: (b: u8) -> i64 {
+        if '0' <= b <= '9' { return (b - '0').(i64); }
+        if 'a' <= b <= 'f' { return (b - 'a').(i64) + 10; }
+        if 'A' <= b <= 'F' { return (b - 'A').(i64) + 10; }
+        return 255;
+    }
+
+    private DIGITS : string : "0123456789abcdefghijklmnopqrstuvwxyz";
+
+    // Exact powers of 10 in IEEE-754 binary64 (10^0 .. 10^22).
+    private POW10_F64 : [23]f64 : .[
+        1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+        1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+        1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    ];
+
+    // Exact powers of 10 in IEEE-754 binary32 (10^0 .. 10^10).
+    private POW10_F32 : [11]f32 : .[
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
+    ];
+
+    private EXP_CLAMP : i64 : 1000000;
+
+    // ── Integer parsing ─────────────────────────────────────────────────────
+
+    // Parse a leading integer in `base` (`10` default, `2..=36` explicit, or `0`
+    // for `0x`/`0b`/`0o` auto-detection) from `s`, returning `(value, rest)`.
+    parseIntPrefix :: ($T: Type, s: string, base: i64 = 10) -> (value: T, rest: string, !ParseError) {
+        inline match T {
+            case signed: {
+                if base != 0 and (base < 2 or base > 36) { raise .InvalidBase; }
+                if s.len == 0 { raise .Empty; }
+                i : i64 = 0;
+                neg := false;
+                if s[0] == '-' {
+                    neg = true;
+                    i = 1;
+                } else if s[0] == '+' {
+                    i = 1;
+                }
+                if i >= s.len { raise .InvalidSyntax; }
+
+                radix := base;
+                if radix == 0 {
+                    radix = 10;
+                    if s[i] == '0' and i + 2 < s.len {
+                        p := s[i + 1];
+                        if (p == 'x' or p == 'X') and hexDigitValue(s[i + 2]) < 16 {
+                            radix = 16;
+                            i += 2;
+                        } else if (p == 'b' or p == 'B') and (s[i + 2] == '0' or s[i + 2] == '1') {
+                            radix = 2;
+                            i += 2;
+                        } else if (p == 'o' or p == 'O') and ('0' <= s[i + 2] <= '7') {
+                            radix = 8;
+                            i += 2;
+                        }
+                    }
+                }
+
+                start := i;
+                acc : i64 = 0;
+                overflowed := false;
+                minLim := T.min.(i64);
+                maxLim := T.max.(i64);
+
+                if neg {
+                    while i < s.len {
+                        d := digitValue(s[i]);
+                        if d >= radix { break; }
+                        if !overflowed {
+                            p, ov1 := math.mulOverflow(acc, radix);
+                            q, ov2 := math.subOverflow(p, d);
+                            if ov1 or ov2 or q < minLim {
+                                overflowed = true;
+                            } else {
+                                acc = q;
+                            }
+                        }
+                        i += 1;
+                    }
+                } else {
+                    while i < s.len {
+                        d := digitValue(s[i]);
+                        if d >= radix { break; }
+                        if !overflowed {
+                            p, ov1 := math.mulOverflow(acc, radix);
+                            q, ov2 := math.addOverflow(p, d);
+                            if ov1 or ov2 or q > maxLim {
+                                overflowed = true;
+                            } else {
+                                acc = q;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                if i == start { raise .InvalidSyntax; }
+                if overflowed { raise .Overflow; }
+                return .{ value = acc.(T), rest = s[i..] };
+            }
+            case unsigned: {
+                if base != 0 and (base < 2 or base > 36) { raise .InvalidBase; }
+                if s.len == 0 { raise .Empty; }
+                i : i64 = 0;
+                if s[0] == '+' {
+                    i = 1;
+                } else if s[0] == '-' {
+                    raise .InvalidSyntax;
+                }
+                if i >= s.len { raise .InvalidSyntax; }
+
+                radix := base;
+                if radix == 0 {
+                    radix = 10;
+                    if s[i] == '0' and i + 2 < s.len {
+                        p := s[i + 1];
+                        if (p == 'x' or p == 'X') and hexDigitValue(s[i + 2]) < 16 {
+                            radix = 16;
+                            i += 2;
+                        } else if (p == 'b' or p == 'B') and (s[i + 2] == '0' or s[i + 2] == '1') {
+                            radix = 2;
+                            i += 2;
+                        } else if (p == 'o' or p == 'O') and ('0' <= s[i + 2] <= '7') {
+                            radix = 8;
+                            i += 2;
+                        }
+                    }
+                }
+
+                start := i;
+                acc : u64 = 0;
+                overflowed := false;
+                radixU := radix.(u64);
+                maxLim := T.max.(u64);
+
+                while i < s.len {
+                    d := digitValue(s[i]);
+                    if d >= radix { break; }
+                    if !overflowed {
+                        p, ov1 := math.mulOverflow(acc, radixU);
+                        q, ov2 := math.addOverflow(p, d.(u64));
+                        if ov1 or ov2 or q > maxLim {
+                            overflowed = true;
+                        } else {
+                            acc = q;
+                        }
+                    }
+                    i += 1;
+                }
+                if i == start { raise .InvalidSyntax; }
+                if overflowed { raise .Overflow; }
+                return .{ value = acc.(T), rest = s[i..] };
+            }
+            else: @error("strconv.parseIntPrefix expects an integer type");
+        }
+    }
+
+    // Parse the entire string `s` as an integer of type `T` in `base` (default 10;
+    // `0` auto-detects `0x`/`0b`/`0o` prefixes).
+    parseInt :: ($T: Type, s: string, base: i64 = 10) -> (T, !ParseError) {
+        val, rest := try parseIntPrefix(T, s, base);
+        if rest.len != 0 { raise .InvalidSyntax; }
+        val
+    }
+
+    // ── Float parsing (exact round-to-nearest-even for f32 and f64) ─────────
+
+    private applySignF64 :: (v: f64, neg: bool) -> f64 {
+        if !neg { return v; }
+        @reinterpret(f64, @reinterpret(u64, v) | 0x8000000000000000.(u64))
+    }
+
+    private applySignF32 :: (v: f32, neg: bool) -> f32 {
+        if !neg { return v; }
+        @reinterpret(f32, @reinterpret(u32, v) | 0x80000000.(u32))
+    }
+
+    private startsWithAsciiFold :: (s: string, lit: string) -> bool {
+        if s.len < lit.len { return false; }
+        i : i64 = 0;
+        while i < lit.len {
+            if ascii.toLowerByte(s[i]) != lit[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    private parseDecimalSlowF64 :: (digits: string, expBase: i64) -> f64 {
+        sig : decimal.Significand = .{};
+        exp10 := expBase;
+        seenDot := false;
+        i : i64 = 0;
+        while i < digits.len {
+            c := digits[i];
+            if c == '.' {
+                seenDot = true;
+            } else {
+                pushed := sig.push((c - '0').(i64));
+                if seenDot {
+                    if pushed { exp10 -= 1; }
+                } else {
+                    if !pushed { exp10 += 1; }
+                }
+            }
+            i += 1;
+        }
+        decimal.toF64(*sig, exp10)
+    }
+
+    private parseDecimalSlowF32 :: (digits: string, expBase: i64) -> f32 {
+        sig : decimal.Significand = .{};
+        exp10 := expBase;
+        seenDot := false;
+        i : i64 = 0;
+        while i < digits.len {
+            c := digits[i];
+            if c == '.' {
+                seenDot = true;
+            } else {
+                pushed := sig.push((c - '0').(i64));
+                if seenDot {
+                    if pushed { exp10 -= 1; }
+                } else {
+                    if !pushed { exp10 += 1; }
+                }
+            }
+            i += 1;
+        }
+        decimal.toF32(*sig, exp10)
+    }
+
+    // Exact binary rounding for `(mant + sticky) * 2^exp2` into IEEE-754 f64.
+    private packHexF64 :: (mantIn: u64, exp2In: i64, sticky: bool) -> f64 {
+        if mantIn == 0 { return 0.0; }
+        msb := 63 - bits.leadingZeros(mantIn); // bit index of highest 1 (0..59)
+        e := exp2In + (msb + 1 - 53);
+        if e < 0 - 1074 { e = 0 - 1074; }
+        rshift := e - exp2In;
+        q : u64 = 0;
+        if rshift <= 0 {
+            if (0 - rshift) >= 64 { return f64.inf; }
+            q = mantIn << (0 - rshift).(u64);
+        } else if rshift > 60 {
+            return 0.0;
+        } else {
+            q = mantIn >> rshift.(u64);
+            half := ((mantIn >> (rshift - 1).(u64)) & 1) != 0;
+            rem := if rshift > 1 then (mantIn & ((1.(u64) << (rshift - 1).(u64)) - 1)) != 0 else false;
+            if half and (rem or sticky or (q & 1) == 1) { q += 1; }
+            if q >= (1.(u64) << 53) {
+                q = q >> 1;
+                e += 1;
+            }
+        }
+        if e > 971 { return f64.inf; }
+        if q < (1.(u64) << 52) { return @reinterpret(f64, q); }
+        @reinterpret(f64, (((e + 1075).(u64) << 52) | (q - (1.(u64) << 52))))
+    }
+
+    // Exact binary rounding for `(mant + sticky) * 2^exp2` into IEEE-754 f32.
+    private packHexF32 :: (mantIn: u64, exp2In: i64, sticky: bool) -> f32 {
+        if mantIn == 0 { return 0.0; }
+        msb := 63 - bits.leadingZeros(mantIn);
+        e := exp2In + (msb + 1 - 24);
+        if e < 0 - 149 { e = 0 - 149; }
+        rshift := e - exp2In;
+        q : u64 = 0;
+        if rshift <= 0 {
+            if (0 - rshift) >= 64 { return f32.inf; }
+            q = mantIn << (0 - rshift).(u64);
+        } else if rshift > 60 {
+            return 0.0;
+        } else {
+            q = mantIn >> rshift.(u64);
+            half := ((mantIn >> (rshift - 1).(u64)) & 1) != 0;
+            rem := if rshift > 1 then (mantIn & ((1.(u64) << (rshift - 1).(u64)) - 1)) != 0 else false;
+            if half and (rem or sticky or (q & 1) == 1) { q += 1; }
+            if q >= (1.(u64) << 24) {
+                q = q >> 1;
+                e += 1;
+            }
+        }
+        if e > 104 { return f32.inf; }
+        if q < (1.(u64) << 23) { return @reinterpret(f32, q.(u32)); }
+        @reinterpret(f32, (((e + 150).(u64) << 23) | (q - (1.(u64) << 23))).(u32))
+    }
+
+    // Try parsing a C99 hex float starting right after `0x`/`0X`.
+    // Requires at least one hex digit and a `p`/`P` binary exponent.
+    private HexScan :: struct {
+        mant: u64 = 0;
+        exp2: i64 = 0;
+        sticky: bool = false;
+        consumed: i64 = 0;
+        ok: bool = false;
+    }
+
+    private scanHexFloat :: (s: string) -> HexScan {
+        i : i64 = 0;
+        mant : u64 = 0;
+        hexDigits : i64 = 0;
+        sigNibbles : i64 = 0;
+        exp2 : i64 = 0;
+        sticky := false;
+
+        // Integer hex digits
+        while i < s.len {
+            d := hexDigitValue(s[i]);
+            if d >= 16 { break; }
+            hexDigits += 1;
+            if mant == 0 and d == 0 {
+                // Leading zero
+            } else if sigNibbles < 15 {
+                mant = (mant << 4) | d.(u64);
+                sigNibbles += 1;
+            } else {
+                if exp2 < EXP_CLAMP { exp2 += 4; }
+                if d != 0 { sticky = true; }
+            }
+            i += 1;
+        }
+        // Optional fractional hex digits
+        if i < s.len and s[i] == '.' {
+            i += 1;
+            while i < s.len {
+                d := hexDigitValue(s[i]);
+                if d >= 16 { break; }
+                hexDigits += 1;
+                if mant == 0 and d == 0 {
+                    if exp2 > 0 - EXP_CLAMP { exp2 -= 4; }
+                } else if sigNibbles < 15 {
+                    mant = (mant << 4) | d.(u64);
+                    sigNibbles += 1;
+                    if exp2 > 0 - EXP_CLAMP { exp2 -= 4; }
+                } else {
+                    if d != 0 { sticky = true; }
+                }
+                i += 1;
+            }
+        }
+        if hexDigits == 0 { return .{}; }
+        if i >= s.len or (s[i] != 'p' and s[i] != 'P') { return .{}; }
+        i += 1;
+        eneg := false;
+        if i < s.len {
+            if s[i] == '-' { eneg = true; i += 1; }
+            else if s[i] == '+' { i += 1; }
+        }
+        expStart := i;
+        ev : i64 = 0;
+        while i < s.len and ('0' <= s[i] <= '9') {
+            if ev < EXP_CLAMP { ev = ev * 10 + (s[i] - '0').(i64); }
+            i += 1;
+        }
+        if i == expStart { return .{}; }
+        if eneg { ev = 0 - ev; }
+        exp2 += ev;
+        .{ mant = mant, exp2 = exp2, sticky = sticky, consumed = i, ok = true }
+    }
+
+    // Parse a leading IEEE-754 float (`f32` or `f64`) from `s`, returning `(value, rest)`.
+    parseFloatPrefix :: ($T: Type, s: string) -> (value: T, rest: string, !ParseError) {
+        inline match T {
+            case f32: {}
+            case f64: {}
+            else: @error("strconv.parseFloatPrefix expects 'f32' or 'f64'");
+        }
+        if s.len == 0 { raise .Empty; }
+
+        i : i64 = 0;
+        neg := false;
+        if s[0] == '-' {
+            neg = true;
+            i = 1;
+        } else if s[0] == '+' {
+            i = 1;
+        }
+        if i >= s.len { raise .InvalidSyntax; }
+
+        // Special values: inf, infinity, nan (case-insensitive)
+        tail := s[i..];
+        if startsWithAsciiFold(tail, "infinity") {
+            inline match T {
+                case f32: return .{ value = applySignF32(f32.inf, neg), rest = s[i + 8..] };
+                case f64: return .{ value = applySignF64(f64.inf, neg), rest = s[i + 8..] };
+            }
+        }
+        if startsWithAsciiFold(tail, "inf") {
+            inline match T {
+                case f32: return .{ value = applySignF32(f32.inf, neg), rest = s[i + 3..] };
+                case f64: return .{ value = applySignF64(f64.inf, neg), rest = s[i + 3..] };
+            }
+        }
+        if startsWithAsciiFold(tail, "nan") {
+            inline match T {
+                case f32: return .{ value = applySignF32(f32.nan, neg), rest = s[i + 3..] };
+                case f64: return .{ value = applySignF64(f64.nan, neg), rest = s[i + 3..] };
+            }
+        }
+
+        // C99 hexadecimal float (`0x...p...`)
+        if tail.len >= 4 and tail[0] == '0' and (tail[1] == 'x' or tail[1] == 'X') {
+            hx := scanHexFloat(tail[2..]);
+            if hx.ok {
+                inline match T {
+                    case f32: return .{ value = applySignF32(packHexF32(hx.mant, hx.exp2, hx.sticky), neg), rest = s[i + 2 + hx.consumed..] };
+                    case f64: return .{ value = applySignF64(packHexF64(hx.mant, hx.exp2, hx.sticky), neg), rest = s[i + 2 + hx.consumed..] };
+                }
+            }
+        }
+
+        // Decimal float: digits [ '.' digits ] [ ('e'|'E') ['+'|'-'] digits ]
+        digitsStart := i;
+        mant : u64 = 0;
+        sigDigits : i64 = 0;
+        totalDigits : i64 = 0;
+        fracExp : i64 = 0;
+
+        while i < s.len and ('0' <= s[i] <= '9') {
+            d := (s[i] - '0').(u64);
+            totalDigits += 1;
+            if mant == 0 and d == 0 {
+                // Leading zero
+            } else if sigDigits < 19 {
+                mant = mant * 10 + d;
+                sigDigits += 1;
+            } else {
+                sigDigits += 1;
+                if fracExp < EXP_CLAMP { fracExp += 1; }
+            }
+            i += 1;
+        }
+        if i < s.len and s[i] == '.' {
+            i += 1;
+            while i < s.len and ('0' <= s[i] <= '9') {
+                d := (s[i] - '0').(u64);
+                totalDigits += 1;
+                if mant == 0 and d == 0 {
+                    // Leading fractional zero: does not add a significant digit
+                } else if sigDigits < 19 {
+                    mant = mant * 10 + d;
+                    sigDigits += 1;
+                    if fracExp > 0 - EXP_CLAMP { fracExp -= 1; }
+                } else {
+                    sigDigits += 1;
+                }
+                i += 1;
+            }
+        }
+        if totalDigits == 0 { raise .InvalidSyntax; }
+
+        digitsEnd := i;
+        expVal : i64 = 0;
+        if i < s.len and (s[i] == 'e' or s[i] == 'E') {
+            saved := i;
+            i += 1;
+            eneg := false;
+            if i < s.len {
+                if s[i] == '-' { eneg = true; i += 1; }
+                else if s[i] == '+' { i += 1; }
+            }
+            eStart := i;
+            ev : i64 = 0;
+            while i < s.len and ('0' <= s[i] <= '9') {
+                if ev < EXP_CLAMP { ev = ev * 10 + (s[i] - '0').(i64); }
+                i += 1;
+            }
+            if i == eStart {
+                // No exponent digits after 'e'/'E': roll back to before 'e'/'E'.
+                i = saved;
+            } else {
+                expVal = if eneg then 0 - ev else ev;
+            }
+        }
+
+        // Exact zero
+        if mant == 0 {
+            inline match T {
+                case f32: return .{ value = applySignF32(0.0.(f32), neg), rest = s[i..] };
+                case f64: return .{ value = applySignF64(0.0, neg), rest = s[i..] };
+            }
+        }
+
+        totalExp := fracExp + expVal;
+        inline match T {
+            case f64: {
+                // Clinger exact fast path: mant <= 2^53 - 1 and |exp10| <= 22.
+                if sigDigits <= 15 and -22 <= totalExp <= 22 {
+                    mag := if totalExp >= 0 then mant.(f64) * POW10_F64[totalExp] else mant.(f64) / POW10_F64[0 - totalExp];
+                    return .{ value = applySignF64(mag, neg), rest = s[i..] };
+                }
+                mag := parseDecimalSlowF64(s[digitsStart..digitsEnd], expVal);
+                return .{ value = applySignF64(mag, neg), rest = s[i..] };
+            }
+            case f32: {
+                // Clinger exact fast path: mant <= 2^24 - 1 and |exp10| <= 10.
+                if sigDigits <= 7 and -10 <= totalExp <= 10 {
+                    mag := if totalExp >= 0 then mant.(f32) * POW10_F32[totalExp] else mant.(f32) / POW10_F32[0 - totalExp];
+                    return .{ value = applySignF32(mag, neg), rest = s[i..] };
+                }
+                mag := parseDecimalSlowF32(s[digitsStart..digitsEnd], expVal);
+                return .{ value = applySignF32(mag, neg), rest = s[i..] };
+            }
+        }
+    }
+
+    // Parse the entire string `s` as an IEEE-754 `f32` or `f64`.
+    parseFloat :: ($T: Type, s: string) -> (T, !ParseError) {
+        val, rest := try parseFloatPrefix(T, s);
+        if rest.len != 0 { raise .InvalidSyntax; }
+        val
+    }
+
+    // ── Boolean parsing ─────────────────────────────────────────────────────
+
+    parseBool :: (s: string) -> (bool, !ParseError) {
+        if s.len == 0 { raise .Empty; }
+        if s.len == 4 and s[0] == 't' and s[1] == 'r' and s[2] == 'u' and s[3] == 'e' { return true; }
+        if s.len == 5 and s[0] == 'f' and s[1] == 'a' and s[2] == 'l' and s[3] == 's' and s[4] == 'e' { return false; }
+        raise .InvalidSyntax;
+    }
+
+    // ── Zero-allocation buffer formatting ───────────────────────────────────
+
+    // Format any integer `value` in `base` (`2..=36`, default 10, lowercase)
+    // into `buf`, returning the written slice, or `null` if `buf` is too small
+    // or `base` is out of range.
+    formatInt :: (buf: []u8, value: $T, base: i64 = 10) -> ?string {
+        if base < 2 or base > 36 { return null; }
+        neg := false;
+        mag : u64 = 0;
+        inline match T {
+            case signed: {
+                v := value.(i64);
+                if v < 0 {
+                    neg = true;
+                    mag = if v == i64.min then 9223372036854775808.(u64) else (0 - v).(u64);
+                } else {
+                    mag = v.(u64);
+                }
+            }
+            case unsigned: {
+                mag = value.(u64);
+            }
+            else: @error("strconv.formatInt expects an integer");
+        }
+
+        tmp : [66]u8 = ---;
+        pos : i64 = 66;
+        radix := base.(u64);
+        if mag == 0 {
+            pos -= 1;
+            tmp[pos] = '0';
+        } else {
+            while mag > 0 {
+                pos -= 1;
+                tmp[pos] = DIGITS[(mag % radix).(i64)];
+                mag = mag / radix;
+            }
+        }
+        if neg {
+            pos -= 1;
+            tmp[pos] = '-';
+        }
+        n := 66 - pos;
+        if buf.len < n { return null; }
+        c.memcpy(buf.ptr, *tmp[pos], n);
+        buf[..n]
+    }
+
+    // Format `f32` or `f64` using shortest exact round-trip representation into
+    // `buf`, returning the written slice, or `null` if `buf` is too small.
+    formatFloat :: (buf: []u8, value: $T) -> ?string {
+        t : decimal.FloatText = ---;
+        inline match T {
+            case f32: decimal.text(*t, value.(f64), true);
+            case f64: decimal.text(*t, value, false);
+            else:     @error("strconv.formatFloat expects 'f32' or 'f64'");
+        }
+        if buf.len < t.len { return null; }
+        if t.len > 0 { c.memcpy(buf.ptr, *t.bytes[0], t.len); }
+        buf[..t.len]
+    }
+
+    // Format `bool` as `"true"` or `"false"` into `buf`, or `null` if too small.
+    formatBool :: (buf: []u8, value: bool) -> ?string {
+        s := if value then "true" else "false";
+        if buf.len < s.len { return null; }
+        c.memcpy(buf.ptr, s.ptr, s.len);
+        buf[..s.len]
+    }
+}

@@ -2319,6 +2319,25 @@ pub const Vm = struct {
             }
             return dst; // libc returns dst
         }
+        if (std.mem.eql(u8, name, "memcmp")) {
+            if (args.len < 3) return self.failMsg("comptime memcmp: missing args");
+            const a = frame.get(args[0].index());
+            const b = frame.get(args[1].index());
+            const n = try self.argLen(args, frame, 2);
+            if (n > 0) {
+                try self.touch(a, n, .read);
+                try self.touch(b, n, .read);
+                const ab = try self.machine.bytes(a, n);
+                const bb = try self.machine.bytes(b, n);
+                for (ab, bb) |x, y| {
+                    if (x != y) {
+                        const diff: i64 = @as(i64, x) - @as(i64, y);
+                        return @bitCast(diff);
+                    }
+                }
+            }
+            return @as(Reg, 0);
+        }
         return null; // not a modeled builtin → caller bails
     }
 
@@ -2747,29 +2766,229 @@ pub const Vm = struct {
                 const tid = try self.reflectArgTypeId(try self.refTy(ref_types, bi.args[0]), frame.get(bi.args[0].index()));
                 return try self.buildTypeInfo(table, ins_ty, tid);
             },
-            .sqrt, .sin, .cos, .floor, .exp => {
+            .math_sqrt,
+            .math_floor,
+            .math_ceil,
+            .math_trunc,
+            .math_round,
+            .math_sin,
+            .math_cos,
+            .math_tan,
+            .math_asin,
+            .math_acos,
+            .math_atan,
+            .math_exp,
+            .math_exp2,
+            .math_log,
+            .math_log2,
+            .math_log10,
+            => {
                 if (bi.args.len < 1) return self.failMsg("comptime math: missing argument");
                 const x: f64 = @bitCast(frame.get(bi.args[0].index()));
+                if (ins_ty == .f32) {
+                    const xf: f32 = @floatCast(x);
+                    const yf: f32 = switch (bi.builtin) {
+                        .math_sqrt => @sqrt(xf),
+                        .math_floor => @floor(xf),
+                        .math_ceil => @ceil(xf),
+                        .math_trunc => @trunc(xf),
+                        .math_round => @round(xf),
+                        .math_sin => @sin(xf),
+                        .math_cos => @cos(xf),
+                        .math_tan => @tan(xf),
+                        .math_asin => std.math.asin(xf),
+                        .math_acos => std.math.acos(xf),
+                        .math_atan => std.math.atan(xf),
+                        .math_exp => @exp(xf),
+                        .math_exp2 => @exp2(xf),
+                        .math_log => @log(xf),
+                        .math_log2 => @log2(xf),
+                        .math_log10 => @log10(xf),
+                        else => unreachable,
+                    };
+                    return floatWord(.f32, @as(f64, yf));
+                }
                 const y: f64 = switch (bi.builtin) {
-                    .sqrt => @sqrt(x),
-                    .sin => @sin(x),
-                    .cos => @cos(x),
-                    .floor => @floor(x),
-                    .exp => @exp(x),
+                    .math_sqrt => @sqrt(x),
+                    .math_floor => @floor(x),
+                    .math_ceil => @ceil(x),
+                    .math_trunc => @trunc(x),
+                    .math_round => @round(x),
+                    .math_sin => @sin(x),
+                    .math_cos => @cos(x),
+                    .math_tan => @tan(x),
+                    .math_asin => std.math.asin(x),
+                    .math_acos => std.math.acos(x),
+                    .math_atan => std.math.atan(x),
+                    .math_exp => @exp(x),
+                    .math_exp2 => @exp2(x),
+                    .math_log => @log(x),
+                    .math_log2 => @log2(x),
+                    .math_log10 => @log10(x),
                     else => unreachable,
                 };
                 return floatWord(ins_ty, y);
             },
-            .clz, .ctz, .pop_count => {
-                if (bi.args.len < 1) return self.failMsg("comptime bit scan: missing argument");
+            .math_abs => {
+                if (bi.args.len < 1) return self.failMsg("comptime math: missing argument");
+                if (ins_ty == .f32 or ins_ty == .f64) {
+                    const x: f64 = @bitCast(frame.get(bi.args[0].index()));
+                    return floatWord(ins_ty, @abs(x));
+                }
+                const layout = try self.intLayout(ins_ty);
+                const raw = layout.storageWord(frame.get(bi.args[0].index()));
+                const shift: u6 = @intCast(64 - layout.width);
+                const signed: i64 = @as(i64, @bitCast(raw << shift)) >> shift;
+                const mag: u64 = if (signed < 0) @bitCast(-%signed) else @bitCast(signed);
+                return layout.storageWord(mag);
+            },
+            .math_copysign, .math_pow, .math_atan2 => {
+                if (bi.args.len < 2) return self.failMsg("comptime math: missing argument");
+                const a: f64 = @bitCast(frame.get(bi.args[0].index()));
+                const b: f64 = @bitCast(frame.get(bi.args[1].index()));
+                if (ins_ty == .f32) {
+                    const af: f32 = @floatCast(a);
+                    const bf: f32 = @floatCast(b);
+                    const yf: f32 = switch (bi.builtin) {
+                        .math_copysign => std.math.copysign(af, bf),
+                        .math_pow => std.math.pow(f32, af, bf),
+                        .math_atan2 => std.math.atan2(af, bf),
+                        else => unreachable,
+                    };
+                    return floatWord(.f32, @as(f64, yf));
+                }
+                const y: f64 = switch (bi.builtin) {
+                    .math_copysign => std.math.copysign(a, b),
+                    .math_pow => std.math.pow(f64, a, b),
+                    .math_atan2 => std.math.atan2(a, b),
+                    else => unreachable,
+                };
+                return floatWord(ins_ty, y);
+            },
+            .math_fma => {
+                if (bi.args.len < 3) return self.failMsg("comptime math: missing argument");
+                const a: f64 = @bitCast(frame.get(bi.args[0].index()));
+                const b: f64 = @bitCast(frame.get(bi.args[1].index()));
+                const d: f64 = @bitCast(frame.get(bi.args[2].index()));
+                if (ins_ty == .f32) {
+                    return floatWord(.f32, @as(f64, @mulAdd(f32, @floatCast(a), @floatCast(b), @floatCast(d))));
+                }
+                return floatWord(ins_ty, @mulAdd(f64, a, b, d));
+            },
+            .math_add_overflow, .math_sub_overflow, .math_mul_overflow => {
+                if (bi.args.len < 2) return self.failMsg("comptime math: missing argument");
+                const table = try self.requireTable();
+                const arg_ty = try self.refTy(ref_types, bi.args[0]);
+                const layout = try self.intLayout(arg_ty);
+                const raw_a = frame.get(bi.args[0].index());
+                const raw_b = frame.get(bi.args[1].index());
+                var wrapped: u64 = 0;
+                var overflow: bool = false;
+                if (layout.signed) {
+                    const a_s: i128 = layout.int(layout.normalize(raw_a));
+                    const b_s: i128 = layout.int(layout.normalize(raw_b));
+                    const res: i128 = switch (bi.builtin) {
+                        .math_add_overflow => a_s + b_s,
+                        .math_sub_overflow => a_s - b_s,
+                        .math_mul_overflow => a_s * b_s,
+                        else => unreachable,
+                    };
+                    overflow = res < layout.bound(false) or res > layout.bound(true);
+                    wrapped = layout.normalize(@as(u64, @truncate(@as(u128, @bitCast(res)))));
+                } else {
+                    const a_u: u128 = layout.storageWord(raw_a);
+                    const b_u: u128 = layout.storageWord(raw_b);
+                    const max_u: u128 = if (layout.width == 64) std.math.maxInt(u64) else (@as(u128, 1) << @intCast(layout.width)) - 1;
+                    switch (bi.builtin) {
+                        .math_add_overflow => {
+                            const res = a_u + b_u;
+                            overflow = res > max_u;
+                            wrapped = layout.normalize(@truncate(res));
+                        },
+                        .math_sub_overflow => {
+                            overflow = a_u < b_u;
+                            wrapped = layout.normalize(@as(u64, @truncate(a_u)) -% @as(u64, @truncate(b_u)));
+                        },
+                        .math_mul_overflow => {
+                            const res = a_u * b_u;
+                            overflow = res > max_u;
+                            wrapped = layout.normalize(@truncate(res));
+                        },
+                        else => unreachable,
+                    }
+                }
+                const addr = self.machine.allocBytes(table.typeSizeBytes(ins_ty), table.typeAlignBytes(ins_ty));
+                try self.writeField(table, addr + fieldOffset(table, ins_ty, 0), arg_ty, wrapped);
+                try self.writeField(table, addr + fieldOffset(table, ins_ty, 1), .bool, if (overflow) 1 else 0);
+                return addr;
+            },
+            .math_saturating_add, .math_saturating_sub => {
+                if (bi.args.len < 2) return self.failMsg("comptime math: missing argument");
+                const layout = try self.intLayout(ins_ty);
+                const raw_a = frame.get(bi.args[0].index());
+                const raw_b = frame.get(bi.args[1].index());
+                if (layout.signed) {
+                    const a_s: i128 = layout.int(layout.normalize(raw_a));
+                    const b_s: i128 = layout.int(layout.normalize(raw_b));
+                    const res: i128 = if (bi.builtin == .math_saturating_add) a_s + b_s else a_s - b_s;
+                    const clamped = std.math.clamp(res, layout.bound(false), layout.bound(true));
+                    return layout.normalize(@as(u64, @truncate(@as(u128, @bitCast(clamped)))));
+                } else {
+                    const a_u: u128 = layout.storageWord(raw_a);
+                    const b_u: u128 = layout.storageWord(raw_b);
+                    const max_u: u128 = if (layout.width == 64) std.math.maxInt(u64) else (@as(u128, 1) << @intCast(layout.width)) - 1;
+                    const res: u128 = if (bi.builtin == .math_saturating_add)
+                        @min(a_u + b_u, max_u)
+                    else
+                        (if (a_u < b_u) 0 else a_u - b_u);
+                    return layout.normalize(@truncate(res));
+                }
+            },
+            .bit_leading_zeros, .bit_trailing_zeros, .bit_count_ones => {
+                if (bi.args.len < 1) return self.failMsg("comptime bit op: missing argument");
                 const layout = try self.intLayout(try self.refTy(ref_types, bi.args[0]));
                 const bits = layout.storageWord(frame.get(bi.args[0].index()));
                 return switch (bi.builtin) {
-                    .clz => @as(Reg, @clz(bits)) - (64 - @as(Reg, layout.width)),
-                    .ctz => if (bits == 0) layout.width else @ctz(bits),
-                    .pop_count => @popCount(bits),
+                    .bit_leading_zeros => @as(Reg, @clz(bits)) - (64 - @as(Reg, layout.width)),
+                    .bit_trailing_zeros => if (bits == 0) layout.width else @ctz(bits),
+                    .bit_count_ones => @popCount(bits),
                     else => unreachable,
                 };
+            },
+            .bit_byte_swap => {
+                if (bi.args.len < 1) return self.failMsg("comptime bit op: missing argument");
+                const layout = try self.intLayout(try self.refTy(ref_types, bi.args[0]));
+                const bits = layout.storageWord(frame.get(bi.args[0].index()));
+                const swapped: u64 = switch (layout.width) {
+                    8 => bits,
+                    16 => @byteSwap(@as(u16, @truncate(bits))),
+                    32 => @byteSwap(@as(u32, @truncate(bits))),
+                    64 => @byteSwap(bits),
+                    else => return self.failMsg("comptime @bitByteSwap: width must be 8, 16, 32, or 64"),
+                };
+                return layout.normalize(swapped);
+            },
+            .bit_reverse => {
+                if (bi.args.len < 1) return self.failMsg("comptime bit op: missing argument");
+                const layout = try self.intLayout(try self.refTy(ref_types, bi.args[0]));
+                const bits = layout.storageWord(frame.get(bi.args[0].index()));
+                const shift: u6 = @intCast(64 - layout.width);
+                return layout.normalize(@bitReverse(bits) >> shift);
+            },
+            .bit_rotate_left, .bit_rotate_right => {
+                if (bi.args.len < 2) return self.failMsg("comptime bit op: missing argument");
+                const layout = try self.intLayout(try self.refTy(ref_types, bi.args[0]));
+                const bits = layout.storageWord(frame.get(bi.args[0].index()));
+                const amt = layout.storageWord(frame.get(bi.args[1].index())) % layout.width;
+                if (amt == 0) return layout.normalize(bits);
+                const lo: u6 = @intCast(amt);
+                const hi: u6 = @intCast(layout.width - amt);
+                const mask: u64 = if (layout.width == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(layout.width)) - 1;
+                const rotated = if (bi.builtin == .bit_rotate_left)
+                    ((bits << lo) | (bits >> hi)) & mask
+                else
+                    ((bits >> lo) | (bits << hi)) & mask;
+                return layout.normalize(rotated);
             },
             else => return null, // not modeled on the VM yet → caller bails
         }
