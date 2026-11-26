@@ -261,6 +261,7 @@ pub const entries = [_]Contract{
             .{ .name = "arch", .type_name = "Architecture" },
             .{ .name = "pointerSize", .type_name = "i64" },
             .{ .name = "isSimulator", .type_name = "bool" },
+            .{ .name = "errorTraces", .type_name = "bool" },
         },
     },
     // Formed, never declared.
@@ -467,6 +468,7 @@ test "the @host shape is the one injection fills" {
         .{ .name = "arch", .type_name = "Architecture" },
         .{ .name = "pointerSize", .type_name = "i64" },
         .{ .name = "isSimulator", .type_name = "bool" },
+        .{ .name = "errorTraces", .type_name = "bool" },
     };
     try std.testing.expectEqual(want.len, c.fields.len);
     for (want, c.fields) |a, b| {
