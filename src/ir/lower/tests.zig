@@ -60,7 +60,7 @@ fn collectIn(
             },
             .test_decl => |td| {
                 if ((seen_tests.getOrPut(decl) catch @panic("out of memory")).found_existing) continue;
-                const file = decl.source_file orelse self.main_file orelse "";
+                const file = decl.source_file orelse self.main_file.?;
                 if (!self.isTestTargetFile(file)) continue;
 
                 const idx = self.collected_tests.items.len;
@@ -132,8 +132,7 @@ fn joinScopes(alloc: std.mem.Allocator, scopes: []const []const u8) []const u8 {
 }
 
 fn computeLineNumber(self: *const Lowering, file: []const u8, byte_offset: u32) i32 {
-    const map = self.import_sources orelse return 1;
-    const src = map.get(file) orelse return 1;
+    const src = self.import_sources.?.get(file).?;
     const limit = @min(@as(usize, byte_offset), src.len);
     var line: i32 = 1;
     for (src[0..limit]) |ch| {
@@ -154,6 +153,11 @@ pub fn lowerTests(self: *Lowering) void {
     // Resolve and force-lower `test.__sx_test_handle_error(errName: string, payload: any) -> i32`
     // from `modules/std/test.sx` if present.
     const handle_err_fid: ?FuncId = resolveTestErrorHandler(self);
+
+    const entry_fields = self.module.types.get(entry_ty).@"struct".fields;
+    const skip_opt_ty = entry_fields[7].ty;
+    const fn_opt_ty = entry_fields[8].ty;
+    const fn_child_ty = self.module.types.get(fn_opt_ty).optional.child;
 
     const n = self.collected_tests.items.len;
     const entry_vals = self.alloc.alloc(inst_mod.ConstantValue, n) catch @panic("out of memory");
@@ -187,8 +191,14 @@ pub fn lowerTests(self: *Lowering) void {
         fields[4] = .{ .int = @intFromEnum(ct.stage) };
         fields[5] = .{ .boolean = ct.check_leaks };
         fields[6] = .{ .boolean = ct.serial };
-        fields[7] = .{ .string = self.module.types.internString(ct.skip orelse "") };
-        fields[8] = if (ct.stage == .comptime_) .null_val else .{ .func_ref = thunk_fid };
+        fields[7] = if (ct.skip) |reason|
+            self.someConstant(.string, .{ .string = self.module.types.internString(reason) })
+        else
+            self.nullConstant(skip_opt_ty);
+        fields[8] = if (ct.stage == .comptime_)
+            self.nullConstant(fn_opt_ty)
+        else
+            self.someConstant(fn_child_ty, .{ .func_ref = thunk_fid });
         entry_vals[idx] = .{ .aggregate = fields };
     }
 

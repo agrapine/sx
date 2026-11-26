@@ -301,10 +301,22 @@ private readLineBlocking :: (fd: i32, out: *List(u8)) -> bool {
 
 // ── Single-test execution (shared by worker & --direct) ────────────────────
 
-private runOneTest :: (entry: *@TestEntry) -> (code: i32, durNs: i64, leaks: i64, goldens: i64, skipReason: string) {
-    if entry.skip.len > 0 {
-        return 2, 0, 0, 0, entry.skip;
+private resultKindFromWire :: (code: i32) -> ResultKind {
+    if code == ResultKind.passed.(i32) { return .passed; }
+    if code == ResultKind.skipped.(i32) { return .skipped; }
+    if code == ResultKind.leaked.(i32) { return .leaked; }
+    if code == ResultKind.crashed.(i32) { return .crashed; }
+    if code == ResultKind.timedOut.(i32) { return .timedOut; }
+    .failed
+}
+
+private runOneTest :: (entry: *@TestEntry) -> (kind: ResultKind, durNs: i64, leaks: i64, goldens: i64, skipReason: string) {
+    if reason := entry.skip {
+        return .skipped, 0, 0, 0, reason;
     }
+    fnPtr := entry.fnPtr ?? {
+        return .failed, 0, 0, 0, "";
+    };
     test.state.goldensUpdated = 0;
     test.state.skipReason = "";
 
@@ -316,14 +328,14 @@ private runOneTest :: (entry: *@TestEntry) -> (code: i32, durNs: i64, leaks: i64
         tracker := mem.TrackingAllocator.init(mem.cAllocator);
         test.state.activeTracker = *tracker;
         push .{ allocator = tracker } {
-            rc = entry.fnPtr();
+            rc = fnPtr();
         }
         test.state.activeTracker = null;
         leaks = tracker.leakCount();
     } else {
         test.state.activeTracker = null;
         push .{ allocator = mem.cAllocator } {
-            rc = entry.fnPtr();
+            rc = fnPtr();
         }
     }
 
@@ -331,10 +343,13 @@ private runOneTest :: (entry: *@TestEntry) -> (code: i32, durNs: i64, leaks: i64
     if durNs < 0 { durNs = 0; }
     goldens := test.state.goldensUpdated;
 
-    if rc == 0 and entry.checkLeaks and leaks != 0 {
-        return 3, durNs, leaks, goldens, "";
+    kind : ResultKind = .failed;
+    if rc == 0 {
+        kind = if entry.checkLeaks and leaks != 0 then .leaked else .passed;
+    } else if rc == 2 {
+        kind = .skipped;
     }
-    return rc, durNs, leaks, goldens, test.state.skipReason;
+    return kind, durNs, leaks, goldens, test.state.skipReason;
 }
 
 // ── Worker mode ────────────────────────────────────────────────────────────
@@ -382,11 +397,11 @@ private runWorkerLoop :: (entries: []@TestEntry, opts: *RunnerOpts) -> i32 {
             _ = runnerFtruncate(fd.(i32), 0);
         }
 
-        rc, durNs, leaks, goldens, skipReason := runOneTest(*entries[idx]);
+        kind, durNs, leaks, goldens, skipReason := runOneTest(*entries[idx]);
         _ = runnerFflush(null);
 
         cleanSkip := sanitizeLine(skipReason);
-        resp := format("{} {} {} {} {}\n", rc, durNs, leaks, goldens, cleanSkip);
+        resp := format("{} {} {} {} {}\n", kind.(i32), durNs, leaks, goldens, cleanSkip);
         _ = writeAllFd(RES_FD, resp);
         mem.free(context.allocator, resp);
         mem.free(context.allocator, cleanSkip);
@@ -503,16 +518,16 @@ private readCapturedOutput :: (capPath: string, nocapture: bool) -> string {
 }
 
 private parseResultLine :: (line: string, out: *TestResult) {
-    // Format: "<rc> <durNs> <leaks> <goldens> <skipReason...>"
+    // Format: "<kind> <durNs> <leaks> <goldens> <skipReason...>"
     i : i64 = 0;
     field : i64 = 0;
     start : i64 = 0;
-    rc : i32 = 1;
+    kindCode : i32 = ResultKind.failed.(i32);
     while i <= line.len and field < 4 {
         if i == line.len or line[i] == ' ' {
             tok := line[start..i];
             if field == 0 {
-                rc = strconv.parseInt(i32, tok, 10) catch 1;
+                kindCode = strconv.parseInt(i32, tok, 10) catch ResultKind.failed.(i32);
             } else if field == 1 {
                 out.durNs = strconv.parseInt(i64, tok, 10) catch 0;
             } else if field == 2 {
@@ -528,15 +543,7 @@ private parseResultLine :: (line: string, out: *TestResult) {
     if start < line.len {
         out.detail = mem.clone(context.allocator, line[start..line.len]);
     }
-    if rc == 0 {
-        out.kind = .passed;
-    } else if rc == 2 {
-        out.kind = .skipped;
-    } else if rc == 3 {
-        out.kind = .leaked;
-    } else {
-        out.kind = .failed;
-    }
+    out.kind = resultKindFromWire(kindCode);
 }
 
 private ProgressUi :: struct {
@@ -1108,6 +1115,33 @@ private runBatch :: (
     }
 }
 
+private runDirectBatch :: (
+    entries: []@TestEntry,
+    indices: []i64,
+    results: []TestResult,
+    opts: *RunnerOpts,
+    anyFailed: *bool,
+    ui: *ProgressUi,
+) {
+    k : i64 = 0;
+    while k < indices.len {
+        if opts.failFast and anyFailed.* { break; }
+        idx := indices[k];
+        kind, durNs, leaks, goldens, skipReason := runOneTest(*entries[idx]);
+        if kind == .failed or kind == .leaked { anyFailed.* = true; }
+        results[idx] = TestResult{
+            kind = kind,
+            durNs = durNs,
+            leaks = leaks,
+            goldens = goldens,
+            detail = skipReason,
+        };
+        recordOutcome(ui, kind);
+        printTestOutcome(*entries[idx], *results[idx], opts, ui);
+        k += 1;
+    }
+}
+
 private defaultJobCount :: () -> i64 {
     cpus := runnerSysconf(SC_NPROCESSORS_ONLN);
     if cpus <= 0 { return 4; }
@@ -1144,18 +1178,22 @@ main :: () -> i32 {
                 w.write(":");
                 writeInt(w, entries[i].line);
                 w.write("  ");
-                if entries[i].stage == 1 {
+                if entries[i].stage == .comptime {
                     w.write("[comptime] ");
-                } else if entries[i].stage == 2 {
+                } else if entries[i].stage == .both {
                     w.write("[both] ");
                 }
                 dn := displayName(*entries[i]);
                 w.write(dn);
                 mem.free(context.allocator, dn);
-                if entries[i].skip.len > 0 {
-                    w.write("  [skip: ");
-                    w.write(entries[i].skip);
-                    w.write("]");
+                if reason := entries[i].skip {
+                    if reason.len > 0 {
+                        w.write("  [skip: ");
+                        w.write(reason);
+                        w.write("]");
+                    } else {
+                        w.write("  [skip]");
+                    }
                 }
                 w.write("\n");
             }
@@ -1173,9 +1211,8 @@ main :: () -> i32 {
 
     i : i64 = 0;
     while i < entries.len {
-        // stage == 1 is comptime-only (executed in compiler phase).
-        if entries[i].stage != 1 and entrySelected(*entries[i], *opts) {
-            if entries[i].skip.len > 0 {
+        if entries[i].stage != .comptime and entrySelected(*entries[i], *opts) {
+            if entries[i].skip != null {
                 skippedIdx.append(i);
             } else if entries[i].serial {
                 serialIdx.append(i);
@@ -1216,7 +1253,7 @@ main :: () -> i32 {
     while sk < skippedIdx.len {
         if opts.failFast and anyFailed { break; }
         idx := skippedIdx.items[sk];
-        results[idx] = TestResult{ kind = .skipped, detail = entries[idx].skip };
+        results[idx] = TestResult{ kind = .skipped, detail = entries[idx].skip ?? "" };
         recordOutcome(*ui, .skipped);
         printTestOutcome(*entries[idx], *results[idx], *opts, *ui);
         sk += 1;
@@ -1225,36 +1262,8 @@ main :: () -> i32 {
     if opts.direct {
         test.state.updateGoldens = opts.updateGoldens;
         // Run all selected runtime tests directly in-process (for lldb).
-        k : i64 = 0;
-        while k < parallelIdx.len {
-            if opts.failFast and anyFailed { break; }
-            idx := parallelIdx.items[k];
-            rc, durNs, leaks, goldens, skipReason := runOneTest(*entries[idx]);
-            res := TestResult{ durNs = durNs, leaks = leaks, goldens = goldens, detail = skipReason };
-            if rc == 0 { res.kind = .passed; }
-            else if rc == 2 { res.kind = .skipped; }
-            else if rc == 3 { res.kind = .leaked; anyFailed = true; }
-            else { res.kind = .failed; anyFailed = true; }
-            results[idx] = res;
-            recordOutcome(*ui, res.kind);
-            printTestOutcome(*entries[idx], *results[idx], *opts, *ui);
-            k += 1;
-        }
-        k = 0;
-        while k < serialIdx.len {
-            if opts.failFast and anyFailed { break; }
-            idx := serialIdx.items[k];
-            rc, durNs, leaks, goldens, skipReason := runOneTest(*entries[idx]);
-            res := TestResult{ durNs = durNs, leaks = leaks, goldens = goldens, detail = skipReason };
-            if rc == 0 { res.kind = .passed; }
-            else if rc == 2 { res.kind = .skipped; }
-            else if rc == 3 { res.kind = .leaked; anyFailed = true; }
-            else { res.kind = .failed; anyFailed = true; }
-            results[idx] = res;
-            recordOutcome(*ui, res.kind);
-            printTestOutcome(*entries[idx], *results[idx], *opts, *ui);
-            k += 1;
-        }
+        runDirectBatch(entries, parallelIdx.items[0..parallelIdx.len], results, *opts, *anyFailed, *ui);
+        runDirectBatch(entries, serialIdx.items[0..serialIdx.len], results, *opts, *anyFailed, *ui);
     } else {
         selfExe := if args.len > 0 then args[0] else "";
         jobs := opts.jobs ?? defaultJobCount();

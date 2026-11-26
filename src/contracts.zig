@@ -308,11 +308,11 @@ pub const entries = [_]Contract{
             .{ .name = "scope", .type_name = "string" },
             .{ .name = "file", .type_name = "string" },
             .{ .name = "line", .type_name = "i32" },
-            .{ .name = "stage", .type_name = "u8" },
+            .{ .name = "stage", .type_name = "TestStage" },
             .{ .name = "checkLeaks", .type_name = "bool" },
             .{ .name = "serial", .type_name = "bool" },
-            .{ .name = "skip", .type_name = "string" },
-            .{ .name = "fnPtr", .type_name = "TestFn" },
+            .{ .name = "skip", .type_name = "?string" },
+            .{ .name = "fnPtr", .type_name = "?TestFn" },
         },
     },
     .{ .name = "@tests", .module = "modules/std/test.sx" },
@@ -523,6 +523,26 @@ test "the @host shape is the one injection fills" {
         .{ .name = "isSimulator", .type_name = "bool" },
         .{ .name = "errorTraces", .type_name = "bool" },
         .{ .name = "isTest", .type_name = "bool" },
+    };
+    try std.testing.expectEqual(want.len, c.fields.len);
+    for (want, c.fields) |a, b| {
+        try std.testing.expectEqualStrings(a.name, b.name);
+        try std.testing.expectEqualStrings(a.type_name, b.type_name);
+    }
+}
+
+test "the @TestEntry shape is the one lowering builds" {
+    const c = find("@TestEntry").?;
+    const want = [_]Field{
+        .{ .name = "name", .type_name = "string" },
+        .{ .name = "scope", .type_name = "string" },
+        .{ .name = "file", .type_name = "string" },
+        .{ .name = "line", .type_name = "i32" },
+        .{ .name = "stage", .type_name = "TestStage" },
+        .{ .name = "checkLeaks", .type_name = "bool" },
+        .{ .name = "serial", .type_name = "bool" },
+        .{ .name = "skip", .type_name = "?string" },
+        .{ .name = "fnPtr", .type_name = "?TestFn" },
     };
     try std.testing.expectEqual(want.len, c.fields.len);
     for (want, c.fields) |a, b| {
