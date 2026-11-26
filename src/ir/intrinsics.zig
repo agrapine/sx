@@ -167,6 +167,8 @@ pub const Id = enum(u16) {
     @"@envType",
     @"@envOf",
     @"@callPtr",
+    // ── std/test.sx ─────────────────────────────────────────────────────────
+    @"@tests",
 };
 
 pub const Entry = struct {
@@ -201,6 +203,7 @@ const math_checked = "modules/std/math/checked.sx";
 const atomic = "modules/std/atomic.sx";
 const compiler = "modules/compiler.sx";
 const build = "modules/build.sx";
+const test_mod = "modules/std/test.sx";
 
 /// The registry. Every `@` declaration in the library appears here
 /// exactly once, and every entry has a handler reachable from the dispatch
@@ -362,6 +365,10 @@ pub const entries = [_]Entry{
     .{ .id = .@"@vaArg", .module = core, .name = "@vaArg", .mode = .lower, .arity = 2 },
     .{ .id = .@"@vaCopy", .module = core, .name = "@vaCopy", .mode = .lower, .arity = 2, .ret = .void },
     .{ .id = .@"@vaEnd", .module = core, .name = "@vaEnd", .mode = .lower, .arity = 1, .ret = .void },
+
+    // Test runner table: returns `[]@TestEntry` of active tests in test mode
+    // (empty slice outside test mode).
+    .{ .id = .@"@tests", .module = test_mod, .name = "@tests", .mode = .lower, .arity = 0 },
 };
 
 /// Look up an intrinsic by its declared name. `source_file` is the declaration's

@@ -30,6 +30,12 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    // Test subcommand has its own path/filter/runner flag grammar
+    if (std.mem.eql(u8, command, "test")) {
+        @import("test_cmd.zig").run(allocator, io, args[2..], stdlib_paths) catch std.process.exit(1);
+        return;
+    }
+
     // Parse flags and positional arguments
     var input_path: ?[]const u8 = null;
     var target_config = sx.target.TargetConfig{};
@@ -473,7 +479,7 @@ fn compileCForBuild(allocator: std.mem.Allocator, io: std.Io, comp: *sx.core.Com
 /// command and `ld` warns "no platform load command found ... assuming: macOS".
 /// Falls back to "darwin" if the host triple doesn't start with darwin (e.g.
 /// when sx is cross-built on Linux for macOS).
-fn macosTripleForArch(allocator: std.mem.Allocator, arch: []const u8) ![]const u8 {
+pub fn macosTripleForArch(allocator: std.mem.Allocator, arch: []const u8) ![]const u8 {
     const host = sx.llvm_api.c.LLVMGetDefaultTargetTriple();
     defer sx.llvm_api.c.LLVMDisposeMessage(host);
     const span = std.mem.span(host);
@@ -485,7 +491,7 @@ fn macosTripleForArch(allocator: std.mem.Allocator, arch: []const u8) ![]const u
     return std.fmt.allocPrint(allocator, "{s}-apple-{s}", .{ arch, os_suffix });
 }
 
-fn parseOptLevel(s: []const u8) ?sx.target.TargetConfig.OptLevel {
+pub fn parseOptLevel(s: []const u8) ?sx.target.TargetConfig.OptLevel {
     if (std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "0")) return .none;
     if (std.mem.eql(u8, s, "less") or std.mem.eql(u8, s, "1")) return .less;
     if (std.mem.eql(u8, s, "default") or std.mem.eql(u8, s, "2")) return .default;
@@ -500,6 +506,7 @@ fn printUsage() void {
         \\Commands:
         \\  run    Build and run immediately
         \\  build  Build binary in current directory
+        \\  test   Discover and run @test blocks (`sx test --help` for options)
         \\  ir     Print LLVM IR to stdout
         \\  asm    Emit assembly (.s) file
         \\  lsp    Start language server (LSP)
@@ -762,18 +769,6 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
     };
     timer.record("imports");
 
-    // Build artifacts live in a directory no other invocation writes, so
-    // concurrent builds from one cwd each link their own objects.
-    const tmp_root = ".sx-tmp";
-    var build_id: u64 = undefined;
-    io.random(std.mem.asBytes(&build_id));
-    const tmp_dir = try std.fmt.allocPrint(allocator, tmp_root ++ "/build-{x:0>16}", .{build_id});
-    try std.Io.Dir.createDirPath(.cwd(), io, tmp_dir);
-    defer {
-        std.Io.Dir.deleteTree(.cwd(), io, tmp_dir) catch {};
-        std.Io.Dir.deleteDir(.cwd(), io, tmp_root) catch {};
-    }
-
     // Codegen only. There is NO auto-emit / auto-link: the build is driven
     // entirely by the sx `defaultPipeline` (or a user `@run @onBuild(...)`
     // override), invoked after codegen below. `@emitObject` (verify + object
@@ -794,6 +789,33 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
 
     comp.renderDiagnostics();
 
+    _ = try emitAndLinkCompilation(allocator, io, &comp, output_path, target_config, timer, false);
+}
+
+/// Emit object(s), compile C imports, and invoke the sx build driver
+/// (`defaultPipeline` or `@onBuild`) to link a codegen'd `Compilation` into
+/// `output_path`. Returns the resolved final output path.
+pub fn emitAndLinkCompilation(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    comp: *sx.core.Compilation,
+    output_path: []const u8,
+    target_config: sx.target.TargetConfig,
+    timer: *Timing,
+    quiet: bool,
+) ![]const u8 {
+    // Build artifacts live in a directory no other invocation writes, so
+    // concurrent builds from one cwd each link their own objects.
+    const tmp_root = ".sx-tmp";
+    var build_id: u64 = undefined;
+    io.random(std.mem.asBytes(&build_id));
+    const tmp_dir = try std.fmt.allocPrint(allocator, tmp_root ++ "/build-{x:0>16}", .{build_id});
+    try std.Io.Dir.createDirPath(.cwd(), io, tmp_dir);
+    defer {
+        std.Io.Dir.deleteTree(.cwd(), io, tmp_dir) catch {};
+        std.Io.Dir.deleteDir(.cwd(), io, tmp_root) catch {};
+    }
+
     // Read after lowering, which splices each taken module-scope `inline if` /
     // `inline match` / `inline for` group into the root: until then a group's
     // `@library` and `@framework` declarations sit inside its driver.
@@ -803,7 +825,7 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
 
     // Compile C sources from @import c blocks to .o files
     timer.mark();
-    const c_obj_paths = compileCForBuild(allocator, io, &comp, tmp_dir) catch {
+    const c_obj_paths = compileCForBuild(allocator, io, comp, tmp_dir) catch {
         std.debug.print("error: C import compilation failed\n", .{});
         return error.CompileError;
     };
@@ -856,7 +878,7 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
     // override) calls `@link` (and `@emitObject`) as actions through these hooks.
     // The ctx lives on this stack frame so it outlives the callback below.
     var build_ctx = BuildHooksCtx{
-        .comp = &comp,
+        .comp = comp,
         .obj_path = obj_path,
         .tmp_dir = tmp_dir,
         .allocator = allocator,
@@ -904,7 +926,7 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
         try bc.setStrings(allocator, table, "targetFrameworkPaths", merged_config.framework_paths);
         // C companion objects / link libraries for the sx driver's
         // `@cObjectPaths()` / `@linkLibraries()` primitives. Slices reference
-        // compileWithTimer locals that outlive the callback.
+        // emitAndLinkCompilation locals that outlive the callback.
         bc.c_object_paths = c_obj_paths;
         bc.link_libraries = try linkLibraries(allocator, libs, comp.ir_module.?);
         try bc.setString(allocator, table, "outputPath", final_output);
@@ -951,9 +973,10 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
     // requested via `--bundle`/`--apk` but no bundler was registered). The CLI
     // bundle flags only feed `BuildConfig` (bundle_path/id/…) — there is no Zig
     // bundler shim; bundling is entirely sx-driven. A `false` return fails the build.
+    timer.mark();
     if (comp.getPostLinkCallback()) |fid| {
         const ret = comp.invokeByFuncId(fid, comp.getPostLinkTakesOptions()) catch |err| {
-            printInterpBailDiag(&comp, "post-link callback", err);
+            printInterpBailDiag(comp, "post-link callback", err);
             return error.CompileError;
         };
         if (ret.asBool() == false) {
@@ -963,7 +986,7 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
     } else {
         // No override → run the force-lowered stdlib `defaultPipeline`.
         const ret_opt = comp.invokeByName("defaultPipeline", true) catch |err| {
-            printInterpBailDiag(&comp, "default build pipeline", err);
+            printInterpBailDiag(comp, "default build pipeline", err);
             return error.CompileError;
         };
         if (ret_opt) |ret| {
@@ -976,16 +999,20 @@ fn compileWithTimer(allocator: std.mem.Allocator, io: std.Io, input_path: []cons
             return error.CompileError;
         }
     }
+    timer.record("link");
 
     // Post-process wasm HTML: inject content hash for cache busting
     if (merged_config.isEmscripten() and std.mem.endsWith(u8, final_output, ".html")) {
         sx.target.postProcessWasmHtml(allocator, io, final_output);
     }
 
-    std.debug.print("compiled: {s}\n", .{final_output});
-    if (target_config.emit_obj) {
-        std.debug.print("debug object kept: {s} (DWARF; run lldb/gdb from the project root)\n", .{obj_path});
+    if (!quiet) {
+        std.debug.print("compiled: {s}\n", .{final_output});
+        if (target_config.emit_obj) {
+            std.debug.print("debug object kept: {s} (DWARF; run lldb/gdb from the project root)\n", .{obj_path});
+        }
     }
+    return final_output;
 }
 
 fn runAOT(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, target_config: sx.target.TargetConfig, timer: *Timing, enable_cache: bool, stdlib_paths: []const []const u8) !void {
@@ -1025,7 +1052,7 @@ fn runAOT(allocator: std.mem.Allocator, io: std.Io, input_path: []const u8, targ
 /// cache-off — slower but never stale.
 var g_compiler_hash: ?u64 = null;
 var g_compiler_hash_computed: bool = false;
-fn compilerSelfHash(allocator: std.mem.Allocator, io: std.Io) ?u64 {
+pub fn compilerSelfHash(allocator: std.mem.Allocator, io: std.Io) ?u64 {
     if (g_compiler_hash_computed) return g_compiler_hash;
     g_compiler_hash_computed = true;
     const exe_path = sx.imports.selfExePath(allocator) catch return null;
@@ -1036,7 +1063,7 @@ fn compilerSelfHash(allocator: std.mem.Allocator, io: std.Io) ?u64 {
     return g_compiler_hash;
 }
 
-fn computeCacheKey(source: [:0]const u8, import_sources: *const std.StringHashMap([:0]const u8), target_config: sx.target.TargetConfig, compiler_hash: u64) u64 {
+pub fn computeCacheKey(source: [:0]const u8, import_sources: *const std.StringHashMap([:0]const u8), target_config: sx.target.TargetConfig, compiler_hash: u64) u64 {
     const Wyhash = std.hash.Wyhash;
     var key = Wyhash.hash(compiler_hash, source);
 
@@ -1253,7 +1280,7 @@ fn loadLibrary(allocator: std.mem.Allocator, lib_name: []const u8, user_lib_path
 }
 
 // Simple timing helper — records stage durations and prints a summary table.
-const Timing = struct {
+pub const Timing = struct {
     const max_entries = 16;
 
     enabled: bool,
@@ -1263,7 +1290,7 @@ const Timing = struct {
     count: usize,
     last: ?std.Io.Timestamp,
 
-    fn init(io: std.Io, enabled: bool) Timing {
+    pub fn init(io: std.Io, enabled: bool) Timing {
         return .{
             .enabled = enabled,
             .io = io,
@@ -1274,11 +1301,11 @@ const Timing = struct {
         };
     }
 
-    fn mark(self: *Timing) void {
+    pub fn mark(self: *Timing) void {
         if (self.enabled) self.last = std.Io.Timestamp.now(self.io, .awake);
     }
 
-    fn record(self: *Timing, name: []const u8) void {
+    pub fn record(self: *Timing, name: []const u8) void {
         if (!self.enabled) return;
         const now = std.Io.Timestamp.now(self.io, .awake);
         const elapsed_ns: u64 = if (self.last) |prev| @intCast(prev.durationTo(now).nanoseconds) else 0;
@@ -1290,7 +1317,7 @@ const Timing = struct {
         self.last = now;
     }
 
-    fn printAll(self: *const Timing) void {
+    pub fn printAll(self: *const Timing) void {
         if (!self.enabled or self.count == 0) return;
         var total_ns: u64 = 0;
         for (self.durations_ns[0..self.count]) |d| total_ns += d;

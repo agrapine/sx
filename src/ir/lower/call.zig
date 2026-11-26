@@ -3061,6 +3061,7 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
         .@"@volatileStore",
         .@"@simdSplat",
         .@"@isComptime",
+        .@"@tests",
         .@"@error",
         .@"@vaStart",
         .@"@vaArg",
@@ -3412,6 +3413,7 @@ fn isAtomicIntrinsic(name: []const u8) bool {
         .@"@volatileLoad",
         .@"@volatileStore",
         .@"@isComptime",
+        .@"@tests",
         .@"@error",
         .@"@vaStart",
         .@"@vaArg",
@@ -3626,6 +3628,7 @@ fn isVolatileIntrinsic(name: []const u8) bool {
         => true,
 
         .@"@isComptime",
+        .@"@tests",
         .@"@error",
         .@"@vaStart",
         .@"@vaArg",
@@ -4333,6 +4336,7 @@ fn isReflectionCall(name: []const u8) bool {
         .@"@rawMakeAny",
         .@"@typeInfo",
         .@"@isComptime",
+        .@"@tests",
         .@"@error",
         .@"@envType",
         .@"@envOf",
@@ -5340,6 +5344,12 @@ pub fn tryLowerReflectionCall(self: *Lowering, name: []const u8, c: *const ast.C
         // op decides per backend (it can't fold here, since the same IR
         // serves both). Lets stdlib gate a comptime-only diagnostic branch.
         return self.builder.emit(.{ .is_comptime = {} }, .bool);
+    }
+    if (std.mem.eql(u8, name, "@tests")) {
+        if (self.ensureTestEntriesSliceGlobal()) |g| {
+            return self.builder.emit(.{ .global_get = g.gid }, g.ty);
+        }
+        return self.builder.constInt(0, .void);
     }
     if (std.mem.eql(u8, name, "__interp_print_frames")) {
         // Backs `trace.printInterpreterFrames()`: dumps the interp call

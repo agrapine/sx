@@ -54,6 +54,8 @@ run_check "resolver-target xfail set"         ./tests/resolver-target/run_resolv
 run_check "wasm32 function values"            ./tests/wasm_function_values.sh
 run_check "ir-dump honours --target"          ./tests/ir_dump_target.sh
 run_check "install.sh verifies SHA256"        ./tests/install_sh.sh
+run_check "sx test CLI & runner"              ./tests/sx_test_cli.sh
+run_check "stdlib tests (sx test)"            ./zig-out/bin/sx test library/modules/std
 
 if [[ $QUICK -eq 0 ]]; then
     # Rebuilds in every optimize mode. Debug-only testing is how both the

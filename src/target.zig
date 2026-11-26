@@ -86,6 +86,10 @@ pub const TargetConfig = struct {
     /// `chdir` shouldn't run in JIT mode because it would mutate the host
     /// sx process's CWD.
     is_aot: bool = false,
+    /// True when compiling a test binary (`sx test`). Exposes `@host.isTest == true`,
+    /// activates `@test(...)` blocks in targeted files, and hands the entry
+    /// point to the stdlib test runner instead of any user `main`.
+    is_test: bool = false,
     /// Keep the DWARF-bearing object file after linking (`--emit-obj`) so a
     /// debugger can step the binary: macOS resolves via the debug map → the
     /// `.o`; Linux carries DWARF in the binary directly. Implies `-O0` unless

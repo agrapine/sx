@@ -62,6 +62,7 @@ const lower_build_block = @import("lower/build_block.zig");
 const lower_juxtaposition = @import("lower/juxtaposition.zig");
 const lower_open_set = @import("lower/open_set.zig");
 const lower_bound = @import("lower/bound.zig");
+const lower_tests = @import("lower/tests.zig");
 
 const TypeId = types.TypeId;
 const StringId = types.StringId;
@@ -1119,6 +1120,16 @@ pub const Lowering = struct {
     trace_push_fid: ?FuncId = null, // extern `sx_trace_push` (from library/vendors/sx_trace_runtime/sx_trace.c)
     trace_clear_fid: ?FuncId = null, // extern `sx_trace_clear`
     needs_trace_runtime: bool = false, // set when lowering emits a trace push/clear; signals Compilation to auto-link sx_trace.c
+    /// Canonical file paths whose `@test(...)` declarations should be compiled
+    /// when `target_config.is_test` is true.
+    test_target_files: []const []const u8 = &.{},
+    /// File path → source bytes (from Compilation), used to compute line numbers for `@test(...)`.
+    import_sources: ?*const std.StringHashMap([:0]const u8) = null,
+    /// Active `@test(...)` declarations collected during Pass 0a in test mode.
+    collected_tests: std.ArrayList(CollectedTest) = .empty,
+    /// Global backing `@tests() -> []@TestEntry`, lazily reserved and populated by `lowerTests`.
+    test_entries_slice_gid: ?inst_mod.GlobalId = null,
+    test_entry_slice_ty: ?TypeId = null,
     marked_error_expr: ?struct { node: *const Node, pure_only: bool } = null,
     /// A written lambda literal's env struct, interned once for the typer and
     /// the lowering alike, keyed by the literal.
@@ -1509,6 +1520,70 @@ pub const Lowering = struct {
     };
 
     pub const ConstValueFrame = struct { value: *const Node, parent: ?*const ConstValueFrame };
+
+    pub const CollectedTest = struct {
+        name: []const u8,
+        scope: []const u8,
+        file: []const u8,
+        line: i32,
+        stage: ast.TestStage,
+        check_leaks: bool,
+        serial: bool,
+        skip: ?[]const u8,
+        body_fn_name: []const u8,
+        body_decl_node: *ast.Node,
+        fn_decl: *ast.FnDecl,
+    };
+
+    pub fn isTestMode(self: *const Lowering) bool {
+        return if (self.target_config) |tc| tc.is_test else false;
+    }
+
+    pub fn isTestRunnerFile(self: *const Lowering, file: ?[]const u8) bool {
+        const f = file orelse return false;
+        for (self.stdlib_paths) |root| {
+            const candidate = contracts.candidatePath(self.alloc, root, "modules/test_runner.sx") catch continue;
+            if (imports_mod.sameFileIdentity(self.alloc, f, candidate)) return true;
+        }
+        return std.mem.endsWith(u8, f, "modules/test_runner.sx");
+    }
+
+    pub fn isTestRunnerFn(self: *const Lowering, fd: *const ast.FnDecl) bool {
+        return self.isTestRunnerFile(fd.body.source_file orelse self.current_source_file);
+    }
+
+    pub fn isTestTargetFile(self: *const Lowering, file: []const u8) bool {
+        if (self.test_target_files.len == 0) return true;
+        for (self.test_target_files) |target| {
+            if (std.mem.eql(u8, file, target)) return true;
+            if (imports_mod.sameFileIdentity(self.alloc, file, target)) return true;
+        }
+        return false;
+    }
+
+    pub fn ensureTestEntriesSliceGlobal(self: *Lowering) ?struct { gid: inst_mod.GlobalId, ty: TypeId } {
+        if (self.test_entries_slice_gid) |gid| {
+            return .{ .gid = gid, .ty = self.test_entry_slice_ty.? };
+        }
+        const entry_ty = self.module.types.findByName(self.module.types.internString("@TestEntry")) orelse return null;
+        const slice_ty = self.module.types.sliceOf(entry_ty);
+        const init_fields = self.alloc.alloc(inst_mod.ConstantValue, 2) catch @panic("out of memory");
+        init_fields[0] = .null_val;
+        init_fields[1] = .{ .int = 0 };
+        const gid = self.module.addGlobal(.{
+            .name = self.module.types.internString("__sx_test_entries_slice"),
+            .ty = slice_ty,
+            .init_val = .{ .aggregate = init_fields },
+            .is_const = true,
+            .is_extern = false,
+        });
+        self.test_entries_slice_gid = gid;
+        self.test_entry_slice_ty = slice_ty;
+        return .{ .gid = gid, .ty = slice_ty };
+    }
+
+    pub const collectActiveTests = lower_tests.collectActiveTests;
+    pub const lowerTests = lower_tests.lowerTests;
 
     pub const StructConstInfo = struct {
         value: *const Node,

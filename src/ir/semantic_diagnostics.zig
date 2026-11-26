@@ -480,6 +480,7 @@ pub const UnknownTypeChecker = struct {
             .error_type_expr,
             .caller_site,
             .error_directive,
+            .test_decl,
             .pack_index_type_expr,
             .comptime_pack_ref,
             .null_literal,
