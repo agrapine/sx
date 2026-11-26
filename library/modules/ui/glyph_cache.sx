@@ -8,6 +8,10 @@
 @import "vendors/stb_image/stb_image.sx";
 @import "modules/ui/types.sx";
 
+inline if @host.os == .macos or @host.os == .ios {
+    @import "modules/ui/coretext.sx";
+}
+
 // Cached glyph data with UV coordinates into the atlas texture
 CachedGlyph :: struct {
     uvX: f32;
@@ -19,6 +23,8 @@ CachedGlyph :: struct {
     offsetX: f32;
     offsetY: f32;
     advance: f32;
+    // Its pixels are RGBA in the colour atlas, not coverage in the glyph one.
+    color: bool = false;
 }
 
 // Cache entry: key + glyph data
@@ -40,6 +46,8 @@ dequantizeSize :: (q: u16) -> f32 {
 // Shaped glyph — output of text shaping (positioned glyph with index)
 ShapedGlyph :: struct {
     glyphIndex: u16;
+    // The face the glyph is an index of; null for a fontless glyph.
+    face: ?*Face = null;
     byteOffset: i64;  // first byte of the codepoint this glyph comes from
     x: f32;       // horizontal position (logical units, cumulative)
     y: f32;       // vertical offset (logical units)
@@ -174,15 +182,28 @@ private featureTag :: (name: string) -> u32 {
     name[0].(u32) | (name[1].(u32) << 8) | (name[2].(u32) << 16) | (name[3].(u32) << 24)
 }
 
-// A font file loaded under the family and weight its app names it by.
+// The CSS names of the system families: `addSystemFaces` loads the host's
+// proportional system font under the first and its monospaced one under the
+// second.
+SYSTEM_UI :: "system-ui";
+UI_MONOSPACE :: "ui-monospace";
+
+// A font loaded under the family and weight its app names it by: a font file,
+// or on the Apple hosts a font CoreText gives.
 Face :: struct {
     family: string = "";
     weight: i64 = WEIGHT_REGULAR;
-    // Its index among its cache's faces.
+    // Its index among its cache's faces and fallbacks.
     index: u64;
 
     fontInfo: *void = null;   // heap-allocated stbtt_fontinfo (256 bytes)
-    fontData: string;         // the font file's bytes, which stbtt and the shaper read in place
+    fontData: string = "";    // the font file's bytes, which stbtt and the shaper read in place
+
+    // The CTFontRef CoreText shapes and draws a system face in; null for a
+    // face of a font file.
+    system: ?*void = null;
+    // Its glyphs are colour images.
+    color: bool = false;
 
     // Vertical metrics in font units; `getAscent` and `getLineHeight` scale
     // them per fontSize.
@@ -195,8 +216,19 @@ Face :: struct {
     shapeFont: *void = null;
     unitsPerEm: u16 = 0;
 
+    // A fontSize is the height from the face's ascent to its descent.
     scaleForSize :: (self: *Face, fontSize: f32) -> f32 {
-        stb_truetype.stbtt_ScaleForPixelHeight(self.fontInfo, fontSize)
+        fontSize / (self.ascent - self.descent)
+    }
+
+    // The em of text of `fontSize` in this face, in the units of the size.
+    emForSize :: (self: *Face, fontSize: f32) -> f32 {
+        self.scaleForSize(fontSize) * self.unitsPerEm
+    }
+
+    // The fontSize whose em is `em`.
+    sizeForEm :: (self: *Face, em: f32) -> f32 {
+        em * (self.ascent - self.descent) / self.unitsPerEm
     }
 
     getAscent :: (self: *Face, fontSize: f32) -> f32 {
@@ -207,6 +239,24 @@ Face :: struct {
         s := self.scaleForSize(fontSize);
         (self.ascent - self.descent + self.lineGap) * s
     }
+
+    // The face holds a glyph for the code point `cp`.
+    covers :: (self: *Face, cp: i64) -> bool {
+        if font := self.system {
+            inline if @host.os == .macos or @host.os == .ios {
+                return coretext.covers(font, cp);
+            }
+        }
+        if self.fontInfo == null { return false; }
+        stb_truetype.stbtt_FindGlyphIndex(self.fontInfo, cp.(i32)) != 0
+    }
+}
+
+// The fontSize the glyphs of `face` take in text of `fontSize` set in
+// `primary`: the one that gives them the em of `primary`.
+sizeIn :: (face: *Face, primary: *Face, fontSize: f32) -> f32 {
+    if face == primary { return fontSize; }
+    face.sizeForEm(primary.emForSize(fontSize))
 }
 
 // Pack (face, glyphIndex, sizeQuantized) into one word for fast comparison.
@@ -218,25 +268,110 @@ private glyphSlot :: (key: u64, mask: i64) -> i64 {
     ((key * 0x9E3779B97F4A7C15) >> 40).(i64) & mask
 }
 
+// The code point of the UTF-8 sequence at `at` of `text`, and its bytes. A
+// byte that opens no whole sequence is U+FFFD of one byte.
+private Codepoint :: struct {
+    cp: i64;
+    len: i64;
+}
+
+private codepointAt :: (text: string, at: i64) -> Codepoint {
+    if n := encoding.utf8SeqLen(text[at]) {
+        if at + n <= text.len {
+            if cp := encoding.decodeUtf8(text[at..at + n]) { return Codepoint{ cp = cp, len = n }; }
+        }
+    }
+    Codepoint{ cp = 0xFFFD, len = 1 }
+}
+
+private VARIATION_SELECTOR_16 :: 0xFE0F;
+
+// A code point that joins the one before it and is set in its face: a
+// combining mark, a joiner, a variation selector, an emoji modifier, a
+// keycap, or a tag.
+private attaches :: (cp: i64) -> bool {
+    (0x0300 <= cp and cp <= 0x036F) or cp == 0x200C or cp == 0x200D or
+        (0xFE00 <= cp and cp <= 0xFE0F) or cp == 0x20E3 or
+        (0x1F3FB <= cp and cp <= 0x1F3FF) or (0xE0020 <= cp and cp <= 0xE007F)
+}
+
+// A texture glyphs pack into on shelves, and the copy of its pixels the
+// cache writes. Its texture opens with the first glyph packed into it.
+Atlas :: struct {
+    format: TextureFormat;
+    textureId: u32 = 0;
+    width: i32 = 0;
+    height: i32 = 0;
+    bitmap: [*]u8 = null;
+    shelfY: i32 = 0;
+    shelfHeight: i32 = 0;
+    cursorX: i32 = 0;
+    // The pixels changed since the texture last took them.
+    dirty: bool = false;
+
+    bytesPerPixel :: (self: *Atlas) -> i64 {
+        if self.format == .rgba8 then 4 else 1
+    }
+
+    isOpen :: (self: *Atlas) -> bool { self.bitmap != null }
+}
+
+private ATLAS_PADDING :i32: 1;
+
+// Where `w` by `h` pixels pack into `atlas` on its shelves; null when they do
+// not fit.
+private tryPack :: (atlas: *Atlas, w: i32, h: i32) -> ?PackResult {
+    paddedW := w + ATLAS_PADDING;
+    paddedH := h + ATLAS_PADDING;
+
+    // Try fitting on the current shelf
+    effH := if atlas.shelfHeight > paddedH then atlas.shelfHeight else paddedH;
+    if atlas.cursorX + paddedW <= atlas.width and atlas.shelfY + effH <= atlas.height {
+        result := PackResult{ x = atlas.cursorX, y = atlas.shelfY };
+        atlas.cursorX += paddedW;
+        if paddedH > atlas.shelfHeight {
+            atlas.shelfHeight = paddedH;
+        }
+        return result;
+    }
+
+    // Start a new shelf
+    newShelfY := atlas.shelfY + atlas.shelfHeight;
+    if newShelfY + paddedH <= atlas.height and paddedW <= atlas.width {
+        atlas.shelfY = newShelfY;
+        atlas.shelfHeight = paddedH;
+        atlas.cursorX = paddedW;
+        return PackResult{ x = 0, y = newShelfY };
+    }
+    null
+}
+
+private flushGl :: (atlas: *Atlas) {
+    if !atlas.dirty { return; }
+    glBindTexture(GL_TEXTURE_2D, atlas.textureId);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    if atlas.format == .rgba8 {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, atlas.width, atlas.height, GL_RGBA, GL_UNSIGNED_BYTE, atlas.bitmap);
+    } else {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, atlas.width, atlas.height, GL_RED, GL_UNSIGNED_BYTE, atlas.bitmap);
+    }
+    atlas.dirty = false;
+}
+
 // Dynamic glyph cache with on-demand rasterization and texture atlas packing.
-// The glyphs of every face it holds pack into its one atlas.
+// The coverage of the glyphs of every face it holds packs into its one glyph
+// atlas, and the glyphs of colour faces into its colour atlas.
 GlyphCache :: struct {
     // The faces loaded, in the order they were.
     faces: List(*Face);
+    // The faces text falls back to, in order, for a code point its own face
+    // holds no glyph for.
+    fallbacks: List(*Face);
 
-    // Atlas texture (GPU)
-    textureId: u32;
-    atlasWidth: i32;
-    atlasHeight: i32;
-
-    // Atlas bitmap (CPU-side for updates)
-    bitmap: [*]u8;
-
-    // Shelf packer state
-    shelfY: i32;
-    shelfHeight: i32;
-    cursorX: i32;
-    padding: i32;
+    // The atlas of glyph coverage, one byte a pixel.
+    glyphs: Atlas = .{ format = .r8 };
+    // The atlas of colour glyphs, RGBA with straight alpha.
+    colors: Atlas = .{ format = .rgba8 };
 
     // Glyph lookup cache
     entries: List(GlyphEntry);
@@ -245,9 +380,6 @@ GlyphCache :: struct {
     // each slot is the index into `entries` of the glyph it holds, null while
     // it holds none. Its capacity is a power of 2.
     hashSlots: []?i32;
-
-    // Dirty tracking for texture upload
-    dirty: bool;
 
     // HiDPI: physical pixels per logical pixel (e.g. 2.0 on Retina)
     dpiScale: f32;
@@ -265,51 +397,58 @@ GlyphCache :: struct {
     // through `gpu` instead of raw GL.
     gpu: ?GPU = null;
 
-    // Opens the atlas with no face in it; `addFace` loads each one.
+    // Opens the glyph atlas with no face in it; `addFace` loads each one.
     init :: (self: *GlyphCache) {
         // The cache may be uninitialized (`= ---`) apart from a GPU dispatch
         // set before `init`.
         gpu := self.gpu;
         self.* = .{ gpu = gpu, parentAllocator = context.allocator };
-
-        // Allocate atlas bitmap
-        self.atlasWidth = GLYPH_ATLAS_W;
-        self.atlasHeight = GLYPH_ATLAS_H;
-        bitmapSize : i64 = self.atlasWidth * self.atlasHeight;
-        self.bitmap = self.parentAllocator.allocBytes(bitmapSize);
-        c.memset(self.bitmap, 0, bitmapSize);
-
-        // Shelf packer init
-        self.shelfY = 0;
-        self.shelfHeight = 0;
-        self.cursorX = 0;
-        self.padding = 1;
-
-        self.dirty = false;
         self.dpiScale = 1.0;
         self.invDpi = 1.0;
-
         self.hashSlots = self.emptySlots(256);
+        self.openAtlas(*self.glyphs);
+    }
 
-        // Create the atlas texture. In GPU-protocol mode we create empty and
-        // let the first `flush()` push the (zero-initialized) bitmap via
-        // updateTextureRegion — same result as the GL path's glTexImage2D
-        // with the zeroed bitmap, but works whether or not the backend
-        // accepts CPU pixel pointers at create time.
+    // The texture glyphs of `face` sample.
+    textureOf :: (self: *GlyphCache, color: bool) -> u32 {
+        if color then self.colors.textureId else self.glyphs.textureId
+    }
+
+    // The glyph atlas's texture, which a frame's renderer begins on.
+    textureId :: (self: *GlyphCache) -> u32 { self.glyphs.textureId }
+
+    // Allocates the atlas's pixels, zeroed, and makes its texture. In
+    // GPU-protocol mode the texture is created empty and the first upload
+    // pushes the zeroed pixels.
+    openAtlas :: (self: *GlyphCache, atlas: *Atlas) {
+        atlas.width = GLYPH_ATLAS_W;
+        atlas.height = GLYPH_ATLAS_H;
+        size : i64 = atlas.width * atlas.height * atlas.bytesPerPixel();
+        atlas.bitmap = self.parentAllocator.allocBytes(size);
+        c.memset(atlas.bitmap, 0, size);
         if self.gpu != null {
-            self.textureId = self.gpu.createTexture(
-                self.atlasWidth, self.atlasHeight, .r8, null);
-            self.dirty = true;
+            atlas.textureId = self.gpu.createTexture(atlas.width, atlas.height, atlas.format, null);
+            atlas.dirty = true;
         } else {
-            glGenTextures(1, *self.textureId);
-            glBindTexture(GL_TEXTURE_2D, self.textureId);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, self.atlasWidth, self.atlasHeight, 0, GL_RED, GL_UNSIGNED_BYTE, self.bitmap);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            atlas.textureId = self.glTexture(atlas);
         }
+    }
+
+    glTexture :: (self: *GlyphCache, atlas: *Atlas) -> u32 {
+        tex : u32 = 0;
+        glGenTextures(1, *tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        if atlas.format == .rgba8 {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, atlas.width, atlas.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, atlas.bitmap);
+        } else {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, atlas.width, atlas.height, 0, GL_RED, GL_UNSIGNED_BYTE, atlas.bitmap);
+        }
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        tex
     }
 
     // Loads the font file at `path` as the face of `family` at `weight`: an
@@ -328,7 +467,7 @@ GlyphCache :: struct {
         face := self.parentAllocator.make(Face{
             family = self.parentAllocator.clone(family),
             weight = weight,
-            index = self.faces.len.(u64),
+            index = self.faceCount(),
             fontData = fontData,
         });
 
@@ -343,19 +482,66 @@ GlyphCache :: struct {
         face.ascent = ascentI;
         face.descent = descentI;
         face.lineGap = linegapI;
+        face.unitsPerEm = (1.0 / stb_truetype.stbtt_ScaleForMappingEmToPixels(face.fontInfo, 1.0) + 0.5).(u16);
 
         face.shapeCtx = kb_text_shape.kbts_CreateShapeContext(null, null);
         if face.shapeCtx != null {
             face.shapeFont = kb_text_shape.kbts_ShapePushFontFromMemory(face.shapeCtx, fontData.ptr, fontData.len.(i32), 0);
-            kbInfo : KbtsFontInfo2_1 = ---;
-            c.memset(*kbInfo, 0, @sizeOf(KbtsFontInfo2_1));
-            kbInfo.base.size = @sizeOf(KbtsFontInfo2_1);
-            kb_text_shape.kbts_GetFontInfo2(face.shapeFont, *kbInfo);
-            face.unitsPerEm = kbInfo.unitsPerEm;
         }
 
         self.faces.append(face);
         true
+    }
+
+    // How many faces and fallbacks the cache holds.
+    faceCount :: (self: *GlyphCache) -> u64 {
+        (self.faces.len + self.fallbacks.len).(u64)
+    }
+
+    // Loads the system fonts of the host: SF Pro as `SYSTEM_UI` and SF Mono
+    // as `UI_MONOSPACE`, each at the weights 100 to 900, and the cascade
+    // list CoreText falls back through from the system font as the cache's
+    // fallbacks. CoreText finds each, and shapes and draws its text. False
+    // when CoreText gives no system font, and the cache holds no face for it.
+    addSystemFaces :: (self: *GlyphCache) -> bool {
+        inline if @host.os == .macos or @host.os == .ios {
+            weight : i64 = 100;
+            while weight <= 900 {
+                sans := coretext.systemFont(false, weight) ?? return false;
+                self.faces.append(self.systemFace(sans, SYSTEM_UI, weight));
+                mono := coretext.systemFont(true, weight) ?? return false;
+                self.faces.append(self.systemFace(mono, UI_MONOSPACE, weight));
+                weight += 100;
+            }
+            fonts := List(*void){};
+            coretext.cascade(self.faces.items[0].system ?? return false, *fonts);
+            for font in fonts {
+                self.fallbacks.append(self.systemFace(font, "", WEIGHT_REGULAR));
+            }
+            fonts.deinit();
+            return true;
+        } else {
+            @error("addSystemFaces: the system fonts of this host are not loaded");
+        }
+    }
+
+    systemFace :: (self: *GlyphCache, font: *void, family: string, weight: i64) -> *Face {
+        inline if @host.os == .macos or @host.os == .ios {
+            m := coretext.metrics(font);
+            self.parentAllocator.make(Face{
+                family = family,
+                weight = weight,
+                index = self.faceCount(),
+                system = font,
+                color = coretext.isColor(font),
+                ascent = m.ascent,
+                descent = m.descent,
+                lineGap = m.leading,
+                unitsPerEm = m.unitsPerEm.(u16),
+            })
+        } else {
+            @error("systemFace: CoreText is on the Apple hosts alone");
+        }
     }
 
     // The face text that names `family` and `weight` is set in: the one of
@@ -381,6 +567,24 @@ GlyphCache :: struct {
         best
     }
 
+    // The face the code point `cp` of text set in `face` is drawn in: `face`
+    // when it holds a glyph for it, else the first fallback that does, else
+    // `face`. Before a variation selector 16, a colour face that holds it
+    // comes first.
+    faceOfCodepoint :: (self: *GlyphCache, face: *Face, cp: i64, emoji: bool) -> *Face {
+        if emoji {
+            if face.color and face.covers(cp) { return face; }
+            for f in self.fallbacks {
+                if f.color and f.covers(cp) { return f; }
+            }
+        }
+        if face.covers(cp) { return face; }
+        for f in self.fallbacks {
+            if f.covers(cp) { return f; }
+        }
+        face
+    }
+
     // Look up or rasterize a glyph of `face`, returning a pointer to its
     // cached entry.
     getOrRasterize :: (self: *GlyphCache, face: *Face, glyphIndex: u16, fontSize: f32) -> *CachedGlyph {
@@ -397,9 +601,15 @@ GlyphCache :: struct {
             slot = (slot + 1) & mask;
         }
 
+        if font := face.system {
+            inline if @host.os == .macos or @host.os == .ios {
+                return self.rasterizeSystem(face, font, glyphIndex, dequantizeSize(sizeQ), key);
+            }
+        }
+
         // Cache miss — rasterize
         actualSize := dequantizeSize(sizeQ);
-        scale := stb_truetype.stbtt_ScaleForPixelHeight(face.fontInfo, actualSize);
+        scale := face.scaleForSize(actualSize);
 
         // Get glyph bounding box
         x0 : i32 = 0;
@@ -419,7 +629,7 @@ GlyphCache :: struct {
 
         // Zero-size glyph (e.g. space) — cache with advance only
         if glyphW == 0 or glyphH == 0 {
-            entry := GlyphEntry{
+            return self.addEntry(GlyphEntry{
                 key = key,
                 glyph = CachedGlyph{
                     uvX = 0.0, uvY = 0.0, uvW = 0.0, uvH = 0.0,
@@ -427,49 +637,87 @@ GlyphCache :: struct {
                     offsetX = x0, offsetY = y0,
                     advance = advance
                 }
-            };
-            return self.addEntry(entry);
+            });
         }
 
-        // Pack into atlas
-        pack := self.tryPack(glyphW, glyphH);
-        if pack.x < 0 {
-            // Atlas full — grow and retry
-            self.grow();
-            return self.getOrRasterize(face, glyphIndex, fontSize);
-        }
-
-        // Rasterize directly into atlas bitmap
-        destOffset : i64 = pack.y * self.atlasWidth + pack.x;
+        pack := self.pack(*self.glyphs, glyphW, glyphH);
+        destOffset : i64 = pack.y * self.glyphs.width + pack.x;
         stb_truetype.stbtt_MakeGlyphBitmap(
             face.fontInfo,
-            *self.bitmap[destOffset],
+            *self.glyphs.bitmap[destOffset],
             glyphW, glyphH,
-            self.atlasWidth,
+            self.glyphs.width,
             scale, scale,
             glyphIndex
         );
-        self.dirty = true;
-
-        // Compute normalized UV coordinates
-        atlasWf : f32 = self.atlasWidth.(f32);
-        atlasHf : f32 = self.atlasHeight.(f32);
-
-        entry := GlyphEntry{
+        self.glyphs.dirty = true;
+        self.addEntry(GlyphEntry{
             key = key,
-            glyph = CachedGlyph{
-                uvX = pack.x / atlasWf,
-                uvY = pack.y / atlasHf,
-                uvW = glyphW / atlasWf,
-                uvH = glyphH / atlasHf,
-                width = glyphW,
-                height = glyphH,
-                offsetX = x0,
-                offsetY = y0,
-                advance = advance
-            }
-        };
-        return self.addEntry(entry);
+            glyph = self.placed(*self.glyphs, pack, glyphW, glyphH, x0, y0, advance, false),
+        })
+    }
+
+    // A glyph of a system face drawn by CoreText at the em of `fontSize`
+    // in logical units, scaled to the pixels of the cache's dpi: the
+    // optical size CoreText picks from the em is the one text was shaped
+    // at.
+    rasterizeSystem :: (self: *GlyphCache, face: *Face, font: *void, glyphIndex: u16, fontSize: f32, key: u64) -> *CachedGlyph {
+        inline if @host.os == .macos or @host.os == .ios {
+            em := (face.emForSize(fontSize) * self.invDpi).(f64);
+            scale := self.dpiScale.(f64);
+            box := coretext.glyphBox(font, glyphIndex, em, scale) ?? {
+                return self.addEntry(GlyphEntry{
+                    key = key,
+                    glyph = CachedGlyph{
+                        uvX = 0.0, uvY = 0.0, uvW = 0.0, uvH = 0.0,
+                        width = 0.0, height = 0.0,
+                        offsetX = 0.0, offsetY = 0.0,
+                        advance = 0.0,
+                        color = face.color,
+                    }
+                });
+            };
+            atlas := if face.color then *self.colors else *self.glyphs;
+            if !atlas.isOpen() { self.openAtlas(atlas); }
+            pack := self.pack(atlas, box.width, box.height);
+            bpp := atlas.bytesPerPixel();
+            rowBytes : i64 = atlas.width * bpp;
+            at : i64 = pack.y * rowBytes + pack.x * bpp;
+            coretext.drawGlyph(font, glyphIndex, em, scale, box, *atlas.bitmap[at], rowBytes, face.color);
+            atlas.dirty = true;
+            self.addEntry(GlyphEntry{
+                key = key,
+                glyph = self.placed(atlas, pack, box.width, box.height, box.left, -box.top, 0.0, face.color),
+            })
+        } else {
+            @error("rasterizeSystem: CoreText is on the Apple hosts alone");
+        }
+    }
+
+    // The cached glyph of the `w` by `h` pixels packed at `at` in `atlas`.
+    placed :: (self: *GlyphCache, atlas: *Atlas, at: PackResult, w: i32, h: i32, offsetX: i32, offsetY: i32, advance: f32, color: bool) -> CachedGlyph {
+        atlasWf : f32 = atlas.width.(f32);
+        atlasHf : f32 = atlas.height.(f32);
+        CachedGlyph{
+            uvX = at.x / atlasWf,
+            uvY = at.y / atlasHf,
+            uvW = w / atlasWf,
+            uvH = h / atlasHf,
+            width = w,
+            height = h,
+            offsetX = offsetX,
+            offsetY = offsetY,
+            advance = advance,
+            color = color,
+        }
+    }
+
+    // Packs `w` by `h` pixels into `atlas`, which doubles while they do not
+    // fit.
+    pack :: (self: *GlyphCache, atlas: *Atlas, w: i32, h: i32) -> PackResult {
+        if at := tryPack(atlas, w, h) { return at; }
+        self.grow(atlas);
+        self.pack(atlas, w, h)
     }
 
     // Appends `entry` and enters it into the hash table, which doubles past
@@ -519,104 +767,67 @@ GlyphCache :: struct {
         slots
     }
 
-    // Upload dirty atlas to GPU. On the Metal path, defer the upload to
+    // Upload dirty atlases to GL. On the Metal path, defer the upload to
     // end-of-frame (`uploadAtlasToGpu`) — calling `replaceRegion:` against
     // the same R8 MTLTexture multiple times within one frame garbles the
     // contents on iOS-sim Metal. The dirty flag carries over so the final
     // end-of-frame upload picks up every rasterization that happened during
     // the frame's render pass.
     flush :: (self: *GlyphCache) {
-        if self.dirty == false { return; }
         if self.gpu != null { return; }
-        glBindTexture(GL_TEXTURE_2D, self.textureId);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, self.atlasWidth, self.atlasHeight, GL_RED, GL_UNSIGNED_BYTE, self.bitmap);
-        self.dirty = false;
+        flushGl(*self.glyphs);
+        flushGl(*self.colors);
     }
 
     uploadAtlasToGpu :: (self: *GlyphCache) {
         if self.gpu == null { return; }
-        if self.dirty == false { return; }
-        self.gpu.updateTextureRegion(self.textureId, 0, 0,
-            self.atlasWidth, self.atlasHeight, self.bitmap);
-        self.dirty = false;
-    }
-
-    // Shelf-based rectangle packer.
-    // Returns PackResult with x >= 0 on success, x = -1 if no space.
-    tryPack :: (self: *GlyphCache, w: i32, h: i32) -> PackResult {
-        paddedW := w + self.padding;
-        paddedH := h + self.padding;
-
-        // Try fitting on the current shelf
-        effH := if self.shelfHeight > paddedH then self.shelfHeight else paddedH;
-        if self.cursorX + paddedW <= self.atlasWidth and self.shelfY + effH <= self.atlasHeight {
-            result := PackResult{ x = self.cursorX, y = self.shelfY };
-            self.cursorX += paddedW;
-            if paddedH > self.shelfHeight {
-                self.shelfHeight = paddedH;
-            }
-            return result;
+        for atlas in .[*self.glyphs, *self.colors] {
+            if !atlas.dirty { continue; }
+            self.gpu.updateTextureRegion(atlas.textureId, 0, 0, atlas.width, atlas.height, atlas.bitmap);
+            atlas.dirty = false;
         }
-
-        // Start a new shelf
-        newShelfY := self.shelfY + self.shelfHeight;
-        if newShelfY + paddedH <= self.atlasHeight and paddedW <= self.atlasWidth {
-            self.shelfY = newShelfY;
-            self.shelfHeight = paddedH;
-            self.cursorX = paddedW;
-            return PackResult{ x = 0, y = newShelfY };
-        }
-
-        // No space
-        PackResult{ x = -1, y = -1 }
     }
 
     // Grow the atlas by doubling dimensions
-    grow :: (self: *GlyphCache) {
-        newW := self.atlasWidth * 2;
-        newH := self.atlasHeight * 2;
-        newSize : i64 = newW * newH;
+    grow :: (self: *GlyphCache, atlas: *Atlas) {
+        bpp := atlas.bytesPerPixel();
+        newW := atlas.width * 2;
+        newH := atlas.height * 2;
+        newSize : i64 = newW * newH * bpp;
         newBitmap : [*]u8 = (self.parentAllocator.allocBytes(newSize)).([*]u8);
         c.memset(newBitmap, 0, newSize);
 
         // Copy old rows into new bitmap
         y : i32 = 0;
-        while y < self.atlasHeight {
-            oldOff : i64 = y * self.atlasWidth;
-            newOff : i64 = y * newW;
-            c.memcpy(*newBitmap[newOff], *self.bitmap[oldOff], self.atlasWidth);
+        while y < atlas.height {
+            oldOff : i64 = y * atlas.width * bpp;
+            newOff : i64 = y * newW * bpp;
+            c.memcpy(*newBitmap[newOff], *atlas.bitmap[oldOff], atlas.width * bpp);
             y += 1;
         }
 
-        self.parentAllocator.deallocBytes(self.bitmap);
-        self.bitmap = newBitmap;
-        self.atlasWidth = newW;
-        self.atlasHeight = newH;
+        self.parentAllocator.deallocBytes(atlas.bitmap);
+        atlas.bitmap = newBitmap;
+        atlas.width = newW;
+        atlas.height = newH;
 
         // Recreate atlas at the new size.
         if self.gpu != null {
-            self.gpu.destroyTexture(self.textureId);
-            self.textureId = self.gpu.createTexture(newW, newH, .r8, newBitmap);
+            self.gpu.destroyTexture(atlas.textureId);
+            atlas.textureId = self.gpu.createTexture(newW, newH, atlas.format, newBitmap);
         } else {
-            glDeleteTextures(1, *self.textureId);
-            glGenTextures(1, *self.textureId);
-            glBindTexture(GL_TEXTURE_2D, self.textureId);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, newW, newH, 0, GL_RED, GL_UNSIGNED_BYTE, newBitmap);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glDeleteTextures(1, *atlas.textureId);
+            atlas.textureId = self.glTexture(atlas);
         }
 
-        // Recompute UV coordinates for all cached glyphs
+        // Recompute UV coordinates for the glyphs cached in it
+        color := atlas.format == .rgba8;
         atlasWf : f32 = newW.(f32);
         atlasHf : f32 = newH.(f32);
         i : i64 = 0;
         while i < self.entries.len {
             g := *self.entries.items[i].glyph;
-            if g.width > 0.0 {
+            if g.width > 0.0 and g.color == color {
                 g.uvX = g.uvX / 2.0;
                 g.uvY = g.uvY / 2.0;
                 g.uvW = g.width / atlasWf;
@@ -625,7 +836,7 @@ GlyphCache :: struct {
             i += 1;
         }
 
-        self.dirty = false;
+        atlas.dirty = false;
         print("GlyphCache atlas grown\n");
     }
 
@@ -634,17 +845,64 @@ GlyphCache :: struct {
         self.invDpi = 1.0 / scale;
     }
 
-    // Appends the glyphs of `text` shaped in `face` with `features` on to
-    // `into`. Pure ASCII that names no feature takes the fast path, stbtt
+    // Appends the glyphs of `text` set in `face` with `features` on to
+    // `into`. Each code point is drawn in the face `faceOfCodepoint` picks,
+    // and each run of one face is shaped in it at the em of `face`. Pure
+    // ASCII of a font file that names no feature takes the fast path, stbtt
     // byte by byte, which applies none of the face's features, kerning
-    // included. Any other text is shaped by kb_text_shape.
+    // included. A font file shapes any other run by kb_text_shape, a system
+    // face by CoreText.
     shapeInto :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, features: FontFeatures, into: *List(ShapedGlyph)) {
         if text.len == 0 { return; }
-        if features == 0 and isAscii(text) {
+        if features == 0 and face.system == null and isAscii(text) {
             self.shapeAscii(face, text, fontSize, into);
-        } else {
-            self.shapeWithKb(face, text, fontSize, features, into);
+            return;
         }
+        pen : f32 = 0.0;
+        runFace := face;
+        runStart : i64 = 0;
+        i : i64 = 0;
+        while i < text.len {
+            at := codepointAt(text, i);
+            next := i + at.len;
+            f := runFace;
+            if i == 0 or !attaches(at.cp) {
+                emoji := next < text.len and codepointAt(text, next).cp == VARIATION_SELECTOR_16;
+                f = self.faceOfCodepoint(face, at.cp, emoji);
+            }
+            if f != runFace {
+                if i > runStart { pen = self.shapeRun(runFace, face, text, runStart, i, fontSize, features, pen, into); }
+                runFace = f;
+                runStart = i;
+            }
+            i = next;
+        }
+        self.shapeRun(runFace, face, text, runStart, text.len, fontSize, features, pen, into);
+    }
+
+    // Shapes the bytes `start` to `end` of `text` in `face` at the em of
+    // `primary`, appends their glyphs to `into` from the pen `pen`, and
+    // gives the pen past them.
+    shapeRun :: (self: *GlyphCache, face: *Face, primary: *Face, text: string, start: i64, end: i64, fontSize: f32, features: FontFeatures, pen: f32, into: *List(ShapedGlyph)) -> f32 {
+        first := into.len;
+        size := sizeIn(face, primary, fontSize);
+        if font := face.system {
+            inline if @host.os == .macos or @host.os == .ios {
+                self.shapeWithCoreText(face, font, text[start..end], size, features, into);
+            }
+        } else {
+            self.shapeWithKb(face, text[start..end], size, features, into);
+        }
+        p := pen;
+        i := first;
+        while i < into.len {
+            into.items[i].face = face;
+            into.items[i].x += pen;
+            into.items[i].byteOffset += start;
+            p += into.items[i].advance;
+            i += 1;
+        }
+        p
     }
 
     shapeAscii :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, into: *List(ShapedGlyph)) {
@@ -662,6 +920,7 @@ GlyphCache :: struct {
 
             into.append(ShapedGlyph{
                 glyphIndex = glyphIndex,
+                face = face,
                 byteOffset = i,
                 x = total,
                 y = 0.0,
@@ -724,6 +983,43 @@ GlyphCache :: struct {
                 });
                 total += adv;
             }
+        }
+    }
+
+    // CoreText shapes a run of a system face at its em in logical units,
+    // and so at the optical size and tracking of that em.
+    shapeWithCoreText :: (self: *GlyphCache, face: *Face, font: *void, text: string, fontSize: f32, features: FontFeatures, into: *List(ShapedGlyph)) {
+        inline if @host.os == .macos or @host.os == .ios {
+            tags := List(string){};
+            for member in @typeInfo(FontFeatures).enum.fields {
+                if features & member.value.(FontFeatures) { tags.append(member.name); }
+            }
+            // The byte each UTF-16 unit of `text` comes from.
+            units := List(i64){};
+            i : i64 = 0;
+            while i < text.len {
+                at := codepointAt(text, i);
+                units.append(i);
+                if at.cp >= 0x10000 { units.append(i); }
+                i += at.len;
+            }
+            glyphs := List(coretext.RunGlyph){};
+            coretext.shape(font, face.emForSize(fontSize).(f64), text, tags.items, *glyphs);
+            for g in glyphs {
+                into.append(ShapedGlyph{
+                    glyphIndex = g.glyph,
+                    face = face,
+                    byteOffset = units.items[g.unit],
+                    x = g.x.(f32),
+                    y = (0.0 - g.y).(f32),
+                    advance = g.advance.(f32),
+                });
+            }
+            glyphs.deinit();
+            units.deinit();
+            tags.deinit();
+        } else {
+            @error("shapeWithCoreText: CoreText is on the Apple hosts alone");
         }
     }
 }
