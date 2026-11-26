@@ -1,14 +1,13 @@
-// A tui.Session on a pseudo-terminal, driven by a typist thread that waits for
-// text on the screen before it types. A screen model reads what the program
-// writes, and each snapshot is the screen it shows: a field with its dim
-// example, a hidden field filled by a paste with a check refusing then taking
-// it, a menu whose row opens a field, a spinner, a full-screen view with bars,
-// sections, a pane scrolled back, a repaint at a new window size and a box
-// drawn over it, and the errors Escape, ctrl-c and SIGTERM end a prompt with.
-// Braille spinner frames show as '*'.
 @import "modules/std.sx";
 @import "modules/std/atomic.sx";
 @import "modules/std/tui.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/test.sx";
+
+// Formats like `print`, into `out` in place of stdout.
+emit :: (out: *StringBuilder, $fmt: string, ..$args) {
+    @insert buildFormat(fmt, "out");
+}
 
 ROWS :: 16;
 COLS :: 64;
@@ -36,6 +35,13 @@ Vt :: struct {
 
     init :: (rows: i64, cols: i64) -> Vt {
         Vt{ rows = rows, cols = cols, main = blank(rows * cols), alt = blank(rows * cols), seq = .{}, part = .{} }
+    }
+
+    deinit :: (self: *Vt) {
+        mem.free(context.allocator, self.main);
+        mem.free(context.allocator, self.alt);
+        self.seq.deinit();
+        self.part.deinit();
     }
 
     cells :: (self: *Vt) -> []u32 {
@@ -178,7 +184,7 @@ Vt :: struct {
             }
             out.write("\n");
         }
-        if self.caretShown { out.write(format("caret at {},{}\n", self.row, self.col)); }
+        if self.caretShown { emit(out, "caret at {},{}\n", self.row, self.col); }
     }
 }
 
@@ -225,6 +231,7 @@ Rig :: struct {
     shots: StringBuilder;
     steps: []Step;
     stop: atomic.Atomic(i64);
+    alloc: Allocator;
 }
 
 shows :: (rig: *Rig, text: string) -> bool {
@@ -243,8 +250,7 @@ shows :: (rig: *Rig, text: string) -> bool {
 // Feeds what the program writes to the screen model.
 reader :: (arg: *void) -> *void abi(.c) {
     rig : *Rig = arg.(*Rig);
-    gpa := mem.GPA.init();
-    push .{ allocator = gpa } {
+    push .{ allocator = rig.alloc } {
         buf : [512]u8 = ---;
         while rig.stop.load(.acquire) == 0 {
             p : socket.PollFd = .{ fd = rig.master, events = socket.POLLIN };
@@ -261,8 +267,7 @@ reader :: (arg: *void) -> *void abi(.c) {
 
 typist :: (arg: *void) -> *void abi(.c) {
     rig : *Rig = arg.(*Rig);
-    gpa := mem.GPA.init();
-    push .{ allocator = gpa } {
+    push .{ allocator = rig.alloc } {
         for step in rig.steps {
             waited := 0;
             while waited < 10000 and ((step.until.len > 0 and !shows(rig, step.until)) or (step.gone.len > 0 and shows(rig, step.gone))) {
@@ -272,9 +277,9 @@ typist :: (arg: *void) -> *void abi(.c) {
             // The rest of a frame the awaited text is part of arrives.
             c.usleep(40000);
             rig.mu.lock();
-            if waited >= 10000 { rig.shots.write(format("timed out waiting for '{}'\n", step.until)); }
+            if waited >= 10000 { emit(*rig.shots, "timed out waiting for '{}'\n", step.until); }
             if step.shot.len > 0 {
-                rig.shots.write(format("── {}\n", step.shot));
+                emit(*rig.shots, "── {}\n", step.shot);
                 rig.vt.render(*rig.shots);
             }
             rig.mu.unlock();
@@ -319,7 +324,9 @@ draw :: (s: *tui.Session, screen: *tui.Screen, v: *View) {
     cv := screen.frame(s);
     area := cv.bounds();
     cv.bar(area.takeTop(1).row, "sak-runner m5 · runner 9 · sak.swipelab.com", "● connected", term.INVERSE);
-    cv.bar(area.takeBottom(1).row, "↑↓ step  ⏎ open  l log  q stop", format("{}x{}", s.size.cols, s.size.rows), term.INVERSE);
+    size := format("{}x{}", s.size.cols, s.size.rows);
+    defer mem.free(context.allocator, size);
+    cv.bar(area.takeBottom(1).row, "↑↓ step  ⏎ open  l log  q stop", size, term.INVERSE);
     running := cv.section(area.takeTop(3), "Running");
     cv.put(running.row, 1, "run 12  #2947 Implement   gate full #88 waits for the lock", tui.FOCUS);
     cv.put(running.row + 1, 1, "job 31  #2931 Run gates   full #89 running", term.PLAIN);
@@ -341,10 +348,10 @@ handle :: (s: *tui.Session, screen: *tui.Screen, v: *View, ev: tui.Event, result
     match ev {
         case .tick: { v.ticks += 1; }
         case .wake: { v.pane.push("12:45:30 run 15  received  #3070 · Reviewer"); }
-        case .resize: { results.write(format("resized to {}x{}\n", s.size.cols, s.size.rows)); }
+        case .resize: { emit(results, "resized to {}x{}\n", s.size.cols, s.size.rows); }
         case .resume: { screen.invalidate(); }
         case .signal: |sig| {
-            results.write(format("signal {}\n", sig));
+            emit(results, "signal {}\n", sig);
             return true;
         }
         case .key: |k| {
@@ -373,18 +380,31 @@ waking :: (arg: *void) -> *void abi(.c) {
     return null;
 }
 
-main :: () -> i32 {
+// A tui.Session on a pseudo-terminal, driven by a typist thread that waits for
+// text on the screen before it types. A screen model reads what the program
+// writes, and each snapshot is the screen it shows: a field with its dim
+// example, a hidden field filled by a paste with a check refusing then taking
+// it, a menu whose row opens a field, a spinner, a full-screen view with bars,
+// sections, a pane scrolled back, a repaint at a new window size and a box
+// drawn over it, and the errors Escape, ctrl-c and SIGTERM end a prompt with.
+// Braille spinner frames show as '*'.
+@test("prompts and a full-screen view run on a pseudo-terminal", serial = true) {
+    out := StringBuilder.init();
     master := term.posix_openpt(process.O_RDWR | term.O_NOCTTY);
-    if master < 0 or term.grantpt(master) != 0 or term.unlockpt(master) != 0 { print("no pty\n"); return 1; }
+    if master < 0 or term.grantpt(master) != 0 or term.unlockpt(master) != 0 { try test.fail("no pty"); return; }
     slave := c.open(term.ptsname(master)?!, process.O_RDWR | term.O_NOCTTY);
     size := term.Winsize{ rows = ROWS, cols = COLS };
     c.ioctl(slave, term.TIOCSWINSZ, *size);
 
+    badPaste := concat(PASTE_START, "bad\ntoken", PASTE_END, "\r");
+    defer mem.free(context.allocator, badPaste);
+    goodPaste := concat(PASTE_START, "good", PASTE_END, "\r");
+    defer mem.free(context.allocator, goodPaste);
     steps : []Step = .[
         .{ until = "ctrl-c cancel", shot = "a field, its example dim until the first key", keys = "https://sak.swipelab.com\r" },
-        .{ until = "esc back to sak", shot = "the answer folded; a hidden field", keys = concat(concat(PASTE_START, "bad\ntoken"), concat(PASTE_END, "\r")) },
+        .{ until = "esc back to sak", shot = "the answer folded; a hidden field", keys = badPaste },
         .{ until = "asking", shot = "a paste shows as dots; the check runs" },
-        .{ until = "does not know", shot = "refused: the reason under the emptied field", keys = concat(concat(PASTE_START, "good"), concat(PASTE_END, "\r")) },
+        .{ until = "does not know", shot = "refused: the reason under the emptied field", keys = goodPaste },
         .{ until = "choose", shot = "a menu", keys = "\x1b[B\r" },
         .{ until = "keep", shot = "a row's field, its default ready to edit", keys = "\x1b" },
         .{ gone = "workspace", until = "choose", shot = "Escape: back at the menu", keys = "\x1b[A\r" },
@@ -397,12 +417,13 @@ main :: () -> i32 {
         .{ until = "again ›", keys = "x\x03" },
         .{ until = "once more ›", signal = process.SIGTERM },
     ];
-    rig := Rig{ master = master, slave = slave, vt = Vt.init(ROWS, COLS), mu = .{}, shots = StringBuilder.init(), steps = steps, stop = atomic.Atomic(i64).init(0) };
-    rig.mu.setup() catch { return 1; };
+    rig := Rig{ master = master, slave = slave, vt = Vt.init(ROWS, COLS), mu = .{}, shots = StringBuilder.init(), steps = steps, stop = atomic.Atomic(i64).init(0), alloc = context.allocator };
+    defer rig.vt.deinit();
+    rig.mu.setup() catch |e| { try test.fail(@errorName(e)); return; };
 
-    s := tui.Session.open(slave, slave) catch |e| { print("open: {}\n", e); return 1; };
-    readerThread := thread.Thread.spawn(reader, *rig) catch { return 1; };
-    typistThread := thread.Thread.spawn(typist, *rig) catch { return 1; };
+    s := tui.Session.open(slave, slave) catch |e| { try test.fail(@errorName(e)); return; };
+    readerThread := thread.Thread.spawn(reader, *rig) catch |e| { try test.fail(@errorName(e)); return; };
+    typistThread := thread.Thread.spawn(typist, *rig) catch |e| { try test.fail(@errorName(e)); return; };
     results := StringBuilder.init();
 
     s.write("sak-runner: setting up /Users/agra/.config/sak-runner/config\n");
@@ -412,8 +433,9 @@ main :: () -> i32 {
         explain = "The address you open sak at in a browser.",
         example = "https://sak.example.com",
         keys = "⏎ next   esc back   ctrl-c cancel",
-    }) catch |e| { print("sak: {}\n", e); return 1; };
-    results.write(format("sak: {}\n", sak));
+    }) catch |e| { try test.fail(@errorName(e)); return; };
+    emit(*results, "sak: {}\n", sak);
+    mem.free(context.allocator, sak);
     token := tui.ask(*s, .{
         label = "token",
         labelCols = 5,
@@ -422,51 +444,65 @@ main :: () -> i32 {
         keys = "⏎ check   esc back to sak   ctrl-c cancel",
         check = checkToken,
         checking = "asking sak.swipelab.com about this token…",
-    }) catch |e| { print("token: {}\n", e); return 1; };
-    results.write(format("token: {}\n", token));
+    }) catch |e| { try test.fail(@errorName(e)); return; };
+    emit(*results, "token: {}\n", token);
+    mem.free(context.allocator, token);
     rows : []tui.Row = .[
         .{ text = "Connect m5" },
         .{ text = "Change where it works…", field = tui.Field{ label = "workspace", default = "/Volumes/work/sak-runner", explain = "Where m5 keeps its repositories and jobs; made if missing.", keys = "⏎ keep   esc back to the summary" } },
         .{ text = "Cancel, and write nothing" },
     ];
-    choice := tui.menu(*s, .{ explain = "m5 keeps its repositories and jobs in ~/.sak-runner/work and takes steps from sak.swipelab.com.", rows = rows, keys = "↑↓ choose   ⏎ pick" }) catch |e| { print("menu: {}\n", e); return 1; };
-    results.write(format("menu: row {}, answer {}\n", choice.row, choice.answer));
-    results.write(format("progress: {}\n", tui.progress(*s, "connecting", connect)));
+    choice := tui.menu(*s, .{ explain = "m5 keeps its repositories and jobs in ~/.sak-runner/work and takes steps from sak.swipelab.com.", rows = rows, keys = "↑↓ choose   ⏎ pick" }) catch |e| { try test.fail(@errorName(e)); return; };
+    emit(*results, "menu: row {}, answer {}\n", choice.row, choice.answer);
+    if answer := choice.answer { mem.free(context.allocator, answer); }
+    emit(*results, "progress: {}\n", tui.progress(*s, "connecting", connect));
 
     screen := tui.Screen.open(*s);
     v := View{ pane = tui.Pane.init() };
-    for i in 0 .. 30 { v.pane.push(format("12:44:{} run 12  gate  full #88 waiting {}", 10 + i, i)); }
+    for i in 0 .. 30 {
+        line := format("12:44:{} run 12  gate  full #88 waiting {}", 10 + i, i);
+        v.pane.push(line);
+        mem.free(context.allocator, line);
+    }
     waker := s.waker();
-    wakeThread := thread.Thread.spawn(waking, *waker) catch { return 1; };
+    wakeThread := thread.Thread.spawn(waking, *waker) catch |e| { try test.fail(@errorName(e)); return; };
     s.tick(100);
     done := false;
     while !done {
         draw(*s, *screen, *v);
-        ev := s.next() catch |e| { print("next: {}\n", e); return 1; };
+        ev := s.next() catch |e| { try test.fail(@errorName(e)); return; };
         done = handle(*s, *screen, *v, ev, *results);
     }
     wakeThread.join();
     s.tick(null);
     screen.close(*s);
     v.pane.deinit();
-    results.write(format("ticked: {}\n", v.ticks > 0));
+    emit(*results, "ticked: {}\n", v.ticks > 0);
 
     _, back := tui.ask(*s, .{ label = "name" });
-    results.write(format("Escape: {}\n", back));
+    emit(*results, "Escape: {}\n", back);
     _, cancelled := tui.ask(*s, .{ label = "again" });
-    results.write(format("ctrl-c: {}\n", cancelled));
+    emit(*results, "ctrl-c: {}\n", cancelled);
     _, signaled := tui.ask(*s, .{ label = "once more" });
-    results.write(format("SIGTERM: {}\n", signaled));
+    emit(*results, "SIGTERM: {}\n", signaled);
 
     typistThread.join();
     s.close();
     c.usleep(30000);
     rig.stop.store(1, .release);
     readerThread.join();
-    print("{}", rig.shots.finish());
-    print("── the terminal at the end\n");
+    shots := rig.shots.finish();
+    defer mem.free(context.allocator, shots);
+    emit(*out, "{}", shots);
+    emit(*out, "── the terminal at the end\n");
     end := StringBuilder.init();
     rig.vt.render(*end);
-    print("{}{}", end.finish(), results.finish());
-    0
+    endText := end.finish();
+    defer mem.free(context.allocator, endText);
+    resultText := results.finish();
+    defer mem.free(context.allocator, resultText);
+    emit(*out, "{}{}", endText, resultText);
+    text := out.finish();
+    defer mem.free(context.allocator, text);
+    try test.expectEqual(text, "── a field, its example dim until the first key\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|\n|  The address you open sak at in a browser.\n|  sak   › https://sak.example.com\n|\n|  ⏎ next   esc back   ctrl-c cancel\ncaret at 3,10\n── the answer folded; a hidden field\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|  ✓ sak    https://sak.swipelab.com\n|\n|  The temporary token Runners › Add a runner shows, made for\n|  this runner's name. Pasted, it shows as dots.\n|  token ›\n|\n|  ⏎ check   esc back to sak   ctrl-c cancel\ncaret at 5,10\n── a paste shows as dots; the check runs\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|  ✓ sak    https://sak.swipelab.com\n|\n|  The temporary token Runners › Add a runner shows, made for\n|  this runner's name. Pasted, it shows as dots.\n|  token › ••••••••\n|  * asking sak.swipelab.com about this token…\n── refused: the reason under the emptied field\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|  ✓ sak    https://sak.swipelab.com\n|\n|  The temporary token Runners › Add a runner shows, made for\n|  this runner's name. Pasted, it shows as dots.\n|  token ›\n|  ✗ sak.swipelab.com does not know this token: it was used, it\n|    expired or it was cancelled.\n|\n|  ⏎ check   esc back to sak   ctrl-c cancel\ncaret at 5,10\n── a menu\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|  ✓ sak    https://sak.swipelab.com\n|  ✓ token  made for m5\n|\n|  m5 keeps its repositories and jobs in ~/.sak-runner/work and\n|  takes steps from sak.swipelab.com.\n|  › Connect m5\n|    Change where it works…\n|    Cancel, and write nothing\n|\n|  ↑↓ choose   ⏎ pick\n── a row's field, its default ready to edit\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|  ✓ sak    https://sak.swipelab.com\n|  ✓ token  made for m5\n|\n|  Where m5 keeps its repositories and jobs; made if missing.\n|  workspace › /Volumes/work/sak-runner\n|\n|  ⏎ keep   esc back to the summary\ncaret at 5,38\n── Escape: back at the menu\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|  ✓ sak    https://sak.swipelab.com\n|  ✓ token  made for m5\n|\n|  m5 keeps its repositories and jobs in ~/.sak-runner/work and\n|  takes steps from sak.swipelab.com.\n|    Connect m5\n|  › Change where it works…\n|    Cancel, and write nothing\n|\n|  ↑↓ choose   ⏎ pick\n── the whole window, with a line woken in\n| sak-runner m5 · runner 9 · sak.swipelab.com        ● connected\n|─ Running ──────────────────────────────────────────────────────\n| run 12  #2947 Implement   gate full #88 waits for the lock\n| job 31  #2931 Run gates   full #89 running\n|─ Next ─────────────────────────────────────────────────────────\n| run 12  completed › Run gates (full) · question › Needs you\n|─ Log · following ──────────────────────────────────────────────\n|12:44:33 run 12  gate  full #88 waiting 23\n|12:44:34 run 12  gate  full #88 waiting 24\n|12:44:35 run 12  gate  full #88 waiting 25\n|12:44:36 run 12  gate  full #88 waiting 26\n|12:44:37 run 12  gate  full #88 waiting 27\n|12:44:38 run 12  gate  full #88 waiting 28\n|12:44:39 run 12  gate  full #88 waiting 29\n|12:45:30 run 15  received  #3070 · Reviewer\n| ↑↓ step  ⏎ open  l log  q stop                           64x16\n── the log scrolled back a page\n| sak-runner m5 · runner 9 · sak.swipelab.com        ● connected\n|─ Running ──────────────────────────────────────────────────────\n| run 12  #2947 Implement   gate full #88 waits for the lock\n| job 31  #2931 Run gates   full #89 running\n|─ Next ─────────────────────────────────────────────────────────\n| run 12  completed › Run gates (full) · question › Needs you\n|─ Log · scrolled back ──────────────────────────────────────────\n|12:44:25 run 12  gate  full #88 waiting 15\n|12:44:26 run 12  gate  full #88 waiting 16\n|12:44:27 run 12  gate  full #88 waiting 17\n|12:44:28 run 12  gate  full #88 waiting 18\n|12:44:29 run 12  gate  full #88 waiting 19\n|12:44:30 run 12  gate  full #88 waiting 20\n|12:44:31 run 12  gate  full #88 waiting 21\n|12:44:32 run 12  gate  full #88 waiting 22\n| ↑↓ step  ⏎ open  l log  q stop                           64x16\n── repainted at the new size\n| sak-runner m5 · runner 9 · sak.swip… ● connected\n|─ Running ────────────────────────────────────────\n| run 12  #2947 Implement   gate full #88 waits fo…\n| job 31  #2931 Run gates   full #89 running\n|─ Next ───────────────────────────────────────────\n| run 12  completed › Run gates (full) · question …\n|─ Log · following ────────────────────────────────\n|12:44:37 run 12  gate  full #88 waiting 27\n|12:44:38 run 12  gate  full #88 waiting 28\n|12:44:39 run 12  gate  full #88 waiting 29\n|12:45:30 run 15  received  #3070 · Reviewer\n| ↑↓ step  ⏎ open  l log  q stop             50x12\n── a box over the window\n| sak-runner m5 · runner 9 · sak.swip… ● connected\n|─ Running ────────────────────────────────────────\n| run 12  #2947 Implement   gate full #88 waits fo…\n| job ┌ Stop sak-runner m5? ─────────────────┐\n|─ Nex│ › After the steps running            │─────\n| run │   Now: the steps end killed          │ion …\n|─ Log│   Keep running                       │─────\n|12:44└──────────────────────────────────────┘\n|12:44:38 run 12  gate  full #88 waiting 28\n|12:44:39 run 12  gate  full #88 waiting 29\n|12:45:30 run 15  received  #3070 · Reviewer\n| ↑↓ step  ⏎ open  l log  q stop             50x12\n── the window given back\n|sak-runner: setting up /Users/agra/.config/sak-run\n|  ✓ sak    https://sak.swipelab.com\n|  ✓ token  made for m5\n|  ✓ m5 connected as runner 9\n|  name ›\ncaret at 4,9\n── the terminal at the end\n|sak-runner: setting up /Users/agra/.config/sak-run\n|  ✓ sak    https://sak.swipelab.com\n|  ✓ token  made for m5\n|  ✓ m5 connected as runner 9\n|\ncaret at 4,0\nsak: https://sak.swipelab.com\ntoken: good\nmenu: row 0, answer null\nprogress: true\nresized to 50x12\nstop: after the steps running\nticked: true\nEscape: PromptErr.Back\nctrl-c: PromptErr.Cancelled\nSIGTERM: PromptErr.Signal{15}\n");
 }
