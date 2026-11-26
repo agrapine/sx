@@ -35,8 +35,8 @@ The decoder: `opus_decoder_*` and `opus_multistream_decoder_*`
 compiled, as upstream links them, but not bound.
 
 `modules/std/audio.sx` reads Ogg Opus files over this binding
-(`audio.opus.decode`); `examples/std/audio-an-ogg-opus-clip-decodes-to-its-trimmed-frames.sx`
-pins a decode in the sx suite.
+(`audio.opus.decode`); `modules/std/audio.test.sx` pins a decode in the
+stdlib tests.
 
 To upgrade: replace the files under `c/` from a newer release tarball
 (the same source lists), update this file and the `@source` lines in

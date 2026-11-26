@@ -1,0 +1,505 @@
+@import "modules/std.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/tui.sx";
+@import "modules/std/test.sx";
+
+ROWS :: 16;
+COLS :: 64;
+PASTE_START :: "\x1b[200~";
+PASTE_END :: "\x1b[201~";
+
+// The text each cell of a terminal shows after the bytes written to it.
+Vt :: struct {
+    rows: i64;
+    cols: i64;
+    main: []u32;
+    alt: []u32;
+    altOn: bool = false;
+    // The main screen's caret while the alternate screen is on.
+    savedRow: i64 = 0;
+    savedCol: i64 = 0;
+    row: i64 = 0;
+    col: i64 = 0;
+    // The last column is written: the next character starts a new line.
+    wrapNext: bool = false;
+    caretShown: bool = true;
+    seq: List(u8);
+    inSeq: bool = false;
+    part: List(u8);
+
+    init :: (rows: i64, cols: i64) -> Vt {
+        Vt{ rows = rows, cols = cols, main = blank(rows * cols), alt = blank(rows * cols), seq = .{}, part = .{} }
+    }
+
+    deinit :: (self: *Vt) {
+        mem.free(context.allocator, self.main);
+        mem.free(context.allocator, self.alt);
+        self.seq.deinit();
+        self.part.deinit();
+    }
+
+    cells :: (self: *Vt) -> []u32 {
+        if self.altOn then self.alt else self.main
+    }
+
+    resize :: (self: *Vt, rows: i64, cols: i64) {
+        self.main = regrid(self.main, self.rows, self.cols, rows, cols);
+        self.alt = regrid(self.alt, self.rows, self.cols, rows, cols);
+        self.rows = rows;
+        self.cols = cols;
+        if self.row >= rows { self.row = rows - 1; }
+        if self.col >= cols { self.col = cols - 1; }
+    }
+
+    feed :: (self: *Vt, bytes: []u8) {
+        for b in bytes { self.byte(b); }
+    }
+
+    byte :: (self: *Vt, b: u8) {
+        if self.inSeq {
+            self.seq.append(b);
+            if self.seq.items.len == 1 and b != '[' {
+                self.inSeq = false;
+                self.seq.items.len = 0;
+            } else if self.seq.items.len > 1 and 0x40 <= b <= 0x7e {
+                self.control();
+                self.inSeq = false;
+                self.seq.items.len = 0;
+            }
+            return;
+        }
+        if self.part.items.len > 0 or b >= 0x80 {
+            self.part.append(b);
+            if n := encoding.utf8SeqLen(self.part.items[0]) {
+                if self.part.items.len < n { return; }
+                if cp := encoding.decodeUtf8(self.part.items) { self.put(cp.(u32)); }
+            }
+            self.part.items.len = 0;
+            return;
+        }
+        if b == 0x1b { self.inSeq = true; }
+        else if b == '\r' { self.col = 0; self.wrapNext = false; }
+        else if b == '\n' { self.lineFeed(); }
+        else if b >= 0x20 { self.put(b); }
+    }
+
+    lineFeed :: (self: *Vt) {
+        self.wrapNext = false;
+        if self.row < self.rows - 1 {
+            self.row += 1;
+            return;
+        }
+        c := self.cells();
+        i := 0;
+        while i < (self.rows - 1) * self.cols { c[i] = c[i + self.cols]; i += 1; }
+        while i < self.rows * self.cols { c[i] = ' '; i += 1; }
+    }
+
+    put :: (self: *Vt, cp: u32) {
+        w := term.charWidth(cp);
+        if w == 0 { return; }
+        if self.wrapNext {
+            self.col = 0;
+            self.lineFeed();
+        }
+        c := self.cells();
+        c[self.row * self.cols + self.col] = cp;
+        if w == 2 and self.col + 1 < self.cols { c[self.row * self.cols + self.col + 1] = 0; }
+        self.col += w;
+        if self.col >= self.cols {
+            self.col = self.cols - 1;
+            self.wrapNext = true;
+        }
+    }
+
+    erase :: (self: *Vt, from: i64, to: i64) {
+        c := self.cells();
+        for i in from .. to { c[i] = ' '; }
+    }
+
+    control :: (self: *Vt) {
+        body := self.seq.items[1 .. self.seq.items.len - 1];
+        final := self.seq.items[self.seq.items.len - 1];
+        params : [4]i64 = .[0, 0, 0, 0];
+        np := 0;
+        for b in body {
+            if '0' <= b <= '9' { params[np] = params[np] * 10 + (b - '0'); }
+            if b == ';' and np < 3 { np += 1; }
+        }
+        self.wrapNext = false;
+        if body.len > 0 and body[0] == '?' {
+            on := final == 'h';
+            if params[0] == 25 { self.caretShown = on; }
+            if params[0] == 1049 and on != self.altOn {
+                if on {
+                    self.savedRow = self.row;
+                    self.savedCol = self.col;
+                    self.altOn = true;
+                    self.erase(0, self.rows * self.cols);
+                } else {
+                    self.altOn = false;
+                    self.row = self.savedRow;
+                    self.col = self.savedCol;
+                }
+            }
+            return;
+        }
+        n := if params[0] == 0 then 1 else params[0];
+        if final == 'A' { self.row = clamp(self.row - n, 0, self.rows - 1); }
+        if final == 'B' { self.row = clamp(self.row + n, 0, self.rows - 1); }
+        if final == 'G' { self.col = clamp(n - 1, 0, self.cols - 1); }
+        if final == 'H' {
+            self.row = clamp((if params[0] == 0 then 1 else params[0]) - 1, 0, self.rows - 1);
+            self.col = clamp((if params[1] == 0 then 1 else params[1]) - 1, 0, self.cols - 1);
+        }
+        here := self.row * self.cols + self.col;
+        lineEnd := (self.row + 1) * self.cols;
+        if final == 'J' { self.erase(if params[0] == 2 then 0 else here, self.rows * self.cols); }
+        if final == 'K' { self.erase(if params[0] == 2 then lineEnd - self.cols else here, lineEnd); }
+    }
+
+    // The screen's lines without their trailing blanks, down to the last line
+    // with text or the caret, then where the caret is when it shows.
+    render :: (self: *Vt, out: *StringBuilder) {
+        c := self.cells();
+        last := self.row;
+        for r in 0 .. self.rows {
+            for x in c[r * self.cols .. (r + 1) * self.cols] { if x != ' ' and r > last { last = r; } }
+        }
+        for r in 0 ..= last {
+            line := c[r * self.cols .. (r + 1) * self.cols];
+            end := self.cols;
+            while end > 0 and line[end - 1] == ' ' { end -= 1; }
+            out.write("|");
+            for x in line[0 .. end] {
+                if x == 0 { continue; }
+                buf : [4]u8 = ---;
+                if seq := encoding.encodeUtf8(if 0x2800 <= x <= 0x28ff then '*' else x, buf[0 ..]) { out.write(seq); }
+            }
+            out.write("\n");
+        }
+        if self.caretShown { test.printTo(out, "caret at {},{}\n", self.row, self.col); }
+    }
+}
+
+clamp :: (v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo then lo else if v > hi then hi else v
+}
+
+blank :: (n: i64) -> []u32 {
+    cells := mem.alloc(context.allocator, u32, n);
+    for *x in cells { x.* = ' '; }
+    cells
+}
+
+// The cells of a rows by cols grid in a grid of the new size, cut where it is smaller.
+regrid :: (cells: []u32, rows: i64, cols: i64, newRows: i64, newCols: i64) -> []u32 {
+    out := blank(newRows * newCols);
+    for r in 0 .. rows {
+        for k in 0 .. cols {
+            if r < newRows and k < newCols { out[r * newCols + k] = cells[r * cols + k]; }
+        }
+    }
+    mem.free(context.allocator, cells);
+    out
+}
+
+// What the typist does next: waits until the screen shows until and no
+// longer shows gone, snapshots it as shot, then types keys, sends signal, or
+// resizes the window to rows by cols.
+Step :: struct {
+    until: string = "";
+    gone: string = "";
+    shot: string = "";
+    keys: string = "";
+    signal: i32 = 0;
+    rows: u16 = 0;
+    cols: u16 = 0;
+}
+
+Rig :: struct {
+    master: i32;
+    slave: i32;
+    vt: Vt;
+    mu: thread.Mutex;
+    shots: StringBuilder;
+    steps: []Step;
+    stop: atomic.Atomic(i64);
+    alloc: Allocator;
+}
+
+shows :: (rig: *Rig, text: string) -> bool {
+    rig.mu.lock();
+    defer rig.mu.unlock();
+    sb := StringBuilder.init();
+    rig.vt.render(*sb);
+    screen := sb.finish();
+    defer mem.free(context.allocator, screen);
+    for i in 0 ..= screen.len - text.len {
+        if screen[i .. i + text.len] == text { return true; }
+    }
+    false
+}
+
+// Feeds what the program writes to the screen model.
+reader :: (arg: *void) -> *void abi(.c) {
+    rig : *Rig = arg.(*Rig);
+    push .{ allocator = rig.alloc } {
+        buf : [512]u8 = ---;
+        while rig.stop.load(.acquire) == 0 {
+            p : socket.PollFd = .{ fd = rig.master, events = socket.POLLIN };
+            if socket.poll(*p, 1, 10) <= 0 { continue; }
+            n := c.read(rig.master, buf[0 ..].ptr, buf.len);
+            if n <= 0 { continue; }
+            rig.mu.lock();
+            rig.vt.feed(buf[0 .. n.(i64)]);
+            rig.mu.unlock();
+        }
+    }
+    return null;
+}
+
+typist :: (arg: *void) -> *void abi(.c) {
+    rig : *Rig = arg.(*Rig);
+    push .{ allocator = rig.alloc } {
+        for step in rig.steps {
+            waited := 0;
+            while waited < 10000 and ((step.until.len > 0 and !shows(rig, step.until)) or (step.gone.len > 0 and shows(rig, step.gone))) {
+                c.usleep(2000);
+                waited += 2;
+            }
+            // The rest of a frame the awaited text is part of arrives.
+            c.usleep(40000);
+            rig.mu.lock();
+            if waited >= 10000 { test.printTo(*rig.shots, "timed out waiting for '{}'\n", step.until); }
+            if step.shot.len > 0 {
+                test.printTo(*rig.shots, "── {}\n", step.shot);
+                rig.vt.render(*rig.shots);
+            }
+            rig.mu.unlock();
+            if step.keys.len > 0 { c.write(rig.master, step.keys.ptr, step.keys.len); }
+            if step.signal != 0 { c.kill(process.getpid(), step.signal); }
+            if step.rows != 0 {
+                size := term.Winsize{ rows = step.rows, cols = step.cols };
+                c.ioctl(rig.slave, term.TIOCSWINSZ, *size);
+                rig.mu.lock();
+                rig.vt.resize(step.rows, step.cols);
+                rig.mu.unlock();
+                c.kill(process.getpid(), process.SIGWINCH);
+            }
+        }
+    }
+    return null;
+}
+
+checkToken :: (token: string, w: Writer) -> bool {
+    c.usleep(150000);
+    if token == "good" {
+        w.write("made for m5");
+        return true;
+    }
+    w.write("sak.swipelab.com does not know this token: it was used, it expired or it was cancelled.");
+    false
+}
+
+connect :: (w: Writer) -> bool {
+    c.usleep(100000);
+    w.write("m5 connected as runner 9");
+    true
+}
+
+View :: struct {
+    pane: tui.Pane;
+    ticks: i64 = 0;
+    stopping: bool = false;
+}
+
+draw :: (s: *tui.Session, screen: *tui.Screen, v: *View) {
+    cv := screen.frame(s);
+    area := cv.bounds();
+    cv.bar(area.takeTop(1).row, "sak-runner m5 · runner 9 · sak.swipelab.com", "● connected", term.INVERSE);
+    size := format("{}x{}", s.size.cols, s.size.rows);
+    defer mem.free(context.allocator, size);
+    cv.bar(area.takeBottom(1).row, "↑↓ step  ⏎ open  l log  q stop", size, term.INVERSE);
+    running := cv.section(area.takeTop(3), "Running");
+    cv.put(running.row, 1, "run 12  #2947 Implement   gate full #88 waits for the lock", tui.FOCUS);
+    cv.put(running.row + 1, 1, "job 31  #2931 Run gates   full #89 running", term.PLAIN);
+    next := cv.section(area.takeTop(2), "Next");
+    cv.put(next.row, 1, "run 12  completed › Run gates (full) · question › Needs you", term.DIM);
+    log := cv.section(area, if v.pane.following() then "Log · following" else "Log · scrolled back");
+    v.pane.draw(cv, log);
+    if v.stopping {
+        inside := cv.box(cv.bounds().center(5, 40), "Stop sak-runner m5?");
+        cv.put(inside.row, inside.col + 1, "› After the steps running", tui.FOCUS);
+        cv.put(inside.row + 1, inside.col + 1, "  Now: the steps end killed", term.PLAIN);
+        cv.put(inside.row + 2, inside.col + 1, "  Keep running", term.PLAIN);
+    }
+    screen.show(s);
+}
+
+// Applies an event to the view; true ends the view.
+handle :: (s: *tui.Session, screen: *tui.Screen, v: *View, ev: tui.Event, results: *StringBuilder) -> bool {
+    match ev {
+        case .tick: { v.ticks += 1; }
+        case .wake: { v.pane.push("12:45:30 run 15  received  #3070 · Reviewer"); }
+        case .resize: { test.printTo(results, "resized to {}x{}\n", s.size.cols, s.size.rows); }
+        case .resume: { screen.invalidate(); }
+        case .signal: |sig| {
+            test.printTo(results, "signal {}\n", sig);
+            return true;
+        }
+        case .key: |k| {
+            if v.stopping {
+                if k == .enter {
+                    results.write("stop: after the steps running\n");
+                    return true;
+                }
+                if k == .escape { v.stopping = false; }
+            } else if !v.pane.key(k) {
+                match k {
+                    case .char: |ch| { v.stopping = ch == 'q'; }
+                    else: {}
+                }
+            }
+        }
+    }
+    false
+}
+
+// Wakes the view from another thread.
+waking :: (arg: *void) -> *void abi(.c) {
+    waker : *tui.Waker = arg.(*tui.Waker);
+    c.usleep(30000);
+    waker.wake();
+    return null;
+}
+
+// A tui.Session on a pseudo-terminal, driven by a typist thread that waits for
+// text on the screen before it types. A screen model reads what the program
+// writes, and each snapshot is the screen it shows: a field with its dim
+// example, a hidden field filled by a paste with a check refusing then taking
+// it, a menu whose row opens a field, a spinner, a full-screen view with bars,
+// sections, a pane scrolled back, a repaint at a new window size and a box
+// drawn over it, and the errors Escape, ctrl-c and SIGTERM end a prompt with.
+// Braille spinner frames show as '*'.
+@test("prompts and a full-screen view run on a pseudo-terminal", serial = true) {
+    out := StringBuilder.init();
+    master := term.posix_openpt(process.O_RDWR | term.O_NOCTTY);
+    if master < 0 { try test.fail("no pty"); return; }
+    defer c.close(master);
+    if term.grantpt(master) != 0 or term.unlockpt(master) != 0 { try test.fail("no pty"); return; }
+    slave := c.open(term.ptsname(master)?!, process.O_RDWR | term.O_NOCTTY);
+    defer c.close(slave);
+    size := term.Winsize{ rows = ROWS, cols = COLS };
+    c.ioctl(slave, term.TIOCSWINSZ, *size);
+
+    badPaste := concat(PASTE_START, "bad\ntoken", PASTE_END, "\r");
+    defer mem.free(context.allocator, badPaste);
+    goodPaste := concat(PASTE_START, "good", PASTE_END, "\r");
+    defer mem.free(context.allocator, goodPaste);
+    steps : []Step = .[
+        .{ until = "ctrl-c cancel", shot = "a field, its example dim until the first key", keys = "https://sak.swipelab.com\r" },
+        .{ until = "esc back to sak", shot = "the answer folded; a hidden field", keys = badPaste },
+        .{ until = "asking", shot = "a paste shows as dots; the check runs" },
+        .{ until = "does not know", shot = "refused: the reason under the emptied field", keys = goodPaste },
+        .{ until = "choose", shot = "a menu", keys = "\x1b[B\r" },
+        .{ until = "keep", shot = "a row's field, its default ready to edit", keys = "\x1b" },
+        .{ gone = "workspace", until = "choose", shot = "Escape: back at the menu", keys = "\x1b[A\r" },
+        .{ until = "12:45:30", shot = "the whole window, with a line woken in", keys = "\x1b[5~" },
+        .{ until = "scrolled back", shot = "the log scrolled back a page", keys = "\x1b[F" },
+        .{ until = "following", rows = 12, cols = 50 },
+        .{ until = "50x12", shot = "repainted at the new size", keys = "q" },
+        .{ until = "Stop sak-runner", shot = "a box over the window", keys = "\r" },
+        .{ until = "name ›", shot = "the window given back", keys = "\x1b" },
+        .{ until = "again ›", keys = "x\x03" },
+        .{ until = "once more ›", signal = process.SIGTERM },
+    ];
+    rig := Rig{ master = master, slave = slave, vt = Vt.init(ROWS, COLS), mu = .{}, shots = StringBuilder.init(), steps = steps, stop = atomic.Atomic(i64).init(0), alloc = context.allocator };
+    defer rig.vt.deinit();
+    rig.mu.setup() catch |e| { try test.fail(@errorName(e)); return; };
+
+    s := tui.Session.open(slave, slave) catch |e| { try test.fail(@errorName(e)); return; };
+    readerThread := thread.Thread.spawn(reader, *rig) catch |e| { try test.fail(@errorName(e)); return; };
+    typistThread := thread.Thread.spawn(typist, *rig) catch |e| { try test.fail(@errorName(e)); return; };
+    results := StringBuilder.init();
+
+    s.write("sak-runner: setting up /Users/agra/.config/sak-runner/config\n");
+    sak := tui.ask(*s, .{
+        label = "sak",
+        labelCols = 5,
+        explain = "The address you open sak at in a browser.",
+        example = "https://sak.example.com",
+        keys = "⏎ next   esc back   ctrl-c cancel",
+    }) catch |e| { try test.fail(@errorName(e)); return; };
+    test.printTo(*results, "sak: {}\n", sak);
+    mem.free(context.allocator, sak);
+    token := tui.ask(*s, .{
+        label = "token",
+        labelCols = 5,
+        hidden = true,
+        explain = "The temporary token Runners › Add a runner shows, made for this runner's name. Pasted, it shows as dots.",
+        keys = "⏎ check   esc back to sak   ctrl-c cancel",
+        check = checkToken,
+        checking = "asking sak.swipelab.com about this token…",
+    }) catch |e| { try test.fail(@errorName(e)); return; };
+    test.printTo(*results, "token: {}\n", token);
+    mem.free(context.allocator, token);
+    rows : []tui.Row = .[
+        .{ text = "Connect m5" },
+        .{ text = "Change where it works…", field = tui.Field{ label = "workspace", default = "/Volumes/work/sak-runner", explain = "Where m5 keeps its repositories and jobs; made if missing.", keys = "⏎ keep   esc back to the summary" } },
+        .{ text = "Cancel, and write nothing" },
+    ];
+    choice := tui.menu(*s, .{ explain = "m5 keeps its repositories and jobs in ~/.sak-runner/work and takes steps from sak.swipelab.com.", rows = rows, keys = "↑↓ choose   ⏎ pick" }) catch |e| { try test.fail(@errorName(e)); return; };
+    test.printTo(*results, "menu: row {}, answer {}\n", choice.row, choice.answer);
+    if answer := choice.answer { mem.free(context.allocator, answer); }
+    test.printTo(*results, "progress: {}\n", tui.progress(*s, "connecting", connect));
+
+    screen := tui.Screen.open(*s);
+    v := View{ pane = tui.Pane.init() };
+    for i in 0 .. 30 {
+        line := format("12:44:{} run 12  gate  full #88 waiting {}", 10 + i, i);
+        v.pane.push(line);
+        mem.free(context.allocator, line);
+    }
+    waker := s.waker();
+    wakeThread := thread.Thread.spawn(waking, *waker) catch |e| { try test.fail(@errorName(e)); return; };
+    s.tick(100);
+    done := false;
+    while !done {
+        draw(*s, *screen, *v);
+        ev := s.next() catch |e| { try test.fail(@errorName(e)); return; };
+        done = handle(*s, *screen, *v, ev, *results);
+    }
+    wakeThread.join();
+    s.tick(null);
+    screen.close(*s);
+    v.pane.deinit();
+    test.printTo(*results, "ticked: {}\n", v.ticks > 0);
+
+    _, back := tui.ask(*s, .{ label = "name" });
+    test.printTo(*results, "Escape: {}\n", back);
+    _, cancelled := tui.ask(*s, .{ label = "again" });
+    test.printTo(*results, "ctrl-c: {}\n", cancelled);
+    _, signaled := tui.ask(*s, .{ label = "once more" });
+    test.printTo(*results, "SIGTERM: {}\n", signaled);
+
+    typistThread.join();
+    s.close();
+    c.usleep(30000);
+    rig.stop.store(1, .release);
+    readerThread.join();
+    shots := rig.shots.finish();
+    defer mem.free(context.allocator, shots);
+    test.printTo(*out, "{}", shots);
+    test.printTo(*out, "── the terminal at the end\n");
+    end := StringBuilder.init();
+    rig.vt.render(*end);
+    endText := end.finish();
+    defer mem.free(context.allocator, endText);
+    resultText := results.finish();
+    defer mem.free(context.allocator, resultText);
+    test.printTo(*out, "{}{}", endText, resultText);
+    text := out.finish();
+    defer mem.free(context.allocator, text);
+    try test.expectEqual(text, "── a field, its example dim until the first key\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|\n|  The address you open sak at in a browser.\n|  sak   › https://sak.example.com\n|\n|  ⏎ next   esc back   ctrl-c cancel\ncaret at 3,10\n── the answer folded; a hidden field\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|  ✓ sak    https://sak.swipelab.com\n|\n|  The temporary token Runners › Add a runner shows, made for\n|  this runner's name. Pasted, it shows as dots.\n|  token ›\n|\n|  ⏎ check   esc back to sak   ctrl-c cancel\ncaret at 5,10\n── a paste shows as dots; the check runs\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|  ✓ sak    https://sak.swipelab.com\n|\n|  The temporary token Runners › Add a runner shows, made for\n|  this runner's name. Pasted, it shows as dots.\n|  token › ••••••••\n|  * asking sak.swipelab.com about this token…\n── refused: the reason under the emptied field\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|  ✓ sak    https://sak.swipelab.com\n|\n|  The temporary token Runners › Add a runner shows, made for\n|  this runner's name. Pasted, it shows as dots.\n|  token ›\n|  ✗ sak.swipelab.com does not know this token: it was used, it\n|    expired or it was cancelled.\n|\n|  ⏎ check   esc back to sak   ctrl-c cancel\ncaret at 5,10\n── a menu\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|  ✓ sak    https://sak.swipelab.com\n|  ✓ token  made for m5\n|\n|  m5 keeps its repositories and jobs in ~/.sak-runner/work and\n|  takes steps from sak.swipelab.com.\n|  › Connect m5\n|    Change where it works…\n|    Cancel, and write nothing\n|\n|  ↑↓ choose   ⏎ pick\n── a row's field, its default ready to edit\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|  ✓ sak    https://sak.swipelab.com\n|  ✓ token  made for m5\n|\n|  Where m5 keeps its repositories and jobs; made if missing.\n|  workspace › /Volumes/work/sak-runner\n|\n|  ⏎ keep   esc back to the summary\ncaret at 5,38\n── Escape: back at the menu\n|sak-runner: setting up /Users/agra/.config/sak-runner/config\n|  ✓ sak    https://sak.swipelab.com\n|  ✓ token  made for m5\n|\n|  m5 keeps its repositories and jobs in ~/.sak-runner/work and\n|  takes steps from sak.swipelab.com.\n|    Connect m5\n|  › Change where it works…\n|    Cancel, and write nothing\n|\n|  ↑↓ choose   ⏎ pick\n── the whole window, with a line woken in\n| sak-runner m5 · runner 9 · sak.swipelab.com        ● connected\n|─ Running ──────────────────────────────────────────────────────\n| run 12  #2947 Implement   gate full #88 waits for the lock\n| job 31  #2931 Run gates   full #89 running\n|─ Next ─────────────────────────────────────────────────────────\n| run 12  completed › Run gates (full) · question › Needs you\n|─ Log · following ──────────────────────────────────────────────\n|12:44:33 run 12  gate  full #88 waiting 23\n|12:44:34 run 12  gate  full #88 waiting 24\n|12:44:35 run 12  gate  full #88 waiting 25\n|12:44:36 run 12  gate  full #88 waiting 26\n|12:44:37 run 12  gate  full #88 waiting 27\n|12:44:38 run 12  gate  full #88 waiting 28\n|12:44:39 run 12  gate  full #88 waiting 29\n|12:45:30 run 15  received  #3070 · Reviewer\n| ↑↓ step  ⏎ open  l log  q stop                           64x16\n── the log scrolled back a page\n| sak-runner m5 · runner 9 · sak.swipelab.com        ● connected\n|─ Running ──────────────────────────────────────────────────────\n| run 12  #2947 Implement   gate full #88 waits for the lock\n| job 31  #2931 Run gates   full #89 running\n|─ Next ─────────────────────────────────────────────────────────\n| run 12  completed › Run gates (full) · question › Needs you\n|─ Log · scrolled back ──────────────────────────────────────────\n|12:44:25 run 12  gate  full #88 waiting 15\n|12:44:26 run 12  gate  full #88 waiting 16\n|12:44:27 run 12  gate  full #88 waiting 17\n|12:44:28 run 12  gate  full #88 waiting 18\n|12:44:29 run 12  gate  full #88 waiting 19\n|12:44:30 run 12  gate  full #88 waiting 20\n|12:44:31 run 12  gate  full #88 waiting 21\n|12:44:32 run 12  gate  full #88 waiting 22\n| ↑↓ step  ⏎ open  l log  q stop                           64x16\n── repainted at the new size\n| sak-runner m5 · runner 9 · sak.swip… ● connected\n|─ Running ────────────────────────────────────────\n| run 12  #2947 Implement   gate full #88 waits fo…\n| job 31  #2931 Run gates   full #89 running\n|─ Next ───────────────────────────────────────────\n| run 12  completed › Run gates (full) · question …\n|─ Log · following ────────────────────────────────\n|12:44:37 run 12  gate  full #88 waiting 27\n|12:44:38 run 12  gate  full #88 waiting 28\n|12:44:39 run 12  gate  full #88 waiting 29\n|12:45:30 run 15  received  #3070 · Reviewer\n| ↑↓ step  ⏎ open  l log  q stop             50x12\n── a box over the window\n| sak-runner m5 · runner 9 · sak.swip… ● connected\n|─ Running ────────────────────────────────────────\n| run 12  #2947 Implement   gate full #88 waits fo…\n| job ┌ Stop sak-runner m5? ─────────────────┐\n|─ Nex│ › After the steps running            │─────\n| run │   Now: the steps end killed          │ion …\n|─ Log│   Keep running                       │─────\n|12:44└──────────────────────────────────────┘\n|12:44:38 run 12  gate  full #88 waiting 28\n|12:44:39 run 12  gate  full #88 waiting 29\n|12:45:30 run 15  received  #3070 · Reviewer\n| ↑↓ step  ⏎ open  l log  q stop             50x12\n── the window given back\n|sak-runner: setting up /Users/agra/.config/sak-run\n|  ✓ sak    https://sak.swipelab.com\n|  ✓ token  made for m5\n|  ✓ m5 connected as runner 9\n|  name ›\ncaret at 4,9\n── the terminal at the end\n|sak-runner: setting up /Users/agra/.config/sak-run\n|  ✓ sak    https://sak.swipelab.com\n|  ✓ token  made for m5\n|  ✓ m5 connected as runner 9\n|\ncaret at 4,0\nsak: https://sak.swipelab.com\ntoken: good\nmenu: row 0, answer null\nprogress: true\nresized to 50x12\nstop: after the steps running\nticked: true\nEscape: PromptErr.Back\nctrl-c: PromptErr.Cancelled\nSIGTERM: PromptErr.Signal{15}\n");
+}

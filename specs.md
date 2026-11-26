@@ -6812,11 +6812,13 @@ dependencies do not contribute tests). Composable flags:
 - `--jobs <N>`, `--timeout <secs>`, `--fail-fast`, `--update-goldens`, `--verbose`, `--nocapture`, `--direct`
 - `--no-run`, `-o <path>`, `--opt <level>` (defaults to `0`), `--emit-obj`, `--no-cache`, `--time`
 
-Assertion, allocation-stats, temporary-directory, and golden-file helpers live
-in `modules/std/test.sx` (`test.expect`, `test.expectEqual`,
+Assertion, allocation-stats, temporary-directory, golden-file, and formatting
+helpers live in `modules/std/test.sx` (`test.expect`, `test.expectEqual`,
 `test.expectNotEqual`, `test.expectApproxEqual`, `test.expectError`,
 `test.expectNull`, `test.expectNonNull`, `test.fail`, `test.skip`,
-`test.allocStats`, `test.tmpDir`, `test.expectGolden`, `test.expectGoldenBytes`).
+`test.allocStats`, `test.tmpDir`, `test.expectGolden`, `test.expectGoldenBytes`,
+`test.printTo`). `test.printTo(out, fmt, ..args)` formats like `print` into the
+`StringBuilder` at `out`.
 Compiler contracts `@TestEntry` and `@tests() -> []@TestEntry` expose the
 compiled test table to `modules/test_runner.sx`.
 
