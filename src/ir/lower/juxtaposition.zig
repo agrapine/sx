@@ -379,6 +379,7 @@ fn walk(self: *Lowering, node: *const Node) void {
         .enum_literal,
         .error_set_decl,
         .error_directive,
+        .test_decl,
         .scope_decl,
         .spread_decl,
         .import_decl,

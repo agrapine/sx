@@ -433,6 +433,23 @@ fn emitBare(node: *const Node, writer: Writer) anyerror!void {
             try emit(i.expr, Level.open, writer);
         },
         .error_directive => |e| try writer.print("@error(\"{s}\")", .{e.message}),
+        .test_decl => |t| {
+            try writer.writeAll("@test(");
+            try writeEscapedString(t.name, writer);
+            switch (t.stage) {
+                .runtime => {},
+                .comptime_ => try writer.writeAll(", stage = .comptime"),
+                .both => try writer.writeAll(", stage = .both"),
+            }
+            if (!t.check_leaks) try writer.writeAll(", checkLeaks = false");
+            if (t.serial) try writer.writeAll(", serial = true");
+            if (t.skip) |reason| {
+                try writer.writeAll(", skip = ");
+                try writeEscapedString(reason, writer);
+            }
+            try writer.writeAll(") ");
+            try emit(t.body, Level.open, writer);
+        },
         .asm_expr => |a| {
             try writer.writeAll("asm ");
             if (a.is_volatile) try writer.writeAll("volatile ");
@@ -1065,6 +1082,19 @@ fn printEnv(env: []const ast.EnvField, writer: Writer) anyerror!void {
         try emit(field.value, Level.open, writer);
     }
     try writer.writeAll(if (env.len > 0) " }" else "}");
+}
+
+fn writeEscapedString(s: []const u8, writer: Writer) anyerror!void {
+    try writer.writeByte('"');
+    for (s) |ch| switch (ch) {
+        '\\' => try writer.writeAll("\\\\"),
+        '"' => try writer.writeAll("\\\""),
+        '\n' => try writer.writeAll("\\n"),
+        '\r' => try writer.writeAll("\\r"),
+        '\t' => try writer.writeAll("\\t"),
+        else => try writer.writeByte(ch),
+    };
+    try writer.writeByte('"');
 }
 
 fn writeRange(start_exclusive: bool, end_inclusive: bool, writer: Writer) anyerror!void {

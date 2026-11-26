@@ -147,8 +147,13 @@ pub const Parser = struct {
                 .at_run => return self.fail("'private' is not allowed on a standalone '@run'"),
                 .at_framework => return self.fail("'private' is not allowed on '@framework'"),
                 .kw_impl => return self.fail("'private' is not allowed on an 'impl' block"),
-                .at_identifier => if (std.mem.eql(u8, self.tokens.slice(self.tok), "@error"))
-                    return self.fail("'private' is not allowed on '@error'"),
+                .at_identifier => {
+                    const at_name = self.tokens.slice(self.tok);
+                    if (std.mem.eql(u8, at_name, "@error"))
+                        return self.fail("'private' is not allowed on '@error'");
+                    if (std.mem.eql(u8, at_name, contracts.test_head))
+                        return self.fail("'private' is not allowed on '@test'");
+                },
                 .at_context_extend => return self.fail("'private' is not allowed on '@context.extend'"),
                 .kw_inline => return self.fail("'private' is not allowed on 'inline if'; mark the declarations inside its branches instead"),
                 .dot_dot => return self.fail("'private' is not allowed on a spread"),
@@ -227,6 +232,11 @@ pub const Parser = struct {
         // Top-level `@error("msg");` — compile-time diagnostic.
         if (self.isErrorContractCall()) {
             return self.parseErrorDirective();
+        }
+
+        // Top-level `@test("name", ...) { body }` — test declaration.
+        if (self.isTestDeclHead()) {
+            return self.parseTestDecl();
         }
 
         // Top-level `@context.extend name: Type = default;` — declares a field
@@ -4765,6 +4775,121 @@ pub const Parser = struct {
         try self.expect(.r_paren);
         try self.expectStatementEnd();
         return try self.createNode(start, .{ .error_directive = .{ .message = message } });
+    }
+
+    fn isTestDeclHead(self: *Parser) bool {
+        return self.tokens.tag(self.tok) == .at_identifier and
+            std.mem.eql(u8, self.tokens.slice(self.tok), contracts.test_head) and
+            self.peekTag(1) == .l_paren;
+    }
+
+    /// `@test("name", stage = .both, checkLeaks = false, serial = true, skip = "reason") { ... }`
+    fn parseTestDecl(self: *Parser) anyerror!*Node {
+        const start = self.tokens.start(self.tok);
+        self.advance(); // skip '@test'
+        try self.expect(.l_paren);
+        if (self.tokens.tag(self.tok) != .string_literal) {
+            return self.fail("expected a string test name as the first argument to '@test(...)'");
+        }
+        const raw_name = self.tokens.slice(self.tok);
+        const name_span = ast.Span{ .start = self.tokens.start(self.tok), .end = self.tokens.end(self.tok) };
+        const inner_name = raw_name[1 .. raw_name.len - 1];
+        unescape.checkString(inner_name) catch |err| return self.fail(unescape.escapeReason(err, .string));
+        const name = try unescape.unescapeString(self.allocator, inner_name);
+        self.advance();
+
+        var stage: ast.TestStage = .runtime;
+        var check_leaks: bool = true;
+        var serial: bool = false;
+        var skip: ?[]const u8 = null;
+
+        var seen_stage = false;
+        var seen_check_leaks = false;
+        var seen_serial = false;
+        var seen_skip = false;
+
+        while (self.tokens.tag(self.tok) == .comma) {
+            self.advance();
+            if (self.tokens.tag(self.tok) == .r_paren) break; // allow trailing comma
+            if (!self.isIdentLike()) {
+                return self.fail("expected option name ('stage', 'checkLeaks', 'serial', or 'skip') in '@test(...)'");
+            }
+            const opt_name = self.tokens.slice(self.tok);
+            self.advance();
+            try self.expect(.equal);
+
+            if (std.mem.eql(u8, opt_name, "stage")) {
+                if (seen_stage) return self.fail("duplicate 'stage' option in '@test(...)'");
+                seen_stage = true;
+                try self.expect(.dot);
+                if (!self.isIdentLike()) return self.fail("expected '.runtime', '.comptime', or '.both' for '@test' stage");
+                const variant = self.tokens.slice(self.tok);
+                if (std.mem.eql(u8, variant, "runtime")) {
+                    stage = .runtime;
+                } else if (std.mem.eql(u8, variant, "comptime")) {
+                    stage = .comptime_;
+                } else if (std.mem.eql(u8, variant, "both")) {
+                    stage = .both;
+                } else {
+                    return self.fail("invalid '@test' stage — expected '.runtime', '.comptime', or '.both'");
+                }
+                self.advance();
+            } else if (std.mem.eql(u8, opt_name, "checkLeaks")) {
+                if (seen_check_leaks) return self.fail("duplicate 'checkLeaks' option in '@test(...)'");
+                seen_check_leaks = true;
+                if (self.tokens.tag(self.tok) == .kw_true) {
+                    check_leaks = true;
+                    self.advance();
+                } else if (self.tokens.tag(self.tok) == .kw_false) {
+                    check_leaks = false;
+                    self.advance();
+                } else {
+                    return self.fail("expected 'true' or 'false' for '@test' checkLeaks");
+                }
+            } else if (std.mem.eql(u8, opt_name, "serial")) {
+                if (seen_serial) return self.fail("duplicate 'serial' option in '@test(...)'");
+                seen_serial = true;
+                if (self.tokens.tag(self.tok) == .kw_true) {
+                    serial = true;
+                    self.advance();
+                } else if (self.tokens.tag(self.tok) == .kw_false) {
+                    serial = false;
+                    self.advance();
+                } else {
+                    return self.fail("expected 'true' or 'false' for '@test' serial");
+                }
+            } else if (std.mem.eql(u8, opt_name, "skip")) {
+                if (seen_skip) return self.fail("duplicate 'skip' option in '@test(...)'");
+                seen_skip = true;
+                if (self.tokens.tag(self.tok) == .kw_null) {
+                    skip = null;
+                    self.advance();
+                } else if (self.tokens.tag(self.tok) == .string_literal) {
+                    const sraw = self.tokens.slice(self.tok);
+                    const sinner = sraw[1 .. sraw.len - 1];
+                    unescape.checkString(sinner) catch |err| return self.fail(unescape.escapeReason(err, .string));
+                    skip = try unescape.unescapeString(self.allocator, sinner);
+                    self.advance();
+                } else {
+                    return self.fail("expected a string reason or 'null' for '@test' skip");
+                }
+            } else {
+                return self.fail("unknown '@test' option — expected 'stage', 'checkLeaks', 'serial', or 'skip'");
+            }
+        }
+
+        try self.expect(.r_paren);
+        const body = try self.parseBlock();
+        if (self.tokens.tag(self.tok) == .semicolon) self.advance();
+        return try self.createNode(start, .{ .test_decl = .{
+            .name = name,
+            .name_span = name_span,
+            .body = body,
+            .stage = stage,
+            .check_leaks = check_leaks,
+            .serial = serial,
+            .skip = skip,
+        } });
     }
 
     /// Parse `@context.extend name: Type = default;` — a field of the

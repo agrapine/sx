@@ -1690,6 +1690,11 @@ pub const Analyzer = struct {
             },
             .caller_site => {}, // leaf marker — no sub-nodes
             .error_directive => {}, // leaf marker — module-scope expansion owns the emit
+            .test_decl => |td| {
+                try self.pushScope();
+                try self.analyzeNode(td.body);
+                self.popScope();
+            },
             .catch_expr => |ce| {
                 try self.analyzeNode(ce.operand);
                 try self.pushScope();
@@ -2211,6 +2216,9 @@ pub fn findNodeAtOffset(node: *Node, offset: u32) ?*Node {
         .break_expr, .continue_expr => {},
         .caller_site => {},
         .error_directive => {},
+        .test_decl => |td| {
+            if (findNodeAtOffset(td.body, offset)) |found| return found;
+        },
         .assignment => |asgn| {
             if (findNodeAtOffset(asgn.target, offset)) |found| return found;
             if (findNodeAtOffset(asgn.value, offset)) |found| return found;

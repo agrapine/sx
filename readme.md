@@ -34,6 +34,7 @@ The language contract is [specs.md](specs.md).
 sx run file.sx           # compile and run
 sx build file.sx         # compile to binary
 sx build file.sx -o out  # compile with output path
+sx test [paths...]       # discover and run @test blocks
 sx ir file.sx            # emit LLVM IR
 sx lsp                   # start language server
 ```

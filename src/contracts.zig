@@ -294,8 +294,28 @@ pub const entries = [_]Contract{
             .{ .name = "pointerSize", .type_name = "i64" },
             .{ .name = "isSimulator", .type_name = "bool" },
             .{ .name = "errorTraces", .type_name = "bool" },
+            .{ .name = "isTest", .type_name = "bool" },
         },
     },
+    // The test runner contracts: `@TestEntry` is one registered `@test(...)`
+    // case and `@tests()` returns the slice of entries compiled into the
+    // test binary.
+    .{
+        .name = "@TestEntry",
+        .module = "modules/std/test.sx",
+        .fields = &.{
+            .{ .name = "name", .type_name = "string" },
+            .{ .name = "scope", .type_name = "string" },
+            .{ .name = "file", .type_name = "string" },
+            .{ .name = "line", .type_name = "i32" },
+            .{ .name = "stage", .type_name = "TestStage" },
+            .{ .name = "checkLeaks", .type_name = "bool" },
+            .{ .name = "serial", .type_name = "bool" },
+            .{ .name = "skip", .type_name = "?string" },
+            .{ .name = "fnPtr", .type_name = "?TestFn" },
+        },
+    },
+    .{ .name = "@tests", .module = "modules/std/test.sx" },
     // Formed, never declared.
     .{
         .name = "@Init",
@@ -377,6 +397,7 @@ pub fn takesTypeArg(name: []const u8, i: usize) bool {
 /// declares a member of it.
 pub const open_set_head = "@OpenSet";
 pub const open_variant_head = "@OpenVariant";
+pub const test_head = "@test";
 
 pub const jni_class_head = "@JniClass";
 pub const jni_interface_head = "@JniInterface";
@@ -501,6 +522,27 @@ test "the @host shape is the one injection fills" {
         .{ .name = "pointerSize", .type_name = "i64" },
         .{ .name = "isSimulator", .type_name = "bool" },
         .{ .name = "errorTraces", .type_name = "bool" },
+        .{ .name = "isTest", .type_name = "bool" },
+    };
+    try std.testing.expectEqual(want.len, c.fields.len);
+    for (want, c.fields) |a, b| {
+        try std.testing.expectEqualStrings(a.name, b.name);
+        try std.testing.expectEqualStrings(a.type_name, b.type_name);
+    }
+}
+
+test "the @TestEntry shape is the one lowering builds" {
+    const c = find("@TestEntry").?;
+    const want = [_]Field{
+        .{ .name = "name", .type_name = "string" },
+        .{ .name = "scope", .type_name = "string" },
+        .{ .name = "file", .type_name = "string" },
+        .{ .name = "line", .type_name = "i32" },
+        .{ .name = "stage", .type_name = "TestStage" },
+        .{ .name = "checkLeaks", .type_name = "bool" },
+        .{ .name = "serial", .type_name = "bool" },
+        .{ .name = "skip", .type_name = "?string" },
+        .{ .name = "fnPtr", .type_name = "?TestFn" },
     };
     try std.testing.expectEqual(want.len, c.fields.len);
     for (want, c.fields) |a, b| {

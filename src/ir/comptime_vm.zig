@@ -66,6 +66,9 @@ const FuncId = inst_mod.FuncId;
 // the VM services those calls natively so the escape trace populates as it unwinds.
 extern fn sx_trace_push(frame: u64) void;
 extern fn sx_trace_clear() void;
+extern fn sx_trace_len() u32;
+extern fn sx_trace_truncated() u32;
+extern fn sx_trace_frame_at(i: u32) u64;
 const Span = inst_mod.Span;
 
 /// A comptime memory address — a REAL host pointer (`@intFromPtr`), since the
@@ -464,6 +467,47 @@ pub fn runBuildCallback(gpa: std.mem.Allocator, module: *const Module, func_id: 
     return startEvaluation(gpa, module, func_id, build_config, source_map, pass_options, scheduler, allowed);
 }
 
+/// Run a compiled `@test` thunk (`() -> i32`) on the comptime VM, capturing
+/// stdout/stderr writes into `capture_output` and trapping `exit`/`abort` so a
+/// panicking comptime test fails cleanly without terminating the compiler.
+pub fn runTestFunc(
+    gpa: std.mem.Allocator,
+    module: *const Module,
+    func_id: inst_mod.FuncId,
+    source_map: ?*const std.StringHashMap([:0]const u8),
+    capture_output: *std.ArrayList(u8),
+) *Evaluation {
+    sx_trace_clear();
+    defer sx_trace_clear();
+    last_bail_reason = null;
+    last_bail_was_bridge = false;
+    const e = gpa.create(Evaluation) catch @panic("comptime VM: out of memory (test evaluation)");
+    e.* = .{
+        .gpa = gpa,
+        .module = module,
+        .func_id = func_id,
+        .target_pointer_size = module.types.pointer_size,
+        .vm = Vm.init(gpa),
+        .future = undefined,
+        .state = .{ .completed = null },
+    };
+    e.vm.table = &module.types;
+    e.vm.target_pointer_size = module.types.pointer_size;
+    e.vm.module = module;
+    e.vm.source_map = source_map;
+    e.vm.capture_output = capture_output;
+
+    const func = module.getFunction(func_id);
+    if (func.is_extern or func.blocks.items.len == 0) {
+        last_bail_reason = "extern / no body";
+        return e;
+    }
+    @constCast(&module.types).pointer_size = @sizeOf(usize);
+    e.future = comptime_async.io().async(evaluationTask, .{ &e.vm, func_id, &[_]Reg{} });
+    e.pump();
+    return e;
+}
+
 // ── Executor ────────────────────────────────────────────────────────────────
 //
 // Walks the SSA IR over comptime frames: each SSA result is a `Reg` word
@@ -555,6 +599,9 @@ pub const Vm = struct {
     /// so `trace_resolve` can turn a packed `(func_id, span.start)` comptime frame into
     /// `file:line:col` + the source line. Null → line/col degrade to 1 / "".
     source_map: ?*const std.StringHashMap([:0]const u8) = null,
+    /// When set (comptime `@test` runs), intercepts `write(1|2, ...)` into this
+    /// buffer and turns `exit`/`abort` into a clean VM failure.
+    capture_output: ?*std.ArrayList(u8) = null,
     /// Current call-recursion depth, guarded against host stack overflow on deep /
     /// infinite comptime recursion.
     depth: u32 = 0,
@@ -2491,6 +2538,34 @@ pub const Vm = struct {
         if (std.mem.eql(u8, name, "sx_trace_clear")) {
             sx_trace_clear();
             return @as(Reg, 0);
+        }
+        if (std.mem.eql(u8, name, "sx_trace_len")) {
+            return @as(Reg, sx_trace_len());
+        }
+        if (std.mem.eql(u8, name, "sx_trace_truncated")) {
+            return @as(Reg, sx_trace_truncated());
+        }
+        if (std.mem.eql(u8, name, "sx_trace_frame_at")) {
+            const idx: u32 = if (args.len >= 1) @truncate(frame.get(args[0].index())) else 0;
+            return @as(Reg, sx_trace_frame_at(idx));
+        }
+        if (self.capture_output) |cap| {
+            if (std.mem.eql(u8, name, "write") and args.len >= 3) {
+                const fd: i32 = @truncate(@as(i64, @bitCast(frame.get(args[0].index()))));
+                if (fd == 1 or fd == 2) {
+                    const ptr = frame.get(args[1].index());
+                    const n = try self.argLen(args, frame, 2);
+                    if (n > 0) {
+                        try self.touch(ptr, n, .read);
+                        const slice = try self.machine.bytes(ptr, n);
+                        cap.appendSlice(self.gpa, slice) catch {};
+                    }
+                    return @as(Reg, @intCast(n));
+                }
+            }
+            if (std.mem.eql(u8, name, "_exit") or std.mem.eql(u8, name, "exit") or std.mem.eql(u8, name, "abort")) {
+                return self.failMsg("comptime test panicked");
+            }
         }
         if (std.mem.eql(u8, name, "malloc")) {
             if (args.len < 1) return self.failMsg("comptime malloc: missing size arg");

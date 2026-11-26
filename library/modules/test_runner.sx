@@ -1,0 +1,1511 @@
+// =====================================================================
+// test_runner.sx — pure-sx test coordinator and persistent worker loop.
+//
+// Imported automatically by `sx test`'s synthetic root (never by user
+// programs or `sx build`/`sx run`). The compiled test binary is completely
+// standalone: running it directly (`./my_tests --filter foo`) gives the
+// exact same worker-pool isolation, crash recovery, timeouts, and golden
+// updates as `sx test`.
+// =====================================================================
+@import "modules/std.sx";
+@import "modules/std/slice.sx";
+@import "modules/std/strconv.sx";
+
+private RunnerOpts :: struct {
+    isWorker: bool = false;
+    capFile: ?string = null;
+    filters: List(string) = .{};
+    excludes: List(string) = .{};
+    exact: bool = false;
+    listOnly: bool = false;
+    jobs: ?i64 = null;
+    timeoutSecs: i64 = 60;
+    failFast: bool = false;
+    updateGoldens: bool = false;
+    verbose: bool = false;
+    nocapture: bool = false;
+    direct: bool = false;
+    comptimePassed: i64 = 0;
+    comptimeFailed: i64 = 0;
+    comptimeSkipped: i64 = 0;
+    comptimeFailedIdx: List(i64) = .{};
+    headerPrinted: bool = false;
+}
+
+private ResultKind :: enum i32 {
+    pending = 0;
+    passed = 1;
+    failed = 2;
+    skipped = 3;
+    leaked = 4;
+    crashed = 5;
+    timedOut = 6;
+}
+
+private TestResult :: struct {
+    kind: ResultKind = .pending;
+    durNs: i64 = 0;
+    leaks: i64 = 0;
+    goldens: i64 = 0;
+    detail: string = "";
+    output: string = "";
+}
+
+private WorkerSlot :: struct {
+    slotId: i64 = 0;
+    alive: bool = false;
+    busy: bool = false;
+    currentIdx: ?i64 = null;
+    startMs: i64 = 0;
+    child: process.Child = .{};
+    cmdWrite: ?c.Fd = null;
+    resRead: ?c.Fd = null;
+    capPath: string = "";
+    resBuf: List(u8) = .{};
+}
+
+private runnerFtruncate :: (fd: i32, len: i64) -> i32 extern c.libc "ftruncate";
+private runnerFflush :: (stream: ?*void) -> i32 extern c.libc "fflush";
+private runnerSysconf :: (name: i32) -> i64 extern c.libc "sysconf";
+
+inline match @host.os {
+    case .macos:
+        private O_NONBLOCK :i32: 0x0004;
+        private O_RDWR_CREAT_TRUNC :i32: 0x0002 | 0x0200 | 0x0400;
+        private SC_NPROCESSORS_ONLN :i32: 58;
+        private SIGBUS :i32: 10;
+        private SIGSYS :i32: 12;
+        private SIGUSR1 :i32: 30;
+        private SIGUSR2 :i32: 31;
+    case .ios:
+        private O_NONBLOCK :i32: 0x0004;
+        private O_RDWR_CREAT_TRUNC :i32: 0x0002 | 0x0200 | 0x0400;
+        private SC_NPROCESSORS_ONLN :i32: 58;
+        private SIGBUS :i32: 10;
+        private SIGSYS :i32: 12;
+        private SIGUSR1 :i32: 30;
+        private SIGUSR2 :i32: 31;
+    case .linux:
+        private O_NONBLOCK :i32: 0x0800;
+        private O_RDWR_CREAT_TRUNC :i32: 0x0002 | 0x0040 | 0x0200;
+        private SC_NPROCESSORS_ONLN :i32: 84;
+        private SIGBUS :i32: 7;
+        private SIGUSR1 :i32: 10;
+        private SIGUSR2 :i32: 12;
+        private SIGSYS :i32: 31;
+    case .android:
+        private O_NONBLOCK :i32: 0x0800;
+        private O_RDWR_CREAT_TRUNC :i32: 0x0002 | 0x0040 | 0x0200;
+        private SC_NPROCESSORS_ONLN :i32: 84;
+        private SIGBUS :i32: 7;
+        private SIGUSR1 :i32: 10;
+        private SIGUSR2 :i32: 12;
+        private SIGSYS :i32: 31;
+    else:
+        private O_NONBLOCK :i32: 0x0800;
+        private O_RDWR_CREAT_TRUNC :i32: 0x0002 | 0x0040 | 0x0200;
+        private SC_NPROCESSORS_ONLN :i32: 84;
+        private SIGBUS :i32: 7;
+        private SIGUSR1 :i32: 10;
+        private SIGUSR2 :i32: 12;
+        private SIGSYS :i32: 31;
+}
+
+private F_GETFL :i32: 3;
+private F_SETFL :i32: 4;
+private F_SETFD :i32: 2;
+private FD_CLOEXEC :i32: 1;
+private SIGILL :i32: 4;
+private SIGTRAP :i32: 5;
+private SIGABRT :i32: 6;
+private SIGFPE :i32: 8;
+private SIGKILL :i32: 9;
+private SIGSEGV :i32: 11;
+private SIGPIPE :i32: 13;
+private SIGALRM :i32: 14;
+private SIGTERM :i32: 15;
+
+private CMD_FD :i32: 3;
+private RES_FD :i32: 4;
+
+// ── Pattern matching ───────────────────────────────────────────────────────
+
+private hasGlobChars :: (pat: string) -> bool {
+    i : i64 = 0;
+    while i < pat.len {
+        if pat[i] == '*' or pat[i] == '?' { return true; }
+        i += 1;
+    }
+    false
+}
+
+private globMatch :: (pat: string, text: string) -> bool {
+    pi : i64 = 0;
+    ti : i64 = 0;
+    starPi : ?i64 = null;
+    starTi : i64 = 0;
+    while ti < text.len {
+        if pi < pat.len and (pat[pi] == '?' or pat[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len and pat[pi] == '*' {
+            starPi = pi;
+            starTi = ti;
+            pi += 1;
+        } else if sp := starPi {
+            pi = sp + 1;
+            starTi += 1;
+            ti = starTi;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len and pat[pi] == '*' { pi += 1; }
+    pi == pat.len
+}
+
+private matchPattern :: (pat: string, text: string, exact: bool) -> bool {
+    if exact { return mem.equal(pat, text); }
+    if hasGlobChars(pat) { return globMatch(pat, text); }
+    slice.containsSlice(text, pat)
+}
+
+private displayName :: (entry: *@TestEntry) -> string {
+    if entry.scope.len > 0 {
+        return format("{}::{}", entry.scope, entry.name);
+    }
+    return mem.clone(context.allocator, entry.name);
+}
+
+private fullLabel :: (entry: *@TestEntry) -> string {
+    if entry.scope.len > 0 {
+        return format("{}::{}::{}", entry.file, entry.scope, entry.name);
+    }
+    return format("{}::{}", entry.file, entry.name);
+}
+
+private entryMatchesPattern :: (entry: *@TestEntry, pat: string, exact: bool) -> bool {
+    if matchPattern(pat, entry.name, exact) { return true; }
+    dn := displayName(entry);
+    defer mem.free(context.allocator, dn);
+    if matchPattern(pat, dn, exact) { return true; }
+    fl := fullLabel(entry);
+    defer mem.free(context.allocator, fl);
+    if matchPattern(pat, fl, exact) { return true; }
+    false
+}
+
+private entrySelected :: (entry: *@TestEntry, opts: *RunnerOpts) -> bool {
+    if opts.filters.len > 0 {
+        matched := false;
+        i : i64 = 0;
+        while i < opts.filters.len {
+            if entryMatchesPattern(entry, opts.filters.items[i], opts.exact) {
+                matched = true;
+                break;
+            }
+            i += 1;
+        }
+        if !matched { return false; }
+    }
+    i : i64 = 0;
+    while i < opts.excludes.len {
+        if entryMatchesPattern(entry, opts.excludes.items[i], opts.exact) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// ── Flag parsing ───────────────────────────────────────────────────────────
+
+private parseComptimeSummary :: (s: string, opts: *RunnerOpts) {
+    // Format: "<passed>:<failed>:<skipped>"
+    it := slice.splitScalar(s, ':'.(u8));
+    if a := it.next() {
+        opts.comptimePassed = strconv.parseInt(i64, a, 10) catch 0;
+    }
+    if b := it.next() {
+        opts.comptimeFailed = strconv.parseInt(i64, b, 10) catch 0;
+    }
+    if cPart := it.next() {
+        opts.comptimeSkipped = strconv.parseInt(i64, cPart, 10) catch 0;
+    }
+}
+
+private parseArgs :: (args: []string) -> RunnerOpts {
+    opts : RunnerOpts = .{};
+    i : i64 = 1;
+    while i < args.len {
+        arg := args[i];
+        if mem.equal(arg, "--") { break; }
+        if mem.equal(arg, "--sx-worker") {
+            opts.isWorker = true;
+        } else if mem.equal(arg, "--cap-file") and i + 1 < args.len {
+            i += 1;
+            opts.capFile = args[i];
+        } else if mem.equal(arg, "--filter") and i + 1 < args.len {
+            i += 1;
+            opts.filters.append(args[i]);
+        } else if mem.equal(arg, "--exclude") and i + 1 < args.len {
+            i += 1;
+            opts.excludes.append(args[i]);
+        } else if mem.equal(arg, "--exact") {
+            opts.exact = true;
+        } else if mem.equal(arg, "--list") {
+            opts.listOnly = true;
+        } else if mem.equal(arg, "--jobs") and i + 1 < args.len {
+            i += 1;
+            v := strconv.parseInt(i64, args[i], 10) catch 0;
+            if v > 0 { opts.jobs = v; }
+        } else if mem.equal(arg, "--timeout") and i + 1 < args.len {
+            i += 1;
+            v := strconv.parseInt(i64, args[i], 10) catch 0;
+            if v > 0 { opts.timeoutSecs = v; }
+        } else if mem.equal(arg, "--fail-fast") {
+            opts.failFast = true;
+        } else if mem.equal(arg, "--update-goldens") {
+            opts.updateGoldens = true;
+        } else if mem.equal(arg, "--verbose") {
+            opts.verbose = true;
+        } else if mem.equal(arg, "--nocapture") {
+            opts.nocapture = true;
+        } else if mem.equal(arg, "--direct") {
+            opts.direct = true;
+        } else if mem.equal(arg, "--comptime-summary") and i + 1 < args.len {
+            i += 1;
+            parseComptimeSummary(args[i], *opts);
+        } else if mem.equal(arg, "--comptime-failed") and i + 1 < args.len {
+            i += 1;
+            v := strconv.parseInt(i64, args[i], 10) catch { i += 1; continue; };
+            if v >= 0 { opts.comptimeFailedIdx.append(v); }
+        } else if mem.equal(arg, "--header-printed") {
+            opts.headerPrinted = true;
+        }
+        i += 1;
+    }
+    opts
+}
+
+// ── Pipe helpers ───────────────────────────────────────────────────────────
+
+private setNonBlocking :: (fd: i32) {
+    flags := c.fcntl(fd.(c.Fd), F_GETFL);
+    if flags >= 0 {
+        _ = c.fcntl(fd.(c.Fd), F_SETFL, flags | O_NONBLOCK);
+    }
+}
+
+private writeAllFd :: (fd: i32, data: string) -> bool {
+    at : i64 = 0;
+    while at < data.len {
+        n := c.write(fd.(c.Fd), *data.ptr[at], data.len - at);
+        if n < 0 {
+            if posix.errno() == posix.EINTR { continue; }
+            return false;
+        }
+        if n == 0 { return false; }
+        at += n.(i64);
+    }
+    true
+}
+
+private readLineBlocking :: (fd: i32, out: *List(u8)) -> bool {
+    out.len = 0;
+    ch : [1]u8 = .[0];
+    while true {
+        n := c.read(fd.(c.Fd), *ch[0], 1);
+        if n < 0 {
+            if posix.errno() == posix.EINTR { continue; }
+            return false;
+        }
+        if n == 0 { return out.len > 0; }
+        if ch[0] == '\n' { return true; }
+        out.append(ch[0]);
+    }
+    false
+}
+
+// ── Single-test execution (shared by worker & --direct) ────────────────────
+
+private resultKindFromWire :: (code: i32) -> ResultKind {
+    if code == ResultKind.passed.(i32) { return .passed; }
+    if code == ResultKind.skipped.(i32) { return .skipped; }
+    if code == ResultKind.leaked.(i32) { return .leaked; }
+    if code == ResultKind.crashed.(i32) { return .crashed; }
+    if code == ResultKind.timedOut.(i32) { return .timedOut; }
+    .failed
+}
+
+private runOneTest :: (entry: *@TestEntry) -> (kind: ResultKind, durNs: i64, leaks: i64, goldens: i64, skipReason: string) {
+    if reason := entry.skip {
+        return .skipped, 0, 0, 0, reason;
+    }
+    fnPtr := entry.fnPtr?!;
+    test.state.goldensUpdated = 0;
+    test.state.skipReason = "";
+
+    startNs := time.monoNs();
+    rc : i32 = 0;
+    leaks : i64 = 0;
+
+    if entry.checkLeaks {
+        tracker := mem.TrackingAllocator.init(mem.cAllocator);
+        test.state.activeTracker = *tracker;
+        push .{ allocator = tracker } {
+            rc = fnPtr();
+        }
+        test.state.activeTracker = null;
+        leaks = tracker.leakCount();
+    } else {
+        test.state.activeTracker = null;
+        push .{ allocator = mem.cAllocator } {
+            rc = fnPtr();
+        }
+    }
+
+    durNs := time.monoNs() - startNs;
+    if durNs < 0 { durNs = 0; }
+    goldens := test.state.goldensUpdated;
+
+    kind : ResultKind = .failed;
+    if rc == 0 {
+        kind = if entry.checkLeaks and leaks != 0 then .leaked else .passed;
+    } else if rc == 2 {
+        kind = .skipped;
+    }
+    return kind, durNs, leaks, goldens, test.state.skipReason;
+}
+
+// ── Worker mode ────────────────────────────────────────────────────────────
+
+private sanitizeLine :: (s: string) -> string {
+    out := mem.clone(context.allocator, s);
+    i : i64 = 0;
+    while i < out.len {
+        if out[i] == '\n' or out[i] == '\r' { out[i] = ' '; }
+        i += 1;
+    }
+    out
+}
+
+private runWorkerLoop :: (entries: []@TestEntry, opts: *RunnerOpts) -> i32 {
+    test.state.updateGoldens = opts.updateGoldens;
+
+    capFd : ?c.Fd = null;
+    if !opts.nocapture {
+        if capFile := opts.capFile {
+            z := mem.cloneZ(context.allocator, capFile);
+            rawFd := c.open(z, O_RDWR_CREAT_TRUNC, 384); // 0o600
+            mem.free(context.allocator, z);
+            if rawFd >= 0 {
+                fd := rawFd.(c.Fd);
+                capFd = fd;
+                _ = c.dup2(fd, .stdout);
+                _ = c.dup2(fd, .stderr);
+            }
+        }
+    }
+
+    lineBuf : List(u8) = .{};
+    defer lineBuf.deinit();
+
+    while readLineBlocking(CMD_FD, *lineBuf) {
+        line := string{ ptr = lineBuf.items.ptr, len = lineBuf.len };
+        idx := strconv.parseInt(i64, line, 10) catch { break; };
+        if idx < 0 or idx >= entries.len {
+            break;
+        }
+        if fd := capFd {
+            _ = runnerFflush(null);
+            _ = c.lseek(fd, 0, 0);
+            _ = runnerFtruncate(fd.(i32), 0);
+        }
+
+        kind, durNs, leaks, goldens, skipReason := runOneTest(*entries[idx]);
+        _ = runnerFflush(null);
+
+        cleanSkip := sanitizeLine(skipReason);
+        resp := format("{} {} {} {} {}\n", kind.(i32), durNs, leaks, goldens, cleanSkip);
+        _ = writeAllFd(RES_FD, resp);
+        mem.free(context.allocator, resp);
+        mem.free(context.allocator, cleanSkip);
+    }
+
+    if fd := capFd { _ = c.close(fd); }
+    return 0;
+}
+
+// ── Coordinator worker management ──────────────────────────────────────────
+
+private spawnWorker :: (slot: *WorkerSlot, selfExe: string, opts: *RunnerOpts) -> bool {
+    cmdFds : [2]c.Fd = .[.stdin, .stdin];
+    resFds : [2]c.Fd = .[.stdin, .stdin];
+    if c.pipe(*cmdFds) != 0 { return false; }
+    if c.pipe(*resFds) != 0 {
+        _ = c.close(cmdFds[0]);
+        _ = c.close(cmdFds[1]);
+        return false;
+    }
+
+    _ = c.fcntl(cmdFds[1], F_SETFD, FD_CLOEXEC);
+    _ = c.fcntl(resFds[0], F_SETFD, FD_CLOEXEC);
+    setNonBlocking(resFds[0].(i32));
+
+    argv : List(string) = .{};
+    defer argv.deinit();
+    argv.append(selfExe);
+    argv.append("--sx-worker");
+    if opts.updateGoldens { argv.append("--update-goldens"); }
+    if opts.nocapture {
+        argv.append("--nocapture");
+    } else {
+        argv.append("--cap-file");
+        argv.append(slot.capPath);
+    }
+
+    fds : [2]process.ChildFd = .[
+        .{ parent = cmdFds[0].(i32), child = CMD_FD },
+        .{ parent = resFds[1].(i32), child = RES_FD },
+    ];
+
+    spawnOpts := process.SpawnOpts{
+        stdin = .null,
+        stdout = if opts.nocapture then .inherit else .null,
+        stderr = if opts.nocapture then .inherit else .null,
+        newGroup = true,
+        fds = fds[..],
+    };
+
+    child := process.spawn(argv.items[0..argv.len], spawnOpts) catch {
+        _ = c.close(cmdFds[0]);
+        _ = c.close(resFds[1]);
+        _ = c.close(cmdFds[1]);
+        _ = c.close(resFds[0]);
+        return false;
+    };
+    _ = c.close(cmdFds[0]);
+    _ = c.close(resFds[1]);
+
+    slot.child = child;
+    slot.cmdWrite = cmdFds[1];
+    slot.resRead = resFds[0];
+    slot.alive = true;
+    slot.busy = false;
+    slot.currentIdx = null;
+    slot.resBuf.len = 0;
+    return true;
+}
+
+private stopWorker :: (slot: *WorkerSlot, killHard: bool) {
+    if !slot.alive { return; }
+    if fd := slot.cmdWrite { _ = c.close(fd); slot.cmdWrite = null; }
+    if fd := slot.resRead { _ = c.close(fd); slot.resRead = null; }
+    if killHard {
+        slot.child.killGroup(SIGKILL) catch { _ = slot.child.kill(SIGKILL); };
+    }
+    _ = slot.child.wait(true);
+    slot.alive = false;
+    slot.busy = false;
+    slot.currentIdx = null;
+    slot.resBuf.len = 0;
+}
+
+private dispatchToWorker :: (slot: *WorkerSlot, testIdx: i64) -> bool {
+    cmdFd := slot.cmdWrite ?? { return false; };
+    msg := format("{}\n", testIdx);
+    defer mem.free(context.allocator, msg);
+    if !writeAllFd(cmdFd.(i32), msg) { return false; }
+    slot.busy = true;
+    slot.currentIdx = testIdx;
+    slot.startMs = time.monoMs();
+    slot.resBuf.len = 0;
+    return true;
+}
+
+private signalName :: (sig: i32) -> string {
+    if sig == SIGILL { return "SIGILL"; }
+    if sig == SIGTRAP { return "SIGTRAP"; }
+    if sig == SIGABRT { return "SIGABRT"; }
+    if sig == SIGBUS { return "SIGBUS"; }
+    if sig == SIGFPE { return "SIGFPE"; }
+    if sig == SIGKILL { return "SIGKILL"; }
+    if sig == SIGSEGV { return "SIGSEGV"; }
+    if sig == SIGSYS { return "SIGSYS"; }
+    if sig == SIGPIPE { return "SIGPIPE"; }
+    if sig == SIGALRM { return "SIGALRM"; }
+    if sig == SIGTERM { return "SIGTERM"; }
+    if sig == SIGUSR1 { return "SIGUSR1"; }
+    if sig == SIGUSR2 { return "SIGUSR2"; }
+    return "signal";
+}
+
+private readCapturedOutput :: (capPath: string, nocapture: bool) -> string {
+    if nocapture or capPath.len == 0 { return ""; }
+    if data := fs.readFile(capPath) {
+        return data;
+    }
+    ""
+}
+
+private parseResultLine :: (line: string, out: *TestResult) {
+    // Format: "<kind> <durNs> <leaks> <goldens> <skipReason...>"
+    i : i64 = 0;
+    field : i64 = 0;
+    start : i64 = 0;
+    kindCode : i32 = ResultKind.failed.(i32);
+    while i <= line.len and field < 4 {
+        if i == line.len or line[i] == ' ' {
+            tok := line[start..i];
+            if field == 0 {
+                kindCode = strconv.parseInt(i32, tok, 10) catch ResultKind.failed.(i32);
+            } else if field == 1 {
+                out.durNs = strconv.parseInt(i64, tok, 10) catch 0;
+            } else if field == 2 {
+                out.leaks = strconv.parseInt(i64, tok, 10) catch 0;
+            } else if field == 3 {
+                out.goldens = strconv.parseInt(i64, tok, 10) catch 0;
+            }
+            field += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < line.len {
+        out.detail = mem.clone(context.allocator, line[start..line.len]);
+    }
+    out.kind = resultKindFromWire(kindCode);
+}
+
+private ProgressUi :: struct {
+    useColor: bool = false;
+    liveLine: bool = false;
+    cols: i64 = 80;
+    total: i64 = 0;
+    done: i64 = 0;
+    passed: i64 = 0;
+    failed: i64 = 0;
+    skipped: i64 = 0;
+    suiteStartNs: i64 = 0;
+    spinnerIdx: i64 = 0;
+    lastDrawMs: i64 = 0;
+    lineVisible: bool = false;
+}
+
+private noColorRequested :: () -> bool {
+    if v := process.env("NO_COLOR") {
+        defer mem.free(context.allocator, v);
+        return v.len > 0;
+    }
+    false
+}
+
+private initProgressUi :: (opts: *RunnerOpts, total: i64, suiteStartNs: i64) -> ProgressUi {
+    isTty := term.isTerminal(.stderr);
+    cols : i64 = 80;
+    if isTty {
+        if ws := term.size(.stderr) {
+            if ws.cols > 20 { cols = ws.cols.(i64); }
+        }
+    }
+    ProgressUi{
+        useColor = isTty and !noColorRequested(),
+        liveLine = isTty and !opts.nocapture,
+        cols = cols,
+        total = total,
+        done = opts.comptimePassed + opts.comptimeFailed + opts.comptimeSkipped,
+        passed = opts.comptimePassed,
+        failed = opts.comptimeFailed,
+        skipped = opts.comptimeSkipped,
+        suiteStartNs = suiteStartNs,
+    }
+}
+
+private ansi :: (useColor: bool, code: string) -> string => if useColor then code else "";
+
+private clearProgress :: (ui: *ProgressUi) {
+    if ui.liveLine and ui.lineVisible {
+        w := FdWriter.init(.stderr);
+        w.write("\r\x1b[2K");
+        ui.lineVisible = false;
+    }
+}
+
+private spinnerGlyph :: (idx: i64) -> string {
+    k := idx % 10;
+    if k == 0 { return "⠋"; }
+    if k == 1 { return "⠙"; }
+    if k == 2 { return "⠹"; }
+    if k == 3 { return "⠸"; }
+    if k == 4 { return "⠼"; }
+    if k == 5 { return "⠴"; }
+    if k == 6 { return "⠦"; }
+    if k == 7 { return "⠧"; }
+    if k == 8 { return "⠇"; }
+    "⠏"
+}
+
+private formatDuration :: (w: Writer, durNs: i64) {
+    if durNs < 1_000_000 {
+        us := durNs / 1_000;
+        writeInt(w, us);
+        w.write("us");
+    } else if durNs < 1_000_000_000 {
+        ms := durNs / 1_000_000;
+        tenths := (durNs % 1_000_000) / 100_000;
+        writeInt(w, ms);
+        w.write(".");
+        writeInt(w, tenths);
+        w.write("ms");
+    } else {
+        secs := durNs / 1_000_000_000;
+        hundredths := (durNs % 1_000_000_000) / 10_000_000;
+        writeInt(w, secs);
+        w.write(".");
+        if hundredths < 10 { w.write("0"); }
+        writeInt(w, hundredths);
+        w.write("s");
+    }
+}
+
+private drawProgress :: (ui: *ProgressUi, activeLabel: string, force: bool) {
+    if !ui.liveLine or ui.total <= 0 { return; }
+    nowMs := time.monoMs();
+    if !force and ui.lineVisible and nowMs - ui.lastDrawMs < 80 { return; }
+    ui.lastDrawMs = nowMs;
+    ui.spinnerIdx += 1;
+
+    cReset  := ansi(ui.useColor, "\x1b[0m");
+    cDim    := ansi(ui.useColor, "\x1b[2m");
+    cCyan   := ansi(ui.useColor, "\x1b[36m");
+    cGreen  := ansi(ui.useColor, "\x1b[32m");
+    cRed    := ansi(ui.useColor, "\x1b[1;31m");
+    cYellow := ansi(ui.useColor, "\x1b[33m");
+
+    // Measure plain visible width alongside styled output so the line never wraps.
+    sb := StringBuilder.init();
+    visCols : i64 = 0;
+
+    sb.write("\r\x1b[2K");
+    sb.write(cCyan);
+    sb.write(spinnerGlyph(ui.spinnerIdx));
+    sb.write(cReset);
+    sb.write(" ");
+    visCols += 2;
+
+    // 16-cell progress bar
+    barWidth : i64 = 16;
+    filled : i64 = (ui.done * barWidth) / ui.total;
+    if filled > barWidth { filled = barWidth; }
+    sb.write(cDim);
+    sb.write("[");
+    sb.write(cReset);
+    sb.write(if ui.failed > 0 then cRed else cGreen);
+    b : i64 = 0;
+    while b < filled { sb.write("█"); b += 1; }
+    sb.write(cDim);
+    while b < barWidth { sb.write("░"); b += 1; }
+    sb.write("]");
+    sb.write(cReset);
+    sb.write(" ");
+    visCols += barWidth + 3;
+
+    // Counter: done/total
+    countStr := format("{}/{}", ui.done, ui.total);
+    sb.write(countStr);
+    visCols += countStr.len;
+    mem.free(context.allocator, countStr);
+
+    // Live pass / fail / skip tally
+    sb.write("  ");
+    sb.write(if ui.passed > 0 then cGreen else cDim);
+    pStr := format("{} passed", ui.passed);
+    sb.write(pStr);
+    sb.write(cReset);
+    visCols += 2 + pStr.len;
+    mem.free(context.allocator, pStr);
+
+    if ui.failed > 0 {
+        sb.write(" · ");
+        sb.write(cRed);
+        fStr := format("{} failed", ui.failed);
+        sb.write(fStr);
+        sb.write(cReset);
+        visCols += 3 + fStr.len;
+        mem.free(context.allocator, fStr);
+    }
+    if ui.skipped > 0 {
+        sb.write(" · ");
+        sb.write(cYellow);
+        sStr := format("{} skipped", ui.skipped);
+        sb.write(sStr);
+        sb.write(cReset);
+        visCols += 3 + sStr.len;
+        mem.free(context.allocator, sStr);
+    }
+
+    // Elapsed wall time
+    elapsedNs := time.monoNs() - ui.suiteStartNs;
+    if elapsedNs < 0 { elapsedNs = 0; }
+    durSb := StringBuilder.init();
+    formatDuration(durSb, elapsedNs);
+    durStr := durSb.finish();
+    sb.write("  ");
+    sb.write(cDim);
+    sb.write(durStr);
+    sb.write(cReset);
+    visCols += 2 + durStr.len;
+    mem.free(context.allocator, durStr);
+
+    // Currently executing test name, clipped to remaining terminal width.
+    if activeLabel.len > 0 and visCols + 6 < ui.cols {
+        avail := ui.cols - visCols - 3;
+        sb.write("  ");
+        sb.write(cDim);
+        if activeLabel.len <= avail {
+            sb.write(activeLabel);
+        } else if avail > 3 {
+            sb.write(activeLabel[0 .. avail - 1]);
+            sb.write("…");
+        }
+        sb.write(cReset);
+    }
+
+    rendered := sb.finish();
+    w := FdWriter.init(.stderr);
+    w.write(rendered);
+    mem.free(context.allocator, rendered);
+    ui.lineVisible = true;
+}
+
+private writeIndentedOutput :: (w: *FdWriter, output: string, useColor: bool) {
+    if output.len == 0 { return; }
+    cDim   := ansi(useColor, "\x1b[2m");
+    cReset := ansi(useColor, "\x1b[0m");
+    start : i64 = 0;
+    i : i64 = 0;
+    while i < output.len {
+        if output[i] == '\n' {
+            w.write("    ");
+            w.write(cDim);
+            w.write("│ ");
+            w.write(cReset);
+            w.write(output[start..i]);
+            w.write("\n");
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < output.len {
+        w.write("    ");
+        w.write(cDim);
+        w.write("│ ");
+        w.write(cReset);
+        w.write(output[start..output.len]);
+        w.write("\n");
+    }
+}
+
+private writeBadge :: (w: *FdWriter, kind: ResultKind, useColor: bool) {
+    cReset   := ansi(useColor, "\x1b[0m");
+    cGreen   := ansi(useColor, "\x1b[1;32m");
+    cRed     := ansi(useColor, "\x1b[1;31m");
+    cYellow  := ansi(useColor, "\x1b[1;33m");
+    cMagenta := ansi(useColor, "\x1b[1;35m");
+
+    if kind == .passed {
+        w.write(cGreen);
+        w.write("  ✓ PASS  ");
+    } else if kind == .skipped {
+        w.write(cYellow);
+        w.write("  ○ SKIP  ");
+    } else if kind == .leaked {
+        w.write(cMagenta);
+        w.write("  ✗ LEAK  ");
+    } else if kind == .crashed {
+        w.write(cRed);
+        w.write("  ✗ CRASH ");
+    } else if kind == .timedOut {
+        w.write(cRed);
+        w.write("  ✗ TIME  ");
+    } else {
+        w.write(cRed);
+        w.write("  ✗ FAIL  ");
+    }
+    w.write(cReset);
+}
+
+private printTestOutcome :: (entry: *@TestEntry, res: *TestResult, opts: *RunnerOpts, ui: *ProgressUi) {
+    isFail := res.kind == .failed or res.kind == .leaked or res.kind == .crashed or res.kind == .timedOut;
+    show := opts.verbose or isFail;
+    if !show { return; }
+
+    clearProgress(ui);
+
+    cReset   := ansi(ui.useColor, "\x1b[0m");
+    cBold    := ansi(ui.useColor, "\x1b[1m");
+    cDim     := ansi(ui.useColor, "\x1b[2m");
+    cRed     := ansi(ui.useColor, "\x1b[31m");
+    cMagenta := ansi(ui.useColor, "\x1b[35m");
+
+    w := FdWriter.init(.stderr);
+    writeBadge(*w, res.kind, ui.useColor);
+
+    if isFail { w.write(cBold); }
+    dn := displayName(entry);
+    w.write(dn);
+    mem.free(context.allocator, dn);
+    if isFail { w.write(cReset); }
+
+    w.write("  ");
+    w.write(cDim);
+    w.write("(");
+    w.write(entry.file);
+    w.write(":");
+    writeInt(w, entry.line);
+    w.write(")");
+    if res.kind != .skipped {
+        w.write("  ");
+        formatDuration(w, res.durNs);
+    }
+    w.write(cReset);
+
+    if res.kind == .skipped and res.detail.len > 0 {
+        w.write("  ");
+        w.write(cDim);
+        w.write("— ");
+        w.write(res.detail);
+        w.write(cReset);
+    } else if res.kind == .leaked {
+        w.write("  ");
+        w.write(cMagenta);
+        w.write("— ");
+        writeInt(w, res.leaks);
+        w.write(" leaked allocation");
+        if res.leaks != 1 and res.leaks != -1 { w.write("s"); }
+        w.write(cReset);
+    } else if res.kind == .crashed and res.detail.len > 0 {
+        w.write("  ");
+        w.write(cRed);
+        w.write("— ");
+        w.write(res.detail);
+        w.write(cReset);
+    } else if res.kind == .timedOut {
+        w.write("  ");
+        w.write(cRed);
+        w.write("— timed out after ");
+        writeInt(w, opts.timeoutSecs);
+        w.write("s");
+        w.write(cReset);
+    }
+    w.write("\n");
+
+    writeIndentedOutput(*w, res.output, ui.useColor);
+}
+
+private recordOutcome :: (ui: *ProgressUi, kind: ResultKind) {
+    ui.done += 1;
+    if kind == .passed {
+        ui.passed += 1;
+    } else if kind == .skipped {
+        ui.skipped += 1;
+    } else if kind == .failed or kind == .leaked or kind == .crashed or kind == .timedOut {
+        ui.failed += 1;
+    }
+}
+
+private entryProgressLabel :: (entry: *@TestEntry) -> string {
+    base := fs.basename(entry.file);
+    dn := displayName(entry);
+    defer mem.free(context.allocator, dn);
+    if base.len > 0 {
+        return format("{} · {}", base, dn);
+    }
+    mem.clone(context.allocator, dn)
+}
+
+private activeWorkerLabel :: (entries: []@TestEntry, slots: []WorkerSlot) -> string {
+    i : i64 = 0;
+    while i < slots.len {
+        if slots[i].busy {
+            if idx := slots[i].currentIdx {
+                if idx >= 0 and idx < entries.len {
+                    return entryProgressLabel(*entries[idx]);
+                }
+            }
+        }
+        i += 1;
+    }
+    ""
+}
+
+// Run a list of test indices using `workerCount` persistent worker processes.
+private runBatch :: (
+    entries: []@TestEntry,
+    indices: []i64,
+    results: []TestResult,
+    selfExe: string,
+    opts: *RunnerOpts,
+    workerCount: i64,
+    anyFailed: *bool,
+    ui: *ProgressUi,
+) {
+    if indices.len == 0 { return; }
+    nWorkers := workerCount;
+    if nWorkers < 1 { nWorkers = 1; }
+    if nWorkers > indices.len { nWorkers = indices.len; }
+
+    parentPid := process.getpid();
+    slots := mem.alloc(context.allocator, WorkerSlot, nWorkers);
+    defer mem.free(context.allocator, slots);
+
+    s : i64 = 0;
+    while s < nWorkers {
+        slots[s] = WorkerSlot{
+            slotId = s,
+            capPath = format("/tmp/sx-test-cap-{}-{}.out", parentPid, s),
+        };
+        if !spawnWorker(*slots[s], selfExe, opts) {
+            clearProgress(ui);
+            w := FdWriter.init(.stderr);
+            w.write("error: failed to spawn test worker process\n");
+            anyFailed.* = true;
+            return;
+        }
+        s += 1;
+    }
+
+    defer {
+        k : i64 = 0;
+        while k < nWorkers {
+            stopWorker(*slots[k], false);
+            if slots[k].capPath.len > 0 {
+                _ = fs.deleteFile(slots[k].capPath);
+                mem.free(context.allocator, slots[k].capPath);
+            }
+            slots[k].resBuf.deinit();
+            k += 1;
+        }
+    }
+
+    nextQueue : i64 = 0;
+    inFlight : i64 = 0;
+    timeoutMs := opts.timeoutSecs * 1000;
+    readBuf : [256]u8 = ---;
+
+    while nextQueue < indices.len or inFlight > 0 {
+        // Feed idle workers.
+        i : i64 = 0;
+        while i < nWorkers and nextQueue < indices.len {
+            if opts.failFast and anyFailed.* {
+                nextQueue = indices.len;
+                break;
+            }
+            if !slots[i].alive {
+                if !spawnWorker(*slots[i], selfExe, opts) {
+                    tidx := indices[nextQueue];
+                    nextQueue += 1;
+                    results[tidx] = TestResult{ kind = .crashed, detail = "failed to respawn test worker" };
+                    anyFailed.* = true;
+                    recordOutcome(ui, .crashed);
+                    printTestOutcome(*entries[tidx], *results[tidx], opts, ui);
+                    i += 1;
+                    continue;
+                }
+            }
+            if slots[i].alive and !slots[i].busy {
+                tidx := indices[nextQueue];
+                nextQueue += 1;
+                if dispatchToWorker(*slots[i], tidx) {
+                    inFlight += 1;
+                } else {
+                    stopWorker(*slots[i], true);
+                    results[tidx] = TestResult{ kind = .crashed, detail = "worker pipe write failed" };
+                    anyFailed.* = true;
+                    recordOutcome(ui, .crashed);
+                    printTestOutcome(*entries[tidx], *results[tidx], opts, ui);
+                }
+            }
+            i += 1;
+        }
+
+        if inFlight == 0 {
+            if nextQueue >= indices.len { break; }
+            continue;
+        }
+
+        nowMs := time.monoMs();
+        progressed := false;
+
+        wIdx : i64 = 0;
+        while wIdx < nWorkers {
+            slot : *WorkerSlot = *slots[wIdx];
+            if !slot.busy { wIdx += 1; continue; }
+
+            // Poll non-blocking result pipe.
+            gotLine := false;
+            gotEof := false;
+            resFd := slot.resRead ?? { gotEof = true; c.Fd.stdin };
+            while !gotEof {
+                nr := c.read(resFd, *readBuf[0], 256);
+                if nr > 0 {
+                    j : i64 = 0;
+                    while j < nr.(i64) {
+                        ch := readBuf[j];
+                        if ch == '\n' {
+                            gotLine = true;
+                            break;
+                        }
+                        slot.resBuf.append(ch);
+                        j += 1;
+                    }
+                    if gotLine { break; }
+                } else if nr == 0 {
+                    gotEof = true;
+                    break;
+                } else {
+                    err := posix.errno();
+                    if err == posix.EINTR { continue; }
+                    if err == posix.EAGAIN { break; }
+                    gotEof = true;
+                    break;
+                }
+            }
+
+            if gotLine {
+                tidx := slot.currentIdx?!;
+                resLine := string{ ptr = slot.resBuf.items.ptr, len = slot.resBuf.len };
+                res : TestResult = .{};
+                parseResultLine(resLine, *res);
+                if opts.verbose or res.kind != .passed {
+                    res.output = readCapturedOutput(slot.capPath, opts.nocapture);
+                }
+                results[tidx] = res;
+                if res.kind == .failed or res.kind == .leaked { anyFailed.* = true; }
+                recordOutcome(ui, res.kind);
+                printTestOutcome(*entries[tidx], *results[tidx], opts, ui);
+                slot.busy = false;
+                slot.currentIdx = null;
+                slot.resBuf.len = 0;
+                inFlight -= 1;
+                progressed = true;
+            } else if gotEof {
+                tidx := slot.currentIdx?!;
+                durNs := (nowMs - slot.startMs) * 1_000_000;
+                if durNs < 0 { durNs = 0; }
+                statusOpt := slot.child.wait(true);
+                code : i32 = statusOpt ?? 1;
+                detail := "";
+                if code >= 128 {
+                    sig := code - 128;
+                    detail = format("{} ({})", signalName(sig), sig);
+                } else {
+                    detail = format("worker exited with code {}", code);
+                }
+                capOut := readCapturedOutput(slot.capPath, opts.nocapture);
+                results[tidx] = TestResult{
+                    kind = .crashed,
+                    durNs = durNs,
+                    detail = detail,
+                    output = capOut,
+                };
+                anyFailed.* = true;
+                recordOutcome(ui, .crashed);
+                printTestOutcome(*entries[tidx], *results[tidx], opts, ui);
+                stopWorker(slot, false);
+                inFlight -= 1;
+                progressed = true;
+            } else if nowMs - slot.startMs >= timeoutMs {
+                tidx := slot.currentIdx?!;
+                durNs := (nowMs - slot.startMs) * 1_000_000;
+                stopWorker(slot, true);
+                capOut := readCapturedOutput(slot.capPath, opts.nocapture);
+                results[tidx] = TestResult{
+                    kind = .timedOut,
+                    durNs = durNs,
+                    output = capOut,
+                };
+                anyFailed.* = true;
+                recordOutcome(ui, .timedOut);
+                printTestOutcome(*entries[tidx], *results[tidx], opts, ui);
+                inFlight -= 1;
+                progressed = true;
+            }
+            wIdx += 1;
+        }
+
+        if ui.liveLine {
+            lbl := activeWorkerLabel(entries, slots);
+            drawProgress(ui, lbl, progressed);
+            if lbl.len > 0 { mem.free(context.allocator, lbl); }
+        }
+
+        if !progressed {
+            _ = c.usleep(1000); // 1ms backoff while waiting on workers
+        }
+    }
+}
+
+private runDirectBatch :: (
+    entries: []@TestEntry,
+    indices: []i64,
+    results: []TestResult,
+    opts: *RunnerOpts,
+    anyFailed: *bool,
+    ui: *ProgressUi,
+) {
+    k : i64 = 0;
+    while k < indices.len {
+        if opts.failFast and anyFailed.* { break; }
+        idx := indices[k];
+        kind, durNs, leaks, goldens, skipReason := runOneTest(*entries[idx]);
+        if kind == .failed or kind == .leaked { anyFailed.* = true; }
+        results[idx] = TestResult{
+            kind = kind,
+            durNs = durNs,
+            leaks = leaks,
+            goldens = goldens,
+            detail = skipReason,
+        };
+        recordOutcome(ui, kind);
+        printTestOutcome(*entries[idx], *results[idx], opts, ui);
+        k += 1;
+    }
+}
+
+private defaultJobCount :: () -> i64 {
+    cpus := runnerSysconf(SC_NPROCESSORS_ONLN);
+    if cpus <= 0 { return 4; }
+    if cpus > 8 { return 8; }
+    cpus
+}
+
+// ── Entry point ────────────────────────────────────────────────────────────
+
+main :: () -> i32 {
+    args := cli.osArgs();
+    defer mem.free(context.allocator, args);
+
+    opts := parseArgs(args);
+    defer {
+        opts.filters.deinit();
+        opts.excludes.deinit();
+        opts.comptimeFailedIdx.deinit();
+    }
+
+    entries := @tests();
+
+    if opts.isWorker {
+        return runWorkerLoop(entries, *opts);
+    }
+
+    // --list: print matched tests (both comptime and runtime) without running.
+    if opts.listOnly {
+        w := FdWriter.init(.stdout);
+        i : i64 = 0;
+        while i < entries.len {
+            if entrySelected(*entries[i], *opts) {
+                w.write(entries[i].file);
+                w.write(":");
+                writeInt(w, entries[i].line);
+                w.write("  ");
+                if entries[i].stage == .comptime {
+                    w.write("[comptime] ");
+                } else if entries[i].stage == .both {
+                    w.write("[both] ");
+                }
+                dn := displayName(*entries[i]);
+                w.write(dn);
+                mem.free(context.allocator, dn);
+                if reason := entries[i].skip {
+                    if reason.len > 0 {
+                        w.write("  [skip: ");
+                        w.write(reason);
+                        w.write("]");
+                    } else {
+                        w.write("  [skip]");
+                    }
+                }
+                w.write("\n");
+            }
+            i += 1;
+        }
+        return 0;
+    }
+
+    skippedIdx : List(i64) = .{};
+    defer skippedIdx.deinit();
+    parallelIdx : List(i64) = .{};
+    defer parallelIdx.deinit();
+    serialIdx : List(i64) = .{};
+    defer serialIdx.deinit();
+
+    i : i64 = 0;
+    while i < entries.len {
+        if entries[i].stage != .comptime and entrySelected(*entries[i], *opts) {
+            if entries[i].skip != null {
+                skippedIdx.append(i);
+            } else if entries[i].serial {
+                serialIdx.append(i);
+            } else {
+                parallelIdx.append(i);
+            }
+        }
+        i += 1;
+    }
+
+    results := mem.alloc(context.allocator, TestResult, entries.len);
+    defer mem.free(context.allocator, results);
+    rInit : i64 = 0;
+    while rInit < entries.len {
+        results[rInit] = TestResult{};
+        rInit += 1;
+    }
+
+    suiteStartNs := time.monoNs();
+    totalPlanned := opts.comptimePassed + opts.comptimeFailed + opts.comptimeSkipped + skippedIdx.len + parallelIdx.len + serialIdx.len;
+    ui := initProgressUi(*opts, totalPlanned, suiteStartNs);
+    anyFailed := opts.comptimeFailed > 0;
+
+    if !opts.headerPrinted {
+        hw := FdWriter.init(.stderr);
+        hw.write("  ");
+        hw.write(ansi(ui.useColor, "\x1b[1;36m"));
+        hw.write("▶ Testing  ");
+        hw.write(ansi(ui.useColor, "\x1b[0m"));
+        hw.write(ansi(ui.useColor, "\x1b[1m"));
+        writeInt(hw, totalPlanned);
+        hw.write(if totalPlanned == 1 then " test" else " tests");
+        hw.write(ansi(ui.useColor, "\x1b[0m"));
+        hw.write("\n");
+    }
+
+    sk : i64 = 0;
+    while sk < skippedIdx.len {
+        if opts.failFast and anyFailed { break; }
+        idx := skippedIdx.items[sk];
+        results[idx] = TestResult{ kind = .skipped, detail = entries[idx].skip?! };
+        recordOutcome(*ui, .skipped);
+        printTestOutcome(*entries[idx], *results[idx], *opts, *ui);
+        sk += 1;
+    }
+
+    if opts.direct {
+        test.state.updateGoldens = opts.updateGoldens;
+        // Run all selected runtime tests directly in-process (for lldb).
+        runDirectBatch(entries, parallelIdx.items[0..parallelIdx.len], results, *opts, *anyFailed, *ui);
+        runDirectBatch(entries, serialIdx.items[0..serialIdx.len], results, *opts, *anyFailed, *ui);
+    } else {
+        selfExe := if args.len > 0 then args[0] else "";
+        jobs := opts.jobs ?? defaultJobCount();
+        if parallelIdx.len > 0 {
+            lbl := entryProgressLabel(*entries[parallelIdx.items[0]]);
+            drawProgress(*ui, lbl, true);
+            mem.free(context.allocator, lbl);
+        }
+        runBatch(entries, parallelIdx.items[0..parallelIdx.len], results, selfExe, *opts, jobs, *anyFailed, *ui);
+        if !(opts.failFast and anyFailed) {
+            runBatch(entries, serialIdx.items[0..serialIdx.len], results, selfExe, *opts, 1, *anyFailed, *ui);
+        }
+    }
+
+    clearProgress(*ui);
+
+    suiteDurNs := time.monoNs() - suiteStartNs;
+    if suiteDurNs < 0 { suiteDurNs = 0; }
+
+    runtimePassed : i64 = 0;
+    plainFailed : i64 = opts.comptimeFailed;
+    leakCount : i64 = 0;
+    crashCount : i64 = 0;
+    timeoutCount : i64 = 0;
+    skipped := opts.comptimeSkipped;
+    goldens : i64 = 0;
+    runtimeFailedCount : i64 = 0;
+
+    cIdx : i64 = 0;
+    while cIdx < entries.len {
+        knd := results[cIdx].kind;
+        if knd == .passed {
+            runtimePassed += 1;
+        } else if knd == .skipped {
+            skipped += 1;
+        } else if knd == .failed {
+            plainFailed += 1;
+            runtimeFailedCount += 1;
+        } else if knd == .leaked {
+            leakCount += 1;
+            runtimeFailedCount += 1;
+        } else if knd == .crashed {
+            crashCount += 1;
+            runtimeFailedCount += 1;
+        } else if knd == .timedOut {
+            timeoutCount += 1;
+            runtimeFailedCount += 1;
+        }
+        goldens += results[cIdx].goldens;
+        cIdx += 1;
+    }
+
+    passed := opts.comptimePassed + runtimePassed;
+    failed := plainFailed + leakCount + crashCount + timeoutCount;
+
+    cReset  := ansi(ui.useColor, "\x1b[0m");
+    cBold   := ansi(ui.useColor, "\x1b[1m");
+    cDim    := ansi(ui.useColor, "\x1b[2m");
+    cGreen  := ansi(ui.useColor, "\x1b[1;32m");
+    cRed    := ansi(ui.useColor, "\x1b[1;31m");
+    cYellow := ansi(ui.useColor, "\x1b[33m");
+    cCyan   := ansi(ui.useColor, "\x1b[36m");
+
+    w := FdWriter.init(.stderr);
+
+    // Concise failure recap above the summary divider when multiple failures occur.
+    if failed > 1 {
+        w.write("\n");
+        w.write(cBold);
+        w.write("Failures:\n");
+        w.write(cReset);
+        cf : i64 = 0;
+        while cf < opts.comptimeFailedIdx.len {
+            eIdx := opts.comptimeFailedIdx.items[cf];
+            if eIdx >= 0 and eIdx < entries.len {
+                writeBadge(*w, .failed, ui.useColor);
+                w.write(cCyan);
+                w.write("[comptime] ");
+                w.write(cReset);
+                dn := displayName(*entries[eIdx]);
+                w.write(dn);
+                mem.free(context.allocator, dn);
+                w.write("  ");
+                w.write(cDim);
+                w.write("(");
+                w.write(entries[eIdx].file);
+                w.write(":");
+                writeInt(w, entries[eIdx].line);
+                w.write(")");
+                w.write(cReset);
+                w.write("\n");
+            }
+            cf += 1;
+        }
+        rIdx : i64 = 0;
+        while rIdx < entries.len {
+            knd := results[rIdx].kind;
+            if knd == .failed or knd == .leaked or knd == .crashed or knd == .timedOut {
+                writeBadge(*w, knd, ui.useColor);
+                dn := displayName(*entries[rIdx]);
+                w.write(dn);
+                mem.free(context.allocator, dn);
+                w.write("  ");
+                w.write(cDim);
+                w.write("(");
+                w.write(entries[rIdx].file);
+                w.write(":");
+                writeInt(w, entries[rIdx].line);
+                w.write(")");
+                w.write(cReset);
+                w.write("\n");
+            }
+            rIdx += 1;
+        }
+    }
+
+    w.write(cDim);
+    w.write("────────────────────────────────────────────────────────\n");
+    w.write(cReset);
+
+    if failed > 0 {
+        w.write(cRed);
+        w.write("  ✗  ");
+        w.write(cReset);
+    } else {
+        w.write(cGreen);
+        w.write("  ✓  ");
+        w.write(cReset);
+    }
+
+    w.write(if passed > 0 then cGreen else cDim);
+    writeInt(w, passed);
+    w.write(" passed");
+    w.write(cReset);
+
+    if opts.comptimePassed > 0 and runtimePassed > 0 {
+        w.write(" ");
+        w.write(cDim);
+        w.write("(");
+        writeInt(w, opts.comptimePassed);
+        w.write(" comptime, ");
+        writeInt(w, runtimePassed);
+        w.write(" runtime)");
+        w.write(cReset);
+    }
+
+    if failed > 0 {
+        w.write(" · ");
+        w.write(cRed);
+        writeInt(w, failed);
+        w.write(" failed");
+        w.write(cReset);
+        if leakCount > 0 or crashCount > 0 or timeoutCount > 0 {
+            w.write(" ");
+            w.write(cDim);
+            w.write("(");
+            wrotePart := false;
+            if plainFailed > 0 {
+                writeInt(w, plainFailed);
+                w.write(" fail");
+                wrotePart = true;
+            }
+            if leakCount > 0 {
+                if wrotePart { w.write(", "); }
+                writeInt(w, leakCount);
+                w.write(" leak");
+                wrotePart = true;
+            }
+            if crashCount > 0 {
+                if wrotePart { w.write(", "); }
+                writeInt(w, crashCount);
+                w.write(" crash");
+                wrotePart = true;
+            }
+            if timeoutCount > 0 {
+                if wrotePart { w.write(", "); }
+                writeInt(w, timeoutCount);
+                w.write(" timeout");
+            }
+            w.write(")");
+            w.write(cReset);
+        }
+    }
+
+    if skipped > 0 {
+        w.write(" · ");
+        w.write(cYellow);
+        writeInt(w, skipped);
+        w.write(" skipped");
+        w.write(cReset);
+    }
+
+    if goldens > 0 {
+        w.write(" · ");
+        w.write(cCyan);
+        writeInt(w, goldens);
+        w.write(" golden");
+        if goldens != 1 { w.write("s"); }
+        w.write(" updated");
+        w.write(cReset);
+    }
+
+    w.write("  ");
+    w.write(cDim);
+    w.write("(");
+    formatDuration(w, suiteDurNs);
+    w.write(")");
+    w.write(cReset);
+    w.write("\n");
+
+    if failed > 0 { return 1; }
+    return 0;
+}

@@ -1,10 +1,547 @@
+// ── Compiler-maintained test contracts ─────────────────────────────────
+
+private TestFn :: () -> i32;
+
+TestStage :: enum u8 {
+    runtime = 0;
+    comptime = 1;
+    both = 2;
+}
+
+@TestEntry :: struct {
+    name: string;
+    scope: string;
+    file: string;
+    line: i32;
+    stage: TestStage;
+    checkLeaks: bool;
+    serial: bool;
+    skip: ?string;
+    fnPtr: ?TestFn;
+}
+
+@tests :: () -> []@TestEntry;
+
 test :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/fmt.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/atomic.sx";
+    @import "modules/std/trace.sx";
+    @import "modules/std/fs.sx";
+    @import "modules/std/c.sx";
+
+    // ── Error channel & state ──────────────────────────────────────────────
+
+    TestError :: error {
+        Failed;
+        Skipped: string;
+    }
+
+    AllocStats :: struct {
+        allocCount: i64 = 0;
+        deallocCount: i64 = 0;
+        outstanding: i64 = 0;
+        totalAllocBytes: i64 = 0;
+    }
+
+    RunnerState :: struct {
+        updateGoldens: bool = false;
+        activeTracker: ?*mem.TrackingAllocator = null;
+        goldensUpdated: i64 = 0;
+        skipReason: string = "";
+    }
+
+    // Per-worker-process runner state. Each worker OS process executes one
+    // test at a time, so this never races across parallel tests and stays
+    // visible from nested helpers and threads spawned inside a test.
+    state : RunnerState = .{};
+
+    private tmpSeq : atomic.Atomic(i64) = .{ value = 0 };
+    private getpid :: () -> i32 extern c.libc;
+    private sx_trace_clear :: () extern;
+
+    // ── Compiler thunk error hook ──────────────────────────────────────────
+
+    // Invoked by compiler-generated `@test` thunks when a test body raises an
+    // error. Returns 1 for failure, 2 for skip.
+    __sx_test_handle_error :: (errName: string, payload: any) -> i32 {
+        push .{ allocator = mem.cAllocator } {
+            if mem.equal(errName, "TestError.Skipped") {
+                if s := payload.(?string) {
+                    state.skipReason = s;
+                } else {
+                    state.skipReason = "";
+                }
+                if @host.errorTraces or @isComptime() { sx_trace_clear(); }
+                return 2;
+            }
+            if !mem.equal(errName, "TestError.Failed") {
+                w := FdWriter.init(.stderr);
+                w.write("unhandled error: ");
+                w.write(errName);
+                if !@typeEq(@typeOf(payload), void) {
+                    w.write("(");
+                    ps := anyToString(payload);
+                    w.write(ps);
+                    mem.free(context.allocator, ps);
+                    w.write(")");
+                }
+                w.write("\n");
+                if @host.errorTraces or @isComptime() {
+                    trace.printCurrent();
+                }
+            } else {
+                if (@host.errorTraces or @isComptime()) and trace.sx_trace_len() > 2 {
+                    trace.printCurrent();
+                }
+            }
+            if @host.errorTraces or @isComptime() { sx_trace_clear(); }
+            return 1;
+        }
+    }
 
     assert :: (condition: bool) {
         if !condition {
             print("assertion failed\n");
+        }
+    }
+
+    // ── Internal diagnostic helpers ────────────────────────────────────────
+
+    private writeSite :: (w: *FdWriter, site: @SourceSite) {
+        if site.line != 0 {
+            w.write(site.file);
+            w.write(":");
+            writeInt(w, site.line);
+            w.write(": ");
+        }
+    }
+
+    private valuesEqual :: (a: $T, b: T) -> bool {
+        inline match T {
+            case string: return mem.equal(a, b);
+            case slice: {
+                if a.len != b.len { return false; }
+                i : i64 = 0;
+                while i < a.len {
+                    if !valuesEqual(a[i], b[i]) { return false; }
+                    i += 1;
+                }
+                return true;
+            }
+            else: return a == b;
+        }
+    }
+
+    private writeValue :: (w: *FdWriter, v: $T) {
+        push .{ allocator = mem.cAllocator } {
+            s := anyToString(v);
+            w.write(s);
+            mem.free(context.allocator, s);
+        }
+    }
+
+    // ── Core assertions ────────────────────────────────────────────────────
+
+    expect :: (cond: bool, msg: ?string = null, site: @SourceSite = @caller) -> !TestError {
+        if !cond {
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("assertion failed");
+            if m := msg {
+                w.write(": ");
+                w.write(m);
+            }
+            w.write("\n");
+            raise TestError.Failed;
+        }
+    }
+
+    fail :: (msg: string, site: @SourceSite = @caller) -> !TestError {
+        w := FdWriter.init(.stderr);
+        writeSite(*w, site);
+        w.write("test failed: ");
+        w.write(msg);
+        w.write("\n");
+        raise TestError.Failed;
+    }
+
+    skip :: (reason: string = "", site: @SourceSite = @caller) -> !TestError {
+        _ = site;
+        raise TestError.Skipped{ reason };
+    }
+
+    expectEqual :: (actual: $T, expected: T, site: @SourceSite = @caller) -> !TestError {
+        if !valuesEqual(actual, expected) {
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("assertion failed: expectEqual\n  expected: ");
+            writeValue(*w, expected);
+            w.write("\n    actual: ");
+            writeValue(*w, actual);
+            w.write("\n");
+            raise TestError.Failed;
+        }
+    }
+
+    expectNotEqual :: (actual: $T, unexpected: T, site: @SourceSite = @caller) -> !TestError {
+        if valuesEqual(actual, unexpected) {
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("assertion failed: expectNotEqual\n  unexpected: ");
+            writeValue(*w, unexpected);
+            w.write("\n");
+            raise TestError.Failed;
+        }
+    }
+
+    expectApproxEqual :: (actual: $T, expected: T, eps: T, site: @SourceSite = @caller) -> !TestError {
+        diff := actual - expected;
+        if diff < 0 { diff = -diff; }
+        if !(diff <= eps) {
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("assertion failed: expectApproxEqual (eps=");
+            writeValue(*w, eps);
+            w.write(")\n  expected: ");
+            writeValue(*w, expected);
+            w.write("\n    actual: ");
+            writeValue(*w, actual);
+            w.write("\n");
+            raise TestError.Failed;
+        }
+    }
+
+    expectError :: (err: ?$E, expected: $Tag, site: @SourceSite = @caller) -> !TestError {
+        wantName := @errorName(expected);
+        if actual := err {
+            gotName := @errorName(actual);
+            if !mem.equal(gotName, wantName) {
+                w := FdWriter.init(.stderr);
+                writeSite(*w, site);
+                w.write("assertion failed: expectError\n  expected: ");
+                w.write(wantName);
+                w.write("\n    actual: ");
+                w.write(gotName);
+                w.write("\n");
+                raise TestError.Failed;
+            }
+            return;
+        }
+        w := FdWriter.init(.stderr);
+        writeSite(*w, site);
+        w.write("assertion failed: expectError\n  expected: ");
+        w.write(wantName);
+        w.write("\n    actual: no error\n");
+        raise TestError.Failed;
+    }
+
+    expectNull :: (opt: ?$T, site: @SourceSite = @caller) -> !TestError {
+        if val := opt {
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("assertion failed: expectNull\n  expected: null\n    actual: ");
+            writeValue(*w, val);
+            w.write("\n");
+            raise TestError.Failed;
+        }
+    }
+
+    expectNonNull :: (opt: ?$T, site: @SourceSite = @caller) -> (T, !TestError) {
+        if val := opt {
+            return val;
+        }
+        w := FdWriter.init(.stderr);
+        writeSite(*w, site);
+        w.write("assertion failed: expectNonNull\n  expected: non-null value\n    actual: null\n");
+        raise TestError.Failed;
+    }
+
+    // ── Allocation tracking & temp directory helpers ───────────────────────
+
+    allocStats :: () -> AllocStats {
+        if t := state.activeTracker {
+            a := t.allocCount.load(.relaxed);
+            d := t.deallocCount.load(.relaxed);
+            return AllocStats{
+                allocCount = a,
+                deallocCount = d,
+                outstanding = a - d,
+                totalAllocBytes = t.totalAllocBytes.load(.relaxed),
+            };
+        }
+        return AllocStats{};
+    }
+
+    private removeTree :: (path: string) {
+        if entries := fs.listDir(path) {
+            i : i64 = 0;
+            while i < entries.len {
+                child := pathJoin(path, entries[i]);
+                removeTree(child);
+                mem.free(context.allocator, child);
+                mem.free(context.allocator, entries[i]);
+                i += 1;
+            }
+            mem.free(context.allocator, entries);
+            _ = fs.deleteDir(path);
+            return;
+        }
+        if !fs.deleteFile(path) {
+            _ = fs.deleteDir(path);
+        }
+    }
+
+    TempDir :: struct {
+        path: string;
+
+        deinit :: (self: *TempDir) {
+            if self.path.len == 0 { return; }
+            push .{ allocator = mem.cAllocator } {
+                removeTree(self.path);
+            }
+            mem.free(mem.cAllocator, self.path);
+            self.path = "";
+        }
+    }
+
+    tmpDir :: (site: @SourceSite = @caller) -> (TempDir, !TestError) {
+        if @isComptime() {
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("test.tmpDir() is only supported at runtime\n");
+            raise TestError.Failed;
+        }
+        push .{ allocator = mem.cAllocator } {
+            pid := getpid();
+            seq := tmpSeq.fetchAdd(1, .relaxed);
+            dirPath := format("/tmp/sx-test-{}-{}", pid, seq);
+            if !fs.createDirAll(dirPath) {
+                w := FdWriter.init(.stderr);
+                writeSite(*w, site);
+                w.write("test.tmpDir(): failed to create ");
+                w.write(dirPath);
+                w.write("\n");
+                mem.free(mem.cAllocator, dirPath);
+                raise TestError.Failed;
+            }
+            return TempDir{ path = dirPath };
+        }
+    }
+
+    // ── Golden / snapshot assertions ───────────────────────────────────────
+
+    private resolveGoldenPath :: (siteFile: string, relPath: string) -> string {
+        if relPath.len > 0 and relPath[0] == '/' {
+            return mem.clone(context.allocator, relPath);
+        }
+        dir := fs.dirname(siteFile);
+        if dir.len == 0 or mem.equal(dir, ".") {
+            return mem.clone(context.allocator, relPath);
+        }
+        return pathJoin(dir, relPath);
+    }
+
+    private writeGoldenAtomic :: (goldenPath: string, data: string, site: @SourceSite) -> !TestError {
+        parent := fs.dirname(goldenPath);
+        if parent.len > 0 and !mem.equal(parent, ".") {
+            _ = fs.createDirAll(parent);
+        }
+        pid := getpid();
+        seq := tmpSeq.fetchAdd(1, .relaxed);
+        tmpPath := format("{}.tmp.{}.{}", goldenPath, pid, seq);
+        defer mem.free(context.allocator, tmpPath);
+
+        if !fs.writeFile(tmpPath, data) {
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("failed to write golden file '");
+            w.write(goldenPath);
+            w.write("'\n");
+            raise TestError.Failed;
+        }
+        if !fs.move(tmpPath, goldenPath) {
+            _ = fs.deleteFile(tmpPath);
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("failed to replace golden file '");
+            w.write(goldenPath);
+            w.write("'\n");
+            raise TestError.Failed;
+        }
+    }
+
+    private splitLineCount :: (s: string) -> i64 {
+        if s.len == 0 { return 0; }
+        n : i64 = 1;
+        i : i64 = 0;
+        while i < s.len {
+            if s[i] == '\n' and i + 1 < s.len { n += 1; }
+            i += 1;
+        }
+        n
+    }
+
+    private lineAt :: (s: string, target: i64) -> string {
+        idx : i64 = 0;
+        start : i64 = 0;
+        i : i64 = 0;
+        while i < s.len {
+            if s[i] == '\n' {
+                if idx == target { return s[start..i]; }
+                idx += 1;
+                start = i + 1;
+            }
+            i += 1;
+        }
+        if idx == target and start <= s.len {
+            return s[start..s.len];
+        }
+        ""
+    }
+
+    private writeTextDiff :: (w: *FdWriter, expected: string, actual: string) {
+        expLines := splitLineCount(expected);
+        actLines := splitLineCount(actual);
+        maxLines := if expLines > actLines then expLines else actLines;
+        shown : i64 = 0;
+        i : i64 = 0;
+        while i < maxLines {
+            hasExp := i < expLines;
+            hasAct := i < actLines;
+            eLine := if hasExp then lineAt(expected, i) else "";
+            aLine := if hasAct then lineAt(actual, i) else "";
+            if hasExp != hasAct or !mem.equal(eLine, aLine) {
+                if shown >= 20 {
+                    w.write("  ... (more differences omitted)\n");
+                    return;
+                }
+                if hasExp {
+                    w.write("  -");
+                    writeInt(w, i + 1);
+                    w.write(": ");
+                    w.write(eLine);
+                    w.write("\n");
+                }
+                if hasAct {
+                    w.write("  +");
+                    writeInt(w, i + 1);
+                    w.write(": ");
+                    w.write(aLine);
+                    w.write("\n");
+                }
+                shown += 1;
+            }
+            i += 1;
+        }
+        if shown == 0 and expected.len != actual.len {
+            w.write("  (trailing newline mismatch: expected ");
+            writeInt(w, expected.len);
+            w.write(" bytes, got ");
+            writeInt(w, actual.len);
+            w.write(" bytes)\n");
+        }
+    }
+
+    expectGolden :: (actual: string, relPath: string, site: @SourceSite = @caller) -> !TestError {
+        if @isComptime() {
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("test.expectGolden() is only supported at runtime\n");
+            raise TestError.Failed;
+        }
+        push .{ allocator = mem.cAllocator } {
+            goldenPath := resolveGoldenPath(site.file, relPath);
+            defer mem.free(context.allocator, goldenPath);
+
+            if state.updateGoldens {
+                try writeGoldenAtomic(goldenPath, actual, site);
+                state.goldensUpdated += 1;
+                return;
+            }
+
+            expectedOpt := fs.readFile(goldenPath);
+            if expectedOpt == null {
+                w := FdWriter.init(.stderr);
+                writeSite(*w, site);
+                w.write("missing golden file '");
+                w.write(goldenPath);
+                w.write("' (run with --update-goldens to create)\n");
+                raise TestError.Failed;
+            }
+            expected := expectedOpt;
+            defer mem.free(context.allocator, expected);
+
+            if !mem.equal(actual, expected) {
+                w := FdWriter.init(.stderr);
+                writeSite(*w, site);
+                w.write("golden mismatch for '");
+                w.write(goldenPath);
+                w.write("' (run with --update-goldens to accept):\n");
+                writeTextDiff(*w, expected, actual);
+                raise TestError.Failed;
+            }
+        }
+    }
+
+    expectGoldenBytes :: (actual: []u8, relPath: string, site: @SourceSite = @caller) -> !TestError {
+        if @isComptime() {
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("test.expectGoldenBytes() is only supported at runtime\n");
+            raise TestError.Failed;
+        }
+        push .{ allocator = mem.cAllocator } {
+            goldenPath := resolveGoldenPath(site.file, relPath);
+            defer mem.free(context.allocator, goldenPath);
+
+            if state.updateGoldens {
+                try writeGoldenAtomic(goldenPath, actual, site);
+                state.goldensUpdated += 1;
+                return;
+            }
+
+            expectedOpt := fs.readFile(goldenPath);
+            if expectedOpt == null {
+                w := FdWriter.init(.stderr);
+                writeSite(*w, site);
+                w.write("missing golden file '");
+                w.write(goldenPath);
+                w.write("' (run with --update-goldens to create)\n");
+                raise TestError.Failed;
+            }
+            expected := expectedOpt;
+            defer mem.free(context.allocator, expected);
+
+            if !mem.equal(actual, expected) {
+                w := FdWriter.init(.stderr);
+                writeSite(*w, site);
+                w.write("binary golden mismatch for '");
+                w.write(goldenPath);
+                w.write("' (expected ");
+                writeInt(w, expected.len);
+                w.write(" bytes, got ");
+                writeInt(w, actual.len);
+                w.write(" bytes");
+                minLen := if expected.len < actual.len then expected.len else actual.len;
+                diffAt : ?i64 = null;
+                i : i64 = 0;
+                while i < minLen {
+                    if expected[i] != actual[i] { diffAt = i; break; }
+                    i += 1;
+                }
+                if idx := diffAt {
+                    w.write(", first diff at byte ");
+                    writeInt(w, idx);
+                    w.write(": expected 0x");
+                    writeHex(w, expected[idx].(u64));
+                    w.write(", got 0x");
+                    writeHex(w, actual[idx].(u64));
+                }
+                w.write("; run with --update-goldens to accept)\n");
+                raise TestError.Failed;
+            }
         }
     }
 }

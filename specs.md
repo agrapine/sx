@@ -6314,6 +6314,7 @@ is an ordinary type reference to that declaration.
 | `@host.pointerSize` | `i64` | Pointer width in bytes (8 for 64-bit, 4 for wasm32) |
 | `@host.isSimulator` | `bool` | `true` on an iOS Simulator target |
 | `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt 0` and `--opt 1`) |
+| `@host.isTest` | `bool` | `true` during `sx test` builds, `false` for `sx build` / `sx run` |
 
 These are used with `inline if` for compile-time conditional compilation:
 
@@ -6765,10 +6766,59 @@ imports are legal. `std.sx` does not contain `http`: programs import
 ### Commands
 
 ```
-sx run <file.sx>       Compile and run
-sx build <file.sx>     Compile to binary
-sx lsp                 Start language server (LSP)
+sx run <file.sx>             Compile and run
+sx build <file.sx>           Compile to binary
+sx test [options] [paths...] Discover and run `@test` blocks
+sx lsp                       Start language server (LSP)
 ```
+
+### Testing (`@test` and `sx test`)
+
+Tests are first-class declarations with an implicit inferred error channel
+(`-> !`) and zero runtime cost in normal builds (`sx build` / `sx run` prune
+all `@test` bodies before lowering and set `@host.isTest == false`).
+
+```sx
+@import "modules/std.sx";
+
+@test("addition", stage = .both) {
+    try test.expectEqual(2 + 2, 4);
+}
+
+@test("opt out of leak check", checkLeaks = false, serial = true) { ... }
+@test("planned work", skip = "tracked in issue #42") { ... }
+```
+
+`@test("name", ...)` is legal at file top level, inside `scope { ... }` (where
+it has access to file-local `private` declarations), and inside module-scope
+`inline if` / `inline match` / `inline for`. `private @test(...)` is a parse
+error. Named options (all optional, at most once each):
+
+- `stage = .runtime` (default) | `.comptime` | `.both` — controls whether the
+  test runs in native AOT workers, in the compiler's comptime VM, or both.
+- `checkLeaks = true` (default) | `false` — wraps each runtime test in a
+  `TrackingAllocator` (`context.allocator`) and fails on any unfreed allocation.
+- `serial = false` (default) | `true` — runs exclusively after the parallel
+  worker pool drains.
+- `skip = ?string` (default `null`) — statically skips the test with a reason.
+
+`sx test [options] [paths...]` defaults to `.`, walks directories recursively
+(unless `--shallow`), skips hidden/build directories and files containing no
+`@test`, and executes only tests authored in targeted files (imported
+dependencies do not contribute tests). Composable flags:
+
+- `path.sx::pattern` — target a file and add a filter pattern
+- `--filter <pattern>` (repeatable, OR'd), `--exclude <pattern>`, `--exact`, `--list`
+- `--jobs <N>`, `--timeout <secs>`, `--fail-fast`, `--update-goldens`, `--verbose`, `--nocapture`, `--direct`
+- `--no-run`, `-o <path>`, `--opt <level>` (defaults to `0`), `--emit-obj`, `--no-cache`, `--time`
+
+Assertion, allocation-stats, temporary-directory, and golden-file helpers live
+in `modules/std/test.sx` (`test.expect`, `test.expectEqual`,
+`test.expectNotEqual`, `test.expectApproxEqual`, `test.expectError`,
+`test.expectNull`, `test.expectNonNull`, `test.fail`, `test.skip`,
+`test.allocStats`, `test.tmpDir`, `test.expectGolden`, `test.expectGoldenBytes`).
+Compiler contracts `@TestEntry` and `@tests() -> []@TestEntry` expose the
+compiled test table to `modules/test_runner.sx`.
 
 Warnings are reported on a **successful** compile too, before the program runs;
 a warnings-only build still exits 0.

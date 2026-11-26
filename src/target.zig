@@ -86,6 +86,10 @@ pub const TargetConfig = struct {
     /// `chdir` shouldn't run in JIT mode because it would mutate the host
     /// sx process's CWD.
     is_aot: bool = false,
+    /// True when compiling a test binary (`sx test`). Exposes `@host.isTest == true`,
+    /// activates `@test(...)` blocks in targeted files, and hands the entry
+    /// point to the stdlib test runner instead of any user `main`.
+    is_test: bool = false,
     /// Keep the DWARF-bearing object file after linking (`--emit-obj`) so a
     /// debugger can step the binary: macOS resolves via the debug map → the
     /// `.o`; Linux carries DWARF in the binary directly. Implies `-O0` unless
@@ -1126,6 +1130,60 @@ pub fn postProcessWasmHtml(allocator: std.mem.Allocator, io: std.Io, html_path: 
 
     const final = out.toOwnedSlice(allocator) catch return;
     std.Io.Dir.writeFile(.cwd(), io, .{ .sub_path = html_path, .data = final }) catch {};
+}
+
+/// Build an Apple Darwin triple for `arch` using the host OS version suffix
+/// from `LLVMGetDefaultTargetTriple()`. Without the version suffix, `ld` warns
+/// about a missing platform load command.
+pub fn macosTripleForArch(allocator: std.mem.Allocator, arch: []const u8) ![:0]const u8 {
+    const host = c.LLVMGetDefaultTargetTriple();
+    defer c.LLVMDisposeMessage(host);
+    const span = std.mem.span(host);
+    var it = std.mem.splitScalar(u8, span, '-');
+    _ = it.next();
+    _ = it.next();
+    const os_part = it.next() orelse "darwin";
+    const os_suffix = if (std.mem.startsWith(u8, os_part, "darwin")) os_part else "darwin";
+    return std.fmt.allocPrintSentinel(allocator, "{s}-apple-{s}", .{ arch, os_suffix }, 0);
+}
+
+/// Expand a `--target` shorthand alias into a null-terminated target triple,
+/// or return a copy of `raw` when it is already a triple.
+pub fn expandTargetTriple(allocator: std.mem.Allocator, raw: []const u8) ![:0]const u8 {
+    const eql = std.mem.eql;
+    if (eql(u8, raw, "macos") or eql(u8, raw, "macos-arm"))
+        return macosTripleForArch(allocator, "aarch64");
+    if (eql(u8, raw, "macos-x86"))
+        return macosTripleForArch(allocator, "x86_64");
+    const expanded: []const u8 = if (eql(u8, raw, "wasm") or eql(u8, raw, "wasm32") or eql(u8, raw, "emscripten"))
+        "wasm32-unknown-emscripten"
+    else if (eql(u8, raw, "wasm64"))
+        "wasm64-unknown-emscripten"
+    else if (eql(u8, raw, "linux") or eql(u8, raw, "linux-x86"))
+        "x86_64-linux-gnu"
+    else if (eql(u8, raw, "linux-arm"))
+        "aarch64-linux-gnu"
+    else if (eql(u8, raw, "linux-musl"))
+        "x86_64-linux-musl"
+    else if (eql(u8, raw, "linux-musl-arm"))
+        "aarch64-linux-musl"
+    else if (eql(u8, raw, "windows"))
+        "x86_64-windows-msvc"
+    else if (eql(u8, raw, "windows-gnu"))
+        "x86_64-windows-gnu"
+    else if (eql(u8, raw, "ios") or eql(u8, raw, "ios-arm"))
+        "arm64-apple-ios15.0"
+    else if (eql(u8, raw, "ios-sim") or eql(u8, raw, "ios-sim-arm"))
+        "arm64-apple-ios15.0-simulator"
+    else if (eql(u8, raw, "ios-sim-x86"))
+        "x86_64-apple-ios15.0-simulator"
+    else if (eql(u8, raw, "android") or eql(u8, raw, "android-arm64"))
+        "aarch64-linux-android21"
+    else if (eql(u8, raw, "android-x86_64"))
+        "x86_64-linux-android21"
+    else
+        raw;
+    return allocator.dupeZ(u8, expanded);
 }
 
 /// Common library paths for the host OS, computed at comptime.

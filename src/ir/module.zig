@@ -109,6 +109,20 @@ pub const Module = struct {
     comptime_host_effects: bool = false,
     /// Generated code calls the Objective-C runtime, so the build links it.
     calls_objc_runtime: bool = false,
+    /// Active `@test(...)` cases compiled in test mode, in discovery order.
+    compiled_tests: std.ArrayList(CompiledTest),
+
+    pub const CompiledTest = struct {
+        name: []const u8,
+        scope: []const u8,
+        file: []const u8,
+        line: i32,
+        stage: ast.TestStage,
+        check_leaks: bool,
+        serial: bool,
+        skip: ?[]const u8,
+        thunk_fid: FuncId,
+    };
 
     pub const Sealed = struct { func: FuncId, block: BlockId };
 
@@ -159,6 +173,7 @@ pub const Module = struct {
             .open_set_tags = std.AutoHashMap(OpenSetMember, i64).init(alloc),
             .open_set_layouts = std.AutoHashMap(TypeId, SetLayout).init(alloc),
             .global_asm = std.ArrayList([]const u8).empty,
+            .compiled_tests = std.ArrayList(CompiledTest).empty,
             .alloc = alloc,
             .slice_arena = std.heap.ArenaAllocator.init(alloc),
         };
@@ -184,6 +199,7 @@ pub const Module = struct {
         self.open_set_layouts.deinit();
         self.instance_defaults.deinit(self.alloc);
         self.global_asm.deinit(self.alloc);
+        self.compiled_tests.deinit(self.alloc);
         self.types.deinit();
         self.slice_arena.deinit();
     }
