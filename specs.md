@@ -65,7 +65,8 @@ i32 := 2.5;                         // ERROR: 'i32' is a reserved type name and 
 
 A width the aliases do not name is an ordinary identifier: `i2 := 42;` binds a
 value, while `x : i7 = 0` is `unknown type 'i7'` — that width is spelled
-`@int(7, .signed)`.
+`@int(7, .signed)`. (`u7`, `u15`, `u31`, and `u63` are ordinary stdlib type
+aliases exported by `std.sx`, not reserved keywords.)
 
 There is no exception for the stdlib. `string` is a language primitive, the
 type `[]u8` under its own name — resolved by name, declared nowhere, never
@@ -504,6 +505,10 @@ c := vstack(1.0) {
 - `@int(N, .signed)` / `@int(N, .unsigned)` — the integer type of width `N`, for
   `N` in 1..=64. `N` is any compile-time integer. The constructor and the
   spelling name one type: `@int(8, .signed)` IS `i8`.
+- `u7` / `u15` / `u31` / `u63` — stdlib prelude aliases (`modules/std/core.sx`,
+  re-exported by `modules/std.sx`) for `@int(7, .unsigned)`, `@int(15, .unsigned)`,
+  `@int(31, .unsigned)`, and `@int(63, .unsigned)`. Their optionals store `null`
+  in the spare high bit.
 - `f32` — 32-bit floating point
 - `f64` — 64-bit floating point
 - `bool` — boolean (`true` / `false`)
@@ -2291,7 +2296,7 @@ An optional takes one of four shapes:
 - `{ T, i1 }` — payload plus a presence flag, for a `T` with no spare null state (`?i32`, `?Point`).
 - One pointer word, null when absent (`?*T`, `?[*:X]T`, `?((i64) -> i64)`).
 - The child's own bytes, whose LEADING pointer word is null when absent (`?[]T`, `?string`, `?[:X]T`, `?Closure`, `?I`). `@sizeOf(?[]T)` is `@sizeOf([]T)`, so an optional slice costs nothing beside the slice.
-- The storage word of an integer narrower than that word, signed or unsigned (`?@int(63, .unsigned)`, `?@int(7, .signed)`). A present word holds the payload's own bits with every spare bit clear, null is the word with its high bit alone set, and presence tests that bit alone. `@sizeOf(?@int(63, .signed))` is 8 and `@sizeOf(?@int(7, .unsigned))` is 1.
+- The storage word of an integer narrower than that word, signed or unsigned (`?u63` / `?@int(63, .unsigned)`, `?@int(7, .signed)`). A present word holds the payload's own bits with every spare bit clear, null is the word with its high bit alone set, and presence tests that bit alone. `@sizeOf(?@int(63, .signed))` is 8 and `@sizeOf(?u7)` is 1.
 
 #### Implicit Wrapping
 A value of type `T` implicitly converts to `?T`:
@@ -6145,6 +6150,7 @@ An `any` is accepted because it can hold either a value or a `Type`. `@typeName`
 
 ### Integers
 - `@int($N: int, .signed | .unsigned) -> Type` — returns the integer type of width `N` (1 to 64); `@int(8, .signed)` is `i8`
+- `u7`, `u15`, `u31`, `u63` — narrow unsigned aliases in `modules/std/core.sx` (re-exported by `modules/std.sx`) for `@int(7, .unsigned)`, `@int(15, .unsigned)`, `@int(31, .unsigned)`, and `@int(63, .unsigned)`.
 - `modules/std/bits.sx` (`bits :: scope`, explicit import) provides bit manipulation over the compiler's `@bit*` intrinsics (`llvm.ctlz`, `llvm.cttz`, `llvm.ctpop`, `llvm.bswap`, `llvm.bitreverse`, `llvm.fshl`, `llvm.fshr`, with matching comptime evaluation): `bits.leadingZeros`, `bits.trailingZeros`, `bits.leadingOnes`, `bits.trailingOnes`, `bits.countOnes`, `bits.countZeros`, `bits.bitLength`, `bits.byteSwap`, `bits.reverse`, `bits.rotateLeft`, `bits.rotateRight`, `bits.clearLowestOne`, and `bits.isPowerOfTwo`. Every operation works within the width of its integer argument `T` (`bits.leadingZeros(0x10.(u8))` is 3; a negative value operates on its two's-complement bits; zero has as many leading and trailing zero bits as `T` is wide, and `bitLength` 0). `bits.byteSwap` accepts 8, 16, 32, and 64-bit integers (8-bit is identity); `bits.rotateLeft` / `bits.rotateRight` accept any integer count reduced modulo `T`'s width. A non-integer argument (or an unsupported width for `bits.byteSwap`) is a compile-time error.
 - `modules/std/endian.sx` (`endian :: scope`, explicit import) provides byte-order conversion (`endian.Order` `.little`/`.big`, `endian.native`, `endian.toOrder`/`fromOrder`, `endian.toLittle`/`fromLittle`, `endian.toBig`/`fromBig`), unaligned slice reads/writes (`endian.read($T, src, $order)`, `endian.write(dst, value, $order)`), fixed-size byte encoding (`endian.bytes(value, $order)`), and `Writer` streaming (`endian.writeEndian` / UFCS `w.writeEndian(value, $order)`) for 8/16/32/64-bit integers and IEEE-754 floats (`f32`, `f64`).
 
