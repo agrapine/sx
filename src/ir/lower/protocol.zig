@@ -914,8 +914,12 @@ pub fn unregisteredBorrowedGlobal(self: *Lowering, v: *const Node) ?resolver_mod
             };
         },
     };
-    if (author.raw != .var_decl or self.program_index.get(.global, author.id) != null) return null;
-    return author;
+    const resolved = if (author.raw == .const_decl)
+        self.followAliasChain(author) orelse return null
+    else
+        author;
+    if (resolved.raw != .var_decl or self.program_index.get(.global, resolved.id) != null) return null;
+    return resolved;
 }
 
 /// What the protocol-typed arm of the global-initializer serializer decided.

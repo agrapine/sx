@@ -3800,6 +3800,11 @@ fn globalAuthorAt(self: *Lowering, author: resolver_mod.RawAuthor) GlobalAuthor 
 /// `@run` in declaration order.
 pub fn authorGlobal(self: *Lowering, author: resolver_mod.RawAuthor) ?program_index_mod.GlobalInfo {
     if (self.program_index.get(.global, author.id)) |g| return g;
+    if (author.raw == .const_decl) {
+        if (self.followAliasChain(author)) |terminal| {
+            if (terminal.id != author.id) return authorGlobal(self, terminal);
+        }
+    }
     if (self.comptime_phase == null or author.raw != .const_decl) return null;
     const cd = author.raw.const_decl;
     if (cd.value.data != .comptime_expr) return null;
@@ -3813,14 +3818,20 @@ pub fn authorGlobal(self: *Lowering, author: resolver_mod.RawAuthor) ?program_in
 }
 
 /// The global `name` reads: a registered one, else the one a compile-time read
-/// registers for the `@run` constant `name` selects.
+/// registers for the `@run` constant `name` selects, or one reached through a
+/// const alias (`alias :: ns.global`).
 pub fn lookupGlobal(self: *Lowering, name: []const u8) ?program_index_mod.GlobalInfo {
     if (self.program_index.lookup(.global, name)) |g| return g;
-    if (!self.comptime_global_names.contains(name)) return null;
-    return switch (self.selectGlobalAuthor(name)) {
-        .resolved => |g| g,
-        .not_a_global, .ambiguous, .not_visible, .untracked => null,
-    };
+    if (self.program_index.decl_table != null) {
+        const from = self.current_source_file orelse self.main_file orelse return null;
+        if (self.environmentForSource(from) != null) {
+            return switch (self.selectGlobalAuthor(name)) {
+                .resolved => |g| g,
+                .not_a_global, .ambiguous, .not_visible, .untracked => null,
+            };
+        }
+    }
+    return null;
 }
 
 /// `resolveGlobalRef` without its diagnostics — the global a bare name reads,
