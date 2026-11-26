@@ -1247,9 +1247,9 @@ pub const Vm = struct {
             // to cmp, and on equality store new. The ordering is a no-op; `weak`
             // behaves as a strong exchange (no spurious failure with one thread).
             // Result is `?T` (ins.ty): SUCCESS → none, FAILURE → some(actual).
-            // Integer T only (the recognizer's guard rules out pointer optionals),
-            // so the optional is a high-bit word or payload@0 + has_value flag —
-            // exactly like the `optional_wrap` arm below.
+            // T is an integer or an optional pointer, so the optional is a
+            // high-bit word or payload@0 + has_value flag — exactly like the
+            // `optional_wrap` arm below.
             .atomic_cmpxchg => |a| {
                 const table = try self.requireTable();
                 const elem_ty = if (a.val_ty != .void) a.val_ty else return self.failMsg("comptime compare_exchange: missing element type");

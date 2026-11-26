@@ -3375,16 +3375,20 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
             return self.poison(.unresolved);
         }
     }
-    // CAS (A.2) is likewise restricted to INTEGER types: the `?T` result is
-    // null on success; pointer-word optionals are out of scope, so a
-    // non-integer T is rejected LOUDLY here.
+    // The `?T` result of a CAS is null on success. A bare pointer `T` is
+    // refused: its `?T` is one pointer word, where a failure that read null
+    // is a success. An optional pointer `T` gives a flagged `??*U`.
     if (is_cas) {
-        const int_ok = switch (self.module.types.get(elem_ty)) {
+        const cas_ok = switch (self.module.types.get(elem_ty)) {
             .signed, .unsigned => true,
+            .optional => |o| switch (self.module.types.get(o.child)) {
+                .pointer, .many_pointer => true,
+                else => false,
+            },
             else => false,
         };
-        if (!int_ok) {
-            if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic compare-exchange requires an integer type — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
+        if (!cas_ok) {
+            if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic compare-exchange requires an integer or an optional pointer type — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
             return self.poison(.unresolved);
         }
     }

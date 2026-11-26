@@ -741,8 +741,9 @@ pub const Ops = struct {
     // LLVMBuildAtomicCmpXchg returns a `{ T, i1 }` pair: field 0 = the value
     // that was loaded (the ACTUAL current value), field 1 = a `success` i1.
     // sx's `?T` is null on SUCCESS and carries the actual value on failure.
-    // singleThread stays 0; `weak` is set via LLVMSetWeak. Integer-only
-    // (recognizer guard), so the optional is never a pointer-word optional.
+    // singleThread stays 0; `weak` is set via LLVMSetWeak. T is an integer or
+    // an optional pointer (recognizer guard), so the optional is never a
+    // pointer-word optional.
     pub fn emitAtomicCmpxchg(self: Ops, instruction: *const Inst, a: AtomicCmpxchg) void {
         const ptr = self.e.resolveRef(a.ptr);
         const cmp = self.e.resolveRef(a.cmp);
