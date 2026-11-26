@@ -13,12 +13,12 @@
 
 private RunnerOpts :: struct {
     isWorker: bool = false;
-    capFile: string = "";
+    capFile: ?string = null;
     filters: List(string) = .{};
     excludes: List(string) = .{};
     exact: bool = false;
     listOnly: bool = false;
-    jobs: i64 = 0;          // 0 = auto
+    jobs: ?i64 = null;
     timeoutSecs: i64 = 60;
     failFast: bool = false;
     updateGoldens: bool = false;
@@ -55,11 +55,11 @@ private WorkerSlot :: struct {
     slotId: i64 = 0;
     alive: bool = false;
     busy: bool = false;
-    currentIdx: i64 = -1;
+    currentIdx: ?i64 = null;
     startMs: i64 = 0;
     child: process.Child = .{};
-    cmdWrite: i32 = -1;
-    resRead: i32 = -1;
+    cmdWrite: ?c.Fd = null;
+    resRead: ?c.Fd = null;
     capPath: string = "";
     resBuf: List(u8) = .{};
 }
@@ -114,7 +114,7 @@ private hasGlobChars :: (pat: string) -> bool {
 private globMatch :: (pat: string, text: string) -> bool {
     pi : i64 = 0;
     ti : i64 = 0;
-    starPi : i64 = -1;
+    starPi : ?i64 = null;
     starTi : i64 = 0;
     while ti < text.len {
         if pi < pat.len and (pat[pi] == '?' or pat[pi] == text[ti]) {
@@ -124,8 +124,8 @@ private globMatch :: (pat: string, text: string) -> bool {
             starPi = pi;
             starTi = ti;
             pi += 1;
-        } else if starPi >= 0 {
-            pi = starPi + 1;
+        } else if sp := starPi {
+            pi = sp + 1;
             starTi += 1;
             ti = starTi;
         } else {
@@ -250,7 +250,7 @@ private parseArgs :: (args: []string) -> RunnerOpts {
             parseComptimeSummary(args[i], *opts);
         } else if mem.equal(arg, "--comptime-failed") and i + 1 < args.len {
             i += 1;
-            v := strconv.parseInt(i64, args[i], 10) catch -1;
+            v := strconv.parseInt(i64, args[i], 10) catch { i += 1; continue; };
             if v >= 0 { opts.comptimeFailedIdx.append(v); }
         } else if mem.equal(arg, "--header-printed") {
             opts.headerPrinted = true;
@@ -352,14 +352,18 @@ private sanitizeLine :: (s: string) -> string {
 private runWorkerLoop :: (entries: []@TestEntry, opts: *RunnerOpts) -> i32 {
     test.state.updateGoldens = opts.updateGoldens;
 
-    capFd : i32 = -1;
-    if !opts.nocapture and opts.capFile.len > 0 {
-        z := mem.cloneZ(context.allocator, opts.capFile);
-        capFd = c.open(z, O_RDWR_CREAT_TRUNC, 384); // 0o600
-        mem.free(context.allocator, z);
-        if capFd >= 0 {
-            _ = c.dup2(capFd.(c.Fd), .stdout);
-            _ = c.dup2(capFd.(c.Fd), .stderr);
+    capFd : ?c.Fd = null;
+    if !opts.nocapture {
+        if capFile := opts.capFile {
+            z := mem.cloneZ(context.allocator, capFile);
+            rawFd := c.open(z, O_RDWR_CREAT_TRUNC, 384); // 0o600
+            mem.free(context.allocator, z);
+            if rawFd >= 0 {
+                fd := rawFd.(c.Fd);
+                capFd = fd;
+                _ = c.dup2(fd, .stdout);
+                _ = c.dup2(fd, .stderr);
+            }
         }
     }
 
@@ -368,14 +372,14 @@ private runWorkerLoop :: (entries: []@TestEntry, opts: *RunnerOpts) -> i32 {
 
     while readLineBlocking(CMD_FD, *lineBuf) {
         line := string{ ptr = lineBuf.items.ptr, len = lineBuf.len };
-        idx := strconv.parseInt(i64, line, 10) catch -1;
+        idx := strconv.parseInt(i64, line, 10) catch { break; };
         if idx < 0 or idx >= entries.len {
             break;
         }
-        if capFd >= 0 {
+        if fd := capFd {
             _ = runnerFflush(null);
-            _ = c.lseek(capFd.(c.Fd), 0, 0);
-            _ = runnerFtruncate(capFd, 0);
+            _ = c.lseek(fd, 0, 0);
+            _ = runnerFtruncate(fd.(i32), 0);
         }
 
         rc, durNs, leaks, goldens, skipReason := runOneTest(*entries[idx]);
@@ -388,7 +392,7 @@ private runWorkerLoop :: (entries: []@TestEntry, opts: *RunnerOpts) -> i32 {
         mem.free(context.allocator, cleanSkip);
     }
 
-    if capFd >= 0 { _ = c.close(capFd.(c.Fd)); }
+    if fd := capFd { _ = c.close(fd); }
     return 0;
 }
 
@@ -444,33 +448,34 @@ private spawnWorker :: (slot: *WorkerSlot, selfExe: string, opts: *RunnerOpts) -
     _ = c.close(resFds[1]);
 
     slot.child = child;
-    slot.cmdWrite = cmdFds[1].(i32);
-    slot.resRead = resFds[0].(i32);
+    slot.cmdWrite = cmdFds[1];
+    slot.resRead = resFds[0];
     slot.alive = true;
     slot.busy = false;
-    slot.currentIdx = -1;
+    slot.currentIdx = null;
     slot.resBuf.len = 0;
     return true;
 }
 
 private stopWorker :: (slot: *WorkerSlot, killHard: bool) {
     if !slot.alive { return; }
-    if slot.cmdWrite >= 0 { _ = c.close(slot.cmdWrite.(c.Fd)); slot.cmdWrite = -1; }
-    if slot.resRead >= 0 { _ = c.close(slot.resRead.(c.Fd)); slot.resRead = -1; }
+    if fd := slot.cmdWrite { _ = c.close(fd); slot.cmdWrite = null; }
+    if fd := slot.resRead { _ = c.close(fd); slot.resRead = null; }
     if killHard {
         slot.child.killGroup(SIGKILL) catch { _ = slot.child.kill(SIGKILL); };
     }
     _ = slot.child.wait(true);
     slot.alive = false;
     slot.busy = false;
-    slot.currentIdx = -1;
+    slot.currentIdx = null;
     slot.resBuf.len = 0;
 }
 
 private dispatchToWorker :: (slot: *WorkerSlot, testIdx: i64) -> bool {
+    cmdFd := slot.cmdWrite ?? { return false; };
     msg := format("{}\n", testIdx);
     defer mem.free(context.allocator, msg);
-    if !writeAllFd(slot.cmdWrite, msg) { return false; }
+    if !writeAllFd(cmdFd.(i32), msg) { return false; }
     slot.busy = true;
     slot.currentIdx = testIdx;
     slot.startMs = time.monoMs();
@@ -884,8 +889,12 @@ private entryProgressLabel :: (entry: *@TestEntry) -> string {
 private activeWorkerLabel :: (entries: []@TestEntry, slots: []WorkerSlot) -> string {
     i : i64 = 0;
     while i < slots.len {
-        if slots[i].busy and slots[i].currentIdx >= 0 and slots[i].currentIdx < entries.len {
-            return entryProgressLabel(*entries[slots[i].currentIdx]);
+        if slots[i].busy {
+            if idx := slots[i].currentIdx {
+                if idx >= 0 and idx < entries.len {
+                    return entryProgressLabel(*entries[idx]);
+                }
+            }
         }
         i += 1;
     }
@@ -990,8 +999,9 @@ private runBatch :: (
             // Poll non-blocking result pipe.
             gotLine := false;
             gotEof := false;
-            while true {
-                nr := c.read(slot.resRead.(c.Fd), *readBuf[0], 256);
+            resFd := slot.resRead ?? { gotEof = true; c.Fd.stdin };
+            while !gotEof {
+                nr := c.read(resFd, *readBuf[0], 256);
                 if nr > 0 {
                     j : i64 = 0;
                     while j < nr.(i64) {
@@ -1017,7 +1027,7 @@ private runBatch :: (
             }
 
             if gotLine {
-                tidx := slot.currentIdx;
+                tidx := slot.currentIdx?!;
                 resLine := string{ ptr = slot.resBuf.items.ptr, len = slot.resBuf.len };
                 res : TestResult = .{};
                 parseResultLine(resLine, *res);
@@ -1029,13 +1039,12 @@ private runBatch :: (
                 recordOutcome(ui, res.kind);
                 printTestOutcome(*entries[tidx], *results[tidx], opts, ui);
                 slot.busy = false;
-                slot.currentIdx = -1;
+                slot.currentIdx = null;
                 slot.resBuf.len = 0;
                 inFlight -= 1;
                 progressed = true;
             } else if gotEof {
-                // Worker exited or crashed mid-test!
-                tidx := slot.currentIdx;
+                tidx := slot.currentIdx?!;
                 durNs := (nowMs - slot.startMs) * 1_000_000;
                 if durNs < 0 { durNs = 0; }
                 statusOpt := slot.child.wait(true);
@@ -1061,7 +1070,7 @@ private runBatch :: (
                 inFlight -= 1;
                 progressed = true;
             } else if nowMs - slot.startMs >= timeoutMs {
-                tidx := slot.currentIdx;
+                tidx := slot.currentIdx?!;
                 durNs := (nowMs - slot.startMs) * 1_000_000;
                 stopWorker(slot, true);
                 capOut := readCapturedOutput(slot.capPath, opts.nocapture);
@@ -1226,7 +1235,7 @@ main :: () -> i32 {
         }
     } else {
         selfExe := if args.len > 0 then args[0] else "";
-        jobs := if opts.jobs > 0 then opts.jobs else defaultJobCount();
+        jobs := opts.jobs ?? defaultJobCount();
         if parallelIdx.len > 0 {
             lbl := entryProgressLabel(*entries[parallelIdx.items[0]]);
             drawProgress(*ui, lbl, true);
