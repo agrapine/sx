@@ -934,9 +934,10 @@ pub const Lowering = struct {
     /// `@BuildBlock` formation sites, in mint order; a per-site implementor type
     /// carries its one-based index as its nominal id.
     block_sites: std.ArrayList(lower_build_block.Site) = .empty,
-    /// The site id minted for a source block, so two monomorphizations of one
-    /// enclosing generic function form at the SAME site (§4.2).
-    block_site_ids: std.AutoHashMapUnmanaged(*const Node, u32) = .empty,
+    /// The site id minted for a source block within a lowered function, so two
+    /// monomorphizations of one enclosing generic function keep separate capture
+    /// envs while sharing their indexed `@SourceSite` (§4.2).
+    block_site_ids: std.AutoHashMapUnmanaged(lower_build_block.SiteKey, u32) = .empty,
     /// Active build replays, innermost last (spec §7.3). A standalone expression
     /// statement is offered to the top scope's sink; an empty stack means no
     /// interception at all.
@@ -1236,13 +1237,6 @@ pub const Lowering = struct {
     func_defer_base: usize = 0, // defer stack base for current function (lowerReturn drains to this)
     deferred_type_fns: std.ArrayList([]const u8) = std.ArrayList([]const u8).empty, // functions deferred until all types registered
     processing_deferred: bool = false, // true when processing deferred functions (prevents re-deferral)
-    /// True while folding a context field's default
-    /// (`contextExtensionDefault`). The built-in allocator infrastructure
-    /// (`CAllocator`/`Allocator`/`Context`) is resolved as compiler internals,
-    /// independent of the user program's import STYLE (a `std :: @import` puts
-    /// `CAllocator` behind a namespace edge from `main`, so the user-visibility
-    /// gate would reject it) — so the bare TYPE leaf falls open here.
-    emitting_default_context: bool = false,
     /// Set once `assembleContext` has extended the registered Context struct
     /// (possibly EARLY, from a scan-time type-fn eval; the assembly is
     /// reconciling, so this only gates default-context emission).
@@ -5509,6 +5503,7 @@ pub const Lowering = struct {
     pub const selectGlobalAuthor = lower_comptime.selectGlobalAuthor;
     pub const lookupGlobal = lower_comptime.lookupGlobal;
     pub const authorGlobal = lower_comptime.authorGlobal;
+    pub const selectedGlobalType = lower_comptime.selectedGlobalType;
     pub const visibleAuthor = lower_comptime.visibleAuthor;
     pub const foldConstAggLen = lower_comptime.foldConstAggLen;
     pub const foldFieldInt = lower_comptime.foldFieldInt;

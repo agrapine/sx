@@ -27,7 +27,7 @@ main :: () -> i32 {
 `Server.run()` loops until `Server.stop()` is requested, then drains and returns;
 `Server.close()` frees everything. `Server.tick(maxWaitMs)` runs one bounded
 loop iteration — useful for driving the server and its clients in one thread
-(see `examples/http/1633-http-server.sx`).
+(see `library/modules/std/http/server.test.sx`).
 
 ---
 
@@ -181,7 +181,7 @@ srv.run();   // each instance owns its loop, slots, buffers, stats
   `Transfer-Encoding: chunked` without buffering it whole. The producer is a
   resumable pull `(ctx, offset, dst, dstCap) -> count` (0 = end); the server
   pulls one bounded piece at a time, backpressure-aware. See
-  `examples/http/1674-http-streaming.sx`.
+  `library/modules/std/http/server_streaming.test.sx`.
   - **Pool mode**: the producer is pumped **by the worker that ran the
     handler**, inside the request's scope — `ctx` may reference `req.*` views
     and per-request-arena allocations (they outlive every pull), and a slow
@@ -200,7 +200,7 @@ srv.run();   // each instance owns its loop, slots, buffers, stats
 - **Request bodies (accumulated, the default)**: a `Content-Length` or
   `Transfer-Encoding: chunked` body is decoded into `Request.body`, bounded by
   `Config.maxBody` with early **413** rejection. See
-  `examples/http/1675-http-request-body.sx`.
+  `library/modules/std/http/wire.test.sx`.
 - **Request-body streaming** (`Config.streamRequestBody`, **pool mode
   only**): every body-carrying request is dispatched at HEADERS-COMPLETE with
   `Request.body == ""`; the handler pulls the decoded body incrementally —
@@ -230,7 +230,7 @@ srv.run();   // each instance owns its loop, slots, buffers, stats
     block the loop thread that feeds it) — `Server.init` raises
     `HttpErr.Config`.
 
-  See `examples/http/1698-http-stream-request-body.sx`.
+  See `library/modules/std/http/server_streaming.test.sx`.
 
 ---
 
@@ -304,8 +304,7 @@ inbound message: a longer one fails the connection with 1009 and `recv` or
 while it reads, and holds its storage — and each Message's — in the
 `context.allocator` current at `connect`.
 
-See `examples/http/websocket-upgraded-route-frees-its-pool-worker.sx` and the
-other `websocket-*` examples.
+See `library/modules/std/http/websocket.test.sx`.
 
 ---
 
@@ -376,9 +375,8 @@ es.close();
   `ClientOpts.maxResponseBytes` bounds the event that the client parses:
   past it, the connection is `.lost` with `ClientErr.TooLarge`.
 
-See `examples/http/a-client-stream-gives-each-part-of-a-body-before-the-rest-of-it-comes.sx`,
-`examples/http/a-gzip-client-stream-gives-the-bytes-its-decoder-holds-before-it-reads-the-connection.sx`
-and `examples/http/sse-client-reconnects-after-the-retry-time-and-sends-the-last-event-id.sx`.
+See `library/modules/std/http/client.test.sx` and
+`library/modules/std/http/sse.test.sx`.
 
 ---
 
@@ -461,7 +459,7 @@ which ends once its last stream ends, within `shutdownTimeoutMs`.
 `tests/h2_server_interop.sh` runs the HTTP/2 client of Go's `net/http`
 against the server, over cleartext and TLS: many streams on one connection,
 bodies of megabytes both ways, flow control, and a reset stream. See also
-`examples/http/an-http-server-serves-http2-*.sx`.
+`library/modules/std/http/h2_server.test.sx`.
 
 ---
 
@@ -533,10 +531,10 @@ supported coding is required. Malformed framing/coding lists, unsupported
 codings, truncated streams, and checksum failures return `ClientErr.Recv`;
 insufficient decoded capacity returns `ClientErr.TooLarge`.
 
-See `examples/http/1719-http-content-encoding.sx` and the adjacent 1727–1730
-regressions for fixed/streamed coding, negotiation and range policy, framing
-matrices, mode parity, failure propagation, allocation unwind, and `.tgs`
-coverage.
+See `library/modules/std/http/encoding.test.sx` and
+`examples/http/1730-http-content-encoding-internals-hidden.sx` for
+fixed/streamed coding, negotiation and range policy, framing matrices, mode
+parity, failure propagation, allocation unwind, and visibility checks.
 
 ---
 
@@ -621,7 +619,7 @@ The listener is configured entirely from `Config`:
   `Addr` with `parseAddr` (numeric), `addrUnix`, and `resolve`
   (getaddrinfo — the DNS-capable one), plus `connectTo`/`bindTo`/
   `addrFamily`. End-to-end example:
-  `examples/http/1704-http-bind-ipv6-unix.sx`.
+  `library/modules/std/http/server.test.sx` (`bindAddrs`).
 
 ### Native TLS (HTTPS)
 
@@ -678,9 +676,8 @@ main :: () -> i32 {
   deadline nor spin the loop.
 - TLS just terminates the transport: the handler, routing, streaming, keep-alive,
   and all limits work identically over the encrypted connection. End-to-end
-  examples: `examples/http/1679-http-tls-https.sx` (basics),
-  `…/1703-http-tls-alpn-sni-mtls.sx` (ALPN + SNI + mTLS),
-  `…/1702-http-tls-cross-direction-want.sx` (cross-direction wants at the seam).
+  tests: `library/modules/std/http/tls.test.sx` (basics, ALPN + SNI + mTLS,
+  cross-direction wants at the seam).
 
 Native TLS and a terminating reverse proxy are **both** supported — pick one.
 
@@ -812,7 +809,7 @@ rejected/timeout/5xx counters for abuse or saturation.
 
 ## Stability
 
-Every feature below has corpus coverage (`examples/http/*`) run on each build,
+Every feature below has test coverage (`library/modules/std/http/*.test.sx`) run on each build,
 subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
 
 **Supported (stable API):**
@@ -877,9 +874,8 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   answered, flow control in both directions, and `H2Err.Closed` for a
   request a GOAWAY or REFUSED_STREAM left out, which can go again on a new
   connection. Every DATA frame it reads counts against the connection's
-  window, which it hands back once half is used. End-to-end examples:
-  `examples/http/an-h2-connection-carries-requests-one-after-another.sx`,
-  `examples/http/an-h2-connection-hands-back-the-window-of-every-data-frame-it-reads.sx`.
+  window, which it hands back once half is used. End-to-end tests:
+  `library/modules/std/http/h2.test.sx`.
 
 **Not covered:**
 

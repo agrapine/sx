@@ -1,0 +1,1517 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/math.sx";
+@import "modules/std/test.sx";
+@import "modules/gpu/types.sx";
+@import "modules/gpu/api.sx";
+inline if @host.os == .macos {
+    @import "modules/gpu/metal.sx";
+}
+@import "modules/gpu/offscreen_gles3.sx";
+
+gpuPixelsTest :: scope {
+    MAX_CHANNEL_DELTA :i64: 6;
+
+    // ── Shared box/face geometry helpers ──────────────────────────────────
+    Face :: struct {
+        normal: [3]f32;
+        u:      [3]f32;
+        v:      [3]f32;
+    }
+
+    BOX_FACES : [6]Face : .[
+        .{ normal = .[1.0, 0.0, 0.0],  u = .[0.0, 1.0, 0.0], v = .[0.0, 0.0, 1.0] },
+        .{ normal = .[0.0, 1.0, 0.0],  u = .[0.0, 0.0, 1.0], v = .[1.0, 0.0, 0.0] },
+        .{ normal = .[0.0, 0.0, 1.0],  u = .[1.0, 0.0, 0.0], v = .[0.0, 1.0, 0.0] },
+        .{ normal = .[-1.0, 0.0, 0.0], u = .[0.0, 0.0, 1.0], v = .[0.0, 1.0, 0.0] },
+        .{ normal = .[0.0, -1.0, 0.0], u = .[1.0, 0.0, 0.0], v = .[0.0, 0.0, 1.0] },
+        .{ normal = .[0.0, 0.0, -1.0], u = .[0.0, 1.0, 0.0], v = .[1.0, 0.0, 0.0] },
+    ];
+
+    UP_FACE :: Face{ normal = .[0.0, 1.0, 0.0], u = .[0.0, 0.0, 1.0], v = .[1.0, 0.0, 0.0] };
+
+    // ── 1. Pass inside a frame (frameColor) ───────────────────────────────
+    PASS_W :i32: 64;
+    PASS_H :i32: 64;
+    PASS_TARGET :i32: 32;
+    VERTEX_FLOATS :: 16;
+
+    QUAD_MSL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct Vertex {
+    packed_float2 pos;
+    packed_float2 uv;
+    packed_float4 color;
+    packed_float4 params;
+    packed_float4 stroke;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float2 uv;
+    float4 color;
+};
+
+vertex VOut vmain(uint vid [[vertex_id]], constant Vertex* verts [[buffer(0)]]) {
+    VOut o;
+    o.position = float4(float2(verts[vid].pos), 0.0, 1.0);
+    o.uv = float2(verts[vid].uv);
+    o.color = float4(verts[vid].color);
+    return o;
+}
+
+fragment float4 fmain(VOut v [[stage_in]],
+                      texture2d<float> tex [[texture(0)]],
+                      sampler texSampler [[sampler(0)]]) {
+    return tex.sample(texSampler, float2(v.uv.x, 1.0 - v.uv.y)) * v.color;
+}
+MSL;
+
+    QUAD_VERT_ES :: @string GLSL
+#version 300 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+layout(location = 2) in vec4 aColor;
+out vec2 vUv;
+out vec4 vColor;
+void main() {
+    vUv = aUv;
+    vColor = aColor;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+GLSL;
+
+    QUAD_FRAG_ES :: @string GLSL
+#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+in vec2 vUv;
+in vec4 vColor;
+out vec4 FragColor;
+void main() {
+    FragColor = texture(uTex, vUv) * vColor;
+}
+GLSL;
+
+    quad2d :: (verts: []f32, first: i64, side: f32, x0: f32, y0: f32, x1: f32, y1: f32, u0: f32, u1: f32, color: [4]f32) {
+        corners : [6][2]f32 = .[.[0.0, 0.0], .[1.0, 0.0], .[0.0, 1.0], .[1.0, 0.0], .[1.0, 1.0], .[0.0, 1.0]];
+        for i in 0..6 {
+            cx := corners[i][0];
+            cy := corners[i][1];
+            at := (first + i) * VERTEX_FLOATS;
+            verts[at + 0] = (x0 + (x1 - x0) * cx) / side * 2.0 - 1.0;
+            verts[at + 1] = 1.0 - (y0 + (y1 - y0) * cy) / side * 2.0;
+            verts[at + 2] = u0 + (u1 - u0) * cx;
+            verts[at + 3] = 1.0 - cy;
+            for k in 0..4 { verts[at + 4 + k] = color[k]; }
+        }
+    }
+
+    renderPassInFrame :: (gpu: GPU, shader: ShaderHandle) -> bool {
+        white : [4]f32 = .[1.0, 1.0, 1.0, 1.0];
+        verts := mem.alloc(context.allocator, f32, 18 * VERTEX_FLOATS);
+        defer mem.free(context.allocator, verts);
+        c.memset(verts.ptr, 0, 18 * VERTEX_FLOATS * 4);
+        quad2d(verts, 0, 64.0, 0.0, 0.0, 32.0, 32.0, 0.0, 1.0, .[1.0, 0.0, 0.0, 1.0]);
+        quad2d(verts, 6, 32.0, 0.0, 0.0, 16.0, 32.0, 0.0, 0.5, white);
+        quad2d(verts, 12, 64.0, 32.0, 32.0, 64.0, 64.0, 0.0, 1.0, white);
+
+        bytes : i64 = 18 * VERTEX_FLOATS * 4;
+        vb := gpu.createBuffer(bytes);
+        if vb == 0 { return false; }
+        gpu.updateBuffer(vb, verts.ptr, bytes);
+        whitePixel : [4]u8 = .[255, 255, 255, 255];
+        plain := gpu.createTexture(1, 1, .rgba8, *whitePixel[0]);
+        if plain == 0 { return false; }
+        target := gpu.createRenderTarget(PASS_TARGET, PASS_TARGET, .rgba8, .none);
+        if target == null { return false; }
+        targetColor := gpu.renderTargetColor(target);
+        if targetColor == null { return false; }
+
+        if !gpu.beginFrame(.{ r = 0.0, g = 0.0, b = 1.0, a = 1.0 }) { return false; }
+        gpu.setShader(shader);
+        gpu.setVertexBuffer(vb);
+        gpu.setTexture(0, plain);
+        gpu.drawTriangles(0, 6);
+        gpu.setScissor(0, 0, 16, 16);
+
+        seen := gpu.frameColor(0, 0, PASS_W, PASS_H);
+        if seen == null { return false; }
+        if !gpu.beginPass(target, .{ r = 0.0, g = 1.0, b = 0.0, a = 1.0 }) { return false; }
+        gpu.setShader(shader);
+        gpu.setVertexBuffer(vb);
+        gpu.setTexture(0, seen);
+        gpu.drawTriangles(6, 6);
+        gpu.endPass();
+
+        gpu.setShader(shader);
+        gpu.setVertexBuffer(vb);
+        gpu.setTexture(0, targetColor);
+        gpu.drawTriangles(12, 6);
+        gpu.endFrame(0.0);
+
+        gpu.destroyRenderTarget(target);
+        gpu.destroyTexture(plain);
+        gpu.destroyBuffer(vb);
+        true
+    }
+
+    expectRgb :: (px: []u8, w: i64, x: i64, y: i64, r: u8, g: u8, b: u8) -> !test.TestError {
+        at := (y * w + x) * 4;
+        try test.expectEqual(px[at], r);
+        try test.expectEqual(px[at + 1], g);
+        try test.expectEqual(px[at + 2], b);
+    }
+
+    verifyPassInFrame :: (px: []u8) -> !test.TestError {
+        try expectRgb(px, PASS_W, 16, 16, 255, 0, 0);
+        try expectRgb(px, PASS_W, 48, 16, 0, 0, 255);
+        try expectRgb(px, PASS_W, 36, 36, 255, 0, 0);
+        try expectRgb(px, PASS_W, 36, 60, 0, 0, 255);
+        try expectRgb(px, PASS_W, 60, 48, 0, 255, 0);
+    }
+
+    // ── 2. Blend and cull modes ───────────────────────────────────────────
+    GOLDEN_W :i32: 192;
+    GOLDEN_H :i32: 128;
+    NIGHT :: ClearColor{ r = 0.1, g = 0.12, b = 0.2, a = 1.0 };
+
+    Paint :: struct {
+        color:    [4]f32;
+        byNormal: [4]f32;
+    }
+
+    BLEND_MSL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct MeshVertex {
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 uv;
+};
+
+struct Paint {
+    float4 color;
+    float4 byNormal;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float3 normal;
+};
+
+vertex VOut vmain(uint vid [[vertex_id]],
+                  device const MeshVertex* verts [[buffer(0)]],
+                  constant float4x4& mvp [[buffer(1)]]) {
+    VOut o;
+    o.position = mvp * float4(float3(verts[vid].position), 1.0);
+    o.position.z = (o.position.z + o.position.w) * 0.5;
+    o.normal = float3(verts[vid].normal);
+    return o;
+}
+
+fragment float4 fmain(VOut v [[stage_in]], constant Paint& paint [[buffer(0)]]) {
+    float3 facing = mix(float3(1.0), 0.5 + 0.5 * v.normal, paint.byNormal.x);
+    return float4(paint.color.rgb * facing, paint.color.a);
+}
+MSL;
+
+    BLEND_VERT_ES :: @string GLSL
+#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+uniform mat4 uProj;
+out vec3 vNormal;
+void main() {
+    vNormal = aNormal;
+    gl_Position = uProj * vec4(aPos, 1.0);
+}
+GLSL;
+
+    BLEND_FRAG_ES :: @string GLSL
+#version 300 es
+precision highp float;
+in vec3 vNormal;
+layout(std140) uniform uFrag0 {
+    vec4 color;
+    vec4 byNormal;
+};
+out vec4 FragColor;
+void main() {
+    vec3 facing = mix(vec3(1.0), 0.5 + 0.5 * vNormal, byNormal.x);
+    FragColor = vec4(color.rgb * facing, color.a);
+}
+GLSL;
+
+    BlendScene :: struct {
+        verts: [36]MeshVertex;
+        idx:   [54]u32;
+        nv: i64 = 0;
+        ni: i64 = 0;
+
+        corner :: (self: *BlendScene, f: Face, su: f32, sv: f32) {
+            p : [3]f32 = ---;
+            for k in 0..3 { p[k] = 0.5 * (f.normal[k] + su * f.u[k] + sv * f.v[k]); }
+            self.verts[self.nv] = .{ position = p, normal = f.normal, uv = .[0.0, 0.0] };
+            self.nv += 1;
+        }
+
+        quadIndices :: (self: *BlendScene) {
+            base : u32 = (self.nv - 4).(u32);
+            order : [6]u32 = .[0, 1, 2, 0, 2, 3];
+            for o in order { self.idx[self.ni] = base + o; self.ni += 1; }
+        }
+
+        face :: (self: *BlendScene, f: Face) {
+            self.corner(f, -1.0, -1.0);
+            self.corner(f, 1.0, -1.0);
+            self.corner(f, 1.0, 1.0);
+            self.corner(f, -1.0, 1.0);
+            self.quadIndices();
+        }
+
+        quad :: (self: *BlendScene, x0: f32, x1: f32, y0: f32, y1: f32, z: f32) {
+            n : [3]f32 = .[0.0, 0.0, 1.0];
+            self.verts[self.nv]     = .{ position = .[x0, y0, z], normal = n, uv = .[0.0, 0.0] };
+            self.verts[self.nv + 1] = .{ position = .[x1, y0, z], normal = n, uv = .[1.0, 0.0] };
+            self.verts[self.nv + 2] = .{ position = .[x1, y1, z], normal = n, uv = .[1.0, 1.0] };
+            self.verts[self.nv + 3] = .{ position = .[x0, y1, z], normal = n, uv = .[0.0, 1.0] };
+            self.nv += 4;
+            self.quadIndices();
+        }
+    }
+
+    renderBlendCull :: (gpu: GPU, shader: ShaderHandle) -> bool {
+        scene : BlendScene = .{};
+        for f in BOX_FACES { scene.face(f); }
+        scene.quad(-3.0, -0.4, -1.6, 0.4, -4.0);
+        scene.quad(0.4, 3.0, -1.6, 0.4, -4.0);
+        scene.quad(-1.2, 1.2, -0.6, 1.6, -3.5);
+
+        vbytes : i64 = @sizeOf(MeshVertex) * scene.nv;
+        ibytes : i64 = 4 * scene.ni;
+        vb := gpu.createBuffer(vbytes);
+        ib := gpu.createIndexBuffer(ibytes);
+        if vb == 0 or ib == 0 { return false; }
+        gpu.updateBuffer(vb, *scene.verts[0], vbytes);
+        gpu.updateIndexBuffer(ib, *scene.idx[0], ibytes);
+
+        proj := math.Mat4.perspective(1.0, GOLDEN_W.(f32) / GOLDEN_H.(f32), 0.1, 50.0);
+        turn := math.Mat4.rotateX(0.5).mul(math.Mat4.rotateY(-0.7)).mul(math.Mat4.scale(1.8, 1.8, 1.8));
+        leftBox := proj.mul(math.Mat4.translate(-2.2, 0.0, -6.0)).mul(turn);
+        rightBox := proj.mul(math.Mat4.translate(2.2, 0.0, -6.0)).mul(turn);
+
+        box : Paint = .{ color = .[1.0, 1.0, 1.0, 0.3], byNormal = .[1.0, 0.0, 0.0, 0.0] };
+        alpha : Paint = .{ color = .[0.2, 0.5, 1.0, 0.5], byNormal = .[0.0, 0.0, 0.0, 0.0] };
+        premultiplied : Paint = .{ color = .[0.45, 0.1, 0.3, 0.5], byNormal = .[0.0, 0.0, 0.0, 0.0] };
+        additive : Paint = .{ color = .[1.0, 0.55, 0.1, 0.6], byNormal = .[0.0, 0.0, 0.0, 0.0] };
+
+        gpu.setDepthMode(.disabled);
+        gpu.setBlendMode(.opaque);
+        gpu.setCullMode(.back);
+        if !gpu.beginFrame(NIGHT) { return false; }
+        gpu.setShader(shader);
+        gpu.setVertexBuffer(vb);
+        gpu.setIndexBuffer(ib);
+        gpu.setFragmentConstants(0, *box, @sizeOf(Paint));
+        gpu.setVertexConstants(1, *leftBox.data[0], 64);
+        gpu.drawIndexed(0, 36);
+
+        gpu.setDepthMode(.less);
+        gpu.setCullMode(.front);
+        gpu.setVertexConstants(1, *rightBox.data[0], 64);
+        gpu.drawIndexed(0, 36);
+
+        gpu.setCullMode(.none);
+        gpu.setVertexConstants(1, *proj.data[0], 64);
+        gpu.setBlendMode(.alpha);
+        gpu.setFragmentConstants(0, *alpha, @sizeOf(Paint));
+        gpu.drawIndexed(36, 6);
+        gpu.setBlendMode(.premultiplied);
+        gpu.setFragmentConstants(0, *premultiplied, @sizeOf(Paint));
+        gpu.drawIndexed(42, 6);
+        gpu.setBlendMode(.additive);
+        gpu.setFragmentConstants(0, *additive, @sizeOf(Paint));
+        gpu.drawIndexed(48, 6);
+        gpu.endFrame(0.0);
+
+        gpu.destroyIndexBuffer(ib);
+        gpu.destroyBuffer(vb);
+        true
+    }
+
+    // ── 3. Fragment constants: lit, fogged, tiled mipmapped quad ──────────
+    CHECKER :i32: 64;
+    FOG_SKY :: ClearColor{ r = 0.55, g = 0.68, b = 0.85, a = 1.0 };
+
+    Light :: struct {
+        sunDir:    [4]f32;
+        sunColor:  [4]f32;
+        ambient:   [4]f32;
+        lamp:      [4]f32;
+        lampColor: [4]f32;
+    }
+
+    Fog :: struct {
+        color: [4]f32;
+        eye:   [4]f32;
+    }
+
+    FOG_MSL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct MeshVertex {
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 uv;
+};
+
+struct Light {
+    float4 sunDir;
+    float4 sunColor;
+    float4 ambient;
+    float4 lamp;
+    float4 lampColor;
+};
+
+struct Fog {
+    float4 color;
+    float4 eye;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float3 world;
+    float3 normal;
+    float2 uv;
+};
+
+vertex VOut vmain(uint vid [[vertex_id]],
+                  device const MeshVertex* verts [[buffer(0)]],
+                  constant float4x4& mvp [[buffer(1)]]) {
+    float3 p = float3(verts[vid].position);
+    VOut o;
+    o.position = mvp * float4(p, 1.0);
+    o.position.z = (o.position.z + o.position.w) * 0.5;
+    o.world = p;
+    o.normal = float3(verts[vid].normal);
+    o.uv = float2(verts[vid].uv);
+    return o;
+}
+
+fragment float4 fmain(VOut v [[stage_in]],
+                      constant Light& light [[buffer(0)]],
+                      constant Fog& fog [[buffer(1)]],
+                      texture2d<float> ground [[texture(0)]],
+                      sampler groundSampler [[sampler(0)]],
+                      texture2d<float> tint [[texture(1)]],
+                      sampler tintSampler [[sampler(1)]]) {
+    float3 n = normalize(v.normal);
+    float3 albedo = ground.sample(groundSampler, v.uv).rgb
+                  * tint.sample(tintSampler, float2(v.world.x / 12.0 + 0.5, 0.5)).rgb;
+    float sun = max(dot(n, -light.sunDir.xyz), 0.0);
+    float3 toLamp = light.lamp.xyz - v.world;
+    float d = length(toLamp);
+    float lamp = max(dot(n, toLamp / d), 0.0) * max(1.0 - d / light.lamp.w, 0.0);
+    float3 lit = albedo * (light.ambient.rgb + light.sunColor.rgb * sun + light.lampColor.rgb * lamp);
+    float f = exp(-fog.color.a * length(v.world - fog.eye.xyz));
+    return float4(mix(fog.color.rgb, lit, f), 1.0);
+}
+MSL;
+
+    FOG_VERT_ES :: @string GLSL
+#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUV;
+uniform mat4 uProj;
+out vec3 vWorld;
+out vec3 vNormal;
+out vec2 vUV;
+void main() {
+    vWorld = aPos;
+    vNormal = aNormal;
+    vUV = aUV;
+    gl_Position = uProj * vec4(aPos, 1.0);
+}
+GLSL;
+
+    FOG_FRAG_ES :: @string GLSL
+#version 300 es
+precision highp float;
+in vec3 vWorld;
+in vec3 vNormal;
+in vec2 vUV;
+layout(std140) uniform uFrag0 {
+    vec4 sunDir;
+    vec4 sunColor;
+    vec4 ambient;
+    vec4 lamp;
+    vec4 lampColor;
+};
+layout(std140) uniform uFrag1 {
+    vec4 fogColor;
+    vec4 eye;
+};
+uniform sampler2D uTex;
+uniform sampler2D uTex1;
+out vec4 FragColor;
+void main() {
+    vec3 n = normalize(vNormal);
+    vec3 albedo = texture(uTex, vUV).rgb
+                * texture(uTex1, vec2(vWorld.x / 12.0 + 0.5, 0.5)).rgb;
+    float sun = max(dot(n, -sunDir.xyz), 0.0);
+    vec3 toLamp = lamp.xyz - vWorld;
+    float d = length(toLamp);
+    float lampLight = max(dot(n, toLamp / d), 0.0) * max(1.0 - d / lamp.w, 0.0);
+    vec3 lit = albedo * (ambient.rgb + sunColor.rgb * sun + lampColor.rgb * lampLight);
+    float f = exp(-fogColor.a * length(vWorld - eye.xyz));
+    FragColor = vec4(mix(fogColor.rgb, lit, f), 1.0);
+}
+GLSL;
+
+    checkerPixels :: () -> []u8 {
+        px := mem.alloc(context.allocator, u8, CHECKER * CHECKER * 4);
+        for y in 0..CHECKER {
+            for x in 0..CHECKER {
+                o := (y * CHECKER + x) * 4;
+                if ((x / 16) + (y / 16)) % 2 == 0 {
+                    px[o] = 225; px[o + 1] = 215; px[o + 2] = 180;
+                } else {
+                    px[o] = 70; px[o + 1] = 120; px[o + 2] = 60;
+                }
+                px[o + 3] = 255;
+            }
+        }
+        px
+    }
+
+    renderLitFoggedQuad :: (gpu: GPU, shader: ShaderHandle) -> bool {
+        verts : [4]MeshVertex = .[
+            .{ position = .[-160.0, 0.0, 0.0],    normal = .[0.0, 1.0, 0.0], uv = .[-80.0, 0.0] },
+            .{ position = .[160.0, 0.0, 0.0],     normal = .[0.0, 1.0, 0.0], uv = .[80.0, 0.0] },
+            .{ position = .[160.0, 0.0, -120.0],  normal = .[0.0, 1.0, 0.0], uv = .[80.0, -60.0] },
+            .{ position = .[-160.0, 0.0, -120.0], normal = .[0.0, 1.0, 0.0], uv = .[-80.0, -60.0] },
+        ];
+        idx : [6]u32 = .[0, 1, 2, 0, 2, 3];
+        vb := gpu.createBuffer(@sizeOf(MeshVertex) * 4);
+        ib := gpu.createIndexBuffer(4 * 6);
+        if vb == 0 or ib == 0 { return false; }
+        gpu.updateBuffer(vb, *verts[0], @sizeOf(MeshVertex) * 4);
+        gpu.updateIndexBuffer(ib, *idx[0], 4 * 6);
+
+        ground := gpu.createTextureMipmapped(CHECKER, CHECKER, .rgba8, null);
+        if ground == null { return false; }
+
+        eyeY : f32 = 1.5;
+        mvp := math.Mat4.perspective(1.047, GOLDEN_W.(f32) / GOLDEN_H.(f32), 0.1, 300.0)
+            .mul(math.Mat4.rotateX(0.12))
+            .mul(math.Mat4.translate(0.0, 0.0 - eyeY, 0.0));
+        light : Light = .{
+            sunDir    = .[0.358, -0.894, 0.268, 0.0],
+            sunColor  = .[0.75, 0.72, 0.64, 1.0],
+            ambient   = .[0.22, 0.25, 0.3, 1.0],
+            lamp      = .[0.0, 0.6, -4.0, 6.0],
+            lampColor = .[1.6, 1.1, 0.6, 1.0],
+        };
+        fog : Fog = .{
+            color = .[0.7, 0.76, 0.82, 0.045],
+            eye   = .[0.0, eyeY, 0.0, 1.0],
+        };
+
+        if !gpu.beginFrame(FOG_SKY) { return false; }
+        gpu.setShader(shader);
+        gpu.setVertexBuffer(vb);
+        gpu.setIndexBuffer(ib);
+        gpu.setVertexConstants(1, *mvp.data[0], 64);
+        gpu.setFragmentConstants(0, *light, @sizeOf(Light));
+        gpu.setFragmentConstants(1, *fog, @sizeOf(Fog));
+        gpu.setTextureAddress(0, .repeat);
+        gpu.setTexture(0, ground);
+        tintPx : [8]u8 = .[255, 215, 170, 255, 170, 205, 255, 255];
+        tint := gpu.createTexture(2, 1, .rgba8, *tintPx[0]);
+        if tint == 0 { return false; }
+        gpu.setTexture(1, tint);
+        checker := checkerPixels();
+        gpu.updateTextureRegion(ground, 0, 0, CHECKER, CHECKER, checker.ptr);
+        mem.free(context.allocator, checker);
+        gpu.drawIndexed(0, 6);
+        gpu.endFrame(0.0);
+
+        gpu.destroyTexture(tint);
+        gpu.destroyTexture(ground);
+        gpu.destroyIndexBuffer(ib);
+        gpu.destroyBuffer(vb);
+        true
+    }
+
+    // ── 4. Instanced draws ────────────────────────────────────────────────
+    INSTANCED_MSL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct MeshVertex {
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 uv;
+};
+
+struct MeshInstance {
+    float4x4 transform;
+    float4 color;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float3 normal;
+    float4 color;
+};
+
+vertex VOut vmain(uint vid [[vertex_id]],
+                  uint iid [[instance_id]],
+                  device const MeshVertex* verts [[buffer(0)]],
+                  constant float4x4& viewProj [[buffer(1)]],
+                  device const MeshInstance* instances [[buffer(9)]]) {
+    float4x4 t = instances[iid].transform;
+    VOut o;
+    o.position = viewProj * t * float4(float3(verts[vid].position), 1.0);
+    o.position.z = (o.position.z + o.position.w) * 0.5;
+    o.normal = float3x3(t[0].xyz, t[1].xyz, t[2].xyz) * float3(verts[vid].normal);
+    o.color = instances[iid].color;
+    return o;
+}
+
+fragment float4 fmain(VOut v [[stage_in]]) {
+    float lit = 0.45 + 0.55 * max(dot(normalize(v.normal), normalize(float3(0.4, 1.0, 0.7))), 0.0);
+    return float4(v.color.rgb * lit, 1.0);
+}
+MSL;
+
+    INSTANCED_VERT_ES :: @string GLSL
+#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 3) in mat4 iTransform;
+layout(location = 7) in vec4 iColor;
+uniform mat4 uProj;
+out vec3 vNormal;
+out vec4 vColor;
+void main() {
+    vNormal = mat3(iTransform) * aNormal;
+    vColor = iColor;
+    gl_Position = uProj * iTransform * vec4(aPos, 1.0);
+}
+GLSL;
+
+    INSTANCED_FRAG_ES :: @string GLSL
+#version 300 es
+precision highp float;
+in vec3 vNormal;
+in vec4 vColor;
+out vec4 FragColor;
+void main() {
+    float lit = 0.45 + 0.55 * max(dot(normalize(vNormal), normalize(vec3(0.4, 1.0, 0.7))), 0.0);
+    FragColor = vec4(vColor.rgb * lit, 1.0);
+}
+GLSL;
+
+    InstMesh :: struct {
+        verts: [28]MeshVertex;
+        idx:   [42]u32;
+        nv: i64 = 0;
+        ni: i64 = 0;
+
+        face :: (self: *InstMesh, f: Face, lift: f32) {
+            corners : [4][2]f32 = .[.[-1.0, -1.0], .[1.0, -1.0], .[1.0, 1.0], .[-1.0, 1.0]];
+            for s in corners {
+                p : [3]f32 = ---;
+                for k in 0..3 { p[k] = 0.5 * (lift * f.normal[k] + s[0] * f.u[k] + s[1] * f.v[k]); }
+                self.verts[self.nv] = .{ position = p, normal = f.normal, uv = .[0.0, 0.0] };
+                self.nv += 1;
+            }
+            base : u32 = (self.nv - 4).(u32);
+            order : [6]u32 = .[0, 1, 2, 0, 2, 3];
+            for o in order { self.idx[self.ni] = base + o; self.ni += 1; }
+        }
+    }
+
+    renderInstanced :: (gpu: GPU, shader: ShaderHandle) -> bool {
+        mesh : InstMesh = .{};
+        mesh.face(UP_FACE, 0.0);
+        for f in BOX_FACES { mesh.face(f, 1.0); }
+
+        floor : [1]MeshInstance = .[.{ transform = math.Mat4.scale(15.0, 1.0, 10.0).data, color = .[0.35, 0.33, 0.3, 1.0] }];
+        boxes : [24]MeshInstance = ---;
+        for i in 0..24 {
+            col := i % 6;
+            row := i / 6;
+            x : f32 = -5.0 + 2.0 * col.(f32);
+            z : f32 = -3.0 + 2.0 * row.(f32);
+            height : f32 = 0.6 + 0.25 * ((col + 2 * row) % 5).(f32);
+            turn : f32 = 0.2 * i.(f32);
+            t := math.Mat4.translate(x, 0.5 * height, z).mul(math.Mat4.rotateY(turn)).mul(math.Mat4.scale(1.0, height, 1.0));
+            r : f32 = 0.25 + 0.15 * col.(f32);
+            g : f32 = 0.9 - 0.2 * row.(f32);
+            b : f32 = 0.35 + 0.15 * ((col + row) % 4).(f32);
+            boxes[i] = .{ transform = t.data, color = .[r, g, b, 1.0] };
+        }
+
+        vb := gpu.createBuffer(@sizeOf(MeshVertex) * mesh.nv);
+        ib := gpu.createIndexBuffer(4 * mesh.ni);
+        floorBuf := gpu.createBuffer(@sizeOf(MeshInstance));
+        boxBuf := gpu.createBuffer(@sizeOf(MeshInstance) * 24);
+        if vb == 0 or ib == 0 or floorBuf == 0 or boxBuf == 0 { return false; }
+        gpu.updateBuffer(vb, *mesh.verts[0], @sizeOf(MeshVertex) * mesh.nv);
+        gpu.updateIndexBuffer(ib, *mesh.idx[0], 4 * mesh.ni);
+        gpu.updateBuffer(floorBuf, *floor[0], @sizeOf(MeshInstance));
+        gpu.updateBuffer(boxBuf, *boxes[0], @sizeOf(MeshInstance) * 24);
+
+        proj := math.Mat4.perspective(0.9, GOLDEN_W.(f32) / GOLDEN_H.(f32), 0.1, 60.0);
+        viewProj := proj.mul(math.Mat4.translate(0.0, -0.3, -11.0)).mul(math.Mat4.rotateX(0.6));
+
+        gpu.setDepthMode(.less);
+        gpu.setBlendMode(.opaque);
+        gpu.setCullMode(.back);
+        gpu.setInstanceBuffer(floorBuf);
+        if !gpu.beginFrame(NIGHT) { return false; }
+        gpu.setShader(shader);
+        gpu.setVertexBuffer(vb);
+        gpu.setIndexBuffer(ib);
+        gpu.setVertexConstants(1, *viewProj.data[0], 64);
+        gpu.drawIndexedInstanced(0, 6, 1);
+        gpu.setInstanceBuffer(boxBuf);
+        gpu.drawIndexedInstanced(6, 36, 24);
+        gpu.endFrame(0.0);
+
+        gpu.destroyBuffer(boxBuf);
+        gpu.destroyBuffer(floorBuf);
+        gpu.destroyIndexBuffer(ib);
+        gpu.destroyBuffer(vb);
+        true
+    }
+
+    // ── 5. Read-only depth mode ───────────────────────────────────────────
+    GLOW_W :i32: 256;
+    GLOW_H :i32: 256;
+
+    GLOW_MSL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct MeshVertex {
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 uv;
+};
+
+vertex float4 vmain(uint vid [[vertex_id]],
+                    device const MeshVertex* verts [[buffer(0)]],
+                    constant float4x4& viewProj [[buffer(1)]]) {
+    float4 p = viewProj * float4(float3(verts[vid].position), 1.0);
+    p.z = (p.z + p.w) * 0.5;
+    return p;
+}
+
+fragment float4 fmain(constant float4& color [[buffer(0)]]) {
+    return color;
+}
+MSL;
+
+    GLOW_VERT_ES :: @string GLSL
+#version 300 es
+layout(location = 0) in vec3 aPos;
+uniform mat4 uProj;
+void main() {
+    gl_Position = uProj * vec4(aPos, 1.0);
+}
+GLSL;
+
+    GLOW_FRAG_ES :: @string GLSL
+#version 300 es
+precision highp float;
+layout(std140) uniform uFrag0 {
+    vec4 color;
+};
+out vec4 FragColor;
+void main() {
+    FragColor = color;
+}
+GLSL;
+
+    GlowQuads :: struct {
+        verts: [12]MeshVertex = ---;
+        nv: i64 = 0;
+
+        quad :: (self: *GlowQuads, at: math.Vec3, w: f32, h: f32, turn: f32) {
+            yaw : f32 = 0.06;
+            pitch : f32 = -0.04;
+            forward := math.Vec3{ x = 0.0 - math.sin(yaw) * math.cos(pitch), y = math.sin(pitch), z = 0.0 - math.cos(yaw) * math.cos(pitch) };
+            right := math.Vec3{ x = math.cos(yaw), y = 0.0, z = 0.0 - math.sin(yaw) };
+            up := right.cross(forward);
+            x := right.scale(math.cos(turn)).add(up.scale(math.sin(turn))).scale(w);
+            y := up.scale(math.cos(turn)).sub(right.scale(math.sin(turn))).scale(h);
+            n := x.cross(y).normalize();
+            self.corner(at.sub(x).sub(y), n);
+            self.corner(at.add(x).sub(y), n);
+            self.corner(at.add(x).add(y), n);
+            self.corner(at.sub(x).add(y), n);
+        }
+
+        corner :: (self: *GlowQuads, p: math.Vec3, n: math.Vec3) {
+            self.verts[self.nv] = .{ position = .[p.x, p.y, p.z], normal = .[n.x, n.y, n.z], uv = .[0.0, 0.0] };
+            self.nv += 1;
+        }
+    }
+
+    GlowDraws :: struct {
+        bar:   bool;
+        glows: ?DepthMode;
+    }
+
+    drawGlowFrame :: (gpu: GPU, shader: ShaderHandle, draws: GlowDraws) -> bool {
+        eye := math.Vec3{ x = 0.6, y = 1.7, z = 7.5 };
+        glowsAt := math.Vec3{ x = 0.75, y = 1.6, z = 6.9 };
+        quads : GlowQuads = .{};
+        toEye := eye.sub(glowsAt).normalize();
+        quads.quad(glowsAt.add(toEye.scale(0.15)), 0.02, 0.12, 0.0);
+        quads.quad(glowsAt, 0.1, 0.1, 0.4);
+        quads.quad(glowsAt, 0.1, 0.1, 0.0);
+        order : [18]u32 = .[0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11];
+        vb := gpu.createBuffer(@sizeOf(MeshVertex) * quads.nv);
+        ib := gpu.createIndexBuffer(4 * 18);
+        if vb == 0 or ib == 0 { return false; }
+        gpu.updateBuffer(vb, *quads.verts[0], @sizeOf(MeshVertex) * quads.nv);
+        gpu.updateIndexBuffer(ib, *order[0], 4 * 18);
+
+        viewProj := math.Mat4.perspective(1.05, GLOW_W.(f32) / GLOW_H.(f32), 0.1, 600.0)
+            .mul(math.Mat4.rotateX(0.04))
+            .mul(math.Mat4.rotateY(-0.06))
+            .mul(math.Mat4.translate(0.0 - eye.x, 0.0 - eye.y, 0.0 - eye.z));
+        grey : [4]f32 = .[0.4, 0.4, 0.4, 1.0];
+        redGlow : [4]f32 = .[0.5, 0.0, 0.0, 0.0];
+        greenGlow : [4]f32 = .[0.0, 0.5, 0.0, 0.0];
+
+        gpu.setCullMode(.none);
+        if !gpu.beginFrame(ClearColor.black()) { return false; }
+        gpu.setShader(shader);
+        gpu.setVertexBuffer(vb);
+        gpu.setIndexBuffer(ib);
+        gpu.setVertexConstants(1, *viewProj.data[0], 64);
+        if draws.bar {
+            gpu.setDepthMode(.less);
+            gpu.setBlendMode(.opaque);
+            gpu.setFragmentConstants(0, *grey[0], 16);
+            gpu.drawIndexed(0, 6);
+        }
+        if mode := draws.glows {
+            gpu.setDepthMode(mode);
+            gpu.setBlendMode(.premultiplied);
+            gpu.setFragmentConstants(0, *redGlow[0], 16);
+            gpu.drawIndexed(6, 6);
+            gpu.setFragmentConstants(0, *greenGlow[0], 16);
+            gpu.drawIndexed(12, 6);
+        }
+        gpu.endFrame(0.0);
+
+        gpu.destroyIndexBuffer(ib);
+        gpu.destroyBuffer(vb);
+        true
+    }
+
+    verifyReadOnlyDepth :: (scene: []u8, bar: []u8, glows: []u8) -> !test.TestError {
+        lit :: (px: []u8, k: i64) -> bool => px[k * 4] > 0 or px[k * 4 + 1] > 0 or px[k * 4 + 2] > 0;
+        same :: (a: []u8, b: []u8, k: i64) -> bool =>
+            a[k * 4] == b[k * 4] and a[k * 4 + 1] == b[k * 4 + 1] and a[k * 4 + 2] == b[k * 4 + 2];
+
+        overlap := 0;
+        missing := 0;
+        behind := 0;
+        shown := 0;
+        for k in 0..(GLOW_W * GLOW_H) {
+            if lit(bar, k) {
+                if lit(glows, k) {
+                    behind += 1;
+                    if !same(scene, bar, k) { shown += 1; }
+                }
+            } else if glows[k * 4] > 0 and glows[k * 4 + 1] > 0 {
+                overlap += 1;
+                if !same(scene, glows, k) { missing += 1; }
+            }
+        }
+        try test.expect(overlap > 0);
+        try test.expect(behind > 0);
+        try test.expectEqual(missing, 0);
+        try test.expectEqual(shown, 0);
+    }
+
+    // ── 6. Render targets (shadow depth pass + inset color pass) ──────────
+    SHADOW_SIZE :i32: 512;
+    INSET_SIZE  :i32: 64;
+    RT_SKY :: ClearColor{ r = 0.45, g = 0.6, b = 0.8, a = 1.0 };
+
+    Sun :: struct {
+        viewProj: [16]f32;
+        toSun:    [4]f32;
+    }
+
+    DEPTH_MSL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct MeshVertex {
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 uv;
+};
+
+vertex float4 vmain(uint vid [[vertex_id]],
+                    device const MeshVertex* verts [[buffer(0)]],
+                    constant float4x4& viewProj [[buffer(1)]]) {
+    float4 p = viewProj * float4(float3(verts[vid].position), 1.0);
+    p.z = (p.z + p.w) * 0.5;
+    return p;
+}
+
+fragment void fmain() {}
+MSL;
+
+    LIT_MSL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct MeshVertex {
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 uv;
+};
+
+struct Sun {
+    float4x4 viewProj;
+    float4 toSun;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float3 world;
+    float3 normal;
+    float paint;
+};
+
+vertex VOut vmain(uint vid [[vertex_id]],
+                  device const MeshVertex* verts [[buffer(0)]],
+                  constant float4x4& viewProj [[buffer(1)]]) {
+    float3 p = float3(verts[vid].position);
+    VOut o;
+    o.position = viewProj * float4(p, 1.0);
+    o.position.z = (o.position.z + o.position.w) * 0.5;
+    o.world = p;
+    o.normal = float3(verts[vid].normal);
+    o.paint = verts[vid].uv[0];
+    return o;
+}
+
+fragment float4 fmain(VOut v [[stage_in]],
+                      constant Sun& sun [[buffer(0)]],
+                      depth2d<float> shadow [[texture(1)]],
+                      sampler shadowSampler [[sampler(1)]]) {
+    float4 s = sun.viewProj * float4(v.world, 1.0);
+    float lit = shadow.sample_compare(shadowSampler, float2(0.5 + 0.5 * s.x, 0.5 - 0.5 * s.y), 0.5 + 0.5 * s.z - 0.004);
+    float sunlight = max(dot(normalize(v.normal), sun.toSun.xyz), 0.0) * lit;
+    float3 albedo = mix(float3(0.55, 0.52, 0.42), float3(0.85, 0.35, 0.25), v.paint);
+    return float4(albedo * (0.3 + 0.7 * sunlight), 1.0);
+}
+MSL;
+
+    SHADE_MSL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct MeshVertex {
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 uv;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float3 normal;
+    float paint;
+};
+
+vertex VOut vmain(uint vid [[vertex_id]],
+                  device const MeshVertex* verts [[buffer(0)]],
+                  constant float4x4& viewProj [[buffer(1)]]) {
+    VOut o;
+    o.position = viewProj * float4(float3(verts[vid].position), 1.0);
+    o.position.z = (o.position.z + o.position.w) * 0.5;
+    o.normal = float3(verts[vid].normal);
+    o.paint = verts[vid].uv[0];
+    return o;
+}
+
+fragment float4 fmain(VOut v [[stage_in]]) {
+    float sunlight = max(dot(normalize(v.normal), normalize(float3(-0.8, 0.9, -0.6))), 0.0);
+    float3 albedo = mix(float3(0.55, 0.52, 0.42), float3(0.85, 0.35, 0.25), v.paint);
+    return float4(albedo * (0.3 + 0.7 * sunlight), 1.0);
+}
+MSL;
+
+    INSET_MSL :: @string MSL
+#include <metal_stdlib>
+using namespace metal;
+
+struct MeshVertex {
+    packed_float3 position;
+    packed_float3 normal;
+    packed_float2 uv;
+};
+
+struct VOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex VOut vmain(uint vid [[vertex_id]], device const MeshVertex* verts [[buffer(0)]]) {
+    VOut o;
+    o.position = float4(float3(verts[vid].position), 1.0);
+    o.uv = float2(verts[vid].uv);
+    return o;
+}
+
+fragment float4 fmain(VOut v [[stage_in]],
+                      texture2d<float> view [[texture(0)]],
+                      sampler viewSampler [[sampler(0)]]) {
+    return view.sample(viewSampler, float2(v.uv.x, 1.0 - v.uv.y));
+}
+MSL;
+
+    DEPTH_VERT_ES :: @string GLSL
+#version 300 es
+layout(location = 0) in vec3 aPos;
+uniform mat4 uProj;
+void main() { gl_Position = uProj * vec4(aPos, 1.0); }
+GLSL;
+
+    DEPTH_FRAG_ES :: @string GLSL
+#version 300 es
+precision highp float;
+void main() {}
+GLSL;
+
+    LIT_VERT_ES :: @string GLSL
+#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUv;
+uniform mat4 uProj;
+out vec3 vWorld;
+out vec3 vNormal;
+out float vPaint;
+void main() {
+    vWorld = aPos;
+    vNormal = aNormal;
+    vPaint = aUv.x;
+    gl_Position = uProj * vec4(aPos, 1.0);
+}
+GLSL;
+
+    LIT_FRAG_ES :: @string GLSL
+#version 300 es
+precision highp float;
+precision highp sampler2DShadow;
+layout(std140) uniform uFrag0 {
+    mat4 sunViewProj;
+    vec4 toSun;
+};
+uniform sampler2DShadow uTex1;
+in vec3 vWorld;
+in vec3 vNormal;
+in float vPaint;
+out vec4 FragColor;
+void main() {
+    vec4 s = sunViewProj * vec4(vWorld, 1.0);
+    float lit = texture(uTex1, vec3(0.5 + 0.5 * s.xy, 0.5 + 0.5 * s.z - 0.004));
+    float sunlight = max(dot(normalize(vNormal), toSun.xyz), 0.0) * lit;
+    vec3 albedo = mix(vec3(0.55, 0.52, 0.42), vec3(0.85, 0.35, 0.25), vPaint);
+    FragColor = vec4(albedo * (0.3 + 0.7 * sunlight), 1.0);
+}
+GLSL;
+
+    SHADE_FRAG_ES :: @string GLSL
+#version 300 es
+precision highp float;
+in vec3 vWorld;
+in vec3 vNormal;
+in float vPaint;
+out vec4 FragColor;
+void main() {
+    float sunlight = max(dot(normalize(vNormal), normalize(vec3(-0.8, 0.9, -0.6))), 0.0);
+    vec3 albedo = mix(vec3(0.55, 0.52, 0.42), vec3(0.85, 0.35, 0.25), vPaint);
+    FragColor = vec4(albedo * (0.3 + 0.7 * sunlight), 1.0);
+}
+GLSL;
+
+    INSET_VERT_ES :: @string GLSL
+#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 2) in vec2 aUv;
+out vec2 vUv;
+void main() {
+    vUv = aUv;
+    gl_Position = vec4(aPos, 1.0);
+}
+GLSL;
+
+    INSET_FRAG_ES :: @string GLSL
+#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+in vec2 vUv;
+out vec4 FragColor;
+void main() { FragColor = texture(uTex, vUv); }
+GLSL;
+
+    RtMesh :: struct {
+        verts: [28]MeshVertex;
+        idx:   [42]u32;
+        nv: i64 = 0;
+        ni: i64 = 0;
+
+        face :: (self: *RtMesh, f: Face, centre: [3]f32, half: [3]f32, paint: f32) {
+            corners : [4][2]f32 = .[.[-1.0, -1.0], .[1.0, -1.0], .[1.0, 1.0], .[-1.0, 1.0]];
+            for s in corners {
+                p : [3]f32 = ---;
+                for k in 0..3 { p[k] = centre[k] + half[k] * (f.normal[k] + s[0] * f.u[k] + s[1] * f.v[k]); }
+                self.verts[self.nv] = .{ position = p, normal = f.normal, uv = .[paint, 0.0] };
+                self.nv += 1;
+            }
+            base : u32 = (self.nv - 4).(u32);
+            order : [6]u32 = .[0, 1, 2, 0, 2, 3];
+            for o in order { self.idx[self.ni] = base + o; self.ni += 1; }
+        }
+    }
+
+    sunView :: (d: [3]f32) -> math.Mat4 {
+        xl := math.sqrt(d[2] * d[2] + d[0] * d[0]);
+        x : [3]f32 = .[d[2] / xl, 0.0, 0.0 - d[0] / xl];
+        y : [3]f32 = .[d[1] * x[2] - d[2] * x[1], d[2] * x[0] - d[0] * x[2], d[0] * x[1] - d[1] * x[0]];
+        m := math.Mat4.identity();
+        for k in 0..3 {
+            m.data[k * 4 + 0] = x[k];
+            m.data[k * 4 + 1] = y[k];
+            m.data[k * 4 + 2] = d[k];
+        }
+        m
+    }
+
+    RtShaders :: struct {
+        depth: ShaderHandle;
+        lit:   ShaderHandle;
+        shade: ShaderHandle;
+        inset: ShaderHandle;
+    }
+
+    renderTargetsScene :: (gpu: GPU, sh: RtShaders) -> bool {
+        mesh : RtMesh = .{};
+        mesh.face(UP_FACE, .[0.0, 0.0, 0.0], .[5.0, 0.0, 5.0], 0.0);
+        for f in BOX_FACES { mesh.face(f, .[0.0, 0.8, 0.0], .[0.6, 0.8, 0.6], 1.0); }
+
+        insetVerts : [4]MeshVertex = .[
+            .{ position = .[-0.95, 0.2, 0.0],  normal = .[0.0, 0.0, 1.0], uv = .[0.0, 0.0] },
+            .{ position = .[-0.45, 0.2, 0.0],  normal = .[0.0, 0.0, 1.0], uv = .[1.0, 0.0] },
+            .{ position = .[-0.45, 0.95, 0.0], normal = .[0.0, 0.0, 1.0], uv = .[1.0, 1.0] },
+            .{ position = .[-0.95, 0.95, 0.0], normal = .[0.0, 0.0, 1.0], uv = .[0.0, 1.0] },
+        ];
+        insetIndices : [6]u32 = .[0, 1, 2, 0, 2, 3];
+
+        vb := gpu.createBuffer(@sizeOf(MeshVertex) * mesh.nv);
+        ib := gpu.createIndexBuffer(4 * mesh.ni);
+        insetVb := gpu.createBuffer(@sizeOf(MeshVertex) * 4);
+        insetIb := gpu.createIndexBuffer(4 * 6);
+        if vb == 0 or ib == 0 or insetVb == 0 or insetIb == 0 { return false; }
+        gpu.updateBuffer(vb, *mesh.verts[0], @sizeOf(MeshVertex) * mesh.nv);
+        gpu.updateIndexBuffer(ib, *mesh.idx[0], 4 * mesh.ni);
+        gpu.updateBuffer(insetVb, *insetVerts[0], @sizeOf(MeshVertex) * 4);
+        gpu.updateIndexBuffer(insetIb, *insetIndices[0], 4 * 6);
+
+        shadow := gpu.createRenderTarget(SHADOW_SIZE, SHADOW_SIZE, .none, .depth32f);
+        inset := gpu.createRenderTarget(INSET_SIZE, INSET_SIZE, .rgba8, .none);
+        if shadow == null or inset == null { return false; }
+        shadowDepth := gpu.renderTargetDepth(shadow);
+        insetColor := gpu.renderTargetColor(inset);
+        if shadowDepth == null or insetColor == null { return false; }
+
+        sunward : [3]f32 = .[-0.8, 0.5, -0.6];
+        tl := math.sqrt(sunward[0] * sunward[0] + sunward[1] * sunward[1] + sunward[2] * sunward[2]);
+        toSun : [3]f32 = .[sunward[0] / tl, sunward[1] / tl, sunward[2] / tl];
+        sunViewProj := math.Mat4.ortho(-7.0, 7.0, -7.0, 7.0, -10.0, 10.0).mul(sunView(toSun));
+        sun : Sun = .{ viewProj = sunViewProj.data, toSun = .[toSun[0], toSun[1], toSun[2], 0.0] };
+        closeViewProj := math.Mat4.ortho(-1.6, 1.6, -1.6, 1.6, -6.0, 6.0).mul(math.Mat4.rotateX(0.6)).mul(math.Mat4.rotateY(0.9)).mul(math.Mat4.translate(0.0, -0.8, 0.0));
+        proj := math.Mat4.perspective(0.9, GOLDEN_W.(f32) / GOLDEN_H.(f32), 0.1, 60.0);
+        viewProj := proj.mul(math.Mat4.translate(0.0, -0.6, -9.0)).mul(math.Mat4.rotateX(0.5)).mul(math.Mat4.rotateY(0.4));
+
+        gpu.setDepthMode(.less);
+        gpu.setCullMode(.back);
+
+        if !gpu.beginPass(shadow, ClearColor.black()) { return false; }
+        gpu.setShader(sh.depth);
+        gpu.setVertexBuffer(vb);
+        gpu.setIndexBuffer(ib);
+        gpu.setVertexConstants(1, *sunViewProj.data[0], 64);
+        gpu.drawIndexed(0, 42);
+        gpu.endPass();
+
+        gpu.setBlendMode(.opaque);
+        if !gpu.beginPass(inset, RT_SKY) { return false; }
+        gpu.setShader(sh.shade);
+        gpu.setVertexBuffer(vb);
+        gpu.setIndexBuffer(ib);
+        gpu.setVertexConstants(1, *closeViewProj.data[0], 64);
+        gpu.setScissor(0, INSET_SIZE - 12, INSET_SIZE, 12);
+        gpu.disableScissor();
+        gpu.drawIndexed(6, 36);
+        gpu.setScissor(0, 0, INSET_SIZE, INSET_SIZE - 12);
+        gpu.drawIndexed(0, 6);
+        gpu.endPass();
+
+        if !gpu.beginFrame(RT_SKY) { return false; }
+        gpu.setDepthMode(.disabled);
+        gpu.setShader(sh.inset);
+        gpu.setVertexBuffer(insetVb);
+        gpu.setIndexBuffer(insetIb);
+        gpu.setTexture(0, insetColor);
+        gpu.drawIndexed(0, 6);
+        gpu.setDepthMode(.less);
+        gpu.setShader(sh.lit);
+        gpu.setVertexBuffer(vb);
+        gpu.setIndexBuffer(ib);
+        gpu.setVertexConstants(1, *viewProj.data[0], 64);
+        gpu.setFragmentConstants(0, *sun, @sizeOf(Sun));
+        gpu.setTexture(1, shadowDepth);
+        gpu.drawIndexed(0, 42);
+        gpu.endFrame(0.0);
+
+        gpu.destroyRenderTarget(inset);
+        gpu.destroyRenderTarget(shadow);
+        gpu.destroyIndexBuffer(insetIb);
+        gpu.destroyBuffer(insetVb);
+        gpu.destroyIndexBuffer(ib);
+        gpu.destroyBuffer(vb);
+        true
+    }
+}
+
+@test("gpu metal: pass inside a frame samples frameColor and resumes frame") {
+    inline if @host.os != .macos {
+        try test.skip("Metal renders on macOS");
+    } else {
+        arena := mem.Arena.init(context.allocator, 2 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            backend : MetalGPU = .{};
+            if !backend.initOffscreen(gpuPixelsTest.PASS_W, gpuPixelsTest.PASS_H) {
+                try test.skip("no Metal device");
+            }
+            gpu := backend.(GPU);
+            sh := gpu.createShader(gpuPixelsTest.QUAD_MSL, "");
+            try test.expect(sh != 0);
+            defer gpu.destroyShader(sh);
+            try test.expect(gpuPixelsTest.renderPassInFrame(gpu, sh));
+            px := mem.alloc(context.allocator, u8, gpuPixelsTest.PASS_W * gpuPixelsTest.PASS_H * 4);
+            try test.expect(backend.readOffscreen(px.ptr));
+            try gpuPixelsTest.verifyPassInFrame(px);
+        }
+    }
+}
+
+@test("gpu gles3: pass inside a frame samples frameColor and resumes frame", serial = true) {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(context.allocator, 2 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        try test.expect(host.open(eglPath, gpuPixelsTest.PASS_W, gpuPixelsTest.PASS_H));
+        gpu := host.gpu.(GPU);
+        sh := gpu.createShader(gpuPixelsTest.QUAD_VERT_ES, gpuPixelsTest.QUAD_FRAG_ES);
+        try test.expect(sh != 0);
+        defer gpu.destroyShader(sh);
+        try test.expect(gpuPixelsTest.renderPassInFrame(gpu, sh));
+        pxOpt := host.gpu.readOffscreen();
+        try test.expect(pxOpt != null);
+        px := pxOpt?!;
+        try gpuPixelsTest.verifyPassInFrame(px);
+    }
+}
+
+@test("gpu metal pixel golden: blend and cull modes render boxes behind blended quads") {
+    inline if @host.os != .macos {
+        try test.skip("Metal renders on macOS");
+    } else {
+        arena := mem.Arena.init(context.allocator, 2 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            backend : MetalGPU = .{};
+            if !backend.initOffscreen(gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H) {
+                try test.skip("no Metal device");
+            }
+            gpu := backend.(GPU);
+            sh := gpu.createShader(gpuPixelsTest.BLEND_MSL, "");
+            try test.expect(sh != 0);
+            defer gpu.destroyShader(sh);
+            try test.expect(gpuPixelsTest.renderBlendCull(gpu, sh));
+            px := mem.alloc(context.allocator, u8, gpuPixelsTest.GOLDEN_W * gpuPixelsTest.GOLDEN_H * 4);
+            try test.expect(backend.readOffscreen(px.ptr));
+            try test.expectGoldenPng(px, gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H,
+                "expected/pixels/gpu-blend-and-cull-modes-metal.png", gpuPixelsTest.MAX_CHANNEL_DELTA);
+        }
+    }
+}
+
+@test("gpu gles3 pixel golden: blend and cull modes render boxes behind blended quads", serial = true) {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(context.allocator, 2 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        try test.expect(host.open(eglPath, gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H));
+        gpu := host.gpu.(GPU);
+        sh := gpu.createShader(gpuPixelsTest.BLEND_VERT_ES, gpuPixelsTest.BLEND_FRAG_ES);
+        try test.expect(sh != 0);
+        defer gpu.destroyShader(sh);
+        try test.expect(gpuPixelsTest.renderBlendCull(gpu, sh));
+        pxOpt := host.gpu.readOffscreen();
+        try test.expect(pxOpt != null);
+        px := pxOpt?!;
+        try test.expectGoldenPng(px, gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H,
+            "expected/pixels/gpu-blend-and-cull-modes-gles3.png", gpuPixelsTest.MAX_CHANNEL_DELTA);
+    }
+}
+
+@test("gpu metal pixel golden: fragment constants light and fog a tiled mipmapped quad") {
+    inline if @host.os != .macos {
+        try test.skip("Metal renders on macOS");
+    } else {
+        arena := mem.Arena.init(context.allocator, 2 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            backend : MetalGPU = .{};
+            if !backend.initOffscreen(gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H) {
+                try test.skip("no Metal device");
+            }
+            gpu := backend.(GPU);
+            sh := gpu.createShader(gpuPixelsTest.FOG_MSL, "");
+            try test.expect(sh != 0);
+            defer gpu.destroyShader(sh);
+            try test.expect(gpuPixelsTest.renderLitFoggedQuad(gpu, sh));
+            px := mem.alloc(context.allocator, u8, gpuPixelsTest.GOLDEN_W * gpuPixelsTest.GOLDEN_H * 4);
+            try test.expect(backend.readOffscreen(px.ptr));
+            try test.expectGoldenPng(px, gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H,
+                "expected/pixels/gpu-lit-fogged-tiled-quad-metal.png", gpuPixelsTest.MAX_CHANNEL_DELTA);
+        }
+    }
+}
+
+@test("gpu gles3 pixel golden: fragment constants light and fog a tiled mipmapped quad", serial = true) {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(context.allocator, 2 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        try test.expect(host.open(eglPath, gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H));
+        gpu := host.gpu.(GPU);
+        sh := gpu.createShader(gpuPixelsTest.FOG_VERT_ES, gpuPixelsTest.FOG_FRAG_ES);
+        try test.expect(sh != 0);
+        defer gpu.destroyShader(sh);
+        try test.expect(gpuPixelsTest.renderLitFoggedQuad(gpu, sh));
+        pxOpt := host.gpu.readOffscreen();
+        try test.expect(pxOpt != null);
+        px := pxOpt?!;
+        try test.expectGoldenPng(px, gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H,
+            "expected/pixels/gpu-lit-fogged-tiled-quad-gles3.png", gpuPixelsTest.MAX_CHANNEL_DELTA);
+    }
+}
+
+@test("gpu metal pixel golden: instanced draws render floor and 24 transformed colored boxes") {
+    inline if @host.os != .macos {
+        try test.skip("Metal renders on macOS");
+    } else {
+        arena := mem.Arena.init(context.allocator, 2 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            backend : MetalGPU = .{};
+            if !backend.initOffscreen(gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H) {
+                try test.skip("no Metal device");
+            }
+            gpu := backend.(GPU);
+            sh := gpu.createShader(gpuPixelsTest.INSTANCED_MSL, "");
+            try test.expect(sh != 0);
+            defer gpu.destroyShader(sh);
+            try test.expect(gpuPixelsTest.renderInstanced(gpu, sh));
+            px := mem.alloc(context.allocator, u8, gpuPixelsTest.GOLDEN_W * gpuPixelsTest.GOLDEN_H * 4);
+            try test.expect(backend.readOffscreen(px.ptr));
+            try test.expectGoldenPng(px, gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H,
+                "expected/pixels/gpu-instanced-draws-metal.png", gpuPixelsTest.MAX_CHANNEL_DELTA);
+        }
+    }
+}
+
+@test("gpu gles3 pixel golden: instanced draws render floor and 24 transformed colored boxes", serial = true) {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(context.allocator, 2 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        try test.expect(host.open(eglPath, gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H));
+        gpu := host.gpu.(GPU);
+        sh := gpu.createShader(gpuPixelsTest.INSTANCED_VERT_ES, gpuPixelsTest.INSTANCED_FRAG_ES);
+        try test.expect(sh != 0);
+        defer gpu.destroyShader(sh);
+        try test.expect(gpuPixelsTest.renderInstanced(gpu, sh));
+        pxOpt := host.gpu.readOffscreen();
+        try test.expect(pxOpt != null);
+        px := pxOpt?!;
+        try test.expectGoldenPng(px, gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H,
+            "expected/pixels/gpu-instanced-draws-gles3.png", gpuPixelsTest.MAX_CHANNEL_DELTA);
+    }
+}
+
+@test("gpu metal: read-only depth shows both coplanar glows behind opaque bar") {
+    inline if @host.os != .macos {
+        try test.skip("Metal renders on macOS");
+    } else {
+        arena := mem.Arena.init(context.allocator, 4 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            backend : MetalGPU = .{};
+            if !backend.initOffscreen(gpuPixelsTest.GLOW_W, gpuPixelsTest.GLOW_H) {
+                try test.skip("no Metal device");
+            }
+            gpu := backend.(GPU);
+            sh := gpu.createShader(gpuPixelsTest.GLOW_MSL, "");
+            try test.expect(sh != 0);
+            defer gpu.destroyShader(sh);
+            sz := gpuPixelsTest.GLOW_W * gpuPixelsTest.GLOW_H * 4;
+
+            try test.expect(gpuPixelsTest.drawGlowFrame(gpu, sh, .{ bar = true, glows = .lequalReadOnly }));
+            scene := mem.alloc(context.allocator, u8, sz);
+            try test.expect(backend.readOffscreen(scene.ptr));
+
+            try test.expect(gpuPixelsTest.drawGlowFrame(gpu, sh, .{ bar = true, glows = null }));
+            bar := mem.alloc(context.allocator, u8, sz);
+            try test.expect(backend.readOffscreen(bar.ptr));
+
+            try test.expect(gpuPixelsTest.drawGlowFrame(gpu, sh, .{ bar = false, glows = .disabled }));
+            glows := mem.alloc(context.allocator, u8, sz);
+            try test.expect(backend.readOffscreen(glows.ptr));
+
+            try gpuPixelsTest.verifyReadOnlyDepth(scene, bar, glows);
+        }
+    }
+}
+
+@test("gpu gles3: read-only depth shows both coplanar glows behind opaque bar", serial = true) {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(context.allocator, 4 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        try test.expect(host.open(eglPath, gpuPixelsTest.GLOW_W, gpuPixelsTest.GLOW_H));
+        gpu := host.gpu.(GPU);
+        sh := gpu.createShader(gpuPixelsTest.GLOW_VERT_ES, gpuPixelsTest.GLOW_FRAG_ES);
+        try test.expect(sh != 0);
+        defer gpu.destroyShader(sh);
+
+        try test.expect(gpuPixelsTest.drawGlowFrame(gpu, sh, .{ bar = true, glows = .lequalReadOnly }));
+        sceneOpt := host.gpu.readOffscreen();
+        try test.expect(sceneOpt != null);
+        scene := sceneOpt?!;
+
+        try test.expect(gpuPixelsTest.drawGlowFrame(gpu, sh, .{ bar = true, glows = null }));
+        barOpt := host.gpu.readOffscreen();
+        try test.expect(barOpt != null);
+        bar := barOpt?!;
+
+        try test.expect(gpuPixelsTest.drawGlowFrame(gpu, sh, .{ bar = false, glows = .disabled }));
+        glowsOpt := host.gpu.readOffscreen();
+        try test.expect(glowsOpt != null);
+        glows := glowsOpt?!;
+
+        try gpuPixelsTest.verifyReadOnlyDepth(scene, bar, glows);
+    }
+}
+
+@test("gpu metal pixel golden: render targets cast shadow from depth pass and draw inset") {
+    inline if @host.os != .macos {
+        try test.skip("Metal renders on macOS");
+    } else {
+        arena := mem.Arena.init(context.allocator, 2 * 1024 * 1024);
+        defer arena.deinit();
+        push .{ allocator = arena } {
+            backend : MetalGPU = .{};
+            if !backend.initOffscreen(gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H) {
+                try test.skip("no Metal device");
+            }
+            gpu := backend.(GPU);
+            sh : gpuPixelsTest.RtShaders = .{
+                depth = gpu.createShader(gpuPixelsTest.DEPTH_MSL, ""),
+                lit   = gpu.createShader(gpuPixelsTest.LIT_MSL, ""),
+                shade = gpu.createShader(gpuPixelsTest.SHADE_MSL, ""),
+                inset = gpu.createShader(gpuPixelsTest.INSET_MSL, ""),
+            };
+            try test.expect(sh.depth != 0 and sh.lit != 0 and sh.shade != 0 and sh.inset != 0);
+            defer { gpu.destroyShader(sh.depth); gpu.destroyShader(sh.lit); gpu.destroyShader(sh.shade); gpu.destroyShader(sh.inset); }
+            try test.expect(gpuPixelsTest.renderTargetsScene(gpu, sh));
+            px := mem.alloc(context.allocator, u8, gpuPixelsTest.GOLDEN_W * gpuPixelsTest.GOLDEN_H * 4);
+            try test.expect(backend.readOffscreen(px.ptr));
+            try test.expectGoldenPng(px, gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H,
+                "expected/pixels/gpu-render-targets-metal.png", gpuPixelsTest.MAX_CHANNEL_DELTA);
+        }
+    }
+}
+
+@test("gpu gles3 pixel golden: render targets cast shadow from depth pass and draw inset", serial = true) {
+    eglOpt := angleEglPath();
+    if eglOpt == null { try test.skip("no ANGLE libEGL under an Android SDK"); return; }
+    eglPath := eglOpt;
+    defer mem.free(context.allocator, eglPath);
+    arena := mem.Arena.init(context.allocator, 2 * 1024 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        host : Gles3Offscreen = .{};
+        try test.expect(host.open(eglPath, gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H));
+        gpu := host.gpu.(GPU);
+        sh : gpuPixelsTest.RtShaders = .{
+            depth = gpu.createShader(gpuPixelsTest.DEPTH_VERT_ES, gpuPixelsTest.DEPTH_FRAG_ES),
+            lit   = gpu.createShader(gpuPixelsTest.LIT_VERT_ES, gpuPixelsTest.LIT_FRAG_ES),
+            shade = gpu.createShader(gpuPixelsTest.LIT_VERT_ES, gpuPixelsTest.SHADE_FRAG_ES),
+            inset = gpu.createShader(gpuPixelsTest.INSET_VERT_ES, gpuPixelsTest.INSET_FRAG_ES),
+        };
+        try test.expect(sh.depth != 0 and sh.lit != 0 and sh.shade != 0 and sh.inset != 0);
+        defer { gpu.destroyShader(sh.depth); gpu.destroyShader(sh.lit); gpu.destroyShader(sh.shade); gpu.destroyShader(sh.inset); }
+        try test.expect(gpuPixelsTest.renderTargetsScene(gpu, sh));
+        pxOpt := host.gpu.readOffscreen();
+        try test.expect(pxOpt != null);
+        px := pxOpt?!;
+        try test.expectGoldenPng(px, gpuPixelsTest.GOLDEN_W, gpuPixelsTest.GOLDEN_H,
+            "expected/pixels/gpu-render-targets-gles3.png", gpuPixelsTest.MAX_CHANNEL_DELTA);
+    }
+}

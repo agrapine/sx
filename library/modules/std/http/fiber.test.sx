@@ -1,0 +1,670 @@
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/test.sx";
+..io;
+
+inline if @host.os == .macos {
+    @import "modules/std/sched.sx";
+    fs :: @import "modules/std/http/fiber_sched.sx";
+    tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+
+    clib :: @library "c";
+    pthread_self :: () -> usize extern clib;
+
+    dialPort :: (port: i64) -> i32 {
+        fd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+        if fd < 0 { return -1; }
+        addr := socket.sockaddrIn(port, 0x0100007F);
+        if socket.connect(fd, *addr, 16) != 0 { c.close(fd); return -1; }
+        if !socket.setNonblocking(fd) { c.close(fd); return -1; }
+        return fd;
+    }
+
+    contains :: (hay: string, needle: string) -> bool {
+        if needle.len > hay.len { return false; }
+        i := 0;
+        while i + needle.len <= hay.len {
+            j := 0;
+            ok := true;
+            while j < needle.len { if hay[i + j] != needle[j] { ok = false; break; } j += 1; }
+            if ok { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    numAfter :: (hay: string, key: string) -> i64 {
+        i := 0;
+        while i + key.len <= hay.len {
+            j := 0;
+            ok := true;
+            while j < key.len { if hay[i + j] != key[j] { ok = false; break; } j += 1; }
+            if ok {
+                p := i + key.len;
+                v : i64 = 0;
+                d : i64 = 0;
+                while p < hay.len and hay[p] >= 48 and hay[p] <= 57 {
+                    v = v * 10 + (hay[p] - 48);
+                    p += 1;
+                    d += 1;
+                }
+                if d == 0 { return -1; }
+                return v;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    sendAll :: (srv: *http.Server, fd: i32, s: string) {
+        sent : i64 = 0;
+        while sent < s.len {
+            n, we := socket.writeNb(fd, *s.ptr[sent], (s.len - sent));
+            if !we { sent += n; }
+            srv.tick(1) catch {};
+        }
+    }
+
+    readResponse :: (srv: *http.Server, fd: i32, rbuf: [*]u8, cap: i64) -> i64 {
+        total : i64 = 0;
+        t : i64 = 0;
+        while t < 20000 {
+            srv.tick(1) catch {};
+            n, re := socket.readNb(fd, *rbuf[total], (cap - total));
+            if !re { total += n; }
+            else if re == .Closed { return total; }
+            resp := string{ ptr = rbuf, len = total };
+            he := -1;
+            i := 0;
+            while i + 3 < resp.len {
+                if resp[i] == 13 and resp[i+1] == 10 and resp[i+2] == 13 and resp[i+3] == 10 { he = i + 4; break; }
+                i += 1;
+            }
+            if he >= 0 {
+                cl := numAfter(resp, "Content-Length: ");
+                if cl >= 0 and total >= he + cl { return total; }
+            }
+            t += 1;
+        }
+        return 0;
+    }
+
+    fiberHandlers :: scope {
+        SUM_LEN :: 200000;
+
+        Obs :: struct {
+            handlerTid: usize = 0;
+            stallRc: i64 = -99;
+            stallGot: i64 = 0;
+        }
+
+        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+            obs : *Obs = @reinterpret(*Obs, ctx);
+            if req.path == "/sum" {
+                if obs.handlerTid == 0 { obs.handlerTid = pthread_self(); }
+                scratch : [8192]u8 = ---;
+                total : i64 = 0;
+                h : i64 = 0;
+                while true {
+                    n := req.readBody(*scratch[0], 8192);
+                    if n <= 0 { break; }
+                    i : i64 = 0;
+                    while i < n { h = (h * 31 + scratch[i]) % 1000000007; i += 1; }
+                    total += n;
+                }
+                resp.body = concat("len=", concat(intToString(total), concat(" sum=", intToString(h))));
+                return;
+            }
+            if req.path == "/stall" {
+                scratch : [4096]u8 = ---;
+                got : i64 = 0;
+                rc : i64 = 0;
+                while true {
+                    rc = req.readBody(*scratch[0], 4096);
+                    if rc <= 0 { break; }
+                    got += rc;
+                }
+                obs.stallRc = rc;
+                obs.stallGot = got;
+                resp.body = "stalled";
+                return;
+            }
+            resp.body = "pong";
+        }
+
+        @test("fiber handlers stream, pipeline, and evict on loop thread") {
+            obs : Obs = .{};
+            mainTid := pthread_self();
+            cap : i64 = 65536;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap);
+            defer context.allocator.deallocBytes(rbuf);
+
+            runner := fs.SchedRunner.init();
+            defer runner.deinit();
+
+            cfg : http.Config = .{
+                port = 0,
+                timeoutRequestMs = 400,
+                timeoutKeepaliveMs = 2000,
+                requestCount = 50,
+                maxConn = 4,
+                maxBody = 4096,
+                streamRequestBody = true,
+                fibers = runner,
+            };
+            srv := try http.Server.init(cfg, route, @reinterpret(usize, *obs));
+            defer srv.close();
+
+            // 1. bodyless fiber dispatch
+            c1 := dialPort(srv.cfg.port);
+            try test.expect(c1 >= 0, "dial c1");
+            defer c.close(c1);
+            sendAll(*srv, c1, "GET /ping HTTP/1.1\r\nHost: t\r\n\r\n");
+            r1 := readResponse(*srv, c1, rbuf, cap);
+            resp1 := string{ ptr = rbuf, len = r1 };
+            try test.expect(contains(resp1, "HTTP/1.1 200 OK") and contains(resp1, "pong"), "case1 pong");
+
+            // 1b. pipelined requests complete in one tick
+            preq := "GET /ping HTTP/1.1\r\nHost: t\r\n\r\nGET /ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+            ptrials : i64 = 0;
+            while ptrials < 10 {
+                cp := dialPort(srv.cfg.port);
+                try test.expect(cp >= 0, "dial cp");
+                srv.tick(1) catch {};
+                srv.tick(1) catch {};
+                bytesInBefore := srv.stats().bytesIn;
+                servedBefore := srv.stats().requestsServed;
+                psent : i64 = 0;
+                while psent < preq.len {
+                    n, we := socket.writeNb(cp, *preq.ptr[psent], (preq.len - psent));
+                    if !we { psent += n; }
+                }
+                srv.tick(50) catch {};
+                tickBytes := srv.stats().bytesIn - bytesInBefore;
+                tickServed := srv.stats().requestsServed - servedBefore;
+                if tickBytes < preq.len and tickServed < 2 {
+                    c.close(cp);
+                    srv.tick(1) catch {};
+                    srv.tick(1) catch {};
+                    ptrials += 1;
+                    continue;
+                }
+                if tickServed != 2 {
+                    c.close(cp);
+                    try test.expectEqual(tickServed, 2);
+                }
+                ptotal : i64 = 0;
+                pongs : i64 = 0;
+                pr : i64 = 0;
+                while pr < 200 and pongs < 2 {
+                    n, re := socket.readNb(cp, *rbuf[ptotal], (cap - ptotal));
+                    if !re { ptotal += n; }
+                    else if re == .Closed { break; }
+                    presp := string{ ptr = rbuf, len = ptotal };
+                    pongs = 0;
+                    pi_ : i64 = 0;
+                    while pi_ + 4 <= presp.len {
+                        if presp[pi_] == 112 and presp[pi_+1] == 111 and presp[pi_+2] == 110 and presp[pi_+3] == 103 { pongs += 1; }
+                        pi_ += 1;
+                    }
+                    srv.tick(1) catch {};
+                    pr += 1;
+                }
+                c.close(cp);
+                srv.tick(1) catch {};
+                srv.tick(1) catch {};
+                try test.expectEqual(pongs, 2);
+                break;
+            }
+            try test.expect(ptrials < 10, "co-buffered pipeline trial");
+
+            // 2. streamed body into suspending fiber on same conn
+            body : [*]u8 = context.allocator.allocBytes(SUM_LEN);
+            defer context.allocator.deallocBytes(body);
+            sum : i64 = 0;
+            i : i64 = 0;
+            while i < SUM_LEN {
+                body[i] = ((i * 13 + 7) % 251).(u8);
+                sum = (sum * 31 + body[i]) % 1000000007;
+                i += 1;
+            }
+            sendAll(*srv, c1, "POST /sum HTTP/1.1\r\nHost: t\r\nContent-Length: 200000\r\n\r\n");
+            sendAll(*srv, c1, string{ ptr = body, len = 70001 });
+            sendAll(*srv, c1, string{ ptr = *body[70001], len = 59999 });
+            sendAll(*srv, c1, string{ ptr = *body[130000], len = SUM_LEN - 130000 });
+            r2 := readResponse(*srv, c1, rbuf, cap);
+            resp2 := string{ ptr = rbuf, len = r2 };
+            try test.expect(contains(resp2, "HTTP/1.1 200 OK"), "case2 200");
+            try test.expectEqual(numAfter(resp2, "len="), SUM_LEN);
+            try test.expectEqual(numAfter(resp2, "sum="), sum);
+            try test.expect(obs.handlerTid != 0, "handler ran");
+            try test.expectEqual(obs.handlerTid, mainTid);
+
+            // 3. keep-alive after fiber-served stream
+            sendAll(*srv, c1, "GET /ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+            r3 := readResponse(*srv, c1, rbuf, cap);
+            resp3 := string{ ptr = rbuf, len = r3 };
+            try test.expect(contains(resp3, "pong"), "case3 pong");
+
+            // 4. stalled body wakes parked fiber on eviction
+            c4 := dialPort(srv.cfg.port);
+            try test.expect(c4 >= 0, "dial c4");
+            sendAll(*srv, c4, "POST /stall HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\n\r\n");
+            sendAll(*srv, c4, string{ ptr = body, len = 1024 });
+            t : i64 = 0;
+            while t < 20000 and obs.stallRc == -99 {
+                srv.tick(1) catch {};
+                t += 1;
+            }
+            c.close(c4);
+            try test.expectEqual(obs.stallRc, -1);
+            try test.expectEqual(obs.stallGot, 1024);
+
+            // 5. server healthy after eviction
+            c5 := dialPort(srv.cfg.port);
+            try test.expect(c5 >= 0, "dial c5");
+            sendAll(*srv, c5, "GET /ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+            r5 := readResponse(*srv, c5, rbuf, cap);
+            resp5 := string{ ptr = rbuf, len = r5 };
+            c.close(c5);
+            try test.expect(contains(resp5, "pong"), "case5 pong");
+
+            // 6. close() with fiber parked mid-body returns cleanly
+            c6 := dialPort(srv.cfg.port);
+            try test.expect(c6 >= 0, "dial c6");
+            defer c.close(c6);
+            sendAll(*srv, c6, "POST /sum HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\n\r\n");
+            sendAll(*srv, c6, string{ ptr = body, len = 2048 });
+            t = 0;
+            while t < 5 { srv.tick(1) catch {}; t += 1; }
+        }
+    }
+
+    fiberModes :: scope {
+        SUM_LEN :: 50000;
+        CHUNKY_LEN :: 100000;
+
+        ChunkyState :: struct {
+            seed: i64 = 0;
+            total: i64 = 0;
+        }
+
+        producer :: (ctx: usize, offset: i64, dst: [*]u8, dstCap: i64) -> i64 {
+            st : *ChunkyState = @reinterpret(*ChunkyState, ctx);
+            left := st.total - offset;
+            if left <= 0 { return 0; }
+            n := if dstCap < left then dstCap else left;
+            i : i64 = 0;
+            while i < n {
+                dst[i] = ((st.seed + (offset + i) * 7) % 251).(u8);
+                i += 1;
+            }
+            return n;
+        }
+
+        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+            if req.path == "/sum" {
+                scratch : [8192]u8 = ---;
+                total : i64 = 0;
+                h : i64 = 0;
+                while true {
+                    n := req.readBody(*scratch[0], 8192);
+                    if n <= 0 { break; }
+                    i : i64 = 0;
+                    while i < n { h = (h * 31 + scratch[i]) % 1000000007; i += 1; }
+                    total += n;
+                }
+                resp.body = concat("len=", concat(intToString(total), concat(" sum=", intToString(h))));
+                return;
+            }
+            if req.path == "/chunky" {
+                st : *ChunkyState = @reinterpret(*ChunkyState, ctx);
+                resp.stream(producer, @reinterpret(usize, st));
+                return;
+            }
+            resp.body = "hello";
+        }
+
+        readChunked :: (srv: *http.Server, fd: i32, rbuf: [*]u8, cap: i64) -> i64 {
+            total : i64 = 0;
+            t : i64 = 0;
+            while t < 200000 {
+                srv.tick(1) catch {};
+                n, re := socket.readNb(fd, *rbuf[total], (cap - total));
+                if !re { total += n; }
+                else if re == .Closed { return total; }
+                if total >= 5
+                    and rbuf[total-5] == 48 and rbuf[total-4] == 13 and rbuf[total-3] == 10
+                    and rbuf[total-2] == 13 and rbuf[total-1] == 10 {
+                    return total;
+                }
+                t += 1;
+            }
+            return 0;
+        }
+
+        dechunkCheck :: (body: string, seed: i64, expectTotal: i64) -> bool {
+            p : i64 = 0;
+            total : i64 = 0;
+            while true {
+                size : i64 = 0;
+                digits : i64 = 0;
+                while p < body.len {
+                    ch := body[p];
+                    hv : i64 = -1;
+                    if ch >= 48 and ch <= 57 { hv = (ch - 48); }
+                    else if ch >= 97 and ch <= 102 { hv = (ch - 97 + 10); }
+                    else if ch >= 65 and ch <= 70 { hv = (ch - 65 + 10); }
+                    if hv < 0 { break; }
+                    size = size * 16 + hv;
+                    digits += 1;
+                    p += 1;
+                }
+                if digits == 0 { return false; }
+                if p + 1 >= body.len or body[p] != 13 or body[p + 1] != 10 { return false; }
+                p += 2;
+                if size == 0 { break; }
+                if p + size + 1 >= body.len { return false; }
+                i : i64 = 0;
+                while i < size {
+                    v : u8 = ((seed + (total + i) * 7) % 251).(u8);
+                    if body[p + i] != v { return false; }
+                    i += 1;
+                }
+                total += size;
+                p += size;
+                if body[p] != 13 or body[p + 1] != 10 { return false; }
+                p += 2;
+            }
+            return total == expectTotal;
+        }
+
+        @test("fiber accumulate body, HEAD, and streamed response") {
+            chunky : ChunkyState = .{ seed = 4242, total = CHUNKY_LEN };
+            cap : i64 = 131072;
+            rbuf : [*]u8 = context.allocator.allocBytes(cap);
+            defer context.allocator.deallocBytes(rbuf);
+
+            runner := fs.SchedRunner.init();
+            defer runner.deinit();
+
+            cfg : http.Config = .{
+                port = 0,
+                timeoutRequestMs = 5000,
+                timeoutKeepaliveMs = 5000,
+                requestCount = 50,
+                maxConn = 4,
+                fibers = runner,
+            };
+            srv := try http.Server.init(cfg, route, @reinterpret(usize, *chunky));
+            defer srv.close();
+
+            body : [*]u8 = context.allocator.allocBytes(SUM_LEN);
+            defer context.allocator.deallocBytes(body);
+            sum : i64 = 0;
+            i : i64 = 0;
+            while i < SUM_LEN {
+                body[i] = ((i * 13 + 7) % 251).(u8);
+                sum = (sum * 31 + body[i]) % 1000000007;
+                i += 1;
+            }
+            c1 := dialPort(srv.cfg.port);
+            try test.expect(c1 >= 0, "dial c1");
+            defer c.close(c1);
+
+            // 1. accumulate-fiber body + readBody cursor
+            sendAll(*srv, c1, "POST /sum HTTP/1.1\r\nHost: t\r\nContent-Length: 50000\r\n\r\n");
+            sendAll(*srv, c1, string{ ptr = body, len = SUM_LEN });
+            r1 := readResponse(*srv, c1, rbuf, cap);
+            resp1 := string{ ptr = rbuf, len = r1 };
+            try test.expect(contains(resp1, "HTTP/1.1 200 OK"), "case1 200");
+            try test.expectEqual(numAfter(resp1, "len="), SUM_LEN);
+            try test.expectEqual(numAfter(resp1, "sum="), sum);
+
+            // 2. HEAD through fiber path sends headers only
+            sendAll(*srv, c1, "HEAD /hello HTTP/1.1\r\nHost: t\r\n\r\n");
+            hTotal : i64 = 0;
+            he : i64 = -1;
+            t : i64 = 0;
+            while t < 20000 and he < 0 {
+                srv.tick(1) catch {};
+                n, re := socket.readNb(c1, *rbuf[hTotal], (cap - hTotal));
+                if !re { hTotal += n; }
+                k : i64 = 0;
+                while k + 3 < hTotal {
+                    if rbuf[k] == 13 and rbuf[k+1] == 10 and rbuf[k+2] == 13 and rbuf[k+3] == 10 { he = k + 4; break; }
+                    k += 1;
+                }
+                t += 1;
+            }
+            t = 0;
+            while t < 50 {
+                srv.tick(1) catch {};
+                n, re := socket.readNb(c1, *rbuf[hTotal], (cap - hTotal));
+                if !re { hTotal += n; }
+                t += 1;
+            }
+            hresp := string{ ptr = rbuf, len = hTotal };
+            try test.expect(contains(hresp, "HTTP/1.1 200 OK"), "case2 200");
+            try test.expectEqual(numAfter(hresp, "Content-Length: "), 5);
+            try test.expect(he >= 0 and hTotal == he, "HEAD sent no body bytes");
+
+            // 3. resp.stream from fiber
+            sendAll(*srv, c1, "GET /chunky HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+            r3 := readChunked(*srv, c1, rbuf, cap);
+            resp3 := string{ ptr = rbuf, len = r3 };
+            try test.expect(contains(resp3, "HTTP/1.1 200 OK"), "case3 200");
+            try test.expect(contains(resp3, "Transfer-Encoding: chunked"), "case3 chunked");
+            che : i64 = -1;
+            i = 0;
+            while i + 3 < r3 {
+                if rbuf[i] == 13 and rbuf[i+1] == 10 and rbuf[i+2] == 13 and rbuf[i+3] == 10 { che = i + 4; break; }
+                i += 1;
+            }
+            try test.expect(che >= 0, "case3 header end");
+            try test.expect(dechunkCheck(string{ ptr = *rbuf[che], len = (r3 - che) }, 4242, CHUNKY_LEN), "case3 stream bytes");
+        }
+    }
+
+    fiberConnectTimeout :: scope {
+        CONNECTS :: 20;
+        TIMEOUT_MS :: 5;
+
+        Tally :: struct { failed: i64; early: i64; done: bool; }
+
+        connects :: (tally: *Tally, port: i64, tls: *tlsp.TlsClientConfig) {
+            i := 0;
+            while i < CONNECTS {
+                while time.monoNs() % 1000000 < 500000 {}
+                start := time.monoNs();
+                conn, e := http.H2Conn.open("127.0.0.1", port, .{ tls = tls, tlsHost = "localhost", connectTimeoutMs = TIMEOUT_MS });
+                took := time.monoNs() - start;
+                if e {
+                    tally.failed += 1;
+                    if took < TIMEOUT_MS * 1000000 { tally.early += 1; }
+                } else {
+                    conn.close();
+                }
+                i += 1;
+            }
+            tally.done = true;
+        }
+
+        @test("connect starting late in a millisecond waits its whole timeout") {
+            listener := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+            try test.expect(listener >= 0, "listener socket");
+            defer c.close(listener);
+            addr, _ := socket.parseAddr("127.0.0.1", 0);
+            socket.bindTo(listener, *addr);
+            socket.listen(listener, 128);
+            port := socket.localPort(listener)?!;
+
+            tls : tlsp.TlsClientConfig = .{};
+            try tls.setup(.insecure, alpn = .["h2"]);
+            defer tls.deinit();
+
+            tally : Tally = .{ failed = 0, early = 0, done = false };
+            pt := *tally;
+            ptls := *tls;
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pt, port, ptls } { connects(pt, port, ptls); });
+                ps.spawn(||_{ pt } {
+                    while !pt.done { context.io.sleep(0) catch {}; }
+                });
+                ps.run();
+            }
+
+            try test.expectEqual(tally.failed, CONNECTS);
+            try test.expectEqual(tally.early, 0);
+        }
+    }
+
+    fiberLoopWake :: scope {
+        TICK_MS :: 10000;
+
+        Pair :: struct { r: i32; w: i32; parked: bool; }
+
+        route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+            p : *Pair = @reinterpret(*Pair, ctx);
+            if req.path == "/wait" {
+                p.parked = true;
+                w := context.io.waitFd(p.r, .read, context.io.nowNs() + 8000 * 1000000) catch { resp.body = "canceled"; return; };
+                b : [1]u8 = ---;
+                if w == .ready and c.read(p.r, *b[0], 1) == 1 { resp.body = "woke"; } else { resp.body = "timed out"; }
+                return;
+            }
+            context.io.sleep(200) catch {};
+            resp.body = "slept";
+        }
+
+        request :: (port: i64, req: string) -> ?i32 {
+            fd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+            if fd < 0 { return null; }
+            addr := socket.sockaddrIn(port, 0x0100007F);
+            if socket.connect(fd, *addr, 16) != 0 or !socket.setNonblocking(fd) { c.close(fd); return null; }
+            c.write(fd, req.ptr, req.len);
+            fd
+        }
+
+        answer :: (srv: *http.Server, fd: i32, buf: *[256]u8) -> string {
+            got := 0;
+            while true {
+                srv.tick(TICK_MS) catch {};
+                w := context.io.waitFd(fd, .read, context.io.nowNs() + 50 * 1000000) catch { return "canceled"; };
+                if w == .timedOut { continue; }
+                n, e := socket.readNb(fd, *buf[got], 256 - got);
+                if !e { got += n; }
+                s := string{ ptr = *buf[0], len = got };
+                i := 0;
+                while i + 4 <= s.len and s[i .. i + 4] != "\r\n\r\n" { i += 1; }
+                if i + 4 <= s.len {
+                    body := s[i + 4..];
+                    if body == "woke" or body == "timed out" or body == "slept" or body == "canceled" { return body; }
+                }
+            }
+            ""
+        }
+
+        @test("server loop wakes fiber waiting on socket or timer") {
+            fds : [2]i32 = ---;
+            try test.expectEqual(socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM, 0, *fds[0]), 0);
+            defer c.close(fds[0]);
+            defer c.close(fds[1]);
+
+            pair : Pair = .{ r = fds[0], w = fds[1], parked = false };
+            runner := fs.SchedRunner.init();
+            defer runner.deinit();
+
+            cfg : http.Config = .{ port = 0, maxConn = 8, fibers = runner };
+            srv := try http.Server.init(cfg, route, @reinterpret(usize, *pair));
+            defer srv.close();
+
+            waiter := request(srv.cfg.port, "GET /wait HTTP/1.1\r\nHost: t\r\n\r\n") ?? { return test.expect(false, "dial waiter"); };
+            defer c.close(waiter);
+            while !pair.parked { srv.tick(TICK_MS) catch {}; }
+            b : [1]u8 = .[1];
+            start := time.monoMs();
+            c.write(pair.w, *b[0], 1);
+            buf : [256]u8 = ---;
+            try test.expectEqual(answer(*srv, waiter, *buf), "woke");
+            try test.expect(time.monoMs() - start < 2000, "/wait answered within 2s");
+
+            sleeper := request(srv.cfg.port, "GET /slow HTTP/1.1\r\nHost: t\r\n\r\n") ?? { return test.expect(false, "dial sleeper"); };
+            defer c.close(sleeper);
+            start = time.monoMs();
+            try test.expectEqual(answer(*srv, sleeper, *buf), "slept");
+            try test.expect(time.monoMs() - start < 2000, "/slow answered within 2s");
+        }
+    }
+
+    clientParksFiber :: scope {
+        Log :: struct { lines: [8]string; n: i64; status: i64; }
+        note :: (l: *Log, s: string) { l.lines[l.n] = s; l.n = l.n + 1; }
+
+        readHead :: (fd: i32) -> bool {
+            buf : [512]u8 = ---;
+            got : i64 = 0;
+            while got < 4 or !(buf[got - 4] == 13 and buf[got - 3] == 10 and buf[got - 2] == 13 and buf[got - 1] == 10) {
+                n := c.read(fd, *buf[got], 1);
+                if n > 0 { got += n; continue; }
+                if n == 0 or !socket.isWouldblock(socket.errno()) { return false; }
+                context.io.waitFd(fd, .read, null) catch { return false; };
+            }
+            return true;
+        }
+
+        @test("http client call under scheduler parks its fiber") {
+            lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+            try test.expect(lfd >= 0, "listen socket");
+            defer c.close(lfd);
+            addr := socket.sockaddrIn(0, 0x0100007F);
+            try test.expectEqual(socket.bind(lfd, *addr, 16), 0);
+            try test.expectEqual(socket.listen(lfd, 4), 0);
+            try test.expect(socket.setNonblocking(lfd), "nonblocking");
+            port := socket.localPort(lfd) ?? { return test.expect(false, "local port"); };
+
+            lg : Log = .{ n = 0, status = 0 };
+            pl := *lg;
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pl, lfd } {
+                    context.io.waitFd(lfd, .read, null) catch { return; };
+                    fd := socket.acceptNb(lfd) catch { return; };
+                    if !readHead(fd) { c.close(fd); return; }
+                    note(pl, "server read the request");
+                    context.io.sleep(30) catch {};
+                    res := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    note(pl, "server answers");
+                    c.write(fd, res.ptr, res.len);
+                    c.close(fd);
+                });
+                ps.spawn(||_{ pl, port } {
+                    conn := http.Client.open("127.0.0.1", port, .{ connectTimeoutMs = 2000, ioTimeoutMs = 2000 }) catch { note(pl, "open failed"); return; };
+                    http.Client.sendOn(*conn, .{ path = "/", host = "127.0.0.1" }) catch { note(pl, "send failed"); return; };
+                    r := http.Client.recvOn(*conn) catch { note(pl, "recv failed"); return; };
+                    pl.status = r.status;
+                    note(pl, if r.body == "ok" then "client got ok" else "client got another body");
+                    r.deinit();
+                    http.Client.closeConn(*conn);
+                });
+                ps.spawn(||_{ pl } {
+                    context.io.sleep(10) catch {};
+                    note(pl, "timer ran while the call waited");
+                });
+                ps.run();
+            }
+
+            try test.expectEqual(lg.n, 4);
+            try test.expectEqual(lg.lines[0], "server read the request");
+            try test.expectEqual(lg.lines[1], "timer ran while the call waited");
+            try test.expectEqual(lg.lines[2], "server answers");
+            try test.expectEqual(lg.lines[3], "client got ok");
+            try test.expectEqual(lg.status, 200);
+        }
+    }
+}

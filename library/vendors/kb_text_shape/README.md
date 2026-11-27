@@ -5,7 +5,10 @@
 - License: zlib-style permissive (see the header's license block)
 - Files: `c/kb/kb_text_shape.h` (the full upstream single-header,
   ~30k lines), `c/kb_text_shape_impl.c` (defines
-  `KB_TEXT_SHAPE_IMPLEMENTATION` and includes it), and
+  `KB_TEXT_SHAPE_IMPLEMENTATION`, includes it, and exports
+  `kbts_sx_BidirectionalClass`, `kbts_sx_UnicodeFlags` and
+  `kbts_sx_MirrorCodepoint` over the header's static Unicode tables for
+  modules/ui/bidi.sx), and
   `c/kbts_api.h` — a hand-curated MINIMAL declaration header carrying
   only the bound surface, so decl synthesis never parses the full
   upstream header.

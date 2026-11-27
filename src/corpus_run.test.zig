@@ -1919,7 +1919,7 @@ test "an http example passes beside a concurrent run of itself" {
     defer bin.remove(a, io, repo_root);
 
     const built = try std.process.run(a, io, .{
-        .argv = &.{ corpus_paths.sx_exe, "build", "examples/http/1633-http-server.sx", "-o", bin_abs },
+        .argv = &.{ corpus_paths.sx_exe, "test", "--no-run", "-o", bin_abs, "library/modules/std/http/server.test.sx" },
         .cwd = .{ .path = repo_root },
         .timeout = deadline(io),
     });
@@ -1927,7 +1927,7 @@ test "an http example passes beside a concurrent run of itself" {
 
     var runs: [2]std.process.Child = undefined;
     for (&runs) |*r| r.* = try std.process.spawn(io, .{
-        .argv = &.{bin_abs},
+        .argv = &.{ bin_abs, "--filter", "coreServer::" },
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,

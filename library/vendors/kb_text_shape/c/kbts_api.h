@@ -15,3 +15,6 @@ void kbts_ShapeUtf8(kbts_shape_context *Context, const char *Utf8, int Length, u
 void kbts_ShapeEnd(kbts_shape_context *Context);
 int kbts_ShapeRun(kbts_shape_context *Context, void *Run);
 int kbts_GlyphIteratorNext(void *It, void **Glyph);
+int kbts_sx_BidirectionalClass(unsigned int Codepoint);
+int kbts_sx_UnicodeFlags(unsigned int Codepoint);
+unsigned int kbts_sx_MirrorCodepoint(unsigned int Codepoint);

@@ -3544,12 +3544,6 @@ pub fn selectNominalLeaf(self: *Lowering, name: []const u8, environment: imports
     const name_id = table.internString(name);
     const registered = table.findByName(name_id);
 
-    // Compiler-synthesized default-Context emission resolves the built-in
-    // allocator types as infrastructure — fall open (the gate is for USER bare
-    // references, not compiler internals).
-    if (self.emitting_default_context) {
-        if (registered) |existing| return .{ .resolved = existing };
-    }
     if (self.program_index.decl_table == null) {
         if (registered) |existing| return .{ .resolved = existing };
         if (self.program_index.lookupInEnvironment(.type_alias, environment, name)) |tid| return .{ .resolved = tid };
