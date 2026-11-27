@@ -1,11 +1,13 @@
 // The scheduler core of the fiber implementations of `Io`.
 //
-// Each thread of a `Core` has its own `event.Loop`, its own atomic ready queue
-// and its own free-fiber list. A thread takes the next fiber from its own
-// queue, then from the inject queue of the core, then takes the whole ready
-// list of another thread (it looks at up to 4). Then it waits in its loop.
-// A fiber that becomes ready goes to an idle thread, then to a new thread up
-// to `threadLimit`, then to the queue of the current thread.
+// Each thread of a `Core` has its own `event.Loop`, its own run queue, its own
+// timer heap, fd slot table and free-fiber list. The run queue is a FIFO list
+// that only its thread touches, and an atomic list that other threads give
+// fibers to. A thread takes the next fiber from its FIFO list, then the whole
+// atomic list, then from the inject queue of the core, then takes the whole
+// atomic list of another thread (it looks at up to 4). Then it waits in its
+// loop. A fiber that becomes ready goes to an idle thread, then to a new
+// thread up to `threadLimit`, then to the FIFO list of the current thread.
 //
 // A fiber parks in the wait table of `park`. The thread completes a park after
 // it switched off the stack of the fiber, so a wake on another thread never
@@ -30,6 +32,10 @@ evented :: scope {
 
     MAX_STEAL :: 4;
     MAXEV :: 64;
+    // The free fibers that a worker keeps. A fiber past it is freed.
+    FREE_MAX :: 256;
+    // The fibers that a thread runs before it polls its loop with no wait.
+    POLL_EVERY :: 64;
 
     // `Fiber.state`. A fiber that parks is `PARKING` until its thread put it
     // in the wait table, on the fd waiters and on the timers; then `PARKED`.
@@ -43,7 +49,7 @@ evented :: scope {
     NOTIFIED : u32 : 5;
 
     // What the thread does once it switched off the stack of a fiber.
-    Pending :: enum { none; park; fd; done; home; }
+    Pending :: enum { none; park; fd; done; home; yield; }
 
     Stack :: struct {
         block: []u8;
@@ -63,8 +69,6 @@ evented :: scope {
         stack: Stack = ---;
         dctx: Context = ---;
         ring: trace.Ring = .{};
-        // Bumped at each park, so a timer of an earlier park wakes nothing.
-        parkGen: atomic.Atomic(u64) = .{ value = 0 };
         pending: Pending = .none;
         waiter: *park.Waiter = null;
         expected: u32 = 0;
@@ -84,19 +88,25 @@ evented :: scope {
         wantWrite: bool = false;
         // Set by the worker whose loop reported the descriptor ready.
         fdReady: bool = false;
-        // The worker that holds the fd waiters of the pending `.fd` park.
-        fdHome: *Worker = null;
+        // The worker that holds the timer and the fd waiter of the pending
+        // park, or null where it has neither.
+        home: *Worker = null;
+        // The index of the timer in the heap of `home`, or null.
+        timerAt: ?i64 = null;
+        // The links of the list of the fd slot of the pending `.fd` park.
+        fdNext: *Fiber = null;
+        fdPrev: *Fiber = null;
+        fdLinked: bool = false;
         // The link of `Worker.wakes`.
         wakeNext: *Fiber = null;
     }
 
-    // A fiber that waits for `fd` to be ready for `want`. The loop of the
-    // worker holds one registration for each (fd, want) that has a waiter.
-    FdWaiter :: struct {
-        fd: i32;
-        want: FdWant;
-        fiber: *Fiber;
-        gen: u64;
+    // The fibers that wait for one descriptor to be ready to read or to
+    // write. The loop of the worker holds one registration for each list
+    // that is not empty.
+    FdSlot :: struct {
+        read: *Fiber = null;
+        write: *Fiber = null;
     }
 
     // A task that `async`, `concurrent` or a group starts. The copy of the
@@ -122,7 +132,6 @@ evented :: scope {
     Timer :: struct {
         deadlineNs: i64;
         fiber: *Fiber;
-        gen: u64;
     }
 
     Worker :: struct {
@@ -131,17 +140,28 @@ evented :: scope {
         idleCtx: fib.sched.FiberCtx = ---;
         idleStack: Stack = ---;
         current: *Fiber = null;
-        // A list of ready fibers, or `FINISHED()` while the thread takes one.
+        // The FIFO list of ready fibers. Only the thread of the worker
+        // touches it.
+        runHead: *Fiber = null;
+        runTail: *Fiber = null;
+        // Ready fibers that other threads gave to this worker, newest first.
+        // A thread that steals takes the whole list.
         ready: atomic.Atomic(?*Fiber) = .{ value = null };
         free: *Fiber = null;
+        freeCount: i64 = 0;
+        // The fibers run since the last poll of the loop.
+        turns: i64 = 0;
         // The first fiber waits here for its own thread at `deinit`.
         home: atomic.Atomic(?*Fiber) = .{ value = null };
         loop: event.Loop = ---;
+        // A binary min-heap on `deadlineNs`. Each entry is the timer of the
+        // pending park of its fiber.
         timers: List(Timer) = .{};
-        fdWaiters: List(FdWaiter) = .{};
-        // Fibers of an `.fd` park on this worker that a thread of another
-        // worker made ready. This worker takes their fd waiters away, then
-        // runs them.
+        // Indexed by descriptor.
+        fdSlots: List(FdSlot) = .{};
+        // Fibers with a timer or an fd waiter on this worker that a thread
+        // of another worker made ready. This worker takes the timer and the
+        // waiter away, then runs them.
         wakes: atomic.Atomic(?*Fiber) = .{ value = null };
         // 1 while the thread waits in its loop.
         idle: atomic.Atomic(u32) = .{ value = 0 };
@@ -167,6 +187,8 @@ evented :: scope {
         spawnLock: park.Lock = .{};
         // Fibers that did not return yet, the first fiber included.
         live: atomic.Atomic(i64) = .{ value = 0 };
+        // The workers that wait in their loop.
+        idleCount: atomic.Atomic(i64) = .{ value = 0 };
         // 1 once only the first fiber is live. `deinit` waits on it.
         drained: atomic.Atomic(u32) = .{ value = 0 };
         stopping: atomic.Atomic(u32) = .{ value = 0 };
@@ -185,11 +207,15 @@ evented :: scope {
                 w.index = i;
                 w.idleStack = .{ block = .{ ptr = null, len = 0 } };
                 w.current = null;
+                w.runHead = null;
+                w.runTail = null;
                 w.ready = .{ value = null };
                 w.free = null;
+                w.freeCount = 0;
+                w.turns = 0;
                 w.home = .{ value = null };
                 w.timers = .{};
-                w.fdWaiters = .{};
+                w.fdSlots = .{};
                 w.wakes = .{ value = null };
                 w.idle = .{ value = 0 };
                 w.thread = 0;
@@ -485,8 +511,20 @@ evented :: scope {
             return .{ ns = ts.sec * 1_000_000_000 + ts.nsec };
         }
 
-        // Sleeps until the timeout on the timer list of the worker.
+        // Sleeps until the timeout on the timer heap of the worker. A zero
+        // duration puts the fiber at the end of the FIFO list of its worker,
+        // and the next ready fiber runs.
         sleep :: (self: *Core, timeout: Timeout) -> !IoErr.Canceled {
+            if threaded.zeroDuration(timeout) {
+                f := currentFiber(self) ?? {
+                    park.sched_yield();
+                    return;
+                };
+                if takeRequest(f) { raise .Canceled; }
+                f.pending = .yield;
+                switchOut(f);
+                return;
+            }
             if d := threaded.deadlineOf(timeout) {
                 try self.sleepUntil(d);
                 return;
@@ -639,7 +677,7 @@ evented :: scope {
                     g = nxt;
                 }
                 w.timers.deinit();
-                w.fdWaiters.deinit();
+                w.fdSlots.deinit();
                 w.loop.close();
             }
             freeStack(self.allocator, workerAt(self, 0).idleStack);
@@ -746,8 +784,14 @@ evented :: scope {
             case .done: {
                 core := f.core;
                 f.state.store(DONE, .release);
-                f.next = w.free;
-                w.free = f;
+                if w.freeCount < FREE_MAX {
+                    f.next = w.free;
+                    w.free = f;
+                    w.freeCount += 1;
+                } else {
+                    freeStack(core.allocator, f.stack);
+                    core.allocator.deallocBytes(f);
+                }
                 if core.live.fetchSub(1, .seqCst) == 2 {
                     core.drained.store(1, .seqCst);
                     park.wake(*core.drained.value, 1);
@@ -758,15 +802,11 @@ evented :: scope {
             case .park: {
                 f.pending = .none;
                 core := f.core;
-                gen := f.parkGen.load(.relaxed) + 1;
-                f.parkGen.store(gen, .relaxed);
                 if !park.enqueue(f.waiter, f.expected) {
                     resume(core, w, f);
                     return;
                 }
-                if d := f.deadlineNs {
-                    w.timers.append(Timer{ deadlineNs = d, fiber = f, gen = gen });
-                }
+                if d := f.deadlineNs { addTimer(w, f, d); }
                 // The other half of the `.seqCst` pair of `requestCancel`.
                 if f.cancelable.load(.seqCst) == 1 and f.cs.load(.seqCst) == REQUESTED {
                     resume(core, w, f);
@@ -779,23 +819,20 @@ evented :: scope {
             case .fd: {
                 f.pending = .none;
                 core := f.core;
-                gen := f.parkGen.load(.relaxed) + 1;
-                f.parkGen.store(gen, .relaxed);
-                f.fdHome = w;
-                if f.wantRead { addFdWaiter(w, f.fd, .read, f, gen); }
-                if f.wantWrite { addFdWaiter(w, f.fd, .write, f, gen); }
-                if d := f.deadlineNs {
-                    w.timers.append(Timer{ deadlineNs = d, fiber = f, gen = gen });
-                }
+                addFdWaiter(w, f);
+                if d := f.deadlineNs { addTimer(w, f, d); }
                 if f.cs.load(.seqCst) == REQUESTED {
-                    dropFdWaiters(w, f, gen);
                     resume(core, w, f);
                     return;
                 }
                 if f.state.compareExchange(PARKING, PARKED, .acqRel, .acquire) != null {
-                    dropFdWaiters(w, f, gen);
                     resume(core, w, f);
                 }
+            }
+            case .yield: {
+                f.pending = .none;
+                f.state.store(READY, .relaxed);
+                pushLocal(w, f);
             }
             case .home: {
                 f.pending = .none;
@@ -810,10 +847,18 @@ evented :: scope {
     // Makes ready a fiber that its own thread did not park: the park ended
     // before it was in place.
     resume :: (core: *Core, w: *Worker, f: *Fiber) {
-        f.fdHome = null;
+        dropHome(w, f);
         f.state.store(READY, .release);
         f.next = null;
         schedule(core, w, f, f);
+    }
+
+    // Takes away the timer and the fd waiter of the pending park of `f`,
+    // which `w` holds.
+    dropHome :: (w: *Worker, f: *Fiber) {
+        if f.timerAt != null { removeTimer(w, f); }
+        if f.fdLinked { removeFdWaiter(w, f); }
+        f.home = null;
     }
 
     // The loop of a thread: runs ready fibers, then waits in the loop of the
@@ -823,22 +868,35 @@ evented :: scope {
         evs : [MAXEV]event.Event = ---;
         while true {
             takeWakes(w);
-            while true {
+            while w.turns < POLL_EVERY {
                 f := findReady(w);
                 if f == null { break; }
+                w.turns += 1;
                 run(w, f);
             }
             if core.stopping.load(.acquire) == 1 and w.index != 0 { return; }
+            busy := w.turns >= POLL_EVERY;
+            w.turns = 0;
             timeout : i64 = -1;
             if d := nearestTimer(w) {
                 left := d - time.monoNs();
                 timeout = if left <= 0 then 0 else (left + 999999) / 1000000;
             }
-            w.idle.store(1, .seqCst);
-            if hasWork(w) { timeout = 0; }
-            n, e := w.loop.wait(.{ ptr = *evs[0], len = MAXEV }, timeout);
-            w.idle.store(0, .seqCst);
-            if e { c.abort(); }
+            n : i64 = 0;
+            if busy {
+                n2, e2 := w.loop.wait(.{ ptr = *evs[0], len = MAXEV }, 0);
+                if e2 { c.abort(); }
+                n = n2;
+            } else {
+                w.idle.store(1, .seqCst);
+                core.idleCount.fetchAdd(1, .seqCst);
+                if hasWork(w) { timeout = 0; }
+                n2, e2 := w.loop.wait(.{ ptr = *evs[0], len = MAXEV }, timeout);
+                core.idleCount.fetchSub(1, .seqCst);
+                w.idle.store(0, .seqCst);
+                if e2 { c.abort(); }
+                n = n2;
+            }
             for i in 0..n {
                 ev := evs[i];
                 if ev.user { continue; }
@@ -850,7 +908,8 @@ evented :: scope {
     }
 
     hasWork :: (w: *Worker) -> bool {
-        if r := w.ready.load(.acquire) { if r != FINISHED() { return true; } }
+        if w.runHead != null { return true; }
+        if w.ready.load(.acquire) != null { return true; }
         if w.home.load(.acquire) != null { return true; }
         if w.wakes.load(.acquire) != null { return true; }
         return w.core.injectHead.load(.acquire) != null;
@@ -864,8 +923,7 @@ evented :: scope {
         while g != null {
             nxt := g.wakeNext;
             g.wakeNext = null;
-            dropFdWaiters(w, g, g.parkGen.load(.relaxed));
-            g.fdHome = null;
+            dropHome(w, g);
             g.next = null;
             schedule(w.core, w, g, g);
             g = nxt;
@@ -881,23 +939,52 @@ evented :: scope {
         return null;
     }
 
-    // A ready queue holds `*takenMark` while its own thread takes a fiber
-    // from it: no other thread changes the queue then.
-    takenMark : Fiber;
-    FINISHED :: () -> *Fiber { return *takenMark; }
+    // Appends `f` to the FIFO list of `w`. The thread of `w` calls it.
+    pushLocal :: (w: *Worker, f: *Fiber) {
+        f.next = null;
+        if w.runTail == null { w.runHead = f; } else { w.runTail.next = f; }
+        w.runTail = f;
+    }
 
-    // Takes a fiber from the thread's own queue, then from the inject queue,
-    // then takes the whole list of another thread.
+    // Appends the list that starts at `h`, newest first, to the FIFO list of
+    // `w` oldest first.
+    takeBatch :: (w: *Worker, h: *Fiber) {
+        rev : *Fiber = null;
+        it := h;
+        while it != null {
+            nxt := it.next;
+            it.next = rev;
+            rev = it;
+            it = nxt;
+        }
+        while rev != null {
+            nxt := rev.next;
+            pushLocal(w, rev);
+            rev = nxt;
+        }
+    }
+
+    popLocal :: (w: *Worker) -> *Fiber {
+        f := w.runHead;
+        if f == null { return null; }
+        w.runHead = f.next;
+        if w.runHead == null { w.runTail = null; }
+        f.next = null;
+        return f;
+    }
+
+    // Takes a fiber from the FIFO list, then the atomic list of the thread,
+    // then from the inject queue, then takes the atomic list of another
+    // thread.
     findReady :: (w: *Worker) -> *Fiber {
         if w.index == 0 {
             if h := exchange(*w.home, null) { return h; }
         }
-        if f := exchange(*w.ready, FINISHED()) {
-            if f != FINISHED() {
-                w.ready.store(f.next, .release);
-                f.next = null;
-                return f;
-            }
+        f := popLocal(w);
+        if f != null { return f; }
+        if b := exchange(*w.ready, null) {
+            takeBatch(w, b);
+            return popLocal(w);
         }
         core := w.core;
         if core.injectHead.load(.acquire) != null {
@@ -909,7 +996,6 @@ evented :: scope {
             }
             core.injectLock.unlock();
             if g != null {
-                w.ready.store(null, .release);
                 g.next = null;
                 return g;
             }
@@ -921,14 +1007,12 @@ evented :: scope {
             if w.stealAt >= n { w.stealAt = 0; }
             v := workerAt(core, w.stealAt);
             if v == w { continue; }
-            h := v.ready.load(.relaxed) ?? { continue; };
-            if h == FINISHED() { continue; }
-            if v.ready.compareExchange(h, null, .acquire, .relaxed) != null { continue; }
-            w.ready.store(h.next, .release);
-            h.next = null;
-            return h;
+            if v.ready.load(.relaxed) == null { continue; }
+            if h := exchange(*v.ready, null) {
+                takeBatch(w, h);
+                return popLocal(w);
+            }
         }
-        w.ready.store(null, .release);
         return null;
     }
 
@@ -952,22 +1036,26 @@ evented :: scope {
             return;
         }
         n := core.active.load(.acquire);
-        for i in 0..n {
-            v := workerAt(core, i);
-            if v == w or v.idle.load(.seqCst) == 0 { continue; }
-            tail.next = null;
-            if v.ready.compareExchange(null, head, .release, .relaxed) == null {
-                v.loop.wake();
-                return;
+        if core.idleCount.load(.seqCst) > 0 {
+            for i in 0..n {
+                v := workerAt(core, i);
+                if v == w or v.idle.load(.seqCst) == 0 { continue; }
+                tail.next = null;
+                if v.ready.compareExchange(null, head, .release, .relaxed) == null {
+                    v.loop.wake();
+                    return;
+                }
             }
         }
         if n < core.workerCount {
             if spawnWorker(core, head, tail) { return; }
         }
-        while true {
-            cur := w.ready.load(.acquire);
-            tail.next = cur ?? null;
-            if w.ready.compareExchange(cur, head, .release, .relaxed) == null { return; }
+        tail.next = null;
+        it := head;
+        while it != null {
+            nxt := it.next;
+            pushLocal(w, it);
+            it = nxt;
         }
     }
 
@@ -1030,11 +1118,11 @@ evented :: scope {
         return false;
     }
 
-    // Schedules the claimed fiber `f`. A fiber of an `.fd` park goes first to
-    // the worker that holds its fd waiters.
+    // Schedules the claimed fiber `f`. A fiber with a timer or an fd waiter
+    // goes first to the worker that holds them.
     readyFiber :: (core: *Core, f: *Fiber) {
         w := currentWorker();
-        h := f.fdHome;
+        h := f.home;
         if h != null {
             if h != w {
                 while true {
@@ -1045,8 +1133,7 @@ evented :: scope {
                 h.loop.wake();
                 return;
             }
-            dropFdWaiters(w, f, f.parkGen.load(.relaxed));
-            f.fdHome = null;
+            dropHome(w, f);
         }
         f.next = null;
         schedule(core, w, f, f);
@@ -1067,6 +1154,7 @@ evented :: scope {
 
     takeRequest :: (f: *Fiber) -> bool {
         if f.protection == .blocked { return false; }
+        if f.cs.load(.relaxed) != REQUESTED { return false; }
         return f.cs.compareExchange(REQUESTED, TAKEN, .acquire, .relaxed) == null;
     }
 
@@ -1090,101 +1178,141 @@ evented :: scope {
 
     nearestTimer :: (w: *Worker) -> ?i64 {
         if w.timers.len == 0 { return null; }
-        best := w.timers.items[0].deadlineNs;
-        for i in 1..w.timers.len {
-            if w.timers.items[i].deadlineNs < best { best = w.timers.items[i].deadlineNs; }
-        }
-        return best;
+        return w.timers.items[0].deadlineNs;
     }
 
+    placeTimer :: (w: *Worker, i: i64, t: Timer) {
+        w.timers.items[i] = t;
+        t.fiber.timerAt = i;
+    }
+
+    siftUp :: (w: *Worker, at: i64) {
+        i := at;
+        t := w.timers.items[i];
+        while i > 0 {
+            up := (i - 1) / 2;
+            p := w.timers.items[up];
+            if p.deadlineNs <= t.deadlineNs { break; }
+            placeTimer(w, i, p);
+            i = up;
+        }
+        placeTimer(w, i, t);
+    }
+
+    siftDown :: (w: *Worker, at: i64) {
+        i := at;
+        n := w.timers.len;
+        t := w.timers.items[i];
+        while true {
+            l := i * 2 + 1;
+            if l >= n { break; }
+            m := l;
+            if l + 1 < n and w.timers.items[l + 1].deadlineNs < w.timers.items[l].deadlineNs { m = l + 1; }
+            if w.timers.items[m].deadlineNs >= t.deadlineNs { break; }
+            placeTimer(w, i, w.timers.items[m]);
+            i = m;
+        }
+        placeTimer(w, i, t);
+    }
+
+    addTimer :: (w: *Worker, f: *Fiber, deadlineNs: i64) {
+        f.home = w;
+        w.timers.append(Timer{ deadlineNs = deadlineNs, fiber = f });
+        siftUp(w, w.timers.len - 1);
+    }
+
+    // Takes the timer of `f` out of the heap of `w`.
+    removeTimer :: (w: *Worker, f: *Fiber) {
+        i := f.timerAt ?? { return; };
+        f.timerAt = null;
+        last := w.timers.len - 1;
+        if i == last {
+            w.timers.len -= 1;
+            return;
+        }
+        moved := w.timers.items[last];
+        w.timers.len -= 1;
+        placeTimer(w, i, moved);
+        if i > 0 and w.timers.items[(i - 1) / 2].deadlineNs > moved.deadlineNs { siftUp(w, i); } else { siftDown(w, i); }
+    }
+
+    // Each timer in the heap is the timer of a fiber in its park: a fiber
+    // that another wake made ready loses its timer before it runs.
     fireTimers :: (w: *Worker) {
         now := time.monoNs();
-        i := 0;
-        while i < w.timers.len {
-            t := w.timers.items[i];
-            if t.deadlineNs > now { i += 1; continue; }
-            w.timers.items[i] = w.timers.items[w.timers.len - 1];
-            w.timers.len -= 1;
-            if t.fiber.parkGen.load(.relaxed) == t.gen { wakeFiber(w.core, t.fiber); }
+        while w.timers.len > 0 and w.timers.items[0].deadlineNs <= now {
+            f := w.timers.items[0].fiber;
+            removeTimer(w, f);
+            if claimFiber(f) {
+                dropHome(w, f);
+                f.next = null;
+                schedule(w.core, w, f, f);
+            }
         }
     }
 
     // --- descriptors -------------------------------------------------------------
 
-    hasFdWaiter :: (w: *Worker, fd: i32, want: FdWant) -> bool {
-        for i in 0..w.fdWaiters.len {
-            x := w.fdWaiters.items[i];
-            if x.fd == fd and x.want == want { return true; }
-        }
-        return false;
+    slotOf :: (w: *Worker, fd: i32) -> *FdSlot {
+        while w.fdSlots.len <= fd.(i64) { w.fdSlots.append(FdSlot{}); }
+        items := w.fdSlots.items;
+        return *items[fd.(i64)];
     }
 
-    addFdWaiter :: (w: *Worker, fd: i32, want: FdWant, f: *Fiber, gen: u64) {
-        if !hasFdWaiter(w, fd, want) {
-            e := if want == .read then w.loop.addRead(fd, fd.(i64)) else w.loop.addWrite(fd, fd.(i64));
+    listOf :: (s: *FdSlot, f: *Fiber) -> **Fiber {
+        return if f.wantRead then *s.read else *s.write;
+    }
+
+    // Adds `f` to the list of its descriptor and want, and registers the
+    // list with the loop where it was empty.
+    addFdWaiter :: (w: *Worker, f: *Fiber) {
+        s := slotOf(w, f.fd);
+        l := listOf(s, f);
+        if l.* == null {
+            e := if f.wantRead then w.loop.addRead(f.fd, f.fd.(i64)) else w.loop.addWrite(f.fd, f.fd.(i64));
             if e {
-                print("evented: the loop refused a wait on fd {}\n", fd);
+                print("evented: the loop refused a wait on fd {}\n", f.fd);
                 c.abort();
             }
         }
-        w.fdWaiters.append(FdWaiter{ fd = fd, want = want, fiber = f, gen = gen });
+        f.fdPrev = null;
+        f.fdNext = l.*;
+        if f.fdNext != null { f.fdNext.fdPrev = f; }
+        l.* = f;
+        f.fdLinked = true;
+        f.home = w;
     }
 
-    // Removes the registration of (fd, want) once no fiber waits on it.
-    release :: (w: *Worker, fd: i32, want: FdWant) {
-        if hasFdWaiter(w, fd, want) { return; }
-        if want == .read { w.loop.delRead(fd); } else { w.loop.delWrite(fd); }
-    }
-
-    removeFdWaiter :: (w: *Worker, i: i64) {
-        j := i;
-        while j < w.fdWaiters.len - 1 {
-            w.fdWaiters.items[j] = w.fdWaiters.items[j + 1];
-            j += 1;
+    removeFdWaiter :: (w: *Worker, f: *Fiber) {
+        s := slotOf(w, f.fd);
+        l := listOf(s, f);
+        if f.fdPrev == null { l.* = f.fdNext; } else { f.fdPrev.fdNext = f.fdNext; }
+        if f.fdNext != null { f.fdNext.fdPrev = f.fdPrev; }
+        f.fdNext = null;
+        f.fdPrev = null;
+        f.fdLinked = false;
+        if l.* == null {
+            if f.wantRead { w.loop.delRead(f.fd); } else { w.loop.delWrite(f.fd); }
         }
-        w.fdWaiters.len -= 1;
     }
 
-    // Wakes each fiber that waits for `fd` to be ready for `want`. A waiter of
-    // an earlier park of its fiber goes without a wake. Only this worker
-    // changes its fd waiters, and a fiber with waiters here is not ready, so
-    // each waiter names a fiber in the park of its `gen` or in a later one.
+    // Wakes each fiber that waits for `fd` to be ready for `want`. A fiber
+    // that another wake made ready stays on the list until this worker
+    // takes its wake.
     fireFd :: (w: *Worker, fd: i32, want: FdWant) {
-        fired := false;
-        i := 0;
-        while i < w.fdWaiters.len {
-            x := w.fdWaiters.items[i];
-            if x.fd != fd or x.want != want { i += 1; continue; }
-            removeFdWaiter(w, i);
-            fired = true;
-            if x.fiber.parkGen.load(.relaxed) == x.gen and claimFiber(x.fiber) {
-                x.fiber.fdReady = true;
-                dropped := dropFdWaiters(w, x.fiber, x.gen);
-                x.fiber.fdHome = null;
-                x.fiber.next = null;
-                schedule(w.core, w, x.fiber, x.fiber);
-                // The drop can take waiters before index `i`: scan again.
-                if dropped > 0 { i = 0; }
+        if fd.(i64) >= w.fdSlots.len { return; }
+        s := slotOf(w, fd);
+        f := if want == .read then s.read else s.write;
+        while f != null {
+            nxt := f.fdNext;
+            if claimFiber(f) {
+                f.fdReady = true;
+                dropHome(w, f);
+                f.next = null;
+                schedule(w.core, w, f, f);
             }
+            f = nxt;
         }
-        if fired { release(w, fd, want); }
-    }
-
-    // Removes the waiters of the park `gen` of `f`, and gives their count.
-    dropFdWaiters :: (w: *Worker, f: *Fiber, gen: u64) -> i64 {
-        n := 0;
-        i := 0;
-        while i < w.fdWaiters.len {
-            x := w.fdWaiters.items[i];
-            if x.fiber == f and x.gen == gen {
-                removeFdWaiter(w, i);
-                release(w, x.fd, x.want);
-                n += 1;
-            } else {
-                i += 1;
-            }
-        }
-        return n;
     }
 
     // --- fibers and stacks ---------------------------------------------------------
@@ -1193,6 +1321,7 @@ evented :: scope {
         if w != null and w.core == core and w.free != null {
             f := w.free;
             w.free = f.next;
+            w.freeCount -= 1;
             return f;
         }
         f := mem.create(core.allocator, Fiber);
@@ -1213,7 +1342,6 @@ evented :: scope {
         f.stack = .{ block = .{ ptr = null, len = 0 } };
         f.dctx = context;
         f.ring = .{};
-        f.parkGen = .{ value = 0 };
         f.pending = .none;
         f.waiter = null;
         f.expected = 0;
@@ -1227,7 +1355,11 @@ evented :: scope {
         f.wantRead = false;
         f.wantWrite = false;
         f.fdReady = false;
-        f.fdHome = null;
+        f.home = null;
+        f.timerAt = null;
+        f.fdNext = null;
+        f.fdPrev = null;
+        f.fdLinked = false;
         f.wakeNext = null;
     }
 
