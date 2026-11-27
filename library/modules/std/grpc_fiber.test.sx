@@ -1,0 +1,988 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/grpc.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/test.sx";
+@import "grpc/testdata/peer.sx";
+guide :: @import "grpc/testdata/guide.pb.sx";
+tlsp  :: @import "modules/std/http/tls_mbedtls.sx";
+..io;
+
+inline if @host.os == .macos {
+    @import "modules/std/sched.sx";
+
+    grpcCancelWaitingSocket :: scope {
+        streamCanceled : i64 = 0;
+        secondDone : i64 = 0;
+
+        answer :: (p: *Peer, stream: i64, name: string) {
+            p.head(stream);
+            feature := guide.Feature{ name = name };
+            p.write(0x0, 0, stream, grpcFrame(*feature));
+            p.trailers(stream, "0", "");
+        }
+
+        serve :: (arg: *void) -> *void abi(.c) {
+            p : *Peer = arg;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
+                p.write(0x4, 0, 0, window[..]);
+                increment : [4]u8 = .[0x7F, 0xFF, 0, 0];
+                p.write(0x8, 0, 0, increment[..]);
+                first := p.request() ?? { return null; };
+                if !p.body(*first) { return null; }
+                second := p.request() ?? { return null; };
+                if !p.body(*second) { return null; }
+                route := p.request() ?? { return null; };
+                while @atomicLoad(i64, *streamCanceled, .acquire) == 0 { context.io.sleep(1) catch {}; }
+                answer(p, second.stream, "the second answer");
+                while @atomicLoad(i64, *secondDone, .acquire) == 0 { context.io.sleep(1) catch {}; }
+                while true {
+                    f := p.frame() ?? { return null; };
+                    if f.kind == 0x3 and f.stream == route.stream {
+                        p.log.write(format("  the client reset stream {} with the code {}\n", f.stream, u32At(f.payload, 0)));
+                        break;
+                    }
+                }
+                answer(p, first.stream, "the first answer");
+                p.close();
+            }
+            null
+        }
+
+        @test("unary calls complete while a cancelled client stream's frames wait on the socket") {
+            @atomicStore(i64, *streamCanceled, 0, .release);
+            @atomicStore(i64, *secondDone, 0, .release);
+
+            peer := Peer.open();
+            defer peer.deinit();
+            t := try thread.Thread.spawn(serve, *peer);
+
+            ch := try grpc.dial(peer.target());
+            pch := *ch;
+            client := guide.GuideClient{ channel = pch };
+            pc := *client;
+            bytes := context.allocator.alloc(u8, 16000);
+            defer mem.free(context.allocator, bytes);
+            c.memset(bytes.ptr, 'a', bytes.len);
+            payload := string{ ptr = bytes.ptr, len = bytes.len };
+
+            callArena := mem.Arena.init(context.allocator, 16384);
+            defer callArena.deinit();
+            pa := *callArena;
+            events := StringBuilder.init();
+            pe := *events;
+
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pc, pa, pe } {
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(5000) } {
+                        feature, e := pc.getFeature(.{ latitude = 1 });
+                        if e { pe.write(format("the first unary call: {}\n", e)); } else { pe.write(format("the first unary call: {}\n", feature.name)); }
+                    }
+                });
+                ps.spawn(||_{ pc, pa, pe } {
+                    context.io.sleep(20) catch {};
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(2000) } {
+                        feature, e := pc.getFeature(.{ latitude = 2 });
+                        if e { pe.write(format("the second unary call: {}\n", e)); } else { pe.write(format("the second unary call: {}\n", feature.name)); }
+                    }
+                    @atomicStore(i64, *secondDone, 1, .release);
+                });
+                ps.spawn(||_{ pch, payload, pa, pe } {
+                    context.io.sleep(50) catch {};
+                    task := context.io.async(||_{ pch, payload, pa } -> (i64, !grpc.Error) {
+                        route := try pch.clientStream(guide.Feature, guide.Summary, "/guide.Guide/RecordRoute");
+                        defer route.close();
+                        sent := 0;
+                        while true {
+                            push .{ allocator = pa.* } {
+                                try route.send(.{ name = payload });
+                            }
+                            sent += 1;
+                        }
+                        sent
+                    });
+                    context.io.sleep(100) catch {};
+                    task.cancel();
+                    _, e := task.await();
+                    push .{ allocator = pa.* } { pe.write(format("the client stream: {}\n", e)); }
+                    @atomicStore(i64, *streamCanceled, 1, .release);
+                });
+                ps.run();
+            }
+            ch.close();
+            t.join();
+
+            evStr := events.finish();
+            defer mem.free(context.allocator, evStr);
+            try test.expectEqual(evStr, "the client stream: Error.Cancelled{the call was cancelled}\nthe second unary call: the second answer\nthe first unary call: the first answer\n");
+            expectedPeer := "preface PRI\nstream 1: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\n  message 0801\n  the request ends\nstream 3: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\n  message 0802\n  the request ends\nstream 5: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/RecordRoute content-type=application/grpc te=trailers grpc-accept-encoding=gzip\n  the client reset stream 5 with the code 8\nthe client closed the connection\n";
+            try test.expectEqual(peer.logText(), expectedPeer);
+        }
+    }
+
+    grpcBidiConcurrent :: scope {
+        serve :: (arg: *void) -> *void abi(.c) {
+            p : *Peer = arg;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                r := p.request() ?? { return null; };
+                p.head(r.stream);
+                while true {
+                    f := p.next() ?? { return null; };
+                    if f.payload.len >= 5 {
+                        point := proto.decode(guide.Point, f.payload[5..]) catch { return null; };
+                        p.log.write(format("  the peer took {}\n", point.latitude));
+                        answer := guide.Point{ latitude = point.latitude + 100 };
+                        p.write(0x0, 0, r.stream, grpcFrame(*answer));
+                    }
+                    if (f.flags & 0x1) != 0 { break; }
+                }
+                p.log.write("  the request ends\n");
+                p.trailers(r.stream, "0", "");
+                p.close();
+            }
+            null
+        }
+
+        @test("bidi gRPC stream sends and receives concurrently on separate fibers") {
+            peer := Peer.open();
+            defer peer.deinit();
+            t := try thread.Thread.spawn(serve, *peer);
+
+            ch := try grpc.dial(peer.target());
+            client := guide.GuideClient{ channel = *ch };
+            pc := *client;
+            callArena := mem.Arena.init(context.allocator, 8192);
+            defer callArena.deinit();
+            pa := *callArena;
+            events := StringBuilder.init();
+            pe := *events;
+
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pc, pa, pe } {
+                    push .{ grpcDeadline = grpc.within(5000) } {
+                        stream := pc.routeChat() catch { return; };
+                        defer stream.close();
+                        pstr := *stream;
+                        reader := context.io.async(||_{ pstr, pa, pe } -> (i64, !grpc.Error) {
+                            n := 0;
+                            push .{ allocator = pa.* } {
+                                while point := try pstr.recv() {
+                                    pe.write(format("received {}\n", point.latitude));
+                                    n += 1;
+                                }
+                            }
+                            n
+                        });
+                        for i in 1..4 {
+                            push .{ allocator = pa.* } { pe.write(format("send {}\n", i)); }
+                            stream.send(.{ latitude = i.(i32) }) catch { return; };
+                            context.io.sleep(100) catch {};
+                        }
+                        stream.closeSend() catch { return; };
+                        received := reader.await() catch { return; };
+                        push .{ allocator = pa.* } { pe.write(format("the reader task received {} messages\n", received)); }
+                    }
+                });
+                ps.run();
+            }
+            ch.close();
+            t.join();
+
+            evStr := events.finish();
+            defer mem.free(context.allocator, evStr);
+            try test.expectEqual(evStr, "send 1\nreceived 101\nsend 2\nreceived 102\nsend 3\nreceived 103\nthe reader task received 3 messages\n");
+            expectedPeer := "preface PRI\nstream 1: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/RouteChat content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\n  the peer took 1\n  the peer took 2\n  the peer took 3\n  the request ends\nthe client closed the connection\n";
+            try test.expectEqual(peer.logText(), expectedPeer);
+        }
+    }
+
+    grpcDeadlineWakesOften :: scope {
+        CALLS :: 10;
+
+        peerMain :: (arg: *void) -> *void abi(.c) {
+            p : *Peer = arg;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                p.close();
+            }
+            null
+        }
+
+        Tally :: struct { openExceeded: bool = false; exceeded: i64 = 0; done: bool = false; }
+
+        @test("fiber gRPC calls past deadline raise DeadlineExceeded while loop wakes often") {
+            peer := Peer.open();
+            defer peer.deinit();
+            t := try thread.Thread.spawn(peerMain, *peer);
+            target := peer.target();
+
+            tally : Tally = .{};
+            pt := *tally;
+            callArena := mem.Arena.init(context.allocator, 8192);
+            defer callArena.deinit();
+            pa := *callArena;
+
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pt, target, pa } {
+                    ch := grpc.dial(target) catch { pt.done = true; return; };
+                    defer ch.close();
+                    client := guide.GuideClient{ channel = *ch };
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(200) } {
+                        _, e := client.getFeature(.{ latitude = 1 });
+                        pt.openExceeded = e == .DeadlineExceeded;
+                    }
+                    i := 0;
+                    while i < CALLS {
+                        push .{ allocator = pa.*, grpcDeadline = grpc.within(3) } {
+                            _, e := client.getFeature(.{ latitude = 1 });
+                            if e == .DeadlineExceeded { pt.exceeded += 1; }
+                        }
+                        i += 1;
+                    }
+                    pt.done = true;
+                });
+                ps.spawn(||_{ pt } {
+                    while !pt.done { context.io.sleep(0) catch {}; }
+                });
+                ps.run();
+            }
+            t.join();
+
+            try test.expect(tally.openExceeded, "initial call raised DeadlineExceeded");
+            try test.expectEqual(tally.exceeded, CALLS);
+            expectedPeer := "preface PRI\n  the client reset stream 1 with the code 8\n  the client reset stream 3 with the code 8\n  the client reset stream 5 with the code 8\n  the client reset stream 7 with the code 8\n  the client reset stream 9 with the code 8\n  the client reset stream 11 with the code 8\n  the client reset stream 13 with the code 8\n  the client reset stream 15 with the code 8\n  the client reset stream 17 with the code 8\n  the client reset stream 19 with the code 8\n  the client reset stream 21 with the code 8\nthe client closed the connection\n";
+            try test.expectEqual(peer.logText(), expectedPeer);
+        }
+    }
+
+    grpcConnectPastDeadline :: scope {
+        serve :: (arg: *void) -> *void abi(.c) {
+            p : *Peer = arg;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                r := p.request() ?? { return null; };
+                if !p.body(*r) { return null; }
+                p.head(r.stream);
+                feature := guide.Feature{ name = "the answer" };
+                p.write(0x0, 0, r.stream, grpcFrame(*feature));
+                p.trailers(r.stream, "0", "");
+                p.close();
+            }
+            null
+        }
+
+        @test("call whose connect finishes after deadline raises DeadlineExceeded and opens no stream") {
+            peer := Peer.open();
+            defer peer.deinit();
+            t := try thread.Thread.spawn(serve, *peer);
+
+            ch := try grpc.dial(peer.target());
+            client := guide.GuideClient{ channel = *ch };
+            pc := *client;
+            callArena := mem.Arena.init(context.allocator, 4096);
+            defer callArena.deinit();
+            pa := *callArena;
+
+            firstExceeded := false;
+            secondName := "";
+            pFirst := *firstExceeded;
+            pSecond := *secondName;
+
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pc, pa, pFirst, pSecond } {
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(3) } {
+                        _, e := pc.getFeature(.{ latitude = 1 });
+                        pFirst.* = e == .DeadlineExceeded;
+                    }
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(2000) } {
+                        feature, e := pc.getFeature(.{ latitude = 2 });
+                        if !e { pSecond.* = feature.name; }
+                    }
+                });
+                ps.spawn(|| {
+                    end := time.monoNs() + 20000000;
+                    while time.monoNs() < end {}
+                });
+                ps.run();
+            }
+            ch.close();
+            t.join();
+
+            try test.expect(firstExceeded, "first call raised DeadlineExceeded");
+            try test.expectEqual(secondName, "the answer");
+            expectedPeer := "preface PRI\nstream 1: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\n  message 0802\n  the request ends\nthe client closed the connection\n";
+            try test.expectEqual(peer.logText(), expectedPeer);
+        }
+    }
+
+    grpcWriteDeadlineLeavesConn :: scope {
+        serve :: (arg: *void) -> *void abi(.c) {
+            p : *Peer = arg;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
+                p.write(0x4, 0, 0, window[..]);
+                increment : [4]u8 = .[0x7F, 0xFF, 0, 0];
+                p.write(0x8, 0, 0, increment[..]);
+                r := p.request() ?? { return null; };
+                if !p.body(*r) { return null; }
+                context.io.sleep(1500) catch {};
+                p.head(r.stream);
+                feature := guide.Feature{ name = "answered at 1500 ms" };
+                p.write(0x0, 0, r.stream, grpcFrame(*feature));
+                p.trailers(r.stream, "0", "");
+                while p.frame() != null {}
+                p.log.write("the client closed the connection\n");
+                c.close(p.fd); p.fd = -1;
+                c.close(p.listener); p.listener = -1;
+            }
+            null
+        }
+
+        @test("client stream write waiting past deadline leaves connection usable for unary call") {
+            peer := Peer.open();
+            defer peer.deinit();
+            t := try thread.Thread.spawn(serve, *peer);
+
+            ch := try grpc.dial(peer.target());
+            pch := *ch;
+            client := guide.GuideClient{ channel = pch };
+            pc := *client;
+            bytes := context.allocator.alloc(u8, 16000);
+            defer mem.free(context.allocator, bytes);
+            c.memset(bytes.ptr, 'a', bytes.len);
+            payload := string{ ptr = bytes.ptr, len = bytes.len };
+
+            callArena := mem.Arena.init(context.allocator, 16384);
+            defer callArena.deinit();
+            pa := *callArena;
+            events := StringBuilder.init();
+            pe := *events;
+
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pc, pa, pe } {
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(5000) } {
+                        feature, e := pc.getFeature(.{ latitude = 1 });
+                        if e { pe.write(format("the unary call: {}\n", e)); } else { pe.write(format("the unary call: {}\n", feature.name)); }
+                    }
+                });
+                ps.spawn(||_{ pch, payload, pa, pe } {
+                    context.io.sleep(100) catch {};
+                    push .{ grpcDeadline = grpc.within(300) } {
+                        route := pch.clientStream(guide.Feature, guide.Summary, "/guide.Guide/RecordRoute") catch { return; };
+                        defer route.close();
+                        while true {
+                            route.send(.{ name = payload }) catch |e| {
+                                push .{ allocator = pa.* } { pe.write(format("the client stream: {}\n", e)); }
+                                break;
+                            };
+                        }
+                    }
+                });
+                ps.run();
+            }
+            ch.close();
+            t.join();
+
+            evStr := events.finish();
+            defer mem.free(context.allocator, evStr);
+            try test.expectEqual(evStr, "the client stream: Error.DeadlineExceeded{the deadline passed before the call was done}\nthe unary call: answered at 1500 ms\n");
+            expectedPeer := "preface PRI\nstream 1: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\n  message 0801\n  the request ends\nthe client closed the connection\n";
+            try test.expectEqual(peer.logText(), expectedPeer);
+        }
+    }
+
+    grpcCancelWaitingWrite :: scope {
+        serve :: (arg: *void) -> *void abi(.c) {
+            p : *Peer = arg;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
+                p.write(0x4, 0, 0, window[..]);
+                increment : [4]u8 = .[0x7F, 0xFF, 0, 0];
+                p.write(0x8, 0, 0, increment[..]);
+                if p.request() == null { return null; }
+                context.io.sleep(1500) catch {};
+                r := p.request() ?? { return null; };
+                if !p.body(*r) { return null; }
+                p.head(r.stream);
+                feature := guide.Feature{ name = "answered after the cancel" };
+                p.write(0x0, 0, r.stream, grpcFrame(*feature));
+                p.trailers(r.stream, "0", "");
+                p.close();
+            }
+            null
+        }
+
+        @test("cancelling a client stream waiting to write lets queued unary call flush and finish") {
+            peer := Peer.open();
+            defer peer.deinit();
+            t := try thread.Thread.spawn(serve, *peer);
+
+            ch := try grpc.dial(peer.target());
+            pch := *ch;
+            client := guide.GuideClient{ channel = pch };
+            pc := *client;
+            bytes := context.allocator.alloc(u8, 16000);
+            defer mem.free(context.allocator, bytes);
+            c.memset(bytes.ptr, 'a', bytes.len);
+            payload := string{ ptr = bytes.ptr, len = bytes.len };
+
+            callArena := mem.Arena.init(context.allocator, 16384);
+            defer callArena.deinit();
+            pa := *callArena;
+            events := StringBuilder.init();
+            pe := *events;
+
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pch, payload, pa, pe } {
+                    task := context.io.async(||_{ pch, payload, pa } -> (i64, !grpc.Error) {
+                        route := try pch.clientStream(guide.Feature, guide.Summary, "/guide.Guide/RecordRoute");
+                        defer route.close();
+                        sent := 0;
+                        while true {
+                            push .{ allocator = pa.* } { try route.send(.{ name = payload }); }
+                            sent += 1;
+                        }
+                        sent
+                    });
+                    context.io.sleep(500) catch {};
+                    task.cancel();
+                    _, e := task.await();
+                    push .{ allocator = pa.* } { pe.write(format("the client stream: {}\n", e)); }
+                });
+                ps.spawn(||_{ pc, pa, pe } {
+                    context.io.sleep(300) catch {};
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(4000) } {
+                        feature, e := pc.getFeature(.{ latitude = 2 });
+                        if e { pe.write(format("the unary call: {}\n", e)); } else { pe.write(format("the unary call: {}\n", feature.name)); }
+                    }
+                });
+                ps.run();
+            }
+            ch.close();
+            t.join();
+
+            evStr := events.finish();
+            defer mem.free(context.allocator, evStr);
+            try test.expectEqual(evStr, "the client stream: Error.Cancelled{the call was cancelled}\nthe unary call: answered after the cancel\n");
+            expectedPeer := "preface PRI\nstream 1: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/RecordRoute content-type=application/grpc te=trailers grpc-accept-encoding=gzip\nstream 3: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\n  message 0802\n  the request ends\n  the client reset stream 1 with the code 8\nthe client closed the connection\n";
+            try test.expectEqual(peer.logText(), expectedPeer);
+        }
+    }
+
+    grpcCancelResetsStream :: scope {
+        serve :: (arg: *void) -> *void abi(.c) {
+            p : *Peer = arg;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                first := p.request() ?? { return null; };
+                if !p.body(*first) { return null; }
+                r := p.request() ?? { return null; };
+                if !p.body(*r) { return null; }
+                p.head(r.stream);
+                feature := guide.Feature{ name = "after the cancel" };
+                p.write(0x0, 0, r.stream, grpcFrame(*feature));
+                p.trailers(r.stream, "0", "");
+                p.close();
+            }
+            null
+        }
+
+        @test("cancelling a call task resets its stream and keeps connection usable") {
+            peer := Peer.open();
+            defer peer.deinit();
+            t := try thread.Thread.spawn(serve, *peer);
+
+            ch := try grpc.dial(peer.target());
+            client := guide.GuideClient{ channel = *ch };
+            pc := *client;
+            callArena := mem.Arena.init(context.allocator, 4096);
+            defer callArena.deinit();
+            pa := *callArena;
+
+            cancelled := false;
+            nextName := "";
+            pCancelled := *cancelled;
+            pNext := *nextName;
+
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pc, pa, pCancelled, pNext } {
+                    task := context.io.async(||_{ pc, pa } -> (guide.Feature, !grpc.Error) {
+                        push .{ allocator = pa.* } { return pc.getFeature(.{ latitude = 1 }); }
+                    });
+                    context.io.sleep(100) catch {};
+                    task.cancel();
+                    _, e := task.await();
+                    pCancelled.* = e == .Cancelled;
+                    push .{ allocator = pa.* } {
+                        next := pc.getFeature(.{ latitude = 2 }) catch { return; };
+                        pNext.* = next.name;
+                    }
+                });
+                ps.run();
+            }
+            ch.close();
+            t.join();
+
+            try test.expect(cancelled, "cancelled task raised Cancelled");
+            try test.expectEqual(nextName, "after the cancel");
+            expectedPeer := "preface PRI\nstream 1: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip\n  message 0801\n  the request ends\n  the client reset stream 1 with the code 8\nstream 3: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip\n  message 0802\n  the request ends\nthe client closed the connection\n";
+            try test.expectEqual(peer.logText(), expectedPeer);
+        }
+    }
+
+    grpcBreakWhileWriteWaits :: scope {
+        unaryEnded : i64 = 0;
+
+        serve :: (arg: *void) -> *void abi(.c) {
+            p : *Peer = arg;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
+                p.write(0x4, 0, 0, window[..]);
+                increment : [4]u8 = .[0x7F, 0xFF, 0, 0];
+                p.write(0x8, 0, 0, increment[..]);
+                r := p.request() ?? { return null; };
+                if !p.body(*r) { return null; }
+                if p.request() == null { return null; }
+                context.io.sleep(300) catch {};
+                socket.shutdown(p.fd, socket.SHUT_WR);
+                while @atomicLoad(i64, *unaryEnded, .acquire) == 0 { context.io.sleep(1) catch {}; }
+                p.log.write("the peer closes the connection\n");
+                c.close(p.fd); p.fd = -1;
+                c.close(p.listener); p.listener = -1;
+            }
+            null
+        }
+
+        @test("connection break while client stream waits to write ends both calls with Unavailable") {
+            @atomicStore(i64, *unaryEnded, 0, .release);
+
+            peer := Peer.open();
+            defer peer.deinit();
+            t := try thread.Thread.spawn(serve, *peer);
+
+            ch := try grpc.dial(peer.target());
+            pch := *ch;
+            client := guide.GuideClient{ channel = pch };
+            pc := *client;
+            bytes := context.allocator.alloc(u8, 16000);
+            defer mem.free(context.allocator, bytes);
+            c.memset(bytes.ptr, 'a', bytes.len);
+            payload := string{ ptr = bytes.ptr, len = bytes.len };
+
+            callArena := mem.Arena.init(context.allocator, 16384);
+            defer callArena.deinit();
+            pa := *callArena;
+            events := StringBuilder.init();
+            pe := *events;
+
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pc, pa, pe } {
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(5000) } {
+                        feature, e := pc.getFeature(.{ latitude = 1 });
+                        if e { pe.write(format("the unary call: {}\n", e)); } else { pe.write(format("the unary call: {}\n", feature.name)); }
+                    }
+                    @atomicStore(i64, *unaryEnded, 1, .release);
+                });
+                ps.spawn(||_{ pch, payload, pa, pe } {
+                    context.io.sleep(100) catch {};
+                    push .{ grpcDeadline = grpc.within(5000) } {
+                        route := pch.clientStream(guide.Feature, guide.Summary, "/guide.Guide/RecordRoute") catch { return; };
+                        defer route.close();
+                        while true {
+                            route.send(.{ name = payload }) catch |e| {
+                                push .{ allocator = pa.* } { pe.write(format("the client stream: {}\n", e)); }
+                                break;
+                            };
+                        }
+                    }
+                });
+                ps.run();
+            }
+            ch.close();
+            t.join();
+
+            evStr := events.finish();
+            defer mem.free(context.allocator, evStr);
+            try test.expectEqual(evStr, "the unary call: Error.Unavailable{the connection to the server broke}\nthe client stream: Error.Unavailable{the connection to the server broke}\n");
+            expectedPeer := "preface PRI\nstream 1: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\n  message 0801\n  the request ends\nstream 3: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/RecordRoute content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\nthe peer closes the connection\n";
+            try test.expectEqual(peer.logText(), expectedPeer);
+        }
+    }
+
+    grpcTlsStallFiber :: scope {
+        CALLS :: 10;
+        Tally :: struct { exceeded: i64 = 0; done: bool = false; }
+
+        @test("stalled TLS handshake on fiber raises DeadlineExceeded while loop wakes often") {
+            listener := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+            try test.expect(listener >= 0, "listener");
+            defer c.close(listener);
+            addr, _ := socket.parseAddr("127.0.0.1", 0);
+            socket.bindTo(listener, *addr);
+            socket.listen(listener, 16);
+            target := format("127.0.0.1:{}", socket.localPort(listener)?!);
+            defer mem.free(context.allocator, target);
+
+            tls : tlsp.TlsClientConfig = .{};
+            try tls.setup(.insecure, alpn = .["h2"]);
+            defer tls.deinit();
+
+            tally : Tally = .{};
+            pt := *tally;
+            ptls := *tls;
+            callArena := mem.Arena.init(context.allocator, 8192);
+            defer callArena.deinit();
+            pa := *callArena;
+
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pt, target, ptls, pa } {
+                    i := 0;
+                    while i < CALLS {
+                        ch := grpc.dial(target, .{ tls = ptls, tlsHost = "localhost" }) catch { break; };
+                        client := guide.GuideClient{ channel = *ch };
+                        push .{ allocator = pa.*, grpcDeadline = grpc.within(5) } {
+                            _, e := client.getFeature(.{});
+                            if e == .DeadlineExceeded { pt.exceeded += 1; }
+                        }
+                        ch.close();
+                        i += 1;
+                    }
+                    pt.done = true;
+                });
+                ps.spawn(||_{ pt } {
+                    while !pt.done { context.io.sleep(0) catch {}; }
+                });
+                ps.run();
+            }
+
+            try test.expectEqual(tally.exceeded, CALLS);
+        }
+    }
+
+    grpcUnaryWhileClientStreamWaits :: scope {
+        serve :: (arg: *void) -> *void abi(.c) {
+            p : *Peer = arg;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
+                p.write(0x4, 0, 0, window[..]);
+                increment : [4]u8 = .[0x7F, 0xFF, 0, 0];
+                p.write(0x8, 0, 0, increment[..]);
+                unary := p.request() ?? { return null; };
+                if !p.body(*unary) { return null; }
+                route := p.request() ?? { return null; };
+                context.io.sleep(200) catch {};
+                p.head(unary.stream);
+                feature := guide.Feature{ name = "answered while the client stream waits to write" };
+                p.write(0x0, 0, unary.stream, grpcFrame(*feature));
+                p.trailers(unary.stream, "0", "");
+                context.io.sleep(1300) catch {};
+                while true {
+                    f := p.next() ?? { return null; };
+                    if f.stream == route.stream and (f.flags & 0x1) != 0 { break; }
+                }
+                p.log.write("  the client stream ends\n");
+                p.head(route.stream);
+                summary := guide.Summary{ pointCount = 1 };
+                p.write(0x0, 0, route.stream, grpcFrame(*summary));
+                p.trailers(route.stream, "0", "");
+                p.close();
+            }
+            null
+        }
+
+        @test("unary call receives its answer while a client stream on the same connection waits to write") {
+            peer := Peer.open();
+            defer peer.deinit();
+            t := try thread.Thread.spawn(serve, *peer);
+
+            ch := try grpc.dial(peer.target());
+            pch := *ch;
+            client := guide.GuideClient{ channel = pch };
+            pc := *client;
+            bytes := context.allocator.alloc(u8, 16000);
+            defer mem.free(context.allocator, bytes);
+            c.memset(bytes.ptr, 'a', bytes.len);
+            payload := string{ ptr = bytes.ptr, len = bytes.len };
+
+            done := false;
+            pd := *done;
+            callArena := mem.Arena.init(context.allocator, 16384);
+            defer callArena.deinit();
+            pa := *callArena;
+            events := StringBuilder.init();
+            pe := *events;
+
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pc, pd, pa, pe } {
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(1000) } {
+                        feature, e := pc.getFeature(.{ latitude = 1 });
+                        if e { pe.write(format("the unary call: {}\n", e)); } else { pe.write(format("the unary call: {}\n", feature.name)); }
+                    }
+                    pd.* = true;
+                });
+                ps.spawn(||_{ pch, payload, pd, pa, pe } {
+                    context.io.sleep(50) catch {};
+                    route := pch.clientStream(guide.Feature, guide.Summary, "/guide.Guide/RecordRoute") catch { return; };
+                    defer route.close();
+                    while !pd.* {
+                        route.send(.{ name = payload }) catch { return; };
+                    }
+                    push .{ allocator = pa.* } {
+                        summary, e := route.finish();
+                        if e { pe.write(format("the client stream: {}\n", e)); } else { pe.write(format("the client stream: {} point\n", summary.pointCount)); }
+                    }
+                });
+                ps.run();
+            }
+            ch.close();
+            t.join();
+
+            evStr := events.finish();
+            defer mem.free(context.allocator, evStr);
+            try test.expectEqual(evStr, "the unary call: answered while the client stream waits to write\nthe client stream: 1 point\n");
+            expectedPeer := "preface PRI\nstream 1: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\n  message 0801\n  the request ends\nstream 3: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/RecordRoute content-type=application/grpc te=trailers grpc-accept-encoding=gzip\n  the client stream ends\nthe client closed the connection\n";
+            try test.expectEqual(peer.logText(), expectedPeer);
+        }
+    }
+
+    grpcWriteCutAtDeadline :: scope {
+        peerMain :: (arg: *void) -> *void abi(.c) {
+            p : *Peer = arg;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                window : [6]u8 = .[0, 0x4, 0x7F, 0xFF, 0xFF, 0xFF];
+                p.write(0x4, 0, 0, window[..]);
+                increment : [4]u8 = .[0x7F, 0xFF, 0, 0];
+                p.write(0x8, 0, 0, increment[..]);
+                context.io.sleep(450) catch {};
+                if p.request() == null { return null; }
+                r := p.request() ?? { return null; };
+                if !p.body(*r) { return null; }
+                p.head(r.stream);
+                feature := guide.Feature{ name = "on the same connection" };
+                p.write(0x0, 0, r.stream, grpcFrame(*feature));
+                p.trailers(r.stream, "0", "");
+                p.close();
+            }
+            null
+        }
+
+        @test("write cut mid-frame by deadline flushes remainder and RST before next call") {
+            peer := Peer.open();
+            defer peer.deinit();
+            t := try thread.Thread.spawn(peerMain, *peer);
+
+            ch := try grpc.dial(peer.target());
+            bytes := context.allocator.alloc(u8, 8 << 20);
+            defer mem.free(context.allocator, bytes);
+            c.memset(bytes.ptr, 'a', bytes.len);
+            big := guide.Feature{ name = string{ ptr = bytes.ptr, len = bytes.len } };
+
+            callArena := mem.Arena.init(context.allocator, 8192);
+            defer callArena.deinit();
+            push .{ allocator = callArena } {
+                push .{ grpcDeadline = grpc.within(300) } {
+                    _, late := ch.unary(guide.Feature, "/guide.Guide/GetFeature", *big);
+                    try test.expect(late == .DeadlineExceeded, "8 MB call raised DeadlineExceeded");
+                }
+
+                client := guide.GuideClient{ channel = *ch };
+                push .{ grpcDeadline = grpc.within(2000) } {
+                    next := try client.getFeature(.{ latitude = 1 });
+                    try test.expectEqual(next.name, "on the same connection");
+                }
+            }
+            ch.close();
+            t.join();
+
+            expectedPeer := "preface PRI\nstream 1: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\n  the client reset stream 1 with the code 8\nstream 3: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\n  message 0801\n  the request ends\nthe client closed the connection\n";
+            try test.expectEqual(peer.logText(), expectedPeer);
+        }
+    }
+
+    grpcMultiplexedCalls :: scope {
+        answer :: (p: *Peer, stream: i64, name: string) {
+            p.head(stream);
+            feature := guide.Feature{ name = name };
+            p.write(0x0, 0, stream, grpcFrame(*feature));
+            p.trailers(stream, "0", "");
+        }
+
+        serve :: (arg: *void) -> *void abi(.c) {
+            p : *Peer = arg;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                streams : [3]i64 = ---;
+                for i in 0..3 {
+                    r := p.request() ?? { return null; };
+                    if !p.body(*r) { return null; }
+                    streams[i] = r.stream;
+                }
+                context.io.sleep(500) catch {};
+                answer(p, streams[1], "second");
+                context.io.sleep(100) catch {};
+                answer(p, streams[0], "first");
+                p.close();
+            }
+            null
+        }
+
+        @test("three fiber unary calls multiplex on one channel with out-of-order answers and timeout") {
+            peer := Peer.open();
+            defer peer.deinit();
+            t := try thread.Thread.spawn(serve, *peer);
+
+            ch := try grpc.dial(peer.target());
+            client := guide.GuideClient{ channel = *ch };
+            pc := *client;
+            callArena := mem.Arena.init(context.allocator, 8192);
+            defer callArena.deinit();
+            pa := *callArena;
+            events := StringBuilder.init();
+            pe := *events;
+
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pc, pa, pe } {
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(5000) } {
+                        feature, e := pc.getFeature(.{ latitude = 1 });
+                        if e { pe.write(format("call 1: {}\n", e)); } else { pe.write(format("call 1: {}\n", feature.name)); }
+                    }
+                });
+                ps.spawn(||_{ pc, pa, pe } {
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(5000) } {
+                        feature, e := pc.getFeature(.{ latitude = 2 });
+                        if e { pe.write(format("call 2: {}\n", e)); } else { pe.write(format("call 2: {}\n", feature.name)); }
+                    }
+                });
+                ps.spawn(||_{ pc, pa, pe } {
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(300) } {
+                        feature, e := pc.getFeature(.{ latitude = 3 });
+                        if e { pe.write(format("call 3: {}\n", e)); } else { pe.write(format("call 3: {}\n", feature.name)); }
+                    }
+                });
+                ps.run();
+            }
+            ch.close();
+            t.join();
+
+            evStr := events.finish();
+            defer mem.free(context.allocator, evStr);
+            try test.expectEqual(evStr, "call 3: Error.DeadlineExceeded{the deadline passed before the call was done}\ncall 2: second\ncall 1: first\n");
+            expectedPeer := "preface PRI\nstream 1: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\n  message 0801\n  the request ends\nstream 3: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\n  message 0802\n  the request ends\nstream 5: :method=POST :scheme=http :authority=(the target) :path=/guide.Guide/GetFeature content-type=application/grpc te=trailers grpc-accept-encoding=gzip grpc-timeout=(sent)\n  message 0803\n  the request ends\n  the client reset stream 5 with the code 8\nthe client closed the connection\n";
+            try test.expectEqual(peer.logText(), expectedPeer);
+        }
+    }
+
+    grpcTwoFibersOneLoop :: scope {
+        Server :: struct { peer: Peer; delayMs: i64; name: string; }
+
+        serve :: (arg: *void) -> *void abi(.c) {
+            sv : *Server = arg;
+            p := *sv.peer;
+            push .{ allocator = p.arena } {
+                if !p.accept() { return null; }
+                r := p.request() ?? { return null; };
+                if !p.body(*r) { return null; }
+                context.io.sleep(sv.delayMs) catch {};
+                p.head(r.stream);
+                feature := guide.Feature{ name = sv.name };
+                p.write(0x0, 0, r.stream, grpcFrame(*feature));
+                p.trailers(r.stream, "0", "");
+                p.close();
+            }
+            null
+        }
+
+        Log :: struct { lines: [4]string; n: i64; }
+
+        @test("two fiber unary calls on one scheduler finish fast server before slow server") {
+            slow : Server = .{ peer = Peer.open(), delayMs = 500, name = "slow" };
+            defer slow.peer.deinit();
+            fast : Server = .{ peer = Peer.open(), delayMs = 0, name = "fast" };
+            defer fast.peer.deinit();
+            ts := try thread.Thread.spawn(serve, *slow);
+            tf := try thread.Thread.spawn(serve, *fast);
+            slowTarget := slow.peer.target();
+            fastTarget := fast.peer.target();
+
+            lg : Log = .{ n = 0 };
+            pl := *lg;
+            callArena := mem.Arena.init(context.allocator, 4096);
+            defer callArena.deinit();
+            pa := *callArena;
+
+            s := sched.Scheduler.init();
+            defer s.deinit();
+            ps := *s;
+            push .{ io = s } {
+                ps.spawn(||_{ pl, slowTarget, pa } {
+                    ch := grpc.dial(slowTarget) catch { return; };
+                    defer ch.close();
+                    client := guide.GuideClient{ channel = *ch };
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(5000) } {
+                        feature := client.getFeature(.{ latitude = 1 }) catch { return; };
+                        pl.lines[pl.n] = feature.name;
+                        pl.n += 1;
+                    }
+                });
+                ps.spawn(||_{ pl, fastTarget, pa } {
+                    ch := grpc.dial(fastTarget) catch { return; };
+                    defer ch.close();
+                    client := guide.GuideClient{ channel = *ch };
+                    push .{ allocator = pa.*, grpcDeadline = grpc.within(5000) } {
+                        feature := client.getFeature(.{ latitude = 1 }) catch { return; };
+                        pl.lines[pl.n] = feature.name;
+                        pl.n += 1;
+                    }
+                });
+                ps.run();
+            }
+            ts.join();
+            tf.join();
+
+            try test.expectEqual(lg.n, 2);
+            try test.expectEqual(lg.lines[0], "fast");
+            try test.expectEqual(lg.lines[1], "slow");
+        }
+    }
+}

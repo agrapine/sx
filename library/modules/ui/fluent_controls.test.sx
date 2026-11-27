@@ -1,0 +1,779 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/ui/fluent.sx";
+
+fluentControlsTest :: scope {
+    MS :: 1_000_000;
+    REACH :: 24.0;
+
+    drainReports :: (q: *fluent.InputQueue) -> string {
+        sb := StringBuilder.init(context.allocator);
+        q.drain(|e: *fluent.InputEvent|_{ sb = *sb } {
+            match e.* {
+                case .text: |t| { test.printTo(sb, "text:{};", t.text); }
+                case .composition: |cp| { test.printTo(sb, "comp:{};", cp.marked); }
+                case .deleteBackward: |_| { sb.write("del;"); }
+                else: {}
+            }
+        });
+        sb.finish()
+    }
+
+    expectReports :: (q: *fluent.InputQueue, expected: string) -> ! {
+        got := drainReports(q);
+        defer mem.free(context.allocator, got);
+        try test.expectEqual(got, expected);
+    }
+
+    formatCells :: (root: *fluent.UiRoot) -> string {
+        sb := StringBuilder.init(context.allocator);
+        open := false;
+        for n in root.snapshot.scene.nodes {
+            match n.type {
+                case .roundedRect: {
+                    if open { sb.write("] "); }
+                    sb.write("[");
+                    if n.strokeWidth > 0.0 { sb.write("*"); }
+                    open = true;
+                }
+                case .text: { sb.write(n.text); }
+                else: {}
+            }
+        }
+        if open { sb.write("]"); }
+        sb.finish()
+    }
+
+    StaticBoard :: struct {
+        held: string;
+    }
+
+    impl fluent.Clipboard for StaticBoard {
+        clipboardText :: (self: *StaticBoard) -> ?string => context.allocator.clone(self.held);
+        setClipboardText :: (self: *StaticBoard, text: string) {}
+    }
+
+    MutableBoard :: struct {
+        held: List(u8) = .{};
+        log: StringBuilder;
+    }
+
+    impl fluent.Clipboard for MutableBoard {
+        clipboardText :: (self: *MutableBoard) -> ?string {
+            if self.held.len == 0 { return null; }
+            context.allocator.clone(self.held.items)
+        }
+
+        setClipboardText :: (self: *MutableBoard, text: string) {
+            s := format("{};", text);
+            self.log.write(s);
+            mem.free(context.allocator, s);
+            self.held.clear();
+            for b in text { self.held.append(b); }
+        }
+    }
+
+    isBullets :: (s: string) -> bool {
+        i := 0;
+        while i + 3 <= s.len {
+            if s[i] != 0xE2 or s[i + 1] != 0x80 or s[i + 2] != 0xA2 then return false;
+            i += 3;
+        }
+        i == s.len
+    }
+
+    unmaskedCount :: (root: *fluent.UiRoot) -> i64 {
+        n := 0;
+        for node in root.snapshot.scene.nodes {
+            if !isBullets(node.text) { n += 1; }
+        }
+        for e in root.paragraphs.entries {
+            if !isBullets(e.text) { n += 1; }
+        }
+        n
+    }
+
+    // State for the slider test (run serial = true).
+    sliderClock : i64 = 0;
+    sliderValue : f32 = 25.0;
+    sliderEvents : StringBuilder = ---;
+
+    BackStrip :: @OpenVariant(fluent.View) {
+        fit :: (self: *BackStrip, proposal: fluent.ProposedSize) -> fluent.Size =>
+            fluent.Size{ width = proposal.width ?? 0.0, height = proposal.height ?? 0.0 };
+
+        layout :: (self: *BackStrip, bounds: fluent.Frame) {}
+
+        render :: (self: *BackStrip, rc: *fluent.RenderContext, frame: fluent.Frame) {
+            rc.panRegion(1, fluent.Frame.make(frame.origin.x, frame.origin.y, REACH, frame.size.height), .right,
+                mem.closure(|g: *fluent.PanGesture| {
+                    s := format("back:{};", g.phase);
+                    sliderEvents.write(s);
+                    mem.free(context.allocator, s);
+                }));
+        }
+    }
+
+    sliderPtr :: (x: f32, y: f32) -> fluent.PointerEvent {
+        sliderClock += 16;
+        .{ header = .{ timeNs = sliderClock * MS }, position = .{ x = x, y = y } }
+    }
+
+    sliderStep :: (loop: *fluent.FrameLoop, ev: fluent.InputEvent) -> i64 {
+        loop.root.queue.push(ev);
+        loop.frame(sliderClock * MS);
+        (sliderValue + 0.5).(i64)
+    }
+
+    Form :: struct {
+        email: *fluent.TextInputSession;
+        password: *fluent.TextInputSession;
+        note: *fluent.TextInputSession;
+    }
+
+    tenth :: (v: f32) -> i64 => (v * 10.0 + (if v < 0.0 then -0.5 else 0.5)).(i64);
+}
+
+@test("fluent textField reflects session state, handles tap focus, IME composition, and deleteBackward") {
+    root := fluent.UiRoot.init(fluent.Size{ width = 120.0, height = 40.0 }, context.allocator);
+    defer root.deinit();
+    reports := fluent.InputQueue.init(context.allocator);
+    defer reports.deinit();
+    session := fluent.TextInputSession.init(*reports);
+    defer session.deinit();
+    doc := *session;
+
+    loop := fluent.FrameLoop.init(*root, mem.closure(||_{ doc } -> fluent.View {
+        v : fluent.View = fluent.textField(doc);
+        v
+    }), context.allocator);
+    defer loop.deinit();
+
+    loop.frame();
+    try test.expectEqual(root.snapshot.scene.nodes.len, 1);
+    try test.expect(root.snapshot.scene.nodes.items[0].type == .rect);
+    try test.expectEqual(root.snapshot.scene.nodes.items[0].frame.origin.x, 0.0);
+    try test.expectEqual(root.snapshot.scene.nodes.items[0].frame.origin.y, 12.0);
+    try test.expectEqual(root.snapshot.hitList.len, 1);
+    try test.expectEqual(root.snapshot.focusList.len, 1);
+    try test.expect(root.focus.keyboard() == null);
+
+    root.queue.push(.pointerDown(.{ position = .{ x = 20.0, y = 20.0 } }));
+    root.queue.push(.pointerUp(.{ position = .{ x = 20.0, y = 20.0 } }));
+    loop.frame();
+    try test.expect(root.focus.keyboard() != null);
+
+    root.queue.push(.text(.{ text = "ab" }));
+    loop.frame();
+    try test.expectEqual(root.snapshot.scene.nodes.len, 2);
+    try test.expectEqual(root.snapshot.scene.nodes.items[0].text, "ab");
+    try test.expectEqual(root.snapshot.scene.nodes.items[1].frame.origin.x, 16.0);
+    try fluentControlsTest.expectReports(*reports, "text:ab;");
+    loop.frame();
+    try test.expectEqual(doc.committedText(), "ab");
+    try test.expectEqual(doc.caret, 2);
+
+    root.queue.push(.composition(.{ marked = "xy", selectionStart = 1, selectionEnd = 1 }));
+    loop.frame();
+    try test.expectEqual(root.snapshot.scene.nodes.len, 4);
+    try test.expectEqual(root.snapshot.scene.nodes.items[1].text, "xy");
+    try test.expectEqual(root.snapshot.scene.nodes.items[3].frame.origin.x, 24.0);
+    try fluentControlsTest.expectReports(*reports, "comp:xy;");
+    try test.expectEqual(doc.committedText(), "ab");
+    try test.expectEqual(doc.markedText(), "xy");
+    try test.expectEqual(doc.fieldFrame.size.width, 120.0);
+    try test.expectEqual(doc.fieldFrame.size.height, 40.0);
+    try test.expectEqual(doc.caretFrame.origin.x, 24.0);
+    try test.expectEqual(doc.caretFrame.origin.y, 12.0);
+
+    doc.select(1, 1);
+    root.queue.push(.composition(.{ marked = "xy", selectionStart = 2, selectionEnd = 2 }));
+    loop.frame();
+    try test.expectEqual(root.snapshot.scene.nodes.len, 5);
+    try test.expectEqual(root.snapshot.scene.nodes.items[0].text, "a");
+    try test.expectEqual(root.snapshot.scene.nodes.items[1].text, "xy");
+    try test.expectEqual(root.snapshot.scene.nodes.items[3].text, "b");
+    try test.expectEqual(root.snapshot.scene.nodes.items[4].frame.origin.x, 24.0);
+    try fluentControlsTest.expectReports(*reports, "comp:xy;");
+
+    root.queue.push(.deleteBackward(.{}));
+    loop.frame();
+    try test.expectEqual(root.snapshot.scene.nodes.len, 5);
+    try test.expectEqual(root.snapshot.scene.nodes.items[1].text, "x");
+    try test.expectEqual(root.snapshot.scene.nodes.items[4].frame.origin.x, 16.0);
+    try fluentControlsTest.expectReports(*reports, "comp:x;");
+}
+
+@test("codeField draws one cell per scalar slot, outlines active cell, and enforces capacity") {
+    root := fluent.UiRoot.init(fluent.Size{ width = 320.0, height = 100.0 }, context.allocator);
+    defer root.deinit();
+    reports := fluent.InputQueue.init(context.allocator);
+    defer reports.deinit();
+    code := fluent.TextInputSession.init(*reports, 6);
+    defer code.deinit();
+    loop := fluent.FrameLoop.init(*root, mem.closure(||_{ code = *code } -> fluent.View {
+        v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+            fluent.codeField(code);
+        };
+        v
+    }), context.allocator);
+    defer loop.deinit();
+
+    clock : i64 = 0;
+    loop.frame(0);
+    s0 := fluentControlsTest.formatCells(*root);
+    defer mem.free(context.allocator, s0);
+    try test.expectEqual(s0, "[] [] [] [] [] []");
+    try test.expectEqual(code.committedText(), "");
+
+    clock += 16;
+    root.queue.push(.pointerDown(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 30.0, y = 20.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    clock += 16;
+    root.queue.push(.pointerUp(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 30.0, y = 20.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    s1 := fluentControlsTest.formatCells(*root);
+    defer mem.free(context.allocator, s1);
+    try test.expectEqual(s1, "[*] [] [] [] [] []");
+    if k := root.focus.keyboard() {
+        try test.expect(k.keyboardType == .number);
+        try test.expect(k.contentType?! == .oneTimeCode);
+    } else {
+        try test.expect(false);
+    }
+
+    clock += 16;
+    root.queue.push(.text(.{ text = "12" }));
+    loop.frame(clock * fluentControlsTest.MS);
+    s2 := fluentControlsTest.formatCells(*root);
+    defer mem.free(context.allocator, s2);
+    try test.expectEqual(s2, "[1] [2] [*] [] [] []");
+    try test.expectEqual(code.committedText(), "12");
+
+    clock += 16;
+    root.queue.push(.text(.{ text = "34567" }));
+    loop.frame(clock * fluentControlsTest.MS);
+    s3 := fluentControlsTest.formatCells(*root);
+    defer mem.free(context.allocator, s3);
+    try test.expectEqual(s3, "[1] [2] [3] [4] [5] [6]");
+    try test.expectEqual(code.committedText(), "123456");
+
+    clock += 16;
+    root.queue.push(.deleteBackward(.{}));
+    loop.frame(clock * fluentControlsTest.MS);
+    s4 := fluentControlsTest.formatCells(*root);
+    defer mem.free(context.allocator, s4);
+    try test.expectEqual(s4, "[1] [2] [3] [4] [5] [*]");
+    try test.expectEqual(code.committedText(), "12345");
+}
+
+@test("codeField pastes from clipboard up to its cell limit") {
+    root := fluent.UiRoot.init(fluent.Size{ width = 320.0, height = 100.0 }, context.allocator);
+    defer root.deinit();
+    board := fluentControlsTest.StaticBoard{ held = "4815162" };
+    root.clipboard = (*board).(fluent.Clipboard);
+    reports := fluent.InputQueue.init(context.allocator);
+    defer reports.deinit();
+    code := fluent.TextInputSession.init(*reports, 6);
+    defer code.deinit();
+    loop := fluent.FrameLoop.init(*root, mem.closure(||_{ code = *code } -> fluent.View {
+        v : fluent.View = fluent.codeField(code);
+        v
+    }), context.allocator);
+    defer loop.deinit();
+
+    loop.frame();
+    root.queue.push(.pointerDown(.{ position = .{ x = 30.0, y = 20.0 } }));
+    root.queue.push(.pointerUp(.{ position = .{ x = 30.0, y = 20.0 } }));
+    loop.frame();
+
+    root.queue.push(.keyDown(.{ logical = .paste }));
+    loop.frame();
+    try test.expectEqual(code.committedText(), "481516");
+}
+
+@test("textField configures capitalization and autocorrection traits independently from keyboard type") {
+    root := fluent.UiRoot.init(fluent.Size{ width = 200.0, height = 20.0 }, context.allocator);
+    defer root.deinit();
+    reports := fluent.InputQueue.init(context.allocator);
+    defer reports.deinit();
+    ticker := fluent.TextInputSession.init(*reports);
+    defer ticker.deinit();
+    doc := *ticker;
+
+    loop := fluent.FrameLoop.init(*root, mem.closure(||_{ doc } -> fluent.View {
+        v : fluent.View = fluent.textField(doc, capitals = .all, correction = false);
+        v
+    }), context.allocator);
+    defer loop.deinit();
+
+    loop.frame();
+    root.queue.push(.pointerDown(.{ position = .{ x = 10.0, y = 10.0 } }));
+    root.queue.push(.pointerUp(.{ position = .{ x = 10.0, y = 10.0 } }));
+    loop.frame();
+
+    k := root.focus.keyboard()?!;
+    try test.expect(k.keyboardType == .text);
+    try test.expectEqual(k.secure, false);
+    try test.expect(k.contentType == null);
+    try test.expect(k.capitalization() == .all);
+    try test.expectEqual(k.corrects(), false);
+
+    prose : fluent.TextInputTraits = .{};
+    try test.expect(prose.capitalization() == .sentences);
+    try test.expectEqual(prose.corrects(), true);
+
+    email : fluent.TextInputTraits = .{ keyboardType = .email };
+    try test.expect(email.capitalization() == .none);
+    try test.expectEqual(email.corrects(), false);
+
+    sec : fluent.TextInputTraits = .{ secure = true, correction = true };
+    try test.expect(sec.capitalization() == .none);
+    try test.expectEqual(sec.corrects(), false);
+}
+
+@test("progressBar fills clamped share of track and omits fill at zero") {
+    root := fluent.UiRoot.init(fluent.Size{ width = 200.0, height = 100.0 }, context.allocator);
+    defer root.deinit();
+    loop := fluent.FrameLoop.init(*root, mem.closure(|| -> fluent.View {
+        v : fluent.View = fluent.vstack(10.0) {
+            fluent.ProgressBar{ progress = 0.25 };
+            fluent.ProgressBar{ progress = 1.5 };
+            fluent.ProgressBar{};
+        };
+        v
+    }), context.allocator);
+    defer loop.deinit();
+    loop.frame(0);
+
+    nodes := root.snapshot.scene.nodes.items;
+    try test.expectEqual(nodes.len, 5);
+    try test.expectEqual(nodes[0].frame.size.width, 200.0);
+    try test.expectEqual(nodes[0].frame.size.height, 4.0);
+    try test.expectEqual(nodes[0].cornerRadius, 2.0);
+    try test.expectEqual(nodes[1].frame.size.width, 50.0);
+    try test.expectEqual(nodes[1].fill.color.r, 51);
+
+    try test.expectEqual(nodes[2].frame.origin.y, 14.0);
+    try test.expectEqual(nodes[3].frame.size.width, 200.0);
+
+    try test.expectEqual(nodes[4].frame.origin.y, 28.0);
+    try test.expectEqual(nodes[4].frame.size.width, 200.0);
+}
+
+@test("secure textField draws only bullets and keeps plaintext out of scene and paragraph cache") {
+    root := fluent.UiRoot.init(fluent.Size{ width = 240.0, height = 40.0 }, context.allocator);
+    defer root.deinit();
+    reports := fluent.InputQueue.init(context.allocator);
+    defer reports.deinit();
+    session := fluent.TextInputSession.init(*reports);
+    defer session.deinit();
+    doc := *session;
+
+    loop := fluent.FrameLoop.init(*root, mem.closure(||_{ doc } -> fluent.View {
+        v : fluent.View = fluent.textField(doc, secure = true, contentType = .password);
+        v
+    }), context.allocator);
+    defer loop.deinit();
+
+    doc.insert("sésame");
+    loop.frame();
+    try test.expectEqual(root.snapshot.scene.nodes.len, 2);
+    try test.expectEqual(root.snapshot.scene.nodes.items[0].text, "••••••");
+    try test.expectEqual(root.snapshot.scene.nodes.items[0].frame.size.width, 144.0);
+    try test.expectEqual(root.snapshot.scene.nodes.items[1].frame.origin.x, 144.0);
+
+    doc.select(3, 3);
+    loop.frame();
+    try test.expectEqual(root.snapshot.scene.nodes.len, 3);
+    try test.expectEqual(root.snapshot.scene.nodes.items[0].text, "••");
+    try test.expectEqual(root.snapshot.scene.nodes.items[1].text, "••••");
+    try test.expectEqual(root.snapshot.scene.nodes.items[2].frame.origin.x, 48.0);
+
+    root.focus.requestFocus(.{ value = root.snapshot.focusList.items[0].id });
+    root.queue.push(.composition(.{ marked = "ño", selectionStart = 2, selectionEnd = 2 }));
+    loop.frame();
+    try test.expectEqual(root.snapshot.scene.nodes.len, 5);
+    try test.expectEqual(root.snapshot.scene.nodes.items[1].text, "••");
+    try test.expectEqual(root.snapshot.scene.nodes.items[4].frame.origin.x, 72.0);
+
+    try test.expectEqual(fluentControlsTest.unmaskedCount(*root), 0);
+    try test.expectEqual(doc.committedText(), "sésame");
+    try test.expectEqual(doc.markedText(), "ño");
+}
+
+@test("slider claims horizontal drag and yields vertical scroll, tap, and edge back pan", serial = true) {
+    fluentControlsTest.sliderClock = 0;
+    fluentControlsTest.sliderValue = 25.0;
+    fluentControlsTest.sliderEvents = StringBuilder.init(context.allocator);
+
+    root := fluent.UiRoot.init(fluent.Size{ width = 242.0, height = 100.0 }, context.allocator);
+    defer root.deinit();
+    loop := fluent.FrameLoop.init(*root, mem.closure(|| -> fluent.View {
+        v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+            fluent.scrollable(fluent.Rect{}, mem.closure(|g: *fluent.ScrollGesture| {
+                s := format("scroll:{};", g.phase);
+                fluentControlsTest.sliderEvents.write(s);
+                mem.free(context.allocator, s);
+            }));
+            fluent.tappable(fluent.Rect{}, mem.closure(|| {
+                fluentControlsTest.sliderEvents.write("tap;");
+            }));
+            fluent.place(fluent.slider(*fluentControlsTest.sliderValue, 0.0, 100.0), fluent.Mod{ margin = fluent.EdgeInsets.symmetric(10.0, 0.0) });
+            fluentControlsTest.BackStrip{};
+        };
+        v
+    }), context.allocator);
+    defer loop.deinit();
+    loop.frame(0);
+
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerDown(fluentControlsTest.sliderPtr(71.0, 14.0))), 25);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerMove(fluentControlsTest.sliderPtr(91.0, 15.0))), 35);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerMove(fluentControlsTest.sliderPtr(131.0, 16.0))), 55);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerMove(fluentControlsTest.sliderPtr(400.0, 16.0))), 100);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerMove(fluentControlsTest.sliderPtr(31.0, 16.0))), 5);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerMove(fluentControlsTest.sliderPtr(-100.0, 16.0))), 0);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerUp(fluentControlsTest.sliderPtr(51.0, 16.0))), 15);
+
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerDown(fluentControlsTest.sliderPtr(100.0, 14.0))), 15);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerMove(fluentControlsTest.sliderPtr(102.0, 40.0))), 15);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerUp(fluentControlsTest.sliderPtr(102.0, 60.0))), 15);
+
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerDown(fluentControlsTest.sliderPtr(150.0, 14.0))), 15);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerUp(fluentControlsTest.sliderPtr(150.0, 14.0))), 15);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerDown(fluentControlsTest.sliderPtr(150.0, 60.0))), 15);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerUp(fluentControlsTest.sliderPtr(150.0, 60.0))), 15);
+
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerDown(fluentControlsTest.sliderPtr(15.0, 14.0))), 15);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerMove(fluentControlsTest.sliderPtr(3.0, 14.0))), 9);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerUp(fluentControlsTest.sliderPtr(3.0, 14.0))), 9);
+
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerDown(fluentControlsTest.sliderPtr(15.0, 14.0))), 9);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerMove(fluentControlsTest.sliderPtr(35.0, 14.0))), 9);
+    try test.expectEqual(fluentControlsTest.sliderStep(*loop, .pointerUp(fluentControlsTest.sliderPtr(35.0, 14.0))), 9);
+
+    got := fluentControlsTest.sliderEvents.finish();
+    defer mem.free(context.allocator, got);
+    try test.expectEqual(got, "scroll:.dragStart;scroll:.dragEnd;tap;back:.began;back:.ended;");
+}
+
+@test("toggle switch animates thumb on spring, reverses mid-flight, and snaps under reduced motion") {
+    flags : [2]bool = .[false, true];
+    root := fluent.UiRoot.init(fluent.Size{ width = 200.0, height = 200.0 }, context.allocator);
+    defer root.deinit();
+    loop := fluent.FrameLoop.init(*root, mem.closure(||_{ flags = *flags } -> fluent.View {
+        v : fluent.View = fluent.vstack(10.0) {
+            fluent.toggle(*flags[0]);
+            fluent.toggle(*flags[1]);
+        };
+        v
+    }), context.allocator);
+    defer loop.deinit();
+
+    clock : i64 = 0;
+    loop.frame(0);
+    try test.expectEqual(flags[0], false);
+    try test.expectApproxEqual(root.snapshot.scene.nodes.items[1].frame.origin.x, 2.0, 0.5);
+    try test.expectEqual(flags[1], true);
+    try test.expectApproxEqual(root.snapshot.scene.nodes.items[3].frame.origin.x, 22.0, 0.5);
+
+    // Tap first toggle on.
+    clock += 16;
+    root.queue.push(.pointerDown(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 25.0, y = 15.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    clock += 16;
+    root.queue.push(.pointerUp(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 25.0, y = 15.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    try test.expectEqual(flags[0], true);
+    try test.expectApproxEqual(root.snapshot.scene.nodes.items[1].frame.origin.x, 2.0, 0.5);
+
+    wantThumbs : []f32 = .[5.0, 9.0, 13.0, 16.0];
+    for w in wantThumbs {
+        clock += 32;
+        loop.frame(clock * fluentControlsTest.MS);
+        try test.expectApproxEqual(root.snapshot.scene.nodes.items[1].frame.origin.x, w, 0.5);
+    }
+    clock += 400;
+    loop.frame(clock * fluentControlsTest.MS);
+    try test.expectApproxEqual(root.snapshot.scene.nodes.items[1].frame.origin.x, 22.0, 0.5);
+    try test.expectEqual(root.snapshot.scene.nodes.items[0].fill.color.r, 51);
+
+    // Tap off, advance 48ms, then reverse back on.
+    clock += 16;
+    root.queue.push(.pointerDown(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 25.0, y = 15.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    clock += 16;
+    root.queue.push(.pointerUp(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 25.0, y = 15.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    clock += 48;
+    loop.frame(clock * fluentControlsTest.MS);
+    try test.expectEqual(flags[0], false);
+    try test.expectApproxEqual(root.snapshot.scene.nodes.items[1].frame.origin.x, 17.0, 0.5);
+
+    clock += 16;
+    root.queue.push(.pointerDown(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 25.0, y = 15.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    clock += 16;
+    root.queue.push(.pointerUp(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 25.0, y = 15.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    try test.expectEqual(flags[0], true);
+    try test.expectApproxEqual(root.snapshot.scene.nodes.items[1].frame.origin.x, 15.0, 0.5);
+    clock += 400;
+    loop.frame(clock * fluentControlsTest.MS);
+    try test.expectApproxEqual(root.snapshot.scene.nodes.items[1].frame.origin.x, 22.0, 0.5);
+
+    // Reduced motion jumps immediately.
+    root.reduceMotion = true;
+    clock += 16;
+    root.queue.push(.pointerDown(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 25.0, y = 15.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    clock += 16;
+    root.queue.push(.pointerUp(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 25.0, y = 15.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    try test.expectEqual(flags[0], false);
+    try test.expectApproxEqual(root.snapshot.scene.nodes.items[1].frame.origin.x, 2.0, 0.5);
+}
+
+@test("textField supports keyboard caret movement, selection, clipboard copy/cut/paste, and secure blocking") {
+    root := fluent.UiRoot.init(fluent.Size{ width = 120.0, height = 40.0 }, context.allocator);
+    defer root.deinit();
+    board := fluentControlsTest.MutableBoard{ log = StringBuilder.init(context.allocator) };
+    defer board.held.deinit();
+    root.clipboard = (*board).(fluent.Clipboard);
+    reports := fluent.InputQueue.init(context.allocator);
+    defer reports.deinit();
+    session := fluent.TextInputSession.init(*reports);
+    defer session.deinit();
+    doc := *session;
+    secure := false;
+    hidden := *secure;
+
+    loop := fluent.FrameLoop.init(*root, mem.closure(||_{ doc, hidden } -> fluent.View {
+        v : fluent.View = fluent.textField(doc, secure = hidden.*);
+        v
+    }), context.allocator);
+    defer loop.deinit();
+
+    loop.frame();
+    root.queue.push(.pointerDown(.{ position = .{ x = 20.0, y = 20.0 } }));
+    root.queue.push(.pointerUp(.{ position = .{ x = 20.0, y = 20.0 } }));
+    loop.frame();
+
+    root.queue.push(.text(.{ text = "añ" }));
+    root.queue.push(.keyDown(.{ logical = .left }));
+    root.queue.push(.text(.{ text = "b" }));
+    loop.frame();
+    try test.expectEqual(doc.committedText(), "abñ");
+    try test.expectEqual(doc.caret, 2);
+
+    root.queue.push(.keyDown(.{ logical = .up }));
+    root.queue.push(.text(.{ text = "c" }));
+    root.queue.push(.keyDown(.{ logical = .down }));
+    loop.frame();
+    try test.expectEqual(doc.committedText(), "cabñ");
+    try test.expectEqual(doc.caret, 5);
+    try fluentControlsTest.expectReports(*reports, "text:añ;text:b;text:c;");
+
+    root.queue.push(.keyDown(.{ logical = .selectAll }));
+    loop.frame();
+    try test.expectEqual(root.snapshot.scene.nodes.len, 3);
+    try test.expectEqual(root.snapshot.scene.nodes.items[0].frame.size.width, 40.0);
+    try test.expectEqual(root.snapshot.scene.nodes.items[1].text, "cabñ");
+    try test.expectEqual(root.snapshot.scene.nodes.items[2].frame.origin.x, 40.0);
+
+    root.queue.push(.keyDown(.{ logical = .left }));
+    root.queue.push(.keyDown(.{ logical = .right }));
+    loop.frame();
+    try test.expectEqual(doc.caret, 1);
+
+    root.queue.push(.keyDown(.{ logical = .paste }));
+    loop.frame();
+    try test.expectEqual(doc.committedText(), "cabñ");
+
+    root.queue.push(.keyDown(.{ logical = .selectAll }));
+    root.queue.push(.keyDown(.{ logical = .copy }));
+    root.queue.push(.keyDown(.{ logical = .down }));
+    root.queue.push(.keyDown(.{ logical = .paste }));
+    loop.frame();
+    try test.expectEqual(doc.committedText(), "cabñcabñ");
+    try fluentControlsTest.expectReports(*reports, "text:cabñ;");
+
+    root.queue.push(.keyDown(.{ logical = .selectAll }));
+    root.queue.push(.keyDown(.{ logical = .cut }));
+    loop.frame();
+    try test.expectEqual(doc.committedText(), "");
+    try fluentControlsTest.expectReports(*reports, "del;del;del;del;del;del;del;del;");
+
+    secure = true;
+    root.queue.push(.text(.{ text = "pw" }));
+    root.queue.push(.keyDown(.{ logical = .selectAll }));
+    loop.frame();
+    root.queue.push(.keyDown(.{ logical = .copy }));
+    root.queue.push(.keyDown(.{ logical = .cut }));
+    loop.frame();
+    try test.expectEqual(doc.committedText(), "pw");
+
+    clipLog := board.log.finish();
+    defer mem.free(context.allocator, clipLog);
+    try test.expectEqual(clipLog, "cabñ;cabñcabñ;");
+}
+
+@test("checkbox toggles state and draws accent fill with rounded checkmark stroke when checked") {
+    on := false;
+    root := fluent.UiRoot.init(fluent.Size{ width = 100.0, height = 100.0 }, context.allocator);
+    defer root.deinit();
+    loop := fluent.FrameLoop.init(*root, mem.closure(||_{ on = *on } -> fluent.View {
+        v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+            fluent.place(fluent.checkbox(on), fluent.Mod{ margin = fluent.EdgeInsets.all(20.0) });
+        };
+        v
+    }), context.allocator);
+    defer loop.deinit();
+
+    clock : i64 = 0;
+    loop.frame(0);
+    try test.expectEqual(on, false);
+    try test.expectEqual(root.snapshot.scene.nodes.len, 1);
+    b0 := root.snapshot.scene.nodes.items[0];
+    try test.expect(b0.type == .roundedRect);
+    try test.expectEqual(b0.fill.color.a, 0);
+    try test.expectEqual(b0.strokeWidth, 2.0);
+    try test.expectEqual(b0.stroke.color.r, 140);
+
+    clock += 16;
+    root.queue.push(.pointerDown(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 30.0, y = 30.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    clock += 16;
+    root.queue.push(.pointerUp(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 30.0, y = 30.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    try test.expectEqual(on, true);
+    try test.expectEqual(root.snapshot.scene.nodes.len, 2);
+    b1 := root.snapshot.scene.nodes.items[0];
+    try test.expectEqual(b1.fill.color.r, 51);
+    try test.expectEqual(b1.fill.color.g, 102);
+    try test.expectEqual(b1.fill.color.b, 230);
+    st := root.snapshot.scene.nodes.items[1];
+    try test.expect(st.type == .strokePath);
+    pts := root.snapshot.scene.pointsOf(st.path);
+    try test.expectEqual(pts.len, 3);
+    try test.expectEqual(fluentControlsTest.tenth(pts[0].x), 254);
+    try test.expectEqual(fluentControlsTest.tenth(pts[0].y), 304);
+    try test.expectEqual(fluentControlsTest.tenth(pts[1].x), 286);
+    try test.expectEqual(fluentControlsTest.tenth(pts[1].y), 336);
+    try test.expectEqual(fluentControlsTest.tenth(pts[2].x), 350);
+    try test.expectEqual(fluentControlsTest.tenth(pts[2].y), 268);
+    try test.expectEqual(fluentControlsTest.tenth(st.strokeWidth), 24);
+    try test.expect(st.lineCap == .round);
+    try test.expect(st.lineJoin == .round);
+
+    clock += 16;
+    root.queue.push(.pointerDown(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 30.0, y = 30.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    clock += 16;
+    root.queue.push(.pointerUp(.{ header = .{ timeNs = clock * fluentControlsTest.MS }, position = .{ x = 30.0, y = 30.0 } }));
+    loop.frame(clock * fluentControlsTest.MS);
+    try test.expectEqual(on, false);
+    try test.expectEqual(root.snapshot.scene.nodes.len, 1);
+}
+
+@test("activity spinner rotates spoke alphas on frame clock including under reduced motion") {
+    root := fluent.UiRoot.init(fluent.Size{ width = 40.0, height = 40.0 }, context.allocator);
+    defer root.deinit();
+    loop := fluent.FrameLoop.init(*root, mem.closure(|| -> fluent.View {
+        v : fluent.View = fluent.zstack(fluent.ALIGN_TOP_LEADING) {
+            fluent.ActivitySpinner{};
+        };
+        v
+    }), context.allocator);
+    defer loop.deinit();
+
+    loop.frame(0);
+    try test.expectEqual(root.snapshot.scene.nodes.len, 8);
+    s0 := root.snapshot.scene.nodes.items[0];
+    ends0 := root.snapshot.scene.pointsOf(s0.path);
+    try test.expectEqual(fluentControlsTest.tenth(ends0[0].x), 100);
+    try test.expectEqual(fluentControlsTest.tenth(ends0[0].y), 52);
+    try test.expectEqual(fluentControlsTest.tenth(ends0[1].x), 100);
+    try test.expectEqual(fluentControlsTest.tenth(ends0[1].y), 12);
+    try test.expectEqual(fluentControlsTest.tenth(s0.strokeWidth), 24);
+    try test.expect(s0.lineCap == .round);
+
+    want0 : []u8 = .[255, 64, 91, 118, 146, 173, 200, 228];
+    for i in 0..8 {
+        try test.expectEqual(root.snapshot.scene.nodes.items[i].stroke.color.a, want0[i]);
+    }
+
+    loop.frame(124 * fluentControlsTest.MS);
+    try test.expectEqual(root.snapshot.scene.nodes.items[0].stroke.color.a, 255);
+
+    loop.frame(125 * fluentControlsTest.MS);
+    try test.expectEqual(root.snapshot.scene.nodes.items[0].stroke.color.a, 228);
+    try test.expectEqual(root.snapshot.scene.nodes.items[1].stroke.color.a, 255);
+
+    loop.frame(250 * fluentControlsTest.MS);
+    try test.expectEqual(root.snapshot.scene.nodes.items[2].stroke.color.a, 255);
+
+    loop.frame(1000 * fluentControlsTest.MS);
+    try test.expectEqual(root.snapshot.scene.nodes.items[0].stroke.color.a, 255);
+
+    root.reduceMotion = true;
+    loop.frame(1125 * fluentControlsTest.MS);
+    try test.expectEqual(root.snapshot.scene.nodes.items[0].stroke.color.a, 228);
+    try test.expectEqual(root.snapshot.scene.nodes.items[1].stroke.color.a, 255);
+}
+
+@test("focus router reports focused field keyboard traits and text session across tap and tab traversal") {
+    root := fluent.UiRoot.init(fluent.Size{ width = 200.0, height = 60.0 }, context.allocator);
+    defer root.deinit();
+    reports := fluent.InputQueue.init(context.allocator);
+    defer reports.deinit();
+    email := fluent.TextInputSession.init(*reports);
+    defer email.deinit();
+    password := fluent.TextInputSession.init(*reports);
+    defer password.deinit();
+    note := fluent.TextInputSession.init(*reports);
+    defer note.deinit();
+    form := fluentControlsTest.Form{ email = *email, password = *password, note = *note };
+    f := *form;
+
+    loop := fluent.FrameLoop.init(*root, mem.closure(||_{ f } -> fluent.View {
+        v : fluent.View = fluent.vstack(0.0) {
+            fluent.place(fluent.textField(f.email, keyboardType = .email, contentType = .username), fluent.Mod{ height = 20.0 });
+            fluent.place(fluent.textField(f.password, secure = true, contentType = .password), fluent.Mod{ height = 20.0 });
+            fluent.place(fluent.textField(f.note), fluent.Mod{ height = 20.0 })
+        };
+        v
+    }), context.allocator);
+    defer loop.deinit();
+
+    loop.frame();
+    try test.expect(root.focus.keyboard() == null);
+    try test.expect(root.focus.session() == null);
+
+    root.queue.push(.pointerDown(.{ position = .{ x = 10.0, y = 10.0 } }));
+    root.queue.push(.pointerUp(.{ position = .{ x = 10.0, y = 10.0 } }));
+    loop.frame();
+    k1 := root.focus.keyboard()?!;
+    try test.expect(k1.keyboardType == .email);
+    try test.expect(k1.contentType?! == .username);
+    try test.expectEqual(k1.isProse(), false);
+    try test.expect(root.focus.session() == f.email);
+
+    root.queue.push(.keyDown(.{ logical = .tab }));
+    loop.frame();
+    k2 := root.focus.keyboard()?!;
+    try test.expectEqual(k2.secure, true);
+    try test.expect(k2.contentType?! == .password);
+    try test.expectEqual(k2.isProse(), false);
+    try test.expect(root.focus.session() == f.password);
+
+    root.queue.push(.keyDown(.{ logical = .tab }));
+    loop.frame();
+    k3 := root.focus.keyboard()?!;
+    try test.expect(k3.keyboardType == .text);
+    try test.expectEqual(k3.secure, false);
+    try test.expect(k3.contentType == null);
+    try test.expectEqual(k3.isProse(), true);
+    try test.expect(root.focus.session() == f.note);
+}
