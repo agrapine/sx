@@ -27,8 +27,9 @@ PUSH_RESULTS="${PUSH_RESULTS:-0}"
 TARGET_BRANCH="${TARGET_BRANCH:-}"
 COMPETITORS="${COMPETITORS:-proa cinatra dusty-tuned genhttp-ioxide fulmine ntex actix cnetmod okena morojs}"
 CORE_PROFILES="baseline,limited-conn,json-comp,json-tls,8gbit,latency-10k,latency-1m,baseline-h2,static-h2,baseline-h2c,json-h2c,unary-grpc,unary-grpc-tls,echo-ws,echo-ws-pipeline,echo-ws-limited,async"
-# PROFILES is the name of an array in HttpArena's profiles.sh, so it does not
-# reach the HttpArena scripts (env -u PROFILES below).
+# PROFILES is the name of an array in HttpArena's profiles.sh. The HttpArena
+# scripts run in the toolbox with only the variables that `arena` passes, so
+# they do not get it.
 RUN_PROFILES="${PROFILES:-$CORE_PROFILES}"
 NETNS=sx-arena-net
 TOOLBOX_IMAGE=sx-arena-toolbox
@@ -46,7 +47,6 @@ case "$MODE" in
     *) echo "MODE must be full, sx-only, validate-only or images-only, not '$MODE'" >&2; exit 2 ;;
 esac
 
-# ── The pinned HttpArena copy ───────────────────────────────────────────
 fetch_httparena() {
     mkdir -p "$(dirname "$HTTPARENA_DIR")"
     if [ ! -d "$HTTPARENA_DIR/.git" ]; then
@@ -102,7 +102,6 @@ open(path, "w").write(text.replace(old, new, 1))
 PY
 }
 
-# ── Images ──────────────────────────────────────────────────────────────
 have_image() { [ "$REBUILD_IMAGES" != 1 ] && docker image inspect "$1" >/dev/null 2>&1; }
 
 build_image() { # image dockerfile context
@@ -144,7 +143,6 @@ build_competitor_images() {
     done
 }
 
-# ── sx ──────────────────────────────────────────────────────────────────
 build_sx() {
     if [ -z "$SX" ]; then
         log "building the sx compiler (ReleaseFast)"
@@ -162,7 +160,8 @@ build_sx() {
     log "image httparena-sx: built"
 }
 
-# ── The toolbox: HttpArena's scripts run in its network namespace ───────
+# HttpArena's scripts run in the toolbox, and each container of the run joins
+# its network namespace.
 start_toolbox() {
     docker rm -f "$NETNS" >/dev/null 2>&1 || true
     docker run -d --name "$NETNS" --cgroupns host \
