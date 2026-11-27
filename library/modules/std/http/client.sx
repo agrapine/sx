@@ -8,12 +8,13 @@
 // example).
 //
 // The surface:
-//   • `recv`/`recvOn` read Content-Length, close-delimited, or chunked
-//     responses into storage from `context.allocator`, which the
-//     ClientResponse holds until `deinit` returns it. Chunk framing is
-//     removed, and gzip/deflate is decoded incrementally unless
-//     ClientOpts.acceptCompression is false. ClientOpts.maxResponseBytes
-//     bounds the bytes a response buffers.
+//   • `recvStreamOn` reads the head of a response and gives a ClientStream,
+//     whose `next` gives the body in parts as they come. Content-Length,
+//     chunked and close-delimited framing is removed, and gzip/deflate is
+//     decoded unless ClientOpts.acceptCompression is false.
+//   • `recv`/`recvOn` read a whole response through a ClientStream into
+//     storage from `context.allocator`, which the ClientResponse holds until
+//     `deinit` returns it. ClientOpts.maxResponseBytes bounds that storage.
 //   • `send`/`sendOn` build each request in one allocation from
 //     `context.allocator` and free it before returning.
 //   • A ClientRequest's `method`, `path`, `host` and `extraHeaders` are
@@ -82,10 +83,9 @@ ClientOpts :: struct {
     // Accept-Encoding suppresses only the automatic field; decoding remains
     // enabled. False does neither and preserves every raw coding field/body.
     acceptCompression: bool = true;
-    // Bound the bytes a response buffers: its head plus its body as it
-    // arrives (chunk framing included until it is removed, decoded bytes for
-    // a content-coded body). Passing it is `ClientErr.TooLarge`. null =
-    // unbounded.
+    // Bound the bytes a response keeps: its head, plus its decoded body for
+    // a ClientResponse. A ClientStream reads its body through windows of a
+    // fixed size. Passing it is `ClientErr.TooLarge`. null = unbounded.
     maxResponseBytes: ?i64 = null;
     // Send an HTTP/2 PING after this many milliseconds with no inbound
     // traffic. Null disables keepalive PINGs.
@@ -541,10 +541,10 @@ private sameOrigin :: (origin: Url, u: Url) -> bool {
     return origin.https == u.https and origin.port == u.port and ceAsciiIeq(origin.host, u.host);
 }
 
-// `req` sent to `u` over a FRESH connection; the conn is returned (still
-// open) alongside the response for the caller to reuse or close.
-// `verifyHost` is the TLS name ("" = the URL host).
-private fetchHop :: (u: Url, req: ClientRequest, credentials: bool, opts: ClientOpts, verifyHost: string) -> (ClientConn, ClientResponse, !ClientErr) {
+// `req` sent to `u` over a FRESH connection, and the ClientStream of the
+// response, which owns the connection. `verifyHost` is the TLS name ("" =
+// the URL host).
+private fetchHop :: (u: Url, req: ClientRequest, credentials: bool, opts: ClientOpts, verifyHost: string) -> (ClientStream, !ClientErr) {
     o := opts;
     if u.https {
         if o.tls == null { raise .Tls; }   // never plaintext to an https target
@@ -557,9 +557,11 @@ private fetchHop :: (u: Url, req: ClientRequest, credentials: bool, opts: Client
     if oe { raise oe; }
     se := sendOn(*c, req, credentials);
     if se { closeConn(*c); raise se; }
-    r, re := recvOn(*c);
-    if re { closeConn(*c); raise re; }
-    return c, r;
+    h, he := readHead(*c);
+    if he { closeConn(*c); raise he; }
+    s, ce := streamOf(c, true, h);
+    if ce { closeConn(*c); raise ce; }
+    return s;
 }
 
 // Truncate at '#' — fragments never go on the wire (RFC 9112). "" → "/".
@@ -631,7 +633,8 @@ private isRedirect :: (status: i64) -> bool {
     return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
 }
 
-// Fetch `url`, following redirects per opts.maxRedirects. 301/302/303
+// Fetch `url`, following redirects per opts.maxRedirects, and give the
+// final response as a ClientStream that owns its connection. 301/302/303
 // re-issue as a bodyless GET; 307/308 preserve method + body. A relative
 // Location keeps the scheme/host/port; an absolute one re-resolves (and
 // re-verifies TLS against ITS host — an explicit opts.tlsHost pins the
@@ -650,10 +653,9 @@ private isRedirect :: (status: i64) -> bool {
 // Host, Content-Length or Transfer-Encoding raises `ClientErr.Header`
 // before any connection opens.
 //
-// Each hop's response is read into storage from `context.allocator`; a
-// redirect's is returned once its Location is copied, and the returned
-// response holds its own until `deinit`.
-private fetch :: (method: string, url: string, extraHeaders: string, body: string, opts: ClientOpts) -> (ClientResponse, !ClientErr) {
+// A redirect's connection is closed once its Location is copied, and its
+// body is not read.
+private fetchStream :: (method: string, url: string, extraHeaders: string, body: string, opts: ClientOpts) -> (ClientStream, !ClientErr) {
     u, ok := parseUrl(url);
     if !ok { raise .Url; }
     if !validFetchHeaders(extraHeaders) { raise .Header; }
@@ -666,19 +668,17 @@ private fetch :: (method: string, url: string, extraHeaders: string, body: strin
     first := true;
     while true {
         vh := if first then opts.tlsHost else "";
-        c, r, he := fetchHop(u, req, sameOrigin(origin, u), opts, vh);
-        if he { raise he; }
-        closeConn(*c);
-        if !isRedirect(r.status) or opts.maxRedirects <= 0 { return r; }
-        loc := r.header("location");
-        if loc.len == 0 { return r; }
-        status := r.status;
+        s := try fetchHop(u, req, sameOrigin(origin, u), opts, vh);
+        if !isRedirect(s.status) or opts.maxRedirects <= 0 { return s; }
+        loc := s.header("location");
+        if loc.len == 0 { return s; }
+        status := s.status;
         hops += 1;
-        if hops > opts.maxRedirects { r.deinit(); raise .Redirect; }
+        if hops > opts.maxRedirects { s.deinit(); raise .Redirect; }
         nu := resolveLocation(u, loc);
-        if nu == null { r.deinit(); raise .Url; }
+        if nu == null { s.deinit(); raise .Url; }
         owned, text, oe := ownUrl(nu);
-        r.deinit();
+        s.deinit();
         if oe { raise oe; }
         if t := target { mem.free(context.allocator, t); }
         target = text;
@@ -694,10 +694,29 @@ private fetch :: (method: string, url: string, extraHeaders: string, body: strin
     raise .Url;   // unreachable — the loop returns or raises
 }
 
+// `fetchStream`, with the body of the final response read into storage from
+// `context.allocator`, which the response holds until `deinit`.
+private fetch :: (method: string, url: string, extraHeaders: string, body: string, opts: ClientOpts) -> (ClientResponse, !ClientErr) {
+    s := try fetchStream(method, url, extraHeaders, body, opts);
+    defer s.deinit();
+    return collect(*s, opts.maxResponseBytes);
+}
+
 private CLIENT_WIRE_PIECE :: 16384;
 private CLIENT_LINE_LIMIT :: 8192;
 
-private EncodedChunkPhase :: enum {
+// How the body of a response is delimited on the wire.
+private BodyFraming :: enum {
+    // HEAD, 204 and 304: the response has no body.
+    none;
+    // `Content-Length` bytes.
+    length;
+    chunked;
+    // The bytes until the server closes the connection.
+    close;
+}
+
+private ChunkPhase :: enum {
     size;
     extension;
     sizeLf;
@@ -706,7 +725,6 @@ private EncodedChunkPhase :: enum {
     dataLf;
     trailer;
     trailerLf;
-    done;
 }
 
 // Feed one content-coded payload span into the decoder. The returned counts
@@ -743,16 +761,6 @@ private growResponse :: (buf: []u8, want: i64, limit: ?i64) -> ([]u8, !ClientErr
     return grown;
 }
 
-// The unwritten tail of `buf.*` from `at`, grown first when it is empty;
-// "" once `buf.*` has reached `limit`.
-private outputWindow :: (buf: *[]u8, at: i64, limit: ?i64) -> (string, !ClientErr) {
-    if at >= buf.len {
-        if l := limit { if buf.len >= l { return ""; } }
-        buf.* = try growResponse(buf.*, at + 1, limit);
-    }
-    return buf.*[at ..];
-}
-
 // Header compaction leaves the decoded body at its original headEnd;
 // only the public headersRaw view shrinks.
 private normalizeDecodedHeaders :: (raw: [*]u8, len: i64) -> i64 {
@@ -782,196 +790,6 @@ private normalizeDecodedHeaders :: (raw: [*]u8, len: i64) -> i64 {
     writeAt
 }
 
-// Decode a gzip/deflate response while its transfer framing is read. The
-// decoded body lands in `buf.*` from `headEnd`, growing it up to `limit`;
-// compressed wire bytes live only in one 16 KiB stack window, so chunked and
-// close-delimited responses do not require buffering their encoded form.
-// `initial` is the body prefix that arrived with the header read and is
-// copied before output can overwrite it.
-private recvEncodedBody :: (conn: *ClientConn, buf: *[]u8, limit: ?i64, headEnd: i64,
-                      initial: string, contentLen: i64, chunked: bool,
-                      contentEncoding: Encoding) -> (i64, !ClientErr) {
-    outputCap : i64 = i64.max;
-    if l := limit { outputCap = l - headEnd; }
-    decoder := Decoder.init(contentEncoding, outputCap, context.allocator) catch |e| {
-        if e == .AllocationFailed { raise .Allocation; }
-        raise .Recv;
-    };
-    defer decoder.deinit();
-
-    wire : [CLIENT_WIRE_PIECE]u8 = ---;
-    if initial.len > CLIENT_WIRE_PIECE { raise .TooLarge; }
-    if initial.len > 0 { c.memcpy(*wire[0], initial.ptr, initial.len); }
-    wireAt : i64 = 0;
-    wireLen : i64 = initial.len;
-    outputAt : i64 = 0;
-    transferDone := false;
-    decoderDone := false;
-    fixedLeft := contentLen;
-
-    phase := EncodedChunkPhase.size;
-    chunkSize: i64 = 0;
-    chunkLeft: i64 = 0;
-    sizeDigits : i64 = 0;
-    lineLen : i64 = 0;
-
-    while !transferDone {
-        // Content-Length is a wire-length delimiter. A zero-length encoded
-        // body is still passed to finish below, which correctly rejects a
-        // missing gzip/zlib stream.
-        if !chunked and contentLen >= 0 and fixedLeft == 0 {
-            if wireAt != wireLen { raise .Recv; }
-            transferDone = true;
-            break;
-        }
-
-        if wireAt >= wireLen {
-            n := connReadStep(conn, *wire[0], CLIENT_WIRE_PIECE);
-            if n < 0 { raise .Recv; }
-            if n == 0 {
-                if chunked or contentLen >= 0 { raise .Recv; }
-                transferDone = true; // close-delimited body
-                break;
-            }
-            wireAt = 0;
-            wireLen = n;
-        }
-
-        if !chunked {
-            take := wireLen - wireAt;
-            if contentLen >= 0 and take > fixedLeft { take = fixedLeft; }
-            if decoderDone and take > 0 { raise .Recv; }
-            while take > 0 {
-                output := try outputWindow(buf, headEnd + outputAt, limit);
-                consumed, produced, done := try feedContentDecoder(*decoder,
-                    string{ ptr = *wire[wireAt], len = take }, output);
-                wireAt += consumed;
-                take -= consumed;
-                if contentLen >= 0 { fixedLeft -= consumed; }
-                outputAt += produced;
-                if done {
-                    decoderDone = true;
-                    if take > 0 { raise .Recv; }
-                }
-                if outputAt >= outputCap and !decoderDone and take > 0 { raise .TooLarge; }
-                if consumed == 0 and produced == 0 { raise .Recv; }
-            }
-            continue;
-        }
-
-        // Incremental chunked transfer parser. Only chunk DATA is handed to
-        // the content decoder; size lines, extensions, CRLF and trailers are
-        // validated and discarded in bounded state.
-        if phase == .data {
-            available := wireLen - wireAt;
-            take := if available < chunkLeft then available else chunkLeft;
-            if decoderDone and take > 0 { raise .Recv; }
-            while take > 0 {
-                output := try outputWindow(buf, headEnd + outputAt, limit);
-                consumed, produced, done := try feedContentDecoder(*decoder,
-                    string{ ptr = *wire[wireAt], len = take }, output);
-                wireAt += consumed;
-                take -= consumed;
-                chunkLeft -= consumed;
-                outputAt += produced;
-                if done {
-                    decoderDone = true;
-                    if take > 0 or chunkLeft > 0 { raise .Recv; }
-                }
-                if outputAt >= outputCap and !decoderDone and take > 0 { raise .TooLarge; }
-                if consumed == 0 and produced == 0 { raise .Recv; }
-            }
-            if chunkLeft == 0 { phase = .dataCr; }
-            continue;
-        }
-
-        b := wire[wireAt];
-        wireAt += 1;
-        if phase == .size {
-            if digit := encoding.hexValue(b) {
-                if chunkSize > 0x07FFFFFFFFFFFFFF { raise .Recv; }
-                chunkSize = chunkSize * 16 + digit;
-                sizeDigits += 1;
-                lineLen += 1;
-                if lineLen > CLIENT_LINE_LIMIT { raise .Recv; }
-            } else if b == ';' and sizeDigits > 0 {
-                phase = .extension;
-                lineLen += 1;
-            } else if b == '\r' and sizeDigits > 0 {
-                phase = .sizeLf;
-            } else {
-                raise .Recv;
-            }
-            continue;
-        }
-        if phase == .extension {
-            if b == '\r' { phase = .sizeLf; }
-            else {
-                if b == '\n' { raise .Recv; }
-                lineLen += 1;
-                if lineLen > CLIENT_LINE_LIMIT { raise .Recv; }
-            }
-            continue;
-        }
-        if phase == .sizeLf {
-            if b != '\n' { raise .Recv; }
-            if chunkSize == 0 {
-                phase = .trailer;
-                lineLen = 0;
-            } else {
-                chunkLeft = chunkSize;
-                phase = .data;
-            }
-            continue;
-        }
-        if phase == .dataCr {
-            if b != '\r' { raise .Recv; }
-            phase = .dataLf;
-            continue;
-        }
-        if phase == .dataLf {
-            if b != '\n' { raise .Recv; }
-            phase = .size;
-            chunkSize = 0;
-            sizeDigits = 0;
-            lineLen = 0;
-            continue;
-        }
-        if phase == .trailer {
-            if b == '\r' { phase = .trailerLf; }
-            else {
-                if b == '\n' { raise .Recv; }
-                lineLen += 1;
-                if lineLen > CLIENT_LINE_LIMIT { raise .Recv; }
-            }
-            continue;
-        }
-        if phase == .trailerLf {
-            if b != '\n' { raise .Recv; }
-            if lineLen == 0 {
-                phase = .done;
-                if wireAt != wireLen { raise .Recv; }
-                transferDone = true;
-            } else {
-                lineLen = 0;
-                phase = .trailer;
-            }
-            continue;
-        }
-        raise .Recv;
-    }
-
-    while !decoderDone {
-        output := try outputWindow(buf, headEnd + outputAt, limit);
-        produced, done := try finishContentDecoder(*decoder, output);
-        outputAt += produced;
-        decoderDone = done;
-        if !done and outputAt >= outputCap { raise .TooLarge; }
-        if !done and produced == 0 { raise .Recv; }
-    }
-    outputAt
-}
-
 private validContentLength :: (value: string) -> (i64, bool) {
     if value.len == 0 { return 0, false; }
     result : i64 = 0;
@@ -987,19 +805,42 @@ private validContentLength :: (value: string) -> (i64, bool) {
     return result, true;
 }
 
-// Read a full response on an open ClientConn. The status and request method are
-// known before body framing is chosen: HEAD and 1xx/204/304 never consume a
-// body, and informational heads are consumed until the final response.
-private responseHeadEnd :: (buf: [*]u8, len: i64) -> i64 {
+private responseHeadEnd :: (buf: [*]u8, len: i64) -> ?i64 {
     i : i64 = 0;
     while i + 3 < len {
         if buf[i] == '\r' and buf[i+1] == '\n' and buf[i+2] == '\r' and buf[i+3] == '\n' { return i + 4; }
         i += 1;
     }
-    -1
+    null
 }
 
-private recvOn :: (conn: *ClientConn) -> (ClientResponse, !ClientErr) {
+// The length of the status line at the start of `head`, which holds a
+// CRLF.
+private statusLineLength :: (head: []u8) -> i64 {
+    sl : i64 = 0;
+    while !(head[sl] == '\r' and head[sl + 1] == '\n') { sl += 1; }
+    sl
+}
+
+// The head of a final response in `buf`, from `context.allocator`: the
+// status line, its CRLF, the fields up to `headEnd - 2`, the blank line,
+// and from `headEnd` to `total` the first bytes after the head.
+private ResponseHead :: struct {
+    buf: []u8;
+    total: i64;
+    headEnd: i64;
+    statusLineLen: i64;
+    status: i64;
+    framing: BodyFraming = .close;
+    contentLen: i64 = 0;
+    encoding: Encoding = .identity;
+}
+
+// Reads the head of the final response on `conn`. Informational heads are
+// consumed. The request method and the status choose the framing of the
+// body before Content-Length and Transfer-Encoding do: HEAD and 204/304
+// have no body.
+private readHead :: (conn: *ClientConn) -> (ResponseHead, !ClientErr) {
     limit := conn.maxResponseBytes;
     firstCap : i64 = CLIENT_WIRE_PIECE;
     if l := limit { if l < firstCap { firstCap = l; } }
@@ -1007,111 +848,66 @@ private recvOn :: (conn: *ClientConn) -> (ClientResponse, !ClientErr) {
     if buf.ptr == null and firstCap > 0 { raise .Allocation; }
     kept := false;
     defer if !kept mem.free(context.allocator, buf);
-    total : i64 = 0;
-    headEnd : i64 = -1;
-    headerStart : i64 = 0;
-    statusLineLen : i64 = 0;
-    contentLen : i64 = -1;
-    chunked := false;
-    scan : ChunkScan = .{};
-    decoded : i64 = -1;
-    encoding := Encoding.identity;
-    decodedFrom : ?ContentCoding = null;
-    normalizedHeadersLen : i64 = -1;
-    finalStatus: i64 = 0;
     requestWasHead := conn.requestWasHead;
     conn.requestWasHead = false;
     sawInformational := false;
+    total : i64 = 0;
 
     while true {
-        // Parse any complete head already buffered. This runs before another
-        // read so a coalesced 1xx + final response cannot block waiting for
-        // bytes that are already buffered.
-        if headEnd < 0 { headEnd = responseHeadEnd(buf.ptr, total); }
-        if headEnd >= 0 and finalStatus == 0 {
+        // A coalesced 1xx and final response are parsed before the next
+        // read, which would wait for bytes that are already here.
+        if headEnd := responseHeadEnd(buf.ptr, total) {
             sl : i64 = 0;
             while sl + 1 < headEnd and !(buf[sl] == '\r' and buf[sl+1] == '\n') { sl += 1; }
             if sl + 1 >= headEnd { raise .BadStatus; }
             code, _ := parseStatusLine(buf[0 .. sl]);
             if code == 0 { raise .BadStatus; }
-
             if code >= 100 and code < 200 {
                 remaining := total - headEnd;
                 if remaining > 0 { c.memmove(buf.ptr, *buf[headEnd], remaining); }
                 total = remaining;
-                headEnd = -1;
                 sawInformational = true;
                 continue;
             }
-
-            finalStatus = code;
-            statusLineLen = sl;
-            headerStart = sl + 2;
-            hdrs := buf[headerStart .. headEnd - 2];
-
-            if !(requestWasHead or code == 204 or code == 304) {
-                tmp : Request = .{ headersRaw = hdrs };
-                teCount := countHeader(*tmp, "transfer-encoding");
-                clCount := countHeader(*tmp, "content-length");
-                if teCount > 1 or clCount > 1 { raise .Recv; }
-                if teCount > 0 and clCount > 0 { raise .Recv; }
-                te := findHeader(*tmp, "transfer-encoding");
-                if te.len > 0 {
-                    if !teIsChunked(te) { raise .Recv; }
-                    chunked = true;
-                } else {
-                    cl := findHeader(*tmp, "content-length");
-                    if clCount > 0 {
-                        v, valid := validContentLength(cl);
-                        if !valid { raise .Recv; }
-                        contentLen = v;
-                    }
-                }
-
-                rangeResponse := code == 206 or code == 416 or hasHeader(hdrs, "content-range");
-                if conn.acceptCompression and !rangeResponse {
-                    ceCount := countHeader(*tmp, "content-encoding");
-                    if ceCount > 0 {
-                        if ceCount != 1 { raise .Recv; }
-                        encoding = parseContentEncoding(findHeader(*tmp, "content-encoding"));
-                        if encoding == .unacceptable { raise .Recv; }
-                    }
-                    if encoding != .identity {
-                        decoded = try recvEncodedBody(conn, *buf, limit, headEnd,
-                            buf[headEnd .. total], contentLen, chunked, encoding);
-                        decodedFrom = if encoding == .gzip then ContentCoding.gzip else ContentCoding.deflate;
-                        normalizedHeadersLen = normalizeDecodedHeaders(*buf[headerStart], headEnd - 2 - headerStart);
-                        total = headEnd + decoded;
-                        break;
-                    }
+            h : ResponseHead = .{ buf = buf, total = total, headEnd = headEnd, statusLineLen = sl, status = code };
+            if requestWasHead or code == 204 or code == 304 {
+                h.framing = .none;
+                kept = true;
+                return h;
+            }
+            hdrs := buf[sl + 2 .. headEnd - 2];
+            tmp : Request = .{ headersRaw = hdrs };
+            teCount := countHeader(*tmp, "transfer-encoding");
+            clCount := countHeader(*tmp, "content-length");
+            if teCount > 1 or clCount > 1 { raise .Recv; }
+            if teCount > 0 and clCount > 0 { raise .Recv; }
+            if teCount > 0 {
+                if !teIsChunked(findHeader(*tmp, "transfer-encoding")) { raise .Recv; }
+                h.framing = .chunked;
+            } else if clCount > 0 {
+                v, valid := validContentLength(findHeader(*tmp, "content-length"));
+                if !valid { raise .Recv; }
+                h.framing = .length;
+                h.contentLen = v;
+            }
+            rangeResponse := code == 206 or code == 416 or hasHeader(hdrs, "content-range");
+            if conn.acceptCompression and !rangeResponse {
+                ceCount := countHeader(*tmp, "content-encoding");
+                if ceCount > 0 {
+                    if ceCount != 1 { raise .Recv; }
+                    h.encoding = parseContentEncoding(findHeader(*tmp, "content-encoding"));
+                    if h.encoding == .unacceptable { raise .Recv; }
                 }
             }
+            kept = true;
+            return h;
         }
 
-        if headEnd >= 0 and finalStatus > 0 {
-            bodyless := requestWasHead or finalStatus == 204 or finalStatus == 304;
-            if bodyless {
-                total = headEnd;
-                decoded = 0;
-                break;
-            }
-            if chunked {
-                maxBody : i64 = i64.max;
-                if l := limit { maxBody = l - headEnd; }
-                r := decodeChunked(*buf[headEnd], total - headEnd, maxBody, scan);
-                if r.status == ChunkStatus.OK { decoded = r.decodedLen; break; }
-                if r.status == ChunkStatus.TOO_BIG { raise .TooLarge; }
-                if r.status != ChunkStatus.NEED_MORE { raise .Recv; }
-                scan.rp = r.resumeRp;
-                scan.decoded = r.resumeDecoded;
-            } else if contentLen >= 0 and total - headEnd >= contentLen {
-                break;
-            }
-        }
-
+        // Each read of the head takes at most one window of bytes, so the
+        // bytes after the head fit the wire window of a ClientStream.
         buf = try growResponse(buf, total + 1, limit);
         room := buf.len - total;
-        if headEnd < 0 and room > CLIENT_WIRE_PIECE { room = CLIENT_WIRE_PIECE; }
+        if room > CLIENT_WIRE_PIECE { room = CLIENT_WIRE_PIECE; }
         n := connReadStep(conn, *buf[total], room);
         if n == READ_RESET and total == 0 and !sawInformational { raise .Closed; }
         if n < 0 { raise .Recv; }
@@ -1120,30 +916,278 @@ private recvOn :: (conn: *ClientConn) -> (ClientResponse, !ClientErr) {
                 if sawInformational { raise .Recv; }
                 raise .Closed;
             }
-            if headEnd < 0 { raise .BadStatus; }
-            if chunked { raise .Recv; }
-            if contentLen >= 0 and total - headEnd < contentLen { raise .Recv; }
-            break;
+            raise .BadStatus;
         }
         total += n;
     }
-    if headEnd < 0 or finalStatus == 0 { raise .BadStatus; }
+    raise .BadStatus;
+}
 
-    bodyLen := if decoded >= 0 then decoded
-                else if contentLen >= 0 then contentLen
-                else total - headEnd;
-    headersLen := if normalizedHeadersLen >= 0 then normalizedHeadersLen else headEnd - 2 - headerStart;
-    _, reason := parseStatusLine(buf[0 .. statusLineLen]);
+// A response whose body is read in parts. `next` gives each part of the
+// decoded body as it comes. `storage`, from `a`, holds the head, then a
+// window of wire bytes, then for a content-coded body a window of decoded
+// bytes, until `deinit` returns it.
+ClientStream :: struct {
+    status: i64 = 0;
+    reason: string = "";
+    headersRaw: string = "";
+    // As ClientResponse.decodedFrom.
+    decodedFrom: ?ContentCoding = null;
+    // The connection the body is read from. `deinit` closes it when
+    // `owned` is set: `fetchStream` opened it.
+    conn: ClientConn;
+    owned: bool = false;
+    storage: []u8;
+    a: Allocator;
+    private framing: BodyFraming;
+    // The end of the head: the wire window starts here.
+    private wire: i64;
+    // The unparsed wire bytes are `wireAt .. wireLen` of the wire window.
+    private wireAt: i64 = 0;
+    private wireLen: i64 = 0;
+    // The bytes of the Content-Length body or of the current chunk that
+    // `next` did not give, or the size of the chunk that its size line gives.
+    private left: i64 = 0;
+    private phase: ChunkPhase = .size;
+    private sizeDigits: i64 = 0;
+    private lineLen: i64 = 0;
+    // The framing reached the end of the body.
+    private transferDone: bool = false;
+    // From `a`.
+    private decoder: ?*Decoder = null;
+    private decoderDone: bool = false;
+
+    // The next part of the body: a view into `storage`, good until the next
+    // call. Null at the end of the body. Reads the connection when no bytes
+    // of the body wait in the stream.
+    next :: (self: *ClientStream) -> (?string, !ClientErr) {
+        if self.decoder == null {
+            got := try self.span();
+            part := got ?? return null;
+            self.take(part.len);
+            return part;
+        }
+        out := self.storage[self.wire + CLIENT_WIRE_PIECE ..];
+        while true {
+            got := try self.span();
+            if part := got {
+                if self.decoderDone { raise .Recv; }
+                consumed, produced, done := try feedContentDecoder(self.decoder?!, part, out);
+                self.take(consumed);
+                if done { self.decoderDone = true; }
+                if produced > 0 { return out[0 .. produced]; }
+                if consumed == 0 { raise .Recv; }
+                continue;
+            }
+            if self.decoderDone { return null; }
+            produced, done := try finishContentDecoder(self.decoder?!, out);
+            self.decoderDone = done;
+            if produced > 0 { return out[0 .. produced]; }
+            if !done { raise .Recv; }
+            return null;
+        }
+        null
+    }
+
+    // Case-insensitive header lookup (`name` lowercase): the value, borrowed
+    // from `headersRaw`; "" when absent.
+    header :: (self: *ClientStream, name: string) -> string {
+        req : Request = .{ headersRaw = self.headersRaw };
+        return findHeader(*req, name);
+    }
+
+    deinit :: (self: *ClientStream) {
+        if d := self.decoder {
+            d.deinit();
+            mem.free(self.a, d);
+        }
+        mem.free(self.a, self.storage);
+        if self.owned { closeConn(*self.conn); }
+    }
+}
+
+// The body bytes that the wire window holds next, once the chunk
+// framing before them is parsed: at most the bytes left of the
+// Content-Length body or of the chunk. Reads the connection while the
+// window holds none. Null at the end of the body.
+private span :: ufcs (self: *ClientStream) -> (?string, !ClientErr) {
+    while !self.transferDone {
+        if self.wireAt == self.wireLen {
+            try self.fill();
+            continue;
+        }
+        if self.framing == .chunked and self.phase != .data {
+            try self.frame(self.storage[self.wire + self.wireAt]);
+            self.wireAt += 1;
+            continue;
+        }
+        n := self.wireLen - self.wireAt;
+        if self.framing != .close and n > self.left { n = self.left; }
+        at := self.wire + self.wireAt;
+        return self.storage[at .. at + n];
+    }
+    null
+}
+
+// Takes the first `n` bytes of the span.
+private take :: ufcs (self: *ClientStream, n: i64) {
+    self.wireAt += n;
+    if self.framing == .close { return; }
+    self.left -= n;
+    if self.left > 0 { return; }
+    if self.framing == .length { self.transferDone = true; }
+    else { self.phase = .dataCr; }
+}
+
+// Reads the next wire bytes into the empty window. The end of the
+// stream ends a close-delimited body, and cuts any other.
+private fill :: ufcs (self: *ClientStream) -> !ClientErr {
+    n := connReadStep(*self.conn, *self.storage[self.wire], CLIENT_WIRE_PIECE);
+    if n < 0 { raise .Recv; }
+    if n == 0 {
+        if self.framing != .close { raise .Recv; }
+        self.transferDone = true;
+        return;
+    }
+    self.wireAt = 0;
+    self.wireLen = n;
+}
+
+// Parses byte `b` of the chunk framing: a size line, the CRLF after the
+// data of a chunk, or the trailer section.
+private frame :: ufcs (self: *ClientStream, b: u8) -> !ClientErr {
+    if self.phase == .size {
+        if digit := encoding.hexValue(b) {
+            if self.left > 0x07FFFFFFFFFFFFFF { raise .Recv; }
+            self.left = self.left * 16 + digit;
+            self.sizeDigits += 1;
+            self.lineLen += 1;
+            if self.lineLen > CLIENT_LINE_LIMIT { raise .Recv; }
+        } else if b == ';' and self.sizeDigits > 0 {
+            self.phase = .extension;
+            self.lineLen += 1;
+        } else if b == '\r' and self.sizeDigits > 0 {
+            self.phase = .sizeLf;
+        } else {
+            raise .Recv;
+        }
+        return;
+    }
+    if self.phase == .extension {
+        if b == '\r' { self.phase = .sizeLf; return; }
+        if b == '\n' { raise .Recv; }
+        self.lineLen += 1;
+        if self.lineLen > CLIENT_LINE_LIMIT { raise .Recv; }
+        return;
+    }
+    if self.phase == .sizeLf {
+        if b != '\n' { raise .Recv; }
+        self.phase = if self.left == 0 then ChunkPhase.trailer else ChunkPhase.data;
+        self.lineLen = 0;
+        return;
+    }
+    if self.phase == .dataCr {
+        if b != '\r' { raise .Recv; }
+        self.phase = .dataLf;
+        return;
+    }
+    if self.phase == .dataLf {
+        if b != '\n' { raise .Recv; }
+        self.phase = .size;
+        self.sizeDigits = 0;
+        return;
+    }
+    if self.phase == .trailer {
+        if b == '\r' { self.phase = .trailerLf; return; }
+        if b == '\n' { raise .Recv; }
+        self.lineLen += 1;
+        if self.lineLen > CLIENT_LINE_LIMIT { raise .Recv; }
+        return;
+    }
+    if b != '\n' { raise .Recv; }
+    if self.lineLen == 0 { self.transferDone = true; return; }
+    self.lineLen = 0;
+    self.phase = .trailer;
+}
+
+// The ClientStream of the response `h`, read through `conn`.
+private streamOf :: (conn: ClientConn, owned: bool, h: ResponseHead) -> (ClientStream, !ClientErr) {
+    size := h.headEnd + CLIENT_WIRE_PIECE;
+    if h.encoding != .identity { size += CLIENT_WIRE_PIECE; }
+    grown := mem.resize(context.allocator, h.buf, size);
+    if grown == null { mem.free(context.allocator, h.buf); raise .Allocation; }
+    buf : []u8 = grown;
+    headerStart := h.statusLineLen + 2;
+    headersLen := h.headEnd - 2 - headerStart;
+    s : ClientStream = .{ status = h.status, conn = conn, owned = owned, storage = buf, a = context.allocator,
+                          framing = h.framing, wire = h.headEnd, wireLen = h.total - h.headEnd, left = h.contentLen };
+    if h.framing == .none or (h.framing == .length and h.contentLen == 0) { s.transferDone = true; }
+    if h.encoding != .identity {
+        d := mem.create(context.allocator, Decoder);
+        if d == null { mem.free(context.allocator, buf); raise .Allocation; }
+        d.* = Decoder.init(h.encoding, i64.max, context.allocator) catch |e| {
+            mem.free(context.allocator, d);
+            mem.free(context.allocator, buf);
+            if e == .AllocationFailed { raise .Allocation; }
+            raise .Recv;
+        };
+        s.decoder = d;
+        s.decodedFrom = if h.encoding == .gzip then ContentCoding.gzip else ContentCoding.deflate;
+        headersLen = normalizeDecodedHeaders(*buf[headerStart], headersLen);
+    }
+    _, reason := parseStatusLine(buf[0 .. h.statusLineLen]);
+    s.reason = reason;
+    s.headersRaw = buf[headerStart .. headerStart + headersLen];
+    return s;
+}
+
+// Reads the head of the response on `conn`, and gives the ClientStream that
+// reads its body. The stream reads through a copy of the handles of `conn`:
+// `conn` carries the next request once `next` gave null, and a stream given
+// up before then leaves `conn` for `closeConn` only.
+private recvStreamOn :: (conn: *ClientConn) -> (ClientStream, !ClientErr) {
+    h := try readHead(conn);
+    return streamOf(conn.*, false, h);
+}
+
+// The rest of the body of `s`, read into a ClientResponse. Its storage, from
+// `context.allocator`, holds the head of `s` and the decoded body, at most
+// `limit` bytes.
+private collect :: (s: *ClientStream, limit: ?i64) -> (ClientResponse, !ClientErr) {
+    headEnd := s.wire;
+    buf := mem.alloc(context.allocator, u8, headEnd);
+    if buf.ptr == null { raise .Allocation; }
+    kept := false;
+    defer if !kept mem.free(context.allocator, buf);
+    c.memcpy(buf.ptr, s.storage.ptr, headEnd);
+    total := headEnd;
+    while true {
+        got := try s.next();
+        part := got ?? break;
+        buf = try growResponse(buf, total + part.len, limit);
+        c.memcpy(*buf[total], part.ptr, part.len);
+        total += part.len;
+    }
+    sl := statusLineLength(buf);
+    _, reason := parseStatusLine(buf[0 .. sl]);
     kept = true;
     return ClientResponse{
-        status = finalStatus,
+        status = s.status,
         reason = reason,
-        headersRaw = buf[headerStart .. headerStart + headersLen],
-        body = buf[headEnd .. headEnd + bodyLen],
-        decodedFrom = decodedFrom,
+        headersRaw = buf[sl + 2 .. sl + 2 + s.headersRaw.len],
+        body = buf[headEnd .. total],
+        decodedFrom = s.decodedFrom,
         storage = buf,
         a = context.allocator,
     };
+}
+
+// Reads a full response on an open ClientConn into storage from
+// `context.allocator`, bounded by `conn.maxResponseBytes`.
+private recvOn :: (conn: *ClientConn) -> (ClientResponse, !ClientErr) {
+    s := try recvStreamOn(conn);
+    defer s.deinit();
+    return collect(*s, conn.maxResponseBytes);
 }
 
 // Convenience: dial ip:port, send `req`, read the response, close the
@@ -1354,9 +1398,13 @@ Client :: struct {
     }
     sendOn :: (c: *ClientConn, req: ClientRequest) -> !ClientErr { return sendOn(c, req); }
     recvOn :: (c: *ClientConn) -> (ClientResponse, !ClientErr) { return recvOn(c); }
+    recvStreamOn :: (c: *ClientConn) -> (ClientStream, !ClientErr) { return recvStreamOn(c); }
     closeConn :: (c: *ClientConn) { closeConn(c); }
     // ── (see the free `fetch`) ─────────────────────────────────
     fetch :: (method: string, url: string, extraHeaders: string, body: string, opts: ClientOpts) -> (ClientResponse, !ClientErr) {
         return fetch(method, url, extraHeaders, body, opts);
+    }
+    fetchStream :: (method: string, url: string, extraHeaders: string, body: string, opts: ClientOpts) -> (ClientStream, !ClientErr) {
+        return fetchStream(method, url, extraHeaders, body, opts);
     }
 }

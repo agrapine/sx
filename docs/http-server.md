@@ -307,6 +307,76 @@ other `websocket-*` examples.
 
 ---
 
+## Streamed responses and Server-Sent Events (client)
+
+`http.Client.recvStreamOn(conn)` reads the head of a response and gives a
+`ClientStream`. Its `next` gives the decoded body in parts as they come,
+and null at the end of the body:
+
+```sx
+s := http.Client.recvStreamOn(*conn) catch |e| { … };
+while true {
+    part := s.next() catch |e| { … };
+    bytes := part ?? break;     // a view, good until the next call
+    …
+}
+s.deinit();
+```
+
+- A part is a view into a 16 KiB window of wire bytes, or of decoded bytes
+  for a gzip or deflate body. The stream removes Content-Length, chunked
+  and close-delimited framing as `recvOn` does, and raises the same
+  `ClientErr`s.
+- The stream reads through a copy of the handles of `conn`. Once `next`
+  gave null, `conn` carries the next request. A stream given up before its
+  end leaves `conn` for `closeConn` only.
+- `http.Client.fetchStream(method, url, extraHeaders, body, opts)` follows
+  redirects as `fetch` does, and gives the final response as a
+  `ClientStream` that owns its connection: `deinit` closes it.
+- `recvOn` and `fetch` read through a `ClientStream`. For them,
+  `ClientOpts.maxResponseBytes` bounds the head plus the decoded body. For a
+  stream, it bounds the head.
+
+`std/http/sse.sx` is a client of a `text/event-stream`, with the semantics
+of the EventSource of the WHATWG HTML standard:
+
+```sx
+es := sse.open("https://host/events", "Authorization: Bearer t\r\n", opts);
+while true {
+    part := es.next() catch |e| { … break; };   // Refused, Url, Header, Canceled
+    match part {
+        case .open: { … }                       // a connection opened
+        case .message: |m| { … }                // m.type, m.data, m.lastEventId
+        case .lost: |e| { … }                   // null: the stream ended
+    }
+}
+es.close();
+```
+
+- The first `next` connects. Each request sends `Accept: text/event-stream`
+  and `Cache-Control: no-cache`, and `Last-Event-ID` once an event set one.
+  A header line of the caller that names one of these is `Error.Header`.
+- A status other than 200, or a Content-Type other than
+  `text/event-stream`, closes the client and raises `Error.Refused` with the
+  status. A later `next` raises `Error.Closed`.
+- A connection that ends, or that cannot be made, gives `.lost`. The next
+  `next` waits `retryMs` (3000 at `open`, set by a `retry` field) through
+  `context.io`, then connects again. The last event ID carries over to the
+  new connection. Call `close` instead to stop.
+- The stream is read line by line: CR, LF and CRLF end a line, a leading
+  BOM and comment lines are skipped, `data` lines are joined by LF, and an
+  `id` that holds NUL is ignored. A blank line dispatches the event, unless
+  it has no data. An event that the stream ends before its blank line is
+  not given. Invalid UTF-8 is not replaced.
+- An Event's strings are good until the next call on the client.
+  `ClientOpts.maxResponseBytes` bounds the event that the client parses:
+  past it, the connection is `.lost` with `ClientErr.TooLarge`.
+
+See `examples/http/a-client-stream-gives-each-part-of-a-body-before-the-rest-of-it-comes.sx`
+and `examples/http/sse-client-reconnects-after-the-retry-time-and-sends-the-last-event-id.sx`.
+
+---
+
 ## HTTP/2
 
 With `Config.fibers` set, `http.Server` serves HTTP/2 (RFC 9113) on a
@@ -783,6 +853,8 @@ subprocess-isolated, on macOS and validated end-to-end on aarch64-Linux.
   is what `send`/`sendOn`/`request` write. Each `ClientResponse` holds its
   bytes in storage from the `context.allocator` current at the read, until
   its `deinit`; `ClientOpts.maxResponseBytes` bounds them.
+  `recvStreamOn` and `fetchStream` give a `ClientStream` that reads the body
+  in parts, and `std/http/sse.sx` is a Server-Sent Events client on it.
   `ClientOpts.acceptCompression=false` retains the coded representation
   instead.
   `Client.fetch(method, url, extraHeaders, body, …)` adds URL parsing,
