@@ -193,6 +193,9 @@ evented :: scope {
         idleCtx: fib.sched.FiberCtx = ---;
         idleStack: Stack = ---;
         current: *Fiber = null;
+        // The fiber that switched off its stack last. The context that runs
+        // next on the thread settles it.
+        prev: *Fiber = null;
         // The FIFO list of ready fibers. Only the thread of the worker
         // touches it.
         runHead: *Fiber = null;
@@ -270,6 +273,7 @@ evented :: scope {
                 w.index = i;
                 w.idleStack = .{ block = .{ ptr = null, len = 0 } };
                 w.current = null;
+                w.prev = null;
                 w.runHead = null;
                 w.runTail = null;
                 w.ready = .{ value = null };
@@ -853,9 +857,31 @@ evented :: scope {
 
     // Saves the fiber and continues the loop of its thread. Returns when a
     // thread runs the fiber again.
+    // Switches off the stack of `f`: straight to the next fiber of the FIFO
+    // list of the worker, or to the loop of the thread where the list is
+    // empty or the worker ran `POLL_EVERY` fibers since its last poll.
     switchOut :: (f: *Fiber) {
         w := currentWorker();
-        fib.sched.swapContext(*f.ctx, *w.idleCtx);
+        w.prev = f;
+        n : *Fiber = null;
+        if w.turns < POLL_EVERY { n = popLocal(w); }
+        if n == null {
+            fib.sched.swapContext(*f.ctx, *w.idleCtx);
+        } else {
+            w.turns += 1;
+            w.current = n;
+            n.state.store(RUNNING, .relaxed);
+            trace.swap(*n.ring);
+            fib.sched.swapContext(*f.ctx, *n.ctx);
+        }
+        settlePrev(currentWorker());
+    }
+
+    settlePrev :: (w: *Worker) {
+        p := w.prev;
+        if p == null { return; }
+        w.prev = null;
+        settle(w, p);
     }
 
     bootContext :: (ctx: *fib.sched.FiberCtx, top: u64, entry: u64, arg: usize) {
@@ -866,6 +892,7 @@ evented :: scope {
     }
 
     fiberEntry :: (f: *Fiber) abi(.c) {
+        settlePrev(currentWorker());
         push f.dctx {
             if f.task == null { f.body(); } else { runTask(f.core, f.task); }
         }
@@ -876,9 +903,8 @@ evented :: scope {
     // The first switch of the first fiber starts the loop of thread 0: the
     // loop does first what that fiber left pending.
     idleEntry :: (w: *Worker) abi(.c) {
-        f := w.current;
         w.current = null;
-        settle(w, f);
+        settlePrev(w);
         idleLoop(w);
         c.abort();
     }
@@ -892,7 +918,7 @@ evented :: scope {
         fib.sched.swapContext(*w.idleCtx, *f.ctx);
         trace.swap(outer);
         w.current = null;
-        settle(w, f);
+        settlePrev(w);
     }
 
     // Does what `f` left pending when it switched off its stack.
