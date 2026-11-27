@@ -1,0 +1,231 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/process.sx";
+@import "modules/std/test.sx";
+@import "modules/ui/input.sx";
+@import "modules/platform/types.sx";
+@import "vendors/stb_image/stb_image.sx";
+
+platformHostTest :: scope {
+    tap :: (x: f32, y: f32) -> PlatformEvent =>
+        .input(.pointerDown(.{ pointer = .{ value = 1 }, position = .{ x = x, y = y } }));
+
+    textAt :: (b: *List(PlatformEvent), i: i64) -> string {
+        s := "";
+        match b.items[i] {
+            case .input: |ie| {
+                match ie {
+                    case .text: |t| { s = t.text; }
+                    else: {}
+                }
+            }
+            else: {}
+        }
+        s
+    }
+
+    showKb :: (g: *test.Golden, label: string, kb: *KeyboardOverlap) {
+        g.print("{} height {} offset {} grip {}\n", label, kb.height, kb.offset, kb.grip);
+    }
+}
+
+@test("stb_image returns null for a missing file") {
+    w : i32 = 0;
+    h : i32 = 0;
+    ch : i32 = 0;
+    img := stb_image.stbi_load("nonexistent-sx-test-image.png", *w, *h, *ch, 4);
+    try test.expect(img == null);
+}
+
+@test("fs roundtrip creates dirs, writes, reads, copies, moves, chmods, deletes, and splits paths") {
+    tmp := try test.tmpDir();
+    defer tmp.deinit();
+
+    nested := pathJoin(tmp.path, "a/b/c");
+    defer mem.free(context.allocator, nested);
+    try test.expect(fs.createDirAll(nested));
+    try test.expect(fs.exists(nested));
+
+    hello := pathJoin(tmp.path, "hello.txt");
+    defer mem.free(context.allocator, hello);
+    copyPath := pathJoin(tmp.path, "hello.copy");
+    defer mem.free(context.allocator, copyPath);
+    renamed := pathJoin(tmp.path, "renamed.txt");
+    defer mem.free(context.allocator, renamed);
+
+    try test.expect(fs.writeFile(hello, "hello fs"));
+    rOpt := fs.readFile(hello);
+    try test.expect(rOpt != null);
+    r := rOpt?!;
+    defer mem.free(context.allocator, r);
+    try test.expectEqual(r.len, 8);
+    try test.expectEqual(r, "hello fs");
+
+    try test.expect(fs.copyFile(hello, copyPath));
+    try test.expect(fs.exists(copyPath));
+    try test.expect(fs.move(copyPath, renamed));
+    try test.expect(!fs.exists(copyPath));
+    try test.expect(fs.exists(renamed));
+    try test.expect(fs.setMode(hello, 493));
+
+    try test.expect(fs.deleteFile(hello));
+    try test.expect(fs.deleteFile(renamed));
+    try test.expect(fs.deleteDir(nested));
+
+    try test.expectEqual(fs.basename("/a/b/c.txt"), "c.txt");
+    try test.expectEqual(fs.basename("foo"), "foo");
+    try test.expectEqual(fs.dirname("/a/b/c.txt"), "/a/b");
+    try test.expectEqual(fs.dirname("foo"), ".");
+}
+
+@test("process run, env, and findExecutable handle success and missing paths") {
+    r1Opt := process.run("echo hello world");
+    try test.expect(r1Opt != null);
+    r1 := r1Opt?!;
+    defer mem.free(context.allocator, r1.stdout);
+    try test.expectEqual(r1.exitCode, 0);
+    try test.expectEqual(r1.stdout, "hello world\n");
+
+    r2Opt := process.run("false");
+    try test.expect(r2Opt != null);
+    r2 := r2Opt?!;
+    defer mem.free(context.allocator, r2.stdout);
+    try test.expectEqual(r2.exitCode, 1);
+
+    try test.expect(process.env("SX_DEFINITELY_UNSET_VAR") == null);
+
+    lsOpt := process.findExecutable("ls");
+    try test.expect(lsOpt != null);
+    lsPath := lsOpt?!;
+    defer mem.free(context.allocator, lsPath);
+    try test.expect(lsPath.len >= 2);
+    try test.expectEqual(lsPath[0], '/');
+
+    try test.expect(process.findExecutable("sx_definitely_no_such_command_12345") == null);
+}
+
+@test("composeEventBatch drains live and IME events and frees copied payloads on next composition") {
+    tracker := mem.TrackingAllocator.init(context.allocator);
+    ime := InputQueue.init(tracker);
+    live : List(PlatformEvent) = .{ allocator = tracker };
+    batch : List(PlatformEvent) = .{ allocator = tracker };
+
+    live.append(platformHostTest.tap(10.0, 20.0));
+    src := "hi";
+    ime.push(.text(.{ text = src }));
+    ime.push(.deleteBackward(.{}));
+
+    first := composeEventBatch(*batch, *live, *ime);
+    try test.expectEqual(first.len, 3);
+    try test.expectEqual(live.len, 0);
+    try test.expectEqual(ime.len, 0);
+    try test.expectEqual(platformHostTest.textAt(*batch, 1), "hi");
+    try test.expect(platformHostTest.textAt(*batch, 1).ptr != src.ptr);
+
+    live.append(platformHostTest.tap(30.0, 40.0));
+    try test.expectEqual(first.len, 3);
+    try test.expectEqual(platformHostTest.textAt(*batch, 1), "hi");
+
+    freedBefore := tracker.deallocCount.load(.relaxed);
+    second := composeEventBatch(*batch, *live, *ime);
+    try test.expectEqual(second.len, 1);
+    try test.expectEqual(tracker.deallocCount.load(.relaxed) - freedBefore, 1);
+
+    batch.deinit();
+    live.deinit();
+    ime.deinit();
+    try test.expectEqual(tracker.leakCount(), 0);
+}
+
+@test("openUrl payload in event batch is freed at the next composition with zero leaks") {
+    tracker := mem.TrackingAllocator.init(context.allocator);
+    ime := InputQueue.init(tracker);
+    live : List(PlatformEvent) = .{ allocator = tracker };
+    batch : List(PlatformEvent) = .{ allocator = tracker };
+
+    live.append(.openUrl(ime.gpa.clone("sxlinks://open/42")));
+    first := composeEventBatch(*batch, *live, *ime);
+    try test.expectEqual(first.len, 1);
+    gotUrl := "";
+    match first[0] {
+        case .openUrl: |url| { gotUrl = url; }
+        else: {}
+    }
+    try test.expectEqual(gotUrl, "sxlinks://open/42");
+
+    freedBefore := tracker.deallocCount.load(.relaxed);
+    second := composeEventBatch(*batch, *live, *ime);
+    try test.expectEqual(second.len, 0);
+    try test.expectEqual(tracker.deallocCount.load(.relaxed) - freedBefore, 1);
+
+    batch.deinit();
+    live.deinit();
+    ime.deinit();
+    try test.expectEqual(tracker.leakCount(), 0);
+}
+
+@test("KeyboardOverlap tracks live edges, pan grip, settle, dismissal, and flick velocity") {
+    viewH : f32 = 800.0;
+    keyboardH : f32 = 300.0;
+    frameDt : f32 = 1.0 / 60.0;
+
+    g := test.Golden.init();
+    defer g.deinit();
+    kb : KeyboardOverlap = .{};
+
+    kb.sample(viewH, viewH);
+    platformHostTest.showKb(*g, "rest", *kb);
+    kb.sample(null, viewH);
+    platformHostTest.showKb(*g, "rest unpresented", *kb);
+    kb.sample(viewH - 10.0, viewH);
+    platformHostTest.showKb(*g, "first", *kb);
+    kb.sample(viewH - keyboardH * 0.5, viewH);
+    platformHostTest.showKb(*g, "mid", *kb);
+    kb.sample(null, viewH);
+    platformHostTest.showKb(*g, "mid unpresented", *kb);
+    kb.sample(viewH - keyboardH, viewH);
+    platformHostTest.showKb(*g, "up", *kb);
+
+    top := viewH - keyboardH;
+    kb.grab();
+    kb.track(top + 100.0, viewH);
+    kb.sample(top, viewH);
+    platformHostTest.showKb(*g, "dragged", *kb);
+
+    kb.letGo(0.0);
+    steps : i64 = 0;
+    while kb.grip != .free and steps < 120 {
+        _ = kb.advance(frameDt);
+        kb.sample(top, viewH);
+        steps += 1;
+    }
+    platformHostTest.showKb(*g, "settled", *kb);
+
+    kb.grab();
+    kb.track(viewH, viewH);
+    kb.sample(top, viewH);
+    platformHostTest.showKb(*g, "bottom", *kb);
+    g.print("bottom visible {}\n", kb.visible());
+    kb.letGo(0.0);
+    dismissals : i64 = 0;
+    steps = 0;
+    while steps < 120 {
+        if kb.advance(frameDt) { dismissals += 1; }
+        kb.sample(top, viewH);
+        steps += 1;
+    }
+    g.print("dismissals {}\n", dismissals);
+    platformHostTest.showKb(*g, "held", *kb);
+    g.print("held visible {}\n", kb.visible());
+    kb.sample(viewH, viewH);
+    platformHostTest.showKb(*g, "cleared", *kb);
+    g.print("cleared visible {}\n", kb.visible());
+
+    kb.sample(top, viewH);
+    kb.grab();
+    kb.track(top + 20.0, viewH);
+    kb.letGo(KEYBOARD_FLICK_VELOCITY + 1.0);
+    g.print("flick target {}\n", kb.settleTo);
+
+    try g.expect("expected/keyboard_overlap.txt");
+}

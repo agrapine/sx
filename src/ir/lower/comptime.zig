@@ -3817,6 +3817,20 @@ pub fn authorGlobal(self: *Lowering, author: resolver_mod.RawAuthor) ?program_in
     return self.program_index.get(.global, author.id);
 }
 
+/// Exact slot type for a selected global author. For an annotated `var_decl`,
+/// re-resolves the type annotation in the author's declaration environment so
+/// a stale TypeId in the process-wide global index cannot substitute a
+/// same-display-name type from another module.
+pub fn selectedGlobalType(self: *Lowering, author: resolver_mod.RawAuthor, gi: program_index_mod.GlobalInfo) TypeId {
+    if (author.raw == .var_decl) {
+        if (author.raw.var_decl.type_annotation) |annotation| {
+            const exact_ty = self.resolveTypeInEnvironment(self.program_index.declaration(author.id).environment, annotation);
+            if (exact_ty != .unresolved) return exact_ty;
+        }
+    }
+    return gi.ty;
+}
+
 /// The global `name` reads: a registered one, else the one a compile-time read
 /// registers for the `@run` constant `name` selects, or one reached through a
 /// const alias (`alias :: ns.global`).

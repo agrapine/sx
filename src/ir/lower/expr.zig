@@ -1561,20 +1561,49 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
         if (!self.identifierBindsVisibleValue(root)) {
             switch (self.qualifiedMemberVerdict(object_path)) {
                 .selected => |sel| {
-                    const saved_global_src = self.lexicalContext();
-                    self.setAuthorContext(sel.author.id);
-                    var global_info: ?program_index_mod.GlobalInfo = null;
-                    if (self.lookupGlobal(sel.member)) |fallback| {
-                        switch (self.selectGlobalAuthor(sel.member)) {
-                            .resolved => |g| global_info = g,
-                            .untracked => global_info = fallback,
-                            else => {},
+                    var global_info: ?program_index_mod.GlobalInfo = self.authorGlobal(sel.author);
+                    if (global_info == null) {
+                        const saved_global_src = self.lexicalContext();
+                        self.setAuthorContext(sel.author.id);
+                        if (self.lookupGlobal(sel.member)) |fallback| {
+                            switch (self.selectGlobalAuthor(sel.member)) {
+                                .resolved => |g| global_info = g,
+                                .untracked => global_info = fallback,
+                                else => {},
+                            }
                         }
+                        self.restoreLexicalContext(saved_global_src);
                     }
-                    self.restoreLexicalContext(saved_global_src);
                     if (global_info) |gi| {
-                        const value = self.builder.emit(.{ .global_get = gi.id }, gi.ty);
-                        return self.lowerFieldAccessOnType(value, gi.ty, fa.field, span);
+                        var obj_ty = self.selectedGlobalType(sel.author, gi);
+                        var obj = self.builder.emit(.{ .global_get = gi.id }, obj_ty);
+                        if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .pointer) {
+                            const pointee = self.module.types.get(obj_ty).pointer.pointee;
+                            if (!fa.is_optional) {
+                                if (fieldReadStep(self, pointee, fa.field)) |step| {
+                                    const field_ptr = if (step.in_union)
+                                        self.builder.emit(.{ .union_gep = .{ .base = obj, .field_index = step.index } }, self.module.types.ptrTo(step.ty))
+                                    else
+                                        self.builder.structGepTyped(obj, step.index, self.module.types.ptrTo(step.ty), pointee);
+                                    return self.builder.load(field_ptr, step.ty);
+                                }
+                            }
+                            obj = self.builder.load(obj, pointee);
+                            obj_ty = pointee;
+                        }
+                        if (std.mem.eql(u8, fa.field, "len") or std.mem.eql(u8, fa.field, "ptr")) {
+                            const is_special = switch (self.module.types.get(obj_ty)) {
+                                .slice, .array, .vector => true,
+                                else => false,
+                            };
+                            if (is_special) {
+                                if (std.mem.eql(u8, fa.field, "len")) return self.emitLength(obj, obj_ty);
+                                const elem_ty = self.getElementType(obj_ty);
+                                return self.builder.emit(.{ .data_ptr = .{ .operand = obj } }, self.module.types.manyPtrTo(elem_ty));
+                            }
+                        }
+                        if (fa.is_optional) return self.lowerOptionalChain(obj, fa, span);
+                        return self.lowerFieldAccessOnType(obj, obj_ty, fa.field, span);
                     }
 
                     const head_is_raw = fa.object.data.field_access.field_is_raw;
@@ -4630,9 +4659,27 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                 const base = self.indexBase(ie.object, obj_ty, narrowed_child);
                 break :blk self.builder.emit(.{ .index_gep = .{ .lhs = base, .rhs = idx } }, ptr_ty);
             }
-            // address_of(field_access) → use lowerExprAsPtr for GEP chain
-            // Handles all cases: pointer-based, index-based, nested field access
+            // address_of(field_access) → namespace-qualified globals yield `global_addr`
+            // directly (so pointer-typed globals are addressed, not loaded via `lowerExprAsPtr`);
+            // ordinary field accesses use `lowerExprAsPtr` for the GEP chain.
             if (uop.op == .address_of and (uop.operand.data == .field_access or self.fieldCall(uop.operand) != null)) {
+                if (uop.operand.data == .field_access) {
+                    if (self.qualifiedTypeName(uop.operand)) |path| {
+                        defer self.alloc.free(path);
+                        const root_end = std.mem.indexOfScalar(u8, path, '.') orelse path.len;
+                        if (!self.identifierBindsVisibleValue(path[0..root_end])) {
+                            switch (self.qualifiedMemberVerdict(path)) {
+                                .selected => |selected| if (selected.author.raw == .var_decl or selected.author.raw == .const_decl) {
+                                    if (self.authorGlobal(selected.author)) |global| {
+                                        const gty = self.selectedGlobalType(selected.author, global);
+                                        break :blk self.builder.emit(.{ .global_addr = global.id }, self.module.types.ptrTo(gty));
+                                    }
+                                },
+                                else => {},
+                            }
+                        }
+                    }
+                }
                 const inner_ty = self.inferExprType(uop.operand);
                 const ptr_ty = self.module.types.ptrTo(inner_ty);
                 const ptr = self.lowerExprAsPtr(uop.operand);

@@ -1,0 +1,1643 @@
+@import "modules/std.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/test.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/fluent.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/android.sx";
+@import "modules/platform/android_app.sx";
+@import "modules/platform/android_talkback.sx";
+@import "modules/platform/testdata/android_stubs.sx";
+
+// Label variant that speaks for TalkBack publication tests.
+TalkBackSaid :: @OpenVariant(fluent.View) {
+    label: fluent.Label;
+    says: fluent.Spoken;
+
+    fit :: (self: *TalkBackSaid, proposal: fluent.ProposedSize) -> fluent.Size => self.label.fit(proposal);
+    layout :: (self: *TalkBackSaid, bounds: fluent.Frame) { self.label.layout(bounds) }
+    render :: (self: *TalkBackSaid, rc: *fluent.RenderContext, frame: fluent.Frame) {
+        rc.say(frame, self.says);
+        self.label.render(rc, frame)
+    }
+}
+
+// ── 1. Hardware keyboard typing into focused Android field ─────────────────
+
+hwKeyTest :: scope {
+    ACTION_DOWN       :i32: 0;
+    ACTION_UP         :i32: 1;
+    KEYCODE_DPAD_LEFT :i32: 21;
+    KEYCODE_A         :i32: 29;
+    KEYCODE_B         :i32: 30;
+    KEYCODE_C         :i32: 31;
+    KEYCODE_X         :i32: 52;
+    KEYCODE_TAB       :i32: 61;
+    KEYCODE_ENTER     :i32: 66;
+    KEYCODE_DEL       :i32: 67;
+    KEYCODE_ESCAPE    :i32: 111;
+    META_SHIFT_ON     :i32: 0x1;
+    META_CTRL_ON      :i32: 0x1000;
+
+    FakeKey :: struct {
+        action: i32;
+        code: i32;
+        char: i32;
+        meta: i32;
+    }
+    FakeMethod :: struct { name: string; }
+    FakeObject :: struct { name: string; }
+
+    gView := FakeObject{ name = "view" };
+    gInputMethods := FakeObject{ name = "input methods" };
+    gClass := FakeObject{ name = "class" };
+
+    gWoken := false;
+    gTable : [229]*void = ---;
+    gTablePtr : *void = null;
+    gDown : *void = null;
+    gUp : *void = null;
+    gPlat : *AndroidPlatform = null;
+    gRoot : *fluent.UiRoot = null;
+    gLoop : *fluent.FrameLoop = null;
+    gDoc : *fluent.TextInputSession = null;
+    gOut : *test.Golden = null;
+
+    KeyMethod :: (*void, *void, i32, *void) -> bool abi(.c);
+
+    onWake :: (fd: i32, value: u64) -> i32 {
+        gWoken = true;
+        0
+    }
+
+    fakeClass :: (env: *void, name: [*:0]u8) -> *void abi(.c) { androidStubs.internClass(name) }
+    fakeObjectClass :: (env: *void, obj: *void) -> *void abi(.c) { androidStubs.intern("class", obj.(*FakeObject).name) }
+    fakeRef :: (env: *void, ref: *void) -> *void abi(.c) { ref }
+    fakeDropRef :: (env: *void, ref: *void) abi(.c) { }
+    fakePushFrame :: (env: *void, capacity: i32) -> i32 abi(.c) { 0 }
+    fakeExceptionCheck :: (env: *void) -> u8 abi(.c) { 0 }
+
+    fakeGetMethodID :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void abi(.c) {
+        androidStubs.internMethod(name, sig)
+    }
+
+    fakeCallIntMethod :: (env: *void, obj: *void, mid: *void, ...) -> i32 abi(.c) {
+        key := obj.(*FakeKey);
+        name := androidStubs.handleName(mid);
+        if name == "getAction" { return key.action; }
+        if name == "getKeyCode" { return key.code; }
+        if name == "getMetaState" { return key.meta; }
+        if name == "getUnicodeChar" { return key.char; }
+        0
+    }
+
+    fakeCallLongMethod :: (env: *void, obj: *void, mid: *void, ...) -> i64 abi(.c) { 0 }
+    fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> *void abi(.c) { obj }
+
+    fakeCallVoidMethod :: (env: *void, obj: *void, mid: *void, ...) abi(.c) {
+        gOut.print("  {}: {}\n", obj.(*FakeObject).name, androidStubs.handleName(mid));
+    }
+
+    fakeCallSuperBoolean :: (env: *void, obj: *void, cls: *void, mid: *void, ...) -> bool abi(.c) {
+        gOut.print("  super.{}\n", androidStubs.handleName(mid));
+        false
+    }
+
+    press :: (code: i32, char: i32 = 0, meta: i32 = 0) {
+        env := (*gTablePtr).(*void);
+        down := FakeKey{ action = ACTION_DOWN, code = code, char = char, meta = meta };
+        up := FakeKey{ action = ACTION_UP, code = code, char = char, meta = meta };
+        onKeyDown := gDown.(KeyMethod);
+        onKeyUp := gUp.(KeyMethod);
+        _ = onKeyDown(env, *gView, code, (*down).(*void));
+        _ = onKeyUp(env, *gView, code, (*up).(*void));
+    }
+
+    shown :: (text: string) -> string {
+        out := StringBuilder.init(context.allocator);
+        for i in 0..text.len { out.write(if text[i] == 10 then "\\n" else text[i..i + 1]); }
+        out.finish()
+    }
+
+    frame :: (what: string) {
+        gOut.print("{}:", what);
+        for e in gPlat.pollEvents() {
+            match e {
+                case .input: |ie| {
+                    match ie {
+                        case .keyDown: |k| {
+                            gOut.print(" {} down", k.logical);
+                            gRoot.queue.push(ie);
+                        }
+                        case .keyUp: |k| {
+                            gOut.print(" {} up", k.logical);
+                            gRoot.queue.push(ie);
+                        }
+                        else: {}
+                    }
+                }
+                else: {}
+            }
+        }
+        gLoop.frame();
+        gPlat.focusSession(gRoot.focus.session());
+        gOut.print(" | \"{}\"", shown(gDoc.committedText()));
+        if gDoc.isComposing() { gOut.print(" marked \"{}\"", gDoc.markedText()); }
+        gOut.print(" selection {}..{}\n", gDoc.anchor, gDoc.caret);
+        if gWoken {
+            gWoken = false;
+            _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, gPlat);
+        }
+    }
+
+    scene :: () {
+        for n in gRoot.snapshot.scene.nodes {
+            gOut.print("  {} \"{}\" at {},{} {}x{}\n", n.type, shown(n.text),
+                n.frame.origin.x.(i64), n.frame.origin.y.(i64),
+                n.frame.size.width.(i64), n.frame.size.height.(i64));
+        }
+    }
+}
+
+@test("Android hardware keyboard types into focused field", serial = true) {
+    arena := mem.Arena.init(context.allocator, 256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        androidStubs.reset();
+        androidStubs.onEventfdWrite = hwKeyTest.onWake;
+        defer androidStubs.reset();
+
+        g := test.Golden.init();
+        defer g.deinit();
+        hwKeyTest.gOut = *g;
+        hwKeyTest.gWoken = false;
+        defer {
+            hwKeyTest.gOut = null;
+            hwKeyTest.gPlat = null;
+            hwKeyTest.gRoot = null;
+            hwKeyTest.gLoop = null;
+            hwKeyTest.gDoc = null;
+            gAndroidPlat = null;
+        }
+
+        hwKeyTest.gTable[6] = @reinterpret(*void, hwKeyTest.fakeClass);
+        hwKeyTest.gTable[19] = @reinterpret(*void, hwKeyTest.fakePushFrame);
+        hwKeyTest.gTable[20] = @reinterpret(*void, hwKeyTest.fakeRef);
+        hwKeyTest.gTable[21] = @reinterpret(*void, hwKeyTest.fakeRef);
+        hwKeyTest.gTable[22] = @reinterpret(*void, hwKeyTest.fakeDropRef);
+        hwKeyTest.gTable[23] = @reinterpret(*void, hwKeyTest.fakeDropRef);
+        hwKeyTest.gTable[31] = @reinterpret(*void, hwKeyTest.fakeObjectClass);
+        hwKeyTest.gTable[33] = @reinterpret(*void, hwKeyTest.fakeGetMethodID);
+        hwKeyTest.gTable[34] = @reinterpret(*void, hwKeyTest.fakeCallObjectMethod);
+        hwKeyTest.gTable[49] = @reinterpret(*void, hwKeyTest.fakeCallIntMethod);
+        hwKeyTest.gTable[52] = @reinterpret(*void, hwKeyTest.fakeCallLongMethod);
+        hwKeyTest.gTable[61] = @reinterpret(*void, hwKeyTest.fakeCallVoidMethod);
+        hwKeyTest.gTable[67] = @reinterpret(*void, hwKeyTest.fakeCallSuperBoolean);
+        hwKeyTest.gTable[228] = @reinterpret(*void, hwKeyTest.fakeExceptionCheck);
+        hwKeyTest.gTablePtr = (*hwKeyTest.gTable[0]).(*void);
+        env := (*hwKeyTest.gTablePtr).(*void);
+
+        program := c.dlopen(null, c.RTLD_NOW)?!;
+        hwKeyTest.gDown = c.dlsym(program, "Java_co_swipelab_sx_SxSurfaceView_sx_1onKeyDown")?!;
+        hwKeyTest.gUp = c.dlsym(program, "Java_co_swipelab_sx_SxSurfaceView_sx_1onKeyUp")?!;
+
+        plat := AndroidPlatform{};
+        c.pthread_mutex_init(*plat.uiMutex, null);
+        plat.textInput = AndroidTextInput{ env = env, view = *hwKeyTest.gView, inputMethods = *hwKeyTest.gInputMethods, autofill = null };
+        plat.wakeFd = androidStubs.WAKE_FD;
+        hwKeyTest.gPlat = *plat;
+        gAndroidPlat = *plat;
+
+        session := fluent.TextInputSession.init(*plat.imeQueue);
+        hwKeyTest.gDoc = *session;
+        doc := *session;
+        root := fluent.UiRoot.init(fluent.Size{ width = 120.0, height = 40.0 }, context.allocator);
+        hwKeyTest.gRoot = *root;
+        loop := fluent.FrameLoop.init(*root, mem.closure(||_{ doc } -> fluent.View {
+            v : fluent.View = fluent.textField(doc);
+            v
+        }), context.allocator);
+        hwKeyTest.gLoop = *loop;
+
+        hwKeyTest.frame("the field draws");
+        root.queue.push(.pointerDown(.{ position = .{ x = 20.0, y = 20.0 } }));
+        root.queue.push(.pointerUp(.{ position = .{ x = 20.0, y = 20.0 } }));
+        hwKeyTest.frame("a tap focuses the field");
+
+        hwKeyTest.press(hwKeyTest.KEYCODE_A, 97);
+        hwKeyTest.press(hwKeyTest.KEYCODE_B, 98);
+        hwKeyTest.press(hwKeyTest.KEYCODE_C, 99);
+        hwKeyTest.frame("a b c");
+        hwKeyTest.frame("the next poll");
+        hwKeyTest.frame("the next poll");
+        hwKeyTest.scene();
+
+        hwKeyTest.press(hwKeyTest.KEYCODE_DPAD_LEFT);
+        hwKeyTest.press(hwKeyTest.KEYCODE_X, 88, hwKeyTest.META_SHIFT_ON);
+        hwKeyTest.frame("left, shift x");
+        hwKeyTest.frame("the next poll");
+
+        hwKeyTest.press(hwKeyTest.KEYCODE_DEL);
+        hwKeyTest.frame("backspace");
+
+        hwKeyTest.press(hwKeyTest.KEYCODE_TAB, 9);
+        hwKeyTest.frame("tab");
+
+        hwKeyTest.press(hwKeyTest.KEYCODE_A, 97, hwKeyTest.META_CTRL_ON);
+        hwKeyTest.frame("ctrl a");
+
+        hwKeyTest.press(hwKeyTest.KEYCODE_ESCAPE);
+        hwKeyTest.frame("escape");
+
+        sxAndroidQueueImeEdit(*plat, .compose(plat.imeQueue.gpa.clone("q")));
+        hwKeyTest.frame("the IME composes q");
+        hwKeyTest.press(hwKeyTest.KEYCODE_A, 97);
+        hwKeyTest.frame("a");
+
+        hwKeyTest.press(hwKeyTest.KEYCODE_ENTER, 10);
+        hwKeyTest.frame("enter");
+
+        try g.expect("expected/android_hardware_keyboard.txt");
+    }
+}
+
+// ── 2. Activity recreation attaches new view to running platform ───────────
+
+recreateTest :: scope {
+    Fake :: struct {
+        kind: string;
+        n: i64 = 0;
+        text: string = "";
+        link: string = "";
+        flags: i32 = 0;
+        on: *Fake = null;
+    }
+
+    gBundle := Fake{ kind = "bundle" };
+    gTable : [229]*void = ---;
+    gTablePtr : *void = null;
+    gOut : *test.Golden = null;
+
+    keep :: (value: Fake) -> *Fake { mem.make(context.allocator, value) }
+
+    nameOf :: (obj: *void) -> string {
+        f := obj.(*Fake);
+        if f.n == 0 { return f.kind; }
+        format("{} {}", f.kind, f.n)
+    }
+
+    kept :: (obj: *void) -> bool {
+        if androidStubs.isHandle(obj) { return false; }
+        kind := obj.(*Fake).kind;
+        kind == "view" or kind == "input methods" or kind == "autofill"
+    }
+
+    onEventfd :: () -> i32 {
+        gOut.print("  an eventfd for the looper's wake\n");
+        androidStubs.WAKE_FD
+    }
+
+    onAddFd :: (fd: i32) -> i32 {
+        gOut.print("  the looper watches fd {}\n", fd);
+        1
+    }
+
+    fakeFindClass :: (env: *void, name: [*:0]u8) -> *void abi(.c) { androidStubs.internClass(name) }
+    fakeObjectClass :: (env: *void, obj: *void) -> *void abi(.c) { androidStubs.intern("class", "object") }
+    fakePushFrame :: (env: *void, capacity: i32) -> i32 abi(.c) { 0 }
+    fakePopFrame :: (env: *void, result: *void) -> *void abi(.c) { null }
+    fakeDropLocal :: (env: *void, ref: *void) abi(.c) { }
+    fakeExceptionCheck :: (env: *void) -> u8 abi(.c) { 0 }
+
+    fakeNewGlobalRef :: (env: *void, obj: *void) -> *void abi(.c) {
+        if kept(obj) { gOut.print("  a global reference to {}\n", nameOf(obj)); }
+        obj
+    }
+
+    fakeDeleteGlobalRef :: (env: *void, ref: *void) abi(.c) {
+        if kept(ref) { gOut.print("  the global reference to {} goes\n", nameOf(ref)); }
+    }
+
+    fakeMethodId :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void abi(.c) {
+        androidStubs.internMethod(name, sig)
+    }
+
+    fakeStaticIntField :: (env: *void, cls: *void, field: *void) -> i32 abi(.c) { 34 }
+    fakeStaticFloatCall :: (env: *void, cls: *void, mid: *void, ...) -> f32 abi(.c) { 1.0 }
+
+    fakeNewObject :: (env: *void, cls: *void, mid: *void, ...) -> *void abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        if androidStubs.handleName(cls) == "co/swipelab/sx/SxSurfaceView" {
+            activity := @vaArg(*Fake, *ap);
+            return keep(Fake{ kind = "view", n = activity.n, on = activity });
+        }
+        keep(Fake{ kind = "rect" })
+    }
+
+    fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> ?*void abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        self := obj.(*Fake);
+        if name == "getSystemService" {
+            service := @vaArg(*Fake, *ap).text;
+            kind := if service == "input_method" then "input methods" else "autofill";
+            return keep(Fake{ kind = kind, n = self.n });
+        }
+        if name == "getIntent" { return self.on; }
+        if name == "getContext" { return self.on; }
+        if name == "getWindowToken" { return keep(Fake{ kind = "token", on = self }); }
+        if name == "getAction" { return keep(Fake{ kind = "string", text = self.text }); }
+        if name == "getData" { return self; }
+        if name == "toString" { return keep(Fake{ kind = "string", text = self.link }); }
+        keep(Fake{ kind = name })
+    }
+
+    fakeCallBooleanMethod :: (env: *void, obj: *void, mid: *void, ...) -> bool abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        if name == "requestFocus" { gOut.print("  {} takes the focus\n", nameOf(obj)); }
+        if name == "showSoftInput" { gOut.print("  {} shows the keyboard on {}\n", nameOf(obj), nameOf(@vaArg(*void, *ap))); }
+        if name == "hideSoftInputFromWindow" {
+            token := @vaArg(*Fake, *ap);
+            gOut.print("  {} hides the keyboard of {}\n", nameOf(obj), nameOf(token.on));
+        }
+        true
+    }
+
+    fakeCallIntMethod :: (env: *void, obj: *void, mid: *void, ...) -> i32 abi(.c) { obj.(*Fake).flags }
+
+    fakeCallVoidMethod :: (env: *void, obj: *void, mid: *void, ...) abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        if name == "restartInput" { gOut.print("  {} restarts the input of {}\n", nameOf(obj), nameOf(@vaArg(*void, *ap))); }
+        if name == "notifyViewEntered" or name == "notifyViewExited" {
+            view := @vaArg(*void, *ap);
+            id := @vaArg(i32, *ap);
+            what := if name == "notifyViewEntered" then "enters" else "exits";
+            gOut.print("  {}: field {} of {} {}\n", nameOf(obj), id, nameOf(view), what);
+        }
+    }
+
+    fakeNewString :: (env: *void, units: [*]u16, len: i32) -> *void abi(.c) {
+        text := context.allocator.alloc(u8, len);
+        for i in 0..len { text[i] = units[i].(u8); }
+        keep(Fake{ kind = "string", text = text })
+    }
+
+    fakeGetStringLength :: (env: *void, s: *void) -> i32 abi(.c) { s.(*Fake).text.len.(i32) }
+
+    fakeGetStringRegion :: (env: *void, s: *void, start: i32, len: i32, buf: [*]u16) abi(.c) {
+        text := s.(*Fake).text;
+        for i in 0..len { buf[i] = text[start + i]; }
+    }
+
+    fakeNewIntArray :: (env: *void, len: i32) -> *void abi(.c) { keep(Fake{ kind = "int[]" }) }
+
+    fakeGetIntArrayRegion :: (env: *void, array: *void, start: i32, len: i32, buf: [*]i32) abi(.c) {
+        for i in 0..len { buf[i] = 0; }
+    }
+
+    launch :: (link: string) -> *Fake {
+        keep(Fake{ kind = "intent", text = ANDROID_ACTION_VIEW, link = link })
+    }
+
+    create :: (plat: *AndroidPlatform, env: *void, n: i64, intent: *Fake, saved: *Bundle) {
+        activity := keep(Fake{ kind = "activity", n = n, on = intent });
+        androidAppAttach(plat, env, activity.(*void).(*ActivityClass), saved);
+    }
+
+    links :: (plat: *AndroidPlatform) {
+        opened := false;
+        for e in plat.pollEvents() {
+            match e {
+                case .openUrl: |url| {
+                    gOut.print("  the batch opens {}\n", url);
+                    opened = true;
+                }
+                else: {}
+            }
+        }
+        if !opened { gOut.print("  the batch opens no link\n"); }
+    }
+
+    focus :: (plat: *AndroidPlatform, session: ?*TextInputSession) {
+        if session != null {
+            plat.showKeyboard(.{ secure = true, contentType = .password });
+        } else {
+            plat.hideKeyboard();
+        }
+        plat.focusSession(session);
+        _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, plat);
+    }
+
+    platform :: () -> *AndroidPlatform {
+        plat := mem.make(context.allocator, AndroidPlatform{});
+        c.pthread_mutex_init(*plat.uiMutex, null);
+        plat
+    }
+}
+
+@test("Android activity recreation swaps view handles on running platform", serial = true) {
+    arena := mem.Arena.init(context.allocator, 256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        androidStubs.reset();
+        androidStubs.onEventfd = recreateTest.onEventfd;
+        androidStubs.onAddFd = recreateTest.onAddFd;
+        defer androidStubs.reset();
+
+        g := test.Golden.init();
+        defer g.deinit();
+        recreateTest.gOut = *g;
+        defer {
+            recreateTest.gOut = null;
+            gAndroidPlat = null;
+        }
+
+        recreateTest.gTable[6] = @reinterpret(*void, recreateTest.fakeFindClass);
+        recreateTest.gTable[19] = @reinterpret(*void, recreateTest.fakePushFrame);
+        recreateTest.gTable[20] = @reinterpret(*void, recreateTest.fakePopFrame);
+        recreateTest.gTable[21] = @reinterpret(*void, recreateTest.fakeNewGlobalRef);
+        recreateTest.gTable[22] = @reinterpret(*void, recreateTest.fakeDeleteGlobalRef);
+        recreateTest.gTable[23] = @reinterpret(*void, recreateTest.fakeDropLocal);
+        recreateTest.gTable[28] = @reinterpret(*void, recreateTest.fakeNewObject);
+        recreateTest.gTable[31] = @reinterpret(*void, recreateTest.fakeObjectClass);
+        recreateTest.gTable[33] = @reinterpret(*void, recreateTest.fakeMethodId);
+        recreateTest.gTable[34] = @reinterpret(*void, recreateTest.fakeCallObjectMethod);
+        recreateTest.gTable[37] = @reinterpret(*void, recreateTest.fakeCallBooleanMethod);
+        recreateTest.gTable[49] = @reinterpret(*void, recreateTest.fakeCallIntMethod);
+        recreateTest.gTable[61] = @reinterpret(*void, recreateTest.fakeCallVoidMethod);
+        recreateTest.gTable[113] = @reinterpret(*void, recreateTest.fakeMethodId);
+        recreateTest.gTable[135] = @reinterpret(*void, recreateTest.fakeStaticFloatCall);
+        recreateTest.gTable[144] = @reinterpret(*void, recreateTest.fakeMethodId);
+        recreateTest.gTable[150] = @reinterpret(*void, recreateTest.fakeStaticIntField);
+        recreateTest.gTable[163] = @reinterpret(*void, recreateTest.fakeNewString);
+        recreateTest.gTable[164] = @reinterpret(*void, recreateTest.fakeGetStringLength);
+        recreateTest.gTable[179] = @reinterpret(*void, recreateTest.fakeNewIntArray);
+        recreateTest.gTable[203] = @reinterpret(*void, recreateTest.fakeGetIntArrayRegion);
+        recreateTest.gTable[220] = @reinterpret(*void, recreateTest.fakeGetStringRegion);
+        recreateTest.gTable[228] = @reinterpret(*void, recreateTest.fakeExceptionCheck);
+        recreateTest.gTablePtr = (*recreateTest.gTable[0]).(*void);
+        env := (*recreateTest.gTablePtr).(*void);
+
+        plat := recreateTest.platform();
+        queue := InputQueue.init();
+        defer queue.deinit();
+        password := TextInputSession.init(*queue);
+        defer password.deinit();
+        password.fieldFrame = Frame.make(20.0, 300.0, 260.0, 44.0);
+        first := recreateTest.launch("sxlinks://open/1");
+
+        push .{ jni = env } {
+            g.line("the first Activity, launched with a link:");
+            recreateTest.create(plat, env, 1, first, null);
+            recreateTest.links(plat);
+
+            g.line("a password field takes the focus:");
+            recreateTest.focus(plat, *password);
+
+            g.line("Android makes the Activity again from its saved state:");
+            recreateTest.create(plat, env, 2, first, (*recreateTest.gBundle).(*void).(*Bundle));
+            recreateTest.links(plat);
+
+            g.line("the keyboard went down with the last window, and the field lets the focus go:");
+            recreateTest.focus(plat, null);
+
+            g.line("the field takes the focus again:");
+            recreateTest.focus(plat, *password);
+
+            g.line("an Activity launched after the last one finished, with a link:");
+            recreateTest.create(plat, env, 3, recreateTest.launch("sxlinks://open/3"), null);
+            recreateTest.links(plat);
+
+            g.line("Android makes the process again and the Activity from its saved state:");
+            restored := recreateTest.platform();
+            recreateTest.create(restored, env, 4, first, (*recreateTest.gBundle).(*void).(*Bundle));
+            recreateTest.links(restored);
+        }
+
+        try g.expect("expected/android_activity_recreation.txt");
+    }
+}
+
+// ── 3. Android autofill virtual child lifecycle ────────────────────────────
+
+autofillTest :: scope {
+    FakeObject :: struct { name: string; }
+    FakeMethod :: struct { name: string; }
+    FakeString :: struct { text: string; }
+    FakeArray :: struct { items: [4]string; len: i64; }
+
+    gView := FakeObject{ name = "view" };
+    gInputMethods := FakeObject{ name = "input methods" };
+    gAutofill := FakeObject{ name = "autofill" };
+    gStructure := FakeObject{ name = "structure" };
+    gChild := FakeObject{ name = "child" };
+    gParentId := FakeObject{ name = "parent id" };
+    gToken := FakeObject{ name = "token" };
+    gClass := FakeObject{ name = "class" };
+    gLocation := FakeObject{ name = "location" };
+    gFilled := FakeObject{ name = "filled values" };
+
+    gRect : [4]i32 = ---;
+    gRectObject := FakeObject{ name = "rect" };
+    gArray : *FakeArray = null;
+    gString : *FakeString = null;
+    gValues : [2]*FakeString = ---;
+    gKeys : [2]i32 = ---;
+
+    VIEW_TOP :i32: 48;
+
+    gTable : [229]*void = ---;
+    gTablePtr : *void = null;
+    gOut : *test.Golden = null;
+
+    fakeFindClass :: (env: *void, name: [*:0]u8) -> *void abi(.c) { androidStubs.internClass(name) }
+    fakeRef :: (env: *void, ref: *void) -> *void abi(.c) { ref }
+    fakeDropRef :: (env: *void, ref: *void) abi(.c) { }
+    fakePushFrame :: (env: *void, capacity: i32) -> i32 abi(.c) { 0 }
+    fakeExceptionCheck :: (env: *void) -> u8 abi(.c) { 0 }
+
+    fakeGetMethodID :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void abi(.c) {
+        androidStubs.internMethod(name, sig)
+    }
+
+    fakeNewObject :: (env: *void, cls: *void, mid: *void, ...) -> *void abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        for i in 0..4 { gRect[i] = @vaArg(i32, *ap); }
+        *gRectObject
+    }
+
+    fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> *void abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        if name == "getAutofillId" { return *gParentId; }
+        if name == "newChild" { return *gChild; }
+        if name == "getWindowToken" { return *gToken; }
+        if name == "valueAt" { return gValues[@vaArg(i32, *ap)]; }
+        obj
+    }
+
+    fakeCallBooleanMethod :: (env: *void, obj: *void, mid: *void, ...) -> bool abi(.c) {
+        name := androidStubs.handleName(mid);
+        if name != "isText" { gOut.print("  {}: {}\n", obj.(*FakeObject).name, name); }
+        true
+    }
+
+    fakeCallIntMethod :: (env: *void, obj: *void, mid: *void, ...) -> i32 abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        if name == "size" { return 2; }
+        if name == "keyAt" { return gKeys[@vaArg(i32, *ap)]; }
+        0
+    }
+
+    fakeCallVoidMethod :: (env: *void, obj: *void, mid: *void, ...) abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        if name == "getLocationOnScreen" { return; }
+        who := obj.(*FakeObject).name;
+        if name == "notifyViewEntered" or name == "notifyViewExited" or name == "setAutofillId" {
+            _ = @vaArg(*void, *ap);
+            id := @vaArg(i32, *ap);
+            if name == "notifyViewEntered" {
+                gOut.print("  {}: entered {} at [{}, {}, {}, {}]\n", who, id, gRect[0], gRect[1], gRect[2], gRect[3]);
+            } else if name == "notifyViewExited" {
+                gOut.print("  {}: exited {}\n", who, id);
+            } else {
+                gOut.print("  {}: id {}\n", who, id);
+            }
+        } else if name == "setAutofillHints" {
+            gOut.print("  {}: hints", who);
+            for i in 0..gArray.len { gOut.print(" {}", gArray.items[i]); }
+            gOut.write("\n");
+        } else if name == "setClassName" {
+            gOut.print("  {}: class {}\n", who, gString.text);
+        } else if name == "setDimens" {
+            dimens : [6]i32 = ---;
+            for i in 0..6 { dimens[i] = @vaArg(i32, *ap); }
+            gOut.print("  {}: at [{}, {}] size {}x{}\n", who, dimens[0], dimens[1], dimens[4], dimens[5]);
+        } else if name == "setFocused" {
+            gOut.print("  {}: focused {}\n", who, @vaArg(i32, *ap) != 0);
+        } else if name == "setAutofillType" {
+            gOut.print("  {}: text {}\n", who, @vaArg(i32, *ap) == ANDROID_AUTOFILL_TYPE_TEXT);
+        } else if name == "setVisibility" {
+            gOut.print("  {}: visible {}\n", who, @vaArg(i32, *ap) == ANDROID_VIEW_VISIBLE);
+        } else if name == "setInputType" {
+            gOut.print("  {}: input type {}\n", who, @vaArg(i32, *ap));
+        } else {
+            gOut.print("  {}: {}\n", who, name);
+        }
+    }
+
+    fakeNewString :: (env: *void, units: [*]u16, len: i32) -> *void abi(.c) {
+        text := context.allocator.alloc(u8, len);
+        for i in 0..len { text[i] = units[i].(u8); }
+        gString = mem.make(context.allocator, FakeString{ text = text });
+        gString
+    }
+
+    fakeGetStringLength :: (env: *void, s: *void) -> i32 abi(.c) { s.(*FakeString).text.len.(i32) }
+
+    fakeGetStringRegion :: (env: *void, s: *void, start: i32, len: i32, buf: [*]u16) abi(.c) {
+        text := s.(*FakeString).text;
+        for i in 0..len { buf[i] = text[start + i]; }
+    }
+
+    fakeNewObjectArray :: (env: *void, len: i32, cls: *void, init: *void) -> *void abi(.c) {
+        gArray = mem.make(context.allocator, FakeArray{ len = len });
+        gArray
+    }
+
+    fakeSetObjectArrayElement :: (env: *void, array: *void, index: i32, value: *void) abi(.c) {
+        array.(*FakeArray).items[index] = value.(*FakeString).text;
+    }
+
+    fakeNewIntArray :: (env: *void, len: i32) -> *void abi(.c) { *gLocation }
+
+    fakeGetIntArrayRegion :: (env: *void, array: *void, start: i32, len: i32, buf: [*]i32) abi(.c) {
+        buf[0] = 0;
+        buf[1] = VIEW_TOP;
+    }
+
+    wake :: (plat: *AndroidPlatform, what: string) {
+        gOut.print("{}:\n", what);
+        _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, plat);
+    }
+
+    provide :: (plat: *AndroidPlatform) {
+        gOut.line("structure:");
+        sxAndroidProvideAutofill(plat, (*gStructure).(*void).(*ViewStructure));
+    }
+}
+
+@test("Android autofill serves focused credential field", serial = true) {
+    arena := mem.Arena.init(context.allocator, 256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        androidStubs.reset();
+        defer androidStubs.reset();
+
+        g := test.Golden.init();
+        defer g.deinit();
+        autofillTest.gOut = *g;
+        autofillTest.gArray = null;
+        autofillTest.gString = null;
+        defer {
+            autofillTest.gOut = null;
+            autofillTest.gArray = null;
+            autofillTest.gString = null;
+        }
+
+        autofillTest.gTable[6] = @reinterpret(*void, autofillTest.fakeFindClass);
+        autofillTest.gTable[19] = @reinterpret(*void, autofillTest.fakePushFrame);
+        autofillTest.gTable[20] = @reinterpret(*void, autofillTest.fakeRef);
+        autofillTest.gTable[21] = @reinterpret(*void, autofillTest.fakeRef);
+        autofillTest.gTable[22] = @reinterpret(*void, autofillTest.fakeDropRef);
+        autofillTest.gTable[23] = @reinterpret(*void, autofillTest.fakeDropRef);
+        autofillTest.gTable[28] = @reinterpret(*void, autofillTest.fakeNewObject);
+        autofillTest.gTable[33] = @reinterpret(*void, autofillTest.fakeGetMethodID);
+        autofillTest.gTable[34] = @reinterpret(*void, autofillTest.fakeCallObjectMethod);
+        autofillTest.gTable[37] = @reinterpret(*void, autofillTest.fakeCallBooleanMethod);
+        autofillTest.gTable[49] = @reinterpret(*void, autofillTest.fakeCallIntMethod);
+        autofillTest.gTable[61] = @reinterpret(*void, autofillTest.fakeCallVoidMethod);
+        autofillTest.gTable[163] = @reinterpret(*void, autofillTest.fakeNewString);
+        autofillTest.gTable[164] = @reinterpret(*void, autofillTest.fakeGetStringLength);
+        autofillTest.gTable[172] = @reinterpret(*void, autofillTest.fakeNewObjectArray);
+        autofillTest.gTable[174] = @reinterpret(*void, autofillTest.fakeSetObjectArrayElement);
+        autofillTest.gTable[179] = @reinterpret(*void, autofillTest.fakeNewIntArray);
+        autofillTest.gTable[203] = @reinterpret(*void, autofillTest.fakeGetIntArrayRegion);
+        autofillTest.gTable[220] = @reinterpret(*void, autofillTest.fakeGetStringRegion);
+        autofillTest.gTable[228] = @reinterpret(*void, autofillTest.fakeExceptionCheck);
+        autofillTest.gTablePtr = (*autofillTest.gTable[0]).(*void);
+        env := (*autofillTest.gTablePtr).(*void);
+
+        plat := AndroidPlatform{ dpiScale = 2.0 };
+        c.pthread_mutex_init(*plat.uiMutex, null);
+        plat.textInput = AndroidTextInput{
+            env = env,
+            view = *autofillTest.gView,
+            inputMethods = *autofillTest.gInputMethods,
+            autofill = (*autofillTest.gAutofill).(*void),
+        };
+        plat.wakeFd = androidStubs.WAKE_FD;
+
+        queue := InputQueue.init();
+        defer queue.deinit();
+        email := TextInputSession.init(*queue);
+        defer email.deinit();
+        password := TextInputSession.init(*queue);
+        defer password.deinit();
+        confirm := TextInputSession.init(*queue);
+        defer confirm.deinit();
+        code := TextInputSession.init(*queue, 6);
+        defer code.deinit();
+        email.fieldFrame = Frame.make(20.0, 300.0, 260.0, 44.0);
+        password.fieldFrame = Frame.make(20.0, 356.0, 260.0, 44.0);
+        confirm.fieldFrame = Frame.make(20.0, 412.0, 260.0, 44.0);
+        code.fieldFrame = Frame.make(20.0, 468.0, 260.0, 48.0);
+        passwordTraits := TextInputTraits{ secure = true, contentType = .password };
+
+        push .{ jni = env } {
+            plat.showKeyboard(.{ keyboardType = .email, contentType = .username });
+            plat.focusSession(*email);
+            autofillTest.wake(*plat, "the email field takes the focus");
+            autofillTest.provide(*plat);
+
+            email.fieldFrame.origin.y = 120.0;
+            plat.focusSession(*email);
+            autofillTest.wake(*plat, "the keyboard lifts it");
+
+            plat.showKeyboard(passwordTraits);
+            plat.focusSession(*password);
+            autofillTest.wake(*plat, "the password field takes the focus");
+            autofillTest.provide(*plat);
+
+            plat.focusSession(*confirm);
+            autofillTest.wake(*plat, "the focus moves to another password field");
+
+            g.line("autofill fills both ids:");
+            autofillTest.gKeys = .{ 2, 3 };
+            autofillTest.gValues = .{
+                mem.make(context.allocator, autofillTest.FakeString{ text = "hunter1" }),
+                mem.make(context.allocator, autofillTest.FakeString{ text = "hunter2" }),
+            };
+            sxAndroidAutofill(*plat, (*autofillTest.gFilled).(*void).(*SparseArray));
+            sxAndroidApplyTyping(*plat, *plat.events);
+            g.print("password \"{}\" confirm \"{}\"\n", password.committedText(), confirm.committedText());
+
+            plat.showKeyboard(.{ keyboardType = .number, contentType = .oneTimeCode });
+            plat.focusSession(*code);
+            autofillTest.wake(*plat, "a code field takes the focus");
+            autofillTest.provide(*plat);
+
+            plat.hideKeyboard();
+            plat.focusSession(null);
+            autofillTest.wake(*plat, "the focus clears");
+            autofillTest.provide(*plat);
+        }
+
+        try g.expect("expected/android_autofill.txt");
+    }
+}
+
+// ── 4. Notification lists retain platform allocator after wake ─────────────
+
+notifyAllocTest :: scope {
+    fakePushFrame :: (env: *void, capacity: i32) -> i32 abi(.c) { -1 }
+
+    gTable : [229]*void = ---;
+    gTablePtr : *void = null;
+
+    post :: (plat: *AndroidPlatform, own: *mem.TrackingAllocator) -> (i64, i64) {
+        before := own.allocCount.load(.relaxed);
+        plat.notify(.{ id = "match-42", title = "Your move", body = "Ana played e4" });
+        noted := own.allocCount.load(.relaxed);
+        plat.cancelNotification("reminder");
+        cancelled := own.allocCount.load(.relaxed);
+        .{ noted - before, cancelled - noted }
+    }
+}
+
+@test("Android notification lists grow through platform allocator after wake", serial = true) {
+    androidStubs.reset();
+    defer androidStubs.reset();
+
+    notifyAllocTest.gTable[19] = @reinterpret(*void, notifyAllocTest.fakePushFrame);
+    notifyAllocTest.gTablePtr = (*notifyAllocTest.gTable[0]).(*void);
+    env := (*notifyAllocTest.gTablePtr).(*void);
+
+    arena := mem.Arena.init(context.allocator, 64 * 1024);
+    defer arena.deinit();
+    own := mem.TrackingAllocator.init(arena.(Allocator));
+
+    plat : AndroidPlatform = ---;
+    push .{ allocator = own } { plat = AndroidPlatform{}; }
+    c.pthread_mutex_init(*plat.uiMutex, null);
+    plat.textInput = AndroidTextInput{ env = env, view = env, inputMethods = env, autofill = null };
+    plat.wakeFd = androidStubs.WAKE_FD;
+
+    beforeNoted, beforeCancelled := notifyAllocTest.post(*plat, *own);
+    try test.expectEqual(beforeNoted, 4);
+    try test.expectEqual(beforeCancelled, 2);
+
+    _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, *plat);
+
+    afterNoted, afterCancelled := notifyAllocTest.post(*plat, *own);
+    try test.expectEqual(afterNoted, 4);
+    try test.expectEqual(afterCancelled, 2);
+}
+
+// ── 5. Notifications, delayed alarms, cancellation, and push registration ──
+
+notifyPushTest :: scope {
+    Fake :: struct { kind: string; text: string = ""; }
+
+    gActivity := Fake{ kind = "activity" };
+    gView := Fake{ kind = "view" };
+    gManager := Fake{ kind = "notificationManager" };
+    gAlarms := Fake{ kind = "alarmManager" };
+    gPackages := Fake{ kind = "packageManager" };
+    gAppInfo := Fake{ kind = "applicationInfo" };
+
+    gGranted := false;
+    gPending : ?*Fake = null;
+    gTable : [229]*void = ---;
+    gTablePtr : *void = null;
+    gOut : *test.Golden = null;
+
+    keep :: (value: Fake) -> *Fake { mem.make(context.allocator, value) }
+    fakeOf :: (ref: i64) -> *Fake { @reinterpret(*Fake, ref) }
+
+    textOf :: (ref: i64) -> string {
+        if ref == 0 { return "null"; }
+        f := fakeOf(ref);
+        if f.kind == "string" or f.kind == "string[]" { return f.text; }
+        f.kind
+    }
+
+    hexOf :: (v: i64) -> string {
+        digits : [8]u8 = ---;
+        for i in 0..8 { digits[i] = encoding.hexDigit((v >> ((7 - i) * 4)) & 0xF); }
+        context.allocator.clone(digits[..])
+    }
+
+    fakeFindClass :: (env: *void, name: [*:0]u8) -> *void abi(.c) { androidStubs.internClass(name) }
+    fakeObjectClass :: (env: *void, obj: *void) -> *void abi(.c) { androidStubs.intern("class", obj.(*Fake).kind) }
+    fakeRef :: (env: *void, ref: *void) -> *void abi(.c) { ref }
+    fakeDropRef :: (env: *void, ref: *void) abi(.c) { }
+    fakePushFrame :: (env: *void, capacity: i32) -> i32 abi(.c) { 0 }
+    fakePopFrame :: (env: *void, result: *void) -> *void abi(.c) { null }
+    fakeExceptionCheck :: (env: *void) -> u8 abi(.c) { if gPending == null then 0 else 1 }
+    fakeExceptionOccurred :: (env: *void) -> ?*void abi(.c) { gPending }
+    fakeExceptionClear :: (env: *void) abi(.c) { gPending = null; }
+    fakeMethodId :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void abi(.c) { androidStubs.internMethod(name, sig) }
+    fakeFieldId :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void abi(.c) { androidStubs.internField(name, sig) }
+
+    fakeStaticInt :: (env: *void, cls: *void, field: *void) -> i32 abi(.c) {
+        if androidStubs.handleName(field) == "SDK_INT" { return 33; }
+        17301659
+    }
+    fakeIntField :: (env: *void, obj: *void, field: *void) -> i32 abi(.c) { 0 }
+
+    fakeNewObject :: (env: *void, cls: *void, mid: *void, ...) -> *void abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        path := androidStubs.handleName(cls);
+        a := @vaArg(i64, *ap);
+        if path == "android/app/NotificationChannel" {
+            b := @vaArg(i64, *ap);
+            importance := @vaArg(i32, *ap);
+            gOut.print("  new NotificationChannel({}, {}, importance {})\n", textOf(a), textOf(b), importance);
+            return keep(Fake{ kind = "channel" });
+        }
+        if path == "android/app/Notification$Builder" {
+            gOut.print("  new Notification.Builder({}, {})\n", textOf(a), textOf(@vaArg(i64, *ap)));
+            return keep(Fake{ kind = "builder" });
+        }
+        gOut.print("  new Intent({})\n", textOf(a));
+        keep(Fake{ kind = "intent" })
+    }
+
+    fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> ?*void abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        self := obj.(*Fake);
+        if name == "getContext" { return *gActivity; }
+        if name == "getPackageManager" { return *gPackages; }
+        if name == "getApplicationInfo" { return *gAppInfo; }
+        if name == "getPackageName" { return keep(Fake{ kind = "string", text = "co.example.app" }); }
+        if name == "getSystemService" {
+            service := textOf(@vaArg(i64, *ap));
+            if service == "notification" { return *gManager; }
+            return *gAlarms;
+        }
+        if name == "getLaunchIntentForPackage" { return keep(Fake{ kind = "launchIntent" }); }
+        if name == "toString" { return keep(Fake{ kind = "string", text = self.text }); }
+        if name == "getStringExtra" {
+            extra := textOf(@vaArg(i64, *ap));
+            if extra == "id" { return keep(Fake{ kind = "string", text = "reminder" }); }
+            if extra == "title" { return keep(Fake{ kind = "string", text = "Your move" }); }
+            return keep(Fake{ kind = "string", text = "It is your turn" });
+        }
+        if name == "setContentTitle" or name == "setContentText" { gOut.print("  builder.{}({})\n", name, textOf(@vaArg(i64, *ap))); return obj; }
+        if name == "setSmallIcon" { gOut.print("  builder.setSmallIcon({})\n", @vaArg(i32, *ap)); return obj; }
+        if name == "setAutoCancel" { gOut.print("  builder.setAutoCancel({})\n", @vaArg(i32, *ap) != 0); return obj; }
+        if name == "setContentIntent" { gOut.print("  builder.setContentIntent({})\n", textOf(@vaArg(i64, *ap))); return obj; }
+        if name == "build" { return keep(Fake{ kind = "notification" }); }
+        if name == "setData" { gOut.print("  intent.setData({})\n", textOf(@vaArg(i64, *ap))); return obj; }
+        if name == "setClassName" or name == "putExtra" {
+            a := @vaArg(i64, *ap);
+            b := @vaArg(i64, *ap);
+            gOut.print("  intent.{}({}, {})\n", name, textOf(a), textOf(b));
+            return obj;
+        }
+        gOut.print("  {}.{}()\n", self.kind, name);
+        obj
+    }
+
+    fakeCallStaticObjectMethod :: (env: *void, cls: *void, mid: *void, ...) -> ?*void abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        if name == "getActivity" or name == "getBroadcast" {
+            ctx := @vaArg(i64, *ap);
+            code := @vaArg(i32, *ap);
+            intent := @vaArg(i64, *ap);
+            flags := @vaArg(i32, *ap);
+            gOut.print("  PendingIntent.{}({}, {}, {}, 0x{})\n", name, textOf(ctx), code, textOf(intent), hexOf(flags));
+            return keep(Fake{ kind = if name == "getActivity" then "opensTheApp" else "broadcast" });
+        }
+        if name == "fromParts" {
+            scheme := @vaArg(i64, *ap);
+            part := @vaArg(i64, *ap);
+            return keep(Fake{ kind = "string", text = format("{}:{}", textOf(scheme), textOf(part)) });
+        }
+        gOut.print("  {}.{}()\n", androidStubs.handleName(cls), name);
+        null
+    }
+
+    fakeCallStaticLongMethod :: (env: *void, cls: *void, mid: *void) -> i64 abi(.c) { 1700000000000 }
+
+    fakeCallIntMethod :: (env: *void, obj: *void, mid: *void, ...) -> i32 abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        if name == "checkSelfPermission" {
+            gOut.print("  activity.checkSelfPermission({}): {}\n", textOf(@vaArg(i64, *ap)), if gGranted then "granted" else "denied");
+            return if gGranted then 0 else -1;
+        }
+        gOut.print("  {}.{}()\n", obj.(*Fake).kind, name);
+        0
+    }
+
+    fakeCallVoidMethod :: (env: *void, obj: *void, mid: *void, ...) abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        self := obj.(*Fake);
+        if name == "requestPermissions" {
+            permissions := @vaArg(i64, *ap);
+            code := @vaArg(i32, *ap);
+            gOut.print("  activity.requestPermissions({}, 0x{})\n", textOf(permissions), hexOf(code));
+            return;
+        }
+        if name == "notify" {
+            tag := @vaArg(i64, *ap);
+            id := @vaArg(i32, *ap);
+            notification := @vaArg(i64, *ap);
+            gOut.print("  notificationManager.notify({}, {}, {})\n", textOf(tag), id, textOf(notification));
+            return;
+        }
+        if name == "cancel" and self.kind == "notificationManager" {
+            tag := @vaArg(i64, *ap);
+            id := @vaArg(i32, *ap);
+            gOut.print("  notificationManager.cancel({}, {})\n", textOf(tag), id);
+            return;
+        }
+        if name == "setAndAllowWhileIdle" {
+            kind := @vaArg(i32, *ap);
+            trigger := @vaArg(i64, *ap);
+            operation := @vaArg(i64, *ap);
+            gOut.print("  alarmManager.setAndAllowWhileIdle({}, {}, {})\n", kind, trigger, textOf(operation));
+            return;
+        }
+        if name == "createNotificationChannel" { gOut.print("  notificationManager.createNotificationChannel({})\n", textOf(@vaArg(i64, *ap))); return; }
+        if self.kind == "alarmManager" { gOut.print("  alarmManager.{}({})\n", name, textOf(@vaArg(i64, *ap))); return; }
+        gOut.print("  {}.{}()\n", self.kind, name);
+    }
+
+    fakeNewString :: (env: *void, units: [*]u16, len: i32) -> *void abi(.c) {
+        text := context.allocator.alloc(u8, len);
+        for i in 0..len { text[i] = units[i].(u8); }
+        keep(Fake{ kind = "string", text = text })
+    }
+    fakeGetStringLength :: (env: *void, s: *void) -> i32 abi(.c) { s.(*Fake).text.len.(i32) }
+    fakeGetStringRegion :: (env: *void, s: *void, start: i32, len: i32, buf: [*]u16) abi(.c) {
+        text := s.(*Fake).text;
+        for i in 0..len { buf[i] = text[start + i]; }
+    }
+    fakeNewObjectArray :: (env: *void, count: i32, cls: *void, init: *void) -> *void abi(.c) { keep(Fake{ kind = "string[]" }) }
+    fakeSetObjectArrayElement :: (env: *void, array: *void, index: i32, value: *void) abi(.c) {
+        array.(*Fake).text = format("[{}]", value.(*Fake).text);
+    }
+    fakeArrayLength :: (env: *void, array: *void) -> i32 abi(.c) { 1 }
+    fakeIntArrayRegion :: (env: *void, array: *void, start: i32, len: i32, out: [*]i32) abi(.c) {
+        out[0] = if array.(*Fake).text == "granted" then 0 else -1;
+    }
+
+    platform :: (env: *void, registrar: ?Closure(*AndroidPlatform, *JContext) = null) -> AndroidPlatform {
+        plat := AndroidPlatform{ pushRegistrar = registrar };
+        c.pthread_mutex_init(*plat.uiMutex, null);
+        plat.textInput = AndroidTextInput{ env = env, view = *gView, inputMethods = env, autofill = null };
+        plat.wakeFd = androidStubs.WAKE_FD;
+        plat
+    }
+
+    registrar :: (plat: *AndroidPlatform, ctx: *JContext) {
+        gOut.print("  the registrar asks for the token from the {}\n", ctx.(*void).(*Fake).kind);
+        sxAndroidPushToken(plat, "fcm-token-1");
+    }
+
+    pushAnswer :: (plat: *AndroidPlatform) {
+        while true {
+            for e in plat.pollEvents() {
+                match e {
+                    case .pushToken: |token| { gOut.print("  pushToken {}\n", token); return; }
+                    case .pushTokenFailed: |reason| { gOut.print("  pushTokenFailed {}\n", reason); return; }
+                    else: {}
+                }
+            }
+            c.usleep(1000);
+        }
+    }
+}
+
+@test("Android notifications, delayed alarms, and push registration", serial = true) {
+    arena := mem.Arena.init(context.allocator, 256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        androidStubs.reset();
+        defer androidStubs.reset();
+
+        g := test.Golden.init();
+        defer g.deinit();
+        notifyPushTest.gOut = *g;
+        notifyPushTest.gGranted = false;
+        notifyPushTest.gPending = null;
+        defer {
+            notifyPushTest.gOut = null;
+            notifyPushTest.gGranted = false;
+            notifyPushTest.gPending = null;
+        }
+
+        notifyPushTest.gTable[6] = @reinterpret(*void, notifyPushTest.fakeFindClass);
+        notifyPushTest.gTable[15] = @reinterpret(*void, notifyPushTest.fakeExceptionOccurred);
+        notifyPushTest.gTable[17] = @reinterpret(*void, notifyPushTest.fakeExceptionClear);
+        notifyPushTest.gTable[19] = @reinterpret(*void, notifyPushTest.fakePushFrame);
+        notifyPushTest.gTable[20] = @reinterpret(*void, notifyPushTest.fakePopFrame);
+        notifyPushTest.gTable[21] = @reinterpret(*void, notifyPushTest.fakeRef);
+        notifyPushTest.gTable[22] = @reinterpret(*void, notifyPushTest.fakeDropRef);
+        notifyPushTest.gTable[23] = @reinterpret(*void, notifyPushTest.fakeDropRef);
+        notifyPushTest.gTable[28] = @reinterpret(*void, notifyPushTest.fakeNewObject);
+        notifyPushTest.gTable[31] = @reinterpret(*void, notifyPushTest.fakeObjectClass);
+        notifyPushTest.gTable[33] = @reinterpret(*void, notifyPushTest.fakeMethodId);
+        notifyPushTest.gTable[34] = @reinterpret(*void, notifyPushTest.fakeCallObjectMethod);
+        notifyPushTest.gTable[49] = @reinterpret(*void, notifyPushTest.fakeCallIntMethod);
+        notifyPushTest.gTable[61] = @reinterpret(*void, notifyPushTest.fakeCallVoidMethod);
+        notifyPushTest.gTable[94] = @reinterpret(*void, notifyPushTest.fakeFieldId);
+        notifyPushTest.gTable[100] = @reinterpret(*void, notifyPushTest.fakeIntField);
+        notifyPushTest.gTable[113] = @reinterpret(*void, notifyPushTest.fakeMethodId);
+        notifyPushTest.gTable[114] = @reinterpret(*void, notifyPushTest.fakeCallStaticObjectMethod);
+        notifyPushTest.gTable[132] = @reinterpret(*void, notifyPushTest.fakeCallStaticLongMethod);
+        notifyPushTest.gTable[144] = @reinterpret(*void, notifyPushTest.fakeFieldId);
+        notifyPushTest.gTable[150] = @reinterpret(*void, notifyPushTest.fakeStaticInt);
+        notifyPushTest.gTable[163] = @reinterpret(*void, notifyPushTest.fakeNewString);
+        notifyPushTest.gTable[164] = @reinterpret(*void, notifyPushTest.fakeGetStringLength);
+        notifyPushTest.gTable[171] = @reinterpret(*void, notifyPushTest.fakeArrayLength);
+        notifyPushTest.gTable[172] = @reinterpret(*void, notifyPushTest.fakeNewObjectArray);
+        notifyPushTest.gTable[174] = @reinterpret(*void, notifyPushTest.fakeSetObjectArrayElement);
+        notifyPushTest.gTable[203] = @reinterpret(*void, notifyPushTest.fakeIntArrayRegion);
+        notifyPushTest.gTable[220] = @reinterpret(*void, notifyPushTest.fakeGetStringRegion);
+        notifyPushTest.gTable[228] = @reinterpret(*void, notifyPushTest.fakeExceptionCheck);
+        notifyPushTest.gTablePtr = (*notifyPushTest.gTable[0]).(*void);
+        env := (*notifyPushTest.gTablePtr).(*void);
+
+        plat := notifyPushTest.platform(env, notifyPushTest.registrar);
+
+        g.line("the first notification asks and waits:");
+        plat.notify(.{ id = "match-42", title = "Your move", body = "Ana played e4" });
+        _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, *plat);
+        g.line("the user lets the app notify:");
+        notifyPushTest.gGranted = true;
+        sxAndroidPermissionsAnswered(*plat, env, ANDROID_NOTIFY_PERMISSION_REQUEST, notifyPushTest.keep(notifyPushTest.Fake{ kind = "int[]", text = "granted" }));
+
+        g.line("a delayed notification:");
+        plat.notify(.{ id = "reminder", title = "Your move", body = "It is your turn", delay = 60.0 });
+        _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, *plat);
+        g.line("its alarm reaches the receiver:");
+        push .{ jni = env } { sxAndroidReceiveNotification((*notifyPushTest.gActivity).(*void).(*JContext), notifyPushTest.keep(notifyPushTest.Fake{ kind = "alarmIntent" }).(*void).(*Intent)); }
+        g.line("cancelled:");
+        plat.cancelNotification("reminder");
+        _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, *plat);
+
+        g.line("registering for pushes:");
+        plat.registerForPush();
+        _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, *plat);
+        notifyPushTest.pushAnswer(*plat);
+        g.line("an app with no push service:");
+        serviceless := notifyPushTest.platform(env);
+        serviceless.registerForPush();
+        _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, *serviceless);
+        notifyPushTest.pushAnswer(*serviceless);
+
+        g.line("a user who refuses:");
+        notifyPushTest.gGranted = false;
+        refused := notifyPushTest.platform(env);
+        refused.notify(.{ id = "match-43", title = "Your move", body = "Ben played d4" });
+        _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, *refused);
+        sxAndroidPermissionsAnswered(*refused, env, ANDROID_NOTIFY_PERMISSION_REQUEST, notifyPushTest.keep(notifyPushTest.Fake{ kind = "int[]", text = "denied" }));
+        refused.notify(.{ id = "match-44", title = "Your move", body = "Ben played c4" });
+        _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, *refused);
+        g.line("  nothing shows");
+
+        try g.expect("expected/android_notifications_and_pushes.txt");
+    }
+}
+
+// ── 6. Share sheet, deep links, and background fetch JobService ────────────
+
+shareFetchTest :: scope {
+    Fake :: struct { kind: string; text: string = ""; flags: i32 = 0; }
+
+    gView := Fake{ kind = "view" };
+    gActivity := Fake{ kind = "activity" };
+    gScheduler := Fake{ kind = "jobScheduler" };
+    gJob := Fake{ kind = "jobInfo" };
+    gChooser := Fake{ kind = "chooser" };
+    gService := Fake{ kind = "service" };
+    gParams := Fake{ kind = "jobParameters" };
+
+    gFetchDone : atomic.Atomic(i32) = .{ value = 0 };
+    gTable : [229]*void = ---;
+    gTablePtr : *void = null;
+    gVmTable : [8]*void = ---;
+    gVmTablePtr : *void = null;
+    gLogMu : c.MutexBuf = .{};
+    gOut : *test.Golden = null;
+    gAlloc : Allocator = mem.cAllocator;
+
+    log :: ($fmt: string, ..$args) {
+        c.pthread_mutex_lock(*gLogMu);
+        defer c.pthread_mutex_unlock(*gLogMu);
+        out := gOut;
+        @insert buildFormat(fmt, "out");
+    }
+
+    keep :: (value: Fake) -> *Fake { mem.make(gAlloc, value) }
+    fakeOf :: (ref: i64) -> *Fake { @reinterpret(*Fake, ref) }
+    textOf :: (ref: i64) -> string {
+        if ref == 0 { return "null"; }
+        fakeOf(ref).text
+    }
+
+    fakeFindClass :: (env: *void, name: [*:0]u8) -> *void abi(.c) { androidStubs.internClass(name) }
+    fakeRef :: (env: *void, ref: *void) -> *void abi(.c) { ref }
+    fakeDropRef :: (env: *void, ref: *void) abi(.c) { }
+    fakePushFrame :: (env: *void, capacity: i32) -> i32 abi(.c) { 0 }
+    fakePopFrame :: (env: *void, result: *void) -> *void abi(.c) { null }
+    fakeExceptionCheck :: (env: *void) -> u8 abi(.c) { 0 }
+    fakeExceptionOccurred :: (env: *void) -> ?*void abi(.c) { null }
+
+    fakeGetMethodID :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void abi(.c) {
+        androidStubs.internMethod(name, sig)
+    }
+
+    fakeNewObject :: (env: *void, cls: *void, mid: *void, ...) -> *void abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        path := androidStubs.handleName(cls);
+        if path == "android/content/Intent" {
+            log("  new Intent({})\n", textOf(@vaArg(i64, *ap)));
+            return keep(Fake{ kind = "intent" });
+        }
+        if path == "android/content/ComponentName" {
+            pkg := @vaArg(i64, *ap);
+            name := @vaArg(i64, *ap);
+            log("  new ComponentName({}, {})\n", textOf(pkg), textOf(name));
+            return keep(Fake{ kind = "component" });
+        }
+        jobId := @vaArg(i32, *ap);
+        service := @vaArg(i64, *ap);
+        log("  new JobInfo.Builder({}, {})\n", jobId, fakeOf(service).kind);
+        keep(Fake{ kind = "builder" })
+    }
+
+    fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> ?*void abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        self := obj.(*Fake);
+        if name == "getContext" { return *gActivity; }
+        if name == "getPackageName" { return keep(Fake{ kind = "string", text = "co.example.app" }); }
+        if name == "getAction" {
+            if self.text == "" { return null; }
+            return keep(Fake{ kind = "string", text = self.text });
+        }
+        if name == "getData" {
+            if self.kind != "viewIntent" { return null; }
+            return self;
+        }
+        if name == "toString" { return keep(Fake{ kind = "string", text = "sxlinks://open/42" }); }
+        if name == "getSystemService" {
+            log("  {}.getSystemService({})\n", self.kind, textOf(@vaArg(i64, *ap)));
+            return *gScheduler;
+        }
+        if name == "setType" { log("  intent.setType({})\n", textOf(@vaArg(i64, *ap))); return obj; }
+        if name == "putExtra" {
+            key := @vaArg(i64, *ap);
+            value := @vaArg(i64, *ap);
+            log("  intent.putExtra({}, \"{}\")\n", textOf(key), textOf(value));
+            return obj;
+        }
+        if name == "setPeriodic" { log("  builder.setPeriodic({})\n", @vaArg(i64, *ap)); return obj; }
+        if name == "setRequiredNetworkType" { log("  builder.setRequiredNetworkType({})\n", @vaArg(i32, *ap)); return obj; }
+        if name == "setPersisted" { log("  builder.setPersisted({})\n", @vaArg(i32, *ap) != 0); return obj; }
+        if name == "build" { return *gJob; }
+        log("  {}.{}()\n", self.kind, name);
+        obj
+    }
+
+    fakeCallStaticObjectMethod :: (env: *void, cls: *void, mid: *void, ...) -> *void abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        intent := @vaArg(i64, *ap);
+        title := @vaArg(?*void, *ap);
+        log("  Intent.createChooser({}, {})\n", fakeOf(intent).kind, if title == null then "no title" else "a title");
+        *gChooser
+    }
+
+    fakeCallIntMethod :: (env: *void, obj: *void, mid: *void, ...) -> i32 abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        if name == "getFlags" { return obj.(*Fake).flags; }
+        log("  {}.{}({})\n", obj.(*Fake).kind, name, fakeOf(@vaArg(i64, *ap)).kind);
+        1
+    }
+
+    fakeCallVoidMethod :: (env: *void, obj: *void, mid: *void, ...) abi(.c) {
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        name := androidStubs.handleName(mid);
+        if name == "jobFinished" {
+            params := @vaArg(i64, *ap);
+            reschedule := @vaArg(i32, *ap);
+            log("  {}.jobFinished({}, reschedule {})\n", obj.(*Fake).kind, fakeOf(params).kind, reschedule != 0);
+            return;
+        }
+        log("  {}.{}({})\n", obj.(*Fake).kind, name, fakeOf(@vaArg(i64, *ap)).kind);
+    }
+
+    fakeNewString :: (env: *void, units: [*]u16, len: i32) -> *void abi(.c) {
+        text := gAlloc.alloc(u8, len);
+        for i in 0..len { text[i] = units[i].(u8); }
+        keep(Fake{ kind = "string", text = text })
+    }
+    fakeGetStringLength :: (env: *void, s: *void) -> i32 abi(.c) { s.(*Fake).text.len.(i32) }
+    fakeGetStringRegion :: (env: *void, s: *void, start: i32, len: i32, buf: [*]u16) abi(.c) {
+        text := s.(*Fake).text;
+        for i in 0..len { buf[i] = text[start + i]; }
+    }
+
+    fakeGetJavaVM :: (env: *void, vm: **void) -> i32 abi(.c) {
+        vm.* = (*gVmTablePtr).(*void);
+        0
+    }
+    fakeAttachCurrentThread :: (vm: *void, env: **void, args: *void) -> i32 abi(.c) {
+        log("  the JVM attaches the fetch's thread\n");
+        env.* = (*gTablePtr).(*void);
+        0
+    }
+    fakeDetachCurrentThread :: (vm: *void) -> i32 abi(.c) {
+        log("  the JVM detaches the fetch's thread\n");
+        gFetchDone.store(1, .seqCst);
+        0
+    }
+
+    intent :: (kind: string, action: string, flags: i32) -> *Intent {
+        keep(Fake{ kind = kind, text = action, flags = flags }).(*void).(*Intent)
+    }
+
+    fetchNews :: () -> bool { log("  the fetch runs\n"); true }
+    fetchNothing :: () -> bool { log("  the fetch fails\n"); false }
+
+    runJob :: (fetch: BackgroundFetch) {
+        gFetchDone.store(0, .seqCst);
+        started := sxAndroidStartBackgroundFetch((*gService).(*void).(*JobService), (*gParams).(*void).(*JobParameters), fetch);
+        while gFetchDone.load(.seqCst) == 0 { c.usleep(1000); }
+        log("onStartJob answers {}\n", started);
+    }
+}
+
+@test("Android share sheet, deep links, and background fetch", serial = true) {
+    arena := mem.Arena.init(context.allocator, 256 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        androidStubs.reset();
+        defer androidStubs.reset();
+
+        g := test.Golden.init();
+        defer g.deinit();
+        c.pthread_mutex_init(*shareFetchTest.gLogMu, null);
+        shareFetchTest.gOut = *g;
+        shareFetchTest.gAlloc = context.allocator;
+        defer { shareFetchTest.gOut = null; }
+
+        shareFetchTest.gTable[6] = @reinterpret(*void, shareFetchTest.fakeFindClass);
+        shareFetchTest.gTable[15] = @reinterpret(*void, shareFetchTest.fakeExceptionOccurred);
+        shareFetchTest.gTable[19] = @reinterpret(*void, shareFetchTest.fakePushFrame);
+        shareFetchTest.gTable[20] = @reinterpret(*void, shareFetchTest.fakePopFrame);
+        shareFetchTest.gTable[21] = @reinterpret(*void, shareFetchTest.fakeRef);
+        shareFetchTest.gTable[22] = @reinterpret(*void, shareFetchTest.fakeDropRef);
+        shareFetchTest.gTable[23] = @reinterpret(*void, shareFetchTest.fakeDropRef);
+        shareFetchTest.gTable[28] = @reinterpret(*void, shareFetchTest.fakeNewObject);
+        shareFetchTest.gTable[33] = @reinterpret(*void, shareFetchTest.fakeGetMethodID);
+        shareFetchTest.gTable[34] = @reinterpret(*void, shareFetchTest.fakeCallObjectMethod);
+        shareFetchTest.gTable[49] = @reinterpret(*void, shareFetchTest.fakeCallIntMethod);
+        shareFetchTest.gTable[61] = @reinterpret(*void, shareFetchTest.fakeCallVoidMethod);
+        shareFetchTest.gTable[113] = @reinterpret(*void, shareFetchTest.fakeGetMethodID);
+        shareFetchTest.gTable[114] = @reinterpret(*void, shareFetchTest.fakeCallStaticObjectMethod);
+        shareFetchTest.gTable[163] = @reinterpret(*void, shareFetchTest.fakeNewString);
+        shareFetchTest.gTable[164] = @reinterpret(*void, shareFetchTest.fakeGetStringLength);
+        shareFetchTest.gTable[219] = @reinterpret(*void, shareFetchTest.fakeGetJavaVM);
+        shareFetchTest.gTable[220] = @reinterpret(*void, shareFetchTest.fakeGetStringRegion);
+        shareFetchTest.gTable[228] = @reinterpret(*void, shareFetchTest.fakeExceptionCheck);
+        shareFetchTest.gTablePtr = (*shareFetchTest.gTable[0]).(*void);
+        shareFetchTest.gVmTable[4] = @reinterpret(*void, shareFetchTest.fakeAttachCurrentThread);
+        shareFetchTest.gVmTable[5] = @reinterpret(*void, shareFetchTest.fakeDetachCurrentThread);
+        shareFetchTest.gVmTablePtr = (*shareFetchTest.gVmTable[0]).(*void);
+        env := (*shareFetchTest.gTablePtr).(*void);
+
+        plat := AndroidPlatform{ backgroundFetchService = "co/example/app/SxFetch" };
+        c.pthread_mutex_init(*plat.uiMutex, null);
+        plat.textInput = AndroidTextInput{
+            env = env,
+            view = *shareFetchTest.gView,
+            inputMethods = env,
+            autofill = null,
+        };
+        plat.wakeFd = androidStubs.WAKE_FD;
+
+        shareFetchTest.log("links:\n");
+        sxAndroidOpenIntent(*plat, env, shareFetchTest.intent("viewIntent", "android.intent.action.VIEW", 0));
+        sxAndroidOpenIntent(*plat, env, shareFetchTest.intent("launcherIntent", "android.intent.action.MAIN", 0));
+        sxAndroidOpenIntent(*plat, env, shareFetchTest.intent("viewIntent", "android.intent.action.VIEW", ANDROID_FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY));
+        for e in plat.pollEvents() {
+            match e {
+                case .openUrl: |url| { shareFetchTest.log("  openUrl {}\n", url); }
+                else: {}
+            }
+        }
+        shareFetchTest.log("  the next batch holds {} events\n", plat.pollEvents().len);
+
+        shareFetchTest.log("share:\n");
+        items : []ShareItem = .[.text("see you at seven"), .url("https://example.com/doc")];
+        plat.share(items, Frame.zero());
+        _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, *plat);
+
+        shareFetchTest.log("background fetch:\n");
+        plat.scheduleBackgroundFetch(900.0);
+        _ = sxAndroidUiWake(androidStubs.WAKE_FD, 1, *plat);
+
+        shareFetchTest.log("the job runs the fetch:\n");
+        push .{ jni = env } {
+            shareFetchTest.runJob(shareFetchTest.fetchNews);
+            shareFetchTest.log("a fetch that fails:\n");
+            shareFetchTest.runJob(shareFetchTest.fetchNothing);
+        }
+
+        try g.expect("expected/android_shares_links_fetch.txt");
+    }
+}
+
+// ── 7. TalkBack virtual node stability and actions ─────────────────────────
+
+talkbackTest :: scope {
+    App :: struct {
+        count: i64 = 0;
+        label: string = "Add one";
+        rows: fluent.ListState;
+    }
+
+    gWoken := false;
+    gPlat : *AndroidPlatform = null;
+    gNodes : *TalkBackNodes = null;
+    gRoot : *fluent.UiRoot = null;
+    gLoop : *fluent.FrameLoop = null;
+    gApp : *App = null;
+    gOut : *test.Golden = null;
+
+    onWake :: (fd: i32, value: u64) -> i32 {
+        gWoken = true;
+        0
+    }
+
+    build :: () -> fluent.View {
+        app := gApp;
+        count := format("Count {}", app.count);
+        v : fluent.View = fluent.vstack(0.0) {
+            fluent.place(TalkBackSaid{ label = .{ text = count }, says = .text(count) }, fluent.Mod{ height = 20.0 });
+            fluent.tappable(fluent.place(fluent.Label{ text = app.label }, fluent.Mod{ height = 20.0 }),
+                mem.closure(||_{ app } { app.count += 1; }), says = .button(app.label));
+            fluent.place(fluent.lazyList(*app.rows, 10,
+                mem.closure(|i: i64| -> u64 { i.(u64) }),
+                mem.closure(|i: i64| -> fluent.View {
+                    text := format("Row {}", i + 1);
+                    row : fluent.View = fluent.place(TalkBackSaid{ label = .{ text = text }, says = .text(text) }, fluent.Mod{ height = 20.0 });
+                    row
+                })), fluent.Mod{ height = 40.0 });
+        };
+        v
+    }
+
+    frame :: (what: string) {
+        for e in gPlat.events.items {
+            match e {
+                case .input: |ie| { gRoot.queue.push(ie); }
+                else: {}
+            }
+        }
+        gPlat.events.len = 0;
+        gWoken = false;
+        gLoop.frame(0);
+        gNodes.publish(gRoot.snapshot.spokenScreen());
+        gOut.print("{}:", what);
+        for n in gNodes.nodes.items { gOut.print(" {} '{}'", n.id, n.label); }
+        gOut.write("\n");
+        if gWoken {
+            t := *gNodes.tell;
+            gOut.print("  woken: layout {}, retold {}, clicked {}, scrolled {}\n", t.layout, t.retold.items, t.clicked.items, t.scrolled.items);
+            t.clear();
+        }
+        if gPlat.events.len > 0 { gOut.print("  handed on: {} events\n", gPlat.events.len); }
+    }
+
+    nodeOf :: (label: string) -> ?TalkBackNode {
+        for n in gNodes.nodes.items {
+            if n.label == label then return n
+        }
+        null
+    }
+}
+
+@test("TalkBack nodes keep ids and deliver actions to next batch", serial = true) {
+    arena := mem.Arena.init(context.allocator, 512 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        androidStubs.reset();
+        androidStubs.onEventfdWrite = talkbackTest.onWake;
+        defer androidStubs.reset();
+
+        g := test.Golden.init();
+        defer g.deinit();
+        talkbackTest.gOut = *g;
+        talkbackTest.gWoken = false;
+        defer {
+            talkbackTest.gOut = null;
+            talkbackTest.gPlat = null;
+            talkbackTest.gNodes = null;
+            talkbackTest.gRoot = null;
+            talkbackTest.gLoop = null;
+            talkbackTest.gApp = null;
+        }
+
+        talkbackTest.gPlat = mem.make(context.allocator, AndroidPlatform{});
+        talkbackTest.gNodes = mem.make(context.allocator, TalkBackNodes.init(talkbackTest.gPlat));
+        talkbackTest.gNodes.wakeFd = androidStubs.WAKE_FD;
+        talkbackTest.gApp = mem.make(context.allocator, talkbackTest.App{ rows = fluent.ListState.init(context.allocator) });
+        talkbackTest.gRoot = mem.make(context.allocator, fluent.UiRoot.init(fluent.Size{ width = 100.0, height = 100.0 }, context.allocator));
+        talkbackTest.gLoop = mem.make(context.allocator, fluent.FrameLoop.init(talkbackTest.gRoot, mem.closure(|| -> fluent.View { talkbackTest.build() }), context.allocator));
+
+        talkbackTest.frame("nothing said");
+        talkbackTest.gRoot.speaking = true;
+        talkbackTest.frame("speaking");
+        talkbackTest.frame("the same frame");
+
+        button := talkbackTest.nodeOf(talkbackTest.gApp.label)?!;
+        talkbackTest.gNodes.ask(button.id, .activate(.{ element = button.hit?! }));
+        talkbackTest.frame("asked to activate the button");
+        talkbackTest.frame("the activation landed");
+
+        talkbackTest.gApp.label = "Add more";
+        talkbackTest.frame("the button says another thing");
+
+        row := talkbackTest.nodeOf("Row 1")?!;
+        talkbackTest.gNodes.ask(row.id, .page(.{ position = row.center, delta = fluent.Point{ x = 0.0, y = -20.0 } }));
+        talkbackTest.frame("asked to page from the first row");
+        talkbackTest.frame("the page landed");
+
+        talkbackTest.gRoot.speaking = false;
+        talkbackTest.frame("not speaking");
+        talkbackTest.frame("nothing said");
+
+        try g.expect("expected/android_talkback_nodes.txt");
+    }
+}
+
+// ── 8. Focusable view disables default focus highlight on API >= 26 ────────
+
+focusHighlightTest :: scope {
+    Fake :: struct { kind: string; }
+    FakeMethod :: struct { name: string; sig: string; }
+
+    gClass := Fake{ kind = "class" };
+    gSdk : i32 = 0;
+    gTable : [229]*void = ---;
+    gTablePtr : *void = null;
+    gOut : *test.Golden = null;
+
+    fakeFindClass :: (env: *void, name: [*:0]u8) -> *void abi(.c) { androidStubs.internClass(name) }
+    fakeRef :: (env: *void, ref: *void) -> *void abi(.c) { ref }
+    fakeDropRef :: (env: *void, ref: *void) abi(.c) { }
+    fakeExceptionCheck :: (env: *void) -> u8 abi(.c) { 0 }
+
+    fakeGetMethodID :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void abi(.c) {
+        androidStubs.internMethod(name, sig)
+    }
+
+    fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> *void abi(.c) {
+        mem.make(context.allocator, Fake{ kind = androidStubs.handleName(mid) })
+    }
+
+    fakeCallIntMethod :: (env: *void, obj: *void, mid: *void, ...) -> i32 abi(.c) { 0 }
+
+    fakeCallVoidMethod :: (env: *void, obj: *void, mid: *void, ...) abi(.c) {
+        if obj.(*Fake).kind != "view" { return; }
+        ap: @VaList = ---;
+        @vaStart(*ap);
+        defer @vaEnd(*ap);
+        arg := @vaArg(i32, *ap);
+        name := androidStubs.handleName(mid);
+        if androidStubs.handleSig(mid) == "(Z)V" {
+            gOut.print("  {}({})\n", name, arg != 0);
+        } else {
+            gOut.print("  {}({})\n", name, arg);
+        }
+    }
+
+    fakeGetStaticFieldID :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void abi(.c) { androidStubs.internField(name, sig) }
+    fakeGetStaticIntField :: (env: *void, cls: *void, field: *void) -> i32 abi(.c) { gSdk }
+    fakeNewString :: (env: *void, units: [*]u16, len: i32) -> *void abi(.c) { *gClass }
+}
+
+@test("Android focusable view disables default focus highlight on API 26+", serial = true) {
+    arena := mem.Arena.init(context.allocator, 64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        androidStubs.reset();
+        defer androidStubs.reset();
+
+        g := test.Golden.init();
+        defer g.deinit();
+        focusHighlightTest.gOut = *g;
+        defer { focusHighlightTest.gOut = null; }
+
+        focusHighlightTest.gTable[6] = @reinterpret(*void, focusHighlightTest.fakeFindClass);
+        focusHighlightTest.gTable[21] = @reinterpret(*void, focusHighlightTest.fakeRef);
+        focusHighlightTest.gTable[22] = @reinterpret(*void, focusHighlightTest.fakeDropRef);
+        focusHighlightTest.gTable[23] = @reinterpret(*void, focusHighlightTest.fakeDropRef);
+        focusHighlightTest.gTable[33] = @reinterpret(*void, focusHighlightTest.fakeGetMethodID);
+        focusHighlightTest.gTable[34] = @reinterpret(*void, focusHighlightTest.fakeCallObjectMethod);
+        focusHighlightTest.gTable[49] = @reinterpret(*void, focusHighlightTest.fakeCallIntMethod);
+        focusHighlightTest.gTable[61] = @reinterpret(*void, focusHighlightTest.fakeCallVoidMethod);
+        focusHighlightTest.gTable[144] = @reinterpret(*void, focusHighlightTest.fakeGetStaticFieldID);
+        focusHighlightTest.gTable[150] = @reinterpret(*void, focusHighlightTest.fakeGetStaticIntField);
+        focusHighlightTest.gTable[163] = @reinterpret(*void, focusHighlightTest.fakeNewString);
+        focusHighlightTest.gTable[228] = @reinterpret(*void, focusHighlightTest.fakeExceptionCheck);
+        focusHighlightTest.gTablePtr = (*focusHighlightTest.gTable[0]).(*void);
+        env := (*focusHighlightTest.gTablePtr).(*void);
+
+        for sdk in .[25, 26] {
+            focusHighlightTest.gSdk = sdk.(i32);
+            g.print("API {}:\n", sdk);
+            plat := mem.make(context.allocator, AndroidPlatform{});
+            activity := mem.make(context.allocator, focusHighlightTest.Fake{ kind = "activity" });
+            view := mem.make(context.allocator, focusHighlightTest.Fake{ kind = "view" });
+            sxAndroidAttachTextInput(plat, env, activity.(*void).(*ActivityClass), view.(*void).(*JView));
+        }
+
+        want :: "API 25:\n  setFocusable(true)\n  setFocusableInTouchMode(true)\nAPI 26:\n  setFocusable(true)\n  setFocusableInTouchMode(true)\n  setDefaultFocusHighlightEnabled(false)\n  setImportantForAutofill(1)\n";
+        try test.expectEqual(g.text(), want);
+    }
+}

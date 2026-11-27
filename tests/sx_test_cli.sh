@@ -190,4 +190,55 @@ rc=$?
 echo "$out" | grep -q "1 failed" || fail "expected 1 failed after static skips: $out"
 echo "$out" | grep -q "2 skipped" || fail "expected 2 skipped: $out"
 
+# 10. currentTestFile is optional: helper goldens resolve from the test file when set and fall back to site.file when null
+cat > "$TMP/sub/golden_helper.sx" << 'EOF'
+@import "modules/std.sx";
+
+checkFromHelper :: (text: string, rel: string) -> !test.TestError {
+    try test.expectGolden(text, rel);
+}
+EOF
+
+cat > "$TMP/golden_state.sx" << 'EOF'
+@import "modules/std.sx";
+@import "sub/golden_helper.sx";
+
+@test("optional currentTestFile selects test file or falls back to site file") {
+    try test.expect(@typeEq(@typeOf(test.state.currentTestFile), ?string));
+    prev : ?string = test.state.currentTestFile;
+    try test.expect(prev != null);
+    try checkFromHelper("from-helper\n", "expected/helper.txt");
+    test.state.currentTestFile = null;
+    defer { test.state.currentTestFile = prev; }
+    try checkFromHelper("from-site\n", "expected/site.txt");
+}
+EOF
+out=$("$SX" test --update-goldens "$TMP/golden_state.sx" 2>&1) || fail "golden_state update failed: $out"
+echo "$out" | grep -q "2 goldens updated" || fail "expected 2 goldens updated for golden_state: $out"
+[[ -f "$TMP/expected/helper.txt" ]] || fail "expected helper golden under test file directory"
+[[ -f "$TMP/sub/expected/site.txt" ]] || fail "expected fallback golden under helper file directory"
+out=$("$SX" test "$TMP/golden_state.sx" 2>&1) || fail "golden_state pass check failed: $out"
+
+# 11. SX_UPDATE_PIXELS writes PNG goldens and counts them in the runner summary
+cat > "$TMP/golden_png.sx" << 'EOF'
+@import "modules/std.sx";
+
+@test("SX_UPDATE_PIXELS counts updated PNG goldens") {
+    px : [16]u8 = .[
+        255, 0, 0, 255,   0, 255, 0, 255,
+        0, 0, 255, 255,   255, 255, 255, 255,
+    ];
+    buf := string{ ptr = *px[0], len = 16 };
+    try test.expectGoldenPng(buf, 2, 2, "expected/patch.png");
+}
+EOF
+if env -u SX_UPDATE_PIXELS "$SX" test "$TMP/golden_png.sx" >/dev/null 2>&1; then
+    fail "missing PNG golden should fail"
+fi
+out=$(SX_UPDATE_PIXELS=1 "$SX" test "$TMP/golden_png.sx" 2>&1) || fail "SX_UPDATE_PIXELS update failed: $out"
+[[ -f "$TMP/expected/patch.png" ]] || fail "SX_UPDATE_PIXELS did not write PNG"
+echo "$out" | grep -q "1 golden updated" || fail "expected '1 golden updated' under SX_UPDATE_PIXELS: $out"
+out=$(env -u SX_UPDATE_PIXELS "$SX" test "$TMP/golden_png.sx" 2>&1) || fail "PNG golden rerun failed: $out"
+echo "$out" | grep -q "updated" && fail "unexpected golden updated count on clean rerun: $out"
+
 echo "sx test CLI checks passed"

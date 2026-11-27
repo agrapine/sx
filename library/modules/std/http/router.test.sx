@@ -1,0 +1,348 @@
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/test.sx";
+
+private contains :: (hay: string, needle: string) -> bool {
+    if needle.len > hay.len { return false; }
+    i := 0;
+    while i + needle.len <= hay.len {
+        j := 0;
+        ok := true;
+        while j < needle.len {
+            if hay[i + j] != needle[j] { ok = false; break; }
+            j += 1;
+        }
+        if ok { return true; }
+        i += 1;
+    }
+    false
+}
+
+private countOccurrences :: (hay: string, needle: string) -> i64 {
+    n : i64 = 0;
+    i := 0;
+    while i + needle.len <= hay.len {
+        j := 0;
+        ok := true;
+        while j < needle.len {
+            if hay[i + j] != needle[j] { ok = false; break; }
+            j += 1;
+        }
+        if ok { n += 1; i += needle.len; } else { i += 1; }
+    }
+    n
+}
+
+private dialPort :: (port: i64) -> i32 {
+    fd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    if fd < 0 { return -1; }
+    addr := socket.sockaddrIn(port, 0x0100007F);
+    if socket.connect(fd, *addr, 16) != 0 { c.close(fd); return -1; }
+    if !socket.setNonblocking(fd) { c.close(fd); return -1; }
+    fd
+}
+
+private respComplete :: (buf: [*]u8, len: i64) -> bool {
+    s := string{ ptr = buf, len = len };
+    he := -1;
+    i := 0;
+    while i + 3 < s.len {
+        if s[i] == 13 and s[i + 1] == 10 and s[i + 2] == 13 and s[i + 3] == 10 { he = i; break; }
+        i += 1;
+    }
+    if he < 0 { return false; }
+    cl : i64 = 0;
+    seen := false;
+    j := 0;
+    needle := "Content-Length: ";
+    while j + needle.len < s.len {
+        k := 0;
+        ok := true;
+        while k < needle.len {
+            if s[j + k] != needle[k] { ok = false; break; }
+            k += 1;
+        }
+        if ok {
+            d := j + needle.len;
+            while d < s.len and s[d] >= 48 and s[d] <= 57 { cl = cl * 10 + (s[d] - 48); d += 1; }
+            seen = true;
+            break;
+        }
+        j += 1;
+    }
+    if !seen { return false; }
+    len >= he + 4 + cl
+}
+
+private roundtripKeepalive :: (srv: *http.Server, fd: i32, reqtext: string, scratch: [*]u8, cap: i64) -> string {
+    c.write(fd, reqtext.ptr, reqtext.len);
+    total : i64 = 0;
+    tries := 0;
+    while tries < 800 {
+        srv.tick(5) catch {};
+        n, re := socket.readNb(fd, *scratch[total], cap - total);
+        if !re { total += n; }
+        else if re == .Closed { return string{ ptr = scratch, len = total }; }
+        if respComplete(scratch, total) { return string{ ptr = scratch, len = total }; }
+        tries += 1;
+    }
+    ""
+}
+
+private roundtripClose :: (srv: *http.Server, req: string, buf: [*]u8, cap: i64) -> string {
+    fd := dialPort(srv.cfg.port);
+    if fd < 0 { return ""; }
+    c.write(fd, req.ptr, req.len);
+    total : i64 = 0;
+    stall : i64 = 0;
+    done := false;
+    while !done and stall < 400 {
+        srv.tick(1) catch {};
+        got : i64 = 0;
+        while true {
+            n, re := socket.readNb(fd, *buf[total], cap - total);
+            if !re { total += n; got += n; continue; }
+            if re == .Closed { done = true; }
+            break;
+        }
+        if got > 0 { stall = 0; } else { stall += 1; }
+    }
+    c.close(fd);
+    string{ ptr = buf, len = total }
+}
+
+routingSuite :: scope {
+    hRoot :: (rc: *http.RouteCtx) { rc.resp.body = "root"; }
+    hHello :: (rc: *http.RouteCtx) { rc.resp.body = "hello"; }
+    hUser :: (rc: *http.RouteCtx) { rc.resp.body = concat("user:", rc.param("id")); }
+    hSearch :: (rc: *http.RouteCtx) {
+        q := rc.queryGet("q");
+        n := rc.queryGet("n");
+        rc.resp.body = concat("q=[", concat(q, concat("] n=[", concat(n, "]"))));
+    }
+    hForm :: (rc: *http.RouteCtx) {
+        a := rc.formGet("a");
+        b := rc.formGet("b");
+        rc.resp.body = concat("a=[", concat(a, concat("] b=[", concat(b, "]"))));
+    }
+    hJson :: (rc: *http.RouteCtx) {
+        obj : json.Object = .{};
+        obj.put("name", .str("sx"));
+        obj.put("n", .int(7));
+        root : json.Value = .object(obj);
+        if !rc.jsonSend(200, root) { rc.resp.status = 500; rc.resp.body = "json fail"; }
+    }
+    hEchojson :: (rc: *http.RouteCtx) {
+        v, ok := rc.jsonBody();
+        if !ok { rc.resp.status = 400; rc.resp.body = "bad json"; return; }
+        if v != .object { rc.resp.status = 400; rc.resp.body = "not object"; return; }
+        o := v.object;
+        name := "";
+        i := 0;
+        while i < o.len {
+            if o.items[i].key == "name" {
+                mv := o.items[i].val;
+                if mv == .str { name = mv.str; }
+            }
+            i += 1;
+        }
+        rc.resp.body = concat("name=", name);
+    }
+
+    @test("router dispatches path params, query, form, json, 404, and 405") {
+        cap : i64 = 16384;
+        scratch : [*]u8 = context.allocator.allocBytes(cap);
+        defer context.allocator.deallocBytes(scratch);
+
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/", hRoot);
+        router.get("/hello", hHello);
+        router.get("/users/:id", hUser);
+        router.get("/search", hSearch);
+        router.post("/form", hForm);
+        router.get("/j", hJson);
+        router.post("/echojson", hEchojson);
+
+        cfg : http.Config = .{
+            port = 0,
+            timeoutRequestMs = 1000,
+            timeoutKeepaliveMs = 1000,
+            requestCount = 100,
+            maxConn = 8,
+        };
+        srv := try http.Server.init(cfg, http.dispatch, @reinterpret(usize, *router));
+        defer srv.close();
+
+        fd := dialPort(srv.cfg.port);
+        try test.expect(fd >= 0, "dial failed");
+        defer c.close(fd);
+
+        r := roundtripKeepalive(*srv, fd, "GET / HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+        try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "root"), "GET /");
+
+        r = roundtripKeepalive(*srv, fd, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+        try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "hello"), "GET /hello");
+
+        r = roundtripKeepalive(*srv, fd, "GET /users/42 HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+        try test.expect(contains(r, "user:42"), "path param");
+
+        r = roundtripKeepalive(*srv, fd, "GET /search?q=hello+world&n=3 HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+        try test.expect(contains(r, "q=[hello world]") and contains(r, "n=[3]"), "query decode");
+
+        r = roundtripKeepalive(*srv, fd, "POST /form HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 16\r\n\r\na=1&b=hi%20there", scratch, cap);
+        try test.expect(contains(r, "a=[1]") and contains(r, "b=[hi there]"), "form decode");
+
+        r = roundtripKeepalive(*srv, fd, "GET /j HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+        try test.expect(contains(r, "Content-Type: application/json"), "json content-type");
+        try test.expect(contains(r, "\"name\":\"sx\"") and contains(r, "\"n\":7"), "json body");
+
+        r = roundtripKeepalive(*srv, fd, "POST /echojson HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"name\":\"alex\"}", scratch, cap);
+        try test.expect(contains(r, "name=alex"), "json request");
+
+        r = roundtripKeepalive(*srv, fd, "GET /nope HTTP/1.1\r\nHost: t\r\n\r\n", scratch, cap);
+        try test.expect(contains(r, "HTTP/1.1 404 Not Found"), "404");
+
+        r = roundtripKeepalive(*srv, fd, "PUT /hello HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n", scratch, cap);
+        try test.expect(contains(r, "HTTP/1.1 405 Method Not Allowed"), "405 status");
+        try test.expect(contains(r, "Allow: GET"), "405 Allow");
+    }
+}
+
+headFallback :: scope {
+    hello :: (rc: *http.RouteCtx) { rc.resp.body = "hello world"; }
+    submit :: (rc: *http.RouteCtx) { rc.resp.body = "posted"; }
+    user :: (rc: *http.RouteCtx) {
+        rc.resp.addHeader("X-Id", rc.param("id"));
+        rc.resp.body = "user:x";
+    }
+    hdGet :: (rc: *http.RouteCtx) { rc.resp.body = "hd get"; }
+    hdHead :: (rc: *http.RouteCtx) { rc.resp.addHeader("X-Via", "head-route"); }
+    nf :: (rc: *http.RouteCtx) {
+        rc.resp.status = 404;
+        rc.resp.addHeader("X-NF", "1");
+        rc.resp.body = "custom nf";
+    }
+
+    @test("router HEAD falls back to GET routes and advertises implicit HEAD") {
+        cap : i64 = 16384;
+        rbuf : [*]u8 = context.allocator.allocBytes(cap);
+        defer context.allocator.deallocBytes(rbuf);
+
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.get("/hello", hello);
+        router.post("/submit", submit);
+        router.get("/users/:id", user);
+        router.get("/hd", hdGet);
+        router.route("HEAD", "/hd", hdHead);
+        router.setNotFound(nf);
+
+        cfg : http.Config = .{ port = 0, maxConn = 4, requestCount = 10 };
+        srv := try http.Server.init(cfg, http.dispatch, @reinterpret(usize, *router));
+        defer srv.close();
+
+        r := roundtripClose(*srv, "GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+        try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "hello world"), "GET control");
+
+        r = roundtripClose(*srv,
+            "HEAD /hello HTTP/1.1\r\nHost: t\r\n\r\nGET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+            rbuf, cap);
+        try test.expectEqual(countOccurrences(r, "HTTP/1.1 200 OK"), 2);
+        try test.expectEqual(countOccurrences(r, "Content-Length: 11"), 2);
+        try test.expect(contains(r, "\r\n\r\nHTTP/1.1 200 OK"), "HEAD fallback framing");
+        try test.expectEqual(countOccurrences(r, "hello world"), 1);
+
+        r = roundtripClose(*srv, "HEAD /submit HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+        try test.expect(contains(r, "HTTP/1.1 405") and contains(r, "Allow: POST"), "HEAD 405");
+
+        r = roundtripClose(*srv, "HEAD /nope HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+        try test.expect(contains(r, "HTTP/1.1 404") and contains(r, "X-NF: 1"), "HEAD custom 404");
+
+        r = roundtripClose(*srv, "HEAD /users/42 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+        try test.expect(contains(r, "HTTP/1.1 200 OK") and contains(r, "X-Id: 42") and contains(r, "Content-Length: 6"), "HEAD param");
+
+        r = roundtripClose(*srv, "HEAD /hd HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+        try test.expect(contains(r, "X-Via: head-route") and contains(r, "Content-Length: 0"), "explicit HEAD wins");
+
+        r = roundtripClose(*srv, "DELETE /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", rbuf, cap);
+        try test.expect(contains(r, "HTTP/1.1 405") and contains(r, "Allow: GET, HEAD"), "implicit HEAD in Allow");
+    }
+}
+
+routerAlloc :: scope {
+    Seen :: struct {
+        called: bool = false;
+        lastParam: bool = false;
+        lastPair: bool = false;
+        decoded: bool = false;
+    }
+
+    seen : Seen = .{};
+
+    other :: (rc: *http.RouteCtx) {}
+
+    deep :: (rc: *http.RouteCtx) {
+        seen.called = true;
+        seen.lastParam = rc.param("p16") == "x16";
+        seen.lastPair = rc.queryGet("k39") == "v39";
+        seen.decoded = rc.queryGet("sp") == "a b";
+    }
+
+    @test("router holds every route param and pair in allocator storage") {
+        seen = Seen{};
+        pattern := StringBuilder.init();
+        path := StringBuilder.init();
+        pattern.write("/deep");
+        path.write("/deep");
+        i := 0;
+        while i < 17 {
+            p := format("/:p{}", i);
+            pattern.write(p);
+            mem.free(context.allocator, p);
+            x := format("/x{}", i);
+            path.write(x);
+            mem.free(context.allocator, x);
+            i += 1;
+        }
+        path.write("?sp=a+b");
+        i = 0;
+        while i < 40 {
+            kv := format("&k{}=v{}", i, i);
+            path.write(kv);
+            mem.free(context.allocator, kv);
+            i += 1;
+        }
+        patternStr := pattern.finish();
+        defer mem.free(context.allocator, patternStr);
+        pathStr := path.finish();
+        defer mem.free(context.allocator, pathStr);
+
+        tableTracker := mem.TrackingAllocator.init(context.allocator);
+        requestTracker := mem.TrackingAllocator.init(context.allocator);
+        router : http.Router = ---;
+        push .{ allocator = tableTracker } { router = http.Router.init(0); }
+        i = 0;
+        while i < 200 {
+            router.get("/other", other);
+            i += 1;
+        }
+        router.get(patternStr, deep);
+
+        req : http.Request = .{ method = "GET", path = pathStr };
+        resp : http.Response = .{};
+        push .{ allocator = requestTracker } {
+            http.dispatch(*req, *resp, @reinterpret(usize, *router));
+        }
+        router.deinit();
+
+        try test.expect(seen.called, "route 201 dispatched");
+        try test.expect(seen.lastParam, "17th path param");
+        try test.expect(seen.lastPair, "40th query pair");
+        try test.expect(seen.decoded, "decoded pair");
+        try test.expect(tableTracker.allocCount.load(.relaxed) > 0, "route table allocated");
+        try test.expectEqual(tableTracker.leakCount(), 0);
+        try test.expect(requestTracker.allocCount.load(.relaxed) > 0, "request lists allocated");
+        try test.expectEqual(requestTracker.leakCount(), 0);
+    }
+}
