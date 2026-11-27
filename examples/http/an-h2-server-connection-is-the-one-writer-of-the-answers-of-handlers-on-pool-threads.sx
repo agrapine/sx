@@ -1,10 +1,10 @@
-// The handlers of the streams of one HTTP/2 connection run on the pool
-// threads of an `io.Threaded`, while the task of the connection runs on one
-// more thread. The connection alone writes the socket: each handler hands its
-// answer over, and 16 fibers of a client on one connection get each answer
-// right.
+// An H2ServerConn runs as a task of an `io.Threaded`, and the handler of
+// each of its streams runs on a pool thread of its own. The task of the
+// connection is the one writer of the socket: each handler hands its answer
+// over, and 16 fibers of a client on one connection get each answer right.
 @import "modules/std.sx";
 @import "modules/std/http.sx";
+h2s :: @import "modules/std/http/h2_server.sx";
 
 route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
     body : List(u8) = .{};
@@ -15,23 +15,38 @@ route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
     resp.body = string{ ptr = body.items.ptr, len = body.len };
 }
 
+// The connection ended by itself: the fd is the caller's to close.
+ended :: (ctx: usize, slot: i64, gen: i64) {}
+
 main :: () -> i64 {
+    lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    addr := socket.sockaddrIn(0, 0x0100007F);
+    if socket.bind(lfd, *addr, 16) != 0 or socket.listen(lfd, 4) != 0 { return 1; }
+    port := socket.localPort(lfd) ?? { return 1; };
+    opts : h2s.H2ServeOpts = .{
+        handler = route, appCtx = 0, maxStreams = 100, idleTimeoutMs = 0,
+        writeTimeoutMs = 30000, streamBody = false, maxBody = 65536,
+        maxHeaderBlock = 65536, serverName = "", ended = ended, endedCtx = 0,
+        slot = 0, gen = 0,
+    };
+    a := context.allocator;
+    fd : i32 = -1;
+    pfd := *fd;
     th : io.Threaded = .{ asyncLimit = 4 };
-    srv : http.Server = ---;
     g : io.Group = .{};
     push .{ io = *th } {
-        s, e := http.Server.init(.{ port = 0, bindAddr = "127.0.0.1", fibers = true, maxConn = 4 }, route, 0);
-        if e { return 1; }
-        srv = s;
-        ps := *srv;
-        g.async(||_{ ps } { ps.run(); });
+        g.async(||_{ lfd, opts, a, pfd } {
+            pfd.* = socket.accept(lfd, null, null);
+            socket.setNonblocking(pfd.*);
+            h2s.h2ServeConn(h2s.H2ServerConn.open(a, pfd.*, null, opts, .[]));
+        });
     }
     ev : io.Evented = .{ threadLimit = 0 };
     ev.setup() catch { return 1; };
     right := 0;
     wrong := 0;
     push .{ io = *ev } {
-        conn, he := http.H2Conn.open("127.0.0.1", srv.cfg.port, .{ ioTimeoutMs = 5000 });
+        conn, he := http.H2Conn.open("127.0.0.1", port, .{ ioTimeoutMs = 5000 });
         if he { return 1; }
         pc := *conn;
         pr := *right;
@@ -55,11 +70,9 @@ main :: () -> i64 {
         conn.close();
     }
     print("right: {}, wrong: {}\n", right, wrong);
-    push .{ io = *th } {
-        srv.stop();
-        g.await() catch {};
-        srv.close();
-    }
+    push .{ io = *th } { g.await() catch {}; }
+    c.close(fd);
+    c.close(lfd);
     ev.deinit();
     th.deinit();
     0
