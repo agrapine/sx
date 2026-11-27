@@ -124,7 +124,12 @@ def main():
             if "sx" in rows:
                 entry["sx_rank"] = order.index("sx") + 1
                 entry["sx_rps"] = rows["sx"]["rps"]
-                entry["sx_vs_leader"] = (rows["sx"]["rps"] / rows[order[0]]["rps"]) if rows[order[0]]["rps"] else None
+                lead, own = rows[order[0]], rows["sx"]
+                if profile in FIXED_RATE:
+                    cost, lead_cost = own["cpu_per_req_us"], lead["cpu_per_req_us"]
+                    entry["sx_vs_leader"] = (lead_cost / cost) if cost and lead_cost else None
+                else:
+                    entry["sx_vs_leader"] = (own["rps"] / lead["rps"]) if lead["rps"] else None
             summary.append(entry)
 
     os.makedirs(a.out, exist_ok=True)
@@ -139,7 +144,9 @@ def main():
                  "bench/httparena/README.md says how the run is made.")
     lines.append("")
     lines.append("On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rate. "
-                 "There the rank comes from the CPU time per request of the entries that held 95% of the rate.")
+                 "There the rank comes from the CPU time per request of the entries that held 95% of the rate, "
+                 "and `sx / leader` is the CPU time per request of the leader divided by that of sx. "
+                 "On the other profiles `sx / leader` is the RPS of sx divided by that of the leader.")
     lines.append("")
     lines.append("## Summary")
     lines.append("")
