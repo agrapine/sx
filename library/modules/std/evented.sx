@@ -24,6 +24,8 @@ evented :: scope {
     @import "modules/std/event.sx";
     @import "modules/std/park.sx";
     @import "modules/std/fmt.sx";
+    @import "modules/std/random.sx";
+    @import "modules/std/threaded.sx";
     fib :: @import "modules/std/sched.sx";
 
     MAX_STEAL :: 4;
@@ -63,8 +65,11 @@ evented :: scope {
         expected: u32 = 0;
         deadlineNs: ?i64 = null;
         // `NONE`, `REQUESTED`, or `TAKEN` once a cancellation point gave
-        // `Canceled`.
+        // `Canceled`: the cancel word of a fiber that runs no task.
         cancel: atomic.Atomic(u32) = .{ value = 0 };
+        // The cancel word in force: `cancel`, or the word of the task.
+        cs: *atomic.Atomic(u32) = null;
+        task: *Task = null;
         protection: CancelProtection = .unblocked;
         // True while the fiber is in a park that a cancel request ends.
         cancelable: atomic.Atomic(u32) = .{ value = 0 };
@@ -83,6 +88,22 @@ evented :: scope {
         want: FdWant;
         fiber: *Fiber;
         gen: u64;
+    }
+
+    // A task that `async`, `concurrent` or a group starts. The copy of the
+    // context bytes and the result follow the record in one block.
+    Task :: struct {
+        start: Closure(*void, *void) -> void = ---;
+        groupStart: Closure(*void) -> void = ---;
+        ctx: *void = null;
+        result: *void = null;
+        fiber: *Fiber = null;
+        // 1 once the task returned. `await` waits on it.
+        done: atomic.Atomic(u32) = .{ value = 0 };
+        cancel: atomic.Atomic(u32) = .{ value = 0 };
+        group: *Group = null;
+        groupPrev: *Task = null;
+        groupNext: *Task = null;
     }
 
     NONE      : u32 : 0;
@@ -113,6 +134,8 @@ evented :: scope {
         idle: atomic.Atomic(u32) = .{ value = 0 };
         thread: usize = 0;
         stealAt: i64 = 0;
+        rng: [4]u64 = ---;
+        seeded: bool = false;
     }
 
     Core :: struct {
@@ -132,6 +155,8 @@ evented :: scope {
         drained: atomic.Atomic(u32) = .{ value = 0 };
         stopping: atomic.Atomic(u32) = .{ value = 0 };
         first: *Fiber = null;
+        // Guards the task lists of the groups.
+        groupLock: park.Lock = .{};
 
         // Makes the calling code the first fiber of the core, on thread 0.
         setup :: (self: *Core) -> !IoErr.Failed {
@@ -154,6 +179,7 @@ evented :: scope {
                 w.idle = .{ value = 0 };
                 w.thread = 0;
                 w.stealAt = 0;
+                w.seeded = false;
             }
             w0 := workerAt(self, 0);
             lp, e := event.Loop.init();
@@ -169,6 +195,7 @@ evented :: scope {
             initFiber(main);
             main.core = self;
             main.state.store(RUNNING, .relaxed);
+            main.cs = *main.cancel;
             self.first = main;
             self.live.store(1, .relaxed);
             self.active.store(1, .release);
@@ -188,11 +215,19 @@ evented :: scope {
             f := takeFiber(self, w);
             if f == null { return null; }
             f.body = body;
+            f.task = null;
+            f.cs = *f.cancel;
+            self.launch(w, f);
+            return f;
+        }
+
+        launch :: (self: *Core, w: *Worker, f: *Fiber) {
             f.dctx = context;
             f.ring = .{};
             f.pending = .none;
             f.core = self;
             f.cancel.store(NONE, .relaxed);
+            f.cs.store(NONE, .relaxed);
             f.protection = .unblocked;
             f.cancelable.store(0, .relaxed);
             bootContext(*f.ctx, f.stack.top, @reinterpret(u64, fiberEntry), @reinterpret(usize, f));
@@ -200,7 +235,240 @@ evented :: scope {
             f.state.store(READY, .release);
             f.next = null;
             schedule(self, w, f, f);
-            return f;
+        }
+
+        newTask :: (self: *Core, ctx: []u8, resultLen: i64) -> *Task {
+            size := @sizeOf(Task) + mem.alignUp(ctx.len, 16) + resultLen;
+            t : *Task = self.allocator.allocBytes(size).(*Task);
+            if t == null { return null; }
+            t.fiber = null;
+            t.done = .{ value = 0 };
+            t.cancel = .{ value = NONE };
+            t.group = null;
+            t.groupPrev = null;
+            t.groupNext = null;
+            bytes : [*]u8 = @reinterpret([*]u8, t);
+            t.ctx = *bytes[@sizeOf(Task)];
+            t.result = *bytes[@sizeOf(Task) + mem.alignUp(ctx.len, 16)];
+            if ctx.len > 0 { c.memcpy(t.ctx, ctx.ptr, ctx.len); }
+            return t;
+        }
+
+        // Starts `t` on a new fiber. Gives false where no fiber can be made.
+        startTask :: (self: *Core, t: *Task) -> bool {
+            w := currentWorker();
+            f := takeFiber(self, w);
+            if f == null { return false; }
+            f.task = t;
+            f.cs = *t.cancel;
+            t.fiber = f;
+            self.launch(w, f);
+            return true;
+        }
+
+        // Starts `start` on a new fiber, and gives the task. Runs it inline,
+        // writes its result to `result` and gives null where no fiber can be
+        // made.
+        async :: (self: *Core, result: []u8, ctx: []u8, start: Closure(*void, *void) -> void) -> *void {
+            t := self.newTask(ctx, result.len);
+            if t != null {
+                t.start = start;
+                if self.startTask(t) { return t; }
+                self.allocator.deallocBytes(t);
+            }
+            threaded.runInline(start, ctx.ptr, result.ptr);
+            return null;
+        }
+
+        // Starts `start` on a new fiber, never inline.
+        concurrent :: (self: *Core, resultLen: i64, ctx: []u8, start: Closure(*void, *void) -> void) -> (*void, !IoErr.ConcurrencyUnavailable) {
+            t := self.newTask(ctx, resultLen);
+            if t == null { raise .ConcurrencyUnavailable; }
+            t.start = start;
+            if !self.startTask(t) {
+                self.allocator.deallocBytes(t);
+                raise .ConcurrencyUnavailable;
+            }
+            return t;
+        }
+
+        // Waits until the task returned, copies its result to `result`, and
+        // frees the task.
+        await :: (self: *Core, task: *void, result: []u8) {
+            t : *Task = task.(*Task);
+            while t.done.load(.acquire) == 0 {
+                self.wait(*t.done.value, 0, null);
+            }
+            if result.len > 0 { c.memcpy(result.ptr, t.result, result.len); }
+            self.allocator.deallocBytes(t);
+        }
+
+        // Requests the cancel of the task, then awaits it.
+        cancel :: (self: *Core, task: *void, result: []u8) {
+            self.requestTaskCancel(task.(*Task));
+            self.await(task, result);
+        }
+
+        // Asks the task to stop at its next cancellation point. Its fiber
+        // becomes ready where it is in a cancelable park.
+        requestTaskCancel :: (self: *Core, t: *Task) {
+            _ = t.cancel.compareExchange(NONE, REQUESTED, .seqCst, .relaxed);
+            if t.done.load(.acquire) != 0 { return; }
+            f := t.fiber;
+            if f.task == t and f.cancelable.load(.seqCst) == 1 { wakeFiber(self, f); }
+        }
+
+        groupAsync :: (self: *Core, g: *Group, ctx: []u8, start: Closure(*void) -> void) {
+            t := self.newTask(ctx, 0);
+            if t != null {
+                t.groupStart = start;
+                self.join(g, t);
+                if self.startTask(t) { return; }
+                self.part(g, t);
+                self.allocator.deallocBytes(t);
+            }
+            threaded.runGroupInline(start, ctx.ptr);
+        }
+
+        groupConcurrent :: (self: *Core, g: *Group, ctx: []u8, start: Closure(*void) -> void) -> !IoErr.ConcurrencyUnavailable {
+            t := self.newTask(ctx, 0);
+            if t == null { raise .ConcurrencyUnavailable; }
+            t.groupStart = start;
+            self.join(g, t);
+            if !self.startTask(t) {
+                self.part(g, t);
+                self.allocator.deallocBytes(t);
+                raise .ConcurrencyUnavailable;
+            }
+        }
+
+        join :: (self: *Core, g: *Group, t: *Task) {
+            self.groupLock.lock();
+            t.group = g;
+            t.groupPrev = null;
+            t.groupNext = g.token.(*Task);
+            if t.groupNext != null { t.groupNext.groupPrev = t; }
+            g.token = t;
+            @atomicFetchAdd(u32, *g.state, 1, .release);
+            self.groupLock.unlock();
+        }
+
+        part :: (self: *Core, g: *Group, t: *Task) {
+            self.groupLock.lock();
+            if t.groupPrev == null { g.token = t.groupNext; } else { t.groupPrev.groupNext = t.groupNext; }
+            if t.groupNext != null { t.groupNext.groupPrev = t.groupPrev; }
+            @atomicFetchSub(u32, *g.state, 1, .release);
+            self.groupLock.unlock();
+        }
+
+        // Waits until each task of `g` returned. A cancel request ends the
+        // wait with `Canceled`, and the tasks go on.
+        groupAwait :: (self: *Core, g: *Group, token: *void) -> !IoErr.Canceled {
+            while true {
+                n := @atomicLoad(u32, *g.state, .acquire);
+                if n == 0 { return; }
+                try self.waitCancelable(*g.state, n, null);
+            }
+        }
+
+        // Requests the cancel of each task of `g`, then waits until each
+        // returned.
+        groupCancel :: (self: *Core, g: *Group, token: *void) {
+            self.groupLock.lock();
+            t := g.token.(*Task);
+            while t != null {
+                self.requestTaskCancel(t);
+                t = t.groupNext;
+            }
+            self.groupLock.unlock();
+            while true {
+                n := @atomicLoad(u32, *g.state, .acquire);
+                if n == 0 { return; }
+                self.wait(*g.state, n, null);
+            }
+        }
+
+        recancel :: (self: *Core) {
+            f := currentWorker().current;
+            _ = f.cs.compareExchange(TAKEN, REQUESTED, .relaxed, .relaxed);
+        }
+
+        swapCancelProtection :: (self: *Core, new: CancelProtection) -> CancelProtection {
+            f := currentWorker().current;
+            old := f.protection;
+            f.protection = new;
+            return old;
+        }
+
+        // Marks the current task canceled, with its protection blocked, so
+        // that the output of a crash gives no `Canceled`.
+        crashHandler :: (self: *Core) {
+            w := currentWorker();
+            if w == null or w.current == null { return; }
+            f := w.current;
+            f.protection = .blocked;
+            f.cs.store(REQUESTED, .release);
+        }
+
+        futexWait :: (self: *Core, ptr: *u32, expected: u32, timeout: Timeout) -> !IoErr.Canceled {
+            try self.waitCancelable(ptr, expected, threaded.deadlineOf(timeout));
+        }
+
+        futexWaitUncancelable :: (self: *Core, ptr: *u32, expected: u32) {
+            self.wait(ptr, expected, null);
+        }
+
+        futexWake :: (self: *Core, ptr: *u32, maxWaiters: u32) {
+            park.wake(ptr, maxWaiters);
+        }
+
+        now :: (self: *Core, clock: Clock) -> Timestamp {
+            return threaded.clockNow(clock);
+        }
+
+        clockResolution :: (self: *Core, clock: Clock) -> Duration {
+            ts : c.Timespec = .{};
+            c.clock_getres(threaded.clockId(clock), *ts);
+            return .{ ns = ts.sec * 1_000_000_000 + ts.nsec };
+        }
+
+        // Sleeps until the timeout on the timer list of the worker.
+        sleep :: (self: *Core, timeout: Timeout) -> !IoErr.Canceled {
+            if d := threaded.deadlineOf(timeout) {
+                try self.sleepUntil(d);
+                return;
+            }
+            word : u32 = 0;
+            while true { try self.waitCancelable(*word, 0, null); }
+            return;
+        }
+
+        // Fills `buffer` from the generator of the current worker, which
+        // `randomSecure` seeds. The fill does not park, so the fiber stays
+        // on that worker.
+        random :: (self: *Core, buffer: []u8) {
+            w := currentWorker();
+            if !w.seeded {
+                seed : [32]u8 = ---;
+                random.fill(.{ ptr = *seed[0], len = 32 });
+                c.memcpy(*w.rng[0], *seed[0], 32);
+                w.seeded = true;
+            }
+            i : i64 = 0;
+            while i < buffer.len {
+                v := threaded.nextRandom(*w.rng);
+                k := 0;
+                while k < 8 and i < buffer.len {
+                    buffer[i] = ((v >> (k * 8).(u64)) & 0xff).(u8);
+                    i += 1;
+                    k += 1;
+                }
+            }
+        }
+
+        // The bytes of the CSPRNG of the OS, on the current thread.
+        randomSecure :: (self: *Core, buffer: []u8) {
+            random.fill(buffer);
         }
 
         // Parks the current fiber while `*addr` holds `expected`, until a
@@ -270,7 +538,7 @@ evented :: scope {
         // Asks `f` to stop at its next cancellation point. A fiber in a
         // cancelable park becomes ready.
         requestCancel :: (self: *Core, f: *Fiber) {
-            _ = f.cancel.compareExchange(NONE, REQUESTED, .seqCst, .relaxed);
+            _ = f.cs.compareExchange(NONE, REQUESTED, .seqCst, .relaxed);
             if f.cancelable.load(.seqCst) == 1 { wakeFiber(self, f); }
         }
 
@@ -371,7 +639,7 @@ evented :: scope {
 
     fiberEntry :: (f: *Fiber) abi(.c) {
         push f.dctx {
-            f.body();
+            if f.task == null { f.body(); } else { runTask(f.core, f.task); }
         }
         f.pending = .done;
         switchOut(f);
@@ -422,7 +690,7 @@ evented :: scope {
                     if d := f.deadlineNs {
                         w.timers.append(Timer{ deadlineNs = d, fiber = f, gen = f.parkGen });
                     }
-                    if f.cancelable.load(.seqCst) == 1 and f.cancel.load(.seqCst) == REQUESTED {
+                    if f.cancelable.load(.seqCst) == 1 and f.cs.load(.seqCst) == REQUESTED {
                         wakeFiber(f.core, f);
                     }
                 }
@@ -436,7 +704,7 @@ evented :: scope {
                 if d := f.deadlineNs {
                     w.timers.append(Timer{ deadlineNs = d, fiber = f, gen = f.parkGen });
                 }
-                if f.cancel.load(.seqCst) == REQUESTED { wakeFiber(f.core, f); }
+                if f.cs.load(.seqCst) == REQUESTED { wakeFiber(f.core, f); }
             }
             case .home: {
                 f.pending = .none;
@@ -627,7 +895,23 @@ evented :: scope {
 
     takeRequest :: (f: *Fiber) -> bool {
         if f.protection == .blocked { return false; }
-        return f.cancel.compareExchange(REQUESTED, TAKEN, .acquire, .relaxed) == null;
+        return f.cs.compareExchange(REQUESTED, TAKEN, .acquire, .relaxed) == null;
+    }
+
+    // Runs the work of `t`. A task of a group leaves the group and is freed;
+    // another task sets `done` for its awaiter.
+    runTask :: (core: *Core, t: *Task) {
+        if t.group != null {
+            t.groupStart(t.ctx);
+            g := t.group;
+            core.part(g, t);
+            park.wake(*g.state, 4294967295);
+            core.allocator.deallocBytes(t);
+            return;
+        }
+        t.start(t.ctx, t.result);
+        t.done.store(1, .release);
+        park.wake(*t.done.value, 4294967295);
     }
 
     // --- timers ------------------------------------------------------------------
@@ -757,6 +1041,8 @@ evented :: scope {
         f.expected = 0;
         f.deadlineNs = null;
         f.cancel = .{ value = NONE };
+        f.cs = *f.cancel;
+        f.task = null;
         f.protection = .unblocked;
         f.cancelable = .{ value = 0 };
         f.fd = 0;
