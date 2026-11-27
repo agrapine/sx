@@ -33,6 +33,7 @@ RUN_PROFILES="${PROFILES:-$CORE_PROFILES}"
 NETNS=sx-arena-net
 TOOLBOX_IMAGE=sx-arena-toolbox
 SX="${SX:-}"
+SX_COMMIT="${SX_COMMIT:-$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown)}"
 
 log() { echo "[httparena $(date +%T)] $*"; }
 
@@ -210,7 +211,7 @@ report() {
     if [ "$MODE" = full ]; then frameworks="sx ${BUILT_COMPETITORS[*]}"; else frameworks="sx $COMPETITORS"; fi
     python3 "$HERE/report.py" --httparena "$HTTPARENA_DIR" --out "$HERE/results" \
         --profiles "$RUN_PROFILES" --frameworks "$frameworks" \
-        --httparena-sha "$HTTPARENA_SHA" --sx-commit "$(git -C "$REPO" rev-parse HEAD)" \
+        --httparena-sha "$HTTPARENA_SHA" --sx-commit "$SX_COMMIT" \
         --host "$(hostname)" --server-cpus "$SERVER_CPUS" --loadgen-cpus "$LOADGEN_CPUS" \
         --threads "$THREADS" --runs "$RUNS" --duration "$DURATION"
     log "wrote bench/httparena/results/REPORT.md and latest.json"
