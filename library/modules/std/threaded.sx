@@ -3,7 +3,9 @@
 //
 // A cancel request to a task in a region sends `SIGIO` to its thread, again
 // with backoff until the task leaves the region, because the signal can come
-// before the syscall starts. The first instance that starts a pool thread
+// before the syscall starts. Each resend also wakes the address that the task
+// waits on in `park`: a signal does not end the wait of a thread on Apple
+// targets. The first instance that starts a pool thread
 // installs process-wide `SIGIO` and `SIGPIPE` handlers without `SA_RESTART`.
 // Rules that follow from this:
 //
@@ -40,6 +42,9 @@ threaded :: scope {
         // 1 while the thread of the task is in a cancel region.
         region: u32 = 0;
         thread: usize = 0;
+        // The address of the wait in `park` of the region, or null. A cancel
+        // wakes it; a wake of a stale address only ends a wait early.
+        waitAddr: atomic.Atomic(?*u32) = .{ value = null };
     }
 
     Task :: struct {
@@ -308,9 +313,9 @@ threaded :: scope {
         futexWait :: (self: *Threaded, ptr: *u32, expected: u32, timeout: Timeout) -> !IoErr.Canceled {
             cs := cancelState();
             try enterRegion(cs);
-            end := park.waitThread(ptr, expected, deadlineOf(timeout));
+            regionWait(cs, ptr, expected, deadlineOf(timeout));
             leaveRegion(cs);
-            if end == .interrupted and takeRequest(cs) { raise .Canceled; }
+            if takeRequest(cs) { raise .Canceled; }
         }
 
         futexWaitUncancelable :: (self: *Threaded, ptr: *u32, expected: u32) {
@@ -338,8 +343,8 @@ threaded :: scope {
                 try enterRegion(cs);
                 word : u32 = 0;
                 while true {
-                    end := park.waitThread(*word, 0, null);
-                    if end == .interrupted and takeRequest(cs) {
+                    regionWait(cs, *word, 0, null);
+                    if takeRequest(cs) {
                         leaveRegion(cs);
                         raise .Canceled;
                     }
@@ -349,8 +354,8 @@ threaded :: scope {
             try enterRegion(cs);
             word : u32 = 0;
             while time.monoNs() < d {
-                end := park.waitThread(*word, 0, d);
-                if end == .interrupted and takeRequest(cs) {
+                regionWait(cs, *word, 0, d);
+                if takeRequest(cs) {
                     leaveRegion(cs);
                     raise .Canceled;
                 }
@@ -489,7 +494,17 @@ threaded :: scope {
     }
 
     signalRegion :: (cs: *CancelState) {
-        if @atomicLoad(u32, *cs.region, .seqCst) == 1 { c.pthread_kill(cs.thread, SIGIO_); }
+        if @atomicLoad(u32, *cs.region, .seqCst) == 1 {
+            c.pthread_kill(cs.thread, SIGIO_);
+            if a := cs.waitAddr.load(.seqCst) { park.wake(a, 4294967295); }
+        }
+    }
+
+    // Waits in `park` with the address published for a cancel.
+    regionWait :: (cs: *CancelState, ptr: *u32, expected: u32, deadlineNs: ?i64) {
+        cs.waitAddr.store(ptr, .seqCst);
+        park.waitThread(ptr, expected, deadlineNs);
+        cs.waitAddr.store(null, .release);
     }
 
     // Gives `Canceled` where the task has a request, else marks the thread

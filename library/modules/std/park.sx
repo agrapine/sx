@@ -1,16 +1,26 @@
 // The process-wide wait table of the futex slots of every `Io`.
 //
 // A waiter is a `Waiter` record on the stack of the waiter. A thread waits on
-// the `state` word of its record with the futex of the OS. A fiber parks in
-// its scheduler, and `wake` gives the fiber to `wakeFiber`. `wake` can run on
-// any thread, and it wakes the waiters of every `Io` on the address.
+// its record: with the futex of the OS on Linux and Android, and with the
+// mutex and condition variable of the record on Apple targets. A fiber parks
+// in its scheduler: `wake` claims the fiber, releases the record, and then
+// makes the fiber ready. `wake` can run on any thread, and it wakes the
+// waiters of every `Io` on the address.
 park :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/atomic.sx";
     @import "modules/std/c.sx";
     @import "modules/std/time.sx";
 
-    BUCKETS :: 256;
+    BUCKETS :: 1024;
+    // The tries of a lock to take a held lock before it waits.
+    SPIN :: 64;
+
+    inline if @host.os == .macos or @host.os == .ios {
+        inline if @host.arch == .aarch64 { LINE :: 128; } else { LINE :: 64; }
+    } else {
+        LINE :: 64;
+    }
 
     // `state` of a `Waiter`: in a bucket; taken out by a wake; released by
     // the wake, which reads the record no more.
@@ -20,9 +30,12 @@ park :: scope {
 
     WaiterKind :: enum { thread; fiber; }
 
-    // Makes the fiber ready on the scheduler `owner`. A thread of any
-    // instance calls it.
-    FiberWake :: (fiber: *void, owner: *void) -> void;
+    // Gives true where the wake is to make the parked fiber ready, and false
+    // where a timer, a cancel or the thread of the fiber does it. A thread of
+    // any instance calls it.
+    FiberClaim :: (fiber: *void, owner: *void) -> bool;
+    // Makes ready the fiber that a `FiberClaim` gave to the wake.
+    FiberReady :: (fiber: *void, owner: *void) -> void;
 
     Waiter :: struct {
         addr: *u32 = null;
@@ -35,13 +48,19 @@ park :: scope {
         kind: WaiterKind = .thread;
         fiber: *void = null;
         owner: *void = null;
-        wakeFiber: ?FiberWake = null;
+        claim: ?FiberClaim = null;
+        ready: ?FiberReady = null;
+        // The parker of a thread waiter.
+        sync: ThreadSync = ---;
     }
 
     Bucket :: struct {
         lock: Lock = .{};
+        // The records in the bucket. `wake` reads it without the lock.
+        waiters: atomic.Atomic(u32) = .{ value = 0 };
         head: *Waiter = null;
         tail: *Waiter = null;
+        pad: [LINE - 24]u8 = ---;
     }
 
     buckets : [BUCKETS]Bucket;
@@ -51,39 +70,23 @@ park :: scope {
 
     bucketOf :: (addr: *u32) -> *Bucket {
         a := @reinterpret(usize, addr);
-        i := ((a >> 2) ^ (a >> 10) ^ (a >> 18)) % BUCKETS;
+        i := ((a >> 2) ^ (a >> 12) ^ (a >> 22)) % BUCKETS;
         return *buckets[i.(i64)];
     }
-
-    // A lock that waits with the futex of the OS. The word holds 0 (free), 1
-    // (held) or 2 (held, and a thread waits).
-    Lock :: struct {
-        word: atomic.Atomic(u32) = .{ value = 0 };
-
-        lock :: (l: *Lock) {
-            if l.word.compareExchange(0, 1, .acquire, .relaxed) == null { return; }
-            while l.word.swap(2, .acquire) != 0 {
-                osWait(*l.word.value, 2, null);
-            }
-        }
-
-        unlock :: (l: *Lock) {
-            if l.word.swap(0, .release) == 2 { osWake(*l.word.value, 1); }
-        }
-    }
-
-    lockBucket :: (b: *Bucket) { b.lock.lock(); }
-
-    unlockBucket :: (b: *Bucket) { b.lock.unlock(); }
 
     // Adds `w` at the end of the bucket of `w.addr` where `*w.addr` holds
     // `expected`, and gives true. Gives false where `*w.addr` holds another
     // value: then `w` is in no bucket.
     enqueue :: (w: *Waiter, expected: u32) -> bool {
         b := bucketOf(w.addr);
-        lockBucket(b);
-        if @atomicLoad(u32, w.addr, .acquire) != expected {
-            unlockBucket(b);
+        b.lock.lock();
+        // The count goes up before the value is read, and `wake` reads the
+        // count after its caller changed the value: one of the two sees the
+        // other.
+        b.waiters.fetchAdd(1, .seqCst);
+        if @atomicLoad(u32, w.addr, .seqCst) != expected {
+            b.waiters.fetchSub(1, .relaxed);
+            b.lock.unlock();
             return false;
         }
         w.state.store(WAITING, .relaxed);
@@ -92,7 +95,7 @@ park :: scope {
         if b.tail == null { b.head = w; } else { b.tail.next = w; }
         b.tail = w;
         w.linked = true;
-        unlockBucket(b);
+        b.lock.unlock();
         return true;
     }
 
@@ -101,17 +104,20 @@ park :: scope {
     // `wake` took it out, and returns once that wake reads `w` no more. Gives
     // false at once for a `w` that `enqueue` did not add.
     leave :: (w: *Waiter) -> bool {
+        if w.state.load(.acquire) == RELEASED { return false; }
         b := bucketOf(w.addr);
-        lockBucket(b);
+        b.lock.lock();
         if w.linked {
             unlink(b, w);
-            unlockBucket(b);
+            b.lock.unlock();
             return true;
         }
-        unlockBucket(b);
-        while w.state.load(.acquire) == TAKEN {
-            if w.kind == .thread { osWait(*w.state.value, TAKEN, null); }
-            else { sched_yield(); }
+        b.lock.unlock();
+        if w.kind == .thread {
+            waitReleased(w);
+        } else {
+            // The wake that took `w` releases it right after its claim.
+            while w.state.load(.acquire) == TAKEN { sched_yield(); }
         }
         return false;
     }
@@ -122,6 +128,7 @@ park :: scope {
         w.next = null;
         w.prev = null;
         w.linked = false;
+        b.waiters.fetchSub(1, .relaxed);
     }
 
     // Wakes at most `max` waiters of `addr`, in the order they began to wait.
@@ -129,7 +136,9 @@ park :: scope {
     wake :: (addr: *u32, max: u32) {
         if max == 0 { return; }
         b := bucketOf(addr);
-        lockBucket(b);
+        atomic.fence(.seqCst);
+        if b.waiters.load(.relaxed) == 0 { return; }
+        b.lock.lock();
         first : *Waiter = null;
         last : *Waiter = null;
         n : u32 = 0;
@@ -146,19 +155,22 @@ park :: scope {
             }
             w = nxt;
         }
-        unlockBucket(b);
+        b.lock.unlock();
         w = first;
         while w != null {
             nxt := w.taken;
             if w.kind == .thread {
-                w.state.store(RELEASED, .release);
-                osWake(*w.state.value, 1);
+                releaseThread(w);
             } else {
                 f := w.fiber;
                 o := w.owner;
-                wf := w.wakeFiber;
-                wf?!(f, o);
+                cl := w.claim;
+                rd := w.ready;
+                mine := cl?!(f, o);
                 w.state.store(RELEASED, .release);
+                // A claimed fiber runs only once `rd` makes it ready, so it
+                // outlives this call.
+                if mine { rd?!(f, o); }
             }
             w = nxt;
         }
@@ -167,64 +179,136 @@ park :: scope {
     // The calling thread waits while `*addr` holds `expected`, until a `wake`
     // of `addr`, or until the clock of `time.monoNs` reaches `deadlineNs`. A
     // signal that interrupts the wait of the OS ends it with `.interrupted`.
-    // At comptime no other task runs, so a wait with no deadline stops the
-    // evaluation.
+    // At comptime no other task runs: a wait with a deadline sleeps to it,
+    // and a wait with no deadline stops the evaluation.
     waitThread :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> WaitEnd {
         if @isComptime() {
             if @atomicLoad(u32, addr, .acquire) != expected { return .mismatch; }
-            if deadlineNs == null { @panic("a wait at comptime that no other task can end"); }
+            d := deadlineNs ?? { @panic("a wait at comptime that no other task can end"); };
+            sleepTo(d);
+            return .timedOut;
         }
         w : Waiter = .{ addr = addr };
-        if !enqueue(*w, expected) { return .mismatch; }
-        while w.state.load(.acquire) == WAITING {
-            r := osWait(*w.state.value, WAITING, deadlineNs);
-            if r == .timedOut or r == .interrupted {
-                if leave(*w) { return if r == .timedOut then .timedOut else .interrupted; }
-                return .woken;
-            }
+        initSync(*w);
+        if !enqueue(*w, expected) {
+            finishSync(*w);
+            return .mismatch;
         }
-        leave(*w);
-        return .woken;
+        r := waitTaken(*w, deadlineNs);
+        end : WaitEnd = .woken;
+        if r != .returned and leave(*w) {
+            end = if r == .timedOut then .timedOut else .interrupted;
+        } else {
+            waitReleased(*w);
+        }
+        finishSync(*w);
+        return end;
     }
 
-    // --- the futex of the OS ---------------------------------------------------
+    sleepTo :: (deadlineNs: i64) {
+        left := deadlineNs - time.monoNs();
+        while left > 0 {
+            us := if left / 1000 > 1_000_000 then 1_000_000 else (left + 999) / 1000;
+            c.usleep(us.(u32));
+            left = deadlineNs - time.monoNs();
+        }
+    }
+
+    // The nanoseconds from now to `deadlineNs`, or null where the deadline
+    // passed.
+    leftOf :: (deadlineNs: i64) -> ?i64 {
+        left := deadlineNs - time.monoNs();
+        if left <= 0 { return null; }
+        return left;
+    }
+
+    // --- the parker of a thread ------------------------------------------------
 
     OsEnd :: enum { returned; timedOut; interrupted; }
 
     sched_yield :: () -> i32 extern c.libc;
 
     inline if @host.os == .macos or @host.os == .ios {
-        UL_COMPARE_AND_WAIT : u32 : 1;
-        ULF_NO_ERRNO : u32 : 0x01000000;
-        __ulock_wait :: (op: u32, addr: *void, value: u64, timeoutUs: u32) -> i32 extern c.libc;
-        __ulock_wake :: (op: u32, addr: *void, value: u64) -> i32 extern c.libc;
-        ETIMEDOUT_ :: 60;
-        EINTR_ :: 4;
-
-        // Waits while `*addr` holds `expected`, until a wake, a signal, or the
-        // deadline. It can return for no reason.
-        osWait :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> OsEnd {
-            us : u32 = 0;
-            if d := deadlineNs {
-                left := d - time.monoNs();
-                if left <= 0 { return .timedOut; }
-                q := (left + 999) / 1000;
-                us = if q > 4294967295 then 4294967295 else q.(u32);
-            }
-            r := __ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, @reinterpret(*void, addr), expected.(u64), us);
-            if r >= 0 { return .returned; }
-            if r == -ETIMEDOUT_ { return .timedOut; }
-            if r == -EINTR_ { return .interrupted; }
-            return .returned;
+        ThreadSync :: struct {
+            mutex: c.MutexBuf;
+            cond: c.CondBuf;
         }
 
-        osWake :: (addr: *u32, n: u32) {
-            __ulock_wake(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, @reinterpret(*void, addr), 0);
+        os_unfair_lock_lock    :: (l: *u32) extern c.libc;
+        os_unfair_lock_trylock :: (l: *u32) -> u8 extern c.libc;
+        os_unfair_lock_unlock  :: (l: *u32) extern c.libc;
+        pthread_cond_timedwait_relative_np :: (cv: *c.CondBuf, m: *c.MutexBuf, rel: *c.Timespec) -> i32 extern c.libc;
+        ETIMEDOUT_ :: 60;
+
+        // An `os_unfair_lock`. The thread that takes it gives it back.
+        Lock :: struct {
+            word: atomic.Atomic(u32) = .{ value = 0 };
+
+            lock :: (l: *Lock) {
+                for i in 0..SPIN {
+                    if l.word.load(.relaxed) == 0 and os_unfair_lock_trylock(*l.word.value) != 0 { return; }
+                }
+                os_unfair_lock_lock(*l.word.value);
+            }
+
+            unlock :: (l: *Lock) { os_unfair_lock_unlock(*l.word.value); }
+        }
+
+        initSync :: (w: *Waiter) {
+            c.pthread_mutex_init(*w.sync.mutex, null);
+            c.pthread_cond_init(*w.sync.cond, null);
+        }
+
+        // The thread takes the mutex that the wake held while it released
+        // the record, so the wake is out of the record before it dies.
+        finishSync :: (w: *Waiter) {
+            c.pthread_mutex_lock(*w.sync.mutex);
+            c.pthread_mutex_unlock(*w.sync.mutex);
+            c.pthread_cond_destroy(*w.sync.cond);
+            c.pthread_mutex_destroy(*w.sync.mutex);
+        }
+
+        // Waits while `w` is in its bucket, until the deadline. A signal does
+        // not end a wait on a condition variable.
+        waitTaken :: (w: *Waiter, deadlineNs: ?i64) -> OsEnd {
+            m := *w.sync.mutex;
+            c.pthread_mutex_lock(m);
+            r : OsEnd = .returned;
+            while w.state.load(.acquire) == WAITING {
+                if d := deadlineNs {
+                    left := leftOf(d) ?? { r = .timedOut; break; };
+                    ts : c.Timespec = .{};
+                    ts.sec = left / 1_000_000_000;
+                    ts.nsec = left % 1_000_000_000;
+                    pthread_cond_timedwait_relative_np(*w.sync.cond, m, *ts);
+                } else {
+                    c.pthread_cond_wait(*w.sync.cond, m);
+                }
+            }
+            c.pthread_mutex_unlock(m);
+            return r;
+        }
+
+        waitReleased :: (w: *Waiter) {
+            m := *w.sync.mutex;
+            c.pthread_mutex_lock(m);
+            while w.state.load(.acquire) == TAKEN { c.pthread_cond_wait(*w.sync.cond, m); }
+            c.pthread_mutex_unlock(m);
+        }
+
+        releaseThread :: (w: *Waiter) {
+            m := *w.sync.mutex;
+            c.pthread_mutex_lock(m);
+            w.state.store(RELEASED, .release);
+            c.pthread_cond_signal(*w.sync.cond);
+            c.pthread_mutex_unlock(m);
         }
     } else {
     // Nested: a scope-level `inline if` drops the declarations of an
     // `else if` branch (#4651).
     inline if @host.os == .linux or @host.os == .android {
+        ThreadSync :: struct {}
+
         inline if @host.arch == .x86_64 { SYS_futex :: 202; } else { SYS_futex :: 98; }
         FUTEX_WAIT_PRIVATE :: 128;
         FUTEX_WAKE_PRIVATE :: 129;
@@ -233,12 +317,56 @@ park :: scope {
         // The view of `net/uring.sx`: one C symbol has one signature.
         syscall :: (n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 extern c.libc;
 
+        // A lock on a futex. The word holds 0 (free), 1 (held) or 2 (held,
+        // and a thread waits).
+        Lock :: struct {
+            word: atomic.Atomic(u32) = .{ value = 0 };
+
+            lock :: (l: *Lock) {
+                if l.word.compareExchange(0, 1, .acquire, .relaxed) == null { return; }
+                for i in 0..SPIN {
+                    if l.word.load(.relaxed) == 0 and l.word.compareExchange(0, 1, .acquire, .relaxed) == null { return; }
+                }
+                while l.word.swap(2, .acquire) != 0 {
+                    osWait(*l.word.value, 2, null);
+                }
+            }
+
+            unlock :: (l: *Lock) {
+                if l.word.swap(0, .release) == 2 { osWake(*l.word.value, 1); }
+            }
+        }
+
+        initSync :: (w: *Waiter) {}
+
+        finishSync :: (w: *Waiter) {}
+
+        waitTaken :: (w: *Waiter, deadlineNs: ?i64) -> OsEnd {
+            while w.state.load(.acquire) == WAITING {
+                r := osWait(*w.state.value, WAITING, deadlineNs);
+                if r != .returned { return r; }
+            }
+            return .returned;
+        }
+
+        waitReleased :: (w: *Waiter) {
+            while w.state.load(.acquire) == TAKEN { osWait(*w.state.value, TAKEN, null); }
+        }
+
+        // The wake of the futex reads no memory of the record: the kernel
+        // takes the address only.
+        releaseThread :: (w: *Waiter) {
+            w.state.store(RELEASED, .release);
+            osWake(*w.state.value, 1);
+        }
+
+        // Waits while `*addr` holds `expected`, until a wake, a signal, or the
+        // deadline. It can return for no reason.
         osWait :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> OsEnd {
             ts : c.Timespec = .{};
             tp : i64 = 0;
             if d := deadlineNs {
-                left := d - time.monoNs();
-                if left <= 0 { return .timedOut; }
+                left := leftOf(d) ?? { return .timedOut; };
                 ts.sec = left / 1_000_000_000;
                 ts.nsec = left % 1_000_000_000;
                 tp = @reinterpret(i64, *ts);
@@ -255,16 +383,29 @@ park :: scope {
             syscall(SYS_futex, @reinterpret(i64, addr), FUTEX_WAKE_PRIVATE, n.(i64), 0, 0, 0);
         }
     } else {
-        // One thread: no other thread changes `*addr`, so a wait is a sleep
+        // One thread: no other thread changes a record, so a wait is a sleep
         // to the deadline.
-        osWait :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> OsEnd {
+        ThreadSync :: struct {}
+
+        Lock :: struct {
+            word: atomic.Atomic(u32) = .{ value = 0 };
+            lock :: (l: *Lock) {}
+            unlock :: (l: *Lock) {}
+        }
+
+        initSync :: (w: *Waiter) {}
+
+        finishSync :: (w: *Waiter) {}
+
+        waitTaken :: (w: *Waiter, deadlineNs: ?i64) -> OsEnd {
             d := deadlineNs ?? { @panic("park: a wait with no deadline on a target with one thread"); };
-            left := d - time.monoNs();
-            if left > 0 { c.usleep(((left + 999) / 1000).(u32)); }
+            sleepTo(d);
             return .timedOut;
         }
 
-        osWake :: (addr: *u32, n: u32) {}
+        waitReleased :: (w: *Waiter) {}
+
+        releaseThread :: (w: *Waiter) { w.state.store(RELEASED, .release); }
     }
     }
 }
