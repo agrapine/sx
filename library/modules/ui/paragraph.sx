@@ -1,52 +1,128 @@
-// Multi-line text layout over shaped glyphs.
+// Multi-line text layout over shaped glyphs, in runs of their own style and
+// in either direction.
 //
-// A paragraph is shaped once per '\n'-separated segment and each segment is
-// then broken greedily: a space is a break opportunity and the break falls
-// after it, a run wider than the width breaks at glyph granularity, and a
-// segment always yields at least one line. A space that ends a wrapped line
-// stays on that line and does not count toward the line's width. A glyph that
-// overflows the width by no more than `WRAP_SLACK` stays on its line.
+// A paragraph's text is a sequence of runs, each set in its own face and
+// size. Each '\n'-separated segment takes its embedding levels from the
+// bidirectional algorithm and is shaped in pieces of one run and one level.
+// The pieces are broken into lines greedily in the order of the text: a space
+// is a break opportunity and the break falls after it, a run of text wider
+// than the width breaks at a cluster, and a segment always yields at least
+// one line. A space that ends a wrapped line stays on that line and does not
+// count toward the line's width. A glyph that overflows the width by no more
+// than `WRAP_SLACK` stays on its line. Each line is then put in the order it
+// shows by rules L1 and L2.
+//
+// A line is as tall as the tallest run on it, and its runs share the
+// baseline that the largest ascent sets. A line of a right-to-left segment
+// is aligned to the right of the widest line.
 //
 // Offsets are UTF-8 bytes. A caret byte draws on the FIRST line whose
 // `caretEnd` it does not exceed: a caret at a soft-wrap boundary is the next
-// line's start. Caret math is LTR-only.
+// line's start. Where two runs of opposite direction meet, a caret draws at
+// the edge of the glyph that starts at its byte.
 @import "modules/std.sx";
 @import "modules/std/mem.sx";
 @import "modules/ui/types.sx";
 @import "modules/ui/glyph_cache.sx";
 @import "modules/ui/font.sx";
+@import "modules/ui/bidi.sx";
 
-// One glyph placed in paragraph space: `y` is its baseline.
+// What a run of a paragraph's text is set in and drawn with. `color` draws
+// the run's glyphs and its underline and strikethrough; `background` fills
+// behind its glyphs, from its face's ascent to its descent.
+TextStyle :: struct {
+    size: f32 = 16.0;
+    font: Font = .{};
+    color: Paint = COLOR_BLACK;
+    background: ?Paint = null;
+    underline: bool = false;
+    strikethrough: bool = false;
+}
+
+// A run of a paragraph's text: from the end of the run before it to byte
+// `end`. A run with a `link` is a link to that target.
+TextRun :: struct {
+    end: i64;
+    style: TextStyle = .{};
+    link: ?string = null;
+}
+
+// A paragraph's text and its runs, built one run at a time.
+RichText :: struct {
+    bytes: List(u8) = .{};
+    runs: List(TextRun) = .{};
+
+    append :: (self: *RichText, text: string, style: TextStyle, link: ?string = null) {
+        for b in text { self.bytes.append(b); }
+        self.runs.append(TextRun{ end = self.bytes.len, style = style, link = link });
+    }
+
+    text :: (self: *RichText) -> string => string{ ptr = self.bytes.items.ptr, len = self.bytes.len };
+
+    deinit :: (self: *RichText) {
+        self.bytes.deinit();
+        self.runs.deinit();
+    }
+}
+
+// One glyph placed in paragraph space: `y` is its baseline. The cluster it
+// draws holds bytes `byteOffset` to `byteEnd`, and `rtl` is whether the
+// cluster runs right to left.
 PositionedGlyph :: struct {
     glyphIndex: u16;
     byteOffset: i64;
+    byteEnd: i64;
     x: f32;
     y: f32;
     advance: f32;
+    rtl: bool;
 }
 
-// `caretEnd` is the last caret byte that draws on this line: before the last
-// glyph of a soft-wrapped line, the segment's end otherwise.
+// Glyphs of one line, next to each other as they show, that one run sets:
+// `run` is its index among the runs the paragraph was laid out from, and
+// `metrics` are its face's at its size. `baseline` is in paragraph space.
+GlyphRun :: struct {
+    firstGlyph: i64;
+    glyphCount: i64;
+    run: i64;
+    face: ?*Face;
+    size: f32;
+    line: i64;
+    x: f32;
+    width: f32;
+    baseline: f32;
+    metrics: LineMetrics;
+}
+
+// A line's glyphs and glyph runs are in the order they show. `caretEnd` is
+// the last caret byte that draws on this line: before the last glyph of a
+// soft-wrapped line, the segment's end otherwise. `x` is where its ink
+// starts and `width` how wide its ink is.
 ParaLine :: struct {
     firstGlyph: i64;
     glyphCount: i64;
+    firstRun: i64;
+    runCount: i64;
     byteStart: i64;
     caretEnd: i64;
+    x: f32;
     width: f32;
     top: f32;
+    height: f32;
+    baseline: f32;
+    rtl: bool;
 }
 
 Paragraph :: struct {
     text: string = "";
-    // The face its glyphs are indices of; null for fontless glyphs.
-    face: ?*Face = null;
     glyphs: List(PositionedGlyph) = .{};
+    runs: List(GlyphRun) = .{};
     lines: List(ParaLine) = .{};
     size: Size = .{ width = 0.0, height = 0.0 };
-    lineHeight: f32 = 0.0;
 
     deinit :: (self: *Paragraph) {
         self.glyphs.deinit();
+        self.runs.deinit();
         self.lines.deinit();
     }
 
@@ -56,100 +132,243 @@ Paragraph :: struct {
         i
     }
 
-    // A zero-width frame at the caret, one line tall.
+    // The box a glyph run takes in paragraph space: its width, and its line's
+    // height.
+    boxOf :: (self: *Paragraph, run: GlyphRun) -> Frame {
+        line := self.lines.items[run.line];
+        Frame.make(run.x, line.top, run.width, line.height)
+    }
+
+    // A zero-width frame at the caret, one line tall. A byte inside a
+    // cluster draws its share of the way across it.
     caretRect :: (self: *Paragraph, byte: i64) -> Frame {
         line := self.lines.items[self.lineOf(byte)];
-        x : f32 = 0.0;
-        i := line.firstGlyph;
-        end := line.firstGlyph + line.glyphCount;
-        while i < end {
-            g := self.glyphs.items[i];
-            if g.byteOffset >= byte { return Frame.make(g.x, line.top, 0.0, self.lineHeight); }
-            x = g.x + g.advance;
-            i += 1;
+        x := if line.rtl then line.x + line.width else line.x;
+        found := false;
+        glyphs := self.glyphs.items[line.firstGlyph..line.firstGlyph + line.glyphCount];
+        for g in glyphs {
+            if byte < g.byteOffset or byte >= g.byteEnd { continue; }
+            share := (byte - g.byteOffset).(f32) / (g.byteEnd - g.byteOffset).(f32) * g.advance;
+            x = if g.rtl then g.x + g.advance - share else g.x + share;
+            found = true;
+            break;
         }
-        Frame.make(x, line.top, 0.0, self.lineHeight)
+        if !found {
+            for g in glyphs {
+                if g.byteEnd != byte { continue; }
+                x = if g.rtl then g.x else g.x + g.advance;
+                break;
+            }
+        }
+        Frame.make(x, line.top, 0.0, line.height)
     }
 
     // The caret byte nearest to a paragraph-space point: the line at its `y`
-    // (clamped), then the glyph boundary nearest its `x`.
+    // (clamped), then the cluster edge nearest its `x`, no later than the
+    // line's `caretEnd`.
     indexAt :: (self: *Paragraph, point: Point) -> i64 {
-        row : i64 = if point.y <= 0.0 then 0 else (point.y / self.lineHeight).(i64);
-        if row >= self.lines.len { row = self.lines.len - 1; }
+        row : i64 = 0;
+        while row + 1 < self.lines.len and point.y >= self.lines.items[row].top + self.lines.items[row].height { row += 1; }
         line := self.lines.items[row];
-        i := line.firstGlyph;
-        end := line.firstGlyph + line.glyphCount;
-        while i < end {
-            g := self.glyphs.items[i];
-            if point.x < g.x + g.advance * 0.5 { return g.byteOffset; }
-            i += 1;
+        if line.glyphCount == 0 { return line.byteStart; }
+        glyphs := self.glyphs.items[line.firstGlyph..line.firstGlyph + line.glyphCount];
+        g := glyphs[glyphs.len - 1];
+        for candidate in glyphs {
+            if point.x < candidate.x + candidate.advance {
+                g = candidate;
+                break;
+            }
         }
-        line.caretEnd
+        left := point.x < g.x + g.advance * 0.5;
+        byte := if left == g.rtl then g.byteEnd else g.byteOffset;
+        if byte > line.caretEnd { byte = line.caretEnd; }
+        byte
     }
 }
 
-layoutParagraph :: (text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}, alloc: Allocator = context.allocator) -> Paragraph {
-    layoutIn(text, faceOf(font), fontSize, maxWidth, font.features, alloc)
+// What a run is shaped in; the layout reads no more of it.
+private LayoutRun :: struct {
+    end: i64;
+    face: ?*Face;
+    size: f32;
+    features: FontFeatures;
 }
 
-private layoutIn :: (text: string, face: ?*Face, fontSize: f32, maxWidth: ?f32, features: FontFeatures, alloc: Allocator) -> Paragraph {
-    metrics := lineMetricsIn(face, fontSize);
-    para := Paragraph{ text = text, face = face, glyphs = .{ allocator = alloc }, lines = .{ allocator = alloc }, lineHeight = metrics.height };
-    shaped := List(ShapedGlyph){ allocator = alloc };
+// Text in one font, at one size.
+layoutParagraph :: (text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}) -> Paragraph {
+    spans : [1]LayoutRun = .[LayoutRun{ end = text.len, face = faceOf(font), size = fontSize, features = font.features }];
+    layoutIn(text, spans[..], maxWidth, .auto)
+}
+
+// Text in `runs`, which cover it: each starts where the one before it ends,
+// and the last ends at the text's end.
+layoutRich :: (text: string, runs: []TextRun, maxWidth: ?f32, direction: TextDirection = .auto) -> Paragraph {
+    spans := layoutRunsOf(text, runs);
+    para := layoutIn(text, spans.items, maxWidth, direction);
+    spans.deinit();
+    para
+}
+
+private layoutRunsOf :: (text: string, runs: []TextRun) -> List(LayoutRun) {
+    process.assert(runs.len > 0 and runs[runs.len - 1].end == text.len, "the runs of a paragraph end at its text's end");
+    spans := List(LayoutRun){};
+    for r in runs {
+        spans.append(LayoutRun{ end = r.end, face = faceOf(r.style.font), size = r.style.size, features = r.style.font.features });
+    }
+    spans
+}
+
+// A glyph of a segment in the order of the text: a right-to-left piece's
+// glyphs are reversed from the order they show. `dx` is its offset from its
+// pen.
+private LogicalGlyph :: struct {
+    glyphIndex: u16;
+    byteOffset: i64;
+    byteEnd: i64;
+    dx: f32;
+    dy: f32;
+    advance: f32;
+    level: u8;
+    run: i64;
+}
+
+private layoutIn :: (text: string, spans: []LayoutRun, maxWidth: ?f32, direction: TextDirection) -> Paragraph {
+    para := Paragraph{ text = text };
+    stream := List(LogicalGlyph){};
+    shaped := List(ShapedGlyph){};
     segStart : i64 = 0;
+    top : f32 = 0.0;
     while true {
         segEnd := segStart;
         while segEnd < text.len and text[segEnd] != '\n' { segEnd += 1; }
-        shaped.len = 0;
-        shapeRun(text[segStart..segEnd], face, fontSize, features, *shaped);
-        breakSegment(*para, shaped.items, text[segStart..segEnd], segStart, maxWidth, metrics.ascent);
+        bidi := bidiLevels(text[segStart..segEnd], direction);
+        stream.len = 0;
+        shapeSegment(text, segStart, segEnd, spans, *bidi, *shaped, *stream);
+        top = breakSegment(*para, stream.items, text, segStart, segEnd, spans, *bidi, maxWidth, top);
+        bidi.deinit();
         if segEnd == text.len { break; }
         segStart = segEnd + 1;
         if segStart == text.len {
-            para.lines.append(ParaLine{
-                firstGlyph = para.glyphs.len, glyphCount = 0,
-                byteStart = segStart, caretEnd = segStart,
-                width = 0.0, top = para.lines.len * para.lineHeight,
-            });
+            emptyLine(*para, segStart, spans, direction == .rtl, top);
             break;
         }
     }
     shaped.deinit();
+    stream.deinit();
     for line in para.lines {
         if line.width > para.size.width { para.size.width = line.width; }
     }
-    para.size.height = para.lines.len * para.lineHeight;
+    if para.lines.len > 0 {
+        last := para.lines.items[para.lines.len - 1];
+        para.size.height = last.top + last.height;
+    }
+    // A right-to-left line's ink ends at the right of the widest line.
+    for *line in para.lines {
+        if !line.rtl { continue; }
+        shift := para.size.width - line.width - line.x;
+        line.x += shift;
+        for *g in para.glyphs.items[line.firstGlyph..line.firstGlyph + line.glyphCount] { g.x += shift; }
+        for *r in para.runs.items[line.firstRun..line.firstRun + line.runCount] { r.x += shift; }
+    }
     para
+}
+
+// The index of the run that holds byte `at`; past the text's end, the last.
+private spanAt :: (spans: []LayoutRun, at: i64) -> i64 {
+    i : i64 = 0;
+    while i + 1 < spans.len and spans[i].end <= at { i += 1; }
+    i
+}
+
+// Shapes bytes `segStart` to `segEnd` in pieces of one run and one level,
+// and appends their glyphs to `stream` in the order of the text.
+private shapeSegment :: (text: string, segStart: i64, segEnd: i64, spans: []LayoutRun, bidi: *BidiLevels, shaped: *List(ShapedGlyph), stream: *List(LogicalGlyph)) {
+    at := segStart;
+    while at < segEnd {
+        run := spanAt(spans, at);
+        level := bidi.levels.items[at - segStart];
+        end := at + 1;
+        while end < segEnd and end < spans[run].end and bidi.levels.items[end - segStart] == level { end += 1; }
+        rtl := (level & 1) == 1;
+        shaped.len = 0;
+        shapeRun(text[at..end], spans[run].face, spans[run].size, spans[run].features, rtl, shaped);
+        first := stream.len;
+        pen : f32 = 0.0;
+        for g in shaped.items {
+            stream.append(LogicalGlyph{
+                glyphIndex = g.glyphIndex, byteOffset = at + g.byteOffset, byteEnd = 0,
+                dx = g.x - pen, dy = g.y, advance = g.advance, level = level, run = run,
+            });
+            pen += g.advance;
+        }
+        if rtl {
+            i := first;
+            j := stream.len - 1;
+            while i < j {
+                t := stream.items[i];
+                stream.items[i] = stream.items[j];
+                stream.items[j] = t;
+                i += 1;
+                j -= 1;
+            }
+        }
+        at = end;
+    }
+    clusterEnd := segEnd;
+    clusterStart := segEnd;
+    i := stream.len - 1;
+    while i >= 0 {
+        g : *LogicalGlyph = *stream.items[i];
+        if g.byteOffset != clusterStart {
+            clusterEnd = clusterStart;
+            clusterStart = g.byteOffset;
+        }
+        g.byteEnd = clusterEnd;
+        i -= 1;
+    }
+}
+
+// The line an empty segment, or the end after a trailing '\n', takes.
+private emptyLine :: (para: *Paragraph, at: i64, spans: []LayoutRun, rtl: bool, top: f32) -> f32 {
+    span := spans[spanAt(spans, at)];
+    m := lineMetricsIn(span.face, span.size);
+    para.lines.append(ParaLine{
+        firstGlyph = para.glyphs.len, glyphCount = 0,
+        firstRun = para.runs.len, runCount = 0,
+        byteStart = at, caretEnd = at,
+        x = 0.0, width = 0.0, top = top, height = m.height, baseline = top + m.ascent, rtl = rtl,
+    });
+    top + m.height
 }
 
 // A width that went through f32 frame arithmetic, a box's padding added and
 // taken off again, can be a step short of the line it was measured from.
 private WRAP_SLACK :f32: 1.0 / 64.0;
 
-// Breaks one shaped segment into lines. Glyph positions are rebased to the
-// pen at each line's first glyph; byte offsets are rebased to the paragraph.
-private breakSegment :: (para: *Paragraph, shaped: []ShapedGlyph, seg: string, segStart: i64, maxWidth: ?f32, ascent: f32) {
-    top := para.lines.len * para.lineHeight;
-    if shaped.len == 0 {
-        para.lines.append(ParaLine{
-            firstGlyph = para.glyphs.len, glyphCount = 0,
-            byteStart = segStart, caretEnd = segStart + seg.len,
-            width = 0.0, top = top,
-        });
-        return;
+// Breaks one segment's glyphs, in the order of the text, into lines, and
+// places each line's glyphs in the order they show. Answers the top of the
+// line after the segment's last.
+private breakSegment :: (para: *Paragraph, stream: []LogicalGlyph, text: string, segStart: i64, segEnd: i64, spans: []LayoutRun, bidi: *BidiLevels, maxWidth: ?f32, segTop: f32) -> f32 {
+    rtl := (bidi.paragraph & 1) == 1;
+    if stream.len == 0 {
+        top := emptyLine(para, segStart, spans, rtl, segTop);
+        para.lines.items[para.lines.len - 1].caretEnd = segEnd;
+        return top;
     }
+    top := segTop;
+    order := List(i64){};
+    levels := List(u8){};
     lineStart : i64 = 0;
-    pen : f32 = 0.0;
-    while lineStart < shaped.len {
+    while lineStart < stream.len {
         i := lineStart;
         width : f32 = 0.0;
         ink : f32 = 0.0;
-        opportunity : i64 = -1;
+        opportunity : ?i64 = null;
         inkAtOpportunity : f32 = 0.0;
-        while i < shaped.len {
-            g := shaped[i];
-            space := seg[g.byteOffset] == ' ';
-            if !space and i > lineStart {
+        while i < stream.len {
+            g := stream[i];
+            space := text[g.byteOffset] == ' ';
+            if !space and i > lineStart and g.byteOffset != stream[i - 1].byteOffset {
                 if w := maxWidth { if width + g.advance > w + WRAP_SLACK { break; } }
             }
             width += g.advance;
@@ -163,35 +382,125 @@ private breakSegment :: (para: *Paragraph, shaped: []ShapedGlyph, seg: string, s
         }
         end := i;
         lineInk := ink;
-        soft := end < shaped.len;
-        if soft and opportunity > lineStart {
-            end = opportunity;
-            lineInk = inkAtOpportunity;
+        soft := end < stream.len;
+        if soft {
+            if o := opportunity {
+                if o > lineStart {
+                    end = o;
+                    lineInk = inkAtOpportunity;
+                }
+            }
         }
-        first := para.glyphs.len;
-        linePen := pen;
-        j := lineStart;
-        while j < end {
-            g := shaped[j];
-            para.glyphs.append(PositionedGlyph{
-                glyphIndex = g.glyphIndex,
-                byteOffset = segStart + g.byteOffset,
-                x = g.x - linePen,
-                y = top + ascent + g.y,
-                advance = g.advance,
-            });
-            pen += g.advance;
-            j += 1;
-        }
-        para.lines.append(ParaLine{
-            firstGlyph = first, glyphCount = end - lineStart,
-            byteStart = segStart + shaped[lineStart].byteOffset,
-            caretEnd = if soft then segStart + shaped[end - 1].byteOffset else segStart + seg.len,
-            width = lineInk, top = top,
-        });
+        top = placeLine(para, stream[lineStart..end], segStart, bidi, spans, rtl, lineInk, top, *order, *levels);
+        line : *ParaLine = *para.lines.items[para.lines.len - 1];
+        line.caretEnd = if soft then stream[end - 1].byteOffset else segEnd;
         lineStart = end;
-        top += para.lineHeight;
     }
+    order.deinit();
+    levels.deinit();
+    top
+}
+
+// Rule L1: what ends the line, and what stands before a separator, takes
+// the paragraph's level.
+private lineLevels :: (glyphs: []LogicalGlyph, segStart: i64, bidi: *BidiLevels, levels: *List(u8)) {
+    levels.len = 0;
+    for g in glyphs { levels.append(g.level); }
+    trailing := true;
+    i := glyphs.len - 1;
+    while i >= 0 {
+        reset := bidi.resets.items[glyphs[i].byteOffset - segStart];
+        if reset == .separator {
+            levels.items[i] = bidi.paragraph;
+            trailing = true;
+        } else if reset == .space and trailing {
+            levels.items[i] = bidi.paragraph;
+        } else {
+            trailing = false;
+        }
+        i -= 1;
+    }
+}
+
+// Places one line's glyphs, in the order of the text, in the order they show
+// by rule L2, and gathers them into glyph runs. Answers the top of the next
+// line.
+private placeLine :: (para: *Paragraph, glyphs: []LogicalGlyph, segStart: i64, bidi: *BidiLevels, spans: []LayoutRun, rtl: bool, ink: f32, top: f32, order: *List(i64), levels: *List(u8)) -> f32 {
+    lineLevels(glyphs, segStart, bidi, levels);
+    order.len = 0;
+    highest : u8 = 0;
+    lowestOdd : u8 = 255;
+    i : i64 = 0;
+    while i < glyphs.len {
+        order.append(i);
+        l := levels.items[i];
+        if l > highest { highest = l; }
+        if (l & 1) == 1 and l < lowestOdd { lowestOdd = l; }
+        i += 1;
+    }
+    level := highest;
+    while level >= lowestOdd and level > 0 {
+        i = 0;
+        while i < order.len {
+            if levels.items[order.items[i]] < level { i += 1; continue; }
+            j := i;
+            while j < order.len and levels.items[order.items[j]] >= level { j += 1; }
+            a := i;
+            b := j - 1;
+            while a < b {
+                t := order.items[a];
+                order.items[a] = order.items[b];
+                order.items[b] = t;
+                a += 1;
+                b -= 1;
+            }
+            i = j;
+        }
+        level -= 1;
+    }
+
+    lineIndex := para.lines.len;
+    firstGlyph := para.glyphs.len;
+    firstRun := para.runs.len;
+    pen : f32 = 0.0;
+    for k in order.items {
+        g := glyphs[k];
+        if para.runs.len == firstRun or para.runs.items[para.runs.len - 1].run != g.run {
+            span := spans[g.run];
+            para.runs.append(GlyphRun{
+                firstGlyph = para.glyphs.len, glyphCount = 0, run = g.run,
+                face = span.face, size = span.size, line = lineIndex,
+                x = pen, width = 0.0, baseline = 0.0, metrics = lineMetricsIn(span.face, span.size),
+            });
+        }
+        r : *GlyphRun = *para.runs.items[para.runs.len - 1];
+        r.glyphCount += 1;
+        r.width += g.advance;
+        para.glyphs.append(PositionedGlyph{
+            glyphIndex = g.glyphIndex, byteOffset = g.byteOffset, byteEnd = g.byteEnd,
+            x = pen + g.dx, y = g.dy, advance = g.advance, rtl = (g.level & 1) == 1,
+        });
+        pen += g.advance;
+    }
+
+    ascent : f32 = 0.0;
+    descent : f32 = 0.0;
+    for r in para.runs.items[firstRun..] {
+        if r.metrics.ascent > ascent { ascent = r.metrics.ascent; }
+        if r.metrics.height - r.metrics.ascent > descent { descent = r.metrics.height - r.metrics.ascent; }
+    }
+    baseline := top + ascent;
+    for *r in para.runs.items[firstRun..] { r.baseline = baseline; }
+    for *g in para.glyphs.items[firstGlyph..] { g.y += baseline; }
+    // A right-to-left line's spaces past its ink show on its left.
+    para.lines.append(ParaLine{
+        firstGlyph = firstGlyph, glyphCount = glyphs.len,
+        firstRun = firstRun, runCount = para.runs.len - firstRun,
+        byteStart = glyphs[0].byteOffset, caretEnd = 0,
+        x = if rtl then pen - ink else 0.0, width = ink,
+        top = top, height = ascent + descent, baseline = baseline, rtl = rtl,
+    });
+    top + ascent + descent
 }
 
 // The size a run takes on one line.
@@ -201,28 +510,60 @@ measureText :: (text: string, fontSize: f32, font: Font = .{}) -> Size {
 
 private PARAGRAPH_CACHE_BYTES :: 4 * 1024 * 1024;
 
-// An unbounded layout is keyed at an infinite width.
+// `hash` folds the text's bytes, each run's end, face, quantized size and
+// features, and the direction; an unbounded layout is keyed at an infinite
+// width.
 private ParaKey :: struct {
     hash: u64;
-    face: ?*Face;
-    features: FontFeatures;
-    sizeQ: u16;
     width: f32;
 }
 
 private ParaEntry :: struct {
     key: ParaKey;
     text: string;
+    spans: List(LayoutRun);
+    direction: TextDirection;
     para: Paragraph;
     bytes: i64;
     frame: i64;
     touched: i64;
 }
 
-// Laid-out paragraphs by (text bytes, face, features, quantized size, width).
-// Entries are least-recently-touched evicted past `byteCap`, except those
-// touched in the current frame: a paragraph handed out this frame stays valid
-// until the next `beginFrame`.
+private FNV_PRIME :u64: 0x100000001b3;
+
+private mix :: (h: u64, v: u64) -> u64 => (h ^ v) * FNV_PRIME;
+
+private keyHash :: (text: string, spans: []LayoutRun, direction: TextDirection) -> u64 {
+    h := hash.fnv1a(text);
+    for s in spans {
+        h = mix(h, s.end.(u64));
+        h = mix(h, faceKey(s.face));
+        h = mix(h, quantizeSize(s.size).(u64));
+        h = mix(h, s.features.(u64));
+    }
+    mix(h, direction.(u64))
+}
+
+private faceKey :: (face: ?*Face) -> u64 {
+    f := face ?? return 0;
+    f.index + 1
+}
+
+private sameSpans :: (a: []LayoutRun, b: []LayoutRun) -> bool {
+    if a.len != b.len { return false; }
+    i : i64 = 0;
+    while i < a.len {
+        if a[i].end != b[i].end or a[i].face != b[i].face or a[i].features != b[i].features { return false; }
+        if quantizeSize(a[i].size) != quantizeSize(b[i].size) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Laid-out paragraphs by (text bytes, runs, direction, width). Entries are
+// least-recently-touched evicted past `byteCap`, except those touched in the
+// current frame: a paragraph handed out this frame stays valid until the
+// next `beginFrame`.
 ParagraphCache :: struct {
     gpa: Allocator;
     byteCap: i64 = PARAGRAPH_CACHE_BYTES;
@@ -243,11 +584,22 @@ ParagraphCache :: struct {
     }
 
     get :: (self: *ParagraphCache, text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}) -> *Paragraph {
-        face := faceOf(font);
-        key := ParaKey{ hash = hash.fnv1a(text), face = face, features = font.features, sizeQ = quantizeSize(fontSize), width = maxWidth ?? f32.inf };
+        spans : [1]LayoutRun = .[LayoutRun{ end = text.len, face = faceOf(font), size = fontSize, features = font.features }];
+        self.lookup(text, spans[..], maxWidth, .auto)
+    }
+
+    getRich :: (self: *ParagraphCache, text: string, runs: []TextRun, maxWidth: ?f32, direction: TextDirection = .auto) -> *Paragraph {
+        spans := layoutRunsOf(text, runs);
+        para := self.lookup(text, spans.items, maxWidth, direction);
+        spans.deinit();
+        para
+    }
+
+    lookup :: (self: *ParagraphCache, text: string, spans: []LayoutRun, maxWidth: ?f32, direction: TextDirection) -> *Paragraph {
+        key := ParaKey{ hash = keyHash(text, spans, direction), width = maxWidth ?? f32.inf };
         self.tick += 1;
         if e := self.index.get(key) {
-            if sameBytes(e.text, text) {
+            if sameBytes(e.text, text) and sameSpans(e.spans.items, spans) and e.direction == direction {
                 self.hits += 1;
                 e.frame = self.frame;
                 e.touched = self.tick;
@@ -259,8 +611,13 @@ ParagraphCache :: struct {
         e := self.gpa.create(ParaEntry);
         e.key = key;
         e.text = self.gpa.clone(text);
-        e.para = layoutIn(e.text, face, fontSize, maxWidth, font.features, self.gpa);
-        e.bytes = text.len + e.para.glyphs.len * @sizeOf(PositionedGlyph) + e.para.lines.len * @sizeOf(ParaLine);
+        e.spans = List(LayoutRun){ allocator = self.gpa };
+        for s in spans { e.spans.append(s); }
+        e.direction = direction;
+        push .{ allocator = self.gpa } {
+            e.para = layoutIn(e.text, e.spans.items, maxWidth, direction);
+        }
+        e.bytes = text.len + e.para.glyphs.len * @sizeOf(PositionedGlyph) + e.para.runs.len * @sizeOf(GlyphRun) + e.para.lines.len * @sizeOf(ParaLine);
         e.frame = self.frame;
         e.touched = self.tick;
         self.entries.append(e);
@@ -295,6 +652,7 @@ ParagraphCache :: struct {
 
     release :: (self: *ParagraphCache, e: *ParaEntry) {
         e.para.deinit();
+        e.spans.deinit();
         self.gpa.free(e.text);
         self.gpa.free(e);
     }
@@ -326,5 +684,14 @@ paragraphFor :: (text: string, fontSize: f32, maxWidth: ?f32, font: Font = .{}) 
     }
     p := context.allocator.create(Paragraph);
     p.* = layoutParagraph(text, fontSize, maxWidth, font);
+    p
+}
+
+richParagraphFor :: (text: string, runs: []TextRun, maxWidth: ?f32, direction: TextDirection = .auto) -> *Paragraph {
+    if cache := context.paragraphs {
+        return cache.getRich(text, runs, maxWidth, direction);
+    }
+    p := context.allocator.create(Paragraph);
+    p.* = layoutRich(text, runs, maxWidth, direction);
     p
 }

@@ -66,7 +66,8 @@ isAscii :: (text: string) -> bool {
 }
 
 // kbts constants (C enum values)
-KBTS_DIRECTION_DONT_KNOW                  :u32: 0;
+KBTS_DIRECTION_LTR                        :u32: 1;
+KBTS_DIRECTION_RTL                        :u32: 2;
 KBTS_LANGUAGE_DONT_KNOW                   :u32: 0;
 KBTS_USER_ID_GENERATION_MODE_CODEPOINT_INDEX :u32: 0;
 
@@ -175,9 +176,15 @@ private featureTag :: (name: string) -> u32 {
 }
 
 // A font file loaded under the family and weight its app names it by.
+// Whether it is italic and whether it is monospace are read from the file:
+// italic where its OS/2 table selects italic or oblique, or with no OS/2
+// table where its `post` table gives an italic angle; monospace where its
+// `post` table says it is fixed pitch.
 Face :: struct {
     family: string = "";
     weight: i64 = WEIGHT_REGULAR;
+    italic: bool = false;
+    monospace: bool = false;
     // Its index among its cache's faces.
     index: u64;
 
@@ -189,6 +196,10 @@ Face :: struct {
     ascent: f32 = 0.0;
     descent: f32 = 0.0;
     lineGap: f32 = 0.0;
+    // An underline's and a strikeout's stroke, in font units; null where the
+    // file gives none.
+    underline: ?Rule = null;
+    strikeout: ?Rule = null;
 
     // Text shaping (kb_text_shape)
     shapeCtx: *void = null;
@@ -206,6 +217,62 @@ Face :: struct {
     getLineHeight :: (self: *Face, fontSize: f32) -> f32 {
         s := self.scaleForSize(fontSize);
         (self.ascent - self.descent + self.lineGap) * s
+    }
+}
+
+// A stroke drawn across text: its top edge `position` above the baseline,
+// below it where negative, and `thickness` thick.
+Rule :: struct {
+    position: f32;
+    thickness: f32;
+}
+
+private beU16 :: (data: string, at: i64) -> u16 => (data[at].(u16) << 8) | data[at + 1].(u16);
+private beI16 :: (data: string, at: i64) -> i16 => beU16(data, at).(i16);
+private beU32 :: (data: string, at: i64) -> u32 => (beU16(data, at).(u32) << 16) | beU16(data, at + 2).(u32);
+
+// The bytes of the table `tag` of the first font of `data`, a font file or
+// a collection; null where the file holds no such table.
+private fontTable :: (data: string, tag: string) -> ?string {
+    if data.len < 12 { return null; }
+    base : i64 = 0;
+    if data[0..4] == "ttcf" {
+        if data.len < 16 { return null; }
+        base = beU32(data, 12);
+    }
+    if base + 12 > data.len { return null; }
+    count : i64 = beU16(data, base + 4);
+    i : i64 = 0;
+    while i < count {
+        record := base + 12 + i * 16;
+        if record + 16 > data.len { return null; }
+        if data[record..record + 4] == tag {
+            at : i64 = beU32(data, record + 8);
+            len : i64 = beU32(data, record + 12);
+            if at + len > data.len { return null; }
+            return data[at..at + len];
+        }
+        i += 1;
+    }
+    null
+}
+
+// Reads what the face's `post` and OS/2 tables say of its style and its
+// decoration lines.
+private readStyleTables :: (face: *Face) {
+    if post := fontTable(face.fontData, "post") {
+        if post.len >= 16 {
+            face.italic = beU32(post, 4) != 0;
+            face.underline = Rule{ position = beI16(post, 8), thickness = beI16(post, 10) };
+            face.monospace = beU32(post, 12) != 0;
+        }
+    }
+    if os2 := fontTable(face.fontData, "OS/2") {
+        if os2.len >= 64 {
+            face.strikeout = Rule{ position = beI16(os2, 28), thickness = beI16(os2, 26) };
+            // fsSelection: bit 0 italic, bit 9 oblique.
+            face.italic = (beU16(os2, 62) & 0x201) != 0;
+        }
     }
 }
 
@@ -343,6 +410,7 @@ GlyphCache :: struct {
         face.ascent = ascentI;
         face.descent = descentI;
         face.lineGap = linegapI;
+        readStyleTables(face);
 
         face.shapeCtx = kb_text_shape.kbts_CreateShapeContext(null, null);
         if face.shapeCtx != null {
@@ -358,11 +426,14 @@ GlyphCache :: struct {
         true
     }
 
-    // The face text that names `family` and `weight` is set in: the one of
-    // that family nearest the weight by `weightDistance`. Text that names no
-    // family, or one no face was loaded under, takes the family of the first
-    // face. Null while the cache holds no face.
-    faceFor :: (self: *GlyphCache, family: ?string, weight: i64) -> ?*Face {
+    // The face text that names `family`, `weight`, `italic` and `monospace`
+    // is set in. Monospace text whose family holds no monospace face takes
+    // the family of the first monospace face, where one is loaded. Text that
+    // names no family, or one no face was loaded under, takes the family of
+    // the first face. Of the family's faces, those whose italic is the one
+    // named come first, and of those the one nearest the weight by
+    // `weightDistance`. Null while the cache holds no face.
+    faceFor :: (self: *GlyphCache, family: ?string, weight: i64, italic: bool = false, monospace: bool = false) -> ?*Face {
         if self.faces.len == 0 { return null; }
         named := self.faces.items[0].family;
         if f := family {
@@ -370,15 +441,29 @@ GlyphCache :: struct {
                 if face.family == f { named = f; break; }
             }
         }
+        if monospace and !self.holdsMonospace(named) {
+            for face in self.faces {
+                if face.monospace { named = face.family; break; }
+            }
+        }
         best : ?*Face = null;
         for face in self.faces {
             if face.family != named { continue; }
             if b := best {
-                if weightDistance(weight, face.weight) >= weightDistance(weight, b.weight) { continue; }
+                if (b.italic == italic) != (face.italic == italic) {
+                    if b.italic == italic { continue; }
+                } else if weightDistance(weight, face.weight) >= weightDistance(weight, b.weight) { continue; }
             }
             best = face;
         }
         best
+    }
+
+    holdsMonospace :: (self: *GlyphCache, family: string) -> bool {
+        for face in self.faces {
+            if face.family == family and face.monospace { return true; }
+        }
+        false
     }
 
     // Look up or rasterize a glyph of `face`, returning a pointer to its
@@ -635,15 +720,17 @@ GlyphCache :: struct {
     }
 
     // Appends the glyphs of `text` shaped in `face` with `features` on to
-    // `into`. Pure ASCII that names no feature takes the fast path, stbtt
-    // byte by byte, which applies none of the face's features, kerning
-    // included. Any other text is shaped by kb_text_shape.
-    shapeInto :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, features: FontFeatures, into: *List(ShapedGlyph)) {
+    // `into`, in the order they show from left to right: a right-to-left
+    // run's last character shows first. Pure left-to-right ASCII that names
+    // no feature takes the fast path, stbtt byte by byte, which applies none
+    // of the face's features, kerning included. Any other text is shaped by
+    // kb_text_shape.
+    shapeInto :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, features: FontFeatures, rtl: bool, into: *List(ShapedGlyph)) {
         if text.len == 0 { return; }
-        if features == 0 and isAscii(text) {
+        if features == 0 and !rtl and isAscii(text) {
             self.shapeAscii(face, text, fontSize, into);
         } else {
-            self.shapeWithKb(face, text, fontSize, features, into);
+            self.shapeWithKb(face, text, fontSize, features, rtl, into);
         }
     }
 
@@ -672,7 +759,7 @@ GlyphCache :: struct {
         }
     }
 
-    shapeWithKb :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, features: FontFeatures, into: *List(ShapedGlyph)) {
+    shapeWithKb :: (self: *GlyphCache, face: *Face, text: string, fontSize: f32, features: FontFeatures, rtl: bool, into: *List(ShapedGlyph)) {
         if face.shapeCtx == null {
             self.shapeAscii(face, text, fontSize, into);
             return;
@@ -687,7 +774,7 @@ GlyphCache :: struct {
         scale := face.scaleForSize(fontSize);
         total : f32 = 0.0;
 
-        kb_text_shape.kbts_ShapeBegin(face.shapeCtx, KBTS_DIRECTION_DONT_KNOW, KBTS_LANGUAGE_DONT_KNOW);
+        kb_text_shape.kbts_ShapeBegin(face.shapeCtx, if rtl then KBTS_DIRECTION_RTL else KBTS_DIRECTION_LTR, KBTS_LANGUAGE_DONT_KNOW);
         members := @typeInfo(FontFeatures).enum.fields;
         for member in members {
             if features & member.value.(FontFeatures) {
@@ -706,24 +793,33 @@ GlyphCache :: struct {
             }
         }
 
+        // The shaper hands each run's glyphs left to right and the runs in
+        // the order of the text, so a right-to-left text's runs go in from
+        // the right. `x` holds the glyph's own offset until the pen is known.
+        first := into.len;
         run : KbtsRun = ---;
         while kb_text_shape.kbts_ShapeRun(face.shapeCtx, *run) != 0 {
+            runStart := into.len;
             glyphPtr : *KbtsGlyph = null;
             while kb_text_shape.kbts_GlyphIteratorNext(*run.glyphs, *glyphPtr) != 0 {
                 if glyphPtr == null { continue; }
-                gx := total + glyphPtr.offsetX * scale;
-                gy : f32 = (glyphPtr.offsetY * scale).(f32);
-                adv : f32 = (glyphPtr.advanceX * scale).(f32);
-
-                into.append(ShapedGlyph{
+                g := ShapedGlyph{
                     glyphIndex = glyphPtr.id,
                     byteOffset = self.cpStarts.items[glyphPtr.userIdOrCodepointIndex],
-                    x = gx,
-                    y = gy,
-                    advance = adv
-                });
-                total += adv;
+                    x = glyphPtr.offsetX * scale,
+                    y = glyphPtr.offsetY * scale,
+                    advance = glyphPtr.advanceX * scale,
+                };
+                if rtl {
+                    into.insert(first + into.len - runStart, g);
+                } else {
+                    into.append(g);
+                }
             }
+        }
+        for *g in into.items[first..] {
+            g.x += total;
+            total += g.advance;
         }
     }
 }
