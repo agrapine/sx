@@ -393,10 +393,13 @@ ts.setAlpn(.["h2", "http/1.1"]);
 cfg : http.Config = .{ …, tls = *ts, fibers = runner, streamRequestBody = true };
 ```
 
-An HTTP/2 connection leaves the loop's own read and write watches. A fiber of
-its own reads and writes the socket through `context.io`, and the handler of
-each stream runs on a fiber of its own. The frames, HPACK and flow control
-are those of the client in `std/http/h2.sx`. The handler is the same
+An HTTP/2 connection leaves the loop's own read and write watches. A task of
+its own is the one writer of the connection: it reads and writes the socket
+through `context.io`, encodes HPACK and keeps the flow control. The handler
+of each stream runs as a task of its own, on any thread of `context.io`. A
+handler that returns hands its response to the task of the connection, which
+writes the responses of the handlers that returned in one batch. The frames,
+HPACK and flow control are those of the client in `std/http/h2.sx`. The handler is the same
 `(req, resp, ctx)` handler as for HTTP/1.x. `req.version` is `"HTTP/2"`.
 `req.headers` holds the regular fields of the request with lowercase names,
 and `req.headersRaw` is empty. `findHeader` and `countHeader` read either.
@@ -421,11 +424,12 @@ handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
   as the handler takes the bytes. With `streamRequestBody` false, the server
   reads the whole body, to `maxBody`, before the handler runs, and
   `req.body` holds it.
-- `resp.write` sends the head first, then the bytes in DATA frames that keep to
-  the windows of the stream and of the connection. It parks the fiber while a
-  window is empty or while the connection holds 256 KiB of frames that the
-  socket did not take yet. After the handler returns, the server sends
-  `resp.body`, then the trailers of `resp.addTrailer`, and ends the stream.
+- `resp.write` gives the bytes to the task of the connection, which sends the
+  head first, then the bytes in DATA frames that keep to the windows of the
+  stream and of the connection. It parks the fiber while 256 KiB of the bytes
+  of the stream wait for a window or for the socket. After the handler
+  returns, the server sends `resp.body`, then the trailers of
+  `resp.addTrailer`, and ends the stream.
   Over HTTP/1.x, `resp.write` adds the bytes to `resp.body`, and the server
   sends no trailers.
 - Each handler's fiber starts with a cancel flag. A RST_STREAM from the peer
@@ -447,9 +451,9 @@ handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
 
 The server announces `SETTINGS_MAX_CONCURRENT_STREAMS` from `h2MaxStreams`
 (default 100). A stream past it gets RST_STREAM REFUSED_STREAM and no fiber,
-so `h2MaxStreams` bounds the fibers that one peer can cause. A reset stream
-counts until its handler ends. A new stream waits while a reset handler
-unwinds, so that it is not refused.
+so `h2MaxStreams` bounds the fibers that one peer can cause. The connection
+takes the frame after a RST_STREAM once the canceled handler returned, so
+that a new stream finds the place of the reset one free.
 
 An HTTP/2 connection has its own timeouts. `timeoutKeepaliveMs` and
 `requestCount` do not apply to it. A connection with no open stream ends,
