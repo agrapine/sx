@@ -5,8 +5,8 @@
 // with backoff until the task leaves the region, because the signal can come
 // before the syscall starts. Each resend also wakes the address that the task
 // waits on in `park`: a signal does not end the wait of a thread on Apple
-// targets. The first instance that starts a pool thread
-// installs process-wide `SIGIO` and `SIGPIPE` handlers without `SA_RESTART`.
+// targets. The first instance that starts a pool thread installs a
+// process-wide `SIGIO` handler without `SA_RESTART`, and ignores `SIGPIPE`.
 // Rules that follow from this:
 //
 // - A cancel region never holds a call into a C library: the signal can stop
@@ -41,7 +41,7 @@ threaded :: scope {
         protection: CancelProtection = .unblocked;
         // 1 while the thread of the task is in a cancel region.
         region: u32 = 0;
-        thread: usize = 0;
+        thread: atomic.Atomic(usize) = .{ value = 0 };
         // The address of the wait in `park` of the region, or null. A cancel
         // wakes it; a wake of a stale address only ends a wait early.
         waitAddr: atomic.Atomic(?*u32) = .{ value = null };
@@ -89,34 +89,99 @@ threaded :: scope {
         queued: i64 = 0;
         threads: i64 = 0;
         idle: i64 = 0;
-        // Bumped at each task that goes to the queue. Idle threads wait on it.
+        // Bumped at each task that goes to the queue, and at `deinit`. Idle
+        // threads wait on it.
         work: u32 = 0;
+        stopping: bool = false;
+        // Bumped by each pool thread that exits. `deinit` waits on it.
+        gone: u32 = 0;
 
         asyncCap :: (self: *Threaded) -> i64 {
             if n := self.asyncLimit { return n; }
-            cpus := c.sysconf(SC_NPROCESSORS_ONLN);
-            return if cpus > 1 then cpus - 1 else 0;
+            n := cpuCount();
+            return if n > 1 then n - 1 else 0;
         }
 
         // Gives a task to an idle thread, or to a new thread. Gives false where
-        // no thread can take it. Holds the lock.
+        // no thread can take it. The lock is not held across the start of a
+        // thread or the wake.
         offer :: (self: *Threaded, t: *Task, cap: ?i64) -> bool {
+            self.lock.lock();
+            if self.stopping {
+                self.lock.unlock();
+                return false;
+            }
+            start := false;
             if self.idle <= self.queued {
-                if l := cap { if self.threads >= l { return false; } }
-                installSignals();
-                h : usize = 0;
-                if c.pthread_create(*h, null, worker, self) != 0 { return false; }
-                c.pthread_detach(h);
+                if l := cap {
+                    if self.threads >= l {
+                        self.lock.unlock();
+                        return false;
+                    }
+                }
                 self.threads += 1;
                 self.idle += 1;
+                start = true;
             }
             t.next = null;
             if self.tail == null { self.head = t; } else { self.tail.next = t; }
             self.tail = t;
             self.queued += 1;
             @atomicFetchAdd(u32, *self.work, 1, .release);
+            self.lock.unlock();
+            if start {
+                installSignals();
+                h : usize = 0;
+                if c.pthread_create(*h, null, worker, self) != 0 {
+                    self.lock.lock();
+                    self.threads -= 1;
+                    self.idle -= 1;
+                    queued := self.unqueue(t);
+                    self.lock.unlock();
+                    // A thread that was there took `t` first.
+                    if !queued { return true; }
+                    return false;
+                }
+                c.pthread_detach(h);
+            }
             park.wake(*self.work, 1);
             return true;
+        }
+
+        // Takes `t` out of the queue, and gives true where it was there.
+        // Holds the lock.
+        unqueue :: (self: *Threaded, t: *Task) -> bool {
+            prev : *Task = null;
+            it := self.head;
+            while it != null {
+                if it == t {
+                    if prev == null { self.head = t.next; } else { prev.next = t.next; }
+                    if self.tail == t { self.tail = prev; }
+                    self.queued -= 1;
+                    return true;
+                }
+                prev = it;
+                it = it.next;
+            }
+            return false;
+        }
+
+        // Stops the pool threads, and returns once each one exited. Each task
+        // of the instance is awaited before.
+        deinit :: (self: *Threaded) {
+            self.lock.lock();
+            self.stopping = true;
+            @atomicFetchAdd(u32, *self.work, 1, .release);
+            self.lock.unlock();
+            park.wake(*self.work, 4294967295);
+            while true {
+                self.lock.lock();
+                n := self.threads;
+                g := @atomicLoad(u32, *self.gone, .acquire);
+                self.lock.unlock();
+                if n == 0 { return; }
+                park.waitThread(*self.gone, g, null);
+            }
         }
 
         newTask :: (self: *Threaded, ctx: []u8, resultLen: i64) -> *Task {
@@ -148,10 +213,7 @@ threaded :: scope {
                 t := self.newTask(ctx, result.len);
                 if t != null {
                     t.start = start;
-                    self.lock.lock();
-                    ok := self.offer(t, self.asyncCap());
-                    self.lock.unlock();
-                    if ok { return t; }
+                    if self.offer(t, self.asyncCap()) { return t; }
                     self.allocator.deallocBytes(t);
                 }
             }
@@ -166,10 +228,7 @@ threaded :: scope {
             if t == null { raise .ConcurrencyUnavailable; }
             t.start = start;
             t.concurrent = true;
-            self.lock.lock();
-            ok := self.offer(t, self.concurrentCap());
-            self.lock.unlock();
-            if !ok {
+            if !self.offer(t, self.concurrentCap()) {
                 self.allocator.deallocBytes(t);
                 raise .ConcurrencyUnavailable;
             }
@@ -205,10 +264,11 @@ threaded :: scope {
                     t.groupStart = start;
                     self.lock.lock();
                     self.join(g, t);
-                    ok := self.offer(t, self.asyncCap());
-                    if !ok { self.part(g, t); }
                     self.lock.unlock();
-                    if ok { return; }
+                    if self.offer(t, self.asyncCap()) { return; }
+                    self.lock.lock();
+                    self.part(g, t);
+                    self.lock.unlock();
                     self.allocator.deallocBytes(t);
                 }
             }
@@ -223,10 +283,11 @@ threaded :: scope {
             t.concurrent = true;
             self.lock.lock();
             self.join(g, t);
-            ok := self.offer(t, self.concurrentCap());
-            if !ok { self.part(g, t); }
             self.lock.unlock();
-            if !ok {
+            if !self.offer(t, self.concurrentCap()) {
+                self.lock.lock();
+                self.part(g, t);
+                self.lock.unlock();
                 self.allocator.deallocBytes(t);
                 raise .ConcurrencyUnavailable;
             }
@@ -336,24 +397,20 @@ threaded :: scope {
             return .{ ns = ts.sec * 1_000_000_000 + ts.nsec };
         }
 
-        // Sleeps in a cancel region until the timeout.
+        // Sleeps in a cancel region until the timeout. A zero duration gives
+        // the thread up to the OS once.
         sleep :: (self: *Threaded, timeout: Timeout) -> !IoErr.Canceled {
             cs := cancelState();
-            d := deadlineOf(timeout) ?? {
-                try enterRegion(cs);
-                word : u32 = 0;
-                while true {
-                    regionWait(cs, *word, 0, null);
-                    if takeRequest(cs) {
-                        leaveRegion(cs);
-                        raise .Canceled;
-                    }
-                }
+            if zeroDuration(timeout) {
+                if takeRequest(cs) { raise .Canceled; }
+                park.sched_yield();
                 return;
-            };
+            }
+            d := deadlineOf(timeout);
             try enterRegion(cs);
             word : u32 = 0;
-            while time.monoNs() < d {
+            while true {
+                if dd := d { if time.monoNs() >= dd { break; } }
                 regionWait(cs, *word, 0, d);
                 if takeRequest(cs) {
                     leaveRegion(cs);
@@ -421,36 +478,55 @@ threaded :: scope {
         trace.swap(outer);
     }
 
-    // The loop of a pool thread: takes the next task, or waits for one.
+    // The loop of a pool thread: takes the next task, or waits for one. A
+    // thread past the async pool exits once its concurrent task returned.
     worker :: (arg: *void) -> *void abi(.c) {
         self : *Threaded = arg.(*Threaded);
         st := threadState();
+        self.lock.lock();
         while true {
-            self.lock.lock();
             t := self.head;
             if t != null {
                 self.head = t.next;
                 if self.head == null { self.tail = null; }
                 self.queued -= 1;
                 self.idle -= 1;
+                self.lock.unlock();
+                concurrent := t.concurrent;
+                runTask(self, st, t);
+                self.lock.lock();
+                if concurrent and self.threads > self.asyncCap() {
+                    exitWorker(self);
+                    return null;
+                }
+                self.idle += 1;
+                continue;
+            }
+            if self.stopping {
+                self.idle -= 1;
+                exitWorker(self);
+                return null;
             }
             seen := @atomicLoad(u32, *self.work, .acquire);
             self.lock.unlock();
-            if t == null {
-                park.waitThread(*self.work, seen, null);
-                continue;
-            }
-            runTask(self, st, t);
+            park.waitThread(*self.work, seen, null);
             self.lock.lock();
-            self.idle += 1;
-            self.lock.unlock();
         }
         return null;
     }
 
+    // Holds the lock, and gives it back. After the unlock the thread reads
+    // `self` no more: the wake takes the address only.
+    exitWorker :: (self: *Threaded) {
+        self.threads -= 1;
+        @atomicFetchAdd(u32, *self.gone, 1, .release);
+        self.lock.unlock();
+        park.wake(*self.gone, 4294967295);
+    }
+
     runTask :: (self: *Threaded, st: *ThreadState, t: *Task) {
         st.task = t;
-        t.cancel.thread = c.pthread_self();
+        t.cancel.thread.store(c.pthread_self(), .release);
         outer := trace.swap(*t.ring);
         push t.dctx {
             if t.group != null { t.groupStart(t.ctx); } else { t.start(t.ctx, t.result); }
@@ -495,7 +571,7 @@ threaded :: scope {
 
     signalRegion :: (cs: *CancelState) {
         if @atomicLoad(u32, *cs.region, .seqCst) == 1 {
-            c.pthread_kill(cs.thread, SIGIO_);
+            c.pthread_kill(cs.thread.load(.acquire), SIGIO_);
             if a := cs.waitAddr.load(.seqCst) { park.wake(a, 4294967295); }
         }
     }
@@ -511,7 +587,7 @@ threaded :: scope {
     // as in a region.
     enterRegion :: (cs: *CancelState) -> !IoErr.Canceled {
         if cs.protection == .blocked { return; }
-        cs.thread = c.pthread_self();
+        cs.thread.store(c.pthread_self(), .release);
         @atomicStore(u32, *cs.region, 1, .seqCst);
         if cs.requested.load(.seqCst) == REQUESTED {
             @atomicStore(u32, *cs.region, 0, .release);
@@ -567,6 +643,47 @@ threaded :: scope {
     inline if @host.os == .linux or @host.os == .android { SIGIO_ :i32: 29; } else { SIGIO_ :i32: 23; }
     SIGPIPE_ :i32: 13;
     inline if @host.os == .linux or @host.os == .android { SC_NPROCESSORS_ONLN :i32: 84; } else { SC_NPROCESSORS_ONLN :i32: 58; }
+    SIG_IGN_ : usize : 1;
+
+    // The online CPUs, read from the OS once.
+    cpus : atomic.Atomic(i64) = .{ value = 0 };
+
+    cpuCount :: () -> i64 {
+        n := cpus.load(.relaxed);
+        if n > 0 { return n; }
+        n = c.sysconf(SC_NPROCESSORS_ONLN);
+        if n < 1 { n = 1; }
+        cpus.store(n, .relaxed);
+        return n;
+    }
+
+    // `struct sigaction` of the libc of the target. Zero flags: no
+    // `SA_RESTART`. An empty mask.
+    inline if @host.os == .macos or @host.os == .ios {
+        SigAction :: struct {
+            handler: usize = 0;
+            mask: u32 = 0;
+            flags: i32 = 0;
+        }
+    } else {
+    inline if @host.os == .android {
+        SigAction :: struct {
+            flags: i32 = 0;
+            handler: usize = 0;
+            mask: u64 = 0;
+            restorer: usize = 0;
+        }
+    } else {
+        SigAction :: struct {
+            handler: usize = 0;
+            mask: [16]u64 = .[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            flags: i32 = 0;
+            restorer: usize = 0;
+        }
+    }
+    }
+
+    sigaction :: (sig: i32, act: *SigAction, old: *SigAction) -> i32 extern c.libc;
 
     // 0: no handlers. 1: a thread installs them. 2: installed.
     signalState : atomic.Atomic(u32) = .{ value = 0 };
@@ -579,10 +696,9 @@ threaded :: scope {
             while signalState.load(.acquire) != 2 {}
             return;
         }
-        c.signal(SIGIO_, @reinterpret(usize, onSignal));
-        c.siginterrupt(SIGIO_, 1);
-        c.signal(SIGPIPE_, @reinterpret(usize, onSignal));
-        c.siginterrupt(SIGPIPE_, 1);
+        act : SigAction = .{ handler = @reinterpret(usize, onSignal) };
+        sigaction(SIGIO_, *act, null);
+        c.signal(SIGPIPE_, SIG_IGN_);
         signalState.store(2, .release);
     }
 
@@ -615,17 +731,33 @@ threaded :: scope {
         return .{ ns = ts.sec * 1_000_000_000 + ts.nsec };
     }
 
+    zeroDuration :: (timeout: Timeout) -> bool {
+        match timeout {
+            case .duration: |d| { return d.ns <= 0; }
+            case .none: return false;
+            case .deadline: return false;
+        }
+        return false;
+    }
+
     // The deadline of `timeout` on the clock of `time.monoNs`, or null where
-    // it has none.
+    // it has none or where it is past the range of the clock.
     deadlineOf :: (timeout: Timeout) -> ?i64 {
         match timeout {
             case .none: return null;
-            case .duration: |d| { return time.monoNs() + d.ns; }
+            case .duration: |d| { return addNs(time.monoNs(), d.ns); }
             case .deadline: |d| {
                 left := d.at.ns - clockNow(d.clock).ns;
-                return time.monoNs() + left;
+                return addNs(time.monoNs(), left);
             }
         }
         return null;
+    }
+
+    MAX_NS : i64 : 9223372036854775807;
+
+    addNs :: (now: i64, ns: i64) -> ?i64 {
+        if ns > 0 and ns > MAX_NS - now { return null; }
+        return now + ns;
     }
 }
