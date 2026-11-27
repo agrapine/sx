@@ -335,8 +335,22 @@ pub const Compilation = struct {
         // under `--opt 0`/`--opt 1` where `@host.errorTraces` is true, or
         // `trace.printCurrent()`). Release builds (`@host.errorTraces == false`)
         // prune those calls so they keep linking no trace runtime.
-        if (lowering.needs_trace_runtime or moduleReachesTraceRuntime(self.allocator, &module)) {
+        if (lowering.needs_trace_runtime or moduleReachesExtern(self.allocator, &module, "sx_trace_")) {
             if (try self.resolveStdlibPath("vendors/sx_trace_runtime/sx_trace.c")) |abs_path| {
+                var sources = std.ArrayList([]const u8).empty;
+                try sources.append(self.allocator, abs_path);
+                try self.lowering_extra_c_sources.append(self.allocator, .{
+                    .sources = try sources.toOwnedSlice(self.allocator),
+                    .includes = &.{},
+                    .defines = &.{},
+                    .flags = &.{},
+                });
+            }
+        }
+
+        // The worker slot of the fiber scheduler of std/evented.sx.
+        if (moduleReachesExtern(self.allocator, &module, "sx_fiber_")) {
+            if (try self.resolveStdlibPath("vendors/sx_fiber_runtime/sx_fiber.c")) |abs_path| {
                 var sources = std.ArrayList([]const u8).empty;
                 try sources.append(self.allocator, abs_path);
                 try self.lowering_extra_c_sources.append(self.allocator, .{
@@ -418,17 +432,18 @@ pub const Compilation = struct {
         return basename[3 .. basename.len - 3];
     }
 
-    /// True when any runtime-reachable extern function in `module` names a
-    /// symbol from `sx_trace.c` (`sx_trace_*`), such as `trace.swap` under
-    /// `--opt 0`/`--opt 1` or `trace.printCurrent()`.
-    fn moduleReachesTraceRuntime(alloc: std.mem.Allocator, module: *const ir.Module) bool {
+    /// True when any runtime-reachable extern function in `module` has a
+    /// name that starts with `prefix`: `sx_trace_` for a symbol of
+    /// `sx_trace.c`, such as `trace.swap` under `--opt 0`/`--opt 1` or
+    /// `trace.printCurrent()`, and `sx_fiber_` for one of `sx_fiber.c`.
+    fn moduleReachesExtern(alloc: std.mem.Allocator, module: *const ir.Module, prefix: []const u8) bool {
         var reach = ir.reachability.compute(alloc, module) catch return false;
         defer reach.deinit();
         for (module.functions.items, 0..) |f, i| {
             if (!f.is_extern) continue;
             if (!reach.emits(ir.FuncId.fromIndex(@intCast(i)))) continue;
             const name = module.types.getString(f.name);
-            if (std.mem.startsWith(u8, name, "sx_trace_")) return true;
+            if (std.mem.startsWith(u8, name, prefix)) return true;
         }
         return false;
     }
