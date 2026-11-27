@@ -3515,14 +3515,24 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
     }
     // RMW (A.1) is restricted to INTEGER types: arithmetic/bitwise/min-max on
     // floats (fadd/fsub) and pointers is out of scope — reject loudly rather
-    // than emit invalid LLVM.
-    if (rmw_kind != null) {
+    // than emit invalid LLVM. A swap also takes a pointer or an optional
+    // pointer: both are one pointer word.
+    if (rmw_kind) |kind| {
         const int_ok = switch (self.module.types.get(elem_ty)) {
             .signed, .unsigned, .usize, .isize => true,
+            .pointer, .many_pointer => kind == .xchg,
+            .optional => |o| kind == .xchg and switch (self.module.types.get(o.child)) {
+                .pointer, .many_pointer => true,
+                else => false,
+            },
             else => false,
         };
         if (!int_ok) {
-            if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic read-modify-write requires an integer type — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
+            if (kind == .xchg) {
+                if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic swap requires an integer, a pointer or an optional pointer type — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
+            } else {
+                if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic read-modify-write requires an integer type — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
+            }
             return self.poison(.unresolved);
         }
     }
