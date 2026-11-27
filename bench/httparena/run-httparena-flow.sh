@@ -165,6 +165,7 @@ build_sx() {
 start_toolbox() {
     docker rm -f "$NETNS" >/dev/null 2>&1 || true
     docker run -d --name "$NETNS" --cgroupns host \
+        --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /var/run/docker.sock)" -e HOME=/tmp \
         --security-opt seccomp=unconfined \
         --ulimit nofile=1048576:1048576 --ulimit memlock=-1:-1 \
         -v /var/run/docker.sock:/var/run/docker.sock \
