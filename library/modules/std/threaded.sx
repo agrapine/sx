@@ -262,13 +262,9 @@ threaded :: scope {
                 t := self.newTask(ctx, 0);
                 if t != null {
                     t.groupStart = start;
-                    self.lock.lock();
                     self.join(g, t);
-                    self.lock.unlock();
                     if self.offer(t, self.asyncCap()) { return; }
-                    self.lock.lock();
                     self.part(g, t);
-                    self.lock.unlock();
                     self.allocator.deallocBytes(t);
                 }
             }
@@ -281,33 +277,35 @@ threaded :: scope {
             if t == null { raise .ConcurrencyUnavailable; }
             t.groupStart = start;
             t.concurrent = true;
-            self.lock.lock();
             self.join(g, t);
-            self.lock.unlock();
             if !self.offer(t, self.concurrentCap()) {
-                self.lock.lock();
                 self.part(g, t);
-                self.lock.unlock();
                 self.allocator.deallocBytes(t);
                 raise .ConcurrencyUnavailable;
             }
         }
 
-        // Adds `t` to the tasks of `g`. Holds the lock.
+        // Adds `t` to the tasks of `g`.
         join :: (self: *Threaded, g: *Group, t: *Task) {
+            park.lockWord(*g.lock);
             t.group = g;
             t.groupPrev = null;
             t.groupNext = g.token.(*Task);
             if t.groupNext != null { t.groupNext.groupPrev = t; }
             g.token = t;
             @atomicFetchAdd(u32, *g.state, 1, .release);
+            park.unlockWord(*g.lock);
         }
 
-        // Takes `t` out of the tasks of `g`. Holds the lock.
-        part :: (self: *Threaded, g: *Group, t: *Task) {
+        // Takes `t` out of the tasks of `g`, and gives the count of `g`
+        // before.
+        part :: (self: *Threaded, g: *Group, t: *Task) -> u32 {
+            park.lockWord(*g.lock);
             if t.groupPrev == null { g.token = t.groupNext; } else { t.groupPrev.groupNext = t.groupNext; }
             if t.groupNext != null { t.groupNext.groupPrev = t.groupPrev; }
-            @atomicFetchSub(u32, *g.state, 1, .release);
+            before := @atomicFetchSub(u32, *g.state, 1, .release);
+            park.unlockWord(*g.lock);
+            return before;
         }
 
         // Waits until each task of `g` returned. A cancel request ends the
@@ -323,23 +321,23 @@ threaded :: scope {
         // Requests the cancel of each task of `g`, then waits until each
         // returned.
         groupCancel :: (self: *Threaded, g: *Group, token: *void) {
-            self.lock.lock();
+            park.lockWord(*g.lock);
             t := g.token.(*Task);
             while t != null {
                 requestCancelNoWait(t);
                 t = t.groupNext;
             }
-            self.lock.unlock();
+            park.unlockWord(*g.lock);
             while true {
                 n := @atomicLoad(u32, *g.state, .acquire);
                 if n == 0 { return; }
-                self.lock.lock();
+                park.lockWord(*g.lock);
                 t = g.token.(*Task);
                 while t != null {
                     signalRegion(*t.cancel);
                     t = t.groupNext;
                 }
-                self.lock.unlock();
+                park.unlockWord(*g.lock);
                 park.waitThread(*g.state, n, time.monoNs() + 1_000_000);
             }
         }
@@ -535,10 +533,7 @@ threaded :: scope {
         st.task = null;
         if t.group != null {
             g := t.group;
-            self.lock.lock();
-            self.part(g, t);
-            self.lock.unlock();
-            park.wake(*g.state, 4294967295);
+            if self.part(g, t) == 1 { park.wake(*g.state, 4294967295); }
             self.allocator.deallocBytes(t);
             return;
         }

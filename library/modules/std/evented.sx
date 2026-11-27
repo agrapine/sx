@@ -171,8 +171,6 @@ evented :: scope {
         drained: atomic.Atomic(u32) = .{ value = 0 };
         stopping: atomic.Atomic(u32) = .{ value = 0 };
         first: *Fiber = null;
-        // Guards the task lists of the groups.
-        groupLock: park.Lock = .{};
 
         // Makes the calling code the first fiber of the core, on thread 0.
         setup :: (self: *Core) -> !IoErr.Failed {
@@ -394,22 +392,24 @@ evented :: scope {
         }
 
         join :: (self: *Core, g: *Group, t: *Task) {
-            self.groupLock.lock();
+            park.lockWord(*g.lock);
             t.group = g;
             t.groupPrev = null;
             t.groupNext = g.token.(*Task);
             if t.groupNext != null { t.groupNext.groupPrev = t; }
             g.token = t;
             @atomicFetchAdd(u32, *g.state, 1, .release);
-            self.groupLock.unlock();
+            park.unlockWord(*g.lock);
         }
 
-        part :: (self: *Core, g: *Group, t: *Task) {
-            self.groupLock.lock();
+        // Takes `t` out of `g`, and gives the count of `g` before.
+        part :: (self: *Core, g: *Group, t: *Task) -> u32 {
+            park.lockWord(*g.lock);
             if t.groupPrev == null { g.token = t.groupNext; } else { t.groupPrev.groupNext = t.groupNext; }
             if t.groupNext != null { t.groupNext.groupPrev = t.groupPrev; }
-            @atomicFetchSub(u32, *g.state, 1, .release);
-            self.groupLock.unlock();
+            before := @atomicFetchSub(u32, *g.state, 1, .release);
+            park.unlockWord(*g.lock);
+            return before;
         }
 
         // Waits until each task of `g` returned. A cancel request ends the
@@ -425,13 +425,13 @@ evented :: scope {
         // Requests the cancel of each task of `g`, then waits until each
         // returned.
         groupCancel :: (self: *Core, g: *Group, token: *void) {
-            self.groupLock.lock();
+            park.lockWord(*g.lock);
             t := g.token.(*Task);
             while t != null {
                 self.requestTaskCancel(t);
                 t = t.groupNext;
             }
-            self.groupLock.unlock();
+            park.unlockWord(*g.lock);
             while true {
                 n := @atomicLoad(u32, *g.state, .acquire);
                 if n == 0 { return; }
@@ -1070,14 +1070,14 @@ evented :: scope {
         return f.cs.compareExchange(REQUESTED, TAKEN, .acquire, .relaxed) == null;
     }
 
-    // Runs the work of `t`. A task of a group leaves the group and is freed;
-    // another task sets `done` for its awaiter.
+    // Runs the work of `t`. A task of a group leaves the group and is freed,
+    // and the last one wakes the waiters of the group; another task sets
+    // `done` for its awaiter.
     runTask :: (core: *Core, t: *Task) {
         if t.group != null {
             t.groupStart(t.ctx);
             g := t.group;
-            core.part(g, t);
-            park.wake(*g.state, 4294967295);
+            if core.part(g, t) == 1 { park.wake(*g.state, 4294967295); }
             core.allocator.deallocBytes(t);
             return;
         }
