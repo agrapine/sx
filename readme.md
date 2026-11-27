@@ -437,6 +437,20 @@ fluent.Label{ text = "184.25", features = .tnum };
 fluent.measureText("184.25", 16.0, .{ features = .tnum });
 ```
 
+**Fluent rich text** — a `fluent.RichText` builds a paragraph a run at a time, each run in its own `fluent.TextStyle`: a `size`, a `fluent.Font` (a family, a weight, `italic`, `monospace` and features), a `color`, a `background`, `underline` and `strikethrough`, and the target of a link. A face is italic or monospace as its font file says. Italic text picks an italic face of its family before a nearer weight, and leans where the family has none; monospace text takes the family of the first monospace face loaded where its own has none. `fluent.richLabel` wraps the runs to the width it is proposed and makes each piece of a link on a line a hit region: a tap hands the link's target to its handler, and the link says itself as a link. A line is as tall as its tallest run, and its runs share a baseline.
+
+```sx
+rich := fluent.RichText{};
+rich.append("Read the ", fluent.textStyle());
+link := fluent.textStyle();
+link.color = fluent.COLOR_BLUE;
+link.underline = true;
+rich.append("release notes", link, "https://example.com/notes");
+fluent.richLabel(rich.text(), rich.runs.items, mem.closure(|target: string| { openUrl(target); }));
+```
+
+Text runs in either direction by the Unicode Bidirectional Algorithm (UAX #9). A paragraph takes the direction of its first strong letter, or the `fluent.TextDirection` it names; each line shows in the order the algorithm gives, and a right-to-left paragraph aligns its lines to the right. The caret and the hit test follow the direction of the glyph under them.
+
 **Fluent shadows** — a box casts a `fluent.Shadow`: an `offset`, a `blur` radius, a `spread` and a `color`, each read as CSS reads them in `box-shadow`. A box's `shadow` falls around it and does not show through it; its `insetShadow` falls inside its edge, over its fill and inside its border. A `fluent.Mod`, a `Rect` and a `Button` take both, and a `Mod` casts them whether or not it has a background:
 
 ```sx
