@@ -1,0 +1,264 @@
+// The process-wide wait table of the futex slots of every `Io`.
+//
+// A waiter is a `Waiter` record on the stack of the waiter. A thread waits on
+// the `state` word of its record with the futex of the OS. A fiber parks in
+// its scheduler, and `wake` gives the fiber to `wakeFiber`. `wake` can run on
+// any thread, and it wakes the waiters of every `Io` on the address.
+park :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/atomic.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/time.sx";
+
+    BUCKETS :: 256;
+
+    // `state` of a `Waiter`: in a bucket; taken out by a wake; released by
+    // the wake, which reads the record no more.
+    WAITING  : u32 : 0;
+    TAKEN    : u32 : 1;
+    RELEASED : u32 : 2;
+
+    WaiterKind :: enum { thread; fiber; }
+
+    // Makes the fiber ready on the scheduler `owner`. A thread of any
+    // instance calls it.
+    FiberWake :: (fiber: *void, owner: *void) -> void;
+
+    Waiter :: struct {
+        addr: *u32 = null;
+        next: *Waiter = null;
+        prev: *Waiter = null;
+        // The list of the records that one `wake` took out.
+        taken: *Waiter = null;
+        state: atomic.Atomic(u32) = .{ value = 0 };
+        linked: bool = false;
+        kind: WaiterKind = .thread;
+        fiber: *void = null;
+        owner: *void = null;
+        wakeFiber: ?FiberWake = null;
+    }
+
+    Bucket :: struct {
+        lock: Lock = .{};
+        head: *Waiter = null;
+        tail: *Waiter = null;
+    }
+
+    buckets : [BUCKETS]Bucket;
+
+    // What ended a wait of a thread.
+    WaitEnd :: enum { woken; mismatch; timedOut; interrupted; }
+
+    bucketOf :: (addr: *u32) -> *Bucket {
+        a := @reinterpret(usize, addr);
+        i := ((a >> 2) ^ (a >> 10) ^ (a >> 18)) % BUCKETS;
+        return *buckets[i.(i64)];
+    }
+
+    // A lock that waits with the futex of the OS. The word holds 0 (free), 1
+    // (held) or 2 (held, and a thread waits).
+    Lock :: struct {
+        word: atomic.Atomic(u32) = .{ value = 0 };
+
+        lock :: (l: *Lock) {
+            if l.word.compareExchange(0, 1, .acquire, .relaxed) == null { return; }
+            while l.word.swap(2, .acquire) != 0 {
+                osWait(*l.word.value, 2, null);
+            }
+        }
+
+        unlock :: (l: *Lock) {
+            if l.word.swap(0, .release) == 2 { osWake(*l.word.value, 1); }
+        }
+    }
+
+    lockBucket :: (b: *Bucket) { b.lock.lock(); }
+
+    unlockBucket :: (b: *Bucket) { b.lock.unlock(); }
+
+    // Adds `w` at the end of the bucket of `w.addr` where `*w.addr` holds
+    // `expected`, and gives true. Gives false where `*w.addr` holds another
+    // value: then `w` is in no bucket.
+    enqueue :: (w: *Waiter, expected: u32) -> bool {
+        b := bucketOf(w.addr);
+        lockBucket(b);
+        if @atomicLoad(u32, w.addr, .acquire) != expected {
+            unlockBucket(b);
+            return false;
+        }
+        w.state.store(WAITING, .relaxed);
+        w.next = null;
+        w.prev = b.tail;
+        if b.tail == null { b.head = w; } else { b.tail.next = w; }
+        b.tail = w;
+        w.linked = true;
+        unlockBucket(b);
+        return true;
+    }
+
+    // Ends the wait of `w`. Gives true where `w` was still in its bucket, as
+    // at a timeout or a cancel: `leave` takes it out. Gives false where a
+    // `wake` took it out: `leave` returns once that wake reads `w` no more.
+    leave :: (w: *Waiter) -> bool {
+        b := bucketOf(w.addr);
+        lockBucket(b);
+        if w.linked {
+            unlink(b, w);
+            unlockBucket(b);
+            return true;
+        }
+        unlockBucket(b);
+        while w.state.load(.acquire) != RELEASED {
+            if w.kind == .thread { osWait(*w.state.value, TAKEN, null); }
+            else { sched_yield(); }
+        }
+        return false;
+    }
+
+    unlink :: (b: *Bucket, w: *Waiter) {
+        if w.prev == null { b.head = w.next; } else { w.prev.next = w.next; }
+        if w.next == null { b.tail = w.prev; } else { w.next.prev = w.prev; }
+        w.next = null;
+        w.prev = null;
+        w.linked = false;
+    }
+
+    // Wakes at most `max` waiters of `addr`, in the order they began to wait.
+    // Any thread can call it.
+    wake :: (addr: *u32, max: u32) {
+        if max == 0 { return; }
+        b := bucketOf(addr);
+        lockBucket(b);
+        first : *Waiter = null;
+        last : *Waiter = null;
+        n : u32 = 0;
+        w := b.head;
+        while w != null and n < max {
+            nxt := w.next;
+            if w.addr == addr {
+                unlink(b, w);
+                w.state.store(TAKEN, .relaxed);
+                w.taken = null;
+                if last == null { first = w; } else { last.taken = w; }
+                last = w;
+                n += 1;
+            }
+            w = nxt;
+        }
+        unlockBucket(b);
+        w = first;
+        while w != null {
+            nxt := w.taken;
+            if w.kind == .thread {
+                w.state.store(RELEASED, .release);
+                osWake(*w.state.value, 1);
+            } else {
+                f := w.fiber;
+                o := w.owner;
+                wf := w.wakeFiber;
+                wf?!(f, o);
+                w.state.store(RELEASED, .release);
+            }
+            w = nxt;
+        }
+    }
+
+    // The calling thread waits while `*addr` holds `expected`, until a `wake`
+    // of `addr`, or until the clock of `time.monoNs` reaches `deadlineNs`. A
+    // signal that interrupts the wait of the OS ends it with `.interrupted`.
+    // At comptime no other task runs, so a wait with no deadline stops the
+    // evaluation.
+    waitThread :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> WaitEnd {
+        if @isComptime() {
+            if @atomicLoad(u32, addr, .acquire) != expected { return .mismatch; }
+            if deadlineNs == null { @panic("a wait at comptime that no other task can end"); }
+        }
+        w : Waiter = .{ addr = addr };
+        if !enqueue(*w, expected) { return .mismatch; }
+        while w.state.load(.acquire) == WAITING {
+            r := osWait(*w.state.value, WAITING, deadlineNs);
+            if r == .timedOut or r == .interrupted {
+                if leave(*w) { return if r == .timedOut then .timedOut else .interrupted; }
+                return .woken;
+            }
+        }
+        leave(*w);
+        return .woken;
+    }
+
+    // --- the futex of the OS ---------------------------------------------------
+
+    OsEnd :: enum { returned; timedOut; interrupted; }
+
+    sched_yield :: () -> i32 extern c.libc;
+
+    inline if @host.os == .macos or @host.os == .ios {
+        UL_COMPARE_AND_WAIT : u32 : 1;
+        ULF_NO_ERRNO : u32 : 0x01000000;
+        __ulock_wait :: (op: u32, addr: *void, value: u64, timeoutUs: u32) -> i32 extern c.libc;
+        __ulock_wake :: (op: u32, addr: *void, value: u64) -> i32 extern c.libc;
+        ETIMEDOUT_ :: 60;
+        EINTR_ :: 4;
+
+        // Waits while `*addr` holds `expected`, until a wake, a signal, or the
+        // deadline. It can return for no reason.
+        osWait :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> OsEnd {
+            us : u32 = 0;
+            if d := deadlineNs {
+                left := d - time.monoNs();
+                if left <= 0 { return .timedOut; }
+                q := (left + 999) / 1000;
+                us = if q > 4294967295 then 4294967295 else q.(u32);
+            }
+            r := __ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, @reinterpret(*void, addr), expected.(u64), us);
+            if r >= 0 { return .returned; }
+            if r == -ETIMEDOUT_ { return .timedOut; }
+            if r == -EINTR_ { return .interrupted; }
+            return .returned;
+        }
+
+        osWake :: (addr: *u32, n: u32) {
+            __ulock_wake(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, @reinterpret(*void, addr), 0);
+        }
+    } else if @host.os == .linux or @host.os == .android {
+        inline if @host.arch == .x86_64 { SYS_futex :: 202; } else { SYS_futex :: 98; }
+        FUTEX_WAIT_PRIVATE :: 128;
+        FUTEX_WAKE_PRIVATE :: 129;
+        ETIMEDOUT_ :: 110;
+        EINTR_ :: 4;
+        futex :: (n: i64, addr: *u32, op: i64, val: i64, ts: ?*c.Timespec) -> i64 extern c.libc "syscall";
+
+        osWait :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> OsEnd {
+            ts : c.Timespec = .{};
+            tp : ?*c.Timespec = null;
+            if d := deadlineNs {
+                left := d - time.monoNs();
+                if left <= 0 { return .timedOut; }
+                ts.sec = left / 1_000_000_000;
+                ts.nsec = left % 1_000_000_000;
+                tp = *ts;
+            }
+            r := futex(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected.(i64), tp);
+            if r >= 0 { return .returned; }
+            e := c.errnoLocation().*;
+            if e == ETIMEDOUT_ { return .timedOut; }
+            if e == EINTR_ { return .interrupted; }
+            return .returned;
+        }
+
+        osWake :: (addr: *u32, n: u32) {
+            futex(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n.(i64), null);
+        }
+    } else {
+        // One thread: no other thread changes `*addr`, so a wait is a sleep
+        // to the deadline.
+        osWait :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> OsEnd {
+            d := deadlineNs ?? { @panic("park: a wait with no deadline on a target with one thread"); };
+            left := d - time.monoNs();
+            if left > 0 { c.usleep(((left + 999) / 1000).(u32)); }
+            return .timedOut;
+        }
+
+        osWake :: (addr: *u32, n: u32) {}
+    }
+}
