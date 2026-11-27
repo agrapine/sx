@@ -1,9 +1,9 @@
 // HTTP/2 (RFC 9113) for http.Server: an H2ServerConn serves one connection
-// that agreed on HTTP/2. Its own fiber reads and writes the socket, and it
-// runs the handler of each stream on a fiber of its own, spawned through
-// `context.io` with the stream's cancel flag. A RST_STREAM from the peer sets
-// the flag and wakes the handler's fiber, so that its next read, write or
-// wait raises. The frames, HPACK and flow control are those of h2.sx.
+// that agreed on HTTP/2. Its own task reads and writes the socket, and it
+// runs the handler of each stream as a task of its group, through
+// `context.io`. A RST_STREAM from the peer sets the cancel flag of the stream
+// and wakes its handler, so that its next read, write or wait on the stream
+// raises. The frames, HPACK and flow control are those of h2.sx.
 @import "modules/std/core.sx";
 @import "modules/std/list.sx";
 @import "modules/std/mem.sx";
@@ -12,6 +12,7 @@
 @import "modules/std/socket.sx";
 @import "modules/std/time.sx";
 @import "modules/std/atomic.sx";
+@import "modules/std/io.sx";
 @import "modules/std/http/types.sx";
 @import "modules/std/http/tls.sx";
 @import "modules/std/http/h2.sx";
@@ -63,10 +64,10 @@ H2ServerStream :: struct {
     conn: *H2ServerConn;
     id: i64;
     canceled: atomic.Atomic(bool);
-    // The handler's fiber, until the handler ends.
-    task: *void = null;
-    // Where the handler parks to wait for bytes or for a window.
-    park: ParkToken = .{};
+    // The handler waits on it for bytes or for a window.
+    word: u32 = 0;
+    // The handler is the one task of the group.
+    group: io.Group = .{};
     waitRecv: bool = false;
     waitSend: bool = false;
     method: string = "";
@@ -125,8 +126,8 @@ H2ServerConn :: struct {
     flow: H2Flow = .{};
     peerMaxFrame: i64 = H2_DEFAULT_FRAME_SIZE;
     prefaceSeen: bool = false;
-    // The connection's own fiber.
-    task: ParkToken = .{};
+    // The task of the connection waits on it for a kick.
+    wakeWord: u32 = 0;
     // The last write waits for the socket to take bytes.
     writeBlocked: bool = false;
     // A kick came since the fiber last let the handlers run.
@@ -141,7 +142,7 @@ H2ServerConn :: struct {
     goawaySent: bool = false;
     // The connection ended: no read or write goes to the socket.
     dead: bool = false;
-    // The connection's fiber and each handler's fiber hold one.
+    // The connection's task and each handler hold one.
     refs: i64 = 1;
     lastActiveNs: i64 = 0;
     lastWriteNs: i64 = 0;
@@ -185,14 +186,13 @@ H2ServerConn :: struct {
     // change of state.
     kick :: (self: *H2ServerConn) {
         self.kicked = true;
-        if self.task.handle != null { context.io.ready(self.task); }
+        io.wakeWord(*self.wakeWord);
     }
 
     pending :: (self: *H2ServerConn) -> i64 => self.out.len - self.outAt;
 
     // The body of the connection's fiber.
     serve :: (self: *H2ServerConn) {
-        self.task = context.io.currentPark();
         settings : [12]u8 = ---;
         put16(settings[..], 0, H2_SETTINGS_MAX_CONCURRENT_STREAMS);
         put32(settings[..], 2, self.opts.maxStreams);
@@ -216,7 +216,7 @@ H2ServerConn :: struct {
             // seen here, and the end of a handler can free the place that a
             // stream waits for.
             self.kicked = false;
-            context.io.yield();
+            io.yield();
             if self.stopping { break; }
             if self.kicked and self.waitsForPlace { continue; }
             if self.draining and !self.goawaySent { self.goaway(H2_NO_ERROR); }
@@ -261,10 +261,11 @@ H2ServerConn :: struct {
                 // Where a read filled its room, the other fibers run before
                 // the next read. A sleep that ends at once lets them run
                 // with no interest in the socket to add and to drop.
-                context.io.sleepUntil(time.monoNs()) catch { break; };
+                context.io.sleep(.duration(.{ ns = 0 })) catch { break; };
                 if self.stopping { break; }
             } else {
-                r := context.io.waitFdOrWake(self.fd, wants, deadline) catch { break; };
+                seen := @atomicLoad(u32, *self.wakeWord, .acquire);
+                r := context.io.waitFdOrWake(self.fd, wants, *self.wakeWord, seen, deadline) catch { break; };
                 if self.stopping { break; }
                 if r == .timedOut {
                     now := time.monoNs();
@@ -391,7 +392,7 @@ H2ServerConn :: struct {
     // Wakes each handler that waits for a window or for room in `out`.
     wakeSenders :: (self: *H2ServerConn) {
         for s in self.streams.items {
-            if s.waitSend { context.io.ready(s.park); }
+            if s.waitSend { io.wakeWord(*s.word); }
         }
     }
 
@@ -453,9 +454,7 @@ H2ServerConn :: struct {
             if frame.stream > self.lastStream { raise .Protocol; }
             s := self.find(frame.stream) ?? { return; };
             s.reset = true;
-            s.recvEnded = true;
-            s.canceled.store(true, .release);
-            if s.task != null { context.io.ready(.{ handle = s.task }); }
+            self.cancel(s);
             return;
         }
         if frame.kind == H2_WINDOW_UPDATE {
@@ -467,7 +466,7 @@ H2ServerConn :: struct {
                 self.cancel(s);
                 return;
             }
-            if s.waitSend { context.io.ready(s.park); }
+            if s.waitSend { io.wakeWord(*s.word); }
             return;
         }
         if frame.kind == H2_PUSH_PROMISE or frame.kind == H2_SETTINGS or frame.kind == H2_PING or frame.kind == H2_GOAWAY {
@@ -518,7 +517,7 @@ H2ServerConn :: struct {
         }
         if (frame.flags & H2_FLAG_END_STREAM) != 0 { s.recvEnded = true; }
         s.handBack(frame.payload.len - bytes.len);
-        if s.waitRecv { context.io.ready(s.park); }
+        if s.waitRecv { io.wakeWord(*s.word); }
     }
 
     headerFrame :: (self: *H2ServerConn, frame: H2Frame) -> !H2Err {
@@ -556,7 +555,7 @@ H2ServerConn :: struct {
         if t := self.find(id) {
             if !end or t.recvEnded { raise .Protocol; }
             t.recvEnded = true;
-            if t.waitRecv { context.io.ready(t.park); }
+            if t.waitRecv { io.wakeWord(*t.word); }
             return;
         }
         if id <= self.lastStream { return; }
@@ -612,7 +611,8 @@ H2ServerConn :: struct {
         if regStart < fields.len { s.head.set(fields[regStart..]); }
         self.streams.append(s);
         self.refs += 1;
-        s.task = context.io.spawnRaw(@reinterpret(*void, h2RunStream), s, .{ cancelFlag = *s.canceled });
+        s.group = .{};
+        s.group.async(||_{ s } { h2RunStream(s); });
     }
 
     takeStream :: (self: *H2ServerConn, id: i64, end: bool) -> *H2ServerStream {
@@ -637,11 +637,10 @@ H2ServerConn :: struct {
         s
     }
 
+    // `s` goes to `spare`, also once the connection is dead: the group of
+    // its handler ends after the handler returned, and `end` frees `spare`
+    // once each handler returned.
     recycleStream :: (self: *H2ServerConn, s: *H2ServerStream) {
-        if self.dead {
-            freeStream(s);
-            return;
-        }
         s.view = .[];
         if s.arena.capacity() > 131072 {
             s.arena.deinit();
@@ -690,7 +689,7 @@ H2ServerConn :: struct {
                     };
                     for s in self.streams.items {
                         s.window.send += change;
-                        if s.waitSend { context.io.ready(s.park); }
+                        if s.waitSend { io.wakeWord(*s.word); }
                     }
                 } else if id == H2_SETTINGS_MAX_FRAME_SIZE {
                     if value < H2_DEFAULT_FRAME_SIZE or value > 0xFFFFFF { raise .Protocol; }
@@ -746,11 +745,18 @@ H2ServerConn :: struct {
         null
     }
 
-    // Sets the cancel flag of `s`, and wakes its handler.
+    // Sets the cancel flag of `s` and wakes its handler, then cancels the
+    // task of the handler and waits until it returned. The handler ends
+    // `s`: it leaves `streams`.
     cancel :: (self: *H2ServerConn, s: *H2ServerStream) {
+        self.flag(s);
+        s.group.cancel();
+    }
+
+    flag :: (self: *H2ServerConn, s: *H2ServerStream) {
         s.recvEnded = true;
         s.canceled.store(true, .release);
-        if s.task != null { context.io.ready(.{ handle = s.task }); }
+        io.wakeWord(*s.word);
     }
 
     queueFrame :: (self: *H2ServerConn, kind: i64, flags: i64, stream: i64, payload: []u8) {
@@ -804,14 +810,15 @@ H2ServerConn :: struct {
         self.queueFrame(H2_GOAWAY, 0, 0, payload[..]);
     }
 
-    // The end of the connection's fiber: each handler is canceled, and the
-    // session and the buffers go.
+    // The end of the connection's task: each handler is canceled and
+    // returns, and the session and the buffers go.
     end :: (self: *H2ServerConn) {
         self.dead = true;
         for s in self.streams.items {
             s.view = .[];
-            self.cancel(s);
+            self.flag(s);
         }
+        while self.streams.len > 0 { self.streams.items[0].group.cancel(); }
         for s in self.spare.items { freeStream(s); }
         self.spare.clear();
         if tls := self.tls { tls.close(); }
@@ -828,7 +835,6 @@ H2ServerConn :: struct {
         self.out.deinit();
         self.block.deinit();
         self.fragments.deinit();
-        self.task = .{};
         self.release();
     }
 
@@ -991,14 +997,8 @@ impl BodyStream for H2ServerStream {
 
 // Parks the handler until a wake, or until the deadline of the stream.
 private wait :: ufcs (self: *H2ServerStream) -> !IoErr.Canceled {
-    io := context.io;
-    timer : ?TimerToken = null;
-    if d := self.deadline { timer = io.armTimer(d, io.currentPark()); }
-    io.suspendRaw(*self.park) catch |e| {
-        if t := timer { io.cancelTimer(t); }
-        raise e;
-    };
-    if t := timer { io.cancelTimer(t); }
+    seen := @atomicLoad(u32, *self.word, .acquire);
+    try context.io.futexWait(*self.word, seen, io.untilNs(self.deadline));
 }
 
 // Counts `n` bytes of the stream taken in, and hands the window back to the
@@ -1244,6 +1244,5 @@ private h2RunStream :: (arg: *void) {
             s.sendRest(*resp, s.method == "HEAD") catch {};
         }
     }
-    s.task = null;
     conn.finish(s);
 }

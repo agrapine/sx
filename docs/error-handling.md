@@ -580,14 +580,14 @@ The runtime's I/O channel is one set:
 IoErr :: error { Failed; Canceled }
 ```
 
-`Io.suspendRaw` is `-> !IoErr.Canceled` — it fails only by cancellation,
-and its channel says so. `io.await` is `-> ($R, !E)` over the worker's own
-channel: it raises the error the worker raised. A cancelled worker raises
-`.Canceled` from its next suspend. An async worker is a failable nullary
-callable:
+`Io.futexWait` is `-> !IoErr.Canceled` — it fails only by cancellation,
+and its channel says so. `Future.await` is `-> ($R, !E)` over the worker's
+own channel: it raises the error the worker raised. A cancelled worker raises
+`.Canceled` from its next cancellation point. An async worker is a failable
+nullary callable:
 
 ```sx
-f := io.async(context.io, || -> (i64, !IoErr) try compute(a, b));
+f := io.async(|| -> (i64, !IoErr) try compute(a, b));
 v := try io.await(f);
 ```
 

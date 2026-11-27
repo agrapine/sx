@@ -40,6 +40,7 @@
 @import "modules/std/posix.sx";
 @import "modules/std/socket.sx";
 @import "modules/std/time.sx";
+@import "modules/std/io.sx";
 @import "modules/std/http/types.sx";
 @import "modules/std/http/tls.sx";
 @import "modules/std/http/client.sx";
@@ -955,9 +956,10 @@ H2Stream :: struct {
     // Goes up for each frame that gives the stream something, so that a
     // wait knows that one came.
     arrived: i64 = 0;
-    // The fibers that wait on the stream: one to receive, one for a window.
-    recvPark: ParkToken = .{};
-    sendPark: ParkToken = .{};
+    // The fibers that wait on the stream, one to receive and one for a
+    // window, wait on these words.
+    recvWord: u32 = 0;
+    sendWord: u32 = 0;
     recvWaiting: bool = false;
     sendWaiting: bool = false;
     // The sending fiber waits for the fiber that writes to write its frames.
@@ -1462,23 +1464,21 @@ H2Conn :: struct {
     // Parks the fiber on `s` until a frame for the stream wakes it, until it
     // is its turn to read, or until the deadline of the stream.
     park :: (self: *H2Conn, s: *H2Stream, want: H2Want) -> !H2Err {
-        io := context.io;
-        timer : ?TimerToken = null;
         if d := s.deadline {
-            if io.nowNs() >= d { raise .Deadline; }
-            timer = io.armTimer(d, io.currentPark());
+            if time.monoNs() >= d { raise .Deadline; }
         }
         canceled := false;
         if want == .recv {
+            seen := @atomicLoad(u32, *s.recvWord, .acquire);
             s.recvWaiting = true;
-            io.suspendRaw(*s.recvPark) catch { canceled = true; };
+            context.io.futexWait(*s.recvWord, seen, io.untilNs(s.deadline)) catch { canceled = true; };
             s.recvWaiting = false;
         } else {
+            seen := @atomicLoad(u32, *s.sendWord, .acquire);
             s.sendWaiting = true;
-            io.suspendRaw(*s.sendPark) catch { canceled = true; };
+            context.io.futexWait(*s.sendWord, seen, io.untilNs(s.deadline)) catch { canceled = true; };
             s.sendWaiting = false;
         }
-        if t := timer { io.cancelTimer(t); }
         if canceled { raise .Canceled; }
     }
 
@@ -1491,8 +1491,8 @@ H2Conn :: struct {
     // Ends the wait of each fiber that waits on `s`, so that it looks again
     // at what it waits for.
     rouse :: (self: *H2Conn, s: *H2Stream) {
-        if s.recvWaiting { context.io.ready(s.recvPark); }
-        if s.sendWaiting { context.io.ready(s.sendPark); }
+        if s.recvWaiting { io.wakeWord(*s.recvWord); }
+        if s.sendWaiting { io.wakeWord(*s.sendWord); }
     }
 
     // Where no fiber reads frames, wakes one fiber that waits on the
@@ -1507,11 +1507,11 @@ H2Conn :: struct {
         }
         for s in self.streams.items {
             if s.recvWaiting {
-                context.io.ready(s.recvPark);
+                io.wakeWord(*s.recvWord);
                 return;
             }
             if s.sendWaiting and !s.flushWaiting {
-                context.io.ready(s.sendPark);
+                io.wakeWord(*s.sendWord);
                 return;
             }
         }
@@ -1825,19 +1825,13 @@ H2Conn :: struct {
             if w == .read { wants.read = true; } else { wants.write = true; }
         }
         end := s.deadline;
-        if end == null and self.ioTimeoutMs > 0 { end = context.io.nowNs() + self.ioTimeoutMs * 1000000; }
+        if end == null and self.ioTimeoutMs > 0 { end = time.monoNs() + self.ioTimeoutMs * 1000000; }
         waitEnd := h2Earliest(end, kaEnd);
-        io := context.io;
-        park := io.currentPark();
-        if want == .recv {
-            s.recvPark = park;
-            s.recvWaiting = true;
-        } else {
-            s.sendPark = park;
-            s.sendWaiting = true;
-        }
+        word := if want == .recv then *s.recvWord else *s.sendWord;
+        seen := @atomicLoad(u32, word, .acquire);
+        if want == .recv { s.recvWaiting = true; } else { s.sendWaiting = true; }
         self.readerWrites = left != null;
-        r, e := io.waitFdOrWake(self.conn.fd, wants, waitEnd);
+        r, e := context.io.waitFdOrWake(self.conn.fd, wants, word, seen, waitEnd);
         self.readerWrites = false;
         if want == .recv { s.recvWaiting = false; } else { s.sendWaiting = false; }
         if e { raise .Canceled; }
@@ -1866,7 +1860,7 @@ H2Conn :: struct {
     waitSocket :: (self: *H2Conn, want: FdWant, fault: H2Err, deadline: ?i64) -> !H2Err {
         kaEnd := self.keepaliveDeadline() catch { raise fault; };
         end := deadline;
-        if end == null and self.ioTimeoutMs > 0 { end = context.io.nowNs() + self.ioTimeoutMs * 1000000; }
+        if end == null and self.ioTimeoutMs > 0 { end = time.monoNs() + self.ioTimeoutMs * 1000000; }
         waitEnd := h2Earliest(end, kaEnd);
         w := context.io.waitFd(self.conn.fd, want, waitEnd) catch { raise .Canceled; };
         if w == .ready { return; }
@@ -1928,7 +1922,7 @@ H2Conn :: struct {
     // `tlsPending` the length of a TLS write that waits.
     writeOut :: (self: *H2Conn, mark: i64, deadline: ?i64) -> !H2Err {
         self.flushing = true;
-        context.io.yield();
+        io.yield();
         self.drain(mark, deadline) catch |e| {
             self.stopWriting();
             raise e;
@@ -1957,7 +1951,7 @@ H2Conn :: struct {
         self.flushing = false;
         if self.flushWaiters > 0 {
             for s in self.streams.items {
-                if s.flushWaiting { context.io.ready(s.sendPark); }
+                if s.flushWaiting { io.wakeWord(*s.sendWord); }
             }
         }
         self.handOff();

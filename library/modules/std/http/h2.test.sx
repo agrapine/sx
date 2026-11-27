@@ -2,7 +2,6 @@
 @import "modules/std/mem.sx";
 @import "modules/std/http.sx";
 @import "modules/std/http/h2_server.sx";
-@import "modules/std/sched.sx";
 @import "modules/std/test.sx";
 @import "../grpc/testdata/peer.sx";
 tlsp :: @import "modules/std/http/tls_mbedtls.sx";
@@ -681,10 +680,12 @@ h2CoalesceWrites :: scope {
         clientLog := StringBuilder.init();
         serverLog := StringBuilder.init();
 
-        s := sched.Scheduler.init();
-        defer s.deinit();
-        ps := *s;
-        push .{ io = s } {
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
+        push .{ io = *ev } {
+            g : io.Group = .{};
+            pg := *g;
             fds := pair();
             h := http.H2Conn{ conn = .{ fd = fds[0] }, a = context.allocator, decoder = http.HpackDecoder.init(), scheme = "http" };
             h.inbuf.ensureCapacity(9 + http.H2_DEFAULT_FRAME_SIZE);
@@ -696,9 +697,9 @@ h2CoalesceWrites :: scope {
                 // clientPeer logs into logArena, while H2Conn uses h.a (context.allocator outside)
             }
             // Run under outer allocator so H2Conn leaks are still caught; free logArena separately.
-            context.io.spawnRaw(@reinterpret(*void, clientPeer), *cp, .{});
-            for i in 0..3 { context.io.spawnRaw(@reinterpret(*void, call), *calls[i], .{}); }
-            ps.run();
+            pg.async(||_{ a = *cp } { clientPeer(a); });
+            for i in 0..3 { pg.async(||_{ a = *calls[i] } { call(a); }); }
+            pg.await() catch {};
             h.close();
             c.close(fds[1]);
             for i in 0..3 { try test.expectEqual(calls[i].status, 200); }
@@ -711,9 +712,9 @@ h2CoalesceWrites :: scope {
             };
             conn := H2ServerConn.open(context.allocator, sfds[0], null, opts, "");
             peer := ServerPeer{ fd = sfds[1], conn = conn, log = *serverLog };
-            context.io.spawnRaw(@reinterpret(*void, h2ServeConn), conn, .{});
-            context.io.spawnRaw(@reinterpret(*void, serverPeer), *peer, .{});
-            ps.run();
+            pg.async(||_{ a = conn } { h2ServeConn(a); });
+            pg.async(||_{ a = *peer } { serverPeer(a); });
+            pg.await() catch {};
             c.close(sfds[1]);
         }
 
@@ -758,12 +759,14 @@ h2StopBeforeWrite :: scope {
     }
 
     @test("H2ServerConn stopped while handlers run ends before writing answers") {
-        s := sched.Scheduler.init();
-        defer s.deinit();
-        ps := *s;
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
         writes := 0;
         firstKind : i64 = -1;
-        push .{ io = s } {
+        push .{ io = *ev } {
+            g : io.Group = .{};
+            pg := *g;
             fds : [2]i32 = .[-1, -1];
             socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM, 0, *fds[0]);
             socket.setNonblocking(fds[0]);
@@ -776,9 +779,9 @@ h2StopBeforeWrite :: scope {
             conn := H2ServerConn.open(context.allocator, fds[0], null, opts, "");
             conn.opts.appCtx = @reinterpret(usize, conn);
             peerFd := fds[1];
-            context.io.spawnRaw(@reinterpret(*void, h2ServeConn), conn, .{});
-            context.io.spawnRaw(@reinterpret(*void, request), *peerFd, .{});
-            ps.run();
+            pg.async(||_{ a = conn } { h2ServeConn(a); });
+            pg.async(||_{ a = *peerFd } { request(a); });
+            pg.await() catch {};
             buf : [4096]u8 = ---;
             while true {
                 n := c.read(fds[1], *buf[0], buf.len);
@@ -823,8 +826,8 @@ h2DeadlineWindow :: scope {
         port := socket.localPort(peer.listener)?!;
         conn := try http.H2Conn.open("127.0.0.1", port, .{ ioTimeoutMs = 3000 });
         one := try conn.start(.{ authority = "peer", path = "/one" });
-        three := try conn.start(.{ authority = "peer", path = "/three" }, deadline = context.io.nowNs() + 100 * 1000000);
-        context.io.sleepUntil(context.io.nowNs() + 200 * 1000000) catch {};
+        three := try conn.start(.{ authority = "peer", path = "/three" }, deadline = time.monoNs() + 100 * 1000000);
+        io.sleep(io.untilNs(time.monoNs() + 200 * 1000000)) catch {};
 
         got := 0;
         frames := 0;
@@ -891,14 +894,16 @@ h2WriteDeadline :: scope {
     }
 
     @test("H2 write whose deadline passes while sibling fibers run writes nothing and raises Deadline") {
-        s := sched.Scheduler.init();
-        defer s.deinit();
-        ps := *s;
+        ev : io.Evented = .{ threadLimit = 0 };
+        ev.setup() catch { @panic("no setup of io.Evented"); };
+        defer ev.deinit();
         cl := Call{ conn = null, deadline = 0 };
         writes := 0;
         frameSummary := StringBuilder.init();
 
-        push .{ io = s } {
+        push .{ io = *ev } {
+            g : io.Group = .{};
+            pg := *g;
             fds : [2]i32 = .[-1, -1];
             socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM, 0, *fds[0]);
             socket.setNonblocking(fds[0]);
@@ -907,9 +912,9 @@ h2WriteDeadline :: scope {
             http.h2Put(*h.outbuf, http.H2_PREFACE);
             h.queueFrame(http.H2_SETTINGS, 0, 0, .[]);
             cl.conn = *h;
-            context.io.spawnRaw(@reinterpret(*void, call), *cl, .{});
-            context.io.spawnRaw(@reinterpret(*void, busy), *cl, .{});
-            ps.run();
+            pg.async(||_{ a = *cl } { call(a); });
+            pg.async(||_{ a = *cl } { busy(a); });
+            pg.await() catch {};
             buf : [4096]u8 = ---;
             while true {
                 n := c.read(fds[1], *buf[0], buf.len);
@@ -973,11 +978,11 @@ inline if @host.os == .macos {
                 p.headers(cc.stream, .[.{ name = ":status", value = "200" }], 0);
                 sendData(p, cc.stream, 'c', 0);
                 sendData(p, a.stream, 'a', 0);
-                context.io.sleep(500) catch {};
+                io.sleep(io.ms(500)) catch {};
                 sendData(p, a.stream, 'a', 0);
-                context.io.sleep(100) catch {};
+                io.sleep(io.ms(100)) catch {};
                 sendData(p, cc.stream, 'c', 0x1);
-                context.io.sleep(100) catch {};
+                io.sleep(io.ms(100)) catch {};
                 p.write(0x0, 0x1, a.stream, .[]);
                 p.close();
             }
@@ -1030,11 +1035,13 @@ inline if @host.os == .macos {
             pout := *out;
             pLogArena := *logArena;
 
-            s := sched.Scheduler.init();
-            defer s.deinit();
-            ps := *s;
-            push .{ io = s } {
-                ps.spawn(||_{ pconn, pout, pLogArena } {
+            ev : io.Evented = .{ threadLimit = 0 };
+            ev.setup() catch { @panic("no setup of io.Evented"); };
+            defer ev.deinit();
+            push .{ io = *ev } {
+                g : io.Group = .{};
+                pg := *g;
+                pg.async(||_{ pconn, pout, pLogArena } {
                     a := pconn.start(.{ authority = "peer", path = "/a" }) catch { return; };
                     defer a.close();
                     cs := pconn.start(.{ authority = "peer", path = "/c" }) catch { return; };
@@ -1043,7 +1050,7 @@ inline if @host.os == .macos {
                         part := a.next() catch { return; };
                         push .{ allocator = pLogArena.* } { recordPart(pout, "a", part); }
                     }
-                    sender := context.io.async(||_{ pconn } -> (i64, !http.H2Err) {
+                    sender := io.async(||_{ pconn } -> (i64, !http.H2Err) {
                         b := try pconn.start(.{ method = "POST", authority = "peer", path = "/b" }, more = true);
                         defer b.close();
                         body := context.allocator.alloc(u8, BODY);
@@ -1052,11 +1059,10 @@ inline if @host.os == .macos {
                         try b.send(body, false);
                         BODY
                     });
-                    context.io.sleep(300) catch {};
-                    sender.cancel();
-                    _, se := sender.await();
+                    io.sleep(io.ms(300)) catch {};
+                    _, se := sender.cancel();
                     push .{ allocator = pLogArena.* } { pout.write(format("the sender: {}\n", se)); }
-                    reader := context.io.async(||_{ cs, pout, pLogArena } -> (i64, !http.H2Err) {
+                    reader := io.async(||_{ cs, pout, pLogArena } -> (i64, !http.H2Err) {
                         while true {
                             part := try cs.next();
                             push .{ allocator = pLogArena.* } { recordPart(pout, "c", part); }
@@ -1078,7 +1084,7 @@ inline if @host.os == .macos {
                     _, re := reader.await();
                     _ := re;
                 });
-                ps.run();
+                pg.await() catch {};
             }
             conn.close();
             t.join();
@@ -1097,7 +1103,7 @@ inline if @host.os == .macos {
                 if !p.accept() { return null; }
                 a := p.request() ?? { return null; };
                 p.headers(a.stream, .[.{ name = ":status", value = "200" }], 0);
-                context.io.sleep(100) catch {};
+                io.sleep(io.ms(100)) catch {};
                 head : [5]u8 = .[0, 0x40, 0, 0x0, 0];
                 socket.sendNoSigpipe(p.fd, *head[0], 5);
                 p.close();
@@ -1119,11 +1125,13 @@ inline if @host.os == .macos {
             pStatus := *gotStatus;
             pReset := *resetCode;
 
-            s := sched.Scheduler.init();
-            defer s.deinit();
-            ps := *s;
-            push .{ io = s } {
-                ps.spawn(||_{ pconn, pStatus, pReset } {
+            ev : io.Evented = .{ threadLimit = 0 };
+            ev.setup() catch { @panic("no setup of io.Evented"); };
+            defer ev.deinit();
+            push .{ io = *ev } {
+                g : io.Group = .{};
+                pg := *g;
+                pg.async(||_{ pconn, pStatus, pReset } {
                     a := pconn.start(.{ authority = "peer", path = "/a" }) catch { return; };
                     defer a.close();
                     head := a.next() catch { return; };
@@ -1131,13 +1139,13 @@ inline if @host.os == .macos {
                         case .head: |h| { pStatus.* = h.status; }
                         else: {}
                     }
-                    resetter := context.io.async(||_{ a } -> (i64, !IoErr) {
-                        try context.io.sleep(100);
+                    resetter := io.async(||_{ a } -> (i64, !IoErr) {
+                        try io.sleep(io.ms(100));
                         a.cancel();
                         0
                     });
-                    busy := context.io.async(|| -> (i64, !IoErr) {
-                        try context.io.sleep(50);
+                    busy := io.async(|| -> (i64, !IoErr) {
+                        try io.sleep(io.ms(50));
                         end := time.monoNs() + 200 * 1000000;
                         while time.monoNs() < end {}
                         0
@@ -1149,7 +1157,7 @@ inline if @host.os == .macos {
                     _, be := busy.await();
                     _ := be;
                 });
-                ps.run();
+                pg.await() catch {};
             }
             conn.close();
             t.join();

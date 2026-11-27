@@ -540,50 +540,79 @@ Timeout :: enum {
 // The tasks that one owner awaits or cancels together. An `Io` keeps the
 // list of the tasks in `token` and their count in `state`, and guards the
 // list with the lock word `lock`.
-Group :: struct {
+TaskGroup :: struct {
     token: *void = null;
     state: u32 = 0;
     lock: u32 = 0;
 }
 
-// --- Io capability protocol (impls live in std/io.sx) ---
+// --- Io capability protocol (the typed layer is in std/io.sx) ---
 //
-// `Io` is threaded on `Context` exactly like `Allocator`: a `vtable`-kind
-// protocol whose default impl (the stateless `io.CBlocking` in std/io.sx)
-// is installed in the process-wide `kDefaultContext`. Async runtime
-// is sx LIBRARY code — the compiler provides only the primitives (inline
-// asm, `abi(.naked)`, atomics) + fiber-safe codegen. The protocol is the
-// minimum the fiber scheduler needs; everything ergonomic
-// (`async` / `await` / `cancel` / `sleep`) is a generic free-fn on top
-// (std/io.sx), the same way `mem.alloc(a, T, n)` sits over `allocBytes`.
+// `Io` is on `Context` as `Allocator` is. The default is `io.threaded`, an
+// `io.Threaded` that starts no thread before its first pool task. std code
+// calls `context.io` and names no implementation.
 //
-//   spawnRaw    — submit a task; opaque handle (fiber bootstrap).
-//   suspendRaw  — suspend current fiber; raises `IoErr.Canceled` on a cancel.
-//   parkRaw     — suspend current fiber; raises nothing.
-//   ready       — wake a parked fiber.
-//   poll        — drive the waits; the blocking impl has none.
-//   nowNs       — the monotonic clock in nanoseconds, which every deadline
-//                 of the protocol reads.
-//   waitFd      — wait until a file descriptor is readable or writable.
-//   sleepUntil  — wait until a deadline.
-//   armTimer    — wake a parked context at a deadline; `cancelTimer` takes
-//                 the timer back.
+// `futexWake` can be called from any thread, on any `Io` value, and wakes the
+// waiters of every `Io`: all implementations park in the one wait table of
+// std/park.sx.
 //
-// `ParkToken` is an opaque per-suspension token (unused by the blocking
-// impl).
-SpawnOpts :: struct {
-    // Cancellation back-ref (true cancellation). A pointer to the
-    // spawned task's cancel flag (the `Future.canceled` `atomic.Atomic(bool)`, erased to
-    // `*void` so this foundation type stays free of the atomic dependency). A
-    // suspending impl stashes it on the spawned execution context so its
-    // `suspendRaw` can consult it and raise `IoErr.Canceled` on resume. `null`
-    // (the default) means "no cancellation channel" — the blocking impl and any
-    // uncancellable spawn leave it unset.
-    cancelFlag: *void = null;
-}
-
-ParkToken :: struct {
-    handle: *void = null;
+// A task is the bytes of `ctx` and a function `start(ctx, result)`. The
+// implementation copies `ctx` into its task record, so the caller's bytes
+// can go once the slot returns.
+//
+// Slots 0..6 are the hot path, and stay in one cache line of the vtable.
+Io :: interface {
+    // Waits while `*ptr` holds `expected`, until a `futexWake` of `ptr`, the
+    // timeout, or a cancel request. It can return for no reason.
+    futexWait :: (self: *Self, ptr: *u32, expected: u32, timeout: Timeout) -> !IoErr.Canceled;
+    // Wakes at most `maxWaiters` waiters of `ptr`.
+    futexWake :: (self: *Self, ptr: *u32, maxWaiters: u32);
+    // Starts `start` as a task that can run at the same time as the caller,
+    // and gives the task. Where the implementation runs it inline, it writes
+    // the result to `result` and gives null.
+    async :: (self: *Self, result: []u8, ctx: []u8, start: Closure(*void, *void) -> void) -> *void;
+    // Starts `start` as a task that runs at the same time as the caller, never
+    // inline.
+    concurrent :: (self: *Self, resultLen: i64, ctx: []u8, start: Closure(*void, *void) -> void) -> (*void, !IoErr.ConcurrencyUnavailable);
+    // Waits until the task returned, copies its result to `result`, and frees
+    // the task. It is no cancellation point.
+    await :: (self: *Self, task: *void, result: []u8);
+    // Requests the cancel of the task, then awaits it.
+    cancel :: (self: *Self, task: *void, result: []u8);
+    // Waits until the timeout. A zero duration lets the other tasks of the
+    // thread run first.
+    sleep :: (self: *Self, timeout: Timeout) -> !IoErr.Canceled;
+    // Starts `start` as a task of `g`, inline where the implementation cannot.
+    groupAsync :: (self: *Self, g: *TaskGroup, ctx: []u8, start: Closure(*void) -> void);
+    groupConcurrent :: (self: *Self, g: *TaskGroup, ctx: []u8, start: Closure(*void) -> void) -> !IoErr.ConcurrencyUnavailable;
+    // Waits until each task of `g` returned. A cancel request ends the wait
+    // with `Canceled`, and the tasks go on.
+    groupAwait :: (self: *Self, g: *TaskGroup, token: *void) -> !IoErr.Canceled;
+    // Requests the cancel of each task of `g`, then waits until each returned.
+    groupCancel :: (self: *Self, g: *TaskGroup, token: *void);
+    // Arms again a request that a cancellation point already gave.
+    recancel :: (self: *Self);
+    swapCancelProtection :: (self: *Self, new: CancelProtection) -> CancelProtection;
+    // The cancellation point of a loop that does not wait.
+    checkCancel :: (self: *Self) -> !IoErr.Canceled;
+    futexWaitUncancelable :: (self: *Self, ptr: *u32, expected: u32);
+    // Marks the current task canceled with its protection blocked, so that
+    // the output of a crash gives no `Canceled`.
+    crashHandler :: (self: *Self);
+    now :: (self: *Self, clock: Clock) -> Timestamp;
+    clockResolution :: (self: *Self, clock: Clock) -> Duration;
+    // Fills `buffer` from a generator of the thread, which `randomSecure`
+    // seeds.
+    random :: (self: *Self, buffer: []u8);
+    // Fills `buffer` from the CSPRNG of the OS.
+    randomSecure :: (self: *Self, buffer: []u8);
+    // Waits until `fd` is ready for `want`, or until the clock of
+    // `time.monoNs` reaches `deadlineNs`.
+    waitFd :: (self: *Self, fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled);
+    // Waits like `waitFd` until `fd` is ready for one of `wants`. A
+    // `futexWake` of `word` ends the wait too, with `.woken`, and where `word`
+    // does not hold `expected` the wait ends at once with `.woken`.
+    waitFdOrWake :: (self: *Self, fd: i32, wants: FdWants, word: *u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled);
 }
 
 // The readiness that `waitFd` waits for.
@@ -600,61 +629,6 @@ FdWants :: struct {
 
 // What ended a `waitFdOrWake`.
 FdWake :: enum { ready; timedOut; woken; }
-
-// A timer that `armTimer` gave, opaque to its caller.
-TimerToken :: struct {
-    id: u64 = 0;
-}
-
-// Like `Allocator`: the runtime object is unique state, borrowed by the
-// handle, never owned by it.
-Io :: interface {
-    spawnRaw :: (self: *Self, entry: *void, arg: *void, opts: SpawnOpts) -> *void;
-    // `park` is IN/OUT: a suspending impl records the parked execution context
-    // (e.g. the awaiter's fiber) into `park.handle` before parking, so a later
-    // `ready(park)` — called from a DIFFERENT context (the worker that completes
-    // the awaited task) — knows which context to resume. Passed by pointer for
-    // exactly that write-back. `ready`/`armTimer` read the recorded handle.
-    suspendRaw :: (self: *Self, park: *ParkToken) -> !IoErr.Canceled;
-    // Parks like `suspendRaw` until the next wake of the current context, and
-    // raises nothing: a canceled task can park here.
-    parkRaw :: (self: *Self, park: *ParkToken);
-    ready :: (self: *Self, park: ParkToken);
-    // Lets the other contexts run first: the current context goes on once no
-    // other context is ready. The blocking impl has no other context, and
-    // goes on at once.
-    yield :: (self: *Self);
-    // Runs the contexts that are ready, and waits for their waits until the
-    // clock of `nowNs` reaches `deadlineNs` at most. A deadline that passed
-    // waits for nothing. Gives back the number of contexts that still wait.
-    poll :: (self: *Self, deadlineNs: i64) -> i64;
-    // The monotonic clock of `time.monoNs`. A wait that a deadline ends does
-    // not end before this clock reaches the deadline.
-    nowNs :: (self: *Self) -> i64;
-    // Waits until `fd` is ready for `want`, or until the clock of `nowNs`
-    // reaches `deadlineNs`. A suspending impl parks the current context, and
-    // other contexts can wait at the same time, on the same `fd` too.
-    waitFd :: (self: *Self, fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled);
-    // Waits like `waitFd`, until `fd` is ready for one of `wants`, and a
-    // `ready` of the current context ends the wait too, with `.woken`. The
-    // blocking impl has no other context, and no `ready` ends its wait.
-    waitFdOrWake :: (self: *Self, fd: i32, wants: FdWants, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled);
-    // Waits until the clock of `nowNs` reaches `deadlineNs`.
-    sleepUntil :: (self: *Self, deadlineNs: i64) -> !IoErr.Canceled;
-    // Wakes the context of `park` when the clock of `nowNs` reaches
-    // `deadlineNs`, unless `cancelTimer` takes the timer back first. The
-    // blocking impl has no other context to wake, and its timers do nothing.
-    armTimer :: (self: *Self, deadlineNs: i64, park: ParkToken) -> TimerToken;
-    // Takes back a timer that has not fired. A timer that fired is gone.
-    cancelTimer :: (self: *Self, timer: TimerToken);
-    // `currentPark()` — a `ParkToken` identifying the CURRENTLY-running execution
-    // context, so a fan-in waiter (`race`) can register the SAME awaiter across
-    // several futures' `park` slots before parking once. A suspending impl
-    // returns `{ handle = <current fiber> }`; the blocking impl has no fiber and
-    // returns `{ handle = null }` (race never parks there — its futures are born
-    // `.ready`). Unlike `suspendRaw`, this captures the awaiter WITHOUT parking.
-    currentPark :: (self: *Self) -> ParkToken;
-}
 
 // --- Context ---
 //

@@ -7,6 +7,7 @@
 @import "modules/std/event.sx";
 @import "modules/std/time.sx";
 @import "modules/std/fs.sx";
+@import "modules/std/io.sx";
 
 @import "modules/std/http/wire.sx";
 @import "modules/std/http/h2.sx";
@@ -362,33 +363,28 @@ Config :: struct {
     // fibers lift the pool-only restriction — a fiber's readBody
     // SUSPENDS the fiber instead of blocking a worker.
     streamRequestBody: bool = false;
-    // run every handler as an M:1 FIBER on the loop thread (see the
-    // FiberRunner seam — the provider module fiber_sched.sx is an opt-in
-    // import, so non-fiber programs never compile the fiber runtime). A
-    // fiber handler may block-style req.readBody (the fiber suspends;
-    // the body pump wakes it) while everything stays single-threaded.
-    // COOPERATIVE: a compute-bound handler still stalls the whole server
-    // exactly like inline mode — there is NO preemption and NO hard
-    // handler timeout (stays advisory); the win is I/O-shaped waiting.
-    // Mutually exclusive with threadPoolCount > 0 (`HttpErr.Config`). The
-    // runner's state must outlive the Server; its deinit is the caller's,
-    // after Server.close. A handler runs with the runner as `context.io`: a
-    // wait on a socket or a timer parks its fiber, and the loop watches the
-    // runner's loop and its nearest timer to wake it.
-    // STACK: a fiber handler runs on the provider's bounded fiber stack
-    // (sched.sx: 128 KB, guard-paged — an overflow faults immediately,
-    // never corrupts a neighbor); keep large buffers on the heap or the
-    // per-request arena, not in handler locals. BACKPRESSURE: fiber mode
-    // has no 503 shed (there is no queue to fill — at most one fiber per
-    // occupied slot, bounded by maxConn; spawn failure is a loud abort).
-    // resp.stream producers keep the INLINE contract in fiber mode (the
-    // loop pulls them after the fiber is reaped — ctx must be
-    // caller-owned; the fiber's stack is gone by then).
-    fibers: ?FiberRunner = null;
+    // Runs every handler as a task of `context.io` (an `async` task of
+    // the group of the server), and the loop parks on its own descriptor
+    // while it waits. A handler may block-style req.readBody: its task parks
+    // and the body pump wakes it. The handler tasks touch the state of the
+    // server, so `context.io` runs `async` tasks on the thread that starts
+    // them (`io.Evented` in `.pinned`, its default).
+    // COOPERATIVE: a compute-bound handler stalls the server exactly like
+    // inline mode. There is no preemption and no hard handler timeout. The
+    // win is I/O-shaped waiting.
+    // Mutually exclusive with threadPoolCount > 0 (`HttpErr.Config`).
+    // `close` cancels the handler tasks and returns once each returned.
+    // STACK: a handler task runs on the bounded stack of its `Io`; keep
+    // large buffers on the heap or the per-request arena. BACKPRESSURE:
+    // fiber mode has no 503 shed: at most one task per occupied slot,
+    // bounded by maxConn. resp.stream producers keep the INLINE contract in
+    // fiber mode: the loop pulls them after the task returned, so their ctx
+    // is caller-owned.
+    fibers: bool = false;
     // HTTP/2. With `fibers` set, a connection that agrees on "h2" through
     // ALPN, or that opens with the preface of HTTP/2 in cleartext, is served
-    // as HTTP/2: the connection runs on a fiber of its own, and the handler
-    // of each stream runs on a fiber of its own, with a cancel flag that a
+    // as HTTP/2: the connection runs as a task of its own, and the handler
+    // of each stream runs as a task of its own, with a cancel flag that a
     // RST_STREAM of the peer sets. timeoutKeepaliveMs and requestCount do not
     // apply to such a connection.
     // The streams one connection can have open at one time, which SETTINGS
@@ -565,11 +561,12 @@ private Conn :: struct {
     bodyRemaining: i64 = 0;
     bchState: u8 = 0;
     bodyParked: bool = false;
-    // fiber mode: the live fiber's opaque handle (0 = none). The body
-    // pump / eof / abort / connClose WAKE it; the fiber tail marks
+    // fiber mode: a handler task runs for the conn. The body pump / eof /
+    // abort / connClose wake it through `fiberWord`; the task's tail marks
     // fiberDone (+ fiberEarly when it responded over an unfinished body)
-    // and finalizeFibers attaches the response after the drive.
-    fiberH: usize = 0;
+    // and finalizeFibers attaches the response.
+    fiberOn: bool = false;
+    fiberWord: u32 = 0;
     fiberDone: bool = false;
     fiberEarly: bool = false;
     // CONN_H2: the connection and its fiber, until it ends. h2Ended marks a
@@ -760,10 +757,6 @@ private bodyChanRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
 private LISTENER_UDATA :i64: 0xFFFFFFFF;
 // The pool wake channel's udata.
 private WAKE_UDATA :i64: 0xFFFFFFFE;
-// The loop of Config.fibers, readable while a wait of a fiber is ready.
-private FIBERS_UDATA :i64: 0xFFFFFFFD;
-// Direct fd readiness events for fibers sharing `Server.loop`.
-private FIBER_FD_UDATA :i64: 0xFFFFFFFC;
 
 // storage for one cached IMF-fixdate (29 bytes used; struct-wrapped
 // so it can carry a `.{}` field default, like thread.MutexBuf).
@@ -1014,7 +1007,9 @@ private bodyFiberRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
     job : *HandlerJob = @reinterpret(*HandlerJob, ctx);
     ch := job.chan;
     if cap <= 0 { return 0; }
+    word := *job.srv.conns[job.slot].fiberWord;
     while true {
+        seen := @atomicLoad(u32, word, .acquire);
         ch.mu.lock();
         if ch.len > 0 {
             n := if cap < ch.len then cap else ch.len;
@@ -1037,7 +1032,7 @@ private bodyFiberRead :: (ctx: usize, dst: [*]u8, cap: i64) -> i64 {
         ch.mu.unlock();
         if fa { return -1; }
         if eo { return 0; }
-        job.srv.cfg.fibers.suspendCurrent();   // the pump / eof / abort wakes us
+        context.io.futexWaitUncancelable(word, seen);   // the pump / eof / abort wakes us
     }
     return -1;
 }
@@ -1213,13 +1208,10 @@ private runHandlerJob :: (arg: usize) {
     a.deallocBytes(job);
 }
 
-// An HTTP/2 connection of a slot, and the handle of the fiber that serves it.
-// The loop thread runs outside the fibers, where `context.io` wakes no fiber:
-// it wakes that fiber through `Config.fibers` after each change it makes to
-// the connection.
+// An HTTP/2 connection of a slot. The loop wakes the task that serves it
+// after each change it makes to the connection.
 private H2Fiber :: struct {
     conn: *H2ServerConn;
-    fiber: usize;
 }
 
 // The `ended` of an HTTP/2 connection: `ctx` is the *Server. The loop closes
@@ -1231,6 +1223,7 @@ private h2SlotEnded :: (ctx: usize, slot: i64, gen: i64) {
     conn.h2 = null;
     conn.h2Ended = true;
     srv.h2EndedN += 1;
+    io.wakeWord(*srv.loopWord);
 }
 
 // writeMore runs on the loop stack in finalizeFibers, outside this bounded fiber stack.
@@ -1297,6 +1290,7 @@ private runFiberJob :: (arg: usize) {
             conn.fiberEarly = early;
             conn.fiberDone = true;
             srv.fiberDoneN += 1;
+            io.wakeWord(*srv.loopWord);
             attached = true;
         }
     }
@@ -1389,7 +1383,10 @@ Server :: struct {
     fiberDoneN: i64 = 0;
     // how many HTTP/2 connections ended by themselves (see Conn.h2Ended).
     h2EndedN: i64 = 0;
-    fibersAttached: bool = false;
+    // The handler tasks of fiber mode, and the word that a task that ends
+    // wakes the loop on.
+    fiberTasks: io.Group = .{};
+    loopWord: u32 = 0;
     // set by both fiber spawn sites. finalizeFibers can
     // DISPATCH a new fiber (writeMore → serveBuffered → tryServeOne on
     // pipelined bytes) after this tick's drive already ran — without the
@@ -1545,14 +1542,14 @@ Server :: struct {
         }
         // fibers and a worker pool are mutually exclusive dispatch
         // models — configuring both is ambiguous, never silently resolved.
-        if cfg.fibers != null and cfg.threadPoolCount > 0 {
+        if cfg.fibers and cfg.threadPoolCount > 0 {
             raise .Config;
         }
         // the streaming body reader WAITS for the loop to feed it —
         // a pool worker blocks on a cond, a fiber suspends. Plain
         // inline mode has neither (the handler runs ON the feeding
         // thread); fail loudly, never silently accumulate.
-        if cfg.streamRequestBody and cfg.threadPoolCount <= 0 and cfg.fibers == null {
+        if cfg.streamRequestBody and cfg.threadPoolCount <= 0 and !cfg.fibers {
             raise .Config;
         }
         // the listener address — AF_UNIX on a path, or TCP on the
@@ -1737,15 +1734,13 @@ Server :: struct {
             if self.conns[i].state != CONN_FREE { self.connClose(i); }
             i += 1;
         }
-        // The closes above faulted each body channel and woke each fiber
-        // parked on one. This drive runs those fibers to their end: a woken
-        // read returns -1, the handler unwinds, the gen check skips the moot
-        // response, and the fiber is reaped. A fiber that waits on a socket
-        // or a timer through `context.io` runs here only where its socket is
-        // ready or its timer is due; else it stays parked.
-        if self.cfg.fibers != null {
-            self.cfg.fibers.drive();
-            self.cfg.fibers.detachLoop();
+        // The closes above faulted each body channel and woke each task
+        // parked on one: a woken read returns -1, the handler unwinds, and
+        // the gen check skips the moot response. The cancel ends the waits
+        // of the tasks through `context.io`, and returns once each task
+        // returned.
+        if self.cfg.fibers {
+            self.fiberTasks.cancel();
             self.fiberDoneN = 0;
         }
         i = 0;
@@ -1831,7 +1826,7 @@ Server :: struct {
         // session, and closes the fd once it ends.
         if h := conn.h2 {
             h.conn.stop();
-            self.cfg.fibers.wake(h.fiber);
+            io.wakeWord(*h.conn.wakeWord);
             conn.h2 = null;
             self.stClosed += 1;
             self.emit(EventKind.CLOSE, slot, 0);
@@ -1861,9 +1856,9 @@ Server :: struct {
         // (its completion then fails the gen check and is skipped; the
         // runner reaps it at the next drive). A pending fiber completion
         // for THIS conn is moot — drop the mark.
-        if conn.fiberH != 0 {
-            if self.cfg.fibers != null { self.cfg.fibers.wake(conn.fiberH); }
-            conn.fiberH = 0;
+        if conn.fiberOn {
+            io.wakeWord(*conn.fiberWord);
+            conn.fiberOn = false;
         }
         if conn.fiberDone {
             conn.fiberDone = false;
@@ -1950,20 +1945,11 @@ Server :: struct {
         conn.streamDone = false;
     }
 
-    ensureFibersAttached :: (self: *Server) -> !HttpErr {
-        if self.fibersAttached or self.cfg.fibers == null { return; }
-        if !self.cfg.fibers.attachLoop(*self.loop, FIBER_FD_UDATA) {
-            self.loop.addRead(self.cfg.fibers.loopFd(), FIBERS_UDATA) catch { raise .Loop; };
-        }
-        self.fibersAttached = true;
-    }
-
     // ── the tick: one bounded loop iteration ─────────────────────────
     //
     // Waits at most `maxWaitMs` (sooner when a connection deadline is
     // nearer), services every ready fd, then evicts expired connections.
     tick :: (self: *Server, maxWaitMs: i64) -> !HttpErr {
-        try self.ensureFibersAttached();
         // The nearest wake-up hint is the heap min — O(1), not a
         // full-slot scan. A stale top (recycled slot, extended
         // deadline) only wakes the loop early; the sweep discards it.
@@ -1972,13 +1958,18 @@ Server :: struct {
             left := event.remainingMs(self.dheap[0].deadline);
             if left < waitMs { waitMs = left; }
         }
-        if self.cfg.fibers != null {
-            if d := self.cfg.fibers.nextDeadlineNs() {
-                left := d - time.monoNs();
-                ms : i64 = 0;
-                if left > 0 { ms = (left + 999999) / 1000000; }
-                if ms < waitMs { waitMs = ms; }
+        // In fiber mode the loop's task parks on the descriptor of the loop,
+        // so that the handler tasks run while it waits. A handler task that
+        // ends wakes it.
+        if self.cfg.fibers and waitMs != 0 {
+            seen := @atomicLoad(u32, *self.loopWord, .acquire);
+            if self.fiberDoneN == 0 and self.h2EndedN == 0 {
+                deadline : ?i64 = null;
+                if waitMs > 0 { deadline = time.monoNs() + waitMs * 1000000; }
+                self.loop.flush() catch { raise .Loop; };
+                _ = context.io.waitFdOrWake(self.loop.fd(), .{ read = true }, *self.loopWord, seen, deadline) catch .woken;
             }
+            waitMs = 0;
         }
 
         evs : [64]event.Event = ---;
@@ -1991,11 +1982,6 @@ Server :: struct {
             k += 1;
             if ev.udata == LISTENER_UDATA {
                 self.acceptReady();
-                continue;
-            }
-            if ev.udata == FIBERS_UDATA { continue; }   // the drive below wakes them
-            if ev.udata == FIBER_FD_UDATA {
-                self.cfg.fibers.onFdEvent(ev);
                 continue;
             }
             if ev.user or ev.udata == WAKE_UDATA {
@@ -2059,10 +2045,10 @@ Server :: struct {
         // NEXT pipelined request's fiber, which must run THIS tick, not
         // after the next wait() . Bounded: each pass
         // consumes already-buffered requests; no new bytes arrive here.
-        if self.cfg.fibers != null {
+        if self.cfg.fibers {
             while true {
                 self.fiberSpawned = false;
-                self.cfg.fibers.drive();
+                io.yield();
                 self.finalizeFibers();
                 self.finalizeH2();
                 if !self.fiberSpawned { break; }
@@ -2114,11 +2100,10 @@ Server :: struct {
         // The fiber and the fibers of its streams take the allocator of
         // their spawn. `close` can run them after `run` and its scope
         // returned, so they take the server's own allocator.
-        fiber : usize = 0;
         push .{ allocator = self.ownAlloc } {
-            fiber = self.cfg.fibers.spawn(@reinterpret(*void, h2ServeConn), h2);
+            self.fiberTasks.async(||_{ h2 } { h2ServeConn(h2); });
         }
-        c.h2 = H2Fiber{ conn = h2, fiber = fiber };
+        c.h2 = H2Fiber{ conn = h2 };
         self.fiberSpawned = true;
     }
 
@@ -2134,7 +2119,7 @@ Server :: struct {
             if c.fiberDone {
                 c.fiberDone = false;
                 self.fiberDoneN -= 1;
-                c.fiberH = 0;
+                c.fiberOn = false;
                 if c.bchan != null {   // the conn's channel ref (streamed dispatch)
                     c.bchan.release();
                     c.bchan = null;
@@ -2290,7 +2275,7 @@ Server :: struct {
                 self.connClose(i);
             } else if h := c.h2 {
                 h.conn.drain();
-                self.cfg.fibers.wake(h.fiber);
+                io.wakeWord(*h.conn.wakeWord);
             }
             i += 1;
         }
@@ -2356,6 +2341,9 @@ Server :: struct {
             if self.conns[i].state != CONN_FREE { self.connClose(i); }
             i += 1;
         }
+        // No handler task outlives `run`: the cancel ends the waits of the
+        // tasks that remain, and returns once each returned.
+        if self.cfg.fibers { self.fiberTasks.cancel(); }
         return;
     }
 
@@ -2468,7 +2456,7 @@ Server :: struct {
         }
         if step == TlsStep.WantRead { return; }   // read watch stays armed
         if step == TlsStep.Done {
-            if self.cfg.fibers != null {
+            if self.cfg.fibers {
                 if proto := c.tls.alpn() {
                     if proto == "h2" {
                         c.readLen = 0;
@@ -2513,7 +2501,7 @@ Server :: struct {
         // a fiber parked in readBody is woken by state changes too
         // (this eof may arrive with no byte progress this pump — e.g. the
         // trailer's final CRLF alone).
-        if c.fiberH != 0 { self.cfg.fibers.wake(c.fiberH); }
+        if c.fiberOn { io.wakeWord(*c.fiberWord); }
         c.bodyMode = 0;
         if c.bodyParked {
             c.bodyParked = false;
@@ -2528,7 +2516,7 @@ Server :: struct {
         // Fiber mode keeps handlerDeadline 0 (cooperative — the sweep can
         // never preempt a fiber, and arming here would only push a spurious
         // heap hint).
-        if self.cfg.handlerTimeoutMs > 0 and self.cfg.fibers == null {
+        if self.cfg.handlerTimeoutMs > 0 and !self.cfg.fibers {
             c.handlerDeadline = event.deadlineIn(self.cfg.handlerTimeoutMs);
             self.armSlot(slot, c.handlerDeadline);
         } else {
@@ -2561,7 +2549,7 @@ Server :: struct {
         c.closeAfter = true;
         c.lingerClose = true;   // the client is mid-upload: linger so the response lands
         c.bchan.finish(true);
-        if c.fiberH != 0 { self.cfg.fibers.wake(c.fiberH); }   // -1 to a parked reader
+        if c.fiberOn { io.wakeWord(*c.fiberWord); }   // -1 to a parked reader
         self.st4xx += 1;
         self.emit(EventKind.PARSE_ERROR, slot, 400);
         // Give the worker's response time to materialize — the delivery
@@ -2724,8 +2712,8 @@ Server :: struct {
             // byte progress wakes the conn's fiber (a parked reader);
             // the tick-end drive runs it. (The eof transition wakes inside
             // bodyEof — it can arrive with no byte progress.)
-            if self.conns[slot].fiberH != 0 {
-                self.cfg.fibers.wake(self.conns[slot].fiberH);
+            if self.conns[slot].fiberOn {
+                io.wakeWord(*self.conns[slot].fiberWord);
             }
         }
     }
@@ -3102,7 +3090,7 @@ Server :: struct {
         buf := string{ ptr = conn.readBuf, len = conn.readLen };
 
         // the cleartext preface of HTTP/2, on the first request.
-        if self.cfg.fibers != null and conn.tls == null and conn.served == 0 {
+        if self.cfg.fibers and conn.tls == null and conn.served == 0 {
             n := if buf.len < H2_PREFACE.len then buf.len else H2_PREFACE.len;
             if n > 0 and buf[0 .. n] == H2_PREFACE[0 .. n] {
                 if n == H2_PREFACE.len { self.startH2(slot); }
@@ -3389,7 +3377,7 @@ Server :: struct {
         // does this request stream its body to the handler? (init
         // guarantees the pool exists when the knob is set; the ps check is
         // a belt against an inconsistent Server.)
-        streaming := self.cfg.streamRequestBody and (self.ps != null or self.cfg.fibers != null);
+        streaming := self.cfg.streamRequestBody and (self.ps != null or self.cfg.fibers);
 
         // Parse a PRESENT Content-Length once, up front — shared by the
         // accumulate and streamed paths. A PRESENT Content-Length must be
@@ -3510,12 +3498,13 @@ Server :: struct {
             // is armed once the body completes (bodyEof).
             conn.handlerDeadline = 0;
 
-            if self.cfg.fibers != null {
+            if self.cfg.fibers {
                 // spawn the handler FIBER (enqueued ready — it first
                 // runs at this tick's drive). Its readBody suspends on an
                 // empty channel; the pump wakes it. Completion is the
                 // fiber tail + finalizeFibers.
-                conn.fiberH = self.cfg.fibers.spawn(@reinterpret(*void, runFiberJob), job);
+                conn.fiberOn = true;
+                self.fiberTasks.async(||_{ job } { runFiberJob(@reinterpret(usize, job)); });
                 self.fiberSpawned = true;   // tick re-drives until quiescent
             } else if !self.ps.pool.submit(runHandlerJob, @reinterpret(usize, job)) {
                 // Backlog full: shed 503 — undo the dispatch (the worker
@@ -3651,7 +3640,7 @@ Server :: struct {
         // suspension points make the conn's readBuf just as unsafe to
         // view as a worker's (the buffer stays frozen, but the copy keeps
         // one ownership rule for all non-inline dispatch).
-        if self.ps != null or self.cfg.fibers != null {
+        if self.ps != null or self.cfg.fibers {
             // 0.1: the job OWNS a copy of the raw request bytes. The worker
             // must never read the conn's readBuf after dispatch — a handler
             // timeout (sweepDeadlines) frees the slot mid-run, and a
@@ -3691,12 +3680,13 @@ Server :: struct {
             // cross-direction want with its cross-armed watch.
             self.tlsWantDrop(slot);
             conn.headReq = isHead;
-            if self.cfg.fibers != null {
+            if self.cfg.fibers {
                 // (cooperative): no hard handler deadline — the loop
                 // cannot preempt a fiber it is hosting (inline semantics;
                 // Request.deadlineMs stays the advisory budget).
                 conn.handlerDeadline = 0;
-                conn.fiberH = self.cfg.fibers.spawn(@reinterpret(*void, runFiberJob), job);
+                conn.fiberOn = true;
+                self.fiberTasks.async(||_{ job } { runFiberJob(@reinterpret(usize, job)); });
                 self.fiberSpawned = true;   // tick re-drives until quiescent
             } else {
                 // Arm the handler deadline as the slot enters

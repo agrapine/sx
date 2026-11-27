@@ -5857,8 +5857,8 @@ mem :: scope {
 
 // std/io.sx
 io :: scope {
-    cBlocking : CBlocking = .{};
-    @context.extend io: Io = cBlocking;
+    threaded : Threaded = .{};
+    @context.extend io: Io = threaded;
 }
 ```
 Before any `push`, code runs under `kDefaultContext`, a static constant holding every field's folded default. An interface-typed default like the two above is the handle over the named instance global — a BORROW: the constant's ctx word is the global's real address, never null (null ctx is the `?I` absent sentinel). The same fold works for any user global (`fallback : Allocator = myImplGlobal;` — no `xx` needed, the declared type states the coercion), and a module-scope global is the only operand it accepts (see Constraints and Interfaces §6.6). Threads and fibers inherit by snapshotting the spawner's whole context value.
@@ -7630,9 +7630,9 @@ trace** — the chain of `raise` / `try` sites the error passed through.
 IoErr :: error { Failed; Canceled }
 ```
 
-`Io.suspendRaw` is `-> !IoErr.Canceled`. An async worker is a failable nullary
-callable (`io.async(context.io, || -> (i64, !IoErr) try compute(a, b))`), and
-`io.await` is `-> ($R, !E)` over the worker's own channel `E`: it waits until
+`Io.futexWait` is `-> !IoErr.Canceled`. An async worker is a failable nullary
+callable (`io.async(|| -> (i64, !IoErr) try compute(a, b))`), and
+`Future.await` is `-> ($R, !E)` over the worker's own channel `E`: it waits until
 the worker ends and gives back its value or the error it raised. The return
 trace of that error starts with the worker's frames, then the frame of the
 `raise` in `await`. A cancel is seen at the worker's next suspend, which raises

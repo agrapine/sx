@@ -97,7 +97,7 @@ and cut into frames.
 chat := try guide.routeChat();
 defer chat.close();
 pc := *chat;
-reader := context.io.async(||_{ pc } -> (i64, !grpc.Error) {
+reader := io.async(||_{ pc } -> (i64, !grpc.Error) {
     n := 0;
     while note := try pc.recv() { n += 1; }
     n
@@ -140,27 +140,27 @@ error raised by `next()`.
 
 ## Calls on fibers
 
-With the default `io.CBlocking`, a call blocks its thread while it waits for
-the server. Under a `sched.Scheduler`, a call that waits parks its fiber, and
-the other fibers of the scheduler run. A program runs the loop on one thread:
+With the default `io.threaded`, a call blocks its thread while it waits for
+the server. Under an `io.Evented`, a call that waits parks its fiber, and the
+other fibers of its thread run:
 
-1. Make a `sched.Scheduler`, and push it as `context.io`.
-2. Start each fiber that makes calls with `spawn`. A fiber gets the context
-   of its `spawn`, so its calls wait through the scheduler.
-3. Call `run`. It runs the fibers, and waits on the loop of the scheduler
-   until a socket is ready or a timer is due. It gives back when each fiber
-   is done.
+1. Make an `io.Evented`, call `setup`, and push it as `context.io`. `setup`
+   makes the calling code the first fiber.
+2. Start each task that makes calls with `io.async`, or as a task of an
+   `io.Group`. A task gets the context of its start, so its calls wait
+   through the `io.Evented`.
+3. Await the tasks, then call `deinit`.
 
 ```sx
 @import "modules/std.sx";
-@import "modules/std/sched.sx";
 @import "modules/std/grpc.sx";
 route :: @import "gen/route.pb.sx";
 
 main :: () {
-    s := sched.Scheduler.init();
-    defer s.deinit();
-    push .{ io = s } {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return; };
+    defer ev.deinit();
+    push .{ io = *ev } {
         call :: (latitude: i32) {
             ch := grpc.dial("localhost:50051") catch { return; };
             defer ch.close();
@@ -170,9 +170,10 @@ main :: () {
                 print("{}\n", feature.name);
             }
         }
-        s.spawn(|| { call(409146138); });
-        s.spawn(|| { call(410248224); });
-        s.run();
+        g : io.Group = .{};
+        g.async(|| { call(409146138); });
+        g.async(|| { call(410248224); });
+        g.await() catch {};
     }
 }
 ```
@@ -184,10 +185,8 @@ the call that each frame belongs to. While it waits for the socket, it also
 writes the queued frames that no call writes. One fiber at a time writes the
 frames that the calls queued, and another fiber reads frames while it writes.
 A call whose frames wait behind them parks until that fiber stops, and then
-writes the rest itself. With no scheduler, a call reads frames until its own
-stream has what it waits for. A fiber handler of `http.Server` with
-`Config.fibers` runs under the scheduler of its runner, so its calls park it,
-and the loop of the server wakes it.
+writes the rest itself. A handler of `http.Server` with `Config.fibers` runs
+as a task of the `context.io` of the server, so its calls park it.
 
 ## Servers
 
@@ -563,5 +562,5 @@ Each pair makes unary calls, calls that stream from the server, calls that
 stream from the client and calls that stream both ways, with their statuses,
 deadlines, metadata and gzip compression. A call of the method that the impl of the sx server
 leaves out ends with `Unimplemented`. In the first two pairs, calls run side
-by side on the fibers of a scheduler, and a call in two directions runs with
+by side on the fibers of an `io.Evented`, and a call in two directions runs with
 a reader task. It needs `go`, `protoc` and `openssl`.

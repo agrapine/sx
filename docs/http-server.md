@@ -49,8 +49,8 @@ Three dispatch models, chosen by `Config`:
 - **Inline** (default): handlers run on the loop thread, run-to-completion.
 - **Pool** (`threadPoolCount > 0`): handlers run on worker threads; slow
   handlers stop stalling the loop; hard `handlerTimeoutMs` enforcement.
-- **Fibers** (`Config.fibers`): handlers run as M:1 fibers ON the
-  loop thread. A fiber handler may block-style `req.readBody` — the fiber
+- **Fibers** (`Config.fibers`): handlers run as tasks of `context.io` ON
+  the loop thread. A fiber handler may block-style `req.readBody` — the fiber
   suspends and the loop wakes it when body bytes arrive — so
   `streamRequestBody` works WITHOUT a pool, while everything stays
   single-threaded (no locks in handler code, no thread-safe-allocator
@@ -59,23 +59,24 @@ Three dispatch models, chosen by `Config`:
   stays advisory). Setup:
 
   ```sx
-  fs :: @import "modules/std/http/fiber_sched.sx";   // opt-in: compiles the fiber runtime
-  …
-  runner := fs.SchedRunner.init();                   // must outlive the Server
-  cfg : http.Config = .{ …, streamRequestBody = true, fibers = runner };
-  srv, e := http.Server.init(cfg, handler, ctx);
-  … srv.run(); srv.close();
-  runner.deinit();                                   // caller owns the runner
+  ev : io.Evented = .{ threadLimit = 0 };
+  ev.setup() catch { … };
+  push .{ io = *ev } {
+      cfg : http.Config = .{ …, streamRequestBody = true, fibers = true };
+      srv, e := http.Server.init(cfg, handler, ctx);
+      … srv.run(); srv.close();
+  }
+  ev.deinit();
   ```
 
-  The provider (`fiber_sched.sx`) wraps `std/sched`, which has the
-  context-switch asm of aarch64 and x86-64. It is a direct import, never
-  re-exported, so a program without fibers does not compile that asm.
-  Fibers and a pool together are rejected (`HttpErr.Config`). A fiber
-  handler runs with the runner's scheduler as `context.io`:
-  `context.io.waitFd`, `context.io.sleep` and a client call park the
-  fiber, and the server's loop wakes it, because it watches the
-  scheduler's loop and its nearest timer. `resp.stream` producers follow
+  Each handler runs as a task of `context.io`, which runs `async` tasks on
+  the thread that starts them (`io.Evented` in `.pinned`, its default). The
+  loop of the server parks on its own descriptor while it waits, so the
+  handler tasks run. `run` and `close` run under the same `context.io`.
+  Fibers and a pool together are rejected (`HttpErr.Config`). A wait of a
+  handler through `context.io` (`context.io.waitFd`, `io.sleep`, a client
+  call) parks its task. `run` cancels the handler tasks that remain and
+  returns once each returned. `resp.stream` producers follow
   the INLINE lifetime contract (the fiber's stack is gone when the producer is
   pulled — `ctx` must be caller-owned). Fiber handlers run on a **128 KB
   guard-paged stack** — keep large buffers on the heap or the per-request
@@ -440,8 +441,9 @@ handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
   byte: `BodyErr.Canceled`, `BodyErr.Closed` or `BodyErr.Deadline`. A
   handler that keeps bytes of the body in a buffer of its own calls it
   before it uses them. Over HTTP/1.x it raises none.
-- A handler runs with the runner's scheduler as `context.io`, so it can call
-  another service and wait for it while the other streams go on.
+- A handler runs as a task of the `context.io` of the server, so it can
+  call another service and wait for it while the other streams go on. A
+  RST_STREAM of the peer cancels the task of the handler of the stream.
 
 The server announces `SETTINGS_MAX_CONCURRENT_STREAMS` from `h2MaxStreams`
 (default 100). A stream past it gets RST_STREAM REFUSED_STREAM and no fiber,

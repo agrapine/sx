@@ -24,7 +24,6 @@ grpc :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/endian.sx";
     @import "modules/std/http.sx";
-    fibers :: @import "modules/std/http/fiber_sched.sx";
 
     // A status other than OK, with the status message as its payload.
     Error :: error {
@@ -141,7 +140,6 @@ grpc :: scope {
             fields = .{ allocator = a },
             bin = .{ allocator = a },
             spare = .{ allocator = a },
-            waiting = .{ allocator = a },
         }
     }
 
@@ -194,10 +192,10 @@ grpc :: scope {
         bin: List(u8);
         // Calls that ended, kept with their buffers for the calls after them.
         spare: List(*Call);
-        // A call opens the connection. The calls that wait for it park on
-        // `waiting`.
+        // A call opens the connection. The calls that wait for it wait on
+        // `connectWord`.
         connecting: bool = false;
-        waiting: List(ParkToken);
+        connectWord: u32 = 0;
 
         // Closes the connections of the channel. Its calls must be done or
         // closed first.
@@ -211,7 +209,6 @@ grpc :: scope {
                 self.a.deallocBytes(call);
             }
             self.spare.deinit();
-            self.waiting.deinit();
             self.fields.deinit();
             self.bin.deinit();
             mem.free(self.a, self.host);
@@ -453,8 +450,8 @@ grpc :: scope {
                 }
             }
             self.connecting = false;
-            for w in self.waiting.items { context.io.ready(w); }
-            self.waiting.clear();
+            _ = @atomicFetchAdd(u32, *self.connectWord, 1, .release);
+            context.io.futexWake(*self.connectWord, 4294967295);
             if f := failure { try fail(self.status(f, deadline)); }
             self.conn = p;
             p
@@ -463,19 +460,10 @@ grpc :: scope {
         // Parks the call until the call that opens the connection is done,
         // or until `deadline`.
         awaitConnect :: (self: *Channel, deadline: ?i64) -> !Error {
-            io := context.io;
-            park := io.currentPark();
-            self.waiting.append(park);
-            timer : ?TimerToken = null;
-            if d := deadline { timer = io.armTimer(d, park); }
+            seen := @atomicLoad(u32, *self.connectWord, .acquire);
             canceled := false;
-            io.suspendRaw(*park) catch { canceled = true; };
-            if t := timer { io.cancelTimer(t); }
-            for w, i in self.waiting.items, 0.. {
-                if w.handle != park.handle { continue; }
-                self.waiting.items[i] = self.waiting.items[self.waiting.len - 1];
-                self.waiting.len = self.waiting.len - 1;
-                break;
+            if self.connecting {
+                context.io.futexWait(*self.connectWord, seen, io.untilNs(deadline)) catch { canceled = true; };
             }
             if canceled { raise .Cancelled{"the call was cancelled"}; }
             if d := deadline {
@@ -1262,13 +1250,14 @@ grpc :: scope {
     private Core :: struct {
         a: Allocator;
         options: ServerOptions;
-        runner: fibers.SchedRunner;
         http: http.Server = ---;
         methods: List(Method);
     }
 
     // A gRPC server: one http.Server with one loop on one thread, which
-    // serves each call on a fiber of its own. See docs/grpc.md.
+    // serves each call as a task of `context.io`. `run` and `close` run under
+    // an `Io` whose `async` tasks stay on the calling thread (`io.Evented`
+    // in `.pinned`). See docs/grpc.md.
     Server :: struct {
         core: *Core;
 
@@ -1278,17 +1267,16 @@ grpc :: scope {
         init :: (options: ServerOptions = .{}) -> (Server, !Error) {
             a := context.allocator;
             core := mem.create(a, Core);
-            core.* = Core{ a = a, options = options, runner = fibers.SchedRunner.init(), methods = .{ allocator = a } };
+            core.* = Core{ a = a, options = options, methods = .{ allocator = a } };
             cfg : http.Config = .{
                 port = options.port, bindAddr = options.bindAddr, reusePort = options.reusePort,
-                tls = options.tls, fibers = *core.runner, streamRequestBody = true,
+                tls = options.tls, fibers = true, streamRequestBody = true,
                 h2MaxStreams = options.maxStreams, maxConn = options.maxConnections,
                 h2KeepaliveIntervalMs = options.keepaliveIntervalMs,
                 h2KeepaliveTimeoutMs = options.keepaliveTimeoutMs,
             };
             srv, e := http.Server.init(cfg, serve, @reinterpret(usize, core));
             if e {
-                core.runner.deinit();
                 core.methods.deinit();
                 a.deallocBytes(core);
                 raise Error.Unavailable{concat("the server cannot listen on port ", intToString(options.port))};
@@ -1323,7 +1311,6 @@ grpc :: scope {
         close :: (self: *Server) {
             core := self.core;
             core.http.close();
-            core.runner.deinit();
             for m in core.methods.items {
                 mem.free(core.a, m.path);
                 mem.free(core.a, m.run);

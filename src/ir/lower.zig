@@ -1149,8 +1149,10 @@ pub const Lowering = struct {
     /// The callable signature each such literal was formed against, which a
     /// function materialized from its env type types its parameters from.
     env_lambda_sigs: std.AutoHashMap(TypeId, lower_closure.CallableSig),
-    /// The env type whose function is being materialized on demand.
-    materializing_lambda: ?TypeId = null,
+    /// The env types whose functions are being materialized on demand. A
+    /// lambda that another one's lowering reaches materializes too; only the
+    /// same env type again is refused.
+    materializing_lambdas: std.AutoHashMap(TypeId, void),
     current_runtime_class: ?*const ast.RuntimeClassDecl = null, // set while lowering a `main = true` (or any sx-defined `@JniClass`) bodied method — `super.method(args)` dispatch resolves the parent class against this fcd's `extends =`
     current_runtime_method: ?ast.RuntimeMethodDecl = null, // the specific method whose body is being lowered; `super.<same_name>(...)` reuses its signature
     current_fn_decl: ?*const ast.FnDecl = null, // the declaration whose body is being lowered; `@vaStart` reads its `...` tail from it
@@ -2310,6 +2312,7 @@ pub const Lowering = struct {
             .instance_owners = instances.Cache(u32).init(module.alloc),
             .env_lambdas = std.AutoHashMap(TypeId, *const ast.Lambda).init(module.alloc),
             .env_lambda_sigs = std.AutoHashMap(TypeId, lower_closure.CallableSig).init(module.alloc),
+            .materializing_lambdas = std.AutoHashMap(TypeId, void).init(module.alloc),
             .alias_cycle_diagnosed = std.AutoHashMap(usize, void).init(module.alloc),
             .resolving_type_aliases = std.AutoHashMap(imports_mod.DeclId, void).init(module.alloc),
             .comptime_global_names = std.StringHashMap(void).init(module.alloc),

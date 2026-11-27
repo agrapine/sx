@@ -1,0 +1,151 @@
+// The fiber switch: the saved context of a fiber, `swapContext`, the first
+// entry `fibTramp`, and the sizes of a guarded fiber stack.
+//
+// `swapContext` (`abi(.naked)`) saves the callee-saved registers and the stack
+// pointer into `*from`, loads them from `*to`, and goes on on the stack of
+// `to`. aarch64 keeps x19..x28, fp, lr, sp and d8..d15. x86-64 keeps rbx, rbp,
+// r12..r15, rsp, the resume address and the MXCSR.
+fiber :: scope {
+    @import "modules/std/core.sx";
+
+    PROT_NONE :: 0;
+    PROT_RW   :: 3;          // PROT_READ | PROT_WRITE
+    GUARD     :: 16384;      // one 16 KB page of aarch64-macOS, four 4 KB pages of x86-64
+    STACK     :: 131072;     // 128 KB usable per fiber
+
+    // `FiberCtx` is the saved context of one fiber, or of the idle loop of a thread.
+    // The first context of a fiber holds the `*Fiber` in slot `CTX_FIBER` and
+    // the C-ABI entry in slot `CTX_ENTRY`, both callee-saved registers, which
+    // `swapContext` loads on the first entry. `CTX_FP` and `CTX_SP` are the
+    // frame pointer and the stack pointer; `bootFrame` writes the first resume
+    // address. SP-in ≠ SP-out of `swapContext` by design. A naked fn has no
+    // frame, so the asm reads `from` and `to` straight from the C-ABI argument
+    // registers.
+    inline if @host.arch == .x86_64 {
+        // rbx, rbp, r12..r15, rsp. The saved rsp points at the resume address,
+        // the return address of the call of `swapContext`, and the 4 bytes 8
+        // below it hold the MXCSR: a suspended stack is not used, so the red
+        // zone keeps them. The x87 control word is not switched.
+        FiberCtx :: struct { regs: [7]u64; }
+        CTX_FIBER :: 0;
+        CTX_FP    :: 1;
+        CTX_ENTRY :: 2;
+        CTX_SP    :: 6;
+        // The MXCSR that a new thread starts with: all floating-point
+        // exceptions masked, round to nearest.
+        MXCSR_INIT : u32 : 0x1F80;
+
+        // rdi = from, rsi = to. A resumed context goes on as if its call of
+        // `swapContext` returned. `ldmxcsr` runs only where the MXCSR of `to`
+        // differs from the one of `from`.
+        swapContext :: (from: *FiberCtx, to: *FiberCtx) abi(.naked) {
+            asm volatile {
+                @string ASM
+                movq %rbx, 0(%rdi)
+                movq %rbp, 8(%rdi)
+                movq %r12, 16(%rdi)
+                movq %r13, 24(%rdi)
+                movq %r14, 32(%rdi)
+                movq %r15, 40(%rdi)
+                movq %rsp, 48(%rdi)
+                stmxcsr -8(%rsp)
+                movl -8(%rsp), %eax
+                movq 48(%rsi), %rsp
+                cmpl -8(%rsp), %eax
+                je 1f
+                ldmxcsr -8(%rsp)
+1:
+                movq 0(%rsi), %rbx
+                movq 8(%rsi), %rbp
+                movq 16(%rsi), %r12
+                movq 24(%rsi), %r13
+                movq 32(%rsi), %r14
+                movq 40(%rsi), %r15
+                popq %rcx
+                jmpq *%rcx
+ASM
+            };
+        }
+
+        // The first context of a stack whose 16-aligned top is `top`: the
+        // trampoline starts at `top`, so its `call` gives the entry alignment
+        // of the ABI.
+        bootFrame :: (ctx: *FiberCtx, top: u64) {
+            pc : *u64 = @reinterpret(*u64, top - 8);
+            pc.* = @reinterpret(u64, fibTramp);
+            mx : *u32 = @reinterpret(*u32, top - 16);
+            mx.* = MXCSR_INIT;
+            ctx.regs[CTX_SP] = top - 8;
+        }
+
+        // The entry never returns.
+        fibTramp :: () abi(.naked) {
+            asm volatile {
+                @string T
+                movq %rbx, %rdi
+                callq *%r12
+                ud2
+T
+            };
+        }
+    } else {
+        // x19..x28, x29/fp, x30/lr, sp, then d8..d15: AAPCS64 keeps only the
+        // low 64 bits of v8..v15 across a call.
+        FiberCtx :: struct { regs: [21]u64; }
+        CTX_FIBER :: 0;
+        CTX_ENTRY :: 1;
+        CTX_FP    :: 10;
+        CTX_PC    :: 11;
+        CTX_SP    :: 12;
+
+        bootFrame :: (ctx: *FiberCtx, top: u64) {
+            ctx.regs[CTX_PC] = @reinterpret(u64, fibTramp);
+            ctx.regs[CTX_SP] = top;
+        }
+
+        // x0 = from, x1 = to.
+        swapContext :: (from: *FiberCtx, to: *FiberCtx) abi(.naked) {
+            asm volatile {
+                @string ASM
+                stp x19, x20, [x0, #0]
+                stp x21, x22, [x0, #16]
+                stp x23, x24, [x0, #32]
+                stp x25, x26, [x0, #48]
+                stp x27, x28, [x0, #64]
+                stp x29, x30, [x0, #80]
+                mov x9, sp
+                str x9, [x0, #96]
+                stp d8, d9, [x0, #104]
+                stp d10, d11, [x0, #120]
+                stp d12, d13, [x0, #136]
+                stp d14, d15, [x0, #152]
+                ldp x19, x20, [x1, #0]
+                ldp x21, x22, [x1, #16]
+                ldp x23, x24, [x1, #32]
+                ldp x25, x26, [x1, #48]
+                ldp x27, x28, [x1, #64]
+                ldp x29, x30, [x1, #80]
+                ldp d8, d9, [x1, #104]
+                ldp d10, d11, [x1, #120]
+                ldp d12, d13, [x1, #136]
+                ldp d14, d15, [x1, #152]
+                ldr x9, [x1, #96]
+                mov sp, x9
+                ret
+ASM
+            };
+        }
+
+        // The first entry `ret`s here through lr. A tail branch through the
+        // register (x20) needs no named symbol, so the trampoline has no per-OS
+        // symbol spelling (`_fibTramp` on darwin, `fibTramp` on linux).
+        fibTramp :: () abi(.naked) {
+            asm volatile {
+                @string T
+                mov x0, x19
+                br x20
+T
+            };
+        }
+    }
+}
