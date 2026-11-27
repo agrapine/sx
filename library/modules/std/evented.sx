@@ -188,6 +188,9 @@ evented :: scope {
         // The threads beyond the calling thread. Null: the CPU count minus 1.
         threadLimit: ?i64 = null;
         mode: Mode = .pinned;
+        // A page under each fiber stack that faults on an overflow. Each
+        // guard is one more mapping of the process.
+        guardPages: bool = true;
         allocator: Allocator = mem.cAllocator;
         workers: [*]Worker = null;
         workerCount: i64 = 0;
@@ -250,7 +253,7 @@ evented :: scope {
                 self.dropWorkers();
                 raise .Failed;
             };
-            w0.idleStack = newStack(self.allocator, fib.sched.STACK);
+            w0.idleStack = newStack(self.allocator, fib.sched.STACK, self.guardPages);
             if w0.idleStack.block.ptr == null {
                 w0.loop.close();
                 self.dropWorkers();
@@ -1383,7 +1386,7 @@ evented :: scope {
         f := mem.create(core.allocator, Fiber);
         if f == null { return null; }
         initFiber(f);
-        f.stack = newStack(core.allocator, fib.sched.STACK);
+        f.stack = newStack(core.allocator, fib.sched.STACK, core.guardPages);
         if f.stack.block.ptr == null {
             core.allocator.deallocBytes(f);
             return null;
@@ -1420,13 +1423,19 @@ evented :: scope {
         f.wakeNext = null;
     }
 
-    newStack :: (alloc: Allocator, size: i64) -> Stack {
+    newStack :: (alloc: Allocator, size: i64, guarded: bool) -> Stack {
+        if !guarded {
+            block := mem.alloc(alloc, u8, size + 16);
+            if block.ptr == null { return .{ block = block }; }
+            top : u64 = @reinterpret(usize, *block[size + 16]);
+            return .{ block = block, top = top - (top % 16) };
+        }
         block := mem.alloc(alloc, u8, fib.sched.GUARD + fib.sched.GUARD + size);
         if block.ptr == null { return .{ block = block }; }
         pad := ((fib.sched.GUARD - @reinterpret(usize, block.ptr) % fib.sched.GUARD) % fib.sched.GUARD).(i64);
         guard := *block[pad];
         if c.mprotect(guard, fib.sched.GUARD, fib.sched.PROT_NONE) != 0 {
-            print("evented: mprotect(PROT_NONE) failed to arm the stack guard page\n");
+            print("evented: mprotect(PROT_NONE) failed to arm the guard page of a fiber stack. The process can be at its limit of mappings (vm.max_map_count on Linux): raise the limit, or set guardPages = false.\n");
             c.abort();
         }
         top : u64 = @reinterpret(usize, *block[pad + fib.sched.GUARD + size]);
@@ -1435,6 +1444,10 @@ evented :: scope {
 
     freeStack :: (alloc: Allocator, s: Stack) {
         if s.block.ptr == null { return; }
+        if s.guard == null {
+            mem.free(alloc, s.block);
+            return;
+        }
         if c.mprotect(s.guard, fib.sched.GUARD, fib.sched.PROT_RW) != 0 {
             print("evented: mprotect(PROT_RW) failed to disarm the stack guard page\n");
             c.abort();
