@@ -1857,8 +1857,7 @@ pub fn headNameOfCallee(callee: *const Node) ?HeadName {
 /// `findByName` / `struct_template_map` first-/last-wins pick), and a single
 /// direct flat author resolves to ITS source-keyed TypeId. Falls open
 /// (`.proceed`) when import facts are unwired, the source context is absent,
-/// the default-Context emitter is running (built-in infrastructure resolves
-/// independent of the user's import style), `name` is a type parameter of the
+/// `name` is a type parameter of the
 /// generic body being lowered, the querying source is the OWN
 /// author, a single flat author is not registered yet (a forward / extern /
 /// generic template — the caller instantiates it), or `name` is a block-local
@@ -1893,7 +1892,6 @@ pub fn headTypeGate(self: *Lowering, name: []const u8, raw: bool, span: ?ast.Spa
 /// the builtin. `raw` is the backtick escape, which names a declared author.
 pub fn selectHeadType(self: *Lowering, name: []const u8, raw: bool) HeadTypeGate {
     if (!raw) if (type_bridge.resolveTypePrimitive(name)) |builtin| return .{ .resolved = builtin };
-    if (self.emitting_default_context) return .proceed;
     if (self.type_bindings) |tb| {
         if (tb.contains(name)) return .proceed;
     }
@@ -1974,11 +1972,9 @@ pub fn selectHeadType(self: *Lowering, name: []const u8, raw: bool) HeadTypeGate
 /// first-/last-wins pick) or NOT-VISIBLE (its only directly-visible same-name
 /// author is a non-function and the real type-fn author is ≥2 flat hops away).
 /// A scope-local (mangled) type-fn or the querying source's OWN function author
-/// wins outright (own-wins) and is exempt; falls open when unwired /
-/// default-context. Diagnostic mirrors the type form (the head IS used as a type
-/// here).
+/// wins outright (own-wins) and is exempt; falls open when unwired. Diagnostic
+/// mirrors the type form (the head IS used as a type here).
 pub fn headFnLeak(self: *Lowering, name: []const u8, span: ?ast.Span) bool {
-    if (self.emitting_default_context) return false;
     const from = self.current_source_file orelse return false;
     if (self.scope) |s| if (s.lookupFn(name) != null) return false;
     // Fall open when the import facts aren't wired (comptime callers,

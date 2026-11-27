@@ -1237,13 +1237,6 @@ pub const Lowering = struct {
     func_defer_base: usize = 0, // defer stack base for current function (lowerReturn drains to this)
     deferred_type_fns: std.ArrayList([]const u8) = std.ArrayList([]const u8).empty, // functions deferred until all types registered
     processing_deferred: bool = false, // true when processing deferred functions (prevents re-deferral)
-    /// True while folding a context field's default
-    /// (`contextExtensionDefault`). The built-in allocator infrastructure
-    /// (`CAllocator`/`Allocator`/`Context`) is resolved as compiler internals,
-    /// independent of the user program's import STYLE (a `std :: @import` puts
-    /// `CAllocator` behind a namespace edge from `main`, so the user-visibility
-    /// gate would reject it) — so the bare TYPE leaf falls open here.
-    emitting_default_context: bool = false,
     /// Set once `assembleContext` has extended the registered Context struct
     /// (possibly EARLY, from a scan-time type-fn eval; the assembly is
     /// reconciling, so this only gates default-context emission).
