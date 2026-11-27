@@ -28,6 +28,8 @@ threaded :: scope {
     @import "modules/std/trace.sx";
     @import "modules/std/random.sx";
     @import "modules/std/park.sx";
+    @import "modules/std/socket.sx";
+    @import "modules/std/posix.sx";
 
     // `CancelState.requested`: no request; a request; a request that a
     // cancellation point gave as `Canceled`.
@@ -73,6 +75,10 @@ threaded :: scope {
         own: CancelState = .{};
         rng: [4]u64 = ---;
         seeded: bool = false;
+        // The pipe that a wake of the word of a `waitFdOrWake` writes to,
+        // made at the first such wait of the thread.
+        wakeRead: ?i32 = null;
+        wakeWrite: i32 = -1;
     }
 
     Threaded :: struct {
@@ -418,6 +424,23 @@ threaded :: scope {
             leaveRegion(cs);
         }
 
+        // Waits in a cancel region until `fd` is ready for `want`, or until the
+        // clock of `time.monoNs` reaches `deadlineNs`.
+        waitFd :: (self: *Threaded, fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled) {
+            wants : FdWants = .{ read = want == .read, write = want == .write };
+            r := try pollWake(fd, wants, null, 0, deadlineNs);
+            if r == .ready { return .ready; }
+            return .timedOut;
+        }
+
+        // Waits like `waitFd` until `fd` is ready for one of `wants`, and a
+        // `futexWake` of `word` ends the wait too, with `.woken`. Where `word`
+        // does not hold `expected`, it gives `.woken` at once.
+        waitFdOrWake :: (self: *Threaded, fd: i32, wants: FdWants, word: *u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
+            r := try pollWake(fd, wants, word, expected, deadlineNs);
+            return r;
+        }
+
         // Fills `buffer` from the generator of the calling thread, which
         // `randomSecure` seeds.
         random :: (self: *Threaded, buffer: []u8) {
@@ -541,6 +564,103 @@ threaded :: scope {
         park.wake(*t.done, 4294967295);
     }
 
+    // --- descriptor waits ---------------------------------------------------------
+
+    // The calling thread polls `fd` for `wants` in a cancel region, and the
+    // read end of its wake pipe where `word` is given: `park` holds a record
+    // of kind `.poll` on `word`, whose wake writes to the pipe. A `.woken`
+    // can come with no wake: the caller checks its condition again.
+    pollWake :: (fd: i32, wants: FdWants, word: ?*u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
+        cs := cancelState();
+        st := threadState();
+        pfds : [2]socket.PollFd = ---;
+        events : i16 = 0;
+        if wants.read { events |= socket.POLLIN; }
+        if wants.write { events |= socket.POLLOUT; }
+        pfds[0] = .{ fd = fd, events = events };
+        n : i64 = 1;
+        rec : park.Waiter = .{ kind = .poll, fiber = st, claim = pollClaim, ready = pollReady };
+        if a := word {
+            rfd := wakePipe(st) ?? { raise .Canceled; };
+            pfds[1] = .{ fd = rfd, events = socket.POLLIN };
+            n = 2;
+            rec.addr = a;
+            if !park.enqueue(*rec, expected) { return .woken; }
+            cs.waitAddr.store(a, .seqCst);
+        }
+        end : FdWake = .timedOut;
+        enterRegion(cs) catch {
+            if word != null { finishPoll(cs, st, *rec); }
+            raise .Canceled;
+        };
+        while true {
+            ms : i32 = -1;
+            if d := deadlineNs {
+                left := d - time.monoNs();
+                if left <= 0 { end = .timedOut; break; }
+                q := (left + 999999) / 1000000;
+                ms = if q > 2147483647 then 2147483647 else q.(i32);
+            }
+            pfds[0].revents = 0;
+            pfds[1].revents = 0;
+            r := socket.poll(*pfds[0], n, ms);
+            if takeRequest(cs) {
+                leaveRegion(cs);
+                if word != null { finishPoll(cs, st, *rec); }
+                raise .Canceled;
+            }
+            if r > 0 {
+                if pfds[0].revents != 0 { end = .ready; break; }
+                end = .woken;
+                break;
+            }
+            if r < 0 and socket.errno() != posix.EINTR { end = .ready; break; }
+        }
+        leaveRegion(cs);
+        if word != null {
+            if finishPoll(cs, st, *rec) and end == .timedOut { end = .woken; }
+        }
+        return end;
+    }
+
+    // Takes `rec` out of the wait table and empties the wake pipe. Gives true
+    // where a wake released `rec`.
+    finishPoll :: (cs: *CancelState, st: *ThreadState, rec: *park.Waiter) -> bool {
+        cs.waitAddr.store(null, .release);
+        released := !park.leave(rec) and rec.state.load(.acquire) == park.RELEASED;
+        buf : [64]u8 = ---;
+        rfd := st.wakeRead ?? { return released; };
+        while c.read(rfd, *buf[0], 64) > 0 {}
+        return released;
+    }
+
+    // The read end of the wake pipe of the thread of `st`, both ends
+    // non-blocking and closed at exec.
+    wakePipe :: (st: *ThreadState) -> ?i32 {
+        if r := st.wakeRead { return r; }
+        fds : [2]c.Fd = ---;
+        if c.pipe(*fds) != 0 { return null; }
+        for i in 0..2 {
+            socket.setNonblocking(fds[i]);
+            c.fcntl(fds[i], F_SETFD_, FD_CLOEXEC_);
+        }
+        st.wakeRead = fds[0];
+        st.wakeWrite = fds[1];
+        return fds[0];
+    }
+
+    F_SETFD_    :i32: 2;
+    FD_CLOEXEC_ :i32: 1;
+
+    pollClaim :: (waiter: *void, owner: *void) -> bool { return true; }
+
+    // A byte that comes after the thread left its wait ends its next
+    // `waitFdOrWake` with `.woken`.
+    pollReady :: (waiter: *void, owner: *void) {
+        st := waiter.(*ThreadState);
+        c.write(st.wakeWrite, "w".ptr, 1);
+    }
+
     // --- cancel -----------------------------------------------------------------
 
     requestCancelNoWait :: (t: *Task) {
@@ -630,6 +750,11 @@ threaded :: scope {
     }
 
     freeThreadState :: (p: *void) abi(.c) {
+        st := p.(*ThreadState);
+        if r := st.wakeRead {
+            c.close(r);
+            c.close(st.wakeWrite);
+        }
         mem.cAllocator.deallocBytes(p);
     }
 

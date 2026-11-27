@@ -59,7 +59,7 @@ evented :: scope {
     Mode :: enum { pinned; stealing; }
 
     // What the thread does once it switched off the stack of a fiber.
-    Pending :: enum { none; park; fd; done; home; yield; }
+    Pending :: enum { none; park; fd; fdWake; done; home; yield; }
 
     Stack :: struct {
         block: []u8;
@@ -105,12 +105,18 @@ evented :: scope {
         owner: *Worker = null;
         // The index of the timer in the heap of `home`, or null.
         timerAt: ?i64 = null;
-        // The links of the list of the fd slot of the pending `.fd` park.
-        fdNext: *Fiber = null;
-        fdPrev: *Fiber = null;
-        fdLinked: bool = false;
+        // The links of the read and the write list of the fd slot of the
+        // pending `.fd` or `.fdWake` park.
+        rd: FdLink = .{};
+        wr: FdLink = .{};
         // The link of `Worker.wakes`.
         wakeNext: *Fiber = null;
+    }
+
+    FdLink :: struct {
+        next: *Fiber = null;
+        prev: *Fiber = null;
+        linked: bool = false;
     }
 
     // The fibers that wait for one descriptor to be ready to read or to
@@ -646,7 +652,12 @@ evented :: scope {
         // ready for `want`, or until the clock of `time.monoNs` reaches
         // `deadlineNs`. A cancel request ends the wait with `Canceled`.
         waitFd :: (self: *Core, fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled) {
-            f := currentWorker().current;
+            f := currentFiber(self) ?? {
+                wants : FdWants = .{ read = want == .read, write = want == .write };
+                r := try threaded.pollWake(fd, wants, null, 0, deadlineNs);
+                if r == .ready { return .ready; }
+                return .timedOut;
+            };
             if takeRequest(f) { raise .Canceled; }
             while true {
                 f.fd = fd;
@@ -664,6 +675,38 @@ evented :: scope {
                 if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
             }
             return .timedOut;
+        }
+
+        // Parks the current fiber like `waitFd` until `fd` is ready for one of
+        // `wants`, and a `futexWake` of `word` ends the park too, with
+        // `.woken`. Where `word` does not hold `expected`, it gives `.woken`
+        // at once. A `.woken` can come with no wake: the caller checks its
+        // condition again. A thread that is no worker of the core polls.
+        waitFdOrWake :: (self: *Core, fd: i32, wants: FdWants, word: *u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
+            f := currentFiber(self) ?? {
+                r := try threaded.pollWake(fd, wants, word, expected, deadlineNs);
+                return r;
+            };
+            if takeRequest(f) { raise .Canceled; }
+            rec : park.Waiter = .{ addr = word, kind = .fiber, fiber = f, owner = self, claim = claimEntry, ready = readyEntry };
+            f.fd = fd;
+            f.wantRead = wants.read;
+            f.wantWrite = wants.write;
+            f.fdReady = false;
+            f.waiter = *rec;
+            f.expected = expected;
+            f.deadlineNs = deadlineNs;
+            f.pending = .fdWake;
+            f.cancelable.store(1, .seqCst);
+            f.state.store(PARKING, .seqCst);
+            switchOut(f);
+            f.cancelable.store(0, .seqCst);
+            released := !park.leave(*rec) and rec.state.load(.acquire) == park.RELEASED;
+            if takeRequest(f) { raise .Canceled; }
+            if f.fdReady { return .ready; }
+            if released { return .woken; }
+            if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
+            return .woken;
         }
 
         // The cancellation point of a CPU loop.
@@ -876,6 +919,26 @@ evented :: scope {
                     resume(core, w, f);
                 }
             }
+            // The record goes in the wait table before the fd waiter and the
+            // timer: a wake, the descriptor or the timer claims `f`, and the
+            // first claim wins.
+            case .fdWake: {
+                f.pending = .none;
+                core := f.core;
+                if !park.enqueue(f.waiter, f.expected) {
+                    resume(core, w, f);
+                    return;
+                }
+                addFdWaiter(w, f);
+                if d := f.deadlineNs { addTimer(w, f, d); }
+                if f.cs.load(.seqCst) == REQUESTED {
+                    resume(core, w, f);
+                    return;
+                }
+                if f.state.compareExchange(PARKING, PARKED, .acqRel, .acquire) != null {
+                    resume(core, w, f);
+                }
+            }
             case .yield: {
                 f.pending = .none;
                 f.state.store(READY, .relaxed);
@@ -932,7 +995,7 @@ evented :: scope {
     // which `w` holds.
     dropHome :: (w: *Worker, f: *Fiber) {
         if f.timerAt != null { removeTimer(w, f); }
-        if f.fdLinked { removeFdWaiter(w, f); }
+        if f.rd.linked or f.wr.linked { removeFdWaiter(w, f); }
         f.home = null;
     }
 
@@ -1332,40 +1395,54 @@ evented :: scope {
         return *items[fd.(i64)];
     }
 
-    listOf :: (s: *FdSlot, f: *Fiber) -> **Fiber {
-        return if f.wantRead then *s.read else *s.write;
+    headOf :: (s: *FdSlot, want: FdWant) -> **Fiber {
+        return if want == .read then *s.read else *s.write;
     }
 
-    // Adds `f` to the list of its descriptor and want, and registers the
-    // list with the loop where it was empty.
+    linkOf :: (f: *Fiber, want: FdWant) -> *FdLink {
+        return if want == .read then *f.rd else *f.wr;
+    }
+
+    // Adds `f` to the list of its descriptor for each of its wants, and
+    // registers a list with the loop where it was empty.
     addFdWaiter :: (w: *Worker, f: *Fiber) {
-        s := slotOf(w, f.fd);
-        l := listOf(s, f);
-        if l.* == null {
-            e := if f.wantRead then w.loop.addRead(f.fd, f.fd.(i64)) else w.loop.addWrite(f.fd, f.fd.(i64));
+        if f.wantRead { linkFd(w, f, .read); }
+        if f.wantWrite { linkFd(w, f, .write); }
+        f.home = w;
+    }
+
+    linkFd :: (w: *Worker, f: *Fiber, want: FdWant) {
+        h := headOf(slotOf(w, f.fd), want);
+        if h.* == null {
+            e := if want == .read then w.loop.addRead(f.fd, f.fd.(i64)) else w.loop.addWrite(f.fd, f.fd.(i64));
             if e {
                 print("evented: the loop refused a wait on fd {}\n", f.fd);
                 c.abort();
             }
         }
-        f.fdPrev = null;
-        f.fdNext = l.*;
-        if f.fdNext != null { f.fdNext.fdPrev = f; }
-        l.* = f;
-        f.fdLinked = true;
-        f.home = w;
+        l := linkOf(f, want);
+        l.prev = null;
+        l.next = h.*;
+        if l.next != null { linkOf(l.next, want).prev = f; }
+        h.* = f;
+        l.linked = true;
     }
 
     removeFdWaiter :: (w: *Worker, f: *Fiber) {
-        s := slotOf(w, f.fd);
-        l := listOf(s, f);
-        if f.fdPrev == null { l.* = f.fdNext; } else { f.fdPrev.fdNext = f.fdNext; }
-        if f.fdNext != null { f.fdNext.fdPrev = f.fdPrev; }
-        f.fdNext = null;
-        f.fdPrev = null;
-        f.fdLinked = false;
-        if l.* == null {
-            if f.wantRead { w.loop.delRead(f.fd); } else { w.loop.delWrite(f.fd); }
+        if f.rd.linked { unlinkFd(w, f, .read); }
+        if f.wr.linked { unlinkFd(w, f, .write); }
+    }
+
+    unlinkFd :: (w: *Worker, f: *Fiber, want: FdWant) {
+        h := headOf(slotOf(w, f.fd), want);
+        l := linkOf(f, want);
+        if l.prev == null { h.* = l.next; } else { linkOf(l.prev, want).next = l.next; }
+        if l.next != null { linkOf(l.next, want).prev = l.prev; }
+        l.next = null;
+        l.prev = null;
+        l.linked = false;
+        if h.* == null {
+            if want == .read { w.loop.delRead(f.fd); } else { w.loop.delWrite(f.fd); }
         }
     }
 
@@ -1374,10 +1451,9 @@ evented :: scope {
     // takes its wake.
     fireFd :: (w: *Worker, fd: i32, want: FdWant) {
         if fd.(i64) >= w.fdSlots.len { return; }
-        s := slotOf(w, fd);
-        f := if want == .read then s.read else s.write;
+        f := headOf(slotOf(w, fd), want).*;
         while f != null {
-            nxt := f.fdNext;
+            nxt := linkOf(f, want).next;
             if claimFiber(f) {
                 f.fdReady = true;
                 dropHome(w, f);
@@ -1430,9 +1506,8 @@ evented :: scope {
         f.home = null;
         f.owner = null;
         f.timerAt = null;
-        f.fdNext = null;
-        f.fdPrev = null;
-        f.fdLinked = false;
+        f.rd = .{};
+        f.wr = .{};
         f.wakeNext = null;
     }
 
