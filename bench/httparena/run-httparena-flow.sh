@@ -262,7 +262,7 @@ if [ "$MODE" = images-only ]; then log "images ready"; exit 0; fi
 build_sx
 start_toolbox
 trap stop_toolbox EXIT
-validate_sx || { [ "$MODE" = validate-only ] && exit 1; log "benchmarking stops: validate.sh sx failed"; exit 1; }
+validate_sx || { log "benchmarking stops: validate.sh sx failed"; exit 1; }
 if [ "$MODE" = validate-only ]; then exit 0; fi
 
 if [ "$MODE" = full ]; then rm -rf "$HTTPARENA_DIR/results"; fi
