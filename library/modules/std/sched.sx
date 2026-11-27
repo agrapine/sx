@@ -679,28 +679,28 @@ sched :: scope {
     // `FiberCtx` is the saved context of one fiber, or of the scheduler loop.
     // The first context of a fiber holds the `*Fiber` in slot `CTX_FIBER` and
     // `&fibDispatch` in slot `CTX_ENTRY`, both callee-saved registers, which
-    // `swapContext` loads on the first entry. `CTX_FP`, `CTX_PC` and `CTX_SP`
-    // are the frame pointer, the resume address and the stack pointer.
-    // SP-in ≠ SP-out of `swapContext` by design. A naked fn has no frame, so
-    // the asm reads `from` and `to` straight from the C-ABI argument registers.
+    // `swapContext` loads on the first entry. `CTX_FP` and `CTX_SP` are the
+    // frame pointer and the stack pointer; `bootFrame` writes the first resume
+    // address. SP-in ≠ SP-out of `swapContext` by design. A naked fn has no
+    // frame, so the asm reads `from` and `to` straight from the C-ABI argument
+    // registers.
     inline if @host.arch == .x86_64 {
-        // rbx, rbp, r12..r15, rsp, the resume address, then the MXCSR in bits
-        // 0..31 and the x87 control word in bits 32..47 of slot `CTX_FPU`.
-        FiberCtx :: struct { regs: [9]u64; }
+        // rbx, rbp, r12..r15, rsp. The saved rsp points at the resume address,
+        // the return address of the call of `swapContext`, and the 4 bytes 8
+        // below it hold the MXCSR: a suspended stack is not used, so the red
+        // zone keeps them. The x87 control word is not switched.
+        FiberCtx :: struct { regs: [7]u64; }
         CTX_FIBER :: 0;
         CTX_FP    :: 1;
         CTX_ENTRY :: 2;
         CTX_SP    :: 6;
-        CTX_PC    :: 7;
-        CTX_FPU   :: 8;
-        // The MXCSR and x87 control word that a new thread starts with: all
-        // floating-point exceptions masked, round to nearest, x87 extended
-        // precision.
-        FPU_INIT  : u64 : 0x037F_0000_1F80;
+        // The MXCSR that a new thread starts with: all floating-point
+        // exceptions masked, round to nearest.
+        MXCSR_INIT : u32 : 0x1F80;
 
-        // rdi = from, rsi = to. The saved rsp is the one past the return
-        // address, and the resume address is that return address: a resumed
-        // context goes on as if its call of `swapContext` returned.
+        // rdi = from, rsi = to. A resumed context goes on as if its call of
+        // `swapContext` returned. `ldmxcsr` runs only where the MXCSR of `to`
+        // differs from the one of `from`.
         swapContext :: (from: *FiberCtx, to: *FiberCtx) abi(.naked) {
             asm volatile {
                 @string ASM
@@ -710,29 +710,38 @@ sched :: scope {
                 movq %r13, 24(%rdi)
                 movq %r14, 32(%rdi)
                 movq %r15, 40(%rdi)
-                leaq 8(%rsp), %rax
-                movq %rax, 48(%rdi)
-                movq (%rsp), %rax
-                movq %rax, 56(%rdi)
-                stmxcsr 64(%rdi)
-                fnstcw 68(%rdi)
+                movq %rsp, 48(%rdi)
+                stmxcsr -8(%rsp)
+                movl -8(%rsp), %eax
+                movq 48(%rsi), %rsp
+                cmpl -8(%rsp), %eax
+                je 1f
+                ldmxcsr -8(%rsp)
+1:
                 movq 0(%rsi), %rbx
                 movq 8(%rsi), %rbp
                 movq 16(%rsi), %r12
                 movq 24(%rsi), %r13
                 movq 32(%rsi), %r14
                 movq 40(%rsi), %r15
-                ldmxcsr 64(%rsi)
-                fldcw 68(%rsi)
-                movq 48(%rsi), %rsp
-                jmpq *56(%rsi)
+                popq %rcx
+                jmpq *%rcx
 ASM
             };
         }
 
-        // The first entry runs on the 16-aligned stack top, so the `call`
-        // gives `fibDispatch` the entry alignment of the ABI. `fibDispatch`
-        // never returns.
+        // The first context of a stack whose 16-aligned top is `top`: the
+        // trampoline starts at `top`, so its `call` gives the entry alignment
+        // of the ABI.
+        bootFrame :: (ctx: *FiberCtx, top: u64) {
+            pc : *u64 = @reinterpret(*u64, top - 8);
+            pc.* = @reinterpret(u64, fibTramp);
+            mx : *u32 = @reinterpret(*u32, top - 16);
+            mx.* = MXCSR_INIT;
+            ctx.regs[CTX_SP] = top - 8;
+        }
+
+        // `fibDispatch` never returns.
         fibTramp :: () abi(.naked) {
             asm volatile {
                 @string T
@@ -751,6 +760,11 @@ T
         CTX_FP    :: 10;
         CTX_PC    :: 11;
         CTX_SP    :: 12;
+
+        bootFrame :: (ctx: *FiberCtx, top: u64) {
+            ctx.regs[CTX_PC] = @reinterpret(u64, fibTramp);
+            ctx.regs[CTX_SP] = top;
+        }
 
         // x0 = from, x1 = to.
         swapContext :: (from: *FiberCtx, to: *FiberCtx) abi(.naked) {
@@ -872,9 +886,7 @@ T
         f.ctx.regs[CTX_FIBER] = @reinterpret(usize, f);
         f.ctx.regs[CTX_ENTRY] = @reinterpret(u64, fibDispatch);
         f.ctx.regs[CTX_FP] = 0;
-        f.ctx.regs[CTX_PC] = @reinterpret(u64, fibTramp);
-        f.ctx.regs[CTX_SP] = f.stack.top;
-        inline if @host.arch == .x86_64 { f.ctx.regs[CTX_FPU] = FPU_INIT; }
+        bootFrame(*f.ctx, f.stack.top);
 
         f.state = .ready;
         enqueue(self, f);
