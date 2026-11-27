@@ -1,0 +1,204 @@
+@import "modules/std.sx";
+@import "modules/std/fmt.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/atomic.sx";
+@import "modules/std/test.sx";
+@import "modules/platform/types.sx";
+@import "modules/platform/android.sx";
+@import "modules/platform/testdata/android_stubs.sx";
+
+androidRenderThreadTest :: scope {
+    FakeWindow :: struct { name: string; width: i32; height: i32; }
+    FakeSurface :: struct { window: *FakeWindow; }
+
+    gFirst := FakeWindow{ name = "the first window", width = 1080, height = 2400 };
+    gSecond := FakeWindow{ name = "the second window", width = 2400, height = 1080 };
+    gDisplay : i64 = 0;
+    gConfig : i64 = 0;
+    gContext : i64 = 0;
+    gClass : i64 = 0;
+
+    gFirstFrames : atomic.Atomic(i64) = .{ value = 0 };
+    gSecondFrames : atomic.Atomic(i64) = .{ value = 0 };
+    gFrameW : atomic.Atomic(i32) = .{ value = 0 };
+    gFrameH : atomic.Atomic(i32) = .{ value = 0 };
+
+    gPlat : *AndroidPlatform = null;
+    gOut : *test.Golden = null;
+    gLogMu : c.MutexBuf = .{};
+    gTable : [229]*void = ---;
+    gTablePtr : *void = null;
+
+    log :: ($fmt: string, ..$args) {
+        c.pthread_mutex_lock(*gLogMu);
+        defer c.pthread_mutex_unlock(*gLogMu);
+        out := gOut;
+        @insert buildFormat(fmt, "out");
+    }
+
+    fakeGetDisplay :: (id: u64) -> *void export "eglGetDisplay" { (*gDisplay).(*void) }
+    fakeInitialize :: (d: *void, major: *i32, minor: *i32) -> u32 export "eglInitialize" { 1 }
+    fakeChooseConfig :: (d: *void, attrs: *i32, configs: **void, size: i32, count: *i32) -> u32 export "eglChooseConfig" {
+        configs.* = (*gConfig).(*void);
+        count.* = 1;
+        1
+    }
+    fakeConfigAttrib :: (d: *void, cfg: *void, attr: i32, value: *i32) -> u32 export "eglGetConfigAttrib" {
+        value.* = 1;
+        1
+    }
+    fakeCreateContext :: (d: *void, cfg: *void, share: *void, attrs: *i32) -> *void export "eglCreateContext" {
+        log("  EGL makes the context\n");
+        (*gContext).(*void)
+    }
+    fakeCreateWindowSurface :: (d: *void, cfg: *void, window: *void, attrs: *i32) -> ?*void export "eglCreateWindowSurface" {
+        w := window.(*FakeWindow);
+        log("  EGL makes a surface on {}\n", w.name);
+        mem.make(context.allocator, FakeSurface{ window = w })
+    }
+    fakeMakeCurrent :: (d: *void, draw: *void, read: *void, ctx: *void) -> u32 export "eglMakeCurrent" {
+        if draw == null {
+            log("  the context lets go of its surface\n");
+        } else {
+            log("  the context is current on {}'s surface\n", draw.(*FakeSurface).window.name);
+        }
+        1
+    }
+    fakeSwapInterval :: (d: *void, interval: i32) -> u32 export "eglSwapInterval" { 1 }
+    fakeSwapBuffers :: (d: *void, surface: *void) -> u32 export "eglSwapBuffers" {
+        frames := if surface.(*FakeSurface).window == *gFirst then *gFirstFrames else *gSecondFrames;
+        frames.fetchAdd(1, .seqCst);
+        1
+    }
+    fakeDestroySurface :: (d: *void, surface: *void) -> u32 export "eglDestroySurface" {
+        s := surface.(*FakeSurface);
+        log("  EGL destroys {}'s surface\n", s.window.name);
+        mem.free(context.allocator, s);
+        1
+    }
+    fakeDestroyContext :: (d: *void, ctx: *void) -> u32 export "eglDestroyContext" {
+        log("  EGL destroys the context\n");
+        1
+    }
+    fakeTerminate :: (d: *void) -> u32 export "eglTerminate" {
+        log("  EGL terminates\n");
+        1
+    }
+    fakeFromSurface :: (env: *void, surface: *void) -> ?*void export "ANativeWindow_fromSurface" { surface }
+    fakeRelease :: (window: *void) -> void export "ANativeWindow_release" {
+        log("  {} is released\n", window.(*FakeWindow).name);
+    }
+    fakeGetWidth :: (window: *void) -> i32 export "ANativeWindow_getWidth" { window.(*FakeWindow).width }
+    fakeGetHeight :: (window: *void) -> i32 export "ANativeWindow_getHeight" { window.(*FakeWindow).height }
+    fakeSetGeometry :: (window: *void, w: i32, h: i32, format: i32) -> i32 export "ANativeWindow_setBuffersGeometry" { 0 }
+    fakeLog :: (prio: i32, tag: *u8, text: *u8) -> i32 export "__android_log_print" {
+        log("  log: {}", @reinterpret([*:0]u8, text)[0..]);
+        0
+    }
+
+    fakeFindClass :: (env: *void, name: [*:0]u8) -> *void abi(.c) { androidStubs.internClass(name) }
+    fakeObjectClass :: (env: *void, obj: *void) -> *void abi(.c) { androidStubs.intern("class", "object") }
+    fakeRef :: (env: *void, ref: *void) -> *void abi(.c) { ref }
+    fakeDropRef :: (env: *void, ref: *void) abi(.c) { }
+    fakeGetMethodID :: (env: *void, cls: *void, name: [*:0]u8, sig: [*:0]u8) -> *void abi(.c) { androidStubs.internMethod(name, sig) }
+    fakeCallObjectMethod :: (env: *void, obj: *void, mid: *void, ...) -> *void abi(.c) { obj }
+    fakeExceptionCheck :: (env: *void) -> u8 abi(.c) { 0 }
+
+    frame :: () {
+        fc := gPlat.beginFrame();
+        gFrameW.store(fc.pixelW, .seqCst);
+        gFrameH.store(fc.pixelH, .seqCst);
+        gPlat.endFrame();
+    }
+
+    appMain :: () {
+        log("  the app's main runs\n");
+        gPlat.runFrameLoop(frame);
+        gPlat.shutdown();
+    }
+
+    surfaceCreated :: (env: *void, window: *FakeWindow) {
+        log("surfaceCreated on {}:\n", window.name);
+        push .{ jni = env } {
+            sxAndroidAttachWindow(gPlat, env, window.(*void).(*SurfaceHolder));
+            sxAndroidStartRenderThread(gPlat, appMain);
+        }
+    }
+
+    surfaceDestroyed :: () {
+        log("surfaceDestroyed:\n");
+        sxAndroidDetachWindow(gPlat);
+        log("  surfaceDestroyed returns\n");
+    }
+
+    awaitFrames :: (frames: *atomic.Atomic(i64), window: *FakeWindow) {
+        waited := 0;
+        while frames.load(.seqCst) < 3 and waited < 10000 {
+            c.usleep(1000);
+            waited += 1;
+        }
+        if frames.load(.seqCst) < 3 {
+            log("  no frame draws into {}\n", window.name);
+        } else {
+            log("  frames draw into {}, at {} by {} pixels\n", window.name, gFrameW.load(.seqCst), gFrameH.load(.seqCst));
+        }
+    }
+
+    drawn :: () -> i64 { gFirstFrames.load(.seqCst) + gSecondFrames.load(.seqCst) }
+}
+
+@test("Android render thread pauses without a surface and resumes into the next window", serial = true) {
+    arena := mem.Arena.init(context.allocator, 64 * 1024);
+    defer arena.deinit();
+    push .{ allocator = arena } {
+        g := test.Golden.init();
+        defer g.deinit();
+        c.pthread_mutex_init(*androidRenderThreadTest.gLogMu, null);
+        androidRenderThreadTest.gOut = *g;
+        androidRenderThreadTest.gFirstFrames.store(0, .seqCst);
+        androidRenderThreadTest.gSecondFrames.store(0, .seqCst);
+        androidRenderThreadTest.gFrameW.store(0, .seqCst);
+        androidRenderThreadTest.gFrameH.store(0, .seqCst);
+        defer { androidRenderThreadTest.gOut = null; }
+
+        androidRenderThreadTest.gTable[6] = @reinterpret(*void, androidRenderThreadTest.fakeFindClass);
+        androidRenderThreadTest.gTable[21] = @reinterpret(*void, androidRenderThreadTest.fakeRef);
+        androidRenderThreadTest.gTable[22] = @reinterpret(*void, androidRenderThreadTest.fakeDropRef);
+        androidRenderThreadTest.gTable[23] = @reinterpret(*void, androidRenderThreadTest.fakeDropRef);
+        androidRenderThreadTest.gTable[31] = @reinterpret(*void, androidRenderThreadTest.fakeObjectClass);
+        androidRenderThreadTest.gTable[33] = @reinterpret(*void, androidRenderThreadTest.fakeGetMethodID);
+        androidRenderThreadTest.gTable[34] = @reinterpret(*void, androidRenderThreadTest.fakeCallObjectMethod);
+        androidRenderThreadTest.gTable[228] = @reinterpret(*void, androidRenderThreadTest.fakeExceptionCheck);
+        androidRenderThreadTest.gTablePtr = (*androidRenderThreadTest.gTable[0]).(*void);
+        env := (*androidRenderThreadTest.gTablePtr).(*void);
+
+        plat := mem.make(context.allocator, AndroidPlatform{});
+        c.pthread_mutex_init(*plat.surfaceMutex, null);
+        c.pthread_cond_init(*plat.surfaceCond, null);
+        androidRenderThreadTest.gPlat = plat;
+        defer { androidRenderThreadTest.gPlat = null; }
+
+        androidRenderThreadTest.surfaceCreated(env, *androidRenderThreadTest.gFirst);
+        androidRenderThreadTest.awaitFrames(*androidRenderThreadTest.gFirstFrames, *androidRenderThreadTest.gFirst);
+
+        androidRenderThreadTest.surfaceDestroyed();
+        before := androidRenderThreadTest.drawn();
+        c.usleep(100000);
+        if androidRenderThreadTest.drawn() == before {
+            androidRenderThreadTest.log("  no frame draws while the app has no surface\n");
+        } else {
+            androidRenderThreadTest.log("  frames draw while the app has no surface\n");
+        }
+
+        androidRenderThreadTest.surfaceCreated(env, *androidRenderThreadTest.gSecond);
+        androidRenderThreadTest.awaitFrames(*androidRenderThreadTest.gSecondFrames, *androidRenderThreadTest.gSecond);
+
+        androidRenderThreadTest.surfaceDestroyed();
+        androidRenderThreadTest.log("stop:\n");
+        plat.stop();
+        c.pthread_join(plat.renderThread, null);
+        androidRenderThreadTest.log("  the render thread ends\n");
+
+        try g.expect("expected/android_render_thread.txt");
+    }
+}

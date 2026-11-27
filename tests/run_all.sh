@@ -56,6 +56,9 @@ run_check "ir-dump honours --target"          ./tests/ir_dump_target.sh
 run_check "install.sh verifies SHA256"        ./tests/install_sh.sh
 run_check "sx test CLI & runner"              ./tests/sx_test_cli.sh
 run_check "stdlib tests (sx test)"            ./zig-out/bin/sx test library/modules/std
+run_check "gpu tests (sx test)"               ./zig-out/bin/sx test library/modules/gpu
+run_check "ui tests (sx test)"                ./zig-out/bin/sx test library/modules/ui
+run_check "platform tests (sx test)"          ./zig-out/bin/sx test library/modules/platform
 
 if [[ $QUICK -eq 0 ]]; then
     # Rebuilds in every optimize mode. Debug-only testing is how both the

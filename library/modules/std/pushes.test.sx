@@ -1,0 +1,427 @@
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/json.sx";
+@import "modules/std/pushes.sx";
+@import "modules/std/test.sx";
+tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+
+CERT :: "library/modules/std/http/testdata/tls-transport/cert.pem";
+KEY  :: "library/modules/std/http/testdata/tls-transport/key.pem";
+
+apnsSuite :: scope {
+    P256_KEY :: @string PEM
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgbozQHgfJhJWzFZ5s
+HIXK4WyV830fVy9/uqQN6rIu/RahRANCAAQKsKUr7l6mysD8itrD3qQIbQvm9VoV
+JxFY8iPQFXAIregmB2jPm1N9mAcsITLgwSALtOUOoAXHNexe0M8gxSuK
+-----END PRIVATE KEY-----
+PEM;
+
+    TOKEN :: "6a7f0e4b7c5d2a1e9f8b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081";
+
+    Status :: struct {
+        code: string;
+        reason: string;
+    }
+
+    Answer :: enum {
+        status: Status;
+        goaway;
+    }
+
+    ANSWERS : [9]Answer : .[
+        .status{ code = "200", reason = "" },
+        .status{ code = "410", reason = "Unregistered" },
+        .status{ code = "403", reason = "ExpiredProviderToken" },
+        .status{ code = "200", reason = "" },
+        .status{ code = "400", reason = "BadTopic" },
+        .status{ code = "503", reason = "ServiceUnavailable" },
+        .status{ code = "403", reason = "InvalidProviderToken" },
+        .goaway,
+        .status{ code = "200", reason = "" },
+    ];
+
+    Gateway :: struct {
+        tls: *tlsp.TlsServer;
+        listener: i32;
+        log: StringBuilder;
+        pushes: i64 = 0;
+    }
+
+    Frame :: struct {
+        kind: i64;
+        flags: i64;
+        stream: i64;
+        payload: []u8;
+    }
+
+    Claims :: struct {
+        iss: string = "";
+        iat: i64 = 0;
+    }
+
+    readExact :: (conn: http.TlsConn, n: i64) -> ?[]u8 {
+        out := context.allocator.alloc(u8, n);
+        got := 0;
+        while got < n {
+            k, step := conn.read(*out[got], n - got);
+            if step != http.TlsStep.Done { return null; }
+            got += k;
+        }
+        out
+    }
+
+    readFrame :: (conn: http.TlsConn) -> ?Frame {
+        head := readExact(conn, 9) ?? { return null; };
+        length := (head[0].(i64) << 16) | (head[1].(i64) << 8) | head[2].(i64);
+        payload := readExact(conn, length) ?? { return null; };
+        Frame{
+            kind = head[3],
+            flags = head[4],
+            stream = (head[5].(i64) << 24) | (head[6].(i64) << 16) | (head[7].(i64) << 8) | head[8].(i64),
+            payload = payload,
+        }
+    }
+
+    writeFrame :: (conn: http.TlsConn, kind: i64, flags: i64, stream: i64, payload: []u8) {
+        head : [9]u8 = .[
+            (payload.len >> 16).(u8), (payload.len >> 8).(u8), payload.len.(u8), kind.(u8), flags.(u8),
+            (stream >> 24).(u8), (stream >> 16).(u8), (stream >> 8).(u8), stream.(u8),
+        ];
+        conn.write(*head[0], 9);
+        if payload.len > 0 { conn.write(payload.ptr, payload.len); }
+    }
+
+    greet :: (g: *Gateway) -> ?http.TlsConn {
+        addr : socket.SockAddr = ---;
+        addrLen : u32 = 16;
+        fd := socket.accept(g.listener, *addr, *addrLen);
+        conn := g.tls.accept(fd) ?? { return null; };
+        if conn.handshake() != http.TlsStep.Done { return null; }
+        if readExact(conn, 24) == null { return null; }
+        writeFrame(conn, 0x4, 0, 0, .[]);
+        g.log.write("a connection\n");
+        conn
+    }
+
+    takePush :: (g: *Gateway, conn: http.TlsConn, decoder: *http.HpackDecoder) -> ?i64 {
+        stream := 0;
+        while true {
+            f := readFrame(conn) ?? { return null; };
+            if f.kind == 0x1 {
+                stream = f.stream;
+                fields : List(http.H2Header) = .{};
+                decoder.decode(f.payload, *fields) catch { return null; };
+                if g.pushes == 0 {
+                    for h in fields.items {
+                        if h.name == "authorization" {
+                            token := h.value["bearer ".len ..];
+                            dot := 0;
+                            while token[dot] != '.' { dot += 1; }
+                            header := encoding.decodeBase64Url(token[..dot])?!;
+                            rest := token[dot + 1 ..];
+                            dot = 0;
+                            while rest[dot] != '.' { dot += 1; }
+                            claims := json.parse(Claims, encoding.decodeBase64Url(rest[..dot])?!) catch { return null; };
+                            signature := encoding.decodeBase64Url(rest[dot + 1 ..])?!;
+                            age := time.nowSecs() - claims.iat;
+                            g.log.write(format("  {}: {} {}, issuer {}, issued now: {}, signature {} bytes\n", h.name, h.value[.."bearer".len],
+                                string{ ptr = header.ptr, len = header.len }, claims.iss, age >= 0 and age < 60, signature.len));
+                        } else {
+                            g.log.write(format("  {}: {}\n", h.name, h.value));
+                        }
+                    }
+                }
+                g.pushes += 1;
+            } else if f.kind == 0x0 {
+                g.log.write(format("  body {}\n", string{ ptr = f.payload.ptr, len = f.payload.len }));
+                if (f.flags & 1) != 0 { return stream; }
+            }
+        }
+        null
+    }
+
+    gatewayMain :: (arg: *void) -> *void abi(.c) {
+        g : *Gateway = arg;
+        gpa := GPA.init();
+        push .{ allocator = gpa } {
+            conn := greet(g) ?? { return null; };
+            decoder := http.HpackDecoder.init();
+            for answer in ANSWERS {
+                stream := takePush(g, conn, *decoder) ?? { return null; };
+                match answer {
+                    case .status: |s| {
+                        fields : [2]http.H2Header = .[.{ name = ":status", value = s.code }, .{ name = "apns-id", value = "00000000-0000-0000-0000-000000000001" }];
+                        if s.reason.len == 0 {
+                            writeFrame(conn, 0x1, 0x4 | 0x1, stream, http.hpackEncode(fields[..]));
+                        } else {
+                            writeFrame(conn, 0x1, 0x4, stream, http.hpackEncode(fields[..]));
+                            writeFrame(conn, 0x0, 0x1, stream, format("{{\"reason\":\"{}\"}}", s.reason));
+                        }
+                    }
+                    case .goaway: {
+                        away : [8]u8 = .[0, 0, 0, (stream - 2).(u8), 0, 0, 0, 0];
+                        writeFrame(conn, 0x7, 0, 0, away[..]);
+                        conn.close();
+                        g.log.write("  goaway\n");
+                        conn = greet(g) ?? { return null; };
+                        decoder = http.HpackDecoder.init();
+                    }
+                }
+            }
+            conn.close();
+        }
+        null
+    }
+
+    sent :: (out: *StringBuilder, apns: *pushes.Apns, token: string, message: pushes.Message) {
+        apns.send(token, message) catch |e| match e {
+            case .Rejected: |r| {
+                test.printTo(out, "{}: rejected {} {}\n", message.title, r.status, r.reason);
+                return;
+            }
+            else: {
+                test.printTo(out, "{}: {}\n", message.title, @errorName(e));
+                return;
+            }
+        };
+        test.printTo(out, "{}: sent\n", message.title);
+    }
+
+    @test("APNs sends alerts, retries expired token and GOAWAY, and maps refusals") {
+        ts : tlsp.TlsServer = .{};
+        try ts.setupFiles(CERT, KEY, context.allocator);
+        defer ts.deinit();
+        ts.setAlpn(.["h2"]);
+        listener := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+        defer c.close(listener);
+        addr, _ := socket.parseAddr("127.0.0.1", 0);
+        socket.bindTo(listener, *addr);
+        socket.listen(listener, 4);
+        port := socket.localPort(listener)?!;
+        gateway := Gateway{ tls = *ts, listener = listener, log = StringBuilder.init() };
+        t := try thread.Thread.spawn(gatewayMain, *gateway);
+
+        transcript := StringBuilder.init();
+        tracker := mem.TrackingAllocator.init(context.allocator);
+        push .{ allocator = tracker } {
+            apns : pushes.Apns = ---;
+            try apns.setup(.{ key = P256_KEY, keyId = "ABC123DEFG", teamId = "DEF123GHIJ", topic = "co.example.app" }, .insecure,
+                       .{ host = "127.0.0.1", port = port });
+            sent(*transcript, *apns, TOKEN, .{ title = "delivered", body = "Ana played e4", badge = 3, id = "match-42" });
+            sent(*transcript, *apns, "0f0f", .{ title = "gone", body = "b" });
+            sent(*transcript, *apns, "not hex", .{ title = "no token", body = "b" });
+            sent(*transcript, *apns, TOKEN, .{ title = "signed again", body = "b" });
+            sent(*transcript, *apns, TOKEN, .{ title = "bad topic", body = "b" });
+            sent(*transcript, *apns, TOKEN, .{ title = "busy", body = "b" });
+            sent(*transcript, *apns, TOKEN, .{ title = "wrong key", body = "b" });
+            sent(*transcript, *apns, TOKEN, .{ title = "reconnected", body = "b" });
+            apns.deinit();
+        }
+        t.join();
+        gwText := gateway.log.finish();
+        defer mem.free(context.allocator, gwText);
+        clientText := transcript.finish();
+        defer mem.free(context.allocator, clientText);
+
+        try test.expectEqual(tracker.leakCount(), 0);
+        try test.expectEqual(clientText, "delivered: sent\ngone: Error.Unregistered\nno token: Error.Unregistered\nsigned again: sent\nbad topic: rejected 400 BadTopic\nbusy: Error.Unavailable\nwrong key: Error.Credentials\nreconnected: sent\n");
+        try test.expectEqual(gwText, "a connection\n  :method: POST\n  :scheme: https\n  :authority: 127.0.0.1\n  :path: /3/device/6a7f0e4b7c5d2a1e9f8b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081\n  authorization: bearer {\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"ABC123DEFG\"}, issuer DEF123GHIJ, issued now: true, signature 64 bytes\n  apns-topic: co.example.app\n  apns-push-type: alert\n  apns-priority: 10\n  apns-collapse-id: match-42\n  body {\"aps\":{\"alert\":{\"title\":\"delivered\",\"body\":\"Ana played e4\"},\"sound\":\"default\",\"badge\":3}}\n  body {\"aps\":{\"alert\":{\"title\":\"gone\",\"body\":\"b\"},\"sound\":\"default\"}}\n  body {\"aps\":{\"alert\":{\"title\":\"signed again\",\"body\":\"b\"},\"sound\":\"default\"}}\n  body {\"aps\":{\"alert\":{\"title\":\"signed again\",\"body\":\"b\"},\"sound\":\"default\"}}\n  body {\"aps\":{\"alert\":{\"title\":\"bad topic\",\"body\":\"b\"},\"sound\":\"default\"}}\n  body {\"aps\":{\"alert\":{\"title\":\"busy\",\"body\":\"b\"},\"sound\":\"default\"}}\n  body {\"aps\":{\"alert\":{\"title\":\"wrong key\",\"body\":\"b\"},\"sound\":\"default\"}}\n  body {\"aps\":{\"alert\":{\"title\":\"reconnected\",\"body\":\"b\"},\"sound\":\"default\"}}\n  goaway\na connection\n  body {\"aps\":{\"alert\":{\"title\":\"reconnected\",\"body\":\"b\"},\"sound\":\"default\"}}\n");
+    }
+}
+
+fcmSuite :: scope {
+    RSA_KEY :: @string PEM
+-----BEGIN PRIVATE KEY-----
+MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQD9Wz34yiDjRfIV
+LcHCDsQ4UZkfC7uunjRNlCSCCpkuCI0khKaEGwHmo98DFZlqyu2lppnYdng5UthU
+AoZbQJ6359CcT57vH+jK+9rQDl0xEWJMfyoPOK0J70FGGY9OrEzsNzuddczqfjET
+cKn7KYKqdNJqJo7L2DWsvxNkKBQneFPsQo/vdBqJkqtwP52borV7fjIQxBcdUTsL
+8WpRg0bOCXGHkjpMuz1P9VH0QYbAo2KYf/P3J7gge6rm7tQ3M4ATgx2+dth3nld4
+O4noE0YrllHK4fqkmYaXCS6hab/6va//f1pDfmL6BWQYEEO7w42apPwsv/kAl4ow
+O+1RNeG1AgMBAAECggEABdx8sGBGEYFL6pyD4oWX7tudvhT16GzFi1Pq4k1KIkFV
+Y+u5Cc5cJWX+Iff3yXuHXZvfQZ2VW3IktLuC4zfj/sowo8/IaVd6JGleNGOuA+rB
+35YuNsBEvzmXRNQQ4izknK8MbzCgpyjN4YQWPUwbt0N7ngllUqbzsEWStnBM7brJ
+oZi7iWMjoia30GY8GDXxev0iAPjtSBLoTEMJV7N/avco1cGc7IEcftwNbBZDsZUt
+ks2XlCMNq/7ExfYwURQR0pXuBaiIfgzf92AP3lghobDNp+8TXkeXetklOWPsQpPd
+5X7WsvZcQZkNuIz3lczKJ1kYmbuBzv8Bo4IjSZ0agQKBgQD/fImISznDGiLYl55L
+PcaA44iQD/BXyxKQzeja550zoaoPxuxEcCWZ3JlLRZ7oemyXsUyj/1lhd/X/yQiH
+9UFPIRTm32bDoHsJDuMeb6FiWHfjydJna2PtirfqZ+CCzJ4UzUzxU7hvk1X232wq
+WgGW/NYJcurvOnZYVcMfGbXMwQKBgQD93ZvaZgGbAmo6uTdmRYoysQOexwI/+4KQ
+J7BuwgkeYTVmm2Xv4Dyn/Huxj0+N8zglJ6wHm0ik4el3xs8loYhXRvO500pdSixW
+OHzSSTIngYx1lyBopGfe0fWu2HPTickwbHc11nbdiuD1IBkr6PDTgE1sUxlNOkym
+aVqlAPst9QKBgQD2R0+wkYtp1lz22xkdQLyEbFGtRaASkVAhREyOEC0Ko3Fy6ffB
+dTXZ3rvqwn8PbUwW4jOV90Vq3p/FZT4TCUlehO5IK9w9Agr4TWCEa2lviwZvD5MC
+XJQkXM8zZ9UVYTeVp93e2Cx3adi5NOBo5wCXUrzkuOFdoMaKGooQBdGpQQKBgQCG
+6BxpnCmgQVFIcaLyE2RUeeMNnn4gmDyS9LR6t1x3K3tgUpaCOeyh7Lei7SB+s9CT
+VhjCVg/tpywVfa4ZNlUo5Eii6JitKLyU+SHD8ifX/K0y1CPh1/Rm4baoutgagy9K
+L2nOT3ENXD8dpHgb8IcCLj12olZgxulyyavk4beZfQKBgQDzZ8bNntfhEuddA6dA
++2GorI6YfJ7lH+3houdwn7SYJ8AfDgdW/24ZeHDswsOKVmZKuvbNQ+n+Mdy4WpWp
+1L7c5c3ojBsnyWOo/dqklPMNgcGzvWi2sDQsVBd0Mcbq0+J2QbjuXrwYwgCyHDB4
+jaDqtJpgTsR5a/sV2RaQuaNG2A==
+-----END PRIVATE KEY-----
+PEM;
+
+    gLog : StringBuilder = ---;
+    gGrants : i64 = 0;
+    gStaleSeen : bool = false;
+    gTokenUri : string = "";
+
+    Claims :: struct {
+        iss: string = "";
+        scope: string = "";
+        aud: string = "";
+        iat: i64 = 0;
+        exp: i64 = 0;
+    }
+
+    Sent :: struct {
+        message: struct { token: string = ""; } = .{};
+    }
+
+    jwtPart :: (token: string, part: i64) -> string {
+        at := 0;
+        for _ in 0..part {
+            while token[at] != '.' { at += 1; }
+            at += 1;
+        }
+        end := at;
+        while end < token.len and token[end] != '.' { end += 1; }
+        bytes := encoding.decodeBase64Url(token[at..end])?!;
+        string{ ptr = bytes.ptr, len = bytes.len }
+    }
+
+    hToken :: (rc: *http.RouteCtx) {
+        assertion := rc.formGet("assertion");
+        claims := json.parse(Claims, jwtPart(assertion, 1)) catch { rc.resp.setStatus(400); return; };
+        age := time.nowSecs() - claims.iat;
+        gLog.write(format("token: {} {}\n  issuer {}\n  scope {}\n  audience the token URI: {}\n  issued now: {}, lasts {} s\n",
+            rc.formGet("grant_type"), jwtPart(assertion, 0), claims.iss, claims.scope, claims.aud == gTokenUri, age >= 0 and age < 60, claims.exp - claims.iat));
+        gGrants += 1;
+        rc.resp.setContentType("application/json");
+        rc.resp.body = format("{{\"access_token\":\"at-{}\",\"expires_in\":3599,\"token_type\":\"Bearer\"}}", gGrants);
+    }
+
+    refuse :: (rc: *http.RouteCtx, status: i64, code: string) {
+        rc.resp.setStatus(status);
+        rc.resp.setContentType("application/json");
+        rc.resp.body = format("{{\"error\":{{\"code\":{},\"message\":\"refused\",\"status\":\"FAILED\",\"details\":[{{\"@type\":\"type.googleapis.com/google.firebase.fcm.v1.FcmError\",\"errorCode\":\"{}\"}}]}}}}", status, code);
+    }
+
+    hSend :: (rc: *http.RouteCtx) {
+        sent := json.parse(Sent, rc.req.body) catch { rc.resp.setStatus(400); return; };
+        token := sent.message.token;
+        gLog.write(format("send {} under {}\n", rc.req.path, http.findHeader(rc.req, "authorization")));
+        if token == "fresh" {
+            gLog.write(format("  {}\n  {}\n", http.findHeader(rc.req, "content-type"), rc.req.body));
+            rc.resp.setContentType("application/json");
+            rc.resp.body = "{\"name\":\"projects/sx-test/messages/1\"}";
+            return;
+        }
+        gLog.write(format("  to {}\n", token));
+        if token == "gone" { refuse(rc, 404, "UNREGISTERED"); return; }
+        if token == "elsewhere" { refuse(rc, 403, "SENDER_ID_MISMATCH"); return; }
+        if token == "malformed" { refuse(rc, 400, "INVALID_ARGUMENT"); return; }
+        if token == "busy" { refuse(rc, 503, "UNAVAILABLE"); return; }
+        if token == "stale" and !gStaleSeen {
+            gStaleSeen = true;
+            rc.resp.setStatus(401);
+            rc.resp.setContentType("application/json");
+            rc.resp.body = "{\"error\":{\"code\":401,\"message\":\"expired\",\"status\":\"UNAUTHENTICATED\"}}";
+            return;
+        }
+        rc.resp.setContentType("application/json");
+        rc.resp.body = "{\"name\":\"projects/sx-test/messages/2\"}";
+    }
+
+    srvEntry :: (arg: *void) -> *void abi(.c) {
+        srv : *http.Server = arg;
+        gpa := GPA.init();
+        push .{ allocator = gpa } { srv.run(); }
+        null
+    }
+
+    tokenUri :: (port: i64) -> string => format("https://127.0.0.1:{}/token", port);
+
+    account :: (port: i64) -> string {
+        out := StringBuilder.init();
+        w := json.Writer.init(out);
+        out.write("{\"type\":\"service_account\",\"project_id\":\"sx-test\",\"private_key_id\":\"key-1\",\"private_key\":");
+        w.str(RSA_KEY);
+        out.write(",\"client_email\":\"sender@sx-test.iam.gserviceaccount.com\",\"token_uri\":");
+        uri := tokenUri(port);
+        w.str(uri);
+        mem.free(context.allocator, uri);
+        out.write("}");
+        out.finish()
+    }
+
+    sent :: (out: *StringBuilder, fcm: *pushes.Fcm, token: string, message: pushes.Message) {
+        fcm.send(token, message) catch |e| match e {
+            case .Rejected: |r| {
+                test.printTo(out, "{}: rejected {} {}\n", token, r.status, r.reason);
+                return;
+            }
+            else: {
+                test.printTo(out, "{}: {}\n", token, @errorName(e));
+                return;
+            }
+        };
+        test.printTo(out, "{}: sent\n", token);
+    }
+
+    @test("FCM sends through the v1 API under an OAuth token and refreshes on 401") {
+        gLog = StringBuilder.init();
+        gGrants = 0;
+        gStaleSeen = false;
+
+        ts : tlsp.TlsServer = .{};
+        try ts.setupFiles(CERT, KEY, context.allocator);
+        defer ts.deinit();
+        router := http.Router.init(0);
+        defer router.deinit();
+        router.post("/token", hToken);
+        router.post("/v1/projects/sx-test/messages:send", hSend);
+        cfg : http.Config = .{ port = 0, threadPoolCount = 1 };
+        cfg.tls = *ts;
+        srv := try http.Server.init(cfg, http.dispatch, @reinterpret(usize, *router));
+        t := try thread.Thread.spawn(srvEntry, *srv);
+        port := srv.cfg.port;
+        gTokenUri = tokenUri(port);
+        defer mem.free(context.allocator, gTokenUri);
+
+        transcript := StringBuilder.init();
+        tracker := mem.TrackingAllocator.init(context.allocator);
+        push .{ allocator = tracker } {
+            text := account(port);
+            endpoint := format("https://127.0.0.1:{}", port);
+            fcm : pushes.Fcm = ---;
+            try fcm.setup(text, .insecure, endpoint);
+            keyless : pushes.Fcm = ---;
+            keyless.setup("{\"project_id\":\"sx-test\",\"client_email\":\"sender@sx-test.iam.gserviceaccount.com\"}", .insecure, endpoint) catch |e| {
+                test.printTo(*transcript, "keyless: {}\n", @errorName(e));
+            };
+            mem.free(context.allocator, text);
+            mem.free(context.allocator, endpoint);
+            sent(*transcript, *fcm, "fresh", .{ title = "Your move", body = "Ana played e4", badge = 3, id = "match-42" });
+            sent(*transcript, *fcm, "gone", .{ title = "t", body = "b" });
+            sent(*transcript, *fcm, "elsewhere", .{ title = "t", body = "b" });
+            sent(*transcript, *fcm, "malformed", .{ title = "t", body = "b" });
+            sent(*transcript, *fcm, "busy", .{ title = "t", body = "b" });
+            sent(*transcript, *fcm, "stale", .{ title = "t", body = "b" });
+            fcm.deinit();
+        }
+        srv.stop();
+        t.join();
+        srv.close();
+
+        clientText := transcript.finish();
+        defer mem.free(context.allocator, clientText);
+        serverText := gLog.finish();
+        defer mem.free(context.allocator, serverText);
+
+        try test.expectEqual(tracker.leakCount(), 0);
+        try test.expectEqual(clientText, "keyless: SetupError.Account\nfresh: sent\ngone: Error.Unregistered\nelsewhere: Error.Unregistered\nmalformed: rejected 400 INVALID_ARGUMENT\nbusy: Error.Unavailable\nstale: sent\n");
+        try test.expectEqual(serverText, "token: urn:ietf:params:oauth:grant-type:jwt-bearer {\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"key-1\"}\n  issuer sender@sx-test.iam.gserviceaccount.com\n  scope https://www.googleapis.com/auth/firebase.messaging\n  audience the token URI: true\n  issued now: true, lasts 3600 s\nsend /v1/projects/sx-test/messages:send under Bearer at-1\n  application/json; charset=UTF-8\n  {\"message\":{\"token\":\"fresh\",\"notification\":{\"title\":\"Your move\",\"body\":\"Ana played e4\"},\"android\":{\"collapse_key\":\"match-42\",\"notification\":{\"tag\":\"match-42\",\"notification_count\":3}}}}\nsend /v1/projects/sx-test/messages:send under Bearer at-1\n  to gone\nsend /v1/projects/sx-test/messages:send under Bearer at-1\n  to elsewhere\nsend /v1/projects/sx-test/messages:send under Bearer at-1\n  to malformed\nsend /v1/projects/sx-test/messages:send under Bearer at-1\n  to busy\nsend /v1/projects/sx-test/messages:send under Bearer at-1\n  to stale\ntoken: urn:ietf:params:oauth:grant-type:jwt-bearer {\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"key-1\"}\n  issuer sender@sx-test.iam.gserviceaccount.com\n  scope https://www.googleapis.com/auth/firebase.messaging\n  audience the token URI: true\n  issued now: true, lasts 3600 s\nsend /v1/projects/sx-test/messages:send under Bearer at-2\n  to stale\n");
+    }
+}

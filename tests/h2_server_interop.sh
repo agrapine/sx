@@ -17,10 +17,10 @@ mkdir -p "$ROOT"
 (cd tests/h2-server-interop/client && go build -o "$ROOT/client" .)
 "$SX" build tests/h2-server-interop/server.sx -o "$ROOT/server"
 
-CERT=examples/http/1705-http-client-transport/cert.pem
+CERT=library/modules/std/http/testdata/tls-transport/cert.pem
 PORTS=$ROOT/ports
 rm -f "$PORTS"
-H2_INTEROP_CERT=$CERT H2_INTEROP_KEY=examples/http/1705-http-client-transport/key.pem \
+H2_INTEROP_CERT=$CERT H2_INTEROP_KEY=library/modules/std/http/testdata/tls-transport/key.pem \
     "$ROOT/server" > "$PORTS" &
 SERVER_PID=$!
 trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT

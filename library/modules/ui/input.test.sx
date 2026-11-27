@@ -1,0 +1,169 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/ui/input.sx";
+
+inputTest :: scope {
+    drainEvents :: (q: *InputQueue) -> string {
+        sb := StringBuilder.init(context.allocator);
+        q.drain(|e: *InputEvent|_{ sb = *sb } {
+            match e.* {
+                case .text: |t| { test.printTo(sb, "text:{};", t.text); }
+                case .composition: |cp| { test.printTo(sb, "comp:{}[{},{}];", cp.marked, cp.selectionStart, cp.selectionEnd); }
+                case .deleteBackward: |_| { sb.write("del;"); }
+                else: {}
+            }
+        });
+        sb.finish()
+    }
+
+    expectDrain :: (q: *InputQueue, expected: string) -> ! {
+        got := drainEvents(q);
+        defer mem.free(context.allocator, got);
+        try test.expectEqual(got, expected);
+    }
+
+    expectSession :: (s: *TextInputSession, committed: string, caret: i64, marked: string, mStart: i64, mEnd: i64) -> ! {
+        try test.expectEqual(s.committedText(), committed);
+        try test.expectEqual(s.caret, caret);
+        try test.expectEqual(s.markedText(), marked);
+        try test.expectEqual(s.markedSelStart, mStart);
+        try test.expectEqual(s.markedSelEnd, mEnd);
+    }
+}
+
+@test("text input session manages committed text, marked runs, selections, and UTF-16 offsets") {
+    queue := InputQueue.init(context.allocator);
+    defer queue.deinit();
+    tracker := mem.TrackingAllocator.init(context.allocator);
+    session : TextInputSession = ---;
+    push .{ allocator = tracker } { session = TextInputSession.init(*queue); }
+    doc := *session;
+
+    doc.insert("ab");
+    try inputTest.expectDrain(*queue, "text:ab;");
+    try inputTest.expectSession(doc, "ab", 2, "", 0, 0);
+
+    doc.setMarked("ㄱ", 3, 3);
+    doc.setMarked("가", 3, 3);
+    try inputTest.expectDrain(*queue, "comp:ㄱ[3,3];comp:가[3,3];");
+    try inputTest.expectSession(doc, "ab", 2, "가", 3, 3);
+
+    doc.commitMarked();
+    try inputTest.expectDrain(*queue, "text:가;");
+    try inputTest.expectSession(doc, "ab가", 5, "", 0, 0);
+
+    doc.commitMarked();
+    try test.expectEqual(queue.len, 0);
+
+    doc.deleteBackward();
+    try inputTest.expectDrain(*queue, "del;");
+    try inputTest.expectSession(doc, "ab", 2, "", 0, 0);
+
+    doc.setMarked("한글", 6, 6);
+    try inputTest.expectDrain(*queue, "comp:한글[6,6];");
+    doc.deleteBackward();
+    try inputTest.expectDrain(*queue, "comp:한[3,3];");
+    try inputTest.expectSession(doc, "ab", 2, "한", 3, 3);
+
+    doc.insert("!");
+    try inputTest.expectDrain(*queue, "text:!;");
+    try inputTest.expectSession(doc, "ab!", 3, "", 0, 0);
+
+    doc.setMarked("가", 3, 3);
+    try inputTest.expectDrain(*queue, "comp:가[3,3];");
+    doc.abandon();
+    try inputTest.expectDrain(*queue, "comp:[0,0];");
+    try test.expectEqual(doc.isComposing(), false);
+    try inputTest.expectSession(doc, "ab!", 3, "", 0, 0);
+
+    doc.select(1, 1);
+    doc.insert("-");
+    try inputTest.expectDrain(*queue, "text:-;");
+    try inputTest.expectSession(doc, "a-b!", 2, "", 0, 0);
+    doc.deleteBackward();
+    try inputTest.expectDrain(*queue, "del;");
+    try inputTest.expectSession(doc, "ab!", 1, "", 0, 0);
+
+    doc.select(1, 3);
+    doc.deleteBackward();
+    try inputTest.expectDrain(*queue, "del;del;");
+    try inputTest.expectSession(doc, "a", 1, "", 0, 0);
+    doc.select(0, 1);
+    doc.insert("가");
+    try inputTest.expectDrain(*queue, "del;text:가;");
+    try inputTest.expectSession(doc, "가", 3, "", 0, 0);
+
+    zeros : [4096]u8 = @default;
+    doc.insert(zeros[..]);
+    doc.setMarked(zeros[..2000], 0, 0);
+    queue.clear();
+    try test.expectEqual(doc.committedText().len, 4099);
+    try test.expectEqual(doc.markedText().len, 2000);
+
+    try test.expectEqual(utf16OffsetToBytes("가", 1), 3);
+    try test.expectEqual(bytesToUtf16Offset("가", 3), 1);
+    try test.expectEqual(utf16OffsetToBytes("a", 1), 1);
+    try test.expectEqual(bytesToUtf16Offset("a", 1), 1);
+
+    session.deinit();
+    try test.expectEqual(tracker.leakCount(), 0);
+}
+
+@test("coalesced pointer moves sum deltas at the latest position") {
+    q := InputQueue.init(context.allocator);
+    defer q.deinit();
+    q.push(.pointerMove(.{ pointer = .{ value = 1 }, position = .{ x = 12.0, y = 11.0 }, delta = .{ x = 2.0, y = 1.0 } }));
+    q.push(.pointerMove(.{ pointer = .{ value = 1 }, position = .{ x = 15.0, y = 10.0 }, delta = .{ x = 3.0, y = -1.0 } }));
+    try test.expectEqual(q.len, 1);
+
+    gotX : f32 = 0.0;
+    gotY : f32 = 0.0;
+    gotDx : f32 = 0.0;
+    gotDy : f32 = 0.0;
+    q.drain(|e: *InputEvent|_{ gotX = *gotX, gotY = *gotY, gotDx = *gotDx, gotDy = *gotDy } {
+        match e.* {
+            case .pointerMove: |p| {
+                gotX.* = p.position.x;
+                gotY.* = p.position.y;
+                gotDx.* = p.delta.x;
+                gotDy.* = p.delta.y;
+            }
+            else: {}
+        }
+    });
+    try test.expectEqual(gotX, 15.0);
+    try test.expectEqual(gotY, 10.0);
+    try test.expectEqual(gotDx, 5.0);
+    try test.expectEqual(gotDy, 0.0);
+}
+
+@test("text input session enforces scalar limit across inserts, commits, and replacements") {
+    queue := InputQueue.init(context.allocator);
+    defer queue.deinit();
+    doc := TextInputSession.init(*queue, 3);
+    defer doc.deinit();
+
+    doc.insert("가나다라");
+    try inputTest.expectDrain(*queue, "text:가나다;");
+    try test.expectEqual(doc.committedText(), "가나다");
+    try test.expectEqual(doc.scalarCount(), 3);
+
+    doc.insert("x");
+    try inputTest.expectDrain(*queue, "text:;");
+    try test.expectEqual(doc.committedText(), "가나다");
+    try test.expectEqual(doc.scalarCount(), 3);
+
+    doc.deleteBackward();
+    doc.setMarked("ab", 2, 2);
+    doc.commitMarked();
+    try inputTest.expectDrain(*queue, "del;comp:ab[2,2];text:a;");
+    try test.expectEqual(doc.committedText(), "가나a");
+    try test.expectEqual(doc.scalarCount(), 3);
+
+    doc.select(0, 3);
+    doc.insert("xy");
+    try inputTest.expectDrain(*queue, "del;text:x;");
+    try test.expectEqual(doc.committedText(), "x나a");
+    try test.expectEqual(doc.scalarCount(), 3);
+}
