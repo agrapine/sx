@@ -42,7 +42,7 @@ REQUIRE 1.3.
 ### What the server defends against (implemented + tested)
 
 Request parsing is hardened against the common malformed/malicious inputs
-(corpus: `examples/http/1669-http-parser-hardening`, `…1675-http-request-body`):
+(covered in `library/modules/std/http/wire.test.sx`):
 
 - **Request smuggling** — `Content-Length` + `Transfer-Encoding` together → 400;
   duplicate `Content-Length` → 400; duplicate `Transfer-Encoding` → 400;
@@ -63,9 +63,9 @@ Request parsing is hardened against the common malformed/malicious inputs
 - **Chunked decoding** is parsed strictly: bad hex, junk after the size, missing
   CRLFs → 400; extensions are ignored; trailers are consumed, never merged into
   the request headers.
-- **Memory safety** — start/stop/serve cycles are leak-free under an
-  allocation-counting gate (`examples/http/1670`), including pooled mode and
-  connections closed mid-stream or mid-handler.
+- **Memory safety** — start/stop/serve cycles are leak-free under the
+  test runner's leak detector (`library/modules/std/http/server.test.sx`),
+  including pooled mode and connections closed mid-stream or mid-handler.
 - **Backpressure** — a full handler pool sheds with 503 rather than growing
   unboundedly; streamed responses are bounded-memory.
 
