@@ -146,42 +146,59 @@ mem :: scope {
         // The bytes of the chunk, this header included. Fixed at creation.
         cap: i64;
         // The bytes past the header that allocations reserved. It grows past
-        // `cap` once the chunk is full: each thread that tries the full chunk
-        // adds its size and then moves on.
+        // the room of the chunk once the chunk is full: each thread that tries
+        // the full chunk adds its size and then moves on.
         endIndex: atomic.Atomic(i64);
+        // Makes the header 32 bytes, so each allocation is 16-byte aligned.
+        pad: i64 = 0;
 
         bytes :: (chunk: *ArenaChunk, at: i64) -> *void {
             buf : [*]u8 = @reinterpret([*]u8, chunk);
             *buf[@sizeOf(ArenaChunk) + at]
         }
+
+        room :: (chunk: *ArenaChunk) -> i64 {
+            chunk.cap - @sizeOf(ArenaChunk)
+        }
+    }
+
+    // The largest allocation of an arena: past it, the size of a chunk
+    // overflows.
+    ARENA_MAX :: 1 << 60;
+
+    // The size of a chunk for `size` bytes: `firstSize` for the first chunk
+    // where it holds them, else one and a half times the last chunk and
+    // `size`.
+    chunkLen :: (prevCap: i64, firstSize: i64, size: i64) -> i64 {
+        if prevCap == 0 and size <= firstSize { return @sizeOf(ArenaChunk) + firstSize; }
+        len := prevCap + @sizeOf(ArenaChunk) + size;
+        return len + len / 2;
     }
 
     // `allocBytes` is safe from any thread when the parent allocator is safe:
     // the chunk list is lock-free, and an allocation costs one atomic add.
-    // `reset`, `deinit`, `capacity` and `used` are not thread-safe.
+    // Each allocation is 16-byte aligned. The first chunk holds `size` bytes
+    // and is made at the first allocation. `reset`, `deinit`, `capacity` and
+    // `used` are not thread-safe.
     Arena :: struct {
         // The newest chunk. Its `next` chain holds the older chunks.
         head: atomic.Atomic(?*ArenaChunk);
         parent: Allocator;
+        firstSize: i64 = 0;
 
         init :: (parentAlloc: Allocator, size: i64) -> Arena {
-            self : Arena = .{ head = atomic.Atomic(?*ArenaChunk).init(null), parent = parentAlloc };
-            if chunk := self.newChunk(0, size) {
-                chunk.next = null;
-                chunk.endIndex.store(0, .relaxed);
-                self.head.store(chunk, .relaxed);
-            }
-            self
+            Arena{ head = atomic.Atomic(?*ArenaChunk).init(null), parent = parentAlloc, firstSize = alignUp(size, 16) }
         }
 
         // A chunk with room for `size` bytes past its header, its `endIndex`
         // and `next` unset. Null when the parent has no memory.
         newChunk :: (a: *Arena, prevCap: i64, size: i64) -> ?*ArenaChunk {
-            len := (prevCap + @sizeOf(ArenaChunk) + size + 16) * 3 / 2;
+            len := chunkLen(prevCap, a.firstSize, size);
             raw := a.parent.allocBytes(len);
             if raw == null { return null; }
             chunk := raw.(*ArenaChunk);
             chunk.cap = len;
+            chunk.pad = 0;
             chunk
         }
 
@@ -202,7 +219,7 @@ mem :: scope {
             total : i64 = 0;
             it := a.head.load(.relaxed);
             while chunk := it {
-                room := chunk.cap - @sizeOf(ArenaChunk);
+                room := chunk.room();
                 at := chunk.endIndex.load(.relaxed);
                 total += if at < room then at else room;
                 it = chunk.next;
@@ -235,21 +252,22 @@ mem :: scope {
 
     impl Allocator for Arena {
         allocBytes :: (self: *Arena, size: i64) -> *void {
-            aligned := alignUp(size, 8);
+            if size < 0 or size > ARENA_MAX { return null; }
+            aligned := alignUp(size, 16);
             first := self.head.load(.acquire);
             spare : ?*ArenaChunk = null;
             while true {
                 prevCap : i64 = 0;
                 if chunk := first {
-                    at := chunk.endIndex.fetchAdd(aligned, .acquire);
-                    if at + aligned <= chunk.cap - @sizeOf(ArenaChunk) {
+                    at := chunk.endIndex.fetchAdd(aligned, .relaxed);
+                    if at + aligned <= chunk.room() {
                         if s := spare { self.parent.deallocBytes(s); }
                         return chunk.bytes(at);
                     }
                     prevCap = chunk.cap;
                 }
                 if s := spare {
-                    if s.cap - @sizeOf(ArenaChunk) < aligned {
+                    if s.room() < aligned {
                         self.parent.deallocBytes(s);
                         spare = null;
                     }
@@ -268,6 +286,75 @@ mem :: scope {
             null
         }
         deallocBytes :: (self: *Arena, ptr: *void) {}
+    }
+
+    // An arena for one thread at a time: an allocation is a bump of an index,
+    // with no atomic operation. Each allocation is 16-byte aligned. The first
+    // chunk holds `size` bytes and is made at the first allocation.
+    LocalArena :: struct {
+        head: ?*ArenaChunk = null;
+        parent: Allocator;
+        firstSize: i64 = 0;
+        guard: OneThread = .{};
+
+        init :: (parentAlloc: Allocator, size: i64) -> LocalArena {
+            LocalArena{ parent = parentAlloc, firstSize = alignUp(size, 16) }
+        }
+
+        // Keeps the newest chunk and frees the others.
+        reset :: (a: *LocalArena) {
+            if first := a.head {
+                it := first.next;
+                while chunk := it {
+                    it = chunk.next;
+                    a.parent.deallocBytes(chunk);
+                }
+                first.next = null;
+                first.endIndex.store(0, .relaxed);
+            }
+        }
+
+        deinit :: (a: *LocalArena) {
+            it := a.head;
+            while chunk := it {
+                it = chunk.next;
+                a.parent.deallocBytes(chunk);
+            }
+            a.head = null;
+        }
+    }
+
+    impl Allocator for LocalArena {
+        allocBytes :: (self: *LocalArena, size: i64) -> *void {
+            if size < 0 or size > ARENA_MAX { return null; }
+            self.guard.enter("two threads are inside one LocalArena");
+            aligned := alignUp(size, 16);
+            prevCap : i64 = 0;
+            if chunk := self.head {
+                at := chunk.endIndex.value;
+                if at + aligned <= chunk.room() {
+                    chunk.endIndex.value = at + aligned;
+                    self.guard.leave();
+                    return chunk.bytes(at);
+                }
+                prevCap = chunk.cap;
+            }
+            len := chunkLen(prevCap, self.firstSize, aligned);
+            raw := self.parent.allocBytes(len);
+            if raw == null {
+                self.guard.leave();
+                return null;
+            }
+            fresh := raw.(*ArenaChunk);
+            fresh.cap = len;
+            fresh.pad = 0;
+            fresh.endIndex = .{ value = aligned };
+            fresh.next = self.head;
+            self.head = fresh;
+            self.guard.leave();
+            fresh.bytes(0)
+        }
+        deallocBytes :: (self: *LocalArena, ptr: *void) {}
     }
 
     // Where `@host.safety` holds, `enter` traps when a second thread enters
@@ -317,13 +404,13 @@ mem :: scope {
         deallocBytes :: (self: *BufAlloc, ptr: *void) {}
     }
 
-    // For one thread at a time.
+    // Safe from any thread when the parent allocator is safe: the counters
+    // are atomic.
     TrackingAllocator :: struct {
         parent: Allocator;
         allocCount: atomic.Atomic(i64);
         deallocCount: atomic.Atomic(i64);
         totalAllocBytes: atomic.Atomic(i64);
-        guard: OneThread = .{};
 
         init :: (parentAlloc: Allocator) -> TrackingAllocator {
             TrackingAllocator{
@@ -346,21 +433,17 @@ mem :: scope {
 
     impl Allocator for TrackingAllocator {
         allocBytes :: (self: *TrackingAllocator, size: i64) -> *void {
-            self.guard.enter("two threads are inside one TrackingAllocator");
             ptr := self.parent.allocBytes(size);
             if ptr != null {
                 self.allocCount.fetchAdd(1, .relaxed);
                 self.totalAllocBytes.fetchAdd(size, .relaxed);
             }
-            self.guard.leave();
             ptr
         }
         deallocBytes :: (self: *TrackingAllocator, ptr: *void) {
             if ptr == null { return; }
-            self.guard.enter("two threads are inside one TrackingAllocator");
             self.parent.deallocBytes(ptr);
             self.deallocCount.fetchAdd(1, .relaxed);
-            self.guard.leave();
         }
     }
 
