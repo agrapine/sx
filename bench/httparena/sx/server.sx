@@ -1,0 +1,375 @@
+// The sx entry of HttpArena (bench/httparena/README.md). It serves four
+// listeners, each on `--loops` threads that share the port with SO_REUSEPORT:
+//   8080  HTTP/1.1, WebSocket, and gRPC over h2c prior knowledge
+//   8081  HTTP/1.1 over TLS (ALPN http/1.1)
+//   8082  HTTP/2 over h2c prior knowledge
+//   8443  HTTP/2 over TLS (ALPN h2), and gRPC
+// It reads /data/dataset.json, /data/static and /certs/server.{crt,key}.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/http/websocket.sx";
+tlsp :: @import "modules/std/http/tls_mbedtls.sx";
+fsched :: @import "modules/std/http/fiber_sched.sx";
+pb :: @import "benchmark.pb.sx";
+..io;
+
+inline if @run proto.refresh("benchmark.proto", "benchmark.pb.sx") {
+    @error("benchmark.pb.sx was behind: build again");
+}
+
+USAGE :: "usage: server [--loops n] [--data dir] [--certs dir]";
+
+// One item of the dataset: its JSON text without the closing brace, and
+// price * quantity.
+Item :: struct {
+    head: string;
+    priceQuantity: i64;
+}
+
+items : List(Item) = .{};
+// The directory that /static/ serves. Each request reads its file again, so
+// a file that changes on disk is served as it is now.
+staticDir : string = "/data/static";
+
+// One listener thread: the configuration of its server and its routes.
+Loop :: struct {
+    cfg: http.Config;
+    router: *http.Router;
+    fibers: bool;
+    thread: thread.Thread = .{};
+}
+
+serveLoop :: (arg: *void) -> *void abi(.c) {
+    l : *Loop = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        runner := fsched.SchedRunner.init();
+        cfg := l.cfg;
+        if l.fibers { cfg.fibers = *runner; }
+        srv, e := http.Server.init(cfg, http.dispatch, @reinterpret(usize, l.router));
+        if e {
+            print("server: cannot listen on port {}\n", cfg.port);
+            c.exit(1);
+            return null;
+        }
+        srv.run();
+        srv.close();
+        runner.deinit();
+    }
+    null
+}
+
+// ── Handlers ────────────────────────────────────────────────────────────
+
+// The sum of each query parameter whose value is an integer.
+querySum :: (path: string) -> i64 {
+    at := 0;
+    while at < path.len and path[at] != '?' { at += 1; }
+    sum := 0;
+    while at < path.len {
+        at += 1;
+        start := at;
+        while at < path.len and path[at] != '&' { at += 1; }
+        pair := path[start .. at];
+        eq := 0;
+        while eq < pair.len and pair[eq] != '=' { eq += 1; }
+        if eq < pair.len {
+            if v := integer(pair[eq + 1 ..]) { sum += v; }
+        }
+    }
+    sum
+}
+
+hBaseline :: (rc: *http.RouteCtx) {
+    sum := querySum(rc.req.path);
+    if v := integer(trim(rc.req.body)) { sum += v; }
+    rc.resp.contentType = "text/plain";
+    rc.resp.body = intToString(sum);
+}
+
+hPipeline :: (rc: *http.RouteCtx) {
+    rc.resp.contentType = "text/plain";
+    rc.resp.body = "ok";
+}
+
+hDelay :: (rc: *http.RouteCtx) {
+    ms := integer(rc.param("ms")) ?? {
+        rc.resp.status = 400;
+        rc.resp.body = "the delay is not an integer";
+        return;
+    };
+    if ms > 0 {
+        context.io.sleep(ms) catch { return; };
+    }
+    rc.resp.contentType = "text/plain";
+    rc.resp.body = intToString(ms);
+}
+
+hJson :: (rc: *http.RouteCtx) {
+    count := integer(rc.param("count")) ?? 0;
+    if count < 0 { count = 0; }
+    if count > items.len { count = items.len; }
+    m := integer(rc.queryGet("m")) ?? 1;
+    sb := StringBuilder.init();
+    sb.write("{\"count\":");
+    sb.write(intToString(count));
+    sb.write(",\"items\":[");
+    i := 0;
+    while i < count {
+        it := items.items[i];
+        if i > 0 { sb.write(","); }
+        sb.write(it.head);
+        sb.write(",\"total\":");
+        sb.write(intToString(it.priceQuantity * m));
+        sb.write("}");
+        i += 1;
+    }
+    sb.write("]}");
+    rc.resp.contentType = "application/json";
+    rc.resp.body = sb.finish();
+}
+
+hEcho :: (rc: *http.RouteCtx) {
+    rc.resp.contentType = "application/octet-stream";
+    rc.resp.allowCompression = false;
+    rc.resp.body = rc.req.body;
+}
+
+hStatic :: (rc: *http.RouteCtx) {
+    name := rc.param("name");
+    if name.len > 0 and name[0] != '.' {
+        if body := fs.readFile(concat(staticDir, concat("/", name))) {
+            rc.resp.contentType = contentTypeOf(name);
+            rc.resp.body = body;
+            return;
+        }
+    }
+    rc.resp.status = 404;
+    rc.resp.body = "404 Not Found";
+}
+
+// benchmark.BenchmarkService/GetSum: one length-prefixed SumRequest in, one
+// SumReply out, and grpc-status 0 in the trailers.
+hGetSum :: (rc: *http.RouteCtx) {
+    resp := rc.resp;
+    if resp.stream == null {
+        resp.status = 505;
+        resp.body = "gRPC takes HTTP/2";
+        return;
+    }
+    resp.contentType = "application/grpc";
+    resp.allowCompression = false;
+    body := rc.req.body;
+    if body.len < 5 or body[0] != 0 {
+        resp.addTrailer("grpc-status", "13");
+        resp.addTrailer("grpc-message", "the request is not one uncompressed message");
+        return;
+    }
+    n := (body[1].(i64) << 24) | (body[2].(i64) << 16) | (body[3].(i64) << 8) | body[4].(i64);
+    if 5 + n != body.len {
+        resp.addTrailer("grpc-status", "13");
+        resp.addTrailer("grpc-message", "the length prefix does not match the request");
+        return;
+    }
+    req := proto.decode(pb.SumRequest, body[5 ..]) catch {
+        resp.addTrailer("grpc-status", "13");
+        resp.addTrailer("grpc-message", "the request is not a SumRequest");
+        return;
+    };
+    reply := proto.encode(pb.SumReply{ result = req.a + req.b });
+    out := mem.alloc(context.allocator, u8, 5 + reply.len);
+    out[0] = 0;
+    out[1] = ((reply.len >> 24) & 255).(u8);
+    out[2] = ((reply.len >> 16) & 255).(u8);
+    out[3] = ((reply.len >> 8) & 255).(u8);
+    out[4] = (reply.len & 255).(u8);
+    c.memcpy(*out[5], reply.ptr, reply.len);
+    resp.body = out;
+    resp.addTrailer("grpc-status", "0");
+}
+
+onText :: (conn: *websocket.Conn, msg: string, ctx: *void) { conn.sendText(msg) catch {}; }
+
+hWs :: (rc: *http.RouteCtx) { websocket.accept(rc, .{ onText = onText }); }
+
+// ── Startup ─────────────────────────────────────────────────────────────
+
+// `text` as a decimal integer with an optional sign; null where it is not one.
+integer :: (text: string) -> ?i64 {
+    if text.len == 0 { return null; }
+    at := 0;
+    negative := false;
+    if text[0] == '-' or text[0] == '+' {
+        negative = text[0] == '-';
+        at = 1;
+    }
+    if at == text.len { return null; }
+    v := 0;
+    while at < text.len {
+        ch := text[at];
+        if ch < '0' or ch > '9' { return null; }
+        v = v * 10 + (ch - '0').(i64);
+        at += 1;
+    }
+    if negative then -v else v
+}
+
+trim :: (text: string) -> string {
+    start := 0;
+    end := text.len;
+    while start < end and (text[start] == ' ' or text[start] == '\r' or text[start] == '\n' or text[start] == '\t') { start += 1; }
+    while end > start and (text[end - 1] == ' ' or text[end - 1] == '\r' or text[end - 1] == '\n' or text[end - 1] == '\t') { end -= 1; }
+    text[start .. end]
+}
+
+endsWith :: (text: string, suffix: string) -> bool {
+    text.len >= suffix.len and text[text.len - suffix.len ..] == suffix
+}
+
+contentTypeOf :: (name: string) -> string {
+    if endsWith(name, ".css") { return "text/css"; }
+    if endsWith(name, ".js") { return "application/javascript"; }
+    if endsWith(name, ".json") { return "application/json"; }
+    if endsWith(name, ".html") { return "text/html"; }
+    if endsWith(name, ".svg") { return "image/svg+xml"; }
+    if endsWith(name, ".png") { return "image/png"; }
+    if endsWith(name, ".jpg") or endsWith(name, ".jpeg") { return "image/jpeg"; }
+    if endsWith(name, ".webp") { return "image/webp"; }
+    if endsWith(name, ".ico") { return "image/x-icon"; }
+    if endsWith(name, ".woff2") { return "font/woff2"; }
+    if endsWith(name, ".woff") { return "font/woff"; }
+    if endsWith(name, ".txt") { return "text/plain"; }
+    if endsWith(name, ".xml") { return "application/xml"; }
+    "application/octet-stream"
+}
+
+loadDataset :: (path: string) -> bool {
+    src := fs.readFile(path) ?? { return false; };
+    doc := json.parse(json.Value, src) catch { return false; };
+    match doc {
+        case .array: |list| {
+            for v in list.items {
+                match v {
+                    case .object: |o| {
+                        price : i64 = 0;
+                        quantity : i64 = 0;
+                        k := 0;
+                        while k < o.len {
+                            member := o.items[k];
+                            match member.val {
+                                case .int: |n| {
+                                    if member.key == "price" { price = n; }
+                                    if member.key == "quantity" { quantity = n; }
+                                }
+                                else: {}
+                            }
+                            k += 1;
+                        }
+                        text := json.stringify(v) catch { return false; };
+                        items.append(Item{ head = text[.. text.len - 1], priceQuantity = price * quantity });
+                    }
+                    else: return false;
+                }
+            }
+        }
+        else: return false;
+    }
+    true
+}
+
+main :: () -> i32 {
+    count := 1;
+    data := "/data";
+    certs := "/certs";
+    args := cli.osArgs();
+    i := 1;
+    while i + 1 < args.len {
+        flag := args[i];
+        value := args[i + 1];
+        i += 2;
+        if flag == "--loops" {
+            count = integer(value) ?? { print("{}\n", USAGE); return 2; };
+        } else if flag == "--data" {
+            data = value;
+        } else if flag == "--certs" {
+            certs = value;
+        } else {
+            print("{}\n", USAGE);
+            return 2;
+        }
+    }
+    if i != args.len or count < 1 { print("{}\n", USAGE); return 2; }
+
+    if !loadDataset(concat(data, "/dataset.json")) {
+        print("server: cannot read {}/dataset.json\n", data);
+        return 1;
+    }
+    staticDir = concat(data, "/static");
+
+    cert := concat(certs, "/server.crt");
+    key := concat(certs, "/server.key");
+    tls1 : tlsp.TlsServer = .{};
+    tls1.setupFiles(cert, key, context.allocator) catch { print("server: TLS setup failed\n"); return 1; };
+    tls1.setAlpn(.["http/1.1"]);
+    tls2 : tlsp.TlsServer = .{};
+    tls2.setupFiles(cert, key, context.allocator) catch { print("server: TLS setup failed\n"); return 1; };
+    tls2.setAlpn(.["h2"]);
+
+    plain := http.Router.init(0);
+    plain.get("/baseline11", hBaseline);
+    plain.post("/baseline11", hBaseline);
+    plain.get("/pipeline", hPipeline);
+    plain.get("/delay/:ms", hDelay);
+    plain.get("/json/:count", hJson);
+    plain.get("/ws", hWs);
+    plain.post("/benchmark.BenchmarkService/GetSum", hGetSum);
+
+    secure := http.Router.init(0);
+    secure.get("/baseline11", hBaseline);
+    secure.post("/baseline11", hBaseline);
+    secure.get("/json/:count", hJson);
+    secure.post("/echo", hEcho);
+    secure.get("/static/:name", hStatic);
+
+    h2c := http.Router.init(0);
+    h2c.get("/baseline2", hBaseline);
+    h2c.get("/json/:count", hJson);
+
+    h2 := http.Router.init(0);
+    h2.get("/baseline2", hBaseline);
+    h2.get("/static/:name", hStatic);
+    h2.post("/benchmark.BenchmarkService/GetSum", hGetSum);
+
+    base := http.Config{
+        bindAddr = "0.0.0.0", reusePort = true, backlog = 65535, maxConn = 65536,
+        requestCount = i64.max, handlerTimeoutMs = 0, h2MaxStreams = 256,
+    };
+    h1cfg := base;
+    h1cfg.port = 8080;
+    h1cfg.compressResponses = true;
+    h1cfg.compressLevel = 1;
+    tlscfg := base;
+    tlscfg.port = 8081;
+    tlscfg.tls = *tls1;
+    h2ccfg := base;
+    h2ccfg.port = 8082;
+    h2cfg := base;
+    h2cfg.port = 8443;
+    h2cfg.tls = *tls2;
+
+    loops := mem.alloc(context.allocator, Loop, 4 * count);
+    k := 0;
+    while k < count {
+        loops[4 * k] = Loop{ cfg = h1cfg, router = *plain, fibers = true };
+        loops[4 * k + 1] = Loop{ cfg = tlscfg, router = *secure, fibers = false };
+        loops[4 * k + 2] = Loop{ cfg = h2ccfg, router = *h2c, fibers = true };
+        loops[4 * k + 3] = Loop{ cfg = h2cfg, router = *h2, fibers = true };
+        k += 1;
+    }
+    for *l in loops {
+        l.thread = thread.Thread.spawn(serveLoop, l) catch { print("server: cannot start a thread\n"); return 1; };
+    }
+    print("server: {} loops on each of 8080, 8081, 8082, 8443\n", count);
+    for *l in loops { l.thread.join(); }
+    0
+}
