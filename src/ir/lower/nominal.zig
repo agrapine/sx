@@ -980,7 +980,6 @@ pub fn aliasedFnDecl(self: *Lowering, cd: *const ast.ConstDecl, from: []const u8
 }
 
 fn visibleGenericStructDecl(self: *Lowering, name: []const u8) ?VisibleStructAuthor {
-    if (self.emitting_default_context) return null;
     if (self.program_index.decl_table == null or self.program_index.flat_import_graph == null) return null;
     const from = self.current_source_file orelse return null;
 
