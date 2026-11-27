@@ -327,6 +327,8 @@ s.deinit();
   for a gzip or deflate body. The stream removes Content-Length, chunked
   and close-delimited framing as `recvOn` does, and raises the same
   `ClientErr`s.
+- `next` reads the connection only when neither the wire window nor the
+  decoder holds bytes of the body.
 - The stream reads through a copy of the handles of `conn`. Once `next`
   gave null, `conn` carries the next request. A stream given up before its
   end leaves `conn` for `closeConn` only.
@@ -372,7 +374,8 @@ es.close();
   `ClientOpts.maxResponseBytes` bounds the event that the client parses:
   past it, the connection is `.lost` with `ClientErr.TooLarge`.
 
-See `examples/http/a-client-stream-gives-each-part-of-a-body-before-the-rest-of-it-comes.sx`
+See `examples/http/a-client-stream-gives-each-part-of-a-body-before-the-rest-of-it-comes.sx`,
+`examples/http/a-gzip-client-stream-gives-the-bytes-its-decoder-holds-before-it-reads-the-connection.sx`
 and `examples/http/sse-client-reconnects-after-the-retry-time-and-sends-the-last-event-id.sx`.
 
 ---

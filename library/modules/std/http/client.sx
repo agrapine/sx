@@ -22,6 +22,7 @@
 //     validates its `extraHeaders`.
 @import "modules/std/http/wire.sx";
 @import "modules/std/core.sx";         // Allocator
+@import "modules/std/compress.sx";     // Progress, Status
 @import "modules/std/fmt.sx";          // concat, intToString
 @import "modules/std/list.sx";         // List
 @import "modules/std/mem.sx";
@@ -727,23 +728,22 @@ private ChunkPhase :: enum {
     trailerLf;
 }
 
-// Feed one content-coded payload span into the decoder. The returned counts
-// are relative to this span/output window; `done` means the content coding
-// reached its terminal checksum/trailer.
-private feedContentDecoder :: (decoder: *Decoder, input: string, output: string) -> (i64, i64, bool, !ClientErr) {
+// Feeds one content-coded span of the body into the decoder. The counts of
+// the progress are relative to `input` and `output`.
+private feedContentDecoder :: (decoder: *Decoder, input: string, output: string) -> (compress.Progress, !ClientErr) {
     progress := decoder.read(input, output) catch |e| {
         if e == .OutputLimit { raise .TooLarge; }
         raise .Recv;
     };
-    return progress.consumed, progress.produced, progress.status == .done;
+    return progress;
 }
 
-private finishContentDecoder :: (decoder: *Decoder, output: string) -> (i64, bool, !ClientErr) {
+private finishContentDecoder :: (decoder: *Decoder, output: string) -> (compress.Progress, !ClientErr) {
     progress := decoder.finish(output) catch |e| {
         if e == .OutputLimit { raise .TooLarge; }
         raise .Recv;
     };
-    return progress.produced, progress.status == .done;
+    return progress;
 }
 
 // `buf` grown to at least `want` bytes and at most `limit`, doubling its
@@ -955,35 +955,43 @@ ClientStream :: struct {
     private transferDone: bool = false;
     // From `a`.
     private decoder: ?*Decoder = null;
-    private decoderDone: bool = false;
+    // The status of the last step of `decoder`. `.needOutput`: the decoder
+    // holds decoded bytes that the last part had no room for.
+    private decoderStatus: compress.Status = .needInput;
 
     // The next part of the body: a view into `storage`, good until the next
-    // call. Null at the end of the body. Reads the connection when no bytes
-    // of the body wait in the stream.
+    // call. Null at the end of the body. Reads the connection only when
+    // neither the wire window nor the decoder holds bytes of the body.
     next :: (self: *ClientStream) -> (?string, !ClientErr) {
-        if self.decoder == null {
+        d := self.decoder ?? {
             got := try self.span();
             part := got ?? return null;
             self.take(part.len);
             return part;
-        }
+        };
         out := self.storage[self.wire + CLIENT_WIRE_PIECE ..];
         while true {
-            got := try self.span();
-            if part := got {
-                if self.decoderDone { raise .Recv; }
-                consumed, produced, done := try feedContentDecoder(self.decoder?!, part, out);
-                self.take(consumed);
-                if done { self.decoderDone = true; }
-                if produced > 0 { return out[0 .. produced]; }
-                if consumed == 0 { raise .Recv; }
+            if self.decoderStatus == .needOutput {
+                p := try feedContentDecoder(d, "", out);
+                self.decoderStatus = p.status;
+                if p.produced > 0 { return out[0 .. p.produced]; }
                 continue;
             }
-            if self.decoderDone { return null; }
-            produced, done := try finishContentDecoder(self.decoder?!, out);
-            self.decoderDone = done;
-            if produced > 0 { return out[0 .. produced]; }
-            if !done { raise .Recv; }
+            got := try self.span();
+            if part := got {
+                if self.decoderStatus == .done { raise .Recv; }
+                p := try feedContentDecoder(d, part, out);
+                self.take(p.consumed);
+                self.decoderStatus = p.status;
+                if p.produced > 0 { return out[0 .. p.produced]; }
+                if p.consumed == 0 { raise .Recv; }
+                continue;
+            }
+            if self.decoderStatus == .done { return null; }
+            p := try finishContentDecoder(d, out);
+            self.decoderStatus = p.status;
+            if p.produced > 0 { return out[0 .. p.produced]; }
+            if p.status != .done { raise .Recv; }
             return null;
         }
         null
