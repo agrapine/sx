@@ -240,6 +240,10 @@ evented :: scope {
         // io_uring; kqueue on Apple targets. A backend that the target does
         // not have fails `setup`.
         backend: ?Backend = null;
+        // The most threads of the core that block in a synchronous syscall
+        // at one time. A fiber past it parks until one of them returns.
+        // Null: no limit.
+        syncLimit: ?i64 = null;
         allocator: Allocator = mem.cAllocator;
         // The workers, each at the start of a cache line, in `workersBlock`.
         workers: [*]WorkerSlot = null;
@@ -262,6 +266,8 @@ evented :: scope {
         gap2: [park.LINE]u8 = ---;
         // The next worker that `concurrent` gives in `.pinned`.
         turn: atomic.Atomic(i64) = .{ value = 0 };
+        // The permits of `syncLimit` that no thread holds.
+        syncFree: atomic.Atomic(u32) = .{ value = 0 };
         gap3: [park.LINE]u8 = ---;
         injectLock: park.Lock = .{};
         // Written under `injectLock`; `hasWork` reads it without the lock.
@@ -276,6 +282,7 @@ evented :: scope {
 
         // Makes the calling code the first fiber of the core, on thread 0.
         setup :: (self: *Core) -> !IoErr.Failed {
+            if limit := self.syncLimit { self.syncFree.store(limit.(u32), .relaxed); }
             n := self.threadCap() + 1;
             block := self.allocator.allocBytes(n * @sizeOf(WorkerSlot) + park.LINE);
             if block == null { raise .Failed; }
@@ -631,15 +638,27 @@ evented :: scope {
         }
 
         // Fills `buffer` from the generator of the current worker, which
-        // `randomSecure` seeds. The fill does not park, so the fiber stays
-        // on that worker.
+        // the CSPRNG of the OS seeds. The fill does not park, so the fiber
+        // stays on that worker. A thread that is no worker of the core fills
+        // it from the generator of the thread, as `io.Threaded` does.
         random :: (self: *Core, buffer: []u8) {
             w := currentWorker();
+            if w == null or w.core != self {
+                threaded.fillRandom(buffer);
+                return;
+            }
             if !w.seeded {
                 seed : [32]u8 = ---;
+                took := self.beginSync();
                 random.fill(.{ ptr = *seed[0], len = 32 });
-                c.memcpy(*w.rng[0], *seed[0], 32);
-                w.seeded = true;
+                self.endSync(took);
+                // The fiber can have moved to another worker in the wait
+                // for a permit.
+                w = currentWorker();
+                if !w.seeded {
+                    c.memcpy(*w.rng[0], *seed[0], 32);
+                    w.seeded = true;
+                }
             }
             i : i64 = 0;
             while i < buffer.len {
@@ -653,9 +672,38 @@ evented :: scope {
             }
         }
 
-        // The bytes of the CSPRNG of the OS, on the current thread.
+        // The bytes of the CSPRNG of the OS, on the current thread, which
+        // blocks until the OS has seeded it.
         randomSecure :: (self: *Core, buffer: []u8) {
+            took := self.beginSync();
             random.fill(buffer);
+            self.endSync(took);
+        }
+
+        // Takes a permit of `syncLimit` before a syscall that can block the
+        // thread of the current fiber, and parks while none is free. A
+        // thread that runs no fiber of the core takes none, since its block
+        // stops no fiber. Gives true where it took one, for `endSync`.
+        beginSync :: (self: *Core) -> bool {
+            if self.syncLimit == null or currentFiber(self) == null { return false; }
+            while true {
+                n := self.syncFree.load(.acquire);
+                if n == 0 {
+                    self.wait(*self.syncFree.value, 0, null);
+                    continue;
+                }
+                less := n - 1;
+                if self.syncFree.compareExchange(n, less, .acquire, .relaxed) == null { return true; }
+            }
+            return false;
+        }
+
+        // Gives back the permit of `beginSync` where `took` holds, and wakes
+        // a fiber that waits for one.
+        endSync :: (self: *Core, took: bool) {
+            if !took { return; }
+            _ = self.syncFree.fetchAdd(1, .release);
+            park.wake(*self.syncFree.value, 1);
         }
 
         // Parks the current fiber while `*addr` holds `expected`, until a
