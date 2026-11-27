@@ -69,6 +69,7 @@ fetch_httparena() {
 #   - the async profile holds ASYNC_CONNS connections;
 #   - every container joins the network namespace of the toolbox instead of
 #     the host's, and validate.sh publishes no port;
+#   - benchmark.sh starts Postgres only when a profile of the run needs it;
 #   - an image that exists is not built again unless REBUILD_IMAGES=1.
 patch_httparena() {
     local s="$HTTPARENA_DIR/scripts"
@@ -77,7 +78,7 @@ patch_httparena() {
     grep -q "\[async\]=\"1|0|$SERVER_CPUS|$ASYNC_CONNS|async\"" "$s/lib/profiles.sh" \
         || { echo "profiles.sh did not take the async edit" >&2; exit 1; }
     local f
-    for f in "$s/benchmark.sh" "$s/validate.sh" "$s/lib/framework.sh" "$s"/lib/tools/*.sh; do
+    for f in "$s/benchmark.sh" "$s/validate.sh" "$s/lib/framework.sh" "$s/lib/postgres.sh" "$s/lib/redis.sh" "$s"/lib/tools/*.sh; do
         sed -i "s/--network host/--network container:$NETNS/g" "$f"
     done
     sed -i -e "s/-p \"\$PORT:8080\"/--network container:$NETNS/" \
@@ -85,6 +86,18 @@ patch_httparena() {
     if grep -nE -- '-p "\$[A-Z0-9_]*PORT' "$s/validate.sh"; then
         echo "validate.sh still publishes a port" >&2; exit 1
     fi
+    python3 - "$s/benchmark.sh" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+old = ('for t in async-db gateway-64 gateway-h3 production-stack fortunes; do\n'
+       '    if framework_subscribes_to "$t"; then need_pg=true; break; fi\n')
+new = ('for t in async-db gateway-64 gateway-h3 production-stack fortunes; do\n'
+       '    if framework_subscribes_to "$t" && [[ " ${profiles_to_run[*]} " == *" $t "* ]]; then need_pg=true; break; fi\n')
+if old not in text:
+    sys.exit("benchmark.sh: the Postgres start is not where the edit expects it")
+open(path, "w").write(text.replace(old, new, 1))
+PY
     python3 - "$s/lib/framework.sh" <<'PY'
 import sys
 path = sys.argv[1]

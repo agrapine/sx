@@ -112,4 +112,8 @@ The competitors are `proa`, `cinatra`, `dusty-tuned`, `genhttp-ioxide`,
   `validate.sh` publishes no port. The HttpArena scripts run in the toolbox
   (`docker exec`), so their probes reach the server on `localhost`. The
   toolbox reads the cgroup files of the host for the CPU time of each container.
+- `benchmark.sh` starts its Postgres sidecar only when the run has a profile
+  that needs it. The unedited script starts one for each entry that subscribes
+  to `async-db` or `fortunes`, whatever profiles run. That start fails on zen,
+  where port 5432 is in use, and then the entry gets no result.
 - `framework_build` uses the image that exists, unless `REBUILD_IMAGES=1`.
