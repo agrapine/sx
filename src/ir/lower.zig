@@ -934,9 +934,10 @@ pub const Lowering = struct {
     /// `@BuildBlock` formation sites, in mint order; a per-site implementor type
     /// carries its one-based index as its nominal id.
     block_sites: std.ArrayList(lower_build_block.Site) = .empty,
-    /// The site id minted for a source block, so two monomorphizations of one
-    /// enclosing generic function form at the SAME site (§4.2).
-    block_site_ids: std.AutoHashMapUnmanaged(*const Node, u32) = .empty,
+    /// The site id minted for a source block within a lowered function, so two
+    /// monomorphizations of one enclosing generic function keep separate capture
+    /// envs while sharing their indexed `@SourceSite` (§4.2).
+    block_site_ids: std.AutoHashMapUnmanaged(lower_build_block.SiteKey, u32) = .empty,
     /// Active build replays, innermost last (spec §7.3). A standalone expression
     /// statement is offered to the top scope's sink; an empty stack means no
     /// interception at all.
