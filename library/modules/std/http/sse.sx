@@ -1,0 +1,340 @@
+// std.http Server-Sent Events: a blocking client of a text/event-stream that
+// reads it as the EventSource of the WHATWG HTML standard does.
+//
+// `open(url, headers, opts)` keeps the URL and the caller's header lines,
+// preformatted "Name: value\r\n" lines, and the first `next` connects through
+// `http.Client.fetchStream`, which follows redirects. `next` gives `.open`
+// when a connection opens, `.message` for each event that the stream
+// dispatches, and `.lost` when a connection ends or cannot be made. The
+// `next` after a `.lost` waits `retryMs` through `context.io`, connects
+// again, and sends the ID of the last event in `Last-Event-ID`. A status
+// other than 200, or a Content-Type other than text/event-stream, closes the
+// Client and raises `Refused`.
+//
+// The bytes of the stream are given as they come: invalid UTF-8 is not
+// replaced. The Client keeps its storage, and the strings of each Event, in
+// the `context.allocator` current at `open`, until `close`.
+// `opts.maxResponseBytes` bounds the bytes of the event that the Client
+// parses: past it, the connection ends with `.lost` of
+// `http.ClientErr.TooLarge`. A Client is used by one thread at a time.
+sse :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/list.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/io.sx";
+    @import "modules/std/http.sx";
+    @import "modules/std/http/wire.sx";
+
+    Error :: error {
+        Url;          // the URL is not http(s)://host[:port][/path], or a redirect named one that is not
+        Header;       // a header line is malformed, or names a field that the client or fetch writes
+        Refused: i64; // the server answered with this status, or with a 200 that is not text/event-stream
+        Closed;       // the Client is closed
+        Canceled;     // the task was cancelled while the Client waited to connect again
+    }
+
+    // An event of the stream. Its strings are views into the storage of the
+    // Client, good until the next call on the Client.
+    Event :: struct {
+        // The `event` field of the event, or "message" where it had none.
+        type: string;
+        // The `data` fields of the event, joined by LF.
+        data: string;
+        // The last `id` field of the stream at the event, through each
+        // connection of the Client.
+        lastEventId: string;
+    }
+
+    // What `next` gives.
+    Part :: enum {
+        // A connection opened: the server answered 200 with text/event-stream.
+        open;
+        message: Event;
+        // The connection ended: the server ended the stream (null), or the
+        // connection failed or could not be made with this error. An event
+        // that the stream did not end with a blank line is not given.
+        lost: ?http.ClientErr;
+    }
+
+    // The state of a Client, as EventSource.readyState gives it.
+    State :: enum {
+        connecting;
+        open;
+        closed;
+    }
+
+    Client :: struct {
+        url: string;
+        headers: string;
+        opts: http.ClientOpts;
+        // The wait before the next connection, in milliseconds. A `retry`
+        // field of the stream sets it.
+        retryMs: i64 = 3000;
+        state: State = .connecting;
+        // The ID that `Last-Event-ID` sends, which each dispatch sets.
+        private lastId: List(u8);
+        // `url` and `headers`.
+        private text: []u8;
+        private request: List(u8);
+        private stream: ?http.ClientStream = null;
+        // The bytes of the last part of the body that the parser did not take.
+        private rest: string = "";
+        // The parser's buffers: the line that a part cut, and the fields of
+        // the event.
+        private line: List(u8);
+        private idBuf: List(u8);
+        private data: List(u8);
+        private type: List(u8);
+        // The data and the type of the event that `next` gave last.
+        private givenData: List(u8);
+        private givenType: List(u8);
+        // No line of the stream ended yet: its first line may start with a BOM.
+        private atStart: bool = true;
+        // The last line ended with CR: an LF that comes next ends no line.
+        private afterCr: bool = false;
+        // A connection was tried before: the next one waits `retryMs`.
+        private tried: bool = false;
+        private a: Allocator;
+
+        // The next part of the stream. Connects where no connection is open,
+        // after a wait of `retryMs` where one was open or tried before.
+        next :: (self: *Client) -> (Part, !Error) {
+            if self.state == .closed { raise .Closed; }
+            if self.stream == null {
+                if self.tried {
+                    io.sleep(context.io, self.retryMs) catch { raise .Canceled; };
+                }
+                self.tried = true;
+                return self.connect();
+            }
+            while true {
+                ev, pe := self.parse();
+                if pe { self.drop(); return Part.lost{pe}; }
+                if e := ev { return Part.message{ type = e.type, data = e.data, lastEventId = e.lastEventId }; }
+                got, re := self.stream?!.next();
+                if re { self.drop(); return Part.lost{re}; }
+                part := got ?? { self.drop(); return Part.lost{null}; };
+                self.rest = part;
+            }
+            raise .Closed;
+        }
+
+        // Closes the connection and returns the storage of the Client.
+        close :: (self: *Client) {
+            if self.state != .closed { self.shut(); }
+            mem.free(self.a, self.text);
+            self.lastId.deinit();
+            self.request.deinit();
+            self.line.deinit();
+            self.idBuf.deinit();
+            self.data.deinit();
+            self.type.deinit();
+            self.givenData.deinit();
+            self.givenType.deinit();
+        }
+    }
+
+    // A Client of the stream at `url`, which sends `headers` with each
+    // request.
+    open :: (url: string, headers: string, opts: http.ClientOpts) -> Client {
+        a := context.allocator;
+        text := mem.alloc(a, u8, url.len + headers.len);
+        if url.len > 0 { c.memcpy(text.ptr, url.ptr, url.len); }
+        if headers.len > 0 { c.memcpy(*text[url.len], headers.ptr, headers.len); }
+        cl : Client = .{ url = text[0 .. url.len], headers = text[url.len ..], opts = opts,
+                         text = text, a = a,
+                         lastId = .{ allocator = a }, request = .{ allocator = a }, line = .{ allocator = a },
+                         idBuf = .{ allocator = a }, data = .{ allocator = a }, type = .{ allocator = a },
+                         givenData = .{ allocator = a }, givenType = .{ allocator = a } };
+        cl
+    }
+
+    private put :: (out: *List(u8), bytes: string) {
+        if bytes.len == 0 { return; }
+        out.ensureCapacity(out.len + bytes.len);
+        c.memcpy(*out.items.ptr[out.len], bytes.ptr, bytes.len);
+        out.items.len += bytes.len;
+    }
+
+    // Opens a connection, and gives `.open` once the server answered with an
+    // event stream.
+    private connect :: ufcs (self: *Client) -> (Part, !Error) {
+        if hasHeader(self.headers, "accept") or hasHeader(self.headers, "cache-control")
+            or hasHeader(self.headers, "last-event-id") {
+            self.shut();
+            raise .Header;
+        }
+        self.request.clear();
+        put(*self.request, self.headers);
+        put(*self.request, "Accept: text/event-stream\r\nCache-Control: no-cache\r\n");
+        if self.lastId.len > 0 {
+            put(*self.request, "Last-Event-ID: ");
+            put(*self.request, self.lastId.items);
+            put(*self.request, "\r\n");
+        }
+        s, e := http.Client.fetchStream("GET", self.url, self.request.items, "", self.opts);
+        if e == .Url { self.shut(); raise .Url; }
+        if e == .Header { self.shut(); raise .Header; }
+        if e { return Part.lost{e}; }
+        if s.status != 200 or !isEventStream(s.header("content-type")) {
+            status := s.status;
+            s.deinit();
+            self.shut();
+            raise .Refused{status};
+        }
+        self.stream = s;
+        self.state = .open;
+        self.rest = "";
+        self.atStart = true;
+        self.afterCr = false;
+        self.line.clear();
+        self.data.clear();
+        self.type.clear();
+        self.idBuf.clear();
+        put(*self.idBuf, self.lastId.items);
+        Part.open
+    }
+
+    // Whether a Content-Type value names text/event-stream, its parameters
+    // aside.
+    private isEventStream :: (value: string) -> bool {
+        end : i64 = 0;
+        while end < value.len and value[end] != ';' { end += 1; }
+        ceAsciiIeq(trimOws(value[0 .. end]), "text/event-stream")
+    }
+
+    // Ends the connection: the parser drops the line and the event that it
+    // did not end.
+    private drop :: ufcs (self: *Client) {
+        if self.stream != null { self.stream?!.deinit(); }
+        self.stream = null;
+        self.rest = "";
+        self.state = .connecting;
+    }
+
+    private shut :: ufcs (self: *Client) {
+        self.drop();
+        self.state = .closed;
+    }
+
+    // Parses the lines of `rest` until a blank line dispatches an event.
+    // Null when `rest` ends before one does. Raises TooLarge where the line
+    // and the data that wait pass `opts.maxResponseBytes`.
+    private parse :: ufcs (self: *Client) -> (?Event, !http.ClientErr) {
+        while self.rest.len > 0 {
+            if self.afterCr {
+                self.afterCr = false;
+                if self.rest[0] == '\n' {
+                    self.rest = self.rest[1 ..];
+                    continue;
+                }
+            }
+            end : i64 = 0;
+            while end < self.rest.len and self.rest[end] != '\n' and self.rest[end] != '\r' { end += 1; }
+            if end == self.rest.len {
+                try self.bound(self.rest.len);
+                put(*self.line, self.rest);
+                self.rest = "";
+                return null;
+            }
+            self.afterCr = self.rest[end] == '\r';
+            line := self.rest[0 .. end];
+            if self.line.len > 0 {
+                try self.bound(end);
+                put(*self.line, line);
+                line = self.line.items;
+            }
+            self.rest = self.rest[end + 1 ..];
+            ev, e := self.field(line);
+            self.line.clear();
+            if e { raise e; }
+            if ev != null { return ev; }
+        }
+        null
+    }
+
+    // Raises TooLarge where `n` more bytes of the line pass
+    // `opts.maxResponseBytes` with the line and the data that wait.
+    private bound :: ufcs (self: *Client, n: i64) -> !http.ClientErr {
+        if l := self.opts.maxResponseBytes {
+            if self.line.len + self.data.len + n > l { raise .TooLarge; }
+        }
+    }
+
+    // Takes one line of the stream. A blank line dispatches the event.
+    private field :: ufcs (self: *Client, text: string) -> (?Event, !http.ClientErr) {
+        line := text;
+        if self.atStart {
+            self.atStart = false;
+            if line.len >= 3 and line[0] == 0xEF and line[1] == 0xBB and line[2] == 0xBF { line = line[3 ..]; }
+        }
+        if line.len == 0 { return self.dispatch(); }
+        if line[0] == ':' { return null; }
+        colon : i64 = 0;
+        while colon < line.len and line[colon] != ':' { colon += 1; }
+        name := line[0 .. colon];
+        value := "";
+        if colon < line.len {
+            value = line[colon + 1 ..];
+            if value.len > 0 and value[0] == ' ' { value = value[1 ..]; }
+        }
+        if name == "data" {
+            if l := self.opts.maxResponseBytes {
+                if self.data.len + value.len + 1 > l { raise .TooLarge; }
+            }
+            put(*self.data, value);
+            self.data.append('\n');
+        } else if name == "event" {
+            self.type.clear();
+            put(*self.type, value);
+        } else if name == "id" {
+            i : i64 = 0;
+            while i < value.len and value[i] != 0 { i += 1; }
+            if i == value.len {
+                self.idBuf.clear();
+                put(*self.idBuf, value);
+            }
+        } else if name == "retry" {
+            if ms := retryValue(value) { self.retryMs = ms; }
+        }
+        null
+    }
+
+    // The value of a `retry` field: ASCII digits only.
+    private retryValue :: (value: string) -> ?i64 {
+        if value.len == 0 { return null; }
+        ms : i64 = 0;
+        for b in value {
+            if b < '0' or b > '9' { return null; }
+            if ms > (i64.max - 9) / 10 { return null; }
+            ms = ms * 10 + (b - '0');
+        }
+        ms
+    }
+
+    // Dispatches the event: sets the last event ID, and gives the event
+    // where it has data.
+    private dispatch :: ufcs (self: *Client) -> ?Event {
+        self.lastId.clear();
+        put(*self.lastId, self.idBuf.items);
+        if self.data.len == 0 {
+            self.type.clear();
+            return null;
+        }
+        self.data.items.len -= 1;
+        data := self.givenData;
+        self.givenData = self.data;
+        self.data = data;
+        self.data.clear();
+        kind := self.givenType;
+        self.givenType = self.type;
+        self.type = kind;
+        self.type.clear();
+        Event{
+            type = if self.givenType.len == 0 then "message" else self.givenType.items,
+            data = self.givenData.items,
+            lastEventId = self.lastId.items,
+        }
+    }
+}
