@@ -31,6 +31,8 @@ test :: scope {
     @import "modules/std/trace.sx";
     @import "modules/std/fs.sx";
     @import "modules/std/c.sx";
+    @import "modules/std/process.sx";
+    @import "modules/std/codecs/png.sx";
 
     // ── Error channel & state ──────────────────────────────────────────────
 
@@ -51,6 +53,7 @@ test :: scope {
         activeTracker: ?*mem.TrackingAllocator = null;
         goldensUpdated: i64 = 0;
         skipReason: string = "";
+        currentTestFile: string = "";
     }
 
     // Per-worker-process runner state. Each worker OS process executes one
@@ -456,37 +459,36 @@ test :: scope {
             w.write("test.expectGolden() is only supported at runtime\n");
             raise TestError.Failed;
         }
-        push .{ allocator = mem.cAllocator } {
-            goldenPath := resolveGoldenPath(site.file, relPath);
-            defer mem.free(context.allocator, goldenPath);
+        baseFile := if state.currentTestFile.len > 0 then state.currentTestFile else site.file;
+        goldenPath := resolveGoldenPath(baseFile, relPath);
+        defer mem.free(context.allocator, goldenPath);
 
-            if state.updateGoldens {
-                try writeGoldenAtomic(goldenPath, actual, site);
-                state.goldensUpdated += 1;
-                return;
-            }
+        if state.updateGoldens {
+            try writeGoldenAtomic(goldenPath, actual, site);
+            state.goldensUpdated += 1;
+            return;
+        }
 
-            expectedOpt := fs.readFile(goldenPath);
-            if expectedOpt == null {
-                w := FdWriter.init(.stderr);
-                writeSite(*w, site);
-                w.write("missing golden file '");
-                w.write(goldenPath);
-                w.write("' (run with --update-goldens to create)\n");
-                raise TestError.Failed;
-            }
-            expected := expectedOpt;
-            defer mem.free(context.allocator, expected);
+        expectedOpt := fs.readFile(goldenPath);
+        if expectedOpt == null {
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("missing golden file '");
+            w.write(goldenPath);
+            w.write("' (run with --update-goldens to create)\n");
+            raise TestError.Failed;
+        }
+        expected := expectedOpt;
+        defer mem.free(context.allocator, expected);
 
-            if !mem.equal(actual, expected) {
-                w := FdWriter.init(.stderr);
-                writeSite(*w, site);
-                w.write("golden mismatch for '");
-                w.write(goldenPath);
-                w.write("' (run with --update-goldens to accept):\n");
-                writeTextDiff(*w, expected, actual);
-                raise TestError.Failed;
-            }
+        if !mem.equal(actual, expected) {
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("golden mismatch for '");
+            w.write(goldenPath);
+            w.write("' (run with --update-goldens to accept):\n");
+            writeTextDiff(*w, expected, actual);
+            raise TestError.Failed;
         }
     }
 
@@ -497,56 +499,224 @@ test :: scope {
             w.write("test.expectGoldenBytes() is only supported at runtime\n");
             raise TestError.Failed;
         }
-        push .{ allocator = mem.cAllocator } {
-            goldenPath := resolveGoldenPath(site.file, relPath);
-            defer mem.free(context.allocator, goldenPath);
+        baseFile := if state.currentTestFile.len > 0 then state.currentTestFile else site.file;
+        goldenPath := resolveGoldenPath(baseFile, relPath);
+        defer mem.free(context.allocator, goldenPath);
 
-            if state.updateGoldens {
-                try writeGoldenAtomic(goldenPath, actual, site);
-                state.goldensUpdated += 1;
-                return;
+        if state.updateGoldens {
+            try writeGoldenAtomic(goldenPath, actual, site);
+            state.goldensUpdated += 1;
+            return;
+        }
+
+        expectedOpt := fs.readFile(goldenPath);
+        if expectedOpt == null {
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("missing golden file '");
+            w.write(goldenPath);
+            w.write("' (run with --update-goldens to create)\n");
+            raise TestError.Failed;
+        }
+        expected := expectedOpt;
+        defer mem.free(context.allocator, expected);
+
+        if !mem.equal(actual, expected) {
+            w := FdWriter.init(.stderr);
+            writeSite(*w, site);
+            w.write("binary golden mismatch for '");
+            w.write(goldenPath);
+            w.write("' (expected ");
+            writeInt(w, expected.len);
+            w.write(" bytes, got ");
+            writeInt(w, actual.len);
+            w.write(" bytes");
+            minLen := if expected.len < actual.len then expected.len else actual.len;
+            diffAt : ?i64 = null;
+            i : i64 = 0;
+            while i < minLen {
+                if expected[i] != actual[i] { diffAt = i; break; }
+                i += 1;
             }
+            if idx := diffAt {
+                w.write(", first diff at byte ");
+                writeInt(w, idx);
+                w.write(": expected 0x");
+                writeHex(w, expected[idx].(u64));
+                w.write(", got 0x");
+                writeHex(w, actual[idx].(u64));
+            }
+            w.write("; run with --update-goldens to accept)\n");
+            raise TestError.Failed;
+        }
+    }
 
-            expectedOpt := fs.readFile(goldenPath);
-            if expectedOpt == null {
-                w := FdWriter.init(.stderr);
-                writeSite(*w, site);
-                w.write("missing golden file '");
-                w.write(goldenPath);
-                w.write("' (run with --update-goldens to create)\n");
+    // Transcript builder for text golden snapshots. Collects formatted text
+    // through `context.allocator` and compares (or updates under
+    // `--update-goldens`) via `expect`.
+    Golden :: struct {
+        buf: StringBuilder;
+
+        init :: (alloc: Allocator = context.allocator) -> Golden {
+            Golden{ buf = StringBuilder.init(alloc) }
+        }
+
+        deinit :: (self: *Golden) {
+            if self.buf.cap > 0 {
+                self.buf.alloc.deallocBytes(self.buf.bytes.ptr);
+                self.buf.bytes = .[];
+                self.buf.cap = 0;
+            }
+        }
+
+        write :: (self: *Golden, s: string) {
+            self.buf.write(s);
+        }
+
+        line :: (self: *Golden, s: string) {
+            self.buf.write(s);
+            self.buf.write("\n");
+        }
+
+        print :: (self: *Golden, $fmt: string, ..$args) {
+            out := *self.buf;
+            @insert buildFormat(fmt, "out");
+        }
+
+        text :: (self: *Golden) -> string {
+            self.buf.bytes
+        }
+
+        expect :: (self: *Golden, relPath: string, site: @SourceSite = @caller) -> !TestError {
+            try expectGolden(self.buf.bytes, relPath, site);
+        }
+    }
+
+    impl Writer for Golden {
+        write :: (self: *Golden, s: string) -> void {
+            self.buf.write(s);
+        }
+    }
+
+    // Pixel golden assertion for tightly packed top-down RGBA buffers.
+    // Compares against a PNG relative to the test file within channel and
+    // differing-pixel tolerances, and rewrites the PNG atomically when
+    // `--update-goldens` (or `SX_UPDATE_PIXELS`) is set.
+    expectGoldenPng :: (actual: string, w: i64, h: i64, relPath: string,
+                        maxChannelDelta: i64 = 12, maxDiffPct: i64 = 1,
+                        site: @SourceSite = @caller) -> !TestError {
+        if @isComptime() {
+            err := FdWriter.init(.stderr);
+            writeSite(*err, site);
+            err.write("test.expectGoldenPng() is only supported at runtime\n");
+            raise TestError.Failed;
+        }
+        if actual.len != w * h * 4 {
+            err := FdWriter.init(.stderr);
+            writeSite(*err, site);
+            err.write("pixel buffer size ");
+            writeInt(err, actual.len);
+            err.write(" does not match ");
+            writeInt(err, w);
+            err.write("x");
+            writeInt(err, h);
+            err.write("x4\n");
+            raise TestError.Failed;
+        }
+        baseFile := if state.currentTestFile.len > 0 then state.currentTestFile else site.file;
+        goldenPath := resolveGoldenPath(baseFile, relPath);
+        defer mem.free(context.allocator, goldenPath);
+
+        envUpdate := process.env("SX_UPDATE_PIXELS");
+        doUpdate := state.updateGoldens or envUpdate != null;
+        if envUpdate != null { mem.free(context.allocator, envUpdate); }
+
+        if doUpdate {
+            img : png.Image = .{ pixels = actual, width = w, height = h, format = .rgba };
+            encoded := png.encode(img) catch |_| {
+                err := FdWriter.init(.stderr);
+                writeSite(*err, site);
+                err.write("failed to encode golden PNG '");
+                err.write(goldenPath);
+                err.write("'\n");
                 raise TestError.Failed;
-            }
-            expected := expectedOpt;
-            defer mem.free(context.allocator, expected);
+            };
+            defer mem.free(context.allocator, encoded);
+            try writeGoldenAtomic(goldenPath, encoded, site);
+            if state.updateGoldens { state.goldensUpdated += 1; }
+            return;
+        }
 
-            if !mem.equal(actual, expected) {
-                w := FdWriter.init(.stderr);
-                writeSite(*w, site);
-                w.write("binary golden mismatch for '");
-                w.write(goldenPath);
-                w.write("' (expected ");
-                writeInt(w, expected.len);
-                w.write(" bytes, got ");
-                writeInt(w, actual.len);
-                w.write(" bytes");
-                minLen := if expected.len < actual.len then expected.len else actual.len;
-                diffAt : ?i64 = null;
-                i : i64 = 0;
-                while i < minLen {
-                    if expected[i] != actual[i] { diffAt = i; break; }
-                    i += 1;
-                }
-                if idx := diffAt {
-                    w.write(", first diff at byte ");
-                    writeInt(w, idx);
-                    w.write(": expected 0x");
-                    writeHex(w, expected[idx].(u64));
-                    w.write(", got 0x");
-                    writeHex(w, actual[idx].(u64));
-                }
-                w.write("; run with --update-goldens to accept)\n");
-                raise TestError.Failed;
+        refOpt := fs.readFile(goldenPath);
+        if refOpt == null {
+            err := FdWriter.init(.stderr);
+            writeSite(*err, site);
+            err.write("missing golden PNG '");
+            err.write(goldenPath);
+            err.write("' (run with --update-goldens to create)\n");
+            raise TestError.Failed;
+        }
+        refData := refOpt;
+        defer mem.free(context.allocator, refData);
+
+        ref := png.decode(refData) catch |_| {
+            err := FdWriter.init(.stderr);
+            writeSite(*err, site);
+            err.write("failed to decode golden PNG '");
+            err.write(goldenPath);
+            err.write("'\n");
+            raise TestError.Failed;
+        };
+        defer mem.free(context.allocator, ref.pixels);
+
+        if ref.width != w or ref.height != h or ref.format != .rgba {
+            err := FdWriter.init(.stderr);
+            writeSite(*err, site);
+            err.write("golden PNG dimension mismatch for '");
+            err.write(goldenPath);
+            err.write("': expected ");
+            writeInt(err, ref.width);
+            err.write("x");
+            writeInt(err, ref.height);
+            err.write(", got ");
+            writeInt(err, w);
+            err.write("x");
+            writeInt(err, h);
+            err.write("\n");
+            raise TestError.Failed;
+        }
+
+        total := w * h;
+        diff : i64 = 0;
+        maxd : i64 = 0;
+        i : i64 = 0;
+        while i < total {
+            c : i64 = 0;
+            differs := false;
+            while c < 4 {
+                av := actual[i * 4 + c].(i64);
+                rv := ref.pixels[i * 4 + c].(i64);
+                d := if av >= rv then av - rv else rv - av;
+                if d > maxd { maxd = d; }
+                if d > maxChannelDelta { differs = true; }
+                c += 1;
             }
+            if differs { diff += 1; }
+            i += 1;
+        }
+        if diff * 100 > total * maxDiffPct {
+            err := FdWriter.init(.stderr);
+            writeSite(*err, site);
+            err.write("pixel golden mismatch for '");
+            err.write(goldenPath);
+            err.write("': ");
+            writeInt(err, diff);
+            err.write(" of ");
+            writeInt(err, total);
+            err.write(" pixels beyond tolerance (max channel delta ");
+            writeInt(err, maxd);
+            err.write("; run with --update-goldens to accept)\n");
+            raise TestError.Failed;
         }
     }
 }
