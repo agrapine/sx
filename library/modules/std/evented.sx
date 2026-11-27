@@ -187,6 +187,9 @@ evented :: scope {
         idle: atomic.Atomic(u32) = .{ value = 0 };
         // The first fiber waits here for its own thread at `deinit`.
         home: atomic.Atomic(?*Fiber) = .{ value = null };
+        // In `.stealing`, the index + 1 of an idle worker that asks this one
+        // for half of its FIFO list, or 0.
+        wanted: atomic.Atomic(i64) = .{ value = 0 };
         gap0: [park.LINE]u8 = ---;
         core: *Core = null;
         index: i64 = 0;
@@ -200,6 +203,9 @@ evented :: scope {
         // touches it.
         runHead: *Fiber = null;
         runTail: *Fiber = null;
+        // The fibers of the FIFO list. Only the thread of the worker writes
+        // it; other workers read it to choose whom to ask.
+        runCount: atomic.Atomic(i64) = .{ value = 0 };
         free: *Fiber = null;
         freeCount: i64 = 0;
         // The fibers run since the last poll of the loop.
@@ -285,6 +291,8 @@ evented :: scope {
                 w.prev = null;
                 w.runHead = null;
                 w.runTail = null;
+                w.runCount = .{ value = 0 };
+                w.wanted = .{ value = 0 };
                 w.ready = .{ value = null };
                 w.free = null;
                 w.freeCount = 0;
@@ -872,6 +880,7 @@ evented :: scope {
     // empty or the worker ran `POLL_EVERY` fibers since its last poll.
     switchOut :: (f: *Fiber) {
         w := currentWorker();
+        if w.wanted.load(.relaxed) != 0 { share(w); }
         w.prev = f;
         n : *Fiber = null;
         if w.turns < POLL_EVERY { n = popLocal(w); }
@@ -1137,6 +1146,38 @@ evented :: scope {
         f.next = null;
         if w.runTail == null { w.runHead = f; } else { w.runTail.next = f; }
         w.runTail = f;
+        w.runCount.store(w.runCount.load(.relaxed) + 1, .relaxed);
+    }
+
+    // Gives the older half of the FIFO list of `w` to the idle worker that
+    // asked for it, and wakes that worker. Where that worker got other work
+    // meanwhile, the fibers go back to the front of the list.
+    share :: (w: *Worker) {
+        r := w.wanted.swap(0, .acquire);
+        if r == 0 { return; }
+        k := w.runCount.load(.relaxed) / 2;
+        if k == 0 { return; }
+        // Newest first: `takeBatch` of the thief gives the oldest first.
+        chain : *Fiber = null;
+        for i in 0..k {
+            f := popLocal(w);
+            f.next = chain;
+            chain = f;
+        }
+        v := workerAt(w.core, r - 1);
+        if v.ready.compareExchange(null, chain, .release, .relaxed) == null {
+            v.loop.wake();
+            return;
+        }
+        it := chain;
+        while it != null {
+            nxt := it.next;
+            it.next = w.runHead;
+            w.runHead = it;
+            if w.runTail == null { w.runTail = it; }
+            w.runCount.store(w.runCount.load(.relaxed) + 1, .relaxed);
+            it = nxt;
+        }
     }
 
     // Appends the list that starts at `h`, newest first, to the FIFO list of
@@ -1163,6 +1204,7 @@ evented :: scope {
         w.runHead = f.next;
         if w.runHead == null { w.runTail = null; }
         f.next = null;
+        w.runCount.store(w.runCount.load(.relaxed) - 1, .relaxed);
         return f;
     }
 
@@ -1206,6 +1248,17 @@ evented :: scope {
                 takeBatch(w, h);
                 return popLocal(w);
             }
+        }
+        // No list to take: ask a worker with a FIFO list of 2 or more for
+        // half of it. It gives them at its next switch, and wakes this one.
+        for k in 0..tries {
+            w.stealAt += 1;
+            if w.stealAt >= n { w.stealAt = 0; }
+            v := workerAt(core, w.stealAt);
+            if v == w { continue; }
+            if v.runCount.load(.relaxed) < 2 { continue; }
+            _ = v.wanted.compareExchange(0, w.index + 1, .relaxed, .relaxed);
+            break;
         }
         return null;
     }
