@@ -44,6 +44,9 @@ evented :: scope {
     FREE_MAX :: 256;
     // The fibers that a thread runs before it polls its loop with no wait.
     POLL_EVERY :: 64;
+    // The context and result bytes of a task that the top of the stack of
+    // its fiber holds, at most. Larger bytes come from the allocator.
+    TASK_BYTES :: 4096;
 
     // `Fiber.state`. A fiber that parks is `PARKING` until its thread put it
     // in the wait table, on the fd waiters and on the timers; then `PARKED`.
@@ -92,6 +95,11 @@ evented :: scope {
         // The cancel word in force: `cancel`, or the word of the task.
         cs: *atomic.Atomic(u32) = null;
         task: *Task = null;
+        // The task record of the fiber, where it runs a task.
+        rec: Task = .{};
+        // The stack top that the fiber starts at: below it, the context and
+        // result bytes of its task.
+        bootTop: u64 = 0;
         protection: CancelProtection = .unblocked;
         // True while the fiber is in a park that a cancel request ends.
         cancelable: atomic.Atomic(u32) = .{ value = 0 };
@@ -130,8 +138,9 @@ evented :: scope {
         write: *Fiber = null;
     }
 
-    // A task that `async`, `concurrent` or a group starts. The copy of the
-    // context bytes and the result follow the record in one block.
+    // A task that `async`, `concurrent` or a group starts. The record is in
+    // its fiber, and the copy of the context bytes and the result are at the
+    // top of the stack of the fiber.
     Task :: struct {
         start: Closure(*void, *void) -> void = ---;
         groupStart: Closure(*void) -> void = ---;
@@ -144,6 +153,13 @@ evented :: scope {
         group: *Group = null;
         groupPrev: *Task = null;
         groupNext: *Task = null;
+        // The fiber goes back to a free list when it switched off its stack
+        // and, for a task that is not of a group, when `await` took the
+        // result: the last of the two does it.
+        refs: atomic.Atomic(u32) = .{ value = 0 };
+        // The context and result bytes, where they are larger than
+        // `TASK_BYTES`.
+        heap: *void = null;
     }
 
     NONE      : u32 : 0;
@@ -325,6 +341,7 @@ evented :: scope {
             if f == null { return null; }
             f.body = body;
             f.task = null;
+            f.bootTop = f.stack.top;
             f.cancel.store(NONE, .relaxed);
             f.cs = *f.cancel;
             self.launch(w, f, false);
@@ -353,7 +370,7 @@ evented :: scope {
             f.cancel.store(NONE, .relaxed);
             f.protection = .unblocked;
             f.cancelable.store(0, .relaxed);
-            bootContext(*f.ctx, f.stack.top, @reinterpret(u64, fiberEntry), @reinterpret(usize, f));
+            bootContext(*f.ctx, f.bootTop, @reinterpret(u64, fiberEntry), @reinterpret(usize, f));
             self.live.fetchAdd(1, .relaxed);
             f.state.store(READY, .release);
             f.next = null;
@@ -362,64 +379,65 @@ evented :: scope {
             place(self, w, f);
         }
 
-        newTask :: (self: *Core, ctx: []u8, resultLen: i64) -> *Task {
-            size := @sizeOf(Task) + mem.alignUp(ctx.len, 16) + resultLen;
-            t : *Task = self.allocator.allocBytes(size).(*Task);
-            if t == null { return null; }
-            t.fiber = null;
+        // Gives a fiber that does not run yet the task record of `ctx` and a
+        // result of `resultLen` bytes. Gives null where no fiber can be made.
+        newTask :: (self: *Core, ctx: []u8, resultLen: i64, refs: u32) -> *Task {
+            w := currentWorker();
+            f := takeFiber(self, w);
+            if f == null { return null; }
+            t := *f.rec;
+            t.fiber = f;
             t.done = .{ value = 0 };
             t.cancel = .{ value = NONE };
             t.group = null;
             t.groupPrev = null;
             t.groupNext = null;
-            bytes : [*]u8 = @reinterpret([*]u8, t);
-            t.ctx = *bytes[@sizeOf(Task)];
-            t.result = *bytes[@sizeOf(Task) + mem.alignUp(ctx.len, 16)];
+            t.refs = .{ value = refs };
+            t.heap = null;
+            ctxLen := mem.alignUp(ctx.len, 16);
+            need := ctxLen + mem.alignUp(resultLen, 16);
+            top := f.stack.top;
+            bytes : [*]u8 = null;
+            if need > TASK_BYTES {
+                t.heap = self.allocator.allocBytes(need);
+                if t.heap == null {
+                    recycle(self, w, f);
+                    return null;
+                }
+                bytes = t.heap.([*]u8);
+            } else {
+                top -= need.(u64);
+                bytes = @reinterpret([*]u8, top);
+            }
+            t.ctx = bytes;
+            t.result = *bytes[ctxLen];
             if ctx.len > 0 { c.memcpy(t.ctx, ctx.ptr, ctx.len); }
-            return t;
-        }
-
-        // Gives `t` a fiber, which does not run yet. Gives false where no
-        // fiber can be made.
-        bindTask :: (self: *Core, t: *Task) -> bool {
-            f := takeFiber(self, currentWorker());
-            if f == null { return false; }
+            f.bootTop = top;
             f.task = t;
             f.cs = *t.cancel;
-            t.fiber = f;
-            return true;
-        }
-
-        // Starts `t` on a new fiber. Gives false where no fiber can be made.
-        startTask :: (self: *Core, t: *Task, spread: bool) -> bool {
-            if !self.bindTask(t) { return false; }
-            self.launch(currentWorker(), t.fiber, spread);
-            return true;
+            return t;
         }
 
         // Starts `start` on a new fiber, and gives the task. Runs it inline,
         // writes its result to `result` and gives null where no fiber can be
         // made.
         async :: (self: *Core, result: []u8, ctx: []u8, start: Closure(*void, *void) -> void) -> *void {
-            t := self.newTask(ctx, result.len);
-            if t != null {
-                t.start = start;
-                if self.startTask(t, false) { return t; }
-                self.allocator.deallocBytes(t);
+            t := self.newTask(ctx, result.len, 2);
+            if t == null {
+                threaded.runInline(start, ctx.ptr, result.ptr);
+                return null;
             }
-            threaded.runInline(start, ctx.ptr, result.ptr);
-            return null;
+            t.start = start;
+            self.launch(currentWorker(), t.fiber, false);
+            return t;
         }
 
         // Starts `start` on a new fiber, never inline.
         concurrent :: (self: *Core, resultLen: i64, ctx: []u8, start: Closure(*void, *void) -> void) -> (*void, !IoErr.ConcurrencyUnavailable) {
-            t := self.newTask(ctx, resultLen);
+            t := self.newTask(ctx, resultLen, 2);
             if t == null { raise .ConcurrencyUnavailable; }
             t.start = start;
-            if !self.startTask(t, true) {
-                self.allocator.deallocBytes(t);
-                raise .ConcurrencyUnavailable;
-            }
+            self.launch(currentWorker(), t.fiber, true);
             return t;
         }
 
@@ -431,7 +449,7 @@ evented :: scope {
                 self.wait(*t.done.value, 0, null);
             }
             if result.len > 0 { c.memcpy(result.ptr, t.result, result.len); }
-            self.allocator.deallocBytes(t);
+            if t.refs.fetchSub(1, .acqRel) == 1 { recycle(self, currentWorker(), t.fiber); }
         }
 
         // Requests the cancel of the task, then awaits it.
@@ -452,27 +470,20 @@ evented :: scope {
         // The task has its fiber before it joins `g`: a group cancel reads
         // `t.fiber` of each task of the group.
         groupAsync :: (self: *Core, g: *Group, ctx: []u8, start: Closure(*void) -> void) {
-            t := self.newTask(ctx, 0);
-            if t != null {
-                t.groupStart = start;
-                if self.bindTask(t) {
-                    self.join(g, t);
-                    self.launch(currentWorker(), t.fiber, false);
-                    return;
-                }
-                self.allocator.deallocBytes(t);
+            t := self.newTask(ctx, 0, 1);
+            if t == null {
+                threaded.runGroupInline(start, ctx.ptr);
+                return;
             }
-            threaded.runGroupInline(start, ctx.ptr);
+            t.groupStart = start;
+            self.join(g, t);
+            self.launch(currentWorker(), t.fiber, false);
         }
 
         groupConcurrent :: (self: *Core, g: *Group, ctx: []u8, start: Closure(*void) -> void) -> !IoErr.ConcurrencyUnavailable {
-            t := self.newTask(ctx, 0);
+            t := self.newTask(ctx, 0, 1);
             if t == null { raise .ConcurrencyUnavailable; }
             t.groupStart = start;
-            if !self.bindTask(t) {
-                self.allocator.deallocBytes(t);
-                raise .ConcurrencyUnavailable;
-            }
             self.join(g, t);
             self.launch(currentWorker(), t.fiber, true);
         }
@@ -903,14 +914,8 @@ evented :: scope {
             case .done: {
                 core := f.core;
                 f.state.store(DONE, .release);
-                if w.freeCount < FREE_MAX {
-                    f.next = w.free;
-                    w.free = f;
-                    w.freeCount += 1;
-                } else {
-                    freeStack(core.allocator, f.stack);
-                    core.allocator.deallocBytes(f);
-                }
+                t := f.task;
+                if t == null or t.refs.fetchSub(1, .acqRel) == 1 { recycle(core, w, f); }
                 if core.live.fetchSub(1, .seqCst) == 2 {
                     core.drained.store(1, .seqCst);
                     park.wake(*core.drained.value, 1);
@@ -1323,7 +1328,6 @@ evented :: scope {
             t.groupStart(t.ctx);
             g := t.group;
             if core.part(g, t) == 1 { park.wake(*g.state, 4294967295); }
-            core.allocator.deallocBytes(t);
             return;
         }
         t.start(t.ctx, t.result);
@@ -1485,6 +1489,23 @@ evented :: scope {
 
     // --- fibers and stacks ---------------------------------------------------------
 
+    // Gives the done fiber `f` to the free list of `w`, or frees it where `w`
+    // is no worker of `core` or its list is full.
+    recycle :: (core: *Core, w: *Worker, f: *Fiber) {
+        if f.rec.heap != null {
+            core.allocator.deallocBytes(f.rec.heap);
+            f.rec.heap = null;
+        }
+        if w != null and w.core == core and w.freeCount < FREE_MAX {
+            f.next = w.free;
+            w.free = f;
+            w.freeCount += 1;
+            return;
+        }
+        freeStack(core.allocator, f.stack);
+        core.allocator.deallocBytes(f);
+    }
+
     takeFiber :: (core: *Core, w: *Worker) -> *Fiber {
         if w != null and w.core == core and w.free != null {
             f := w.free;
@@ -1517,6 +1538,8 @@ evented :: scope {
         f.cancel = .{ value = NONE };
         f.cs = *f.cancel;
         f.task = null;
+        f.rec = .{};
+        f.bootTop = 0;
         f.protection = .unblocked;
         f.cancelable = .{ value = 0 };
         f.fd = 0;
