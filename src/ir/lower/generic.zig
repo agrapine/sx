@@ -2726,6 +2726,9 @@ pub fn instantiateGenericStruct(self: *Lowering, tmpl: *const StructTemplate, ar
             // never a generic type argument.
             if (self.rejectMultiReturnValueType(args[i], "generic type argument")) return .unresolved;
             const ty = self.resolveTypeWithBindings(args[i]);
+            // A type parameter that is still pending (the return type of a
+            // capturing lambda before it converges) names no instance yet.
+            if (ty == .unresolved) return .unresolved;
             tb.put(tp.name, ty) catch {};
             const tname = self.mangleTypeName(ty);
             name_parts.appendSlice(self.alloc, tname) catch @panic("out of memory while mangling generic struct");
