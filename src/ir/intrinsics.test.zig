@@ -218,7 +218,7 @@ fn testIo() std.Io {
 
 /// Recursively scan `dir_abs` for `.sx` files, collecting their intrinsic
 /// declarations. Recurses because the declarations live at several depths
-/// (modules/std/core.sx, modules/math/scalar.sx, …) and a new one must be
+/// (modules/std/core.sx, modules/std/math/scalar.sx, …) and a new one must be
 /// caught wherever it lands.
 fn scanDir(
     alloc: std.mem.Allocator,

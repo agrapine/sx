@@ -1,0 +1,142 @@
+// An sse.Client reads a text/event-stream as EventSource does. Each
+// connection's first event echoes the request's Accept and Last-Event-ID.
+// When the stream ends, the client waits the `retry` time, connects again,
+// and sends the ID of the last event it dispatched. A 204, or a 200 that is
+// not an event stream, refuses the client. A connection that cannot be made
+// is lost with its error.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+@import "modules/std/http/sse.sx";
+
+writeAll :: (fd: i32, data: string) -> bool {
+    at : i64 = 0;
+    while at < data.len {
+        n := c.write(fd, *data.ptr[at], data.len - at);
+        if n <= 0 { return false; }
+        at += n;
+    }
+    true
+}
+
+// The request head that the client sent on `fd`.
+readHead :: (fd: i32, head: *List(u8)) -> bool {
+    b : [1]u8 = ---;
+    while head.len < 4 or !(head.items[head.len - 4] == '\r' and head.items[head.len - 3] == '\n'
+                            and head.items[head.len - 2] == '\r' and head.items[head.len - 1] == '\n') {
+        if c.read(fd, *b[0], 1) != 1 { return false; }
+        head.append(b[0]);
+    }
+    true
+}
+
+STREAM :: "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n";
+
+// Connection 0 and 1 stream events and end the stream. Connection 2
+// answers 204, and connection 3 a 200 of text/plain.
+answer :: (fd: i32, n: i64) {
+    head : List(u8) = .{};
+    defer head.deinit();
+    if !readHead(fd, *head) { return; }
+    req : http.Request = .{ headersRaw = head.items };
+    id := http.findHeader(*req, "last-event-id");
+    echo := format("data: accept={} last-event-id={}\n\n", http.findHeader(*req, "accept"), if id.len > 0 then id else "none");
+    if n == 0 {
+        writeAll(fd, STREAM);
+        writeAll(fd, "\xEF\xBB\xBF: a comment\r\n");
+        writeAll(fd, echo);
+        writeAll(fd, "retry: 50\r\n\r\ndata: first\r\n\r\ndata: a\r");
+        io.sleep(context.io, 20) catch {};
+        writeAll(fd, "\ndata: b\n\nevent: tick\ndata: two\ndata:  lines\nid: 7\n\ndata\n\n");
+        writeAll(fd, "id: 8\rdata: cr-only\r\rid: 9\ndata: cut");
+    } else if n == 1 {
+        writeAll(fd, STREAM);
+        writeAll(fd, echo);
+        writeAll(fd, "id\ndata: reset\n\nretry: x1\nevent: bye\ndata: b\n\n");
+    } else if n == 2 {
+        writeAll(fd, "HTTP/1.1 204 No Content\r\n\r\n");
+    } else {
+        writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nhi");
+    }
+}
+
+serve :: (arg: *void) -> *void abi(.c) {
+    lfd : *i32 = arg;
+    gpa := GPA.init();
+    push .{ allocator = gpa } {
+        n : i64 = 0;
+        while n < 4 {
+            fd := socket.accept(lfd.*, null, null);
+            if fd < 0 { break; }
+            answer(fd, n);
+            c.close(fd);
+            n += 1;
+        }
+    }
+    return null;
+}
+
+// Prints `data` with each LF as "\n".
+show :: (data: string) {
+    at : i64 = 0;
+    while at < data.len {
+        end := at;
+        while end < data.len and data[end] != '\n' { end += 1; }
+        print("{}", data[at .. end]);
+        if end < data.len { print("\\n"); }
+        at = end + 1;
+    }
+}
+
+// Reads `cl` until it raises.
+drain :: (cl: *sse.Client) {
+    while true {
+        part := cl.next() catch |e| {
+            match e {
+                case .Refused: |status| { print("refused: {}\n", status); }
+                else: { print("raised {}\n", @errorName(e)); }
+            }
+            if e != .Closed { continue; }
+            return;
+        };
+        match part {
+            case .open: { print("open\n"); }
+            case .message: |m| {
+                print("{} \"", m.type);
+                show(m.data);
+                print("\" id \"{}\"\n", m.lastEventId);
+            }
+            case .lost: |e| {
+                if err := e {
+                    print("lost: {}\n", @errorName(err));
+                    return;
+                }
+                print("lost: the stream ended\n");
+            }
+        }
+    }
+}
+
+main :: () -> i32 {
+    lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    if lfd < 0 { return 1; }
+    addr := socket.sockaddrIn(0, 0x0100007F);
+    if socket.bind(lfd, *addr, 16) != 0 or socket.listen(lfd, 4) != 0 { return 1; }
+    port := socket.localPort(lfd) ?? { return 1; };
+    t := thread.Thread.spawn(serve, *lfd) catch { return 1; };
+    url := format("http://127.0.0.1:{}/events", port);
+
+    cl := sse.open(url, "", .{ ioTimeoutMs = 3000 });
+    drain(*cl);
+    cl.close();
+    plain := sse.open(url, "", .{ ioTimeoutMs = 3000 });
+    drain(*plain);
+    plain.close();
+
+    t.join();
+    c.close(lfd);
+    gone := sse.open(url, "", .{ connectTimeoutMs = 2000 });
+    drain(*gone);
+    print("state {}\n", gone.state);
+    gone.close();
+    0
+}

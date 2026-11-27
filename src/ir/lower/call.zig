@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("../../ast.zig");
+const contracts = @import("../../contracts.zig");
 const Node = ast.Node;
 const types = @import("../types.zig");
 const inst_mod = @import("../inst.zig");
@@ -234,6 +235,53 @@ fn destinationFirstUfcs(self: *Lowering, fa: *const ast.FieldAccess, call_args: 
     return null;
 }
 
+const ComptimeUfcs = union(enum) {
+    none,
+    ambiguous: []const u8,
+    cannot_infer: []const u8,
+    match: *const ast.FnDecl,
+};
+
+/// The ufcs function a dot-call resolves to when it carries comptime value
+/// parameters (`$order: Order`, etc.) and is not a pack function. Like
+/// `destinationFirstUfcs` and comptime struct methods, these own their own
+/// AST argument evaluation and must dispatch before the ordinary arg loop.
+fn comptimeUfcs(
+    self: *Lowering,
+    fa: *const ast.FieldAccess,
+    call_args: []const *Node,
+    sel_author: ?*SelectedFunc,
+) ComptimeUfcs {
+    const alias_target = self.ufcsAliasTarget(fa.field);
+    const eff_field = alias_target orelse fa.field;
+    const fd0 = if (sel_author) |sf| sf.decl else self.ufcsFunction(eff_field) orelse return .none;
+    if (alias_target == null and !fd0.is_ufcs) return .none;
+
+    // A method the receiver's own type provides wins over a free function.
+    const recv_node = methodReceiverNode(fa.object);
+    if (receiverProvidesMethod(self, self.inferExprType(recv_node), fa.field)) return .none;
+
+    var fd = fd0;
+    if (sel_author == null and fd0.type_params.len > 0) {
+        var eff_args = std.ArrayList(*const Node).empty;
+        defer eff_args.deinit(self.alloc);
+        eff_args.append(self.alloc, recv_node) catch return .none;
+        for (call_args) |a| eff_args.append(self.alloc, a) catch return .none;
+        var amb = false;
+        if (self.selectUfcsGenericByReceiver(eff_field, eff_args.items, &amb)) |sel| {
+            fd = sel;
+        } else if (amb) {
+            if (!isPackFn(fd0) and hasComptimeParams(fd0)) return .{ .ambiguous = eff_field };
+            return .none;
+        } else if (!self.ufcsGenericBindsAll(fd0, eff_args.items)) {
+            if (!isPackFn(fd0) and hasComptimeParams(fd0)) return .{ .cannot_infer = eff_field };
+            return .none;
+        }
+    }
+    if (isPackFn(fd) or !hasComptimeParams(fd)) return .none;
+    return .{ .match = fd };
+}
+
 /// Would `recv_ty` be accepted at `fd`'s first parameter? A parameter whose
 /// type is not resolvable here is left to the ordinary call to judge.
 fn receiverFitsFirstParam(self: *Lowering, fd: *const ast.FnDecl, recv_ty: TypeId) bool {
@@ -328,6 +376,7 @@ pub fn ufcsGenericBindsAll(self: *Lowering, fd: *const ast.FnDecl, args_ast: []c
     var b = self.genericResolver().buildTypeBindings(fd, args_ast);
     defer b.deinit();
     for (fd.type_params) |tp| {
+        if (!self.genericResolver().bindsTypeArgument(tp, fd.body.source_file)) continue;
         if (b.contains(tp.name)) continue;
         // A callable binder, and the channel binder its bound introduces, are
         // decided by what the argument LOWERS to, so they discriminate no
@@ -1126,13 +1175,19 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
     if (self.expandCallDefaults(c, sel_author, qualified_author != null, author_declines)) |expanded| c = expanded;
     // Check reflection builtins first (before lowering args — some args are type names, not values)
     if (c.callee.data == .identifier) {
+        if (contracts.isTypeConstructor(c.callee.data.identifier.name)) {
+            const ty = self.resolveTypeCallWithBindings(c);
+            return if (ty != .unresolved) self.builder.constType(ty) else self.poison(.unresolved);
+        }
         if (self.tryLowerReflectionCall(c.callee.data.identifier.name, c)) |ref| return ref;
         // Atomic intrinsics (@atomicLoad/@atomicStore): a type arg + value args,
         // so lower them here (before generic arg lowering) like reflection calls.
         if (self.tryLowerAtomicIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
         if (self.tryLowerVolatileIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
         if (self.tryLowerCursorIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
-        if (self.tryLowerBitScanIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
+        if (self.tryLowerBitIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
+        if (self.tryLowerSimdIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
+        if (self.tryLowerMathIntrinsic(c.callee.data.identifier.name, c)) |ref| return ref;
     }
     // Qualified intrinsic spelling is legal too. Only dispatch a compiler
     // recognizer after the full namespace path selected the exact declaration
@@ -1144,7 +1199,9 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             if (self.tryLowerAtomicIntrinsic(sf.decl.name, c)) |ref| return ref;
             if (self.tryLowerVolatileIntrinsic(sf.decl.name, c)) |ref| return ref;
             if (self.tryLowerCursorIntrinsic(sf.decl.name, c)) |ref| return ref;
-            if (self.tryLowerBitScanIntrinsic(sf.decl.name, c)) |ref| return ref;
+            if (self.tryLowerBitIntrinsic(sf.decl.name, c)) |ref| return ref;
+            if (self.tryLowerSimdIntrinsic(sf.decl.name, c)) |ref| return ref;
+            if (self.tryLowerMathIntrinsic(sf.decl.name, c)) |ref| return ref;
         }
     }
 
@@ -1164,7 +1221,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
         // shadows the top-level fn entirely: the call targets
         // the local, so the program-fn visibility gate must not fire.
         // An intrinsic is a compiler feature, not a library export, so import
-        // visibility does not gate it — the same reason `@sizeOf` / `@sqrt` /
+        // visibility does not gate it — the same reason `@sizeOf` / `@mathSqrt` /
         // `@atomicLoad` resolve with no import (their folds run before this
         // check). The evaluate-mode intrinsics DO reach here, because the VM
         // services them as ordinary declared calls; exempting them keeps every
@@ -1215,6 +1272,16 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
         else
             self.program_index.lookup(.function, early_name);
         if (early_fd) |fd| {
+            const shadowed = if (self.scope) |scope| scope.lookup(c.callee.data.identifier.name) != null else false;
+            if (fd.body.data == .intrinsic_expr and !shadowed) {
+                if (self.tryLowerReflectionCall(fd.name, c)) |ref| return ref;
+                if (self.tryLowerAtomicIntrinsic(fd.name, c)) |ref| return ref;
+                if (self.tryLowerVolatileIntrinsic(fd.name, c)) |ref| return ref;
+                if (self.tryLowerCursorIntrinsic(fd.name, c)) |ref| return ref;
+                if (self.tryLowerBitIntrinsic(fd.name, c)) |ref| return ref;
+                if (self.tryLowerSimdIntrinsic(fd.name, c)) |ref| return ref;
+                if (self.tryLowerMathIntrinsic(fd.name, c)) |ref| return ref;
+            }
             if (isPackFn(fd)) {
                 // Protocol packs (`..$xs/P`) and comptime type-packs
                 // (`..$args`) both monomorphize per call shape.
@@ -1228,7 +1295,6 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             // Only if the name is NOT shadowed by a local variable (closure, fn ptr, etc.).
             // A selected author is never generic (`isPlainFreeFn` excludes
             // `type_params > 0`), so this branch fires only on the winner.
-            const shadowed = if (self.scope) |scope| scope.lookup(c.callee.data.identifier.name) != null else false;
             if (fd.type_params.len > 0 and !shadowed) {
                 if (typeFunctionCallValue(self, c.callee.data.identifier.name, fd, c)) |ty| return ty;
                 if (self.expandSpreadArgNodes(c.args)) |expanded| {
@@ -1457,6 +1523,32 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                 const syn_call = ast.Call{ .callee = callee, .args = syn_args };
                 return self.lowerCall(&syn_call);
             }
+            switch (comptimeUfcs(self, &fa, c.args, sel_author)) {
+                .none => {},
+                .ambiguous => |eff_field| {
+                    if (self.diagnostics) |d|
+                        d.addFmt(.err, c.callee.span, "ambiguous ufcs call '{s}': multiple overloads' receivers match — qualify the call", .{eff_field});
+                    return self.poison(.unresolved);
+                },
+                .cannot_infer => |eff_field| {
+                    if (self.diagnostics) |d|
+                        d.addFmt(.err, c.callee.span, "cannot infer generic type parameter for ufcs call '{s}' (no visible overload's receiver matches)", .{eff_field});
+                    return self.poison(.unresolved);
+                },
+                .match => |target_fd| {
+                    if (author_ambiguous) {
+                        if (self.diagnostics) |d|
+                            d.addFmt(.err, c.callee.span, "'{s}' is ambiguous; declared by multiple imported modules — qualify the call", .{fa.field});
+                        return self.poison(.unresolved);
+                    }
+                    const args = self.expandSpreadArgNodes(c.args) orelse c.args;
+                    const syn_args = self.alloc.alloc(*Node, args.len + 1) catch unreachable;
+                    syn_args[0] = @constCast(methodReceiverNode(fa.object));
+                    @memcpy(syn_args[1..], args);
+                    const syn_call = ast.Call{ .callee = c.callee, .args = syn_args };
+                    return self.lowerComptimeUfcsCall(target_fd, &syn_call, receiverFirst(self, written_order));
+                },
+            }
         }
     }
 
@@ -1558,15 +1650,8 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             // Check builtins first (these are handled natively by interpreter and emitter)
             if (resolveBuiltin(id.name)) |bid| {
                 const ret_ty: TypeId = switch (bid) {
-                    .@"@sizeOf", .@"@alignOf", .clz, .ctz, .pop_count => .i64,
-                    .sqrt, .sin, .cos, .floor, .exp => blk: {
-                        // Math builtins: return type matches argument type ($T -> T)
-                        if (c.args.len > 0) {
-                            const arg_ty = self.inferExprType(c.args[0]);
-                            if (arg_ty == .f32) break :blk TypeId.f32;
-                        }
-                        break :blk TypeId.f64;
-                    },
+                    .@"@sizeOf", .@"@alignOf", .bit_leading_zeros, .bit_trailing_zeros, .bit_count_ones => .i64,
+                    .bit_byte_swap, .bit_reverse, .bit_rotate_left, .bit_rotate_right => if (c.args.len >= 1) self.inferExprType(c.args[0]) else .unresolved,
                     else => .void,
                 };
                 return self.builder.callBuiltin(bid, args.items, ret_ty);
@@ -2888,15 +2973,46 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
     // Every name must be a registered intrinsic to get a builtin op at all.
     const id = intrinsics.findByName(name) orelse return null;
     return switch (id) {
-        .@"@sqrt" => .sqrt,
-        .@"@sin" => .sin,
-        .@"@cos" => .cos,
-        .@"@floor" => .floor,
-        .@"@exp" => .exp,
-        .@"@clz" => .clz,
-        .@"@ctz" => .ctz,
-        .@"@popCount" => .pop_count,
-        .@"@bitMask" => .bit_mask,
+        .@"@mathSqrt" => .math_sqrt,
+        .@"@mathAbs" => .math_abs,
+        .@"@mathFloor" => .math_floor,
+        .@"@mathCeil" => .math_ceil,
+        .@"@mathTrunc" => .math_trunc,
+        .@"@mathRound" => .math_round,
+        .@"@mathCopySign" => .math_copysign,
+        .@"@mathFma" => .math_fma,
+        .@"@mathSin" => .math_sin,
+        .@"@mathCos" => .math_cos,
+        .@"@mathTan" => .math_tan,
+        .@"@mathAsin" => .math_asin,
+        .@"@mathAcos" => .math_acos,
+        .@"@mathAtan" => .math_atan,
+        .@"@mathAtan2" => .math_atan2,
+        .@"@mathExp" => .math_exp,
+        .@"@mathExp2" => .math_exp2,
+        .@"@mathLog" => .math_log,
+        .@"@mathLog2" => .math_log2,
+        .@"@mathLog10" => .math_log10,
+        .@"@mathPow" => .math_pow,
+        .@"@mathAddOverflow" => .math_add_overflow,
+        .@"@mathSubOverflow" => .math_sub_overflow,
+        .@"@mathMulOverflow" => .math_mul_overflow,
+        .@"@mathSaturatingAdd" => .math_saturating_add,
+        .@"@mathSaturatingSub" => .math_saturating_sub,
+        .@"@bitLeadingZeros" => .bit_leading_zeros,
+        .@"@bitTrailingZeros" => .bit_trailing_zeros,
+        .@"@bitCountOnes" => .bit_count_ones,
+        .@"@bitByteSwap" => .bit_byte_swap,
+        .@"@bitReverse" => .bit_reverse,
+        .@"@bitRotateLeft" => .bit_rotate_left,
+        .@"@bitRotateRight" => .bit_rotate_right,
+        .@"@simdMask" => .simd_mask,
+        .@"@simdSelect" => .simd_select,
+        .@"@simdMin" => .simd_min,
+        .@"@simdMax" => .simd_max,
+        .@"@simdReduceAdd" => .simd_reduce_add,
+        .@"@simdReduceMin" => .simd_reduce_min,
+        .@"@simdReduceMax" => .simd_reduce_max,
         .@"@sizeOf" => .@"@sizeOf",
         .@"@alignOf" => .@"@alignOf",
 
@@ -2943,7 +3059,9 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
         .@"@atomicCmpxchgWeak",
         .@"@volatileLoad",
         .@"@volatileStore",
+        .@"@simdSplat",
         .@"@isComptime",
+        .@"@tests",
         .@"@error",
         .@"@vaStart",
         .@"@vaArg",
@@ -3251,18 +3369,51 @@ fn isAtomicIntrinsic(name: []const u8) bool {
         .@"@rawAnyData",
         .@"@rawMakeAny",
         .@"@typeInfo",
-        .@"@sqrt",
-        .@"@sin",
-        .@"@cos",
-        .@"@floor",
-        .@"@exp",
-        .@"@clz",
-        .@"@ctz",
-        .@"@popCount",
-        .@"@bitMask",
+        .@"@mathSqrt",
+        .@"@mathAbs",
+        .@"@mathFloor",
+        .@"@mathCeil",
+        .@"@mathTrunc",
+        .@"@mathRound",
+        .@"@mathCopySign",
+        .@"@mathFma",
+        .@"@mathSin",
+        .@"@mathCos",
+        .@"@mathTan",
+        .@"@mathAsin",
+        .@"@mathAcos",
+        .@"@mathAtan",
+        .@"@mathAtan2",
+        .@"@mathExp",
+        .@"@mathExp2",
+        .@"@mathLog",
+        .@"@mathLog2",
+        .@"@mathLog10",
+        .@"@mathPow",
+        .@"@mathAddOverflow",
+        .@"@mathSubOverflow",
+        .@"@mathMulOverflow",
+        .@"@mathSaturatingAdd",
+        .@"@mathSaturatingSub",
+        .@"@bitLeadingZeros",
+        .@"@bitTrailingZeros",
+        .@"@bitCountOnes",
+        .@"@bitByteSwap",
+        .@"@bitReverse",
+        .@"@bitRotateLeft",
+        .@"@bitRotateRight",
+        .@"@simdMask",
+        .@"@simdSplat",
+        .@"@simdSelect",
+        .@"@simdMin",
+        .@"@simdMax",
+        .@"@simdReduceAdd",
+        .@"@simdReduceMin",
+        .@"@simdReduceMax",
         .@"@volatileLoad",
         .@"@volatileStore",
         .@"@isComptime",
+        .@"@tests",
         .@"@error",
         .@"@vaStart",
         .@"@vaArg",
@@ -3481,6 +3632,7 @@ fn isVolatileIntrinsic(name: []const u8) bool {
         => true,
 
         .@"@isComptime",
+        .@"@tests",
         .@"@error",
         .@"@vaStart",
         .@"@vaArg",
@@ -3513,15 +3665,47 @@ fn isVolatileIntrinsic(name: []const u8) bool {
         .@"@rawAnyData",
         .@"@rawMakeAny",
         .@"@typeInfo",
-        .@"@sqrt",
-        .@"@sin",
-        .@"@cos",
-        .@"@floor",
-        .@"@exp",
-        .@"@clz",
-        .@"@ctz",
-        .@"@popCount",
-        .@"@bitMask",
+        .@"@mathSqrt",
+        .@"@mathAbs",
+        .@"@mathFloor",
+        .@"@mathCeil",
+        .@"@mathTrunc",
+        .@"@mathRound",
+        .@"@mathCopySign",
+        .@"@mathFma",
+        .@"@mathSin",
+        .@"@mathCos",
+        .@"@mathTan",
+        .@"@mathAsin",
+        .@"@mathAcos",
+        .@"@mathAtan",
+        .@"@mathAtan2",
+        .@"@mathExp",
+        .@"@mathExp2",
+        .@"@mathLog",
+        .@"@mathLog2",
+        .@"@mathLog10",
+        .@"@mathPow",
+        .@"@mathAddOverflow",
+        .@"@mathSubOverflow",
+        .@"@mathMulOverflow",
+        .@"@mathSaturatingAdd",
+        .@"@mathSaturatingSub",
+        .@"@bitLeadingZeros",
+        .@"@bitTrailingZeros",
+        .@"@bitCountOnes",
+        .@"@bitByteSwap",
+        .@"@bitReverse",
+        .@"@bitRotateLeft",
+        .@"@bitRotateRight",
+        .@"@simdMask",
+        .@"@simdSplat",
+        .@"@simdSelect",
+        .@"@simdMin",
+        .@"@simdMax",
+        .@"@simdReduceAdd",
+        .@"@simdReduceMin",
+        .@"@simdReduceMax",
         .@"@atomicLoad",
         .@"@atomicStore",
         .@"@atomicFetchAdd",
@@ -3567,7 +3751,7 @@ fn isVolatileIntrinsic(name: []const u8) bool {
 /// comptime `Type`) has nothing to access and is a loud diagnostic.
 ///
 /// Gated on the registry: a name reaches the checks below only if
-/// `modules/std/core.sx` declares it as an intrinsic. The `@` sigil is part of
+/// `modules/std/mem.sx` declares it as an intrinsic. The `@` sigil is part of
 /// the name, and `contracts` refuses the declaration in any other module.
 pub fn tryLowerVolatileIntrinsic(self: *Lowering, name: []const u8, c: *const ast.Call) ?Ref {
     if (!isVolatileIntrinsic(name)) return null;
@@ -3575,7 +3759,7 @@ pub fn tryLowerVolatileIntrinsic(self: *Lowering, name: []const u8, c: *const as
     const is_load = std.mem.eql(u8, name, "@volatileLoad");
     const expected: usize = if (is_load) 2 else 3;
     if (c.args.len != expected) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "{s} expects {d} arguments", .{ name, expected });
+        reportIntrinsicError(self, c.callee.span, "{s} expects {d} arguments", .{ name, expected });
         return self.poison(.unresolved);
     }
 
@@ -3585,7 +3769,7 @@ pub fn tryLowerVolatileIntrinsic(self: *Lowering, name: []const u8, c: *const as
         else => true,
     };
     if (!has_storage or self.typeSizeBytes(elem_ty) == 0) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "volatile access requires a type with storage — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
+        reportIntrinsicError(self, c.args[0].span, "volatile access requires a type with storage — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
         return self.poison(.unresolved);
     }
 
@@ -3606,44 +3790,484 @@ pub fn tryLowerVolatileIntrinsic(self: *Lowering, name: []const u8, c: *const as
     return Ref.none; // store has a void result
 }
 
-/// `@clz` / `@ctz` / `@popCount`: one integer of any width, counted within
-/// that width. `@bitMask`: one `@Vector(N, bool)`, its lanes as the bits of an
-/// `@int(N, .unsigned)`. The operand keeps its own type, so a wrong one is
-/// diagnosed at the call.
-pub fn tryLowerBitScanIntrinsic(self: *Lowering, name: []const u8, c: *const ast.Call) ?Ref {
+fn reportIntrinsicError(self: *Lowering, span: ast.Span, comptime fmt: []const u8, args: anytype) void {
+    const d = self.diagnostics orelse return;
+    if (self.mono_sites.items.len > 0) {
+        const site = self.mono_sites.items[0];
+        const saved_file = d.current_source_file;
+        d.current_source_file = site.source;
+        const id = d.addFmtId(.err, site.span, fmt, args);
+        d.current_source_file = saved_file;
+        d.addNoteFmt(id, span, "in generic instantiation here", .{});
+    } else {
+        d.addFmt(.err, span, fmt, args);
+    }
+}
+
+/// Bit intrinsics (`modules/std/bits.sx`):
+///   - `@bitLeadingZeros` / `@bitTrailingZeros` / `@bitCountOnes`: any integer -> `i64`
+///   - `@bitByteSwap`: 8, 16, 32, or 64-bit integer -> same type
+///   - `@bitReverse`: any integer -> same type
+///   - `@bitRotateLeft` / `@bitRotateRight`: (any integer, any integer count) -> same type
+/// Operands keep their own type so a wrong one is diagnosed at the call.
+pub fn tryLowerBitIntrinsic(self: *Lowering, name: []const u8, c: *const ast.Call) ?Ref {
     const id = intrinsics.findByName(name) orelse return null;
     const bid: inst_mod.BuiltinId = switch (id) {
-        .@"@clz" => .clz,
-        .@"@ctz" => .ctz,
-        .@"@popCount" => .pop_count,
-        .@"@bitMask" => .bit_mask,
+        .@"@bitLeadingZeros" => .bit_leading_zeros,
+        .@"@bitTrailingZeros" => .bit_trailing_zeros,
+        .@"@bitCountOnes" => .bit_count_ones,
+        .@"@bitByteSwap" => .bit_byte_swap,
+        .@"@bitReverse" => .bit_reverse,
+        .@"@bitRotateLeft" => .bit_rotate_left,
+        .@"@bitRotateRight" => .bit_rotate_right,
         else => return null,
     };
-    if (c.args.len != 1) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.callee.span, "{s} expects 1 argument", .{name});
+    const is_rotate = bid == .bit_rotate_left or bid == .bit_rotate_right;
+    const expected_arity: usize = if (is_rotate) 2 else 1;
+    if (c.args.len != expected_arity) {
+        reportIntrinsicError(self, c.callee.span, "{s} expects {d} {s}", .{
+            name,
+            expected_arity,
+            if (expected_arity == 1) "argument" else "arguments",
+        });
         return self.poison(.unresolved);
     }
     const saved_target = self.target_type;
     self.target_type = null;
     const val = self.lowerExpr(c.args[0]);
-    self.target_type = saved_target;
     const ty = self.builder.getRefType(val);
-    if (bid == .bit_mask) {
-        if (ty == .unresolved) return self.poison(.unresolved);
-        const mask_ty = self.bitMaskType(ty) orelse {
-            if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "{s} expects a '@Vector(N, bool)' of 1 to 64 lanes, got '{s}'", .{ name, self.formatTypeName(ty) });
+    if (ty == .unresolved) {
+        self.target_type = saved_target;
+        return self.poison(.unresolved);
+    }
+    const val_layout = self.module.types.integerLayout(ty) orelse {
+        self.target_type = saved_target;
+        reportIntrinsicError(self, c.args[0].span, "{s} expects an integer, got '{s}'", .{ name, self.formatTypeName(ty) });
+        return self.poison(.unresolved);
+    };
+    if (is_rotate) {
+        const count = self.lowerExpr(c.args[1]);
+        self.target_type = saved_target;
+        const count_ty = self.builder.getRefType(count);
+        if (count_ty == .unresolved) return self.poison(.unresolved);
+        const count_layout = self.module.types.integerLayout(count_ty) orelse {
+            reportIntrinsicError(self, c.args[1].span, "{s} expects an integer count, got '{s}'", .{ name, self.formatTypeName(count_ty) });
             return self.poison(.unresolved);
         };
-        return self.builder.callBuiltin(bid, &.{val}, mask_ty);
+        // Normalize `count` to `ty` representing Euclidean `count mod width`.
+        // For power-of-2 widths (all standard 8/16/32/64-bit types), `llvm.fshl`/`fshr`
+        // reduces its shift operand modulo `width` itself, and two's-complement
+        // widen/narrow preserves residues mod 2^k with zero extra instructions.
+        const width = val_layout.width;
+        const shift_amt = if ((width & (width - 1)) == 0) blk: {
+            if (count_layout.width < width) break :blk self.builder.widen(count, count_ty, ty);
+            if (count_layout.width > width) break :blk self.builder.narrow(count, count_ty, ty);
+            if (count_ty != ty) break :blk self.builder.emit(.{ .bitcast = .{ .operand = count, .from = count_ty, .to = ty } }, ty);
+            break :blk count;
+        } else blk: {
+            const w_u64 = self.builder.constInt(@intCast(width), .u64);
+            if (count_layout.signed) {
+                const wide = if (count_layout.width < 64)
+                    self.builder.widen(count, count_ty, .i64)
+                else if (count_ty != .i64)
+                    self.builder.emit(.{ .bitcast = .{ .operand = count, .from = count_ty, .to = .i64 } }, .i64)
+                else
+                    count;
+                const w_i64 = self.builder.constInt(@intCast(width), .i64);
+                const rem = self.builder.emit(.{ .mod = .{ .lhs = wide, .rhs = w_i64 } }, .i64);
+                const pos = self.builder.add(rem, w_i64, .i64);
+                const pos_u64 = self.builder.emit(.{ .bitcast = .{ .operand = pos, .from = .i64, .to = .u64 } }, .u64);
+                const euclid = self.builder.emit(.{ .mod = .{ .lhs = pos_u64, .rhs = w_u64 } }, .u64);
+                break :blk self.builder.narrow(euclid, .u64, ty);
+            } else {
+                const wide = if (count_layout.width < 64)
+                    self.builder.widen(count, count_ty, .u64)
+                else if (count_ty != .u64)
+                    self.builder.emit(.{ .bitcast = .{ .operand = count, .from = count_ty, .to = .u64 } }, .u64)
+                else
+                    count;
+                const euclid = self.builder.emit(.{ .mod = .{ .lhs = wide, .rhs = w_u64 } }, .u64);
+                break :blk self.builder.narrow(euclid, .u64, ty);
+            }
+        };
+        return self.builder.callBuiltin(bid, &.{ val, shift_amt }, ty);
     }
-    if (self.module.types.integerLayout(ty) == null) {
-        if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "{s} expects an integer, got '{s}'", .{ name, self.formatTypeName(ty) });
-        return self.poison(.unresolved);
+    self.target_type = saved_target;
+    if (bid == .bit_byte_swap) {
+        if (val_layout.width != 8 and val_layout.width != 16 and val_layout.width != 32 and val_layout.width != 64) {
+            reportIntrinsicError(self, c.args[0].span, "{s} expects an 8, 16, 32, or 64-bit integer, got '{s}'", .{ name, self.formatTypeName(ty) });
+            return self.poison(.unresolved);
+        }
+        return self.builder.callBuiltin(bid, &.{val}, ty);
+    }
+    if (bid == .bit_reverse) {
+        return self.builder.callBuiltin(bid, &.{val}, ty);
     }
     return self.builder.callBuiltin(bid, &.{val}, .i64);
 }
 
-/// The type `@bitMask` of a `ty` gives: `@int(N, .unsigned)` for a
+fn isNumericVectorElem(self: *Lowering, elem: TypeId) bool {
+    return elem == .f32 or elem == .f64 or self.module.types.integerLayout(elem) != null;
+}
+
+/// SIMD intrinsics (`modules/std/simd.sx`):
+///   - `@simdMask(lanes)`: `@Vector(N, bool)` (1..=64 lanes) -> `@int(N, .unsigned)`
+///   - `@simdSplat($V: Type, value)`: broadcast scalar to `@Vector(N, T)`
+///   - `@simdSelect(cond, a, b)`: lane-wise select on `@Vector(N, bool)` and `@Vector(N, T)`
+///   - `@simdMin(a, b)` / `@simdMax(a, b)`: lane-wise min/max on numeric vectors
+///   - `@simdReduceAdd(v)` / `@simdReduceMin(v)` / `@simdReduceMax(v)`: horizontal reductions
+pub fn tryLowerSimdIntrinsic(self: *Lowering, name: []const u8, c: *const ast.Call) ?Ref {
+    const id = intrinsics.findByName(name) orelse return null;
+    switch (id) {
+        .@"@simdMask",
+        .@"@simdSplat",
+        .@"@simdSelect",
+        .@"@simdMin",
+        .@"@simdMax",
+        .@"@simdReduceAdd",
+        .@"@simdReduceMin",
+        .@"@simdReduceMax",
+        => {},
+        else => return null,
+    }
+    const expected_arity: usize = switch (id) {
+        .@"@simdMask", .@"@simdReduceAdd", .@"@simdReduceMin", .@"@simdReduceMax" => 1,
+        .@"@simdSplat", .@"@simdMin", .@"@simdMax" => 2,
+        .@"@simdSelect" => 3,
+        else => unreachable,
+    };
+    if (c.args.len != expected_arity) {
+        reportIntrinsicError(self, c.callee.span, "{s} expects {d} {s}", .{
+            name,
+            expected_arity,
+            if (expected_arity == 1) "argument" else "arguments",
+        });
+        return self.poison(.unresolved);
+    }
+
+    if (id == .@"@simdSplat") {
+        if (!self.isStaticTypeArg(c.args[0])) {
+            reportIntrinsicError(self, c.args[0].span, "{s} expects a '@Vector(N, T)' type as its first argument", .{name});
+            return self.poison(.unresolved);
+        }
+        const vec_ty = self.resolveTypeArg(c.args[0]);
+        if (vec_ty == .unresolved) return self.poison(.unresolved);
+        const vec_info = switch (self.module.types.get(vec_ty)) {
+            .vector => |v| v,
+            else => {
+                reportIntrinsicError(self, c.args[0].span, "{s} expects a '@Vector(N, T)' type, got '{s}'", .{ name, self.formatTypeName(vec_ty) });
+                return self.poison(.unresolved);
+            },
+        };
+        const saved_target = self.target_type;
+        self.target_type = vec_info.element;
+        const val = self.lowerExpr(c.args[1]);
+        self.target_type = saved_target;
+        const val_ty = self.builder.getRefType(val);
+        if (val_ty == .unresolved) return self.poison(.unresolved);
+        const lane = if (self.module.types.sameType(val_ty, vec_info.element))
+            val
+        else blk: {
+            const coercions = self.coercionResolver();
+            if (coercions.isNumericScalar(val_ty) and coercions.isNumericScalar(vec_info.element)) {
+                const fits = switch (coercions.numericMeet(val_ty, vec_info.element)) {
+                    .type => |t| self.module.types.sameType(t, vec_info.element),
+                    else => false,
+                };
+                if (fits) break :blk self.coerceToType(val, val_ty, vec_info.element);
+            }
+            reportIntrinsicError(self, c.args[1].span, "{s} expects lane type '{s}' for '{s}', got '{s}'", .{
+                name,
+                self.formatTypeName(vec_info.element),
+                self.formatTypeName(vec_ty),
+                self.formatTypeName(val_ty),
+            });
+            return self.poison(.unresolved);
+        };
+        return self.builder.emit(.{ .vec_splat = .{ .operand = lane } }, vec_ty);
+    }
+
+    const saved_target = self.target_type;
+    self.target_type = null;
+    defer self.target_type = saved_target;
+
+    switch (id) {
+        .@"@simdMask" => {
+            const val = self.lowerExpr(c.args[0]);
+            const ty = self.builder.getRefType(val);
+            if (ty == .unresolved) return self.poison(.unresolved);
+            const mask_ty = self.bitMaskType(ty) orelse {
+                reportIntrinsicError(self, c.args[0].span, "{s} expects a '@Vector(N, bool)' of 1 to 64 lanes, got '{s}'", .{ name, self.formatTypeName(ty) });
+                return self.poison(.unresolved);
+            };
+            return self.builder.callBuiltin(.simd_mask, &.{val}, mask_ty);
+        },
+        .@"@simdSelect" => {
+            const cond = self.lowerExpr(c.args[0]);
+            const a = self.lowerExpr(c.args[1]);
+            const b = self.lowerExpr(c.args[2]);
+            const cond_ty = self.builder.getRefType(cond);
+            const a_ty = self.builder.getRefType(a);
+            const b_ty = self.builder.getRefType(b);
+            if (cond_ty == .unresolved or a_ty == .unresolved or b_ty == .unresolved) return self.poison(.unresolved);
+            if (!self.module.types.isBoolVector(cond_ty)) {
+                reportIntrinsicError(self, c.args[0].span, "{s} expects a '@Vector(N, bool)' mask, got '{s}'", .{ name, self.formatTypeName(cond_ty) });
+                return self.poison(.unresolved);
+            }
+            const cond_len = self.module.types.get(cond_ty).vector.length;
+            const a_info = switch (self.module.types.get(a_ty)) {
+                .vector => |v| v,
+                else => {
+                    reportIntrinsicError(self, c.args[1].span, "{s} expects a '@Vector(N, T)' operand, got '{s}'", .{ name, self.formatTypeName(a_ty) });
+                    return self.poison(.unresolved);
+                },
+            };
+            if (a_info.length != cond_len) {
+                reportIntrinsicError(self, c.args[1].span, "{s} mask has {d} lanes but operand has {d} lanes", .{ name, cond_len, a_info.length });
+                return self.poison(.unresolved);
+            }
+            if (!self.module.types.sameType(a_ty, b_ty)) {
+                reportIntrinsicError(self, c.args[2].span, "{s} expects both vector operands to have type '{s}', got '{s}'", .{ name, self.formatTypeName(a_ty), self.formatTypeName(b_ty) });
+                return self.poison(.unresolved);
+            }
+            return self.builder.callBuiltin(.simd_select, &.{ cond, a, b }, a_ty);
+        },
+        .@"@simdMin", .@"@simdMax" => {
+            const a = self.lowerExpr(c.args[0]);
+            const b = self.lowerExpr(c.args[1]);
+            const a_ty = self.builder.getRefType(a);
+            const b_ty = self.builder.getRefType(b);
+            if (a_ty == .unresolved or b_ty == .unresolved) return self.poison(.unresolved);
+            const elem = self.vectorElemType(a_ty) orelse {
+                reportIntrinsicError(self, c.args[0].span, "{s} expects a numeric '@Vector(N, T)', got '{s}'", .{ name, self.formatTypeName(a_ty) });
+                return self.poison(.unresolved);
+            };
+            if (!isNumericVectorElem(self, elem)) {
+                reportIntrinsicError(self, c.args[0].span, "{s} expects a numeric '@Vector(N, T)', got '{s}'", .{ name, self.formatTypeName(a_ty) });
+                return self.poison(.unresolved);
+            }
+            if (!self.module.types.sameType(a_ty, b_ty)) {
+                reportIntrinsicError(self, c.args[1].span, "{s} expects both operands to have type '{s}', got '{s}'", .{ name, self.formatTypeName(a_ty), self.formatTypeName(b_ty) });
+                return self.poison(.unresolved);
+            }
+            const bid: inst_mod.BuiltinId = if (id == .@"@simdMin") .simd_min else .simd_max;
+            return self.builder.callBuiltin(bid, &.{ a, b }, a_ty);
+        },
+        .@"@simdReduceAdd", .@"@simdReduceMin", .@"@simdReduceMax" => {
+            const v = self.lowerExpr(c.args[0]);
+            const v_ty = self.builder.getRefType(v);
+            if (v_ty == .unresolved) return self.poison(.unresolved);
+            const elem = self.vectorElemType(v_ty) orelse {
+                reportIntrinsicError(self, c.args[0].span, "{s} expects a numeric '@Vector(N, T)', got '{s}'", .{ name, self.formatTypeName(v_ty) });
+                return self.poison(.unresolved);
+            };
+            if (!isNumericVectorElem(self, elem)) {
+                reportIntrinsicError(self, c.args[0].span, "{s} expects a numeric '@Vector(N, T)', got '{s}'", .{ name, self.formatTypeName(v_ty) });
+                return self.poison(.unresolved);
+            }
+            const bid: inst_mod.BuiltinId = switch (id) {
+                .@"@simdReduceAdd" => .simd_reduce_add,
+                .@"@simdReduceMin" => .simd_reduce_min,
+                .@"@simdReduceMax" => .simd_reduce_max,
+                else => unreachable,
+            };
+            return self.builder.callBuiltin(bid, &.{v}, elem);
+        },
+        else => unreachable,
+    }
+}
+
+fn isFloatScalarOrVector(self: *Lowering, ty: TypeId) bool {
+    if (ty == .f32 or ty == .f64) return true;
+    if (self.vectorElemType(ty)) |elem| return elem == .f32 or elem == .f64;
+    return false;
+}
+
+fn isMathAbsType(self: *Lowering, ty: TypeId) bool {
+    if (ty == .f32 or ty == .f64) return true;
+    if (self.module.types.integerLayout(ty)) |l| return l.signed;
+    if (self.vectorElemType(ty)) |elem| {
+        if (elem == .f32 or elem == .f64) return true;
+        if (self.module.types.integerLayout(elem)) |l| return l.signed;
+    }
+    return false;
+}
+
+fn isIntScalarOrVector(self: *Lowering, ty: TypeId) bool {
+    if (self.module.types.integerLayout(ty) != null) return true;
+    if (self.vectorElemType(ty)) |elem| return self.module.types.integerLayout(elem) != null;
+    return false;
+}
+
+/// Math intrinsics (`modules/std/math/scalar.sx`, `modules/std/math/checked.sx`):
+///   - Hardware LLVM intrinsics (float scalar or float `@Vector`):
+///     `@mathSqrt`, `@mathFloor`, `@mathCeil`, `@mathTrunc`, `@mathRound`,
+///     `@mathCopySign`, `@mathFma`, `@mathSin`, `@mathCos`, `@mathExp`,
+///     `@mathExp2`, `@mathLog`, `@mathLog2`, `@mathLog10`, `@mathPow`
+///   - `@mathAbs`: float/float-vec (`llvm.fabs`) or signed int/signed-int-vec (`llvm.abs`)
+///   - Scalar C99 libm (`f32` or `f64`):
+///     `@mathTan`, `@mathAsin`, `@mathAcos`, `@mathAtan`, `@mathAtan2`
+///   - Integer overflow (`llvm.{s,u}{add,sub,mul}.with.overflow`, scalar int -> `(T, bool)`):
+///     `@mathAddOverflow`, `@mathSubOverflow`, `@mathMulOverflow`
+///   - Integer saturating (`llvm.{s,u}{add,sub}.sat`, scalar int or int `@Vector` -> `T`):
+///     `@mathSaturatingAdd`, `@mathSaturatingSub`
+pub fn tryLowerMathIntrinsic(self: *Lowering, name: []const u8, c: *const ast.Call) ?Ref {
+    const id = intrinsics.findByName(name) orelse return null;
+    const bid: inst_mod.BuiltinId = switch (id) {
+        .@"@mathSqrt" => .math_sqrt,
+        .@"@mathAbs" => .math_abs,
+        .@"@mathFloor" => .math_floor,
+        .@"@mathCeil" => .math_ceil,
+        .@"@mathTrunc" => .math_trunc,
+        .@"@mathRound" => .math_round,
+        .@"@mathCopySign" => .math_copysign,
+        .@"@mathFma" => .math_fma,
+        .@"@mathSin" => .math_sin,
+        .@"@mathCos" => .math_cos,
+        .@"@mathTan" => .math_tan,
+        .@"@mathAsin" => .math_asin,
+        .@"@mathAcos" => .math_acos,
+        .@"@mathAtan" => .math_atan,
+        .@"@mathAtan2" => .math_atan2,
+        .@"@mathExp" => .math_exp,
+        .@"@mathExp2" => .math_exp2,
+        .@"@mathLog" => .math_log,
+        .@"@mathLog2" => .math_log2,
+        .@"@mathLog10" => .math_log10,
+        .@"@mathPow" => .math_pow,
+        .@"@mathAddOverflow" => .math_add_overflow,
+        .@"@mathSubOverflow" => .math_sub_overflow,
+        .@"@mathMulOverflow" => .math_mul_overflow,
+        .@"@mathSaturatingAdd" => .math_saturating_add,
+        .@"@mathSaturatingSub" => .math_saturating_sub,
+        else => return null,
+    };
+    const expected_arity: usize = switch (bid) {
+        .math_fma => 3,
+        .math_copysign,
+        .math_pow,
+        .math_atan2,
+        .math_add_overflow,
+        .math_sub_overflow,
+        .math_mul_overflow,
+        .math_saturating_add,
+        .math_saturating_sub,
+        => 2,
+        else => 1,
+    };
+    if (c.args.len != expected_arity) {
+        reportIntrinsicError(self, c.callee.span, "{s} expects {d} {s}", .{
+            name,
+            expected_arity,
+            if (expected_arity == 1) "argument" else "arguments",
+        });
+        return self.poison(.unresolved);
+    }
+    const is_overflow = switch (bid) {
+        .math_add_overflow, .math_sub_overflow, .math_mul_overflow => true,
+        else => false,
+    };
+    const is_saturating = switch (bid) {
+        .math_saturating_add, .math_saturating_sub => true,
+        else => false,
+    };
+    const scalar_float_only = switch (bid) {
+        .math_tan, .math_asin, .math_acos, .math_atan, .math_atan2 => true,
+        else => false,
+    };
+    const saved_target = self.target_type;
+    defer self.target_type = saved_target;
+
+    // Preserve a valid math target type (e.g. `x : f32 = @mathSqrt(16.0)`)
+    // without leaking non-math targets like `any` or `i64` into float literals.
+    self.target_type = if (saved_target) |st| blk: {
+        if (is_overflow) {
+            if (!st.isBuiltin()) {
+                switch (self.module.types.get(st)) {
+                    .@"struct" => |s| if (s.fields.len == 2 and s.fields[1].ty == .bool and self.module.types.integerLayout(s.fields[0].ty) != null)
+                        break :blk s.fields[0].ty,
+                    else => {},
+                }
+            }
+            break :blk null;
+        }
+        const ok = if (bid == .math_abs)
+            isMathAbsType(self, st)
+        else if (is_saturating)
+            isIntScalarOrVector(self, st)
+        else if (scalar_float_only)
+            (st == .f32 or st == .f64)
+        else
+            isFloatScalarOrVector(self, st);
+        break :blk if (ok) st else null;
+    } else null;
+
+    const a0 = self.lowerExpr(c.args[0]);
+    const ty = self.builder.getRefType(a0);
+    if (ty == .unresolved) return self.poison(.unresolved);
+
+    if (is_overflow) {
+        if (self.module.types.integerLayout(ty) == null) {
+            reportIntrinsicError(self, c.args[0].span, "{s} expects an integer, got '{s}'", .{ name, self.formatTypeName(ty) });
+            return self.poison(.unresolved);
+        }
+    } else if (is_saturating) {
+        if (!isIntScalarOrVector(self, ty)) {
+            reportIntrinsicError(self, c.args[0].span, "{s} expects an integer or integer vector, got '{s}'", .{ name, self.formatTypeName(ty) });
+            return self.poison(.unresolved);
+        }
+    } else if (bid == .math_abs) {
+        if (!isMathAbsType(self, ty)) {
+            reportIntrinsicError(self, c.args[0].span, "{s} expects a float, signed integer, or numeric vector, got '{s}'", .{ name, self.formatTypeName(ty) });
+            return self.poison(.unresolved);
+        }
+    } else if (scalar_float_only) {
+        if (ty != .f32 and ty != .f64) {
+            reportIntrinsicError(self, c.args[0].span, "{s} expects a float (f32 or f64), got '{s}'", .{ name, self.formatTypeName(ty) });
+            return self.poison(.unresolved);
+        }
+    } else {
+        if (!isFloatScalarOrVector(self, ty)) {
+            reportIntrinsicError(self, c.args[0].span, "{s} expects a float or float vector, got '{s}'", .{ name, self.formatTypeName(ty) });
+            return self.poison(.unresolved);
+        }
+    }
+
+    if (expected_arity == 1) {
+        return self.builder.callBuiltin(bid, &.{a0}, ty);
+    }
+
+    self.target_type = ty;
+    const a1_raw = self.lowerExpr(c.args[1]);
+    const a1_ty = self.builder.getRefType(a1_raw);
+    if (a1_ty == .unresolved) return self.poison(.unresolved);
+    const a1 = if (a1_ty != ty) self.coerceToType(a1_raw, a1_ty, ty) else a1_raw;
+
+    if (expected_arity == 2) {
+        const ret_ty = if (is_overflow)
+            self.module.types.internProduct(&.{ ty, .bool }, null)
+        else
+            ty;
+        return self.builder.callBuiltin(bid, &.{ a0, a1 }, ret_ty);
+    }
+
+    const a2_raw = self.lowerExpr(c.args[2]);
+    const a2_ty = self.builder.getRefType(a2_raw);
+    if (a2_ty == .unresolved) return self.poison(.unresolved);
+    const a2 = if (a2_ty != ty) self.coerceToType(a2_raw, a2_ty, ty) else a2_raw;
+    return self.builder.callBuiltin(bid, &.{ a0, a1, a2 }, ty);
+}
+
+/// The element type of a `@Vector(N, T)`, or null for any other `ty`.
+pub fn vectorElemType(self: *Lowering, ty: TypeId) ?TypeId {
+    if (ty == .unresolved or ty.isBuiltin()) return null;
+    return switch (self.module.types.get(ty)) {
+        .vector => |v| v.element,
+        else => null,
+    };
+}
+
+/// The type `@simdMask` of a `ty` gives: `@int(N, .unsigned)` for a
 /// `@Vector(N, bool)` of 1 to 64 lanes; null for any other `ty`.
 pub fn bitMaskType(self: *Lowering, ty: TypeId) ?TypeId {
     if (!self.module.types.isBoolVector(ty)) return null;
@@ -3716,6 +4340,7 @@ fn isReflectionCall(name: []const u8) bool {
         .@"@rawMakeAny",
         .@"@typeInfo",
         .@"@isComptime",
+        .@"@tests",
         .@"@error",
         .@"@envType",
         .@"@envOf",
@@ -3724,15 +4349,47 @@ fn isReflectionCall(name: []const u8) bool {
 
         // Lowered elsewhere: math and bit scans -> `call_builtin`, atomics ->
         // atomic ops, volatile -> volatile load/store ops.
-        .@"@sqrt",
-        .@"@sin",
-        .@"@cos",
-        .@"@floor",
-        .@"@exp",
-        .@"@clz",
-        .@"@ctz",
-        .@"@popCount",
-        .@"@bitMask",
+        .@"@mathSqrt",
+        .@"@mathAbs",
+        .@"@mathFloor",
+        .@"@mathCeil",
+        .@"@mathTrunc",
+        .@"@mathRound",
+        .@"@mathCopySign",
+        .@"@mathFma",
+        .@"@mathSin",
+        .@"@mathCos",
+        .@"@mathTan",
+        .@"@mathAsin",
+        .@"@mathAcos",
+        .@"@mathAtan",
+        .@"@mathAtan2",
+        .@"@mathExp",
+        .@"@mathExp2",
+        .@"@mathLog",
+        .@"@mathLog2",
+        .@"@mathLog10",
+        .@"@mathPow",
+        .@"@mathAddOverflow",
+        .@"@mathSubOverflow",
+        .@"@mathMulOverflow",
+        .@"@mathSaturatingAdd",
+        .@"@mathSaturatingSub",
+        .@"@bitLeadingZeros",
+        .@"@bitTrailingZeros",
+        .@"@bitCountOnes",
+        .@"@bitByteSwap",
+        .@"@bitReverse",
+        .@"@bitRotateLeft",
+        .@"@bitRotateRight",
+        .@"@simdMask",
+        .@"@simdSplat",
+        .@"@simdSelect",
+        .@"@simdMin",
+        .@"@simdMax",
+        .@"@simdReduceAdd",
+        .@"@simdReduceMin",
+        .@"@simdReduceMax",
         .@"@atomicLoad",
         .@"@atomicStore",
         .@"@atomicFetchAdd",
@@ -4691,6 +5348,12 @@ pub fn tryLowerReflectionCall(self: *Lowering, name: []const u8, c: *const ast.C
         // op decides per backend (it can't fold here, since the same IR
         // serves both). Lets stdlib gate a comptime-only diagnostic branch.
         return self.builder.emit(.{ .is_comptime = {} }, .bool);
+    }
+    if (std.mem.eql(u8, name, "@tests")) {
+        if (self.ensureTestEntriesSliceGlobal()) |g| {
+            return self.builder.emit(.{ .global_get = g.gid }, g.ty);
+        }
+        return self.builder.constInt(0, .void);
     }
     if (std.mem.eql(u8, name, "__interp_print_frames")) {
         // Backs `trace.printInterpreterFrames()`: dumps the interp call

@@ -730,6 +730,7 @@ pub fn compileCWithEmcc(
     var paths = std.ArrayList([]const u8).empty;
     var obj_idx: usize = 0;
 
+    const emcc = target_config.linker orelse "emcc";
     const triple: []const u8 = if (target_config.isWasm64()) "wasm64-emscripten" else "wasm32-emscripten";
     const opt_flag = target_config.opt_level.toClangFlag();
     var emcc_version: ?[]const u8 = null; // resolved lazily, once, only if a unit exists
@@ -744,8 +745,9 @@ pub fn compileCWithEmcc(
 
         // Same cache participation as the native path: declared headers
         // by content; an unreadable one disables caching, never the build.
+        // Skip caching when `--linker` overrides emcc (e.g. a test stub).
         var header_bytes = std.ArrayList([]const u8).empty;
-        var cache_ok = true;
+        var cache_ok = target_config.linker == null;
         for (info.includes) |inc| {
             const hb = std.Io.Dir.readFileAlloc(.cwd(), io, inc, allocator, .limited(64 * 1024 * 1024)) catch {
                 cache_ok = false;
@@ -790,7 +792,7 @@ pub fn compileCWithEmcc(
             obj_idx += 1;
 
             var argv = std.ArrayList([]const u8).empty;
-            try argv.appendSlice(allocator, &.{ "emcc", "-c", opt_flag, src, "-o", out_path });
+            try argv.appendSlice(allocator, &.{ emcc, "-c", opt_flag, src, "-o", out_path });
             // wasm64: compile C sources with memory64 support
             if (target_config.isWasm64()) {
                 try argv.append(allocator, "-sMEMORY64");

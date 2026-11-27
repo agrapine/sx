@@ -77,3 +77,23 @@ test "libcHeaderTarget: macOS takes zig's darwin headers only where no SDK serve
     const with_sdk: TargetConfig = .{ .triple = "aarch64-apple-darwin", .sysroot = "/sdk/MacOSX.sdk" };
     try std.testing.expect(try target.libcHeaderTarget(with_sdk, a, .linux) == null);
 }
+
+test "expandTargetTriple expands shorthands and passes full triples through" {
+    const a = std.testing.allocator;
+
+    const wasm = try target.expandTargetTriple(a, "wasm");
+    defer a.free(wasm);
+    try std.testing.expectEqualStrings("wasm32-unknown-emscripten", wasm);
+
+    const linux_arm = try target.expandTargetTriple(a, "linux-arm");
+    defer a.free(linux_arm);
+    try std.testing.expectEqualStrings("aarch64-linux-gnu", linux_arm);
+
+    const mac = try target.expandTargetTriple(a, "macos");
+    defer a.free(mac);
+    try std.testing.expect(std.mem.startsWith(u8, mac, "aarch64-apple-darwin"));
+
+    const raw = try target.expandTargetTriple(a, "riscv64-linux-gnu");
+    defer a.free(raw);
+    try std.testing.expectEqualStrings("riscv64-linux-gnu", raw);
+}

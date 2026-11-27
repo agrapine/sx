@@ -1719,6 +1719,18 @@ pub const LLVMEmitter = struct {
                 if (!exact) return self.packedConst(elem_vals, offsets, self.ir_mod.types.typeSizeBytes(ty));
                 return c.LLVMConstArray2(llvm_elem_ty, elem_vals.ptr, @intCast(elem_vals.len));
             }
+            if (info == .vector) {
+                const elem_ty = info.vector.element;
+                const elem_vals = self.alloc.alloc(c.LLVMValueRef, fields.len) catch unreachable;
+                defer self.alloc.free(elem_vals);
+                for (fields, elem_vals) |fv, *out| {
+                    out.* = if (elem_ty == .bool)
+                        c.LLVMConstInt(self.cached_i8, @intFromBool(fv.asBool() orelse false), 0)
+                    else
+                        self.valueToLLVMConst(fv, elem_ty, global_name);
+                }
+                return c.LLVMConstVector(elem_vals.ptr, @intCast(elem_vals.len));
+            }
             if (info == .@"enum" and info.@"enum".layout == null) return self.variantConst(info.@"enum", ty, fields, global_name);
             if (info == .@"error") return self.channelConst(ty, fields, global_name);
             if (info == .@"union") return self.unionConst(ty, fields, global_name);
@@ -3203,38 +3215,41 @@ pub const LLVMEmitter = struct {
         return c.LLVMFunctionType(self.cached_ptr, &param_types, 3, 0);
     }
 
-    pub fn getOrDeclareMathF64(self: *LLVMEmitter, id: ir_inst.BuiltinId) c.LLVMValueRef {
-        const name: [:0]const u8 = switch (id) {
-            .sqrt => "sqrt",
-            .sin => "sin",
-            .cos => "cos",
-            .floor => "floor",
-            .exp => "exp",
+    pub fn getOrDeclareLibmUnary(self: *LLVMEmitter, id: ir_inst.BuiltinId, is_f32: bool) c.LLVMValueRef {
+        const name: [:0]const u8 = if (is_f32) switch (id) {
+            .math_tan => "tanf",
+            .math_asin => "asinf",
+            .math_acos => "acosf",
+            .math_atan => "atanf",
+            else => unreachable,
+        } else switch (id) {
+            .math_tan => "tan",
+            .math_asin => "asin",
+            .math_acos => "acos",
+            .math_atan => "atan",
             else => unreachable,
         };
-        return self.cFunction(name, self.getMathF64Type());
+        return self.cFunction(name, self.getLibmUnaryType(is_f32));
     }
 
-    pub fn getMathF64Type(self: *LLVMEmitter) c.LLVMTypeRef {
-        var param_types = [_]c.LLVMTypeRef{self.cached_f64};
-        return c.LLVMFunctionType(self.cached_f64, &param_types, 1, 0);
+    pub fn getLibmUnaryType(self: *LLVMEmitter, is_f32: bool) c.LLVMTypeRef {
+        const ft = if (is_f32) self.cached_f32 else self.cached_f64;
+        var param_types = [_]c.LLVMTypeRef{ft};
+        return c.LLVMFunctionType(ft, &param_types, 1, 0);
     }
 
-    pub fn getOrDeclareMathF32(self: *LLVMEmitter, id: ir_inst.BuiltinId) c.LLVMValueRef {
+    pub fn getOrDeclareLibmBinary(self: *LLVMEmitter, id: ir_inst.BuiltinId, is_f32: bool) c.LLVMValueRef {
         const name: [:0]const u8 = switch (id) {
-            .sqrt => "sqrtf",
-            .sin => "sinf",
-            .cos => "cosf",
-            .floor => "floorf",
-            .exp => "expf",
+            .math_atan2 => if (is_f32) "atan2f" else "atan2",
             else => unreachable,
         };
-        return self.cFunction(name, self.getMathF32Type());
+        return self.cFunction(name, self.getLibmBinaryType(is_f32));
     }
 
-    pub fn getMathF32Type(self: *LLVMEmitter) c.LLVMTypeRef {
-        var param_types = [_]c.LLVMTypeRef{self.cached_f32};
-        return c.LLVMFunctionType(self.cached_f32, &param_types, 1, 0);
+    pub fn getLibmBinaryType(self: *LLVMEmitter, is_f32: bool) c.LLVMTypeRef {
+        const ft = if (is_f32) self.cached_f32 else self.cached_f64;
+        var param_types = [_]c.LLVMTypeRef{ ft, ft };
+        return c.LLVMFunctionType(ft, &param_types, 2, 0);
     }
 
     fn getOrDeclareMemcmp(self: *LLVMEmitter) c.LLVMValueRef {

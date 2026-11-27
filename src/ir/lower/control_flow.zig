@@ -380,6 +380,7 @@ fn collectWrites(self: *Lowering, node: *const Node, out: *Writes) void {
         .ufcs_alias,
         .asm_global,
         .error_directive,
+        .test_decl,
         .param,
         .type_expr,
         .array_type_expr,

@@ -66,6 +66,9 @@ const FuncId = inst_mod.FuncId;
 // the VM services those calls natively so the escape trace populates as it unwinds.
 extern fn sx_trace_push(frame: u64) void;
 extern fn sx_trace_clear() void;
+extern fn sx_trace_len() u32;
+extern fn sx_trace_truncated() u32;
+extern fn sx_trace_frame_at(i: u32) u64;
 const Span = inst_mod.Span;
 
 /// A comptime memory address — a REAL host pointer (`@intFromPtr`), since the
@@ -464,6 +467,47 @@ pub fn runBuildCallback(gpa: std.mem.Allocator, module: *const Module, func_id: 
     return startEvaluation(gpa, module, func_id, build_config, source_map, pass_options, scheduler, allowed);
 }
 
+/// Run a compiled `@test` thunk (`() -> i32`) on the comptime VM, capturing
+/// stdout/stderr writes into `capture_output` and trapping `exit`/`abort` so a
+/// panicking comptime test fails cleanly without terminating the compiler.
+pub fn runTestFunc(
+    gpa: std.mem.Allocator,
+    module: *const Module,
+    func_id: inst_mod.FuncId,
+    source_map: ?*const std.StringHashMap([:0]const u8),
+    capture_output: *std.ArrayList(u8),
+) *Evaluation {
+    sx_trace_clear();
+    defer sx_trace_clear();
+    last_bail_reason = null;
+    last_bail_was_bridge = false;
+    const e = gpa.create(Evaluation) catch @panic("comptime VM: out of memory (test evaluation)");
+    e.* = .{
+        .gpa = gpa,
+        .module = module,
+        .func_id = func_id,
+        .target_pointer_size = module.types.pointer_size,
+        .vm = Vm.init(gpa),
+        .future = undefined,
+        .state = .{ .completed = null },
+    };
+    e.vm.table = &module.types;
+    e.vm.target_pointer_size = module.types.pointer_size;
+    e.vm.module = module;
+    e.vm.source_map = source_map;
+    e.vm.capture_output = capture_output;
+
+    const func = module.getFunction(func_id);
+    if (func.is_extern or func.blocks.items.len == 0) {
+        last_bail_reason = "extern / no body";
+        return e;
+    }
+    @constCast(&module.types).pointer_size = @sizeOf(usize);
+    e.future = comptime_async.io().async(evaluationTask, .{ &e.vm, func_id, &[_]Reg{} });
+    e.pump();
+    return e;
+}
+
 // ── Executor ────────────────────────────────────────────────────────────────
 //
 // Walks the SSA IR over comptime frames: each SSA result is a `Reg` word
@@ -493,6 +537,28 @@ fn floatArith(comptime F: type, tag: OpTag, l: F, r: F) F {
         .div => l / r,
         .mod => @rem(l, r),
         else => unreachable,
+    };
+}
+
+fn floatMinNum(comptime F: type, a: F, b: F) F {
+    if (std.math.isNan(a)) return b;
+    if (std.math.isNan(b)) return a;
+    if (a == 0 and b == 0) return if (std.math.signbit(a)) a else b;
+    return if (a < b) a else b;
+}
+
+fn floatMaxNum(comptime F: type, a: F, b: F) F {
+    if (std.math.isNan(a)) return b;
+    if (std.math.isNan(b)) return a;
+    if (a == 0 and b == 0) return if (!std.math.signbit(a)) a else b;
+    return if (a > b) a else b;
+}
+
+fn vectorOf(table: *const types.TypeTable, ty: TypeId) ?types.TypeInfo.VectorInfo {
+    if (ty.isBuiltin()) return null;
+    return switch (table.get(ty)) {
+        .vector => |v| v,
+        else => null,
     };
 }
 
@@ -533,6 +599,9 @@ pub const Vm = struct {
     /// so `trace_resolve` can turn a packed `(func_id, span.start)` comptime frame into
     /// `file:line:col` + the source line. Null → line/col degrade to 1 / "".
     source_map: ?*const std.StringHashMap([:0]const u8) = null,
+    /// When set (comptime `@test` runs), intercepts `write(1|2, ...)` into this
+    /// buffer and turns `exit`/`abort` into a clean VM failure.
+    capture_output: ?*std.ArrayList(u8) = null,
     /// Current call-recursion depth, guarded against host stack overflow on deep /
     /// infinite comptime recursion.
     depth: u32 = 0,
@@ -726,6 +795,9 @@ pub const Vm = struct {
                     },
                     .array => |a| for (fields, 0..) |fv, i| {
                         try self.layoutConst(table, fv, a.element, addr + @as(Addr, @intCast(i)) * @as(Addr, @intCast(table.typeSizeBytes(a.element))));
+                    },
+                    .vector => |v| for (fields, 0..) |fv, i| {
+                        try self.layoutConst(table, fv, v.element, addr + @as(Addr, @intCast(i)) * @as(Addr, @intCast(table.typeSizeBytes(v.element))));
                     },
                     .optional => |o| {
                         if (fields.len > 0) try self.layoutConst(table, fields[0], o.child, addr);
@@ -1116,15 +1188,84 @@ pub const Vm = struct {
             },
 
             // ── Arithmetic ──────────────────────────────────────
-            .add, .sub, .mul, .div, .mod => |b| return .{
-                .value = try self.arith(std.meta.activeTag(ins.op), ins.ty, frame.get(b.lhs.index()), frame.get(b.rhs.index())),
+            .add, .sub, .mul, .div, .mod => |b| {
+                const table = try self.requireTable();
+                const tag = std.meta.activeTag(ins.op);
+                const l = frame.get(b.lhs.index());
+                const r = frame.get(b.rhs.index());
+                if (vectorOf(table, ins.ty)) |v| {
+                    const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                    const dst = self.slotFor(table, frame, ref, ins.ty);
+                    for (0..v.length) |i| {
+                        const off = @as(Addr, @intCast(i)) * esz;
+                        const li = try self.readField(table, l + off, v.element);
+                        const ri = try self.readField(table, r + off, v.element);
+                        try self.writeField(table, dst + off, v.element, try self.arith(tag, v.element, li, ri));
+                    }
+                    return .{ .value = dst };
+                }
+                return .{ .value = try self.arith(tag, ins.ty, l, r) };
             },
-            .bit_and, .bit_or, .bit_xor, .shl, .shr => |b| return .{
-                .value = try self.bitwise(std.meta.activeTag(ins.op), ins.ty, frame.get(b.lhs.index()), frame.get(b.rhs.index())),
+            .bit_and, .bit_or, .bit_xor, .shl, .shr => |b| {
+                const table = try self.requireTable();
+                const tag = std.meta.activeTag(ins.op);
+                const l = frame.get(b.lhs.index());
+                const r = frame.get(b.rhs.index());
+                if (vectorOf(table, ins.ty)) |v| {
+                    const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                    const dst = self.slotFor(table, frame, ref, ins.ty);
+                    for (0..v.length) |i| {
+                        const off = @as(Addr, @intCast(i)) * esz;
+                        const li = try self.readField(table, l + off, v.element);
+                        const ri = try self.readField(table, r + off, v.element);
+                        const res: Reg = if (v.element == .bool) switch (tag) {
+                            .bit_and => (li & ri) & 1,
+                            .bit_or => (li | ri) & 1,
+                            .bit_xor => (li ^ ri) & 1,
+                            else => return error.TypeError,
+                        } else try self.bitwise(tag, v.element, li, ri);
+                        try self.writeField(table, dst + off, v.element, res);
+                    }
+                    return .{ .value = dst };
+                }
+                return .{ .value = try self.bitwise(tag, ins.ty, l, r) };
             },
-            .bit_not => |u| return .{ .value = normalizeWord(try self.requireTable(), ins.ty, ~frame.get(u.operand.index())) },
-            .neg => |u| {
+            .bit_not => |u| {
+                const table = try self.requireTable();
                 const x = frame.get(u.operand.index());
+                if (vectorOf(table, ins.ty)) |v| {
+                    const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                    const dst = self.slotFor(table, frame, ref, ins.ty);
+                    for (0..v.length) |i| {
+                        const off = @as(Addr, @intCast(i)) * esz;
+                        const xi = try self.readField(table, x + off, v.element);
+                        const res: Reg = if (v.element == .bool)
+                            @intFromBool(xi == 0)
+                        else
+                            normalizeWord(table, v.element, ~xi);
+                        try self.writeField(table, dst + off, v.element, res);
+                    }
+                    return .{ .value = dst };
+                }
+                return .{ .value = normalizeWord(table, ins.ty, ~x) };
+            },
+            .neg => |u| {
+                const table = try self.requireTable();
+                const x = frame.get(u.operand.index());
+                if (vectorOf(table, ins.ty)) |v| {
+                    const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                    const dst = self.slotFor(table, frame, ref, ins.ty);
+                    for (0..v.length) |i| {
+                        const off = @as(Addr, @intCast(i)) * esz;
+                        const xi = try self.readField(table, x + off, v.element);
+                        const res: Reg = if (isFloat(v.element))
+                            floatWord(v.element, -@as(f64, @bitCast(xi)))
+                        else
+                            (try self.intLayout(v.element)).normalize(0 -% xi);
+                        try self.writeField(table, dst + off, v.element, res);
+                    }
+                    return .{ .value = dst };
+                }
                 if (isFloat(ins.ty)) return .{ .value = @bitCast(-@as(f64, @bitCast(x))) };
                 return .{ .value = (try self.intLayout(ins.ty)).normalize(0 -% x) };
             },
@@ -1133,10 +1274,24 @@ pub const Vm = struct {
             // A channel compares by its member word.
             .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_gt, .cmp_ge => |b| {
                 const table = try self.requireTable();
+                const tag = std.meta.activeTag(ins.op);
                 const lty = try self.refTy(ref_types, b.lhs);
+                if (vectorOf(table, lty)) |v| {
+                    const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                    const la = frame.get(b.lhs.index());
+                    const ra = frame.get(b.rhs.index());
+                    const dst = self.slotFor(table, frame, ref, ins.ty);
+                    for (0..v.length) |i| {
+                        const off = @as(Addr, @intCast(i)) * esz;
+                        const li = try self.readField(table, la + off, v.element);
+                        const ri = try self.readField(table, ra + off, v.element);
+                        try self.machine.writeWord(dst + @as(Addr, @intCast(i)), 1, @intFromBool(try self.cmp(tag, v.element, li, ri)));
+                    }
+                    return .{ .value = dst };
+                }
                 const l = try self.memberWord(table, lty, frame.get(b.lhs.index()));
                 const r = try self.memberWord(table, try self.refTy(ref_types, b.rhs), frame.get(b.rhs.index()));
-                return .{ .value = @intFromBool(try self.cmp(std.meta.activeTag(ins.op), lty, l, r)) };
+                return .{ .value = @intFromBool(try self.cmp(tag, lty, l, r)) };
             },
 
             // ── Logical (operands already evaluated) ────────────
@@ -1148,6 +1303,41 @@ pub const Vm = struct {
             .widen, .narrow, .bitcast => |c| {
                 const table = try self.requireTable();
                 const raw = frame.get(c.operand.index());
+                if (ins.op == .bitcast) {
+                    const from_k = kindOf(table, c.from);
+                    const to_k = kindOf(table, c.to);
+                    if (from_k == .aggregate and to_k == .aggregate) {
+                        const dst = self.slotFor(table, frame, ref, c.to);
+                        const n = @min(table.typeSizeBytes(c.from), table.typeSizeBytes(c.to));
+                        if (n > 0) @memcpy(try self.machine.bytes(dst, n), try self.machine.bytes(raw, n));
+                        return .{ .value = dst };
+                    }
+                    if (from_k == .aggregate and to_k == .word) {
+                        return .{ .value = try self.readField(table, raw, c.to) };
+                    }
+                    if (from_k == .word and to_k == .aggregate) {
+                        const dst = self.slotFor(table, frame, ref, c.to);
+                        try self.writeField(table, dst, c.from, raw);
+                        return .{ .value = dst };
+                    }
+                } else if (vectorOf(table, c.from)) |fv| if (vectorOf(table, c.to)) |tv| {
+                    if (fv.length == tv.length) {
+                        const fsz: Addr = @intCast(table.typeSizeBytes(fv.element));
+                        const tsz: Addr = @intCast(table.typeSizeBytes(tv.element));
+                        const dst = self.slotFor(table, frame, ref, c.to);
+                        for (0..fv.length) |i| {
+                            const lane = try self.readField(table, raw + @as(Addr, @intCast(i)) * fsz, fv.element);
+                            const conv: Reg = if (isFloat(fv.element) and isFloat(tv.element))
+                                floatWord(tv.element, @bitCast(lane))
+                            else if (table.integerLayout(fv.element)) |fl|
+                                if (table.integerLayout(tv.element)) |tl| tl.normalize(fl.normalize(lane)) else lane
+                            else
+                                lane;
+                            try self.writeField(table, dst + @as(Addr, @intCast(i)) * tsz, tv.element, conv);
+                        }
+                        return .{ .value = dst };
+                    }
+                };
                 if (table.isPayloadCarryingChannel(c.to)) return .{ .value = try self.channelRetype(table, raw, c.from, c.to) };
                 if (table.isPayloadCarryingChannel(c.from)) return .{ .value = normalizeWord(table, c.to, try self.memberWord(table, c.from, raw)) };
                 if (isFloat(c.from) and isFloat(c.to)) return .{ .value = floatWord(c.to, @bitCast(raw)) };
@@ -1157,15 +1347,48 @@ pub const Vm = struct {
                 return .{ .value = raw };
             },
             .int_to_float => |c| {
+                const table = try self.requireTable();
+                if (vectorOf(table, c.from)) |fv| if (vectorOf(table, c.to)) |tv| {
+                    if (fv.length == tv.length) {
+                        const from = try self.intLayout(fv.element);
+                        const fsz: Addr = @intCast(table.typeSizeBytes(fv.element));
+                        const tsz: Addr = @intCast(table.typeSizeBytes(tv.element));
+                        const src = frame.get(c.operand.index());
+                        const dst = self.slotFor(table, frame, ref, c.to);
+                        for (0..fv.length) |i| {
+                            const lane = try self.readField(table, src + @as(Addr, @intCast(i)) * fsz, fv.element);
+                            const value = types.floatFromInt(from.int(from.normalize(lane)), tv.element);
+                            try self.writeField(table, dst + @as(Addr, @intCast(i)) * tsz, tv.element, @bitCast(value));
+                        }
+                        return .{ .value = dst };
+                    }
+                };
                 const from = try self.intLayout(c.from);
                 const value = types.floatFromInt(from.int(from.normalize(frame.get(c.operand.index()))), c.to);
                 return .{ .value = @bitCast(value) };
             },
             .float_to_int => |c| {
+                const table = try self.requireTable();
+                if (vectorOf(table, c.from)) |fv| if (vectorOf(table, c.to)) |tv| {
+                    if (fv.length == tv.length) {
+                        const to = try self.intLayout(tv.element);
+                        const fsz: Addr = @intCast(table.typeSizeBytes(fv.element));
+                        const tsz: Addr = @intCast(table.typeSizeBytes(tv.element));
+                        const src = frame.get(c.operand.index());
+                        const dst = self.slotFor(table, frame, ref, c.to);
+                        for (0..fv.length) |i| {
+                            const value: f64 = @bitCast(try self.readField(table, src + @as(Addr, @intCast(i)) * fsz, fv.element));
+                            const raw = to.truncFloat(value) orelse
+                                return self.failFmt("{f} is out of range for '{s}'", .{ types.FloatText{ .value = value }, table.typeName(tv.element) });
+                            try self.writeField(table, dst + @as(Addr, @intCast(i)) * tsz, tv.element, raw);
+                        }
+                        return .{ .value = dst };
+                    }
+                };
                 const to = try self.intLayout(c.to);
                 const value: f64 = @bitCast(frame.get(c.operand.index()));
                 const raw = to.truncFloat(value) orelse
-                    return self.failFmt("{f} is out of range for '{s}'", .{ types.FloatText{ .value = value }, (try self.requireTable()).typeName(c.to) });
+                    return self.failFmt("{f} is out of range for '{s}'", .{ types.FloatText{ .value = value }, table.typeName(c.to) });
                 return .{ .value = raw };
             },
 
@@ -1310,6 +1533,10 @@ pub const Vm = struct {
                         const esz: Addr = @intCast(table.typeSizeBytes(a.element));
                         for (agg.fields, 0..) |fr, i| try self.writeField(table, addr + @as(Addr, @intCast(i)) * esz, a.element, frame.get(fr.index()));
                     },
+                    .vector => |v| {
+                        const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                        for (agg.fields, 0..) |fr, i| try self.writeField(table, addr + @as(Addr, @intCast(i)) * esz, v.element, frame.get(fr.index()));
+                    },
                     .failable => |f| {
                         const n = table.failableValueSlotCount(f);
                         for (agg.fields, 0..) |fr, i| {
@@ -1364,6 +1591,7 @@ pub const Vm = struct {
                 const oty = (try self.refTy(ref_types, u.operand));
                 switch (table.get(oty)) {
                     .array => |a| return .{ .value = a.length },
+                    .vector => |v| return .{ .value = v.length },
                     .slice => return .{ .value = try self.sliceLen(table, oty, frame.get(u.operand.index())) },
                     else => {},
                 }
@@ -1841,10 +2069,46 @@ pub const Vm = struct {
                 return .{ .value = addr };
             },
 
+            // ── Vectors ─────────────────────────────────────────
+            .vec_splat => |u| {
+                const table = try self.requireTable();
+                const v = vectorOf(table, ins.ty) orelse return self.failMsg("comptime VM: vec_splat on a non-vector result type");
+                const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                const raw = frame.get(u.operand.index());
+                const lane: Reg = if (v.element == .bool) @intFromBool(raw != 0) else raw;
+                const dst = self.slotFor(table, frame, ref, ins.ty);
+                for (0..v.length) |i| {
+                    try self.writeField(table, dst + @as(Addr, @intCast(i)) * esz, v.element, lane);
+                }
+                return .{ .value = dst };
+            },
+            .vec_extract => |b| {
+                const table = try self.requireTable();
+                const vty = try self.refTy(ref_types, b.lhs);
+                const v = vectorOf(table, vty) orelse return self.failMsg("comptime VM: vec_extract on a non-vector operand");
+                const idx: i64 = @bitCast(frame.get(b.rhs.index()));
+                if (idx < 0 or @as(u64, @intCast(idx)) >= v.length) return error.OutOfBounds;
+                const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                const vec_addr = frame.get(b.lhs.index());
+                if (vec_addr == null_addr) return .{ .value = 0 };
+                return .{ .value = try self.readField(table, vec_addr + @as(Addr, @intCast(idx)) * esz, v.element) };
+            },
+            .vec_insert => |tri| {
+                const table = try self.requireTable();
+                const v = vectorOf(table, ins.ty) orelse return self.failMsg("comptime VM: vec_insert on a non-vector result type");
+                const idx: i64 = @bitCast(frame.get(tri.b.index()));
+                if (idx < 0 or @as(u64, @intCast(idx)) >= v.length) return error.OutOfBounds;
+                const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                const dst = self.slotFor(table, frame, ref, ins.ty);
+                _ = try self.copyAggregate(table, frame.get(tri.a.index()), ins.ty, dst);
+                try self.writeField(table, dst + @as(Addr, @intCast(idx)) * esz, v.element, frame.get(tri.c.index()));
+                return .{ .value = dst };
+            },
+
             // Comptime metatype `@` primitives (`@declare`/`@define`). An unmodeled
             // builtin returns null → bail with its name (never a silent default).
             .call_builtin => |bi| {
-                if (try self.callBuiltinVm(bi, ins.ty, frame, ref_types)) |r| return .{ .value = r };
+                if (try self.callBuiltinVm(bi, ins.ty, frame, ref, ref_types)) |r| return .{ .value = r };
                 return self.failMissingOp(@tagName(bi.builtin));
             },
 
@@ -2275,6 +2539,34 @@ pub const Vm = struct {
             sx_trace_clear();
             return @as(Reg, 0);
         }
+        if (std.mem.eql(u8, name, "sx_trace_len")) {
+            return @as(Reg, sx_trace_len());
+        }
+        if (std.mem.eql(u8, name, "sx_trace_truncated")) {
+            return @as(Reg, sx_trace_truncated());
+        }
+        if (std.mem.eql(u8, name, "sx_trace_frame_at")) {
+            const idx: u32 = if (args.len >= 1) @truncate(frame.get(args[0].index())) else 0;
+            return @as(Reg, sx_trace_frame_at(idx));
+        }
+        if (self.capture_output) |cap| {
+            if (std.mem.eql(u8, name, "write") and args.len >= 3) {
+                const fd: i32 = @truncate(@as(i64, @bitCast(frame.get(args[0].index()))));
+                if (fd == 1 or fd == 2) {
+                    const ptr = frame.get(args[1].index());
+                    const n = try self.argLen(args, frame, 2);
+                    if (n > 0) {
+                        try self.touch(ptr, n, .read);
+                        const slice = try self.machine.bytes(ptr, n);
+                        cap.appendSlice(self.gpa, slice) catch {};
+                    }
+                    return @as(Reg, @intCast(n));
+                }
+            }
+            if (std.mem.eql(u8, name, "_exit") or std.mem.eql(u8, name, "exit") or std.mem.eql(u8, name, "abort")) {
+                return self.failMsg("comptime test panicked");
+            }
+        }
         if (std.mem.eql(u8, name, "malloc")) {
             if (args.len < 1) return self.failMsg("comptime malloc: missing size arg");
             const size = try self.argLen(args, frame, 0);
@@ -2318,6 +2610,25 @@ pub const Vm = struct {
                 @memset(try self.machine.bytes(dst, n), byte);
             }
             return dst; // libc returns dst
+        }
+        if (std.mem.eql(u8, name, "memcmp")) {
+            if (args.len < 3) return self.failMsg("comptime memcmp: missing args");
+            const a = frame.get(args[0].index());
+            const b = frame.get(args[1].index());
+            const n = try self.argLen(args, frame, 2);
+            if (n > 0) {
+                try self.touch(a, n, .read);
+                try self.touch(b, n, .read);
+                const ab = try self.machine.bytes(a, n);
+                const bb = try self.machine.bytes(b, n);
+                for (ab, bb) |x, y| {
+                    if (x != y) {
+                        const diff: i64 = @as(i64, x) - @as(i64, y);
+                        return @bitCast(diff);
+                    }
+                }
+            }
+            return @as(Reg, 0);
         }
         return null; // not a modeled builtin → caller bails
     }
@@ -2662,10 +2973,145 @@ pub const Vm = struct {
             self.failMsg("comptime reflection builtin: type word out of TypeId range (mis-read arg?)");
     }
 
+    fn scalarMathUnary(builtin: inst_mod.BuiltinId, elem_ty: TypeId, raw: Reg) Reg {
+        const x: f64 = @bitCast(raw);
+        if (elem_ty == .f32) {
+            const xf: f32 = @floatCast(x);
+            const yf: f32 = switch (builtin) {
+                .math_sqrt => @sqrt(xf),
+                .math_floor => @floor(xf),
+                .math_ceil => @ceil(xf),
+                .math_trunc => @trunc(xf),
+                .math_round => @round(xf),
+                .math_sin => @sin(xf),
+                .math_cos => @cos(xf),
+                .math_tan => @tan(xf),
+                .math_asin => std.math.asin(xf),
+                .math_acos => std.math.acos(xf),
+                .math_atan => std.math.atan(xf),
+                .math_exp => @exp(xf),
+                .math_exp2 => @exp2(xf),
+                .math_log => @log(xf),
+                .math_log2 => @log2(xf),
+                .math_log10 => @log10(xf),
+                else => unreachable,
+            };
+            return floatWord(.f32, @as(f64, yf));
+        }
+        const y: f64 = switch (builtin) {
+            .math_sqrt => @sqrt(x),
+            .math_floor => @floor(x),
+            .math_ceil => @ceil(x),
+            .math_trunc => @trunc(x),
+            .math_round => @round(x),
+            .math_sin => @sin(x),
+            .math_cos => @cos(x),
+            .math_tan => @tan(x),
+            .math_asin => std.math.asin(x),
+            .math_acos => std.math.acos(x),
+            .math_atan => std.math.atan(x),
+            .math_exp => @exp(x),
+            .math_exp2 => @exp2(x),
+            .math_log => @log(x),
+            .math_log2 => @log2(x),
+            .math_log10 => @log10(x),
+            else => unreachable,
+        };
+        return floatWord(elem_ty, y);
+    }
+
+    fn scalarMathAbs(self: *Vm, elem_ty: TypeId, raw: Reg) Error!Reg {
+        if (elem_ty == .f32 or elem_ty == .f64) {
+            const x: f64 = @bitCast(raw);
+            return floatWord(elem_ty, @abs(x));
+        }
+        const layout = try self.intLayout(elem_ty);
+        const bits = layout.storageWord(raw);
+        const shift: u6 = @intCast(64 - layout.width);
+        const signed: i64 = @as(i64, @bitCast(bits << shift)) >> shift;
+        const mag: u64 = if (signed < 0) @bitCast(-%signed) else @bitCast(signed);
+        return layout.normalize(mag);
+    }
+
+    fn scalarMathBinary(builtin: inst_mod.BuiltinId, elem_ty: TypeId, raw_a: Reg, raw_b: Reg) Reg {
+        const a: f64 = @bitCast(raw_a);
+        const b: f64 = @bitCast(raw_b);
+        if (elem_ty == .f32) {
+            const af: f32 = @floatCast(a);
+            const bf: f32 = @floatCast(b);
+            const yf: f32 = switch (builtin) {
+                .math_copysign => std.math.copysign(af, bf),
+                .math_pow => std.math.pow(f32, af, bf),
+                .math_atan2 => std.math.atan2(af, bf),
+                else => unreachable,
+            };
+            return floatWord(.f32, @as(f64, yf));
+        }
+        const y: f64 = switch (builtin) {
+            .math_copysign => std.math.copysign(a, b),
+            .math_pow => std.math.pow(f64, a, b),
+            .math_atan2 => std.math.atan2(a, b),
+            else => unreachable,
+        };
+        return floatWord(elem_ty, y);
+    }
+
+    fn scalarMathFma(elem_ty: TypeId, raw_a: Reg, raw_b: Reg, raw_d: Reg) Reg {
+        const a: f64 = @bitCast(raw_a);
+        const b: f64 = @bitCast(raw_b);
+        const d: f64 = @bitCast(raw_d);
+        if (elem_ty == .f32) {
+            return floatWord(.f32, @as(f64, @mulAdd(f32, @floatCast(a), @floatCast(b), @floatCast(d))));
+        }
+        return floatWord(elem_ty, @mulAdd(f64, a, b, d));
+    }
+
+    fn scalarMathSaturating(self: *Vm, builtin: inst_mod.BuiltinId, elem_ty: TypeId, raw_a: Reg, raw_b: Reg) Error!Reg {
+        const layout = try self.intLayout(elem_ty);
+        if (layout.signed) {
+            const a_s: i128 = layout.int(layout.normalize(raw_a));
+            const b_s: i128 = layout.int(layout.normalize(raw_b));
+            const res: i128 = if (builtin == .math_saturating_add) a_s + b_s else a_s - b_s;
+            const clamped = std.math.clamp(res, layout.bound(false), layout.bound(true));
+            return layout.normalize(@as(u64, @truncate(@as(u128, @bitCast(clamped)))));
+        }
+        const a_u: u128 = layout.storageWord(raw_a);
+        const b_u: u128 = layout.storageWord(raw_b);
+        const max_u: u128 = if (layout.width == 64) std.math.maxInt(u64) else (@as(u128, 1) << @intCast(layout.width)) - 1;
+        const res: u128 = if (builtin == .math_saturating_add)
+            @min(a_u + b_u, max_u)
+        else
+            (if (a_u < b_u) 0 else a_u - b_u);
+        return layout.normalize(@truncate(res));
+    }
+
+    fn scalarMinMax(self: *Vm, elem_ty: TypeId, raw_a: Reg, raw_b: Reg, is_min: bool) Error!Reg {
+        if (elem_ty == .f32) {
+            const af: f32 = @floatCast(@as(f64, @bitCast(raw_a)));
+            const bf: f32 = @floatCast(@as(f64, @bitCast(raw_b)));
+            const rf = if (is_min) floatMinNum(f32, af, bf) else floatMaxNum(f32, af, bf);
+            return floatWord(.f32, @as(f64, rf));
+        }
+        if (elem_ty == .f64) {
+            const a: f64 = @bitCast(raw_a);
+            const b: f64 = @bitCast(raw_b);
+            return @bitCast(if (is_min) floatMinNum(f64, a, b) else floatMaxNum(f64, a, b));
+        }
+        const layout = try self.intLayout(elem_ty);
+        if (layout.signed) {
+            const a_s: i64 = @bitCast(layout.normalize(raw_a));
+            const b_s: i64 = @bitCast(layout.normalize(raw_b));
+            return layout.normalize(@bitCast(if (is_min) @min(a_s, b_s) else @max(a_s, b_s)));
+        }
+        const a_u = layout.storageWord(raw_a);
+        const b_u = layout.storageWord(raw_b);
+        return layout.normalize(if (is_min) @min(a_u, b_u) else @max(a_u, b_u));
+    }
+
     /// Service a comptime metatype `@` primitive (`meta.sx`'s `@rawDeclareType`/`@rawRegisterType`)
     /// natively on comptime memory. Returns the result word, or `null` for a
     /// builtin the VM doesn't model yet (caller bails).
-    fn callBuiltinVm(self: *Vm, bi: inst_mod.BuiltinCall, ins_ty: TypeId, frame: *Frame, ref_types: []const TypeId) Error!?Reg {
+    fn callBuiltinVm(self: *Vm, bi: inst_mod.BuiltinCall, ins_ty: TypeId, frame: *Frame, ref: usize, ref_types: []const TypeId) Error!?Reg {
         switch (bi.builtin) {
             // `declare(name)` and `define(handle, info)` are plain sx in
             // `modules/std/meta.sx` over the compiler-API primitives
@@ -2747,29 +3193,295 @@ pub const Vm = struct {
                 const tid = try self.reflectArgTypeId(try self.refTy(ref_types, bi.args[0]), frame.get(bi.args[0].index()));
                 return try self.buildTypeInfo(table, ins_ty, tid);
             },
-            .sqrt, .sin, .cos, .floor, .exp => {
+            .math_sqrt,
+            .math_floor,
+            .math_ceil,
+            .math_trunc,
+            .math_round,
+            .math_sin,
+            .math_cos,
+            .math_tan,
+            .math_asin,
+            .math_acos,
+            .math_atan,
+            .math_exp,
+            .math_exp2,
+            .math_log,
+            .math_log2,
+            .math_log10,
+            => {
                 if (bi.args.len < 1) return self.failMsg("comptime math: missing argument");
-                const x: f64 = @bitCast(frame.get(bi.args[0].index()));
-                const y: f64 = switch (bi.builtin) {
-                    .sqrt => @sqrt(x),
-                    .sin => @sin(x),
-                    .cos => @cos(x),
-                    .floor => @floor(x),
-                    .exp => @exp(x),
-                    else => unreachable,
-                };
-                return floatWord(ins_ty, y);
+                const table = try self.requireTable();
+                const src = frame.get(bi.args[0].index());
+                if (vectorOf(table, ins_ty)) |v| {
+                    const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                    const dst = self.slotFor(table, frame, ref, ins_ty);
+                    for (0..v.length) |i| {
+                        const off = @as(Addr, @intCast(i)) * esz;
+                        const lane = try self.readField(table, src + off, v.element);
+                        try self.writeField(table, dst + off, v.element, scalarMathUnary(bi.builtin, v.element, lane));
+                    }
+                    return dst;
+                }
+                return scalarMathUnary(bi.builtin, ins_ty, src);
             },
-            .clz, .ctz, .pop_count => {
-                if (bi.args.len < 1) return self.failMsg("comptime bit scan: missing argument");
+            .math_abs => {
+                if (bi.args.len < 1) return self.failMsg("comptime math: missing argument");
+                const table = try self.requireTable();
+                const src = frame.get(bi.args[0].index());
+                if (vectorOf(table, ins_ty)) |v| {
+                    const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                    const dst = self.slotFor(table, frame, ref, ins_ty);
+                    for (0..v.length) |i| {
+                        const off = @as(Addr, @intCast(i)) * esz;
+                        const lane = try self.readField(table, src + off, v.element);
+                        try self.writeField(table, dst + off, v.element, try self.scalarMathAbs(v.element, lane));
+                    }
+                    return dst;
+                }
+                return try self.scalarMathAbs(ins_ty, src);
+            },
+            .math_copysign, .math_pow, .math_atan2 => {
+                if (bi.args.len < 2) return self.failMsg("comptime math: missing argument");
+                const table = try self.requireTable();
+                const a = frame.get(bi.args[0].index());
+                const b = frame.get(bi.args[1].index());
+                if (vectorOf(table, ins_ty)) |v| {
+                    const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                    const dst = self.slotFor(table, frame, ref, ins_ty);
+                    for (0..v.length) |i| {
+                        const off = @as(Addr, @intCast(i)) * esz;
+                        const la = try self.readField(table, a + off, v.element);
+                        const lb = try self.readField(table, b + off, v.element);
+                        try self.writeField(table, dst + off, v.element, scalarMathBinary(bi.builtin, v.element, la, lb));
+                    }
+                    return dst;
+                }
+                return scalarMathBinary(bi.builtin, ins_ty, a, b);
+            },
+            .math_fma => {
+                if (bi.args.len < 3) return self.failMsg("comptime math: missing argument");
+                const table = try self.requireTable();
+                const a = frame.get(bi.args[0].index());
+                const b = frame.get(bi.args[1].index());
+                const d = frame.get(bi.args[2].index());
+                if (vectorOf(table, ins_ty)) |v| {
+                    const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                    const dst = self.slotFor(table, frame, ref, ins_ty);
+                    for (0..v.length) |i| {
+                        const off = @as(Addr, @intCast(i)) * esz;
+                        const la = try self.readField(table, a + off, v.element);
+                        const lb = try self.readField(table, b + off, v.element);
+                        const ld = try self.readField(table, d + off, v.element);
+                        try self.writeField(table, dst + off, v.element, scalarMathFma(v.element, la, lb, ld));
+                    }
+                    return dst;
+                }
+                return scalarMathFma(ins_ty, a, b, d);
+            },
+            .math_add_overflow, .math_sub_overflow, .math_mul_overflow => {
+                if (bi.args.len < 2) return self.failMsg("comptime math: missing argument");
+                const table = try self.requireTable();
+                const arg_ty = try self.refTy(ref_types, bi.args[0]);
+                const layout = try self.intLayout(arg_ty);
+                const raw_a = frame.get(bi.args[0].index());
+                const raw_b = frame.get(bi.args[1].index());
+                var wrapped: u64 = 0;
+                var overflow: bool = false;
+                if (layout.signed) {
+                    const a_s: i128 = layout.int(layout.normalize(raw_a));
+                    const b_s: i128 = layout.int(layout.normalize(raw_b));
+                    const res: i128 = switch (bi.builtin) {
+                        .math_add_overflow => a_s + b_s,
+                        .math_sub_overflow => a_s - b_s,
+                        .math_mul_overflow => a_s * b_s,
+                        else => unreachable,
+                    };
+                    overflow = res < layout.bound(false) or res > layout.bound(true);
+                    wrapped = layout.normalize(@as(u64, @truncate(@as(u128, @bitCast(res)))));
+                } else {
+                    const a_u: u128 = layout.storageWord(raw_a);
+                    const b_u: u128 = layout.storageWord(raw_b);
+                    const max_u: u128 = if (layout.width == 64) std.math.maxInt(u64) else (@as(u128, 1) << @intCast(layout.width)) - 1;
+                    switch (bi.builtin) {
+                        .math_add_overflow => {
+                            const res = a_u + b_u;
+                            overflow = res > max_u;
+                            wrapped = layout.normalize(@truncate(res));
+                        },
+                        .math_sub_overflow => {
+                            overflow = a_u < b_u;
+                            wrapped = layout.normalize(@as(u64, @truncate(a_u)) -% @as(u64, @truncate(b_u)));
+                        },
+                        .math_mul_overflow => {
+                            const res = a_u * b_u;
+                            overflow = res > max_u;
+                            wrapped = layout.normalize(@truncate(res));
+                        },
+                        else => unreachable,
+                    }
+                }
+                const addr = self.machine.allocBytes(table.typeSizeBytes(ins_ty), table.typeAlignBytes(ins_ty));
+                try self.writeField(table, addr + fieldOffset(table, ins_ty, 0), arg_ty, wrapped);
+                try self.writeField(table, addr + fieldOffset(table, ins_ty, 1), .bool, if (overflow) 1 else 0);
+                return addr;
+            },
+            .math_saturating_add, .math_saturating_sub => {
+                if (bi.args.len < 2) return self.failMsg("comptime math: missing argument");
+                const table = try self.requireTable();
+                const a = frame.get(bi.args[0].index());
+                const b = frame.get(bi.args[1].index());
+                if (vectorOf(table, ins_ty)) |v| {
+                    const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                    const dst = self.slotFor(table, frame, ref, ins_ty);
+                    for (0..v.length) |i| {
+                        const off = @as(Addr, @intCast(i)) * esz;
+                        const la = try self.readField(table, a + off, v.element);
+                        const lb = try self.readField(table, b + off, v.element);
+                        try self.writeField(table, dst + off, v.element, try self.scalarMathSaturating(bi.builtin, v.element, la, lb));
+                    }
+                    return dst;
+                }
+                return try self.scalarMathSaturating(bi.builtin, ins_ty, a, b);
+            },
+            .simd_mask => {
+                const table = try self.requireTable();
+                if (bi.args.len < 1) return self.failMsg("comptime @simdMask: missing argument");
+                const vec_ty = try self.refTy(ref_types, bi.args[0]);
+                const v = vectorOf(table, vec_ty) orelse return self.failMsg("comptime @simdMask: expected a bool vector");
+                const base = frame.get(bi.args[0].index());
+                var mask: u64 = 0;
+                for (0..v.length) |i| {
+                    if ((try self.machine.readWord(base + @as(Addr, @intCast(i)), 1)) != 0)
+                        mask |= @as(u64, 1) << @intCast(i);
+                }
+                return normalizeWord(table, ins_ty, mask);
+            },
+            .simd_select => {
+                const table = try self.requireTable();
+                if (bi.args.len < 3) return self.failMsg("comptime @simdSelect: missing argument");
+                const v = vectorOf(table, ins_ty) orelse return self.failMsg("comptime @simdSelect: expected a vector");
+                const esz = table.typeSizeBytes(v.element);
+                const cond_addr = frame.get(bi.args[0].index());
+                const a_addr = frame.get(bi.args[1].index());
+                const b_addr = frame.get(bi.args[2].index());
+                const dst = self.slotFor(table, frame, ref, ins_ty);
+                for (0..v.length) |i| {
+                    const take_a = (try self.machine.readWord(cond_addr + @as(Addr, @intCast(i)), 1)) != 0;
+                    const off: Addr = @as(Addr, @intCast(i)) * @as(Addr, @intCast(esz));
+                    const src_lane = (if (take_a) a_addr else b_addr) + off;
+                    @memcpy(try self.machine.bytes(dst + off, esz), try self.machine.bytes(src_lane, esz));
+                }
+                return dst;
+            },
+            .simd_min, .simd_max => {
+                const table = try self.requireTable();
+                if (bi.args.len < 2) return self.failMsg("comptime @simdMin/@simdMax: missing argument");
+                const v = vectorOf(table, ins_ty) orelse return self.failMsg("comptime @simdMin/@simdMax: expected a vector");
+                const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                const a_addr = frame.get(bi.args[0].index());
+                const b_addr = frame.get(bi.args[1].index());
+                const dst = self.slotFor(table, frame, ref, ins_ty);
+                const is_min = bi.builtin == .simd_min;
+                for (0..v.length) |i| {
+                    const off = @as(Addr, @intCast(i)) * esz;
+                    const la = try self.readField(table, a_addr + off, v.element);
+                    const lb = try self.readField(table, b_addr + off, v.element);
+                    try self.writeField(table, dst + off, v.element, try self.scalarMinMax(v.element, la, lb, is_min));
+                }
+                return dst;
+            },
+            .simd_reduce_add => {
+                const table = try self.requireTable();
+                if (bi.args.len < 1) return self.failMsg("comptime @simdReduceAdd: missing argument");
+                const vec_ty = try self.refTy(ref_types, bi.args[0]);
+                const v = vectorOf(table, vec_ty) orelse return self.failMsg("comptime @simdReduceAdd: expected a vector");
+                const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                const base = frame.get(bi.args[0].index());
+                if (v.element == .f32) {
+                    var acc: f32 = -0.0;
+                    for (0..v.length) |i| {
+                        const lane: f64 = @bitCast(try self.readField(table, base + @as(Addr, @intCast(i)) * esz, .f32));
+                        acc += @as(f32, @floatCast(lane));
+                    }
+                    return floatWord(.f32, @as(f64, acc));
+                }
+                if (v.element == .f64) {
+                    var acc: f64 = -0.0;
+                    for (0..v.length) |i| {
+                        const lane: f64 = @bitCast(try self.readField(table, base + @as(Addr, @intCast(i)) * esz, .f64));
+                        acc += lane;
+                    }
+                    return @bitCast(acc);
+                }
+                const layout = try self.intLayout(v.element);
+                var acc: u64 = 0;
+                for (0..v.length) |i| {
+                    acc +%= try self.readField(table, base + @as(Addr, @intCast(i)) * esz, v.element);
+                }
+                return layout.normalize(acc);
+            },
+            .simd_reduce_min, .simd_reduce_max => {
+                const table = try self.requireTable();
+                if (bi.args.len < 1) return self.failMsg("comptime @simdReduceMin/@simdReduceMax: missing argument");
+                const vec_ty = try self.refTy(ref_types, bi.args[0]);
+                const v = vectorOf(table, vec_ty) orelse return self.failMsg("comptime @simdReduceMin/@simdReduceMax: expected a vector");
+                if (v.length == 0) return self.failMsg("comptime @simdReduceMin/@simdReduceMax: empty vector");
+                const esz: Addr = @intCast(table.typeSizeBytes(v.element));
+                const base = frame.get(bi.args[0].index());
+                const is_min = bi.builtin == .simd_reduce_min;
+                var acc = try self.readField(table, base, v.element);
+                for (1..v.length) |i| {
+                    const lane = try self.readField(table, base + @as(Addr, @intCast(i)) * esz, v.element);
+                    acc = try self.scalarMinMax(v.element, acc, lane, is_min);
+                }
+                return acc;
+            },
+            .bit_leading_zeros, .bit_trailing_zeros, .bit_count_ones => {
+                if (bi.args.len < 1) return self.failMsg("comptime bit op: missing argument");
                 const layout = try self.intLayout(try self.refTy(ref_types, bi.args[0]));
                 const bits = layout.storageWord(frame.get(bi.args[0].index()));
                 return switch (bi.builtin) {
-                    .clz => @as(Reg, @clz(bits)) - (64 - @as(Reg, layout.width)),
-                    .ctz => if (bits == 0) layout.width else @ctz(bits),
-                    .pop_count => @popCount(bits),
+                    .bit_leading_zeros => @as(Reg, @clz(bits)) - (64 - @as(Reg, layout.width)),
+                    .bit_trailing_zeros => if (bits == 0) layout.width else @ctz(bits),
+                    .bit_count_ones => @popCount(bits),
                     else => unreachable,
                 };
+            },
+            .bit_byte_swap => {
+                if (bi.args.len < 1) return self.failMsg("comptime bit op: missing argument");
+                const layout = try self.intLayout(try self.refTy(ref_types, bi.args[0]));
+                const bits = layout.storageWord(frame.get(bi.args[0].index()));
+                const swapped: u64 = switch (layout.width) {
+                    8 => bits,
+                    16 => @byteSwap(@as(u16, @truncate(bits))),
+                    32 => @byteSwap(@as(u32, @truncate(bits))),
+                    64 => @byteSwap(bits),
+                    else => return self.failMsg("comptime @bitByteSwap: width must be 8, 16, 32, or 64"),
+                };
+                return layout.normalize(swapped);
+            },
+            .bit_reverse => {
+                if (bi.args.len < 1) return self.failMsg("comptime bit op: missing argument");
+                const layout = try self.intLayout(try self.refTy(ref_types, bi.args[0]));
+                const bits = layout.storageWord(frame.get(bi.args[0].index()));
+                const shift: u6 = @intCast(64 - layout.width);
+                return layout.normalize(@bitReverse(bits) >> shift);
+            },
+            .bit_rotate_left, .bit_rotate_right => {
+                if (bi.args.len < 2) return self.failMsg("comptime bit op: missing argument");
+                const layout = try self.intLayout(try self.refTy(ref_types, bi.args[0]));
+                const bits = layout.storageWord(frame.get(bi.args[0].index()));
+                const amt = layout.storageWord(frame.get(bi.args[1].index())) % layout.width;
+                if (amt == 0) return layout.normalize(bits);
+                const lo: u6 = @intCast(amt);
+                const hi: u6 = @intCast(layout.width - amt);
+                const mask: u64 = if (layout.width == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(layout.width)) - 1;
+                const rotated = if (bi.builtin == .bit_rotate_left)
+                    ((bits << lo) | (bits >> hi)) & mask
+                else
+                    ((bits >> lo) | (bits << hi)) & mask;
+                return layout.normalize(rotated);
             },
             else => return null, // not modeled on the VM yet → caller bails
         }
@@ -3159,6 +3871,18 @@ pub const Vm = struct {
                     }
                     return .{ .aggregate = out };
                 }
+                if (info == .vector) {
+                    const elem_ty = info.vector.element;
+                    const len: usize = @intCast(info.vector.length);
+                    const stride: Addr = @intCast(table.typeSizeBytes(elem_ty));
+                    const out = alloc.alloc(Value, len) catch return self.failMsg("reg→value: out of memory (vector)");
+                    for (0..len) |i| {
+                        const elem_addr = reg + @as(Addr, @intCast(i)) * stride;
+                        const er = try self.readField(table, elem_addr, elem_ty);
+                        out[i] = try self.bridgeValue(alloc, table, er, elem_ty, mode);
+                    }
+                    return .{ .aggregate = out };
+                }
                 if (info == .optional) {
                     // A pointer-child or high-bit optional is a word and bridges
                     // through the `.word` arm; what lands here is a wide
@@ -3463,10 +4187,9 @@ pub const Vm = struct {
     /// How a value of type `ty` is held: a register word (scalar, pointer,
     /// func-ref, enum tag, payload-free error channel, pointer-child or
     /// high-bit optional) or by-address in comptime memory (struct, union,
-    /// array, tuple, slice, string, `{fnPtr, env}` closure, `any`, payload
-    /// enum, payload-carrying error channel, any other optional).
-    /// Everything else — `void`, `noreturn`, `unresolved`, vectors — is
-    /// `.unsupported`.
+    /// array, vector, tuple, slice, string, `{fnPtr, env}` closure, `any`,
+    /// payload enum, payload-carrying error channel, any other optional).
+    /// Everything else — `void`, `noreturn`, `unresolved` — is `.unsupported`.
     const Kind = enum { word, aggregate, unsupported };
 
     fn kindOf(table: *const types.TypeTable, ty: TypeId) Kind {
@@ -3489,7 +4212,7 @@ pub const Vm = struct {
             // members carry payloads is `{ member@0, payload area@4 }`, the
             // backend's layout.
             .@"error" => if (table.isPayloadCarryingChannel(ty)) .aggregate else .word,
-            .@"struct", .@"union", .array, .slice, .failable, .closure => .aggregate,
+            .@"struct", .@"union", .array, .vector, .slice, .failable, .closure => .aggregate,
             // `?T`: a one-word sentinel child is null-as-0 and a high-bit
             // optional is its storage word (word); else `{T, i1}` by-address.
             .optional => |o| if (optChildIsPtr(table, o.child) or table.optionalShape(o.child) == .high_bit) .word else .aggregate,
@@ -3722,6 +4445,7 @@ pub const Vm = struct {
         switch (table.get(sty)) {
             .slice, .closure => return if (idx == 0) 0 else 8,
             .array => |a| return @as(Addr, idx) * table.typeSizeBytes(a.element),
+            .vector => |v| return @as(Addr, idx) * table.typeSizeBytes(v.element),
             .optional => |o| return if (idx == 0) 0 else table.typeSizeBytes(o.child),
             .failable => |f| {
                 const n = table.failableValueSlotCount(f);
@@ -3804,7 +4528,7 @@ pub const Vm = struct {
     fn elemAddr(self: *Vm, table: *const types.TypeTable, base_ty: TypeId, base: Reg, idx_word: Reg, elem_size: usize) Error!Addr {
         const data: Addr = blk: {
             break :blk switch (table.get(base_ty)) {
-                .array, .pointer, .many_pointer => base,
+                .array, .vector, .pointer, .many_pointer => base,
                 .slice => try self.machine.readWord(base, table.pointer_size),
                 else => {
                     self.detail = "comptime VM: indexing a non-array/pointer/slice base";
@@ -3927,6 +4651,17 @@ pub const Vm = struct {
                     if (items.len != @as(usize, @intCast(info.array.storageLen())))
                         return self.failMsg("materialize: array value length differs from the type's");
                     const addr = self.machine.allocBytes(table.typeSizeBytes(ty), 8);
+                    for (items, 0..) |item, i| {
+                        try self.writeField(table, addr + @as(Addr, @intCast(i * stride)), elem_ty, try self.materializeValue(table, elem_ty, item));
+                    }
+                    return addr;
+                }
+                if (info == .vector) {
+                    const elem_ty = info.vector.element;
+                    const stride = table.typeSizeBytes(elem_ty);
+                    if (items.len != @as(usize, @intCast(info.vector.length)))
+                        return self.failMsg("materialize: vector value length differs from the type's");
+                    const addr = self.machine.allocBytes(table.typeSizeBytes(ty), table.typeAlignBytes(ty));
                     for (items, 0..) |item, i| {
                         try self.writeField(table, addr + @as(Addr, @intCast(i * stride)), elem_ty, try self.materializeValue(table, elem_ty, item));
                     }

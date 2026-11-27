@@ -1814,10 +1814,24 @@ pub fn substituteComptimeNodes(self: *Lowering, node: *const Node, cpn: std.Stri
 /// Comptime params are substituted, `@insert` expressions are evaluated.
 /// `order` is the written order of a named call's argument positions.
 pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
+    return lowerComptimeCallWithReceiver(self, fd, call_node, order, false);
+}
+
+pub fn lowerComptimeUfcsCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *const ast.Call, order: ?[]const usize) Ref {
+    return lowerComptimeCallWithReceiver(self, fd, call_node, order, true);
+}
+
+fn lowerComptimeCallWithReceiver(
+    self: *Lowering,
+    fd: *const ast.FnDecl,
+    call_node: *const ast.Call,
+    order: ?[]const usize,
+    first_arg_is_receiver: bool,
+) Ref {
     var own = self.genericResolver().buildTypeBindings(fd, call_node.args);
     defer own.deinit();
     if (!self.body_local_fns.contains(fd))
-        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, false, .{ .types = .{ .own = own }, .values = null }, call_node.callee.span);
+        return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .module, first_arg_is_receiver, .{ .types = .{ .own = own }, .values = null }, call_node.callee.span);
     const site = declarationSite(self, fd);
     const declared_at: lower.DeclSubstitution.Instance = if (site) |at| self.local_fn_bindings.get(at.mangled).? else .{ .types = null, .values = null };
     var declared = if (declared_at.types) |in_force| in_force.clone() catch @panic("out of memory") else std.StringHashMap(TypeId).init(self.alloc);
@@ -1825,7 +1839,7 @@ pub fn lowerComptimeCall(self: *Lowering, fd: *const ast.FnDecl, call_node: *con
     var it = own.iterator();
     while (it.next()) |binding| declared.put(binding.key_ptr.*, binding.value_ptr.*) catch @panic("out of memory");
     const bindings: BodyBindings = .{ .types = .{ .own = declared }, .values = declared_at.values };
-    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = if (site) |at| at.scope else null }, false, bindings, call_node.callee.span);
+    return lowerComptimeCallArgsMode(self, fd, call_node.args, order, .{ .declaring = if (site) |at| at.scope else null }, first_arg_is_receiver, bindings, call_node.callee.span);
 }
 
 const DeclarationSite = struct { scope: *Scope, mangled: []const u8 };
@@ -3786,6 +3800,11 @@ fn globalAuthorAt(self: *Lowering, author: resolver_mod.RawAuthor) GlobalAuthor 
 /// `@run` in declaration order.
 pub fn authorGlobal(self: *Lowering, author: resolver_mod.RawAuthor) ?program_index_mod.GlobalInfo {
     if (self.program_index.get(.global, author.id)) |g| return g;
+    if (author.raw == .const_decl) {
+        if (self.followAliasChain(author)) |terminal| {
+            if (terminal.id != author.id) return authorGlobal(self, terminal);
+        }
+    }
     if (self.comptime_phase == null or author.raw != .const_decl) return null;
     const cd = author.raw.const_decl;
     if (cd.value.data != .comptime_expr) return null;
@@ -3799,14 +3818,20 @@ pub fn authorGlobal(self: *Lowering, author: resolver_mod.RawAuthor) ?program_in
 }
 
 /// The global `name` reads: a registered one, else the one a compile-time read
-/// registers for the `@run` constant `name` selects.
+/// registers for the `@run` constant `name` selects, or one reached through a
+/// const alias (`alias :: ns.global`).
 pub fn lookupGlobal(self: *Lowering, name: []const u8) ?program_index_mod.GlobalInfo {
     if (self.program_index.lookup(.global, name)) |g| return g;
-    if (!self.comptime_global_names.contains(name)) return null;
-    return switch (self.selectGlobalAuthor(name)) {
-        .resolved => |g| g,
-        .not_a_global, .ambiguous, .not_visible, .untracked => null,
-    };
+    if (self.program_index.decl_table != null) {
+        const from = self.current_source_file orelse self.main_file orelse return null;
+        if (self.environmentForSource(from) != null) {
+            return switch (self.selectGlobalAuthor(name)) {
+                .resolved => |g| g,
+                .not_a_global, .ambiguous, .not_visible, .untracked => null,
+            };
+        }
+    }
+    return null;
 }
 
 /// `resolveGlobalRef` without its diagnostics — the global a bare name reads,

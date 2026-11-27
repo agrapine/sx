@@ -343,6 +343,10 @@ fn walkDecl(b: *Builder, node: *const Node) anyerror!void {
             if (fd.return_type) |rt| try walk(&inner, rt);
             try walk(&inner, fd.body);
         },
+        .test_decl => |td| {
+            var inner = try b.enter(td.name);
+            try walk(&inner, td.body);
+        },
         .struct_decl => |sd| {
             var inner = try b.enter(sd.name);
             for (sd.field_defaults) |d| if (d) |dd| try walk(&inner, dd);
@@ -562,7 +566,7 @@ fn spellType(alloc: std.mem.Allocator, node: *const Node) anyerror![]const u8 {
 fn walk(b: *Builder, node: *const Node) anyerror!void {
     switch (node.data) {
         // A nested named declaration is a scope, not a site in this one.
-        .fn_decl, .struct_decl, .protocol_decl, .open_set_decl, .impl_block, .runtime_class_decl, .namespace_decl, .scope_decl => return walkDecl(b, node),
+        .fn_decl, .test_decl, .struct_decl, .protocol_decl, .open_set_decl, .impl_block, .runtime_class_decl, .namespace_decl, .scope_decl => return walkDecl(b, node),
         else => try b.record(node),
     }
     switch (node.data) {
@@ -570,7 +574,7 @@ fn walk(b: *Builder, node: *const Node) anyerror!void {
             try walk(b, c.callee);
             for (c.args) |a| try walk(b, a);
         },
-        .fn_decl, .struct_decl, .protocol_decl, .open_set_decl, .impl_block, .runtime_class_decl, .namespace_decl, .scope_decl => unreachable,
+        .fn_decl, .test_decl, .struct_decl, .protocol_decl, .open_set_decl, .impl_block, .runtime_class_decl, .namespace_decl, .scope_decl => unreachable,
         .const_decl => |cd| {
             if (cd.type_annotation) |t| try walk(b, t);
             try walk(b, cd.value);

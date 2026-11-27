@@ -127,6 +127,7 @@ pub const Node = struct {
         asm_expr: AsmExpr,
         asm_global: AsmGlobal,
         context_extend_decl: ContextExtendDecl,
+        test_decl: TestDecl,
 
         pub fn declName(self: Data) ?[]const u8 {
             return switch (self) {
@@ -221,6 +222,25 @@ pub const FnDecl = struct {
     /// `abi(.c)` or `export`, or an `extern` declaration. `params` holds only
     /// the fixed parameters, so the fixed count is `params.len`.
     is_c_variadic: bool = false,
+    /// True for a compiler-synthesized `@test("...") { ... }` body function.
+    /// Suppresses empty-inferred-error warnings on tests that raise nothing.
+    is_test_body: bool = false,
+};
+
+pub const TestStage = enum(u8) {
+    runtime = 0,
+    comptime_ = 1,
+    both = 2,
+};
+
+pub const TestDecl = struct {
+    name: []const u8,
+    name_span: Span,
+    body: *Node,
+    stage: TestStage = .runtime,
+    check_leaks: bool = true,
+    serial: bool = false,
+    skip: ?[]const u8 = null,
 };
 
 /// True when `fd` declares an EFFECTIVE-C SIGNATURE: a definition carrying

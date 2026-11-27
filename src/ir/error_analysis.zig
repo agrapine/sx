@@ -424,6 +424,7 @@ pub const ErrorAnalysis = struct {
             .asm_expr,
             .asm_global,
             .context_extend_decl,
+            .test_decl,
             => {},
         }
         self.contributeChannel(self.receiverType(enclosing_fd, value), tags, dyn);
@@ -612,6 +613,7 @@ pub const ErrorAnalysis = struct {
             .asm_expr,
             .asm_global,
             .context_extend_decl,
+            .test_decl,
             => {},
         }
     }
@@ -1138,6 +1140,7 @@ pub const ErrorAnalysis = struct {
             .runtime_class_decl,
             .asm_global,
             .context_extend_decl,
+            .test_decl,
             .type_expr,
             .array_type_expr,
             .slice_type_expr,
@@ -1272,6 +1275,7 @@ pub const ErrorAnalysis = struct {
             .asm_expr,
             .asm_global,
             .context_extend_decl,
+            .test_decl,
             => self.collectErrorSites(node, tags, edges, dyn, enclosing_fd),
         }
     }
@@ -1336,7 +1340,7 @@ pub const ErrorAnalysis = struct {
             for (authors) |e| {
                 const fd = e.decl;
                 if (!Lowering.astChannelIsInferred(fd.return_type)) continue;
-                const suppressed = std.mem.eql(u8, e.name, "main") or self.l.impl_method_names.contains(e.name);
+                const suppressed = std.mem.eql(u8, e.name, "main") or self.l.impl_method_names.contains(e.name) or fd.is_test_body;
                 const id = e.id;
                 var tags = std.ArrayList(u32).empty;
                 var edges = std.ArrayList(*const ast.FnDecl).empty;
@@ -1584,6 +1588,7 @@ pub const ErrorAnalysis = struct {
             .runtime_class_decl,
             .asm_global,
             .context_extend_decl,
+            .test_decl,
             .type_expr,
             .array_type_expr,
             .slice_type_expr,
