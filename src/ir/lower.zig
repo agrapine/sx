@@ -5510,6 +5510,7 @@ pub const Lowering = struct {
     pub const selectGlobalAuthor = lower_comptime.selectGlobalAuthor;
     pub const lookupGlobal = lower_comptime.lookupGlobal;
     pub const authorGlobal = lower_comptime.authorGlobal;
+    pub const selectedGlobalType = lower_comptime.selectedGlobalType;
     pub const visibleAuthor = lower_comptime.visibleAuthor;
     pub const foldConstAggLen = lower_comptime.foldConstAggLen;
     pub const foldFieldInt = lower_comptime.foldFieldInt;

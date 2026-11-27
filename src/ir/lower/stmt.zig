@@ -2275,16 +2275,7 @@ fn selectQualifiedGlobalStoreTarget(self: *Lowering, node: *const Node) Qualifie
         .span = qualifiedStoreTerminalSpan(node, terminal),
         .is_function = false,
     } };
-    // The process-wide global registration is a compatibility index and its
-    // cached TypeId can reflect a same-display-name winner. For an annotated
-    // exact var author, resolve the slot type in that declaration's source so
-    // `a.RECORD.b` uses a's nominal layout end to end.
-    if (selected.author.raw == .var_decl) {
-        if (selected.author.raw.var_decl.type_annotation) |annotation| {
-            const exact_ty = self.resolveTypeInEnvironment(self.program_index.declaration(selected.author.id).environment, annotation);
-            if (exact_ty != .unresolved) gi.ty = exact_ty;
-        }
-    }
+    gi.ty = self.selectedGlobalType(selected.author, gi);
     if (gi.id.index() < self.module.globals.items.len and self.module.globals.items[gi.id.index()].is_const) {
         return .{ .immutable = .{
             .name = diagnostic_name,
@@ -3354,8 +3345,8 @@ fn fieldObject(self: *Lowering, obj: *const Node) FieldLvalue {
     }
     if (info != .pointer) return .{ .ptr = ptr, .ty = ty };
     // `lowerExprAsPtr` already loaded a pointer-typed namespace-qualified global
-    // with `global_get` (mirroring `.identifier`), so it is already the pointee
-    // address, not a slot holding the pointer.
+    // with `global_get`, so it is already the pointee address, not a slot
+    // holding the pointer.
     const is_qualified_global = blk: {
         if (obj.data != .field_access) break :blk false;
         const path = self.qualifiedTypeName(obj) orelse break :blk false;
@@ -3788,10 +3779,11 @@ pub fn lowerExprAsPtr(self: *Lowering, node: *const Node) Ref {
                     switch (self.qualifiedMemberVerdict(path)) {
                         .selected => |selected| if (selected.author.raw == .var_decl) {
                             if (selectedQualifiedGlobal(self, selected)) |global| {
-                                if (!global.ty.isBuiltin() and self.module.types.get(global.ty) == .pointer) {
-                                    return self.builder.emit(.{ .global_get = global.id }, global.ty);
+                                const gty = self.selectedGlobalType(selected.author, global);
+                                if (!gty.isBuiltin() and self.module.types.get(gty) == .pointer) {
+                                    return self.builder.emit(.{ .global_get = global.id }, gty);
                                 }
-                                return self.builder.emit(.{ .global_addr = global.id }, self.module.types.ptrTo(global.ty));
+                                return self.builder.emit(.{ .global_addr = global.id }, self.module.types.ptrTo(gty));
                             }
                         },
                         .not_qualified, .missing, .ambiguous => {},

@@ -1574,16 +1574,9 @@ pub fn lowerFieldAccess(self: *Lowering, fa: *const ast.FieldAccess, span: ast.S
                         }
                         self.restoreLexicalContext(saved_global_src);
                     }
-                    if (global_info) |gi_raw| {
-                        var gi = gi_raw;
-                        if (sel.author.raw == .var_decl) {
-                            if (sel.author.raw.var_decl.type_annotation) |annotation| {
-                                const exact_ty = self.resolveTypeInEnvironment(self.program_index.declaration(sel.author.id).environment, annotation);
-                                if (exact_ty != .unresolved) gi.ty = exact_ty;
-                            }
-                        }
-                        var obj = self.builder.emit(.{ .global_get = gi.id }, gi.ty);
-                        var obj_ty = gi.ty;
+                    if (global_info) |gi| {
+                        var obj_ty = self.selectedGlobalType(sel.author, gi);
+                        var obj = self.builder.emit(.{ .global_get = gi.id }, obj_ty);
                         if (!obj_ty.isBuiltin() and self.module.types.get(obj_ty) == .pointer) {
                             const pointee = self.module.types.get(obj_ty).pointer.pointee;
                             if (!fa.is_optional) {
@@ -4678,13 +4671,7 @@ fn lowerExprInner(self: *Lowering, node: *const Node) Ref {
                             switch (self.qualifiedMemberVerdict(path)) {
                                 .selected => |selected| if (selected.author.raw == .var_decl or selected.author.raw == .const_decl) {
                                     if (self.authorGlobal(selected.author)) |global| {
-                                        var gty = global.ty;
-                                        if (selected.author.raw == .var_decl) {
-                                            if (selected.author.raw.var_decl.type_annotation) |annotation| {
-                                                const exact_ty = self.resolveTypeInEnvironment(self.program_index.declaration(selected.author.id).environment, annotation);
-                                                if (exact_ty != .unresolved) gty = exact_ty;
-                                            }
-                                        }
+                                        const gty = self.selectedGlobalType(selected.author, global);
                                         break :blk self.builder.emit(.{ .global_addr = global.id }, self.module.types.ptrTo(gty));
                                     }
                                 },
