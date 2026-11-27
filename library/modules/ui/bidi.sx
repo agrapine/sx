@@ -1,0 +1,524 @@
+// The embedding levels of one paragraph by the Unicode Bidirectional
+// Algorithm (UAX #9), rules P2 to I2: explicit embeddings, overrides and
+// isolates, isolating run sequences, the weak rules, bracket pairs, the
+// neutral rules and the implicit levels. Rule L1 depends on where the lines
+// break, so each byte says what L1 does to it, and the layout applies it.
+//
+// The classes come from kb_text_shape's tables, which fold B, S, WS and ON
+// into one neutral class and the explicit formatting characters into BN;
+// those are told apart here by codepoint. Paired brackets are matched by the
+// bracket each one mirrors to, with no canonical equivalence.
+@import "modules/std.sx";
+@import "vendors/kb_text_shape/kb_text_shape.sx";
+
+// The direction a paragraph is set in; `auto` takes the first strong
+// character's, and left to right when there is none.
+TextDirection :: enum { auto; ltr; rtl; }
+
+BidiClass :: enum u8 {
+    l; r; al; en; es; et; an; cs; nsm; bn; b; s; ws; on;
+    lre; lro; rle; rlo; pdf; lri; rli; fsi; pdi;
+}
+
+// What rule L1 does to a byte: a separator (S or B) takes the paragraph's
+// level, and a space (WS, an isolate initiator or PDI, or a character X9
+// removes) takes it where it ends a line or stands before a separator.
+BidiReset :: enum u8 { none; space; separator; }
+
+// The levels of a paragraph's bytes; a continuation byte holds its scalar's.
+BidiLevels :: struct {
+    paragraph: u8 = 0;
+    levels: List(u8) = .{};
+    resets: List(BidiReset) = .{};
+
+    deinit :: (self: *BidiLevels) {
+        self.levels.deinit();
+        self.resets.deinit();
+    }
+}
+
+private MAX_DEPTH :: 125;
+private BRACKET_STACK :: 63;
+
+private KBTS_BN :: 1;
+private KBTS_L :: 2;
+private KBTS_R :: 3;
+private KBTS_NSM :: 4;
+private KBTS_AL :: 5;
+private KBTS_AN :: 6;
+private KBTS_EN :: 7;
+private KBTS_ES :: 8;
+private KBTS_ET :: 9;
+private KBTS_CS :: 10;
+private KBTS_OPEN_BRACKET :: 4;
+private KBTS_CLOSE_BRACKET :: 8;
+
+bidiClassOf :: (cp: u32) -> BidiClass {
+    if cp == 0x0A or cp == 0x0D or (cp >= 0x1C and cp <= 0x1E) or cp == 0x85 or cp == 0x2029 { return .b; }
+    if cp == 0x09 or cp == 0x0B or cp == 0x1F { return .s; }
+    if cp == 0x0C or cp == 0x20 or cp == 0x1680 or (cp >= 0x2000 and cp <= 0x200A) or cp == 0x2028 or cp == 0x205F or cp == 0x3000 { return .ws; }
+    if cp == 0x200E { return .l; }
+    if cp == 0x200F { return .r; }
+    if cp == 0x061C { return .al; }
+    if cp == 0x202A { return .lre; }
+    if cp == 0x202B { return .rle; }
+    if cp == 0x202C { return .pdf; }
+    if cp == 0x202D { return .lro; }
+    if cp == 0x202E { return .rlo; }
+    if cp == 0x2066 { return .lri; }
+    if cp == 0x2067 { return .rli; }
+    if cp == 0x2068 { return .fsi; }
+    if cp == 0x2069 { return .pdi; }
+    k := kb_text_shape.kbts_sx_BidirectionalClass(cp);
+    if k == KBTS_BN { return .bn; }
+    if k == KBTS_L { return .l; }
+    if k == KBTS_R { return .r; }
+    if k == KBTS_NSM { return .nsm; }
+    if k == KBTS_AL { return .al; }
+    if k == KBTS_AN { return .an; }
+    if k == KBTS_EN { return .en; }
+    if k == KBTS_ES { return .es; }
+    if k == KBTS_ET { return .et; }
+    if k == KBTS_CS { return .cs; }
+    .on
+}
+
+// One scalar of the paragraph: its bytes, its class as read and as the
+// rules resolve it, its level by rules X1 to X9, and its level as rules I1
+// and I2 resolve it.
+private Scalar :: struct {
+    start: i64;
+    len: i64;
+    cp: u32;
+    given: BidiClass;
+    kind: BidiClass;
+    embedding: u8 = 0;
+    level: u8 = 0;
+    removed: bool = false;
+    // An isolate initiator's matching PDI.
+    match: ?i64 = null;
+    // A PDI that matches an initiator.
+    matched: bool = false;
+}
+
+// The scalar at `at`, and how many bytes it takes; a byte that opens no
+// well-formed sequence is U+FFFD of one byte.
+private decodeAt :: (text: string, at: i64) -> Scalar {
+    lead := text[at];
+    n : i64 = 1;
+    cp : u32 = lead;
+    if lead >= 0xC2 and lead <= 0xDF { n = 2; cp = lead & 0x1F; }
+    else if lead >= 0xE0 and lead <= 0xEF { n = 3; cp = lead & 0x0F; }
+    else if lead >= 0xF0 and lead <= 0xF4 { n = 4; cp = lead & 0x07; }
+    else if lead >= 0x80 { return Scalar{ start = at, len = 1, cp = 0xFFFD, given = .on, kind = .on }; }
+    if at + n > text.len { return Scalar{ start = at, len = 1, cp = 0xFFFD, given = .on, kind = .on }; }
+    i : i64 = 1;
+    while i < n {
+        b := text[at + i];
+        if (b & 0xC0) != 0x80 { return Scalar{ start = at, len = 1, cp = 0xFFFD, given = .on, kind = .on }; }
+        cp = (cp << 6) | (b & 0x3F);
+        i += 1;
+    }
+    c := bidiClassOf(cp);
+    Scalar{ start = at, len = n, cp = cp, given = c, kind = c }
+}
+
+private isIsolateInitiator :: (c: BidiClass) -> bool => c == .lri or c == .rli or c == .fsi;
+
+private isNeutral :: (c: BidiClass) -> bool {
+    c == .b or c == .s or c == .ws or c == .on or c == .lri or c == .rli or c == .fsi or c == .pdi
+}
+
+// The strong direction a resolved class stands for in rules N0 to N2: a
+// number counts as right to left.
+private strongOf :: (c: BidiClass) -> ?BidiClass {
+    if c == .l { return .l; }
+    if c == .r or c == .al or c == .en or c == .an { return .r; }
+    null
+}
+
+private directionOf :: (level: u8) -> BidiClass => if (level & 1) == 1 then .r else .l;
+
+// Rules P2 and P3 over scalars `from` to `to`: the level of the first strong
+// character outside an isolate; null when there is none.
+private firstStrong :: (sc: []Scalar, from: i64, to: i64) -> ?u8 {
+    i := from;
+    while i < to {
+        c := sc[i].given;
+        if c == .l { return 0; }
+        if c == .r or c == .al { return 1; }
+        if isIsolateInitiator(c) {
+            i = sc[i].match ?? return null;
+        }
+        i += 1;
+    }
+    null
+}
+
+private StackEntry :: struct {
+    level: u8;
+    override: ?BidiClass;
+    isolate: bool;
+}
+
+private nextOdd :: (level: u8) -> u8 => if (level & 1) == 1 then level + 2 else level + 1;
+private nextEven :: (level: u8) -> u8 => if (level & 1) == 1 then level + 1 else level + 2;
+
+// Rules X1 to X9.
+private explicitLevels :: (sc: []Scalar, paragraph: u8) {
+    stack := List(StackEntry){};
+    stack.append(StackEntry{ level = paragraph, override = null, isolate = false });
+    overflowIsolates : i64 = 0;
+    overflowEmbeddings : i64 = 0;
+    validIsolates : i64 = 0;
+    i : i64 = 0;
+    while i < sc.len {
+        s : *Scalar = *sc[i];
+        top := stack.items[stack.len - 1];
+        c := s.given;
+        if c == .rle or c == .lre or c == .rlo or c == .lro {
+            s.removed = true;
+            level := if c == .rle or c == .rlo then nextOdd(top.level) else nextEven(top.level);
+            if level <= MAX_DEPTH and overflowIsolates == 0 and overflowEmbeddings == 0 {
+                override : ?BidiClass = null;
+                if c == .rlo { override = .r; }
+                if c == .lro { override = .l; }
+                stack.append(StackEntry{ level = level, override = override, isolate = false });
+            } else if overflowIsolates == 0 {
+                overflowEmbeddings += 1;
+            }
+        } else if isIsolateInitiator(c) {
+            s.embedding = top.level;
+            if o := top.override { s.kind = o; }
+            rtl := c == .rli;
+            if c == .fsi {
+                end := s.match ?? sc.len;
+                rtl = (firstStrong(sc, i + 1, end) ?? 0) == 1;
+            }
+            level := if rtl then nextOdd(top.level) else nextEven(top.level);
+            if level <= MAX_DEPTH and overflowIsolates == 0 and overflowEmbeddings == 0 {
+                validIsolates += 1;
+                stack.append(StackEntry{ level = level, override = null, isolate = true });
+            } else {
+                overflowIsolates += 1;
+            }
+        } else if c == .pdi {
+            if overflowIsolates > 0 {
+                overflowIsolates -= 1;
+            } else if validIsolates > 0 {
+                overflowEmbeddings = 0;
+                while !stack.items[stack.len - 1].isolate { stack.len = stack.len - 1; }
+                stack.len = stack.len - 1;
+                validIsolates -= 1;
+            }
+            after := stack.items[stack.len - 1];
+            s.embedding = after.level;
+            if o := after.override { s.kind = o; }
+        } else if c == .pdf {
+            s.removed = true;
+            if overflowIsolates > 0 {
+            } else if overflowEmbeddings > 0 {
+                overflowEmbeddings -= 1;
+            } else if !top.isolate and stack.len >= 2 {
+                stack.len = stack.len - 1;
+            }
+        } else if c == .b {
+            s.embedding = paragraph;
+        } else if c == .bn {
+            s.removed = true;
+        } else {
+            s.embedding = top.level;
+            if o := top.override { s.kind = o; }
+        }
+        i += 1;
+    }
+    stack.deinit();
+}
+
+// Rules W1 to I2 over one isolating run sequence, whose scalars are `seq`.
+private resolveSequence :: (sc: []Scalar, seq: []i64, paragraph: u8) {
+    level := sc[seq[0]].embedding;
+    first := seq[0];
+    last := seq[seq.len - 1];
+    before := paragraph;
+    j := first - 1;
+    while j >= 0 and sc[j].removed { j -= 1; }
+    if j >= 0 { before = sc[j].embedding; }
+    after := paragraph;
+    if !isIsolateInitiator(sc[last].given) {
+        k := last + 1;
+        while k < sc.len and sc[k].removed { k += 1; }
+        if k < sc.len { after = sc[k].embedding; }
+    }
+    sos := directionOf(if before > level then before else level);
+    eos := directionOf(if after > level then after else level);
+    e := directionOf(level);
+    n := seq.len;
+
+    // W1.
+    prev := sos;
+    for at in seq {
+        s : *Scalar = *sc[at];
+        if s.kind == .nsm {
+            s.kind = if isIsolateInitiator(prev) or prev == .pdi then .on else prev;
+        }
+        prev = s.kind;
+    }
+    // W2 and W3.
+    strong := sos;
+    for at in seq {
+        s : *Scalar = *sc[at];
+        if s.kind == .l or s.kind == .r or s.kind == .al { strong = s.kind; }
+        if s.kind == .en and strong == .al { s.kind = .an; }
+    }
+    for at in seq {
+        if sc[at].kind == .al { sc[at].kind = .r; }
+    }
+    // W4.
+    i : i64 = 1;
+    while i + 1 < n {
+        a := sc[seq[i - 1]].kind;
+        c := sc[seq[i + 1]].kind;
+        k := sc[seq[i]].kind;
+        if k == .es and a == .en and c == .en { sc[seq[i]].kind = .en; }
+        if k == .cs and a == .en and c == .en { sc[seq[i]].kind = .en; }
+        if k == .cs and a == .an and c == .an { sc[seq[i]].kind = .an; }
+        i += 1;
+    }
+    // W5.
+    i = 0;
+    while i < n {
+        if sc[seq[i]].kind != .et { i += 1; continue; }
+        end := i;
+        while end < n and sc[seq[end]].kind == .et { end += 1; }
+        if (i > 0 and sc[seq[i - 1]].kind == .en) or (end < n and sc[seq[end]].kind == .en) {
+            m := i;
+            while m < end { sc[seq[m]].kind = .en; m += 1; }
+        }
+        i = end;
+    }
+    // W6.
+    for at in seq {
+        k := sc[at].kind;
+        if k == .es or k == .et or k == .cs { sc[at].kind = .on; }
+    }
+    // W7.
+    strong = sos;
+    for at in seq {
+        s : *Scalar = *sc[at];
+        if s.kind == .l or s.kind == .r { strong = s.kind; }
+        if s.kind == .en and strong == .l { s.kind = .l; }
+    }
+    resolveBrackets(sc, seq, sos, e);
+    // N1 and N2.
+    i = 0;
+    while i < n {
+        if !isNeutral(sc[seq[i]].kind) { i += 1; continue; }
+        end := i;
+        while end < n and isNeutral(sc[seq[end]].kind) { end += 1; }
+        lead := if i == 0 then sos else strongOf(sc[seq[i - 1]].kind) ?? e;
+        trail := if end == n then eos else strongOf(sc[seq[end]].kind) ?? e;
+        dir := if lead == trail then lead else e;
+        m := i;
+        while m < end { sc[seq[m]].kind = dir; m += 1; }
+        i = end;
+    }
+    // I1 and I2.
+    for at in seq {
+        s : *Scalar = *sc[at];
+        s.level = level;
+        if (level & 1) == 0 {
+            if s.kind == .r { s.level = level + 1; }
+            else if s.kind == .an or s.kind == .en { s.level = level + 2; }
+        } else {
+            if s.kind == .l or s.kind == .en or s.kind == .an { s.level = level + 1; }
+        }
+    }
+}
+
+private BracketPair :: struct {
+    open: i64;
+    close: i64;
+}
+
+// Rule N0. Pairs are found by BD16 and resolved in the order they open.
+private resolveBrackets :: (sc: []Scalar, seq: []i64, sos: BidiClass, e: BidiClass) {
+    Opener :: struct { closer: u32; at: i64; }
+    openers := List(Opener){};
+    pairs := List(BracketPair){};
+    i : i64 = 0;
+    while i < seq.len {
+        s := sc[seq[i]];
+        if s.kind == .on {
+            flags := kb_text_shape.kbts_sx_UnicodeFlags(s.cp);
+            if (flags & KBTS_OPEN_BRACKET) != 0 and (flags & KBTS_CLOSE_BRACKET) == 0 {
+                if openers.len == BRACKET_STACK { break; }
+                openers.append(Opener{ closer = kb_text_shape.kbts_sx_MirrorCodepoint(s.cp), at = i });
+            } else if (flags & KBTS_CLOSE_BRACKET) != 0 and (flags & KBTS_OPEN_BRACKET) == 0 {
+                d := openers.len - 1;
+                while d >= 0 and openers.items[d].closer != s.cp { d -= 1; }
+                if d >= 0 {
+                    pairs.append(BracketPair{ open = openers.items[d].at, close = i });
+                    openers.len = d;
+                }
+            }
+        }
+        i += 1;
+    }
+    // Pairs close in order; they resolve in the order they open.
+    p : i64 = 1;
+    while p < pairs.len {
+        q := p;
+        while q > 0 and pairs.items[q - 1].open > pairs.items[q].open {
+            t := pairs.items[q];
+            pairs.items[q] = pairs.items[q - 1];
+            pairs.items[q - 1] = t;
+            q -= 1;
+        }
+        p += 1;
+    }
+    opposite := if e == .l then BidiClass.r else BidiClass.l;
+    for pair in pairs {
+        foundE := false;
+        foundOpposite := false;
+        k := pair.open + 1;
+        while k < pair.close {
+            if d := strongOf(sc[seq[k]].kind) {
+                if d == e { foundE = true; } else { foundOpposite = true; }
+            }
+            k += 1;
+        }
+        dir : ?BidiClass = null;
+        if foundE {
+            dir = e;
+        } else if foundOpposite {
+            context := sos;
+            b := pair.open - 1;
+            while b >= 0 {
+                if d := strongOf(sc[seq[b]].kind) { context = d; break; }
+                b -= 1;
+            }
+            dir = if context == opposite then opposite else e;
+        }
+        if d := dir {
+            setBracket(sc, seq, pair.open, d);
+            setBracket(sc, seq, pair.close, d);
+        }
+    }
+    openers.deinit();
+    pairs.deinit();
+}
+
+// A bracket N0 resolves, and the marks W1 gave its class after it.
+private setBracket :: (sc: []Scalar, seq: []i64, at: i64, dir: BidiClass) {
+    sc[seq[at]].kind = dir;
+    k := at + 1;
+    while k < seq.len and sc[seq[k]].given == .nsm {
+        sc[seq[k]].kind = dir;
+        k += 1;
+    }
+}
+
+// The levels of `text`, one paragraph: a '\n' in it is a separator, not a
+// paragraph's end.
+bidiLevels :: (text: string, direction: TextDirection) -> BidiLevels {
+    sc := List(Scalar){};
+    at : i64 = 0;
+    while at < text.len {
+        s := decodeAt(text, at);
+        sc.append(s);
+        at += s.len;
+    }
+    // BD9.
+    open := List(i64){};
+    i : i64 = 0;
+    while i < sc.len {
+        c := sc.items[i].given;
+        if isIsolateInitiator(c) { open.append(i); }
+        if c == .pdi {
+            if o := open.pop() {
+                sc.items[o].match = i;
+                sc.items[i].matched = true;
+            }
+        }
+        i += 1;
+    }
+    open.deinit();
+
+    paragraph : u8 = match direction {
+        case .ltr: 0;
+        case .rtl: 1;
+        case .auto: firstStrong(sc.items, 0, sc.len) ?? 0;
+    };
+    explicitLevels(sc.items, paragraph);
+
+    // X10: level runs of the scalars X9 keeps, chained into isolating run
+    // sequences across an isolate.
+    kept := List(i64){};
+    i = 0;
+    while i < sc.len {
+        if !sc.items[i].removed { kept.append(i); }
+        i += 1;
+    }
+    runStart := List(i64){};
+    runOfFirst := List(?i64){};
+    i = 0;
+    while i < sc.len { runOfFirst.append(null); i += 1; }
+    i = 0;
+    while i < kept.len {
+        if i == 0 or sc.items[kept.items[i]].embedding != sc.items[kept.items[i - 1]].embedding {
+            runOfFirst.items[kept.items[i]] = runStart.len;
+            runStart.append(i);
+        }
+        i += 1;
+    }
+    seq := List(i64){};
+    r : i64 = 0;
+    while r < runStart.len {
+        firstScalar := kept.items[runStart.items[r]];
+        if sc.items[firstScalar].given == .pdi and sc.items[firstScalar].matched {
+            r += 1;
+            continue;
+        }
+        seq.len = 0;
+        run := r;
+        while true {
+            from := runStart.items[run];
+            to := if run + 1 < runStart.len then runStart.items[run + 1] else kept.len;
+            k := from;
+            while k < to { seq.append(kept.items[k]); k += 1; }
+            lastScalar := kept.items[to - 1];
+            if !isIsolateInitiator(sc.items[lastScalar].given) { break; }
+            m := sc.items[lastScalar].match ?? break;
+            run = runOfFirst.items[m] ?? break;
+        }
+        resolveSequence(sc.items, seq.items, paragraph);
+        r += 1;
+    }
+    seq.deinit();
+    runStart.deinit();
+    runOfFirst.deinit();
+    kept.deinit();
+
+    // A character X9 removes takes the level before it.
+    prev := paragraph;
+    for *s in sc {
+        if s.removed { s.level = prev; }
+        prev = s.level;
+    }
+
+    out := BidiLevels{ paragraph = paragraph };
+    for s in sc {
+        reset : BidiReset = .none;
+        if s.given == .s or s.given == .b { reset = .separator; }
+        else if s.removed or s.given == .ws or isIsolateInitiator(s.given) or s.given == .pdi { reset = .space; }
+        k : i64 = 0;
+        while k < s.len {
+            out.levels.append(s.level);
+            out.resets.append(reset);
+            k += 1;
+        }
+    }
+    sc.deinit();
+    out
+}
