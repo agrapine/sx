@@ -3501,7 +3501,7 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
     // (`[8]u8`, an 8-byte struct) slips through and the user gets a raw LLVM
     // verifier error instead of a clean diagnostic.
     const scalar_ok = switch (self.module.types.get(elem_ty)) {
-        .signed, .unsigned, .f32, .f64, .bool, .pointer, .many_pointer, .@"enum", .vector => true,
+        .signed, .unsigned, .usize, .isize, .f32, .f64, .bool, .pointer, .many_pointer, .@"enum", .vector => true,
         .optional => |o| switch (self.module.types.get(o.child)) {
             .pointer, .many_pointer => true,
             else => false,
@@ -3518,7 +3518,7 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
     // than emit invalid LLVM.
     if (rmw_kind != null) {
         const int_ok = switch (self.module.types.get(elem_ty)) {
-            .signed, .unsigned => true,
+            .signed, .unsigned, .usize, .isize => true,
             else => false,
         };
         if (!int_ok) {
@@ -3531,7 +3531,7 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
     // is a success. An optional pointer `T` gives a flagged `??*U`.
     if (is_cas) {
         const cas_ok = switch (self.module.types.get(elem_ty)) {
-            .signed, .unsigned => true,
+            .signed, .unsigned, .usize, .isize => true,
             .optional => |o| switch (self.module.types.get(o.child)) {
                 .pointer, .many_pointer => true,
                 else => false,
