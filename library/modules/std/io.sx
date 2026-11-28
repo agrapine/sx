@@ -12,7 +12,6 @@ io :: scope {
     @import "modules/std/c.sx";
     @import "modules/std/trace.sx";
     @import "modules/std/time.sx";
-    @import "modules/std/meta.sx";
     private th :: @import "modules/std/threaded.sx";
     private ev :: @import "modules/std/evented.sx";
 
@@ -96,13 +95,13 @@ io :: scope {
     @context.extend io: Io = threaded;
 
     // The pool of `blocking`. It starts no thread before the first call.
-    private blockingPool : Threaded = .{ asyncLimit = 0 };
+    private blockingPool : Threaded = .{};
 
     // The value of a task, or the error it raised and the return trace of
     // that error.
     FutureResult :: struct ($R: Type, $E: Type) {
-        value: R;
-        err: E;
+        value: R = ---;
+        err: E = ---;
         failed: bool = false;
         returnTrace: trace.Ring;
     }
@@ -144,12 +143,6 @@ io :: scope {
 
     bytesOf :: (p: *$T) -> []u8 {
         return .{ ptr = @reinterpret([*]u8, p), len = @sizeOf(T) };
-    }
-
-    // The bytes that a task of `f` copies: the environment of `f`, or the
-    // `Closure` value where `f` is one.
-    private Env :: struct ($F: Type) {
-        f: F;
     }
 
     // Runs the callable in `ctx` and writes its outcome to `res`.
@@ -249,13 +242,13 @@ io :: scope {
         // Waits until each task of the group returned. A cancel request ends
         // the wait with `Canceled`, and the tasks go on.
         await :: (self: *Group) -> !IoErr.Canceled {
-            try context.io.groupAwait(*self.g, self.g.token);
+            try context.io.groupAwait(*self.g, null);
         }
 
         // Requests the cancel of each task of the group, then waits until each
         // returned.
         cancel :: (self: *Group) {
-            context.io.groupCancel(*self.g, self.g.token);
+            context.io.groupCancel(*self.g, null);
         }
     }
 
@@ -273,6 +266,22 @@ io :: scope {
 
     swapCancelProtection :: (new: CancelProtection) -> CancelProtection {
         return context.io.swapCancelProtection(new);
+    }
+
+    // Gives true where the current task has a cancel request. The request
+    // stays for the next cancellation point.
+    cancelRequested :: () -> bool {
+        context.io.checkCancel() catch {
+            context.io.recancel();
+            return true;
+        };
+        return false;
+    }
+
+    // Marks the current task canceled with its protection blocked, so that
+    // the output of a crash gives no `Canceled`.
+    crashHandler :: () {
+        context.io.crashHandler();
     }
 
     // --- Time ---
@@ -297,7 +306,9 @@ io :: scope {
     // or none.
     untilNs :: (deadlineNs: ?i64) -> Timeout {
         d := deadlineNs ?? { return .none; };
-        return .duration(.{ ns = d - time.monoNs() });
+        at := time.monoNs();
+        if d <= at { return .duration(.{ ns = 0 }); }
+        return .duration(.{ ns = d - at });
     }
 
     // Lets the other tasks of the thread run first. A cancel request stays
@@ -339,10 +350,15 @@ io :: scope {
             return @atomicCmpxchg(u32, *self.state, un, lk, .acquire, .relaxed) == null;
         }
 
+        // A canceled waiter can have taken the wake of an unlock: it passes
+        // the wake on before it raises.
         lock :: (self: *Mutex) -> !IoErr.Canceled {
             if self.tryLock() { return; }
             while @atomicSwap(u32, *self.state, CONTENDED, .acquire) != UNLOCKED {
-                try context.io.futexWait(*self.state, CONTENDED, .none);
+                context.io.futexWait(*self.state, CONTENDED, .none) catch |e| {
+                    context.io.futexWake(*self.state, 1);
+                    raise e;
+                };
             }
         }
 
@@ -365,12 +381,17 @@ io :: scope {
     Condition :: struct {
         seq: u32 = 0;
 
+        // A canceled waiter can have taken a `signal`: it signals again
+        // before it raises.
         wait :: (self: *Condition, m: *Mutex) -> !IoErr.Canceled {
             s := @atomicLoad(u32, *self.seq, .acquire);
             m.unlock();
             r := context.io.futexWait(*self.seq, s, .none);
             m.lockUncancelable();
-            try r;
+            r catch |e| {
+                self.signal();
+                raise e;
+            };
         }
 
         waitUncancelable :: (self: *Condition, m: *Mutex) {
@@ -418,6 +439,23 @@ io :: scope {
             }
         }
 
+        // Waits like `wait` until the timeout, and gives `Timeout` where the
+        // event is not set at its end.
+        waitTimeout :: (self: *Event, timeout: Timeout) -> !EventErr {
+            d := deadlineNsOf(timeout);
+            while true {
+                s := @atomicLoad(u32, *self.state, .acquire);
+                if s == SET { return; }
+                if s == UNSET {
+                    un := UNSET;
+                    wt := WAITING;
+                    if @atomicCmpxchg(u32, *self.state, un, wt, .acquire, .acquire) != null { continue; }
+                }
+                if dd := d { if time.monoNs() >= dd { raise .Timeout; } }
+                context.io.futexWait(*self.state, WAITING, untilNs(d)) catch { raise .Canceled; };
+            }
+        }
+
         waitUncancelable :: (self: *Event) {
             while true {
                 s := @atomicLoad(u32, *self.state, .acquire);
@@ -437,9 +475,32 @@ io :: scope {
             }
         }
 
+        // A set event becomes not set. An event with waiters keeps them.
         reset :: (self: *Event) {
-            @atomicStore(u32, *self.state, UNSET, .release);
+            st := SET;
+            un := UNSET;
+            _ = @atomicCmpxchg(u32, *self.state, st, un, .release, .relaxed);
         }
+    }
+
+    EventErr :: error { Timeout; Canceled }
+
+    // The deadline of `timeout` on the clock of `time.monoNs`, or null.
+    private deadlineNsOf :: (timeout: Timeout) -> ?i64 {
+        match timeout {
+            case .none: return null;
+            case .duration: |d| { return addNs(time.monoNs(), d.ns); }
+            case .deadline: |d| { return addNs(time.monoNs(), d.at.ns - now(d.clock).ns); }
+        }
+        return null;
+    }
+
+    private MAX_NS : i64 : 9223372036854775807;
+
+    private addNs :: (at: i64, ns: i64) -> ?i64 {
+        if ns > 0 and ns > MAX_NS - at { return null; }
+        if ns < 0 and at < -MAX_NS - ns { return -MAX_NS; }
+        return at + ns;
     }
 
     // Counts permits: `wait` takes one, and waits while none is left.
@@ -532,10 +593,14 @@ io :: scope {
         async :: (self: *Select(U), $v: i64, f: $F/() -> $R) {
             self.outstanding += 1;
             q := *self.queue;
-            self.group.async(||_{ q, f, v } {
-                u := meta.makeVariant(U, v, f());
-                q.putOne(u) catch {};
-            });
+            self.group.async(||_{ q, f } { putVariant(U, v, q, f()); });
+        }
+
+        // Starts `f` like `async`, never inline.
+        concurrent :: (self: *Select(U), $v: i64, f: $F/() -> $R) -> !IoErr.ConcurrencyUnavailable {
+            q := *self.queue;
+            try self.group.concurrent(||_{ q, f } { putVariant(U, v, q, f()); });
+            self.outstanding += 1;
         }
 
         // Waits for the value of the next task that returns.
@@ -551,6 +616,10 @@ io :: scope {
             self.queue.close();
             self.group.cancel();
         }
+    }
+
+    private putVariant :: ($U: Type, $v: i64, q: *Queue(U), x: $P) {
+        q.putOne(@variant(U, v, x)) catch {};
     }
 
     QueueErr :: error { Canceled; Closed }
