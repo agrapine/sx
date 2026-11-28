@@ -1,0 +1,81 @@
+// Forty fibers of worker 0 of a `.pinned` core wait, each on a word of its
+// own. While worker 0 runs a loop with no cancellation point, a thread that
+// is no worker of the core, and then a fiber on worker 1, wake each word.
+// The inbox of worker 0 holds 32 wakes, so the rest overflow it: once worker
+// 0 takes its inbox, each fiber goes on.
+@import "modules/std.sx";
+@import "modules/std/evented.sx";
+@import "modules/std/thread.sx";
+@import "modules/std/park.sx";
+core :: @import "modules/std/core.sx";
+
+WAITERS :: 40;
+
+Shared :: struct {
+    k: *evented.Core;
+    words: [WAITERS]u32 = ---;
+    woken: i64 = 0;
+    // 1 once the waker may start, 2 once it woke each word.
+    go: u32 = 0;
+}
+
+bytesOf :: (p: *$T) -> []u8 {
+    return .{ ptr = @reinterpret([*]u8, p), len = @sizeOf(T) };
+}
+
+wakeEach :: (s: *Shared) {
+    while @atomicLoad(u32, *s.go, .acquire) != 1 {}
+    for i in 0..WAITERS {
+        @atomicStore(u32, *s.words[i], 1, .release);
+        park.wake(*s.words[i], 1);
+    }
+    @atomicStore(u32, *s.go, 2, .release);
+}
+
+outsider :: (arg: *void) -> *void abi(.c) {
+    wakeEach(arg.(*Shared));
+    return null;
+}
+
+Waiter :: struct { s: *Shared; i: i64; }
+
+round :: (k: *evented.Core, sp: *Shared, fromThread: bool) -> i64 {
+    for i in 0..WAITERS { sp.words[i] = 0; }
+    sp.woken = 0;
+    sp.go = 0;
+    g : core.TaskGroup = .{};
+    for i in 0..WAITERS {
+        wt : Waiter = .{ s = sp, i = i };
+        k.groupAsync(*g, bytesOf(*wt), mem.closure(|ctx: *void| {
+            w : *Waiter = ctx.(*Waiter);
+            while @atomicLoad(u32, *w.s.words[w.i], .acquire) == 0 { w.s.k.wait(*w.s.words[w.i], 0, null); }
+            _ = @atomicFetchAdd(i64, *w.s.woken, 1, .acqRel);
+        }));
+    }
+    // The waiters run and park.
+    k.sleep(.duration(.{ ns = 0 })) catch {};
+    th : ?thread.Thread = null;
+    g2 : core.TaskGroup = .{};
+    if fromThread {
+        th = thread.Thread.spawn(outsider, sp) catch { return 1; };
+    } else {
+        k.groupConcurrent(*g2, bytesOf(*sp), mem.closure(|ctx: *void| { wakeEach(ctx.(**Shared).*); })) catch { return 1; };
+    }
+    @atomicStore(u32, *sp.go, 1, .release);
+    while @atomicLoad(u32, *sp.go, .acquire) != 2 {}
+    k.groupAwait(*g, null) catch {};
+    k.groupAwait(*g2, null) catch {};
+    if t := th { t.join(); }
+    print("{}: woken {} of {}\n", if fromThread then "thread" else "worker 1", sp.woken, WAITERS);
+    0
+}
+
+main :: () -> i64 {
+    k : evented.Core = .{ threadLimit = 1 };
+    k.setup() catch { print("no setup\n"); return 1; };
+    sh : Shared = .{ k = *k };
+    if round(*k, *sh, true) != 0 { return 1; }
+    if round(*k, *sh, false) != 0 { return 1; }
+    k.deinit();
+    0
+}

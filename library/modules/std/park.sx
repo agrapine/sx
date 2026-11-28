@@ -9,7 +9,9 @@
 // wakes the waiters of every `Io` on the address.
 //
 // A record waits in a bucket of the table, or in a `Shard` of the thread
-// that parks it.
+// that parks it. A thread that parks its fibers in lists of its own has an
+// `Inbox`: a wake on another thread posts the address there, and the thread
+// of the inbox wakes its waiters of the address.
 park :: scope {
     @import "modules/std/core.sx";
     @import "modules/std/atomic.sx";
@@ -146,6 +148,141 @@ park :: scope {
         shardLock.lock();
         s.inUse = false;
         shardLock.unlock();
+    }
+
+    // `Inbox.flags`.
+    WAKE_PENDING   : u32 : 1;
+    CANCEL_PENDING : u32 : 2;
+    OVERFLOW       : u32 : 4;
+    // The wakes that an inbox holds. Past them, the inbox has `OVERFLOW`.
+    INBOX_WAKES :: 32;
+
+    InboxWake :: struct {
+        addr: *u32 = null;
+        max: u32 = 0;
+    }
+
+    // Wakes the thread of an inbox where it waits in its loop.
+    WakeLoop :: (ctx: *void) -> void;
+
+    // The mailbox of a thread that parks its waiters in lists of its own.
+    // Bit `i` of `sticky` is set while slot `i` of the lists of the thread
+    // can hold a waiter: the thread sets it, and a `.seqCst` fence, before
+    // the first wait on the slot, and clears the bits of its empty slots only
+    // when it goes idle. A wake reads the bits after its fence: either the
+    // wake sees the bit, or the waiter sees the new value. The inboxes are
+    // static: a wake on any thread can read an inbox that no thread holds.
+    Inbox :: struct {
+        lock: Lock = .{};
+        // Written under `lock`. A wake posts only to an active inbox.
+        active: bool = false;
+        count: u32 = 0;
+        flags: atomic.Atomic(u32) = .{ value = 0 };
+        // 1 while the thread waits in its loop.
+        idle: atomic.Atomic(u32) = .{ value = 0 };
+        sticky: [SLOTS / 64]atomic.Atomic(u64) = .[.{ value = 0 }, .{ value = 0 }, .{ value = 0 }, .{ value = 0 }];
+        wakeLoop: ?WakeLoop = null;
+        wakeCtx: *void = null;
+        wakes: [INBOX_WAKES]InboxWake = ---;
+    }
+
+    // Each inbox starts at a cache line in `inboxArea`: the extra stride is
+    // the room to the first line.
+    INBOX_STRIDE :: (@sizeOf(Inbox) + LINE - 1) / LINE * LINE;
+    inboxArea : [(MAX_SHARDS + 1) * INBOX_STRIDE]u8;
+    // The inboxes from 0 to `inboxHigh` were held. A wake reads them.
+    inboxHigh : i64 = 0;
+
+    inboxAt :: (i: i64) -> *Inbox {
+        line := LINE.(usize);
+        base := (@reinterpret(usize, *inboxArea[0]) + line - 1) & ~(line - 1);
+        return @reinterpret(*Inbox, base + i.(usize) * INBOX_STRIDE.(usize));
+    }
+
+    // Gives an inbox that no thread holds, with the call that wakes its
+    // thread, or null where each is held.
+    borrowInbox :: (wakeLoop: WakeLoop, ctx: *void) -> ?*Inbox {
+        shardLock.lock();
+        for i in 0..MAX_SHARDS {
+            b := inboxAt(i);
+            b.lock.lock();
+            if b.active {
+                b.lock.unlock();
+                continue;
+            }
+            b.active = true;
+            b.count = 0;
+            b.flags.store(0, .relaxed);
+            b.idle.store(0, .relaxed);
+            for k in 0..SLOTS / 64 { b.sticky[k].store(0, .relaxed); }
+            b.wakeLoop = wakeLoop;
+            b.wakeCtx = ctx;
+            b.lock.unlock();
+            if i >= @atomicLoad(i64, *inboxHigh, .relaxed) { @atomicStore(i64, *inboxHigh, i + 1, .seqCst); }
+            shardLock.unlock();
+            return b;
+        }
+        shardLock.unlock();
+        return null;
+    }
+
+    // Gives back an inbox. Once it returns, no wake calls the `wakeLoop`
+    // of the inbox.
+    returnInbox :: (b: *Inbox) {
+        b.lock.lock();
+        b.active = false;
+        b.count = 0;
+        b.flags.store(0, .relaxed);
+        for k in 0..SLOTS / 64 { b.sticky[k].store(0, .relaxed); }
+        b.wakeLoop = null;
+        b.wakeCtx = null;
+        b.lock.unlock();
+    }
+
+    // Posts a wake of at most `max` waiters of `addr` to `b`.
+    postWake :: (b: *Inbox, addr: *u32, max: u32) {
+        b.lock.lock();
+        if !b.active {
+            b.lock.unlock();
+            return;
+        }
+        add := WAKE_PENDING;
+        if b.count < INBOX_WAKES {
+            b.wakes[b.count.(i64)] = .{ addr = addr, max = max };
+            b.count += 1;
+        } else {
+            add |= OVERFLOW;
+        }
+        raiseFlags(b, add);
+        b.lock.unlock();
+    }
+
+    // Tells the thread of `b` that a cancel request reached one of its
+    // waiters. The caller stored the request before.
+    postCancel :: (b: *Inbox) {
+        b.lock.lock();
+        if b.active { raiseFlags(b, CANCEL_PENDING); }
+        b.lock.unlock();
+    }
+
+    // The `.seqCst` pair with the thread of `b`: it stores `idle` and then
+    // reads `flags`, and this stores `flags` and then reads `idle`.
+    raiseFlags :: (b: *Inbox, add: u32) {
+        b.flags.store(b.flags.load(.relaxed) | add, .seqCst);
+        if b.idle.load(.seqCst) != 0 { b.wakeLoop?!(b.wakeCtx); }
+    }
+
+    // The thread of `b`: moves the wakes of `b` to `out`, and gives the
+    // flags and the count of the wakes.
+    takeInbox :: (b: *Inbox, out: *[INBOX_WAKES]InboxWake) -> (u32, u32) {
+        b.lock.lock();
+        fl := b.flags.load(.relaxed);
+        n := b.count;
+        for i in 0..n.(i64) { out[i] = b.wakes[i]; }
+        b.count = 0;
+        b.flags.store(0, .relaxed);
+        b.lock.unlock();
+        return fl, n;
     }
 
     slotOf :: (addr: *u32) -> u64 {
@@ -308,7 +445,9 @@ park :: scope {
     // Wakes like `wake`. `local` is the shard of the calling thread, or null.
     // Where `local` holds `max` waiters of `addr`, no other list is read.
     // `waker` goes to the ready call of each waiter whose owner is
-    // `wakerOwner`, and null to the other ready calls.
+    // `wakerOwner`, and null to the other ready calls. Each inbox that can
+    // hold a waiter of `addr` gets the wake of the waiters that the buckets
+    // and the shards did not give: an inbox can give more.
     wakeFrom :: (local: ?*Shard, waker: ?*void, wakerOwner: ?*void, addr: *u32, max: u32) {
         if max == 0 { return; }
         i := slotOf(addr);
@@ -349,6 +488,55 @@ park :: scope {
             takeSlot(s, i, addr, max, *t);
         }
         releaseTaken(t.first, waker, wakerOwner);
+        if t.n < max { postInboxes(null, word, bit, addr, max - t.n); }
+    }
+
+    // Wakes like `wake` the waiters of `addr` that are not in `own`, the
+    // inbox of the calling thread, at most `max`. The caller woke the
+    // waiters of its own lists.
+    wakeOthers :: (own: *Inbox, addr: *u32, max: u32) {
+        if max == 0 { return; }
+        i := slotOf(addr);
+        bit := (1).(u64) << (i & 63);
+        word := (i >> 6).(i64);
+        t : Taken = .{};
+        atomic.fence(.seqCst);
+        b := bucketOf(addr);
+        if b.waiters.load(.relaxed) != 0 {
+            b.lock.lock();
+            w := b.head;
+            while w != null and t.n < max {
+                nxt := w.next;
+                if w.addr == addr {
+                    unlink(b, w);
+                    add(*t, w);
+                }
+                w = nxt;
+            }
+            b.lock.unlock();
+        }
+        high := @atomicLoad(i64, *shardHigh, .acquire);
+        k := 0;
+        while k < high and t.n < max {
+            s := shardAt(k);
+            k += 1;
+            if (s.occupied[word].load(.relaxed) & bit) == 0 { continue; }
+            takeSlot(s, i, addr, max, *t);
+        }
+        releaseTaken(t.first, null, null);
+        if t.n < max { postInboxes(own, word, bit, addr, max - t.n); }
+    }
+
+    // Posts the wake to each inbox but `skip` whose bit of the slot of
+    // `addr` is set. The caller ran the fence after its change of `*addr`.
+    postInboxes :: (skip: ?*Inbox, word: i64, bit: u64, addr: *u32, max: u32) {
+        high := @atomicLoad(i64, *inboxHigh, .acquire);
+        for k in 0..high {
+            b := inboxAt(k);
+            if (b.sticky[word].load(.relaxed) & bit) == 0 { continue; }
+            if sk := skip { if b == sk { continue; } }
+            postWake(b, addr, max);
+        }
     }
 
     // Takes the waiters of `addr` out of slot `i` of `s` into `t`, while
