@@ -77,7 +77,9 @@ evented :: scope {
     }
 
     // The fields that a park, a wake and a switch read come first, on the
-    // first lines of the record; `ctx` follows them.
+    // first line of the record. The record starts at a cache line, and
+    // `ctx` at byte 128. The fields of a timer and of a descriptor wait come
+    // last.
     Fiber :: struct {
         state: atomic.Atomic(u32) = .{ value = 0 };
         expected: u32 = 0;
@@ -90,7 +92,7 @@ evented :: scope {
         wantWrite: bool = false;
         // Set by the worker whose loop reported the descriptor ready.
         fdReady: bool = false;
-        // The descriptor and the readiness of a pending `.fd` park.
+        // The descriptor of a pending `.fd` or `.fdWake` park.
         fd: i32 = 0;
         // Ready-queue and free-list link.
         next: *Fiber = null;
@@ -110,27 +112,31 @@ evented :: scope {
         task: *Task = null;
         // The link of `Worker.wakes`.
         wakeNext: *Fiber = null;
+        // The fields above take 120 bytes.
+        hotPad: [8]u8 = ---;
+        ctx: fib.fiber.FiberCtx = ---;
+        // The record of each park of the fiber in `park`. A park writes it
+        // again, after `park.leave` of the park before it returned.
+        pw: park.Waiter = .{};
+        // The first fiber runs on the stack of the thread that called
+        // `setup`, and its `stack` holds no block.
+        stack: Stack = ---;
+        // The stack top that the fiber starts at: below it, the context and
+        // result bytes of its task.
+        bootTop: u64 = 0;
+        dctx: Context = ---;
+        // The task record of the fiber, where it runs a task.
+        rec: Task = .{};
+        ring: trace.Ring = .{};
+        body: Closure() -> void = ---;
         // The index of the timer in the heap of `home`, or null.
         timerAt: ?i64 = null;
         // The links of the read and the write list of the fd slot of the
         // pending `.fd` or `.fdWake` park.
         rd: FdLink = .{};
         wr: FdLink = .{};
-        // The record of each park of the fiber in `park`. A park writes it
-        // again, after `park.leave` of the park before it returned.
-        pw: park.Waiter = .{};
-        ctx: fib.fiber.FiberCtx = ---;
-        ring: trace.Ring = .{};
-        body: Closure() -> void = ---;
-        // The first fiber runs on the stack of the thread that called
-        // `setup`, and its `stack` holds no block.
-        stack: Stack = ---;
-        dctx: Context = ---;
-        // The task record of the fiber, where it runs a task.
-        rec: Task = .{};
-        // The stack top that the fiber starts at: below it, the context and
-        // result bytes of its task.
-        bootTop: u64 = 0;
+        // The allocation that holds the record.
+        block: *void = null;
     }
 
     FdLink :: struct {
@@ -359,7 +365,7 @@ evented :: scope {
                 self.dropWorkers();
                 raise .Failed;
             };
-            w0.idleStack = newStack(self.allocator, fib.fiber.STACK, self.guardPages, 0);
+            w0.idleStack = newStack(self, 0);
             if w0.idleStack.block.ptr == null {
                 w0.loop.close();
                 self.dropWorkers();
@@ -367,9 +373,9 @@ evented :: scope {
             }
             bootContext(*w0.idleCtx, w0.idleStack.top, @reinterpret(u64, idleEntry), @reinterpret(usize, w0));
             w0.thread = c.pthread_self();
-            main := mem.create(self.allocator, Fiber);
+            main := newFiber(self);
             if main == null {
-                freeStack(self.allocator, w0.idleStack);
+                freeStack(self, w0.idleStack);
                 w0.loop.close();
                 self.dropWorkers();
                 raise .Failed;
@@ -447,8 +453,7 @@ evented :: scope {
 
         // Gives a fiber that does not run yet the task record of `ctx` and a
         // result of `resultLen` bytes. Gives null where no fiber can be made.
-        newTask :: (self: *Core, ctx: []u8, resultLen: i64, refs: u32) -> *Task {
-            w := currentWorker();
+        newTask :: (self: *Core, w: *Worker, ctx: []u8, resultLen: i64, refs: u32) -> *Task {
             f := takeFiber(self, w);
             if f == null { return null; }
             t := *f.rec;
@@ -488,22 +493,24 @@ evented :: scope {
         // writes its result to `result` and gives null where no fiber can be
         // made.
         async :: (self: *Core, result: []u8, ctx: []u8, start: Closure(*void, *void) -> void) -> *void {
-            t := self.newTask(ctx, result.len, 2);
+            w := currentWorker();
+            t := self.newTask(w, ctx, result.len, 2);
             if t == null {
                 threaded.runInline(start, ctx.ptr, result.ptr);
                 return null;
             }
             t.start = start;
-            self.launch(currentWorker(), t.fiber, false);
+            self.launch(w, t.fiber, false);
             return t;
         }
 
         // Starts `start` on a new fiber, never inline.
         concurrent :: (self: *Core, resultLen: i64, ctx: []u8, start: Closure(*void, *void) -> void) -> (*void, !IoErr.ConcurrencyUnavailable) {
-            t := self.newTask(ctx, resultLen, 2);
+            w := currentWorker();
+            t := self.newTask(w, ctx, resultLen, 2);
             if t == null { raise .ConcurrencyUnavailable; }
             t.start = start;
-            self.launch(currentWorker(), t.fiber, true);
+            self.launch(w, t.fiber, true);
             return t;
         }
 
@@ -536,22 +543,24 @@ evented :: scope {
         // The task has its fiber before it joins `g`: a group cancel reads
         // `t.fiber` of each task of the group.
         groupAsync :: (self: *Core, g: *TaskGroup, ctx: []u8, start: Closure(*void) -> void) {
-            t := self.newTask(ctx, 0, 1);
+            w := currentWorker();
+            t := self.newTask(w, ctx, 0, 1);
             if t == null {
                 threaded.runGroupInline(start, ctx.ptr);
                 return;
             }
             t.groupStart = start;
             self.join(g, t);
-            self.launch(currentWorker(), t.fiber, false);
+            self.launch(w, t.fiber, false);
         }
 
         groupConcurrent :: (self: *Core, g: *TaskGroup, ctx: []u8, start: Closure(*void) -> void) -> !IoErr.ConcurrencyUnavailable {
-            t := self.newTask(ctx, 0, 1);
+            w := currentWorker();
+            t := self.newTask(w, ctx, 0, 1);
             if t == null { raise .ConcurrencyUnavailable; }
             t.groupStart = start;
             self.join(g, t);
-            self.launch(currentWorker(), t.fiber, true);
+            self.launch(w, t.fiber, true);
         }
 
         join :: (self: *Core, g: *TaskGroup, t: *Task) {
@@ -812,14 +821,14 @@ evented :: scope {
         // ready for `want`, or until the clock of `time.monoNs` reaches
         // `deadlineNs`. A cancel request ends the wait with `Canceled`.
         waitFd :: (self: *Core, fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled) {
-            // A descriptor that is not open is ready: the next call on it
-            // gives the error.
-            if fd < 0 { return .ready; }
             f := currentFiber(self) ?? {
                 r := try threaded.pollFd(fd, want, deadlineNs);
                 return r;
             };
             if takeRequest(f) { raise .Canceled; }
+            // A descriptor that is not open is ready: the next call on it
+            // gives the error.
+            if fd < 0 { return .ready; }
             cancelable := f.protection == .unblocked;
             while true {
                 f.fd = fd;
@@ -844,12 +853,12 @@ evented :: scope {
         // at once. A `.woken` can come with no wake: the caller checks its
         // condition again. A thread that is no worker of the core polls.
         waitFdOrWake :: (self: *Core, fd: i32, wants: FdWants, word: *u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
-            if fd < 0 { return .ready; }
             f := currentFiber(self) ?? {
                 r := try threaded.pollWake(fd, wants, word, expected, deadlineNs);
                 return r;
             };
             if takeRequest(f) { raise .Canceled; }
+            if fd < 0 { return .ready; }
             if @atomicLoad(u32, word, .acquire) != expected { return .woken; }
             rec := *f.pw;
             rec.* = .{ addr = word, kind = .fiber, fiber = f, owner = self, claim = claimEntry, ready = readyEntry };
@@ -927,20 +936,20 @@ evented :: scope {
                 g := w.free;
                 while g != null {
                     nxt := g.next;
-                    freeStack(self.allocator, g.stack);
-                    self.allocator.deallocBytes(g);
+                    freeStack(self, g.stack);
+                    freeFiber(self, g);
                     g = nxt;
                 }
                 w.timers.deinit();
                 w.fdSlots.deinit();
                 w.loop.close();
             }
-            freeStack(self.allocator, workerAt(self, 0).idleStack);
+            freeStack(self, workerAt(self, 0).idleStack);
             // The ring of the first fiber goes back to the ring of the caller
             // before the fiber is freed.
             self.outerRing.* = f.ring;
             trace.swap(self.outerRing);
-            self.allocator.deallocBytes(f);
+            freeFiber(self, f);
             self.allocator.deallocBytes(self.workersBlock);
             setWorker(null);
         }
@@ -1377,6 +1386,11 @@ evented :: scope {
             takeBatch(w, b);
             return popLocal(w);
         }
+        if w.wakes.load(.relaxed) != null {
+            takeWakes(w);
+            f = popLocal(w);
+            if f != null { return f; }
+        }
         core := w.core;
         if core.injectHead.load(.acquire) != null {
             core.injectLock.lock();
@@ -1768,8 +1782,8 @@ evented :: scope {
             w.freeCount += 1;
             return;
         }
-        freeStack(core.allocator, f.stack);
-        core.allocator.deallocBytes(f);
+        freeStack(core, f.stack);
+        freeFiber(core, f);
     }
 
     takeFiber :: (core: *Core, w: *Worker) -> *Fiber {
@@ -1779,15 +1793,29 @@ evented :: scope {
             w.freeCount -= 1;
             return f;
         }
-        f := mem.create(core.allocator, Fiber);
+        f := newFiber(core);
         if f == null { return null; }
         initFiber(f);
-        f.stack = newStack(core.allocator, fib.fiber.STACK, core.guardPages, core.stackColor.fetchAdd(1, .relaxed));
+        f.stack = newStack(core, core.stackColor.fetchAdd(1, .relaxed));
         if f.stack.block.ptr == null {
-            core.allocator.deallocBytes(f);
+            freeFiber(core, f);
             return null;
         }
         return f;
+    }
+
+    // A record that starts at a cache line, or null where the allocator of
+    // the core gives no block.
+    newFiber :: (core: *Core) -> *Fiber {
+        block := core.allocator.allocBytes(@sizeOf(Fiber) + park.LINE);
+        if block == null { return null; }
+        f := @reinterpret(*Fiber, mem.alignUp(@reinterpret(usize, block), park.LINE.(usize)));
+        f.block = block;
+        return f;
+    }
+
+    freeFiber :: (core: *Core, f: *Fiber) {
+        core.allocator.deallocBytes(f.block);
     }
 
     initFiber :: (f: *Fiber) {
@@ -1818,23 +1846,23 @@ evented :: scope {
         f.rd = .{};
         f.wr = .{};
         f.wakeNext = null;
+        f.pw = .{};
     }
 
-    // The top of a guarded stack is `color % STACK_COLORS` steps of
-    // `COLOR_STEP` bytes under the top of its block. The tops of the blocks
-    // share one alignment of `GUARD`, and the first loads of the fibers that
-    // switch to each other would hit the same cache sets.
-    STACK_COLORS :: 32;
-    COLOR_STEP :: 512;
-
-    newStack :: (alloc: Allocator, size: i64, guarded: bool, color: u32) -> Stack {
-        if !guarded {
-            block := mem.alloc(alloc, u8, size + 16);
+    // A guarded stack of color `k` has its top `(k % 4) * 4096 + ((k >> 2) % 4)
+    // * 256` bytes under the top of its block. The tops of the blocks share
+    // one alignment of `GUARD`, and the first loads of the fibers that switch
+    // to each other would hit the same cache sets. The 16 tops differ mod 16
+    // KiB, and each keeps 3328 bytes or more in its first page.
+    newStack :: (core: *Core, color: u32) -> Stack {
+        size := fib.fiber.STACK;
+        if !core.guardPages {
+            block := mem.alloc(core.allocator, u8, size + 16);
             if block.ptr == null { return .{ block = block }; }
             top : u64 = @reinterpret(usize, *block[size + 16]);
             return .{ block = block, top = top - (top % 16) };
         }
-        block := mem.alloc(alloc, u8, fib.fiber.GUARD + fib.fiber.GUARD + size);
+        block := mem.alloc(core.allocator, u8, fib.fiber.GUARD + fib.fiber.GUARD + size);
         if block.ptr == null { return .{ block = block }; }
         pad := ((fib.fiber.GUARD - @reinterpret(usize, block.ptr) % fib.fiber.GUARD) % fib.fiber.GUARD).(i64);
         guard := *block[pad];
@@ -1843,21 +1871,21 @@ evented :: scope {
             c.abort();
         }
         top : u64 = @reinterpret(usize, *block[pad + fib.fiber.GUARD + size]);
-        top -= (color % STACK_COLORS).(u64) * COLOR_STEP;
+        top -= (color % 4).(u64) * 4096 + ((color >> 2) % 4).(u64) * 256;
         return .{ block = block, guard = guard, top = top - (top % 16) };
     }
 
-    freeStack :: (alloc: Allocator, s: Stack) {
+    freeStack :: (core: *Core, s: Stack) {
         if s.block.ptr == null { return; }
         if s.guard == null {
-            mem.free(alloc, s.block);
+            mem.free(core.allocator, s.block);
             return;
         }
         if c.mprotect(s.guard, fib.fiber.GUARD, fib.fiber.PROT_RW) != 0 {
             print("evented: mprotect(PROT_RW) failed to disarm the stack guard page\n");
             c.abort();
         }
-        mem.free(alloc, s.block);
+        mem.free(core.allocator, s.block);
     }
 
 }
