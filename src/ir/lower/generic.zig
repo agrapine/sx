@@ -2684,6 +2684,14 @@ pub fn instantiateGenericStruct(self: *Lowering, tmpl: *const StructTemplate, ar
     const saved_value_bindings = self.comptime_value_bindings;
     const saved_pack_bindings = self.pack_bindings;
     const saved_pack_arg_types = self.pack_arg_types;
+    // The core installs the bindings of the instance. Each return restores
+    // the bindings of the caller.
+    defer {
+        self.type_bindings = saved_type_bindings;
+        self.comptime_value_bindings = saved_value_bindings;
+        self.pack_bindings = saved_pack_bindings;
+        self.pack_arg_types = saved_pack_arg_types;
+    }
     var tb = std.StringHashMap(TypeId).init(self.alloc);
     var cvb = std.StringHashMap(lower.BoundInteger).init(self.alloc);
     var pb = std.StringHashMap([]const TypeId).init(self.alloc);
@@ -2711,6 +2719,7 @@ pub fn instantiateGenericStruct(self: *Lowering, tmpl: *const StructTemplate, ar
                 // Multi-return signature is return-only, not a type-pack arg.
                 if (self.rejectMultiReturnValueType(a, "generic type argument")) return .unresolved;
                 const ty = self.resolveTypeWithBindings(a);
+                if (lower_decl.typeCarriesUnresolved(&self.module.types, ty)) return .unresolved;
                 pack_tys.append(self.alloc, ty) catch {};
                 name_parts.appendSlice(self.alloc, "__") catch @panic("out of memory while mangling generic struct");
                 name_parts.appendSlice(self.alloc, self.mangleTypeName(ty)) catch @panic("out of memory while mangling generic struct");
@@ -2727,8 +2736,9 @@ pub fn instantiateGenericStruct(self: *Lowering, tmpl: *const StructTemplate, ar
             if (self.rejectMultiReturnValueType(args[i], "generic type argument")) return .unresolved;
             const ty = self.resolveTypeWithBindings(args[i]);
             // A type parameter that is still pending (the return type of a
-            // capturing lambda before it converges) names no instance yet.
-            if (ty == .unresolved) return .unresolved;
+            // capturing lambda before it converges), alone or inside a
+            // composite type, names no instance yet.
+            if (lower_decl.typeCarriesUnresolved(&self.module.types, ty)) return .unresolved;
             tb.put(tp.name, ty) catch {};
             const tname = self.mangleTypeName(ty);
             name_parts.appendSlice(self.alloc, tname) catch @panic("out of memory while mangling generic struct");
@@ -2743,7 +2753,6 @@ pub fn instantiateGenericStruct(self: *Lowering, tmpl: *const StructTemplate, ar
         }
     }
 
-    // Restore bindings; the core installs the instance's own.
     self.type_bindings = saved_type_bindings;
     self.comptime_value_bindings = saved_value_bindings;
     self.pack_bindings = saved_pack_bindings;
