@@ -12,15 +12,16 @@ park :: scope {
     @import "modules/std/c.sx";
     @import "modules/std/time.sx";
 
-    BUCKETS :: 1024;
+    // A power of two: `bucketOf` takes the top `BUCKET_BITS` bits of a
+    // product.
+    BUCKET_BITS :: 12;
+    BUCKETS :: 1 << BUCKET_BITS;
     // The tries of a lock to take a held lock before it waits.
-    SPIN :: 64;
+    SPIN :: 256;
 
-    inline if @host.os == .macos or @host.os == .ios {
-        inline if @host.arch == .aarch64 { LINE :: 128; } else { LINE :: 64; }
-    } else {
-        LINE :: 64;
-    }
+    // The unit of the cache of an Apple core, and the pair of 64-byte lines
+    // that the prefetcher of other aarch64 cores fetches together.
+    inline if @host.arch == .aarch64 { LINE :: 128; } else { LINE :: 64; }
 
     // `state` of a `Waiter`: in a bucket; taken out by a wake; released by
     // the wake, which reads the record no more; never in a bucket.
@@ -71,7 +72,7 @@ park :: scope {
         waiters: atomic.Atomic(u32) = .{ value = 0 };
         head: *Waiter = null;
         tail: *Waiter = null;
-        pad: [LINE - 24]u8 = ---;
+        pad: [LINE - 8 - 2 * @sizeOf(*Waiter)]u8 = ---;
     }
 
     // The buckets start at the first cache line in `bucketArea`: the extra
@@ -81,9 +82,15 @@ park :: scope {
     // What ended a wait of a thread.
     WaitEnd :: enum { woken; mismatch; timedOut; interrupted; }
 
+    // What `leave` found: `w` was in its bucket and `leave` took it out; a
+    // wake released `w`; `enqueue` did not add `w`.
+    LeaveResult :: enum { left; released; idle; }
+
+    GOLDEN : u64 : 0x9E3779B97F4A7C15;
+
     bucketOf :: (addr: *u32) -> *Bucket {
-        a := @reinterpret(usize, addr);
-        i := ((a >> 2) ^ (a >> 12) ^ (a >> 22)) % BUCKETS;
+        a := @reinterpret(usize, addr).(u64);
+        i := (((a >> 2) * GOLDEN) >> (64 - BUCKET_BITS).(u64)).(usize);
         line := LINE.(usize);
         base := (@reinterpret(usize, *bucketArea[0]) + line - 1) & ~(line - 1);
         return @reinterpret(*Bucket, base + i * @sizeOf(Bucket).(usize));
@@ -98,7 +105,7 @@ park :: scope {
         // The count goes up before the value is read, and `wake` reads the
         // count after its caller changed the value: one of the two sees the
         // other.
-        b.waiters.fetchAdd(1, .seqCst);
+        b.waiters.store(b.waiters.load(.relaxed) + 1, .seqCst);
         if @atomicLoad(u32, w.addr, .seqCst) != expected {
             b.waiters.store(b.waiters.load(.relaxed) - 1, .relaxed);
             b.lock.unlock();
@@ -114,19 +121,20 @@ park :: scope {
         return true;
     }
 
-    // Ends the wait of `w`. Gives true where `w` was still in its bucket, as
-    // at a timeout or a cancel: `leave` takes it out. Gives false where a
-    // `wake` took it out, and returns once that wake reads `w` no more. Gives
-    // false at once for a `w` that `enqueue` did not add.
-    leave :: (w: *Waiter) -> bool {
+    // Ends the wait of `w`. Gives `.left` where `w` was still in its bucket,
+    // as at a timeout or a cancel: `leave` takes it out. Gives `.released`
+    // where a `wake` took it out, and returns once that wake reads `w` no
+    // more.
+    leave :: (w: *Waiter) -> LeaveResult {
         st := w.state.load(.acquire);
-        if st == RELEASED or st == IDLE { return false; }
+        if st == RELEASED { return .released; }
+        if st == IDLE { return .idle; }
         b := bucketOf(w.addr);
         b.lock.lock();
         if w.linked {
             unlink(b, w);
             b.lock.unlock();
-            return true;
+            return .left;
         }
         b.lock.unlock();
         if w.kind == .thread {
@@ -135,7 +143,7 @@ park :: scope {
             // The wake that took `w` releases it right after its claim.
             while w.state.load(.acquire) == TAKEN { sched_yield(); }
         }
-        return false;
+        return .released;
     }
 
     unlink :: (b: *Bucket, w: *Waiter) {
@@ -219,7 +227,7 @@ park :: scope {
         }
         r := waitTaken(*w, deadlineNs);
         end : WaitEnd = .woken;
-        if r != .returned and leave(*w) {
+        if r != .returned and leave(*w) == .left {
             end = if r == .timedOut then .timedOut else .interrupted;
         } else {
             waitReleased(*w);
@@ -231,7 +239,7 @@ park :: scope {
     sleepTo :: (deadlineNs: i64) {
         while true {
             left := leftOf(deadlineNs) ?? { return; };
-            us := if left / 1000 > 1_000_000 then 1_000_000 else left / 1000 + 1;
+            us := if left > 999_999_000 then 999_999 else (left - 1) / 1000 + 1;
             c.usleep(us.(u32));
         }
     }
@@ -251,6 +259,15 @@ park :: scope {
 
     sched_yield :: () -> i32 extern c.libc;
 
+    // The hint to the core of a spin wait.
+    spinHint :: () {
+        inline if @host.arch == .aarch64 {
+            asm volatile { "yield" };
+        } else {
+            inline if @host.arch == .x86_64 { asm volatile { "pause" }; }
+        }
+    }
+
     inline if @host.os == .macos or @host.os == .ios {
         ThreadSync :: struct {
             mutex: c.MutexBuf;
@@ -266,6 +283,7 @@ park :: scope {
         lockWord :: (w: *u32) {
             for i in 0..SPIN {
                 if @atomicLoad(u32, w, .relaxed) == 0 and os_unfair_lock_trylock(w) != 0 { return; }
+                spinHint();
             }
             os_unfair_lock_lock(w);
         }
@@ -344,6 +362,7 @@ park :: scope {
             if @atomicCmpxchg(u32, w, free, held, .acquire, .relaxed) == null { return; }
             for i in 0..SPIN {
                 if @atomicLoad(u32, w, .relaxed) == free and @atomicCmpxchg(u32, w, free, held, .acquire, .relaxed) == null { return; }
+                spinHint();
             }
             while @atomicSwap(u32, w, contended, .acquire) != free {
                 osWait(w, contended, null);
@@ -423,6 +442,25 @@ park :: scope {
             waitReleased :: (w: *Waiter) {}
 
             releaseThread :: (w: *Waiter) { w.state.store(RELEASED, .release); }
+    } else {
+            // No thread parker: a program that parks fails to compile.
+            ThreadSync :: struct {}
+
+            lockWord :: (w: *u32) { @error("park: no thread parker for this target"); }
+
+            unlockWord :: (w: *u32) { @error("park: no thread parker for this target"); }
+
+            initSync :: (w: *Waiter) { @error("park: no thread parker for this target"); }
+
+            finishSync :: (w: *Waiter) { @error("park: no thread parker for this target"); }
+
+            waitTaken :: (w: *Waiter, deadlineNs: ?i64) -> OsEnd {
+                @error("park: no thread parker for this target");
+            }
+
+            waitReleased :: (w: *Waiter) { @error("park: no thread parker for this target"); }
+
+            releaseThread :: (w: *Waiter) { @error("park: no thread parker for this target"); }
     }
     }
     }

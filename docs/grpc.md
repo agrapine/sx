@@ -414,13 +414,13 @@ serve :: (arg: *void) -> *void abi(.c) {
     gpa := GPA.init();
     ev : io.Evented = .{ threadLimit = 0 };
     ev.setup() catch { return null; };
+    defer ev.deinit();
     push .{ allocator = gpa, io = *ev } {
         server := grpc.Server.init(.{ port = 50051, reusePort = true }) catch { return null; };
         route.registerRouteGuide(*server, guide);
         server.run();
         server.close();
     }
-    ev.deinit();
     null
 }
 

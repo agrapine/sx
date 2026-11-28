@@ -149,6 +149,9 @@ threaded :: scope {
                     self.spawning -= 1;
                     queued := self.unqueue(t);
                     self.lock.unlock();
+                    // `deinit` can wait for the thread count to go down.
+                    @atomicFetchAdd(u32, *self.gone, 1, .release);
+                    park.wake(*self.gone, 4294967295);
                     // A thread that was there took `t` first.
                     if !queued { return true; }
                     return false;
@@ -386,7 +389,13 @@ threaded :: scope {
         // `futexWake`, the timeout, or a cancel request. It can return for no
         // reason.
         futexWait :: (self: *Threaded, ptr: *u32, expected: u32, timeout: Timeout) -> !IoErr.Canceled {
-            cs := cancelState();
+            st := threadState();
+            if st.task == null {
+                if takeRequest(*st.own) { raise .Canceled; }
+                park.waitThread(ptr, expected, deadlineOf(timeout));
+                return;
+            }
+            cs := *st.task.cancel;
             try enterRegion(cs);
             regionWait(cs, ptr, expected, deadlineOf(timeout));
             leaveRegion(cs);
@@ -414,13 +423,23 @@ threaded :: scope {
         // Sleeps in a cancel region until the timeout. A zero duration gives
         // the thread up to the OS once.
         sleep :: (self: *Threaded, timeout: Timeout) -> !IoErr.Canceled {
-            cs := cancelState();
+            st := threadState();
+            cs := if st.task != null then *st.task.cancel else *st.own;
             if zeroDuration(timeout) {
                 if takeRequest(cs) { raise .Canceled; }
                 park.sched_yield();
                 return;
             }
             d := deadlineOf(timeout);
+            if st.task == null {
+                if takeRequest(cs) { raise .Canceled; }
+                word : u32 = 0;
+                while true {
+                    if dd := d { if time.monoNs() >= dd { return; } }
+                    park.waitThread(*word, 0, d);
+                }
+                return;
+            }
             try enterRegion(cs);
             word : u32 = 0;
             while true {
@@ -437,10 +456,8 @@ threaded :: scope {
         // Waits in a cancel region until `fd` is ready for `want`, or until the
         // clock of `time.monoNs` reaches `deadlineNs`.
         waitFd :: (self: *Threaded, fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled) {
-            wants : FdWants = .{ read = want == .read, write = want == .write };
-            r := try pollWake(fd, wants, null, 0, deadlineNs);
-            if r == .ready { return .ready; }
-            return .timedOut;
+            r := try pollFd(fd, want, deadlineNs);
+            return r;
         }
 
         // Waits like `waitFd` until `fd` is ready for one of `wants`, and a
@@ -535,8 +552,9 @@ threaded :: scope {
                 concurrent := t.concurrent;
                 runTask(self, st, t);
                 self.lock.lock();
-                // The last thread stays while a task waits in the queue.
-                if concurrent and self.threads > cap and (self.queued == 0 or self.threads > 1) {
+                // A thread stays while the queue holds more tasks than the
+                // idle and starting threads can take.
+                if concurrent and self.threads > cap and self.queued <= self.idle + self.spawning {
                     exitWorker(self);
                     return null;
                 }
@@ -586,71 +604,108 @@ threaded :: scope {
 
     // --- descriptor waits ---------------------------------------------------------
 
-    // The calling thread polls `fd` for `wants` in a cancel region, and the
-    // read end of its wake pipe where `word` is given: `park` holds a record
-    // of kind `.poll` on `word`, whose wake writes to the pipe. A `.woken`
-    // can come with no wake: the caller checks its condition again.
-    pollWake :: (fd: i32, wants: FdWants, word: ?*u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
-        cs := cancelState();
-        if takeRequest(cs) { raise .Canceled; }
+    // The milliseconds to `deadlineNs`, rounded up, or null where the
+    // deadline passed.
+    msUntil :: (deadlineNs: i64) -> ?i32 {
+        left := park.leftOf(deadlineNs) ?? { return null; };
+        q := (left - 1) / 1000000 + 1;
+        return if q > 2147483647 then 2147483647 else q.(i32);
+    }
+
+    // The calling thread polls `fd` for `want`, in a cancel region where it
+    // runs a task.
+    pollFd :: (fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled) {
         st := threadState();
+        tasked := st.task != null;
+        cs := if tasked then *st.task.cancel else *st.own;
+        if takeRequest(cs) { raise .Canceled; }
+        pfd : socket.PollFd = .{ fd = fd, events = if want == .read then socket.POLLIN else socket.POLLOUT };
+        if tasked { try enterRegion(cs); }
+        end : FdWait = .timedOut;
+        while true {
+            ms : i32 = -1;
+            if d := deadlineNs { ms = msUntil(d) ?? { break; }; }
+            pfd.revents = 0;
+            r := socket.poll(*pfd, 1, ms);
+            if tasked and takeRequest(cs) {
+                leaveRegion(cs);
+                raise .Canceled;
+            }
+            if r > 0 or (r < 0 and socket.errno() != posix.EINTR) {
+                end = .ready;
+                break;
+            }
+        }
+        if tasked { leaveRegion(cs); }
+        return end;
+    }
+
+    // The calling thread polls `fd` for `wants` and the read end of its wake
+    // pipe, in a cancel region where it runs a task: `park` holds a record
+    // of kind `.poll` on `word`, whose wake writes to the pipe. A `.woken`
+    // can come with no wake: the caller checks its condition again. A thread
+    // that runs no task has a cancel state that no other thread requests.
+    pollWake :: (fd: i32, wants: FdWants, word: *u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
+        st := threadState();
+        tasked := st.task != null;
+        cs := if tasked then *st.task.cancel else *st.own;
+        if takeRequest(cs) { raise .Canceled; }
         pfds : [2]socket.PollFd = ---;
         events : i16 = 0;
         if wants.read { events |= socket.POLLIN; }
         if wants.write { events |= socket.POLLOUT; }
         pfds[0] = .{ fd = fd, events = events };
-        n : i64 = 1;
-        rec : park.Waiter = .{ kind = .poll, fiber = st, claim = pollClaim, ready = pollReady };
-        if a := word {
-            rfd := wakePipe(st) ?? { raise .Canceled; };
-            pfds[1] = .{ fd = rfd, events = socket.POLLIN };
-            n = 2;
-            rec.addr = a;
-            if !park.enqueue(*rec, expected) { return .woken; }
-            cs.waitAddr.store(a, .seqCst);
+        rfd := wakePipe(st) ?? { raise .Canceled; };
+        pfds[1] = .{ fd = rfd, events = socket.POLLIN };
+        rec : park.Waiter = .{ kind = .poll, fiber = st, claim = pollClaim, ready = pollReady, addr = word };
+        if !park.enqueue(*rec, expected) { return .woken; }
+        if tasked {
+            cs.waitAddr.store(word, .seqCst);
+            enterRegion(cs) catch {
+                cs.waitAddr.store(null, .release);
+                finishPoll(st, *rec, false);
+                raise .Canceled;
+            };
         }
         end : FdWake = .timedOut;
-        enterRegion(cs) catch {
-            if word != null { finishPoll(cs, st, *rec); }
-            raise .Canceled;
-        };
+        piped := false;
         while true {
             ms : i32 = -1;
-            if d := deadlineNs {
-                left := park.leftOf(d) ?? { end = .timedOut; break; };
-                q := left / 1000000 + 1;
-                ms = if q > 2147483647 then 2147483647 else q.(i32);
-            }
+            if d := deadlineNs { ms = msUntil(d) ?? { break; }; }
             pfds[0].revents = 0;
             pfds[1].revents = 0;
-            r := socket.poll(*pfds[0], n, ms);
-            if takeRequest(cs) {
+            r := socket.poll(*pfds[0], 2, ms);
+            if tasked and takeRequest(cs) {
                 leaveRegion(cs);
-                if word != null { finishPoll(cs, st, *rec); }
+                cs.waitAddr.store(null, .release);
+                finishPoll(st, *rec, pfds[1].revents != 0);
                 raise .Canceled;
             }
             if r > 0 {
-                if pfds[0].revents != 0 { end = .ready; break; }
-                end = .woken;
+                piped = pfds[1].revents != 0;
+                end = if pfds[0].revents != 0 then .ready else .woken;
                 break;
             }
             if r < 0 and socket.errno() != posix.EINTR { end = .ready; break; }
         }
-        leaveRegion(cs);
-        if word != null {
-            if finishPoll(cs, st, *rec) and end == .timedOut { end = .woken; }
+        if tasked {
+            leaveRegion(cs);
+            cs.waitAddr.store(null, .release);
         }
+        if finishPoll(st, *rec, piped) and end == .timedOut { end = .woken; }
         return end;
     }
 
-    // Takes `rec` out of the wait table and empties the wake pipe. Gives true
-    // where a wake released `rec`.
-    finishPoll :: (cs: *CancelState, st: *ThreadState, rec: *park.Waiter) -> bool {
-        cs.waitAddr.store(null, .release);
-        released := !park.leave(rec) and rec.state.load(.acquire) == park.RELEASED;
-        buf : [64]u8 = ---;
-        fds := st.wakePipe ?? { return released; };
-        while c.read(fds[0], *buf[0], 64) > 0 {}
+    // Takes `rec` out of the wait table, and empties the wake pipe where a
+    // byte can be in it: a wake that releases `rec` writes one before the
+    // release. Gives true where a wake released `rec`.
+    finishPoll :: (st: *ThreadState, rec: *park.Waiter, piped: bool) -> bool {
+        released := park.leave(rec) == .released;
+        if released or piped {
+            buf : [64]u8 = ---;
+            fds := st.wakePipe ?? { return released; };
+            while c.read(fds[0], *buf[0], 64) > 0 {}
+        }
         return released;
     }
 
@@ -727,12 +782,12 @@ threaded :: scope {
 
     // Gives `Canceled` where the task has a request, else marks the thread
     // as in a region.
+    // `runTask` stored the thread of the task in `cs.thread`.
     enterRegion :: (cs: *CancelState) -> !IoErr.Canceled {
         if cs.protection == .blocked { return; }
-        cs.thread.store(c.pthread_self(), .release);
         @atomicStore(u32, *cs.region, 1, .seqCst);
         if cs.requested.load(.seqCst) == REQUESTED {
-            @atomicStore(u32, *cs.region, 0, .release);
+            leaveRegion(cs);
             cs.requested.store(TAKEN, .relaxed);
             raise .Canceled;
         }
@@ -747,6 +802,7 @@ threaded :: scope {
     // Takes a request where the protection is unblocked.
     takeRequest :: (cs: *CancelState) -> bool {
         if cs.protection == .blocked { return false; }
+        if cs.requested.load(.relaxed) != REQUESTED { return false; }
         return cs.requested.compareExchange(REQUESTED, TAKEN, .acquire, .relaxed) == null;
     }
 

@@ -285,6 +285,8 @@ evented :: scope {
         turn: atomic.Atomic(i64) = .{ value = 0 };
         // The permits of `syncLimit` that no thread holds.
         syncFree: atomic.Atomic(u32) = .{ value = 0 };
+        // The color of the next new fiber stack.
+        stackColor: atomic.Atomic(u32) = .{ value = 0 };
         gap3: [park.LINE]u8 = ---;
         injectLock: park.Lock = .{};
         // Written under `injectLock`; `hasWork` reads it without the lock.
@@ -339,18 +341,20 @@ evented :: scope {
                 w.seeded = false;
             }
             w0 := workerAt(self, 0);
-            lp, e := openLoop(self.allocator, self.backend);
-            if e {
-                self.dropWorkers();
-                raise .Failed;
+            push .{ allocator = self.allocator } {
+                lp, e := openBackend(self.backend);
+                if e {
+                    self.dropWorkers();
+                    raise .Failed;
+                }
+                w0.loop = lp;
             }
-            w0.loop = lp;
             w0.loop.addWake(-1) catch {
                 w0.loop.close();
                 self.dropWorkers();
                 raise .Failed;
             };
-            w0.idleStack = newStack(self.allocator, fib.fiber.STACK, self.guardPages);
+            w0.idleStack = newStack(self.allocator, fib.fiber.STACK, self.guardPages, 0);
             if w0.idleStack.block.ptr == null {
                 w0.loop.close();
                 self.dropWorkers();
@@ -670,7 +674,7 @@ evented :: scope {
                 if takeRequest(f) { raise .Canceled; }
                 // With no other fiber for the worker, the fiber goes on. The
                 // turn counts, so that the loop still polls at its rate.
-                w := currentWorker();
+                w := workerOf(f);
                 if w.runHead == null and w.yieldHead == null and w.turns < POLL_EVERY - 1 and w.wakes.load(.relaxed) == null {
                     if self.mode == .pinned or w.ready.load(.relaxed) == null {
                         w.turns += 1;
@@ -783,7 +787,7 @@ evented :: scope {
             if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
             switchOut(f);
             // A record that `enqueue` did not add is `IDLE`.
-            return !park.leave(*rec) and rec.state.load(.acquire) == park.RELEASED;
+            return park.leave(*rec) == .released;
         }
 
         // Parks like `wait`, and gives `Canceled` where the current fiber has
@@ -802,16 +806,14 @@ evented :: scope {
         // ready for `want`, or until the clock of `time.monoNs` reaches
         // `deadlineNs`. A cancel request ends the wait with `Canceled`.
         waitFd :: (self: *Core, fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled) {
-            f := currentFiber(self) ?? {
-                wants : FdWants = .{ read = want == .read, write = want == .write };
-                r := try threaded.pollWake(fd, wants, null, 0, deadlineNs);
-                if r == .ready { return .ready; }
-                return .timedOut;
-            };
-            if takeRequest(f) { raise .Canceled; }
             // A descriptor that is not open is ready: the next call on it
             // gives the error.
             if fd < 0 { return .ready; }
+            f := currentFiber(self) ?? {
+                r := try threaded.pollFd(fd, want, deadlineNs);
+                return r;
+            };
+            if takeRequest(f) { raise .Canceled; }
             cancelable := f.protection == .unblocked;
             while true {
                 f.fd = fd;
@@ -836,12 +838,12 @@ evented :: scope {
         // at once. A `.woken` can come with no wake: the caller checks its
         // condition again. A thread that is no worker of the core polls.
         waitFdOrWake :: (self: *Core, fd: i32, wants: FdWants, word: *u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
+            if fd < 0 { return .ready; }
             f := currentFiber(self) ?? {
                 r := try threaded.pollWake(fd, wants, word, expected, deadlineNs);
                 return r;
             };
             if takeRequest(f) { raise .Canceled; }
-            if fd < 0 { return .ready; }
             if @atomicLoad(u32, word, .acquire) != expected { return .woken; }
             rec : park.Waiter = .{ addr = word, kind = .fiber, fiber = f, owner = self, claim = claimEntry, ready = readyEntry };
             f.fd = fd;
@@ -856,7 +858,7 @@ evented :: scope {
             f.parkCancelable = cancelable;
             if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
             switchOut(f);
-            released := !park.leave(*rec) and rec.state.load(.acquire) == park.RELEASED;
+            released := park.leave(*rec) == .released;
             if takeRequest(f) { raise .Canceled; }
             if f.fdReady { return .ready; }
             if released { return .woken; }
@@ -937,15 +939,8 @@ evented :: scope {
         }
     }
 
-    // The loop keeps the allocator of the core, never the allocator of the
-    // fiber that starts a worker.
-    openLoop :: (alloc: Allocator, backend: ?Backend) -> (event.Loop, !event.Error) {
-        push .{ allocator = alloc } {
-            lp := try openBackend(backend);
-            return lp;
-        }
-    }
-
+    // The loop keeps the allocator of the context: the caller pushes the
+    // allocator of the core, never the one of the fiber that starts a worker.
     openBackend :: (backend: ?Backend) -> (event.Loop, !event.Error) {
         b := backend ?? {
             lp := try event.Loop.init();
@@ -1003,28 +998,34 @@ evented :: scope {
 
     // --- switching ---------------------------------------------------------------
 
-    // Saves the fiber and continues the loop of its thread. Returns when a
-    // thread runs the fiber again.
-    // Switches off the stack of `f`: straight to the next fiber of the FIFO
-    // list of the worker, or to the loop of the thread where the list is
-    // empty or the worker ran `POLL_EVERY` fibers since its last poll.
+    // Saves the fiber and switches off its stack: straight to the next
+    // fiber of the FIFO list of the worker, then in `.pinned` to the oldest
+    // fiber of the yield list where no wake waits in the inbox, else to the
+    // loop of the thread. The loop runs after `POLL_EVERY` fibers since its
+    // last poll. Returns when a thread runs the fiber again: in `.pinned`
+    // the thread of `w`.
     switchOut :: (f: *Fiber) {
         w := workerOf(f);
-        if w.core.mode == .stealing and w.wanted.load(.relaxed) != null { share(w); }
+        pinned := w.core.mode == .pinned;
+        if !pinned and w.wanted.load(.relaxed) != null { share(w); }
         w.prev = f;
         n : *Fiber = null;
-        if w.turns < POLL_EVERY { n = popLocal(w); }
-        if n == null {
-            trace.swap(*w.idleRing);
-            fib.fiber.swapContext(*f.ctx, *w.idleCtx);
-        } else {
+        if w.turns < POLL_EVERY {
+            n = popLocal(w);
+            if n == null and pinned and w.wakes.load(.relaxed) == null { n = takeYielded(w); }
+        }
+        to := *w.idleCtx;
+        ring := *w.idleRing;
+        if n != null {
             w.turns += 1;
             w.current = n;
             n.state.store(RUNNING, .relaxed);
-            trace.swap(*n.ring);
-            fib.fiber.swapContext(*f.ctx, *n.ctx);
+            to = *n.ctx;
+            ring = *n.ring;
         }
-        settlePrev(workerOf(f));
+        trace.swap(ring);
+        fib.fiber.swapContext(*f.ctx, to);
+        if pinned { settlePrev(w); } else { settlePrev(currentWorker()); }
     }
 
     settlePrev :: (w: *Worker) {
@@ -1245,9 +1246,11 @@ evented :: scope {
         }
     }
 
+    // In `.pinned` no thread writes `ready`, `home` or the inject queue.
     hasWork :: (w: *Worker) -> bool {
         if w.runHead != null or w.yieldHead != null { return true; }
         if w.core.stopping.load(.acquire) == 1 { return true; }
+        if w.core.mode == .pinned { return w.wakes.load(.seqCst) != null; }
         if w.ready.load(.acquire) != null { return true; }
         if w.home.load(.acquire) != null { return true; }
         if w.wakes.load(.seqCst) != null { return true; }
@@ -1351,6 +1354,11 @@ evented :: scope {
         if w.core.mode == .pinned {
             f := popLocal(w);
             if f != null { return f; }
+            if w.wakes.load(.relaxed) != null {
+                takeWakes(w);
+                f = popLocal(w);
+                if f != null { return f; }
+            }
             return takeYielded(w);
         }
         if w.index == 0 {
@@ -1470,12 +1478,14 @@ evented :: scope {
             return false;
         }
         v := workerAt(core, n);
-        lp, e := openLoop(core.allocator, core.backend);
-        if e {
-            core.spawnLock.unlock();
-            return false;
+        push .{ allocator = core.allocator } {
+            lp, e := openBackend(core.backend);
+            if e {
+                core.spawnLock.unlock();
+                return false;
+            }
+            v.loop = lp;
         }
-        v.loop = lp;
         v.loop.addWake(-1) catch {
             v.loop.close();
             core.spawnLock.unlock();
@@ -1765,7 +1775,7 @@ evented :: scope {
         f := mem.create(core.allocator, Fiber);
         if f == null { return null; }
         initFiber(f);
-        f.stack = newStack(core.allocator, fib.fiber.STACK, core.guardPages);
+        f.stack = newStack(core.allocator, fib.fiber.STACK, core.guardPages, core.stackColor.fetchAdd(1, .relaxed));
         if f.stack.block.ptr == null {
             core.allocator.deallocBytes(f);
             return null;
@@ -1803,7 +1813,14 @@ evented :: scope {
         f.wakeNext = null;
     }
 
-    newStack :: (alloc: Allocator, size: i64, guarded: bool) -> Stack {
+    // The top of a guarded stack is `color % STACK_COLORS` steps of
+    // `COLOR_STEP` bytes under the top of its block. The tops of the blocks
+    // share one alignment of `GUARD`, and the first loads of the fibers that
+    // switch to each other would hit the same cache sets.
+    STACK_COLORS :: 32;
+    COLOR_STEP :: 512;
+
+    newStack :: (alloc: Allocator, size: i64, guarded: bool, color: u32) -> Stack {
         if !guarded {
             block := mem.alloc(alloc, u8, size + 16);
             if block.ptr == null { return .{ block = block }; }
@@ -1819,6 +1836,7 @@ evented :: scope {
             c.abort();
         }
         top : u64 = @reinterpret(usize, *block[pad + fib.fiber.GUARD + size]);
+        top -= (color % STACK_COLORS).(u64) * COLOR_STEP;
         return .{ block = block, guard = guard, top = top - (top % 16) };
     }
 
