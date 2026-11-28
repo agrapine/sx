@@ -390,13 +390,13 @@ Over TLS, offer both protocols:
 
 ```sx
 ts.setAlpn(.["h2", "http/1.1"]);
-cfg : http.Config = .{ …, tls = *ts, fibers = runner, streamRequestBody = true };
+cfg : http.Config = .{ …, tls = *ts, fibers = true, streamRequestBody = true };
 ```
 
 An HTTP/2 connection leaves the loop's own read and write watches. A task of
 its own is the one writer of the connection: it reads and writes the socket
 through `context.io`, encodes HPACK and keeps the flow control. The handler
-of each stream runs as a task of its own, on any thread of `context.io`. A
+of each stream runs as a task of its own, on the thread of the connection. A
 handler that returns hands its response to the task of the connection, which
 writes the responses of the handlers that returned in one batch. The frames,
 HPACK and flow control are those of the client in `std/http/h2.sx`. The handler is the same

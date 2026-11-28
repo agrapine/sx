@@ -577,18 +577,20 @@ propagate. Use it for deliberate termination, not for recoverable errors.
 The runtime's I/O channel is one set:
 
 ```sx
-IoErr :: error { Failed; Canceled }
+IoErr :: error { Failed; Canceled; ConcurrencyUnavailable }
 ```
 
 `Io.futexWait` is `-> !IoErr.Canceled` — it fails only by cancellation,
-and its channel says so. `Future.await` is `-> ($R, !E)` over the worker's
-own channel: it raises the error the worker raised. A cancelled worker raises
-`.Canceled` from its next cancellation point. An async worker is a failable
-nullary callable:
+and its channel says so. `io.concurrent` is `-> (Future(R, E),
+!IoErr.ConcurrencyUnavailable)`: it fails where `context.io` cannot run the
+task at the same time as its caller. `Future.await` is `-> ($R, !E)` over the
+worker's own channel: it raises the error the worker raised. A cancelled
+worker raises `.Canceled` from its next cancellation point. An async worker
+is a failable nullary callable:
 
 ```sx
 f := io.async(|| -> (i64, !IoErr) try compute(a, b));
-v := try io.await(f);
+v := try f.await();
 ```
 
 ---

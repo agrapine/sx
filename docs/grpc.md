@@ -223,12 +223,20 @@ impl route.RouteGuide for Guide {
 
 main :: () -> ! {
     guide := Guide{ features = load() };
-    server := try grpc.Server.init(.{ port = 50051, intercept = logging });
-    defer server.close();
-    route.registerRouteGuide(*server, *guide);
-    server.run();
+    ev : io.Evented = .{ threadLimit = 0 };
+    try ev.setup();
+    defer ev.deinit();
+    push .{ io = *ev } {
+        server := try grpc.Server.init(.{ port = 50051, intercept = logging });
+        defer server.close();
+        route.registerRouteGuide(*server, *guide);
+        server.run();
+    }
 }
 ```
+
+`run` needs a `context.io` whose `async` tasks stay on the calling thread:
+`io.Evented` in `.pinned`, its default mode.
 
 - `grpc.Server.init(options)` listens on `options.port`, and on
   `options.bindAddr` where it is not "". A port of 0 takes a port that the
@@ -404,12 +412,15 @@ shares the connections of the port between them:
 serve :: (arg: *void) -> *void abi(.c) {
     guide : *Guide = arg;
     gpa := GPA.init();
-    push .{ allocator = gpa } {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return null; };
+    push .{ allocator = gpa, io = *ev } {
         server := grpc.Server.init(.{ port = 50051, reusePort = true }) catch { return null; };
         route.registerRouteGuide(*server, guide);
         server.run();
         server.close();
     }
+    ev.deinit();
     null
 }
 
@@ -508,7 +519,7 @@ or the next write on the connection writes them first. The connection carries
 the other calls. A call whose deadline passes before its stream opens, its
 connect included, raises `DeadlineExceeded` and sends nothing.
 
-A cancel of the task of a call (`io.cancel`) makes the next wait of the call
+A cancel of the task of a call (`Future.cancel` or `Group.cancel`) makes the next wait of the call
 raise. The call queues RST_STREAM without a wait, and raises `Cancelled`. The
 connection carries the calls after it.
 
