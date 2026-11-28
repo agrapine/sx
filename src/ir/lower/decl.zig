@@ -166,7 +166,8 @@ fn isTypeKeyword(node: *const Node) bool {
 
 /// True when `tid` transitively carries the `.unresolved` sentinel through any
 /// COMPOSITE shape — tuple fields, array/slice/vector/many-pointer elements,
-/// optional child, pointer pointee, function/closure params + return. A tuple
+/// optional child, pointer pointee, function/closure params + return, the
+/// value and error of a failable, the elements of a pack. A tuple
 /// ALIAS must never register such a type: the sentinel would reach LLVM
 /// emission and panic the tripwire (`Tuple(a: [2][zz]i64)` hides
 /// the sentinel one composite deep, where a tuple-only recursion waves it
@@ -196,6 +197,11 @@ pub fn typeCarriesUnresolved(table: *const types.TypeTable, tid: TypeId) bool {
         .closure => |c| blk: {
             for (c.params) |p| if (typeCarriesUnresolved(table, p)) break :blk true;
             break :blk typeCarriesUnresolved(table, c.ret);
+        },
+        .failable => |f| typeCarriesUnresolved(table, f.value) or typeCarriesUnresolved(table, f.err),
+        .pack => |p| blk: {
+            for (p.elements) |e| if (typeCarriesUnresolved(table, e)) break :blk true;
+            break :blk false;
         },
         else => false,
     };

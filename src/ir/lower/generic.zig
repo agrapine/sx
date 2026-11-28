@@ -2709,6 +2709,7 @@ pub fn instantiateGenericStruct(self: *Lowering, tmpl: *const StructTemplate, ar
                     if (self.packResolver().packTypeElems(a.data.spread_expr.operand)) |elems| {
                         defer self.alloc.free(elems);
                         for (elems) |ty| {
+                            if (lower_decl.typeCarriesUnresolved(&self.module.types, ty)) return .unresolved;
                             pack_tys.append(self.alloc, ty) catch {};
                             name_parts.appendSlice(self.alloc, "__") catch @panic("out of memory while mangling generic struct");
                             name_parts.appendSlice(self.alloc, self.mangleTypeName(ty)) catch @panic("out of memory while mangling generic struct");
