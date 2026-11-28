@@ -1208,8 +1208,9 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
     if (c.callee.data == .identifier) {
         const id_name = c.callee.data.identifier.name;
         const eff_name = bareCalleeFnName(self, id_name);
-        // C-import visibility: deny calls to C fn_decls not in the caller's module scope
-        if (!self.isCImportVisible(eff_name)) {
+        // C-import visibility: deny calls to C fn_decls not in the caller's module scope.
+        // A callable local binding shadows any extern C declaration of the same name.
+        if (!callableLocalShadow(self, id_name) and !self.isCImportVisible(eff_name)) {
             if (self.diagnostics) |d|
                 d.addFmt(.err, c.callee.span, "C function '{s}' not visible; add @import for the module that declares it", .{eff_name});
             return self.poison(.unresolved);
