@@ -51,13 +51,16 @@ evented :: scope {
     // `Fiber.state`. A fiber that parks is `PARKING` until its thread put it
     // in the wait table, on the fd waiters and on the timers; then `PARKED`.
     // A claim of a `PARKING` fiber makes it `NOTIFIED`, and the thread makes
-    // it ready once the park is in place.
-    READY    : u32 : 0;
-    RUNNING  : u32 : 1;
-    PARKED   : u32 : 2;
-    DONE     : u32 : 3;
-    PARKING  : u32 : 4;
-    NOTIFIED : u32 : 5;
+    // it ready once the park is in place. `PARKING_C` and `PARKED_C` are the
+    // same states of a park that a cancel request ends.
+    READY     : u32 : 0;
+    RUNNING   : u32 : 1;
+    PARKED    : u32 : 2;
+    DONE      : u32 : 3;
+    PARKING   : u32 : 4;
+    NOTIFIED  : u32 : 5;
+    PARKING_C : u32 : 6;
+    PARKED_C  : u32 : 7;
 
     Mode :: enum { pinned; stealing; }
 
@@ -101,8 +104,9 @@ evented :: scope {
         // result bytes of its task.
         bootTop: u64 = 0;
         protection: CancelProtection = .unblocked;
-        // True while the fiber is in a park that a cancel request ends.
-        cancelable: atomic.Atomic(u32) = .{ value = 0 };
+        // True for a pending park that a cancel request ends. Only the
+        // thread of the fiber reads it.
+        parkCancelable: bool = false;
         // The descriptor and the readiness of a pending `.fd` park.
         fd: i32 = 0;
         wantRead: bool = false;
@@ -165,6 +169,11 @@ evented :: scope {
     NONE      : u32 : 0;
     REQUESTED : u32 : 1;
     TAKEN     : u32 : 2;
+
+    // `TaskGroup.state`: the count of the tasks of the group, and a bit that
+    // a waiter sets before it waits. The lock of the group guards each write.
+    GROUP_COUNT   : u32 : 0x7fffffff;
+    GROUP_WAITERS : u32 : 0x80000000;
 
     Timer :: struct {
         deadlineNs: i64;
@@ -417,7 +426,7 @@ evented :: scope {
             f.core = self;
             f.cancel.store(NONE, .relaxed);
             f.protection = .unblocked;
-            f.cancelable.store(0, .relaxed);
+            f.parkCancelable = false;
             bootContext(*f.ctx, f.bootTop, @reinterpret(u64, fiberEntry), @reinterpret(usize, f));
             self.live.fetchAdd(1, .relaxed);
             f.state.store(READY, .release);
@@ -512,7 +521,7 @@ evented :: scope {
             _ = t.cancel.compareExchange(NONE, REQUESTED, .seqCst, .relaxed);
             if t.done.load(.acquire) != 0 { return; }
             f := t.fiber;
-            if f.task == t and f.cancelable.load(.seqCst) == 1 { wakeFiber(self, f); }
+            if f.task == t and claimCanceled(f) { readyFiber(self, f); }
         }
 
         // The task has its fiber before it joins `g`: a group cancel reads
@@ -543,26 +552,45 @@ evented :: scope {
             t.groupNext = g.token.(*Task);
             if t.groupNext != null { t.groupNext.groupPrev = t; }
             g.token = t;
-            @atomicFetchAdd(u32, *g.state, 1, .release);
+            @atomicStore(u32, *g.state, @atomicLoad(u32, *g.state, .relaxed) + 1, .release);
             park.unlockWord(*g.lock);
         }
 
-        // Takes `t` out of `g`, and gives the count of `g` before.
+        // Takes `t` out of `g`, and gives the state of `g` before. The last
+        // task clears the waiter bit.
         part :: (self: *Core, g: *TaskGroup, t: *Task) -> u32 {
             park.lockWord(*g.lock);
             if t.groupPrev == null { g.token = t.groupNext; } else { t.groupPrev.groupNext = t.groupNext; }
             if t.groupNext != null { t.groupNext.groupPrev = t.groupPrev; }
-            before := @atomicFetchSub(u32, *g.state, 1, .release);
+            before := @atomicLoad(u32, *g.state, .relaxed);
+            after := before - 1;
+            if (after & GROUP_COUNT) == 0 { after = 0; }
+            @atomicStore(u32, *g.state, after, .release);
             park.unlockWord(*g.lock);
             return before;
+        }
+
+        // Sets the waiter bit of `g` where it has a task, and gives the
+        // state to wait on, or null where it has none.
+        markWaiter :: (self: *Core, g: *TaskGroup) -> ?u32 {
+            park.lockWord(*g.lock);
+            n := @atomicLoad(u32, *g.state, .acquire);
+            if (n & GROUP_COUNT) == 0 {
+                park.unlockWord(*g.lock);
+                return null;
+            }
+            n |= GROUP_WAITERS;
+            @atomicStore(u32, *g.state, n, .relaxed);
+            park.unlockWord(*g.lock);
+            return n;
         }
 
         // Waits until each task of `g` returned. A cancel request ends the
         // wait with `Canceled`, and the tasks go on.
         groupAwait :: (self: *Core, g: *TaskGroup, token: *void) -> !IoErr.Canceled {
             while true {
-                n := @atomicLoad(u32, *g.state, .acquire);
-                if n == 0 { return; }
+                if (@atomicLoad(u32, *g.state, .acquire) & GROUP_COUNT) == 0 { return; }
+                n := self.markWaiter(g) ?? { return; };
                 try self.waitCancelable(*g.state, n, null);
             }
         }
@@ -570,7 +598,7 @@ evented :: scope {
         // Requests the cancel of each task of `g`, then waits until each
         // returned.
         groupCancel :: (self: *Core, g: *TaskGroup, token: *void) {
-            if @atomicLoad(u32, *g.state, .acquire) == 0 { return; }
+            if (@atomicLoad(u32, *g.state, .acquire) & GROUP_COUNT) == 0 { return; }
             park.lockWord(*g.lock);
             t := g.token.(*Task);
             while t != null {
@@ -579,8 +607,7 @@ evented :: scope {
             }
             park.unlockWord(*g.lock);
             while true {
-                n := @atomicLoad(u32, *g.state, .acquire);
-                if n == 0 { return; }
+                n := self.markWaiter(g) ?? { return; };
                 self.wait(*g.state, n, null);
             }
         }
@@ -641,6 +668,15 @@ evented :: scope {
                     return;
                 };
                 if takeRequest(f) { raise .Canceled; }
+                // With no other fiber for the worker, the fiber goes on. The
+                // turn counts, so that the loop still polls at its rate.
+                w := currentWorker();
+                if w.runHead == null and w.yieldHead == null and w.turns < POLL_EVERY - 1 and w.wakes.load(.relaxed) == null {
+                    if self.mode == .pinned or w.ready.load(.relaxed) == null {
+                        w.turns += 1;
+                        return;
+                    }
+                }
                 f.pending = .yield;
                 switchOut(f);
                 return;
@@ -731,14 +767,22 @@ evented :: scope {
             f := currentFiber(self) ?? {
                 return park.waitThread(addr, expected, deadlineNs) == .woken;
             };
+            return self.parkFiber(f, addr, expected, deadlineNs, false);
+        }
+
+        // Parks `f`, the current fiber. A value other than `expected` ends
+        // the wait before the switch.
+        parkFiber :: (self: *Core, f: *Fiber, addr: *u32, expected: u32, deadlineNs: ?i64, cancelable: bool) -> bool {
+            if @atomicLoad(u32, addr, .acquire) != expected { return false; }
             rec : park.Waiter = .{ addr = addr, kind = .fiber, fiber = f, owner = self, claim = claimEntry, ready = readyEntry };
             f.pending = .park;
             f.waiter = *rec;
             f.expected = expected;
             f.deadlineNs = deadlineNs;
-            f.state.store(PARKING, .seqCst);
+            f.parkCancelable = cancelable;
+            if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
             switchOut(f);
-            // A record that `enqueue` did not add stays `WAITING`.
+            // A record that `enqueue` did not add is `IDLE`.
             return !park.leave(*rec) and rec.state.load(.acquire) == park.RELEASED;
         }
 
@@ -749,10 +793,7 @@ evented :: scope {
                 return park.waitThread(addr, expected, deadlineNs) == .woken;
             };
             if takeRequest(f) { raise .Canceled; }
-            cancelable := f.protection == .unblocked;
-            if cancelable { f.cancelable.store(1, .seqCst); }
-            woken := self.wait(addr, expected, deadlineNs);
-            if cancelable { f.cancelable.store(0, .seqCst); }
+            woken := self.parkFiber(f, addr, expected, deadlineNs, f.protection == .unblocked);
             if takeRequest(f) { raise .Canceled; }
             return woken;
         }
@@ -779,10 +820,9 @@ evented :: scope {
                 f.fdReady = false;
                 f.deadlineNs = deadlineNs;
                 f.pending = .fd;
-                if cancelable { f.cancelable.store(1, .seqCst); }
-                f.state.store(PARKING, .seqCst);
+                f.parkCancelable = cancelable;
+                if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
                 switchOut(f);
-                if cancelable { f.cancelable.store(0, .seqCst); }
                 if takeRequest(f) { raise .Canceled; }
                 if f.fdReady { return .ready; }
                 if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
@@ -802,6 +842,7 @@ evented :: scope {
             };
             if takeRequest(f) { raise .Canceled; }
             if fd < 0 { return .ready; }
+            if @atomicLoad(u32, word, .acquire) != expected { return .woken; }
             rec : park.Waiter = .{ addr = word, kind = .fiber, fiber = f, owner = self, claim = claimEntry, ready = readyEntry };
             f.fd = fd;
             f.wantRead = wants.read;
@@ -812,10 +853,9 @@ evented :: scope {
             f.deadlineNs = deadlineNs;
             f.pending = .fdWake;
             cancelable := f.protection == .unblocked;
-            if cancelable { f.cancelable.store(1, .seqCst); }
-            f.state.store(PARKING, .seqCst);
+            f.parkCancelable = cancelable;
+            if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
             switchOut(f);
-            if cancelable { f.cancelable.store(0, .seqCst); }
             released := !park.leave(*rec) and rec.state.load(.acquire) == park.RELEASED;
             if takeRequest(f) { raise .Canceled; }
             if f.fdReady { return .ready; }
@@ -844,7 +884,7 @@ evented :: scope {
         // cancelable park becomes ready.
         requestCancel :: (self: *Core, f: *Fiber) {
             _ = f.cs.compareExchange(NONE, REQUESTED, .seqCst, .relaxed);
-            if f.cancelable.load(.seqCst) == 1 { wakeFiber(self, f); }
+            if claimCanceled(f) { readyFiber(self, f); }
         }
 
         // Waits until each fiber but the first returned, brings the first fiber
@@ -1029,8 +1069,9 @@ evented :: scope {
             case .done: {
                 core := f.core;
                 f.state.store(DONE, .release);
+                // A task of a group has no awaiter that holds its fiber.
                 t := f.task;
-                if t == null or t.refs.fetchSub(1, .acqRel) == 1 { recycle(core, w, f); }
+                if t == null or t.group != null or t.refs.fetchSub(1, .acqRel) == 1 { recycle(core, w, f); }
                 if core.live.fetchSub(1, .seqCst) == 2 {
                     core.drained.store(1, .seqCst);
                     park.wake(*core.drained.value, 1);
@@ -1046,27 +1087,14 @@ evented :: scope {
                     return;
                 }
                 if d := f.deadlineNs { addTimer(w, f, d); }
-                // The other half of the `.seqCst` pair of `requestCancel`.
-                if f.cancelable.load(.seqCst) == 1 and f.cs.load(.seqCst) == REQUESTED {
-                    resume(core, w, f);
-                    return;
-                }
-                if f.state.compareExchange(PARKING, PARKED, .acqRel, .acquire) != null {
-                    resume(core, w, f);
-                }
+                publishPark(core, w, f);
             }
             case .fd: {
                 f.pending = .none;
                 core := f.core;
                 addFdWaiter(w, f);
                 if d := f.deadlineNs { addTimer(w, f, d); }
-                if f.cancelable.load(.seqCst) == 1 and f.cs.load(.seqCst) == REQUESTED {
-                    resume(core, w, f);
-                    return;
-                }
-                if f.state.compareExchange(PARKING, PARKED, .acqRel, .acquire) != null {
-                    resume(core, w, f);
-                }
+                publishPark(core, w, f);
             }
             // The record goes in the wait table before the fd waiter and the
             // timer: a wake, the descriptor or the timer claims `f`, and the
@@ -1080,13 +1108,7 @@ evented :: scope {
                 }
                 addFdWaiter(w, f);
                 if d := f.deadlineNs { addTimer(w, f, d); }
-                if f.cancelable.load(.seqCst) == 1 and f.cs.load(.seqCst) == REQUESTED {
-                    resume(core, w, f);
-                    return;
-                }
-                if f.state.compareExchange(PARKING, PARKED, .acqRel, .acquire) != null {
-                    resume(core, w, f);
-                }
+                publishPark(core, w, f);
             }
             case .yield: {
                 f.pending = .none;
@@ -1104,6 +1126,22 @@ evented :: scope {
                 w0.loop.wake();
             }
         }
+    }
+
+    // The last step of a park that is in place: `PARKED` or `PARKED_C` goes
+    // out, and another thread can run `f`. The thread reads `f` no more. A
+    // claim or a cancel request that came first makes `f` ready here.
+    publishPark :: (core: *Core, w: *Worker, f: *Fiber) {
+        if f.parkCancelable {
+            // The other half of the `.seqCst` pair of `claimCanceled`.
+            if f.cs.load(.seqCst) == REQUESTED {
+                resume(core, w, f);
+                return;
+            }
+            if f.state.compareExchange(PARKING_C, PARKED_C, .acqRel, .acquire) != null { resume(core, w, f); }
+            return;
+        }
+        if f.state.compareExchange(PARKING, PARKED, .acqRel, .acquire) != null { resume(core, w, f); }
     }
 
     // Makes ready a fiber that its own thread did not park: the park ended
@@ -1173,17 +1211,19 @@ evented :: scope {
                 timeout = if left == 0 then 0 else left / 1000000 + 1;
             }
             n : i64 = 0;
-            if busy {
+            if busy or timeout == 0 {
                 n2, e2 := w.loop.wait(.{ ptr = *evs[0], len = MAXEV }, 0);
                 if e2 { c.abort(); }
                 n = n2;
             } else {
+                // Only `.stealing` reads `idleCount`.
+                stealing := core.mode == .stealing;
                 w.idle.store(1, .seqCst);
-                core.idleCount.fetchAdd(1, .seqCst);
+                if stealing { core.idleCount.fetchAdd(1, .seqCst); }
                 if hasWork(w) { timeout = 0; }
                 n2, e2 := w.loop.wait(.{ ptr = *evs[0], len = MAXEV }, timeout);
-                core.idleCount.fetchSub(1, .seqCst);
-                w.idle.store(0, .seqCst);
+                if stealing { core.idleCount.fetchSub(1, .seqCst); }
+                w.idle.store(0, .relaxed);
                 if e2 { c.abort(); }
                 n = n2;
             }
@@ -1209,6 +1249,7 @@ evented :: scope {
     // Takes the inbox of `w`, oldest first: takes away the timer and the fd
     // waiter of each fiber, then runs it.
     takeWakes :: (w: *Worker) {
+        if w.wakes.load(.relaxed) == null { return; }
         f := w.wakes.swap(null, .acqRel) ?? { return; };
         rev : *Fiber = null;
         g : *Fiber = f;
@@ -1232,7 +1273,7 @@ evented :: scope {
         f.next = null;
         if w.runTail == null { w.runHead = f; } else { w.runTail.next = f; }
         w.runTail = f;
-        w.runCount.store(w.runCount.load(.relaxed) + 1, .relaxed);
+        if w.core.mode == .stealing { w.runCount.store(w.runCount.load(.relaxed) + 1, .relaxed); }
     }
 
     // Gives the older half of the FIFO list of `w` to the idle worker that
@@ -1290,14 +1331,20 @@ evented :: scope {
         w.runHead = f.next;
         if w.runHead == null { w.runTail = null; }
         f.next = null;
-        w.runCount.store(w.runCount.load(.relaxed) - 1, .relaxed);
+        if w.core.mode == .stealing { w.runCount.store(w.runCount.load(.relaxed) - 1, .relaxed); }
         return f;
     }
 
     // Takes a fiber from the FIFO list, then the atomic list of the thread,
     // then from the inject queue, then takes the atomic list of another
-    // thread.
+    // thread. In `.pinned` no other thread writes the atomic lists, the
+    // inject queue or `home`.
     findReady :: (w: *Worker) -> *Fiber {
+        if w.core.mode == .pinned {
+            f := popLocal(w);
+            if f != null { return f; }
+            return takeYielded(w);
+        }
         if w.index == 0 {
             if h := w.home.swap(null, .acqRel) { return h; }
         }
@@ -1321,7 +1368,6 @@ evented :: scope {
                 return g;
             }
         }
-        if core.mode == .pinned { return takeYielded(w); }
         n := core.active.load(.acquire);
         tries := if n < MAX_STEAL then n else MAX_STEAL;
         for k in 0..tries {
@@ -1355,7 +1401,7 @@ evented :: scope {
         if h == null { return null; }
         w.runHead = h;
         w.runTail = w.yieldTail;
-        w.runCount.store(w.yieldCount, .relaxed);
+        if w.core.mode == .stealing { w.runCount.store(w.yieldCount, .relaxed); }
         w.yieldHead = null;
         w.yieldTail = null;
         w.yieldCount = 0;
@@ -1454,10 +1500,26 @@ evented :: scope {
     claimFiber :: (f: *Fiber) -> bool {
         while true {
             s := f.state.load(.acquire);
-            if s == PARKED {
-                if f.state.compareExchange(PARKED, READY, .acqRel, .acquire) == null { return true; }
-            } else if s == PARKING {
-                if f.state.compareExchange(PARKING, NOTIFIED, .acqRel, .acquire) == null { return false; }
+            if s == PARKED or s == PARKED_C {
+                if f.state.compareExchange(s, READY, .acqRel, .acquire) == null { return true; }
+            } else if s == PARKING or s == PARKING_C {
+                if f.state.compareExchange(s, NOTIFIED, .acqRel, .acquire) == null { return false; }
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // Claims `f` like `claimFiber` where it is in a park that a cancel
+    // request ends. The caller stored the request with `.seqCst` before.
+    claimCanceled :: (f: *Fiber) -> bool {
+        while true {
+            s := f.state.load(.seqCst);
+            if s == PARKED_C {
+                if f.state.compareExchange(PARKED_C, READY, .acqRel, .acquire) == null { return true; }
+            } else if s == PARKING_C {
+                if f.state.compareExchange(PARKING_C, NOTIFIED, .acqRel, .acquire) == null { return false; }
             } else {
                 return false;
             }
@@ -1504,7 +1566,8 @@ evented :: scope {
         if t.group != null {
             t.groupStart(t.ctx);
             g := t.group;
-            if core.part(g, t) == 1 { park.wake(*g.state, 4294967295); }
+            before := core.part(g, t);
+            if (before & GROUP_COUNT) == 1 and (before & GROUP_WAITERS) != 0 { park.wake(*g.state, 4294967295); }
             return;
         }
         t.start(t.ctx, t.result);
@@ -1577,6 +1640,7 @@ evented :: scope {
     // Each timer in the heap is the timer of a fiber in its park: a fiber
     // that another wake made ready loses its timer before it runs.
     fireTimers :: (w: *Worker) {
+        if w.timers.len == 0 { return; }
         now := time.monoNs();
         while w.timers.len > 0 and w.timers.items[0].deadlineNs <= now {
             f := w.timers.items[0].fiber;
@@ -1718,7 +1782,7 @@ evented :: scope {
         f.rec = .{};
         f.bootTop = 0;
         f.protection = .unblocked;
-        f.cancelable = .{ value = 0 };
+        f.parkCancelable = false;
         f.fd = 0;
         f.wantRead = false;
         f.wantWrite = false;
