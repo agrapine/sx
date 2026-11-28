@@ -919,6 +919,8 @@ H2Fields :: struct {
 H2Stream :: struct {
     conn: *H2Conn;
     id: i64 = 0;
+    // The index of the stream in `H2Conn.streams`.
+    at: i64 = 0;
     // The moment on the monotonic clock, in the nanoseconds of
     // `time.monoNs`, by which each wait of the stream must end, and before
     // which each write must begin. Null leaves each wait on the socket to the
@@ -1177,8 +1179,9 @@ H2Conn :: struct {
     // "https" over TLS, "http" over cleartext.
     scheme: string;
     inbuf: List(u8) = .{};
-    // Bytes of the frame `readFrame` last returned, which the next read drops
-    // from the front of `inbuf`.
+    // The bytes of `inbuf` before `inAt` are read. Bytes of the frame
+    // `readFrame` last returned, which the next read adds to `inAt`.
+    inAt: i64 = 0;
     consumed: i64 = 0;
     outbuf: List(u8) = .{};
     // The bytes of `outbuf` before `outAt` are written.
@@ -1205,6 +1208,8 @@ H2Conn :: struct {
     blockEnd: bool = false;
     // The open streams, and the streams given back, kept with their buffers.
     streams: List(*H2Stream) = .{};
+    // The open streams by id: open addressing, at most half full.
+    table: []?*H2Stream = .[];
     spare: List(*H2Stream) = .{};
     nextStream: i64 = 1;
     flow: H2Flow = .{};
@@ -1282,6 +1287,8 @@ H2Conn :: struct {
         for s in self.spare.items { self.free(s); }
         self.streams.deinit();
         self.spare.deinit();
+        if self.table.len > 0 { mem.free(self.a, self.table); }
+        self.table = .[];
     }
 
     free :: (self: *H2Conn, s: *H2Stream) {
@@ -1351,6 +1358,7 @@ H2Conn :: struct {
         if self.lastStream != null or self.nextStream > H2_MAX_WINDOW { raise .Closed; }
         s := self.newStream();
         s.id = self.nextStream;
+        self.link(s);
         s.deadline = deadline;
         s.window = .{ send = self.flow.initial };
         self.nextStream += 2;
@@ -1405,25 +1413,66 @@ H2Conn :: struct {
             s = mem.create(self.a, H2Stream);
             s.* = H2Stream{ conn = self, head = H2Fields.init(self.a), trailers = H2Fields.init(self.a), inbox = .{ allocator = self.a } };
         }
+        s.at = self.streams.len;
         self.streams.append(s);
         s
     }
 
-    // Takes `s` out of the open streams.
+    // Puts `s`, with its id, in the table. The table doubles where it would
+    // be more than half full.
+    link :: (self: *H2Conn, s: *H2Stream) {
+        if self.streams.len * 2 > self.table.len {
+            old := self.table;
+            n := if old.len == 0 then 16 else old.len * 2;
+            while n < self.streams.len * 2 { n *= 2; }
+            self.table = mem.alloc(self.a, ?*H2Stream, n);
+            for _, i in self.table, 0.. { self.table[i] = null; }
+            for t in old { if u := t { self.place(u); } }
+            if old.len > 0 { mem.free(self.a, old); }
+        }
+        self.place(s);
+    }
+
+    place :: (self: *H2Conn, s: *H2Stream) {
+        mask := self.table.len - 1;
+        i := (s.id >> 1) & mask;
+        while self.table[i] != null { i = (i + 1) & mask; }
+        self.table[i] = s;
+    }
+
+    // Takes `s` out of the open streams. The stream that takes its place in
+    // the table moves back toward its own place.
     release :: (self: *H2Conn, s: *H2Stream) {
-        for t, i in self.streams.items, 0.. {
-            if t != s { continue; }
-            last := self.streams.len - 1;
-            self.streams.items[i] = self.streams.items[last];
-            self.streams.len = last;
-            self.spare.append(s);
-            return;
+        last := self.streams.items[self.streams.len - 1];
+        self.streams.items[s.at] = last;
+        last.at = s.at;
+        self.streams.items.len -= 1;
+        self.spare.append(s);
+        mask := self.table.len - 1;
+        i := (s.id >> 1) & mask;
+        while self.table[i] != s { i = (i + 1) & mask; }
+        self.table[i] = null;
+        j := (i + 1) & mask;
+        while t := self.table[j] {
+            home := (t.id >> 1) & mask;
+            // `t` stays where its home is in (i, j], cyclically.
+            stays := if i <= j then home > i and home <= j else home > i or home <= j;
+            if !stays {
+                self.table[i] = t;
+                self.table[j] = null;
+                i = j;
+            }
+            j = (j + 1) & mask;
         }
     }
 
     find :: (self: *H2Conn, id: i64) -> ?*H2Stream {
-        for s in self.streams.items {
-            if s.id == id { return s; }
+        if self.table.len == 0 { return null; }
+        mask := self.table.len - 1;
+        i := (id >> 1) & mask;
+        while t := self.table[i] {
+            if t.id == id { return t; }
+            i = (i + 1) & mask;
         }
         null
     }
@@ -1464,19 +1513,22 @@ H2Conn :: struct {
     // Parks the fiber on `s` until a frame for the stream wakes it, until it
     // is its turn to read, or until the deadline of the stream.
     park :: (self: *H2Conn, s: *H2Stream, want: H2Want) -> !H2Err {
+        timeout : Timeout = .none;
         if d := s.deadline {
-            if time.monoNs() >= d { raise .Deadline; }
+            now := time.monoNs();
+            if now >= d { raise .Deadline; }
+            timeout = .duration(.{ ns = d - now });
         }
         canceled := false;
         if want == .recv {
             seen := @atomicLoad(u32, *s.recvWord, .acquire);
             s.recvWaiting = true;
-            context.io.futexWait(*s.recvWord, seen, io.untilNs(s.deadline)) catch { canceled = true; };
+            context.io.futexWait(*s.recvWord, seen, timeout) catch { canceled = true; };
             s.recvWaiting = false;
         } else {
             seen := @atomicLoad(u32, *s.sendWord, .acquire);
             s.sendWaiting = true;
-            context.io.futexWait(*s.sendWord, seen, io.untilNs(s.deadline)) catch { canceled = true; };
+            context.io.futexWait(*s.sendWord, seen, timeout) catch { canceled = true; };
             s.sendWaiting = false;
         }
         if canceled { raise .Canceled; }
@@ -1490,9 +1542,17 @@ H2Conn :: struct {
 
     // Ends the wait of each fiber that waits on `s`, so that it looks again
     // at what it waits for.
+    // A fiber that is woken is no longer waiting: a second rouse before it
+    // runs wakes nobody.
     rouse :: (self: *H2Conn, s: *H2Stream) {
-        if s.recvWaiting { io.wakeWord(*s.recvWord); }
-        if s.sendWaiting { io.wakeWord(*s.sendWord); }
+        if s.recvWaiting {
+            s.recvWaiting = false;
+            io.wakeWord(*s.recvWord);
+        }
+        if s.sendWaiting {
+            s.sendWaiting = false;
+            io.wakeWord(*s.sendWord);
+        }
     }
 
     // Where no fiber reads frames, wakes one fiber that waits on the
@@ -1507,10 +1567,12 @@ H2Conn :: struct {
         }
         for s in self.streams.items {
             if s.recvWaiting {
+                s.recvWaiting = false;
                 io.wakeWord(*s.recvWord);
                 return;
             }
             if s.sendWaiting and !s.flushWaiting {
+                s.sendWaiting = false;
                 io.wakeWord(*s.sendWord);
                 return;
             }
@@ -1726,25 +1788,34 @@ H2Conn :: struct {
     // socket.
     readFrame :: (self: *H2Conn, s: *H2Stream, want: H2Want) -> (?H2Frame, !H2Err) {
         if !(try self.fill(9, s, want)) { return null; }
-        length := h2Length(self.inbuf.items);
+        length := h2Length(self.inbuf.items[self.inAt..]);
         if length > H2_DEFAULT_FRAME_SIZE { raise .Protocol; }
         if !(try self.fill(9 + length, s, want)) { return null; }
         self.consumed = 9 + length;
-        h2Frame(self.inbuf.items, length)
+        h2Frame(self.inbuf.items[self.inAt..], length)
     }
 
     // Reads until the buffer holds `n` bytes past the last frame. A read that
     // would block waits in `readWait`. Gives false where `s` was woken
-    // during that wait.
+    // during that wait. The bytes that wait move to the front only where the
+    // room past them is too small for `n`.
     fill :: (self: *H2Conn, n: i64, s: *H2Stream, want: H2Want) -> (bool, !H2Err) {
         if self.consumed > 0 {
-            rest := self.inbuf.len - self.consumed;
-            if rest > 0 { c.memmove(self.inbuf.items.ptr, *self.inbuf.items[self.consumed], rest); }
-            self.inbuf.len = rest;
+            self.inAt += self.consumed;
             self.consumed = 0;
+            if self.inAt == self.inbuf.len {
+                self.inbuf.items.len = 0;
+                self.inAt = 0;
+            }
         }
-        self.inbuf.ensureCapacity(n);
-        while self.inbuf.len < n {
+        if self.inAt + n > self.inbuf.cap {
+            rest := self.inbuf.len - self.inAt;
+            if rest > 0 and self.inAt > 0 { c.memmove(self.inbuf.items.ptr, *self.inbuf.items[self.inAt], rest); }
+            self.inbuf.items.len = rest;
+            self.inAt = 0;
+            self.inbuf.ensureCapacity(n);
+        }
+        while self.inbuf.len - self.inAt < n {
             try h2Bound(s.deadline);
             if pd := self.pingDeadlineNs {
                 if time.monoNs() >= pd { raise .Recv; }
