@@ -115,8 +115,12 @@ evented :: scope {
         // The fields above take 120 bytes.
         hotPad: [8]u8 = ---;
         ctx: fib.fiber.FiberCtx = ---;
-        // The record of each park of the fiber in `park`. A park writes it
-        // again, after `park.leave` of the park before it returned.
+        // `pw` starts at the cache line after `ctx`: a wake on another
+        // thread writes it while the thread of the fiber reads `ctx`.
+        ctxPad: [(128 + @sizeOf(fib.fiber.FiberCtx) + park.LINE - 1) / park.LINE * park.LINE - 128 - @sizeOf(fib.fiber.FiberCtx)]u8 = ---;
+        // The record of each park of the fiber in `park`. Its fields of the
+        // fiber are written once. A park writes the address and the state,
+        // after `park.leave` of the park before it returned.
         pw: park.Waiter = .{};
         // The first fiber runs on the stack of the thread that called
         // `setup`, and its `stack` holds no block.
@@ -214,6 +218,9 @@ evented :: scope {
         gap0: [park.LINE]u8 = ---;
         core: *Core = null;
         index: i64 = 0;
+        // The wait list of the fibers that the thread parks, or null where
+        // each shard is held: then they wait in the buckets.
+        shard: ?*park.Shard = null;
         idleCtx: fib.fiber.FiberCtx = ---;
         // The trace ring of the loop of the thread, active while no fiber
         // runs, so that the loop writes no frame to the ring of a fiber.
@@ -353,6 +360,7 @@ evented :: scope {
                 w.thread = 0;
                 w.stealAt = 0;
                 w.seeded = false;
+                w.shard = null;
             }
             w0 := workerAt(self, 0);
             push .{ allocator = self.allocator } {
@@ -383,7 +391,8 @@ evented :: scope {
                 self.dropWorkers();
                 raise .Failed;
             }
-            initFiber(main);
+            w0.shard = park.borrowShard();
+            initFiber(self, main);
             main.core = self;
             main.owner = w0;
             main.state.store(RUNNING, .relaxed);
@@ -676,7 +685,8 @@ evented :: scope {
         }
 
         futexWake :: (self: *Core, ptr: *u32, maxWaiters: u32) {
-            park.wake(ptr, maxWaiters);
+            w := currentWorker();
+            park.wakeFrom(if w != null then w.shard else null, ptr, maxWaiters);
         }
 
         now :: (self: *Core, clock: Clock) -> Timestamp {
@@ -806,7 +816,8 @@ evented :: scope {
         parkFiber :: (self: *Core, f: *Fiber, addr: *u32, expected: u32, deadlineNs: ?i64, cancelable: bool) -> bool {
             if @atomicLoad(u32, addr, .acquire) != expected { return false; }
             rec := *f.pw;
-            rec.* = .{ addr = addr, kind = .fiber, fiber = f, owner = self, claim = claimEntry, ready = readyEntry };
+            rec.addr = addr;
+            rec.state.store(park.IDLE, .relaxed);
             f.pending = .park;
             f.waiter = rec;
             f.expected = expected;
@@ -874,7 +885,8 @@ evented :: scope {
             if fd < 0 { return .ready; }
             if @atomicLoad(u32, word, .acquire) != expected { return .woken; }
             rec := *f.pw;
-            rec.* = .{ addr = word, kind = .fiber, fiber = f, owner = self, claim = claimEntry, ready = readyEntry };
+            rec.addr = word;
+            rec.state.store(park.IDLE, .relaxed);
             f.fd = fd;
             f.wantRead = wants.read;
             f.wantWrite = wants.write;
@@ -956,6 +968,7 @@ evented :: scope {
                 w.timers.deinit();
                 w.fdSlots.deinit();
                 w.loop.close();
+                if sh := w.shard { park.returnShard(sh); }
             }
             freeStack(self, workerAt(self, 0).idleStack);
             // The ring of the first fiber goes back to the ring of the caller
@@ -1120,7 +1133,7 @@ evented :: scope {
             case .park: {
                 f.pending = .none;
                 core := f.core;
-                if !park.enqueue(f.waiter, f.expected) {
+                if canceledAtPark(f) or !park.enqueueIn(w.shard, f.waiter, f.expected) {
                     resume(core, w, f);
                     return;
                 }
@@ -1130,6 +1143,10 @@ evented :: scope {
             case .fd: {
                 f.pending = .none;
                 core := f.core;
+                if canceledAtPark(f) {
+                    resume(core, w, f);
+                    return;
+                }
                 addFdWaiter(w, f);
                 if d := f.deadlineNs { addTimer(w, f, d); }
                 publishPark(core, w, f);
@@ -1140,7 +1157,7 @@ evented :: scope {
             case .fdWake: {
                 f.pending = .none;
                 core := f.core;
-                if !park.enqueue(f.waiter, f.expected) {
+                if canceledAtPark(f) or !park.enqueueIn(w.shard, f.waiter, f.expected) {
                     resume(core, w, f);
                     return;
                 }
@@ -1169,13 +1186,15 @@ evented :: scope {
     // The last step of a park that is in place: `PARKED` or `PARKED_C` goes
     // out, and another thread can run `f`. The thread reads `f` no more. A
     // claim or a cancel request that came first makes `f` ready here.
+    // The other half of the `.seqCst` pair of `claimCanceled`: the fiber
+    // stored `PARKING_C` before it switched off its stack. Either this load
+    // sees the request, or the cancel sees `PARKING_C`.
+    canceledAtPark :: (f: *Fiber) -> bool {
+        return f.parkCancelable and f.cs.load(.seqCst) == REQUESTED;
+    }
+
     publishPark :: (core: *Core, w: *Worker, f: *Fiber) {
         if f.parkCancelable {
-            // The other half of the `.seqCst` pair of `claimCanceled`.
-            if f.cs.load(.seqCst) == REQUESTED {
-                resume(core, w, f);
-                return;
-            }
             if f.state.compareExchange(PARKING_C, PARKED_C, .acqRel, .acquire) != null { resume(core, w, f); }
             return;
         }
@@ -1527,7 +1546,10 @@ evented :: scope {
         };
         if tail != null { tail.next = null; }
         v.ready.store(head, .release);
+        v.shard = park.borrowShard();
         if c.pthread_create(*v.thread, null, workerEntry, v) != 0 {
+            if sh := v.shard { park.returnShard(sh); }
+            v.shard = null;
             v.ready.store(null, .release);
             v.loop.close();
             core.spawnLock.unlock();
@@ -1808,7 +1830,7 @@ evented :: scope {
         }
         f := newFiber(core);
         if f == null { return null; }
-        initFiber(f);
+        initFiber(core, f);
         f.stack = newStack(core, core.stackColor.fetchAdd(1, .relaxed));
         if f.stack.block.ptr == null {
             freeFiber(core, f);
@@ -1831,7 +1853,7 @@ evented :: scope {
         core.allocator.deallocBytes(f.block);
     }
 
-    initFiber :: (f: *Fiber) {
+    initFiber :: (core: *Core, f: *Fiber) {
         f.state = .{ value = READY };
         f.next = null;
         f.core = null;
@@ -1859,7 +1881,7 @@ evented :: scope {
         f.rd = .{};
         f.wr = .{};
         f.wakeNext = null;
-        f.pw = .{};
+        f.pw = .{ kind = .fiber, fiber = f, owner = core, claim = claimEntry, ready = readyEntry };
     }
 
     // A guarded stack of color `k` has its top `(k % 4) * 4096 + ((k >> 2) % 4)
