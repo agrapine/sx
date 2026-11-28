@@ -212,6 +212,9 @@ H2ServerConn :: struct {
     prefaceSeen: bool = false;
     // The task of the connection waits on it for a wake.
     wakeWord: u32 = 0;
+    // The server and the connection's task each hold one. The last that
+    // lets go frees the connection.
+    refs: atomic.Atomic(u32) = .{ value = 2 };
     // The last write waits for the socket to take bytes.
     writeBlocked: bool = false;
     // The server closed the slot: the task closes the fd and ends.
@@ -257,16 +260,27 @@ H2ServerConn :: struct {
         h
     }
 
-    // The server closed the slot of the connection. The server wakes the
-    // connection's task after the call.
+    // The server closed the slot of the connection: the connection's task
+    // wakes and ends, and the server lets go of the connection.
     stop :: (self: *H2ServerConn) {
         self.stopping.store(true, .release);
+        self.kick();
+        self.release();
     }
 
     // The server stops: the connection sends GOAWAY and ends once its last
-    // stream ends. The server wakes the connection's task after the call.
+    // stream ends.
     drain :: (self: *H2ServerConn) {
         self.draining.store(true, .release);
+        self.kick();
+    }
+
+    // Lets go of the connection, and frees it where it is the last hold.
+    release :: (self: *H2ServerConn) {
+        if self.refs.fetchSub(1, .acqRel) != 1 { return; }
+        a := self.a;
+        mem.free(a, self.table);
+        a.deallocBytes(self);
     }
 
     // Wakes the connection's task to see the work of a handler.
@@ -875,9 +889,14 @@ H2ServerConn :: struct {
     }
 
     // Cancels the handler of `s` and waits until it returned, with the
-    // mutex free for the handler. Then `s` ends.
+    // mutex free for the handler. Then `s` ends. A stream whose handler
+    // returned ends at once: no byte of it goes out after the reset.
     cancel :: (self: *H2ServerConn, s: *H2ServerStream) {
         self.flag(s);
+        if s.final {
+            self.finish(s);
+            return;
+        }
         if !s.started {
             dropFrom(*self.toStart, s);
             self.finish(s);
@@ -913,6 +932,7 @@ H2ServerConn :: struct {
             self.attending = list;
             for s in self.attending.items {
                 s.queued = false;
+                if s.canceled.load(.acquire) or self.dead.load(.relaxed) { continue; }
                 if s.taken > 0 {
                     n := s.taken;
                     s.taken = 0;
@@ -969,6 +989,7 @@ H2ServerConn :: struct {
     // then its end where its handler returned. A stream that must wait goes
     // on `blockedStreams`.
     pump :: (self: *H2ServerConn, s: *H2ServerStream) {
+        if s.canceled.load(.acquire) or self.dead.load(.relaxed) { return; }
         if !s.headSent and s.headGiven {
             h := s.given;
             self.sendHead(s, h.status, h.contentType, h.fields, h.extra, null, false);
@@ -1167,9 +1188,7 @@ H2ServerConn :: struct {
         self.blockedStreams.deinit();
         self.pumping.deinit();
         self.mu.unlock();
-        a := self.a;
-        mem.free(a, self.table);
-        a.deallocBytes(self);
+        self.release();
     }
 
     // The handler of `s` returned: `s` goes on `done`, and the connection's
@@ -1400,7 +1419,8 @@ private give :: ufcs (self: *H2ServerStream, resp: *Response, bytes: []u8, swap:
     // A stream that was on `conn.attention` already woke the task.
     fresh := self.attend();
     canceled := false;
-    while self.data.len - self.dataAt >= H2S_OUT_HIGH and !self.canceled.load(.acquire) {
+    while self.data.len - self.dataAt >= H2S_OUT_HIGH and !self.canceled.load(.acquire) and !conn.dead.load(.acquire) {
+        if d := self.deadline { if time.monoNs() >= d { break; } }
         self.waitSend = true;
         seen := @atomicLoad(u32, *self.word, .acquire);
         conn.mu.unlock();

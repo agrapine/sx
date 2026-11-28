@@ -620,6 +620,17 @@ inline if @host.os == .macos {
             }
         }
 
+        bigRoute :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+            _ := ctx;
+            if req.path == "/big" {
+                big := context.allocator.alloc(u8, 200000);
+                for i in 0..big.len { big[i] = 'b'; }
+                resp.body = big;
+                return;
+            }
+            resp.body = "small";
+        }
+
         Frame :: struct { kind: i64; flags: i64; stream: i64; payload: []u8; }
 
         readExact :: (fd: i32, n: i64) -> ?[]u8 {
@@ -708,6 +719,62 @@ inline if @host.os == .macos {
                         if f.kind == 0x3 { return test.expect(false, "stream was reset"); }
                     }
                     try test.expectEqual(endPayloadLen, 0);
+                }
+            }
+        }
+
+        @test("H2 stream reset after its handler returned on a closed window sends no more DATA") {
+            ev : io.Evented = .{ threadLimit = 0 };
+            ev.setup() catch { @panic("no setup of io.Evented"); };
+            defer ev.deinit();
+            push .{ io = *ev } {
+                cfg : http.Config = .{ port = 0, bindAddr = "127.0.0.1", maxConn = 8, fibers = true };
+                srv := try http.Server.init(cfg, bigRoute, 0);
+                t := try thread.Thread.spawn(srvEntry, *srv);
+                defer {
+                    srv.stop();
+                    t.join();
+                    srv.close();
+                }
+
+                arena := mem.Arena.init(context.allocator, 16384);
+                defer arena.deinit();
+                push .{ allocator = arena } {
+                    fd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+                    try test.expect(fd >= 0, "socket");
+                    defer c.close(fd);
+                    addr := socket.sockaddrIn(srv.cfg.port, 0x0100007F);
+                    try test.expectEqual(socket.connect(fd, *addr, 16), 0);
+                    socket.setIoTimeout(fd, 5000);
+
+                    preface := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+                    c.write(fd, preface.ptr, preface.len);
+                    closed : [6]u8 = .[0, 0x4, 0, 0, 0, 0];
+                    writeFrame(fd, 0x4, 0, 0, closed[..]);
+                    fields : [4]http.H2Header = .[
+                        .{ name = ":method", value = "GET" }, .{ name = ":scheme", value = "http" },
+                        .{ name = ":path", value = "/big" }, .{ name = ":authority", value = "t" },
+                    ];
+                    writeFrame(fd, 0x1, 0x5, 1, http.hpackEncode(fields[..]));
+                    while true {
+                        f := readFrame(fd) ?? { return test.expect(false, "ended before the head of stream 1"); };
+                        if f.kind == 0x1 and f.stream == 1 { break; }
+                    }
+
+                    cancel : [4]u8 = .[0, 0, 0, 0x8];
+                    writeFrame(fd, 0x3, 0, 1, cancel[..]);
+                    open : [6]u8 = .[0, 0x4, 0, 0, 0xFF, 0xFF];
+                    writeFrame(fd, 0x4, 0, 0, open[..]);
+                    fields[2] = .{ name = ":path", value = "/small" };
+                    writeFrame(fd, 0x1, 0x5, 3, http.hpackEncode(fields[..]));
+
+                    data1 := 0;
+                    while true {
+                        f := readFrame(fd) ?? { return test.expect(false, "ended before the end of stream 3"); };
+                        if f.kind == 0x0 and f.stream == 1 { data1 += 1; }
+                        if f.stream == 3 and (f.flags & 0x1) != 0 { break; }
+                    }
+                    try test.expectEqual(data1, 0);
                 }
             }
         }
