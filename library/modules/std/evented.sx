@@ -76,21 +76,31 @@ evented :: scope {
         top: u64 = 0;
     }
 
+    // The fields that a park, a wake and a switch read come first, on the
+    // first lines of the record; `ctx` follows them.
     Fiber :: struct {
-        ctx: fib.fiber.FiberCtx = ---;
-        body: Closure() -> void = ---;
         state: atomic.Atomic(u32) = .{ value = 0 };
+        expected: u32 = 0;
+        pending: Pending = .none;
+        protection: CancelProtection = .unblocked;
+        // True for a pending park that a cancel request ends. Only the
+        // thread of the fiber reads it.
+        parkCancelable: bool = false;
+        wantRead: bool = false;
+        wantWrite: bool = false;
+        // Set by the worker whose loop reported the descriptor ready.
+        fdReady: bool = false;
+        // The descriptor and the readiness of a pending `.fd` park.
+        fd: i32 = 0;
         // Ready-queue and free-list link.
         next: *Fiber = null;
         core: *Core = null;
-        // The first fiber runs on the stack of the thread that called
-        // `setup`, and its `stack` holds no block.
-        stack: Stack = ---;
-        dctx: Context = ---;
-        ring: trace.Ring = .{};
-        pending: Pending = .none;
+        // The worker of the fiber in `.pinned`.
+        owner: *Worker = null;
+        // The worker that holds the timer and the fd waiter of the pending
+        // park, or null where it has neither.
+        home: *Worker = null;
         waiter: *park.Waiter = null;
-        expected: u32 = 0;
         deadlineNs: ?i64 = null;
         // `NONE`, `REQUESTED`, or `TAKEN` once a cancellation point gave
         // `Canceled`: the cancel word of a fiber that runs no task.
@@ -98,34 +108,29 @@ evented :: scope {
         // The cancel word in force: `cancel`, or the word of the task.
         cs: *atomic.Atomic(u32) = null;
         task: *Task = null;
-        // The task record of the fiber, where it runs a task.
-        rec: Task = .{};
-        // The stack top that the fiber starts at: below it, the context and
-        // result bytes of its task.
-        bootTop: u64 = 0;
-        protection: CancelProtection = .unblocked;
-        // True for a pending park that a cancel request ends. Only the
-        // thread of the fiber reads it.
-        parkCancelable: bool = false;
-        // The descriptor and the readiness of a pending `.fd` park.
-        fd: i32 = 0;
-        wantRead: bool = false;
-        wantWrite: bool = false;
-        // Set by the worker whose loop reported the descriptor ready.
-        fdReady: bool = false;
-        // The worker that holds the timer and the fd waiter of the pending
-        // park, or null where it has neither.
-        home: *Worker = null;
-        // The worker of the fiber in `.pinned`.
-        owner: *Worker = null;
+        // The link of `Worker.wakes`.
+        wakeNext: *Fiber = null;
         // The index of the timer in the heap of `home`, or null.
         timerAt: ?i64 = null;
         // The links of the read and the write list of the fd slot of the
         // pending `.fd` or `.fdWake` park.
         rd: FdLink = .{};
         wr: FdLink = .{};
-        // The link of `Worker.wakes`.
-        wakeNext: *Fiber = null;
+        // The record of each park of the fiber in `park`. A park writes it
+        // again, after `park.leave` of the park before it returned.
+        pw: park.Waiter = .{};
+        ctx: fib.fiber.FiberCtx = ---;
+        ring: trace.Ring = .{};
+        body: Closure() -> void = ---;
+        // The first fiber runs on the stack of the thread that called
+        // `setup`, and its `stack` holds no block.
+        stack: Stack = ---;
+        dctx: Context = ---;
+        // The task record of the fiber, where it runs a task.
+        rec: Task = .{};
+        // The stack top that the fiber starts at: below it, the context and
+        // result bytes of its task.
+        bootTop: u64 = 0;
     }
 
     FdLink :: struct {
@@ -778,16 +783,17 @@ evented :: scope {
         // the wait before the switch.
         parkFiber :: (self: *Core, f: *Fiber, addr: *u32, expected: u32, deadlineNs: ?i64, cancelable: bool) -> bool {
             if @atomicLoad(u32, addr, .acquire) != expected { return false; }
-            rec : park.Waiter = .{ addr = addr, kind = .fiber, fiber = f, owner = self, claim = claimEntry, ready = readyEntry };
+            rec := *f.pw;
+            rec.* = .{ addr = addr, kind = .fiber, fiber = f, owner = self, claim = claimEntry, ready = readyEntry };
             f.pending = .park;
-            f.waiter = *rec;
+            f.waiter = rec;
             f.expected = expected;
             f.deadlineNs = deadlineNs;
             f.parkCancelable = cancelable;
             if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
             switchOut(f);
             // A record that `enqueue` did not add is `IDLE`.
-            return park.leave(*rec) == .released;
+            return park.leave(rec) == .released;
         }
 
         // Parks like `wait`, and gives `Canceled` where the current fiber has
@@ -845,12 +851,13 @@ evented :: scope {
             };
             if takeRequest(f) { raise .Canceled; }
             if @atomicLoad(u32, word, .acquire) != expected { return .woken; }
-            rec : park.Waiter = .{ addr = word, kind = .fiber, fiber = f, owner = self, claim = claimEntry, ready = readyEntry };
+            rec := *f.pw;
+            rec.* = .{ addr = word, kind = .fiber, fiber = f, owner = self, claim = claimEntry, ready = readyEntry };
             f.fd = fd;
             f.wantRead = wants.read;
             f.wantWrite = wants.write;
             f.fdReady = false;
-            f.waiter = *rec;
+            f.waiter = rec;
             f.expected = expected;
             f.deadlineNs = deadlineNs;
             f.pending = .fdWake;
@@ -858,7 +865,7 @@ evented :: scope {
             f.parkCancelable = cancelable;
             if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
             switchOut(f);
-            released := park.leave(*rec) == .released;
+            released := park.leave(rec) == .released;
             if takeRequest(f) { raise .Canceled; }
             if f.fdReady { return .ready; }
             if released { return .woken; }
