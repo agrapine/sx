@@ -97,6 +97,9 @@ H2ServerStream :: struct {
     group: io.Group = .{};
     // The connection's: the task of the handler started.
     started: bool = false;
+    // The handler's: the whole body is in `inbox`, and the connection gives
+    // the stream no more bytes.
+    complete: bool = false;
     // The next stream of `conn.done`.
     doneNext: ?*H2ServerStream = null;
     method: string = "";
@@ -191,6 +194,9 @@ H2ServerConn :: struct {
     // Under `mu`: the streams whose handler gave bytes or read bytes.
     attention: List(*H2ServerStream);
     attending: List(*H2ServerStream);
+    // The connection's: the streams whose handler starts after the frames
+    // of the last read.
+    toStart: List(*H2ServerStream);
     // The streams whose output waits for a window or for room in `out`.
     blockedStreams: List(*H2ServerStream);
     pumping: List(*H2ServerStream);
@@ -239,7 +245,7 @@ H2ServerConn :: struct {
             inbuf = .{ allocator = a }, out = .{ allocator = a },
             streams = .{ allocator = a }, table = table, spare = .{ allocator = a },
             attention = .{ allocator = a }, attending = .{ allocator = a },
-            blockedStreams = .{ allocator = a }, pumping = .{ allocator = a },
+            toStart = .{ allocator = a }, blockedStreams = .{ allocator = a }, pumping = .{ allocator = a },
             block = .{ allocator = a }, fragments = .{ allocator = a },
             stopping = atomic.Atomic(bool).init(false),
             draining = atomic.Atomic(bool).init(false),
@@ -292,7 +298,16 @@ H2ServerConn :: struct {
             // The handlers that the frames made ready run first, so that
             // their responses leave in the same write as the frames of the
             // connection. A wake after `seen` ends the wait below at once.
+            for s in self.toStart.items {
+                s.started = true;
+                if self.opts.streamBody and s.recvEnded {
+                    s.take();
+                    s.complete = true;
+                }
+            }
             self.mu.unlock();
+            for s in self.toStart.items { s.group.async(||_{ s } { h2RunStream(s); }); }
+            self.toStart.clear();
             io.yield();
             seen := @atomicLoad(u32, *self.wakeWord, .acquire);
             self.mu.lockUncancelable();
@@ -686,14 +701,12 @@ H2ServerConn :: struct {
         if self.opts.streamBody or end { self.start(s); }
     }
 
-    // Starts the handler of `s`. The mutex is free while the task starts,
-    // since a task that runs inline takes it.
+    // The handler of `s` starts once the frames of the read are taken.
+    // The mutex is free while the task starts, since a task that runs inline
+    // takes it.
     start :: (self: *H2ServerConn, s: *H2ServerStream) {
-        s.started = true;
         s.group = .{};
-        self.mu.unlock();
-        s.group.async(||_{ s } { h2RunStream(s); });
-        self.mu.lockUncancelable();
+        self.toStart.append(s);
     }
 
     takeStream :: (self: *H2ServerConn, id: i64, end: bool) -> *H2ServerStream {
@@ -859,6 +872,7 @@ H2ServerConn :: struct {
     cancel :: (self: *H2ServerConn, s: *H2ServerStream) {
         self.flag(s);
         if !s.started {
+            dropFrom(*self.toStart, s);
             self.finish(s);
             return;
         }
@@ -1142,6 +1156,7 @@ H2ServerConn :: struct {
         self.streams.deinit();
         self.attention.deinit();
         self.attending.deinit();
+        self.toStart.deinit();
         self.blockedStreams.deinit();
         self.pumping.deinit();
         self.mu.unlock();
@@ -1152,13 +1167,16 @@ H2ServerConn :: struct {
 
     // The handler of `s` returned: `s` goes on `done`, and the connection's
     // task wakes. The handler touches `s` no more.
+    // A stream that finds the list not empty wakes nobody: the stream
+    // before it wakes the task once it is on the list.
     post :: (self: *H2ServerConn, s: *H2ServerStream) {
+        cur : ?*H2ServerStream = null;
         while true {
-            cur := self.done.load(.acquire);
+            cur = self.done.load(.acquire);
             s.doneNext = cur;
             if self.done.compareExchange(cur, s, .release, .relaxed) == null { break; }
         }
-        self.kick();
+        if cur == null { self.kick(); }
     }
 }
 
@@ -1219,6 +1237,7 @@ impl BodyStream for H2ServerStream {
     // The bytes stay valid until the next call on the stream.
     peek :: (self: *H2ServerStream) -> ([]u8, bool, !BodyErr) {
         try self.check();
+        if self.complete { return self.inbox.items[self.inAt..], true; }
         conn := self.conn;
         conn.mu.lockUncancelable();
         self.take();
@@ -1376,7 +1395,8 @@ private give :: ufcs (self: *H2ServerStream, resp: *Response, bytes: []u8, swap:
         h2Put(*self.data, bytes);
     }
     if swap { self.stage.clear(); }
-    self.attend();
+    // A stream that was on `conn.attention` already woke the task.
+    fresh := self.attend();
     canceled := false;
     while self.data.len - self.dataAt >= H2S_OUT_HIGH and !self.canceled.load(.acquire) {
         self.waitSend = true;
@@ -1387,10 +1407,10 @@ private give :: ufcs (self: *H2ServerStream, resp: *Response, bytes: []u8, swap:
         conn.mu.lockUncancelable();
         self.waitSend = false;
         if canceled { break; }
-        self.attend();
+        fresh = self.attend();
     }
     conn.mu.unlock();
-    conn.kick();
+    if fresh { conn.kick(); }
     if canceled { raise .Canceled; }
     try self.check();
 }
