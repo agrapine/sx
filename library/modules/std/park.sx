@@ -23,10 +23,11 @@ park :: scope {
     }
 
     // `state` of a `Waiter`: in a bucket; taken out by a wake; released by
-    // the wake, which reads the record no more.
+    // the wake, which reads the record no more; never in a bucket.
     WAITING  : u32 : 0;
     TAKEN    : u32 : 1;
     RELEASED : u32 : 2;
+    IDLE     : u32 : 3;
 
     WaiterKind :: enum { thread; fiber; poll; }
 
@@ -43,7 +44,7 @@ park :: scope {
         prev: *Waiter = null;
         // The list of the records that one `wake` took out.
         taken: *Waiter = null;
-        state: atomic.Atomic(u32) = .{ value = 0 };
+        state: atomic.Atomic(u32) = .{ value = 3 };
         linked: bool = false;
         kind: WaiterKind = .thread;
         fiber: *void = null;
@@ -73,7 +74,9 @@ park :: scope {
         pad: [LINE - 24]u8 = ---;
     }
 
-    buckets : [BUCKETS]Bucket;
+    // The buckets start at the first cache line in `bucketArea`: the extra
+    // bucket is the room to that line.
+    bucketArea : [BUCKETS + 1]Bucket;
 
     // What ended a wait of a thread.
     WaitEnd :: enum { woken; mismatch; timedOut; interrupted; }
@@ -81,7 +84,9 @@ park :: scope {
     bucketOf :: (addr: *u32) -> *Bucket {
         a := @reinterpret(usize, addr);
         i := ((a >> 2) ^ (a >> 12) ^ (a >> 22)) % BUCKETS;
-        return *buckets[i.(i64)];
+        line := LINE.(usize);
+        base := (@reinterpret(usize, *bucketArea[0]) + line - 1) & ~(line - 1);
+        return @reinterpret(*Bucket, base + i * @sizeOf(Bucket).(usize));
     }
 
     // Adds `w` at the end of the bucket of `w.addr` where `*w.addr` holds
@@ -95,7 +100,7 @@ park :: scope {
         // other.
         b.waiters.fetchAdd(1, .seqCst);
         if @atomicLoad(u32, w.addr, .seqCst) != expected {
-            b.waiters.fetchSub(1, .relaxed);
+            b.waiters.store(b.waiters.load(.relaxed) - 1, .relaxed);
             b.lock.unlock();
             return false;
         }
@@ -114,7 +119,8 @@ park :: scope {
     // `wake` took it out, and returns once that wake reads `w` no more. Gives
     // false at once for a `w` that `enqueue` did not add.
     leave :: (w: *Waiter) -> bool {
-        if w.state.load(.acquire) == RELEASED { return false; }
+        st := w.state.load(.acquire);
+        if st == RELEASED or st == IDLE { return false; }
         b := bucketOf(w.addr);
         b.lock.lock();
         if w.linked {
@@ -138,7 +144,7 @@ park :: scope {
         w.next = null;
         w.prev = null;
         w.linked = false;
-        b.waiters.fetchSub(1, .relaxed);
+        b.waiters.store(b.waiters.load(.relaxed) - 1, .relaxed);
     }
 
     // Wakes at most `max` waiters of `addr`, in the order they began to wait.
