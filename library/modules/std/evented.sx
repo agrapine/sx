@@ -206,6 +206,11 @@ evented :: scope {
         // The fibers of the FIFO list. Only the thread of the worker writes
         // it; other workers read it to choose whom to ask.
         runCount: atomic.Atomic(i64) = .{ value = 0 };
+        // The fibers of a zero sleep, oldest first. They run once no other
+        // fiber of the worker is ready.
+        yieldHead: *Fiber = null;
+        yieldTail: *Fiber = null;
+        yieldCount: i64 = 0;
         free: *Fiber = null;
         freeCount: i64 = 0;
         // The fibers run since the last poll of the loop.
@@ -299,6 +304,9 @@ evented :: scope {
                 w.runHead = null;
                 w.runTail = null;
                 w.runCount = .{ value = 0 };
+                w.yieldHead = null;
+                w.yieldTail = null;
+                w.yieldCount = 0;
                 w.wanted = .{ value = 0 };
                 w.ready = .{ value = null };
                 w.free = null;
@@ -614,9 +622,9 @@ evented :: scope {
             return .{ ns = ts.sec * 1_000_000_000 + ts.nsec };
         }
 
-        // Sleeps until the timeout on the timer heap of the worker. A zero
-        // duration puts the fiber at the end of the FIFO list of its worker,
-        // and the next ready fiber runs.
+        // Sleeps until the timeout on the timer heap of the worker. After a
+        // zero duration the fiber runs again once no other fiber of its
+        // worker is ready.
         sleep :: (self: *Core, timeout: Timeout) -> !IoErr.Canceled {
             if threaded.zeroDuration(timeout) {
                 f := currentFiber(self) ?? {
@@ -1057,7 +1065,10 @@ evented :: scope {
             case .yield: {
                 f.pending = .none;
                 f.state.store(READY, .relaxed);
-                pushLocal(w, f);
+                f.next = null;
+                if w.yieldTail == null { w.yieldHead = f; } else { w.yieldTail.next = f; }
+                w.yieldTail = f;
+                w.yieldCount += 1;
             }
             case .home: {
                 f.pending = .none;
@@ -1161,7 +1172,7 @@ evented :: scope {
     }
 
     hasWork :: (w: *Worker) -> bool {
-        if w.runHead != null { return true; }
+        if w.runHead != null or w.yieldHead != null { return true; }
         if w.ready.load(.acquire) != null { return true; }
         if w.home.load(.acquire) != null { return true; }
         if w.wakes.load(.seqCst) != null { return true; }
@@ -1283,7 +1294,7 @@ evented :: scope {
                 return g;
             }
         }
-        if core.mode == .pinned { return null; }
+        if core.mode == .pinned { return takeYielded(w); }
         n := core.active.load(.acquire);
         tries := if n < MAX_STEAL then n else MAX_STEAL;
         for k in 0..tries {
@@ -1308,7 +1319,21 @@ evented :: scope {
             _ = v.wanted.compareExchange(0, w.index + 1, .relaxed, .relaxed);
             break;
         }
-        return null;
+        return takeYielded(w);
+    }
+
+    // Moves the fibers of a zero sleep to the FIFO list, and takes the
+    // oldest.
+    takeYielded :: (w: *Worker) -> *Fiber {
+        h := w.yieldHead;
+        if h == null { return null; }
+        w.runHead = h;
+        w.runTail = w.yieldTail;
+        w.runCount.store(w.yieldCount, .relaxed);
+        w.yieldHead = null;
+        w.yieldTail = null;
+        w.yieldCount = 0;
+        return popLocal(w);
     }
 
     // Gives the list `head`..`tail` to an idle thread, then to a new thread up
