@@ -5,8 +5,10 @@
 // through `context.io`. A handler that returns puts its stream on a
 // lock-free list of the connection and wakes its task, which writes the
 // responses of the list in one batch. A handler that reads its body or
-// writes its body while it runs hands the bytes over under the mutex of the
-// connection. A RST_STREAM from the peer cancels the group of the stream.
+// writes its body while it runs hands the bytes over through a wait-free
+// ring of its stream, and puts its stream on a lock-free list of the
+// connection for the task to see. A RST_STREAM from the peer cancels the
+// group of the stream.
 // The frames, HPACK and flow control are those of h2.sx.
 @import "modules/std/core.sx";
 @import "modules/std/list.sx";
@@ -85,10 +87,169 @@ private H2GivenHead :: struct {
     extra: string = "";
 }
 
+// A segment of an H2Ring: this header, then `cap` bytes, in one allocation.
+// `cap` is a power of two.
+private H2RingSeg :: struct {
+    // The producer links the segment it writes after this one, once it
+    // writes no more byte here.
+    next: atomic.Atomic(?*H2RingSeg) = .{ value = null };
+    // The ring position of the first byte of the segment.
+    start: i64 = 0;
+    cap: i64 = 0;
+    // The consumer's: the next segment that it read to the end.
+    retired: ?*H2RingSeg = null;
+
+    at :: (seg: *H2RingSeg, i: i64) -> [*]u8 {
+        raw : [*]u8 = @reinterpret([*]u8, seg);
+        *raw[@sizeOf(H2RingSeg) + i]
+    }
+}
+
+// A wait-free byte queue from one producer to one consumer. The producer
+// stores `w` after it wrote the bytes, and the consumer stores `r` after it
+// read them. Where the room of its segment is too small, the producer links
+// a segment of twice the size. Each segment comes from the allocator of the
+// connection, and goes back to it at `reset` and `deinit`, which run while
+// neither side uses the ring.
+private H2Ring :: struct {
+    w: atomic.Atomic(i64) = .{ value = 0 };
+    r: atomic.Atomic(i64) = .{ value = 0 };
+    // The producer's: the segment it writes.
+    tail: ?*H2RingSeg = null;
+    // The first segment, which the producer stores once it made it.
+    first: atomic.Atomic(?*H2RingSeg) = .{ value = null };
+    // The consumer's: the segment it reads, and the segments it read to
+    // the end.
+    head: ?*H2RingSeg = null;
+    retired: ?*H2RingSeg = null;
+
+    // The producer: the bytes that its segment can still take.
+    room :: (self: *H2Ring) -> i64 {
+        seg := self.tail ?? { return 0; };
+        r := self.r.load(.acquire);
+        from := if r > seg.start then r else seg.start;
+        seg.cap - (self.w.load(.relaxed) - from)
+    }
+
+    // The producer: the `n` bytes after those it put, in one piece of its
+    // segment, or null where they wrap.
+    span :: (self: *H2Ring, n: i64) -> ?[*]u8 {
+        seg := self.tail ?? { return null; };
+        if self.room() < n { return null; }
+        at := (self.w.load(.relaxed) - seg.start) & (seg.cap - 1);
+        if at + n > seg.cap { return null; }
+        seg.at(at)
+    }
+
+    // The producer: room for `n` more bytes, in a new segment where its
+    // segment has too little.
+    grow :: (self: *H2Ring, a: Allocator, n: i64) {
+        if self.room() >= n { return; }
+        cap := 512;
+        if seg := self.tail { cap = seg.cap * 2; }
+        while cap < n { cap *= 2; }
+        fresh : *H2RingSeg = a.allocBytes(@sizeOf(H2RingSeg) + cap).(*H2RingSeg);
+        fresh.* = .{ start = self.w.load(.relaxed), cap = cap };
+        if seg := self.tail {
+            seg.next.store(fresh, .release);
+        } else {
+            self.first.store(fresh, .release);
+        }
+        self.tail = fresh;
+    }
+
+    // The producer: puts `bytes` after the bytes it put.
+    put :: (self: *H2Ring, a: Allocator, bytes: []u8) {
+        if bytes.len == 0 { return; }
+        self.grow(a, bytes.len);
+        seg := self.tail?!;
+        w := self.w.load(.relaxed);
+        at := (w - seg.start) & (seg.cap - 1);
+        n := h2Min(bytes.len, seg.cap - at);
+        c.memcpy(seg.at(at), bytes.ptr, n);
+        if n < bytes.len { c.memcpy(seg.at(0), *bytes.ptr[n], bytes.len - n); }
+        self.w.store(w + bytes.len, .seqCst);
+    }
+
+    // The producer: gives the `n` bytes that it wrote in its `span`.
+    publish :: (self: *H2Ring, n: i64) {
+        self.w.store(self.w.load(.relaxed) + n, .seqCst);
+    }
+
+    // The consumer: the bytes not taken in the segment it reads, in two
+    // pieces where they wrap, and the count of all bytes not taken.
+    view :: (self: *H2Ring) -> ([]u8, []u8, i64) {
+        w := self.w.load(.acquire);
+        r := self.r.load(.relaxed);
+        if w == r { return .[], .[], 0; }
+        if self.head == null { self.head = self.first.load(.acquire); }
+        seg := self.head?!;
+        end := w;
+        while true {
+            nx := seg.next.load(.acquire) ?? { break; };
+            end = nx.start;
+            if r < end { break; }
+            seg.retired = self.retired;
+            self.retired = seg;
+            self.head = nx;
+            seg = nx;
+            end = w;
+        }
+        n := end - r;
+        at := (r - seg.start) & (seg.cap - 1);
+        k := h2Min(n, seg.cap - at);
+        one := string{ ptr = seg.at(at), len = k };
+        two := string{ ptr = seg.at(0), len = n - k };
+        return one, two, w - r;
+    }
+
+    // The consumer: takes `n` bytes of its `view`.
+    take :: (self: *H2Ring, n: i64) {
+        self.r.store(self.r.load(.relaxed) + n, .seqCst);
+    }
+
+    // The bytes put and not taken.
+    queued :: (self: *H2Ring) -> i64 => self.w.load(.relaxed) - self.r.load(.acquire);
+
+    // Empties the ring, and keeps its newest segment where it holds at most
+    // `keep` bytes.
+    reset :: (self: *H2Ring, a: Allocator, keep: i64) {
+        g := self.retired;
+        while seg := g {
+            g = seg.retired;
+            a.deallocBytes(seg);
+        }
+        self.retired = null;
+        last := self.tail;
+        g = self.head;
+        if g == null { g = self.first.load(.relaxed); }
+        while seg := g {
+            if seg == last?! { break; }
+            g = seg.next.load(.relaxed);
+            a.deallocBytes(seg);
+        }
+        if seg := last {
+            if seg.cap > keep {
+                a.deallocBytes(seg);
+                last = null;
+            } else {
+                seg.next.store(null, .relaxed);
+                seg.start = 0;
+                seg.retired = null;
+            }
+        }
+        self.tail = last;
+        self.head = last;
+        self.first.store(last, .relaxed);
+        self.w.store(0, .relaxed);
+        self.r.store(0, .relaxed);
+    }
+}
+
 // One stream of an H2ServerConn: a request and its response. A field is
-// the connection's, the handler's, or under `conn.mu`, as its comment says.
-// The connection writes the request fields before the handler starts. The
-// fields that each message reads come first.
+// the connection's or the handler's, as its comment says, or atomic. The
+// connection writes the request fields before the handler starts. The
+// fields that each call reads come first.
 H2ServerStream :: struct {
     conn: *H2ServerConn;
     id: i64;
@@ -102,37 +263,57 @@ H2ServerStream :: struct {
     // The handler's: the whole body is in `inbox`, and the connection gives
     // the stream no more bytes.
     complete: bool = false;
+    // The handler is the one task of the group.
+    group: io.Group = .{};
+    // Backing bytes for `method`, `path` and `authority`.
+    meta: List(u8);
+    // Decoded regular request headers.
+    head: H2Fields;
+    // Per-stream handler arena, reset on reuse.
+    arena: mem.Arena;
     // The next stream of `conn.done`.
     doneNext: ?*H2ServerStream = null;
     method: string = "";
     path: string = "";
     authority: string = "";
-    // Under `conn.mu`: the body bytes that came and that the handler did not
-    // take. Without `streamBody`, the whole body that the handler reads.
-    incoming: List(u8);
-    // The handler's: the body bytes that it took and did not read, from
-    // `inAt` on.
+    // The connection's until the handler starts, then the handler's: the
+    // body bytes that the handler did not read, from `inAt` on. Without
+    // `streamBody`, the whole body that the handler reads.
     inbox: List(u8);
     inAt: i64 = 0;
     // The handler's: bytes of `inbox` that it did not count for the window.
     uncounted: i64 = 0;
-    // The handler's: bytes it read and did not hand to `taken`.
+    // The handler's: bytes it read and did not add to `inConsumed`.
     took: i64 = 0;
-    // Under `conn.mu`: bytes the handler read whose window the connection
-    // did not give back.
-    taken: i64 = 0;
-    // Under `conn.mu`: response body bytes that the handler gave and the
-    // connection did not queue, from `dataAt` on.
-    data: List(u8);
-    dataAt: i64 = 0;
-    // Under `conn.mu`: the stream is on `conn.attention`.
-    queued: bool = false;
-    // Under `conn.mu`: the handler waits for bytes, or for room. The
-    // connection clears `waitRecv` as it wakes the handler.
-    waitRecv: bool = false;
-    waitSend: bool = false;
-    // Under `conn.mu`: the request body ended, or the stream was canceled.
-    recvEnded: bool = false;
+    // Written by the handler: all bytes it read. The connection gives
+    // their window back.
+    inConsumed: atomic.Atomic(i64);
+    // The handler's: `inConsumed` at its last call for the window.
+    askedAt: i64 = 0;
+    // The connection's: the bytes of `inConsumed` whose window it counted.
+    inCounted: i64 = 0;
+    // Written by the connection: `window.unacked`, the padding included.
+    windowUnacked: atomic.Atomic(i64);
+    // Body bytes after `inbox`, from the connection to the handler.
+    inRing: H2Ring = .{};
+    // Response body bytes, from the handler to the connection.
+    outRing: H2Ring = .{};
+    // The handler's: the length of its last `reserve`, whose bytes are in
+    // `outRing`. Null where they are in `stage`.
+    reserved: ?i64 = null;
+    // The handler's: the bytes of its last `reserve` where they wrap in
+    // `outRing`.
+    stage: List(u8);
+    // The next stream of `conn.attention`, and 1 while the stream is on it.
+    attnNext: ?*H2ServerStream = null;
+    attnQueued: atomic.Atomic(u32);
+    // The handler waits for bytes, or for room. The connection takes the
+    // word as it wakes the handler.
+    waitRecv: atomic.Atomic(u32);
+    waitSend: atomic.Atomic(u32);
+    // Written by the connection: the request body ended, or the stream was
+    // canceled.
+    recvEnded: atomic.Atomic(bool);
     // The handler's: a read or a write at or after it raises Deadline.
     deadline: ?i64 = null;
     // The handler's: its producer failed.
@@ -147,33 +328,23 @@ H2ServerStream :: struct {
     reset: bool = false;
     // The handler returned, and `resp` holds the rest of the response.
     final: bool = false;
-    // The body of `resp`, which goes after `data`, from `tailAt` on.
+    // The body of `resp`, which goes after `outRing`, from `tailAt` on.
     tail: []u8 = .[];
     tailAt: i64 = 0;
     trailersDue: bool = false;
     // The stream is on `conn.blockedStreams`.
     blocked: bool = false;
-    // The handler is the one task of the group.
-    group: io.Group = .{};
-    // Backing bytes for `method`, `path` and `authority`.
-    meta: List(u8);
-    // Decoded regular request headers.
-    head: H2Fields;
-    // The handler's: the bytes of its last `reserve`.
-    stage: List(u8);
-    // Under `conn.mu`: the head that the handler gave with its first bytes.
-    headGiven: bool = false;
+    // The handler stores it after `given`, the head that it gave with its
+    // first bytes.
+    headGiven: atomic.Atomic(bool);
     given: H2GivenHead = .{};
-    // Per-stream handler arena, reset on reuse.
-    arena: mem.Arena;
     // The handler's, then the connection's once the handler returned. The
     // task of the handler, or `refuse`, writes it first.
     resp: Response = ---;
 }
 
 // One HTTP/2 connection of http.Server, from `a`, the server's own
-// allocator. The task of the connection holds `mu` while it works, and lets
-// it go while it waits.
+// allocator.
 H2ServerConn :: struct {
     a: Allocator;
     fd: i32;
@@ -188,7 +359,6 @@ H2ServerConn :: struct {
     // The length of a TLS write that waits for the socket, which its retry
     // passes again.
     tlsPending: ?i64 = null;
-    mu: io.Mutex = .{};
     streams: List(*H2ServerStream);
     // The open streams by id: open addressing on `id >> 1`, a power of two
     // of places.
@@ -196,9 +366,8 @@ H2ServerConn :: struct {
     spare: List(*H2ServerStream);
     // The streams whose handler returned, newest first.
     done: atomic.Atomic(?*H2ServerStream) = .{ value = null };
-    // Under `mu`: the streams whose handler gave bytes or read bytes.
-    attention: List(*H2ServerStream);
-    attending: List(*H2ServerStream);
+    // The streams whose handler gave bytes or read bytes, newest first.
+    attention: atomic.Atomic(?*H2ServerStream) = .{ value = null };
     // The connection's: the streams whose handler starts after the frames
     // of the last read.
     toStart: List(*H2ServerStream);
@@ -216,9 +385,10 @@ H2ServerConn :: struct {
     prefaceSeen: bool = false;
     // The task of the connection waits on it for a wake.
     wakeWord: u32 = 0;
-    // Under `mu`: the task waits for a wake. A handler that gives it work
-    // wakes it only then: else the task sees `attention` before it waits.
-    waiting: bool = false;
+    // 1 while the task waits for a wake. A handler that gives it work wakes
+    // it only then: else the task sees `attention` and `done` before it
+    // waits.
+    waiting: atomic.Atomic(u32) = .{ value = 0 };
     // The server and the connection's task each hold one. The last that
     // lets go frees the connection.
     refs: atomic.Atomic(u32) = .{ value = 2 };
@@ -255,7 +425,6 @@ H2ServerConn :: struct {
             encoder = HpackEncoder.init(a),
             inbuf = .{ allocator = a }, out = .{ allocator = a },
             streams = .{ allocator = a }, table = table, spare = .{ allocator = a },
-            attention = .{ allocator = a }, attending = .{ allocator = a },
             toStart = .{ allocator = a }, blockedStreams = .{ allocator = a }, pumping = .{ allocator = a },
             block = .{ allocator = a }, fragments = .{ allocator = a },
             stopping = atomic.Atomic(bool).init(false),
@@ -295,19 +464,16 @@ H2ServerConn :: struct {
         io.wakeWord(*self.wakeWord);
     }
 
-    // Under `mu`: true where the task waits, and the caller is to `kick` it
-    // after the unlock.
-    takeWaiting :: (self: *H2ServerConn) -> bool {
-        if !self.waiting { return false; }
-        self.waiting = false;
-        true
+    // Wakes the task where it waits. The `.seqCst` pair with `serve`: either
+    // this load sees `waiting`, or the task sees the work before it waits.
+    rouse :: (self: *H2ServerConn) {
+        if self.waiting.load(.seqCst) != 0 and self.waiting.swap(0, .relaxed) != 0 { self.kick(); }
     }
 
     pending :: (self: *H2ServerConn) -> i64 => self.out.len - self.outAt;
 
     // The body of the connection's task.
     serve :: (self: *H2ServerConn) {
-        self.mu.lockUncancelable();
         settings : [12]u8 = ---;
         put16(settings[..], 0, H2_SETTINGS_MAX_CONCURRENT_STREAMS);
         put32(settings[..], 2, self.opts.maxStreams);
@@ -331,17 +497,12 @@ H2ServerConn :: struct {
             // connection. A wake after `seen` ends the wait below at once.
             for s in self.toStart.items {
                 s.started = true;
-                if self.opts.streamBody and s.recvEnded {
-                    s.take();
-                    s.complete = true;
-                }
+                if self.opts.streamBody and s.recvEnded.load(.relaxed) { s.complete = true; }
             }
-            self.mu.unlock();
             for s in self.toStart.items { s.group.async(||_{ s } { h2RunStream(s); }); }
             self.toStart.clear();
             io.yield();
             seen := @atomicLoad(u32, *self.wakeWord, .acquire);
-            self.mu.lockUncancelable();
             if self.stopping.load(.acquire) { break; }
             self.takeWork();
             if self.draining.load(.acquire) and !self.goawaySent { self.goaway(H2_NO_ERROR); }
@@ -386,24 +547,23 @@ H2ServerConn :: struct {
                 // Where a read filled its room, the other tasks run before
                 // the next read. A sleep that ends at once lets them run
                 // with no interest in the socket to add and to drop.
-                self.mu.unlock();
                 slept := true;
                 context.io.sleep(.duration(.{ ns = 0 })) catch { slept = false; };
-                self.mu.lockUncancelable();
                 if !slept or self.stopping.load(.acquire) { break; }
             } else {
                 if wd := writeDeadline { if time.monoNs() >= wd { break; } }
                 // Work that a handler gave since `takeWork` wakes nobody.
-                if self.attention.len > 0 or self.done.load(.acquire) != null { continue; }
-                self.waiting = true;
-                self.mu.unlock();
+                self.waiting.store(1, .seqCst);
+                if self.attention.load(.seqCst) != null or self.done.load(.seqCst) != null {
+                    self.waiting.store(0, .relaxed);
+                    continue;
+                }
                 waited := true;
                 r := context.io.waitFdOrWake(self.fd, wants, *self.wakeWord, seen, deadline) catch {
                     waited = false;
                     .timedOut
                 };
-                self.mu.lockUncancelable();
-                self.waiting = false;
+                self.waiting.store(0, .relaxed);
                 if !waited or self.stopping.load(.acquire) { break; }
                 // A wake brings work of a handler and no bytes to read. After
                 // `H2S_WOKEN_RUN` wakes in a row the task reads all the same.
@@ -614,7 +774,7 @@ H2ServerConn :: struct {
         };
         // The server answered the stream before its body ended.
         if s.final { return; }
-        if s.recvEnded {
+        if s.recvEnded.load(.relaxed) {
             self.resetStream(s.id, H2_STREAM_CLOSED);
             self.cancel(s);
             return;
@@ -627,26 +787,28 @@ H2ServerConn :: struct {
         s.recvWindow -= frame.payload.len;
         ended := (frame.flags & H2_FLAG_END_STREAM) != 0;
         if !self.opts.streamBody {
-            if s.incoming.len + bytes.len > self.opts.maxBody {
+            if s.inbox.len + bytes.len > self.opts.maxBody {
                 self.refuse(s, 413);
                 return;
             }
-            h2Put(*s.incoming, bytes);
+            h2Put(*s.inbox, bytes);
             if ended {
-                s.recvEnded = true;
+                s.recvEnded.store(true, .relaxed);
                 self.start(s);
                 return;
             }
             self.handBack(s, frame.payload.len);
             return;
         }
-        h2Put(*s.incoming, bytes);
-        if ended { s.recvEnded = true; }
-        self.handBack(s, frame.payload.len - bytes.len);
-        if s.waitRecv {
-            s.waitRecv = false;
-            io.wakeWord(*s.word);
+        if s.started {
+            s.inRing.put(self.a, bytes);
+        } else {
+            h2Put(*s.inbox, bytes);
+            s.uncounted += bytes.len;
         }
+        if ended { s.recvEnded.store(true, .seqCst); }
+        self.handBack(s, frame.payload.len - bytes.len);
+        if s.started { s.wakeRecv(); }
     }
 
     headerFrame :: (self: *H2ServerConn, frame: H2Frame) -> !H2Err {
@@ -683,16 +845,13 @@ H2ServerConn :: struct {
         fields := try self.decoder.fields(block);
         if t := self.find(id) {
             if t.final { return; }
-            if !end or t.recvEnded { raise .Protocol; }
-            t.recvEnded = true;
+            if !end or t.recvEnded.load(.relaxed) { raise .Protocol; }
+            t.recvEnded.store(true, .seqCst);
             if !self.opts.streamBody {
                 self.start(t);
                 return;
             }
-            if t.waitRecv {
-                t.waitRecv = false;
-                io.wakeWord(*t.word);
-            }
+            if t.started { t.wakeRecv(); }
             return;
         }
         if id <= self.lastStream { return; }
@@ -751,35 +910,69 @@ H2ServerConn :: struct {
     }
 
     // The handler of `s` starts once the frames of the read are taken.
-    // The mutex is free while the task starts, since a task that runs inline
-    // takes it.
     start :: (self: *H2ServerConn, s: *H2ServerStream) {
         s.group = .{};
         self.toStart.append(s);
     }
 
+    // A stream from `spare` keeps its buffers, its arena and its rings,
+    // which `recycleStream` emptied, and takes the start value of each
+    // other field.
     takeStream :: (self: *H2ServerConn, id: i64, end: bool) -> *H2ServerStream {
-        s : *H2ServerStream = null;
-        if self.spare.len > 0 {
-            s = self.spare.items[self.spare.len - 1];
-            self.spare.items.len -= 1;
-            s.* = H2ServerStream{
-                conn = self, id = id, canceled = atomic.Atomic(bool).init(false),
-                meta = s.meta, head = s.head, incoming = s.incoming, inbox = s.inbox,
-                stage = s.stage, data = s.data, arena = s.arena,
-                recvEnded = end, window = .{ send = self.flow.initial },
-            };
-        } else {
-            s = mem.create(self.a, H2ServerStream);
+        if self.spare.len == 0 {
+            s := mem.create(self.a, H2ServerStream);
             s.* = H2ServerStream{
                 conn = self, id = id, canceled = atomic.Atomic(bool).init(false),
                 meta = .{ allocator = self.a }, head = H2Fields.init(self.a),
-                incoming = .{ allocator = self.a }, inbox = .{ allocator = self.a },
-                stage = .{ allocator = self.a }, data = .{ allocator = self.a },
                 arena = mem.Arena.init(self.a, H2S_ARENA),
-                recvEnded = end, window = .{ send = self.flow.initial },
+                inbox = .{ allocator = self.a }, stage = .{ allocator = self.a },
+                inConsumed = atomic.Atomic(i64).init(0), windowUnacked = atomic.Atomic(i64).init(0),
+                attnQueued = atomic.Atomic(u32).init(0),
+                waitRecv = atomic.Atomic(u32).init(0), waitSend = atomic.Atomic(u32).init(0),
+                recvEnded = atomic.Atomic(bool).init(end), headGiven = atomic.Atomic(bool).init(false),
+                window = .{ send = self.flow.initial },
             };
+            return s;
         }
+        s := self.spare.items[self.spare.len - 1];
+        self.spare.items.len -= 1;
+        s.id = id;
+        s.at = 0;
+        s.canceled.store(false, .relaxed);
+        s.started = false;
+        s.complete = false;
+        s.group = .{};
+        s.doneNext = null;
+        s.method = "";
+        s.path = "";
+        s.authority = "";
+        s.inAt = 0;
+        s.uncounted = 0;
+        s.took = 0;
+        s.inConsumed.store(0, .relaxed);
+        s.askedAt = 0;
+        s.inCounted = 0;
+        s.windowUnacked.store(0, .relaxed);
+        s.reserved = null;
+        s.attnNext = null;
+        s.attnQueued.store(0, .relaxed);
+        s.waitRecv.store(0, .relaxed);
+        s.waitSend.store(0, .relaxed);
+        s.recvEnded.store(end, .relaxed);
+        s.deadline = null;
+        s.failed = false;
+        s.recvWindow = H2_DEFAULT_WINDOW;
+        s.window = .{ send = self.flow.initial };
+        s.headSent = false;
+        s.sendEnded = false;
+        s.reset = false;
+        s.final = false;
+        s.tail = .[];
+        s.tailAt = 0;
+        s.trailersDue = false;
+        s.blocked = false;
+        s.headGiven.store(false, .relaxed);
+        s.given = .{};
         s
     }
 
@@ -790,10 +983,10 @@ H2ServerConn :: struct {
         } else {
             s.arena.reset();
         }
-        keepBuf(*s.incoming, self.a);
         keepBuf(*s.inbox, self.a);
         keepBuf(*s.stage, self.a);
-        keepBuf(*s.data, self.a);
+        s.inRing.reset(self.a, H2S_BUF_KEEP);
+        s.outRing.reset(self.a, H2S_BUF_KEEP);
         if s.head.text.cap > 16384 or s.head.views.cap > 256 {
             s.head.deinit();
             s.head = H2Fields.init(self.a);
@@ -843,8 +1036,6 @@ H2ServerConn :: struct {
         }
         if s.blocked { dropFrom(*self.blockedStreams, s); }
         s.blocked = false;
-        if s.queued { dropFrom(*self.attention, s); }
-        s.queued = false;
     }
 
     find :: (self: *H2ServerConn, id: i64) -> ?*H2ServerStream {
@@ -916,9 +1107,9 @@ H2ServerConn :: struct {
         if frame.kind <= H2_CONTINUATION { raise .Protocol; }
     }
 
-    // Cancels the handler of `s` and waits until it returned, with the
-    // mutex free for the handler. Then `s` ends. A stream whose handler
-    // returned ends at once: no byte of it goes out after the reset.
+    // Cancels the handler of `s` and waits until it returned. Then `s` ends.
+    // A stream whose handler returned ends at once: no byte of it goes out
+    // after the reset.
     cancel :: (self: *H2ServerConn, s: *H2ServerStream) {
         self.flag(s);
         if s.final {
@@ -930,14 +1121,12 @@ H2ServerConn :: struct {
             self.finish(s);
             return;
         }
-        self.mu.unlock();
         s.group.cancel();
-        self.mu.lockUncancelable();
         self.takeWork();
     }
 
     flag :: (self: *H2ServerConn, s: *H2ServerStream) {
-        s.recvEnded = true;
+        s.recvEnded.store(true, .seqCst);
         s.canceled.store(true, .release);
         io.wakeWord(*s.word);
     }
@@ -952,27 +1141,27 @@ H2ServerConn :: struct {
 
     // Takes the work that the handlers gave: the read bytes and the given
     // bytes of running handlers, then the streams whose handler returned,
-    // oldest first.
+    // oldest first. A handler puts its stream on `attention` before it puts
+    // it on `done`: `done` is taken first, so no stream that ends here is
+    // still on `attention`.
     takeWork :: (self: *H2ServerConn) {
-        if self.attention.len > 0 {
-            list := self.attention;
-            self.attention = self.attending;
-            self.attending = list;
-            for s in self.attending.items {
-                s.queued = false;
-                if s.canceled.load(.acquire) or self.dead.load(.relaxed) { continue; }
-                if s.taken > 0 {
-                    n := s.taken;
-                    s.taken = 0;
-                    self.handBack(s, n);
-                }
-                self.pump(s);
+        newest := self.done.swap(null, .acqRel);
+        g := self.attention.swap(null, .acqRel);
+        while t := g {
+            g = t.attnNext;
+            t.attnNext = null;
+            t.attnQueued.store(0, .seqCst);
+            if t.canceled.load(.acquire) or self.dead.load(.relaxed) { continue; }
+            n := t.inConsumed.load(.acquire) - t.inCounted;
+            if n > 0 {
+                t.inCounted += n;
+                self.handBack(t, n);
             }
-            self.attending.clear();
+            self.pump(t);
         }
-        newest := self.done.swap(null, .acqRel) ?? { return; };
+        if newest == null { return; }
         oldest : ?*H2ServerStream = null;
-        g : ?*H2ServerStream = newest;
+        g = newest;
         while t := g {
             g = t.doneNext;
             t.doneNext = oldest;
@@ -1003,7 +1192,7 @@ H2ServerConn :: struct {
         r := *s.resp;
         s.trailersDue = r.trailers.len > 0 or r.h2Trailers.len > 0;
         if s.method != "HEAD" { s.tail = r.body; }
-        if !s.headSent and !s.headGiven {
+        if !s.headSent and !s.headGiven.load(.relaxed) {
             if s.trailersDue or r.streamed {
                 self.sendHead(s, r.status, r.contentType, r.h2Headers.items, r.extraHeaders, null, false);
             } else {
@@ -1018,12 +1207,12 @@ H2ServerConn :: struct {
     // on `blockedStreams`.
     pump :: (self: *H2ServerConn, s: *H2ServerStream) {
         if s.canceled.load(.acquire) or self.dead.load(.relaxed) { return; }
-        if !s.headSent and s.headGiven {
+        if !s.headSent and s.headGiven.load(.acquire) {
             h := s.given;
             self.sendHead(s, h.status, h.contentType, h.fields, h.extra, null, false);
         }
         while true {
-            dataLeft := s.data.len - s.dataAt;
+            one, two, dataLeft := s.outRing.view();
             left := dataLeft + (s.tail.len - s.tailAt);
             if left == 0 { break; }
             room := self.flow.room(*s.window, self.peerMaxFrame);
@@ -1034,40 +1223,35 @@ H2ServerConn :: struct {
                 }
                 break;
             }
-            n := 0;
-            bytes : []u8 = .[];
             if dataLeft > 0 {
-                n = h2Min(dataLeft, room);
-                bytes = s.data.items[s.dataAt .. s.dataAt + n];
-            } else {
-                n = h2Min(left, room);
-                bytes = s.tail[s.tailAt .. s.tailAt + n];
+                n := h2Min(one.len + two.len, room);
+                last := s.final and !s.trailersDue and n == left;
+                head := h2FrameHead(n, H2_DATA, if last then H2_FLAG_END_STREAM else 0, s.id);
+                h2Put(*self.out, head[..]);
+                k := h2Min(n, one.len);
+                h2Put(*self.out, one[0 .. k]);
+                if n > k { h2Put(*self.out, two[0 .. n - k]); }
+                self.flow.spend(*s.window, n);
+                s.outRing.take(n);
+                if last { s.sendEnded = true; }
+                continue;
             }
+            n := h2Min(left, room);
             last := s.final and !s.trailersDue and n == left;
-            self.queueFrame(H2_DATA, if last then H2_FLAG_END_STREAM else 0, s.id, bytes);
+            self.queueFrame(H2_DATA, if last then H2_FLAG_END_STREAM else 0, s.id, s.tail[s.tailAt .. s.tailAt + n]);
             self.flow.spend(*s.window, n);
-            if dataLeft > 0 {
-                s.dataAt += n;
-                if s.dataAt == s.data.len {
-                    s.data.clear();
-                    s.dataAt = 0;
-                }
-            } else {
-                s.tailAt += n;
-            }
+            s.tailAt += n;
             if last { s.sendEnded = true; }
         }
-        if s.waitSend and s.data.len - s.dataAt < H2S_OUT_HIGH { io.wakeWord(*s.word); }
+        if s.outRing.queued() < H2S_OUT_HIGH { s.wakeSend(); }
         if !s.final or s.blocked { return; }
         if !s.sendEnded {
             if s.trailersDue {
                 r := *s.resp;
-                push .{ allocator = s.arena } {
-                    self.block.clear();
-                    self.encoder.beginBlock(*self.block);
-                    for h in r.h2Trailers.items { emitH2Field(*self.encoder, *self.block, h.name, h.value); }
-                    if r.trailers.len > 0 { lines(*self.encoder, *self.block, r.trailers); }
-                }
+                self.block.clear();
+                self.encoder.beginBlock(*self.block);
+                for h in r.h2Trailers.items { emitH2Field(*self.encoder, *self.block, h.name, h.value); }
+                if r.trailers.len > 0 { lines(*self.encoder, *self.block, r.trailers); }
                 self.queueBlock(s.id, self.block.items, true);
             } else {
                 self.queueFrame(H2_DATA, H2_FLAG_END_STREAM, s.id, .[]);
@@ -1090,24 +1274,22 @@ H2ServerConn :: struct {
     // Queues the head of the response of `s`, with a content-length where
     // `length` holds one.
     sendHead :: (self: *H2ServerConn, s: *H2ServerStream, status: i64, contentType: string, fields: []H2Header, extra: string, length: ?i64, end: bool) {
-        push .{ allocator = s.arena } {
-            self.block.clear();
-            self.encoder.beginBlock(*self.block);
-            if status == 200 {
-                self.block.append(0x88);
-            } else {
-                digits : [20]u8 = ---;
-                self.encoder.field(*self.block, ":status", decimal(status, digits[..]));
-            }
-            if contentType.len > 0 { self.encoder.field(*self.block, "content-type", contentType); }
-            if n := length {
-                lenDigits : [20]u8 = ---;
-                self.encoder.field(*self.block, "content-length", decimal(n, lenDigits[..]), false);
-            }
-            if self.opts.serverName.len > 0 { self.encoder.field(*self.block, "server", self.opts.serverName); }
-            for h in fields { emitH2Field(*self.encoder, *self.block, h.name, h.value); }
-            if extra.len > 0 { lines(*self.encoder, *self.block, extra); }
+        self.block.clear();
+        self.encoder.beginBlock(*self.block);
+        if status == 200 {
+            self.block.append(0x88);
+        } else {
+            digits : [20]u8 = ---;
+            self.encoder.field(*self.block, ":status", decimal(status, digits[..]));
         }
+        if contentType.len > 0 { self.encoder.field(*self.block, "content-type", contentType); }
+        if n := length {
+            lenDigits : [20]u8 = ---;
+            self.encoder.field(*self.block, "content-length", decimal(n, lenDigits[..]), false);
+        }
+        if self.opts.serverName.len > 0 { self.encoder.field(*self.block, "server", self.opts.serverName); }
+        for h in fields { emitH2Field(*self.encoder, *self.block, h.name, h.value); }
+        if extra.len > 0 { lines(*self.encoder, *self.block, extra); }
         self.queueBlock(s.id, self.block.items, end);
         s.headSent = true;
         if end { s.sendEnded = true; }
@@ -1116,10 +1298,13 @@ H2ServerConn :: struct {
     // Counts `n` bytes of `s` taken in, and hands the window back to the
     // peer once half of it is used, while the peer can still send.
     handBack :: (self: *H2ServerConn, s: *H2ServerStream, n: i64) {
-        if s.recvEnded { return; }
-        back := s.window.handBack(n) ?? { return; };
-        self.windowUpdate(s.id, back);
-        s.recvWindow += back;
+        if s.recvEnded.load(.relaxed) { return; }
+        back := s.window.handBack(n);
+        s.windowUnacked.store(s.window.unacked, .relaxed);
+        if b := back {
+            self.windowUpdate(s.id, b);
+            s.recvWindow += b;
+        }
     }
 
     queueFrame :: (self: *H2ServerConn, kind: i64, flags: i64, stream: i64, payload: []u8) {
@@ -1176,21 +1361,18 @@ H2ServerConn :: struct {
     // `s` ends: it leaves the open streams and goes to `spare`.
     finish :: (self: *H2ServerConn, s: *H2ServerStream) {
         self.unlink(s);
-        if !s.recvEnded and !s.reset and !self.dead.load(.relaxed) { self.resetStream(s.id, H2_NO_ERROR); }
+        if !s.recvEnded.load(.relaxed) and !s.reset and !self.dead.load(.relaxed) { self.resetStream(s.id, H2_NO_ERROR); }
         self.recycleStream(s);
     }
 
-    // The end of the connection's task, which holds the mutex: each handler
-    // is canceled and returns, and the session, the buffers and the
-    // connection go.
+    // The end of the connection's task: each handler is canceled and
+    // returns, and the session, the buffers and the connection go.
     end :: (self: *H2ServerConn) {
         self.dead.store(true, .release);
         for s in self.streams.items { self.flag(s); }
-        self.mu.unlock();
         for s in self.streams.items {
             if s.started { s.group.cancel(); }
         }
-        self.mu.lockUncancelable();
         self.takeWork();
         while self.streams.len > 0 { self.finish(self.streams.items[0]); }
         for s in self.spare.items { freeStream(s); }
@@ -1210,27 +1392,24 @@ H2ServerConn :: struct {
         self.block.deinit();
         self.fragments.deinit();
         self.streams.deinit();
-        self.attention.deinit();
-        self.attending.deinit();
         self.toStart.deinit();
         self.blockedStreams.deinit();
         self.pumping.deinit();
-        self.mu.unlock();
         self.release();
     }
 
     // The handler of `s` returned: `s` goes on `done`, and the connection's
-    // task wakes. The handler touches `s` no more.
+    // task wakes where it waits. The handler touches `s` no more.
     // A stream that finds the list not empty wakes nobody: the stream
-    // before it wakes the task once it is on the list.
+    // before it woke the task once it was on the list.
     post :: (self: *H2ServerConn, s: *H2ServerStream) {
         cur : ?*H2ServerStream = null;
         while true {
             cur = self.done.load(.acquire);
             s.doneNext = cur;
-            if self.done.compareExchange(cur, s, .release, .relaxed) == null { break; }
+            if self.done.compareExchange(cur, s, .seqCst, .relaxed) == null { break; }
         }
-        if cur == null { self.kick(); }
+        if cur == null { self.rouse(); }
     }
 }
 
@@ -1245,10 +1424,10 @@ private freeStream :: (s: *H2ServerStream) {
     s.arena.deinit();
     s.meta.deinit();
     s.head.deinit();
-    s.incoming.deinit();
     s.inbox.deinit();
     s.stage.deinit();
-    s.data.deinit();
+    s.inRing.reset(a, -1);
+    s.outRing.reset(a, -1);
     a.deallocBytes(s);
 }
 
@@ -1288,22 +1467,33 @@ impl BodyStream for H2ServerStream {
         0
     }
 
-    // The bytes stay valid until the next call on the stream.
+    // The bytes stay valid until the next call on the stream. They are the
+    // bytes of `inRing` in place where `inbox` is empty and they are in one
+    // piece, and else `inbox`, which takes the bytes of `inRing`.
     peek :: (self: *H2ServerStream) -> ([]u8, bool, !BodyErr) {
         try self.check();
         if self.complete { return self.inbox.items[self.inAt..], true; }
-        conn := self.conn;
-        conn.mu.lockUncancelable();
-        self.take();
-        ended := self.recvEnded;
-        wake := self.ask() and conn.takeWaiting();
-        conn.mu.unlock();
-        if wake { conn.kick(); }
+        // The connection stores the end after the last bytes.
+        ended := self.recvEnded.load(.acquire);
+        if self.inAt == self.inbox.len {
+            one, two, all := self.inRing.view();
+            if one.len == all {
+                self.ask();
+                return one, ended;
+            }
+        }
+        self.drain();
+        self.ask();
         return self.inbox.items[self.inAt..], ended;
     }
 
     consume :: (self: *H2ServerStream, n: i64) {
         if n <= 0 { return; }
+        if self.inAt == self.inbox.len {
+            self.inRing.take(n);
+            self.took += n;
+            return;
+        }
         pending := self.inbox.len - self.inAt;
         counted := pending - self.uncounted;
         self.inAt += n;
@@ -1318,35 +1508,41 @@ impl BodyStream for H2ServerStream {
         }
     }
 
+    // The bytes of `inbox` count for the window while the handler waits.
     waitData :: (self: *H2ServerStream) -> !BodyErr {
         try self.check();
-        conn := self.conn;
         self.took += self.uncounted;
         self.uncounted = 0;
-        conn.mu.lockUncancelable();
-        moved := self.take();
-        wake := self.ask() and conn.takeWaiting();
-        if moved > 0 or self.recvEnded {
-            conn.mu.unlock();
-            if wake { conn.kick(); }
+        moved := self.drain();
+        self.ask();
+        if moved > 0 or self.recvEnded.load(.acquire) { return; }
+        seen := @atomicLoad(u32, *self.word, .acquire);
+        // The `.seqCst` pair with `wakeRecv`: either the connection sees the
+        // wait, or this load sees its bytes or its end.
+        self.waitRecv.store(1, .seqCst);
+        if self.inRing.w.load(.seqCst) != self.inRing.r.load(.relaxed) or self.recvEnded.load(.seqCst) {
+            self.waitRecv.store(0, .relaxed);
             return;
         }
-        self.waitRecv = true;
-        seen := @atomicLoad(u32, *self.word, .acquire);
-        conn.mu.unlock();
-        if wake { conn.kick(); }
         self.wait(seen) catch { raise .Canceled; };
         try self.check();
     }
 
     write :: (self: *H2ServerStream, resp: *Response, bytes: []u8) -> !BodyErr {
         try self.check();
-        try self.give(resp, bytes, false);
+        try self.give(resp, bytes, null);
     }
 
-    // The bytes stay the handler's until `commit`.
+    // The bytes stay the handler's until `commit`. They are in `outRing`
+    // where they fit in one piece of it, and else in `stage`.
     reserve :: (self: *H2ServerStream, resp: *Response, n: i64) -> ([]u8, !BodyErr) {
         try self.check();
+        if self.outRing.room() < n { self.outRing.grow(self.conn.a, n); }
+        if p := self.outRing.span(n) {
+            self.reserved = n;
+            return string{ ptr = p, len = n };
+        }
+        self.reserved = null;
         self.stage.clear();
         self.stage.ensureCapacity(n);
         self.stage.items.len = n;
@@ -1355,7 +1551,13 @@ impl BodyStream for H2ServerStream {
 
     commit :: (self: *H2ServerStream, resp: *Response) -> !BodyErr {
         try self.check();
-        try self.give(resp, self.stage.items, true);
+        if n := self.reserved {
+            self.reserved = null;
+            try self.give(resp, .[], n);
+            return;
+        }
+        try self.give(resp, self.stage.items, null);
+        self.stage.clear();
     }
 
     setDeadline :: (self: *H2ServerStream, deadlineNs: ?i64) {
@@ -1377,96 +1579,105 @@ private wait :: ufcs (self: *H2ServerStream, seen: u32) -> !IoErr.Canceled {
     try context.io.futexWait(*self.word, seen, io.untilNs(self.deadline));
 }
 
-// Under `conn.mu`: moves the bytes of `incoming` to `inbox`, and gives
-// their count.
-private take :: ufcs (self: *H2ServerStream) -> i64 {
-    n := self.incoming.len;
-    if n == 0 { return 0; }
-    if self.inAt == self.inbox.len {
-        self.inbox.clear();
-        self.inAt = 0;
-        list := self.inbox;
-        self.inbox = self.incoming;
-        self.incoming = list;
-    } else {
-        if self.inAt >= 4096 and self.inAt * 2 >= self.inbox.len {
+// The handler: moves the bytes of `inRing` to `inbox`, and gives their
+// count.
+private drain :: ufcs (self: *H2ServerStream) -> i64 {
+    moved := 0;
+    while true {
+        one, two, all := self.inRing.view();
+        if all == 0 { break; }
+        if self.inAt == self.inbox.len {
+            self.inbox.items.len = 0;
+            self.inAt = 0;
+        } else if self.inAt >= 4096 and self.inAt * 2 >= self.inbox.len {
             rest := self.inbox.len - self.inAt;
             c.memmove(self.inbox.items.ptr, *self.inbox.items.ptr[self.inAt], rest);
             self.inbox.items.len = rest;
             self.inAt = 0;
         }
-        h2Put(*self.inbox, self.incoming.items);
-        self.incoming.clear();
+        h2Put(*self.inbox, one);
+        h2Put(*self.inbox, two);
+        self.inRing.take(one.len + two.len);
+        moved += one.len + two.len;
     }
-    self.uncounted += n;
-    n
+    self.uncounted += moved;
+    moved
 }
 
-// Under `conn.mu`: hands the read bytes to the connection. True where the
-// connection must wake to see them.
-// The connection sees the bytes once they reach half of the window of the
-// stream, where it hands the window back.
-private ask :: ufcs (self: *H2ServerStream) -> bool {
-    if self.took == 0 or self.recvEnded { return false; }
-    self.taken += self.took;
+// The handler: adds the read bytes to `inConsumed`, and puts the stream on
+// `conn.attention` once the bytes that the connection did not hand back
+// reach half of the window of the stream. The window counts the bytes that
+// the connection took in for the stream too, as of a padded DATA frame.
+private ask :: ufcs (self: *H2ServerStream) {
+    if self.took == 0 or self.recvEnded.load(.relaxed) { return; }
+    total := self.inConsumed.load(.relaxed) + self.took;
+    self.inConsumed.store(total, .release);
     self.took = 0;
-    // The window counts the bytes that the connection took in for the
-    // stream too, as of a padded DATA frame.
-    if self.taken + self.window.unacked < H2_DEFAULT_WINDOW / 2 { return false; }
-    self.attend()
+    if total - self.askedAt + self.windowUnacked.load(.relaxed) < H2_DEFAULT_WINDOW / 2 { return; }
+    self.askedAt = total;
+    self.attend();
 }
 
-// Under `conn.mu`: puts the stream on `conn.attention`. True where it was
-// not on it.
-private attend :: ufcs (self: *H2ServerStream) -> bool {
-    if self.queued { return false; }
-    self.queued = true;
-    self.conn.attention.append(self);
-    true
+// The handler: puts the stream on `conn.attention` where it is not on it.
+// A stream that finds the list not empty wakes nobody.
+private attend :: ufcs (self: *H2ServerStream) {
+    if self.attnQueued.swap(1, .seqCst) != 0 { return; }
+    conn := self.conn;
+    cur : ?*H2ServerStream = null;
+    while true {
+        cur = conn.attention.load(.acquire);
+        self.attnNext = cur;
+        if conn.attention.compareExchange(cur, self, .seqCst, .relaxed) == null { break; }
+    }
+    if cur == null { conn.rouse(); }
+}
+
+// The connection: wakes the handler where it waits for bytes. The
+// `.seqCst` pair with `waitData`.
+private wakeRecv :: ufcs (self: *H2ServerStream) {
+    if self.waitRecv.load(.seqCst) != 0 and self.waitRecv.swap(0, .relaxed) != 0 { io.wakeWord(*self.word); }
+}
+
+// The connection: wakes the handler where it waits for room. The `.seqCst`
+// pair with `give`.
+private wakeSend :: ufcs (self: *H2ServerStream) {
+    if self.waitSend.load(.seqCst) != 0 and self.waitSend.swap(0, .relaxed) != 0 { io.wakeWord(*self.word); }
 }
 
 // Gives `bytes` of the body of `resp` to the connection, with the head of
-// `resp` where it is the first. `swap` gives `stage` itself where no given
-// byte waits. Parks while the bytes of the stream that wait reach
-// H2S_OUT_HIGH.
-private give :: ufcs (self: *H2ServerStream, resp: *Response, bytes: []u8, swap: bool) -> !BodyErr {
+// `resp` where it is the first. `reserved` gives the count of bytes of the
+// last `reserve` in `outRing` instead. Parks while the bytes of the stream
+// that wait reach H2S_OUT_HIGH.
+private give :: ufcs (self: *H2ServerStream, resp: *Response, bytes: []u8, reserved: ?i64) -> !BodyErr {
     conn := self.conn;
-    conn.mu.lockUncancelable();
-    if !self.headGiven {
-        self.headGiven = true;
+    if !self.headGiven.load(.relaxed) {
         self.given = H2GivenHead{
             status = resp.status, contentType = resp.contentType,
             fields = resp.h2Headers.items, extra = resp.extraHeaders,
         };
+        self.headGiven.store(true, .release);
     }
-    if swap and self.dataAt == self.data.len {
-        self.data.clear();
-        self.dataAt = 0;
-        list := self.data;
-        self.data = self.stage;
-        self.stage = list;
+    if n := reserved {
+        self.outRing.publish(n);
     } else {
-        h2Put(*self.data, bytes);
+        self.outRing.put(conn.a, bytes);
     }
-    if swap { self.stage.clear(); }
-    // A stream that was on `conn.attention` already woke the task.
-    wake := self.attend() and conn.takeWaiting();
+    self.attend();
     canceled := false;
-    while self.data.len - self.dataAt >= H2S_OUT_HIGH and !self.canceled.load(.acquire) and !conn.dead.load(.acquire) {
+    while self.outRing.queued() >= H2S_OUT_HIGH and !self.canceled.load(.acquire) and !conn.dead.load(.acquire) {
         if d := self.deadline { if time.monoNs() >= d { break; } }
-        self.waitSend = true;
         seen := @atomicLoad(u32, *self.word, .acquire);
-        wake = conn.takeWaiting() or wake;
-        conn.mu.unlock();
-        if wake { conn.kick(); }
+        // The `.seqCst` pair with `wakeSend`.
+        self.waitSend.store(1, .seqCst);
+        if self.outRing.w.load(.relaxed) - self.outRing.r.load(.seqCst) < H2S_OUT_HIGH {
+            self.waitSend.store(0, .relaxed);
+            break;
+        }
         self.wait(seen) catch { canceled = true; };
-        conn.mu.lockUncancelable();
-        self.waitSend = false;
+        self.waitSend.store(0, .relaxed);
         if canceled { break; }
-        wake = self.attend() and conn.takeWaiting();
+        self.attend();
     }
-    conn.mu.unlock();
-    if wake { conn.kick(); }
     if canceled { raise .Canceled; }
     try self.check();
 }
@@ -1486,21 +1697,44 @@ private put32 :: (dst: []u8, at: i64, v: i64) {
 // Appends one field to `block`, lowercasing `name` only when it holds ASCII
 // uppercase bytes, and omitting HTTP/1 framing fields.
 private emitH2Field :: (enc: *HpackEncoder, block: *List(u8), name: string, value: string) {
-    key := name;
     for ch in name {
         if ch >= 'A' and ch <= 'Z' {
-            lower := mem.clone(context.allocator, name);
-            for b, k in lower, 0.. {
-                if b >= 'A' and b <= 'Z' { lower[k] = b + ' '; }
-            }
-            key = lower;
-            break;
+            emitLowered(enc, block, name, value);
+            return;
         }
     }
-    if key == "connection" or key == "keep-alive" or key == "proxy-connection" or key == "transfer-encoding" or key == "upgrade" {
+    emitKept(enc, block, name, value);
+}
+
+// Appends the field of `name` in lowercase, which a buffer on the stack
+// holds where it fits and the allocator of the encoder else.
+private emitLowered :: (enc: *HpackEncoder, block: *List(u8), name: string, value: string) {
+    small : [256]u8 = ---;
+    if name.len <= small.len {
+        lowerInto(small[0 .. name.len], name);
+        emitKept(enc, block, small[0 .. name.len], value);
         return;
     }
-    enc.field(block, key, value);
+    a := enc.entries.allocator;
+    lower := mem.alloc(a, u8, name.len);
+    defer mem.free(a, lower);
+    lowerInto(lower, name);
+    emitKept(enc, block, lower, value);
+}
+
+private lowerInto :: (dst: []u8, name: string) {
+    for ch, k in name, 0.. {
+        dst[k] = if ch >= 'A' and ch <= 'Z' then ch + ' ' else ch;
+    }
+}
+
+// Appends the field of the lowercase `name`, where it is no field of
+// HTTP/1 framing or of the connection.
+private emitKept :: (enc: *HpackEncoder, block: *List(u8), name: string, value: string) {
+    if name == "connection" or name == "keep-alive" or name == "proxy-connection" or name == "transfer-encoding" or name == "upgrade" {
+        return;
+    }
+    enc.field(block, name, value);
 }
 
 // Appends each "Name: value\r\n" line of `text` to `block` as a field whose
@@ -1515,16 +1749,9 @@ private lines :: (enc: *HpackEncoder, block: *List(u8), text: string) {
         if e > s and text[e - 1] == '\r' { e -= 1; }
         colon := byteIndex(text, s, e, ':') ?? e;
         if colon == s or colon >= e { continue; }
-        name := mem.clone(context.allocator, string{ ptr = *text.ptr[s], len = colon - s });
-        for ch, k in name, 0.. {
-            if ch >= 'A' and ch <= 'Z' { name[k] = ch + ' '; }
-        }
         v := colon + 1;
         while v < e and (text[v] == ' ' or text[v] == '\t') { v += 1; }
-        if name == "connection" or name == "keep-alive" or name == "proxy-connection" or name == "transfer-encoding" or name == "upgrade" {
-            continue;
-        }
-        enc.field(block, name, string{ ptr = *text.ptr[v], len = e - v });
+        emitLowered(enc, block, string{ ptr = *text.ptr[s], len = colon - s }, string{ ptr = *text.ptr[v], len = e - v });
     }
 }
 
@@ -1570,7 +1797,7 @@ private h2RunStream :: (s: *H2ServerStream) {
         };
         s.resp = Response{ stream = s };
         if !conn.opts.streamBody {
-            req.body = string{ ptr = s.incoming.items.ptr, len = s.incoming.len };
+            req.body = string{ ptr = s.inbox.items.ptr, len = s.inbox.len };
             req.stream = null;
         }
         h := conn.opts.handler;
@@ -1600,6 +1827,6 @@ private pull :: ufcs (self: *H2ServerStream) {
         }
         if n == 0 { return; }
         off += n;
-        if self.method != "HEAD" { self.give(resp, piece[0 .. n], false) catch { return; }; }
+        if self.method != "HEAD" { self.give(resp, piece[0 .. n], null) catch { return; }; }
     }
 }
