@@ -1143,7 +1143,7 @@ H2ServerConn :: struct {
     flag :: (self: *H2ServerConn, s: *H2ServerStream) {
         s.recvEnded.store(true, .seqCst);
         s.canceled.store(true, .release);
-        io.wakeWord(*s.word);
+        s.bump();
     }
 
     // Answers `s` with `status` and its reason, and runs no handler.
@@ -1160,8 +1160,10 @@ H2ServerConn :: struct {
     // it on `done`: `done` is taken first, so no stream that ends here is
     // still on `attention`.
     takeWork :: (self: *H2ServerConn) {
-        newest := self.done.swap(null, .acqRel);
-        g := self.attention.swap(null, .acqRel);
+        newest : ?*H2ServerStream = null;
+        if self.done.load(.relaxed) != null { newest = self.done.swap(null, .acqRel); }
+        g : ?*H2ServerStream = null;
+        if self.attention.load(.relaxed) != null { g = self.attention.swap(null, .acqRel); }
         while t := g {
             g = t.attnNext;
             t.attnNext = null;
@@ -1226,8 +1228,14 @@ H2ServerConn :: struct {
             h := s.given;
             self.sendHead(s, h.status, h.contentType, h.fields, h.extra, null, false);
         }
+        // The handler waits for room only where the bytes that wait reach
+        // H2S_OUT_HIGH. It puts the stream on `attention` after it gives
+        // bytes, so a pump that starts below H2S_OUT_HIGH has no wait to
+        // end.
+        high := false;
         while true {
             one, two, dataLeft := s.outRing.view();
+            if dataLeft >= H2S_OUT_HIGH { high = true; }
             left := dataLeft + (s.tail.len - s.tailAt);
             if left == 0 { break; }
             room := self.flow.room(*s.window, self.peerMaxFrame);
@@ -1249,6 +1257,7 @@ H2ServerConn :: struct {
                 self.flow.spend(*s.window, n);
                 s.outRing.take(n);
                 if last { s.sendEnded = true; }
+                if n == left { break; }
                 continue;
             }
             n := h2Min(left, room);
@@ -1258,7 +1267,7 @@ H2ServerConn :: struct {
             s.tailAt += n;
             if last { s.sendEnded = true; }
         }
-        if s.outRing.queued() < H2S_OUT_HIGH { s.wakeSend(); }
+        if high and s.outRing.queued() < H2S_OUT_HIGH { s.wakeSend(); }
         if !s.final or s.blocked { return; }
         if !s.sendEnded {
             if s.trailersDue {
@@ -1584,8 +1593,8 @@ impl BodyStream for H2ServerStream {
     }
 
     check :: (self: *H2ServerStream) -> !BodyErr {
-        if self.canceled.load(.acquire) { raise .Canceled; }
-        if self.conn.dead.load(.acquire) { raise .Closed; }
+        if self.canceled.load(.relaxed) { raise .Canceled; }
+        if self.conn.dead.load(.relaxed) { raise .Closed; }
         if d := self.deadline {
             if time.monoNs() >= d { raise .Deadline; }
         }
@@ -1651,16 +1660,31 @@ private attend :: ufcs (self: *H2ServerStream) {
     if cur == null { conn.rouse(); }
 }
 
+// The connection: wakes the handler of `s` from its wait on `word`. Only
+// the connection writes `word`, so the bump is a store.
+private bump :: ufcs (self: *H2ServerStream) {
+    @atomicStore(u32, *self.word, @atomicLoad(u32, *self.word, .relaxed) + 1, .release);
+    context.io.futexWake(*self.word, 1);
+}
+
 // The connection: wakes the handler where it waits for bytes. The
-// `.seqCst` pair with `waitData`.
+// `.seqCst` pair with `waitData`. Only the connection clears a wait that
+// the handler marked: a wake bumps the word, so a wait that the handler
+// marked after the load here ends too.
 private wakeRecv :: ufcs (self: *H2ServerStream) {
-    if self.waitRecv.load(.seqCst) != 0 and self.waitRecv.swap(0, .relaxed) != 0 { io.wakeWord(*self.word); }
+    if self.waitRecv.load(.seqCst) != 0 {
+        self.waitRecv.store(0, .relaxed);
+        self.bump();
+    }
 }
 
 // The connection: wakes the handler where it waits for room. The `.seqCst`
 // pair with `give`.
 private wakeSend :: ufcs (self: *H2ServerStream) {
-    if self.waitSend.load(.seqCst) != 0 and self.waitSend.swap(0, .relaxed) != 0 { io.wakeWord(*self.word); }
+    if self.waitSend.load(.seqCst) != 0 {
+        self.waitSend.store(0, .relaxed);
+        self.bump();
+    }
 }
 
 // Gives `bytes` of the body of `resp` to the connection, with the head of
