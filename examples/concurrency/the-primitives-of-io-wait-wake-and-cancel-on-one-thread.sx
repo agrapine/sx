@@ -1,0 +1,160 @@
+// The synchronization types of `io`, the cancel functions, the clocks and
+// the random bytes, on one thread of an `io.Evented`.
+@import "modules/std.sx";
+
+main :: () -> i64 {
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        // A Semaphore: a canceled waiter takes no permit.
+        sem : io.Semaphore = .{};
+        sp := *sem;
+        got := 0;
+        gp := *got;
+        w1 := io.async(||_{ sp } { sp.wait() catch { print("semaphore: canceled waiter\n"); }; });
+        w2 := io.async(||_{ sp, gp } { sp.wait() catch { return; }; gp.* += 1; });
+        io.yield();
+        w1.cancel() catch {};
+        sem.post();
+        w2.await() catch {};
+        print("semaphore: permits taken {}, left {}\n", got, sem.permits);
+
+        // An RwLock: a reader shares it with the holder, and a writer waits
+        // until no reader holds it.
+        rw : io.RwLock = .{};
+        rp := *rw;
+        order : [8]u8 = ---;
+        n := 0;
+        op := *order;
+        np := *n;
+        rw.lockShared() catch {};
+        wr := io.async(||_{ rp, op, np } {
+            rp.lock() catch { return; };
+            op[np.*] = 'W';
+            np.* += 1;
+            rp.unlock();
+        });
+        rd := io.async(||_{ rp, op, np } {
+            rp.lockShared() catch { return; };
+            op[np.*] = 'R';
+            np.* += 1;
+            rp.unlockShared();
+        });
+        io.yield();
+        rw.unlockShared();
+        wr.await() catch {};
+        rd.await() catch {};
+        print("rwlock: order {}\n", string{ ptr = *order[0], len = n });
+
+        // recancel arms the request again for the next cancellation point.
+        rc := io.async(|| -> (i64, !IoErr.Canceled) {
+            for i in 0..100 { io.yield(); }
+            io.checkCancel() catch {
+                print("recancel: requested {}\n", io.cancelRequested());
+                io.recancel();
+                print("recancel: requested again {}\n", io.cancelRequested());
+            };
+            try io.sleep(io.ms(10000));
+            return 1;
+        });
+        io.yield();
+        _ = rc.cancel() catch |e| {
+            print("recancel: the sleep gave {}\n", e);
+            0
+        };
+
+        // An Event: a timed wait, a reset that keeps its waiter, and a set.
+        e : io.Event = .{};
+        epp := *e;
+        r := e.waitTimeout(io.ms(1));
+        print("event: timed wait {}\n", r);
+        woke := false;
+        wp := *woke;
+        ew := io.async(||_{ epp, wp } { epp.wait() catch { return; }; wp.* = true; });
+        io.yield();
+        e.reset();
+        io.yield();
+        print("event: woken by a reset {}\n", woke);
+        e.set();
+        ew.await() catch {};
+        print("event: set {}, waiter woken {}\n", e.isSet(), woke);
+        e.reset();
+        print("event: set after reset {}\n", e.isSet());
+
+        // A Condition: broadcast wakes each waiter, and an uncancelable
+        // waiter waits through a cancel request.
+        m : io.Mutex = .{};
+        cv : io.Condition = .{};
+        go := false;
+        woken := 0;
+        mp := *m;
+        cvp := *cv;
+        gop := *go;
+        wkp := *woken;
+        g : io.Group = .{};
+        for i in 0..3 {
+            g.async(||_{ mp, cvp, gop, wkp } {
+                mp.lockUncancelable();
+                while !gop.* { cvp.wait(mp) catch { mp.unlock(); return; }; }
+                wkp.* += 1;
+                mp.unlock();
+            });
+        }
+        un := io.async(||_{ mp, cvp, gop } -> bool {
+            mp.lockUncancelable();
+            while !gop.* { cvp.waitUncancelable(mp); }
+            mp.unlock();
+            return io.cancelRequested();
+        });
+        io.yield();
+        bc := io.async(||_{ mp, cvp, gop } {
+            io.yield();
+            mp.lockUncancelable();
+            gop.* = true;
+            mp.unlock();
+            cvp.broadcast();
+        });
+        saw := un.cancel() catch false;
+        bc.await() catch {};
+        g.await() catch {};
+        print("condition: woken by broadcast {}, uncancelable waiter saw the request {}\n", woken, saw);
+
+        // A Queue: a producer waits while it is full, and close ends both.
+        buf : [1]i64 = ---;
+        q := io.Queue(i64).init(.{ ptr = *buf[0], len = 1 });
+        qp := *q;
+        q.putOne(1) catch {};
+        pr := io.async(||_{ qp } { qp.putOne(2) catch { return; }; });
+        io.yield();
+        print("queue: full, length {}\n", q.len);
+        a := q.getOne() catch 0;
+        pr.await() catch {};
+        b := q.getOne() catch 0;
+        print("queue: got {} {}\n", a, b);
+        q.close();
+        _ = q.getOne() catch |err| {
+            print("queue: get after close {}\n", err);
+            0
+        };
+        q.putOne(3) catch |err| { print("queue: put after close {}\n", err); };
+
+        // A group task that runs at the same time as its caller.
+        hit := false;
+        hp := *hit;
+        cg : io.Group = .{};
+        cg.concurrent(||_{ hp } { hp.* = true; }) catch { print("no concurrent\n"); };
+        cg.await() catch {};
+        print("group concurrent ran {}\n", hit);
+
+        res := io.clockResolution();
+        print("clock resolution in (0, 1 s): {}\n", res.ns > 0 and res.ns < 1_000_000_000);
+        bytes : [32]u8 = ---;
+        for i in 0..32 { bytes[i] = 0; }
+        io.randomSecure(bytes[..]);
+        zero := true;
+        for i in 0..32 { if bytes[i] != 0 { zero = false; } }
+        print("secure random bytes all zero: {}\n", zero);
+    }
+    ev.deinit();
+    0
+}
