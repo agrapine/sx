@@ -187,9 +187,9 @@ evented :: scope {
         idle: atomic.Atomic(u32) = .{ value = 0 };
         // The first fiber waits here for its own thread at `deinit`.
         home: atomic.Atomic(?*Fiber) = .{ value = null };
-        // In `.stealing`, the index + 1 of an idle worker that asks this one
-        // for half of its FIFO list, or 0.
-        wanted: atomic.Atomic(i64) = .{ value = 0 };
+        // In `.stealing`, an idle worker that asks this one for half of its
+        // FIFO list.
+        wanted: atomic.Atomic(?*Worker) = .{ value = null };
         gap0: [park.LINE]u8 = ---;
         core: *Core = null;
         index: i64 = 0;
@@ -290,7 +290,11 @@ evented :: scope {
 
         // Makes the calling code the first fiber of the core, on thread 0.
         setup :: (self: *Core) -> !IoErr.Failed {
-            if limit := self.syncLimit { self.syncFree.store(limit.(u32), .relaxed); }
+            if l := self.threadLimit { if l < 0 { raise .Failed; } }
+            if limit := self.syncLimit {
+                if limit <= 0 or limit > 4294967295 { raise .Failed; }
+                self.syncFree.store(limit.(u32), .relaxed);
+            }
             n := self.threadCap() + 1;
             block := self.allocator.allocBytes(n * @sizeOf(WorkerSlot) + park.LINE);
             if block == null { raise .Failed; }
@@ -311,14 +315,14 @@ evented :: scope {
                 w.yieldHead = null;
                 w.yieldTail = null;
                 w.yieldCount = 0;
-                w.wanted = .{ value = 0 };
+                w.wanted = .{ value = null };
                 w.ready = .{ value = null };
                 w.free = null;
                 w.freeCount = 0;
                 w.turns = 0;
                 w.home = .{ value = null };
-                w.timers = .{};
-                w.fdSlots = .{};
+                w.timers = .{ allocator = self.allocator };
+                w.fdSlots = .{ allocator = self.allocator };
                 w.wakes = .{ value = null };
                 w.idle = .{ value = 0 };
                 w.thread = 0;
@@ -326,7 +330,7 @@ evented :: scope {
                 w.seeded = false;
             }
             w0 := workerAt(self, 0);
-            lp, e := openLoop(self.backend);
+            lp, e := openLoop(self.allocator, self.backend);
             if e {
                 self.dropWorkers();
                 raise .Failed;
@@ -764,6 +768,9 @@ evented :: scope {
                 return .timedOut;
             };
             if takeRequest(f) { raise .Canceled; }
+            // A descriptor that is not open is ready: the next call on it
+            // gives the error.
+            if fd < 0 { return .ready; }
             cancelable := f.protection == .unblocked;
             while true {
                 f.fd = fd;
@@ -794,6 +801,7 @@ evented :: scope {
                 return r;
             };
             if takeRequest(f) { raise .Canceled; }
+            if fd < 0 { return .ready; }
             rec : park.Waiter = .{ addr = word, kind = .fiber, fiber = f, owner = self, claim = claimEntry, ready = readyEntry };
             f.fd = fd;
             f.wantRead = wants.read;
@@ -889,7 +897,16 @@ evented :: scope {
         }
     }
 
-    openLoop :: (backend: ?Backend) -> (event.Loop, !event.Error) {
+    // The loop keeps the allocator of the core, never the allocator of the
+    // fiber that starts a worker.
+    openLoop :: (alloc: Allocator, backend: ?Backend) -> (event.Loop, !event.Error) {
+        push .{ allocator = alloc } {
+            lp := try openBackend(backend);
+            return lp;
+        }
+    }
+
+    openBackend :: (backend: ?Backend) -> (event.Loop, !event.Error) {
         b := backend ?? {
             lp := try event.Loop.init();
             return lp;
@@ -945,7 +962,7 @@ evented :: scope {
     // empty or the worker ran `POLL_EVERY` fibers since its last poll.
     switchOut :: (f: *Fiber) {
         w := currentWorker();
-        if w.wanted.load(.relaxed) != 0 { share(w); }
+        if w.core.mode == .stealing and w.wanted.load(.relaxed) != null { share(w); }
         w.prev = f;
         n : *Fiber = null;
         if w.turns < POLL_EVERY { n = popLocal(w); }
@@ -1152,8 +1169,8 @@ evented :: scope {
             w.turns = 0;
             timeout : i64 = -1;
             if d := nearestTimer(w) {
-                left := d - time.monoNs();
-                timeout = if left <= 0 then 0 else (left + 999999) / 1000000;
+                left := park.leftOf(d) ?? 0;
+                timeout = if left == 0 then 0 else left / 1000000 + 1;
             }
             n : i64 = 0;
             if busy {
@@ -1182,6 +1199,7 @@ evented :: scope {
 
     hasWork :: (w: *Worker) -> bool {
         if w.runHead != null or w.yieldHead != null { return true; }
+        if w.core.stopping.load(.acquire) == 1 { return true; }
         if w.ready.load(.acquire) != null { return true; }
         if w.home.load(.acquire) != null { return true; }
         if w.wakes.load(.seqCst) != null { return true; }
@@ -1220,11 +1238,12 @@ evented :: scope {
     // Gives the older half of the FIFO list of `w` to the idle worker that
     // asked for it, and wakes that worker. Where that worker got other work
     // meanwhile, the fibers go back to the front of the list.
+    // A worker with fewer than 2 ready fibers keeps the ask for a later
+    // switch.
     share :: (w: *Worker) {
-        r := w.wanted.swap(0, .acquire);
-        if r == 0 { return; }
         k := w.runCount.load(.relaxed) / 2;
         if k == 0 { return; }
+        v := w.wanted.swap(null, .acquire) ?? { return; };
         // Newest first: `takeBatch` of the thief gives the oldest first.
         chain : *Fiber = null;
         for i in 0..k {
@@ -1232,7 +1251,6 @@ evented :: scope {
             f.next = chain;
             chain = f;
         }
-        v := workerAt(w.core, r - 1);
         if v.ready.compareExchange(null, chain, .release, .relaxed) == null {
             v.loop.wake();
             return;
@@ -1325,8 +1343,7 @@ evented :: scope {
             v := workerAt(core, w.stealAt);
             if v == w { continue; }
             if v.runCount.load(.relaxed) < 2 { continue; }
-            _ = v.wanted.compareExchange(0, w.index + 1, .relaxed, .relaxed);
-            break;
+            if v.wanted.compareExchange(null, w, .relaxed, .relaxed) == null { break; }
         }
         return takeYielded(w);
     }
@@ -1399,7 +1416,7 @@ evented :: scope {
             return false;
         }
         v := workerAt(core, n);
-        lp, e := openLoop(core.backend);
+        lp, e := openLoop(core.allocator, core.backend);
         if e {
             core.spawnLock.unlock();
             return false;
