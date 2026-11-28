@@ -295,8 +295,6 @@ H2ServerStream :: struct {
     // Written by the handler: all bytes it read. The connection gives
     // their window back.
     inConsumed: atomic.Atomic(i64);
-    // The handler's: `inConsumed` at its last call for the window.
-    askedAt: i64 = 0;
     // The connection's: the bytes of `inConsumed` whose window it counted.
     inCounted: i64 = 0;
     // Written by the connection: `window.unacked`, the padding included.
@@ -966,7 +964,6 @@ H2ServerConn :: struct {
         s.uncounted = 0;
         s.took = 0;
         s.inConsumed.store(0, .relaxed);
-        s.askedAt = 0;
         s.inCounted = 0;
         s.windowUnacked.store(0, .relaxed);
         s.reserved = null;
@@ -1229,14 +1226,12 @@ H2ServerConn :: struct {
             h := s.given;
             self.sendHead(s, h.status, h.contentType, h.fields, h.extra, null, false);
         }
-        // The handler waits for room only where the bytes that wait reach
-        // H2S_OUT_HIGH. It puts the stream on `attention` after it gives
-        // bytes, so a pump that starts below H2S_OUT_HIGH has no wait to
-        // end.
-        high := false;
+        // A handler can fill the ring past H2S_OUT_HIGH and park in `give`
+        // between a `view` and its `take`, so each pump that takes ring
+        // bytes checks for room to wake it.
+        took := false;
         while true {
             one, two, dataLeft := s.outRing.view();
-            if dataLeft >= H2S_OUT_HIGH { high = true; }
             left := dataLeft + (s.tail.len - s.tailAt);
             if left == 0 { break; }
             room := self.flow.room(*s.window, self.peerMaxFrame);
@@ -1257,6 +1252,7 @@ H2ServerConn :: struct {
                 if n > k { h2Put(*self.out, two[0 .. n - k]); }
                 self.flow.spend(*s.window, n);
                 s.outRing.take(n);
+                took = true;
                 if last { s.sendEnded = true; }
                 if n == left { break; }
                 continue;
@@ -1268,7 +1264,7 @@ H2ServerConn :: struct {
             s.tailAt += n;
             if last { s.sendEnded = true; }
         }
-        if high and s.outRing.queued() < H2S_OUT_HIGH { s.wakeSend(); }
+        if took and s.outRing.queued() < H2S_OUT_HIGH { s.wakeSend(); }
         if !s.final or s.blocked { return; }
         if !s.sendEnded {
             if s.trailersDue {
@@ -1639,11 +1635,9 @@ private drain :: ufcs (self: *H2ServerStream) -> i64 {
 // connection took in for the stream too, as of a padded DATA frame.
 private ask :: ufcs (self: *H2ServerStream) {
     if self.took == 0 or self.recvEnded.load(.relaxed) { return; }
-    total := self.inConsumed.load(.relaxed) + self.took;
-    if total - self.askedAt + self.windowUnacked.load(.relaxed) < H2_DEFAULT_WINDOW / 2 { return; }
-    self.inConsumed.store(total, .release);
+    if self.took + self.windowUnacked.load(.relaxed) < H2_DEFAULT_WINDOW / 2 { return; }
+    self.inConsumed.store(self.inConsumed.load(.relaxed) + self.took, .release);
     self.took = 0;
-    self.askedAt = total;
     self.attend();
 }
 
@@ -1668,9 +1662,9 @@ private bump :: ufcs (self: *H2ServerStream) {
 }
 
 // The connection: wakes the handler where it waits for bytes. The
-// `.seqCst` pair with `waitData`. Only the connection clears a wait that
-// the handler marked: a wake bumps the word, so a wait that the handler
-// marked after the load here ends too.
+// `.seqCst` pair with `waitData`. `waitData` also clears its mark after its
+// wait: a wake bumps the word, so a wait that the handler marked after the
+// load here ends too.
 private wakeRecv :: ufcs (self: *H2ServerStream) {
     if self.waitRecv.load(.seqCst) != 0 {
         self.waitRecv.store(0, .relaxed);
