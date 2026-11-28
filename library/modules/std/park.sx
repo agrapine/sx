@@ -21,7 +21,7 @@ park :: scope {
     BUCKET_BITS :: 7;
     BUCKETS :: 1 << BUCKET_BITS;
     // A shard has `1 << SLOT_BITS` slots, one bit of `occupied` each.
-    SLOT_BITS :: 6;
+    SLOT_BITS :: 8;
     SLOTS :: 1 << SLOT_BITS;
     // The shards that threads can hold at one time.
     MAX_SHARDS :: 256;
@@ -45,8 +45,10 @@ park :: scope {
     // where a timer, a cancel or the thread of the fiber does it. A thread of
     // any instance calls it.
     FiberClaim :: (fiber: *void, owner: *void) -> bool;
-    // Makes ready the fiber that a `FiberClaim` gave to the wake.
-    FiberReady :: (fiber: *void, owner: *void) -> void;
+    // Makes ready the fiber that a `FiberClaim` gave to the wake. `waker` is
+    // what the caller of `wakeFrom` gave: the instance's record of the
+    // calling thread, or null.
+    FiberReady :: (fiber: *void, owner: *void, waker: ?*void) -> void;
 
     Waiter :: struct {
         addr: *u32 = null;
@@ -102,9 +104,10 @@ park :: scope {
     Shard :: struct {
         lock: Lock = .{};
         inUse: bool = false;
-        // Bit i: slot i holds a record. Written under the lock.
-        occupied: atomic.Atomic(u64) = .{ value = 0 };
-        pad: [LINE - 16]u8 = ---;
+        // Bit `i % 64` of word `i / 64`: slot i holds a record. Written
+        // under the lock.
+        occupied: [SLOTS / 64]atomic.Atomic(u64) = .[.{ value = 0 }, .{ value = 0 }, .{ value = 0 }, .{ value = 0 }];
+        pad: [LINE - 8 - SLOTS / 8]u8 = ---;
         slots: [SLOTS]ShardSlot = ---;
     }
 
@@ -212,15 +215,16 @@ park :: scope {
     enqueueIn :: (shard: ?*Shard, w: *Waiter, expected: u32) -> bool {
         s := shard ?? { return enqueue(w, expected); };
         i := slotOf(w.addr);
-        bit := (1).(u64) << i;
+        bit := (1).(u64) << (i & 63);
+        occ : *atomic.Atomic(u64) = *s.occupied[(i >> 6).(i64)];
         s.lock.lock();
-        was := s.occupied.load(.relaxed);
+        was := occ.load(.relaxed);
         // The bit goes up before the value is read, and `wake` reads the
         // bits after its caller changed the value: one of the two sees the
         // other.
-        s.occupied.store(was | bit, .seqCst);
+        occ.store(was | bit, .seqCst);
         if @atomicLoad(u32, w.addr, .seqCst) != expected {
-            s.occupied.store(was, .relaxed);
+            occ.store(was, .relaxed);
             s.lock.unlock();
             return false;
         }
@@ -288,27 +292,32 @@ park :: scope {
         w.next = null;
         w.prev = null;
         w.linked = false;
-        if sl.head == null { s.occupied.store(s.occupied.load(.relaxed) & ~((1).(u64) << i), .relaxed); }
+        if sl.head == null {
+            occ : *atomic.Atomic(u64) = *s.occupied[(i >> 6).(i64)];
+            occ.store(occ.load(.relaxed) & ~((1).(u64) << (i & 63)), .relaxed);
+        }
     }
 
     // Wakes at most `max` waiters of `addr`, in the order they began to wait
     // in each list. Any thread can call it.
     wake :: (addr: *u32, max: u32) {
-        wakeFrom(null, addr, max);
+        wakeFrom(null, null, addr, max);
     }
 
     // Wakes like `wake`. `local` is the shard of the calling thread, or null.
     // Where `local` holds `max` waiters of `addr`, no other list is read.
-    wakeFrom :: (local: ?*Shard, addr: *u32, max: u32) {
+    // `waker` goes to each ready call.
+    wakeFrom :: (local: ?*Shard, waker: ?*void, addr: *u32, max: u32) {
         if max == 0 { return; }
         i := slotOf(addr);
-        bit := (1).(u64) << i;
+        bit := (1).(u64) << (i & 63);
+        word := (i >> 6).(i64);
         t : Taken = .{};
         if l := local {
-            if (l.occupied.load(.relaxed) & bit) != 0 {
+            if (l.occupied[word].load(.relaxed) & bit) != 0 {
                 takeSlot(l, i, addr, max, *t);
                 if t.n == max {
-                    releaseTaken(t.first);
+                    releaseTaken(t.first, waker);
                     return;
                 }
             }
@@ -333,11 +342,11 @@ park :: scope {
         while k < high and t.n < max {
             s := shardAt(k);
             k += 1;
-            if (s.occupied.load(.relaxed) & bit) == 0 { continue; }
+            if (s.occupied[word].load(.relaxed) & bit) == 0 { continue; }
             if l := local { if s == l { continue; } }
             takeSlot(s, i, addr, max, *t);
         }
-        releaseTaken(t.first);
+        releaseTaken(t.first, waker);
     }
 
     // Takes the waiters of `addr` out of slot `i` of `s` into `t`, while
@@ -357,7 +366,7 @@ park :: scope {
     }
 
     // Releases the records that a wake took, from `first` on.
-    releaseTaken :: (first: *Waiter) {
+    releaseTaken :: (first: *Waiter, waker: ?*void) {
         w := first;
         while w != null {
             nxt := w.taken;
@@ -368,7 +377,7 @@ park :: scope {
                 // `leave` waits for the release: the call comes first.
                 cl := w.claim;
                 rd := w.ready;
-                if cl?!(w.fiber, w.owner) { rd?!(w.fiber, w.owner); }
+                if cl?!(w.fiber, w.owner) { rd?!(w.fiber, w.owner, waker); }
                 w.state.store(RELEASED, .release);
             } else {
                 f := w.fiber;
@@ -379,7 +388,7 @@ park :: scope {
                 w.state.store(RELEASED, .release);
                 // A claimed fiber runs only once `rd` makes it ready, so it
                 // outlives this call.
-                if mine { rd?!(f, o); }
+                if mine { rd?!(f, o, waker); }
             }
             w = nxt;
         }
