@@ -64,6 +64,9 @@ private H2S_READ :: 65536;
 // Bytes read and not yet taken above which the connection reads no more.
 private H2S_IN_MAX :: 1048576;
 
+// The wakes in a row after which the task of a connection reads the socket.
+private H2S_WOKEN_RUN :: 16;
+
 // The first chunk of the arena of a stream, which it makes at its first
 // allocation.
 private H2S_ARENA :: 4096;
@@ -212,6 +215,9 @@ H2ServerConn :: struct {
     prefaceSeen: bool = false;
     // The task of the connection waits on it for a wake.
     wakeWord: u32 = 0;
+    // Under `mu`: the task waits for a wake. A handler that gives it work
+    // wakes it only then: else the task sees `attention` before it waits.
+    waiting: bool = false;
     // The server and the connection's task each hold one. The last that
     // lets go frees the connection.
     refs: atomic.Atomic(u32) = .{ value = 2 };
@@ -288,6 +294,14 @@ H2ServerConn :: struct {
         io.wakeWord(*self.wakeWord);
     }
 
+    // Under `mu`: true where the task waits, and the caller is to `kick` it
+    // after the unlock.
+    takeWaiting :: (self: *H2ServerConn) -> bool {
+        if !self.waiting { return false; }
+        self.waiting = false;
+        true
+    }
+
     pending :: (self: *H2ServerConn) -> i64 => self.out.len - self.outAt;
 
     // The body of the connection's task.
@@ -303,6 +317,7 @@ H2ServerConn :: struct {
         self.lastWriteNs = self.lastActiveNs;
         // The bytes after those the server read can wait in the TLS session.
         moreToRead := true;
+        wokenRun := 0;
         while !self.stopping.load(.acquire) {
             self.process() catch {
                 if self.errorCode == H2_NO_ERROR { self.errorCode = H2_PROTOCOL_ERROR; }
@@ -376,6 +391,10 @@ H2ServerConn :: struct {
                 self.mu.lockUncancelable();
                 if !slept or self.stopping.load(.acquire) { break; }
             } else {
+                if wd := writeDeadline { if time.monoNs() >= wd { break; } }
+                // Work that a handler gave since `takeWork` wakes nobody.
+                if self.attention.len > 0 or self.done.load(.acquire) != null { continue; }
+                self.waiting = true;
                 self.mu.unlock();
                 waited := true;
                 r := context.io.waitFdOrWake(self.fd, wants, *self.wakeWord, seen, deadline) catch {
@@ -383,9 +402,14 @@ H2ServerConn :: struct {
                     .timedOut
                 };
                 self.mu.lockUncancelable();
+                self.waiting = false;
                 if !waited or self.stopping.load(.acquire) { break; }
-                // A wake brings work of a handler and no bytes to read.
-                if r == .woken { continue; }
+                // A wake brings work of a handler and no bytes to read. After
+                // `H2S_WOKEN_RUN` wakes in a row the task reads all the same.
+                if r == .woken {
+                    wokenRun += 1;
+                    if wokenRun < H2S_WOKEN_RUN or !room { continue; }
+                }
                 if r == .timedOut {
                     now := time.monoNs();
                     if wd := writeDeadline {
@@ -414,6 +438,7 @@ H2ServerConn :: struct {
                 }
                 if !room { continue; }
             }
+            wokenRun = 0;
             got := self.read() ?? { break; };
             moreToRead = got;
         }
@@ -1270,7 +1295,7 @@ impl BodyStream for H2ServerStream {
         conn.mu.lockUncancelable();
         self.take();
         ended := self.recvEnded;
-        wake := self.ask();
+        wake := self.ask() and conn.takeWaiting();
         conn.mu.unlock();
         if wake { conn.kick(); }
         return self.inbox.items[self.inAt..], ended;
@@ -1299,7 +1324,7 @@ impl BodyStream for H2ServerStream {
         self.uncounted = 0;
         conn.mu.lockUncancelable();
         moved := self.take();
-        wake := self.ask();
+        wake := self.ask() and conn.takeWaiting();
         if moved > 0 or self.recvEnded {
             conn.mu.unlock();
             if wake { conn.kick(); }
@@ -1384,7 +1409,9 @@ private ask :: ufcs (self: *H2ServerStream) -> bool {
     if self.took == 0 or self.recvEnded { return false; }
     self.taken += self.took;
     self.took = 0;
-    if self.taken < H2_DEFAULT_WINDOW / 2 { return false; }
+    // The window counts the bytes that the connection took in for the
+    // stream too, as of a padded DATA frame.
+    if self.taken + self.window.unacked < H2_DEFAULT_WINDOW / 2 { return false; }
     self.attend()
 }
 
@@ -1422,22 +1449,23 @@ private give :: ufcs (self: *H2ServerStream, resp: *Response, bytes: []u8, swap:
     }
     if swap { self.stage.clear(); }
     // A stream that was on `conn.attention` already woke the task.
-    fresh := self.attend();
+    wake := self.attend() and conn.takeWaiting();
     canceled := false;
     while self.data.len - self.dataAt >= H2S_OUT_HIGH and !self.canceled.load(.acquire) and !conn.dead.load(.acquire) {
         if d := self.deadline { if time.monoNs() >= d { break; } }
         self.waitSend = true;
         seen := @atomicLoad(u32, *self.word, .acquire);
+        wake = conn.takeWaiting() or wake;
         conn.mu.unlock();
-        conn.kick();
+        if wake { conn.kick(); }
         self.wait(seen) catch { canceled = true; };
         conn.mu.lockUncancelable();
         self.waitSend = false;
         if canceled { break; }
-        fresh = self.attend();
+        wake = self.attend() and conn.takeWaiting();
     }
     conn.mu.unlock();
-    if fresh { conn.kick(); }
+    if wake { conn.kick(); }
     if canceled { raise .Canceled; }
     try self.check();
 }
