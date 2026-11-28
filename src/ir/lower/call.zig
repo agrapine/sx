@@ -3583,9 +3583,17 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
             return self.poison(.unresolved);
         }
 
+        // The pointer takes no target type. The compared and the new value
+        // convert to `T`, whatever type the result goes to.
+        const saved_cas_target = self.target_type;
+        defer self.target_type = saved_cas_target;
+        self.target_type = null;
         const cas_ptr = self.lowerExpr(c.args[1]);
-        const cmp = self.lowerExpr(c.args[2]);
-        const new = self.lowerExpr(c.args[3]);
+        self.target_type = elem_ty;
+        const raw_cmp = self.lowerExpr(c.args[2]);
+        const cmp = self.coerceToType(raw_cmp, self.builder.getRefType(raw_cmp), elem_ty);
+        const raw_new = self.lowerExpr(c.args[3]);
+        const new = self.coerceToType(raw_new, self.builder.getRefType(raw_new), elem_ty);
         // Result type is `?T` (null = success; failure carries the actual value).
         const opt_ty = self.module.types.optionalOf(elem_ty);
         return self.builder.emit(.{ .atomic_cmpxchg = .{
@@ -3615,13 +3623,14 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
         return self.poison(.unresolved);
     }
 
+    const saved_target = self.target_type;
+    defer self.target_type = saved_target;
+    self.target_type = null;
     const ptr = self.lowerExpr(c.args[1]);
     if (is_load) {
         return self.builder.emit(.{ .atomic_load = .{ .ptr = ptr, .ordering = ordering } }, elem_ty);
     }
-    const saved_target = self.target_type;
     self.target_type = elem_ty;
-    defer self.target_type = saved_target;
     const raw_val = self.lowerExpr(c.args[2]);
     const val = self.coerceToType(raw_val, self.builder.getRefType(raw_val), elem_ty);
     if (rmw_kind) |kind| {
