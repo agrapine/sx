@@ -2,6 +2,7 @@
 @import "modules/std/mem.sx";          // Arena
 @import "modules/std/encoding.sx";     // hexValue
 @import "modules/std/c.sx";
+@import "modules/std/atomic.sx";
 @import "modules/std/socket.sx";
 @import "modules/std/thread.sx";
 @import "modules/std/event.sx";
@@ -1220,6 +1221,7 @@ private h2SlotEnded :: (ctx: usize, slot: i64, gen: i64) {
     srv : *Server = @reinterpret(*Server, ctx);
     conn: *Conn = *srv.conns[slot];
     if conn.gen != gen or conn.state != CONN_H2 { return; }
+    if h := conn.h2 { h.conn.release(); }
     conn.h2 = null;
     conn.h2Ended = true;
     srv.h2EndedN += 1;
@@ -1346,7 +1348,7 @@ Server :: struct {
     // Graceful-shutdown flags. `stopping` is set by stop() (possibly from
     // another thread) and observed by run() between ticks; `stopBegun`
     // guards the one-time quiesce (listener removed, idles closed).
-    stopping: bool = false;
+    stopping: atomic.Atomic(bool) = .{ value = false };
     stopBegun: bool = false;
     lfdRemoved: bool = false;   // listener pulled from the loop / closed
 
@@ -1825,9 +1827,8 @@ Server :: struct {
         // The fiber of an HTTP/2 connection owns its socket and its TLS
         // session, and closes the fd once it ends.
         if h := conn.h2 {
-            h.conn.stop();
-            io.wakeWord(*h.conn.wakeWord);
             conn.h2 = null;
+            h.conn.stop();
             self.stClosed += 1;
             self.emit(EventKind.CLOSE, slot, 0);
             conn.fd = -1;
@@ -1967,7 +1968,9 @@ Server :: struct {
                 deadline : ?i64 = null;
                 if waitMs > 0 { deadline = time.monoNs() + waitMs * 1000000; }
                 self.loop.flush() catch { raise .Loop; };
-                _ = context.io.waitFdOrWake(self.loop.fd(), .{ read = true }, *self.loopWord, seen, deadline) catch .woken;
+                // A cancel of the task of the loop stops the server.
+                _, we := context.io.waitFdOrWake(self.loop.fd(), .{ read = true }, *self.loopWord, seen, deadline);
+                if we { self.stopping.store(true, .release); }
             }
             waitMs = 0;
         }
@@ -2100,10 +2103,11 @@ Server :: struct {
         // The fiber and the fibers of its streams take the allocator of
         // their spawn. `close` can run them after `run` and its scope
         // returned, so they take the server's own allocator.
+        // The slot holds the connection before its task can end it.
+        c.h2 = H2Fiber{ conn = h2 };
         push .{ allocator = self.ownAlloc } {
             self.fiberTasks.async(||_{ h2 } { h2ServeConn(h2); });
         }
-        c.h2 = H2Fiber{ conn = h2 };
         self.fiberSpawned = true;
     }
 
@@ -2246,8 +2250,10 @@ Server :: struct {
     // between ticks (e.g. from a handler or a signal-relay). It does NOT
     // tear down — close() does that, and the caller of run() owns it.
     stop :: (self: *Server) {
-        self.stopping = true;
-        self.loop.wake();   // break run()'s wait() so it observes the flag
+        self.stopping.store(true, .release);
+        // Break the wait of run() so it observes the flag.
+        if self.cfg.fibers { io.wakeWord(*self.loopWord); }
+        self.loop.wake();
     }
 
     // The one-time quiesce, run when the loop first observes `stopping`:
@@ -2275,7 +2281,6 @@ Server :: struct {
                 self.connClose(i);
             } else if h := c.h2 {
                 h.conn.drain();
-                io.wakeWord(*h.conn.wakeWord);
             }
             i += 1;
         }
@@ -2315,7 +2320,7 @@ Server :: struct {
         // between retries, and give up cleanly at the limit. One successful
         // tick resets the count (a transient EINTR-ish blip is forgiven).
         consec : i64 = 0;
-        while !self.stopping and consec < LOOP_FAULT_LIMIT {
+        while !self.stopping.load(.acquire) and consec < LOOP_FAULT_LIMIT {
             te := false;
             self.tick(1000) catch { te = true; };
             if !te { consec = 0; continue; }
