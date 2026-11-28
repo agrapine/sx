@@ -108,10 +108,11 @@ private H2RingSeg :: struct {
 // A wait-free byte queue from one producer to one consumer. The producer
 // stores `w` after it wrote the bytes, and the consumer stores `r` after it
 // read them. Where the room of its segment is too small, the producer links
-// a segment of twice the size. Each segment comes from the allocator of the
-// connection, and goes back to it at `reset` and `deinit`, which run while
-// neither side uses the ring.
+// a segment of twice the size. Each segment comes from `a`, and goes back
+// to it at `reset` and `deinit`, which run while neither side uses the
+// ring.
 private H2Ring :: struct {
+    a: Allocator;
     w: atomic.Atomic(i64) = .{ value = 0 };
     r: atomic.Atomic(i64) = .{ value = 0 };
     // The producer's: the segment it writes.
@@ -143,12 +144,12 @@ private H2Ring :: struct {
 
     // The producer: room for `n` more bytes, in a new segment where its
     // segment has too little.
-    grow :: (self: *H2Ring, a: Allocator, n: i64) {
+    grow :: (self: *H2Ring, n: i64) {
         if self.room() >= n { return; }
         cap := 512;
         if seg := self.tail { cap = seg.cap * 2; }
         while cap < n { cap *= 2; }
-        fresh : *H2RingSeg = a.allocBytes(@sizeOf(H2RingSeg) + cap).(*H2RingSeg);
+        fresh : *H2RingSeg = self.a.allocBytes(@sizeOf(H2RingSeg) + cap).(*H2RingSeg);
         fresh.* = .{ start = self.w.load(.relaxed), cap = cap };
         if seg := self.tail {
             seg.next.store(fresh, .release);
@@ -159,9 +160,9 @@ private H2Ring :: struct {
     }
 
     // The producer: puts `bytes` after the bytes it put.
-    put :: (self: *H2Ring, a: Allocator, bytes: []u8) {
+    put :: (self: *H2Ring, bytes: []u8) {
         if bytes.len == 0 { return; }
-        self.grow(a, bytes.len);
+        self.grow(bytes.len);
         seg := self.tail?!;
         w := self.w.load(.relaxed);
         at := (w - seg.start) & (seg.cap - 1);
@@ -187,7 +188,8 @@ private H2Ring :: struct {
         end := w;
         while true {
             nx := seg.next.load(.acquire) ?? { break; };
-            end = nx.start;
+            // A segment linked after the load of `w` starts at or past `w`.
+            if nx.start < end { end = nx.start; }
             if r < end { break; }
             seg.retired = self.retired;
             self.retired = seg;
@@ -213,7 +215,8 @@ private H2Ring :: struct {
 
     // Empties the ring, and keeps its newest segment where it holds at most
     // `keep` bytes.
-    reset :: (self: *H2Ring, a: Allocator, keep: i64) {
+    reset :: (self: *H2Ring, keep: i64) {
+        a := self.a;
         g := self.retired;
         while seg := g {
             g = seg.retired;
@@ -243,6 +246,10 @@ private H2Ring :: struct {
         self.first.store(last, .relaxed);
         self.w.store(0, .relaxed);
         self.r.store(0, .relaxed);
+    }
+
+    deinit :: (self: *H2Ring) {
+        self.reset(0);
     }
 }
 
@@ -295,9 +302,9 @@ H2ServerStream :: struct {
     // Written by the connection: `window.unacked`, the padding included.
     windowUnacked: atomic.Atomic(i64);
     // Body bytes after `inbox`, from the connection to the handler.
-    inRing: H2Ring = .{};
+    inRing: H2Ring;
     // Response body bytes, from the handler to the connection.
-    outRing: H2Ring = .{};
+    outRing: H2Ring;
     // The handler's: the length of its last `reserve`, whose bytes are in
     // `outRing`. Null where they are in `stage`.
     reserved: ?i64 = null;
@@ -808,7 +815,7 @@ H2ServerConn :: struct {
             return;
         }
         if s.started {
-            s.inRing.put(self.a, bytes);
+            s.inRing.put(bytes);
         } else {
             h2Put(*s.inbox, bytes);
             s.uncounted += bytes.len;
@@ -933,6 +940,7 @@ H2ServerConn :: struct {
                 meta = .{ allocator = self.a }, head = H2Fields.init(self.a),
                 arena = mem.Arena.init(self.a, H2S_ARENA),
                 inbox = .{ allocator = self.a }, stage = .{ allocator = self.a },
+                inRing = .{ a = self.a }, outRing = .{ a = self.a },
                 inConsumed = atomic.Atomic(i64).init(0), windowUnacked = atomic.Atomic(i64).init(0),
                 attnQueued = atomic.Atomic(u32).init(0),
                 waitRecv = atomic.Atomic(u32).init(0), waitSend = atomic.Atomic(u32).init(0),
@@ -992,8 +1000,8 @@ H2ServerConn :: struct {
         }
         keepBuf(*s.inbox, self.a);
         keepBuf(*s.stage, self.a);
-        s.inRing.reset(self.a, H2S_BUF_KEEP);
-        s.outRing.reset(self.a, H2S_BUF_KEEP);
+        s.inRing.reset(H2S_BUF_KEEP);
+        s.outRing.reset(H2S_BUF_KEEP);
         if s.head.text.cap > 16384 or s.head.views.cap > 256 {
             s.head.deinit();
             s.head = H2Fields.init(self.a);
@@ -1157,7 +1165,7 @@ H2ServerConn :: struct {
         while t := g {
             g = t.attnNext;
             t.attnNext = null;
-            t.attnQueued.store(0, .seqCst);
+            _ = t.attnQueued.swap(0, .seqCst);
             if t.canceled.load(.acquire) or self.dead.load(.relaxed) { continue; }
             n := t.inConsumed.load(.acquire) - t.inCounted;
             if n > 0 {
@@ -1433,8 +1441,8 @@ private freeStream :: (s: *H2ServerStream) {
     s.head.deinit();
     s.inbox.deinit();
     s.stage.deinit();
-    s.inRing.reset(a, -1);
-    s.outRing.reset(a, -1);
+    s.inRing.deinit();
+    s.outRing.deinit();
     a.deallocBytes(s);
 }
 
@@ -1531,7 +1539,11 @@ impl BodyStream for H2ServerStream {
             self.waitRecv.store(0, .relaxed);
             return;
         }
-        self.wait(seen) catch { raise .Canceled; };
+        self.wait(seen) catch {
+            self.waitRecv.store(0, .relaxed);
+            raise .Canceled;
+        };
+        self.waitRecv.store(0, .relaxed);
         try self.check();
     }
 
@@ -1544,7 +1556,7 @@ impl BodyStream for H2ServerStream {
     // where they fit in one piece of it, and else in `stage`.
     reserve :: (self: *H2ServerStream, resp: *Response, n: i64) -> ([]u8, !BodyErr) {
         try self.check();
-        if self.outRing.room() < n { self.outRing.grow(self.conn.a, n); }
+        if self.outRing.room() < n { self.outRing.grow(n); }
         if p := self.outRing.span(n) {
             self.reserved = n;
             return string{ ptr = p, len = n };
@@ -1563,8 +1575,8 @@ impl BodyStream for H2ServerStream {
             try self.give(resp, .[], n);
             return;
         }
+        defer self.stage.clear();
         try self.give(resp, self.stage.items, null);
-        self.stage.clear();
     }
 
     setDeadline :: (self: *H2ServerStream, deadlineNs: ?i64) {
@@ -1667,13 +1679,16 @@ private give :: ufcs (self: *H2ServerStream, resp: *Response, bytes: []u8, reser
     if n := reserved {
         self.outRing.publish(n);
     } else {
-        self.outRing.put(conn.a, bytes);
+        self.outRing.put(bytes);
     }
     self.attend();
     canceled := false;
     while self.outRing.queued() >= H2S_OUT_HIGH and !self.canceled.load(.acquire) and !conn.dead.load(.acquire) {
         if d := self.deadline { if time.monoNs() >= d { break; } }
         seen := @atomicLoad(u32, *self.word, .acquire);
+        // A cancel or the end of the connection before the load of `seen`
+        // sends no later wake.
+        if self.canceled.load(.acquire) or conn.dead.load(.acquire) { break; }
         // The `.seqCst` pair with `wakeSend`.
         self.waitSend.store(1, .seqCst);
         if self.outRing.w.load(.relaxed) - self.outRing.r.load(.seqCst) < H2S_OUT_HIGH {
