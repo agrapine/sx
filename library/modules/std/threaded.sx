@@ -41,8 +41,11 @@ threaded :: scope {
     CancelState :: struct {
         requested: atomic.Atomic(u32) = .{ value = 0 };
         protection: CancelProtection = .unblocked;
-        // 1 while the thread of the task is in a cancel region.
+        // 1 while the thread of the task is in a cancel region. A signal to
+        // the region and the end of the region hold `lock`, so no signal goes
+        // to a thread that left its region and can have exited.
         region: u32 = 0;
+        lock: park.Lock = .{};
         thread: atomic.Atomic(usize) = .{ value = 0 };
         // The address of the wait in `park` of the region, or null. A cancel
         // wakes it; a wake of a stale address only ends a wait early.
@@ -76,9 +79,9 @@ threaded :: scope {
         rng: [4]u64 = ---;
         seeded: bool = false;
         // The pipe that a wake of the word of a `waitFdOrWake` writes to,
-        // made at the first such wait of the thread.
-        wakeRead: ?i32 = null;
-        wakeWrite: i32 = -1;
+        // made at the first such wait of the thread: the read end, then the
+        // write end.
+        wakePipe: ?[2]c.Fd = null;
     }
 
     Threaded :: struct {
@@ -95,6 +98,8 @@ threaded :: scope {
         queued: i64 = 0;
         threads: i64 = 0;
         idle: i64 = 0;
+        // Threads that `offer` started and that did not take the lock yet.
+        spawning: i64 = 0;
         // Bumped at each task that goes to the queue, and at `deinit`. Idle
         // threads wait on it.
         work: u32 = 0;
@@ -118,7 +123,7 @@ threaded :: scope {
                 return false;
             }
             start := false;
-            if self.idle <= self.queued {
+            if self.idle + self.spawning <= self.queued {
                 if l := cap {
                     if self.threads >= l {
                         self.lock.unlock();
@@ -126,7 +131,7 @@ threaded :: scope {
                     }
                 }
                 self.threads += 1;
-                self.idle += 1;
+                self.spawning += 1;
                 start = true;
             }
             t.next = null;
@@ -141,7 +146,7 @@ threaded :: scope {
                 if c.pthread_create(*h, null, worker, self) != 0 {
                     self.lock.lock();
                     self.threads -= 1;
-                    self.idle -= 1;
+                    self.spawning -= 1;
                     queued := self.unqueue(t);
                     self.lock.unlock();
                     // A thread that was there took `t` first.
@@ -191,7 +196,8 @@ threaded :: scope {
         }
 
         newTask :: (self: *Threaded, ctx: []u8, resultLen: i64) -> *Task {
-            size := @sizeOf(Task) + mem.alignUp(ctx.len, 16) + resultLen;
+            head := mem.alignUp(@sizeOf(Task), 16);
+            size := head + mem.alignUp(ctx.len, 16) + resultLen;
             t : *Task = self.allocator.allocBytes(size).(*Task);
             if t == null { return null; }
             t.dctx = context;
@@ -204,8 +210,8 @@ threaded :: scope {
             t.concurrent = false;
             t.ring = .{};
             bytes : [*]u8 = @reinterpret([*]u8, t);
-            t.ctx = *bytes[@sizeOf(Task)];
-            t.result = *bytes[@sizeOf(Task) + mem.alignUp(ctx.len, 16)];
+            t.ctx = *bytes[head];
+            t.result = *bytes[head + mem.alignUp(ctx.len, 16)];
             t.resultLen = resultLen;
             if ctx.len > 0 { c.memcpy(t.ctx, ctx.ptr, ctx.len); }
             return t;
@@ -346,7 +352,9 @@ threaded :: scope {
                     t = t.groupNext;
                 }
                 park.unlockWord(*g.lock);
-                park.waitThread(*g.state, n, time.monoNs() + 1_000_000);
+                old := context.io.swapCancelProtection(.blocked);
+                context.io.futexWait(*g.state, n, .duration(.{ ns = 1_000_000 })) catch {};
+                _ = context.io.swapCancelProtection(old);
             }
         }
 
@@ -512,7 +520,10 @@ threaded :: scope {
     worker :: (arg: *void) -> *void abi(.c) {
         self : *Threaded = arg.(*Threaded);
         st := threadState();
+        cap := self.asyncCap();
         self.lock.lock();
+        self.spawning -= 1;
+        self.idle += 1;
         while true {
             t := self.head;
             if t != null {
@@ -524,7 +535,8 @@ threaded :: scope {
                 concurrent := t.concurrent;
                 runTask(self, st, t);
                 self.lock.lock();
-                if concurrent and self.threads > self.asyncCap() {
+                // The last thread stays while a task waits in the queue.
+                if concurrent and self.threads > cap and (self.queued == 0 or self.threads > 1) {
                     exitWorker(self);
                     return null;
                 }
@@ -580,6 +592,7 @@ threaded :: scope {
     // can come with no wake: the caller checks its condition again.
     pollWake :: (fd: i32, wants: FdWants, word: ?*u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
         cs := cancelState();
+        if takeRequest(cs) { raise .Canceled; }
         st := threadState();
         pfds : [2]socket.PollFd = ---;
         events : i16 = 0;
@@ -604,9 +617,8 @@ threaded :: scope {
         while true {
             ms : i32 = -1;
             if d := deadlineNs {
-                left := d - time.monoNs();
-                if left <= 0 { end = .timedOut; break; }
-                q := (left + 999999) / 1000000;
+                left := park.leftOf(d) ?? { end = .timedOut; break; };
+                q := left / 1000000 + 1;
                 ms = if q > 2147483647 then 2147483647 else q.(i32);
             }
             pfds[0].revents = 0;
@@ -637,23 +649,22 @@ threaded :: scope {
         cs.waitAddr.store(null, .release);
         released := !park.leave(rec) and rec.state.load(.acquire) == park.RELEASED;
         buf : [64]u8 = ---;
-        rfd := st.wakeRead ?? { return released; };
-        while c.read(rfd, *buf[0], 64) > 0 {}
+        fds := st.wakePipe ?? { return released; };
+        while c.read(fds[0], *buf[0], 64) > 0 {}
         return released;
     }
 
     // The read end of the wake pipe of the thread of `st`, both ends
     // non-blocking and closed at exec.
     wakePipe :: (st: *ThreadState) -> ?i32 {
-        if r := st.wakeRead { return r; }
+        if p := st.wakePipe { return p[0]; }
         fds : [2]c.Fd = ---;
         if c.pipe(*fds) != 0 { return null; }
         for i in 0..2 {
             socket.setNonblocking(fds[i]);
             c.fcntl(fds[i], F_SETFD_, FD_CLOEXEC_);
         }
-        st.wakeRead = fds[0];
-        st.wakeWrite = fds[1];
+        st.wakePipe = fds;
         return fds[0];
     }
 
@@ -666,7 +677,8 @@ threaded :: scope {
     // `waitFdOrWake` with `.woken`.
     pollReady :: (waiter: *void, owner: *void) {
         st := waiter.(*ThreadState);
-        c.write(st.wakeWrite, "w".ptr, 1);
+        fds := st.wakePipe ?? { return; };
+        c.write(fds[1], "w".ptr, 1);
     }
 
     // --- cancel -----------------------------------------------------------------
@@ -678,25 +690,32 @@ threaded :: scope {
 
     // Requests the cancel, and sends `SIGIO` with backoff while the task is
     // in a region.
+    // The waits go through `context.io` with the protection blocked, so a
+    // fiber of another `Io` parks, and its thread runs on.
     requestCancel :: (t: *Task) {
         requestCancelNoWait(t);
         wait : i64 = 1000;
+        old := context.io.swapCancelProtection(.blocked);
         while @atomicLoad(u32, *t.done, .acquire) == 0 {
             if @atomicLoad(u32, *t.cancel.region, .seqCst) == 0 {
-                park.waitThread(*t.done, 0, time.monoNs() + 10_000_000);
+                context.io.futexWait(*t.done, 0, .duration(.{ ns = 10_000_000 })) catch {};
                 continue;
             }
             signalRegion(*t.cancel);
-            park.waitThread(*t.done, 0, time.monoNs() + wait);
+            context.io.futexWait(*t.done, 0, .duration(.{ ns = wait })) catch {};
             if wait < 1_000_000 { wait *= 2; }
         }
+        _ = context.io.swapCancelProtection(old);
     }
 
     signalRegion :: (cs: *CancelState) {
+        if @atomicLoad(u32, *cs.region, .seqCst) == 0 { return; }
+        cs.lock.lock();
         if @atomicLoad(u32, *cs.region, .seqCst) == 1 {
             c.pthread_kill(cs.thread.load(.acquire), SIGIO_);
             if a := cs.waitAddr.load(.seqCst) { park.wake(a, 4294967295); }
         }
+        cs.lock.unlock();
     }
 
     // Waits in `park` with the address published for a cancel.
@@ -720,7 +739,9 @@ threaded :: scope {
     }
 
     leaveRegion :: (cs: *CancelState) {
+        cs.lock.lock();
         @atomicStore(u32, *cs.region, 0, .release);
+        cs.lock.unlock();
     }
 
     // Takes a request where the protection is unblocked.
@@ -759,9 +780,9 @@ threaded :: scope {
 
     freeThreadState :: (p: *void) abi(.c) {
         st := p.(*ThreadState);
-        if r := st.wakeRead {
-            c.close(r);
-            c.close(st.wakeWrite);
+        if fds := st.wakePipe {
+            c.close(fds[0]);
+            c.close(fds[1]);
         }
         mem.cAllocator.deallocBytes(p);
     }
@@ -770,7 +791,9 @@ threaded :: scope {
 
     inline if @host.os == .linux or @host.os == .android { SIGIO_ :i32: 29; } else { SIGIO_ :i32: 23; }
     SIGPIPE_ :i32: 13;
-    inline if @host.os == .linux or @host.os == .android { SC_NPROCESSORS_ONLN :i32: 84; } else { SC_NPROCESSORS_ONLN :i32: 58; }
+    inline if @host.os == .linux { SC_NPROCESSORS_ONLN :i32: 84; } else {
+    inline if @host.os == .android { SC_NPROCESSORS_ONLN :i32: 97; } else { SC_NPROCESSORS_ONLN :i32: 58; }
+    }
     SIG_IGN_ : usize : 1;
 
     // The online CPUs, read from the OS once.
@@ -875,8 +898,9 @@ threaded :: scope {
             case .none: return null;
             case .duration: |d| { return addNs(time.monoNs(), d.ns); }
             case .deadline: |d| {
-                left := d.at.ns - clockNow(d.clock).ns;
-                return addNs(time.monoNs(), left);
+                at := clockNow(d.clock).ns;
+                if d.at.ns <= at { return time.monoNs(); }
+                return addNs(time.monoNs(), d.at.ns - at);
             }
         }
         return null;
@@ -884,8 +908,10 @@ threaded :: scope {
 
     MAX_NS : i64 : 9223372036854775807;
 
+    // `now` is a time of the clock of `time.monoNs`, which is not negative.
     addNs :: (now: i64, ns: i64) -> ?i64 {
-        if ns > 0 and ns > MAX_NS - now { return null; }
+        if ns <= 0 { return now; }
+        if ns > MAX_NS - now { return null; }
         return now + ns;
     }
 }
