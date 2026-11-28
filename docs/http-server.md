@@ -445,9 +445,11 @@ handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
   byte: `BodyErr.Canceled`, `BodyErr.Closed` or `BodyErr.Deadline`. A
   handler that keeps bytes of the body in a buffer of its own calls it
   before it uses them. Over HTTP/1.x it raises none.
-- A handler runs as a task of the `context.io` of the server, so it can
-  call another service and wait for it while the other streams go on. A
-  RST_STREAM of the peer cancels the task of the handler of the stream.
+- A handler runs as a `concurrent` task of the `context.io` of the server,
+  so it can call another service and wait for it while the other streams
+  go on. It never runs inline on the thread of its connection: a stream
+  whose handler gets no task gets RST_STREAM REFUSED_STREAM. A RST_STREAM
+  of the peer cancels the task of the handler of the stream.
 
 The server announces `SETTINGS_MAX_CONCURRENT_STREAMS` from `h2MaxStreams`
 (default 100). A stream past it gets RST_STREAM REFUSED_STREAM and no fiber,
