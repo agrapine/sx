@@ -1,0 +1,844 @@
+// The process-wide wait table of the futex slots of every `Io`.
+//
+// A waiter is a `Waiter` record that the waiter owns: on the stack of a
+// thread, or in the record of a fiber. A thread waits on its record: with
+// the futex of the OS on Linux and Android, and with the mutex and condition
+// variable of the record on Apple targets. A fiber, or a thread in poll(2),
+// parks with callbacks: `wake` claims it, releases the
+// record, and then makes it ready. `wake` can run on any thread, and it
+// wakes the waiters of every `Io` on the address.
+//
+// A record waits in a bucket of the table, or in a `Shard` of the thread
+// that parks it. A thread that parks its fibers in lists of its own has an
+// `Inbox`: a wake on another thread posts the address there, and the thread
+// of the inbox wakes its waiters of the address.
+park :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/atomic.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/time.sx";
+
+    // A power of two: `bucketOf` takes the top `BUCKET_BITS` bits of a
+    // product.
+    BUCKET_BITS :: 7;
+    BUCKETS :: 1 << BUCKET_BITS;
+    // A shard has `1 << SLOT_BITS` slots, one bit of `occupied` each.
+    SLOT_BITS :: 8;
+    SLOTS :: 1 << SLOT_BITS;
+    // The shards that threads can hold at one time.
+    MAX_SHARDS :: 256;
+    // The tries of a lock to take a held lock before it waits.
+    SPIN :: 256;
+
+    // The unit of the cache of an Apple core, and the pair of 64-byte lines
+    // that the prefetcher of other aarch64 cores fetches together.
+    inline if @host.arch == .aarch64 { LINE :: 128; } else { LINE :: 64; }
+
+    // `state` of a `Waiter`: in a bucket; taken out by a wake; released by
+    // the wake, which reads the record no more; never in a bucket.
+    WAITING  : u32 : 0;
+    TAKEN    : u32 : 1;
+    RELEASED : u32 : 2;
+    IDLE     : u32 : 3;
+
+    WaiterKind :: enum { thread; fiber; poll; }
+
+    // Gives true where the wake is to make the parked fiber ready, and false
+    // where a timer, a cancel or the thread of the fiber does it. A thread of
+    // any instance calls it.
+    FiberClaim :: (fiber: *void, owner: *void) -> bool;
+    // Makes ready the fiber that a `FiberClaim` gave to the wake. `waker` is
+    // what the caller of `wakeFrom` gave where the owner of the waiter is its
+    // `wakerOwner`: the instance's record of the calling thread. Else it is
+    // null.
+    FiberReady :: (fiber: *void, owner: *void, waker: ?*void) -> void;
+
+    Waiter :: struct {
+        addr: *u32 = null;
+        next: *Waiter = null;
+        prev: *Waiter = null;
+        // The list of the records that one `wake` took out.
+        taken: *Waiter = null;
+        state: atomic.Atomic(u32) = .{ value = 3 };
+        linked: bool = false;
+        kind: WaiterKind = .thread;
+        fiber: *void = null;
+        owner: *void = null;
+        claim: ?FiberClaim = null;
+        ready: ?FiberReady = null;
+        // The shard that holds the record, or null for a bucket.
+        shard: ?*Shard = null;
+        // The parker of a thread waiter.
+        sync: ThreadSync = ---;
+    }
+
+    // A lock on one word: an `os_unfair_lock` on Apple targets, else a futex
+    // lock. A thread that takes it gives it back.
+    Lock :: struct {
+        word: u32 = 0;
+
+        lock :: (l: *Lock) { lockWord(*l.word); }
+
+        unlock :: (l: *Lock) { unlockWord(*l.word); }
+    }
+
+    Bucket :: struct {
+        lock: Lock = .{};
+        // The records in the bucket. `wake` reads it without the lock.
+        waiters: atomic.Atomic(u32) = .{ value = 0 };
+        head: *Waiter = null;
+        tail: *Waiter = null;
+        pad: [LINE - 8 - 2 * @sizeOf(*Waiter)]u8 = ---;
+    }
+
+    // The buckets start at the first cache line in `bucketArea`: the extra
+    // bucket is the room to that line.
+    bucketArea : [BUCKETS + 1]Bucket;
+
+    ShardSlot :: struct {
+        head: *Waiter = null;
+        tail: *Waiter = null;
+    }
+
+    // The wait list of the records that one thread parks. Only that thread
+    // adds a record, so a wake on that thread sees each record of its shard
+    // with no fence. The shards are static: a wake on any thread can read a
+    // shard that no thread holds.
+    Shard :: struct {
+        lock: Lock = .{};
+        inUse: bool = false;
+        // Bit `i % 64` of word `i / 64`: slot i holds a record. Written
+        // under the lock.
+        occupied: [SLOTS / 64]atomic.Atomic(u64) = .[.{ value = 0 }, .{ value = 0 }, .{ value = 0 }, .{ value = 0 }];
+        pad: [LINE - 8 - SLOTS / 8]u8 = ---;
+        slots: [SLOTS]ShardSlot = ---;
+    }
+
+    // The shards start at the first cache line in `shardArea`: the extra
+    // shard is the room to that line.
+    shardArea : [MAX_SHARDS + 1]Shard;
+    // The shards from 0 to `shardHigh` were held. A wake reads them.
+    shardHigh : i64 = 0;
+    // Guards `inUse` of each shard.
+    shardLock : Lock = .{};
+
+    shardAt :: (i: i64) -> *Shard {
+        line := LINE.(usize);
+        base := (@reinterpret(usize, *shardArea[0]) + line - 1) & ~(line - 1);
+        return @reinterpret(*Shard, base + i.(usize) * @sizeOf(Shard).(usize));
+    }
+
+    // Gives a shard that no thread holds, or null where each is held.
+    borrowShard :: () -> ?*Shard {
+        shardLock.lock();
+        for i in 0..MAX_SHARDS {
+            s := shardAt(i);
+            if s.inUse { continue; }
+            s.inUse = true;
+            if i >= @atomicLoad(i64, *shardHigh, .relaxed) { @atomicStore(i64, *shardHigh, i + 1, .seqCst); }
+            shardLock.unlock();
+            return s;
+        }
+        shardLock.unlock();
+        return null;
+    }
+
+    // Gives back a shard that holds no record.
+    returnShard :: (s: *Shard) {
+        shardLock.lock();
+        s.inUse = false;
+        shardLock.unlock();
+    }
+
+    // `Inbox.flags`.
+    WAKE_PENDING   : u32 : 1;
+    CANCEL_PENDING : u32 : 2;
+    OVERFLOW       : u32 : 4;
+    // The wakes that an inbox holds. Past them, the inbox has `OVERFLOW`.
+    INBOX_WAKES :: 32;
+
+    InboxWake :: struct {
+        addr: *u32 = null;
+        max: u32 = 0;
+    }
+
+    // Wakes the thread of an inbox where it waits in its loop.
+    WakeLoop :: (ctx: *void) -> void;
+
+    // The mailbox of a thread that parks its waiters in lists of its own.
+    // Bit `i` of `sticky` is set while slot `i` of the lists of the thread
+    // can hold a waiter: the thread sets it, and a `.seqCst` fence, before
+    // the first wait on the slot, and clears the bits of its empty slots only
+    // when it goes idle. A wake reads the bits after its fence: either the
+    // wake sees the bit, or the waiter sees the new value. The inboxes are
+    // static: a wake on any thread can read an inbox that no thread holds.
+    Inbox :: struct {
+        lock: Lock = .{};
+        // Written under `lock`. A wake posts only to an active inbox.
+        active: bool = false;
+        count: u32 = 0;
+        flags: atomic.Atomic(u32) = .{ value = 0 };
+        // 1 while the thread waits in its loop.
+        idle: atomic.Atomic(u32) = .{ value = 0 };
+        sticky: [SLOTS / 64]atomic.Atomic(u64) = .[.{ value = 0 }, .{ value = 0 }, .{ value = 0 }, .{ value = 0 }];
+        wakeLoop: ?WakeLoop = null;
+        wakeCtx: *void = null;
+        wakes: [INBOX_WAKES]InboxWake = ---;
+    }
+
+    // Each inbox starts at a cache line in `inboxArea`: the extra stride is
+    // the room to the first line.
+    INBOX_STRIDE :: (@sizeOf(Inbox) + LINE - 1) / LINE * LINE;
+    inboxArea : [(MAX_SHARDS + 1) * INBOX_STRIDE]u8;
+    // The inboxes from 0 to `inboxHigh` were held. A wake reads them.
+    inboxHigh : i64 = 0;
+
+    inboxAt :: (i: i64) -> *Inbox {
+        line := LINE.(usize);
+        base := (@reinterpret(usize, *inboxArea[0]) + line - 1) & ~(line - 1);
+        return @reinterpret(*Inbox, base + i.(usize) * INBOX_STRIDE.(usize));
+    }
+
+    // Gives an inbox that no thread holds, with the call that wakes its
+    // thread, or null where each is held.
+    borrowInbox :: (wakeLoop: WakeLoop, ctx: *void) -> ?*Inbox {
+        shardLock.lock();
+        for i in 0..MAX_SHARDS {
+            b := inboxAt(i);
+            b.lock.lock();
+            if b.active {
+                b.lock.unlock();
+                continue;
+            }
+            b.active = true;
+            b.count = 0;
+            b.flags.store(0, .relaxed);
+            b.idle.store(0, .relaxed);
+            for k in 0..SLOTS / 64 { b.sticky[k].store(0, .relaxed); }
+            b.wakeLoop = wakeLoop;
+            b.wakeCtx = ctx;
+            b.lock.unlock();
+            if i >= @atomicLoad(i64, *inboxHigh, .relaxed) { @atomicStore(i64, *inboxHigh, i + 1, .seqCst); }
+            shardLock.unlock();
+            return b;
+        }
+        shardLock.unlock();
+        return null;
+    }
+
+    // Gives back an inbox. Once it returns, no wake calls the `wakeLoop`
+    // of the inbox.
+    returnInbox :: (b: *Inbox) {
+        b.lock.lock();
+        b.active = false;
+        b.count = 0;
+        b.flags.store(0, .relaxed);
+        for k in 0..SLOTS / 64 { b.sticky[k].store(0, .relaxed); }
+        b.wakeLoop = null;
+        b.wakeCtx = null;
+        b.lock.unlock();
+    }
+
+    // Posts a wake of at most `max` waiters of `addr` to `b`.
+    postWake :: (b: *Inbox, addr: *u32, max: u32) {
+        b.lock.lock();
+        if !b.active {
+            b.lock.unlock();
+            return;
+        }
+        add := WAKE_PENDING;
+        if b.count < INBOX_WAKES {
+            b.wakes[b.count.(i64)] = .{ addr = addr, max = max };
+            b.count += 1;
+        } else {
+            add |= OVERFLOW;
+        }
+        raiseFlags(b, add);
+        b.lock.unlock();
+    }
+
+    // Tells the thread of `b` that a cancel request reached one of its
+    // waiters. The caller stored the request before.
+    postCancel :: (b: *Inbox) {
+        b.lock.lock();
+        if b.active { raiseFlags(b, CANCEL_PENDING); }
+        b.lock.unlock();
+    }
+
+    // The `.seqCst` pair with the thread of `b`: it stores `idle` and then
+    // reads `flags`, and this stores `flags` and then reads `idle`.
+    raiseFlags :: (b: *Inbox, add: u32) {
+        b.flags.store(b.flags.load(.relaxed) | add, .seqCst);
+        if b.idle.load(.seqCst) != 0 { b.wakeLoop?!(b.wakeCtx); }
+    }
+
+    // The thread of `b`: moves the wakes of `b` to `out`, and gives the
+    // flags and the count of the wakes.
+    takeInbox :: (b: *Inbox, out: *[INBOX_WAKES]InboxWake) -> (u32, u32) {
+        b.lock.lock();
+        fl := b.flags.load(.relaxed);
+        n := b.count;
+        for i in 0..n.(i64) { out[i] = b.wakes[i]; }
+        b.count = 0;
+        b.flags.store(0, .relaxed);
+        b.lock.unlock();
+        return fl, n;
+    }
+
+    slotOf :: (addr: *u32) -> u64 {
+        a := @reinterpret(usize, addr).(u64);
+        return ((a >> 2) * GOLDEN) >> (64 - SLOT_BITS).(u64);
+    }
+
+    // The records that one wake took out, in the order it took them.
+    Taken :: struct {
+        first: *Waiter = null;
+        last: *Waiter = null;
+        n: u32 = 0;
+    }
+
+    add :: (t: *Taken, w: *Waiter) {
+        w.state.store(TAKEN, .relaxed);
+        w.taken = null;
+        if t.last == null { t.first = w; } else { t.last.taken = w; }
+        t.last = w;
+        t.n += 1;
+    }
+
+    // What ended a wait of a thread.
+    WaitEnd :: enum { woken; mismatch; timedOut; interrupted; }
+
+    // What `leave` found: `w` was in its bucket and `leave` took it out; a
+    // wake released `w`; `enqueue` did not add `w`.
+    LeaveResult :: enum { left; released; idle; }
+
+    GOLDEN : u64 : 0x9E3779B97F4A7C15;
+
+    bucketOf :: (addr: *u32) -> *Bucket {
+        a := @reinterpret(usize, addr).(u64);
+        i := (((a >> 2) * GOLDEN) >> (64 - BUCKET_BITS).(u64)).(usize);
+        line := LINE.(usize);
+        base := (@reinterpret(usize, *bucketArea[0]) + line - 1) & ~(line - 1);
+        return @reinterpret(*Bucket, base + i * @sizeOf(Bucket).(usize));
+    }
+
+    // Adds `w` at the end of the bucket of `w.addr` where `*w.addr` holds
+    // `expected`, and gives true. Gives false where `*w.addr` holds another
+    // value: then `w` is in no bucket.
+    enqueue :: (w: *Waiter, expected: u32) -> bool {
+        b := bucketOf(w.addr);
+        b.lock.lock();
+        // The count goes up before the value is read, and `wake` reads the
+        // count after its caller changed the value: one of the two sees the
+        // other.
+        b.waiters.store(b.waiters.load(.relaxed) + 1, .seqCst);
+        if @atomicLoad(u32, w.addr, .seqCst) != expected {
+            b.waiters.store(b.waiters.load(.relaxed) - 1, .relaxed);
+            b.lock.unlock();
+            return false;
+        }
+        w.state.store(WAITING, .relaxed);
+        w.next = null;
+        w.prev = b.tail;
+        if b.tail == null { b.head = w; } else { b.tail.next = w; }
+        b.tail = w;
+        w.linked = true;
+        w.shard = null;
+        b.lock.unlock();
+        return true;
+    }
+
+    // Adds `w` like `enqueue`, to the shard `s` of the calling thread, or to
+    // a bucket where `s` is null.
+    enqueueIn :: (shard: ?*Shard, w: *Waiter, expected: u32) -> bool {
+        s := shard ?? { return enqueue(w, expected); };
+        i := slotOf(w.addr);
+        bit := (1).(u64) << (i & 63);
+        occ : *atomic.Atomic(u64) = *s.occupied[(i >> 6).(i64)];
+        s.lock.lock();
+        was := occ.load(.relaxed);
+        // The bit goes up before the value is read, and `wake` reads the
+        // bits after its caller changed the value: one of the two sees the
+        // other.
+        occ.store(was | bit, .seqCst);
+        if @atomicLoad(u32, w.addr, .seqCst) != expected {
+            occ.store(was, .relaxed);
+            s.lock.unlock();
+            return false;
+        }
+        sl : *ShardSlot = *s.slots[i.(i64)];
+        w.state.store(WAITING, .relaxed);
+        w.next = null;
+        w.prev = sl.tail;
+        if sl.tail == null { sl.head = w; } else { sl.tail.next = w; }
+        sl.tail = w;
+        w.linked = true;
+        w.shard = s;
+        s.lock.unlock();
+        return true;
+    }
+
+    // Ends the wait of `w`. Gives `.left` where `w` was still in its bucket,
+    // as at a timeout or a cancel: `leave` takes it out. Gives `.released`
+    // where a `wake` took it out, and returns once that wake reads `w` no
+    // more.
+    leave :: (w: *Waiter) -> LeaveResult {
+        st := w.state.load(.acquire);
+        if st == RELEASED { return .released; }
+        if st == IDLE { return .idle; }
+        if s := w.shard {
+            s.lock.lock();
+            if w.linked {
+                unlinkSlot(s, w);
+                s.lock.unlock();
+                return .left;
+            }
+            s.lock.unlock();
+        } else {
+            b := bucketOf(w.addr);
+            b.lock.lock();
+            if w.linked {
+                unlink(b, w);
+                b.lock.unlock();
+                return .left;
+            }
+            b.lock.unlock();
+        }
+        if w.kind == .thread {
+            waitReleased(w);
+        } else {
+            // The wake that took `w` releases it right after its claim.
+            while w.state.load(.acquire) == TAKEN { sched_yield(); }
+        }
+        return .released;
+    }
+
+    unlink :: (b: *Bucket, w: *Waiter) {
+        if w.prev == null { b.head = w.next; } else { w.prev.next = w.next; }
+        if w.next == null { b.tail = w.prev; } else { w.next.prev = w.prev; }
+        w.next = null;
+        w.prev = null;
+        w.linked = false;
+        b.waiters.store(b.waiters.load(.relaxed) - 1, .relaxed);
+    }
+
+    unlinkSlot :: (s: *Shard, w: *Waiter) {
+        i := slotOf(w.addr);
+        sl : *ShardSlot = *s.slots[i.(i64)];
+        if w.prev == null { sl.head = w.next; } else { w.prev.next = w.next; }
+        if w.next == null { sl.tail = w.prev; } else { w.next.prev = w.prev; }
+        w.next = null;
+        w.prev = null;
+        w.linked = false;
+        if sl.head == null {
+            occ : *atomic.Atomic(u64) = *s.occupied[(i >> 6).(i64)];
+            occ.store(occ.load(.relaxed) & ~((1).(u64) << (i & 63)), .relaxed);
+        }
+    }
+
+    // Wakes at most `max` waiters of `addr`, in the order they began to wait
+    // in each list. Any thread can call it.
+    wake :: (addr: *u32, max: u32) {
+        wakeFrom(null, null, null, addr, max);
+    }
+
+    // Wakes like `wake`. `local` is the shard of the calling thread, or null.
+    // Where `local` holds `max` waiters of `addr`, no other list is read.
+    // `waker` goes to the ready call of each waiter whose owner is
+    // `wakerOwner`, and null to the other ready calls. Each inbox that can
+    // hold a waiter of `addr` gets the wake of the waiters that the buckets
+    // and the shards did not give: an inbox can give more.
+    wakeFrom :: (local: ?*Shard, waker: ?*void, wakerOwner: ?*void, addr: *u32, max: u32) {
+        if max == 0 { return; }
+        i := slotOf(addr);
+        bit := (1).(u64) << (i & 63);
+        word := (i >> 6).(i64);
+        t : Taken = .{};
+        if l := local {
+            if (l.occupied[word].load(.relaxed) & bit) != 0 {
+                takeSlot(l, i, addr, max, *t);
+                if t.n == max {
+                    releaseTaken(t.first, waker, wakerOwner);
+                    return;
+                }
+            }
+        }
+        atomic.fence(.seqCst);
+        b := bucketOf(addr);
+        if b.waiters.load(.relaxed) != 0 {
+            b.lock.lock();
+            w := b.head;
+            while w != null and t.n < max {
+                nxt := w.next;
+                if w.addr == addr {
+                    unlink(b, w);
+                    add(*t, w);
+                }
+                w = nxt;
+            }
+            b.lock.unlock();
+        }
+        high := @atomicLoad(i64, *shardHigh, .acquire);
+        k := 0;
+        while k < high and t.n < max {
+            s := shardAt(k);
+            k += 1;
+            if (s.occupied[word].load(.relaxed) & bit) == 0 { continue; }
+            if l := local { if s == l { continue; } }
+            takeSlot(s, i, addr, max, *t);
+        }
+        releaseTaken(t.first, waker, wakerOwner);
+        if t.n < max { postInboxes(null, word, bit, addr, max - t.n); }
+    }
+
+    // Wakes like `wake` the waiters of `addr` that are not in `own`, the
+    // inbox of the calling thread, at most `max`. The caller woke the
+    // waiters of its own lists.
+    wakeOthers :: (own: *Inbox, addr: *u32, max: u32) {
+        if max == 0 { return; }
+        i := slotOf(addr);
+        bit := (1).(u64) << (i & 63);
+        word := (i >> 6).(i64);
+        t : Taken = .{};
+        atomic.fence(.seqCst);
+        b := bucketOf(addr);
+        if b.waiters.load(.relaxed) != 0 {
+            b.lock.lock();
+            w := b.head;
+            while w != null and t.n < max {
+                nxt := w.next;
+                if w.addr == addr {
+                    unlink(b, w);
+                    add(*t, w);
+                }
+                w = nxt;
+            }
+            b.lock.unlock();
+        }
+        high := @atomicLoad(i64, *shardHigh, .acquire);
+        k := 0;
+        while k < high and t.n < max {
+            s := shardAt(k);
+            k += 1;
+            if (s.occupied[word].load(.relaxed) & bit) == 0 { continue; }
+            takeSlot(s, i, addr, max, *t);
+        }
+        releaseTaken(t.first, null, null);
+        if t.n < max { postInboxes(own, word, bit, addr, max - t.n); }
+    }
+
+    // Posts the wake to each inbox but `skip` whose bit of the slot of
+    // `addr` is set. The caller ran the fence after its change of `*addr`.
+    postInboxes :: (skip: ?*Inbox, word: i64, bit: u64, addr: *u32, max: u32) {
+        high := @atomicLoad(i64, *inboxHigh, .acquire);
+        for k in 0..high {
+            b := inboxAt(k);
+            if (b.sticky[word].load(.relaxed) & bit) == 0 { continue; }
+            if sk := skip { if b == sk { continue; } }
+            postWake(b, addr, max);
+        }
+    }
+
+    // Takes the waiters of `addr` out of slot `i` of `s` into `t`, while
+    // `t` holds fewer than `max`.
+    takeSlot :: (s: *Shard, i: u64, addr: *u32, max: u32, t: *Taken) {
+        s.lock.lock();
+        w := s.slots[i.(i64)].head;
+        while w != null and t.n < max {
+            nxt := w.next;
+            if w.addr == addr {
+                unlinkSlot(s, w);
+                add(t, w);
+            }
+            w = nxt;
+        }
+        s.lock.unlock();
+    }
+
+    // Releases the records that a wake took, from `first` on.
+    releaseTaken :: (first: *Waiter, waker: ?*void, wakerOwner: ?*void) {
+        w := first;
+        while w != null {
+            nxt := w.taken;
+            if w.kind == .thread {
+                releaseThread(w);
+            } else if w.kind == .poll {
+                // The thread in poll(2) does not wait for the ready call, but
+                // `leave` waits for the release: the call comes first.
+                cl := w.claim;
+                rd := w.ready;
+                if cl?!(w.fiber, w.owner) { rd?!(w.fiber, w.owner, if w.owner == wakerOwner then waker else null); }
+                w.state.store(RELEASED, .release);
+            } else {
+                f := w.fiber;
+                o := w.owner;
+                cl := w.claim;
+                rd := w.ready;
+                mine := cl?!(f, o);
+                w.state.store(RELEASED, .release);
+                // A claimed fiber runs only once `rd` makes it ready, so it
+                // outlives this call.
+                if mine { rd?!(f, o, if o == wakerOwner then waker else null); }
+            }
+            w = nxt;
+        }
+    }
+
+    // The calling thread waits while `*addr` holds `expected`, until a `wake`
+    // of `addr`, or until the clock of `time.monoNs` reaches `deadlineNs`. A
+    // signal that interrupts the wait of the OS ends it with `.interrupted`.
+    // At comptime no other task runs: a wait with a deadline sleeps to it,
+    // and a wait with no deadline stops the evaluation.
+    waitThread :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> WaitEnd {
+        if @isComptime() {
+            if @atomicLoad(u32, addr, .acquire) != expected { return .mismatch; }
+            d := deadlineNs ?? { @panic("a wait at comptime that no other task can end"); };
+            sleepTo(d);
+            return .timedOut;
+        }
+        w : Waiter = .{ addr = addr };
+        initSync(*w);
+        if !enqueue(*w, expected) {
+            finishSync(*w);
+            return .mismatch;
+        }
+        r := waitTaken(*w, deadlineNs);
+        end : WaitEnd = .woken;
+        if r != .returned and leave(*w) == .left {
+            end = if r == .timedOut then .timedOut else .interrupted;
+        } else {
+            waitReleased(*w);
+        }
+        finishSync(*w);
+        return end;
+    }
+
+    sleepTo :: (deadlineNs: i64) {
+        while true {
+            left := leftOf(deadlineNs) ?? { return; };
+            us := if left > 999_999_000 then 999_999 else (left - 1) / 1000 + 1;
+            c.usleep(us.(u32));
+        }
+    }
+
+    // The nanoseconds from now to `deadlineNs`, or null where the deadline
+    // passed. The clock is not negative, so the difference does not
+    // overflow.
+    leftOf :: (deadlineNs: i64) -> ?i64 {
+        now := time.monoNs();
+        if deadlineNs <= now { return null; }
+        return deadlineNs - now;
+    }
+
+    // --- the parker of a thread ------------------------------------------------
+
+    OsEnd :: enum { returned; timedOut; interrupted; }
+
+    sched_yield :: () -> i32 extern c.libc;
+
+    // The hint to the core of a spin wait.
+    spinHint :: () {
+        inline if @host.arch == .aarch64 {
+            asm volatile { "yield" };
+        } else {
+            inline if @host.arch == .x86_64 { asm volatile { "pause" }; }
+        }
+    }
+
+    inline if @host.os == .macos or @host.os == .ios {
+        ThreadSync :: struct {
+            mutex: c.MutexBuf;
+            cond: c.CondBuf;
+        }
+
+        os_unfair_lock_lock    :: (l: *u32) extern c.libc;
+        os_unfair_lock_trylock :: (l: *u32) -> u8 extern c.libc;
+        os_unfair_lock_unlock  :: (l: *u32) extern c.libc;
+        pthread_cond_timedwait_relative_np :: (cv: *c.CondBuf, m: *c.MutexBuf, rel: *c.Timespec) -> i32 extern c.libc;
+
+        // An `os_unfair_lock`. The thread that takes it gives it back.
+        lockWord :: (w: *u32) {
+            for i in 0..SPIN {
+                if @atomicLoad(u32, w, .relaxed) == 0 and os_unfair_lock_trylock(w) != 0 { return; }
+                spinHint();
+            }
+            os_unfair_lock_lock(w);
+        }
+
+        unlockWord :: (w: *u32) { os_unfair_lock_unlock(w); }
+
+        initSync :: (w: *Waiter) {
+            c.pthread_mutex_init(*w.sync.mutex, null);
+            c.pthread_cond_init(*w.sync.cond, null);
+        }
+
+        // The thread takes the mutex that the wake held while it released
+        // the record, so the wake is out of the record before it dies.
+        finishSync :: (w: *Waiter) {
+            c.pthread_mutex_lock(*w.sync.mutex);
+            c.pthread_mutex_unlock(*w.sync.mutex);
+            c.pthread_cond_destroy(*w.sync.cond);
+            c.pthread_mutex_destroy(*w.sync.mutex);
+        }
+
+        // Waits while `w` is in its bucket, until the deadline. A signal does
+        // not end a wait on a condition variable.
+        waitTaken :: (w: *Waiter, deadlineNs: ?i64) -> OsEnd {
+            m := *w.sync.mutex;
+            c.pthread_mutex_lock(m);
+            r : OsEnd = .returned;
+            while w.state.load(.acquire) == WAITING {
+                if d := deadlineNs {
+                    left := leftOf(d) ?? { r = .timedOut; break; };
+                    ts : c.Timespec = .{};
+                    ts.sec = left / 1_000_000_000;
+                    ts.nsec = left % 1_000_000_000;
+                    pthread_cond_timedwait_relative_np(*w.sync.cond, m, *ts);
+                } else {
+                    c.pthread_cond_wait(*w.sync.cond, m);
+                }
+            }
+            c.pthread_mutex_unlock(m);
+            return r;
+        }
+
+        waitReleased :: (w: *Waiter) {
+            m := *w.sync.mutex;
+            c.pthread_mutex_lock(m);
+            while w.state.load(.acquire) == TAKEN { c.pthread_cond_wait(*w.sync.cond, m); }
+            c.pthread_mutex_unlock(m);
+        }
+
+        releaseThread :: (w: *Waiter) {
+            m := *w.sync.mutex;
+            c.pthread_mutex_lock(m);
+            w.state.store(RELEASED, .release);
+            c.pthread_cond_signal(*w.sync.cond);
+            c.pthread_mutex_unlock(m);
+        }
+    } else {
+    // Nested: a scope-level `inline if` drops the declarations of an
+    // `else if` branch (#4651).
+    inline if @host.os == .linux or @host.os == .android {
+        ThreadSync :: struct {}
+
+        inline if @host.arch == .x86_64 { SYS_futex :: 202; } else { SYS_futex :: 98; }
+        FUTEX_WAIT_PRIVATE :: 128;
+        FUTEX_WAKE_PRIVATE :: 129;
+        ETIMEDOUT_ :: 110;
+        EINTR_ :: 4;
+        // The view of `net/uring.sx`: one C symbol has one signature.
+        syscall :: (n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 extern c.libc;
+
+        // A lock on a futex. The word holds 0 (free), 1 (held) or 2 (held,
+        // and a thread waits).
+        lockWord :: (w: *u32) {
+            free : u32 = 0;
+            held : u32 = 1;
+            contended : u32 = 2;
+            if @atomicCmpxchg(u32, w, free, held, .acquire, .relaxed) == null { return; }
+            for i in 0..SPIN {
+                if @atomicLoad(u32, w, .relaxed) == free and @atomicCmpxchg(u32, w, free, held, .acquire, .relaxed) == null { return; }
+                spinHint();
+            }
+            while @atomicSwap(u32, w, contended, .acquire) != free {
+                osWait(w, contended, null);
+            }
+        }
+
+        unlockWord :: (w: *u32) {
+            free : u32 = 0;
+            if @atomicSwap(u32, w, free, .release) == 2 { osWake(w, 1); }
+        }
+
+        initSync :: (w: *Waiter) {}
+
+        finishSync :: (w: *Waiter) {}
+
+        waitTaken :: (w: *Waiter, deadlineNs: ?i64) -> OsEnd {
+            while w.state.load(.acquire) == WAITING {
+                r := osWait(*w.state.value, WAITING, deadlineNs);
+                if r != .returned { return r; }
+            }
+            return .returned;
+        }
+
+        waitReleased :: (w: *Waiter) {
+            while w.state.load(.acquire) == TAKEN { osWait(*w.state.value, TAKEN, null); }
+        }
+
+        // The wake of the futex reads no memory of the record: the kernel
+        // takes the address only.
+        releaseThread :: (w: *Waiter) {
+            w.state.store(RELEASED, .release);
+            osWake(*w.state.value, 1);
+        }
+
+        // Waits while `*addr` holds `expected`, until a wake, a signal, or the
+        // deadline. It can return for no reason.
+        osWait :: (addr: *u32, expected: u32, deadlineNs: ?i64) -> OsEnd {
+            ts : c.Timespec = .{};
+            tp : i64 = 0;
+            if d := deadlineNs {
+                left := leftOf(d) ?? { return .timedOut; };
+                ts.sec = left / 1_000_000_000;
+                ts.nsec = left % 1_000_000_000;
+                tp = @reinterpret(i64, *ts);
+            }
+            r := syscall(SYS_futex, @reinterpret(i64, addr), FUTEX_WAIT_PRIVATE, expected.(i64), tp, 0, 0);
+            if r >= 0 { return .returned; }
+            e := c.errnoLocation().*;
+            if e == ETIMEDOUT_ { return .timedOut; }
+            if e == EINTR_ { return .interrupted; }
+            return .returned;
+        }
+
+        osWake :: (addr: *u32, n: u32) {
+            syscall(SYS_futex, @reinterpret(i64, addr), FUTEX_WAKE_PRIVATE, n.(i64), 0, 0, 0);
+        }
+    } else {
+    inline if @host.os == .wasm {
+            // One thread: no other thread changes a record, so a wait is a sleep
+            // to the deadline.
+            ThreadSync :: struct {}
+
+            lockWord :: (w: *u32) {}
+
+            unlockWord :: (w: *u32) {}
+
+            initSync :: (w: *Waiter) {}
+
+            finishSync :: (w: *Waiter) {}
+
+            waitTaken :: (w: *Waiter, deadlineNs: ?i64) -> OsEnd {
+                d := deadlineNs ?? { @panic("park: a wait with no deadline on a target with one thread"); };
+                sleepTo(d);
+                return .timedOut;
+            }
+
+            waitReleased :: (w: *Waiter) {}
+
+            releaseThread :: (w: *Waiter) { w.state.store(RELEASED, .release); }
+    } else {
+            // No thread parker: a park panics.
+            ThreadSync :: struct {}
+
+            lockWord :: (w: *u32) { @panic("park: no thread parker for this target"); }
+
+            unlockWord :: (w: *u32) { @panic("park: no thread parker for this target"); }
+
+            initSync :: (w: *Waiter) { @panic("park: no thread parker for this target"); }
+
+            finishSync :: (w: *Waiter) { @panic("park: no thread parker for this target"); }
+
+            waitTaken :: (w: *Waiter, deadlineNs: ?i64) -> OsEnd {
+                @panic("park: no thread parker for this target");
+            }
+
+            waitReleased :: (w: *Waiter) { @panic("park: no thread parker for this target"); }
+
+            releaseThread :: (w: *Waiter) { @panic("park: no thread parker for this target"); }
+    }
+    }
+    }
+}

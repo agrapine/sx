@@ -1,0 +1,90 @@
+// A handler gives its answer from a producer of ten pieces, under a
+// deadline of its request. On `/late` the deadline already passed: the
+// stream calls the producer once. On `/slow` the deadline passes while the
+// producer makes its fourth piece: the stream gave three pieces. Each
+// stream ends with RST_STREAM, so the client gets no cut body as a whole
+// answer.
+@import "modules/std.sx";
+@import "modules/std/http.sx";
+h2s :: @import "modules/std/http/h2_server.sx";
+
+lateCalls : i64 = 0;
+slowCalls : i64 = 0;
+
+producer :: (ctx: usize, offset: i64, dst: [*]u8, dstCap: i64) -> i64 {
+    if ctx == 0 {
+        _ = @atomicFetchAdd(i64, *lateCalls, 1, .acqRel);
+    } else {
+        _ = @atomicFetchAdd(i64, *slowCalls, 1, .acqRel);
+        if offset == 3000 { io.sleep(io.ms(250)) catch {}; }
+    }
+    if offset >= 10000 { return 0; }
+    for i in 0..1000 { dst[i] = 'x'; }
+    return 1000;
+}
+
+route :: (req: *http.Request, resp: *http.Response, ctx: usize) {
+    if req.path == "/late" {
+        req.setDeadline(time.monoNs());
+        resp.stream(producer, 0);
+    } else {
+        req.setDeadline(time.monoNs() + 200000000);
+        resp.stream(producer, 1);
+    }
+}
+
+call :: (conn: *http.H2Conn, path: string) {
+    res, re := conn.request(.{ authority = "t", path = path });
+    if re {
+        print("{}: {}\n", path, re);
+        return;
+    }
+    print("{}: status {}, body of {} bytes\n", path, res.status, res.body.len);
+    res.deinit();
+}
+
+// The connection ended by itself: the fd is the caller's to close.
+ended :: (ctx: usize, slot: i64, gen: i64) {}
+
+main :: () -> i64 {
+    lfd := socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
+    addr := socket.sockaddrIn(0, 0x0100007F);
+    if socket.bind(lfd, *addr, 16) != 0 or socket.listen(lfd, 4) != 0 { return 1; }
+    port := socket.localPort(lfd) ?? { return 1; };
+    opts : h2s.H2ServeOpts = .{
+        handler = route, appCtx = 0, maxStreams = 100, idleTimeoutMs = 0,
+        writeTimeoutMs = 30000, streamBody = true, maxBody = 1 << 20,
+        maxHeaderBlock = 65536, serverName = "", ended = ended, endedCtx = 0,
+        slot = 0, gen = 0,
+    };
+    a := context.allocator;
+    fd : i32 = -1;
+    pfd := *fd;
+    th : io.Threaded = .{ asyncLimit = 2 };
+    g : io.Group = .{};
+    push .{ io = *th } {
+        g.async(||_{ lfd, opts, a, pfd } {
+            pfd.* = socket.accept(lfd, null, null);
+            socket.setNonblocking(pfd.*);
+            h := h2s.H2ServerConn.open(a, pfd.*, null, opts, .[]);
+            h2s.h2ServeConn(h);
+            h.release();
+        });
+    }
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    push .{ io = *ev } {
+        conn, he := http.H2Conn.open("127.0.0.1", port, .{ ioTimeoutMs = 20000 });
+        if he { return 1; }
+        call(*conn, "/late");
+        call(*conn, "/slow");
+        conn.close();
+    }
+    push .{ io = *th } { g.await() catch {}; }
+    c.close(fd);
+    c.close(lfd);
+    ev.deinit();
+    th.deinit();
+    print("producer calls: /late {}, /slow {}\n", lateCalls, slowCalls);
+    0
+}

@@ -49,8 +49,8 @@ Three dispatch models, chosen by `Config`:
 - **Inline** (default): handlers run on the loop thread, run-to-completion.
 - **Pool** (`threadPoolCount > 0`): handlers run on worker threads; slow
   handlers stop stalling the loop; hard `handlerTimeoutMs` enforcement.
-- **Fibers** (`Config.fibers`): handlers run as M:1 fibers ON the
-  loop thread. A fiber handler may block-style `req.readBody` — the fiber
+- **Fibers** (`Config.fibers`): handlers run as tasks of `context.io` ON
+  the loop thread. A fiber handler may block-style `req.readBody` — the fiber
   suspends and the loop wakes it when body bytes arrive — so
   `streamRequestBody` works WITHOUT a pool, while everything stays
   single-threaded (no locks in handler code, no thread-safe-allocator
@@ -59,23 +59,24 @@ Three dispatch models, chosen by `Config`:
   stays advisory). Setup:
 
   ```sx
-  fs :: @import "modules/std/http/fiber_sched.sx";   // opt-in: compiles the fiber runtime
-  …
-  runner := fs.SchedRunner.init();                   // must outlive the Server
-  cfg : http.Config = .{ …, streamRequestBody = true, fibers = runner };
-  srv, e := http.Server.init(cfg, handler, ctx);
-  … srv.run(); srv.close();
-  runner.deinit();                                   // caller owns the runner
+  ev : io.Evented = .{ threadLimit = 0 };
+  ev.setup() catch { … };
+  push .{ io = *ev } {
+      cfg : http.Config = .{ …, streamRequestBody = true, fibers = true };
+      srv, e := http.Server.init(cfg, handler, ctx);
+      … srv.run(); srv.close();
+  }
+  ev.deinit();
   ```
 
-  The provider (`fiber_sched.sx`) wraps `std/sched`, which has the
-  context-switch asm of aarch64 and x86-64. It is a direct import, never
-  re-exported, so a program without fibers does not compile that asm.
-  Fibers and a pool together are rejected (`HttpErr.Config`). A fiber
-  handler runs with the runner's scheduler as `context.io`:
-  `context.io.waitFd`, `context.io.sleep` and a client call park the
-  fiber, and the server's loop wakes it, because it watches the
-  scheduler's loop and its nearest timer. `resp.stream` producers follow
+  Each handler runs as a task of `context.io`, which runs `async` tasks on
+  the thread that starts them (`io.Evented` in `.pinned`, its default). The
+  loop of the server parks on its own descriptor while it waits, so the
+  handler tasks run. `run` and `close` run under the same `context.io`.
+  Fibers and a pool together are rejected (`HttpErr.Config`). A wait of a
+  handler through `context.io` (`context.io.waitFd`, `io.sleep`, a client
+  call) parks its task. `run` cancels the handler tasks that remain and
+  returns once each returned. `resp.stream` producers follow
   the INLINE lifetime contract (the fiber's stack is gone when the producer is
   pulled — `ctx` must be caller-owned). Fiber handlers run on a **128 KB
   guard-paged stack** — keep large buffers on the heap or the per-request
@@ -120,8 +121,10 @@ allocator and **never shares allocator state across threads**.
 - **The Server's constructing allocator must be thread-safe in pool mode**
   (`GPA`/malloc — never an `Arena`). The pool worker hand-off and the
   completion path touch it from multiple threads.
-- **`GPA` is thread-safe** (malloc/free, atomic counters). **`Arena` and every
-  other context-flowing allocator is not** — never share one across threads.
+- **`GPA` is thread-safe** (malloc/free, atomic counters). **`Arena`
+  allocates from any thread** when its parent is thread-safe. Its `reset` and
+  `deinit` are not thread-safe. **Every other context-flowing allocator is not
+  thread-safe** — never share one across threads.
 - Connection read buffers live across ticks and are **reused** connection-to-
   connection (a buffer pool); they're freed at `Server.close()`.
 - Streamed-response scratch is a single bounded buffer reused per chunk and
@@ -387,13 +390,16 @@ Over TLS, offer both protocols:
 
 ```sx
 ts.setAlpn(.["h2", "http/1.1"]);
-cfg : http.Config = .{ …, tls = *ts, fibers = runner, streamRequestBody = true };
+cfg : http.Config = .{ …, tls = *ts, fibers = true, streamRequestBody = true };
 ```
 
-An HTTP/2 connection leaves the loop's own read and write watches. A fiber of
-its own reads and writes the socket through `context.io`, and the handler of
-each stream runs on a fiber of its own. The frames, HPACK and flow control
-are those of the client in `std/http/h2.sx`. The handler is the same
+An HTTP/2 connection leaves the loop's own read and write watches. A task of
+its own is the one writer of the connection: it reads and writes the socket
+through `context.io`, encodes HPACK and keeps the flow control. The handler
+of each stream runs as a task of its own, on the thread of the connection. A
+handler that returns hands its response to the task of the connection, which
+writes the responses of the handlers that returned in one batch. The frames,
+HPACK and flow control are those of the client in `std/http/h2.sx`. The handler is the same
 `(req, resp, ctx)` handler as for HTTP/1.x. `req.version` is `"HTTP/2"`.
 `req.headers` holds the regular fields of the request with lowercase names,
 and `req.headersRaw` is empty. `findHeader` and `countHeader` read either.
@@ -418,11 +424,12 @@ handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
   as the handler takes the bytes. With `streamRequestBody` false, the server
   reads the whole body, to `maxBody`, before the handler runs, and
   `req.body` holds it.
-- `resp.write` sends the head first, then the bytes in DATA frames that keep to
-  the windows of the stream and of the connection. It parks the fiber while a
-  window is empty or while the connection holds 256 KiB of frames that the
-  socket did not take yet. After the handler returns, the server sends
-  `resp.body`, then the trailers of `resp.addTrailer`, and ends the stream.
+- `resp.write` gives the bytes to the task of the connection, which sends the
+  head first, then the bytes in DATA frames that keep to the windows of the
+  stream and of the connection. It parks the fiber while 256 KiB of the bytes
+  of the stream wait for a window or for the socket. After the handler
+  returns, the server sends `resp.body`, then the trailers of
+  `resp.addTrailer`, and ends the stream.
   Over HTTP/1.x, `resp.write` adds the bytes to `resp.body`, and the server
   sends no trailers.
 - Each handler's fiber starts with a cancel flag. A RST_STREAM from the peer
@@ -438,14 +445,17 @@ handler :: (req: *http.Request, resp: *http.Response, ctx: usize) {
   byte: `BodyErr.Canceled`, `BodyErr.Closed` or `BodyErr.Deadline`. A
   handler that keeps bytes of the body in a buffer of its own calls it
   before it uses them. Over HTTP/1.x it raises none.
-- A handler runs with the runner's scheduler as `context.io`, so it can call
-  another service and wait for it while the other streams go on.
+- A handler runs as a `concurrent` task of the `context.io` of the server,
+  so it can call another service and wait for it while the other streams
+  go on. It never runs inline on the thread of its connection: a stream
+  whose handler gets no task gets RST_STREAM REFUSED_STREAM. A RST_STREAM
+  of the peer cancels the task of the handler of the stream.
 
 The server announces `SETTINGS_MAX_CONCURRENT_STREAMS` from `h2MaxStreams`
 (default 100). A stream past it gets RST_STREAM REFUSED_STREAM and no fiber,
-so `h2MaxStreams` bounds the fibers that one peer can cause. A reset stream
-counts until its handler ends. A new stream waits while a reset handler
-unwinds, so that it is not refused.
+so `h2MaxStreams` bounds the fibers that one peer can cause. The connection
+takes the frame after a RST_STREAM once the canceled handler returned, so
+that a new stream finds the place of the reset one free.
 
 An HTTP/2 connection has its own timeouts. `timeoutKeepaliveMs` and
 `requestCount` do not apply to it. A connection with no open stream ends,

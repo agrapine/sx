@@ -166,7 +166,8 @@ fn isTypeKeyword(node: *const Node) bool {
 
 /// True when `tid` transitively carries the `.unresolved` sentinel through any
 /// COMPOSITE shape — tuple fields, array/slice/vector/many-pointer elements,
-/// optional child, pointer pointee, function/closure params + return. A tuple
+/// optional child, pointer pointee, function/closure params + return, the
+/// value and error of a failable, the elements of a pack. A tuple
 /// ALIAS must never register such a type: the sentinel would reach LLVM
 /// emission and panic the tripwire (`Tuple(a: [2][zz]i64)` hides
 /// the sentinel one composite deep, where a tuple-only recursion waves it
@@ -196,6 +197,11 @@ pub fn typeCarriesUnresolved(table: *const types.TypeTable, tid: TypeId) bool {
         .closure => |c| blk: {
             for (c.params) |p| if (typeCarriesUnresolved(table, p)) break :blk true;
             break :blk typeCarriesUnresolved(table, c.ret);
+        },
+        .failable => |f| typeCarriesUnresolved(table, f.value) or typeCarriesUnresolved(table, f.err),
+        .pack => |p| blk: {
+            for (p.elements) |e| if (typeCarriesUnresolved(table, e)) break :blk true;
+            break :blk false;
         },
         else => false,
     };
@@ -557,13 +563,14 @@ pub fn injectComptimeConstants(self: *Lowering) void {
 
     const ptr_size: i64 = if (tc.isWasm32()) 4 else 8;
 
-    const fields = self.alloc.alloc(Lowering.ComptimeValue.Field, 6) catch return;
+    const fields = self.alloc.alloc(Lowering.ComptimeValue.Field, 7) catch return;
     fields[0] = .{ .name = "os", .value = targetEnumValue(self, "OperatingSystem", os_variant) };
     fields[1] = .{ .name = "arch", .value = targetEnumValue(self, "Architecture", arch_variant) };
     fields[2] = .{ .name = "pointerSize", .value = .{ .int_val = ptr_size } };
     fields[3] = .{ .name = "isSimulator", .value = .{ .bool_val = tc.isIOSSimulator() } };
     fields[4] = .{ .name = "errorTraces", .value = .{ .bool_val = self.tracesEnabled() } };
     fields[5] = .{ .name = "isTest", .value = .{ .bool_val = tc.is_test } };
+    fields[6] = .{ .name = "safety", .value = .{ .bool_val = tc.opt_level == .none or tc.opt_level == .less } };
     self.comptime_constants.put("@host", .{ .struct_val = fields }) catch {};
 }
 

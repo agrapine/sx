@@ -31,7 +31,7 @@ port (the Dockerfile passes `nproc`), and each thread runs one `http.Server` wit
 | 8082 | HTTP/2 over h2c | `GET /baseline2`, `GET /json/{count}?m=` |
 | 8443 | HTTP/2 over TLS, ALPN `h2` | `GET /baseline2`, `GET /static/{name}`, `POST /benchmark.BenchmarkService/GetSum` |
 
-The handlers of 8080, 8082 and 8443 run on fibers (`fiber_sched`), so
+The handlers of 8080, 8082 and 8443 run as tasks of an `io.Evented`, so
 `/delay/{ms}` sleeps through `context.io` without blocking its loop. 8081 runs
 its handlers inline. 8080 compresses with gzip at level 1 when the request
 accepts it (`compressResponses`).

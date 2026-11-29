@@ -295,6 +295,7 @@ pub const entries = [_]Contract{
             .{ .name = "isSimulator", .type_name = "bool" },
             .{ .name = "errorTraces", .type_name = "bool" },
             .{ .name = "isTest", .type_name = "bool" },
+            .{ .name = "safety", .type_name = "bool" },
         },
     },
     // The test runner contracts: `@TestEntry` is one registered `@test(...)`
@@ -523,6 +524,7 @@ test "the @host shape is the one injection fills" {
         .{ .name = "isSimulator", .type_name = "bool" },
         .{ .name = "errorTraces", .type_name = "bool" },
         .{ .name = "isTest", .type_name = "bool" },
+        .{ .name = "safety", .type_name = "bool" },
     };
     try std.testing.expectEqual(want.len, c.fields.len);
     for (want, c.fields) |a, b| {

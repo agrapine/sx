@@ -71,6 +71,11 @@ pub fn build(b: *std.Build) void {
         .file = b.path("library/vendors/sx_trace_runtime/sx_trace.c"),
         .flags = &.{},
     });
+    // The worker slot of the fiber scheduler, linked for the same reason.
+    mod.addCSourceFile(.{
+        .file = b.path("library/vendors/sx_fiber_runtime/sx_fiber.c"),
+        .flags = &.{},
+    });
     const target_os = target.result.os.tag;
 
     var cpp_flags: std.ArrayList([]const u8) = .empty;
@@ -298,6 +303,8 @@ pub fn build(b: *std.Build) void {
         "sx_trace_swap",
         "sx_jni_env_tl_get",
         "sx_jni_env_tl_set",
+        "sx_fiber_worker",
+        "sx_fiber_set_worker",
     }) |sym| {
         exe.forceUndefinedSymbol(b.fmt("{s}{s}", .{ u_prefix, sym }));
     }

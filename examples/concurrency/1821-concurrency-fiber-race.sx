@@ -1,61 +1,37 @@
-// Structured first-wins `race` over `context.io`.
-// `context.io.race(.(a = fa, b = fb, c = fc))` takes a named tuple of
-// already-spawned `*Future(..)` handles (from `context.io.async`), SUSPENDS the
-// calling fiber until the FIRST is `.ready`, and returns a comptime-SYNTHESIZED
-// payload enum (`RaceResult`) mirroring the tuple's labels — variant NAME = the
-// tuple label, payload = that future's result type. Here the three workers return
-// DIFFERENT types (i64 / bool / f64), so the minted union is
-// `enum { a: i64; b: bool; c: f64 }` and the winner is matched by label.
-//
-// TRUE cancellation: the workers sleep 10/2000/3000 ms, so `a` wins. The losers
-// `b`/`c` are parked mid-`sleep` when cancelled; their sleep raises `Canceled`
-// and unwinds the body, so their POST-SLEEP `rec(...)` NEVER runs and `race`
-// returns at WINNER-time. The completion log therefore shows ONLY `a`, and the
-// run ends long before the losers' sleeps would. An `await` of a loser raises
-// the `Canceled` that unwound it.
+// `io.Select` gives the value of the first of its tasks that returns, as one
+// variant of a payload enum, and `cancel` ends the other tasks. Three tasks
+// sleep 10 ms, 2 s and 3 s: the first wins, and the cancel reaches the others
+// in their sleeps, so their work after the sleep never runs.
 @import "modules/std.sx";
-@import "modules/std/sched.sx";
 ..io;
-..sched;
 
-Log :: struct { id: [8]i64; at: [8]i64; n: i64; start: i64; }
-rec :: (l: *Log, id: i64, at: i64) { l.id[l.n] = id; l.at[l.n] = at - l.start; l.n = l.n + 1; }
+Log :: struct { id: [8]i64; n: i64; }
+rec :: (l: *Log, id: i64) { l.id[l.n] = id; l.n = l.n + 1; }
+
+Winner :: enum { a: i64; b: bool; c: f64; }
 
 main :: () -> i64 {
     lg : Log = ---; lg.n = 0;
-    s := sched.Scheduler.init();
-    ps := *s; pl := *lg;
-    lg.start = s.nowNs();
-
-    // The coordinator runs as a fiber so `race` has a `current` to park.
-    push .{ io = s } {
-        ps.spawn(||_{ pl } {
-            // Three async workers, DIFFERENT result types and sleep durations.
-            a := context.io.async(||_{ pl } -> (i64,  !IoErr) { try context.io.sleep(10); rec(pl, 1, context.io.nowNs()); 111 });
-            b := context.io.async(||_{ pl } -> (bool, !IoErr) { try context.io.sleep(2000); rec(pl, 2, context.io.nowNs()); true });
-            c := context.io.async(||_{ pl } -> (f64,  !IoErr) { try context.io.sleep(3000); rec(pl, 3, context.io.nowNs()); 2.5 });
-
-            // Race them. `a` (sleep 10) wins; `b` and `c` are cancelled — their
-            // post-sleep work never runs (true cancellation).
-            winner := context.io.race(.{a = a, b = b, c = c});
-            match winner {
-                case .a: |v| { print("winner: a (i64)  = {}\n", v); }
-                case .b: |v| { print("winner: b (bool) = {}\n", v); }
-                case .c: |v| { print("winner: c (f64)  = {}\n", v); }
-            }
-
-            print("loser b: {}\n", b.await() catch |e| { print("{}\n", e); false });
-            print("loser c: {}\n", c.await() catch |e| { print("{}\n", e); 0.0 });
-        });
-        ps.run();
+    pl := *lg;
+    ev : io.Evented = .{ threadLimit = 0 };
+    ev.setup() catch { return 1; };
+    start := time.monoNs();
+    push .{ io = *ev } {
+        buf : [3]Winner = ---;
+        sel := io.Select(Winner).init(.{ ptr = *buf[0], len = 3 });
+        sel.async(0, ||_{ pl } -> i64 { io.sleep(io.ms(10)) catch { return 0; }; rec(pl, 1); 111 });
+        sel.async(1, ||_{ pl } -> bool { io.sleep(io.ms(2000)) catch { return false; }; rec(pl, 2); true });
+        sel.async(2, ||_{ pl } -> f64 { io.sleep(io.ms(3000)) catch { return 0.0; }; rec(pl, 3); 2.5 });
+        winner := sel.await() catch { return 1; };
+        match winner {
+            case .a: |v| { print("winner: a (i64)  = {}\n", v); }
+            case .b: |v| { print("winner: b (bool) = {}\n", v); }
+            case .c: |v| { print("winner: c (f64)  = {}\n", v); }
+        }
+        sel.cancel();
     }
-
-    print("completion order (id, no sooner than its sleep):\n");
-    i := 0;
-    while i < lg.n {
-        print("  task {} {}\n", lg.id[i], lg.at[i] >= 10 * 1000000);
-        i = i + 1;
-    }
-    print("ended before the losers' sleeps: {}\n", s.nowNs() - lg.start < 1000 * 1000000);
+    ev.deinit();
+    print("tasks past their sleep: {}\n", lg.n);
+    print("ended before the other sleeps: {}\n", time.monoNs() - start < 1000 * 1000000);
     return 0;
 }

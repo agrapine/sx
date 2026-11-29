@@ -1,0 +1,82 @@
+// A `.pinned` core with three workers starts its second worker for a first
+// task. Then that task and the first fiber start tasks with `concurrent` at
+// the same time, so that a later turn of the third worker comes while an
+// earlier one starts it. Each call gets its task: the worker that another
+// call started is no error.
+@import "modules/std.sx";
+@import "modules/std/evented.sx";
+@import "modules/std/park.sx";
+
+ROUNDS :: 200;
+CALLS :: 12;
+
+Shared :: struct {
+    k: *evented.Core;
+    ready: u32 = 0;
+    go: u32 = 0;
+    refused: i64 = 0;
+    ran: i64 = 0;
+}
+
+none :: () -> []u8 => .{ ptr = null, len = 0 };
+
+bytesOf :: (p: *$T) -> []u8 {
+    return .{ ptr = @reinterpret([*]u8, p), len = @sizeOf(T) };
+}
+
+// Starts CALLS tasks, then waits for each that started.
+burst :: (s: *Shared) {
+    task := mem.closure(|ctx: *void, res: *void| {
+        sp := @reinterpret(**Shared, ctx).*;
+        _ = @atomicFetchAdd(i64, *sp.ran, 1, .acqRel);
+    });
+    ts : [CALLS]*void = ---;
+    for i in 0..CALLS {
+        t, e := s.k.concurrent(0, bytesOf(*s), task);
+        if e {
+            _ = @atomicFetchAdd(i64, *s.refused, 1, .acqRel);
+            ts[i] = null;
+        } else {
+            ts[i] = t;
+        }
+    }
+    for i in 0..CALLS {
+        if ts[i] != null { s.k.await(ts[i], none()); }
+    }
+}
+
+waitFor :: (word: *u32) {
+    spins := 0;
+    while @atomicLoad(u32, word, .acquire) == 0 {
+        if spins < 64 { park.spinHint(); spins += 1; } else { _ = park.sched_yield(); }
+    }
+}
+
+main :: () -> i64 {
+    refused : i64 = 0;
+    ran : i64 = 0;
+    for r in 0..ROUNDS {
+        k : evented.Core = .{ threadLimit = 2 };
+        k.setup() catch { print("no setup\n"); return 1; };
+        sh : Shared = .{ k = *k };
+        sp := *sh;
+        other := mem.closure(|ctx: *void, res: *void|_{ sp } {
+            @atomicStore(u32, *sp.ready, 1, .release);
+            waitFor(*sp.go);
+            burst(sp);
+        });
+        // The first turn of `concurrent` gives worker 1.
+        o, eo := k.concurrent(0, none(), other);
+        if eo { print("no second worker\n"); return 1; }
+        waitFor(*sh.ready);
+        @atomicStore(u32, *sh.go, 1, .release);
+        burst(sp);
+        k.await(o, none());
+        k.deinit();
+        refused += sh.refused;
+        ran += sh.ran;
+    }
+    print("refused: {}\n", refused);
+    print("ran: {} of {}\n", ran, ROUNDS * 2 * CALLS);
+    0
+}

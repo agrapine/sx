@@ -1,0 +1,2311 @@
+// The scheduler core of the fiber implementations of `Io`.
+//
+// Each thread of a `Core` has its own `event.Loop`, its own run queue, its own
+// timer heap, fd slot table and free-fiber list. The run queue is a FIFO list
+// that only its thread touches, and an atomic list that other threads give
+// fibers to. A thread takes the next fiber from its FIFO list, then the whole
+// atomic list, then from the inject queue of the core, then takes the whole
+// atomic list of another thread (it looks at up to 4), then the fibers of a
+// zero sleep. Then it waits in its loop. A fiber that becomes ready goes to an idle thread, then to a new
+// thread up to `threadLimit`, then to the FIFO list of the current thread.
+//
+// `mode` decides where fibers run. In `.pinned`, the default, each fiber has
+// one worker: `async`, a group's `async` and `spawn` give the new fiber the
+// worker of the caller, and `concurrent` and a group's `concurrent` give the
+// workers in turn, and start a worker the first time it gets one. A fiber
+// never moves: a wake on another thread goes to the inbox of its worker, and
+// only that worker touches its queues, timers and descriptors. In
+// `.stealing`, a ready fiber goes to an idle thread, and threads steal.
+//
+// In `.pinned` a worker keeps the futex waiters of its fibers in lists of its
+// own, with its timers and descriptors, and only its thread touches them: a
+// park and a wake on that thread take no lock and no atomic read-modify-write.
+// A wake or a cancel request on another thread goes to the `park.Inbox` of the
+// worker, and the worker applies it. In `.stealing` a fiber parks in the wait
+// table of `park`. The thread completes a park after it switched off the stack
+// of the fiber, so a wake on another thread never runs a fiber whose registers
+// are not saved yet.
+//
+// `setup` makes the calling code the first fiber. The loop of its thread runs
+// on a stack of its own.
+evented :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/atomic.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/time.sx";
+    @import "modules/std/trace.sx";
+    @import "modules/std/list.sx";
+    @import "modules/std/event.sx";
+    @import "modules/std/park.sx";
+    @import "modules/std/fmt.sx";
+    @import "modules/std/random.sx";
+    @import "modules/std/threaded.sx";
+    fib :: @import "modules/std/fiber.sx";
+
+    MAX_STEAL :: 4;
+    MAXEV :: 64;
+    // The free fibers that a worker keeps. A fiber past it is freed.
+    FREE_MAX :: 256;
+    // The fibers that a thread runs before it polls its loop with no wait.
+    POLL_EVERY :: 256;
+    // The context and result bytes of a task that the top of the stack of
+    // its fiber holds, at most. Larger bytes come from the allocator.
+    TASK_BYTES :: 4096;
+
+    // `Fiber.state`. A fiber that parks is `PARKING` until its thread put it
+    // in the wait table, on the fd waiters and on the timers; then `PARKED`.
+    // A claim of a `PARKING` fiber makes it `NOTIFIED`, and the thread makes
+    // it ready once the park is in place. `PARKING_C` and `PARKED_C` are the
+    // same states of a park that a cancel request ends. A local park of
+    // `.pinned` is `PARKED` or `PARKED_C` before the switch.
+    READY     : u32 : 0;
+    RUNNING   : u32 : 1;
+    PARKED    : u32 : 2;
+    DONE      : u32 : 3;
+    PARKING   : u32 : 4;
+    NOTIFIED  : u32 : 5;
+    PARKING_C : u32 : 6;
+    PARKED_C  : u32 : 7;
+
+    Mode :: enum { pinned; stealing; }
+
+    // The kernel interface of the loop of each worker.
+    Backend :: enum { uring; epoll; kqueue; }
+
+    // What the thread does once it switched off the stack of a fiber.
+    Pending :: enum { none; park; fd; fdWake; done; home; yield; }
+
+    Stack :: struct {
+        block: []u8;
+        guard: *u8 = null;
+        top: u64 = 0;
+    }
+
+    // The fields that a park, a wake and a switch read come first, on the
+    // first line of the record. The record starts at a cache line, and
+    // `ctx` at byte 128. The fields of a timer follow `pw`, and the links of
+    // a descriptor wait come last.
+    Fiber :: struct {
+        state: atomic.Atomic(u32) = .{ value = 0 };
+        expected: u32 = 0;
+        pending: Pending = .none;
+        protection: CancelProtection = .unblocked;
+        // True for a pending park that a cancel request ends. Only the
+        // thread of the fiber reads it.
+        parkCancelable: bool = false;
+        wantRead: bool = false;
+        wantWrite: bool = false;
+        // Set by the worker whose loop reported the descriptor ready.
+        fdReady: bool = false;
+        // Set where the fiber went on a list of a descriptor: `rd` or `wr`
+        // can be linked.
+        hasFd: bool = false;
+        // The descriptor of a pending `.fd` or `.fdWake` park.
+        fd: i32 = 0;
+        // Ready-queue and free-list link.
+        next: *Fiber = null;
+        core: *Core = null;
+        // The worker of the fiber in `.pinned`.
+        owner: *Worker = null;
+        // The worker that holds the timer and the fd waiter of the pending
+        // park, or null where it has neither.
+        home: *Worker = null;
+        waiter: *park.Waiter = null;
+        deadlineNs: ?i64 = null;
+        // `NONE`, `REQUESTED`, or `TAKEN` once a cancellation point gave
+        // `Canceled`: the cancel word of a fiber that runs no task.
+        cancel: atomic.Atomic(u32) = .{ value = 0 };
+        // The cancel word in force: `cancel`, or the word of the task.
+        cs: *atomic.Atomic(u32) = null;
+        task: *Task = null;
+        // The link of `Worker.wakes`.
+        wakeNext: *Fiber = null;
+        // The fields above take 128 bytes.
+        ctx: fib.fiber.FiberCtx = ---;
+        // `pw` starts at the cache line after `ctx`: a wake on another
+        // thread writes it while the thread of the fiber reads `ctx`.
+        ctxPad: [(128 + @sizeOf(fib.fiber.FiberCtx) + park.LINE - 1) / park.LINE * park.LINE - 128 - @sizeOf(fib.fiber.FiberCtx)]u8 = ---;
+        // The record of each park of the fiber in `park`. Its fields of the
+        // fiber are written once. A park writes the address and the state,
+        // after `park.leave` of the park before it returned.
+        pw: park.Waiter = .{};
+        // The index of the timer in the heap of `home`, or null.
+        timerAt: ?i64 = null;
+        // Set where a futex wake ended the local park.
+        woken: bool = false;
+        // The first fiber runs on the stack of the thread that called
+        // `setup`, and its `stack` holds no block.
+        stack: Stack = ---;
+        // The stack top that the fiber starts at: below it, the context and
+        // result bytes of its task.
+        bootTop: u64 = 0;
+        dctx: Context = ---;
+        // The task record of the fiber, where it runs a task.
+        rec: Task = .{};
+        ring: trace.Ring = .{};
+        body: Closure() -> void = ---;
+        // The links of the read and the write list of the fd slot of the
+        // pending `.fd` or `.fdWake` park.
+        rd: FdLink = .{};
+        wr: FdLink = .{};
+        // The allocation that holds the record.
+        block: *void = null;
+    }
+
+    FdLink :: struct {
+        next: *Fiber = null;
+        prev: *Fiber = null;
+        linked: bool = false;
+    }
+
+    // The fibers that wait for one descriptor to be ready to read or to
+    // write. The loop of the worker holds one registration for each list
+    // that is not empty.
+    FdSlot :: struct {
+        read: *Fiber = null;
+        write: *Fiber = null;
+    }
+
+    // A task that `async`, `concurrent` or a group starts. The record is in
+    // its fiber, and the copy of the context bytes and the result are at the
+    // top of the stack of the fiber.
+    Task :: struct {
+        start: Closure(*void, *void) -> void = ---;
+        groupStart: Closure(*void) -> void = ---;
+        ctx: *void = null;
+        result: *void = null;
+        fiber: *Fiber = null;
+        // 1 once the task returned. `await` waits on it.
+        done: atomic.Atomic(u32) = .{ value = 0 };
+        cancel: atomic.Atomic(u32) = .{ value = 0 };
+        group: *TaskGroup = null;
+        groupPrev: *Task = null;
+        groupNext: *Task = null;
+        // The fiber goes back to a free list when it switched off its stack
+        // and, for a task that is not of a group, when `await` took the
+        // result: the last of the two does it.
+        refs: atomic.Atomic(u32) = .{ value = 0 };
+        // The context and result bytes, where they are larger than
+        // `TASK_BYTES`.
+        heap: *void = null;
+    }
+
+    NONE      : u32 : 0;
+    REQUESTED : u32 : 1;
+    TAKEN     : u32 : 2;
+
+    // `TaskGroup.state`: the count of the tasks of the group, and a bit that
+    // a waiter sets before it waits. The lock of the group guards the list
+    // of its tasks (`token`), not the state.
+    GROUP_COUNT   : u32 : 0x7fffffff;
+    GROUP_WAITERS : u32 : 0x80000000;
+
+    Timer :: struct {
+        deadlineNs: i64;
+        fiber: *Fiber;
+    }
+
+    // The fields that other threads write come first. A gap of one cache
+    // line keeps them off the lines of the fields of the thread, and off the
+    // lines of the next worker.
+    Worker :: struct {
+        // Ready fibers that other threads gave to this worker, newest first.
+        // A thread that steals takes the whole list.
+        ready: atomic.Atomic(?*Fiber) = .{ value = null };
+        // Fibers that a thread of another worker made ready, newest first:
+        // in `.pinned` the fibers of this worker, in `.stealing` the fibers
+        // with a timer or an fd waiter on it. This worker takes the timer and
+        // the waiter away, then runs them.
+        wakes: atomic.Atomic(?*Fiber) = .{ value = null };
+        // 1 while the thread waits in its loop, where it holds no inbox.
+        idle: atomic.Atomic(u32) = .{ value = 0 };
+        // The first fiber waits here for its own thread at `deinit`.
+        home: atomic.Atomic(?*Fiber) = .{ value = null };
+        // In `.stealing`, an idle worker that asks this one for half of its
+        // FIFO list.
+        wanted: atomic.Atomic(?*Worker) = .{ value = null };
+        gap0: [park.LINE]u8 = ---;
+        core: *Core = null;
+        index: i64 = 0;
+        // The wait list of the fibers that the thread parks, or null where
+        // each shard is held: then they wait in the buckets.
+        shard: ?*park.Shard = null;
+        // True in `.pinned` where the worker holds an inbox: its fibers park
+        // in `localSlots`, and only its thread wakes them.
+        local: bool = false;
+        inbox: ?*park.Inbox = null;
+        // Bit `i`: slot `i` of `localSlots` holds a waiter.
+        localOcc: [park.SLOTS / 64]u64 = ---;
+        // The bits of `park.Inbox.sticky` of the inbox.
+        sticky: [park.SLOTS / 64]u64 = ---;
+        localSlots: [park.SLOTS]park.ShardSlot = ---;
+        idleCtx: fib.fiber.FiberCtx = ---;
+        // The trace ring of the loop of the thread, active while no fiber
+        // runs, so that the loop writes no frame to the ring of a fiber.
+        idleRing: trace.Ring = .{};
+        idleStack: Stack = ---;
+        current: *Fiber = null;
+        // The fiber that switched off its stack last. The context that runs
+        // next on the thread settles it.
+        prev: *Fiber = null;
+        // The FIFO list of ready fibers. Only the thread of the worker
+        // touches it.
+        runHead: *Fiber = null;
+        runTail: *Fiber = null;
+        // The fibers of the FIFO list. Only the thread of the worker writes
+        // it; other workers read it to choose whom to ask.
+        runCount: atomic.Atomic(i64) = .{ value = 0 };
+        // The fibers of a zero sleep, oldest first. They run once no other
+        // fiber of the worker is ready.
+        yieldHead: *Fiber = null;
+        yieldTail: *Fiber = null;
+        yieldCount: i64 = 0;
+        free: *Fiber = null;
+        freeCount: i64 = 0;
+        // The fibers run since the last poll of the loop.
+        turns: i64 = 0;
+        loop: event.Loop = ---;
+        // A binary min-heap on `deadlineNs`. Each entry is the timer of the
+        // pending park of its fiber.
+        timers: List(Timer) = .{};
+        // Indexed by descriptor.
+        fdSlots: List(FdSlot) = .{};
+        thread: usize = 0;
+        stealAt: i64 = 0;
+        rng: [4]u64 = ---;
+        seeded: bool = false;
+        gap1: [park.LINE]u8 = ---;
+    }
+
+    // A worker in a whole number of cache lines.
+    WorkerSlot :: struct {
+        w: Worker;
+        pad: [park.LINE - @sizeOf(Worker) % park.LINE]u8 = ---;
+    }
+
+    Core :: struct {
+        // The threads beyond the calling thread. Null: the CPU count minus 1.
+        threadLimit: ?i64 = null;
+        mode: Mode = .pinned;
+        // A page under each fiber stack that faults on an overflow. Each
+        // guard is one more mapping of the process.
+        guardPages: bool = true;
+        // Null: io_uring on Linux, and epoll where the kernel refuses
+        // io_uring; kqueue on Apple targets. A backend that the target does
+        // not have fails `setup`.
+        backend: ?Backend = null;
+        // The most threads of the core that block in a synchronous syscall
+        // at one time. A fiber past it parks until one of them returns.
+        // Null: no limit.
+        syncLimit: ?i64 = null;
+        allocator: Allocator = mem.cAllocator;
+        // The workers, each at the start of a cache line, in `workersBlock`.
+        workers: [*]WorkerSlot = null;
+        workersBlock: *void = null;
+        workerCount: i64 = 0;
+        first: *Fiber = null;
+        // The threads that run, the calling thread included.
+        active: atomic.Atomic(i64) = .{ value = 0 };
+        // Gaps of one cache line keep apart the words that different paths
+        // write: a fiber that starts or returns, a worker that goes idle, a
+        // `concurrent` in `.pinned`, and a thread that is no worker.
+        gap0: [park.LINE]u8 = ---;
+        // Fibers that did not return yet, the first fiber included.
+        live: atomic.Atomic(i64) = .{ value = 0 };
+        // 1 once only the first fiber is live. `deinit` waits on it.
+        drained: atomic.Atomic(u32) = .{ value = 0 };
+        gap1: [park.LINE]u8 = ---;
+        // The workers that wait in their loop.
+        idleCount: atomic.Atomic(i64) = .{ value = 0 };
+        gap2: [park.LINE]u8 = ---;
+        // The next worker that `concurrent` gives in `.pinned`.
+        // It starts at 1, so that the first `concurrent` task of worker 0
+        // goes to worker 1.
+        turn: atomic.Atomic(i64) = .{ value = 1 };
+        // The permits of `syncLimit` that no thread holds.
+        syncFree: atomic.Atomic(u32) = .{ value = 0 };
+        // The color of the next new fiber stack.
+        stackColor: atomic.Atomic(u32) = .{ value = 0 };
+        gap3: [park.LINE]u8 = ---;
+        injectLock: park.Lock = .{};
+        // Written under `injectLock`; `hasWork` reads it without the lock.
+        injectHead: atomic.Atomic(?*Fiber) = .{ value = null };
+        injectTail: *Fiber = null;
+        // Held while a thread starts the next worker.
+        spawnLock: park.Lock = .{};
+        stopping: atomic.Atomic(u32) = .{ value = 0 };
+        // The trace ring that was active on thread 0 at `setup`.
+        outerRing: *trace.Ring = null;
+        gap4: [park.LINE]u8 = ---;
+
+        // Makes the calling code the first fiber of the core, on thread 0.
+        setup :: (self: *Core) -> !IoErr.Failed {
+            if l := self.threadLimit { if l < 0 { raise .Failed; } }
+            if limit := self.syncLimit {
+                if limit <= 0 or limit > 4294967295 { raise .Failed; }
+                self.syncFree.store(limit.(u32), .relaxed);
+            }
+            n := self.threadCap() + 1;
+            block := self.allocator.allocBytes(n * @sizeOf(WorkerSlot) + park.LINE);
+            if block == null { raise .Failed; }
+            self.workersBlock = block;
+            self.workers = @reinterpret([*]WorkerSlot, mem.alignUp(@reinterpret(usize, block), park.LINE.(usize)));
+            self.workerCount = n;
+            for i in 0..n {
+                w := workerAt(self, i);
+                w.core = self;
+                w.index = i;
+                w.idleStack = .{ block = .{ ptr = null, len = 0 } };
+                w.idleRing = .{};
+                w.current = null;
+                w.prev = null;
+                w.runHead = null;
+                w.runTail = null;
+                w.runCount = .{ value = 0 };
+                w.yieldHead = null;
+                w.yieldTail = null;
+                w.yieldCount = 0;
+                w.wanted = .{ value = null };
+                w.ready = .{ value = null };
+                w.free = null;
+                w.freeCount = 0;
+                w.turns = 0;
+                w.home = .{ value = null };
+                w.timers = .{ allocator = self.allocator };
+                w.fdSlots = .{ allocator = self.allocator };
+                w.wakes = .{ value = null };
+                w.idle = .{ value = 0 };
+                w.thread = 0;
+                w.stealAt = 0;
+                w.seeded = false;
+                w.shard = null;
+                w.local = false;
+                w.inbox = null;
+                for k in 0..park.SLOTS / 64 {
+                    w.localOcc[k] = 0;
+                    w.sticky[k] = 0;
+                }
+                for k in 0..park.SLOTS { w.localSlots[k] = .{}; }
+            }
+            w0 := workerAt(self, 0);
+            push .{ allocator = self.allocator } {
+                lp, e := openBackend(self.backend);
+                if e {
+                    self.dropWorkers();
+                    raise .Failed;
+                }
+                w0.loop = lp;
+            }
+            w0.loop.addWake(-1) catch {
+                w0.loop.close();
+                self.dropWorkers();
+                raise .Failed;
+            };
+            w0.idleStack = newStack(self, 0);
+            if w0.idleStack.block.ptr == null {
+                w0.loop.close();
+                self.dropWorkers();
+                raise .Failed;
+            }
+            bootContext(*w0.idleCtx, w0.idleStack.top, @reinterpret(u64, idleEntry), @reinterpret(usize, w0));
+            w0.thread = c.pthread_self();
+            main := newFiber(self);
+            if main == null {
+                freeStack(self, w0.idleStack);
+                w0.loop.close();
+                self.dropWorkers();
+                raise .Failed;
+            }
+            holdLists(self, w0);
+            initFiber(self, main);
+            main.core = self;
+            main.owner = w0;
+            main.state.store(RUNNING, .relaxed);
+            main.cs = *main.cancel;
+            self.outerRing = trace.swap(*main.ring);
+            self.first = main;
+            self.live.store(1, .relaxed);
+            self.active.store(1, .release);
+            w0.current = main;
+            setWorker(w0);
+        }
+
+        dropWorkers :: (self: *Core) {
+            self.allocator.deallocBytes(self.workersBlock);
+            self.workersBlock = null;
+            self.workers = null;
+            self.workerCount = 0;
+        }
+
+        threadCap :: (self: *Core) -> i64 {
+            if n := self.threadLimit { return n; }
+            n := threaded.cpuCount();
+            return if n > 1 then n - 1 else 0;
+        }
+
+        // Starts a fiber that runs `body`. The fiber inherits the context.
+        spawn :: (self: *Core, body: Closure() -> void) -> *Fiber {
+            w := currentWorker();
+            f := takeFiber(self, w);
+            if f == null { return null; }
+            f.body = body;
+            f.task = null;
+            f.bootTop = f.stack.top;
+            f.cancel.store(NONE, .relaxed);
+            f.cs = *f.cancel;
+            f.owner = self.pick(w);
+            self.launch(w, f);
+            return f;
+        }
+
+        // The worker of a new fiber in `.pinned`: the worker of the caller,
+        // or worker 0 for a thread that is no worker of the core. Null in
+        // `.stealing`.
+        pick :: (self: *Core, w: *Worker) -> *Worker {
+            if self.mode != .pinned { return null; }
+            if w != null and w.core == self { return w; }
+            return workerAt(self, 0);
+        }
+
+        // The worker of a new `concurrent` fiber in `.pinned`: the next one
+        // in turn, which starts here where it does not run yet. Null in
+        // `.stealing`.
+        spread :: (self: *Core) -> (*Worker, !IoErr.ConcurrencyUnavailable) {
+            if self.mode != .pinned { return null; }
+            if self.workerCount == 1 { return workerAt(self, 0); }
+            i := self.turn.fetchAdd(1, .relaxed) % self.workerCount;
+            while self.active.load(.acquire) <= i {
+                if !spawnWorker(self, null, null) and self.active.load(.acquire) <= i { raise .ConcurrencyUnavailable; }
+            }
+            return workerAt(self, i);
+        }
+
+        // `f.cs` keeps its value: a group cancel can reach the task before
+        // its fiber starts. `f.owner` is set before.
+        launch :: (self: *Core, w: *Worker, f: *Fiber) {
+            f.dctx = context;
+            f.ring = .{};
+            f.pending = .none;
+            f.core = self;
+            f.cancel.store(NONE, .relaxed);
+            f.protection = .unblocked;
+            f.parkCancelable = false;
+            bootContext(*f.ctx, f.bootTop, @reinterpret(u64, fiberEntry), @reinterpret(usize, f));
+            self.live.fetchAdd(1, .relaxed);
+            f.state.store(READY, .release);
+            f.next = null;
+            place(self, w, f);
+        }
+
+        // Gives a fiber that does not run yet the task record of `ctx` and a
+        // result of `resultLen` bytes. Gives null where no fiber can be made.
+        newTask :: (self: *Core, w: *Worker, ctx: []u8, resultLen: i64, refs: u32) -> *Task {
+            f := takeFiber(self, w);
+            if f == null { return null; }
+            t := *f.rec;
+            t.fiber = f;
+            t.done = .{ value = 0 };
+            t.cancel = .{ value = NONE };
+            t.group = null;
+            t.groupPrev = null;
+            t.groupNext = null;
+            t.refs = .{ value = refs };
+            t.heap = null;
+            ctxLen := mem.alignUp(ctx.len, 16);
+            need := ctxLen + mem.alignUp(resultLen, 16);
+            top := f.stack.top;
+            bytes : [*]u8 = null;
+            if need > TASK_BYTES {
+                t.heap = self.allocator.allocBytes(need);
+                if t.heap == null {
+                    recycle(self, w, f);
+                    return null;
+                }
+                bytes = t.heap.([*]u8);
+            } else {
+                top -= need.(u64);
+                bytes = @reinterpret([*]u8, top);
+            }
+            t.ctx = bytes;
+            t.result = *bytes[ctxLen];
+            if ctx.len > 0 { c.memcpy(t.ctx, ctx.ptr, ctx.len); }
+            f.bootTop = top;
+            f.task = t;
+            f.cs = *t.cancel;
+            return t;
+        }
+
+        // Starts `start` on a new fiber, and gives the task. Runs it inline,
+        // writes its result to `result` and gives null where no fiber can be
+        // made.
+        async :: (self: *Core, result: []u8, ctx: []u8, start: Closure(*void, *void) -> void) -> *void {
+            w := currentWorker();
+            t := self.newTask(w, ctx, result.len, 2);
+            if t == null {
+                threaded.runInline(start, ctx.ptr, result.ptr);
+                return null;
+            }
+            t.start = start;
+            t.fiber.owner = self.pick(w);
+            self.launch(w, t.fiber);
+            return t;
+        }
+
+        // Starts `start` on a new fiber, never inline.
+        concurrent :: (self: *Core, resultLen: i64, ctx: []u8, start: Closure(*void, *void) -> void) -> (*void, !IoErr.ConcurrencyUnavailable) {
+            w := currentWorker();
+            o := try self.spread();
+            t := self.newTask(w, ctx, resultLen, 2);
+            if t == null { raise .ConcurrencyUnavailable; }
+            t.start = start;
+            t.fiber.owner = o;
+            self.launch(w, t.fiber);
+            return t;
+        }
+
+        // Waits until the task returned, copies its result to `result`, and
+        // frees the task.
+        await :: (self: *Core, task: *void, result: []u8) {
+            t : *Task = task.(*Task);
+            while t.done.load(.acquire) == 0 {
+                self.wait(*t.done.value, 0, null);
+            }
+            if result.len > 0 { c.memcpy(result.ptr, t.result, result.len); }
+            if t.refs.fetchSub(1, .acqRel) == 1 { recycle(self, currentWorker(), t.fiber); }
+        }
+
+        // Requests the cancel of the task, then awaits it.
+        cancel :: (self: *Core, task: *void, result: []u8) {
+            self.requestTaskCancel(task.(*Task));
+            self.await(task, result);
+        }
+
+        // Asks the task to stop at its next cancellation point. Its fiber
+        // becomes ready where it is in a cancelable park.
+        requestTaskCancel :: (self: *Core, t: *Task) {
+            _ = t.cancel.compareExchange(NONE, REQUESTED, .seqCst, .relaxed);
+            if t.done.load(.acquire) != 0 { return; }
+            f := t.fiber;
+            if f.task == t { cancelFiber(self, f); }
+        }
+
+        // The task has its fiber and the worker of the fiber before it joins
+        // `g`: a group cancel reads `t.fiber` and its owner of each task of
+        // the group.
+        groupAsync :: (self: *Core, g: *TaskGroup, ctx: []u8, start: Closure(*void) -> void) {
+            w := currentWorker();
+            t := self.newTask(w, ctx, 0, 1);
+            if t == null {
+                threaded.runGroupInline(start, ctx.ptr);
+                return;
+            }
+            t.groupStart = start;
+            t.fiber.owner = self.pick(w);
+            self.join(g, t);
+            self.launch(w, t.fiber);
+        }
+
+        groupConcurrent :: (self: *Core, g: *TaskGroup, ctx: []u8, start: Closure(*void) -> void) -> !IoErr.ConcurrencyUnavailable {
+            w := currentWorker();
+            o := try self.spread();
+            t := self.newTask(w, ctx, 0, 1);
+            if t == null { raise .ConcurrencyUnavailable; }
+            t.groupStart = start;
+            t.fiber.owner = o;
+            self.join(g, t);
+            self.launch(w, t.fiber);
+        }
+
+        join :: (self: *Core, g: *TaskGroup, t: *Task) {
+            park.lockWord(*g.lock);
+            t.group = g;
+            t.groupPrev = null;
+            t.groupNext = g.token.(*Task);
+            if t.groupNext != null { t.groupNext.groupPrev = t; }
+            g.token = t;
+            @atomicFetchAdd(u32, *g.state, 1, .release);
+            park.unlockWord(*g.lock);
+        }
+
+        // Takes `t` out of `g`, and gives the state of `g` before. The lock
+        // is free before the count changes: an awaiter that sees a count of
+        // zero can free `g` at once. The last task clears the waiter bit.
+        part :: (self: *Core, g: *TaskGroup, t: *Task) -> u32 {
+            park.lockWord(*g.lock);
+            if t.groupPrev == null { g.token = t.groupNext; } else { t.groupPrev.groupNext = t.groupNext; }
+            if t.groupNext != null { t.groupNext.groupPrev = t.groupPrev; }
+            park.unlockWord(*g.lock);
+            before := @atomicLoad(u32, *g.state, .relaxed);
+            while true {
+                after := before - 1;
+                if (after & GROUP_COUNT) == 0 { after = 0; }
+                seen := @atomicCmpxchg(u32, *g.state, before, after, .acqRel, .acquire) ?? { return before; };
+                before = seen;
+            }
+            return before;
+        }
+
+        // Sets the waiter bit of `g` where it has a task, and gives the
+        // state to wait on, or null where it has none.
+        markWaiter :: (self: *Core, g: *TaskGroup) -> ?u32 {
+            n := @atomicLoad(u32, *g.state, .acquire);
+            while (n & GROUP_COUNT) != 0 {
+                if (n & GROUP_WAITERS) != 0 { return n; }
+                seen := @atomicCmpxchg(u32, *g.state, n, n | GROUP_WAITERS, .acqRel, .acquire) ?? { return n | GROUP_WAITERS; };
+                n = seen;
+            }
+            return null;
+        }
+
+        // Waits until each task of `g` returned. A cancel request ends the
+        // wait with `Canceled`, and the tasks go on.
+        groupAwait :: (self: *Core, g: *TaskGroup, token: *void) -> !IoErr.Canceled {
+            while true {
+                if (@atomicLoad(u32, *g.state, .acquire) & GROUP_COUNT) == 0 { return; }
+                n := self.markWaiter(g) ?? { return; };
+                try self.waitCancelable(*g.state, n, null);
+            }
+        }
+
+        // Requests the cancel of each task of `g`, then waits until each
+        // returned.
+        groupCancel :: (self: *Core, g: *TaskGroup, token: *void) {
+            if (@atomicLoad(u32, *g.state, .acquire) & GROUP_COUNT) == 0 { return; }
+            park.lockWord(*g.lock);
+            t := g.token.(*Task);
+            while t != null {
+                self.requestTaskCancel(t);
+                t = t.groupNext;
+            }
+            park.unlockWord(*g.lock);
+            while true {
+                n := self.markWaiter(g) ?? { return; };
+                self.wait(*g.state, n, null);
+            }
+        }
+
+        recancel :: (self: *Core) {
+            f := currentFiber(self) ?? { return; };
+            _ = f.cs.compareExchange(TAKEN, REQUESTED, .relaxed, .relaxed);
+        }
+
+        // A thread that is no worker of the core runs no task: its
+        // protection stays unblocked.
+        swapCancelProtection :: (self: *Core, new: CancelProtection) -> CancelProtection {
+            f := currentFiber(self) ?? { return .unblocked; };
+            old := f.protection;
+            f.protection = new;
+            return old;
+        }
+
+        // Marks the current task canceled, with its protection blocked, so
+        // that the output of a crash gives no `Canceled`.
+        crashHandler :: (self: *Core) {
+            w := currentWorker();
+            if w == null or w.current == null { return; }
+            f := w.current;
+            f.protection = .blocked;
+            f.cs.store(REQUESTED, .release);
+        }
+
+        futexWait :: (self: *Core, ptr: *u32, expected: u32, timeout: Timeout) -> !IoErr.Canceled {
+            try self.waitCancelable(ptr, expected, threaded.deadlineOf(timeout));
+        }
+
+        futexWaitUncancelable :: (self: *Core, ptr: *u32, expected: u32) {
+            self.wait(ptr, expected, null);
+        }
+
+        futexWake :: (self: *Core, ptr: *u32, maxWaiters: u32) {
+            wakeOn(currentWorker(), ptr, maxWaiters);
+        }
+
+        now :: (self: *Core, clock: Clock) -> Timestamp {
+            return threaded.clockNow(clock);
+        }
+
+        clockResolution :: (self: *Core, clock: Clock) -> Duration {
+            ts : c.Timespec = .{};
+            c.clock_getres(threaded.clockId(clock), *ts);
+            return .{ ns = ts.sec * 1_000_000_000 + ts.nsec };
+        }
+
+        // Sleeps until the timeout on the timer heap of the worker. After a
+        // zero duration the fiber runs again once no other fiber of its
+        // worker is ready.
+        sleep :: (self: *Core, timeout: Timeout) -> !IoErr.Canceled {
+            if threaded.zeroDuration(timeout) {
+                f := currentFiber(self) ?? {
+                    park.sched_yield();
+                    return;
+                };
+                if takeRequest(f) { raise .Canceled; }
+                // With no other fiber for the worker, the fiber goes on. The
+                // turn counts, so that the loop still polls at its rate.
+                w := workerOf(f);
+                if w.runHead == null and w.yieldHead == null and w.turns < POLL_EVERY - 1 and w.wakes.load(.relaxed) == null and !inboxPending(w) {
+                    if self.mode == .pinned or w.ready.load(.relaxed) == null {
+                        w.turns += 1;
+                        return;
+                    }
+                }
+                f.pending = .yield;
+                switchOut(f);
+                return;
+            }
+            if d := threaded.deadlineOf(timeout) {
+                try self.sleepUntil(d);
+                return;
+            }
+            word : u32 = 0;
+            while true { try self.waitCancelable(*word, 0, null); }
+            return;
+        }
+
+        // Fills `buffer` from the generator of the current worker, which
+        // the CSPRNG of the OS seeds. The fill does not park, so the fiber
+        // stays on that worker. A thread that is no worker of the core fills
+        // it from the generator of the thread, as `io.Threaded` does.
+        random :: (self: *Core, buffer: []u8) {
+            w := currentWorker();
+            if w == null or w.core != self {
+                threaded.fillRandom(buffer);
+                return;
+            }
+            if !w.seeded {
+                seed : [32]u8 = ---;
+                took := self.beginSync();
+                random.fill(.{ ptr = *seed[0], len = 32 });
+                self.endSync(took);
+                // The fiber can have moved to another worker in the wait
+                // for a permit.
+                w = currentWorker();
+                if !w.seeded {
+                    c.memcpy(*w.rng[0], *seed[0], 32);
+                    w.seeded = true;
+                }
+            }
+            i : i64 = 0;
+            while i < buffer.len {
+                v := threaded.nextRandom(*w.rng);
+                k := 0;
+                while k < 8 and i < buffer.len {
+                    buffer[i] = ((v >> (k * 8).(u64)) & 0xff).(u8);
+                    i += 1;
+                    k += 1;
+                }
+            }
+        }
+
+        // The bytes of the CSPRNG of the OS, on the current thread, which
+        // blocks until the OS has seeded it.
+        randomSecure :: (self: *Core, buffer: []u8) {
+            took := self.beginSync();
+            random.fill(buffer);
+            self.endSync(took);
+        }
+
+        // Takes a permit of `syncLimit` before a syscall that can block the
+        // thread of the current fiber, and parks while none is free. A
+        // thread that runs no fiber of the core takes none, since its block
+        // stops no fiber. Gives true where it took one, for `endSync`.
+        beginSync :: (self: *Core) -> bool {
+            if self.syncLimit == null or currentFiber(self) == null { return false; }
+            while true {
+                n := self.syncFree.load(.acquire);
+                if n == 0 {
+                    self.wait(*self.syncFree.value, 0, null);
+                    continue;
+                }
+                less := n - 1;
+                if self.syncFree.compareExchange(n, less, .acquire, .relaxed) == null { return true; }
+            }
+            return false;
+        }
+
+        // Gives back the permit of `beginSync` where `took` holds, and wakes
+        // a fiber that waits for one.
+        endSync :: (self: *Core, took: bool) {
+            if !took { return; }
+            _ = self.syncFree.fetchAdd(1, .release);
+            wakeOn(currentWorker(), *self.syncFree.value, 1);
+        }
+
+        // Parks the current fiber while `*addr` holds `expected`, until a
+        // `park.wake` of `addr` or the deadline. It can return for no reason.
+        // Gives true where a wake ended the park. A thread that is no worker
+        // of the core waits with `park.waitThread`.
+        wait :: (self: *Core, addr: *u32, expected: u32, deadlineNs: ?i64) -> bool {
+            f := currentFiber(self) ?? {
+                return park.waitThread(addr, expected, deadlineNs) == .woken;
+            };
+            return self.parkFiber(f, addr, expected, deadlineNs, false);
+        }
+
+        // Parks `f`, the current fiber. A value other than `expected` ends
+        // the wait before the switch.
+        parkFiber :: (self: *Core, f: *Fiber, addr: *u32, expected: u32, deadlineNs: ?i64, cancelable: bool) -> bool {
+            if self.mode == .pinned and f.owner.local { return parkLocal(f.owner, f, addr, expected, deadlineNs, cancelable); }
+            if @atomicLoad(u32, addr, .acquire) != expected { return false; }
+            rec := *f.pw;
+            rec.addr = addr;
+            rec.state.store(park.IDLE, .relaxed);
+            f.pending = .park;
+            f.waiter = rec;
+            f.expected = expected;
+            f.deadlineNs = deadlineNs;
+            f.parkCancelable = cancelable;
+            if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
+            switchOut(f);
+            // A record that `enqueue` did not add is `IDLE`.
+            return park.leave(rec) == .released;
+        }
+
+        // Parks like `wait`, and gives `Canceled` where the current fiber has
+        // a cancel request, before the park or after it.
+        waitCancelable :: (self: *Core, addr: *u32, expected: u32, deadlineNs: ?i64) -> (bool, !IoErr.Canceled) {
+            f := currentFiber(self) ?? {
+                return park.waitThread(addr, expected, deadlineNs) == .woken;
+            };
+            if takeRequest(f) { raise .Canceled; }
+            woken := self.parkFiber(f, addr, expected, deadlineNs, f.protection == .unblocked);
+            if takeRequest(f) { raise .Canceled; }
+            return woken;
+        }
+
+        // Parks the current fiber until the loop of its worker reports `fd`
+        // ready for `want`, or until the clock of `time.monoNs` reaches
+        // `deadlineNs`. A cancel request ends the wait with `Canceled`.
+        waitFd :: (self: *Core, fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled) {
+            f := currentFiber(self) ?? {
+                r := try threaded.pollFd(fd, want, deadlineNs);
+                return r;
+            };
+            if takeRequest(f) { raise .Canceled; }
+            // A descriptor that is not open is ready: the next call on it
+            // gives the error.
+            if fd < 0 { return .ready; }
+            cancelable := f.protection == .unblocked;
+            if self.mode == .pinned and f.owner.local {
+                w := f.owner;
+                while true {
+                    f.fd = fd;
+                    f.wantRead = want == .read;
+                    f.wantWrite = want == .write;
+                    f.fdReady = false;
+                    addFdWaiter(w, f);
+                    holdLocal(w, f, deadlineNs, cancelable);
+                    switchOutLocal(w, f);
+                    if takeRequest(f) { raise .Canceled; }
+                    if f.fdReady { return .ready; }
+                    if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
+                }
+            }
+            while true {
+                f.fd = fd;
+                f.wantRead = want == .read;
+                f.wantWrite = want == .write;
+                f.fdReady = false;
+                f.deadlineNs = deadlineNs;
+                f.pending = .fd;
+                f.parkCancelable = cancelable;
+                if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
+                switchOut(f);
+                if takeRequest(f) { raise .Canceled; }
+                if f.fdReady { return .ready; }
+                if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
+            }
+            return .timedOut;
+        }
+
+        // Parks the current fiber like `waitFd` until `fd` is ready for one of
+        // `wants`, and a `futexWake` of `word` ends the park too, with
+        // `.woken`. Where `word` does not hold `expected`, it gives `.woken`
+        // at once. A `.woken` can come with no wake: the caller checks its
+        // condition again. A thread that is no worker of the core polls.
+        waitFdOrWake :: (self: *Core, fd: i32, wants: FdWants, word: *u32, expected: u32, deadlineNs: ?i64) -> (FdWake, !IoErr.Canceled) {
+            f := currentFiber(self) ?? {
+                r := try threaded.pollWake(fd, wants, word, expected, deadlineNs);
+                return r;
+            };
+            if takeRequest(f) { raise .Canceled; }
+            if fd < 0 { return .ready; }
+            if self.mode == .pinned and f.owner.local {
+                w := f.owner;
+                i := watchLocal(w, word, expected) ?? { return .woken; };
+                linkLocal(w, f, word, i);
+                f.fd = fd;
+                f.wantRead = wants.read;
+                f.wantWrite = wants.write;
+                f.fdReady = false;
+                addFdWaiter(w, f);
+                holdLocal(w, f, deadlineNs, f.protection == .unblocked);
+                switchOutLocal(w, f);
+                if takeRequest(f) { raise .Canceled; }
+                if f.fdReady { return .ready; }
+                if f.woken { return .woken; }
+                if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
+                return .woken;
+            }
+            if @atomicLoad(u32, word, .acquire) != expected { return .woken; }
+            rec := *f.pw;
+            rec.addr = word;
+            rec.state.store(park.IDLE, .relaxed);
+            f.fd = fd;
+            f.wantRead = wants.read;
+            f.wantWrite = wants.write;
+            f.fdReady = false;
+            f.waiter = rec;
+            f.expected = expected;
+            f.deadlineNs = deadlineNs;
+            f.pending = .fdWake;
+            cancelable := f.protection == .unblocked;
+            f.parkCancelable = cancelable;
+            if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
+            switchOut(f);
+            released := park.leave(rec) == .released;
+            if takeRequest(f) { raise .Canceled; }
+            if f.fdReady { return .ready; }
+            if released { return .woken; }
+            if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
+            return .woken;
+        }
+
+        // The cancellation point of a CPU loop.
+        checkCancel :: (self: *Core) -> !IoErr.Canceled {
+            f := currentFiber(self) ?? { return; };
+            if takeRequest(f) { raise .Canceled; }
+        }
+
+        // Parks the current fiber until the clock of `time.monoNs` reaches
+        // `deadlineNs`. A cancel request ends the sleep with `Canceled`.
+        sleepUntil :: (self: *Core, deadlineNs: i64) -> !IoErr.Canceled {
+            try self.checkCancel();
+            word : u32 = 0;
+            while time.monoNs() < deadlineNs {
+                try self.waitCancelable(*word, 0, deadlineNs);
+            }
+        }
+
+        // Asks `f` to stop at its next cancellation point. A fiber in a
+        // cancelable park becomes ready.
+        requestCancel :: (self: *Core, f: *Fiber) {
+            _ = f.cs.compareExchange(NONE, REQUESTED, .seqCst, .relaxed);
+            cancelFiber(self, f);
+        }
+
+        // Waits until each fiber but the first returned, brings the first fiber
+        // back to thread 0, and stops the other threads.
+        deinit :: (self: *Core) {
+            // With the `.seqCst` pair of the last fiber in `settle`, either
+            // this load sees its decrement or its store of `drained` comes
+            // after this one.
+            while true {
+                self.drained.store(0, .seqCst);
+                if self.live.load(.seqCst) <= 1 { break; }
+                self.wait(*self.drained.value, 0, null);
+            }
+            f := self.first;
+            if currentWorker() != workerAt(self, 0) {
+                f.pending = .home;
+                switchOut(f);
+            }
+            self.stopping.store(1, .release);
+            n := self.active.load(.acquire);
+            for i in 1..n {
+                w := workerAt(self, i);
+                w.loop.wake();
+            }
+            for i in 1..n {
+                w := workerAt(self, i);
+                c.pthread_join(w.thread, null);
+            }
+            setWorker(null);
+            for i in 0..n {
+                w := workerAt(self, i);
+                g := w.free;
+                while g != null {
+                    nxt := g.next;
+                    freeStack(self, g.stack);
+                    freeFiber(self, g);
+                    g = nxt;
+                }
+                w.timers.deinit();
+                w.fdSlots.deinit();
+                // No wake calls `wakeLoop` of the inbox once it is back.
+                if inb := w.inbox {
+                    w.inbox = null;
+                    w.local = false;
+                    park.returnInbox(inb);
+                }
+                w.loop.close();
+                if sh := w.shard {
+                    w.shard = null;
+                    park.returnShard(sh);
+                }
+            }
+            freeStack(self, workerAt(self, 0).idleStack);
+            // The ring of the first fiber goes back to the ring of the caller
+            // before the fiber is freed.
+            self.outerRing.* = f.ring;
+            trace.swap(self.outerRing);
+            freeFiber(self, f);
+            self.allocator.deallocBytes(self.workersBlock);
+        }
+    }
+
+    // The loop keeps the allocator of the context: the caller pushes the
+    // allocator of the core, never the one of the fiber that starts a worker.
+    openBackend :: (backend: ?Backend) -> (event.Loop, !event.Error) {
+        b := backend ?? {
+            lp := try event.Loop.init();
+            return lp;
+        };
+        inline if @host.os == .linux or @host.os == .android {
+            if b == .uring {
+                lp := try event.Loop.initRing();
+                return lp;
+            }
+            if b == .epoll {
+                lp := try event.Loop.initEpoll();
+                return lp;
+            }
+            raise .Init;
+        } else {
+            if b != .kqueue { raise .Init; }
+            lp := try event.Loop.init();
+            return lp;
+        }
+    }
+
+    workerAt :: (core: *Core, i: i64) -> *Worker {
+        ws := core.workers;
+        return *ws[i].w;
+    }
+
+    // --- the thread that runs a fiber ------------------------------------------
+
+    // The thread-local slot of library/vendors/sx_fiber_runtime/sx_fiber.c.
+    sx_fiber_worker     :: () -> *Worker extern;
+    sx_fiber_set_worker :: (w: *Worker) extern;
+
+    setWorker :: (w: *Worker) { sx_fiber_set_worker(w); }
+
+    // The worker of the calling thread, read again at each call: a fiber can
+    // continue on another thread after it parks.
+    currentWorker :: () -> *Worker { return sx_fiber_worker(); }
+
+    // The worker that runs `f`, the fiber of the calling thread. In
+    // `.pinned` it is the worker of the fiber, with no read of the
+    // thread-local slot.
+    workerOf :: (f: *Fiber) -> *Worker {
+        if f.core.mode == .pinned { return f.owner; }
+        return currentWorker();
+    }
+
+    // The fiber that runs on the calling thread, or null where the thread
+    // is no worker of `core`.
+    currentFiber :: (core: *Core) -> ?*Fiber {
+        w := currentWorker();
+        if w == null or w.core != core or w.current == null { return null; }
+        return w.current;
+    }
+
+    // --- switching ---------------------------------------------------------------
+
+    // Saves the fiber and switches off its stack: straight to the next
+    // fiber of the FIFO list of the worker, then in `.pinned` to the oldest
+    // fiber of the yield list where no wake waits in the inbox, else to the
+    // loop of the thread. The loop runs after `POLL_EVERY` fibers since its
+    // last poll. Returns when a thread runs the fiber again: in `.pinned`
+    // the thread of `w`. A fiber with nothing pending, as after a local
+    // park, leaves nothing to settle.
+    switchOut :: (f: *Fiber) {
+        w := workerOf(f);
+        pinned := w.core.mode == .pinned;
+        if !pinned and w.wanted.load(.relaxed) != null { share(w); }
+        if f.pending != .none { w.prev = f; }
+        n : *Fiber = null;
+        if w.turns < POLL_EVERY {
+            n = popLocal(w);
+            if n == null and pinned and w.wakes.load(.relaxed) == null and !inboxPending(w) { n = takeYielded(w); }
+        }
+        to := *w.idleCtx;
+        ring := *w.idleRing;
+        if n != null {
+            w.turns += 1;
+            w.current = n;
+            n.state.store(RUNNING, .relaxed);
+            to = *n.ctx;
+            ring = *n.ring;
+        }
+        trace.swap(ring);
+        fib.fiber.swapContext(*f.ctx, to);
+        if pinned { settlePrev(w); } else { settlePrev(currentWorker()); }
+    }
+
+    // `switchOut` of a fiber of the `.pinned` worker `w` in a local park,
+    // which leaves nothing to settle.
+    switchOutLocal :: (w: *Worker, f: *Fiber) {
+        n : *Fiber = null;
+        if w.turns < POLL_EVERY {
+            n = popLocal(w);
+            if n == null and w.wakes.load(.relaxed) == null and !inboxPending(w) { n = takeYielded(w); }
+        }
+        to := *w.idleCtx;
+        ring := *w.idleRing;
+        if n != null {
+            w.turns += 1;
+            w.current = n;
+            n.state.store(RUNNING, .relaxed);
+            to = *n.ctx;
+            ring = *n.ring;
+        }
+        trace.swap(ring);
+        fib.fiber.swapContext(*f.ctx, to);
+        if w.prev != null { settlePrev(w); }
+    }
+
+    settlePrev :: (w: *Worker) {
+        p := w.prev;
+        if p == null { return; }
+        w.prev = null;
+        settle(w, p);
+    }
+
+    bootContext :: (ctx: *fib.fiber.FiberCtx, top: u64, entry: u64, arg: usize) {
+        ctx.regs[fib.fiber.CTX_FIBER] = arg;
+        ctx.regs[fib.fiber.CTX_ENTRY] = entry;
+        ctx.regs[fib.fiber.CTX_FP] = 0;
+        fib.fiber.bootFrame(ctx, top);
+    }
+
+    fiberEntry :: (f: *Fiber) abi(.c) {
+        settlePrev(workerOf(f));
+        push f.dctx {
+            if f.task == null { f.body(); } else { runTask(f.core, f.task); }
+        }
+        f.pending = .done;
+        switchOut(f);
+    }
+
+    // The first switch of the first fiber starts the loop of thread 0: the
+    // loop does first what that fiber left pending.
+    idleEntry :: (w: *Worker) abi(.c) {
+        w.current = null;
+        settlePrev(w);
+        idleLoop(w);
+        c.abort();
+    }
+
+    // Runs `f` on the thread of `w` until it parks or returns, then does what
+    // the fiber left pending.
+    run :: (w: *Worker, f: *Fiber) {
+        w.current = f;
+        f.state.store(RUNNING, .relaxed);
+        trace.swap(*f.ring);
+        fib.fiber.swapContext(*w.idleCtx, *f.ctx);
+        w.current = null;
+        settlePrev(w);
+    }
+
+    // Does what `f` left pending when it switched off its stack.
+    settle :: (w: *Worker, f: *Fiber) {
+        match f.pending {
+            case .none: {}
+            case .done: {
+                core := f.core;
+                f.state.store(DONE, .release);
+                // A task of a group has no awaiter that holds its fiber.
+                t := f.task;
+                if t == null or t.group != null or t.refs.fetchSub(1, .acqRel) == 1 { recycle(core, w, f); }
+                if core.live.fetchSub(1, .seqCst) == 2 {
+                    core.drained.store(1, .seqCst);
+                    wakeOn(w, *core.drained.value, 1);
+                }
+            }
+            // Once `PARKED` is out, another thread can run `f`: the thread
+            // reads `f` no more.
+            case .park: {
+                f.pending = .none;
+                core := f.core;
+                if canceledAtPark(f) or !park.enqueueIn(w.shard, f.waiter, f.expected) {
+                    resume(core, w, f);
+                    return;
+                }
+                if d := f.deadlineNs { addTimer(w, f, d); }
+                publishPark(core, w, f);
+            }
+            case .fd: {
+                f.pending = .none;
+                core := f.core;
+                if canceledAtPark(f) {
+                    resume(core, w, f);
+                    return;
+                }
+                addFdWaiter(w, f);
+                if d := f.deadlineNs { addTimer(w, f, d); }
+                publishPark(core, w, f);
+            }
+            // The record goes in the wait table before the fd waiter and the
+            // timer: a wake, the descriptor or the timer claims `f`, and the
+            // first claim wins.
+            case .fdWake: {
+                f.pending = .none;
+                core := f.core;
+                if canceledAtPark(f) or !park.enqueueIn(w.shard, f.waiter, f.expected) {
+                    resume(core, w, f);
+                    return;
+                }
+                addFdWaiter(w, f);
+                if d := f.deadlineNs { addTimer(w, f, d); }
+                publishPark(core, w, f);
+            }
+            case .yield: {
+                f.pending = .none;
+                f.state.store(READY, .relaxed);
+                f.next = null;
+                if w.yieldTail == null { w.yieldHead = f; } else { w.yieldTail.next = f; }
+                w.yieldTail = f;
+                w.yieldCount += 1;
+            }
+            case .home: {
+                f.pending = .none;
+                f.state.store(READY, .release);
+                w0 := workerAt(f.core, 0);
+                w0.home.store(f, .release);
+                w0.loop.wake();
+            }
+        }
+    }
+
+    // The other half of the `.seqCst` pair of `claimCanceled`: the fiber
+    // stored `PARKING_C` before it switched off its stack. Either this load
+    // sees the request, or the cancel sees `PARKING_C`.
+    canceledAtPark :: (f: *Fiber) -> bool {
+        return f.parkCancelable and f.cs.load(.seqCst) == REQUESTED;
+    }
+
+    // The last step of a park that is in place: `PARKED` or `PARKED_C` goes
+    // out, and another thread can run `f`. The thread reads `f` no more. A
+    // claim or a cancel request that came first makes `f` ready here.
+    publishPark :: (core: *Core, w: *Worker, f: *Fiber) {
+        if f.parkCancelable {
+            if f.state.compareExchange(PARKING_C, PARKED_C, .acqRel, .acquire) != null { resume(core, w, f); }
+            return;
+        }
+        if f.state.compareExchange(PARKING, PARKED, .acqRel, .acquire) != null { resume(core, w, f); }
+    }
+
+    // Makes ready a fiber that its own thread did not park: the park ended
+    // before it was in place.
+    resume :: (core: *Core, w: *Worker, f: *Fiber) {
+        dropHome(w, f);
+        f.state.store(READY, .release);
+        place(core, w, f);
+    }
+
+    // Makes the ready fiber `f` run: in `.pinned` on its worker, through the
+    // inbox of that worker where `w` is another one; in `.stealing` by
+    // `schedule`. `w` is the worker of the calling thread, or null.
+    place :: (core: *Core, w: *Worker, f: *Fiber) {
+        f.next = null;
+        if core.mode == .pinned {
+            o := f.owner;
+            if o == w {
+                pushLocal(w, f);
+                return;
+            }
+            post(o, f);
+            return;
+        }
+        schedule(core, w, f, f);
+    }
+
+    // Puts `f` in the inbox of `o`, and wakes the loop of `o` where it waits.
+    // The `.seqCst` pair with `idleLoop`: either this load sees `idle` or the
+    // worker sees the fiber in `hasWork`.
+    post :: (o: *Worker, f: *Fiber) {
+        while true {
+            cur := o.wakes.load(.acquire);
+            f.wakeNext = cur ?? null;
+            if o.wakes.compareExchange(cur, f, .seqCst, .relaxed) == null { break; }
+        }
+        if idleOf(o).load(.seqCst) == 1 { o.loop.wake(); }
+    }
+
+    // The word that is 1 while the thread of `w` waits in its loop: the
+    // word of its inbox where it holds one.
+    idleOf :: (w: *Worker) -> *atomic.Atomic(u32) {
+        if inb := w.inbox { return *inb.idle; }
+        return *w.idle;
+    }
+
+    // Takes away the timer and the fd waiter of the pending park of `f`,
+    // which `w` holds.
+    dropHome :: (w: *Worker, f: *Fiber) {
+        if f.timerAt != null { removeTimer(w, f); }
+        if f.hasFd { removeFdWaiter(w, f); }
+        f.home = null;
+    }
+
+    // The loop of a thread: runs ready fibers, then waits in the loop of the
+    // thread for a wake, a descriptor or a timer.
+    idleLoop :: (w: *Worker) {
+        core := w.core;
+        evs : [MAXEV]event.Event = ---;
+        while true {
+            takeWakes(w);
+            drainInbox(w);
+            while w.turns < POLL_EVERY {
+                f := findReady(w);
+                if f == null { break; }
+                w.turns += 1;
+                run(w, f);
+            }
+            if w.index != 0 and core.stopping.load(.acquire) == 1 { return; }
+            busy := w.turns >= POLL_EVERY;
+            w.turns = 0;
+            timeout : i64 = -1;
+            if d := nearestTimer(w) {
+                left := park.leftOf(d) ?? 0;
+                timeout = if left == 0 then 0 else left / 1000000 + 1;
+            }
+            n : i64 = 0;
+            if busy or timeout == 0 {
+                n2, e2 := w.loop.wait(.{ ptr = *evs[0], len = MAXEV }, 0);
+                if e2 { c.abort(); }
+                n = n2;
+            } else {
+                // Only `.stealing` reads `idleCount`.
+                stealing := core.mode == .stealing;
+                if inb := w.inbox { idleInbox(w, inb); } else { w.idle.store(1, .seqCst); }
+                if stealing { core.idleCount.fetchAdd(1, .seqCst); }
+                if hasWork(w) { timeout = 0; }
+                n2, e2 := w.loop.wait(.{ ptr = *evs[0], len = MAXEV }, timeout);
+                if stealing { core.idleCount.fetchSub(1, .seqCst); }
+                if inb := w.inbox { inb.idle.store(0, .relaxed); } else { w.idle.store(0, .relaxed); }
+                if e2 { c.abort(); }
+                n = n2;
+            }
+            for i in 0..n {
+                ev := evs[i];
+                if ev.user { continue; }
+                if ev.readable or ev.eof or ev.err { fireFd(w, ev.fd, .read); }
+                if ev.writable or ev.err or (ev.eof and !ev.readable) { fireFd(w, ev.fd, .write); }
+            }
+            fireTimers(w);
+        }
+    }
+
+    // In `.pinned` no thread writes `ready`, `home` or the inject queue.
+    hasWork :: (w: *Worker) -> bool {
+        if w.runHead != null or w.yieldHead != null { return true; }
+        // Only the other workers leave their loop at `stopping`.
+        if w.index != 0 and w.core.stopping.load(.acquire) == 1 { return true; }
+        if w.core.mode == .pinned {
+            if inb := w.inbox { if inb.flags.load(.seqCst) != 0 { return true; } }
+            return w.wakes.load(.seqCst) != null;
+        }
+        if w.ready.load(.acquire) != null { return true; }
+        if w.home.load(.acquire) != null { return true; }
+        if w.wakes.load(.seqCst) != null { return true; }
+        return w.core.injectHead.load(.seqCst) != null;
+    }
+
+    // Takes the inbox of `w`, oldest first: takes away the timer and the fd
+    // waiter of each fiber, then runs it.
+    takeWakes :: (w: *Worker) {
+        if w.wakes.load(.relaxed) == null { return; }
+        f := w.wakes.swap(null, .acqRel) ?? { return; };
+        rev : *Fiber = null;
+        g : *Fiber = f;
+        while g != null {
+            nxt := g.wakeNext;
+            g.wakeNext = rev;
+            rev = g;
+            g = nxt;
+        }
+        while rev != null {
+            nxt := rev.wakeNext;
+            rev.wakeNext = null;
+            if rev.home != null { dropHome(w, rev); }
+            place(w.core, w, rev);
+            rev = nxt;
+        }
+    }
+
+    // Appends `f` to the FIFO list of `w`. The thread of `w` calls it.
+    pushLocal :: (w: *Worker, f: *Fiber) {
+        f.next = null;
+        if w.runTail == null { w.runHead = f; } else { w.runTail.next = f; }
+        w.runTail = f;
+        if w.core.mode == .stealing { w.runCount.store(w.runCount.load(.relaxed) + 1, .relaxed); }
+    }
+
+    // Gives the older half of the FIFO list of `w` to the idle worker that
+    // asked for it, and wakes that worker. Where that worker got other work
+    // meanwhile, the fibers go back to the front of the list.
+    // A worker with fewer than 2 ready fibers keeps the ask for a later
+    // switch.
+    share :: (w: *Worker) {
+        k := w.runCount.load(.relaxed) / 2;
+        if k == 0 { return; }
+        v := w.wanted.swap(null, .acquire) ?? { return; };
+        // Newest first: `takeBatch` of the thief gives the oldest first.
+        chain : *Fiber = null;
+        for i in 0..k {
+            f := popLocal(w);
+            f.next = chain;
+            chain = f;
+        }
+        if v.ready.compareExchange(null, chain, .release, .relaxed) == null {
+            v.loop.wake();
+            return;
+        }
+        it := chain;
+        while it != null {
+            nxt := it.next;
+            it.next = w.runHead;
+            w.runHead = it;
+            if w.runTail == null { w.runTail = it; }
+            w.runCount.store(w.runCount.load(.relaxed) + 1, .relaxed);
+            it = nxt;
+        }
+    }
+
+    // Appends the list that starts at `h`, newest first, to the FIFO list of
+    // `w` oldest first.
+    takeBatch :: (w: *Worker, h: *Fiber) {
+        rev : *Fiber = null;
+        it := h;
+        while it != null {
+            nxt := it.next;
+            it.next = rev;
+            rev = it;
+            it = nxt;
+        }
+        while rev != null {
+            nxt := rev.next;
+            pushLocal(w, rev);
+            rev = nxt;
+        }
+    }
+
+    popLocal :: (w: *Worker) -> *Fiber {
+        f := w.runHead;
+        if f == null { return null; }
+        w.runHead = f.next;
+        if w.runHead == null { w.runTail = null; }
+        f.next = null;
+        if w.core.mode == .stealing { w.runCount.store(w.runCount.load(.relaxed) - 1, .relaxed); }
+        return f;
+    }
+
+    // Takes a fiber from the FIFO list, then the atomic list of the thread,
+    // then from the inject queue, then takes the atomic list of another
+    // thread. In `.pinned` no other thread writes the atomic lists, the
+    // inject queue or `home`.
+    findReady :: (w: *Worker) -> *Fiber {
+        if w.core.mode == .pinned {
+            f := popLocal(w);
+            if f != null { return f; }
+            if w.wakes.load(.relaxed) != null {
+                takeWakes(w);
+                f = popLocal(w);
+                if f != null { return f; }
+            }
+            if inboxPending(w) {
+                drainInbox(w);
+                f = popLocal(w);
+                if f != null { return f; }
+            }
+            return takeYielded(w);
+        }
+        if w.index == 0 {
+            if h := w.home.swap(null, .acqRel) { return h; }
+        }
+        f := popLocal(w);
+        if f != null { return f; }
+        if b := w.ready.swap(null, .acqRel) {
+            takeBatch(w, b);
+            return popLocal(w);
+        }
+        if w.wakes.load(.relaxed) != null {
+            takeWakes(w);
+            f = popLocal(w);
+            if f != null { return f; }
+        }
+        core := w.core;
+        if core.injectHead.load(.acquire) != null {
+            core.injectLock.lock();
+            g : *Fiber = core.injectHead.load(.relaxed) ?? null;
+            if g != null {
+                core.injectHead.store(g.next, .release);
+                if g.next == null { core.injectTail = null; }
+            }
+            core.injectLock.unlock();
+            if g != null {
+                g.next = null;
+                return g;
+            }
+        }
+        n := core.active.load(.acquire);
+        tries := if n < MAX_STEAL then n else MAX_STEAL;
+        for k in 0..tries {
+            w.stealAt += 1;
+            if w.stealAt >= n { w.stealAt = 0; }
+            v := workerAt(core, w.stealAt);
+            if v == w { continue; }
+            if v.ready.load(.relaxed) == null { continue; }
+            if h := v.ready.swap(null, .acqRel) {
+                takeBatch(w, h);
+                return popLocal(w);
+            }
+        }
+        // No list to take: ask a worker with a FIFO list of 2 or more for
+        // half of it. It gives them at its next switch, and wakes this one.
+        for k in 0..tries {
+            w.stealAt += 1;
+            if w.stealAt >= n { w.stealAt = 0; }
+            v := workerAt(core, w.stealAt);
+            if v == w { continue; }
+            if v.runCount.load(.relaxed) < 2 { continue; }
+            if v.wanted.compareExchange(null, w, .relaxed, .relaxed) == null { break; }
+        }
+        return takeYielded(w);
+    }
+
+    // Moves the fibers of a zero sleep to the FIFO list, and takes the
+    // oldest.
+    takeYielded :: (w: *Worker) -> *Fiber {
+        h := w.yieldHead;
+        if h == null { return null; }
+        w.runHead = h;
+        w.runTail = w.yieldTail;
+        if w.core.mode == .stealing { w.runCount.store(w.yieldCount, .relaxed); }
+        w.yieldHead = null;
+        w.yieldTail = null;
+        w.yieldCount = 0;
+        return popLocal(w);
+    }
+
+    // Gives the list `head`..`tail` to an idle thread, then to a new thread up
+    // to `threadLimit`, then to the queue of `w`. A thread that is no worker
+    // of `core` puts the list on the inject queue, and wakes an idle worker or
+    // worker 0.
+    schedule :: (core: *Core, w: *Worker, head: *Fiber, tail: *Fiber) {
+        if w == null or w.core != core {
+            core.injectLock.lock();
+            tail.next = null;
+            if core.injectTail == null { core.injectHead.store(head, .release); } else { core.injectTail.next = head; }
+            core.injectTail = tail;
+            core.injectLock.unlock();
+            // The unlock is a release only: without the fence, the loads of
+            // `idle` can come before the stores of the list.
+            atomic.fence(.seqCst);
+            n := core.active.load(.acquire);
+            for i in 0..n {
+                v := workerAt(core, i);
+                if idleOf(v).load(.seqCst) == 1 { v.loop.wake(); return; }
+            }
+            workerAt(core, 0).loop.wake();
+            return;
+        }
+        n := core.active.load(.acquire);
+        if core.idleCount.load(.seqCst) > 0 {
+            for i in 0..n {
+                v := workerAt(core, i);
+                if v == w or idleOf(v).load(.seqCst) == 0 { continue; }
+                tail.next = null;
+                if v.ready.compareExchange(null, head, .release, .relaxed) == null {
+                    v.loop.wake();
+                    return;
+                }
+            }
+        }
+        if n < core.workerCount {
+            if spawnWorker(core, head, tail) { return; }
+        }
+        tail.next = null;
+        it := head;
+        while it != null {
+            nxt := it.next;
+            pushLocal(w, it);
+            it = nxt;
+        }
+    }
+
+    // Starts the next thread with `head`..`tail` as its ready list. The
+    // slot is set up under `spawnLock`, and `active` counts it once its
+    // thread exists.
+    spawnWorker :: (core: *Core, head: *Fiber, tail: *Fiber) -> bool {
+        core.spawnLock.lock();
+        n := core.active.load(.acquire);
+        if n >= core.workerCount {
+            core.spawnLock.unlock();
+            return false;
+        }
+        v := workerAt(core, n);
+        push .{ allocator = core.allocator } {
+            lp, e := openBackend(core.backend);
+            if e {
+                core.spawnLock.unlock();
+                return false;
+            }
+            v.loop = lp;
+        }
+        v.loop.addWake(-1) catch {
+            v.loop.close();
+            core.spawnLock.unlock();
+            return false;
+        };
+        if tail != null { tail.next = null; }
+        v.ready.store(head, .release);
+        holdLists(core, v);
+        if c.pthread_create(*v.thread, null, workerEntry, v) != 0 {
+            if sh := v.shard { park.returnShard(sh); }
+            v.shard = null;
+            if inb := v.inbox { park.returnInbox(inb); }
+            v.inbox = null;
+            v.local = false;
+            v.ready.store(null, .release);
+            v.loop.close();
+            core.spawnLock.unlock();
+            return false;
+        }
+        core.active.store(n + 1, .release);
+        core.spawnLock.unlock();
+        return true;
+    }
+
+    workerEntry :: (arg: *void) -> *void abi(.c) {
+        w : *Worker = arg.(*Worker);
+        setWorker(w);
+        trace.swap(*w.idleRing);
+        idleLoop(w);
+        return null;
+    }
+
+    // Gives true where the caller is to make `f` ready: `f` was `PARKED`.
+    // A `PARKING` fiber becomes `NOTIFIED`, and its own thread makes it
+    // ready once its park is in place.
+    claimFiber :: (f: *Fiber) -> bool {
+        while true {
+            s := f.state.load(.acquire);
+            if s == PARKED or s == PARKED_C {
+                if f.state.compareExchange(s, READY, .acqRel, .acquire) == null { return true; }
+            } else if s == PARKING or s == PARKING_C {
+                if f.state.compareExchange(s, NOTIFIED, .acqRel, .acquire) == null { return false; }
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // Claims `f` like `claimFiber` where it is in a park that a cancel
+    // request ends. The caller stored the request with `.seqCst` before.
+    claimCanceled :: (f: *Fiber) -> bool {
+        while true {
+            s := f.state.load(.seqCst);
+            if s == PARKED_C {
+                if f.state.compareExchange(PARKED_C, READY, .acqRel, .acquire) == null { return true; }
+            } else if s == PARKING_C {
+                if f.state.compareExchange(PARKING_C, NOTIFIED, .acqRel, .acquire) == null { return false; }
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // Schedules the claimed fiber `f`. A fiber with a timer or an fd waiter
+    // goes first to the worker that holds them.
+    readyFiber :: (core: *Core, f: *Fiber) {
+        readyFiberOn(core, currentWorker(), f);
+    }
+
+    // Makes ready like `readyFiber`. `w` is the worker of the calling
+    // thread, or null.
+    readyFiberOn :: (core: *Core, w: *Worker, f: *Fiber) {
+        to := if core.mode == .pinned then f.owner else f.home;
+        if to != null and to != w {
+            post(to, f);
+            return;
+        }
+        if f.home != null { dropHome(w, f); }
+        place(core, w, f);
+    }
+
+    claimEntry :: (fiber: *void, owner: *void) -> bool {
+        return claimFiber(fiber.(*Fiber));
+    }
+
+    readyEntry :: (fiber: *void, owner: *void, waker: ?*void) {
+        if wk := waker {
+            readyFiberOn(owner.(*Core), wk.(*Worker), fiber.(*Fiber));
+            return;
+        }
+        readyFiber(owner.(*Core), fiber.(*Fiber));
+    }
+
+    takeRequest :: (f: *Fiber) -> bool {
+        if f.protection == .blocked { return false; }
+        if f.cs.load(.relaxed) != REQUESTED { return false; }
+        return f.cs.compareExchange(REQUESTED, TAKEN, .acquire, .relaxed) == null;
+    }
+
+    // Runs the work of `t`. A task of a group leaves the group and is freed,
+    // and the last one wakes the waiters of the group; another task sets
+    // `done` for its awaiter.
+    runTask :: (core: *Core, t: *Task) {
+        if t.group != null {
+            t.groupStart(t.ctx);
+            g := t.group;
+            before := core.part(g, t);
+            if (before & GROUP_COUNT) == 1 and (before & GROUP_WAITERS) != 0 { wakeOn(currentWorker(), *g.state, 4294967295); }
+            return;
+        }
+        t.start(t.ctx, t.result);
+        t.done.store(1, .release);
+        // A task has one awaiter.
+        wakeOn(currentWorker(), *t.done.value, 1);
+    }
+
+    // --- the local park of `.pinned` ------------------------------------------------
+
+    // Gives `w` its inbox and lists in `.pinned`, else a shard. Where each
+    // inbox is held, the fibers of `w` park in a shard or a bucket.
+    holdLists :: (core: *Core, w: *Worker) {
+        if core.mode == .pinned {
+            w.inbox = park.borrowInbox(wakeLoopEntry, w);
+            w.local = w.inbox != null;
+            if w.local { return; }
+        }
+        w.shard = park.borrowShard();
+    }
+
+    wakeLoopEntry :: (ctx: *void) {
+        w : *Worker = ctx.(*Worker);
+        w.loop.wake();
+    }
+
+    // True where the inbox of `w` holds a wake or a cancel.
+    inboxPending :: (w: *Worker) -> bool {
+        if inb := w.inbox { return inb.flags.load(.relaxed) != 0; }
+        return false;
+    }
+
+    // Wakes at most `max` waiters of `addr`. `w` is the worker of the
+    // calling thread, or null: the waiters of a local worker are in its own
+    // lists, and the wake reads no other list where they are `max`.
+    wakeOn :: (w: *Worker, addr: *u32, max: u32) {
+        if w == null {
+            park.wakeFrom(null, null, null, addr, max);
+            return;
+        }
+        if w.local {
+            n := wakeLocal(w, addr, max);
+            if n < max { park.wakeOthers(w.inbox?!, addr, max - n); }
+            return;
+        }
+        park.wakeFrom(w.shard, w, w.core, addr, max);
+    }
+
+    // The thread of `w`: gives the slot of `addr`, or null where `*addr`
+    // does not hold `expected`. The first wait on a slot sets its bit of the
+    // inbox, then the fence, then reads the value again: see `park.Inbox`.
+    watchLocal :: (w: *Worker, addr: *u32, expected: u32) -> ?u64 {
+        if @atomicLoad(u32, addr, .acquire) != expected { return null; }
+        i := park.slotOf(addr);
+        word := (i >> 6).(i64);
+        bit := (1).(u64) << (i & 63);
+        if (w.sticky[word] & bit) != 0 { return i; }
+        w.sticky[word] |= bit;
+        w.inbox?!.sticky[word].store(w.sticky[word], .relaxed);
+        atomic.fence(.seqCst);
+        if @atomicLoad(u32, addr, .acquire) != expected { return null; }
+        return i;
+    }
+
+    // Parks `f`, the current fiber of `w`, while `*addr` holds `expected`.
+    // The park is in place before the switch: only the thread of `w` reads
+    // its lists. Gives true where a wake ended it.
+    parkLocal :: (w: *Worker, f: *Fiber, addr: *u32, expected: u32, deadlineNs: ?i64, cancelable: bool) -> bool {
+        i := watchLocal(w, addr, expected) ?? { return false; };
+        linkLocal(w, f, addr, i);
+        holdLocal(w, f, deadlineNs, cancelable);
+        switchOutLocal(w, f);
+        return f.woken;
+    }
+
+    // `i` is the slot of `addr`.
+    linkLocal :: (w: *Worker, f: *Fiber, addr: *u32, i: u64) {
+        sl : *park.ShardSlot = *w.localSlots[i.(i64)];
+        rec := *f.pw;
+        rec.addr = addr;
+        rec.next = null;
+        rec.prev = sl.tail;
+        if sl.tail == null { sl.head = rec; } else { sl.tail.next = rec; }
+        sl.tail = rec;
+        rec.linked = true;
+        w.localOcc[(i >> 6).(i64)] |= (1).(u64) << (i & 63);
+        f.woken = false;
+    }
+
+    unlinkLocal :: (w: *Worker, rec: *park.Waiter) {
+        unlinkLocalAt(w, rec, park.slotOf(rec.addr));
+    }
+
+    // `i` is the slot of the address of `rec`.
+    unlinkLocalAt :: (w: *Worker, rec: *park.Waiter, i: u64) {
+        sl : *park.ShardSlot = *w.localSlots[i.(i64)];
+        if rec.prev == null { sl.head = rec.next; } else { rec.prev.next = rec.next; }
+        if rec.next == null { sl.tail = rec.prev; } else { rec.next.prev = rec.prev; }
+        rec.next = null;
+        rec.prev = null;
+        rec.linked = false;
+        if sl.head == null { w.localOcc[(i >> 6).(i64)] &= ~((1).(u64) << (i & 63)); }
+    }
+
+    // Adds the timer of the local park of `f`. A cancel finds a cancelable
+    // park by its state.
+    holdLocal :: (w: *Worker, f: *Fiber, deadlineNs: ?i64, cancelable: bool) {
+        if d := deadlineNs { addTimer(w, f, d); }
+        f.pending = .none;
+        f.state.store(if cancelable then PARKED_C else PARKED, .relaxed);
+    }
+
+    // Ends the local park of `f`: takes it out of each list of `w`, and
+    // puts it at the end of the FIFO list.
+    unparkLocal :: (w: *Worker, f: *Fiber) {
+        rec := *f.pw;
+        if rec.linked { unlinkLocal(w, rec); }
+        if f.timerAt != null { removeTimer(w, f); }
+        if f.hasFd { removeFdWaiter(w, f); }
+        f.home = null;
+        f.state.store(READY, .relaxed);
+        pushLocal(w, f);
+    }
+
+    // Wakes at most `max` local waiters of `addr`, in the order they began
+    // to wait, and gives their count.
+    wakeLocal :: (w: *Worker, addr: *u32, max: u32) -> u32 {
+        i := park.slotOf(addr);
+        if (w.localOcc[(i >> 6).(i64)] & ((1).(u64) << (i & 63))) == 0 { return 0; }
+        n : u32 = 0;
+        rec := w.localSlots[i.(i64)].head;
+        while rec != null and n < max {
+            nxt := rec.next;
+            if rec.addr == addr {
+                f : *Fiber = rec.fiber.(*Fiber);
+                f.woken = true;
+                unlinkLocalAt(w, rec, i);
+                unparkLocal(w, f);
+                n += 1;
+            }
+            rec = nxt;
+        }
+        return n;
+    }
+
+    // Wakes each local futex waiter: an inbox that overflowed lost which
+    // addresses its wakes named.
+    wakeAllLocal :: (w: *Worker) {
+        for k in 0..park.SLOTS {
+            rec := w.localSlots[k].head;
+            while rec != null {
+                nxt := rec.next;
+                f : *Fiber = rec.fiber.(*Fiber);
+                f.woken = true;
+                unparkLocal(w, f);
+                rec = nxt;
+            }
+        }
+    }
+
+    // Applies the wakes and the cancel requests that other threads posted
+    // to the inbox of `w`.
+    drainInbox :: (w: *Worker) {
+        inb := w.inbox ?? { return; };
+        if inb.flags.load(.relaxed) == 0 { return; }
+        wakes : [park.INBOX_WAKES]park.InboxWake = ---;
+        fl, n := park.takeInbox(inb, *wakes);
+        if (fl & park.OVERFLOW) != 0 {
+            wakeAllLocal(w);
+        } else {
+            for i in 0..n.(i64) { wakeLocal(w, wakes[i].addr, wakes[i].max); }
+        }
+        if (fl & park.CANCEL_PENDING) != 0 { cancelLocal(w); }
+    }
+
+    // Ends each cancelable local park of `w` whose cancel request is
+    // stored: the parks on an address, on a descriptor, and on a timer only.
+    cancelLocal :: (w: *Worker) {
+        for k in 0..park.SLOTS / 64 {
+            bits := w.localOcc[k];
+            while bits != 0 {
+                b := @bitTrailingZeros(bits);
+                bits &= bits - 1;
+                rec := w.localSlots[k * 64 + b].head;
+                while rec != null {
+                    nxt := rec.next;
+                    cancelIfAsked(w, rec.fiber.(*Fiber));
+                    rec = nxt;
+                }
+            }
+        }
+        items := w.fdSlots.items;
+        for j in 0..w.fdSlots.len {
+            sl : *FdSlot = *items[j];
+            f := sl.read;
+            while f != null {
+                nxt := f.rd.next;
+                cancelIfAsked(w, f);
+                f = nxt;
+            }
+            f = sl.write;
+            while f != null {
+                nxt := f.wr.next;
+                cancelIfAsked(w, f);
+                f = nxt;
+            }
+        }
+        // An unpark takes the timer out of the heap. Its sift can move a
+        // timer that the walk did not check yet to the index of the unpark,
+        // never above it, so the walk goes down and checks that index again.
+        i := w.timers.len - 1;
+        while i >= 0 {
+            if cancelIfAsked(w, w.timers.items[i].fiber) {
+                if i > w.timers.len - 1 { i = w.timers.len - 1; }
+                continue;
+            }
+            i -= 1;
+        }
+    }
+
+    // Ends the local park of `f` where it is cancelable and its request is
+    // stored, and gives true where it did.
+    cancelIfAsked :: (w: *Worker, f: *Fiber) -> bool {
+        if f.state.load(.relaxed) != PARKED_C { return false; }
+        if f.cs.load(.acquire) != REQUESTED { return false; }
+        unparkLocal(w, f);
+        return true;
+    }
+
+    // Before the loop of `w` waits: the bits of the empty slots go out of
+    // the inbox, so that a wake of their addresses passes it.
+    idleInbox :: (w: *Worker, inb: *park.Inbox) {
+        for k in 0..park.SLOTS / 64 {
+            if w.sticky[k] == w.localOcc[k] { continue; }
+            w.sticky[k] = w.localOcc[k];
+            inb.sticky[k].store(w.sticky[k], .relaxed);
+        }
+        inb.idle.store(1, .seqCst);
+    }
+
+    // Ends the cancelable park of `f` once its cancel request is stored: on
+    // the thread of a local worker at once, through its inbox from another
+    // thread, and else by a claim.
+    cancelFiber :: (core: *Core, f: *Fiber) {
+        o := f.owner;
+        if core.mode != .pinned or o == null or !o.local {
+            if claimCanceled(f) { readyFiber(core, f); }
+            return;
+        }
+        if currentWorker() == o {
+            if f.state.load(.relaxed) == PARKED_C { unparkLocal(o, f); }
+            return;
+        }
+        park.postCancel(o.inbox?!);
+    }
+
+    // --- timers ------------------------------------------------------------------
+
+    nearestTimer :: (w: *Worker) -> ?i64 {
+        if w.timers.len == 0 { return null; }
+        return w.timers.items[0].deadlineNs;
+    }
+
+    placeTimer :: (w: *Worker, i: i64, t: Timer) {
+        w.timers.items[i] = t;
+        t.fiber.timerAt = i;
+    }
+
+    siftUp :: (w: *Worker, at: i64) {
+        i := at;
+        t := w.timers.items[i];
+        while i > 0 {
+            up := (i - 1) / 2;
+            p := w.timers.items[up];
+            if p.deadlineNs <= t.deadlineNs { break; }
+            placeTimer(w, i, p);
+            i = up;
+        }
+        placeTimer(w, i, t);
+    }
+
+    siftDown :: (w: *Worker, at: i64) {
+        i := at;
+        n := w.timers.len;
+        t := w.timers.items[i];
+        while true {
+            l := i * 2 + 1;
+            if l >= n { break; }
+            m := l;
+            if l + 1 < n and w.timers.items[l + 1].deadlineNs < w.timers.items[l].deadlineNs { m = l + 1; }
+            if w.timers.items[m].deadlineNs >= t.deadlineNs { break; }
+            placeTimer(w, i, w.timers.items[m]);
+            i = m;
+        }
+        placeTimer(w, i, t);
+    }
+
+    addTimer :: (w: *Worker, f: *Fiber, deadlineNs: i64) {
+        f.home = w;
+        w.timers.append(Timer{ deadlineNs = deadlineNs, fiber = f });
+        siftUp(w, w.timers.len - 1);
+    }
+
+    // Takes the timer of `f` out of the heap of `w`.
+    removeTimer :: (w: *Worker, f: *Fiber) {
+        i := f.timerAt ?? { return; };
+        f.timerAt = null;
+        last := w.timers.len - 1;
+        if i == last {
+            w.timers.len -= 1;
+            return;
+        }
+        moved := w.timers.items[last];
+        w.timers.len -= 1;
+        placeTimer(w, i, moved);
+        if i > 0 and w.timers.items[(i - 1) / 2].deadlineNs > moved.deadlineNs { siftUp(w, i); } else { siftDown(w, i); }
+    }
+
+    // Each timer in the heap is the timer of a fiber in its park: a fiber
+    // that another wake made ready loses its timer before it runs.
+    fireTimers :: (w: *Worker) {
+        if w.timers.len == 0 { return; }
+        now := time.monoNs();
+        while w.timers.len > 0 and w.timers.items[0].deadlineNs <= now {
+            f := w.timers.items[0].fiber;
+            if w.local {
+                unparkLocal(w, f);
+                continue;
+            }
+            removeTimer(w, f);
+            if claimFiber(f) {
+                dropHome(w, f);
+                place(w.core, w, f);
+            }
+        }
+    }
+
+    // --- descriptors -------------------------------------------------------------
+
+    slotOf :: (w: *Worker, fd: i32) -> *FdSlot {
+        while w.fdSlots.len <= fd.(i64) { w.fdSlots.append(FdSlot{}); }
+        items := w.fdSlots.items;
+        return *items[fd.(i64)];
+    }
+
+    headOf :: (s: *FdSlot, want: FdWant) -> **Fiber {
+        return if want == .read then *s.read else *s.write;
+    }
+
+    linkOf :: (f: *Fiber, want: FdWant) -> *FdLink {
+        return if want == .read then *f.rd else *f.wr;
+    }
+
+    // Adds `f` to the list of its descriptor for each of its wants, and
+    // registers a list with the loop where it was empty.
+    addFdWaiter :: (w: *Worker, f: *Fiber) {
+        if f.wantRead { linkFd(w, f, .read); }
+        if f.wantWrite { linkFd(w, f, .write); }
+        f.hasFd = true;
+        f.home = w;
+    }
+
+    linkFd :: (w: *Worker, f: *Fiber, want: FdWant) {
+        h := headOf(slotOf(w, f.fd), want);
+        if h.* == null {
+            e := if want == .read then w.loop.addRead(f.fd, f.fd.(i64)) else w.loop.addWrite(f.fd, f.fd.(i64));
+            if e {
+                print("evented: the loop refused a wait on fd {}\n", f.fd);
+                c.abort();
+            }
+        }
+        l := linkOf(f, want);
+        l.prev = null;
+        l.next = h.*;
+        if l.next != null { linkOf(l.next, want).prev = f; }
+        h.* = f;
+        l.linked = true;
+    }
+
+    removeFdWaiter :: (w: *Worker, f: *Fiber) {
+        if f.rd.linked { unlinkFd(w, f, .read); }
+        if f.wr.linked { unlinkFd(w, f, .write); }
+        f.hasFd = false;
+    }
+
+    unlinkFd :: (w: *Worker, f: *Fiber, want: FdWant) {
+        h := headOf(slotOf(w, f.fd), want);
+        l := linkOf(f, want);
+        if l.prev == null { h.* = l.next; } else { linkOf(l.prev, want).next = l.next; }
+        if l.next != null { linkOf(l.next, want).prev = l.prev; }
+        l.next = null;
+        l.prev = null;
+        l.linked = false;
+        if h.* == null {
+            if want == .read { w.loop.delRead(f.fd); } else { w.loop.delWrite(f.fd); }
+        }
+    }
+
+    // Wakes each fiber that waits for `fd` to be ready for `want`. A fiber
+    // that another wake made ready stays on the list until this worker
+    // takes its wake.
+    fireFd :: (w: *Worker, fd: i32, want: FdWant) {
+        if fd.(i64) >= w.fdSlots.len { return; }
+        f := headOf(slotOf(w, fd), want).*;
+        while f != null {
+            nxt := linkOf(f, want).next;
+            if w.local {
+                f.fdReady = true;
+                unparkLocal(w, f);
+            } else if claimFiber(f) {
+                f.fdReady = true;
+                dropHome(w, f);
+                place(w.core, w, f);
+            }
+            f = nxt;
+        }
+    }
+
+    // --- fibers and stacks ---------------------------------------------------------
+
+    // Gives the done fiber `f` to the free list of `w`, or frees it where `w`
+    // is no worker of `core` or its list is full.
+    recycle :: (core: *Core, w: *Worker, f: *Fiber) {
+        if f.rec.heap != null {
+            core.allocator.deallocBytes(f.rec.heap);
+            f.rec.heap = null;
+        }
+        if w != null and w.core == core and w.freeCount < FREE_MAX {
+            f.next = w.free;
+            w.free = f;
+            w.freeCount += 1;
+            return;
+        }
+        freeStack(core, f.stack);
+        freeFiber(core, f);
+    }
+
+    takeFiber :: (core: *Core, w: *Worker) -> *Fiber {
+        if w != null and w.core == core and w.free != null {
+            f := w.free;
+            w.free = f.next;
+            w.freeCount -= 1;
+            return f;
+        }
+        f := newFiber(core);
+        if f == null { return null; }
+        initFiber(core, f);
+        f.stack = newStack(core, core.stackColor.fetchAdd(1, .relaxed));
+        if f.stack.block.ptr == null {
+            freeFiber(core, f);
+            return null;
+        }
+        return f;
+    }
+
+    // A record that starts at a cache line, or null where the allocator of
+    // the core gives no block.
+    newFiber :: (core: *Core) -> *Fiber {
+        block := core.allocator.allocBytes(@sizeOf(Fiber) + park.LINE);
+        if block == null { return null; }
+        f := @reinterpret(*Fiber, mem.alignUp(@reinterpret(usize, block), park.LINE.(usize)));
+        f.block = block;
+        return f;
+    }
+
+    freeFiber :: (core: *Core, f: *Fiber) {
+        core.allocator.deallocBytes(f.block);
+    }
+
+    initFiber :: (core: *Core, f: *Fiber) {
+        f.state = .{ value = READY };
+        f.next = null;
+        f.core = null;
+        f.stack = .{ block = .{ ptr = null, len = 0 } };
+        f.dctx = context;
+        f.ring = .{};
+        f.pending = .none;
+        f.waiter = null;
+        f.expected = 0;
+        f.deadlineNs = null;
+        f.cancel = .{ value = NONE };
+        f.cs = *f.cancel;
+        f.task = null;
+        f.rec = .{};
+        f.bootTop = 0;
+        f.protection = .unblocked;
+        f.parkCancelable = false;
+        f.fd = 0;
+        f.wantRead = false;
+        f.wantWrite = false;
+        f.fdReady = false;
+        f.home = null;
+        f.owner = null;
+        f.timerAt = null;
+        f.rd = .{};
+        f.wr = .{};
+        f.wakeNext = null;
+        f.hasFd = false;
+        f.woken = false;
+        f.pw = .{ kind = .fiber, fiber = f, owner = core, claim = claimEntry, ready = readyEntry };
+    }
+
+    // A guarded stack of color `k` has its top `((k >> 3) % 4) * 4096 + (k % 8)
+    // * 128` bytes under the top of its block. The tops of the blocks share
+    // one alignment of `GUARD`, and the first loads of the fibers that switch
+    // to each other would hit the same cache sets. The 32 tops differ mod 16
+    // KiB, 8 consecutive colors differ mod 4 KiB, and each top keeps 3200
+    // bytes or more in its first page.
+    newStack :: (core: *Core, color: u32) -> Stack {
+        size := fib.fiber.STACK;
+        if !core.guardPages {
+            block := mem.alloc(core.allocator, u8, size + 16);
+            if block.ptr == null { return .{ block = block }; }
+            top : u64 = @reinterpret(usize, *block[size + 16]);
+            return .{ block = block, top = top - (top % 16) };
+        }
+        block := mem.alloc(core.allocator, u8, fib.fiber.GUARD + fib.fiber.GUARD + size);
+        if block.ptr == null { return .{ block = block }; }
+        pad := ((fib.fiber.GUARD - @reinterpret(usize, block.ptr) % fib.fiber.GUARD) % fib.fiber.GUARD).(i64);
+        guard := *block[pad];
+        if c.mprotect(guard, fib.fiber.GUARD, fib.fiber.PROT_NONE) != 0 {
+            print("evented: mprotect(PROT_NONE) failed to arm the guard page of a fiber stack. The process can be at its limit of mappings (vm.max_map_count on Linux): raise the limit, or set guardPages = false.\n");
+            c.abort();
+        }
+        top : u64 = @reinterpret(usize, *block[pad + fib.fiber.GUARD + size]);
+        top -= ((color >> 3) % 4).(u64) * 4096 + (color % 8).(u64) * 128;
+        return .{ block = block, guard = guard, top = top - (top % 16) };
+    }
+
+    freeStack :: (core: *Core, s: Stack) {
+        if s.block.ptr == null { return; }
+        if s.guard == null {
+            mem.free(core.allocator, s.block);
+            return;
+        }
+        if c.mprotect(s.guard, fib.fiber.GUARD, fib.fiber.PROT_RW) != 0 {
+            print("evented: mprotect(PROT_RW) failed to disarm the stack guard page\n");
+            c.abort();
+        }
+        mem.free(core.allocator, s.block);
+    }
+
+}

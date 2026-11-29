@@ -3502,7 +3502,7 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
     // (`[8]u8`, an 8-byte struct) slips through and the user gets a raw LLVM
     // verifier error instead of a clean diagnostic.
     const scalar_ok = switch (self.module.types.get(elem_ty)) {
-        .signed, .unsigned, .f32, .f64, .bool, .pointer, .many_pointer, .@"enum", .vector => true,
+        .signed, .unsigned, .usize, .isize, .f32, .f64, .bool, .pointer, .many_pointer, .@"enum", .vector => true,
         .optional => |o| switch (self.module.types.get(o.child)) {
             .pointer, .many_pointer => true,
             else => false,
@@ -3516,27 +3516,41 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
     }
     // RMW (A.1) is restricted to INTEGER types: arithmetic/bitwise/min-max on
     // floats (fadd/fsub) and pointers is out of scope — reject loudly rather
-    // than emit invalid LLVM.
-    if (rmw_kind != null) {
+    // than emit invalid LLVM. A swap also takes a pointer or an optional
+    // pointer: both are one pointer word.
+    if (rmw_kind) |kind| {
         const int_ok = switch (self.module.types.get(elem_ty)) {
-            .signed, .unsigned => true,
+            .signed, .unsigned, .usize, .isize => true,
+            .pointer, .many_pointer => kind == .xchg,
+            .optional => |o| kind == .xchg and switch (self.module.types.get(o.child)) {
+                .pointer, .many_pointer => true,
+                else => false,
+            },
             else => false,
         };
         if (!int_ok) {
-            if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic read-modify-write requires an integer type — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
+            if (kind == .xchg) {
+                if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic swap requires an integer, a pointer or an optional pointer type — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
+            } else {
+                if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic read-modify-write requires an integer type — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
+            }
             return self.poison(.unresolved);
         }
     }
-    // CAS (A.2) is likewise restricted to INTEGER types: the `?T` result is
-    // null on success; pointer-word optionals are out of scope, so a
-    // non-integer T is rejected LOUDLY here.
+    // The `?T` result of a CAS is null on success. A bare pointer `T` is
+    // refused: its `?T` is one pointer word, where a failure that read null
+    // is a success. An optional pointer `T` gives a flagged `??*U`.
     if (is_cas) {
-        const int_ok = switch (self.module.types.get(elem_ty)) {
-            .signed, .unsigned => true,
+        const cas_ok = switch (self.module.types.get(elem_ty)) {
+            .signed, .unsigned, .usize, .isize => true,
+            .optional => |o| switch (self.module.types.get(o.child)) {
+                .pointer, .many_pointer => true,
+                else => false,
+            },
             else => false,
         };
-        if (!int_ok) {
-            if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic compare-exchange requires an integer type — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
+        if (!cas_ok) {
+            if (self.diagnostics) |d| d.addFmt(.err, c.args[0].span, "atomic compare-exchange requires an integer or an optional pointer type — '{s}' is not eligible", .{self.formatTypeName(elem_ty)});
             return self.poison(.unresolved);
         }
     }
@@ -3569,9 +3583,17 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
             return self.poison(.unresolved);
         }
 
+        // The pointer takes no target type. The compared and the new value
+        // convert to `T`, whatever type the result goes to.
+        const saved_cas_target = self.target_type;
+        defer self.target_type = saved_cas_target;
+        self.target_type = null;
         const cas_ptr = self.lowerExpr(c.args[1]);
-        const cmp = self.lowerExpr(c.args[2]);
-        const new = self.lowerExpr(c.args[3]);
+        self.target_type = elem_ty;
+        const raw_cmp = self.lowerExpr(c.args[2]);
+        const cmp = self.coerceToType(raw_cmp, self.builder.getRefType(raw_cmp), elem_ty);
+        const raw_new = self.lowerExpr(c.args[3]);
+        const new = self.coerceToType(raw_new, self.builder.getRefType(raw_new), elem_ty);
         // Result type is `?T` (null = success; failure carries the actual value).
         const opt_ty = self.module.types.optionalOf(elem_ty);
         return self.builder.emit(.{ .atomic_cmpxchg = .{
@@ -3601,13 +3623,14 @@ pub fn tryLowerAtomicIntrinsic(self: *Lowering, name: []const u8, c: *const ast.
         return self.poison(.unresolved);
     }
 
+    const saved_target = self.target_type;
+    defer self.target_type = saved_target;
+    self.target_type = null;
     const ptr = self.lowerExpr(c.args[1]);
     if (is_load) {
         return self.builder.emit(.{ .atomic_load = .{ .ptr = ptr, .ordering = ordering } }, elem_ty);
     }
-    const saved_target = self.target_type;
     self.target_type = elem_ty;
-    defer self.target_type = saved_target;
     const raw_val = self.lowerExpr(c.args[2]);
     const val = self.coerceToType(raw_val, self.builder.getRefType(raw_val), elem_ty);
     if (rmw_kind) |kind| {

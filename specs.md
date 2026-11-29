@@ -5857,8 +5857,8 @@ mem :: scope {
 
 // std/io.sx
 io :: scope {
-    cBlocking : CBlocking = .{};
-    @context.extend io: Io = cBlocking;
+    threaded : Threaded = .{};
+    @context.extend io: Io = threaded;
 }
 ```
 Before any `push`, code runs under `kDefaultContext`, a static constant holding every field's folded default. An interface-typed default like the two above is the handle over the named instance global — a BORROW: the constant's ctx word is the global's real address, never null (null ctx is the `?I` absent sentinel). The same fold works for any user global (`fallback : Allocator = myImplGlobal;` — no `xx` needed, the declared type states the coercion), and a module-scope global is the only operand it accepts (see Constraints and Interfaces §6.6). Threads and fibers inherit by snapshotting the spawner's whole context value.
@@ -6071,7 +6071,7 @@ error: 'intern' runs only at compile time — it cannot be called from the
 
 ### Memory
 - `modules/std/c.sx` provides the raw libc symbols `c.malloc`, `c.free`, `c.memcpy`, `c.memmove`, `c.memset`, `c.memcmp`.
-- `modules/std/mem.sx` (`mem :: scope`) provides allocators (`CAllocator`, `GPA`, `Arena`, `BufAlloc`, `TrackingAllocator`, `create`, `make`, `alloc`, `free`, `clone`, `cloneZ`, `resize`, `realloc`, `closure`), typed memory operations (`mem.copy`, `mem.move`, `mem.fill`, `mem.zero`, `mem.zeroValue`, `mem.equal`, `mem.swap`), power-of-two alignment helpers (`mem.alignUp`, `mem.alignDown`, `mem.isAligned`), and typed volatile access (`mem.volatileLoad`, `mem.volatileStore`, `mem.Volatile($T)`).
+- `modules/std/mem.sx` (`mem :: scope`) provides allocators (`CAllocator`, `GPA`, `Arena`, `LocalArena`, `BufAlloc`, `TrackingAllocator`, `create`, `make`, `alloc`, `free`, `clone`, `cloneZ`, `resize`, `realloc`, `closure`), typed memory operations (`mem.copy`, `mem.move`, `mem.fill`, `mem.zero`, `mem.zeroValue`, `mem.equal`, `mem.swap`), power-of-two alignment helpers (`mem.alignUp`, `mem.alignDown`, `mem.isAligned`), and typed volatile access (`mem.volatileLoad`, `mem.volatileStore`, `mem.Volatile($T)`).
 - `@sizeOf($T: Type) -> i64` — size of type `T` in bytes
 - `@alignOf($T: Type) -> i64` — alignment of type `T` in bytes
 - `@volatileLoad($T: Type, address: *T) -> T` / `@volatileStore($T: Type, address: *T, value: T)` — compiler-maintained volatile intrinsics declared by `modules/std/mem.sx` (wrapped by `mem.volatileLoad(ptr: *$T) -> T`, `mem.volatileStore(ptr: *$T, value: T)`, and `mem.Volatile($T)`). One typed access emitted exactly as written: the optimizer may not elide it, duplicate it, fuse it with a neighbour, or move it across another volatile access. For storage whose reads and writes are themselves observable — a memory-mapped device register, a buffer a signal handler touches, memory another process maps. **Volatile is not atomic**: the access carries no memory ordering, orders nothing between threads, and is not guaranteed indivisible; sharing data between threads is `atomic.Atomic($T)`'s job (`modules/std/atomic.sx`). `T` is any type with storage — integer, float, bool, pointer, enum, vector, or an aggregate, which moves as a whole rather than field by field. A valueless `T` is a compile error.
@@ -6315,6 +6315,7 @@ is an ordinary type reference to that declaration.
 | `@host.isSimulator` | `bool` | `true` on an iOS Simulator target |
 | `@host.errorTraces` | `bool` | `true` where the build records error return traces (`--opt 0` and `--opt 1`) |
 | `@host.isTest` | `bool` | `true` during `sx test` builds, `false` for `sx build` / `sx run` |
+| `@host.safety` | `bool` | `true` where std keeps its runtime safety checks (`--opt 0` and `--opt 1`) |
 
 These are used with `inline if` for compile-time conditional compilation:
 
@@ -6626,7 +6627,7 @@ modules/std.sx        the prelude — print/format, string ops (concat,
                       time / posix / thread / socket / event / compress /
                       deflate / zlib / gzip / png / zip scopes and names the
                       remaining module imports
-modules/std/          mem.sx (CAllocator, GPA, Arena, TrackingAllocator),
+modules/std/          mem.sx (CAllocator, GPA, Arena, LocalArena, TrackingAllocator),
                       fs.sx, assets.sx, process.sx, socket.sx, json.sx, cli.sx, hash.sx,
                       password.sx (a second block of the hash scope),
                       random.sx, xml.sx, log.sx, trace.sx, test.sx,
@@ -6746,10 +6747,10 @@ string `json.stringify` returns; an unescaped `string` is a view into `src`.
 http :: scope {
     ..@import "modules/std/http/types.sx";
     ..@import "modules/std/http/tls.sx";
-    ..@import "modules/std/http/fiber.sx";
     ..@import "modules/std/http/router.sx";
     ..@import "modules/std/http/server.sx";
     ..@import "modules/std/http/client.sx";
+    ..@import "modules/std/http/h2.sx";
 }
 ```
 
@@ -7626,12 +7627,14 @@ trace** — the chain of `raise` / `try` sites the error passed through.
 ### I/O channels
 
 ```sx
-IoErr :: error { Failed; Canceled }
+IoErr :: error { Failed; Canceled; ConcurrencyUnavailable }
 ```
 
-`Io.suspendRaw` is `-> !IoErr.Canceled`. An async worker is a failable nullary
-callable (`io.async(context.io, || -> (i64, !IoErr) try compute(a, b))`), and
-`io.await` is `-> ($R, !E)` over the worker's own channel `E`: it waits until
+`Io.futexWait` is `-> !IoErr.Canceled`. `io.concurrent` raises
+`ConcurrencyUnavailable` where `context.io` cannot run the task at the same
+time as its caller. An async worker is a failable nullary
+callable (`io.async(|| -> (i64, !IoErr) try compute(a, b))`), and
+`Future.await` is `-> ($R, !E)` over the worker's own channel `E`: it waits until
 the worker ends and gives back its value or the error it raised. The return
 trace of that error starts with the worker's frames, then the frame of the
 `raise` in `await`. A cancel is seen at the worker's next suspend, which raises

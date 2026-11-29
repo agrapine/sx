@@ -653,9 +653,9 @@ pub fn formationCallResult(self: *Lowering, u: UniqueLambda, args: []const *cons
 pub fn materializeLambdaFunction(self: *Lowering, env_ty: TypeId) ?UniqueLambda {
     const lam = self.env_lambdas.get(env_ty) orelse return null;
     if (hasFormationParam(lam)) return formationLambda(self, lam, env_ty, null);
-    if (self.materializing_lambda != null) return null;
-    self.materializing_lambda = env_ty;
-    defer self.materializing_lambda = null;
+    if (self.materializing_lambdas.contains(env_ty)) return null;
+    self.materializing_lambdas.put(env_ty, {}) catch {};
+    defer _ = self.materializing_lambdas.remove(env_ty);
     var buf: [64]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, "__lambda_{d}", .{self.block_counter}) catch "__lambda";
     self.block_counter += 1;
