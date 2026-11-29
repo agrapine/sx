@@ -7,6 +7,7 @@ process :: scope {
     @import "modules/std/posix.sx";
     @import "modules/std/term.sx";
     @import "modules/std/trace.sx";
+    @import "modules/std/io.sx";
 
     popen  :: (cmd: [*:0]u8, mode: [*:0]u8) -> *void extern c.libc;
     pclose :: (stream: *void) -> i32 extern c.libc;
@@ -42,6 +43,18 @@ process :: scope {
             return null;
         }
         ProcessResult{ exitCode = decodeStatus(rawStatus), stdout = out }
+    }
+
+    // The exit code of `t`; a signal death uses the shell convention, 128 +
+    // signal.
+    statusOf :: (t: ChildTerm) -> i32 {
+        match t {
+            case .exited: |code| { return code; }
+            case .signal: |sig| { return 128 + sig; }
+            case .stopped: |sig| { return 128 + sig; }
+            case .unknown: |raw| { return raw; }
+        }
+        return 0;
     }
 
     // Signal deaths use the shell convention, 128 + signal.
@@ -166,11 +179,7 @@ process :: scope {
         fds:    []ChildFd = .[];
     }
 
-    // The caller's descriptor parent becomes the spawned process's descriptor child, open across exec.
-    ChildFd :: struct {
-        parent: i32;
-        child:  i32;
-    }
+
 
     // Ends with a null pointer; glibc's and musl's clearenv set environ itself to null.
     environ : ?[*]?[*:0]u8 extern;
@@ -245,7 +254,14 @@ process :: scope {
         // A reaped child answers from stored status because the kernel reuses pids.
         wait :: (self: *Child, block: bool) -> ?i32 {
             if self.pid <= 0 { return self.status; }
-            options : i32 = if block then 0 else WNOHANG;
+            if block {
+                cp : ChildProcess = .{ pid = self.pid };
+                t := context.io.childWait(*cp) catch { return null; };
+                self.status = statusOf(t);
+                self.pid = -1;
+                return self.status;
+            }
+            options : i32 = WNOHANG;
             raw : i32 = 0;
             while true {
                 r := c.waitpid(self.pid, *raw, options);
@@ -264,167 +280,32 @@ process :: scope {
     // Call from one thread: pipe + FD_CLOEXEC is not atomic with a concurrent fork.
     // spawn returns once the child has exec'd argv[0]; the caller must reap it with wait.
     spawn :: (argv: []string, opts: SpawnOpts = .{}) -> (Child, !SpawnErr) {
-        if argv.len == 0 { raise .EmptyArgv; }
-
-        // Runs after the deferred cleanup below, so no libc call overwrites the child's errno.
-        childErrno : ?i32 = null;
-        defer { if n := childErrno { posix.setErrno(n); } }
-
-        vec : [*]?[*:0]u8 = mem.alloc(context.allocator, ?[*:0]u8, argv.len + 1).ptr;
-        i := 0;
-        while i < argv.len {
-            vec[i] = mem.cloneZ(context.allocator, argv[i]);
-            i += 1;
-        }
-        vec[argv.len] = null;
-        file := vec[0]?!;
-        cwdZ : ?[:0]u8 = null;
-        if dir := opts.cwd { cwdZ = mem.cloneZ(context.allocator, dir); }
-        envp : ?[]?[*:0]u8 = null;
-        if !opts.inheritEnv or opts.env != null { envp = childEnv(opts.env ?? .[], opts.inheritEnv); }
-
-        // child ends map to standard slots; parent ends belong to the returned Child.
-        child  : [3]i32 = .[-1, -1, -1];
-        parent : [3]i32 = .[-1, -1, -1];
-        master : ?i32 = null;
-        slave  : ?i32 = null;
-        // Copies of the opts.fds parent descriptors at floor or above; the first nPassed are open.
-        passed := mem.alloc(context.allocator, i32, opts.fds.len);
-        nPassed := 0;
-        handedOff := false;
-        defer {
-            s := 0;
-            while s < 3 {
-                if child[s] >= 0 { c.close(child[s]); }
-                if !handedOff and parent[s] >= 0 { c.close(parent[s]); }
-                s += 1;
+        size : ?TerminalSize = null;
+        if ws := opts.terminal { size = TerminalSize{ rows = ws.rows, cols = ws.cols, xpixel = ws.xpixel, ypixel = ws.ypixel }; }
+        made := context.io.processSpawn(.{
+            argv = argv, stdin = stdIoOf(opts.stdin), stdout = stdIoOf(opts.stdout), stderr = stdIoOf(opts.stderr),
+            cwd = opts.cwd, env = opts.env, inheritEnv = opts.inheritEnv, newGroup = opts.newGroup, terminal = size, fds = opts.fds,
+        }) catch |e| {
+            match e {
+                case .EmptyArgv: raise .EmptyArgv;
+                case .Fork: raise .Fork;
+                case .Terminal: raise .Terminal;
+                case .Cwd: |code| { posix.setErrno(code); raise .Cwd; }
+                case .Exec: |code| { posix.setErrno(code); raise .Exec; }
+                else: raise .Pipe;
             }
-            if fd := slave { c.close(fd); }
-            if fd := master { if !handedOff { c.close(fd); } }
-            for p in passed[0 .. nPassed] { c.close(p); }
-            mem.free(context.allocator, passed);
-            freeArgv(vec, argv.len);
-            if dir := cwdZ { mem.free(context.allocator, dir); }
-            if p := envp { freeArgv(p.ptr, p.len); }
-        }
-
-        slot := 0;
-        while slot < 3 {
-            mode := opts.stdin;
-            if slot == 1 { mode = opts.stdout; }
-            if slot == 2 { mode = opts.stderr; }
-            if mode == .pipe {
-                fds : [2]c.Fd = ---;
-                if c.pipe(*fds) != 0 { raise .Pipe; }
-                if !setCloexec(fds[0]) or !setCloexec(fds[1]) {
-                    c.close(fds[0]);
-                    c.close(fds[1]);
-                    raise .Pipe;
-                }
-                if slot == 0 {
-                    child[0] = fds[0];
-                    parent[0] = fds[1];
-                } else {
-                    child[slot] = fds[1];
-                    parent[slot] = fds[0];
-                }
-            }
-            if mode == .null {
-                fd := c.open("/dev/null", O_RDWR);
-                if fd < 0 { raise .Pipe; }
-                if !setCloexec(fd) { c.close(fd); raise .Pipe; }
-                child[slot] = fd;
-            }
-            slot += 1;
-        }
-
-        // The child's descriptors before its dup2s, report included, sit at floor or above, past
-        // every target, so no dup2 overwrites one or leaves its target close-on-exec.
-        floor : i32 = 3;
-        for m in opts.fds { if m.child >= floor { floor = m.child + 1; } }
-        slot = 0;
-        while slot < 3 {
-            if child[slot] >= 0 and !liftTo(*child[slot], floor) { raise .Pipe; }
-            slot += 1;
-        }
-        if size := opts.terminal {
-            m := term.posix_openpt(O_RDWR | term.O_NOCTTY);
-            if m < 0 { raise .Terminal; }
-            master = m;
-            if !setCloexec(m) or term.grantpt(m) != 0 or term.unlockpt(m) != 0 { raise .Terminal; }
-            name := term.ptsname(m);
-            if name == null { raise .Terminal; }
-            s := c.open(name, O_RDWR | term.O_NOCTTY);
-            if s < 0 { raise .Terminal; }
-            if !setCloexec(s) { c.close(s); raise .Terminal; }
-            if !liftTo(*s, floor) { c.close(s); raise .Pipe; }
-            slave = s;
-            // Darwin's TIOCSWINSZ fails on a master until its slave is open.
-            if c.ioctl(m, term.TIOCSWINSZ, *size) != 0 { raise .Terminal; }
-        }
-        while nPassed < opts.fds.len {
-            fd := c.fcntl(opts.fds[nPassed].parent, F_DUPFD_CLOEXEC, floor);
-            if fd < 0 { raise .Pipe; }
-            passed[nPassed] = fd;
-            nPassed += 1;
-        }
-
-        // The child writes a ChildFailure to report; a successful exec closes it instead.
-        reportPipe : [2]c.Fd = ---;
-        if c.pipe(*reportPipe) != 0 { raise .Pipe; }
-        defer c.close(reportPipe[0]);
-        report : i32 = reportPipe[1];
-        if !setCloexec(reportPipe[0]) or !setCloexec(report) or !liftTo(*report, floor) {
-            c.close(report);
             raise .Pipe;
-        }
+        };
+        return Child{ pid = made.pid ?? -1, stdin = made.stdin, stdout = made.stdout, stderr = made.stderr, terminal = made.terminal, leadsGroup = made.leadsGroup };
+    }
 
-        pid := c.fork();
-        // Only async-signal-safe calls: allocator locks may belong to threads absent in the child.
-        if pid == 0 {
-            // A fork child leads neither a session nor a group, so setsid and setpgid cannot fail;
-            // the new session has no controlling terminal and the new slave is no session's, so
-            // TIOCSCTTY cannot fail.
-            if s := slave {
-                c.setsid();
-                c.ioctl(s, term.TIOCSCTTY, null);
-                c.dup2(s, 0);
-                c.dup2(s, 1);
-                c.dup2(s, 2);
-            } else if opts.newGroup {
-                c.setpgid(0, 0);
-            }
-            if child[0] >= 0 { c.dup2(child[0], 0); }
-            if child[1] >= 0 { c.dup2(child[1], 1); }
-            if child[2] >= 0 { c.dup2(child[2], 2); }
-            k := 0;
-            while k < opts.fds.len { c.dup2(passed[k], opts.fds[k].child); k += 1; }
-            if dir := cwdZ {
-                if c.chdir(dir) != 0 { failChild(report, .cwd); }
-            }
-            if p := envp { environ = p.ptr; }
-            c.execvp(file, vec);
-            failChild(report, .exec);
+    stdIoOf :: (s: Stdio) -> StdIo {
+        match s {
+            case .inherit: return .inherit;
+            case .pipe: return .pipe;
+            case .null: return .null;
         }
-        c.close(report);
-        if pid < 0 { raise .Fork; }
-
-        failure : ChildFailure = ---;
-        got : isize = 0;
-        while true {
-            got = c.read(reportPipe[0], @reinterpret([*]u8, *failure), @sizeOf(ChildFailure));
-            if got >= 0 or posix.errno() != posix.EINTR { break; }
-        }
-        if got == @sizeOf(ChildFailure) {
-            raw : i32 = 0;
-            while c.waitpid(pid, *raw, 0) < 0 and posix.errno() == posix.EINTR {}
-            childErrno = failure.errno;
-            if failure.step == .cwd { raise .Cwd; }
-            raise .Exec;
-        }
-
-        handedOff = true;
-        return Child{ pid = pid, stdin = parent[0], stdout = parent[1], stderr = parent[2], terminal = master, leadsGroup = opts.newGroup or master != null };
+        return .inherit;
     }
 
     // SIGPIPE disposition is process-wide.
