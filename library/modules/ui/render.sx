@@ -5,6 +5,7 @@
 @import "modules/ui/glyph_cache.sx";
 @import "modules/ui/font.sx";
 @import "modules/ui/paragraph.sx";
+@import "modules/ui/bidi.sx";
 @import "modules/ui/path.sx";
 
 RenderNodeType :: enum {
@@ -302,6 +303,10 @@ PanDirection :: enum {
     left;
     // Either way along x.
     horizontal;
+    // Downward, away from a top edge.
+    down;
+    // Any way.
+    any;
 }
 
 PanPhase :: enum {
@@ -349,6 +354,108 @@ PinchRegion :: struct {
     id: u64;
     frame: Frame;
     onPinch: ?Closure(*PinchGesture) = null;
+}
+
+// A region a secondary click or a long press opens a context menu over,
+// paint-ordered like the other regions: the top one under the pointer takes
+// it, and `onContext` hears where the pointer went down.
+ContextRegion :: struct {
+    id: u64;
+    frame: Frame;
+    onContext: Closure(Point);
+}
+
+// Where an end of a selection lies: the text, by its place among the texts
+// of its selection area in the order they were declared, and the byte of
+// that text.
+SelectionPoint :: struct {
+    text: i64 = 0;
+    byte: i64 = 0;
+
+    before :: (self: SelectionPoint, other: SelectionPoint) -> bool =>
+        self.text < other.text or (self.text == other.text and self.byte < other.byte);
+
+    same :: (self: SelectionPoint, other: SelectionPoint) -> bool =>
+        self.text == other.text and self.byte == other.byte;
+}
+
+// The two ends of a selection: the `anchor` stays where it began, and the
+// `focus` follows what moves it. Either can come first in the text.
+SelectionEnds :: struct {
+    anchor: SelectionPoint = .{};
+    focus: SelectionPoint = .{};
+
+    start :: (self: SelectionEnds) -> SelectionPoint => if self.focus.before(self.anchor) then self.focus else self.anchor;
+
+    end :: (self: SelectionEnds) -> SelectionPoint => if self.focus.before(self.anchor) then self.anchor else self.focus;
+
+    empty :: (self: SelectionEnds) -> bool => self.anchor.same(self.focus);
+}
+
+SelectPhase :: enum {
+    // A mouse's primary button went down. `clicks` counts it with the presses
+    // just before it at its place.
+    press;
+    // A touch or a pen held still for `LONG_PRESS_NS`.
+    hold;
+    // The pointer that pressed or held moved.
+    drag;
+    release;
+    cancel;
+}
+
+// What the router hands a select region. `at` is where the pointer is, and
+// `extend` whether shift was held at the press.
+SelectGesture :: struct {
+    phase: SelectPhase;
+    at: Point = .{ x = 0.0, y = 0.0 };
+    pointer: PointerId = .{ value = 0 };
+    clicks: i64 = 1;
+    extend: bool = false;
+    timeNs: i64 = 0;
+}
+
+// A region a pointer selects text in, paint-ordered like the other regions.
+// `hitsBefore` and `pansBefore` count the hit and pan regions declared
+// before it: the ones declared after it lie over it, and a pointer that
+// goes down on one of them selects nothing.
+SelectRegion :: struct {
+    id: u64;
+    frame: Frame;
+    hitsBefore: i64;
+    pansBefore: i64;
+    onSelect: Closure(*SelectGesture);
+}
+
+// A text a selection runs through, declared by the text view that draws it
+// in a selection area, in reading order. Laid out from `runs` in
+// `direction` at the width of `frame`, it is the paragraph the view draws.
+SelectableText :: struct {
+    area: u64;
+    frame: Frame;
+    text: string;
+    runs: []TextRun;
+    direction: TextDirection;
+}
+
+// What a selection area hands the texts it holds while they render: its id,
+// its selection, if it holds one, and the tint of the selected text. The
+// texts count themselves and write back where the selection's ends draw and
+// the box that holds the tint where it shows, in the frame's points.
+SelectionScope :: struct {
+    area: u64;
+    ends: ?SelectionEnds = null;
+    tint: Paint;
+    count: i64 = 0;
+    anchorCaret: ?Frame = null;
+    focusCaret: ?Frame = null;
+    bounds: ?Frame = null;
+}
+
+// The frame of a view an overlay is placed against.
+AnchorRegion :: struct {
+    id: u64;
+    frame: Frame;
 }
 
 SpokenToggle :: struct {
@@ -407,15 +514,21 @@ RenderContext :: struct {
     // intersection of the box of every clip around it.
     clips: [CLIP_STACK]Frame = @default;
     clipCount: i64 = 0;
-    // Optional hit/focus/scroll/pan/pinch/spoken sinks: the frame loop points
-    // these at the committed snapshot's lists; null (the default) makes
-    // declarations no-ops.
+    // Optional hit/focus/scroll/pan/pinch/context/anchor/spoken/select
+    // sinks: the frame loop points these at the committed snapshot's lists;
+    // null (the default) makes declarations no-ops.
     hits: *List(HitRegion) = null;
     focuses: *List(FocusRegion) = null;
     scrolls: *List(ScrollRegion) = null;
     pans: *List(PanRegion) = null;
     pinches: *List(PinchRegion) = null;
+    contexts: *List(ContextRegion) = null;
+    anchors: *List(AnchorRegion) = null;
     spokens: *List(SpokenRegion) = null;
+    selects: *List(SelectRegion) = null;
+    selectables: *List(SelectableText) = null;
+    // The selection area the texts drawn now are in.
+    selection: ?*SelectionScope = null;
 
     init :: (tree: *RenderTree) -> RenderContext {
         RenderContext{
@@ -468,6 +581,74 @@ RenderContext :: struct {
         if self.pinches == null { return; }
         if f := self.bounded(frame) {
             self.pinches.append(.{ id = id, frame = f, onPinch = onPinch });
+        }
+    }
+
+    contextRegion :: (self: *RenderContext, id: u64, frame: Frame, onContext: Closure(Point)) {
+        if self.contexts == null { return; }
+        if f := self.bounded(frame) {
+            self.contexts.append(.{ id = id, frame = f, onContext = onContext });
+        }
+    }
+
+    anchor :: (self: *RenderContext, id: u64, frame: Frame) {
+        if self.anchors == null { return; }
+        if f := self.bounded(frame) {
+            self.anchors.append(.{ id = id, frame = f });
+        }
+    }
+
+    selectRegion :: (self: *RenderContext, id: u64, frame: Frame, onSelect: Closure(*SelectGesture)) {
+        if self.selects == null { return; }
+        if f := self.bounded(frame) {
+            hits : i64 = 0;
+            if self.hits != null { hits = self.hits.len; }
+            pans : i64 = 0;
+            if self.pans != null { pans = self.pans.len; }
+            self.selects.append(.{ id = id, frame = f, hitsBefore = hits, pansBefore = pans, onSelect = onSelect });
+        }
+    }
+
+    // Declares `text`, which `para` lays out over `frame`, to the selection
+    // area it is drawn in, and tints the part of it the area's selection
+    // holds behind its glyphs. Outside a selection area it does nothing.
+    selectable :: (self: *RenderContext, frame: Frame, para: *Paragraph, text: string, runs: []TextRun, direction: TextDirection) {
+        sel := self.selection ?? return;
+        k := sel.count;
+        sel.count += 1;
+        if self.selectables != null {
+            self.selectables.append(.{ area = sel.area, frame = frame, text = text, runs = runs, direction = direction });
+        }
+        ends := sel.ends ?? return;
+        if ends.anchor.text == k { sel.anchorCaret = caretIn(frame, para, ends.anchor.byte); }
+        if ends.focus.text == k { sel.focusCaret = caretIn(frame, para, ends.focus.byte); }
+        start := ends.start();
+        end := ends.end();
+        if k < start.text or k > end.text { return; }
+        lo := if k == start.text then math.min(start.byte, text.len) else 0;
+        hi := if k == end.text then math.min(end.byte, text.len) else text.len;
+        if lo >= hi { return; }
+        for line in para.lines {
+            glyphs := para.glyphs.items[line.firstGlyph..line.firstGlyph + line.glyphCount];
+            i : i64 = 0;
+            while i < glyphs.len {
+                if glyphs[i].byteOffset >= hi or glyphs[i].byteEnd <= lo { i += 1; continue; }
+                x0 := glyphs[i].x;
+                x1 := glyphs[i].x + glyphs[i].advance;
+                j := i + 1;
+                while j < glyphs.len and glyphs[j].byteOffset < hi and glyphs[j].byteEnd > lo {
+                    x1 = glyphs[j].x + glyphs[j].advance;
+                    j += 1;
+                }
+                box := Frame.make(frame.origin.x + x0, frame.origin.y + line.top, x1 - x0, line.height);
+                self.addRect(box, sel.tint);
+                if shown := self.bounded(box) {
+                    grown := shown;
+                    if b := sel.bounds { grown = b.union(shown); }
+                    sel.bounds = grown;
+                }
+                i = j;
+            }
         }
     }
 
@@ -803,4 +984,10 @@ RenderContext :: struct {
         });
         self.opacity = prevOpacity;
     }
+}
+
+// The caret at `byte` of `para`, laid out over `frame`, in the frame's points.
+private caretIn :: (frame: Frame, para: *Paragraph, byte: i64) -> Frame {
+    c := para.caretRect(math.min(byte, para.text.len));
+    Frame.make(frame.origin.x + c.origin.x, frame.origin.y + c.origin.y, c.size.width, c.size.height)
 }
