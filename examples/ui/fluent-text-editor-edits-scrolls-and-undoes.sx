@@ -1,0 +1,251 @@
+// A fluent app whose column holds a text editor of at most four lines over a
+// label. A click focuses the editor, the keyboard types three lines, an IME
+// composes and commits, the arrow keys move the caret and extend a
+// selection, clicks select a word and a paragraph, the editing keys cut,
+// paste, delete, undo and redo, more lines scroll the editor, the wheel
+// scrolls it back, a touch taps and holds, and a drag past the bottom edge
+// selects into the hidden lines. After each step it prints the
+// document, where the editor stands, the caret, the tint, the rule under a
+// marked run, and whether there is a step to undo and to redo.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/ui/fluent.sx";
+
+MS :: 1_000_000;
+
+// A clipboard that keeps what it was given.
+Board :: struct {
+    held: List(u8) = .{};
+}
+
+impl fluent.Clipboard for Board {
+    clipboardText :: (self: *Board) -> ?string {
+        if self.held.len == 0 { return null; }
+        context.allocator.clone(self.held.items)
+    }
+
+    setClipboardText :: (self: *Board, text: string) {
+        self.held.len = 0;
+        for b in text { self.held.append(b); }
+    }
+}
+
+gRoot : *fluent.UiRoot = null;
+gLoop : *fluent.FrameLoop = null;
+gBoard : *Board = null;
+gDoc : *fluent.TextInputSession = null;
+gClock : i64 = 0;
+
+build :: () -> fluent.View {
+    v : fluent.View = fluent.place(fluent.vstack(8.0) {
+        fluent.textEditor(gDoc, placeholder = "Write a note", maxLines = 4);
+        fluent.Label{ text = "Below" };
+    }, fluent.Mod{ padding = fluent.EdgeInsets.all(16.0) });
+    v
+}
+
+TEXT :: fluent.Color{ r = 255, g = 255, b = 255, a = 255 };
+MUTED :: fluent.Color{ r = 140, g = 150, b = 170, a = 255 };
+TINT :: fluent.Color{ r = 51, g = 102, b = 230, a = 102 };
+
+paintIs :: (paint: fluent.NodePaint, color: fluent.Color) -> bool {
+    match paint {
+        case .color: |c| c.r == color.r and c.g == color.g and c.b == color.b and c.a == color.a;
+        else: false
+    }
+}
+
+frameText :: (f: fluent.Frame) {
+    print("{},{} size {},{}", f.origin.x.(i64), f.origin.y.(i64), f.size.width.(i64), f.size.height.(i64));
+}
+
+// The text with each line break written as `\n`.
+escaped :: (s: string) {
+    for b, i in s, 0.. {
+        if b == '\n' { print("\\n"); } else { print("{}", s[i..i + 1]); }
+    }
+}
+
+rects :: (name: string, keep: Closure(fluent.RenderNode) -> bool) {
+    print("  {}:", name);
+    found := false;
+    for n in gRoot.snapshot.scene.nodes {
+        if n.type == .rect and keep(n) {
+            print(" ");
+            frameText(n.frame);
+            print(";");
+            found = true;
+        }
+    }
+    if !found { print(" none"); }
+    print("\n");
+}
+
+report :: (step: string) {
+    print("{}\n", step);
+    print("  text \"");
+    escaped(gDoc.committedText());
+    print("\", selection {} to {}", gDoc.anchor, gDoc.caret);
+    if gDoc.isComposing() {
+        print(", marked \"{}\"", gDoc.markedText());
+    }
+    print("\n  editor ");
+    frameText(gDoc.fieldFrame);
+    for n in gRoot.snapshot.scene.nodes {
+        if n.type == .text and paintIs(n.fill, MUTED) { print(", placeholder shows"); break; }
+    }
+    print("\n  caret at ");
+    frameText(gDoc.caretFrame);
+    print("\n");
+    rects("drawn caret", mem.closure(|n: fluent.RenderNode| -> bool { n.frame.size.width == 2.0 and paintIs(n.fill, TEXT) }));
+    rects("tint", mem.closure(|n: fluent.RenderNode| -> bool { paintIs(n.fill, TINT) }));
+    rects("rule", mem.closure(|n: fluent.RenderNode| -> bool { n.frame.size.height == 1.0 and paintIs(n.fill, TEXT) }));
+    print("  undo {}, redo {}\n", gDoc.canUndo(), gDoc.canRedo());
+}
+
+// How far the editor's text is scrolled: how far above the editor its
+// paragraph draws.
+scrolled :: () {
+    for n in gRoot.snapshot.scene.nodes {
+        if n.type == .text and paintIs(n.fill, TEXT) {
+            print("  scrolled by {}\n", (gDoc.fieldFrame.origin.y - n.frame.origin.y).(i64));
+            return;
+        }
+    }
+}
+
+frameAfter :: (ms: i64) {
+    gClock += ms * MS;
+    gLoop.frame(gClock);
+}
+
+send :: (ev: fluent.InputEvent) {
+    gRoot.queue.push(ev);
+    frameAfter(16);
+}
+
+key :: (k: fluent.LogicalKey, shift: bool = false) {
+    send(.keyDown(.{ header = .{ timeNs = gClock, modifiers = .{ shift = shift } }, logical = k }));
+}
+
+type :: (text: string) {
+    send(.text(.{ header = .{ timeNs = gClock }, text = text }));
+}
+
+deleteForward :: () {
+    send(.deleteForward(.{ timeNs = gClock }));
+}
+
+compose :: (marked: string) {
+    send(.composition(.{ header = .{ timeNs = gClock }, marked = marked, selectionStart = marked.len, selectionEnd = marked.len }));
+}
+
+pointer :: (p: fluent.Point, kind: fluent.PointerKind = .mouse) -> fluent.PointerEvent {
+    id : u64 = if kind == .touch then 2 else 1;
+    button : fluent.PointerButton = if kind == .mouse then .primary else .none;
+    .{ header = .{ timeNs = gClock }, pointer = .{ value = id }, kind = kind, button = button, position = p }
+}
+
+click :: (p: fluent.Point, kind: fluent.PointerKind = .mouse) {
+    send(.pointerDown(pointer(p, kind)));
+    send(.pointerUp(pointer(p, kind)));
+}
+
+// A point on the left of byte `i` of the line `line` of the editor, which
+// starts at 16,16 and sets a byte every 8 points on lines 16 points tall.
+byteAt :: (i: i64, line: i64) -> fluent.Point => .{ x = 16.0 + i.(f32) * 8.0 + 2.0, y = 16.0 + line.(f32) * 16.0 + 8.0 };
+
+main :: () -> i32 {
+    gBoard = mem.make(context.allocator, Board{});
+    reports := mem.make(context.allocator, fluent.InputQueue.init(context.allocator));
+    gDoc = mem.make(context.allocator, fluent.TextInputSession.init(reports));
+    gRoot = mem.make(context.allocator, fluent.UiRoot.init(fluent.Size{ width = 400.0, height = 300.0 }, context.allocator));
+    gRoot.clipboard = gBoard.(fluent.Clipboard);
+    gLoop = mem.make(context.allocator, fluent.FrameLoop.init(gRoot, mem.closure(|| -> fluent.View { build() }), context.allocator));
+
+    frameAfter(0);
+    report("start");
+
+    click(byteAt(3, 0));
+    report("a click focuses the editor");
+
+    type("Dear team,");
+    type("\n");
+    type("The parser reads nested blocks.");
+    type("\n");
+    type("Ship it");
+    report("three lines are typed");
+
+    compose("にほ");
+    report("an IME marks a run at the caret");
+    compose("日本");
+    type("日本");
+    report("and commits it");
+
+    key(.up);
+    report("up keeps the caret's x");
+    key(.up, shift = true);
+    report("shift up extends the selection a line");
+    key(.right, shift = true);
+    report("shift right extends it a byte");
+    key(.copy);
+    print("  the clipboard holds \"");
+    escaped(gBoard.held.items);
+    print("\"\n");
+
+    click(byteAt(18, 1));
+    click(byteAt(18, 1));
+    report("two clicks select \"nested\"");
+    click(byteAt(18, 1));
+    report("a third click selects the paragraph");
+    key(.cut);
+    report("cut");
+    key(.paste);
+    key(.paste);
+    report("two pastes");
+    key(.undo);
+    report("undo takes the second paste back");
+    key(.undo);
+    key(.undo);
+    report("two more undos restore the paragraph and its selection");
+    key(.redo);
+    report("redo cuts it again");
+
+    key(.down);
+    key(.down);
+    type("\nOne\nTwo");
+    report("five lines scroll the editor to the caret");
+    send(.scroll(.{ header = .{ timeNs = gClock }, position = byteAt(2, 1), delta = .{ x = 0.0, y = 0.4 } }));
+    report("the wheel scrolls it up");
+    type("!");
+    report("typing scrolls the caret into view");
+
+    click(byteAt(1, 0), .touch);
+    report("a touch taps the first line on screen");
+    deleteForward();
+    report("forward delete");
+    send(.pointerDown(pointer(byteAt(1, 2), .touch)));
+    frameAfter(600);
+    send(.pointerUp(pointer(byteAt(1, 2), .touch)));
+    report("a touch holds a word");
+    key(.selectAll);
+    deleteForward();
+    report("select all and delete");
+    key(.undo);
+    report("undo");
+
+    click(byteAt(4, 3));
+    type("\nFive\nSix");
+    send(.scroll(.{ header = .{ timeNs = gClock }, position = byteAt(2, 1), delta = .{ x = 0.0, y = 0.8 } }));
+    report("two more lines, and the wheel scrolls to the top");
+    scrolled();
+    send(.pointerDown(pointer(byteAt(2, 0))));
+    send(.pointerMove(pointer(byteAt(2, 4))));
+    report("a drag past the bottom edge selects into the line under it and scrolls it into view");
+    scrolled();
+    send(.pointerUp(pointer(byteAt(2, 4))));
+
+    gLoop.deinit();
+    gRoot.deinit();
+    0
+}
