@@ -746,10 +746,19 @@ pub const LLVMEmitter = struct {
     }
 
     /// The module's function for the C symbol `name`, declared as `fn_ty` when
-    /// absent.
+    /// absent. The symbol always takes its exact name: a function that is not
+    /// external and holds it (an `export "sx.foo"` after an internal `foo`)
+    /// yields, renamed to a unique name, and every reference follows because
+    /// references hold the function value.
     pub fn cFunction(self: *LLVMEmitter, name: [:0]const u8, fn_ty: c.LLVMTypeRef) c.LLVMValueRef {
-        return c.LLVMGetNamedFunction(self.llvm_module, name.ptr) orelse
-            c.LLVMAddFunction(self.llvm_module, name.ptr, fn_ty);
+        const holder = c.LLVMGetNamedFunction(self.llvm_module, name.ptr) orelse
+            return c.LLVMAddFunction(self.llvm_module, name.ptr, fn_ty);
+        if (c.LLVMGetLinkage(holder) == c.LLVMExternalLinkage) return holder;
+        c.LLVMSetValueName2(holder, "", 0);
+        const symbol = c.LLVMAddFunction(self.llvm_module, name.ptr, fn_ty);
+        // Reclaiming a taken name uniquifies it as `name.N`.
+        c.LLVMSetValueName2(holder, name.ptr, name.len);
+        return symbol;
     }
 
     /// The symbol of a function the program neither exports nor imports. The
