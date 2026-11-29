@@ -422,7 +422,15 @@ fn moduleQualifier(self: *Lowering, file: []const u8) ?[]const u8 {
     return source_site.modulePrefix(self.alloc, path) catch @panic("out of memory");
 }
 
-fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8, env_struct_ty: TypeId, sig_target: ?CallableSig, kind: LambdaKind) LambdaFn {
+/// What names the function `lowerLambdaFunction` begins, when no fold attempt
+/// returned a slot for it.
+const LambdaName = union(enum) {
+    /// A literal written in this file: `literalName` names it.
+    written: ?[]const u8,
+    given: []const u8,
+};
+
+fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: LambdaName, env_struct_ty: TypeId, sig_target: ?CallableSig, kind: LambdaKind) LambdaFn {
     const saved_cursor = self.builder.cursor;
     const owner = lambdaOwner(self);
     const saved_scope = self.scope;
@@ -433,7 +441,10 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
     const lambda_wants_ctx = signature.wants_ctx;
     const user_param_base: usize = if (lambda_wants_ctx) 2 else 1;
     const key = lower.LambdaKey{ .lam = lam, .owner = owner };
-    const name_id = if (self.returned_lambdas.fetchRemove(key)) |returned| self.module.getFunction(returned.value).name else self.module.types.internString(name);
+    const name_id = if (self.returned_lambdas.fetchRemove(key)) |returned| self.module.getFunction(returned.value).name else self.module.types.internString(switch (name) {
+        .written => |source| literalName(self, "__lambda", lam, source),
+        .given => |given| given,
+    });
     const func_id = self.builder.beginFunction(name_id, signature.params, .unresolved);
     if (kind == .init_recipe) self.init_recipe_owners.put(func_id, owner) catch unreachable;
     const answer = lambdaReturn(self, lam, signature, env_struct_ty, sig_target);
@@ -665,8 +676,7 @@ pub fn specializeFormationLambda(self: *Lowering, u: UniqueLambda, arg_types: []
         self.pack_arg_types = saved_pack_types;
         self.target_type = saved_target;
     }
-    const name = literalName(self, "__lambda", formation.lam, self.current_source_file);
-    const fnp = lowerLambdaFunction(self, formation.lam, name, formation.env_ty, .{ .params = u.params, .ret = .unresolved }, .literal);
+    const fnp = lowerLambdaFunction(self, formation.lam, .{ .written = self.current_source_file }, formation.env_ty, .{ .params = u.params, .ret = .unresolved }, .literal);
     const instance = UniqueLambda{ .func = .{ .lowered = fnp.func_id }, .params = fnp.user_params, .ret = fnp.ret_ty };
     formation.instances.append(self.alloc, instance) catch unreachable;
     return instance;
@@ -691,13 +701,12 @@ pub fn materializeLambdaFunction(self: *Lowering, env_ty: TypeId) ?UniqueLambda 
     if (self.materializing_lambdas.contains(env_ty)) return null;
     self.materializing_lambdas.put(env_ty, {}) catch {};
     defer _ = self.materializing_lambdas.remove(env_ty);
-    const name = literalName(self, "__lambda", lam, written.source_file);
     const saved_target = self.target_type;
     self.target_type = null;
     defer self.target_type = saved_target;
     var nested_guard = Lowering.NestedBodyGuard.enterKept(self);
     defer nested_guard.restore();
-    const fnp = lowerLambdaFunction(self, lam, name, env_ty, self.env_lambda_sigs.get(env_ty), .literal);
+    const fnp = lowerLambdaFunction(self, lam, .{ .written = written.source_file }, env_ty, self.env_lambda_sigs.get(env_ty), .literal);
     const u = UniqueLambda{ .func = .{ .lowered = fnp.func_id }, .params = fnp.user_params, .ret = fnp.ret_ty };
     self.unique_lambdas.put(env_ty, u) catch {};
     return u;
@@ -849,7 +858,7 @@ pub fn lowerLambdaTyped(self: *Lowering, lam: *const ast.Lambda, kind: LambdaKin
     const fnp: LambdaFn = if (is_unique and kind == .literal and lam.has_env and self.unique_lambdas.get(env_struct_ty) != null) blk: {
         const u = self.unique_lambdas.get(env_struct_ty).?;
         break :blk .{ .func_id = u.func.lowered, .user_params = u.params, .ret_ty = u.ret, .wants_ctx = self.implicit_ctx_enabled };
-    } else lowerLambdaFunction(self, lam, literalName(self, "__lambda", lam, self.current_source_file), env_struct_ty, sig_target, kind);
+    } else lowerLambdaFunction(self, lam, .{ .written = self.current_source_file }, env_struct_ty, sig_target, kind);
     const func_id = fnp.func_id;
     const ret_ty = fnp.ret_ty;
 
@@ -969,7 +978,7 @@ fn lowerLiftedFunction(self: *Lowering, env_ty: TypeId) void {
     const saved_target = self.target_type;
     self.target_type = null;
     defer self.target_type = saved_target;
-    const fnp = lowerLambdaFunction(self, self.env_lambdas.get(env_ty).?.lam, self.module.types.getString(self.module.types.get(env_ty).@"struct".name), env_ty, self.env_lambda_sigs.get(env_ty).?, .literal);
+    const fnp = lowerLambdaFunction(self, self.env_lambdas.get(env_ty).?.lam, .{ .given = self.module.types.getString(self.module.types.get(env_ty).@"struct".name) }, env_ty, self.env_lambda_sigs.get(env_ty).?, .literal);
     self.unique_lambdas.put(env_ty, .{ .func = .{ .lowered = fnp.func_id }, .params = fnp.user_params, .ret = fnp.ret_ty }) catch @panic("out of memory");
 }
 
