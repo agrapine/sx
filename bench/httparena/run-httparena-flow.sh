@@ -26,6 +26,7 @@ REBUILD_IMAGES="${REBUILD_IMAGES:-0}"
 PUSH_RESULTS="${PUSH_RESULTS:-0}"
 TARGET_BRANCH="${TARGET_BRANCH:-}"
 COMPETITORS="${COMPETITORS:-proa cinatra dusty-tuned genhttp-ioxide fulmine ntex actix cnetmod okena morojs}"
+COMPETITORS="${COMPETITORS//,/ }"
 CORE_PROFILES="baseline,limited-conn,json-comp,json-tls,8gbit,latency-10k,latency-1m,baseline-h2,static-h2,baseline-h2c,json-h2c,unary-grpc,unary-grpc-tls,echo-ws,echo-ws-pipeline,echo-ws-limited,async"
 # PROFILES is the name of an array in HttpArena's profiles.sh. The HttpArena
 # scripts run in the toolbox with only the variables that `arena` passes, so
@@ -35,11 +36,23 @@ NETNS=sx-arena-net
 TOOLBOX_IMAGE=sx-arena-toolbox
 SX="${SX:-}"
 SX_COMMIT="${SX_COMMIT:-$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown)}"
+PUBLISH_SITE="${PUBLISH_SITE:-0}"
+SAK_URL="${SAK_URL:-https://sak.swipelab.com}"
+SITE_PUBLISH_TASK_ID="${SITE_PUBLISH_TASK_ID:-}"
+SITE_PUBLISH_FLOW_ID="${SITE_PUBLISH_FLOW_ID:-}"
+SAK_TRACKER_TOKEN="${SAK_TRACKER_TOKEN:-}"
 
 log() { echo "[httparena $(date +%T)] $*"; }
 
+# The quotes make ${line//"$t"/***} match the token as literal text, not as a glob.
 redact() {
-    if [ -n "${FORGEJO_TOKEN:-}" ]; then sed "s/${FORGEJO_TOKEN}/***/g"; else cat; fi
+    local line t
+    while IFS= read -r line || [ -n "$line" ]; do
+        for t in "${FORGEJO_TOKEN:-}" "$SAK_TRACKER_TOKEN"; do
+            if [ -n "$t" ]; then line=${line//"$t"/***}; fi
+        done
+        printf '%s\n' "$line"
+    done
 }
 
 case "$MODE" in
@@ -220,16 +233,21 @@ bench_one() { # framework
 }
 
 report() {
-    local frameworks="sx"
+    local frameworks="sx" base=()
     if [ "$MODE" = full ]; then frameworks="sx ${BUILT_COMPETITORS[*]}"; else frameworks="sx $COMPETITORS"; fi
+    if [ "$MODE" = sx-only ] && [ -f "$HERE/results/latest.json" ]; then
+        base=(--base-json "$HERE/results/latest.json")
+    fi
     python3 "$HERE/report.py" --httparena "$HTTPARENA_DIR" --out "$HERE/results" \
-        --profiles "$RUN_PROFILES" --frameworks "$frameworks" \
+        --profiles "$RUN_PROFILES" --frameworks "$frameworks" "${base[@]}" \
         --httparena-sha "$HTTPARENA_SHA" --sx-commit "$SX_COMMIT" \
         --host "$(hostname)" --server-cpus "$SERVER_CPUS" --loadgen-cpus "$LOADGEN_CPUS" \
         --threads "$THREADS" --runs "$RUNS" --duration "$DURATION"
     log "wrote bench/httparena/results/REPORT.md and latest.json"
 }
 
+# A merge on TARGET_BRANCH after the fetch rejects the push. The next attempt
+# commits the results on the new tip.
 push_results() {
     if [ "$PUSH_RESULTS" != 1 ]; then return 0; fi
     if [ -z "${FORGEJO_TOKEN:-}" ] || [ -z "$TARGET_BRANCH" ]; then
@@ -239,14 +257,50 @@ push_results() {
     local url
     url=$(git -C "$REPO" remote get-url origin | sed -E "s#^https://([^@/]*@)?#https://oauth2:${FORGEJO_TOKEN}@#")
     (
+        generated=$(mktemp -d)
+        trap 'rm -rf "$generated"' EXIT
+        cp "$HERE/results/latest.json" "$HERE/results/REPORT.md" "$generated/"
         cd "$REPO"
-        git add bench/httparena/results
-        if git diff --cached --quiet; then log "results unchanged: nothing to push"; exit 0; fi
-        git -c user.name="sx bench" -c user.email="bench@swipelab.com" commit -q \
-            -m "HttpArena results on $(hostname) at $(git rev-parse --short HEAD)"
-        git push "$url" "HEAD:refs/heads/$TARGET_BRANCH" 2>&1 | redact
+        for attempt in 1 2 3; do
+            git fetch -q "$url" "refs/heads/$TARGET_BRANCH" 2>&1 | redact
+            git checkout -q -f --detach FETCH_HEAD
+            cp "$generated/latest.json" "$generated/REPORT.md" bench/httparena/results/
+            git add -- bench/httparena/results
+            if git diff --cached --quiet -- bench/httparena/results; then
+                log "results unchanged on $TARGET_BRANCH: nothing to push"
+                exit 0
+            fi
+            git -c user.name="sx bench" -c user.email="bench@swipelab.com" commit -q \
+                -m "HttpArena results on $(hostname) at ${SX_COMMIT:0:8}"
+            if git push "$url" "HEAD:refs/heads/$TARGET_BRANCH" 2>&1 | redact; then
+                log "pushed bench/httparena/results to $TARGET_BRANCH"
+                exit 0
+            fi
+            log "push to $TARGET_BRANCH failed (attempt $attempt of 3)"
+        done
+        exit 1
     )
-    log "pushed bench/httparena/results to $TARGET_BRANCH"
+}
+
+trigger_site_publish() {
+    if [ "$PUSH_RESULTS" != 1 ] || [ "$PUBLISH_SITE" != 1 ]; then return 0; fi
+    local missing=() name response
+    for name in SAK_TRACKER_TOKEN SITE_PUBLISH_TASK_ID SITE_PUBLISH_FLOW_ID; do
+        if [ -z "${!name}" ]; then missing+=("$name"); fi
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        log "PUBLISH_SITE=1 needs ${missing[*]}: not dispatching the site publish"
+        return 1
+    fi
+    log "dispatching flow $SITE_PUBLISH_FLOW_ID on task $SITE_PUBLISH_TASK_ID at ${SAK_URL%/}"
+    if ! response=$(curl -sS --fail-with-body --retry 3 --retry-delay 2 \
+        -X POST "${SAK_URL%/}/api/tasks/${SITE_PUBLISH_TASK_ID}/flow-runs" \
+        -H "Authorization: Bearer $SAK_TRACKER_TOKEN" -H "Content-Type: application/json" \
+        --data "{\"flow_id\":$SITE_PUBLISH_FLOW_ID,\"base\":\"master\",\"at\":\"top\"}" 2>&1 | redact); then
+        log "site publish dispatch FAILED: $response"
+        return 1
+    fi
+    log "dispatched site publish: $response"
 }
 
 LOG_DIR="${LOG_DIR:-$HTTPARENA_DIR/../logs/$(date +%Y%m%d-%H%M%S)}"
@@ -272,3 +326,4 @@ if [ "$MODE" = full ]; then
 fi
 report
 push_results
+trigger_site_publish
