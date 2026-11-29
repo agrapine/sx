@@ -1,5 +1,4 @@
-// The syscall body of each directory and file operation of `Io`, on POSIX
-// targets. `io.Threaded` calls a body inside a cancel region, and the fiber
+// The syscall body of each operation of `Io`, on POSIX targets. `io.Threaded` calls a body inside a cancel region, and the fiber
 // implementations call it as a synchronous call.
 //
 // Each body takes the `Io` that runs it. An interrupted syscall goes to its
@@ -11,13 +10,17 @@ sysio :: scope {
     @import "modules/std/mem.sx";
     @import "modules/std/posix.sx";
     @import "modules/std/fs/posix_abi.sx";
+    @import "modules/std/socket.sx";
+    @import "modules/std/term.sx";
+    private kqb :: @import "modules/std/net/kqueue.sx";
+    @import "modules/std/io.sx";
 
     mkdirat    :: (dir: i32, path: [*:0]u8, mode: u32) -> i32 extern c.libc;
     openat     :: (dir: i32, path: [*:0]u8, flags: i32, ..args: []i32) -> i32 extern c.libc;
     unlinkat   :: (dir: i32, path: [*:0]u8, flags: i32) -> i32 extern c.libc;
     renameat   :: (oldDir: i32, oldPath: [*:0]u8, newDir: i32, newPath: [*:0]u8) -> i32 extern c.libc;
     symlinkat  :: (target: [*:0]u8, dir: i32, path: [*:0]u8) -> i32 extern c.libc;
-    readlinkat :: (dir: i32, path: [*:0]u8, buf: [*]u8, size: i64) -> isize extern c.libc;
+    readlinkat :: (dir: i32, path: [*:0]u8, buf: [*]u8, size: usize) -> isize extern c.libc;
     linkat     :: (oldDir: i32, oldPath: [*:0]u8, newDir: i32, newPath: [*:0]u8, flags: i32) -> i32 extern c.libc;
     faccessat  :: (dir: i32, path: [*:0]u8, mode: i32, flags: i32) -> i32 extern c.libc;
     fchmodat   :: (dir: i32, path: [*:0]u8, mode: u32, flags: i32) -> i32 extern c.libc;
@@ -28,8 +31,8 @@ sysio :: scope {
     fsync      :: (fd: i32) -> i32 extern c.libc;
     flock      :: (fd: i32, op: i32) -> i32 extern c.libc;
     isatty     :: (fd: c.Fd) -> i32 extern c.libc;
-    pread      :: (fd: i32, buf: [*]u8, count: i64, offset: i64) -> isize extern c.libc;
-    pwrite     :: (fd: i32, buf: [*]u8, count: i64, offset: i64) -> isize extern c.libc;
+    pread      :: (fd: i32, buf: [*]u8, count: usize, offset: i64) -> isize extern c.libc;
+    pwrite     :: (fd: i32, buf: [*]u8, count: usize, offset: i64) -> isize extern c.libc;
     dup        :: (fd: i32) -> i32 extern c.libc;
     getenv     :: (name: [*:0]u8) -> ?[*:0]u8 extern c.libc;
     inline if (@host.os == .macos or @host.os == .ios) and @host.arch == .x86_64 {
@@ -116,10 +119,10 @@ sysio :: scope {
     }
     inline if @host.os == .macos or @host.os == .ios {
         renameatx_np :: (oldDir: i32, oldPath: [*:0]u8, newDir: i32, newPath: [*:0]u8, flags: u32) -> i32 extern c.libc;
-        getdirentries :: (fd: i32, buf: [*]u8, nbytes: i64, basep: *i64) -> isize extern c.libc "__getdirentries64";
+        getdirentries :: (fd: i32, buf: [*]u8, nbytes: usize, basep: *i64) -> isize extern c.libc "__getdirentries64";
     } else {
         renameat2 :: (oldDir: i32, oldPath: [*:0]u8, newDir: i32, newPath: [*:0]u8, flags: u32) -> i32 extern c.libc;
-        getdents64 :: (fd: i32, buf: [*]u8, nbytes: i64) -> isize extern c.libc;
+        getdents64 :: (fd: i32, buf: [*]u8, nbytes: usize) -> isize extern c.libc;
     }
 
     LOCK_SH :i32: 1;
@@ -137,7 +140,7 @@ sysio :: scope {
     }
 
     // The error of `code`, an errno of a directory or file syscall.
-    errOf :: (code: i32) -> FsErr {
+    errOf :: (code: i32) -> OpErr {
         if code == posix.EACCES { return .AccessDenied; }
         if code == posix.EPERM { return .PermissionDenied; }
         if code == posix.ENOENT { return .FileNotFound; }
@@ -156,12 +159,12 @@ sysio :: scope {
         if code == posix.EINVAL { return .InvalidArgument; }
         if code == ENOTSUP { return .Unsupported; }
         if code == ENOTTY { return .NotTerminal; }
-        FsErr.Unexpected{code}
+        OpErr.Unexpected{code}
     }
 
     // Gives `Canceled` where an interrupt of the last syscall was a cancel
     // request; raises the error of any other errno.
-    retry :: (io: $I) -> !FsErr {
+    retry :: (io: $I) -> !OpErr {
         code := posix.errno();
         if code != posix.EINTR { raise errOf(code); }
         io.checkCancel() catch { raise .Canceled; };
@@ -256,13 +259,13 @@ sysio :: scope {
 
     // --- directories ---
 
-    dirCreateDir :: (io: $I, dir: i64, path: string, permissions: u32) -> !FsErr {
+    dirCreateDir :: (io: $I, dir: i64, path: string, permissions: u32) -> !OpErr {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
         while mkdirat(fdOf(dir), z, permissions) != 0 { try retry(io); }
     }
 
-    dirCreateDirPath :: (io: $I, dir: i64, path: string, permissions: u32) -> (CreatePathStatus, !FsErr) {
+    dirCreateDirPath :: (io: $I, dir: i64, path: string, permissions: u32) -> (CreatePathStatus, !OpErr) {
         dirCreateDir(io, dir, path, permissions) catch |e| {
             if e == .PathAlreadyExists {
                 st := try dirStatFile(io, dir, path, .{});
@@ -284,12 +287,12 @@ sysio :: scope {
         return .created;
     }
 
-    dirCreateDirPathOpen :: (io: $I, dir: i64, path: string, permissions: u32, options: OpenDirOptions) -> (i64, !FsErr) {
+    dirCreateDirPathOpen :: (io: $I, dir: i64, path: string, permissions: u32, options: OpenDirOptions) -> (i64, !OpErr) {
         _ = try dirCreateDirPath(io, dir, path, permissions);
         return try dirOpenDir(io, dir, path, options);
     }
 
-    dirOpenDir :: (io: $I, dir: i64, path: string, options: OpenDirOptions) -> (i64, !FsErr) {
+    dirOpenDir :: (io: $I, dir: i64, path: string, options: OpenDirOptions) -> (i64, !OpErr) {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
         flags := FS_POSIX_O_RDONLY | O_DIRECTORY | O_CLOEXEC;
@@ -302,11 +305,11 @@ sysio :: scope {
         return -1;
     }
 
-    dirStat :: (io: $I, dir: i64) -> (FileStat, !FsErr) {
+    dirStat :: (io: $I, dir: i64) -> (FileStat, !OpErr) {
         return try fileStat(io, dir);
     }
 
-    dirStatFile :: (io: $I, dir: i64, path: string, options: StatFileOptions) -> (FileStat, !FsErr) {
+    dirStatFile :: (io: $I, dir: i64, path: string, options: StatFileOptions) -> (FileStat, !OpErr) {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
         b : StatBuf = .{};
@@ -315,7 +318,7 @@ sysio :: scope {
         return statOf(*b);
     }
 
-    dirAccess :: (io: $I, dir: i64, path: string, options: AccessOptions) -> !FsErr {
+    dirAccess :: (io: $I, dir: i64, path: string, options: AccessOptions) -> !OpErr {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
         mode : i32 = 0;
@@ -334,7 +337,7 @@ sysio :: scope {
     }
 
     // Opens with `flags`, then takes the lock that the options ask.
-    openLocked :: (io: $I, dir: i64, z: [*:0]u8, flags: i32, permissions: u32, lock: ?i32) -> (i64, !FsErr) {
+    openLocked :: (io: $I, dir: i64, z: [*:0]u8, flags: i32, permissions: u32, lock: ?i32) -> (i64, !OpErr) {
         fd : i32 = -1;
         while true {
             fd = openat(fdOf(dir), z, flags, permissions.(i32));
@@ -352,7 +355,7 @@ sysio :: scope {
         return fd.(i64);
     }
 
-    dirCreateFile :: (io: $I, dir: i64, path: string, options: CreateFileOptions) -> (i64, !FsErr) {
+    dirCreateFile :: (io: $I, dir: i64, path: string, options: CreateFileOptions) -> (i64, !OpErr) {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
         flags := FS_POSIX_O_CREAT | O_CLOEXEC;
@@ -363,7 +366,7 @@ sysio :: scope {
         return try openLocked(io, dir, z, flags, options.permissions, lockFlags(options.lock, options.lockNonblocking));
     }
 
-    dirOpenFile :: (io: $I, dir: i64, path: string, options: OpenFileOptions) -> (i64, !FsErr) {
+    dirOpenFile :: (io: $I, dir: i64, path: string, options: OpenFileOptions) -> (i64, !OpErr) {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
         flags := O_CLOEXEC | O_NOCTTY;
@@ -392,7 +395,7 @@ sysio :: scope {
         out.tmpLen = 20;
     }
 
-    dirCreateFileAtomic :: (io: $I, dir: i64, path: string, options: CreateFileAtomicOptions) -> (AtomicFile, !FsErr) {
+    dirCreateFileAtomic :: (io: $I, dir: i64, path: string, options: CreateFileAtomicOptions) -> (AtomicFile, !OpErr) {
         slash := path.len - 1;
         while slash >= 0 and path[slash] != '/' { slash -= 1; }
         out : AtomicFile = .{ dest = mem.clone(context.allocator, path) };
@@ -446,7 +449,7 @@ sysio :: scope {
 
     // Fills the buffer of `r` with the next raw entries of the OS. Gives
     // false at the end of the directory.
-    fillDir :: (io: $I, r: *DirReader) -> (bool, !FsErr) {
+    fillDir :: (io: $I, r: *DirReader) -> (bool, !OpErr) {
         if r.state == .reset {
             while c.lseek(fdOf(r.dir), 0, FS_POSIX_SEEK_SET) < 0 { try retry(io); }
             r.cookie = 0;
@@ -455,9 +458,9 @@ sysio :: scope {
         while true {
             n : isize = 0;
             inline if @host.os == .macos or @host.os == .ios {
-                n = getdirentries(fdOf(r.dir), r.buffer.ptr, r.buffer.len, *r.cookie);
+                n = getdirentries(fdOf(r.dir), r.buffer.ptr, r.buffer.len.(usize), *r.cookie);
             } else {
-                n = getdents64(fdOf(r.dir), r.buffer.ptr, r.buffer.len);
+                n = getdents64(fdOf(r.dir), r.buffer.ptr, r.buffer.len.(usize));
             }
             if n < 0 {
                 try retry(io);
@@ -474,7 +477,7 @@ sysio :: scope {
         return false;
     }
 
-    dirRead :: (io: $I, r: *DirReader, entries: []DirEntry) -> (i64, !FsErr) {
+    dirRead :: (io: $I, r: *DirReader, entries: []DirEntry) -> (i64, !OpErr) {
         count := 0;
         while count < entries.len {
             if r.state == .finished { break; }
@@ -505,11 +508,11 @@ sysio :: scope {
         return v.(i64);
     }
 
-    dirRealPath :: (io: $I, dir: i64, out: []u8) -> (i64, !FsErr) {
+    dirRealPath :: (io: $I, dir: i64, out: []u8) -> (i64, !OpErr) {
         return try fileRealPath(io, dir, out);
     }
 
-    dirRealPathFile :: (io: $I, dir: i64, path: string, out: []u8) -> (i64, !FsErr) {
+    dirRealPathFile :: (io: $I, dir: i64, path: string, out: []u8) -> (i64, !OpErr) {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
         fd := try openLocked(io, dir, z, FS_POSIX_O_RDONLY | O_CLOEXEC | O_NOCTTY, 0, null);
@@ -517,7 +520,7 @@ sysio :: scope {
         return try fileRealPath(io, fd, out);
     }
 
-    dirDeleteFile :: (io: $I, dir: i64, path: string) -> !FsErr {
+    dirDeleteFile :: (io: $I, dir: i64, path: string) -> !OpErr {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
         while unlinkat(fdOf(dir), z, 0) != 0 {
@@ -531,13 +534,13 @@ sysio :: scope {
         }
     }
 
-    dirDeleteDir :: (io: $I, dir: i64, path: string) -> !FsErr {
+    dirDeleteDir :: (io: $I, dir: i64, path: string) -> !OpErr {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
         while unlinkat(fdOf(dir), z, AT_REMOVEDIR) != 0 { try retry(io); }
     }
 
-    dirRename :: (io: $I, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !FsErr {
+    dirRename :: (io: $I, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !OpErr {
         a := pathZ(oldPath);
         defer mem.free(context.allocator, a);
         b := pathZ(newPath);
@@ -545,7 +548,7 @@ sysio :: scope {
         while renameat(fdOf(oldDir), a, fdOf(newDir), b) != 0 { try retry(io); }
     }
 
-    dirRenamePreserve :: (io: $I, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !FsErr {
+    dirRenamePreserve :: (io: $I, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !OpErr {
         a := pathZ(oldPath);
         defer mem.free(context.allocator, a);
         b := pathZ(newPath);
@@ -557,7 +560,7 @@ sysio :: scope {
         }
     }
 
-    dirSymLink :: (io: $I, dir: i64, target: string, path: string, flags: SymLinkFlags) -> !FsErr {
+    dirSymLink :: (io: $I, dir: i64, target: string, path: string, flags: SymLinkFlags) -> !OpErr {
         t := pathZ(target);
         defer mem.free(context.allocator, t);
         z := pathZ(path);
@@ -565,11 +568,11 @@ sysio :: scope {
         while symlinkat(t, fdOf(dir), z) != 0 { try retry(io); }
     }
 
-    dirReadLink :: (io: $I, dir: i64, path: string, out: []u8) -> (i64, !FsErr) {
+    dirReadLink :: (io: $I, dir: i64, path: string, out: []u8) -> (i64, !OpErr) {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
         while true {
-            n := readlinkat(fdOf(dir), z, out.ptr, out.len);
+            n := readlinkat(fdOf(dir), z, out.ptr, out.len.(usize));
             if n >= 0 {
                 if n == out.len { raise .NameTooLong; }
                 return n;
@@ -583,22 +586,22 @@ sysio :: scope {
     // `-1` of `chown` leaves the id.
     idOf :: (id: ?u32) -> u32 { return id ?? 4294967295; }
 
-    dirSetOwner :: (io: $I, dir: i64, uid: ?u32, gid: ?u32) -> !FsErr {
+    dirSetOwner :: (io: $I, dir: i64, uid: ?u32, gid: ?u32) -> !OpErr {
         try fileSetOwner(io, dir, uid, gid);
     }
 
-    dirSetFileOwner :: (io: $I, dir: i64, path: string, uid: ?u32, gid: ?u32, options: OwnerOptions) -> !FsErr {
+    dirSetFileOwner :: (io: $I, dir: i64, path: string, uid: ?u32, gid: ?u32, options: OwnerOptions) -> !OpErr {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
         flags : i32 = if options.followSymlinks then 0 else AT_SYMLINK_NOFOLLOW;
         while fchownat(fdOf(dir), z, idOf(uid), idOf(gid), flags) != 0 { try retry(io); }
     }
 
-    dirSetPermissions :: (io: $I, dir: i64, permissions: u32) -> !FsErr {
+    dirSetPermissions :: (io: $I, dir: i64, permissions: u32) -> !OpErr {
         try fileSetPermissions(io, dir, permissions);
     }
 
-    dirSetFilePermissions :: (io: $I, dir: i64, path: string, permissions: u32, options: OwnerOptions) -> !FsErr {
+    dirSetFilePermissions :: (io: $I, dir: i64, path: string, permissions: u32, options: OwnerOptions) -> !OpErr {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
         flags : i32 = if options.followSymlinks then 0 else AT_SYMLINK_NOFOLLOW;
@@ -607,14 +610,19 @@ sysio :: scope {
 
     timespecOf :: (t: TimestampSet) -> c.Timespec {
         match t {
-            case .unchanged: return .{ sec = 0, nsec = FS_POSIX_UTIME_OMIT.(i64) };
-            case .now: return .{ sec = 0, nsec = UTIME_NOW };
-            case .at: |ts| { return .{ sec = ts.ns / 1_000_000_000, nsec = ts.ns % 1_000_000_000 }; }
+            case .unchanged: return timespec(0, FS_POSIX_UTIME_OMIT.(i64));
+            case .now: return timespec(0, UTIME_NOW);
+            case .at: |ts| { return timespec(ts.ns / 1_000_000_000, ts.ns % 1_000_000_000); }
         }
         return .{};
     }
 
-    dirSetTimestamps :: (io: $I, dir: i64, path: string, options: SetTimestampsOptions) -> !FsErr {
+    timespec :: (sec: i64, nsec: i64) -> c.Timespec {
+        inline if @host.pointerSize == 4 { return .{ sec = sec, nsec = nsec.(i32) }; }
+        else { return .{ sec = sec, nsec = nsec }; }
+    }
+
+    dirSetTimestamps :: (io: $I, dir: i64, path: string, options: SetTimestampsOptions) -> !OpErr {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
         times : [2]c.Timespec = .[ timespecOf(options.access), timespecOf(options.modify) ];
@@ -622,7 +630,7 @@ sysio :: scope {
         while fsPosixUtimensat(fdOf(dir), z, *times[0], flags) != 0 { try retry(io); }
     }
 
-    dirHardLink :: (io: $I, oldDir: i64, oldPath: string, newDir: i64, newPath: string, options: HardLinkOptions) -> !FsErr {
+    dirHardLink :: (io: $I, oldDir: i64, oldPath: string, newDir: i64, newPath: string, options: HardLinkOptions) -> !OpErr {
         a := pathZ(oldPath);
         defer mem.free(context.allocator, a);
         b := pathZ(newPath);
@@ -633,13 +641,13 @@ sysio :: scope {
 
     // --- files ---
 
-    fileStat :: (io: $I, file: i64) -> (FileStat, !FsErr) {
+    fileStat :: (io: $I, file: i64) -> (FileStat, !OpErr) {
         b : StatBuf = .{};
         while c.fstat(fdOf(file), *b.raw[0]) != 0 { try retry(io); }
         return statOf(*b);
     }
 
-    fileLength :: (io: $I, file: i64) -> (i64, !FsErr) {
+    fileLength :: (io: $I, file: i64) -> (i64, !OpErr) {
         st := try fileStat(io, file);
         return st.size;
     }
@@ -648,7 +656,7 @@ sysio :: scope {
         for f in files { c.close(fdOf(f)); }
     }
 
-    fileWritePositional :: (io: $I, file: i64, header: []u8, data: [][]u8, splat: i64, offset: i64) -> (i64, !FsErr) {
+    fileWritePositional :: (io: $I, file: i64, header: []u8, data: [][]u8, splat: i64, offset: i64) -> (i64, !OpErr) {
         at := offset;
         if header.len > 0 {
             n := try pwriteSome(io, file, header, at);
@@ -668,16 +676,16 @@ sysio :: scope {
         return at - offset;
     }
 
-    pwriteSome :: (io: $I, file: i64, bytes: []u8, offset: i64) -> (i64, !FsErr) {
+    pwriteSome :: (io: $I, file: i64, bytes: []u8, offset: i64) -> (i64, !OpErr) {
         while true {
-            n := pwrite(fdOf(file), bytes.ptr, bytes.len, offset);
+            n := pwrite(fdOf(file), bytes.ptr, bytes.len.(usize), offset);
             if n >= 0 { return n; }
             try retry(io);
         }
         return 0;
     }
 
-    writeSome :: (io: $I, file: i64, bytes: []u8) -> (i64, !FsErr) {
+    writeSome :: (io: $I, file: i64, bytes: []u8) -> (i64, !OpErr) {
         while true {
             n := c.write(fdOf(file), bytes.ptr, bytes.len);
             if n >= 0 { return n; }
@@ -686,19 +694,19 @@ sysio :: scope {
         return 0;
     }
 
-    writeAll :: (io: $I, file: i64, bytes: []u8) -> !FsErr {
+    writeAll :: (io: $I, file: i64, bytes: []u8) -> !OpErr {
         at := 0;
         while at < bytes.len { at += try writeSome(io, file, bytes[at .. bytes.len]); }
     }
 
     // The bytes of `reader` to copy: at most `limit`, and only the bytes of
     // its buffer first.
-    fileWriteFileStreaming :: (io: $I, file: i64, header: []u8, reader: *FileReader, limit: ?i64) -> (i64, !FsErr) {
+    fileWriteFileStreaming :: (io: $I, file: i64, header: []u8, reader: *FileReader, limit: ?i64) -> (i64, !OpErr) {
         try writeAll(io, file, header);
         return try copyFrom(io, reader, limit, file, null);
     }
 
-    fileWriteFilePositional :: (io: $I, file: i64, header: []u8, reader: *FileReader, limit: ?i64, offset: i64) -> (i64, !FsErr) {
+    fileWriteFilePositional :: (io: $I, file: i64, header: []u8, reader: *FileReader, limit: ?i64, offset: i64) -> (i64, !OpErr) {
         at := offset;
         while at - offset < header.len { at += try pwriteSome(io, file, header[at - offset .. header.len], at); }
         return try copyFrom(io, reader, limit, file, at);
@@ -707,7 +715,7 @@ sysio :: scope {
     // Writes at most `limit` bytes of `reader` to `file`, the bytes of its
     // buffer first: at `offset` and on, or at the cursor of `file` where
     // `offset` is null. Gives the count written.
-    copyFrom :: (io: $I, reader: *FileReader, limit: ?i64, file: i64, offset: ?i64) -> (i64, !FsErr) {
+    copyFrom :: (io: $I, reader: *FileReader, limit: ?i64, file: i64, offset: ?i64) -> (i64, !OpErr) {
         r := *reader.interface;
         total := 0;
         while true {
@@ -737,7 +745,7 @@ sysio :: scope {
 
     // Reads the next bytes of the file of `reader` into `out`, at its
     // position.
-    readReader :: (io: $I, reader: *FileReader, out: []u8) -> (i64, !FsErr) {
+    readReader :: (io: $I, reader: *FileReader, out: []u8) -> (i64, !OpErr) {
         n := 0;
         if reader.mode == .positional {
             n = try preadSome(io, reader.file, out, reader.pos);
@@ -749,16 +757,16 @@ sysio :: scope {
         return n;
     }
 
-    preadSome :: (io: $I, file: i64, out: []u8, offset: i64) -> (i64, !FsErr) {
+    preadSome :: (io: $I, file: i64, out: []u8, offset: i64) -> (i64, !OpErr) {
         while true {
-            n := pread(fdOf(file), out.ptr, out.len, offset);
+            n := pread(fdOf(file), out.ptr, out.len.(usize), offset);
             if n >= 0 { return n; }
             try retry(io);
         }
         return 0;
     }
 
-    readSome :: (io: $I, file: i64, out: []u8) -> (i64, !FsErr) {
+    readSome :: (io: $I, file: i64, out: []u8) -> (i64, !OpErr) {
         while true {
             n := c.read(fdOf(file), out.ptr, out.len);
             if n >= 0 { return n; }
@@ -767,7 +775,7 @@ sysio :: scope {
         return 0;
     }
 
-    fileReadPositional :: (io: $I, file: i64, data: [][]u8, offset: i64) -> (i64, !FsErr) {
+    fileReadPositional :: (io: $I, file: i64, data: [][]u8, offset: i64) -> (i64, !OpErr) {
         at := offset;
         for part in data {
             if part.len == 0 { continue; }
@@ -778,29 +786,29 @@ sysio :: scope {
         return at - offset;
     }
 
-    fileSeekBy :: (io: $I, file: i64, offset: i64) -> !FsErr {
+    fileSeekBy :: (io: $I, file: i64, offset: i64) -> !OpErr {
         while c.lseek(fdOf(file), offset, FS_POSIX_SEEK_CUR) < 0 { try retry(io); }
     }
 
-    fileSeekTo :: (io: $I, file: i64, offset: i64) -> !FsErr {
+    fileSeekTo :: (io: $I, file: i64, offset: i64) -> !OpErr {
         while c.lseek(fdOf(file), offset, FS_POSIX_SEEK_SET) < 0 { try retry(io); }
     }
 
-    fileSync :: (io: $I, file: i64) -> !FsErr {
+    fileSync :: (io: $I, file: i64) -> !OpErr {
         while fsync(fdOf(file)) != 0 { try retry(io); }
     }
 
-    fileIsTty :: (io: $I, file: i64) -> (bool, !FsErr.Canceled) {
+    fileIsTty :: (io: $I, file: i64) -> (bool, !OpErr.Canceled) {
         return isatty(fdOf(file)) == 1;
     }
 
     // POSIX terminals take escape codes as they are.
-    fileEnableAnsiEscapeCodes :: (io: $I, file: i64) -> !FsErr {
+    fileEnableAnsiEscapeCodes :: (io: $I, file: i64) -> !OpErr {
         if isatty(fdOf(file)) != 1 { raise .NotTerminal; }
     }
 
     // A terminal takes escape codes, unless `TERM` is `dumb`.
-    fileSupportsAnsiEscapeCodes :: (io: $I, file: i64) -> (bool, !FsErr.Canceled) {
+    fileSupportsAnsiEscapeCodes :: (io: $I, file: i64) -> (bool, !OpErr.Canceled) {
         if isatty(fdOf(file)) != 1 { return false; }
         name := mem.cloneZ(context.allocator, "TERM");
         defer mem.free(context.allocator, name);
@@ -810,30 +818,30 @@ sysio :: scope {
         return string{ ptr = term, len = n } != "dumb";
     }
 
-    fileSetLength :: (io: $I, file: i64, length: i64) -> !FsErr {
+    fileSetLength :: (io: $I, file: i64, length: i64) -> !OpErr {
         if length < 0 { raise .InvalidArgument; }
         while c.ftruncate(fdOf(file), length) != 0 { try retry(io); }
     }
 
-    fileSetOwner :: (io: $I, file: i64, uid: ?u32, gid: ?u32) -> !FsErr {
+    fileSetOwner :: (io: $I, file: i64, uid: ?u32, gid: ?u32) -> !OpErr {
         while fchown(fdOf(file), idOf(uid), idOf(gid)) != 0 { try retry(io); }
     }
 
-    fileSetPermissions :: (io: $I, file: i64, permissions: u32) -> !FsErr {
+    fileSetPermissions :: (io: $I, file: i64, permissions: u32) -> !OpErr {
         while fchmod(fdOf(file), permissions) != 0 { try retry(io); }
     }
 
-    fileSetTimestamps :: (io: $I, file: i64, options: SetTimestampsOptions) -> !FsErr {
+    fileSetTimestamps :: (io: $I, file: i64, options: SetTimestampsOptions) -> !OpErr {
         times : [2]c.Timespec = .[ timespecOf(options.access), timespecOf(options.modify) ];
         while futimens(fdOf(file), *times[0]) != 0 { try retry(io); }
     }
 
-    fileLock :: (io: $I, file: i64, lock: FileLock) -> !FsErr {
+    fileLock :: (io: $I, file: i64, lock: FileLock) -> !OpErr {
         op := lockFlags(lock, false) ?? LOCK_UN;
         while flock(fdOf(file), op) != 0 { try retry(io); }
     }
 
-    fileTryLock :: (io: $I, file: i64, lock: FileLock) -> (bool, !FsErr) {
+    fileTryLock :: (io: $I, file: i64, lock: FileLock) -> (bool, !OpErr) {
         op := lockFlags(lock, true) ?? LOCK_UN;
         while flock(fdOf(file), op) != 0 {
             if posix.errno() == EWOULDBLOCK { return false; }
@@ -846,11 +854,11 @@ sysio :: scope {
         flock(fdOf(file), LOCK_UN);
     }
 
-    fileDowngradeLock :: (io: $I, file: i64) -> !FsErr {
+    fileDowngradeLock :: (io: $I, file: i64) -> !OpErr {
         while flock(fdOf(file), LOCK_SH | LOCK_NB) != 0 { try retry(io); }
     }
 
-    fileRealPath :: (io: $I, file: i64, out: []u8) -> (i64, !FsErr) {
+    fileRealPath :: (io: $I, file: i64, out: []u8) -> (i64, !OpErr) {
         inline if @host.os == .macos or @host.os == .ios {
             buf : [1024]u8 = ---;
             while c.fcntl(fdOf(file), F_GETPATH, @reinterpret(i64, *buf[0])) < 0 { try retry(io); }
@@ -887,7 +895,7 @@ sysio :: scope {
         return string{ ptr = *link[0], len = at };
     }
 
-    fileHardLink :: (io: $I, file: i64, dir: i64, path: string, options: HardLinkOptions) -> !FsErr {
+    fileHardLink :: (io: $I, file: i64, dir: i64, path: string, options: HardLinkOptions) -> !OpErr {
         inline if @host.os == .macos or @host.os == .ios {
             buf : [1024]u8 = ---;
             n := try fileRealPath(io, file, buf[0 .. 1024]);
@@ -895,6 +903,1090 @@ sysio :: scope {
         } else {
             link : [32]u8 = ---;
             try dirHardLink(io, FS_POSIX_AT_FDCWD.(i64), procFdPath(file, *link), dir, path, .{ followSymlinks = true });
+        }
+    }
+
+    // --- streams ---
+
+    inline if @host.os == .macos or @host.os == .ios {
+        MSG_PEEK     :i32: 2;
+        MSG_DONTWAIT :i32: 0x80;
+        MSG_SEND     :i32: 0;
+    } else {
+        MSG_PEEK     :i32: 2;
+        MSG_DONTWAIT :i32: 0x40;
+        MSG_SEND     :i32: 0x4000;
+    }
+    POLLIN  :i16: 1;
+    POLLOUT :i16: 4;
+
+    sendto   :: (fd: i32, buf: [*]u8, len: i64, flags: i32, to: [*]u8, tolen: u32) -> isize extern c.libc;
+    recvfrom :: (fd: i32, buf: [*]u8, cap: i64, flags: i32, from: [*]u8, fromlen: *u32) -> isize extern c.libc;
+    readv    :: (fd: i32, iov: *IoVec, n: i32) -> isize extern c.libc;
+    writev   :: (fd: i32, iov: *IoVec, n: i32) -> isize extern c.libc;
+
+    IoVec :: struct {
+        base: [*]u8 = null;
+        len: i64 = 0;
+    }
+
+    // The most slices that one `readv` or `writev` takes.
+    IOV_MAX :: 16;
+
+    // The error of `code`, an errno of a stream or a socket syscall.
+    netErrOf :: (code: i32) -> OpErr {
+        if code == posix.EAGAIN { return .WouldBlock; }
+        if code == posix.ECONNRESET { return .ConnectionReset; }
+        if code == posix.ECONNABORTED { return .ConnectionAborted; }
+        if code == posix.EPIPE { return .BrokenPipe; }
+        if code == posix.EACCES or code == posix.EPERM { return .AccessDenied; }
+        if code == posix.EINVAL { return .InvalidArgument; }
+        if code == ENOTTY { return .NotTerminal; }
+        if code == ENOTSUP { return .Unsupported; }
+        inline if @host.os == .macos or @host.os == .ios {
+            if code == 61 { return .ConnectionRefused; }
+            if code == 57 { return .NotConnected; }
+            if code == 51 { return .NetworkUnreachable; }
+            if code == 65 { return .HostUnreachable; }
+            if code == 48 { return .AddressInUse; }
+            if code == 49 { return .AddressUnavailable; }
+            if code == 60 { return .Timeout; }
+        } else {
+            if code == 111 { return .ConnectionRefused; }
+            if code == 107 { return .NotConnected; }
+            if code == 101 { return .NetworkUnreachable; }
+            if code == 113 { return .HostUnreachable; }
+            if code == 98 { return .AddressInUse; }
+            if code == 99 { return .AddressUnavailable; }
+            if code == 110 { return .Timeout; }
+        }
+        OpErr.Unexpected{code}
+    }
+
+    // As `retry`, for a stream or a socket syscall.
+    netRetry :: (io: $I) -> !OpErr {
+        code := posix.errno();
+        if code != posix.EINTR { raise netErrOf(code); }
+        io.checkCancel() catch { raise .Canceled; };
+    }
+
+    // Fills `iov` with the slices of `data`, and gives their count.
+    vecOf :: (iov: *[IOV_MAX]IoVec, data: [][]u8) -> i32 {
+        n := 0;
+        for part in data {
+            if n == IOV_MAX { break; }
+            if part.len == 0 { continue; }
+            iov[n] = .{ base = part.ptr, len = part.len };
+            n += 1;
+        }
+        return n.(i32);
+    }
+
+    // Fills `iov` with `header`, then the slices of `data`, the last one
+    // `splat` times.
+    writeVecOf :: (iov: *[IOV_MAX]IoVec, header: []u8, data: [][]u8, splat: i64) -> i32 {
+        n := 0;
+        if header.len > 0 {
+            iov[0] = .{ base = header.ptr, len = header.len };
+            n = 1;
+        }
+        for i in 0..data.len {
+            reps := if i == data.len - 1 then splat else 1;
+            part := data[i];
+            if part.len == 0 { continue; }
+            for r in 0..reps {
+                if n == IOV_MAX { break; }
+                iov[n] = .{ base = part.ptr, len = part.len };
+                n += 1;
+            }
+        }
+        return n.(i32);
+    }
+
+    // One attempt of `op`. `nowait` asks a socket for no wait.
+    attempt :: (op: Operation, nowait: bool) -> isize {
+        iov : [IOV_MAX]IoVec = ---;
+        flags : i32 = if nowait then MSG_DONTWAIT else 0;
+        match op {
+            case .fileReadStreaming: |o| { return readv(fdOf(o.handle), *iov[0], vecOf(*iov, o.data)); }
+            case .fileWriteStreaming: |o| { return writev(fdOf(o.handle), *iov[0], writeVecOf(*iov, o.header, o.data, o.splat)); }
+            case .deviceIoControl: |o| { return c.ioctl(fdOf(o.handle), o.request.(usize), o.arg).(isize); }
+            case .netReceive: |o| {
+                if o.peek { flags |= MSG_PEEK; }
+                if from := o.from {
+                    from.len = 128;
+                    return recvfrom(fdOf(o.handle), o.data.ptr, o.data.len, flags, *from.buf[0], *from.len);
+                }
+                return recvfrom(fdOf(o.handle), o.data.ptr, o.data.len, flags, null, null);
+            }
+            case .netSend: |o| {
+                if to := o.to { return sendto(fdOf(o.handle), o.data.ptr, o.data.len, flags | MSG_SEND, *to.buf[0], to.len); }
+                return sendto(fdOf(o.handle), o.data.ptr, o.data.len, flags | MSG_SEND, null, 0);
+            }
+            case .netRead: |o| {
+                if !nowait { return readv(fdOf(o.handle), *iov[0], vecOf(*iov, o.data)); }
+                // A read that waits for nothing takes the first slice.
+                for part in o.data {
+                    if part.len > 0 { return recvfrom(fdOf(o.handle), part.ptr, part.len, flags, null, null); }
+                }
+                return 0;
+            }
+            case .netWrite: |o| {
+                if !nowait { return writev(fdOf(o.handle), *iov[0], writeVecOf(*iov, o.header, o.data, o.splat)); }
+                n := writeVecOf(*iov, o.header, o.data, o.splat);
+                if n == 0 { return 0; }
+                return sendto(fdOf(o.handle), iov[0].base, iov[0].len, flags | MSG_SEND, null, 0);
+            }
+        }
+        return 0;
+    }
+
+    handleOf :: (op: Operation) -> i64 {
+        match op {
+            case .fileReadStreaming: |o| { return o.handle; }
+            case .fileWriteStreaming: |o| { return o.handle; }
+            case .deviceIoControl: |o| { return o.handle; }
+            case .netReceive: |o| { return o.handle; }
+            case .netSend: |o| { return o.handle; }
+            case .netRead: |o| { return o.handle; }
+            case .netWrite: |o| { return o.handle; }
+        }
+        return -1;
+    }
+
+    // The readiness that `op` waits for.
+    wantOf :: (op: Operation) -> FdWant {
+        match op {
+            case .fileWriteStreaming: return .write;
+            case .netSend: return .write;
+            case .netWrite: return .write;
+            else: return .read;
+        }
+        return .read;
+    }
+
+    isNet :: (op: Operation) -> bool {
+        match op {
+            case .netReceive: return true;
+            case .netSend: return true;
+            case .netRead: return true;
+            case .netWrite: return true;
+            else: return false;
+        }
+        return false;
+    }
+
+    // Runs `op` with a blocking syscall.
+    operate :: (io: $I, op: Operation) -> (i64, !OpErr) {
+        while true {
+            n := attempt(op, false);
+            if n >= 0 { return n; }
+            try netRetry(io);
+        }
+        return 0;
+    }
+
+    // One attempt of `op` that waits for nothing. Null where it would wait.
+    operateNow :: (io: $I, op: Operation) -> (?i64, !OpErr) {
+        if isNet(op) {
+            while true {
+                n := attempt(op, true);
+                if n >= 0 { return n; }
+                if posix.errno() == posix.EAGAIN { return null; }
+                try netRetry(io);
+            }
+        }
+        pfd : PollFd = .{ fd = fdOf(handleOf(op)), events = if wantOf(op) == .write then POLLOUT else POLLIN };
+        if poll(*pfd, 1, 0) == 0 { return null; }
+        // A write of at most PIPE_BUF bytes to a ready pipe does not wait.
+        match op {
+            case .fileWriteStreaming: |o| {
+                small := o;
+                one : [1][]u8 = ---;
+                if o.header.len > 0 {
+                    one[0] = o.header[0 .. if o.header.len > 512 then 512 else o.header.len];
+                } else {
+                    part : []u8 = "";
+                    for d in o.data { if d.len > 0 { part = d; break; } }
+                    one[0] = part[0 .. if part.len > 512 then 512 else part.len];
+                }
+                small = .{ handle = o.handle, data = one[0 .. 1] };
+                return try operate(io, .fileWriteStreaming(small));
+            }
+            else: {}
+        }
+        return try operate(io, op);
+    }
+
+    PollFd :: socket.PollFd;
+    poll :: socket.poll;
+
+    // The milliseconds to the end of `timeout`, rounded up; -1 for none.
+    pollMs :: (deadlineNs: ?i64, nowNs: i64) -> i32 {
+        d := deadlineNs ?? { return -1; };
+        if d <= nowNs { return 0; }
+        q := (d - nowNs - 1) / 1000000 + 1;
+        return if q > 2147483647 then 2147483647 else q.(i32);
+    }
+
+    // The submitted entries of `b`, the first `MAX_POLL`, polled until one
+    // is ready or `deadlineNs`; then each ready one runs. Gives the count of
+    // entries that completed.
+    MAX_POLL :: 64;
+
+    pollBatch :: (io: $I, b: *Batch, deadlineNs: ?i64) -> (i64, !BatchErr) {
+        pfds : [MAX_POLL]PollFd = ---;
+        at : [MAX_POLL]i64 = ---;
+        n := 0;
+        for i in 0..b.entries.len {
+            e : *BatchEntry = *b.entries[i];
+            if e.state != .submitted { continue; }
+            if n == MAX_POLL { raise .ConcurrencyUnavailable; }
+            pfds[n] = .{ fd = fdOf(handleOf(e.op)), events = if wantOf(e.op) == .write then POLLOUT else POLLIN };
+            at[n] = i;
+            n += 1;
+        }
+        if n == 0 { return 0; }
+        while true {
+            r := poll(*pfds[0], n, pollMs(deadlineNs, monoNs()));
+            if r > 0 { break; }
+            if r == 0 { raise .Timeout; }
+            if posix.errno() != posix.EINTR { raise BatchErr.Canceled; }
+            io.checkCancel() catch { raise .Canceled; };
+        }
+        done := 0;
+        for k in 0..n {
+            if pfds[k].revents == 0 { continue; }
+            e : *BatchEntry = *b.entries[at[k]];
+            e.count = operate(io, e.op) catch |err| {
+                if err == .Canceled { raise .Canceled; }
+                e.err = err;
+                e.state = .completed;
+                done += 1;
+                continue;
+            };
+            e.err = null;
+            e.state = .completed;
+            done += 1;
+        }
+        return done;
+    }
+
+    clock_gettime :: (clockId: i32, ts: *c.Timespec) -> i32 extern c.libc;
+
+    monoNs :: () -> i64 {
+        ts : c.Timespec = .{};
+        inline if @host.os == .macos or @host.os == .ios { clock_gettime(6, *ts); } else { clock_gettime(1, *ts); }
+        return ts.sec * 1_000_000_000 + ts.nsec;
+    }
+
+    // --- memory maps ---
+
+    mmap   :: (addr: *void, length: i64, prot: i32, flags: i32, fd: i32, offset: i64) -> *void extern c.libc;
+    munmap :: (addr: *void, length: i64) -> i32 extern c.libc;
+    msync  :: (addr: *void, len: usize, flags: i32) -> i32 extern c.libc;
+    madvise :: (addr: *void, len: usize, advice: i32) -> i32 extern c.libc;
+    PROT_READ  :i32: 1;
+    PROT_WRITE :i32: 2;
+    MAP_SHARED :i32: 1;
+    MADV_WILLNEED :i32: 3;
+    inline if @host.os == .macos or @host.os == .ios {
+        MS_SYNC      :i32: 16;
+    } else {
+        MS_SYNC      :i32: 4;
+    }
+
+    getpagesize :: () -> i32 extern c.libc;
+
+    pageSize :: () -> i64 { return getpagesize().(i64); }
+
+    // Maps `length` bytes of `file` at `offset` into `map`.
+    mapInto :: (io: $I, map: *MemoryMap, length: i64) -> !OpErr {
+        page := pageSize();
+        start := map.offset - map.offset % page;
+        span := length + (map.offset - start);
+        if span == 0 {
+            map.base = null;
+            map.baseLength = 0;
+            map.memory = .{ ptr = null, len = 0 };
+            return;
+        }
+        prot := PROT_READ;
+        if map.write { prot |= PROT_WRITE; }
+        while true {
+            p := mmap(null, span, prot, MAP_SHARED, fdOf(map.file), start);
+            if @reinterpret(isize, p) != -1 {
+                map.base = p;
+                map.baseLength = span;
+                bytes := @reinterpret([*]u8, p);
+                skip := map.offset - start;
+                map.memory = bytes[skip .. skip + length];
+                return;
+            }
+            try retry(io);
+        }
+    }
+
+    fileMemoryMapCreate :: (io: $I, file: i64, options: MemoryMapOptions) -> (MemoryMap, !OpErr) {
+        map : MemoryMap = .{ file = file, offset = options.offset, write = options.write, memory = .{ ptr = null, len = 0 } };
+        try mapInto(io, *map, options.length);
+        if options.populate and map.baseLength > 0 { madvise(map.base, map.baseLength.(usize), MADV_WILLNEED); }
+        return map;
+    }
+
+    fileMemoryMapDestroy :: (io: $I, map: *MemoryMap) {
+        if map.baseLength > 0 { munmap(map.base, map.baseLength); }
+        map.base = null;
+        map.baseLength = 0;
+        map.memory = .{ ptr = null, len = 0 };
+    }
+
+    fileMemoryMapSetLength :: (io: $I, map: *MemoryMap, length: i64) -> !OpErr {
+        try fileSetLength(io, map.file, map.offset + length);
+        fileMemoryMapDestroy(io, map);
+        try mapInto(io, map, length);
+    }
+
+    // A shared mapping holds the bytes of the file.
+    fileMemoryMapRead :: (io: $I, map: *MemoryMap) -> !OpErr {}
+
+    fileMemoryMapWrite :: (io: $I, map: *MemoryMap) -> !OpErr {
+        if map.baseLength == 0 { return; }
+        while msync(map.base, map.baseLength.(usize), MS_SYNC) != 0 { try retry(io); }
+    }
+
+    // --- processes ---
+
+    inline if @host.os == .macos or @host.os == .ios {
+        _NSGetExecutablePath :: (buf: [*]u8, size: *u32) -> i32 extern c.libc;
+    }
+    getcwd :: (buf: [*]u8, size: usize) -> ?[*]u8 extern c.libc;
+    fchdir :: (fd: i32) -> i32 extern c.libc;
+
+    processExecutablePath :: (io: $I, out: []u8) -> (i64, !OpErr) {
+        inline if @host.os == .macos or @host.os == .ios {
+            buf : [1024]u8 = ---;
+            size : u32 = 1024;
+            if _NSGetExecutablePath(*buf[0], *size) != 0 { raise .NameTooLong; }
+            z := mem.cloneZ(context.allocator, string{ ptr = *buf[0], len = cLen(*buf[0]) });
+            defer mem.free(context.allocator, z);
+            return try dirRealPathFile(io, FS_POSIX_AT_FDCWD.(i64), string{ ptr = z, len = cLen(z) }, out);
+        } else {
+            return try dirReadLink(io, FS_POSIX_AT_FDCWD.(i64), "/proc/self/exe", out);
+        }
+    }
+
+    cLen :: (p: [*]u8) -> i64 {
+        n := 0;
+        while p[n] != 0 { n += 1; }
+        return n;
+    }
+
+    processExecutableOpen :: (io: $I, options: OpenFileOptions) -> (i64, !OpErr) {
+        buf : [4096]u8 = ---;
+        n := try processExecutablePath(io, buf[0 .. 4096]);
+        return try dirOpenFile(io, FS_POSIX_AT_FDCWD.(i64), string{ ptr = *buf[0], len = n }, options);
+    }
+
+    processCurrentPath :: (io: $I, out: []u8) -> (i64, !OpErr) {
+        while getcwd(out.ptr, out.len.(usize)) == null { try retry(io); }
+        return cLen(out.ptr);
+    }
+
+    processSetCurrentDir :: (io: $I, dir: i64) -> !OpErr {
+        while fchdir(fdOf(dir)) != 0 { try retry(io); }
+    }
+
+    processSetCurrentPath :: (io: $I, path: string) -> !OpErr {
+        z := pathZ(path);
+        defer mem.free(context.allocator, z);
+        while c.chdir(z) != 0 { try retry(io); }
+    }
+
+    // The one lock of stderr: 0 unlocked, 1 locked, 2 locked with waiters.
+    stderrLock : u32 = 0;
+
+    stderrMode :: (io: $I, mode: ?TerminalMode) -> TerminalMode {
+        if m := mode { return m; }
+        yes := fileSupportsAnsiEscapeCodes(io, 2) catch false;
+        return if yes then .escapeCodes else .noColor;
+    }
+
+    lockStderr :: (io: $I, mode: ?TerminalMode) -> (LockedStderr, !IoErr.Canceled) {
+        if @atomicCmpxchg(u32, *stderrLock, 0, 1, .acquire, .relaxed) != null {
+            while @atomicSwap(u32, *stderrLock, 2, .acquire) != 0 {
+                io.futexWait(*stderrLock, 2, .none) catch |e| {
+                    io.futexWake(*stderrLock, 1);
+                    raise e;
+                };
+            }
+        }
+        return .{ file = 2, mode = stderrMode(io, mode) };
+    }
+
+    tryLockStderr :: (io: $I, mode: ?TerminalMode) -> (?LockedStderr, !IoErr.Canceled) {
+        if @atomicCmpxchg(u32, *stderrLock, 0, 1, .acquire, .relaxed) != null { return null; }
+        return LockedStderr{ file = 2, mode = stderrMode(io, mode) };
+    }
+
+    unlockStderr :: (io: $I) {
+        if @atomicSwap(u32, *stderrLock, 0, .release) == 2 { io.futexWake(*stderrLock, 1); }
+    }
+
+    inline if @host.os == .linux or @host.os == .android {
+        execvpe :: (file: [*:0]u8, argv: [*]?[*:0]u8, envp: [*]?[*:0]u8) -> i32 extern c.libc;
+    }
+
+    processReplace :: (io: $I, options: ReplaceOptions) -> !ProcErr {
+        if options.argv.len == 0 { raise .EmptyArgv; }
+        vec := argvOf(options.argv);
+        defer freeArgv(vec, options.argv.len);
+        if !options.inheritEnv or options.env != null {
+            envp := childEnv(options.env ?? .[], options.inheritEnv);
+            environ = envp.ptr;
+        }
+        c.execvp(vec[0]?!, vec);
+        raise ProcErr.Exec{posix.errno()};
+    }
+
+    argvOf :: (argv: []string) -> [*]?[*:0]u8 {
+        vec : [*]?[*:0]u8 = mem.alloc(context.allocator, ?[*:0]u8, argv.len + 1).ptr;
+        for i in 0..argv.len { vec[i] = mem.cloneZ(context.allocator, argv[i]); }
+        vec[argv.len] = null;
+        return vec;
+    }
+
+    O_RDWR_ :i32: 2;
+    F_SETFD_ :i32: 2;
+    FD_CLOEXEC_ :i32: 1;
+    inline if @host.os == .macos or @host.os == .ios { F_DUPFD_CLOEXEC :i32: 67; } else { F_DUPFD_CLOEXEC :i32: 1030; }
+    WNOHANG :i32: 1;
+    SIGTERM :i32: 15;
+
+    // Ends with a null pointer; glibc's and musl's clearenv set environ itself to null.
+    environ : ?[*]?[*:0]u8 extern;
+
+    // A forked child that cannot run argv[0] reports the failed step and its errno.
+    ChildStep :: enum i32 { cwd; exec; }
+    ChildFailure :: struct {
+        step:  ChildStep;
+        errno: i32;
+    }
+
+    setCloexec :: (fd: i32) -> bool {
+        return c.fcntl(fd, F_SETFD_, FD_CLOEXEC_) >= 0;
+    }
+
+    // Moves a descriptor below floor to the lowest free one at floor or above, close-on-exec.
+    liftTo :: (fd: *i32, floor: i32) -> bool {
+        if fd.* >= floor { return true; }
+        lifted := c.fcntl(fd.*, F_DUPFD_CLOEXEC, floor);
+        if lifted < 0 { return false; }
+        c.close(fd.*);
+        fd.* = lifted;
+        true
+    }
+
+    // Writes step and errno to fd, then exits 127. One write keeps the record whole:
+    // a pipe write under PIPE_BUF is atomic.
+    failChild :: (fd: i32, step: ChildStep) -> noreturn {
+        failure := ChildFailure{ step = step, errno = posix.errno() };
+        c.write(fd, @reinterpret([*]u8, *failure), @sizeOf(ChildFailure));
+        c.exit(127)
+    }
+
+    // The caller's environ, or an empty one without inherit, overlaid by vars as
+    // SpawnOptions.env describes. The slice and its entries are owned, from
+    // context.allocator, and a null pointer follows the last entry.
+    childEnv :: (vars: []string, inherit: bool) -> []?[*:0]u8 {
+        inherited : []?[*:0]u8 = .[];
+        if inherit {
+            if all := environ {
+                k := 0;
+                while all[k] != null { k += 1; }
+                inherited = all[0 .. k];
+            }
+        }
+        out := mem.alloc(context.allocator, ?[*:0]u8, inherited.len + vars.len + 1);
+        n := 0;
+        for e in inherited {
+            entry := e?![0..];
+            if !namedIn(vars, envName(entry)) { out[n] = mem.cloneZ(context.allocator, entry); n += 1; }
+        }
+        i := 0;
+        while i < vars.len {
+            name := envName(vars[i]);
+            if name.len < vars[i].len and !namedIn(vars[i + 1 ..], name) { out[n] = mem.cloneZ(context.allocator, vars[i]); n += 1; }
+            i += 1;
+        }
+        out[n] = null;
+        out[0 .. n]
+    }
+
+    // The text before an entry's first '=', borrowed from `entry`; a bare
+    // entry is all name.
+    envName :: (entry: string) -> string {
+        i := 0;
+        while i < entry.len and entry[i] != '=' { i += 1; }
+        entry[0 .. i]
+    }
+
+    // Whether an entry of vars, bare or NAME=value, names the variable name.
+    namedIn :: (vars: []string, name: string) -> bool {
+        for v in vars { if envName(v) == name { return true; } }
+        false
+    }
+
+    freeArgv :: (vec: [*]?[*:0]u8, n: i64) {
+        i := 0;
+        while i < n {
+            if p := vec[i] { context.allocator.deallocBytes(p); }
+            i += 1;
+        }
+        context.allocator.deallocBytes(vec);
+    }
+
+    // Call from one thread: pipe + FD_CLOEXEC is not atomic with a concurrent fork.
+    processSpawn :: (io: $I, opts: SpawnOptions) -> (ChildProcess, !ProcErr) {
+        argv := opts.argv;
+        if argv.len == 0 { raise .EmptyArgv; }
+
+        vec := argvOf(argv);
+        file := vec[0]?!;
+        cwdZ : ?[:0]u8 = null;
+        if dir := opts.cwd { cwdZ = mem.cloneZ(context.allocator, dir); }
+        envp : ?[]?[*:0]u8 = null;
+        if !opts.inheritEnv or opts.env != null { envp = childEnv(opts.env ?? .[], opts.inheritEnv); }
+
+        // child ends map to standard slots; parent ends belong to the returned child.
+        child  : [3]i32 = .[-1, -1, -1];
+        parent : [3]i32 = .[-1, -1, -1];
+        master : ?i32 = null;
+        slave  : ?i32 = null;
+        // Copies of the opts.fds parent descriptors at floor or above; the first nPassed are open.
+        passed := mem.alloc(context.allocator, i32, opts.fds.len);
+        nPassed := 0;
+        handedOff := false;
+        defer {
+            s := 0;
+            while s < 3 {
+                if child[s] >= 0 { c.close(child[s]); }
+                if !handedOff and parent[s] >= 0 { c.close(parent[s]); }
+                s += 1;
+            }
+            if fd := slave { c.close(fd); }
+            if fd := master { if !handedOff { c.close(fd); } }
+            for p in passed[0 .. nPassed] { c.close(p); }
+            mem.free(context.allocator, passed);
+            freeArgv(vec, argv.len);
+            if dir := cwdZ { mem.free(context.allocator, dir); }
+            if p := envp { freeArgv(p.ptr, p.len); }
+        }
+
+        slot := 0;
+        while slot < 3 {
+            mode := opts.stdin;
+            if slot == 1 { mode = opts.stdout; }
+            if slot == 2 { mode = opts.stderr; }
+            if mode == .pipe {
+                fds : [2]c.Fd = ---;
+                if c.pipe(*fds) != 0 { raise .Pipe; }
+                if !setCloexec(fds[0]) or !setCloexec(fds[1]) {
+                    c.close(fds[0]);
+                    c.close(fds[1]);
+                    raise .Pipe;
+                }
+                if slot == 0 {
+                    child[0] = fds[0];
+                    parent[0] = fds[1];
+                } else {
+                    child[slot] = fds[1];
+                    parent[slot] = fds[0];
+                }
+            }
+            if mode == .null {
+                fd := c.open("/dev/null", O_RDWR_);
+                if fd < 0 { raise .Pipe; }
+                if !setCloexec(fd) { c.close(fd); raise .Pipe; }
+                child[slot] = fd;
+            }
+            slot += 1;
+        }
+
+        // The child's descriptors before its dup2s, report included, sit at floor or above, past
+        // every target, so no dup2 overwrites one or leaves its target close-on-exec.
+        floor : i32 = 3;
+        for m in opts.fds { if m.child >= floor { floor = m.child + 1; } }
+        slot = 0;
+        while slot < 3 {
+            if child[slot] >= 0 and !liftTo(*child[slot], floor) { raise .Pipe; }
+            slot += 1;
+        }
+        if size := opts.terminal {
+            m := term.posix_openpt(O_RDWR_ | term.O_NOCTTY);
+            if m < 0 { raise .Terminal; }
+            master = m;
+            if !setCloexec(m) or term.grantpt(m) != 0 or term.unlockpt(m) != 0 { raise .Terminal; }
+            name := term.ptsname(m);
+            if name == null { raise .Terminal; }
+            s := c.open(name, O_RDWR_ | term.O_NOCTTY);
+            if s < 0 { raise .Terminal; }
+            if !setCloexec(s) { c.close(s); raise .Terminal; }
+            if !liftTo(*s, floor) { c.close(s); raise .Pipe; }
+            slave = s;
+            ws := size;
+            // Darwin's TIOCSWINSZ fails on a master until its slave is open.
+            if c.ioctl(m, term.TIOCSWINSZ, *ws) != 0 { raise .Terminal; }
+        }
+        while nPassed < opts.fds.len {
+            fd := c.fcntl(opts.fds[nPassed].parent, F_DUPFD_CLOEXEC, floor);
+            if fd < 0 { raise .Pipe; }
+            passed[nPassed] = fd;
+            nPassed += 1;
+        }
+
+        // The child writes a ChildFailure to report; a successful exec closes it instead.
+        reportPipe : [2]c.Fd = ---;
+        if c.pipe(*reportPipe) != 0 { raise .Pipe; }
+        defer c.close(reportPipe[0]);
+        report : i32 = reportPipe[1];
+        if !setCloexec(reportPipe[0]) or !setCloexec(report) or !liftTo(*report, floor) {
+            c.close(report);
+            raise .Pipe;
+        }
+
+        pid := c.fork();
+        // Only async-signal-safe calls: allocator locks may belong to threads absent in the child.
+        if pid == 0 {
+            // A fork child leads neither a session nor a group, so setsid and setpgid cannot fail;
+            // the new session has no controlling terminal and the new slave is no session's, so
+            // TIOCSCTTY cannot fail.
+            if s := slave {
+                c.setsid();
+                c.ioctl(s, term.TIOCSCTTY, null);
+                c.dup2(s, 0);
+                c.dup2(s, 1);
+                c.dup2(s, 2);
+            } else if opts.newGroup {
+                c.setpgid(0, 0);
+            }
+            if child[0] >= 0 { c.dup2(child[0], 0); }
+            if child[1] >= 0 { c.dup2(child[1], 1); }
+            if child[2] >= 0 { c.dup2(child[2], 2); }
+            k := 0;
+            while k < opts.fds.len { c.dup2(passed[k], opts.fds[k].child); k += 1; }
+            if dir := cwdZ {
+                if c.chdir(dir) != 0 { failChild(report, .cwd); }
+            }
+            if p := envp { environ = p.ptr; }
+            c.execvp(file, vec);
+            failChild(report, .exec);
+        }
+        c.close(report);
+        if pid < 0 { raise .Fork; }
+
+        failure : ChildFailure = ---;
+        got : isize = 0;
+        while true {
+            got = c.read(reportPipe[0], @reinterpret([*]u8, *failure), @sizeOf(ChildFailure));
+            if got >= 0 or posix.errno() != posix.EINTR { break; }
+        }
+        if got == @sizeOf(ChildFailure) {
+            raw : i32 = 0;
+            while c.waitpid(pid, *raw, 0) < 0 and posix.errno() == posix.EINTR {}
+            if failure.step == .cwd { raise ProcErr.Cwd{failure.errno}; }
+            raise ProcErr.Exec{failure.errno};
+        }
+
+        handedOff = true;
+        return ChildProcess{ pid = pid, stdin = parent[0], stdout = parent[1], stderr = parent[2], terminal = master, leadsGroup = opts.newGroup or master != null };
+    }
+
+    termOf :: (raw: i32) -> ChildTerm {
+        sig := raw & 0x7f;
+        if sig == 0 { return .exited((raw >> 8) & 0xff); }
+        if sig == 0x7f { return .stopped((raw >> 8) & 0xff); }
+        return .signal(sig);
+    }
+
+    // Reaps the child with `waitpid`. `options` is 0 to wait, or WNOHANG.
+    // Null where WNOHANG found it running.
+    reap :: (io: $I, child: *ChildProcess, options: i32) -> (?ChildTerm, !ProcErr) {
+        if t := child.term { return t; }
+        pid := child.pid ?? { raise .NoChild; };
+        raw : i32 = 0;
+        while true {
+            r := c.waitpid(pid, *raw, options);
+            if r == pid { break; }
+            if r == 0 { return null; }
+            if posix.errno() != posix.EINTR { raise ProcErr.Unexpected{posix.errno()}; }
+            io.checkCancel() catch { raise .Canceled; };
+        }
+        t := termOf(raw);
+        child.term = t;
+        child.pid = null;
+        return t;
+    }
+
+    childWait :: (io: $I, child: *ChildProcess) -> (ChildTerm, !ProcErr) {
+        t := try reap(io, child, 0);
+        return t?!;
+    }
+
+    // --- handles from the parent process ---
+
+    // A descriptor that the process holds open.
+    isOpen :: (handle: i64) -> bool {
+        return handle >= 0 and handle <= 0x7fffffff and c.fcntl(fdOf(handle), 1) >= 0;
+    }
+
+    progressParentFile :: (io: $I) -> (i64, !InheritErr) {
+        name := mem.cloneZ(context.allocator, "SX_PROGRESS");
+        defer mem.free(context.allocator, name);
+        v := getenv(name) ?? { raise .Missing; };
+        n := 0;
+        fd : i64 = 0;
+        while v[n] != 0 {
+            d := v[n];
+            if d < '0' or d > '9' or n > 9 { raise .InvalidFormat; }
+            fd = fd * 10 + (d - '0').(i64);
+            n += 1;
+        }
+        if n == 0 { raise .InvalidFormat; }
+        if !isOpen(fd) { raise .BadHandle; }
+        return fd;
+    }
+
+    inheritParentDir :: (io: $I, handle: i64) -> (i64, !InheritErr) {
+        if !isOpen(handle) { raise .BadHandle; }
+        b : StatBuf = .{};
+        if c.fstat(fdOf(handle), *b.raw[0]) != 0 { raise .BadHandle; }
+        if statOf(*b).kind != .directory { raise .WrongKind; }
+        return handle;
+    }
+
+    inheritParentFile :: (io: $I, handle: i64) -> (i64, !InheritErr) {
+        if !isOpen(handle) { raise .BadHandle; }
+        return handle;
+    }
+
+    // --- net ---
+
+    AF_INET  :i32: 2;
+    AF_UNIX  :i32: 1;
+    inline if @host.os == .macos or @host.os == .ios { AF_INET6 :i32: 30; } else { AF_INET6 :i32: 10; }
+
+
+    if_nametoindex :: (name: [*:0]u8) -> u32 extern c.libc;
+    if_indextoname :: (index: u32, name: [*]u8) -> ?[*]u8 extern c.libc;
+
+    kindOfMode_ :: (mode: SocketMode) -> i32 {
+        match mode {
+            case .stream: return 1;
+            case .dgram: return 2;
+            case .raw: return 3;
+            case .seqpacket: return 5;
+        }
+        return 1;
+    }
+
+    familyOf :: (a: *NetAddress) -> i32 {
+        inline if @host.os == .macos or @host.os == .ios { return a.buf[1].(i32); }
+        else { return a.buf[0].(i32) | (a.buf[1].(i32) << 8); }
+    }
+
+    // A new socket for `family` and `mode`, closed at exec. Fiber
+    // implementations make it non-blocking.
+    newSocket :: (io: $I, family: i32, mode: SocketMode, nonblocking: bool) -> (i32, !OpErr) {
+        while true {
+            fd := socket.socket(family, kindOfMode_(mode), 0);
+            if fd >= 0 {
+                socket.setCloexec(fd);
+                socket.setNoSigpipe(fd);
+                if nonblocking { socket.setNonblocking(fd); }
+                return fd;
+            }
+            try netRetry(io);
+        }
+        return -1;
+    }
+
+    setOpt :: (fd: i32, level: i32, name: i32, on: bool) {
+        v : i32 = if on then 1 else 0;
+        socket.setsockopt(fd, level, name, *v, 4);
+    }
+
+    // The local address of `fd`.
+    localOf :: (fd: i32) -> NetAddress {
+        a : NetAddress = .{};
+        a.len = 128;
+        socket.getsockname(fd, @reinterpret(*socket.SockAddr, *a.buf[0]), *a.len);
+        return a;
+    }
+
+    netListenIp :: (io: $I, address: *NetAddress, options: ListenOptions, nonblocking: bool) -> (NetSocket, !OpErr) {
+        fd := try newSocket(io, familyOf(address), options.mode, nonblocking);
+        if options.reuseAddress { setOpt(fd, socket.SOL_SOCKET, socket.SO_REUSEADDR, true); }
+        if options.reusePort { setOpt(fd, socket.SOL_SOCKET, socket.SO_REUSEPORT, true); }
+        if socket.bindTo(fd, address) != 0 or socket.listen(fd, options.backlog) != 0 {
+            e := netErrOf(posix.errno());
+            c.close(fd);
+            raise e;
+        }
+        return .{ handle = fd, address = localOf(fd) };
+    }
+
+    netBindIp :: (io: $I, address: *NetAddress, options: BindOptions, nonblocking: bool) -> (NetSocket, !OpErr) {
+        fd := try newSocket(io, familyOf(address), options.mode, nonblocking);
+        if options.reuseAddress { setOpt(fd, socket.SOL_SOCKET, socket.SO_REUSEADDR, true); }
+        if socket.bindTo(fd, address) != 0 {
+            e := netErrOf(posix.errno());
+            c.close(fd);
+            raise e;
+        }
+        return .{ handle = fd, address = localOf(fd) };
+    }
+
+    netListenUnix :: (io: $I, address: *NetAddress, options: UnixListenOptions, nonblocking: bool) -> (i64, !OpErr) {
+        fd := try newSocket(io, AF_UNIX, .stream, nonblocking);
+        if socket.bindTo(fd, address) != 0 or socket.listen(fd, options.backlog) != 0 {
+            e := netErrOf(posix.errno());
+            c.close(fd);
+            raise e;
+        }
+        return fd.(i64);
+    }
+
+    // One accept. Null where no connection is pending on a non-blocking
+    // listener.
+    acceptOnce :: (io: $I, server: i64, nonblocking: bool) -> (?NetSocket, !OpErr) {
+        while true {
+            a : NetAddress = .{};
+            a.len = 128;
+            fd := socket.accept(fdOf(server), @reinterpret(*socket.SockAddr, *a.buf[0]), *a.len);
+            if fd >= 0 {
+                socket.setCloexec(fd);
+                socket.setNoSigpipe(fd);
+                if nonblocking { socket.setNonblocking(fd); }
+                return NetSocket{ handle = fd, address = a };
+            }
+            code := posix.errno();
+            if code == posix.ECONNABORTED { continue; }
+            if code == posix.EAGAIN { return null; }
+            try netRetry(io);
+        }
+        return null;
+    }
+
+    // Starts a connect. Gives true where it completed, false where a
+    // non-blocking socket connects in the background.
+    connectStart :: (io: $I, fd: i32, address: *NetAddress) -> (bool, !OpErr) {
+        while socket.connectTo(fd, address) != 0 {
+            code := posix.errno();
+            if code == posix.EINPROGRESS { return false; }
+            try netRetry(io);
+        }
+        return true;
+    }
+
+    // The outcome of a connect that ran in the background.
+    connectResult :: (fd: i32) -> !OpErr {
+        v : i32 = 0;
+        n : u32 = 4;
+        if socket.getsockopt(fd, socket.SOL_SOCKET, socket.SO_ERROR, *v, *n) != 0 { raise netErrOf(posix.errno()); }
+        if v != 0 { raise netErrOf(v); }
+    }
+
+    netSocketCreatePair :: (io: $I, options: CreatePairOptions, nonblocking: bool) -> ([2]i64, !OpErr) {
+        fds : [2]i32 = ---;
+        while socket.socketpair(AF_UNIX, kindOfMode_(options.mode), 0, *fds[0]) != 0 { try netRetry(io); }
+        out : [2]i64 = ---;
+        for i in 0..2 {
+            socket.setCloexec(fds[i]);
+            socket.setNoSigpipe(fds[i]);
+            if nonblocking { socket.setNonblocking(fds[i]); }
+            out[i] = fds[i].(i64);
+        }
+        return out;
+    }
+
+    netClose :: (io: $I, sockets: []i64) {
+        for s in sockets { c.close(fdOf(s)); }
+    }
+
+    netShutdown :: (io: $I, handle: i64, how: ShutdownHow) -> !OpErr {
+        h := socket.SHUT_RDWR;
+        if how == .recv { h = socket.SHUT_RD; }
+        if how == .send { h = socket.SHUT_WR; }
+        while socket.shutdown(fdOf(handle), h) != 0 { try netRetry(io); }
+    }
+
+    netInterfaceNameResolve :: (io: $I, name: *InterfaceName) -> (NetInterface, !OpErr) {
+        z : [17]u8 = @default;
+        c.memcpy(*z[0], *name.bytes[0], name.len);
+        index := if_nametoindex(@reinterpret([*:0]u8, *z[0]));
+        if index == 0 { raise .NameNotFound; }
+        return .{ index = index };
+    }
+
+    netInterfaceName :: (io: $I, iface: NetInterface) -> (InterfaceName, !OpErr) {
+        out : InterfaceName = .{};
+        buf : [17]u8 = @default;
+        if if_indextoname(iface.index, *buf[0]) == null { raise netErrOf(posix.errno()); }
+        n := cLen(*buf[0]);
+        if n > 16 { raise .NameNotFound; }
+        c.memcpy(*out.bytes[0], *buf[0], n);
+        out.len = n;
+        return out;
+    }
+
+    // Each address of `host`, from `getaddrinfo`, into the queue that `put`
+    // fills.
+    lookup :: (host: string, options: LookupOptions, put: $P/(NetAddress) -> bool) -> !OpErr {
+        if host.len == 0 or host.len > 254 { raise .NameNotFound; }
+        hz := mem.cloneZ(context.allocator, host);
+        defer mem.free(context.allocator, hz);
+        sb : [8]u8 = ---;
+        sn := 0;
+        p := options.port.(i64);
+        tmp : [8]u8 = ---;
+        tn := 0;
+        while true {
+            tmp[tn] = ('0' + p % 10).(u8);
+            tn += 1;
+            p /= 10;
+            if p == 0 { break; }
+        }
+        while tn > 0 { tn -= 1; sb[sn] = tmp[tn]; sn += 1; }
+        sb[sn] = 0;
+        hints : socket.AddrInfo = .{};
+        hints.aiFamily = socket.AF_UNSPEC;
+        if fam := options.family { hints.aiFamily = if fam == .ip4 then AF_INET else AF_INET6; }
+        hints.aiSocktype = kindOfMode_(options.mode);
+        res : usize = 0;
+        r := socket.getaddrinfo(hz.ptr, *sb[0], *hints, *res);
+        if r != 0 {
+            // EAI_AGAIN is 2 on Darwin and -3 on glibc.
+            if r == 2 or r == -3 { raise .TemporaryNameFailure; }
+            raise .NameNotFound;
+        }
+        ai : *socket.AddrInfo = @reinterpret(*socket.AddrInfo, res);
+        while ai != null {
+            if ai.aiAddrlen > 0 and ai.aiAddrlen <= 128 and ai.aiAddr != 0 {
+                a : NetAddress = .{};
+                c.memcpy(*a.buf[0], @reinterpret(*void, ai.aiAddr), ai.aiAddrlen);
+                a.len = ai.aiAddrlen;
+                if !put(a) { break; }
+            }
+            ai = @reinterpret(*socket.AddrInfo, ai.aiNext);
+        }
+        socket.freeaddrinfo(@reinterpret(*socket.AddrInfo, res));
+    }
+
+    // Polls `handle` for `want` until it is ready or `deadlineNs`. Gives
+    // false at the deadline.
+    pollOne :: (io: $I, handle: i64, want: FdWant, deadlineNs: ?i64) -> (bool, !OpErr) {
+        pfd : PollFd = .{ fd = fdOf(handle), events = if want == .write then POLLOUT else POLLIN };
+        while true {
+            r := poll(*pfd, 1, pollMs(deadlineNs, monoNs()));
+            if r > 0 { return true; }
+            if r == 0 { return false; }
+            try netRetry(io);
+        }
+        return false;
+    }
+
+    // `handle` is ready for `want` now.
+    readyNow :: (handle: i64, want: FdWant) -> bool {
+        pfd : PollFd = .{ fd = fdOf(handle), events = if want == .write then POLLOUT else POLLIN };
+        return poll(*pfd, 1, 0) > 0;
+    }
+
+    setBlocking :: (fd: i32) {
+        flags := c.fcntl(fd, socket.F_GETFL);
+        if flags >= 0 { c.fcntl(fd, socket.F_SETFL, flags & ~socket.O_NONBLOCK); }
+    }
+
+    // Connects `fd`, and waits by poll for a connect that runs in the
+    // background, until `deadlineNs`.
+    connectWait :: (io: $I, fd: i32, address: *NetAddress, deadlineNs: ?i64) -> !OpErr {
+        if try connectStart(io, fd, address) { return; }
+        if !(try pollOne(io, fd.(i64), .write, deadlineNs)) { raise .Timeout; }
+        try connectResult(fd);
+    }
+
+    // Sends `header`, then at most `limit` bytes of `reader`, through the
+    // `operate` slot of `io`.
+    netWriteFile :: (io: $I, handle: i64, header: []u8, reader: *FileReader, limit: ?i64) -> (i64, !OpErr) {
+        none : [0][]u8 = ---;
+        at := 0;
+        while at < header.len {
+            at += try io.operate(.netWrite(.{ handle = handle, header = header[at .. header.len], data = none[0 .. 0] }));
+        }
+        r := *reader.interface;
+        total := 0;
+        while true {
+            left := 9223372036854775807;
+            if l := limit { left = l - total; }
+            if left <= 0 { break; }
+            if r.seek < r.end {
+                n := r.end - r.seek;
+                if n > left { n = left; }
+                sent := try io.operate(.netWrite(.{ handle = handle, header = r.buffer[r.seek .. r.seek + n], data = none[0 .. 0] }));
+                r.seek += sent;
+                total += sent;
+                continue;
+            }
+            room := r.buffer.len;
+            if room > left { room = left; }
+            got := readReader(io, reader, r.buffer[0 .. room]) catch |e| {
+                if e == .Canceled { raise .Canceled; }
+                raise OpErr.Unexpected{posix.errno()};
+            };
+            if got == 0 { break; }
+            r.seek = 0;
+            r.end = got;
+        }
+        return total;
+    }
+
+    netLookup :: (io: $I, host: string, results: *void, options: LookupOptions) -> !OpErr {
+        q := results.(*io.Queue(NetAddress));
+        defer q.close();
+        try lookup(host, options, |a: NetAddress|_{ q } -> bool {
+            q.putOne(a) catch { return false; };
+            return true;
+        });
+    }
+
+    inline if @host.os == .linux or @host.os == .android {
+        syscall :: (n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 extern c.libc;
+        SYS_pidfd_open :i64: 434;
+        // A pidfd of `pid`, or null on a kernel before 5.3.
+        exitFd :: (pid: i32) -> ?i32 {
+            fd := syscall(SYS_pidfd_open, pid.(i64), 0, 0, 0, 0, 0);
+            if fd < 0 { return null; }
+            socket.setCloexec(fd.(i32));
+            return fd.(i32);
+        }
+    } else {
+        inline if @host.os == .macos or @host.os == .ios {
+            // A kqueue that becomes readable at the exit of `pid`.
+            exitFd :: (pid: i32) -> ?i32 {
+                kq := kqb.kqueue();
+                if kq < 0 { return null; }
+                ch := kqb.Kevent{ ident = pid.(usize), filter = EVFILT_PROC, flags = kqb.EV_ADD | kqb.EV_ONESHOT, fflags = NOTE_EXIT };
+                if kqb.kevent(kq, *ch, 1, null, 0, null) < 0 {
+                    c.close(kq);
+                    return null;
+                }
+                socket.setCloexec(kq);
+                return kq;
+            }
+            EVFILT_PROC :i16: -5;
+            NOTE_EXIT :u32: 0x80000000;
+        } else {
+            exitFd :: (pid: i32) -> ?i32 { return null; }
         }
     }
 }

@@ -546,15 +546,15 @@ TaskGroup :: struct {
     lock: u32 = 0;
 }
 
-// --- Types of the directory and file slots of `Io` ---
+// --- Types of the operation, directory and file slots of `Io` ---
 //
 // A directory or a file is the handle of the OS in an `i64`: a POSIX
 // descriptor, or the bits of a Win32 HANDLE. `CWD` is the directory handle of
 // the current working directory.
 
-// The errors of the directory and file slots. `Unexpected` carries the errno,
-// or on Windows the GetLastError code.
-FsErr :: error {
+// The errors of the operation, directory, file and net slots. `Unexpected`
+// carries the errno, or on Windows the GetLastError code.
+OpErr :: error {
     Canceled;
     AccessDenied;
     PermissionDenied;
@@ -576,6 +576,19 @@ FsErr :: error {
     InvalidArgument;
     NotTerminal;
     Unsupported;
+    Timeout;
+    ConcurrencyUnavailable;
+    ConnectionRefused;
+    ConnectionReset;
+    ConnectionAborted;
+    BrokenPipe;
+    NotConnected;
+    NetworkUnreachable;
+    HostUnreachable;
+    AddressInUse;
+    AddressUnavailable;
+    NameNotFound;
+    TemporaryNameFailure;
     Unexpected: i32;
 }
 
@@ -712,7 +725,7 @@ Reader :: struct {
     end: i64 = 0;
     // Reads into `out` and gives the count of bytes, 0 at the end of the
     // stream.
-    stream: Closure(*Reader, []u8) -> (i64, !FsErr);
+    stream: Closure(*Reader, []u8) -> (i64, !OpErr);
 }
 
 FileReaderMode :: enum { streaming; positional; }
@@ -729,6 +742,249 @@ FileReader :: struct {
     size: ?i64 = null;
 }
 
+// --- Types of the stream, memory map, process, parent handle and net slots
+// of `Io` ---
+
+// Reads into the slices of `data`.
+ReadOp :: struct {
+    handle: i64 = -1;
+    data: [][]u8;
+}
+
+// Writes `header`, then each slice of `data`, the last one `splat` times.
+WriteOp :: struct {
+    handle: i64 = -1;
+    header: []u8 = "";
+    data: [][]u8;
+    splat: i64 = 1;
+}
+
+IoctlOp :: struct {
+    handle: i64 = -1;
+    request: u64 = 0;
+    arg: *void = null;
+}
+
+// Receives one datagram or the next bytes of a stream into `data`, and writes
+// the address of the sender to `from` where it is set. `peek` leaves the
+// bytes in the socket.
+ReceiveOp :: struct {
+    handle: i64 = -1;
+    data: []u8;
+    from: ?*NetAddress = null;
+    peek: bool = false;
+}
+
+// Sends `data` as one datagram to `to`, or on the connected socket where `to`
+// is null.
+SendOp :: struct {
+    handle: i64 = -1;
+    data: []u8;
+    to: ?*NetAddress = null;
+}
+
+// One operation on a stream: a file, a pipe, a terminal or a socket. Its
+// result is the count of bytes it moved, or for `deviceIoControl` the value
+// of the `ioctl`.
+Operation :: enum {
+    fileReadStreaming: ReadOp;
+    fileWriteStreaming: WriteOp;
+    deviceIoControl: IoctlOp;
+    netReceive: ReceiveOp;
+    netSend: SendOp;
+    netRead: ReadOp;
+    netWrite: WriteOp;
+}
+
+BatchState :: enum { unused; submitted; completed; taken; }
+
+BatchEntry :: struct {
+    op: Operation = ---;
+    state: BatchState = .unused;
+    count: i64 = 0;
+    err: ?OpErr = null;
+}
+
+// Operations that run at the same time: `batchAwaitAsync` and
+// `batchAwaitConcurrent` return once one of them completed.
+Batch :: struct {
+    entries: []BatchEntry;
+}
+
+BatchErr :: error { Canceled; Timeout; ConcurrencyUnavailable }
+
+MemoryMapOptions :: struct {
+    length: i64 = 0;
+    offset: i64 = 0;
+    write: bool = false;
+    // Reads the pages in before the slot returns.
+    populate: bool = false;
+}
+
+// The bytes of a file at `offset`, in `memory`. `base` and `baseLength` are
+// the mapping of the OS, which starts at a page boundary.
+MemoryMap :: struct {
+    file: i64 = -1;
+    memory: []u8;
+    offset: i64 = 0;
+    write: bool = false;
+    base: *void = null;
+    baseLength: i64 = 0;
+}
+
+TerminalMode :: enum { noColor; escapeCodes; }
+
+// The handle of stderr while its lock is held, and how it takes color.
+LockedStderr :: struct {
+    file: i64 = 2;
+    mode: TerminalMode = .noColor;
+}
+
+TerminalSize :: struct {
+    rows: u16 = 0;
+    cols: u16 = 0;
+    xpixel: u16 = 0;
+    ypixel: u16 = 0;
+}
+
+StdIo :: enum { inherit; pipe; null; }
+
+// The descriptor `parent` of the caller becomes the descriptor `child` of the
+// new process, open across exec.
+ChildFd :: struct {
+    parent: i32;
+    child: i32;
+}
+
+ProcErr :: error {
+    Canceled;
+    EmptyArgv;
+    Pipe;
+    Fork;
+    Terminal;
+    // The child cannot enter `cwd`. It carries the errno.
+    Cwd: i32;
+    // The child cannot exec `argv[0]`. It carries the errno.
+    Exec: i32;
+    // A wait of a child that was reaped.
+    NoChild;
+    Signal: i32;
+    Unexpected: i32;
+}
+
+SpawnOptions :: struct {
+    argv: []string;
+    stdin: StdIo = .inherit;
+    stdout: StdIo = .inherit;
+    stderr: StdIo = .inherit;
+    // The working directory of the child; null keeps the caller's.
+    cwd: ?string = null;
+    // Laid over the environment of the caller, or over an empty one without
+    // `inheritEnv`: NAME=value sets NAME, a bare NAME unsets it, and the last
+    // entry that names a variable wins. The PATH search of argv[0] uses the
+    // result.
+    env: ?[]string = null;
+    inheritEnv: bool = true;
+    // The child leads a new process group whose id is its pid.
+    newGroup: bool = false;
+    // The child leads a new session whose controlling terminal is a new
+    // pseudo-terminal of this size. Its slave is each of the descriptors 0-2
+    // of the child that stdin, stdout and stderr leave `.inherit`, and
+    // `ChildProcess.terminal` is its master.
+    terminal: ?TerminalSize = null;
+    // Applied after stdin, stdout and stderr. Each parent descriptor stays
+    // open.
+    fds: []ChildFd = .[];
+}
+
+// `exec` replaces the program of the calling process.
+ReplaceOptions :: struct {
+    argv: []string;
+    env: ?[]string = null;
+    inheritEnv: bool = true;
+}
+
+ChildTerm :: enum {
+    exited: i32;
+    signal: i32;
+    stopped: i32;
+    unknown: i32;
+}
+
+// A reaped child has no pid. A standard descriptor that is not a pipe is -1.
+ChildProcess :: struct {
+    pid: ?i32 = null;
+    stdin: i32 = -1;
+    stdout: i32 = -1;
+    stderr: i32 = -1;
+    terminal: ?i32 = null;
+    term: ?ChildTerm = null;
+    leadsGroup: bool = false;
+}
+
+InheritErr :: error { Missing; InvalidFormat; BadHandle; WrongKind; Unsupported }
+
+// A socket address of any family: `buf` holds the sockaddr bytes of the OS,
+// and `len` is the length that a syscall takes.
+NetAddress :: struct {
+    buf: [128]u8 = @default;
+    len: u32 = 0;
+}
+
+SocketMode :: enum { stream; dgram; seqpacket; raw; }
+
+ListenOptions :: struct {
+    reuseAddress: bool = false;
+    reusePort: bool = false;
+    backlog: i32 = 128;
+    mode: SocketMode = .stream;
+}
+
+BindOptions :: struct {
+    reuseAddress: bool = false;
+    mode: SocketMode = .dgram;
+}
+
+ConnectOptions :: struct {
+    mode: SocketMode = .stream;
+    timeout: Timeout = .none;
+}
+
+UnixListenOptions :: struct {
+    backlog: i32 = 128;
+}
+
+CreatePairOptions :: struct {
+    mode: SocketMode = .stream;
+}
+
+// A socket and its address: the local one of a listener, the peer of an
+// accepted or a connected socket.
+NetSocket :: struct {
+    handle: i64 = -1;
+    address: NetAddress;
+}
+
+ShutdownHow :: enum { recv; send; both; }
+
+NetInterface :: struct {
+    index: u32 = 0;
+}
+
+InterfaceName :: struct {
+    bytes: [16]u8 = @default;
+    len: i64 = 0;
+}
+
+AddressFamily :: enum { ip4; ip6; }
+
+LookupOptions :: struct {
+    port: u16 = 0;
+    // Null: each family.
+    family: ?AddressFamily = null;
+    mode: SocketMode = .stream;
+}
+
 // --- Io capability protocol (the typed layer is in std/io.sx) ---
 //
 // `Io` is on `Context` as `Allocator` is. The default is `io.threaded`, an
@@ -743,8 +999,11 @@ FileReader :: struct {
 // implementation copies `ctx` into its task record, so the caller's bytes
 // can go once the slot returns.
 //
-// Slots 0..6 are the hot path, and stay in one cache line of the vtable.
+// Slots 0..7 are the hot path, and stay in one cache line of the vtable.
 Io :: interface {
+    // Runs one operation on a stream, and gives the count of bytes it moved,
+    // or for `deviceIoControl` the value of the `ioctl`.
+    operate :: (self: *Self, op: Operation) -> (i64, !OpErr);
     // Waits while `*ptr` holds `expected`, until a `futexWake` of `ptr`, the
     // timeout, or a cancel request. It can return for no reason.
     futexWait :: (self: *Self, ptr: *u32, expected: u32, timeout: Timeout) -> !IoErr.Canceled;
@@ -789,76 +1048,134 @@ Io :: interface {
     random :: (self: *Self, buffer: []u8);
     // Fills `buffer` from the CSPRNG of the OS.
     randomSecure :: (self: *Self, buffer: []u8);
+    // Waits until one submitted entry of `b` completed.
+    batchAwaitAsync :: (self: *Self, b: *Batch) -> !IoErr.Canceled;
+    // Waits like `batchAwaitAsync`, until the timeout.
+    batchAwaitConcurrent :: (self: *Self, b: *Batch, timeout: Timeout) -> !BatchErr;
+    // Drops the submitted entries of `b` that did not complete.
+    batchCancel :: (self: *Self, b: *Batch);
     // --- Directories. `path` is relative to `dir`, unless it is absolute. ---
-    dirCreateDir :: (self: *Self, dir: i64, path: string, permissions: u32) -> !FsErr;
+    dirCreateDir :: (self: *Self, dir: i64, path: string, permissions: u32) -> !OpErr;
     // Creates each missing directory of `path`.
-    dirCreateDirPath :: (self: *Self, dir: i64, path: string, permissions: u32) -> (CreatePathStatus, !FsErr);
-    dirCreateDirPathOpen :: (self: *Self, dir: i64, path: string, permissions: u32, options: OpenDirOptions) -> (i64, !FsErr);
-    dirOpenDir :: (self: *Self, dir: i64, path: string, options: OpenDirOptions) -> (i64, !FsErr);
-    dirStat :: (self: *Self, dir: i64) -> (FileStat, !FsErr);
-    dirStatFile :: (self: *Self, dir: i64, path: string, options: StatFileOptions) -> (FileStat, !FsErr);
-    dirAccess :: (self: *Self, dir: i64, path: string, options: AccessOptions) -> !FsErr;
-    dirCreateFile :: (self: *Self, dir: i64, path: string, options: CreateFileOptions) -> (i64, !FsErr);
+    dirCreateDirPath :: (self: *Self, dir: i64, path: string, permissions: u32) -> (CreatePathStatus, !OpErr);
+    dirCreateDirPathOpen :: (self: *Self, dir: i64, path: string, permissions: u32, options: OpenDirOptions) -> (i64, !OpErr);
+    dirOpenDir :: (self: *Self, dir: i64, path: string, options: OpenDirOptions) -> (i64, !OpErr);
+    dirStat :: (self: *Self, dir: i64) -> (FileStat, !OpErr);
+    dirStatFile :: (self: *Self, dir: i64, path: string, options: StatFileOptions) -> (FileStat, !OpErr);
+    dirAccess :: (self: *Self, dir: i64, path: string, options: AccessOptions) -> !OpErr;
+    dirCreateFile :: (self: *Self, dir: i64, path: string, options: CreateFileOptions) -> (i64, !OpErr);
     // Creates a temporary file next to `path`. The bytes of `path` are copied.
-    dirCreateFileAtomic :: (self: *Self, dir: i64, path: string, options: CreateFileAtomicOptions) -> (AtomicFile, !FsErr);
-    dirOpenFile :: (self: *Self, dir: i64, path: string, options: OpenFileOptions) -> (i64, !FsErr);
+    dirCreateFileAtomic :: (self: *Self, dir: i64, path: string, options: CreateFileAtomicOptions) -> (AtomicFile, !OpErr);
+    dirOpenFile :: (self: *Self, dir: i64, path: string, options: OpenFileOptions) -> (i64, !OpErr);
     dirClose :: (self: *Self, dirs: []i64);
     // Fills `entries` with the next entries of the directory of `reader`, and
     // gives their count, 0 at the end.
-    dirRead :: (self: *Self, reader: *DirReader, entries: []DirEntry) -> (i64, !FsErr);
+    dirRead :: (self: *Self, reader: *DirReader, entries: []DirEntry) -> (i64, !OpErr);
     // Writes the absolute path of `dir` to `out`, and gives its length.
-    dirRealPath :: (self: *Self, dir: i64, out: []u8) -> (i64, !FsErr);
-    dirRealPathFile :: (self: *Self, dir: i64, path: string, out: []u8) -> (i64, !FsErr);
-    dirDeleteFile :: (self: *Self, dir: i64, path: string) -> !FsErr;
-    dirDeleteDir :: (self: *Self, dir: i64, path: string) -> !FsErr;
-    dirRename :: (self: *Self, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !FsErr;
+    dirRealPath :: (self: *Self, dir: i64, out: []u8) -> (i64, !OpErr);
+    dirRealPathFile :: (self: *Self, dir: i64, path: string, out: []u8) -> (i64, !OpErr);
+    dirDeleteFile :: (self: *Self, dir: i64, path: string) -> !OpErr;
+    dirDeleteDir :: (self: *Self, dir: i64, path: string) -> !OpErr;
+    dirRename :: (self: *Self, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !OpErr;
     // Renames like `dirRename`, and fails with `PathAlreadyExists` where
     // `newPath` exists.
-    dirRenamePreserve :: (self: *Self, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !FsErr;
-    dirSymLink :: (self: *Self, dir: i64, target: string, path: string, flags: SymLinkFlags) -> !FsErr;
+    dirRenamePreserve :: (self: *Self, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !OpErr;
+    dirSymLink :: (self: *Self, dir: i64, target: string, path: string, flags: SymLinkFlags) -> !OpErr;
     // Writes the target of the link at `path` to `out`, and gives its length.
-    dirReadLink :: (self: *Self, dir: i64, path: string, out: []u8) -> (i64, !FsErr);
-    dirSetOwner :: (self: *Self, dir: i64, uid: ?u32, gid: ?u32) -> !FsErr;
-    dirSetFileOwner :: (self: *Self, dir: i64, path: string, uid: ?u32, gid: ?u32, options: OwnerOptions) -> !FsErr;
-    dirSetPermissions :: (self: *Self, dir: i64, permissions: u32) -> !FsErr;
-    dirSetFilePermissions :: (self: *Self, dir: i64, path: string, permissions: u32, options: OwnerOptions) -> !FsErr;
-    dirSetTimestamps :: (self: *Self, dir: i64, path: string, options: SetTimestampsOptions) -> !FsErr;
-    dirHardLink :: (self: *Self, oldDir: i64, oldPath: string, newDir: i64, newPath: string, options: HardLinkOptions) -> !FsErr;
+    dirReadLink :: (self: *Self, dir: i64, path: string, out: []u8) -> (i64, !OpErr);
+    dirSetOwner :: (self: *Self, dir: i64, uid: ?u32, gid: ?u32) -> !OpErr;
+    dirSetFileOwner :: (self: *Self, dir: i64, path: string, uid: ?u32, gid: ?u32, options: OwnerOptions) -> !OpErr;
+    dirSetPermissions :: (self: *Self, dir: i64, permissions: u32) -> !OpErr;
+    dirSetFilePermissions :: (self: *Self, dir: i64, path: string, permissions: u32, options: OwnerOptions) -> !OpErr;
+    dirSetTimestamps :: (self: *Self, dir: i64, path: string, options: SetTimestampsOptions) -> !OpErr;
+    dirHardLink :: (self: *Self, oldDir: i64, oldPath: string, newDir: i64, newPath: string, options: HardLinkOptions) -> !OpErr;
     // --- Files ---
-    fileStat :: (self: *Self, file: i64) -> (FileStat, !FsErr);
-    fileLength :: (self: *Self, file: i64) -> (i64, !FsErr);
+    fileStat :: (self: *Self, file: i64) -> (FileStat, !OpErr);
+    fileLength :: (self: *Self, file: i64) -> (i64, !OpErr);
     fileClose :: (self: *Self, files: []i64);
     // Writes `header`, then each slice of `data`, the last one `splat` times,
     // at `offset`, and gives the count of bytes written. It moves no cursor.
-    fileWritePositional :: (self: *Self, file: i64, header: []u8, data: [][]u8, splat: i64, offset: i64) -> (i64, !FsErr);
+    fileWritePositional :: (self: *Self, file: i64, header: []u8, data: [][]u8, splat: i64, offset: i64) -> (i64, !OpErr);
     // Writes `header`, then at most `limit` bytes of `reader` (null: to its
     // end), at the cursor of `file`, and gives the count of bytes of the
     // reader written.
-    fileWriteFileStreaming :: (self: *Self, file: i64, header: []u8, reader: *FileReader, limit: ?i64) -> (i64, !FsErr);
-    fileWriteFilePositional :: (self: *Self, file: i64, header: []u8, reader: *FileReader, limit: ?i64, offset: i64) -> (i64, !FsErr);
+    fileWriteFileStreaming :: (self: *Self, file: i64, header: []u8, reader: *FileReader, limit: ?i64) -> (i64, !OpErr);
+    fileWriteFilePositional :: (self: *Self, file: i64, header: []u8, reader: *FileReader, limit: ?i64, offset: i64) -> (i64, !OpErr);
     // Reads into the slices of `data` at `offset`, and gives the count; 0 at
     // or past the end. It moves no cursor.
-    fileReadPositional :: (self: *Self, file: i64, data: [][]u8, offset: i64) -> (i64, !FsErr);
-    fileSeekBy :: (self: *Self, file: i64, offset: i64) -> !FsErr;
-    fileSeekTo :: (self: *Self, file: i64, offset: i64) -> !FsErr;
-    fileSync :: (self: *Self, file: i64) -> !FsErr;
-    fileIsTty :: (self: *Self, file: i64) -> (bool, !FsErr.Canceled);
-    fileEnableAnsiEscapeCodes :: (self: *Self, file: i64) -> !FsErr;
-    fileSupportsAnsiEscapeCodes :: (self: *Self, file: i64) -> (bool, !FsErr.Canceled);
-    fileSetLength :: (self: *Self, file: i64, length: i64) -> !FsErr;
-    fileSetOwner :: (self: *Self, file: i64, uid: ?u32, gid: ?u32) -> !FsErr;
-    fileSetPermissions :: (self: *Self, file: i64, permissions: u32) -> !FsErr;
-    fileSetTimestamps :: (self: *Self, file: i64, options: SetTimestampsOptions) -> !FsErr;
+    fileReadPositional :: (self: *Self, file: i64, data: [][]u8, offset: i64) -> (i64, !OpErr);
+    fileSeekBy :: (self: *Self, file: i64, offset: i64) -> !OpErr;
+    fileSeekTo :: (self: *Self, file: i64, offset: i64) -> !OpErr;
+    fileSync :: (self: *Self, file: i64) -> !OpErr;
+    fileIsTty :: (self: *Self, file: i64) -> (bool, !OpErr.Canceled);
+    fileEnableAnsiEscapeCodes :: (self: *Self, file: i64) -> !OpErr;
+    fileSupportsAnsiEscapeCodes :: (self: *Self, file: i64) -> (bool, !OpErr.Canceled);
+    fileSetLength :: (self: *Self, file: i64, length: i64) -> !OpErr;
+    fileSetOwner :: (self: *Self, file: i64, uid: ?u32, gid: ?u32) -> !OpErr;
+    fileSetPermissions :: (self: *Self, file: i64, permissions: u32) -> !OpErr;
+    fileSetTimestamps :: (self: *Self, file: i64, options: SetTimestampsOptions) -> !OpErr;
     // Waits until the lock of the whole file is granted.
-    fileLock :: (self: *Self, file: i64, lock: FileLock) -> !FsErr;
+    fileLock :: (self: *Self, file: i64, lock: FileLock) -> !OpErr;
     // Gives false where another holder has the lock.
-    fileTryLock :: (self: *Self, file: i64, lock: FileLock) -> (bool, !FsErr);
+    fileTryLock :: (self: *Self, file: i64, lock: FileLock) -> (bool, !OpErr);
     fileUnlock :: (self: *Self, file: i64);
     // Makes an exclusive lock shared.
-    fileDowngradeLock :: (self: *Self, file: i64) -> !FsErr;
-    fileRealPath :: (self: *Self, file: i64, out: []u8) -> (i64, !FsErr);
+    fileDowngradeLock :: (self: *Self, file: i64) -> !OpErr;
+    fileRealPath :: (self: *Self, file: i64, out: []u8) -> (i64, !OpErr);
     // Links the open `file` at `path` of `dir`.
-    fileHardLink :: (self: *Self, file: i64, dir: i64, path: string, options: HardLinkOptions) -> !FsErr;
+    fileHardLink :: (self: *Self, file: i64, dir: i64, path: string, options: HardLinkOptions) -> !OpErr;
+    // --- Memory maps ---
+    fileMemoryMapCreate :: (self: *Self, file: i64, options: MemoryMapOptions) -> (MemoryMap, !OpErr);
+    fileMemoryMapDestroy :: (self: *Self, map: *MemoryMap);
+    // Changes the length of the file and maps it again.
+    fileMemoryMapSetLength :: (self: *Self, map: *MemoryMap, length: i64) -> !OpErr;
+    // Makes `memory` hold the bytes of the file.
+    fileMemoryMapRead :: (self: *Self, map: *MemoryMap) -> !OpErr;
+    // Makes the file hold the bytes of `memory`.
+    fileMemoryMapWrite :: (self: *Self, map: *MemoryMap) -> !OpErr;
+    // --- Processes ---
+    processExecutableOpen :: (self: *Self, options: OpenFileOptions) -> (i64, !OpErr);
+    processExecutablePath :: (self: *Self, out: []u8) -> (i64, !OpErr);
+    // Waits for the one lock of stderr of the process.
+    lockStderr :: (self: *Self, mode: ?TerminalMode) -> (LockedStderr, !IoErr.Canceled);
+    // Gives null where another task holds the lock.
+    tryLockStderr :: (self: *Self, mode: ?TerminalMode) -> (?LockedStderr, !IoErr.Canceled);
+    unlockStderr :: (self: *Self);
+    processCurrentPath :: (self: *Self, out: []u8) -> (i64, !OpErr);
+    processSetCurrentDir :: (self: *Self, dir: i64) -> !OpErr;
+    processSetCurrentPath :: (self: *Self, path: string) -> !OpErr;
+    // Runs the program of `options` in place of the calling process. It
+    // returns only with the error.
+    processReplace :: (self: *Self, options: ReplaceOptions) -> !ProcErr;
+    // Returns once the child ran exec of argv[0], or with the error of its
+    // exec.
+    processSpawn :: (self: *Self, options: SpawnOptions) -> (ChildProcess, !ProcErr);
+    childWait :: (self: *Self, child: *ChildProcess) -> (ChildTerm, !ProcErr);
+    // Sends SIGTERM to the child and reaps it.
+    childKill :: (self: *Self, child: *ChildProcess);
+    // --- Handles from the parent process ---
+    // The descriptor of the progress pipe in `SX_PROGRESS`.
+    progressParentFile :: (self: *Self) -> (i64, !InheritErr);
+    inheritParentDir :: (self: *Self, handle: i64) -> (i64, !InheritErr);
+    inheritParentFile :: (self: *Self, handle: i64) -> (i64, !InheritErr);
+    // --- Net ---
+    netListenIp :: (self: *Self, address: *NetAddress, options: ListenOptions) -> (NetSocket, !OpErr);
+    netAccept :: (self: *Self, server: i64) -> (NetSocket, !OpErr);
+    netBindIp :: (self: *Self, address: *NetAddress, options: BindOptions) -> (NetSocket, !OpErr);
+    netConnectIp :: (self: *Self, address: *NetAddress, options: ConnectOptions) -> (NetSocket, !OpErr);
+    netListenUnix :: (self: *Self, address: *NetAddress, options: UnixListenOptions) -> (i64, !OpErr);
+    netConnectUnix :: (self: *Self, address: *NetAddress) -> (i64, !OpErr);
+    netSocketCreatePair :: (self: *Self, options: CreatePairOptions) -> ([2]i64, !OpErr);
+    // Writes `header`, then at most `limit` bytes of `reader` (null: to its
+    // end), to the socket, and gives the count of bytes of the reader sent.
+    netWriteFile :: (self: *Self, handle: i64, header: []u8, reader: *FileReader, limit: ?i64) -> (i64, !OpErr);
+    netClose :: (self: *Self, sockets: []i64);
+    netShutdown :: (self: *Self, handle: i64, how: ShutdownHow) -> !OpErr;
+    netInterfaceNameResolve :: (self: *Self, name: *InterfaceName) -> (NetInterface, !OpErr);
+    netInterfaceName :: (self: *Self, iface: NetInterface) -> (InterfaceName, !OpErr);
+    // Puts each address of `host` in `results`, an `*io.Queue(NetAddress)`,
+    // then closes it.
+    netLookup :: (self: *Self, host: string, results: *void, options: LookupOptions) -> !OpErr;
     // Waits until `fd` is ready for `want`, or until the clock of
     // `time.monoNs` reaches `deadlineNs`.
     waitFd :: (self: *Self, fd: i32, want: FdWant, deadlineNs: ?i64) -> (FdWait, !IoErr.Canceled);
