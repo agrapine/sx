@@ -53,6 +53,10 @@ ImageCache :: struct {
     // How many decodes have not ended.
     pending: i64 = 0;
     pool: thread.Pool = .{};
+    // The entries that the full queue of the pool did not take yet, oldest
+    // first. `mu` guards the list.
+    waiting: List(*ImageEntry) = .{};
+    mu: thread.Mutex = .{};
     // The clocks of the last three frames that drew from the cache, latest
     // first: an image drawn in one of them stays.
     frames: [3]i64 = .[-1, -1, -1];
@@ -61,12 +65,17 @@ ImageCache :: struct {
     // within `budget` bytes of pixels. Its workers hold its address, so it
     // is set up where it stays until `deinit`.
     setup :: (self: *ImageCache, budget: i64 = 64 << 20, workers: i64 = 2) -> !thread.Error {
-        self.* = .{ allocator = context.allocator, budget = budget, entries = .{ allocator = context.allocator } };
-        try self.pool.setup(workers, 256);
+        self.* = .{ allocator = context.allocator, budget = budget, entries = .{ allocator = context.allocator }, waiting = .{ allocator = context.allocator } };
+        try self.mu.setup();
+        self.pool.setup(workers, 256) catch |e| {
+            self.mu.deinit();
+            raise e;
+        };
     }
 
     // The entry of `key`. The first time the cache sees `key` it copies
-    // `data` and decodes it on one of its threads.
+    // `data` and decodes it on one of its threads. While the queue of the
+    // threads is full, the entry waits in the cache.
     load :: (self: *ImageCache, key: string, data: string) -> *ImageEntry {
         now := context.fluentFrameNs;
         if now != self.frames[0] {
@@ -88,9 +97,21 @@ ImageCache :: struct {
         });
         self.entries.append(e);
         @atomicFetchAdd(i64, *self.pending, 1, .acqRel);
-        arg := @reinterpret(usize, e);
-        if !self.pool.submit(decodeEntry, arg) { decodeEntry(arg); }
+        self.mu.lock();
+        self.waiting.append(e);
+        self.submitWaiting();
+        self.mu.unlock();
         e
+    }
+
+    // Gives the waiting entries to the pool, oldest first, while its queue
+    // takes them. The caller holds `mu`.
+    submitWaiting :: (self: *ImageCache) {
+        n : i64 = 0;
+        while n < self.waiting.len and self.pool.submit(decodeEntry, @reinterpret(usize, self.waiting.items[n])) { n += 1; }
+        if n == 0 { return; }
+        for k in n..self.waiting.len { self.waiting.items[k - n] = self.waiting.items[k]; }
+        self.waiting.len = self.waiting.len - n;
     }
 
     find :: (self: *ImageCache, key: string) -> ?*ImageEntry {
@@ -124,11 +145,14 @@ ImageCache :: struct {
         }
     }
 
-    // Every decode ends first.
+    // The decodes in the queue of the pool end first. An entry that still
+    // waits is not decoded.
     deinit :: (self: *ImageCache) {
         self.pool.deinit();
+        self.mu.deinit();
         for e in self.entries.items { self.release(e); }
         self.entries.deinit();
+        self.waiting.deinit();
     }
 
     release :: (self: *ImageCache, e: *ImageEntry) {
@@ -143,7 +167,7 @@ ImageCache :: struct {
 }
 
 // What a cache's worker runs for an entry: the decode, through the cache's
-// allocator.
+// allocator. Then the worker gives the pool the entries that wait.
 private decodeEntry :: (arg: usize) {
     e := @reinterpret(*ImageEntry, arg);
     cache := e.cache;
@@ -161,6 +185,9 @@ private decodeEntry :: (arg: usize) {
             @atomicStore(i64, *e.state, 1, .release);
         }
     }
+    cache.mu.lock();
+    cache.submitWaiting();
+    cache.mu.unlock();
     @atomicFetchSub(i64, *cache.pending, 1, .acqRel);
 }
 

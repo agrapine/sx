@@ -52,7 +52,9 @@ try cache.setup(64 << 20, 2);   // 64 MiB of pixels, two threads
 ```
 
 `cache.load(key, data)` gives the `ImageEntry` of `key`. The first time the
-cache sees a key, it copies `data` and decodes it on one of its threads. The
+cache sees a key, it copies `data` and decodes it on one of its threads.
+`load` does not decode on the thread that calls it: while the queue of the
+threads is full, the entry waits in the cache until a thread is free. The
 phase of an entry is `.decoding`, `.ready` or `.failed`. Each frame that loads
 from the cache lets go of decoded images until the pixels fit the budget. The
 image that was drawn longest ago goes first. An image drawn in one of the last
