@@ -4,7 +4,8 @@
 [HttpArena](https://github.com/MDA2AV/HttpArena) on one machine: the runner
 host `zen` (Intel i9-12900K, hostname `be`). The `httparena` flow runs
 `run-httparena-flow.sh`, which writes `results/REPORT.md` and
-`results/latest.json`.
+`results/latest.json`, pushes them, and can start the flow that publishes
+sx-lang.org.
 
 ## Layout
 
@@ -73,12 +74,24 @@ The script does these steps:
 5. It runs `./scripts/validate.sh sx`. A failure stops the run.
 6. It runs `./scripts/benchmark.sh <framework> <profiles> --save` for sx and
    then for each competitor, and `report.py`.
-7. With `PUSH_RESULTS=1`, `FORGEJO_TOKEN` and `TARGET_BRANCH`, it commits
-   `results/` and pushes it to `TARGET_BRANCH`. The log shows `***` in place of
-   the token.
+7. With `PUSH_RESULTS=1`, `FORGEJO_TOKEN` and `TARGET_BRANCH`, it pushes
+   `results/latest.json` and `results/REPORT.md` to `TARGET_BRANCH`. It makes
+   up to 3 attempts. Each attempt fetches `TARGET_BRANCH`, checks out its tip
+   detached, puts the two files on it, commits
+   `HttpArena results on <host> at <sx commit>`, and pushes. A merge on
+   `TARGET_BRANCH` during the run thus causes one more attempt. When the files
+   are the same as on the tip, the script pushes nothing.
+8. With `PUSH_RESULTS=1` and `PUBLISH_SITE=1`, it starts the flow
+   `SITE_PUBLISH_FLOW_ID` on the sak task `SITE_PUBLISH_TASK_ID`
+   (`POST <SAK_URL>/api/tasks/<task>/flow-runs` with
+   `{"flow_id":<flow>,"base":"master","at":"top"}`), and it logs the answer.
+   When `SAK_TRACKER_TOKEN`, `SITE_PUBLISH_TASK_ID` or `SITE_PUBLISH_FLOW_ID`
+   is empty, the script stops with an error that names each empty variable.
+
+The log shows `***` in place of `FORGEJO_TOKEN` and `SAK_TRACKER_TOKEN`.
 
 `MODE` selects the steps: `images-only` (1 to 3), `validate-only` (1 to 5),
-`sx-only` (1 to 7 for sx alone) and `full` (all steps, the default). In
+`sx-only` (1 to 8 for sx alone) and `full` (all steps, the default). In
 `sx-only` the report takes the competitor rows from the result files of the
 last full run in `HTTPARENA_CACHE`, and the script gives `report.py`
 `--base-json results/latest.json` (see `report.py` below).
@@ -90,8 +103,13 @@ last full run in `HTTPARENA_CACHE`, and the script gives `report.py`
 | `THREADS` | `8` | The load generator threads (`THREADS`, `H2THREADS`, `ASYNC_THREADS`). |
 | `RUNS`, `DURATION` | `3`, `5s` | Each measurement keeps the best of `RUNS` runs of `DURATION`. |
 | `PROFILES` | the core profiles | A comma-separated list of the profiles to run. |
-| `COMPETITORS` | the 10 below | The HttpArena entries to run next to sx. |
+| `COMPETITORS` | the 10 below | The HttpArena entries to run next to sx, separated by spaces or commas. |
 | `ASYNC_CONNS` | `24000` | The connections of the `async` profile. |
+| `PUBLISH_SITE` | `0` | With `1` (and `PUSH_RESULTS=1`), the script starts the publish flow of sx-lang.org. |
+| `SAK_URL` | `https://sak.swipelab.com` | The sak server that gets the flow run. |
+| `SITE_PUBLISH_TASK_ID` | empty | The sak task of the publish flow run. |
+| `SITE_PUBLISH_FLOW_ID` | empty | The id of the publish flow. |
+| `SAK_TRACKER_TOKEN` | empty | The sak token of the request (`Authorization: Bearer`). |
 
 The core profiles are `baseline`, `limited-conn`, `json-comp`, `json-tls`,
 `8gbit`, `latency-10k`, `latency-1m`, `baseline-h2`, `static-h2`, `baseline-h2c`,
