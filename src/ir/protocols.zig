@@ -123,10 +123,14 @@ pub const ProtocolResolver = struct {
     }
 
     pub fn protocolConcreteKey(self: ProtocolResolver, proto_ty: ?TypeId, p_name: []const u8, ty: TypeId) lower.ProtocolConcreteKey {
+        const key = self.protocolKey(proto_ty, p_name);
+        return .{ .protocol = key.protocol, .protocol_name = key.protocol_name, .concrete = ty };
+    }
+
+    pub fn protocolKey(self: ProtocolResolver, proto_ty: ?TypeId, p_name: []const u8) lower.ProtocolKey {
         return .{
             .protocol = proto_ty orelse .unresolved,
             .protocol_name = self.l.module.types.internString(p_name),
-            .concrete = ty,
         };
     }
 
@@ -376,8 +380,8 @@ pub const ProtocolResolver = struct {
 
     // ── Thunk / impl PLANNING (lookup only; emission stays in Lowering) ──
 
-    /// The dispatch method table for protocol `proto_name` — i.e. exactly which
-    /// methods `getOrCreateThunks` must materialize a thunk for. Null if the
+    /// The method table of protocol `proto_name`, whose dispatchable methods
+    /// are the vtable slots `getOrCreateThunks` makes thunks for. Null if the
     /// name isn't a registered (non-parameterised) protocol.
     pub fn protocolMethodInfos(self: ProtocolResolver, proto_ty: ?TypeId, proto_name: []const u8) ?[]const ProtocolMethodInfo {
         const pd = if (proto_ty) |ty|

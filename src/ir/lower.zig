@@ -211,6 +211,17 @@ pub const ProtocolConcreteKey = struct {
     protocol: TypeId,
     protocol_name: types.StringId,
     concrete: TypeId,
+
+    pub fn protocolKey(key: ProtocolConcreteKey) ProtocolKey {
+        return .{ .protocol = key.protocol, .protocol_name = key.protocol_name };
+    }
+};
+
+/// The protocol of a `ProtocolConcreteKey`: the identity that a call through
+/// an erased value dispatches on.
+pub const ProtocolKey = struct {
+    protocol: TypeId,
+    protocol_name: types.StringId,
 };
 
 /// Identity key for one method supplied by an explicit, non-parameterized
@@ -818,8 +829,8 @@ pub const Lowering = struct {
     /// result as the success of `(R, !error {})`: the callable a `!$E` bound
     /// takes from a callable with no channel.
     lifted_callables: std.AutoHashMap(TypeId, TypeId),
-    /// Lambdas and compile-time evaluation wrappers whose body ended while
-    /// the current fold attempt awaited.
+    /// Lambdas, compile-time evaluation wrappers and protocol thunks whose
+    /// body ended while the current fold attempt awaited.
     awaited_bodies: std.ArrayList(FuncId) = .empty,
     /// The `poison`s each function's body holds that were emitted while no
     /// error stood.
@@ -1358,7 +1369,10 @@ pub const Lowering = struct {
     /// returning it); this map carries the full value Ref so a lowering-time
     /// consumer can read the whole bound value (`comptimeValueRefNamed`).
     comptime_value_ref_bindings: ?std.StringHashMap(Ref) = null,
-    protocol_thunk_map: std.AutoHashMap(ProtocolConcreteKey, []const FuncId),
+    /// The thunk at each slot of a pair's vtable, null at a slot that no call
+    /// dispatches. The vtable global's initializer shares the slice.
+    protocol_thunk_map: std.AutoHashMap(ProtocolConcreteKey, []?FuncId),
+    protocol_dispatch: std.AutoHashMap(ProtocolKey, *lower_protocol.ProtocolDispatch),
     protocol_vtable_type_map: std.StringHashMap(TypeId), // protocol name → vtable struct TypeId
     protocol_vtable_type_by_type: std.AutoHashMap(TypeId, TypeId),
     protocol_vtable_global_map: std.AutoHashMap(ProtocolConcreteKey, inst_mod.GlobalId),
@@ -2295,7 +2309,8 @@ pub const Lowering = struct {
             .struct_instance_bindings = std.StringHashMap(InstanceBindings).init(module.alloc),
             .struct_instance_template = std.StringHashMap([]const u8).init(module.alloc),
             .struct_instance_author = std.StringHashMap(*const ast.StructDecl).init(module.alloc),
-            .protocol_thunk_map = std.AutoHashMap(ProtocolConcreteKey, []const FuncId).init(module.alloc),
+            .protocol_thunk_map = std.AutoHashMap(ProtocolConcreteKey, []?FuncId).init(module.alloc),
+            .protocol_dispatch = std.AutoHashMap(ProtocolKey, *lower_protocol.ProtocolDispatch).init(module.alloc),
             .protocol_vtable_type_map = std.StringHashMap(TypeId).init(module.alloc),
             .protocol_vtable_type_by_type = std.AutoHashMap(TypeId, TypeId).init(module.alloc),
             .protocol_vtable_global_map = std.AutoHashMap(ProtocolConcreteKey, inst_mod.GlobalId).init(module.alloc),
@@ -4802,9 +4817,9 @@ pub const Lowering = struct {
     /// it runs inside another attempt, which keeps what this one finished.
     ///
     /// An attempt that ends awaiting drops what it reported from its first
-    /// wait on. It returns to their stubs the lambdas and wrappers whose body
-    /// ended while it awaited, and drops the memo entries and formation
-    /// instances of those lambdas. Of the bodies and `@run` constants it
+    /// wait on. It returns to their stubs the lambdas, wrappers and thunks
+    /// whose body ended while it awaited, and drops the memo entries and
+    /// formation instances of those lambdas. Of the bodies and `@run` constants it
     /// finished before that wait, it returns to their stubs those that hold a
     /// `poison` no error explains, and with them every one that names a body
     /// or constant returned, until no more join. Its next attempt lowers each
@@ -4936,7 +4951,8 @@ pub const Lowering = struct {
         fn constantNames(set: *const ReturnSet, l: *Lowering, value: inst_mod.ConstantValue) bool {
             return switch (value) {
                 .func_ref => |f| set.reaches(l, f),
-                .vtable => |ids| for (ids) |f| {
+                .vtable => |ids| for (ids) |slot| {
+                    const f = slot orelse continue;
                     if (set.reaches(l, f)) break true;
                 } else false,
                 .aggregate => |elems| for (elems) |e| {

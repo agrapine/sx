@@ -110,7 +110,7 @@ fn isRoot(m: *const Module, f: *const Function, name: []const u8) bool {
 /// a function must decide here, rather than silently hide one.
 fn collectConstFuncs(cv: inst.ConstantValue, out: *std.ArrayList(FuncId), alloc: std.mem.Allocator) !void {
     switch (cv) {
-        .vtable => |ids| for (ids) |id| try out.append(alloc, id),
+        .vtable => |ids| for (ids) |slot| if (slot) |id| try out.append(alloc, id),
         .func_ref => |id| try out.append(alloc, id),
         .aggregate => |elems| for (elems) |e| try collectConstFuncs(e, out, alloc),
         // Carry no function reference.

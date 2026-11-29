@@ -762,40 +762,120 @@ fn ensureDispatchedMethod(self: *Lowering, proto_ty: TypeId, proto_name: []const
     return self.monomorphizeFunction(gm.fd, qualified, &gm.bindings, &gm.values);
 }
 
-/// Get or create thunks for a (protocol, concrete_type) pair.
-/// Returns a slice of FuncIds, one per protocol method. A hit outside a wait
-/// lowers again each method a fold returned to its stub.
-pub fn getOrCreateThunks(self: *Lowering, proto_ty: TypeId, concrete_type_name: []const u8, concrete_ty: TypeId) []const FuncId {
+/// A protocol's runtime dispatch: the slots that a lowered call reads, and the
+/// vtable of each concrete type erased into the protocol. A vtable holds a
+/// thunk only at a dispatched slot, so a method that no call reaches through
+/// the protocol is not lowered for it.
+pub const ProtocolDispatch = struct {
+    /// One entry per dispatchable method, in slot order.
+    dispatched: []bool,
+    /// In the order of each pair's first erasure.
+    vtables: std.ArrayList(ConcreteVtable) = .empty,
+};
+
+/// The slots of one concrete type's vtable, with the pair its thunks are for.
+pub const ConcreteVtable = struct {
+    proto_ty: TypeId,
+    concrete_type_name: []const u8,
+    concrete_ty: TypeId,
+    slots: []?FuncId,
+};
+
+fn protocolDispatchOf(self: *Lowering, key: lower.ProtocolKey, methods: []const ProtocolMethodInfo) *ProtocolDispatch {
+    if (self.protocol_dispatch.get(key)) |d| return d;
+    const dispatched = self.alloc.alloc(bool, dispatchableCount(methods)) catch @panic("out of memory");
+    @memset(dispatched, false);
+    const d = self.alloc.create(ProtocolDispatch) catch @panic("out of memory");
+    d.* = .{ .dispatched = dispatched };
+    self.protocol_dispatch.put(key, d) catch @panic("out of memory");
+    return d;
+}
+
+/// The dispatchable method at vtable slot `slot`.
+fn slotMethod(methods: []const ProtocolMethodInfo, slot: usize) ProtocolMethodInfo {
+    var at: usize = 0;
+    for (methods) |m| {
+        if (!m.dispatchable) continue;
+        if (at == slot) return m;
+        at += 1;
+    }
+    unreachable;
+}
+
+/// Put the thunk of `method` at `slot` of `vt`. Making the thunk lowers the
+/// concrete method, which can dispatch other slots and erase other pairs, so
+/// the lists of `protocol_dispatch` can grow under the call. A thunk whose body
+/// ended while the fold awaits returns to its stub with the attempt, and the
+/// slot stays null for the next attempt to fill.
+fn fillSlot(self: *Lowering, vt: ConcreteVtable, proto_name: []const u8, method: ProtocolMethodInfo, slot: usize) void {
+    const thunk = self.createProtocolThunk(vt.proto_ty, proto_name, vt.concrete_type_name, vt.concrete_ty, method);
+    if (self.expansion.awaiting()) {
+        self.awaited_bodies.append(self.alloc, thunk) catch @panic("out of memory");
+        _ = self.poisons_before_error.remove(thunk);
+        return;
+    }
+    vt.slots[slot] = thunk;
+}
+
+/// Fill each null slot of `vt` that a call dispatches, and lower again each
+/// method a fold returned to its stub.
+fn completeVtable(self: *Lowering, vt: ConcreteVtable, pd: ProtocolDeclInfo, dispatched: []const bool) void {
+    for (vt.slots, 0..) |thunk, slot| {
+        const method = slotMethod(pd.methods, slot);
+        if (thunk != null) {
+            _ = ensureDispatchedMethod(self, vt.proto_ty, pd.name, vt.concrete_type_name, vt.concrete_ty, method.name);
+        } else if (dispatched[slot]) fillSlot(self, vt, pd.name, method, slot);
+    }
+}
+
+/// Record that a call reads `slot` of `proto_ty`'s vtables, and put the slot's
+/// thunk into each vtable that exists. A vtable made later gets it at once. A
+/// call lowered while the fold awaits is lowered again, so it records nothing.
+fn markDispatched(self: *Lowering, proto_ty: TypeId, pd: ProtocolDeclInfo, slot: usize) void {
+    if (self.expansion.awaiting()) return;
+    const identity_ty: ?TypeId = if (self.protocol_ast_by_type.contains(proto_ty)) proto_ty else null;
+    const d = protocolDispatchOf(self, self.protocolResolver().protocolKey(identity_ty, pd.name), pd.methods);
+    d.dispatched[slot] = true;
+    const method = slotMethod(pd.methods, slot);
+    var i: usize = 0;
+    while (i < d.vtables.items.len) : (i += 1) {
+        const vt = d.vtables.items[i];
+        if (vt.slots[slot] != null) {
+            _ = ensureDispatchedMethod(self, vt.proto_ty, pd.name, vt.concrete_type_name, vt.concrete_ty, method.name);
+        } else fillSlot(self, vt, pd.name, method, slot);
+    }
+}
+
+/// Get or create the vtable slots of a (protocol, concrete_type) pair: one
+/// entry per dispatchable method, the thunk where a call dispatches the slot
+/// and null elsewhere. A slot that a call dispatches later gets its thunk then,
+/// in this same slice. Outside a wait, `completeVtable` runs on the slots.
+pub fn getOrCreateThunks(self: *Lowering, proto_ty: TypeId, concrete_type_name: []const u8, concrete_ty: TypeId) []const ?FuncId {
     const pd = self.getProtocolInfo(proto_ty) orelse return &.{};
     const identity_ty: ?TypeId = if (self.protocol_ast_by_type.contains(proto_ty)) proto_ty else null;
     const key = self.protocolResolver().protocolConcreteKey(identity_ty, pd.name, concrete_ty);
-    if (self.protocol_thunk_map.get(key)) |thunks| {
-        if (!self.expansion.awaiting()) {
-            for (pd.methods) |method| {
-                if (method.dispatchable) _ = ensureDispatchedMethod(self, proto_ty, pd.name, concrete_type_name, concrete_ty, method.name);
-            }
-        }
-        return thunks;
-    }
-
-    // PLANNING: which methods need a thunk (owned by the registry).
-    const methods = pd.methods;
-    var thunk_ids = std.ArrayList(FuncId).empty;
-    defer thunk_ids.deinit(self.alloc);
-
-    // EMISSION: materialize one thunk per DISPATCHABLE method (stays in
-    // Lowering). Excluded methods (Era-2: `Self` past the receiver) have no
-    // slot anywhere — the thunk list must align with the filtered vtable
-    // field list built at protocol registration.
-    for (methods) |method| {
-        if (!method.dispatchable) continue;
-        const thunk_id = self.createProtocolThunk(proto_ty, pd.name, concrete_type_name, concrete_ty, method);
-        thunk_ids.append(self.alloc, thunk_id) catch unreachable;
-    }
-
-    const owned = self.alloc.dupe(FuncId, thunk_ids.items) catch unreachable;
-    self.protocol_thunk_map.put(key, owned) catch @panic("out of memory");
-    return owned;
+    const d = protocolDispatchOf(self, key.protocolKey(), pd.methods);
+    const vt: ConcreteVtable = .{
+        .proto_ty = proto_ty,
+        .concrete_type_name = concrete_type_name,
+        .concrete_ty = concrete_ty,
+        .slots = self.protocol_thunk_map.get(key) orelse blk: {
+            // The slots are registered before any thunk is made: a concrete
+            // method lowered for a slot can erase this pair again.
+            const slots = self.alloc.alloc(?FuncId, d.dispatched.len) catch @panic("out of memory");
+            @memset(slots, null);
+            self.protocol_thunk_map.put(key, slots) catch @panic("out of memory");
+            d.vtables.append(self.alloc, .{
+                .proto_ty = proto_ty,
+                .concrete_type_name = self.alloc.dupe(u8, concrete_type_name) catch @panic("out of memory"),
+                .concrete_ty = concrete_ty,
+                .slots = slots,
+            }) catch @panic("out of memory");
+            break :blk slots;
+        },
+    };
+    if (!self.expansion.awaiting()) completeVtable(self, vt, pd, d.dispatched);
+    return vt.slots;
 }
 
 /// Get or create the vtable global for a (protocol, concrete_type) pair: one
@@ -808,7 +888,7 @@ pub fn getOrCreateVtableGlobal(
     proto_name: []const u8,
     concrete_type_name: []const u8,
     concrete_ty: TypeId,
-    thunks: []const FuncId,
+    thunks: []const ?FuncId,
 ) ?GlobalId {
     const vtable_ty = self.protocol_vtable_type_by_type.get(proto_ty) orelse return null;
     const identity_ty: ?TypeId = if (self.protocol_ast_by_type.contains(proto_ty)) proto_ty else null;
@@ -822,7 +902,7 @@ pub fn getOrCreateVtableGlobal(
     const gid = self.module.addGlobal(.{
         .name = global_name_id,
         .ty = vtable_ty,
-        .init_val = .{ .vtable = self.alloc.dupe(FuncId, thunks) catch @panic("out of memory") },
+        .init_val = .{ .vtable = thunks },
         .is_const = true,
     });
     self.protocol_vtable_global_map.put(key, gid) catch @panic("out of memory");
@@ -1617,7 +1697,7 @@ pub fn allocViaAllocatorValue(self: *Lowering, allocator: Ref, size_ref: Ref) Re
     const alloc_ty = self.builder.getRefType(allocator);
     const pd = self.getProtocolInfo(alloc_ty) orelse return self.emitError("allocator", null);
     const cs = self.builder.current_span;
-    return emitProtocolDispatch(self, allocator, pd, "allocBytes", &.{size_ref}, .{ .start = cs.start, .end = cs.end });
+    return emitProtocolDispatch(self, allocator, alloc_ty, pd, "allocBytes", &.{size_ref}, .{ .start = cs.start, .end = cs.end });
 }
 
 /// Postfix erasure `expr.(I)` — an interface handle BORROWS its referent, so
@@ -1737,7 +1817,7 @@ pub fn refuseNonConformer(self: *Lowering, proto_ty: TypeId, concrete_type_name:
     return false;
 }
 
-fn buildErasedValue(self: *Lowering, ctx_ptr: Ref, proto_name: []const u8, concrete_type_name: []const u8, proto_ty: TypeId, concrete_ty: TypeId, thunks: []const FuncId) Ref {
+fn buildErasedValue(self: *Lowering, ctx_ptr: Ref, proto_name: []const u8, concrete_type_name: []const u8, proto_ty: TypeId, concrete_ty: TypeId, thunks: []const ?FuncId) Ref {
     // RTTI: the concrete type's id, stamped at erasure (slot 1). This is what
     // the downcast / protocol type switch read.
     const type_id_ref = self.builder.constType(concrete_ty);
@@ -1759,9 +1839,9 @@ fn buildErasedValue(self: *Lowering, ctx_ptr: Ref, proto_name: []const u8, concr
     return self.builder.emit(.{ .struct_init = .{ .fields = proto_owned } }, proto_ty);
 }
 
-/// Emit protocol method dispatch for a protocol-typed receiver.
+/// Emit protocol method dispatch for a receiver of protocol `proto_ty`.
 /// Returns the call result ref.
-pub fn emitProtocolDispatch(self: *Lowering, receiver: Ref, proto_info: ProtocolDeclInfo, method_name: []const u8, args: []const Ref, span: ast.Span) Ref {
+pub fn emitProtocolDispatch(self: *Lowering, receiver: Ref, proto_ty: TypeId, proto_info: ProtocolDeclInfo, method_name: []const u8, args: []const Ref, span: ast.Span) Ref {
     // Find the method and its slot among the DISPATCHABLE methods only — the
     // vtable carries no slot for an excluded method (Era-2), so the slot index
     // counts dispatchable predecessors, not decl order.
@@ -1803,6 +1883,8 @@ pub fn emitProtocolDispatch(self: *Lowering, receiver: Ref, proto_info: Protocol
         }
         return self.poison(.unresolved);
     }
+
+    markDispatched(self, proto_ty, proto_info, midx);
 
     // Extract ctx from protocol struct (field 0)
     const void_ptr = self.module.types.ptrTo(.void);
