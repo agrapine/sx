@@ -1007,3 +1007,69 @@ tlsSetupErrors :: scope {
         ts.deinit();
     }
 }
+
+tlsHeldKey :: scope {
+    // The RNG of the signature that `holdKey` makes with the key of the
+    // TlsServer. mbedTLS calls it inside the lock of the RSA key, where its
+    // first call waits until the test lets it go or GATE_MS pass.
+    GATE_MS :: 5000;
+    holding : i64 = 0;
+    letGo : i64 = 0;
+    gateTimedOut : i64 = 0;
+
+    gateRng :: (ctx: *void, out: [*]u8, len: usize) -> i32 abi(.c) {
+        if @atomicLoad(i64, *holding, .acquire) == 0 {
+            @atomicStore(i64, *holding, 1, .release);
+            waited := 0;
+            while @atomicLoad(i64, *letGo, .acquire) == 0 and waited < GATE_MS {
+                c.usleep(1000);
+                waited += 1;
+            }
+            if waited >= GATE_MS { @atomicStore(i64, *gateTimedOut, 1, .release); }
+        }
+        return mbedtls.mbedtls_ctr_drbg_random(ctx, out, len);
+    }
+
+    holdKey :: (arg: *void) -> *void abi(.c) {
+        ts : *tlsp.TlsServer = arg;
+        hash : [32]u8 = ---;
+        i := 0;
+        while i < 32 { hash[i] = i.(u8); i += 1; }
+        sig : [512]u8 = ---;
+        n : usize = 0;
+        _ := mbedtls.mbedtls_pk_sign(*ts.pkey, mbedtls.MBEDTLS_MD_SHA256, *hash[0], 32, *sig[0], 512, *n, gateRng, *ts.drbg);
+        return null;
+    }
+
+    @test("a TLS handshake completes while another private-key operation holds the server's RSA key") {
+        @atomicStore(i64, *holding, 0, .release);
+        @atomicStore(i64, *letGo, 0, .release);
+        @atomicStore(i64, *gateTimedOut, 0, .release);
+        ts : tlsp.TlsServer = .{};
+        try ts.setupFiles(TRANSPORT_CERT, TRANSPORT_KEY, context.allocator);
+        defer ts.deinit();
+        cfg : http.Config = .{ port = 0, maxConn = 8 };
+        cfg.tls = *ts;
+        srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler, 0);
+        defer srv.close();
+
+        holder := try thread.Thread.spawn(holdKey, *ts);
+        waited := 0;
+        while @atomicLoad(i64, *holding, .acquire) == 0 and waited < GATE_MS { c.usleep(1000); waited += 1; }
+        try test.expectEqual(@atomicLoad(i64, *holding, .acquire), 1);
+
+        fd := dialNb(srv.cfg.port);
+        try test.expect(fd >= 0, "dial");
+        defer c.close(fd);
+        cl : tlsAlpnSniMtls.TlsClient = .{};
+        try test.expect(tlsAlpnSniMtls.clientInit(*cl, fd, .{ hostname = "client-transport.test",
+            caPath = TRANSPORT_CERT, sendCert = false }), "client init");
+        defer tlsAlpnSniMtls.clientFree(*cl);
+        done := tlsAlpnSniMtls.driveHandshake(*srv, *cl);
+        @atomicStore(i64, *letGo, 1, .release);
+        holder.join();
+
+        try test.expectEqual(done, 1);
+        try test.expectEqual(@atomicLoad(i64, *gateTimedOut, .acquire), 0);
+    }
+}
