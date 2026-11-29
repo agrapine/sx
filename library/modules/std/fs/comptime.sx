@@ -1,0 +1,256 @@
+// The file system of the machine that runs the compiler, for code that runs
+// at compile time. The comptime VM services each `@comptimeFs*` intrinsic on
+// the libc of that machine, with its flags, layouts and errno, whatever the
+// target of the build. std/fs.sx calls these functions in the arm of
+// `if @isComptime()`, which compiled code does not hold.
+
+@import "modules/std/core.sx";
+@import "modules/std/c.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/list.sx";
+@import "modules/std/fs.sx";
+
+// The error of a call on the build host: the host error of the same name, else
+// Unexpected with the errno of the host.
+ComptimeFsErr :: error {
+    FileNotFound;
+    NotDir;
+    PathAlreadyExists;
+    AccessDenied;
+    PermissionDenied;
+    ReadOnlyFileSystem;
+    NotLink;
+    Unexpected: i32;
+}
+
+// `mode` is an `fs.OpenMode`. A created file has the permissions 0o644.
+@comptimeFsOpen :: (path: string, mode: i32) -> (i64, !ComptimeFsErr);
+@comptimeFsClose :: (handle: i64) -> !ComptimeFsErr;
+// The count of bytes read into `out`, 0 at the end of the file.
+@comptimeFsRead :: (handle: i64, out: string) -> (i64, !ComptimeFsErr);
+@comptimeFsWrite :: (handle: i64, data: string) -> (i64, !ComptimeFsErr);
+// `from` is an `fs.SeekFrom`. Gives the new offset from the start.
+@comptimeFsSeek :: (handle: i64, offset: i64, from: i32) -> (i64, !ComptimeFsErr);
+@comptimeFsSetLength :: (handle: i64, len: i64) -> !ComptimeFsErr;
+@comptimeFsModifiedSeconds :: (handle: i64) -> (i64, !ComptimeFsErr);
+@comptimeFsAccess :: (path: string) -> !ComptimeFsErr;
+@comptimeFsCreateDir :: (path: string, mode: u32) -> !ComptimeFsErr;
+@comptimeFsDeleteFile :: (path: string) -> !ComptimeFsErr;
+@comptimeFsDeleteDir :: (path: string) -> !ComptimeFsErr;
+@comptimeFsRename :: (oldPath: string, newPath: string) -> !ComptimeFsErr;
+@comptimeFsSetMode :: (path: string, mode: u32) -> !ComptimeFsErr;
+// Sets the modification time, and keeps the access time.
+@comptimeFsSetModifiedSeconds :: (path: string, seconds: i64) -> !ComptimeFsErr;
+// Writes the resolved path into `out`, and gives its length.
+@comptimeFsRealPath :: (path: string, out: string) -> (i64, !ComptimeFsErr);
+@comptimeFsSymLink :: (target: string, path: string) -> !ComptimeFsErr;
+// Writes the target into `out` as readlink(2) does: a target that fills `out`
+// can be longer.
+@comptimeFsReadLink :: (path: string, out: string) -> (i64, !ComptimeFsErr);
+@comptimeFsOpenDir :: (path: string) -> (i64, !ComptimeFsErr);
+// The name of the next entry other than `.` and `..`, borrowed from `out`;
+// null at the end of the directory.
+@comptimeFsReadDir :: (dir: i64, out: string) -> (?string, !ComptimeFsErr);
+@comptimeFsCloseDir :: (dir: i64) -> !ComptimeFsErr;
+
+fsComptimeIsValid :: (handle: i64) -> bool { handle >= 0 and handle <= 0x7fffffff }
+
+fsComptimeClose :: (handle: i64) -> bool {
+    @comptimeFsClose(handle) catch { return false; };
+    true
+}
+
+fsComptimeTruncate :: (handle: i64, len: i64) -> bool {
+    @comptimeFsSetLength(handle, len) catch { return false; };
+    true
+}
+
+fsComptimeOpen :: (path: string, mode: i32) -> ?i64 {
+    handle := @comptimeFsOpen(path, mode) catch { return null; };
+    handle
+}
+
+fsComptimeWriteAll :: (handle: i64, data: string) -> bool {
+    at := 0;
+    while at < data.len {
+        made := @comptimeFsWrite(handle, data[at .. data.len]) catch { return false; };
+        if made == 0 { return false; }
+        at += made;
+    }
+    true
+}
+
+// The size that the host reports is the room of the first read; a pipe
+// reports none.
+fsComptimeReadFile :: (path: string) -> ?string {
+    handle := fsComptimeOpen(path, 0) ?? { return null; };
+    size := @comptimeFsSeek(handle, 0, 2) catch 0;
+    _ = @comptimeFsSeek(handle, 0, 0) catch { size = 0; 0 };
+    room := size + 1;
+    buf := context.allocator.allocBytes(room + 1).([*]u8);
+    at := 0;
+    ok := true;
+    while true {
+        if at == room {
+            grown := context.allocator.allocBytes(2 * room + 1).([*]u8);
+            c.memcpy(grown, buf, at);
+            context.allocator.deallocBytes(buf);
+            buf = grown;
+            room = 2 * room;
+        }
+        made := @comptimeFsRead(handle, string{ ptr = *buf[at], len = room - at }) catch { ok = false; 0 };
+        if made == 0 { break; }
+        at += made;
+    }
+    closeOk := fsComptimeClose(handle);
+    if !ok or !closeOk {
+        context.allocator.deallocBytes(buf);
+        return null;
+    }
+    buf[at] = 0;
+    string{ ptr = buf, len = at }
+}
+
+fsComptimeWriteWhole :: (path: string, mode: i32, data: string) -> bool {
+    handle := fsComptimeOpen(path, mode) ?? { return false; };
+    ok := fsComptimeWriteAll(handle, data);
+    closeOk := fsComptimeClose(handle);
+    ok and closeOk
+}
+
+fsComptimeExists :: (path: string) -> bool {
+    @comptimeFsAccess(path) catch { return false; };
+    true
+}
+
+fsComptimeDeleteFile :: (path: string) -> bool {
+    @comptimeFsDeleteFile(path) catch { return false; };
+    true
+}
+
+fsComptimeDeleteDir :: (path: string) -> bool {
+    @comptimeFsDeleteDir(path) catch { return false; };
+    true
+}
+
+fsComptimeCreateDir :: (path: string) -> bool {
+    @comptimeFsCreateDir(path, 493) catch { return false; }; // 0o755
+    true
+}
+
+// Creates each missing directory of `path`. An existing directory is success.
+fsComptimeCreateDirAll :: (path: string) -> bool {
+    if path.len == 0 or fsComptimeExists(path) { return true; }
+    last := path.len - 1;
+    while last > 0 {
+        if path[last] == '/' { break; }
+        last -= 1;
+    }
+    if last > 0 and !fsComptimeCreateDirAll(path[0 .. last]) { return false; }
+    fsComptimeCreateDir(path)
+}
+
+fsComptimeSetMode :: (path: string, mode: u32) -> bool {
+    @comptimeFsSetMode(path, mode) catch { return false; };
+    true
+}
+
+fsComptimeMove :: (oldPath: string, newPath: string) -> bool {
+    @comptimeFsRename(oldPath, newPath) catch { return false; };
+    true
+}
+
+// The new file has the permissions 0o644 and no other metadata of the source.
+fsComptimeCopyFile :: (source: string, destination: string) -> bool {
+    src := fsComptimeOpen(source, 0) ?? { return false; };
+    dst := fsComptimeOpen(destination, 1) ?? {
+        fsComptimeClose(src);
+        return false;
+    };
+    buf := mem.allocStringZ(65536);
+    ok := true;
+    while ok {
+        n := @comptimeFsRead(src, buf[0 .. 65536]) catch { ok = false; 0 };
+        if n == 0 { break; }
+        ok = fsComptimeWriteAll(dst, buf[0 .. n]);
+    }
+    context.allocator.deallocBytes(buf.ptr);
+    srcCloseOk := fsComptimeClose(src);
+    dstCloseOk := fsComptimeClose(dst);
+    ok and srcCloseOk and dstCloseOk
+}
+
+// Owned, from context.allocator.
+fsComptimeRealPath :: (path: string) -> ?string {
+    out := mem.alloc(context.allocator, u8, 4096);
+    defer mem.free(context.allocator, out);
+    n := @comptimeFsRealPath(path, string{ ptr = out.ptr, len = out.len }) catch { return null; };
+    mem.clone(context.allocator, out[0 .. n])
+}
+
+// The slice and each name are owned, from context.allocator.
+fsComptimeListDir :: (path: string) -> ?[]string {
+    dir := @comptimeFsOpenDir(path) catch { return null; };
+    out := mem.alloc(context.allocator, u8, 1024);
+    defer mem.free(context.allocator, out);
+    names := List(string).withCapacity(16);
+    ok := true;
+    while ok {
+        entry := @comptimeFsReadDir(dir, string{ ptr = out.ptr, len = out.len }) catch { ok = false; null };
+        name := entry ?? { break; };
+        names.append(mem.clone(context.allocator, name));
+    }
+    @comptimeFsCloseDir(dir) catch { ok = false; };
+    if !ok {
+        for n in names.items { mem.free(context.allocator, n); }
+        names.deinit();
+        return null;
+    }
+    names.items
+}
+
+fsComptimeLinkErr :: (e: ComptimeFsErr) -> fs.LinkErr {
+    match e {
+        case .PathAlreadyExists: return .Exists;
+        case .FileNotFound: return .Missing;
+        case .NotDir: return .Missing;
+        case .AccessDenied: return .Denied;
+        case .PermissionDenied: return .Denied;
+        case .ReadOnlyFileSystem: return .Denied;
+        case .NotLink: return .NotLink;
+        case .Unexpected: |code| return fs.LinkErr.Failed{code};
+    }
+}
+
+fsComptimeSymlink :: (target: string, path: string) -> !fs.LinkErr {
+    @comptimeFsSymLink(target, path) catch |e| { raise fsComptimeLinkErr(e); };
+}
+
+// A target that fills the buffer is read again into one twice as large. The
+// target is owned, from context.allocator.
+fsComptimeReadLink :: (path: string) -> (string, !fs.LinkErr) {
+    buf := mem.alloc(context.allocator, u8, 1024);
+    made := 0;
+    while true {
+        made = @comptimeFsReadLink(path, string{ ptr = buf.ptr, len = buf.len }) catch |e| {
+            mem.free(context.allocator, buf);
+            raise fsComptimeLinkErr(e);
+        };
+        if made < buf.len { break; }
+        capacity := buf.len * 2;
+        mem.free(context.allocator, buf);
+        buf = mem.alloc(context.allocator, u8, capacity);
+    }
+    defer mem.free(context.allocator, buf);
+    mem.clone(context.allocator, buf[0 .. made])
+}
+
+fsComptimeModifiedSeconds :: (handle: i64) -> (i64, bool) {
+    seconds := @comptimeFsModifiedSeconds(handle) catch { return 0, false; };
+    return seconds, true;
+}
+
+fsComptimeSetModifiedSeconds :: (path: string, seconds: i64) -> bool {
+    @comptimeFsSetModifiedSeconds(path, seconds) catch { return false; };
+    true
+}

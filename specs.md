@@ -6260,7 +6260,9 @@ response := format(...);       // mutable, runtime
 `@isComptime() -> bool` answers which machine is running the code: `true` under
 the comptime evaluator, `false` in compiled code. One lowered body serves both
 stages, so the answer is the backend's rather than a fold — in the binary the
-call folds to `false` and a `if @isComptime() { … }` branch is dead. It carries
+call folds to `false`. The arm of `if @isComptime() { … }` is not compiled
+into the binary, and a function that only such an arm calls is not in the
+runtime call graph, so the arm can call a compile-time-only intrinsic. It carries
 the `@` sigil: a compiler-maintained contract (§Lexical Structure, The `@`
 namespace) declared by `modules/std/core.sx`, which uses it in `@panic` to exit
 the compiler where a compiled panic aborts.
@@ -6939,7 +6941,16 @@ are the per-target predicates over `targetTriple`. Strings are `""` when unset.
 
 The bundler is implemented in sx; its calls into `fs.sx` / `process.sx`
 work both at runtime through the dynamic linker and at `@run` / post-link
-through the host-FFI dispatch in
+on the machine that runs the compiler. At compile time each `fs` function and
+`fs.File` method takes its `if @isComptime()` arm, which calls the
+`@comptimeFs*` intrinsics of
+[library/modules/std/fs/comptime.sx](library/modules/std/fs/comptime.sx). The
+comptime evaluator services them on the libc of that machine, with its flags,
+layouts and errno, whatever the target of the build: a `@run` of an Android or
+Windows build on a macOS host reads and writes the macOS files as a macOS
+build does. A host error becomes the member of the same name of the
+intrinsic's error set, else its `Unexpected` member with the host errno. Any other
+extern call at compile time goes through the host-FFI dispatch in
 [src/ir/host_ffi.zig](src/ir/host_ffi.zig) (a `dlsym(RTLD_DEFAULT)` +
 arity-switched cdecl trampoline).
 

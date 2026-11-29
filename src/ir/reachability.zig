@@ -301,7 +301,10 @@ fn bfs(
     while (head < queue.items.len) : (head += 1) {
         const cur = queue.items[head];
         const f = &m.functions.items[cur.index()];
-        for (f.blocks.items) |blk| {
+        const live: ?[]bool = if (graph == .runtime) try compiledBlocks(alloc, f) else null;
+        defer if (live) |l| alloc.free(l);
+        for (f.blocks.items, 0..) |blk, bi| {
+            if (live) |l| if (!l[bi]) continue;
             for (blk.insts.items) |ins| {
                 const callee: ?FuncId = switch (ins.op) {
                     .call => |c| c.callee,
@@ -330,4 +333,52 @@ fn visit(alloc: std.mem.Allocator, seen: []bool, via: ?[]?FuncId, queue: *std.Ar
     seen[id.index()] = true;
     if (via) |v| v[id.index()] = from;
     try queue.append(alloc, id);
+}
+
+/// Whether `cond`, which the `cond_br` that ends `blk` tests, is an
+/// `@isComptime()` that `blk` computes: the condition of `if @isComptime()`.
+pub fn testsComptime(blk: *const inst.Block, cond: inst.Ref) bool {
+    const i = cond.index();
+    if (i < blk.first_ref or i >= blk.first_ref + blk.insts.items.len) return false;
+    return blk.insts.items[i - blk.first_ref].op == .is_comptime;
+}
+
+/// The blocks of `f` the entry reaches in compiled code, indexed by block. The
+/// `cond_br` of `if @isComptime()` takes only its else edge there, so that arm
+/// is not in the binary, and nothing it calls is reached through it. Caller
+/// owns the slice.
+pub fn compiledBlocks(alloc: std.mem.Allocator, f: *const Function) ![]bool {
+    const seen = try alloc.alloc(bool, f.blocks.items.len);
+    @memset(seen, false);
+    if (seen.len == 0) return seen;
+    var stack: std.ArrayList(u32) = .empty;
+    defer stack.deinit(alloc);
+    seen[0] = true;
+    try stack.append(alloc, 0);
+    while (stack.pop()) |bi| {
+        const blk = &f.blocks.items[bi];
+        for (blk.insts.items) |ins| {
+            switch (ins.op) {
+                .br => |b| try mark(alloc, b.target, seen, &stack),
+                .cond_br => |cb| {
+                    if (!testsComptime(blk, cb.cond)) try mark(alloc, cb.then_target, seen, &stack);
+                    try mark(alloc, cb.else_target, seen, &stack);
+                },
+                .switch_br => |sw| {
+                    for (sw.cases) |case| try mark(alloc, case.target, seen, &stack);
+                    for (sw.category_cases) |case| try mark(alloc, case.target, seen, &stack);
+                    try mark(alloc, sw.default, seen, &stack);
+                },
+                else => {},
+            }
+        }
+    }
+    return seen;
+}
+
+fn mark(alloc: std.mem.Allocator, target: inst.BlockId, seen: []bool, stack: *std.ArrayList(u32)) !void {
+    const bi = target.index();
+    if (bi >= seen.len or seen[bi]) return;
+    seen[bi] = true;
+    try stack.append(alloc, @intCast(bi));
 }
