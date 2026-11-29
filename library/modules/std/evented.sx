@@ -98,6 +98,9 @@ evented :: scope {
         wantWrite: bool = false;
         // Set by the worker whose loop reported the descriptor ready.
         fdReady: bool = false;
+        // Set where the fiber went on a list of a descriptor: `rd` or `wr`
+        // can be linked.
+        hasFd: bool = false;
         // The descriptor of a pending `.fd` or `.fdWake` park.
         fd: i32 = 0;
         // Ready-queue and free-list link.
@@ -118,8 +121,7 @@ evented :: scope {
         task: *Task = null;
         // The link of `Worker.wakes`.
         wakeNext: *Fiber = null;
-        // The fields above take 120 bytes.
-        hotPad: [8]u8 = ---;
+        // The fields above take 128 bytes.
         ctx: fib.fiber.FiberCtx = ---;
         // `pw` starts at the cache line after `ctx`: a wake on another
         // thread writes it while the thread of the fiber reads `ctx`.
@@ -128,6 +130,10 @@ evented :: scope {
         // fiber are written once. A park writes the address and the state,
         // after `park.leave` of the park before it returned.
         pw: park.Waiter = .{};
+        // The index of the timer in the heap of `home`, or null.
+        timerAt: ?i64 = null;
+        // Set where a futex wake ended the local park.
+        woken: bool = false;
         // The first fiber runs on the stack of the thread that called
         // `setup`, and its `stack` holds no block.
         stack: Stack = ---;
@@ -139,19 +145,10 @@ evented :: scope {
         rec: Task = .{};
         ring: trace.Ring = .{};
         body: Closure() -> void = ---;
-        // The index of the timer in the heap of `home`, or null.
-        timerAt: ?i64 = null;
         // The links of the read and the write list of the fd slot of the
         // pending `.fd` or `.fdWake` park.
         rd: FdLink = .{};
         wr: FdLink = .{};
-        // The links of `Worker.cancelHead`, in a local park that a cancel
-        // request ends.
-        cnext: *Fiber = null;
-        cprev: *Fiber = null;
-        clinked: bool = false;
-        // Set where a futex wake ended the local park.
-        woken: bool = false;
         // The allocation that holds the record.
         block: *void = null;
     }
@@ -221,7 +218,7 @@ evented :: scope {
         // with a timer or an fd waiter on it. This worker takes the timer and
         // the waiter away, then runs them.
         wakes: atomic.Atomic(?*Fiber) = .{ value = null };
-        // 1 while the thread waits in its loop.
+        // 1 while the thread waits in its loop, where it holds no inbox.
         idle: atomic.Atomic(u32) = .{ value = 0 };
         // The first fiber waits here for its own thread at `deinit`.
         home: atomic.Atomic(?*Fiber) = .{ value = null };
@@ -243,9 +240,6 @@ evented :: scope {
         // The bits of `park.Inbox.sticky` of the inbox.
         sticky: [park.SLOTS / 64]u64 = ---;
         localSlots: [park.SLOTS]park.ShardSlot = ---;
-        // The fibers in a local park that a cancel request ends.
-        cancelHead: *Fiber = null;
-        cancelTail: *Fiber = null;
         idleCtx: fib.fiber.FiberCtx = ---;
         // The trace ring of the loop of the thread, active while no fiber
         // runs, so that the loop writes no frame to the ring of a fiber.
@@ -393,8 +387,6 @@ evented :: scope {
                     w.sticky[k] = 0;
                 }
                 for k in 0..park.SLOTS { w.localSlots[k] = .{}; }
-                w.cancelHead = null;
-                w.cancelTail = null;
             }
             w0 := workerAt(self, 0);
             push .{ allocator = self.allocator } {
@@ -904,7 +896,7 @@ evented :: scope {
                     f.fdReady = false;
                     addFdWaiter(w, f);
                     holdLocal(w, f, deadlineNs, cancelable);
-                    switchOut(f);
+                    switchOutLocal(w, f);
                     if takeRequest(f) { raise .Canceled; }
                     if f.fdReady { return .ready; }
                     if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
@@ -941,15 +933,15 @@ evented :: scope {
             if fd < 0 { return .ready; }
             if self.mode == .pinned and f.owner.local {
                 w := f.owner;
-                if !watchLocal(w, word, expected) { return .woken; }
-                linkLocal(w, f, word);
+                i := watchLocal(w, word, expected) ?? { return .woken; };
+                linkLocal(w, f, word, i);
                 f.fd = fd;
                 f.wantRead = wants.read;
                 f.wantWrite = wants.write;
                 f.fdReady = false;
                 addFdWaiter(w, f);
                 holdLocal(w, f, deadlineNs, f.protection == .unblocked);
-                switchOut(f);
+                switchOutLocal(w, f);
                 if takeRequest(f) { raise .Canceled; }
                 if f.fdReady { return .ready; }
                 if f.woken { return .woken; }
@@ -1153,6 +1145,28 @@ evented :: scope {
         if pinned { settlePrev(w); } else { settlePrev(currentWorker()); }
     }
 
+    // `switchOut` of a fiber of the `.pinned` worker `w` in a local park,
+    // which leaves nothing to settle.
+    switchOutLocal :: (w: *Worker, f: *Fiber) {
+        n : *Fiber = null;
+        if w.turns < POLL_EVERY {
+            n = popLocal(w);
+            if n == null and w.wakes.load(.relaxed) == null and !inboxPending(w) { n = takeYielded(w); }
+        }
+        to := *w.idleCtx;
+        ring := *w.idleRing;
+        if n != null {
+            w.turns += 1;
+            w.current = n;
+            n.state.store(RUNNING, .relaxed);
+            to = *n.ctx;
+            ring = *n.ring;
+        }
+        trace.swap(ring);
+        fib.fiber.swapContext(*f.ctx, to);
+        if w.prev != null { settlePrev(w); }
+    }
+
     settlePrev :: (w: *Worker) {
         p := w.prev;
         if p == null { return; }
@@ -1318,7 +1332,14 @@ evented :: scope {
             f.wakeNext = cur ?? null;
             if o.wakes.compareExchange(cur, f, .seqCst, .relaxed) == null { break; }
         }
-        if o.idle.load(.seqCst) == 1 { o.loop.wake(); }
+        if idleOf(o).load(.seqCst) == 1 { o.loop.wake(); }
+    }
+
+    // The word that is 1 while the thread of `w` waits in its loop: the
+    // word of its inbox where it holds one.
+    idleOf :: (w: *Worker) -> *atomic.Atomic(u32) {
+        if inb := w.inbox { return *inb.idle; }
+        return *w.idle;
     }
 
     // Takes away the timer and the fd waiter of the pending park of `f`,
@@ -1343,7 +1364,7 @@ evented :: scope {
                 w.turns += 1;
                 run(w, f);
             }
-            if core.stopping.load(.acquire) == 1 and w.index != 0 { return; }
+            if w.index != 0 and core.stopping.load(.acquire) == 1 { return; }
             busy := w.turns >= POLL_EVERY;
             w.turns = 0;
             timeout : i64 = -1;
@@ -1359,14 +1380,12 @@ evented :: scope {
             } else {
                 // Only `.stealing` reads `idleCount`.
                 stealing := core.mode == .stealing;
-                if inb := w.inbox { idleInbox(w, inb); }
-                w.idle.store(1, .seqCst);
+                if inb := w.inbox { idleInbox(w, inb); } else { w.idle.store(1, .seqCst); }
                 if stealing { core.idleCount.fetchAdd(1, .seqCst); }
                 if hasWork(w) { timeout = 0; }
                 n2, e2 := w.loop.wait(.{ ptr = *evs[0], len = MAXEV }, timeout);
                 if stealing { core.idleCount.fetchSub(1, .seqCst); }
-                w.idle.store(0, .relaxed);
-                if inb := w.inbox { inb.idle.store(0, .relaxed); }
+                if inb := w.inbox { inb.idle.store(0, .relaxed); } else { w.idle.store(0, .relaxed); }
                 if e2 { c.abort(); }
                 n = n2;
             }
@@ -1383,7 +1402,8 @@ evented :: scope {
     // In `.pinned` no thread writes `ready`, `home` or the inject queue.
     hasWork :: (w: *Worker) -> bool {
         if w.runHead != null or w.yieldHead != null { return true; }
-        if w.core.stopping.load(.acquire) == 1 { return true; }
+        // Only the other workers leave their loop at `stopping`.
+        if w.index != 0 and w.core.stopping.load(.acquire) == 1 { return true; }
         if w.core.mode == .pinned {
             if inb := w.inbox { if inb.flags.load(.seqCst) != 0 { return true; } }
             return w.wakes.load(.seqCst) != null;
@@ -1588,7 +1608,7 @@ evented :: scope {
             n := core.active.load(.acquire);
             for i in 0..n {
                 v := workerAt(core, i);
-                if v.idle.load(.seqCst) == 1 { v.loop.wake(); return; }
+                if idleOf(v).load(.seqCst) == 1 { v.loop.wake(); return; }
             }
             workerAt(core, 0).loop.wake();
             return;
@@ -1597,7 +1617,7 @@ evented :: scope {
         if core.idleCount.load(.seqCst) > 0 {
             for i in 0..n {
                 v := workerAt(core, i);
-                if v == w or v.idle.load(.seqCst) == 0 { continue; }
+                if v == w or idleOf(v).load(.seqCst) == 0 { continue; }
                 tail.next = null;
                 if v.ready.compareExchange(null, head, .release, .relaxed) == null {
                     v.loop.wake();
@@ -1794,34 +1814,35 @@ evented :: scope {
         park.wakeFrom(w.shard, w, w.core, addr, max);
     }
 
-    // The thread of `w`: gives false where `*addr` does not hold `expected`.
-    // The first wait on a slot sets its bit of the inbox, then the fence,
-    // then reads the value again: see `park.Inbox`.
-    watchLocal :: (w: *Worker, addr: *u32, expected: u32) -> bool {
-        if @atomicLoad(u32, addr, .acquire) != expected { return false; }
+    // The thread of `w`: gives the slot of `addr`, or null where `*addr`
+    // does not hold `expected`. The first wait on a slot sets its bit of the
+    // inbox, then the fence, then reads the value again: see `park.Inbox`.
+    watchLocal :: (w: *Worker, addr: *u32, expected: u32) -> ?u64 {
+        if @atomicLoad(u32, addr, .acquire) != expected { return null; }
         i := park.slotOf(addr);
         word := (i >> 6).(i64);
         bit := (1).(u64) << (i & 63);
-        if (w.sticky[word] & bit) != 0 { return true; }
+        if (w.sticky[word] & bit) != 0 { return i; }
         w.sticky[word] |= bit;
         w.inbox?!.sticky[word].store(w.sticky[word], .relaxed);
         atomic.fence(.seqCst);
-        return @atomicLoad(u32, addr, .acquire) == expected;
+        if @atomicLoad(u32, addr, .acquire) != expected { return null; }
+        return i;
     }
 
     // Parks `f`, the current fiber of `w`, while `*addr` holds `expected`.
     // The park is in place before the switch: only the thread of `w` reads
     // its lists. Gives true where a wake ended it.
     parkLocal :: (w: *Worker, f: *Fiber, addr: *u32, expected: u32, deadlineNs: ?i64, cancelable: bool) -> bool {
-        if !watchLocal(w, addr, expected) { return false; }
-        linkLocal(w, f, addr);
+        i := watchLocal(w, addr, expected) ?? { return false; };
+        linkLocal(w, f, addr, i);
         holdLocal(w, f, deadlineNs, cancelable);
-        switchOut(f);
+        switchOutLocal(w, f);
         return f.woken;
     }
 
-    linkLocal :: (w: *Worker, f: *Fiber, addr: *u32) {
-        i := park.slotOf(addr);
+    // `i` is the slot of `addr`.
+    linkLocal :: (w: *Worker, f: *Fiber, addr: *u32, i: u64) {
         sl : *park.ShardSlot = *w.localSlots[i.(i64)];
         rec := *f.pw;
         rec.addr = addr;
@@ -1835,7 +1856,11 @@ evented :: scope {
     }
 
     unlinkLocal :: (w: *Worker, rec: *park.Waiter) {
-        i := park.slotOf(rec.addr);
+        unlinkLocalAt(w, rec, park.slotOf(rec.addr));
+    }
+
+    // `i` is the slot of the address of `rec`.
+    unlinkLocalAt :: (w: *Worker, rec: *park.Waiter, i: u64) {
         sl : *park.ShardSlot = *w.localSlots[i.(i64)];
         if rec.prev == null { sl.head = rec.next; } else { rec.prev.next = rec.next; }
         if rec.next == null { sl.tail = rec.prev; } else { rec.next.prev = rec.prev; }
@@ -1845,16 +1870,10 @@ evented :: scope {
         if sl.head == null { w.localOcc[(i >> 6).(i64)] &= ~((1).(u64) << (i & 63)); }
     }
 
-    // Adds the timer and the cancel link of the local park of `f`.
+    // Adds the timer of the local park of `f`. A cancel finds a cancelable
+    // park by its state.
     holdLocal :: (w: *Worker, f: *Fiber, deadlineNs: ?i64, cancelable: bool) {
         if d := deadlineNs { addTimer(w, f, d); }
-        if cancelable {
-            f.cnext = null;
-            f.cprev = w.cancelTail;
-            if w.cancelTail == null { w.cancelHead = f; } else { w.cancelTail.cnext = f; }
-            w.cancelTail = f;
-            f.clinked = true;
-        }
         f.pending = .none;
         f.state.store(if cancelable then PARKED_C else PARKED, .relaxed);
     }
@@ -1865,14 +1884,7 @@ evented :: scope {
         rec := *f.pw;
         if rec.linked { unlinkLocal(w, rec); }
         if f.timerAt != null { removeTimer(w, f); }
-        if f.rd.linked or f.wr.linked { removeFdWaiter(w, f); }
-        if f.clinked {
-            if f.cprev == null { w.cancelHead = f.cnext; } else { f.cprev.cnext = f.cnext; }
-            if f.cnext == null { w.cancelTail = f.cprev; } else { f.cnext.cprev = f.cprev; }
-            f.cnext = null;
-            f.cprev = null;
-            f.clinked = false;
-        }
+        if f.hasFd { removeFdWaiter(w, f); }
         f.home = null;
         f.state.store(READY, .relaxed);
         pushLocal(w, f);
@@ -1890,6 +1902,7 @@ evented :: scope {
             if rec.addr == addr {
                 f : *Fiber = rec.fiber.(*Fiber);
                 f.woken = true;
+                unlinkLocalAt(w, rec, i);
                 unparkLocal(w, f);
                 n += 1;
             }
@@ -1925,14 +1938,58 @@ evented :: scope {
         } else {
             for i in 0..n.(i64) { wakeLocal(w, wakes[i].addr, wakes[i].max); }
         }
-        if (fl & park.CANCEL_PENDING) != 0 {
-            f := w.cancelHead;
+        if (fl & park.CANCEL_PENDING) != 0 { cancelLocal(w); }
+    }
+
+    // Ends each cancelable local park of `w` whose cancel request is
+    // stored: the parks on an address, on a descriptor, and on a timer only.
+    cancelLocal :: (w: *Worker) {
+        for k in 0..park.SLOTS / 64 {
+            bits := w.localOcc[k];
+            while bits != 0 {
+                b := @bitTrailingZeros(bits);
+                bits &= bits - 1;
+                rec := w.localSlots[k * 64 + b].head;
+                while rec != null {
+                    nxt := rec.next;
+                    cancelIfAsked(w, rec.fiber.(*Fiber));
+                    rec = nxt;
+                }
+            }
+        }
+        items := w.fdSlots.items;
+        for j in 0..w.fdSlots.len {
+            sl : *FdSlot = *items[j];
+            f := sl.read;
             while f != null {
-                nxt := f.cnext;
-                if f.cs.load(.acquire) == REQUESTED { unparkLocal(w, f); }
+                nxt := f.rd.next;
+                cancelIfAsked(w, f);
+                f = nxt;
+            }
+            f = sl.write;
+            while f != null {
+                nxt := f.wr.next;
+                cancelIfAsked(w, f);
                 f = nxt;
             }
         }
+        // An unpark takes the timer out of the heap and moves another one
+        // to its index.
+        i := 0;
+        while i < w.timers.len {
+            f := w.timers.items[i].fiber;
+            if cancelIfAsked(w, f) { continue; }
+            i += 1;
+        }
+    }
+
+    // Ends the local park of `f` where it is cancelable and its request is
+    // stored, and gives true where it did.
+    cancelIfAsked :: (w: *Worker, f: *Fiber) -> bool {
+        if f.state.load(.relaxed) != PARKED_C { return false; }
+        if f.cs.load(.acquire) != REQUESTED { return false; }
+        unparkLocal(w, f);
+        return true;
     }
 
     // Before the loop of `w` waits: the bits of the empty slots go out of
@@ -1956,7 +2013,7 @@ evented :: scope {
             return;
         }
         if currentWorker() == o {
-            if f.clinked { unparkLocal(o, f); }
+            if f.state.load(.relaxed) == PARKED_C { unparkLocal(o, f); }
             return;
         }
         park.postCancel(o.inbox?!);
@@ -2064,6 +2121,7 @@ evented :: scope {
     addFdWaiter :: (w: *Worker, f: *Fiber) {
         if f.wantRead { linkFd(w, f, .read); }
         if f.wantWrite { linkFd(w, f, .write); }
+        f.hasFd = true;
         f.home = w;
     }
 
@@ -2087,6 +2145,7 @@ evented :: scope {
     removeFdWaiter :: (w: *Worker, f: *Fiber) {
         if f.rd.linked { unlinkFd(w, f, .read); }
         if f.wr.linked { unlinkFd(w, f, .write); }
+        f.hasFd = false;
     }
 
     unlinkFd :: (w: *Worker, f: *Fiber, want: FdWant) {
@@ -2201,9 +2260,7 @@ evented :: scope {
         f.rd = .{};
         f.wr = .{};
         f.wakeNext = null;
-        f.cnext = null;
-        f.cprev = null;
-        f.clinked = false;
+        f.hasFd = false;
         f.woken = false;
         f.pw = .{ kind = .fiber, fiber = f, owner = core, claim = claimEntry, ready = readyEntry };
     }
