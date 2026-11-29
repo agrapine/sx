@@ -96,6 +96,27 @@ pub const Id = enum(u16) {
     // ── build.sx — the BuildOptions surface (evaluate-only) ─────────────────
     @"@buildOptions",
     @"@onBuild",
+    // ── std/fs/comptime.sx — the file system of the build host (evaluate-only)
+    @"@comptimeFsOpen",
+    @"@comptimeFsClose",
+    @"@comptimeFsRead",
+    @"@comptimeFsWrite",
+    @"@comptimeFsSeek",
+    @"@comptimeFsSetLength",
+    @"@comptimeFsModifiedSeconds",
+    @"@comptimeFsAccess",
+    @"@comptimeFsCreateDir",
+    @"@comptimeFsDeleteFile",
+    @"@comptimeFsDeleteDir",
+    @"@comptimeFsRename",
+    @"@comptimeFsSetMode",
+    @"@comptimeFsSetModifiedSeconds",
+    @"@comptimeFsRealPath",
+    @"@comptimeFsSymLink",
+    @"@comptimeFsReadLink",
+    @"@comptimeFsOpenDir",
+    @"@comptimeFsReadDir",
+    @"@comptimeFsCloseDir",
     // ── std/math/scalar.sx ──────────────────────────────────────────────────
     @"@mathSqrt",
     @"@mathAbs",
@@ -204,6 +225,7 @@ const atomic = "modules/std/atomic.sx";
 const compiler = "modules/compiler.sx";
 const build = "modules/build.sx";
 const test_mod = "modules/std/test.sx";
+pub const comptime_fs = "modules/std/fs/comptime.sx";
 
 /// The registry. Every `@` declaration in the library appears here
 /// exactly once, and every entry has a handler reachable from the dispatch
@@ -267,6 +289,30 @@ pub const entries = [_]Entry{
     // ── build.sx: the `@BuildOptions` instance and the build callback registrar.
     .{ .id = .@"@buildOptions", .module = build, .name = "@buildOptions", .mode = .evaluate, .arity = 0 },
     .{ .id = .@"@onBuild", .module = build, .name = "@onBuild", .mode = .evaluate, .arity = 1 },
+
+    // ── std/fs/comptime.sx: the file system of the machine that runs the
+    // compiler. The VM services each on the host's libc, so a `@run` of a
+    // cross-target build reads and writes the host's files with the host's ABI.
+    .{ .id = .@"@comptimeFsOpen", .module = comptime_fs, .name = "@comptimeFsOpen", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsClose", .module = comptime_fs, .name = "@comptimeFsClose", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptimeFsRead", .module = comptime_fs, .name = "@comptimeFsRead", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsWrite", .module = comptime_fs, .name = "@comptimeFsWrite", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsSeek", .module = comptime_fs, .name = "@comptimeFsSeek", .mode = .evaluate, .arity = 3 },
+    .{ .id = .@"@comptimeFsSetLength", .module = comptime_fs, .name = "@comptimeFsSetLength", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsModifiedSeconds", .module = comptime_fs, .name = "@comptimeFsModifiedSeconds", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptimeFsAccess", .module = comptime_fs, .name = "@comptimeFsAccess", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptimeFsCreateDir", .module = comptime_fs, .name = "@comptimeFsCreateDir", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsDeleteFile", .module = comptime_fs, .name = "@comptimeFsDeleteFile", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptimeFsDeleteDir", .module = comptime_fs, .name = "@comptimeFsDeleteDir", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptimeFsRename", .module = comptime_fs, .name = "@comptimeFsRename", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsSetMode", .module = comptime_fs, .name = "@comptimeFsSetMode", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsSetModifiedSeconds", .module = comptime_fs, .name = "@comptimeFsSetModifiedSeconds", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsRealPath", .module = comptime_fs, .name = "@comptimeFsRealPath", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsSymLink", .module = comptime_fs, .name = "@comptimeFsSymLink", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsReadLink", .module = comptime_fs, .name = "@comptimeFsReadLink", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsOpenDir", .module = comptime_fs, .name = "@comptimeFsOpenDir", .mode = .evaluate, .arity = 1 },
+    .{ .id = .@"@comptimeFsReadDir", .module = comptime_fs, .name = "@comptimeFsReadDir", .mode = .evaluate, .arity = 2 },
+    .{ .id = .@"@comptimeFsCloseDir", .module = comptime_fs, .name = "@comptimeFsCloseDir", .mode = .evaluate, .arity = 1 },
 
     // ── math: lowered to `call_builtin` ops the LLVM backend maps to hardware
     // LLVM intrinsics (`llvm.sqrt`, `llvm.fabs`, `llvm.abs`, `llvm.floor`,

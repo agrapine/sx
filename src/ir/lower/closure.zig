@@ -14,6 +14,7 @@ const lower_protocol = @import("protocol.zig");
 const lower_returns = @import("returns.zig");
 const lower_init_plan = @import("init_plan.zig");
 const lower_build_block = @import("build_block.zig");
+const source_site = @import("../../source_site.zig");
 const Lowering = lower.Lowering;
 const Scope = lower.Scope;
 
@@ -387,7 +388,49 @@ pub fn lambdaOwner(self: *Lowering) lower.LambdaOwner {
     return self.init_recipe_owners.get(func) orelse .{ .function = func };
 }
 
-fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8, env_struct_ty: TypeId, sig_target: ?CallableSig, kind: LambdaKind) LambdaFn {
+/// The name of what `lam` forms, `__lambda` for its function and `__env` for
+/// its env struct, after the line and column its body starts at in `source`,
+/// so the code std lowers for one host and not another cannot move it.
+/// Outside the main file the literal's module path qualifies it, so a library
+/// literal never takes a name of the program's. A name asked again takes the
+/// count of the times it was asked before.
+fn literalName(self: *Lowering, comptime kind: []const u8, lam: *const ast.Lambda, source: ?[]const u8) []const u8 {
+    const file = lam.body.source_file orelse source;
+    var name = std.ArrayList(u8).empty;
+    if (file) |f| if (moduleQualifier(self, f)) |module| {
+        name.print(self.alloc, "{s}.", .{module}) catch @panic("out of memory");
+    };
+    name.appendSlice(self.alloc, kind) catch @panic("out of memory");
+    if (self.diagnostics orelse self.muted_diagnostics) |d| {
+        const at = d.locate(file, lam.body.span.start);
+        name.print(self.alloc, "_{d}_{d}", .{ at.line, at.col }) catch @panic("out of memory");
+    }
+    const entry = self.literal_names.getOrPut(self.alloc, name.items) catch @panic("out of memory");
+    if (!entry.found_existing) {
+        entry.value_ptr.* = 0;
+        return name.items;
+    }
+    entry.value_ptr.* += 1;
+    return std.fmt.allocPrint(self.alloc, "{s}__{d}", .{ name.items, entry.value_ptr.* }) catch @panic("out of memory");
+}
+
+/// The module path that qualifies a name formed in `file`; null in the main file.
+fn moduleQualifier(self: *Lowering, file: []const u8) ?[]const u8 {
+    const main = self.main_file orelse return null;
+    if (std.mem.eql(u8, file, main)) return null;
+    const path = source_site.normalizeModulePath(self.alloc, file, self.stdlib_paths, self.mainDir()) catch @panic("out of memory");
+    return source_site.modulePrefix(self.alloc, path) catch @panic("out of memory");
+}
+
+/// What names the function `lowerLambdaFunction` begins, when no fold attempt
+/// returned a slot for it.
+const LambdaName = union(enum) {
+    /// A literal written in this file: `literalName` names it.
+    written: ?[]const u8,
+    given: []const u8,
+};
+
+fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: LambdaName, env_struct_ty: TypeId, sig_target: ?CallableSig, kind: LambdaKind) LambdaFn {
     const saved_cursor = self.builder.cursor;
     const owner = lambdaOwner(self);
     const saved_scope = self.scope;
@@ -398,7 +441,10 @@ fn lowerLambdaFunction(self: *Lowering, lam: *const ast.Lambda, name: []const u8
     const lambda_wants_ctx = signature.wants_ctx;
     const user_param_base: usize = if (lambda_wants_ctx) 2 else 1;
     const key = lower.LambdaKey{ .lam = lam, .owner = owner };
-    const name_id = if (self.returned_lambdas.fetchRemove(key)) |returned| self.module.getFunction(returned.value).name else self.module.types.internString(name);
+    const name_id = if (self.returned_lambdas.fetchRemove(key)) |returned| self.module.getFunction(returned.value).name else self.module.types.internString(switch (name) {
+        .written => |source| literalName(self, "__lambda", lam, source),
+        .given => |given| given,
+    });
     const func_id = self.builder.beginFunction(name_id, signature.params, .unresolved);
     if (kind == .init_recipe) self.init_recipe_owners.put(func_id, owner) catch unreachable;
     const answer = lambdaReturn(self, lam, signature, env_struct_ty, sig_target);
@@ -630,9 +676,7 @@ pub fn specializeFormationLambda(self: *Lowering, u: UniqueLambda, arg_types: []
         self.pack_arg_types = saved_pack_types;
         self.target_type = saved_target;
     }
-    const name = std.fmt.allocPrint(self.alloc, "__lambda_{d}", .{self.block_counter}) catch unreachable;
-    self.block_counter += 1;
-    const fnp = lowerLambdaFunction(self, formation.lam, name, formation.env_ty, .{ .params = u.params, .ret = .unresolved }, .literal);
+    const fnp = lowerLambdaFunction(self, formation.lam, .{ .written = self.current_source_file }, formation.env_ty, .{ .params = u.params, .ret = .unresolved }, .literal);
     const instance = UniqueLambda{ .func = .{ .lowered = fnp.func_id }, .params = fnp.user_params, .ret = fnp.ret_ty };
     formation.instances.append(self.alloc, instance) catch unreachable;
     return instance;
@@ -651,20 +695,18 @@ pub fn formationCallResult(self: *Lowering, u: UniqueLambda, args: []const *cons
 /// The function of a written literal whose env type is known but whose literal
 /// has not lowered yet: a member holding it may compile first.
 pub fn materializeLambdaFunction(self: *Lowering, env_ty: TypeId) ?UniqueLambda {
-    const lam = self.env_lambdas.get(env_ty) orelse return null;
+    const written = self.env_lambdas.get(env_ty) orelse return null;
+    const lam = written.lam;
     if (hasFormationParam(lam)) return formationLambda(self, lam, env_ty, null);
     if (self.materializing_lambdas.contains(env_ty)) return null;
     self.materializing_lambdas.put(env_ty, {}) catch {};
     defer _ = self.materializing_lambdas.remove(env_ty);
-    var buf: [64]u8 = undefined;
-    const name = std.fmt.bufPrint(&buf, "__lambda_{d}", .{self.block_counter}) catch "__lambda";
-    self.block_counter += 1;
     const saved_target = self.target_type;
     self.target_type = null;
     defer self.target_type = saved_target;
     var nested_guard = Lowering.NestedBodyGuard.enterKept(self);
     defer nested_guard.restore();
-    const fnp = lowerLambdaFunction(self, lam, name, env_ty, self.env_lambda_sigs.get(env_ty), .literal);
+    const fnp = lowerLambdaFunction(self, lam, .{ .written = written.source_file }, env_ty, self.env_lambda_sigs.get(env_ty), .literal);
     const u = UniqueLambda{ .func = .{ .lowered = fnp.func_id }, .params = fnp.user_params, .ret = fnp.ret_ty };
     self.unique_lambdas.put(env_ty, u) catch {};
     return u;
@@ -686,15 +728,12 @@ pub fn lambdaEnvType(self: *Lowering, lam: *const ast.Lambda) ?TypeId {
         if (ty == .unresolved) return null;
         fields[i] = .{ .name = self.module.types.internString(f.name), .ty = ty };
     }
-    var env_buf: [64]u8 = undefined;
-    const env_name = std.fmt.bufPrint(&env_buf, "__env_{d}", .{self.block_counter}) catch "__env";
-    self.block_counter += 1;
     const ty = self.module.types.intern(.{ .@"struct" = .{
-        .name = self.module.types.internString(env_name),
+        .name = self.module.types.internString(literalName(self, "__env", lam, self.current_source_file)),
         .fields = fields,
     } });
     self.lambda_env_types.put(key, ty) catch {};
-    self.env_lambdas.put(ty, lam) catch {};
+    self.env_lambdas.put(ty, .{ .lam = lam, .source_file = self.current_source_file }) catch {};
     if (self.lambda_sig_target) |sig| self.env_lambda_sigs.put(ty, sig) catch @panic("out of memory");
     return ty;
 }
@@ -745,11 +784,6 @@ pub fn lowerLambdaTyped(self: *Lowering, lam: *const ast.Lambda, kind: LambdaKin
     // lowering of it.
     var nested_guard = if (kind == .literal and lam.has_env) Lowering.NestedBodyGuard.enterKept(self) else Lowering.NestedBodyGuard.enter(self);
     defer nested_guard.restore();
-
-    // Lower the lambda body as a new anonymous function
-    var buf: [64]u8 = undefined;
-    const name = std.fmt.bufPrint(&buf, "__lambda_{d}", .{self.block_counter}) catch "__lambda";
-    self.block_counter += 1;
 
     // A recipe's body is an expression the compiler moved, so its free names
     // are collected from the frame that still holds them. A written literal is
@@ -803,17 +837,14 @@ pub fn lowerLambdaTyped(self: *Lowering, lam: *const ast.Lambda, kind: LambdaKin
                 .ty = cap.ty,
             };
         }
-        var env_buf: [64]u8 = undefined;
-        const env_name = std.fmt.bufPrint(&env_buf, "__env_{d}", .{self.block_counter}) catch "__env";
-        self.block_counter += 1;
-        const env_name_id = self.module.types.internString(env_name);
+        const env_name_id = self.module.types.internString(literalName(self, "__env", lam, self.current_source_file));
         env_struct_ty = self.module.types.intern(.{ .@"struct" = .{
             .name = env_name_id,
             .fields = env_field_data,
         } });
         if (kind == .literal and (lam.has_env or hasFormationParam(lam))) {
             self.lambda_env_types.put(memo_key, env_struct_ty) catch {};
-            self.env_lambdas.put(env_struct_ty, lam) catch {};
+            self.env_lambdas.put(env_struct_ty, .{ .lam = lam, .source_file = self.current_source_file }) catch {};
             if (sig_target) |sig| self.env_lambda_sigs.put(env_struct_ty, sig) catch @panic("out of memory");
         }
     }
@@ -827,7 +858,7 @@ pub fn lowerLambdaTyped(self: *Lowering, lam: *const ast.Lambda, kind: LambdaKin
     const fnp: LambdaFn = if (is_unique and kind == .literal and lam.has_env and self.unique_lambdas.get(env_struct_ty) != null) blk: {
         const u = self.unique_lambdas.get(env_struct_ty).?;
         break :blk .{ .func_id = u.func.lowered, .user_params = u.params, .ret_ty = u.ret, .wants_ctx = self.implicit_ctx_enabled };
-    } else lowerLambdaFunction(self, lam, name, env_struct_ty, sig_target, kind);
+    } else lowerLambdaFunction(self, lam, .{ .written = self.current_source_file }, env_struct_ty, sig_target, kind);
     const func_id = fnp.func_id;
     const ret_ty = fnp.ret_ty;
 
@@ -921,17 +952,22 @@ fn liftedEnv(self: *Lowering, callee_ty: TypeId, sig: CallableSig, span: ast.Spa
         .name = self.module.types.internString(lifted_callee),
         .ty = callee_ty,
     }}) catch @panic("out of memory");
-    const env_name = std.fmt.allocPrint(self.alloc, "__lift_{d}", .{self.block_counter}) catch @panic("out of memory");
-    self.block_counter += 1;
     const env_ty = self.module.types.intern(.{ .@"struct" = .{
-        .name = self.module.types.internString(env_name),
+        .name = self.module.types.internString(liftedName(self, callee_ty)),
         .fields = fields,
     } });
     const ret_ty = self.module.types.internFailable(sig.ret, self.module.types.emptyErrorSet());
-    self.env_lambdas.put(env_ty, lam) catch @panic("out of memory");
+    self.env_lambdas.put(env_ty, .{ .lam = lam, .source_file = src }) catch @panic("out of memory");
     self.env_lambda_sigs.put(env_ty, .{ .params = sig.params, .ret = ret_ty }) catch @panic("out of memory");
     self.lifted_callables.put(callee_ty, env_ty) catch @panic("out of memory");
     return env_ty;
+}
+
+/// The name of the lifted callable over `callee_ty`, its env struct's and its
+/// function's alike: one lifted callable serves every site, so its callee type
+/// is all that names it.
+fn liftedName(self: *Lowering, callee_ty: TypeId) []const u8 {
+    return std.fmt.allocPrint(self.alloc, "__lift_{s}", .{self.mangleTypeName(callee_ty)}) catch @panic("out of memory");
 }
 
 /// The function of a lifted callable. It reads no binding of the site that
@@ -942,9 +978,7 @@ fn lowerLiftedFunction(self: *Lowering, env_ty: TypeId) void {
     const saved_target = self.target_type;
     self.target_type = null;
     defer self.target_type = saved_target;
-    const name = std.fmt.allocPrint(self.alloc, "__lift_{d}", .{self.block_counter}) catch @panic("out of memory");
-    self.block_counter += 1;
-    const fnp = lowerLambdaFunction(self, self.env_lambdas.get(env_ty).?, name, env_ty, self.env_lambda_sigs.get(env_ty).?, .literal);
+    const fnp = lowerLambdaFunction(self, self.env_lambdas.get(env_ty).?.lam, .{ .given = self.module.types.getString(self.module.types.get(env_ty).@"struct".name) }, env_ty, self.env_lambda_sigs.get(env_ty).?, .literal);
     self.unique_lambdas.put(env_ty, .{ .func = .{ .lowered = fnp.func_id }, .params = fnp.user_params, .ret = fnp.ret_ty }) catch @panic("out of memory");
 }
 
@@ -1113,8 +1147,8 @@ pub fn createBareFnTrampoline(self: *Lowering, bare_func_id: FuncId, closure_inf
     // Generate unique trampoline name
     const bare_func = self.module.functions.items[bare_func_id.index()];
     const bare_name = self.module.types.getString(bare_func.name);
-    var name_buf: [128]u8 = undefined;
-    const tramp_name = std.fmt.bufPrint(&name_buf, "__tramp_{s}", .{bare_name}) catch "__tramp";
+    const tramp_name = std.fmt.allocPrint(self.alloc, "__tramp_{s}", .{bare_name}) catch @panic("out of memory");
+    defer self.alloc.free(tramp_name);
     const tramp_name_id = self.module.types.internString(tramp_name);
 
     // Create function
@@ -1185,8 +1219,8 @@ pub fn createClosureToBareFnAdapter(self: *Lowering, closure_func_id: FuncId, fn
 
     const closure_func = self.module.functions.items[closure_func_id.index()];
     const closure_name = self.module.types.getString(closure_func.name);
-    var name_buf: [128]u8 = undefined;
-    const adapter_name = std.fmt.bufPrint(&name_buf, "__cl2fn_{s}", .{closure_name}) catch "__cl2fn";
+    const adapter_name = std.fmt.allocPrint(self.alloc, "__cl2fn_{s}", .{closure_name}) catch @panic("out of memory");
+    defer self.alloc.free(adapter_name);
     const adapter_name_id = self.module.types.internString(adapter_name);
 
     const owned_params = self.alloc.dupe(inst_mod.Function.Param, params.items) catch unreachable;

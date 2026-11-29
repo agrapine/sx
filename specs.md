@@ -6260,7 +6260,9 @@ response := format(...);       // mutable, runtime
 `@isComptime() -> bool` answers which machine is running the code: `true` under
 the comptime evaluator, `false` in compiled code. One lowered body serves both
 stages, so the answer is the backend's rather than a fold — in the binary the
-call folds to `false` and a `if @isComptime() { … }` branch is dead. It carries
+call folds to `false`. The arm of `if @isComptime() { … }` is not compiled
+into the binary, and a function that only such an arm calls is not in the
+runtime call graph, so the arm can call a compile-time-only intrinsic. It carries
 the `@` sigil: a compiler-maintained contract (§Lexical Structure, The `@`
 namespace) declared by `modules/std/core.sx`, which uses it in `@panic` to exit
 the compiler where a compiled panic aborts.
@@ -6380,12 +6382,17 @@ A scope is not a value: `x := geo` is an error. A binding such as
 `ui :: gfx.widgets.ui;` aliases a scope. `impl` heads accept qualified paths:
 `impl http.TlsAcceptor for MyServer` and `impl P for geo.Vec2`.
 
-Scope qualification does not enter link or runtime symbol names; those names
-are bare. Entry-point selection and export collisions follow the program's
-ordinary rules. `@typeName` and diagnostics use the bare declared name, and
-every registered type participates in the runtime type tables. An `impl` is
-visible by reachability of its declaring file. `@context.extend` contributes
-to the program-wide Context (§5).
+Scope qualification does not enter link or runtime symbol names. A function has
+its bare name, or the name it gives, as its symbol when it is `extern` or
+`export`, or when the OS or a runtime calls it: `main`, `JNI_OnLoad`, a
+`Java_…` JNI method, and the implementation of an Objective-C method. The
+symbol of any other function is `sx.` followed by its name. No C symbol has
+that name, so no C function and no runtime call that LLVM emits by name
+(`round` for `llvm.round`, `memcpy`) binds to it. Entry-point selection and
+export collisions follow the program's ordinary rules. `@typeName` and
+diagnostics use the bare declared name, and every registered type participates
+in the runtime type tables. An `impl` is visible by reachability of its
+declaring file. `@context.extend` contributes to the program-wide Context (§5).
 
 ### Identity and Scope Views
 
@@ -6939,7 +6946,16 @@ are the per-target predicates over `targetTriple`. Strings are `""` when unset.
 
 The bundler is implemented in sx; its calls into `fs.sx` / `process.sx`
 work both at runtime through the dynamic linker and at `@run` / post-link
-through the host-FFI dispatch in
+on the machine that runs the compiler. At compile time each `fs` function and
+`fs.File` method takes its `if @isComptime()` arm, which calls the
+`@comptimeFs*` intrinsics of
+[library/modules/std/fs/comptime.sx](library/modules/std/fs/comptime.sx). The
+comptime evaluator services them on the libc of that machine, with its flags,
+layouts and errno, whatever the target of the build: a `@run` of an Android or
+Windows build on a macOS host reads and writes the macOS files as a macOS
+build does. A host error becomes the member of the same name of the
+intrinsic's error set, else its `Unexpected` member with the host errno. Any other
+extern call at compile time goes through the host-FFI dispatch in
 [src/ir/host_ffi.zig](src/ir/host_ffi.zig) (a `dlsym(RTLD_DEFAULT)` +
 arity-switched cdecl trampoline).
 

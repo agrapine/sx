@@ -29,14 +29,30 @@
 // does nothing more. A host's own pinch, a trackpad's, reaches the pinch
 // region under its position at its start, and that region until it ends.
 //
+// A secondary button that goes down over a context region opens the top one
+// there, and the pointer does nothing more. A touch or a pen that goes down
+// over one and holds still for `LONG_PRESS_NS` opens it too, and lets go of
+// its tap, its drag and its pan.
+//
+// A mouse whose primary button goes down over a select region, on no hit
+// or pan region declared over it, presses it, and its moves drag it from
+// the time it leaves the slop until the up: the tap is cancelled then, and
+// the pointer drags no scroll region and pans no pan region. Presses that
+// follow each other within `DOUBLE_CLICK_NS` and the slop at one region
+// count as two and three clicks. A touch or a pen that goes down over one
+// and holds still for `LONG_PRESS_NS`, where no context region opens, holds
+// it, lets go of its tap, its drag and its pan, and drags it with every move
+// until the up. One that lifts inside the slop before it holds taps it.
+//
 // A region serves one pointer at a time. A pointer that goes down and makes
 // no pinch takes no hit, scroll or pan region where another pointer holds
 // one under it: the top hit region, the top scroll region, or a pan region
 // that pointer pans or may still pan from its down point.
 //
-// A tap is what this router recognizes. A point whose policy is `.fail` is
-// transparent there, so the probe continues down the paint-ordered stack; any
-// other non-`.tap` policy takes the point without taps.
+// A tap is what this router recognizes on a hit region. A point whose policy
+// is `.fail` is transparent there, so the probe continues down the
+// paint-ordered stack; any other non-`.tap` policy takes the point without
+// taps.
 //
 // A pointer that hovers, a mouse or a pen, is over the root wherever its
 // latest event put it, pressed or not, until it leaves; a touch is over
@@ -54,9 +70,13 @@
 @import "modules/ui/fluent/frame.sx";
 
 // How far a pointer travels from its down point before it is a drag or a pan.
-private DRAG_SLOP :: 8.0;
+DRAG_SLOP :: 8.0;
+// The most time between two presses that count as one more click.
+DOUBLE_CLICK_NS :: 500_000_000;
 // A release this long after the last move carries no velocity.
 private PAN_HOLD_NS :: 100_000_000;
+// How long a touch or a pen holds still before it opens a context region.
+LONG_PRESS_NS :: 500_000_000;
 
 // A component wrapped in its own hit region. The child is stored inline at its
 // own type, so an interactive element is one value and the calls into it stay
@@ -132,10 +152,14 @@ HitTarget :: struct {
 
 // One live pointer: the hit region it may tap and the scroll region it may
 // drag, either of which may be missing, whether a pan region lay under its
-// down point, the pan region that took it, and whether a pinch region lay
-// under its down point. `inside` follows the pointer off and back onto its
+// down point, the pan region that took it, whether a pinch region lay under
+// its down point, and whether a long press there may still open a context
+// region. `inside` follows the pointer off and back onto its
 // hit region, and only an up taken inside taps; a drag or a pan turns it off
-// for good. `at` is where the pointer is.
+// for good. `at` is where the pointer is. `selector` is the select region
+// under its down point: `holdable` while a long press may still hold it, and
+// `selecting` once the pointer presses or holds it, `selectMoved` once that
+// drag left the slop.
 private PointerSequence :: struct {
     pointer: PointerId = .{ value = 0 };
     element: ?u64 = null;
@@ -143,6 +167,12 @@ private PointerSequence :: struct {
     pannable: bool = false;
     pan: ?u64 = null;
     pinchable: bool = false;
+    contextable: bool = false;
+    selector: ?u64 = null;
+    holdable: bool = false;
+    selecting: bool = false;
+    selectMoved: bool = false;
+    downNs: i64 = 0;
     down: Point = .{ x = 0.0, y = 0.0 };
     at: Point = .{ x = 0.0, y = 0.0 };
     last: Point = .{ x = 0.0, y = 0.0 };
@@ -192,13 +222,23 @@ private PinchFinger :: struct {
 // Whether a pointer that moved `d` from its down point moved `direction`,
 // more along it than across it.
 private panClaims :: (direction: PanDirection, d: Point) -> bool {
-    across := if d.y < 0.0 then 0.0 - d.y else d.y;
-    along := match direction {
-        case .right: d.x;
-        case .left: 0.0 - d.x;
-        case .horizontal: if d.x < 0.0 then 0.0 - d.x else d.x;
-    };
-    along > across
+    dx := if d.x < 0.0 then 0.0 - d.x else d.x;
+    dy := if d.y < 0.0 then 0.0 - d.y else d.y;
+    match direction {
+        case .right: d.x > dy;
+        case .left: 0.0 - d.x > dy;
+        case .horizontal: dx > dy;
+        case .down: d.y > dx;
+        case .any: true;
+    }
+}
+
+// The presses a mouse made at one select region in a row.
+private ClickRun :: struct {
+    region: u64;
+    at: Point;
+    timeNs: i64;
+    count: i64;
 }
 
 Router :: struct {
@@ -212,6 +252,7 @@ Router :: struct {
     under: ?u64 = null;
     // The pinch region a host's own pinch reaches until it ends.
     hostPinch: ?u64 = null;
+    clicks: ?ClickRun = null;
 
     init :: (gpa: Allocator) -> Router => .{ sequences = .{ allocator = gpa }, pinches = .{ allocator = gpa } };
 
@@ -225,7 +266,15 @@ Router :: struct {
             s: *PointerSequence = *self.sequences.items[i];
             if e := s.element { if !Router.declares(snap, e) { s.element = null; } }
             if sc := s.scroller { if !Router.declaresScroll(snap, sc) { s.scroller = null; } }
-            gone := s.element == null and s.scroller == null and !s.pannable and !s.pinchable;
+            if s.contextable and self.contextAt(s.down) == null { s.contextable = false; }
+            if sl := s.selector {
+                if !Router.declaresSelect(snap, sl) {
+                    s.selector = null;
+                    s.holdable = false;
+                    s.selecting = false;
+                }
+            }
+            gone := s.element == null and s.scroller == null and !s.pannable and !s.pinchable and !s.contextable and s.selector == null;
             if pn := s.pan {
                 gone = !Router.declaresPan(snap, pn);
             } else if s.dragging {
@@ -270,6 +319,13 @@ Router :: struct {
         false
     }
 
+    declaresSelect :: (snap: *CommittedUiSnapshot, id: u64) -> bool {
+        for r in snap.selectList {
+            if r.id == id then return true
+        }
+        false
+    }
+
     declaresPinch :: (snap: *CommittedUiSnapshot, id: u64) -> bool {
         for r in snap.pinchList {
             if r.id == id then return true
@@ -308,6 +364,92 @@ Router :: struct {
             i -= 1;
         }
         null
+    }
+
+    // The top context region at a point.
+    contextAt :: (self: *Router, p: Point) -> ?*ContextRegion {
+        i := self.snap.contextList.len - 1;
+        while i >= 0 {
+            r: *ContextRegion = *self.snap.contextList.items[i];
+            if r.frame.contains(p) { return r; }
+            i -= 1;
+        }
+        null
+    }
+
+    // The top select region at a point, unless a hit or a pan region
+    // declared over it lies there.
+    selectAt :: (self: *Router, p: Point) -> ?u64 {
+        if self.snap == null then return null;
+        i := self.snap.selectList.len - 1;
+        while i >= 0 {
+            r: *SelectRegion = *self.snap.selectList.items[i];
+            if r.frame.contains(p) {
+                j := self.snap.hitList.len - 1;
+                while j >= r.hitsBefore {
+                    h: *HitRegion = *self.snap.hitList.items[j];
+                    if h.frame.contains(p) {
+                        allowed : HitPolicy = .tap;
+                        if pf := h.policy { allowed = pf(p); }
+                        if allowed != .fail then return null;
+                    }
+                    j -= 1;
+                }
+                j = self.snap.panList.len - 1;
+                while j >= r.pansBefore {
+                    if self.snap.panList.items[j].frame.contains(p) then return null;
+                    j -= 1;
+                }
+                return r.id;
+            }
+            i -= 1;
+        }
+        null
+    }
+
+    // Counts a mouse press at the select region `id` with the presses just
+    // before it there.
+    click :: (self: *Router, id: u64, p: Point, timeNs: i64) -> i64 {
+        count : i64 = 1;
+        if run := self.clicks {
+            if run.region == id and timeNs - run.timeNs <= DOUBLE_CLICK_NS and p.distance(run.at) <= DRAG_SLOP {
+                count = if run.count >= 3 then 1 else run.count + 1;
+            }
+        }
+        self.clicks = ClickRun{ region = id, at = p, timeNs = timeNs, count = count };
+        count
+    }
+
+    // Opens what a long press on a pointer that held still since its down
+    // opens, once it has held for `LONG_PRESS_NS`: the context region under
+    // it, else the select region under it.
+    tick :: (self: *Router, nowNs: i64) {
+        if self.snap == null then return;
+        for *s in self.sequences {
+            if nowNs - s.downNs < LONG_PRESS_NS then continue;
+            if s.contextable {
+                s.contextable = false;
+                if r := self.contextAt(s.down) {
+                    s.element = null;
+                    s.inside = false;
+                    s.scroller = null;
+                    s.pannable = false;
+                    s.holdable = false;
+                    r.onContext(s.down);
+                    continue;
+                }
+            }
+            if s.holdable {
+                s.holdable = false;
+                s.element = null;
+                s.inside = false;
+                s.scroller = null;
+                s.pannable = false;
+                s.selecting = true;
+                s.selectMoved = true;
+                self.select(s.selector?!, .hold, s.down, s.pointer, 1, false, nowNs);
+            }
+        }
     }
 
     // Whether a pan region lies under a point.
@@ -385,6 +527,9 @@ Router :: struct {
         }
         if o.dragging {
             self.scroll(o.scroller?!, .cancel, Point.zero(), p.header.timeNs)
+        }
+        if o.selecting {
+            self.select(o.selector?!, .cancel, o.at, o.pointer, 1, false, p.header.timeNs)
         }
         g := Pinch{
             region = pair.region,
@@ -506,6 +651,18 @@ Router :: struct {
         }
     }
 
+    // Hands a selection to the select region the CURRENT snapshot carries for
+    // `id`.
+    select :: (self: *Router, id: u64, phase: SelectPhase, at: Point, pointer: PointerId, clicks: i64, extend: bool, timeNs: i64) {
+        for r in self.snap.selectList {
+            if r.id == id {
+                g := SelectGesture{ phase = phase, at = at, pointer = pointer, clicks = clicks, extend = extend, timeNs = timeNs };
+                r.onSelect(*g);
+                return;
+            }
+        }
+    }
+
     // Hands a pinch to the pinch region the CURRENT snapshot carries for `id`.
     pinch :: (self: *Router, id: u64, phase: PinchPhase, scale: f32, midpoint: Point, timeNs: i64) {
         for r in self.snap.pinchList {
@@ -552,6 +709,13 @@ Router :: struct {
                 }
             }
             case .pointerDown: |p| {
+                if p.button == .secondary {
+                    if r := self.contextAt(p.position) {
+                        self.drop(p.pointer, p.header.timeNs);
+                        r.onContext(p.position);
+                        return;
+                    }
+                }
                 element : ?u64 = null;
                 if t := self.hitTop(p.position) {
                     if t.policy == .tap { element = t.id; }
@@ -559,7 +723,10 @@ Router :: struct {
                 scroller := self.scrollTop(p.position);
                 pannable := self.pannableAt(p.position);
                 pinchable := self.pinchTop(p.position) != null;
-                if element == null and scroller == null and !pannable and !pinchable then return;
+                contextable := p.kind != .mouse and self.contextAt(p.position) != null;
+                selector : ?u64 = null;
+                if p.kind != .mouse or p.button == .primary { selector = self.selectAt(p.position); }
+                if element == null and scroller == null and !pannable and !pinchable and !contextable and selector == null then return;
                 self.drop(p.pointer, p.header.timeNs);
                 if pinchable {
                     if pair := self.pinchPair(p.position) {
@@ -572,6 +739,13 @@ Router :: struct {
                     element = null;
                     scroller = null;
                     pannable = false;
+                    contextable = false;
+                    selector = null;
+                }
+                pressing := p.kind == .mouse and selector != null;
+                if pressing {
+                    scroller = null;
+                    pannable = false;
                 }
                 self.sequences.append(.{
                     pointer = p.pointer,
@@ -579,12 +753,22 @@ Router :: struct {
                     scroller = scroller,
                     pannable = pannable,
                     pinchable = pinchable,
+                    contextable = contextable,
+                    selector = selector,
+                    holdable = p.kind != .mouse and selector != null,
+                    selecting = pressing,
+                    downNs = p.header.timeNs,
                     down = p.position,
                     at = p.position,
                     last = p.position,
                     lastNs = p.header.timeNs,
                     inside = element != null,
-                })
+                });
+                if pressing {
+                    sl := selector?!;
+                    self.select(sl, .press, p.position, p.pointer, self.click(sl, p.position, p.header.timeNs),
+                        p.header.modifiers.shift, p.header.timeNs)
+                }
             }
             case .pointerMove: |p| {
                 if pf := self.findPinch(p.pointer) {
@@ -596,6 +780,22 @@ Router :: struct {
                 i := self.find(p.pointer) ?? return;
                 s: *PointerSequence = *self.sequences.items[i];
                 s.at = p.position;
+                if p.position.distance(s.down) > DRAG_SLOP {
+                    s.contextable = false;
+                    s.holdable = false;
+                }
+                if s.selecting {
+                    if !s.selectMoved {
+                        if p.position.distance(s.down) <= DRAG_SLOP {
+                            if e := s.element { s.inside = self.covers(p.position, e); }
+                            return;
+                        }
+                        s.selectMoved = true;
+                        s.inside = false;
+                    }
+                    self.select(s.selector?!, .drag, p.position, p.pointer, 1, false, p.header.timeNs);
+                    return;
+                }
                 if s.dragging {
                     self.scroll(s.scroller?!, .dragMove, p.position.sub(s.last), p.header.timeNs);
                     s.last = p.position;
@@ -648,6 +848,11 @@ Router :: struct {
                     self.pan(pn, .ended, p.position.sub(s.down), v, p.header.timeNs);
                     return;
                 }
+                if s.selecting {
+                    self.select(s.selector?!, .release, p.position, p.pointer, 1, false, p.header.timeNs);
+                } else if s.holdable {
+                    self.select(s.selector?!, .tap, p.position, p.pointer, 1, false, p.header.timeNs);
+                }
                 if e := s.element {
                     if s.inside and self.covers(p.position, e) {
                         self.snap.activate(e);
@@ -667,6 +872,9 @@ Router :: struct {
                 }
                 if pn := s.pan {
                     self.pan(pn, .cancelled, s.last.sub(s.down), Point.zero(), p.header.timeNs)
+                }
+                if s.selecting {
+                    self.select(s.selector?!, .cancel, p.position, p.pointer, 1, false, p.header.timeNs)
                 }
             }
             else: {}

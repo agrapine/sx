@@ -689,6 +689,9 @@ pub const LambdaOwner = union(enum) { instance: u32, function: ?FuncId };
 /// A literal belongs to the body forming it, including inside initializer thunks.
 pub const LambdaKey = struct { lam: *const ast.Lambda, owner: LambdaOwner };
 
+/// A written literal an env type was named for, and the file it is written in.
+pub const EnvLambda = struct { lam: *const ast.Lambda, source_file: ?[]const u8 };
+
 /// How many `poison`s a body holds that no reported error explains, and where
 /// the first one is.
 pub const PoisonSite = struct {
@@ -776,6 +779,8 @@ pub const Lowering = struct {
     /// of typing that operand's subtree.
     lowered_operation: ?LoweredOperation = null,
     block_counter: u32 = 0,
+    /// How many times each name `lower_closure.literalName` gave was asked again.
+    literal_names: std.StringHashMapUnmanaged(u32) = .empty,
     comptime_counter: u32 = 0,
     /// Hands out `BindingId`s to every scope this lowering builds. It is NOT
     /// part of the per-body state the nested-body guards save and restore: an
@@ -1145,7 +1150,7 @@ pub const Lowering = struct {
     /// The inline call of a comptime function being typed or lowered.
     inline_call: ?lower_returns.InlineCall = null,
     /// The literal each such env type was named for.
-    env_lambdas: std.AutoHashMap(TypeId, *const ast.Lambda),
+    env_lambdas: std.AutoHashMap(TypeId, EnvLambda),
     /// The callable signature each such literal was formed against, which a
     /// function materialized from its env type types its parameters from.
     env_lambda_sigs: std.AutoHashMap(TypeId, lower_closure.CallableSig),
@@ -2310,7 +2315,7 @@ pub const Lowering = struct {
             .lambda_env_types = std.AutoHashMap(LambdaKey, TypeId).init(module.alloc),
             .init_recipe_owners = std.AutoHashMap(FuncId, LambdaOwner).init(module.alloc),
             .instance_owners = instances.Cache(u32).init(module.alloc),
-            .env_lambdas = std.AutoHashMap(TypeId, *const ast.Lambda).init(module.alloc),
+            .env_lambdas = std.AutoHashMap(TypeId, EnvLambda).init(module.alloc),
             .env_lambda_sigs = std.AutoHashMap(TypeId, lower_closure.CallableSig).init(module.alloc),
             .materializing_lambdas = std.AutoHashMap(TypeId, void).init(module.alloc),
             .alias_cycle_diagnosed = std.AutoHashMap(usize, void).init(module.alloc),
