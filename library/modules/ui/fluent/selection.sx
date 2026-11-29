@@ -1,0 +1,472 @@
+// The fluent library's selection of text that is not editable.
+//
+// `selectable(view)` is a selection area. Each `Label` and `RichLabel` drawn
+// in it declares its text to it, in reading order, and a selection runs from
+// a byte of one of those texts to a byte of the same or a later one, over
+// the runs of each text and the texts between. A root holds one selection:
+// one made in an area takes the place of the one before it.
+//
+// A mouse selects by its primary button: a press puts both ends at the
+// pointer, a drag takes the focus end with it, a press under shift moves the
+// focus end alone, and a second and a third click in a row select the word
+// and the paragraph under the pointer. A press on a hit or a pan region
+// declared over the area selects nothing. A touch or a pen that holds still
+// on the area for `LONG_PRESS_NS`, where no context region opens, selects the
+// word under it, and its moves take the focus end with them until it lifts.
+// A press and a hold take the focus from the element that had it.
+//
+// A selection a touch made shows two handles in UIKit's look: a bar the
+// height of the line at each end, the knob of the start's over it and the
+// knob of the end's under it. A drag on a handle moves its end, and never
+// onto the other end. Such a selection asks the host for its copy menu,
+// `SelectionOffer.menu`, while no pointer and no handle moves it.
+//
+// A tap that does not begin on a handle clears the selection, after its own
+// handler ran. With no element focused, the root's selection takes the keys
+// first: `.copy` puts the selected text on `fluentClipboard`, the texts
+// joined by a line break, `.selectAll` selects every text of its area, and
+// `.escape` clears it.
+//
+// An end names its text by its place in the area, so a selection holds
+// while the area declares its texts in the same order. One that has no text
+// left to name is cleared.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/paragraph.sx";
+@import "modules/ui/fluent/view.sx";
+@import "modules/ui/fluent/identity.sx";
+@import "modules/ui/fluent/frame.sx";
+@import "modules/ui/fluent/input.sx";
+@import "modules/ui/fluent/focus.sx";
+@import "modules/ui/fluent/environment.sx";
+@import "modules/ui/fluent/wire.sx";
+@import "modules/ui/fluent/components.sx";
+
+private HANDLE_BAR :: 2.0;
+private HANDLE_KNOB :: 10.0;
+// How far each way from a knob's center a touch takes its handle.
+private HANDLE_REACH :: 22.0;
+
+// The domain separates a handle's region ids from every other id.
+private HANDLE_DOMAIN :: "ui.fluent.selection.handle.v1";
+
+// The selection a root holds: the area it is in, its ends, and whether a
+// touch made it.
+HeldSelection :: struct {
+    area: u64;
+    ends: SelectionEnds;
+    touched: bool = false;
+}
+
+// A pointer that went down and may still come up as a tap.
+private PendingTap :: struct {
+    pointer: PointerId;
+    down: Point;
+}
+
+TextSelection :: struct {
+    // The frame the selection names its texts in; null until a frame commits.
+    snap: *CommittedUiSnapshot = null;
+    held: ?HeldSelection = null;
+    // The pointer that presses or holds an area now, and whether a pointer
+    // or a handle moves the selection now.
+    driver: ?PointerId = null;
+    moving: bool = false;
+    tap: ?PendingTap = null;
+    // Where the handle a drag moves stood as the drag began.
+    grab: Point = .{ x = 0.0, y = 0.0 };
+    // Where the committed frame drew the ends, the box of the tint that
+    // shows, and the regions of the handles, in the root's points.
+    anchorCaret: ?Frame = null;
+    focusCaret: ?Frame = null;
+    bounds: ?Frame = null;
+    anchorHandle: ?Frame = null;
+    focusHandle: ?Frame = null;
+
+    // What the frame about to render writes again.
+    beginProject :: (self: *TextSelection) {
+        self.anchorCaret = null;
+        self.focusCaret = null;
+        self.bounds = null;
+        self.anchorHandle = null;
+        self.focusHandle = null;
+    }
+
+    // Points the selection at the frame that just committed, and holds each
+    // end inside the texts that frame declares.
+    observe :: (self: *TextSelection, snap: *CommittedUiSnapshot) {
+        self.snap = snap;
+        held := self.held ?? return;
+        count := self.countOf(held.area);
+        if count == 0 {
+            self.clear();
+            return;
+        }
+        held.ends.anchor = self.within(held.area, count, held.ends.anchor);
+        held.ends.focus = self.within(held.area, count, held.ends.focus);
+        self.held = held;
+    }
+
+    clear :: (self: *TextSelection) {
+        self.held = null;
+        self.driver = null;
+        self.moving = false;
+    }
+
+    // Whether it holds no text.
+    empty :: (self: *TextSelection) -> bool {
+        held := self.held ?? return true;
+        held.ends.empty()
+    }
+
+    // The selected text, the texts joined by a line break, in
+    // `context.allocator`'s memory.
+    text :: (self: *TextSelection) -> string {
+        held := self.held ?? return "";
+        start := held.ends.start();
+        end := held.ends.end();
+        out := List(u8){};
+        k : i64 = 0;
+        for t in self.snap.selectableList {
+            if t.area != held.area { continue; }
+            if k >= start.text and k <= end.text {
+                if k > start.text { out.append('\n'); }
+                lo := if k == start.text then math.min(start.byte, t.text.len) else 0;
+                hi := if k == end.text then math.min(end.byte, t.text.len) else t.text.len;
+                for b in t.text[lo..hi] { out.append(b); }
+            }
+            k += 1;
+        }
+        out.items
+    }
+
+    // What a host's copy menu serves: null while nothing is selected.
+    offer :: (self: *TextSelection) -> ?SelectionOffer {
+        held := self.held ?? return null;
+        if held.ends.empty() { return null; }
+        SelectionOffer{
+            frame = self.bounds,
+            menu = held.touched and !self.moving and self.bounds != null,
+            whole = self.whole(held),
+        }
+    }
+
+    whole :: (self: *TextSelection, held: HeldSelection) -> bool {
+        count := self.countOf(held.area);
+        last := self.textOf(held.area, count - 1) ?? return false;
+        start := held.ends.start();
+        end := held.ends.end();
+        start.text == 0 and start.byte == 0 and end.text == count - 1 and end.byte >= last.text.len
+    }
+
+    selectAll :: (self: *TextSelection, area: u64, touched: bool) {
+        count := self.countOf(area);
+        last := self.textOf(area, count - 1) ?? return;
+        self.held = HeldSelection{
+            area = area,
+            ends = .{ anchor = .{ text = 0, byte = 0 }, focus = .{ text = count - 1, byte = last.text.len } },
+            touched = touched,
+        };
+    }
+
+    // How many texts the area `area` declares in the committed frame.
+    countOf :: (self: *TextSelection, area: u64) -> i64 {
+        if self.snap == null then return 0;
+        n : i64 = 0;
+        for t in self.snap.selectableList {
+            if t.area == area { n += 1; }
+        }
+        n
+    }
+
+    // The text at place `k` of the area `area` in the committed frame.
+    textOf :: (self: *TextSelection, area: u64, k: i64) -> ?*SelectableText {
+        if self.snap == null or k < 0 then return null;
+        n : i64 = 0;
+        for *t in self.snap.selectableList {
+            if t.area != area { continue; }
+            if n == k { return t; }
+            n += 1;
+        }
+        null
+    }
+
+    within :: (self: *TextSelection, area: u64, count: i64, p: SelectionPoint) -> SelectionPoint {
+        k := math.min(math.max(p.text, 0), count - 1);
+        t := self.textOf(area, k)?!;
+        SelectionPoint{ text = k, byte = math.min(math.max(p.byte, 0), t.text.len) }
+    }
+
+    // The caret byte nearest to `p`, in root points, among the texts of the
+    // area: in the text whose frame holds `p`, else in the first text in
+    // reading order that `p` is not below, at its start where `p` is above
+    // it; past them all, the end of the last.
+    pointAt :: (self: *TextSelection, area: u64, p: Point) -> ?SelectionPoint {
+        if self.snap == null then return null;
+        k : i64 = 0;
+        for *t in self.snap.selectableList {
+            if t.area != area { continue; }
+            if t.frame.contains(p) { return SelectionPoint{ text = k, byte = layoutOf(t).indexAt(p.sub(t.frame.origin)) }; }
+            k += 1;
+        }
+        k = 0;
+        last : ?SelectionPoint = null;
+        for *t in self.snap.selectableList {
+            if t.area != area { continue; }
+            if p.y < t.frame.origin.y { return SelectionPoint{ text = k, byte = 0 }; }
+            if p.y <= t.frame.maxY() { return SelectionPoint{ text = k, byte = layoutOf(t).indexAt(p.sub(t.frame.origin)) }; }
+            last = SelectionPoint{ text = k, byte = t.text.len };
+            k += 1;
+        }
+        last
+    }
+
+    // The ends of the word, or of the one scalar that is not of a word, under
+    // `p`; with `paragraph`, of the line-break-delimited paragraph under it.
+    around :: (self: *TextSelection, area: u64, p: Point, paragraph: bool) -> ?SelectionEnds {
+        at := self.pointAt(area, p) ?? return null;
+        t := self.textOf(area, at.text)?!;
+        text := t.text;
+        if t.frame.contains(p) { at.byte = layoutOf(t).clusterAt(p.sub(t.frame.origin)); }
+        if text.len == 0 { return SelectionEnds{ anchor = at, focus = at }; }
+        b := math.min(at.byte, text.len - 1);
+        lo := b;
+        hi := b;
+        if paragraph {
+            if text[b] == '\n' and b > 0 { lo = b - 1; hi = b - 1; }
+            while lo > 0 and text[lo - 1] != '\n' { lo -= 1; }
+            while hi < text.len and text[hi] != '\n' { hi += 1; }
+        } else if wordByte(text[b]) {
+            while lo > 0 and wordByte(text[lo - 1]) { lo -= 1; }
+            while hi < text.len and wordByte(text[hi]) { hi += 1; }
+        } else {
+            hi = b + 1;
+        }
+        SelectionEnds{ anchor = .{ text = at.text, byte = lo }, focus = .{ text = at.text, byte = hi } }
+    }
+
+    // What the area `area` hands on from its select region.
+    select :: (self: *TextSelection, area: u64, g: *SelectGesture) {
+        match g.phase {
+            case .press: {
+                self.take(g.pointer);
+                at := self.pointAt(area, g.at) ?? return;
+                ends := SelectionEnds{ anchor = at, focus = at };
+                if g.clicks >= 2 {
+                    ends = self.around(area, g.at, g.clicks >= 3) ?? return;
+                } else if g.extend {
+                    if held := self.held { if held.area == area { ends.anchor = held.ends.anchor; } }
+                }
+                self.held = HeldSelection{ area = area, ends = ends };
+            }
+            case .hold: {
+                self.take(g.pointer);
+                ends := self.around(area, g.at, false) ?? return;
+                self.held = HeldSelection{ area = area, ends = ends, touched = true };
+            }
+            case .drag: {
+                held := self.held ?? return;
+                if held.area != area { return; }
+                held.ends.focus = self.pointAt(area, g.at) ?? return;
+                self.held = held;
+            }
+            case .release: self.letGo();
+            case .cancel: self.letGo();
+        }
+    }
+
+    // `pointer` presses or holds an area: it is no tap, and the focus goes.
+    take :: (self: *TextSelection, pointer: PointerId) {
+        self.driver = pointer;
+        self.moving = true;
+        self.tap = null;
+        if context.fluentFocus != null { context.fluentFocus.clearFocus(); }
+    }
+
+    letGo :: (self: *TextSelection) {
+        self.driver = null;
+        self.moving = false;
+    }
+
+    // What the handle of the focus end, or of the anchor end, of the area's
+    // selection hands on from its pan region. `origin` is the middle of the
+    // end's caret.
+    dragHandle :: (self: *TextSelection, area: u64, focusEnd: bool, origin: Point, g: *PanGesture) {
+        if g.phase == .began {
+            self.grab = origin;
+            self.moving = true;
+        }
+        if g.phase == .ended or g.phase == .cancelled { self.moving = false; }
+        if g.phase == .cancelled { return; }
+        held := self.held ?? return;
+        if held.area != area { return; }
+        at := self.pointAt(area, self.grab.add(g.translation)) ?? return;
+        if focusEnd {
+            if at.same(held.ends.anchor) { return; }
+            held.ends.focus = at;
+        } else {
+            if at.same(held.ends.focus) { return; }
+            held.ends.anchor = at;
+        }
+        self.held = held;
+    }
+
+    // Follows each pointer, after the router took it: one that comes up as a
+    // tap, which no area pressed or held and which did not begin on a
+    // handle, clears the selection.
+    follow :: (self: *TextSelection, e: *InputEvent) {
+        match e.* {
+            case .pointerDown: |p| {
+                self.tap = null;
+                if d := self.driver { if d.value == p.pointer.value { return; } }
+                if self.onHandle(p.position) { return; }
+                self.tap = PendingTap{ pointer = p.pointer, down = p.position };
+            }
+            case .pointerMove: |p| {
+                if t := self.tap {
+                    if t.pointer.value == p.pointer.value and p.position.distance(t.down) > DRAG_SLOP { self.tap = null; }
+                }
+            }
+            case .pointerUp: |p| {
+                if t := self.tap {
+                    if t.pointer.value == p.pointer.value {
+                        self.tap = null;
+                        self.clear();
+                    }
+                }
+            }
+            case .pointerCancel: |_| { self.tap = null; }
+            else: {}
+        }
+    }
+
+    onHandle :: (self: *TextSelection, p: Point) -> bool {
+        if h := self.anchorHandle { if h.contains(p) { return true; } }
+        if h := self.focusHandle { if h.contains(p) { return true; } }
+        false
+    }
+
+    // The keys the selection takes while no element is focused; answers
+    // whether it took `e`.
+    takeKey :: (self: *TextSelection, e: *InputEvent) -> bool {
+        match e.* {
+            case .keyDown: |k| {
+                held := self.held ?? return false;
+                match k.logical {
+                    case .copy: {
+                        if held.ends.empty() { return false; }
+                        if clipboard := context.fluentClipboard { clipboard.setClipboardText(self.text()); }
+                        return true;
+                    }
+                    case .selectAll: {
+                        self.selectAll(held.area, held.touched);
+                        return true;
+                    }
+                    case .escape: {
+                        if held.ends.empty() { return false; }
+                        self.clear();
+                        return true;
+                    }
+                    else: {}
+                }
+            }
+            else: {}
+        }
+        false
+    }
+}
+
+// A byte of a word: a letter or a digit of ASCII, an underscore, or a byte
+// of a scalar past ASCII.
+private wordByte :: (b: u8) -> bool =>
+    b >= 0x80 or (b >= '0' and b <= '9') or (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_';
+
+// The paragraph a selectable text's view draws.
+private layoutOf :: (t: *SelectableText) -> *Paragraph =>
+    richParagraphFor(t.text, t.runs, t.frame.size.width, t.direction);
+
+// The root's selection, which the areas built under it select into.
+@context.extend fluentSelection: *TextSelection = null;
+
+// A view whose texts a pointer selects. The area declares its select region
+// before its child draws, so the child's own regions win the points they
+// cover, and draws a touch selection's handles over it.
+Selectable :: @OpenVariant(View) ($V: Type) {
+    child: V;
+    id: ElementId = .{};
+    selection: ?*TextSelection = null;
+    tint: Paint = palette().accent.withAlpha(SELECTION_ALPHA);
+    handleColor: Color = palette().accent;
+
+    fit :: (self: *Selectable(V), proposal: ProposedSize) -> Size {
+        self.child.fit(proposal)
+    }
+
+    layout :: (self: *Selectable(V), bounds: Frame) {
+        self.child.layout(bounds)
+    }
+
+    render :: (self: *Selectable(V), rc: *RenderContext, frame: Frame) {
+        if sel := self.selection {
+            self.renderIn(rc, frame, sel);
+        } else {
+            self.child.render(rc, frame);
+        }
+    }
+
+    renderIn :: (self: *Selectable(V), rc: *RenderContext, frame: Frame, sel: *TextSelection) {
+        area := self.id.value;
+        rc.selectRegion(area, frame, mem.closure(|g: *SelectGesture|_{ sel, area } { sel.select(area, g) }));
+        texts := SelectionScope{ area = area, tint = self.tint };
+        if held := sel.held { if held.area == area { texts.ends = held.ends; } }
+        outer := rc.selection;
+        rc.selection = *texts;
+        self.child.render(rc, frame);
+        rc.selection = outer;
+        held := sel.held ?? return;
+        if held.area != area { return; }
+        sel.anchorCaret = texts.anchorCaret;
+        sel.focusCaret = texts.focusCaret;
+        sel.bounds = texts.bounds;
+        if !held.touched or held.ends.empty() { return; }
+        focusFirst := held.ends.focus.before(held.ends.anchor);
+        if c := texts.anchorCaret { sel.anchorHandle = self.handle(rc, sel, area, false, c, !focusFirst); }
+        if c := texts.focusCaret { sel.focusHandle = self.handle(rc, sel, area, true, c, focusFirst); }
+    }
+
+    // Draws the handle of an end at its caret `caret`, the knob over the bar
+    // at the start and under it at the end, and declares its regions.
+    // Answers the frame the regions take.
+    handle :: (self: *Selectable(V), rc: *RenderContext, sel: *TextSelection, area: u64, focusEnd: bool, caret: Frame, start: bool) -> Frame {
+        x := caret.origin.x;
+        rc.addRect(Frame.make(x - HANDLE_BAR * 0.5, caret.origin.y, HANDLE_BAR, caret.size.height), self.handleColor);
+        knobY := if start then caret.origin.y - HANDLE_KNOB else caret.maxY();
+        knob := Frame.make(x - HANDLE_KNOB * 0.5, knobY, HANDLE_KNOB, HANDLE_KNOB);
+        rc.addRoundedRect(knob, self.handleColor, HANDLE_KNOB * 0.5);
+        reach := Frame.make(knob.midX() - HANDLE_REACH, knob.midY() - HANDLE_REACH, HANDLE_REACH * 2.0, HANDLE_REACH * 2.0);
+        id := handleId(area, focusEnd);
+        origin := Point{ x = caret.midX(), y = caret.midY() };
+        rc.hitRegion(id, reach);
+        rc.panRegion(id, reach, .any, mem.closure(|g: *PanGesture|_{ sel, area, focusEnd, origin } {
+            sel.dragHandle(area, focusEnd, origin, g)
+        }));
+        reach
+    }
+}
+
+private handleId :: (area: u64, focusEnd: bool) -> u64 {
+    hasher := siteHasher(area, HANDLE_DOMAIN, if focusEnd then 1 else 0);
+    hasher.state
+}
+
+// The one way a view becomes a selection area. The id is minted at THIS
+// call site.
+selectable :: (v: $V/View, site: SiteId = siteOf(@caller)) -> Selectable(V) {
+    sel : ?*TextSelection = null;
+    if context.fluentSelection != null { sel = context.fluentSelection; }
+    Selectable(V){ child = v, id = elementId(site), selection = sel }
+}

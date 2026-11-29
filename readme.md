@@ -409,6 +409,8 @@ root.clipboard = (*plat).(fluent.Clipboard);
 
 **Cut, copy and paste on UIKit** — `UIKitPlatform` is a `Clipboard` too: it reads and writes the string of the general pasteboard, and an app hands it to its `fluent.UiRoot` as an SDL app does. The view of `modules/platform/uikit_app.sx` takes the standard edit actions Cut, Copy, Paste and Select All on the session of the focused field. The system edit menu sends them, and so do ⌘X, ⌘C, ⌘V and ⌘A on a hardware keyboard. The view takes cut and copy while the field has a selection and is not secure, paste while the pasteboard holds a string, and select all while the field has text that is not all selected. It takes none while a mark is live. A tap that begins and ends on the focused field shows the edit menu at the caret, and Select All shows it again. A paste reads the pasteboard inside its action, so iOS asks the user no leave to paste.
 
+**Selecting text on UIKit** — the view takes Copy and Select All on the selection of text that is not editable that a fluent root offers, while no field has the focus. The app hands the platform what the root's selection offers after each frame, `gPlat.offerSelection(gRoot.selection.offer())`. The system edit menu shows over the selection while the offer asks for it, which a touch selection does while no finger moves it, and goes when the offer stops asking. Copy and Select All, from the menu or from ⌘C and ⌘A on a hardware keyboard, reach the root as the keys `.copy` and `.selectAll` in the next batch.
+
 **A window with no title bar on SDL** — `SdlPlatform{ titleBar = .transparent }` lays a macOS window's content under a title bar that draws its buttons alone; any other host keeps the system's title bar. `windowButtons()` gives the frame those buttons cover, in the window's points from its top-left corner, for a toolbar to keep clear of, and null where the content lies under none: below the system's title bar, in full screen, on another host. `dragRegion` answers whether a point of the content moves the window when dragged. The pointer over such a point is the window's, so the content receives a `.pointerLeave`; a gesture that began on the content keeps the pointer until its button is up. A Windows window has no drag region: SDL's hit test there takes the system's title bar, its buttons and the resize borders for content, so the platform sets none. Under the transparent title bar the active window moves by its drag region alone, so the content takes a press anywhere else in the title bar's strip.
 
 ```sx
@@ -450,6 +452,17 @@ fluent.richLabel(rich.text(), rich.runs.items, mem.closure(|target: string| { op
 ```
 
 Text runs in either direction by the Unicode Bidirectional Algorithm (UAX #9). A paragraph takes the direction of its first strong letter, or the `fluent.TextDirection` it names; each line shows in the order the algorithm gives, and a right-to-left paragraph aligns its lines to the right. The caret and the hit test follow the direction of the glyph under them.
+
+**Fluent text selection** — `fluent.selectable(view)` is a selection area: each `Label` and `RichLabel` drawn in it declares its text to it in reading order, and a selection runs from a byte of one text to a byte of the same or a later one, over the runs of each text and the texts between. A root holds one selection, `root.selection`, and the area tints the selected text behind its glyphs.
+
+```sx
+fluent.selectable(fluent.vstack(8.0) {
+    fluent.Label{ text = "Release notes" };
+    fluent.richLabel(rich.text(), rich.runs.items, openLink);
+});
+```
+
+A mouse press puts both ends at the pointer, and a drag takes the focus end with it. A press under shift moves the focus end alone, and a second and a third click select the word and the paragraph under the pointer. A touch that holds still on a word for `fluent.LONG_PRESS_NS` selects it, where no context region opens, and its moves take the focus end with them. A touch selection shows two handles in UIKit's look, a bar at each end with a knob over the start and under the end, and a drag on a handle moves its end. A press on a link, a button or another region declared over the area selects nothing. A tap that does not begin on a handle clears the selection, after its own handler ran. With nothing focused, `.copy` puts the selected text on `fluentClipboard`, the texts joined by a line break, `.selectAll` selects all the texts of the area, and Escape clears the selection. `root.selection.offer()` is what a host's copy menu serves: a `SelectionOffer` with the frame of the selected text that shows, whether the menu shows now, and whether all the text is selected.
 
 **Fluent shadows** — a box casts a `fluent.Shadow`: an `offset`, a `blur` radius, a `spread` and a `color`, each read as CSS reads them in `box-shadow`. A box's `shadow` falls around it and does not show through it; its `insetShadow` falls inside its edge, over its fill and inside its border. A `fluent.Mod`, a `Rect` and a `Button` take both, and a `Mod` casts them whether or not it has a background:
 
