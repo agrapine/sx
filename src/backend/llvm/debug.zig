@@ -109,13 +109,15 @@ pub const DebugInfo = struct {
         }
 
         const is_local: c.LLVMBool = if (func.linkage == .external) 0 else 1;
+        var symbol_len: usize = 0;
+        const symbol = c.LLVMGetValueName2(llvm_func, &symbol_len);
         const subprogram = c.LLVMDIBuilderCreateFunction(
             self.e.di_builder,
             di_file, // scope
             name.ptr,
             name.len,
-            name.ptr,
-            name.len, // linkage name
+            symbol,
+            symbol_len, // linkage name
             di_file,
             line,
             subroutine_ty,

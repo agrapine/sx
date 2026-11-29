@@ -746,18 +746,18 @@ pub const LLVMEmitter = struct {
     }
 
     /// The module's function for the C symbol `name`, declared as `fn_ty` when
-    /// absent. The symbol always takes its exact name: an internal function
-    /// holding it yields, renamed to a dotted name no C identifier can be, and
-    /// every reference follows because references hold the function value.
+    /// absent.
     pub fn cFunction(self: *LLVMEmitter, name: [:0]const u8, fn_ty: c.LLVMTypeRef) c.LLVMValueRef {
-        const holder = c.LLVMGetNamedFunction(self.llvm_module, name.ptr) orelse
-            return c.LLVMAddFunction(self.llvm_module, name.ptr, fn_ty);
-        if (c.LLVMGetLinkage(holder) != c.LLVMInternalLinkage) return holder;
-        c.LLVMSetValueName2(holder, "", 0);
-        const symbol = c.LLVMAddFunction(self.llvm_module, name.ptr, fn_ty);
-        // Reclaiming a taken name uniquifies it as `name.N`.
-        c.LLVMSetValueName2(holder, name.ptr, name.len);
-        return symbol;
+        return c.LLVMGetNamedFunction(self.llvm_module, name.ptr) orelse
+            c.LLVMAddFunction(self.llvm_module, name.ptr, fn_ty);
+    }
+
+    /// The symbol of a function the program neither exports nor imports. The
+    /// `sx.` prefix makes it a name no C symbol has, so neither a C function
+    /// the module declares nor a runtime call LLVM emits by name (`round` for
+    /// `llvm.round`, `memcpy`) binds to it.
+    fn internalSymbol(self: *LLVMEmitter, name: []const u8) [:0]u8 {
+        return std.fmt.allocPrintSentinel(self.alloc, "sx.{s}", .{name}, 0) catch unreachable;
     }
 
     /// Lazy-declare an extern C runtime function. Returns (fn-value, fn-type).
@@ -1961,13 +1961,16 @@ pub const LLVMEmitter = struct {
 
         const is_var_arg: c_int = if (func.is_c_variadic) 1 else 0;
         const fn_type = c.LLVMFunctionType(ret_ty, param_types.ptr, param_count, is_var_arg);
-        const name_z = self.alloc.dupeZ(u8, name) catch unreachable;
-        defer self.alloc.free(name_z);
+        const symbol = if (func.linkage == .external)
+            self.alloc.dupeZ(u8, name) catch unreachable
+        else
+            self.internalSymbol(name);
+        defer self.alloc.free(symbol);
 
         const llvm_func = if (func.linkage == .external)
-            self.cFunction(name_z, fn_type)
+            self.cFunction(symbol, fn_type)
         else
-            c.LLVMAddFunction(self.llvm_module, name_z.ptr, fn_type);
+            c.LLVMAddFunction(self.llvm_module, symbol.ptr, fn_type);
 
         // sret(<RetType>) attribute on the prepended pointer param.
         // LLVMAttributeIndex 1 = first parameter (0 = return value).

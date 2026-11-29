@@ -6382,8 +6382,11 @@ A scope is not a value: `x := geo` is an error. A binding such as
 `ui :: gfx.widgets.ui;` aliases a scope. `impl` heads accept qualified paths:
 `impl http.TlsAcceptor for MyServer` and `impl P for geo.Vec2`.
 
-Scope qualification does not enter link or runtime symbol names; those names
-are bare. Entry-point selection and export collisions follow the program's
+Scope qualification does not enter link or runtime symbol names. An `extern`
+or `export` function's symbol is its bare name or the name it gives. Any other
+function's symbol is its name after `sx.`, which no C symbol can be, so no C
+function and no runtime call that LLVM emits by name (`round`, `memcpy`) binds
+to it. Entry-point selection and export collisions follow the program's
 ordinary rules. `@typeName` and diagnostics use the bare declared name, and
 every registered type participates in the runtime type tables. An `impl` is
 visible by reachability of its declaring file. `@context.extend` contributes
