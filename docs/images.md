@@ -78,7 +78,9 @@ image over the frame:
 A render node of type `.image` that holds a `bitmap` draws through a texture
 that the renderer makes the first time that it draws the bitmap. The renderer
 keeps one texture for each bitmap `id`. A texture that a frame did not draw
-goes at the next frame.
+goes at the next frame. `nextBitmapId()` in `ui/render.sx` gives an id that
+no other bitmap of the process holds, and the cache takes the id of each
+image from it.
 
 ## SVG icons
 
