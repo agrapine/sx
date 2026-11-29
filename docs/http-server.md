@@ -671,9 +671,15 @@ main :: () -> i32 {
   (e.g. `.["http/1.1"]`). A client whose ALPN offer has no overlap is refused
   at the handshake; a client that sends no ALPN extension still connects.
 - **Several loops**: the loops of the SO_REUSEPORT pattern may share one
-  `TlsServer`, and their handshakes sign at the same time. mbedTLS locks an
-  RSA key for the whole of each private-key operation, so each handshake of an
-  RSA identity signs with a copy of its key that no other handshake holds.
+  `TlsServer`. mbedTLS locks an RSA key for the whole of each private-key
+  operation. Thus a call of a session's `handshake` that selects an RSA
+  identity gives the handshake a copy of its key that no other call holds until
+  this call returns. A private-key operation of the handshake runs at the same
+  time as those of other handshakes when it runs in the call that gave its
+  copy, as the signature of a TLS 1.3 or ECDHE handshake does unless that call
+  stops before it. In a later call, such as the decryption of a TLS 1.2 RSA key
+  exchange, another call can hold the copy, and the lock of the copy then makes
+  the operations of the two calls run one after the other.
 - **SNI / multi-cert**: `server.addSniCertFiles(name, cert, key)` (or
   `addSniCert` for bytes) serves an extra identity when the client's SNI
   names `name` (exact, case-insensitive). No match falls back to the `setup`
