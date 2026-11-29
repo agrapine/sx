@@ -6949,7 +6949,7 @@ comptime evaluator services them on the libc of that machine, with its flags,
 layouts and errno, whatever the target of the build: a `@run` of an Android or
 Windows build on a macOS host reads and writes the macOS files as a macOS
 build does. A host error becomes the member of the same name of the
-intrinsic's error set, else its `Failed` member with the host errno. Any other
+intrinsic's error set, else its `Unexpected` member with the host errno. Any other
 extern call at compile time goes through the host-FFI dispatch in
 [src/ir/host_ffi.zig](src/ir/host_ffi.zig) (a `dlsym(RTLD_DEFAULT)` +
 arity-switched cdecl trampoline).

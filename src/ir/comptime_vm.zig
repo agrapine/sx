@@ -2745,8 +2745,8 @@ pub const Vm = struct {
     }
 
     /// The `result_ty` value of a `@comptimeFs*` call: `-> !E` or `-> (T, !E)`.
-    /// A failure becomes the member of `E` its name names, else `E.Failed`
-    /// carrying the host errno.
+    /// A failure becomes the member of `E` its name names, else
+    /// `E.Unexpected` carrying the host errno.
     fn fsResult(self: *Vm, comptime T: type, table: *const types.TypeTable, result_ty: TypeId, r: comptime_fs.Result(T)) Error!Reg {
         const err_ty: TypeId, const fallible = switch (table.get(result_ty)) {
             .@"error" => .{ result_ty, false },
@@ -2786,11 +2786,11 @@ pub const Vm = struct {
             if (f.name.len > 0 and std.mem.eql(u8, name, f.name)) {
                 return if (table.isPayloadCarryingChannel(err_ty)) try self.channelOf(table, err_ty, m) else m;
             }
-            if (std.mem.eql(u8, name, "Failed")) fallback = m;
+            if (std.mem.eql(u8, name, "Unexpected")) fallback = m;
         }
-        const failed_member = fallback orelse
+        const unexpected = fallback orelse
             return self.failFmt("comptime fs: host errno {d} ({s}) has no member in the error set", .{ f.errno, f.name });
-        const addr = try self.channelOf(table, err_ty, failed_member);
+        const addr = try self.channelOf(table, err_ty, unexpected);
         try self.machine.writeWord(addr + member_bytes, 4, @as(u32, @bitCast(f.errno)));
         return addr;
     }
