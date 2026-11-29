@@ -199,7 +199,8 @@ evented :: scope {
     TAKEN     : u32 : 2;
 
     // `TaskGroup.state`: the count of the tasks of the group, and a bit that
-    // a waiter sets before it waits. The lock of the group guards each write.
+    // a waiter sets before it waits. The lock of the group guards the list
+    // of its tasks (`token`), not the state.
     GROUP_COUNT   : u32 : 0x7fffffff;
     GROUP_WAITERS : u32 : 0x80000000;
 
@@ -625,37 +626,38 @@ evented :: scope {
             t.groupNext = g.token.(*Task);
             if t.groupNext != null { t.groupNext.groupPrev = t; }
             g.token = t;
-            @atomicStore(u32, *g.state, @atomicLoad(u32, *g.state, .relaxed) + 1, .release);
+            @atomicFetchAdd(u32, *g.state, 1, .release);
             park.unlockWord(*g.lock);
         }
 
-        // Takes `t` out of `g`, and gives the state of `g` before. The last
-        // task clears the waiter bit.
+        // Takes `t` out of `g`, and gives the state of `g` before. The lock
+        // is free before the count changes: an awaiter that sees a count of
+        // zero can free `g` at once. The last task clears the waiter bit.
         part :: (self: *Core, g: *TaskGroup, t: *Task) -> u32 {
             park.lockWord(*g.lock);
             if t.groupPrev == null { g.token = t.groupNext; } else { t.groupPrev.groupNext = t.groupNext; }
             if t.groupNext != null { t.groupNext.groupPrev = t.groupPrev; }
-            before := @atomicLoad(u32, *g.state, .relaxed);
-            after := before - 1;
-            if (after & GROUP_COUNT) == 0 { after = 0; }
-            @atomicStore(u32, *g.state, after, .release);
             park.unlockWord(*g.lock);
+            before := @atomicLoad(u32, *g.state, .relaxed);
+            while true {
+                after := before - 1;
+                if (after & GROUP_COUNT) == 0 { after = 0; }
+                seen := @atomicCmpxchg(u32, *g.state, before, after, .acqRel, .acquire) ?? { return before; };
+                before = seen;
+            }
             return before;
         }
 
         // Sets the waiter bit of `g` where it has a task, and gives the
         // state to wait on, or null where it has none.
         markWaiter :: (self: *Core, g: *TaskGroup) -> ?u32 {
-            park.lockWord(*g.lock);
             n := @atomicLoad(u32, *g.state, .acquire);
-            if (n & GROUP_COUNT) == 0 {
-                park.unlockWord(*g.lock);
-                return null;
+            while (n & GROUP_COUNT) != 0 {
+                if (n & GROUP_WAITERS) != 0 { return n; }
+                seen := @atomicCmpxchg(u32, *g.state, n, n | GROUP_WAITERS, .acqRel, .acquire) ?? { return n | GROUP_WAITERS; };
+                n = seen;
             }
-            n |= GROUP_WAITERS;
-            @atomicStore(u32, *g.state, n, .relaxed);
-            park.unlockWord(*g.lock);
-            return n;
+            return null;
         }
 
         // Waits until each task of `g` returned. A cancel request ends the
