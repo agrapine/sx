@@ -29,14 +29,20 @@
 // does nothing more. A host's own pinch, a trackpad's, reaches the pinch
 // region under its position at its start, and that region until it ends.
 //
+// A secondary button that goes down over a context region opens the top one
+// there, and the pointer does nothing more. A touch or a pen that goes down
+// over one and holds still for `LONG_PRESS_NS` opens it too, and lets go of
+// its tap, its drag and its pan.
+//
 // A region serves one pointer at a time. A pointer that goes down and makes
 // no pinch takes no hit, scroll or pan region where another pointer holds
 // one under it: the top hit region, the top scroll region, or a pan region
 // that pointer pans or may still pan from its down point.
 //
-// A tap is what this router recognizes. A point whose policy is `.fail` is
-// transparent there, so the probe continues down the paint-ordered stack; any
-// other non-`.tap` policy takes the point without taps.
+// A tap is what this router recognizes on a hit region. A point whose policy
+// is `.fail` is transparent there, so the probe continues down the
+// paint-ordered stack; any other non-`.tap` policy takes the point without
+// taps.
 //
 // A pointer that hovers, a mouse or a pen, is over the root wherever its
 // latest event put it, pressed or not, until it leaves; a touch is over
@@ -57,6 +63,8 @@
 private DRAG_SLOP :: 8.0;
 // A release this long after the last move carries no velocity.
 private PAN_HOLD_NS :: 100_000_000;
+// How long a touch or a pen holds still before it opens a context region.
+LONG_PRESS_NS :: 500_000_000;
 
 // A component wrapped in its own hit region. The child is stored inline at its
 // own type, so an interactive element is one value and the calls into it stay
@@ -132,8 +140,9 @@ HitTarget :: struct {
 
 // One live pointer: the hit region it may tap and the scroll region it may
 // drag, either of which may be missing, whether a pan region lay under its
-// down point, the pan region that took it, and whether a pinch region lay
-// under its down point. `inside` follows the pointer off and back onto its
+// down point, the pan region that took it, whether a pinch region lay under
+// its down point, and whether a long press there may still open a context
+// region. `inside` follows the pointer off and back onto its
 // hit region, and only an up taken inside taps; a drag or a pan turns it off
 // for good. `at` is where the pointer is.
 private PointerSequence :: struct {
@@ -143,6 +152,8 @@ private PointerSequence :: struct {
     pannable: bool = false;
     pan: ?u64 = null;
     pinchable: bool = false;
+    contextable: bool = false;
+    downNs: i64 = 0;
     down: Point = .{ x = 0.0, y = 0.0 };
     at: Point = .{ x = 0.0, y = 0.0 };
     last: Point = .{ x = 0.0, y = 0.0 };
@@ -192,13 +203,14 @@ private PinchFinger :: struct {
 // Whether a pointer that moved `d` from its down point moved `direction`,
 // more along it than across it.
 private panClaims :: (direction: PanDirection, d: Point) -> bool {
-    across := if d.y < 0.0 then 0.0 - d.y else d.y;
-    along := match direction {
-        case .right: d.x;
-        case .left: 0.0 - d.x;
-        case .horizontal: if d.x < 0.0 then 0.0 - d.x else d.x;
-    };
-    along > across
+    dx := if d.x < 0.0 then 0.0 - d.x else d.x;
+    dy := if d.y < 0.0 then 0.0 - d.y else d.y;
+    match direction {
+        case .right: d.x > dy;
+        case .left: 0.0 - d.x > dy;
+        case .horizontal: dx > dy;
+        case .down: d.y > dx;
+    }
 }
 
 Router :: struct {
@@ -225,7 +237,8 @@ Router :: struct {
             s: *PointerSequence = *self.sequences.items[i];
             if e := s.element { if !Router.declares(snap, e) { s.element = null; } }
             if sc := s.scroller { if !Router.declaresScroll(snap, sc) { s.scroller = null; } }
-            gone := s.element == null and s.scroller == null and !s.pannable and !s.pinchable;
+            if s.contextable and self.contextAt(s.down) == null { s.contextable = false; }
+            gone := s.element == null and s.scroller == null and !s.pannable and !s.pinchable and !s.contextable;
             if pn := s.pan {
                 gone = !Router.declaresPan(snap, pn);
             } else if s.dragging {
@@ -308,6 +321,34 @@ Router :: struct {
             i -= 1;
         }
         null
+    }
+
+    // The top context region at a point.
+    contextAt :: (self: *Router, p: Point) -> ?*ContextRegion {
+        i := self.snap.contextList.len - 1;
+        while i >= 0 {
+            r: *ContextRegion = *self.snap.contextList.items[i];
+            if r.frame.contains(p) { return r; }
+            i -= 1;
+        }
+        null
+    }
+
+    // Opens what a long press on a pointer that held still since its down
+    // opens, once it has held for `LONG_PRESS_NS`.
+    tick :: (self: *Router, nowNs: i64) {
+        if self.snap == null then return;
+        for *s in self.sequences {
+            if !s.contextable or nowNs - s.downNs < LONG_PRESS_NS then continue;
+            s.contextable = false;
+            if r := self.contextAt(s.down) {
+                s.element = null;
+                s.inside = false;
+                s.scroller = null;
+                s.pannable = false;
+                r.onContext(s.down);
+            }
+        }
     }
 
     // Whether a pan region lies under a point.
@@ -552,6 +593,13 @@ Router :: struct {
                 }
             }
             case .pointerDown: |p| {
+                if p.button == .secondary {
+                    if r := self.contextAt(p.position) {
+                        self.drop(p.pointer, p.header.timeNs);
+                        r.onContext(p.position);
+                        return;
+                    }
+                }
                 element : ?u64 = null;
                 if t := self.hitTop(p.position) {
                     if t.policy == .tap { element = t.id; }
@@ -559,7 +607,8 @@ Router :: struct {
                 scroller := self.scrollTop(p.position);
                 pannable := self.pannableAt(p.position);
                 pinchable := self.pinchTop(p.position) != null;
-                if element == null and scroller == null and !pannable and !pinchable then return;
+                contextable := p.kind != .mouse and self.contextAt(p.position) != null;
+                if element == null and scroller == null and !pannable and !pinchable and !contextable then return;
                 self.drop(p.pointer, p.header.timeNs);
                 if pinchable {
                     if pair := self.pinchPair(p.position) {
@@ -572,6 +621,7 @@ Router :: struct {
                     element = null;
                     scroller = null;
                     pannable = false;
+                    contextable = false;
                 }
                 self.sequences.append(.{
                     pointer = p.pointer,
@@ -579,6 +629,8 @@ Router :: struct {
                     scroller = scroller,
                     pannable = pannable,
                     pinchable = pinchable,
+                    contextable = contextable,
+                    downNs = p.header.timeNs,
                     down = p.position,
                     at = p.position,
                     last = p.position,
@@ -596,6 +648,7 @@ Router :: struct {
                 i := self.find(p.pointer) ?? return;
                 s: *PointerSequence = *self.sequences.items[i];
                 s.at = p.position;
+                if p.position.distance(s.down) > DRAG_SLOP { s.contextable = false; }
                 if s.dragging {
                     self.scroll(s.scroller?!, .dragMove, p.position.sub(s.last), p.header.timeNs);
                     s.last = p.position;
