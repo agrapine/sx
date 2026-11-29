@@ -1027,6 +1027,8 @@ pub fn link(allocator: std.mem.Allocator, io: std.Io, output_obj: []const u8, ex
         for (libraries) |lib| {
             try argv.append(allocator, try std.fmt.allocPrint(allocator, "-l{s}", .{lib}));
         }
+        // glibc keeps the C99 math functions that the math intrinsics call in libm.
+        if (target_config.isLinux()) try argv.append(allocator, "-lm");
 
         // Frameworks: only meaningful on Apple targets; silently ignored elsewhere.
         if (target_config.isMacOS()) {
