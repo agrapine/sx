@@ -80,6 +80,15 @@ event :: scope {
         err: bool = false;
         user: bool = false;   // a wake() delivery, not fd readiness
         nbytes: i64 = 0;
+        // The completion of a ring operation, with its result in `op.res`.
+        op: ?*RingOp = null;
+    }
+
+    // A ring operation in flight. The kernel writes its result to `res`,
+    // and the owner of the loop sets `done` and wakes it.
+    RingOp :: struct {
+        res: i32 = 0;
+        done: u32 = 0;
     }
 
     inline if @host.os == .linux or @host.os == .android {
@@ -115,6 +124,9 @@ event :: scope {
     TAG_WRITE  :u64: 1;
     TAG_WAKE   :u64: 2;
     TAG_REMOVE :u64: 3;
+    // The tag of a ring operation: the address of its `RingOp` with bit 63
+    // set, which no user address has.
+    TAG_OP     :u64: 0x8000000000000000;
 
     // The kernel adds the timeout of a wait to its clock in an i64 of
     // nanoseconds, so a longer wait goes to the kernel in parts.
@@ -325,6 +337,20 @@ event :: scope {
             self.backlog.len = rest;
         }
 
+        // Queues the ring operation `e`. Its completion is an event whose
+        // `op` is `op`.
+        pushOp :: (self: *Ring, e: ur.Sqe, op: *RingOp) {
+            s := e;
+            s.userData = @reinterpret(usize, op).(u64) | TAG_OP;
+            self.push(s);
+        }
+
+        // Asks the kernel to end the operation of `op` with ECANCELED. The
+        // operation still posts its completion.
+        cancelOp :: (self: *Ring, op: *RingOp) {
+            self.push(ur.Sqe{ opcode = ur.IORING_OP_ASYNC_CANCEL, fd = -1, addr = @reinterpret(usize, op).(u64) | TAG_OP, userData = TAG_REMOVE });
+        }
+
         pollAdd :: (self: *Ring, fd: i32, events: u32, tag: u64) {
             self.push(ur.Sqe{ opcode = ur.IORING_OP_POLL_ADD, fd = fd, opFlags = events, userData = tag });
         }
@@ -398,6 +424,13 @@ event :: scope {
             while head != tail and n < out.len {
                 cqe := self.cqes[(head & self.cqMask).(i64)];
                 head += 1;
+                if (cqe.userData & TAG_OP) != 0 {
+                    op := @reinterpret(*RingOp, (cqe.userData & ~TAG_OP).(usize));
+                    op.res = cqe.res;
+                    out[n] = Event{ op = op };
+                    n += 1;
+                    continue;
+                }
                 kind := cqe.userData & 3;
                 fd := ((cqe.userData >> 2) & 0xffffffff).(u32).(i32);
                 if kind == TAG_REMOVE { continue; }
@@ -688,14 +721,46 @@ event :: scope {
             return Loop{ poller = p };
         }
 
-        // A loop on io_uring only. Android has none.
-        initRing :: () -> (Loop, !Error) {
+        // The loop of `io.Evented`: on io_uring where the kernel runs each
+        // ring operation of `io.Uring`, else on epoll.
+        initEvented :: () -> (Loop, !Error) {
+            inline if @host.os == .linux {
+                if r := Ring.init() {
+                    if ur.supportsRingOps(r.fd) { return Loop{ ring = r }; }
+                    rr := r;
+                    rr.close();
+                }
+            }
+            p := try EpollLoop.init();
+            return Loop{ poller = p };
+        }
+
+        // The loop of `io.Uring`: on io_uring, where the kernel runs each
+        // of its ring operations.
+        initUring :: () -> (Loop, !Error) {
             inline if @host.os == .android {
                 raise .Init;
             } else {
                 r := Ring.init() ?? { raise .Init; };
+                if !ur.supportsRingOps(r.fd) {
+                    rr := r;
+                    rr.close();
+                    raise .Init;
+                }
                 return Loop{ ring = r };
             }
+        }
+
+        // Queues the ring operation `e`, and gives false where the loop has
+        // no ring.
+        pushOp :: (self: *Loop, e: ur.Sqe, op: *RingOp) -> bool {
+            if self.ring == null { return false; }
+            self.ring?!.pushOp(e, op);
+            return true;
+        }
+
+        cancelOp :: (self: *Loop, op: *RingOp) {
+            if self.ring != null { self.ring?!.cancelOp(op); }
         }
 
         // A loop on epoll only.
