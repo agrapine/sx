@@ -61,6 +61,8 @@ LogicalKey :: enum {
     copy;
     cut;
     paste;
+    undo;
+    redo;
 }
 
 // The shared header: which root, when, from what device, under which
@@ -382,6 +384,14 @@ TextInputTraits :: struct {
 // A session with a `limit` holds at most that many scalars committed: an
 // insert or a commit keeps the leading scalars that fit, and its text report
 // holds those alone. The marked run is held to it once it is committed.
+//
+// Each edit of committed text is a step of the history, which `undo` takes
+// back and `redo` makes again, reporting what they remove and insert as the
+// edits do. Typing and the commits of marked runs that follow it at the
+// caret are one step, and so are the backspaces that follow each other; a
+// selection, a paste, an undo or a redo ends such a run. The history keeps
+// the latest `UNDO_DEPTH` steps, and an edit drops the steps an undo took
+// back.
 TextInputSession :: struct {
     committed: List(u8) = .{};
     anchor: i64 = 0;
@@ -396,6 +406,10 @@ TextInputSession :: struct {
     // and first-rect selectors.
     fieldFrame: Frame = .{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = 0.0, height = 0.0 } };
     caretFrame: Frame = .{ origin = .{ x = 0.0, y = 0.0 }, size = .{ width = 0.0, height = 0.0 } };
+    undos: List(TextEditStep) = .{};
+    redos: List(TextEditStep) = .{};
+    // The run the latest step is open to.
+    run: ?EditRun = null;
 
     init :: (queue: *InputQueue, limit: ?i64 = null) -> TextInputSession {
         TextInputSession{ queue = queue, a = context.allocator, limit = limit }
@@ -404,6 +418,10 @@ TextInputSession :: struct {
     deinit :: (self: *TextInputSession) {
         self.committed.deinit();
         self.marked.deinit();
+        for *step in self.undos { step.deinit(); }
+        for *step in self.redos { step.deinit(); }
+        self.undos.deinit();
+        self.redos.deinit();
     }
 
     committedText :: (self: *TextInputSession) -> string => self.committed.items;
@@ -420,6 +438,7 @@ TextInputSession :: struct {
         b := if hi < a then a else if hi > n then n else hi;
         self.anchor = a;
         self.caret = b;
+        self.run = null;
     }
 
     hasSelection :: (self: *TextInputSession) -> bool => self.anchor < self.caret;
@@ -443,7 +462,11 @@ TextInputSession :: struct {
     // Replaces the live marked run whole; empty text is the abandon. A
     // composition that starts over a selection takes its place.
     setMarked :: (self: *TextInputSession, text: string, selStart: i64, selEnd: i64) {
-        if text.len > 0 and self.marked.len == 0 and self.hasSelection() { self.deleteSelection(); }
+        if text.len > 0 and self.marked.len == 0 and self.hasSelection() {
+            step := self.stepFor(self.anchor, self.caret, null);
+            self.deleteSelection();
+            self.close(step, null);
+        }
         self.marked.ensureCapacity(text.len);
         if text.len > 0 { c.memcpy(self.marked.items.ptr, text.ptr, text.len); }
         self.marked.len = text.len;
@@ -460,10 +483,20 @@ TextInputSession :: struct {
     // report, no composition report.
     insert :: (self: *TextInputSession, text: string) {
         self.clearMark();
+        step := self.stepFor(self.anchor, self.caret, .typing);
         if self.hasSelection() { self.deleteSelection(); }
         kept := self.fitting(text);
         self.spliceAtCaret(kept);
+        for b in kept { step.inserted.append(b); }
+        self.close(step, .typing);
         self.queue.push(.text(.{ text = kept }));
+    }
+
+    // `text` goes in as `insert` puts it, in a step of its own.
+    paste :: (self: *TextInputSession, text: string) {
+        self.run = null;
+        self.insert(text);
+        self.run = null;
     }
 
     // The marked bytes become committed text at the caret — the host's
@@ -472,9 +505,36 @@ TextInputSession :: struct {
         if self.marked.len == 0 { return; }
         n := self.fitting(self.markedText()).len;
         at := self.caret;
+        step := self.stepFor(at, at, .typing);
         self.spliceAtCaret(self.marked.items[..n]);
         self.clearMark();
+        for b in self.committed.items[at .. at + n] { step.inserted.append(b); }
+        self.close(step, .typing);
         self.queue.push(.text(.{ text = self.committed.items[at .. at + n] }));
+    }
+
+    canUndo :: (self: *TextInputSession) -> bool => self.undos.len > 0;
+
+    canRedo :: (self: *TextInputSession) -> bool => self.redos.len > 0;
+
+    // Takes back the latest step, and selects what the selection was before
+    // it. A live mark is abandoned first.
+    undo :: (self: *TextInputSession) {
+        if self.marked.len > 0 { self.abandon(); }
+        step := self.undos.pop() ?? return;
+        self.replace(step.at, step.at + step.inserted.len, step.removed.items);
+        self.select(step.before.anchor, step.before.caret);
+        self.redos.append(step);
+    }
+
+    // Makes the step the latest undo took back again, and selects what the
+    // selection was after it. A live mark is abandoned first.
+    redo :: (self: *TextInputSession) {
+        if self.marked.len > 0 { self.abandon(); }
+        step := self.redos.pop() ?? return;
+        self.replace(step.at, step.at + step.removed.len, step.inserted.items);
+        self.select(step.after.anchor, step.after.caret);
+        self.undos.append(step);
     }
 
     // How many scalars the committed text holds.
@@ -510,13 +570,87 @@ TextInputSession :: struct {
             return;
         }
         if self.hasSelection() {
+            step := self.stepFor(self.anchor, self.caret, null);
             self.deleteSelection();
+            self.close(step, null);
             return;
         }
         if self.caret == 0 { return; }
         at := utf8ScalarStart(self.committedText(), self.caret);
+        step := self.stepFor(at, self.caret, .deleting);
         self.removeBeforeCaret(at);
+        self.close(step, .deleting);
         self.queue.push(.deleteBackward(.{}));
+    }
+
+    // The step the edit about to replace bytes `lo` to `hi` of committed
+    // goes in, holding those bytes: the latest step where the edit continues
+    // the run it is open to, else a new one. The steps an undo took back go.
+    stepFor :: (self: *TextInputSession, lo: i64, hi: i64, run: ?EditRun) -> *TextEditStep {
+        for *step in self.redos { step.deinit(); }
+        self.redos.clear();
+        if self.continues(lo, hi, run) {
+            n := self.undos.len - 1;
+            last : *TextEditStep = *self.undos.items[n];
+            if hi > lo {
+                k := hi;
+                while k > lo {
+                    k -= 1;
+                    last.removed.insert(0, self.committed.items[k]);
+                }
+                last.at = lo;
+            }
+            return last;
+        }
+        if self.undos.len == UNDO_DEPTH {
+            oldest : *TextEditStep = *self.undos.items[0];
+            oldest.deinit();
+            _ = self.undos.remove(0);
+        }
+        step := TextEditStep{
+            at = lo,
+            removed = .{ allocator = self.a },
+            inserted = .{ allocator = self.a },
+            before = .{ anchor = self.anchor, caret = self.caret },
+            after = .{ anchor = self.anchor, caret = self.caret },
+        };
+        for b in self.committed.items[lo..hi] { step.removed.append(b); }
+        self.undos.append(step);
+        n := self.undos.len - 1;
+        *self.undos.items[n]
+    }
+
+    // Whether an edit of `run` that replaces bytes `lo` to `hi` goes on in
+    // the latest step.
+    continues :: (self: *TextInputSession, lo: i64, hi: i64, run: ?EditRun) -> bool {
+        r := run ?? return false;
+        open := self.run ?? return false;
+        if r != open or self.undos.len == 0 { return false; }
+        last := self.undos.items[self.undos.len - 1];
+        match r {
+            case .typing: lo == hi and lo == last.at + last.inserted.len;
+            case .deleting: hi == last.at and last.inserted.len == 0;
+        }
+    }
+
+    // The edit in `step`, the latest, is made: the step holds the selection
+    // after it, and stays open to `run`. A step that changed nothing goes.
+    close :: (self: *TextInputSession, step: *TextEditStep, run: ?EditRun) {
+        step.after = .{ anchor = self.anchor, caret = self.caret };
+        self.run = run;
+        if step.removed.len == 0 and step.inserted.len == 0 {
+            step.deinit();
+            _ = self.undos.pop();
+        }
+    }
+
+    // Bytes `lo` to `hi` of committed give way to `text`, reported as a
+    // deletion of the selection and a text are.
+    replace :: (self: *TextInputSession, lo: i64, hi: i64, text: string) {
+        self.select(lo, hi);
+        self.deleteSelection();
+        self.spliceAtCaret(text);
+        if text.len > 0 { self.queue.push(.text(.{ text = text })); }
     }
 
     // Deleting a selection is one backspace per scalar in it, reported
@@ -561,6 +695,38 @@ TextInputSession :: struct {
         self.caret += n;
         self.anchor = self.caret;
     }
+}
+
+// How many steps a session's history keeps.
+UNDO_DEPTH :: 100;
+
+// The ends of a session's selection.
+private SessionSelection :: struct {
+    anchor: i64;
+    caret: i64;
+}
+
+// What an edit of committed text did: at byte `at`, `removed` gave way to
+// `inserted`, the selection standing at `before` ahead of it and at `after`
+// once it was made.
+private TextEditStep :: struct {
+    at: i64;
+    removed: List(u8);
+    inserted: List(u8);
+    before: SessionSelection;
+    after: SessionSelection;
+
+    deinit :: (self: *TextEditStep) {
+        self.removed.deinit();
+        self.inserted.deinit();
+    }
+}
+
+// The edits a step stays open to: typing that goes on at its end, or a
+// backspace just in front of it.
+private EditRun :: enum {
+    typing;
+    deleting;
 }
 
 // The byte index at which the UTF-8 scalar ending at `at` begins.
