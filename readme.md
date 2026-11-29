@@ -49,6 +49,7 @@ sx lsp                   # start language server
 ## Standard library guides
 
 - [Compression, PNG, and ZIP](docs/compression.md)
+- [Images: decoders, the image view and SVG icons](docs/images.md)
 - [Miniz-to-stdlib crosswalk](docs/compression-miniz-crosswalk.md)
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
