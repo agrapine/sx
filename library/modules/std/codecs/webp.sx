@@ -1,0 +1,691 @@
+// WebP decoding: lossy (VP8) and lossless (VP8L) images, the alpha of a
+// lossy one, and the first frame of an animation.
+
+webp :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/codecs/internal/vp8.sx";
+
+    Error :: error {
+        InvalidSignature;
+        TruncatedData;
+        InvalidData;
+        UnsupportedFormat;
+    }
+
+    // RGBA, 8 bits a channel and straight alpha, rows top-down and tightly
+    // packed, owned by `context.allocator`.
+    Image :: struct {
+        pixels: string;
+        width: i64;
+        height: i64;
+    }
+
+    // Whether `data` opens as a WebP file does.
+    sniff :: (data: string) -> bool => data.len >= 12 and data[0..4] == "RIFF" and data[8..12] == "WEBP";
+
+    decode :: (data: string) -> (Image, !Error) {
+        if data.len < 12 { raise .TruncatedData; }
+        if !sniff(data) { raise .InvalidSignature; }
+        end := 8 + le32(data, 4);
+        if end > data.len { end = data.len; }
+        lossy : ?string = null;
+        lossless : ?string = null;
+        alpha : ?string = null;
+        canvasW : i64 = 0;
+        canvasH : i64 = 0;
+        frameX : i64 = 0;
+        frameY : i64 = 0;
+        at : i64 = 12;
+        while at + 8 <= end {
+            kind := data[at..at + 4];
+            len := le32(data, at + 4);
+            body := at + 8;
+            if body + len > end { raise .TruncatedData; }
+            payload := data[body..body + len];
+            if kind == "VP8 " and lossy == null and lossless == null { lossy = payload; }
+            else if kind == "VP8L" and lossy == null and lossless == null { lossless = payload; }
+            else if kind == "ALPH" and alpha == null { alpha = payload; }
+            else if kind == "VP8X" {
+                if len < 10 { raise .InvalidData; }
+                canvasW = le24(payload, 4) + 1;
+                canvasH = le24(payload, 7) + 1;
+            } else if kind == "ANMF" and lossy == null and lossless == null {
+                if len < 16 { raise .InvalidData; }
+                frameX = le24(payload, 0) * 2;
+                frameY = le24(payload, 3) * 2;
+                // The frame's own chunks follow its header.
+                at = body + 16;
+                end = body + len;
+                continue;
+            }
+            at = body + len + (len & 1);
+        }
+
+        image : Image = .{ pixels = "", width = 0, height = 0 };
+        if bytes := lossless {
+            px, w, h, ok := decodeLossless(bytes);
+            if !ok { raise .InvalidData; }
+            image = .{ pixels = px, width = w, height = h };
+        } else if bytes := lossy {
+            px, w, h, failure := vp8Decode(bytes);
+            if failure == 1 { raise .UnsupportedFormat; }
+            if failure != 0 { raise .InvalidData; }
+            image = .{ pixels = px, width = w, height = h };
+            if a := alpha {
+                if !applyAlpha(a, image.pixels, w, h) {
+                    context.allocator.deallocBytes(image.pixels.ptr);
+                    raise .InvalidData;
+                }
+            }
+        } else {
+            raise .InvalidData;
+        }
+        // An animation's first frame sits on its canvas at its offset.
+        if canvasW > 0 and canvasH > 0 and (canvasW != image.width or canvasH != image.height or frameX != 0 or frameY != 0) {
+            canvas := mem.alloc(context.allocator, u8, canvasW * canvasH * 4);
+            c.memset(canvas.ptr, 0, canvas.len);
+            for y in 0..image.height {
+                if y + frameY >= canvasH { break; }
+                for x in 0..image.width {
+                    if x + frameX >= canvasW { break; }
+                    o := ((y + frameY) * canvasW + x + frameX) * 4;
+                    i := (y * image.width + x) * 4;
+                    for k in 0..4 { canvas[o + k] = image.pixels[i + k]; }
+                }
+            }
+            context.allocator.deallocBytes(image.pixels.ptr);
+            image = .{ pixels = canvas, width = canvasW, height = canvasH };
+        }
+        image
+    }
+
+    private le32 :: (data: string, at: i64) -> i64 =>
+        data[at].(i64) | (data[at + 1].(i64) << 8) | (data[at + 2].(i64) << 16) | (data[at + 3].(i64) << 24);
+
+    private le24 :: (data: string, at: i64) -> i64 =>
+        data[at].(i64) | (data[at + 1].(i64) << 8) | (data[at + 2].(i64) << 16);
+
+    // The alpha of an `ALPH` chunk, written into each fourth byte of `rgba`.
+    private applyAlpha :: (chunk: string, rgba: string, w: i64, h: i64) -> bool {
+        if chunk.len < 1 { return false; }
+        method := chunk[0].(i64) & 3;
+        filter := (chunk[0].(i64) >> 2) & 3;
+        plane := mem.alloc(context.allocator, u8, w * h);
+        ok := true;
+        if method == 0 {
+            if chunk.len - 1 < w * h { ok = false; }
+            else { for i in 0..w * h { plane[i] = chunk[1 + i]; } }
+        } else if method == 1 {
+            br : Bits = .{ data = chunk[1..] };
+            argb := decodeStream(*br, w, h, true);
+            if p := argb {
+                for i in 0..w * h { plane[i] = ((p[i] >> 8) & 0xff).(u8); }
+                context.allocator.deallocBytes(p.ptr);
+            } else {
+                ok = false;
+            }
+        } else {
+            ok = false;
+        }
+        if ok {
+            for y in 0..h {
+                row := y * w;
+                for x in 0..w {
+                    i := row + x;
+                    pred : i64 = 0;
+                    if filter == 0 {
+                        pred = 0;
+                    } else if y == 0 or (filter == 1 and x > 0) {
+                        pred = if x > 0 then plane[i - 1].(i64) else 0;
+                    } else if filter == 2 or x == 0 {
+                        pred = plane[i - w].(i64);
+                    } else {
+                        g := plane[i - 1].(i64) + plane[i - w].(i64) - plane[i - w - 1].(i64);
+                        pred = if g < 0 then 0 else if g > 255 then 255 else g;
+                    }
+                    plane[i] = ((plane[i].(i64) + pred) & 0xff).(u8);
+                }
+            }
+            for i in 0..w * h { rgba[i * 4 + 3] = plane[i]; }
+        }
+        context.allocator.deallocBytes(plane.ptr);
+        ok
+    }
+
+    // ── Lossless ─────────────────────────────────────────────────────────
+
+    // The bits of a VP8L stream, read from the lowest bit of each byte up.
+    // Past the end it reads zeros. `bad` notes a code no prefix code holds.
+    private Bits :: struct {
+        data: string;
+        at: i64 = 0;
+        acc: u64 = 0;
+        n: i64 = 0;
+        bad: bool = false;
+
+        // Whether it read past the end, or read a code that is not valid.
+        out :: (self: *Bits) -> bool => self.bad or self.at * 8 - self.n > self.data.len * 8;
+
+        read :: (self: *Bits, k: i64) -> i64 {
+            if k == 0 { return 0; }
+            while self.n < k {
+                b : u64 = 0;
+                if self.at < self.data.len { b = self.data[self.at].(u64); }
+                self.at += 1;
+                self.acc |= b << self.n.(u64);
+                self.n += 8;
+            }
+            v := (self.acc & ((1 << k.(u64)) - 1)).(i64);
+            self.acc >>= k.(u64);
+            self.n -= k;
+            v
+        }
+    }
+
+    // A canonical prefix code. `counts[l]` codes have length l, and
+    // `symbols` lists the symbols by code. A code of one symbol takes no
+    // bits.
+    private Code :: struct {
+        counts: [16]u16 = @default;
+        symbols: []u16 = .[];
+        only: ?i64 = null;
+        // `fast[bits]` holds the length in its high byte and the symbol
+        // above it, for codes of up to FAST bits read from the low bit up.
+        fast: []u32 = .[];
+
+        deinit :: (self: *Code) {
+            if self.symbols.len > 0 { context.allocator.deallocBytes(self.symbols.ptr); }
+            if self.fast.len > 0 { context.allocator.deallocBytes(self.fast.ptr); }
+        }
+
+        build :: (self: *Code, lengths: []u8) -> bool {
+            used : i64 = 0;
+            last : i64 = 0;
+            for s in 0..lengths.len {
+                l := lengths[s].(i64);
+                if l > 15 { return false; }
+                if l > 0 {
+                    self.counts[l] += 1;
+                    used += 1;
+                    last = s;
+                }
+            }
+            if used == 0 { return false; }
+            if used == 1 {
+                self.only = last;
+                return true;
+            }
+            // The code must fill its space exactly.
+            left : i64 = 1;
+            for l in 1..16 {
+                left = left * 2 - self.counts[l].(i64);
+                if left < 0 { return false; }
+            }
+            if left != 0 { return false; }
+            offsets : [16]i64 = ---;
+            offsets[1] = 0;
+            for l in 1..15 { offsets[l + 1] = offsets[l] + self.counts[l].(i64); }
+            self.symbols = mem.alloc(context.allocator, u16, used);
+            for s in 0..lengths.len {
+                l := lengths[s].(i64);
+                if l > 0 {
+                    self.symbols[offsets[l]] = s.(u16);
+                    offsets[l] += 1;
+                }
+            }
+            self.fast = mem.alloc(context.allocator, u32, 1 << FAST);
+            c.memset(self.fast.ptr, 0, (1 << FAST) * 4);
+            code : i64 = 0;
+            k : i64 = 0;
+            for l in 1..FAST + 1 {
+                for 0..self.counts[l].(i64) {
+                    // The code's bits come first-highest, so the table is
+                    // indexed by them reversed.
+                    rev : i64 = 0;
+                    for b in 0..l { rev |= ((code >> b) & 1) << (l - 1 - b); }
+                    step := 1 << l;
+                    j := rev;
+                    while j < (1 << FAST) {
+                        self.fast[j] = ((self.symbols[k].(i64) << 8) | l).(u32);
+                        j += step;
+                    }
+                    code += 1;
+                    k += 1;
+                }
+                code <<= 1;
+            }
+            true
+        }
+
+        decode :: (self: *Code, br: *Bits) -> i64 {
+            if s := self.only { return s; }
+            if br.n < FAST {
+                while br.n < 56 {
+                    b : u64 = 0;
+                    if br.at < br.data.len { b = br.data[br.at].(u64); }
+                    br.at += 1;
+                    br.acc |= b << br.n.(u64);
+                    br.n += 8;
+                }
+            }
+            f := self.fast[(br.acc & ((1 << FAST) - 1)).(i64)].(i64);
+            if f != 0 {
+                l := f & 255;
+                br.acc >>= l.(u64);
+                br.n -= l;
+                return f >> 8;
+            }
+            code : i64 = 0;
+            first : i64 = 0;
+            index : i64 = 0;
+            for l in 1..16 {
+                code |= br.read(1);
+                count := self.counts[l].(i64);
+                if code - count < first { return self.symbols[index + code - first].(i64); }
+                index += count;
+                first += count;
+                first <<= 1;
+                code <<= 1;
+            }
+            br.bad = true;
+            0
+        }
+    }
+
+    private FAST :: 9;
+
+    private CODE_LENGTH_ORDER : [19]u8 : .[17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+    // The (x, y) offsets of the 120 short distance codes, each packed as
+    // `y * 16 + 8 - x`.
+    private DISTANCE_PLANE : [120]u8 : .[
+        0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29, 0x16, 0x1a,
+        0x26, 0x2a, 0x38, 0x05, 0x37, 0x39, 0x15, 0x1b, 0x36, 0x3a,
+        0x25, 0x2b, 0x48, 0x04, 0x47, 0x49, 0x14, 0x1c, 0x35, 0x3b,
+        0x46, 0x4a, 0x24, 0x2c, 0x58, 0x45, 0x4b, 0x34, 0x3c, 0x03,
+        0x57, 0x59, 0x13, 0x1d, 0x56, 0x5a, 0x23, 0x2d, 0x44, 0x4c,
+        0x55, 0x5b, 0x33, 0x3d, 0x68, 0x02, 0x67, 0x69, 0x12, 0x1e,
+        0x66, 0x6a, 0x22, 0x2e, 0x54, 0x5c, 0x43, 0x4d, 0x65, 0x6b,
+        0x32, 0x3e, 0x78, 0x01, 0x77, 0x79, 0x53, 0x5d, 0x11, 0x1f,
+        0x64, 0x6c, 0x42, 0x4e, 0x76, 0x7a, 0x21, 0x2f, 0x75, 0x7b,
+        0x31, 0x3f, 0x63, 0x6d, 0x52, 0x5e, 0x00, 0x74, 0x7c, 0x41,
+        0x4f, 0x10, 0x20, 0x62, 0x6e, 0x30, 0x73, 0x7d, 0x51, 0x5f,
+        0x40, 0x72, 0x7e, 0x61, 0x6f, 0x50, 0x71, 0x7f, 0x60, 0x70,
+    ];
+
+    private readCode :: (br: *Bits, alphabet: i64, code: *Code) -> bool {
+        lengths := mem.alloc(context.allocator, u8, alphabet);
+        c.memset(lengths.ptr, 0, alphabet);
+        ok := readLengths(br, alphabet, lengths) and code.build(lengths);
+        context.allocator.deallocBytes(lengths.ptr);
+        ok and !br.out()
+    }
+
+    private readLengths :: (br: *Bits, alphabet: i64, lengths: []u8) -> bool {
+        if br.read(1) == 1 {
+            count := br.read(1) + 1;
+            first := br.read(if br.read(1) == 1 then 8 else 1);
+            if first >= alphabet { return false; }
+            lengths[first] = 1;
+            if count == 2 {
+                second := br.read(8);
+                if second >= alphabet { return false; }
+                lengths[second] = 1;
+            }
+            return true;
+        }
+        lengthLengths : [19]u8 = @default;
+        n := br.read(4) + 4;
+        for i in 0..n { lengthLengths[CODE_LENGTH_ORDER[i].(i64)] = br.read(3).(u8); }
+        lengthCode : Code = .{};
+        if !lengthCode.build(lengthLengths[0..19]) { return false; }
+        limit := alphabet;
+        if br.read(1) == 1 {
+            bits := 2 + 2 * br.read(3);
+            limit = 2 + br.read(bits);
+            if limit > alphabet { lengthCode.deinit(); return false; }
+        }
+        prev : i64 = 8;
+        s : i64 = 0;
+        ok := true;
+        while s < alphabet and ok {
+            if limit == 0 { break; }
+            limit -= 1;
+            l := lengthCode.decode(br);
+            if br.out() { ok = false; break; }
+            if l < 16 {
+                lengths[s] = l.(u8);
+                s += 1;
+                if l != 0 { prev = l; }
+                continue;
+            }
+            extra := if l == 16 then 2 else if l == 17 then 3 else 7;
+            offset := if l == 18 then 11 else 3;
+            repeat := br.read(extra) + offset;
+            if s + repeat > alphabet { ok = false; break; }
+            value := if l == 16 then prev else 0;
+            for 0..repeat {
+                lengths[s] = value.(u8);
+                s += 1;
+            }
+        }
+        lengthCode.deinit();
+        ok
+    }
+
+    // The five codes a pixel reads: green, length and cache index; red;
+    // blue; alpha; distance.
+    private Group :: struct {
+        codes: [5]Code = @default;
+
+        deinit :: (self: *Group) { for i in 0..5 { self.codes[i].deinit(); } }
+    }
+
+    private Transform :: struct {
+        kind: i64;
+        bits: i64 = 0;
+        // The width the transform's output has.
+        xsize: i64;
+        data: []u32 = .[];
+    }
+
+    // A VP8L stream's pixels in ARGB, `w` by `h`, with its transforms undone
+    // when `level0` (the main image); null when it is not valid.
+    private decodeStream :: (br: *Bits, w: i64, h: i64, level0: bool) -> ?[]u32 {
+        transforms : [4]Transform = ---;
+        count : i64 = 0;
+        xsize := w;
+        seen : i64 = 0;
+        failed := false;
+        if level0 {
+            while br.read(1) == 1 {
+                kind := br.read(2);
+                if (seen & (1 << kind)) != 0 or count == 4 { failed = true; break; }
+                seen |= 1 << kind;
+                t : Transform = .{ kind = kind, xsize = xsize };
+                if kind == 0 or kind == 1 {
+                    t.bits = br.read(3) + 2;
+                    block := 1 << t.bits;
+                    sub := decodeStream(br, (xsize + block - 1) / block, (h + block - 1) / block, false) ?? { failed = true; break; };
+                    t.data = sub;
+                } else if kind == 3 {
+                    size := br.read(8) + 1;
+                    t.bits = if size > 16 then 0 else if size > 4 then 1 else if size > 2 then 2 else 3;
+                    table := decodeStream(br, size, 1, false) ?? { failed = true; break; };
+                    for i in 1..size { table[i] = addPixels(table[i], table[i - 1]); }
+                    t.data = table;
+                    xsize = (xsize + (1 << t.bits) - 1) >> t.bits;
+                }
+                transforms[count] = t;
+                count += 1;
+            }
+        }
+        result : ?[]u32 = null;
+        if !failed and !br.out() {
+            result = decodePixels(br, xsize, h, level0);
+        }
+        if p := result {
+            i := count;
+            while i > 0 {
+                i -= 1;
+                t := transforms[i];
+                if t.kind == 3 {
+                    wide := mem.alloc(context.allocator, u32, t.xsize * h);
+                    unindex(t, p, xsize, wide, h);
+                    context.allocator.deallocBytes(p.ptr);
+                    p = wide;
+                    xsize = t.xsize;
+                    result = p;
+                } else if t.kind == 2 {
+                    for k in 0..p.len {
+                        a := p[k].(i64);
+                        g := (a >> 8) & 0xff;
+                        r := (((a >> 16) & 0xff) + g) & 0xff;
+                        b := ((a & 0xff) + g) & 0xff;
+                        p[k] = ((a & 0xff00ff00) | (r << 16) | b).(u32);
+                    }
+                } else if t.kind == 1 {
+                    uncolor(t, p, h);
+                } else {
+                    unpredict(t, p, h);
+                }
+            }
+        }
+        for k in 0..count { if transforms[k].data.len > 0 { context.allocator.deallocBytes(transforms[k].data.ptr); } }
+        result
+    }
+
+    private decodePixels :: (br: *Bits, w: i64, h: i64, level0: bool) -> ?[]u32 {
+        cacheBits : i64 = 0;
+        if br.read(1) == 1 {
+            cacheBits = br.read(4);
+            if cacheBits < 1 or cacheBits > 11 { return null; }
+        }
+        metaBits : i64 = 0;
+        meta : []u32 = .[];
+        groupCount : i64 = 1;
+        if level0 and br.read(1) == 1 {
+            metaBits = br.read(3) + 2;
+            block := 1 << metaBits;
+            m := decodeStream(br, (w + block - 1) / block, (h + block - 1) / block, false) ?? return null;
+            for k in 0..m.len {
+                g := ((m[k] >> 8) & 0xffff).(i64);
+                m[k] = g.(u32);
+                if g + 1 > groupCount { groupCount = g + 1; }
+            }
+            meta = m;
+        }
+        cacheSize := if cacheBits > 0 then 1 << cacheBits else 0;
+        groups := mem.alloc(context.allocator, Group, groupCount);
+        for g in 0..groupCount { groups[g] = .{}; }
+        ok := true;
+        for g in 0..groupCount {
+            sizes : [5]i64 = .[256 + 24 + cacheSize, 256, 256, 256, 40];
+            for k in 0..5 {
+                if !readCode(br, sizes[k], (*groups[g].codes[k]).(*Code)) { ok = false; break; }
+            }
+            if !ok { break; }
+        }
+        out : ?[]u32 = null;
+        if ok {
+            px := mem.alloc(context.allocator, u32, w * h);
+            cache := mem.alloc(context.allocator, u32, if cacheSize > 0 then cacheSize else 1);
+            c.memset(cache.ptr, 0, cache.len * 4);
+            total := w * h;
+            i : i64 = 0;
+            group := (*groups[0]).(*Group);
+            metaW := if metaBits > 0 then (w + (1 << metaBits) - 1) >> metaBits else 0;
+            cached : i64 = 0;
+            while i < total {
+                // A copy can end inside a block, so each pixel looks its
+                // group up.
+                if metaBits > 0 {
+                    x := i % w;
+                    y := i / w;
+                    group = (*groups[meta[(y >> metaBits) * metaW + (x >> metaBits)].(i64)]).(*Group);
+                }
+                s := group.codes[0].decode(br);
+                if br.out() { ok = false; break; }
+                if s < 256 {
+                    r := group.codes[1].decode(br);
+                    b := group.codes[2].decode(br);
+                    a := group.codes[3].decode(br);
+                    px[i] = ((a << 24) | (r << 16) | (s << 8) | b).(u32);
+                    i += 1;
+                } else if s < 256 + 24 {
+                    length := prefixValue(br, s - 256);
+                    d := prefixValue(br, group.codes[4].decode(br));
+                    dist := d - 120;
+                    if d <= 120 {
+                        p := DISTANCE_PLANE[d - 1].(i64);
+                        dist = (p >> 4) * w + 8 - (p & 15);
+                        if dist < 1 { dist = 1; }
+                    }
+                    if dist > i or i + length > total { ok = false; break; }
+                    for k in 0..length {
+                        px[i] = px[i - dist];
+                        i += 1;
+                    }
+                } else {
+                    k := s - 280;
+                    if k >= cacheSize { ok = false; break; }
+                    px[i] = cache[k];
+                    i += 1;
+                }
+                if cacheSize > 0 {
+                    while cached < i {
+                        v := px[cached].(u64);
+                        cache[((0x1e35a7bd * v) & 0xffffffff).(i64) >> (32 - cacheBits)] = v.(u32);
+                        cached += 1;
+                    }
+                }
+            }
+            context.allocator.deallocBytes(cache.ptr);
+            if ok and !br.out() { out = px; } else { context.allocator.deallocBytes(px.ptr); }
+        }
+        for g in 0..groupCount { groups[g].deinit(); }
+        context.allocator.deallocBytes(groups.ptr);
+        if meta.len > 0 { context.allocator.deallocBytes(meta.ptr); }
+        out
+    }
+
+    private prefixValue :: (br: *Bits, s: i64) -> i64 {
+        if s < 4 { return s + 1; }
+        extra := (s - 2) >> 1;
+        offset := (2 + (s & 1)) << extra;
+        offset + br.read(extra) + 1
+    }
+
+    private addPixels :: (a: u32, b: u32) -> u32 {
+        x := a.(i64);
+        y := b.(i64);
+        ag := ((x & 0xff00ff00) + (y & 0xff00ff00)) & 0xff00ff00;
+        rb := ((x & 0x00ff00ff) + (y & 0x00ff00ff)) & 0x00ff00ff;
+        (ag | rb).(u32)
+    }
+
+    private channel :: (p: i64, shift: i64) -> i64 => (p >> shift) & 0xff;
+
+    private average :: (a: i64, b: i64) -> i64 =>
+        (((a ^ b) & 0xfefefefe) >> 1) + (a & b);
+
+    private clip :: (v: i64) -> i64 => if v < 0 then 0 else if v > 255 then 255 else v;
+
+    private predict :: (mode: i64, l: i64, t: i64, tr: i64, tl: i64) -> i64 {
+        if mode == 0 { return 0xff000000; }
+        if mode == 1 { return l; }
+        if mode == 2 { return t; }
+        if mode == 3 { return tr; }
+        if mode == 4 { return tl; }
+        if mode == 5 { return average(average(l, tr), t); }
+        if mode == 6 { return average(l, tl); }
+        if mode == 7 { return average(l, t); }
+        if mode == 8 { return average(tl, t); }
+        if mode == 9 { return average(t, tr); }
+        if mode == 10 { return average(average(l, tl), average(t, tr)); }
+        if mode == 11 {
+            pl : i64 = 0;
+            pt : i64 = 0;
+            for k in 0..4 {
+                s := k * 8;
+                a := channel(t, s) - channel(tl, s);
+                b := channel(l, s) - channel(tl, s);
+                pl += if a < 0 then -a else a;
+                pt += if b < 0 then -b else b;
+            }
+            return if pl < pt then l else t;
+        }
+        out : i64 = 0;
+        for k in 0..4 {
+            s := k * 8;
+            v : i64 = 0;
+            if mode == 12 {
+                v = clip(channel(l, s) + channel(t, s) - channel(tl, s));
+            } else {
+                a := channel(average(l, t), s);
+                v = clip(a + (a - channel(tl, s)) / 2);
+            }
+            out |= v << s;
+        }
+        out
+    }
+
+    private unpredict :: (t: Transform, p: []u32, h: i64) {
+        w := t.xsize;
+        bw := (w + (1 << t.bits) - 1) >> t.bits;
+        for y in 0..h {
+            for x in 0..w {
+                i := y * w + x;
+                pred : i64 = 0;
+                if y == 0 {
+                    pred = if x == 0 then 0xff000000 else p[i - 1].(i64);
+                } else if x == 0 {
+                    pred = p[i - w].(i64);
+                } else {
+                    mode := (t.data[(y >> t.bits) * bw + (x >> t.bits)].(i64) >> 8) & 15;
+                    pred = predict(mode, p[i - 1].(i64), p[i - w].(i64), p[i - w + 1].(i64), p[i - w - 1].(i64));
+                }
+                p[i] = addPixels(p[i], pred.(u32));
+            }
+        }
+    }
+
+    private delta :: (t: i64, v: i64) -> i64 {
+        a := if t >= 128 then t - 256 else t;
+        b := if v >= 128 then v - 256 else v;
+        (a * b) >> 5
+    }
+
+    private uncolor :: (t: Transform, p: []u32, h: i64) {
+        w := t.xsize;
+        bw := (w + (1 << t.bits) - 1) >> t.bits;
+        for y in 0..h {
+            for x in 0..w {
+                i := y * w + x;
+                m := t.data[(y >> t.bits) * bw + (x >> t.bits)].(i64);
+                a := p[i].(i64);
+                g := channel(a, 8);
+                r := (channel(a, 16) + delta(channel(m, 0), g)) & 0xff;
+                b := (channel(a, 0) + delta(channel(m, 8), g) + delta(channel(m, 16), r)) & 0xff;
+                p[i] = ((a & 0xff00ff00) | (r << 16) | b).(u32);
+            }
+        }
+    }
+
+    private unindex :: (t: Transform, p: []u32, packedW: i64, out: []u32, h: i64) {
+        per := 1 << t.bits;
+        bits := 8 >> t.bits;
+        mask := (1 << bits) - 1;
+        for y in 0..h {
+            for x in 0..t.xsize {
+                packed := p[y * packedW + (x >> t.bits)].(i64);
+                k := (packed >> 8) & 0xff;
+                if t.bits > 0 { k = (k >> ((x & (per - 1)) * bits)) & mask; }
+                out[y * t.xsize + x] = if k < t.data.len then t.data[k] else 0;
+            }
+        }
+    }
+
+    // A `VP8L` chunk's image, in RGBA.
+    private decodeLossless :: (chunk: string) -> (string, i64, i64, bool) {
+        if chunk.len < 5 or chunk[0] != 0x2f { return "", 0, 0, false; }
+        br : Bits = .{ data = chunk[1..] };
+        w := br.read(14) + 1;
+        h := br.read(14) + 1;
+        br.read(1);
+        if br.read(3) != 0 { return "", 0, 0, false; }
+        argb := decodeStream(*br, w, h, true) ?? { return "", 0, 0, false; };
+        out := mem.alloc(context.allocator, u8, w * h * 4);
+        for i in 0..w * h {
+            a := argb[i].(i64);
+            out[i * 4] = ((a >> 16) & 0xff).(u8);
+            out[i * 4 + 1] = ((a >> 8) & 0xff).(u8);
+            out[i * 4 + 2] = (a & 0xff).(u8);
+            out[i * 4 + 3] = ((a >> 24) & 0xff).(u8);
+        }
+        context.allocator.deallocBytes(argb.ptr);
+        return out, w, h, true;
+    }
+}
