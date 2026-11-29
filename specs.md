@@ -6382,12 +6382,17 @@ A scope is not a value: `x := geo` is an error. A binding such as
 `ui :: gfx.widgets.ui;` aliases a scope. `impl` heads accept qualified paths:
 `impl http.TlsAcceptor for MyServer` and `impl P for geo.Vec2`.
 
-Scope qualification does not enter link or runtime symbol names; those names
-are bare. Entry-point selection and export collisions follow the program's
-ordinary rules. `@typeName` and diagnostics use the bare declared name, and
-every registered type participates in the runtime type tables. An `impl` is
-visible by reachability of its declaring file. `@context.extend` contributes
-to the program-wide Context (§5).
+Scope qualification does not enter link or runtime symbol names. A function has
+its bare name, or the name it gives, as its symbol when it is `extern` or
+`export`, or when the OS or a runtime calls it: `main`, `JNI_OnLoad`, a
+`Java_…` JNI method, and the implementation of an Objective-C method. The
+symbol of any other function is `sx.` followed by its name. No C symbol has
+that name, so no C function and no runtime call that LLVM emits by name
+(`round` for `llvm.round`, `memcpy`) binds to it. Entry-point selection and
+export collisions follow the program's ordinary rules. `@typeName` and
+diagnostics use the bare declared name, and every registered type participates
+in the runtime type tables. An `impl` is visible by reachability of its
+declaring file. `@context.extend` contributes to the program-wide Context (§5).
 
 ### Identity and Scope Views
 
