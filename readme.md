@@ -464,6 +464,14 @@ fluent.selectable(fluent.vstack(8.0) {
 
 A mouse press puts both ends at the pointer, and a drag takes the focus end with it. A press under shift moves the focus end alone, and a second and a third click select the word and the paragraph under the pointer. A touch that holds still on a word for `fluent.LONG_PRESS_NS` selects it, where no context region opens, and its moves take the focus end with them. A touch selection shows two handles in UIKit's look, a bar at each end with a knob over the start and under the end, and a drag on a handle moves its end. A press on a link, a button or another region declared over the area selects nothing. A tap that does not begin on a handle clears the selection, after its own handler ran. With nothing focused, `.copy` puts the selected text on `fluentClipboard`, the texts joined by a line break, `.selectAll` selects all the texts of the area, and Escape clears the selection. `root.selection.offer()` is what a host's copy menu serves: a `SelectionOffer` with the frame of the selected text that shows, whether the menu shows now, and whether all the text is selected.
 
+**Fluent text editor** — `fluent.textEditor(*session)` is the view of a `TextInputSession` that holds lines. It wraps the text to its width and is as tall as its lines, between `minLines` and `maxLines` of them; lines taller than the editor scroll under its clip, by the wheel and a drag, and an edit or a move of the caret scrolls the caret into view. A placeholder shows while the session is empty.
+
+```sx
+fluent.textEditor(*note, placeholder = "Write a note", maxLines = 6);
+```
+
+A mouse press puts the caret at the pointer and a drag selects; a press under shift extends the selection, and two and three clicks select the word and the paragraph. A touch tap puts the caret at the touch, and a touch that holds selects the word. The arrows move the caret, up and down by a line at the x it keeps, and under shift they extend the selection. Delete takes the scalar after the caret, and the editor takes the clipboard's keys and undo and redo as a text field does. An IME's marked run shows at the caret under a rule. The session keeps the history: each edit is a step that `undo()` takes back and `redo()` makes again, a run of typing or of backspaces is one step until the caret moves, and a paste is a step of its own.
+
 **Fluent shadows** — a box casts a `fluent.Shadow`: an `offset`, a `blur` radius, a `spread` and a `color`, each read as CSS reads them in `box-shadow`. A box's `shadow` falls around it and does not show through it; its `insetShadow` falls inside its edge, over its fill and inside its border. A `fluent.Mod`, a `Rect` and a `Button` take both, and a `Mod` casts them whether or not it has a background:
 
 ```sx
