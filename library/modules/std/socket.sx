@@ -19,6 +19,8 @@ socket :: scope {
     @import "modules/std/endian.sx";
     @import "modules/std/posix.sx";
     @import "modules/std/time.sx";
+    @import "modules/std/io.sx";
+    @import "modules/std/list.sx";
     // errno constants live in std/posix.sx — consumers reference `posix.EAGAIN` etc.
     // directly (a cross-module value-const can't be re-aliased at module scope).
 
@@ -221,44 +223,30 @@ socket :: scope {
         return a, true;
     }
 
-    // Resolve `host` (DNS or numeric) + port to the FIRST stream address
-    // getaddrinfo returns. False on resolver failure or a nonsense result.
-    resolve :: (host: string, port: i64) -> (Addr, bool) {
-        a : Addr = .{};
-        if host.len == 0 or host.len > 254 or port < 0 or port > 65535 { return a, false; }
-        hb : [256]u8 = ---;
-        copyBytes(*hb[0], host.ptr, host.len);
-        hb[host.len] = 0;
-        // decimal port, NUL-terminated
-        sb : [8]u8 = ---;
-        sn : i64 = 0;
-        p := port;
-        if p == 0 { sb[0] = '0'; sn = 1; }
-        else {
-            tmp : [8]u8 = ---;
-            tn : i64 = 0;
-            while p > 0 { tmp[tn] = ('0' + p % 10).(u8); p = p / 10; tn += 1; }
-            while tn > 0 { tn -= 1; sb[sn] = tmp[tn]; sn += 1; }
+    // Each address of `host` (DNS or numeric) at `port`, in the order of the
+    // resolver, through `netLookup`. Owned, from context.allocator.
+    resolve :: (host: string, port: i64) -> ([]Addr, !OpErr) {
+        if port < 0 or port > 65535 { raise .InvalidArgument; }
+        qbuf : [16]Addr = ---;
+        q := io.Queue(Addr).init(qbuf[0 .. 16]);
+        qp := *q;
+        p16 := port.(u16);
+        lookup := io.async(||_{ host, qp, p16 } -> (void, !OpErr) {
+            try context.io.netLookup(host, qp, .{ port = p16 });
+        });
+        out : List(Addr) = .{};
+        while true {
+            a := q.getOne() catch { break; };
+            out.append(a);
         }
-        sb[sn] = '\0';
-        hints : AddrInfo = .{};
-        hints.aiFamily = AF_UNSPEC;
-        hints.aiSocktype = SOCK_STREAM;
-        res : usize = 0;
-        if getaddrinfo(*hb[0], *sb[0], *hints, *res) != 0 { return a, false; }
-        if res == 0 { return a, false; }
-        ai : *AddrInfo = @reinterpret(*AddrInfo, res);
-        ok := false;
-        if ai.aiAddrlen > 0 and ai.aiAddrlen <= 128 and ai.aiAddr != 0 {
-            copyBytes(*a.buf[0], @reinterpret([*]u8, ai.aiAddr), ai.aiAddrlen);
-            a.len = ai.aiAddrlen;
-            ok = true;
-        }
-        freeaddrinfo(@reinterpret(*AddrInfo, res));
-        return a, ok;
+        lookup.await() catch |e| {
+            out.deinit();
+            raise e;
+        };
+        if out.len == 0 { raise .NameNotFound; }
+        return out.items;
     }
 
-    // ── per-OS: Linux-family / Emscripten musl ───────────────────────────
     inline if @host.os == .linux or @host.os == .android or @host.os == .wasm {
         // linux/bionic/Emscripten sockaddrIn: no sinLen; sinFamily is the
         // 2-byte sa_family_t.
