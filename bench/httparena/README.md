@@ -16,6 +16,8 @@ host `zen` (Intel i9-12900K, hostname `be`). The `httparena` flow runs
 - `toolbox.Dockerfile`: the container that runs the HttpArena scripts.
 - `run-httparena-flow.sh`: the flow script.
 - `report.py`: writes the report from HttpArena's result files.
+- `test_report.py`: runs `report.py` on fixture files
+  (`python3 bench/httparena/test_report.py`).
 
 ## The server
 
@@ -76,8 +78,10 @@ The script does these steps:
    the token.
 
 `MODE` selects the steps: `images-only` (1 to 3), `validate-only` (1 to 5),
-`sx-only` (1 to 7 for sx alone, with the competitor results of the last full
-run in the report) and `full` (all steps, the default).
+`sx-only` (1 to 7 for sx alone) and `full` (all steps, the default). In
+`sx-only` the report takes the competitor rows from the result files of the
+last full run in `HTTPARENA_CACHE`, and the script gives `report.py`
+`--base-json results/latest.json` (see `report.py` below).
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -117,3 +121,15 @@ The competitors are `proa`, `cinatra`, `dusty-tuned`, `genhttp-ioxide`,
   to `async-db` or `fortunes`, whatever profiles run. That start fails on zen,
   where port 5432 is in use, and then the entry gets no result.
 - `framework_build` uses the image that exists, unless `REBUILD_IMAGES=1`.
+
+## report.py
+
+`report.py` reads HttpArena's `results/<profile>/<conns>/<framework>.json`
+for each profile and framework of the run, and writes `results/latest.json`
+and `results/REPORT.md`. `meta.measured_at` in `latest.json` is the UTC time
+of the report in ISO 8601, for example `2026-11-29T07:58:19Z`.
+
+`--base-json <path>` names an earlier `latest.json`. A competitor that has no
+result file gets its row from that file. A row from a result file stays. An sx
+row never comes from `--base-json`, because it belongs to an earlier sx
+commit. A profile where sx has no result file shows `not run` for sx.

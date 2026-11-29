@@ -2,8 +2,10 @@
 """Writes results/latest.json and results/REPORT.md from the results of
 HttpArena's benchmark.sh --save (results/<profile>/<conns>/<framework>.json):
 sx against each other framework of the run, for each profile and connection
-count."""
+count. With --base-json, a competitor that has no result file gets its row
+from an earlier latest.json."""
 import argparse
+import datetime
 import json
 import os
 import re
@@ -34,6 +36,10 @@ MEMORY = {"B": 1 / 1048576, "KiB": 1 / 1024, "MiB": 1.0, "GiB": 1024.0, "kB": 1 
           "MB": 1 / 1.048576, "GB": 1000 / 1.048576, "": 1.0}
 
 
+def conns_order(conns):
+    return int(conns) if conns.isdigit() else 0
+
+
 def load(root, profiles, frameworks):
     """{profile: {conns: {framework: row}}} of each result file that exists."""
     out = {}
@@ -41,7 +47,7 @@ def load(root, profiles, frameworks):
         pdir = os.path.join(root, "results", profile)
         if not os.path.isdir(pdir):
             continue
-        for conns in sorted(os.listdir(pdir), key=lambda c: int(c) if c.isdigit() else 0):
+        for conns in sorted(os.listdir(pdir), key=conns_order):
             for fw in frameworks:
                 path = os.path.join(pdir, conns, fw + ".json")
                 if not os.path.isfile(path):
@@ -66,6 +72,19 @@ def load(root, profiles, frameworks):
                 }
                 out.setdefault(profile, {}).setdefault(conns, {})[fw] = row
     return out
+
+
+def merge_base(data, base, profiles, frameworks):
+    """Adds to `data` each row of `base` (the profiles of a latest.json) that
+    `data` does not have, for each framework of `frameworks` but sx: an sx row
+    of `base` belongs to an earlier sx commit."""
+    for profile in profiles:
+        for conns, rows in base.get(profile, {}).items():
+            for fw in frameworks:
+                if fw != "sx" and fw in rows:
+                    data.setdefault(profile, {}).setdefault(conns, {}).setdefault(fw, rows[fw])
+    for profile, by_conns in data.items():
+        data[profile] = {c: by_conns[c] for c in sorted(by_conns, key=conns_order)}
 
 
 def ranked(profile, rows):
@@ -104,13 +123,20 @@ def main():
     ap.add_argument("--threads", default="")
     ap.add_argument("--runs", default="")
     ap.add_argument("--duration", default="")
+    ap.add_argument("--base-json", help="a latest.json that gives each competitor row "
+                    "that has no result file under --httparena")
     a = ap.parse_args()
 
     profiles = [p for p in a.profiles.split(",") if p]
     frameworks = a.frameworks.split()
     data = load(a.httparena, profiles, frameworks)
+    if a.base_json:
+        with open(a.base_json) as f:
+            merge_base(data, json.load(f)["profiles"], profiles, frameworks)
 
+    measured_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta = {
+        "measured_at": measured_at,
         "host": a.host, "httparena_sha": a.httparena_sha, "sx_commit": a.sx_commit,
         "server_cpus": a.server_cpus, "loadgen_cpus": a.loadgen_cpus, "threads": a.threads,
         "runs": a.runs, "duration": a.duration, "frameworks": frameworks, "profiles": profiles,

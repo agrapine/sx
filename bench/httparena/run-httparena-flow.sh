@@ -220,10 +220,13 @@ bench_one() { # framework
 }
 
 report() {
-    local frameworks="sx"
+    local frameworks="sx" base=()
     if [ "$MODE" = full ]; then frameworks="sx ${BUILT_COMPETITORS[*]}"; else frameworks="sx $COMPETITORS"; fi
+    if [ "$MODE" = sx-only ] && [ -f "$HERE/results/latest.json" ]; then
+        base=(--base-json "$HERE/results/latest.json")
+    fi
     python3 "$HERE/report.py" --httparena "$HTTPARENA_DIR" --out "$HERE/results" \
-        --profiles "$RUN_PROFILES" --frameworks "$frameworks" \
+        --profiles "$RUN_PROFILES" --frameworks "$frameworks" "${base[@]}" \
         --httparena-sha "$HTTPARENA_SHA" --sx-commit "$SX_COMMIT" \
         --host "$(hostname)" --server-cpus "$SERVER_CPUS" --loadgen-cpus "$LOADGEN_CPUS" \
         --threads "$THREADS" --runs "$RUNS" --duration "$DURATION"
