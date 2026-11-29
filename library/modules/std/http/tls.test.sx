@@ -1084,4 +1084,52 @@ tlsHeldKey :: scope {
         try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*srv, *cl), 1);
         try test.expectEqual(@atomicLoad(i64, *gateTimedOut, .acquire), 0);
     }
+
+    @test("the second ClientHello of a HelloRetryRequest signs with a key copy that no other handshake holds") {
+        resetGate();
+        ts : tlsp.TlsServer = .{};
+        try ts.setupFiles(TRANSPORT_CERT, TRANSPORT_KEY, context.allocator);
+        defer ts.deinit();
+        serverGroups : [2]u16 = .{ mbedtls.MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1, mbedtls.MBEDTLS_SSL_IANA_TLS_GROUP_NONE };
+        mbedtls.mbedtls_ssl_conf_groups(*ts.conf, *serverGroups[0]);
+        cfg : http.Config = .{ port = 0, maxConn = 8 };
+        cfg.tls = *ts;
+        srv := try http.Server.init(cfg, tlsAlpnSniMtls.handler, 0);
+        defer srv.close();
+
+        fd := dialNb(srv.cfg.port);
+        try test.expect(fd >= 0, "dial");
+        defer c.close(fd);
+        cl : tlsAlpnSniMtls.TlsClient = .{};
+        try test.expect(tlsAlpnSniMtls.clientInit(*cl, fd, .{ hostname = "client-transport.test",
+            caPath = TRANSPORT_CERT, sendCert = false }), "client init");
+        defer tlsAlpnSniMtls.clientFree(*cl);
+        // The key share of the first ClientHello is of a group that the server
+        // does not take, so the server sends a HelloRetryRequest.
+        clientGroups : [3]u16 = .{ mbedtls.MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1,
+            mbedtls.MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1, mbedtls.MBEDTLS_SSL_IANA_TLS_GROUP_NONE };
+        mbedtls.mbedtls_ssl_conf_groups(*cl.cfg, *clientGroups[0]);
+
+        // The server call that sends the HelloRetryRequest gives the copy of
+        // the first ClientHello back to the spare copies.
+        i := 0;
+        while ts.spare.len == 0 and i < 1000 {
+            r := mbedtls.mbedtls_ssl_handshake(*cl.ssl);
+            try test.expect(r == mbedtls.MBEDTLS_ERR_SSL_WANT_READ or r == mbedtls.MBEDTLS_ERR_SSL_WANT_WRITE, "client step");
+            srv.tick(5) catch {};
+            i += 1;
+        }
+        first := try test.expectNonNull(ts.spare.pop());
+        defer ts.spare.append(first);
+        held : Held = .{ key = first, drbg = *ts.drbg };
+        holder := try thread.Thread.spawn(holdKey, *held);
+        defer { @atomicStore(i64, *letGo, 1, .release); holder.join(); }
+        try awaitHolding();
+
+        try test.expectEqual(tlsAlpnSniMtls.driveHandshake(*srv, *cl), 1);
+        try test.expectEqual(@atomicLoad(i64, *gateTimedOut, .acquire), 0);
+        // The spare copy is that of the second ClientHello: the test holds
+        // the first.
+        try test.expectEqual(ts.spare.len, 1);
+    }
 }
