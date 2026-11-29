@@ -6941,7 +6941,16 @@ are the per-target predicates over `targetTriple`. Strings are `""` when unset.
 
 The bundler is implemented in sx; its calls into `fs.sx` / `process.sx`
 work both at runtime through the dynamic linker and at `@run` / post-link
-through the host-FFI dispatch in
+on the machine that runs the compiler. At compile time each `fs` function and
+`fs.File` method takes its `if @isComptime()` arm, which calls the
+`@comptimeFs*` intrinsics of
+[library/modules/std/fs/comptime.sx](library/modules/std/fs/comptime.sx). The
+comptime evaluator services them on the libc of that machine, with its flags,
+layouts and errno, whatever the target of the build: a `@run` of an Android or
+Windows build on a macOS host reads and writes the macOS files as a macOS
+build does. A host error becomes the member of the same name of the
+intrinsic's error set, else its `Failed` member with the host errno. Any other
+extern call at compile time goes through the host-FFI dispatch in
 [src/ir/host_ffi.zig](src/ir/host_ffi.zig) (a `dlsym(RTLD_DEFAULT)` +
 arity-switched cdecl trampoline).
 
