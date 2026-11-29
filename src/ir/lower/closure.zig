@@ -417,9 +417,8 @@ fn literalName(self: *Lowering, comptime kind: []const u8, lam: *const ast.Lambd
 /// The module path that qualifies a name formed in `file`; null in the main file.
 fn moduleQualifier(self: *Lowering, file: []const u8) ?[]const u8 {
     const main = self.main_file orelse return null;
+    if (std.mem.eql(u8, file, main)) return null;
     const path = source_site.normalizeModulePath(self.alloc, file, self.stdlib_paths, self.mainDir()) catch @panic("out of memory");
-    const main_path = source_site.normalizeModulePath(self.alloc, main, self.stdlib_paths, self.mainDir()) catch @panic("out of memory");
-    if (std.mem.eql(u8, path, main_path)) return null;
     return source_site.modulePrefix(self.alloc, path) catch @panic("out of memory");
 }
 
