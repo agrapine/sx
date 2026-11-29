@@ -1139,8 +1139,8 @@ pub fn createBareFnTrampoline(self: *Lowering, bare_func_id: FuncId, closure_inf
     // Generate unique trampoline name
     const bare_func = self.module.functions.items[bare_func_id.index()];
     const bare_name = self.module.types.getString(bare_func.name);
-    var name_buf: [128]u8 = undefined;
-    const tramp_name = std.fmt.bufPrint(&name_buf, "__tramp_{s}", .{bare_name}) catch "__tramp";
+    const tramp_name = std.fmt.allocPrint(self.alloc, "__tramp_{s}", .{bare_name}) catch @panic("out of memory");
+    defer self.alloc.free(tramp_name);
     const tramp_name_id = self.module.types.internString(tramp_name);
 
     // Create function
@@ -1211,8 +1211,8 @@ pub fn createClosureToBareFnAdapter(self: *Lowering, closure_func_id: FuncId, fn
 
     const closure_func = self.module.functions.items[closure_func_id.index()];
     const closure_name = self.module.types.getString(closure_func.name);
-    var name_buf: [128]u8 = undefined;
-    const adapter_name = std.fmt.bufPrint(&name_buf, "__cl2fn_{s}", .{closure_name}) catch "__cl2fn";
+    const adapter_name = std.fmt.allocPrint(self.alloc, "__cl2fn_{s}", .{closure_name}) catch @panic("out of memory");
+    defer self.alloc.free(adapter_name);
     const adapter_name_id = self.module.types.internString(adapter_name);
 
     const owned_params = self.alloc.dupe(inst_mod.Function.Param, params.items) catch unreachable;
