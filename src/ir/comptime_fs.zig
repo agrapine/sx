@@ -9,10 +9,10 @@ const c = std.c;
 const linux = std.os.linux;
 
 /// A failed call: the host errno, and the name of the error-set member it is.
-/// `name` is empty for an errno that no member names.
+/// `name` is null for an errno that no member names.
 pub const Failure = struct {
     errno: i32,
-    name: []const u8,
+    name: ?[]const u8,
 };
 
 pub fn Result(comptime T: type) type {
@@ -20,7 +20,7 @@ pub fn Result(comptime T: type) type {
 }
 
 fn failure(e: c.E) Failure {
-    const name: []const u8 = switch (e) {
+    const name: ?[]const u8 = switch (e) {
         .NOENT => "FileNotFound",
         .EXIST => "PathAlreadyExists",
         .ACCES => "AccessDenied",
@@ -38,7 +38,7 @@ fn failure(e: c.E) Failure {
         .INVAL => "InvalidArgument",
         .AGAIN => "WouldBlock",
         .NOMEM, .MFILE, .NFILE => "SystemResources",
-        else => "",
+        else => null,
     };
     return .{ .errno = @intCast(@intFromEnum(e)), .name = name };
 }

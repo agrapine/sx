@@ -2783,13 +2783,15 @@ pub const Vm = struct {
         var fallback: ?u32 = null;
         for (members) |m| {
             const name = table.getTagName(m);
-            if (f.name.len > 0 and std.mem.eql(u8, name, f.name)) {
-                return if (table.isPayloadCarryingChannel(err_ty)) try self.channelOf(table, err_ty, m) else m;
+            if (f.name) |n| {
+                if (std.mem.eql(u8, name, n)) {
+                    return if (table.isPayloadCarryingChannel(err_ty)) try self.channelOf(table, err_ty, m) else m;
+                }
             }
             if (std.mem.eql(u8, name, "Unexpected")) fallback = m;
         }
         const unexpected = fallback orelse
-            return self.failFmt("comptime fs: host errno {d} ({s}) has no member in the error set", .{ f.errno, f.name });
+            return self.failFmt("comptime fs: host errno {d} has no member in the error set", .{f.errno});
         const addr = try self.channelOf(table, err_ty, unexpected);
         try self.machine.writeWord(addr + member_bytes, 4, @as(u32, @bitCast(f.errno)));
         return addr;
