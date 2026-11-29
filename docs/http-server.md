@@ -661,15 +661,19 @@ main :: () -> i32 {
 - `setupFiles(cert, key, alloc)` loads a PEM cert chain + private key from disk;
   `setup(certPem, keyPem, alloc)` takes the bytes directly. Both set the
   server up in place, since its config points into it. A bad cert/key raises
-  a `TlsErr` naming the step that failed (`Read`, `Seed`, `Cert`, `Key`,
-  `Config`) with nothing left to `deinit`, and the server accepts **no** TLS,
-  never plaintext.
+  a `TlsErr` naming the step that failed (`Read`, `Lock`, `Seed`, `Cert`,
+  `Key`, `Config`) with nothing left to `deinit`, and the server accepts **no**
+  TLS, never plaintext.
 - The minimum version defaults to TLS 1.2 (preferring 1.3). The crypto is
   vendored + cross-compiled (no system mbedTLS); a `--self-contained` build
   links it statically into the binary — no per-target archive to ship.
 - **ALPN**: `server.setAlpn(protos)` advertises protocols in preference order
   (e.g. `.["http/1.1"]`). A client whose ALPN offer has no overlap is refused
   at the handshake; a client that sends no ALPN extension still connects.
+- **Several loops**: the loops of the SO_REUSEPORT pattern may share one
+  `TlsServer`, and their handshakes sign at the same time. mbedTLS locks an
+  RSA key for the whole of each private-key operation, so each handshake of an
+  RSA identity signs with a copy of its key that no other handshake holds.
 - **SNI / multi-cert**: `server.addSniCertFiles(name, cert, key)` (or
   `addSniCert` for bytes) serves an extra identity when the client's SNI
   names `name` (exact, case-insensitive). No match falls back to the `setup`
