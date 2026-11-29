@@ -1,0 +1,441 @@
+// The fluent library's overlays: a menu, a context menu, a popover, a
+// dialog, a sheet, a tooltip and toasts.
+//
+// Each builder wraps the view it is attached to and returns it as an
+// `Anchor`, which declares the frame an anchored overlay is placed against.
+// While its overlay shows, the builder declares it to the root's overlay
+// layer, which orders, places and draws it over the tree (layer.sx).
+//
+// A popover, a dialog and a sheet show while a flag the app owns is set, and
+// their dismissal clears it. A menu opens on a tap on its label, and a
+// context menu on a secondary click or a long press on its view: each keeps
+// whether it is open at its call site. A tooltip shows once a pointer has
+// rested on its view for `TOOLTIP_DELAY_NS`, until the pointer leaves the
+// view or goes down. A toast shows for its queue's duration from the build
+// that first shows it, or until a tap on it.
+//
+// An overlay's content is built under its own key while it shows, so its
+// state goes when it does. An action built in it, a `menuItem` or a
+// `dialogButton`, runs what the app gave it and then dismisses that overlay.
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/math.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/input.sx";
+@import "modules/ui/glyph_cache.sx";
+@import "modules/ui/font.sx";
+@import "modules/ui/paragraph.sx";
+@import "modules/ui/fluent/view.sx";
+@import "modules/ui/fluent/identity.sx";
+@import "modules/ui/fluent/state.sx";
+@import "modules/ui/fluent/input.sx";
+@import "modules/ui/fluent/focus.sx";
+@import "modules/ui/fluent/sink.sx";
+@import "modules/ui/fluent/containers.sx";
+@import "modules/ui/fluent/placement.sx";
+@import "modules/ui/fluent/components.sx";
+@import "modules/ui/fluent/keyed.sx";
+@import "modules/ui/fluent/wire.sx";
+@import "modules/ui/fluent/environment.sx";
+@import "modules/ui/fluent/loop.sx";
+@import "modules/ui/fluent/layer.sx";
+
+// How long a pointer rests on a view before its tooltip shows.
+TOOLTIP_DELAY_NS :: 500_000_000;
+// How long a toast shows where its queue names no other time.
+TOAST_NS :: 3_000_000_000;
+
+// A sheet released where it would be this long on, at the speed it left,
+// past half its height down is dismissed.
+private SHEET_PROJECTION_S :: 0.2;
+private GRIP_WIDTH :: 36.0;
+private GRIP_HEIGHT :: 5.0;
+private GRIP_INSET :: 6.0;
+// The alpha, out of 255, of the accent behind a lit menu row.
+private LIT_ALPHA :u8: 48;
+private TOAST_SPACING :: 8.0;
+
+private SURFACE_SHADOW :: Shadow{ offset = .{ x = 0.0, y = 4.0 }, blur = 16.0, color = Color{ r = 0, g = 0, b = 0, a = 64 } };
+
+// What the actions built in an overlay's content dismiss.
+@context.extend fluentDismiss: ?Closure() = null;
+
+// The view an overlay builder wraps. It declares its frame as the anchor
+// `id`; a menu's tap and keys open it, and a context menu's region.
+Anchor :: @OpenVariant(View) ($V: Type) {
+    child: V;
+    id: ElementId = .{};
+    onTap: ?Closure() = null;
+    onContext: ?Closure(Point) = null;
+
+    fit :: (self: *Anchor(V), proposal: ProposedSize) -> Size {
+        self.child.fit(proposal)
+    }
+
+    layout :: (self: *Anchor(V), bounds: Frame) {
+        self.child.layout(bounds)
+    }
+
+    // The regions are declared BEFORE the child draws, so a child's own
+    // regions win the points they cover.
+    render :: (self: *Anchor(V), rc: *RenderContext, frame: Frame) {
+        rc.anchor(self.id.value, frame);
+        if open := self.onTap {
+            rc.hitRegion(self.id.value, frame, null, open);
+            rc.focusRegion(self.id.value, frame, mem.closure(|e: *KeyEvent|_{ open } {
+                if e.logical == .enter or e.logical == .space or e.logical == .down { open(); }
+            }));
+        }
+        if c := self.onContext { rc.contextRegion(self.id.value, frame, c); }
+        self.child.render(rc, frame)
+    }
+}
+
+ActionStyle :: enum {
+    // A menu's row: its title at its leading edge, lit while a pointer is
+    // on it or it has the focus.
+    row;
+    // A dialog's button: its title centred on the accent, outlined while it
+    // has the focus.
+    button;
+}
+
+// An action of an overlay. It fills the width it is offered. A tap, Enter or
+// Space runs `action` and then `dismiss`; the arrow keys step the focus.
+OverlayAction :: @OpenVariant(View) {
+    title: string = "";
+    id: ElementId = .{};
+    action: ?Closure() = null;
+    dismiss: ?Closure() = null;
+    style: ActionStyle = .row;
+    lit: bool = false;
+    fontSize: f32 = context.fluentFontSize;
+    family: ?string = context.fluentFontFamily;
+    weight: i64 = context.fluentFontWeight;
+    features: FontFeatures = context.fluentFontFeatures;
+    textColor: Paint = palette().text;
+    fill: ?Paint = null;
+    litFill: Paint = palette().accent.withAlpha(LIT_ALPHA);
+    ring: Color = palette().text;
+    padding: EdgeInsets = EdgeInsets.symmetric(12.0, 8.0);
+    corner: f32 = 6.0;
+
+    font :: (self: *OverlayAction) -> Font => Font{ family = self.family, weight = self.weight, features = self.features };
+
+    fit :: (self: *OverlayAction, proposal: ProposedSize) -> Size {
+        text := measureText(self.title, self.fontSize, self.font());
+        Size{
+            width = proposal.width ?? (text.width + self.padding.horizontal()),
+            height = text.height + self.padding.vertical(),
+        }
+    }
+
+    layout :: (self: *OverlayAction, bounds: Frame) {}
+
+    render :: (self: *OverlayAction, rc: *RenderContext, frame: Frame) {
+        action := self.action;
+        dismiss := self.dismiss;
+        run := mem.closure(||_{ action, dismiss } {
+            if a := action { a(); }
+            if d := dismiss { d(); }
+        });
+        rc.hitRegion(self.id.value, frame, null, run);
+        rc.say(frame, .button(self.title), self.id.value);
+        rc.focusRegion(self.id.value, frame, mem.closure(|e: *KeyEvent|_{ run } {
+            match e.logical {
+                case .enter: run();
+                case .space: run();
+                case .down: context.fluentFocus.focusNext();
+                case .right: context.fluentFocus.focusNext();
+                case .up: context.fluentFocus.focusPrev();
+                case .left: context.fluentFocus.focusPrev();
+                else: {}
+            }
+        }));
+        match self.style {
+            case .row: {
+                if self.lit { paintBox(rc, frame, self.litFill, self.corner, null); }
+            }
+            case .button: {
+                ring : ?Stroke = null;
+                if self.lit { ring = Stroke{ color = self.ring, width = 2.0 }; }
+                paintBox(rc, frame, self.fill, self.corner, ring);
+            }
+        }
+        text := measureText(self.title, self.fontSize, self.font());
+        x := frame.origin.x + self.padding.left;
+        if self.style == .button { x = frame.origin.x + alignH(.center, text.width, frame.size.width); }
+        rc.addText(Frame.make(x, frame.origin.y + alignV(.center, text.height, frame.size.height), text.width, text.height),
+            self.title, self.fontSize, self.textColor, self.font());
+    }
+}
+
+// A row of a menu or a context menu. The id is minted at THIS call site.
+menuItem :: (title: string, action: ?Closure() = null, site: SiteId = siteOf(@caller)) -> OverlayAction {
+    id := elementId(site);
+    OverlayAction{ title = title, id = id, action = action, dismiss = context.fluentDismiss,
+        lit = isHovered(id) or isFocused(id) or isPressed(id) }
+}
+
+// A button of a dialog. The id is minted at THIS call site.
+dialogButton :: (title: string, action: ?Closure() = null, site: SiteId = siteOf(@caller)) -> OverlayAction {
+    id := elementId(site);
+    OverlayAction{ title = title, id = id, action = action, dismiss = context.fluentDismiss, style = .button,
+        lit = isFocused(id), textColor = palette().onAccent, fill = palette().accent,
+        padding = EdgeInsets.symmetric(16.0, 8.0), corner = 8.0 }
+}
+
+private layer :: () -> *OverlayLayer {
+    process.assert(context.fluentOverlays != null, "an overlay outside a fluent frame — push .{ fluentOverlays = *root.overlays }");
+    context.fluentOverlays
+}
+
+// Builds `content` under the key `id` with `dismiss` as what its actions
+// dismiss, and stacks what it built on `surface`.
+private body :: (id: ElementId, dismiss: Closure(), surface: Mod, spacing: f32, content: $B/@BuildBlock(View)) -> Keyed {
+    prev := context.fluentUi.enterKey(id.value);
+    sink := Sink{};
+    push .{ fluentDismiss = dismiss } {
+        content.run(*sink);
+    }
+    k := Keyed{ scopeKey = context.fluentUi.scopeKey };
+    context.fluentUi.leaveKey(prev);
+    stack : View = place(VStack{ children = sink.children, spacing = spacing }, surface);
+    k.children.append(stack);
+    k
+}
+
+private surface :: (corner: f32, padding: EdgeInsets) -> Mod =>
+    Mod{ bg = palette().surface, corner = corner, padding = padding, shadow = SURFACE_SHADOW };
+
+// A menu over `label`: a tap on it opens the rows `content` builds under
+// it. The id and whether it is open are this call site's.
+menu :: (label: $V/View, site: SiteId = siteOf(@caller), content: $B/@BuildBlock(View)) -> Anchor(V) {
+    id := elementId(site);
+    open := useState(bool, false, site).ptr;
+    if open.* {
+        dismiss := mem.closure(||_{ open } { open.* = false; });
+        layer().present(.{ id = id.value, kind = .menu, placement = .belowLeading(id.value), dismiss = dismiss,
+            content = body(id, dismiss, surface(10.0, EdgeInsets.symmetric(6.0, 6.0)), 0.0, content) });
+    }
+    Anchor(V){ child = label, id = id, onTap = mem.closure(||_{ open } { open.* = true; }) }
+}
+
+private ContextMenuState :: struct {
+    open: bool = false;
+    at: Point = .{ x = 0.0, y = 0.0 };
+}
+
+// A context menu over `v`: a secondary click or a long press on it opens
+// the rows `content` builds where the pointer went down. The id and whether
+// it is open are this call site's.
+contextMenu :: (v: $V/View, site: SiteId = siteOf(@caller), content: $B/@BuildBlock(View)) -> Anchor(V) {
+    id := elementId(site);
+    state := useState(ContextMenuState, .{}, site).ptr;
+    if state.open {
+        dismiss := mem.closure(||_{ state } { state.open = false; });
+        layer().present(.{ id = id.value, kind = .contextMenu, placement = .at(state.at), dismiss = dismiss,
+            content = body(id, dismiss, surface(10.0, EdgeInsets.symmetric(6.0, 6.0)), 0.0, content) });
+    }
+    Anchor(V){ child = v, id = id, onContext = mem.closure(|p: Point|_{ state } {
+        state.open = true;
+        state.at = p;
+    }) }
+}
+
+// A popover under `v` while `isPresented` is set. The id is this call
+// site's.
+popover :: (v: $V/View, isPresented: *bool, site: SiteId = siteOf(@caller), content: $B/@BuildBlock(View)) -> Anchor(V) {
+    id := elementId(site);
+    if isPresented.* {
+        dismiss := mem.closure(||_{ isPresented } { isPresented.* = false; });
+        layer().present(.{ id = id.value, kind = .popover, placement = .below(id.value), dismiss = dismiss,
+            content = body(id, dismiss, surface(12.0, EdgeInsets.all(12.0)), 8.0, content) });
+    }
+    Anchor(V){ child = v, id = id }
+}
+
+// A dialog in the middle of the screen while `isPresented` is set. The id is
+// this call site's.
+dialog :: (v: $V/View, isPresented: *bool, site: SiteId = siteOf(@caller), content: $B/@BuildBlock(View)) -> Anchor(V) {
+    id := elementId(site);
+    if isPresented.* {
+        dismiss := mem.closure(||_{ isPresented } { isPresented.* = false; });
+        layer().present(.{ id = id.value, kind = .dialog, placement = .center, dismiss = dismiss,
+            content = body(id, dismiss, surface(14.0, EdgeInsets.all(20.0)), 12.0, content) });
+    }
+    Anchor(V){ child = v, id = id }
+}
+
+// A sheet: its content, and a grip at its top that a drag down pulls it by.
+// A release past half its height down, or flung there, dismisses it; any
+// other puts it back.
+SheetPanel :: @OpenVariant(View) {
+    child: Keyed;
+    id: ElementId = .{};
+    drag: *f32;
+    dismiss: Closure();
+    gripColor: Color = palette().track;
+
+    fit :: (self: *SheetPanel, proposal: ProposedSize) -> Size {
+        self.child.fit(proposal)
+    }
+
+    layout :: (self: *SheetPanel, bounds: Frame) {
+        self.child.layout(bounds)
+    }
+
+    render :: (self: *SheetPanel, rc: *RenderContext, frame: Frame) {
+        drag := self.drag;
+        dismiss := self.dismiss;
+        height := frame.size.height;
+        rc.panRegion(self.id.value, frame, .down, mem.closure(|g: *PanGesture|_{ drag, dismiss, height } {
+            match g.phase {
+                case .began: { drag.* = math.max(g.translation.y, 0.0); }
+                case .changed: { drag.* = math.max(g.translation.y, 0.0); }
+                case .ended: {
+                    if drag.* + g.velocity.y * SHEET_PROJECTION_S > height * 0.5 { dismiss(); }
+                    drag.* = 0.0;
+                }
+                case .cancelled: { drag.* = 0.0; }
+            }
+        }));
+        self.child.render(rc, frame);
+        grip := Frame.make(frame.midX() - GRIP_WIDTH * 0.5, frame.origin.y + GRIP_INSET, GRIP_WIDTH, GRIP_HEIGHT);
+        rc.addRoundedRect(grip, self.gripColor, GRIP_HEIGHT * 0.5);
+    }
+}
+
+// A sheet along the bottom of the screen while `isPresented` is set. The id
+// and how far a drag has pulled it are this call site's.
+sheet :: (v: $V/View, isPresented: *bool, site: SiteId = siteOf(@caller), content: $B/@BuildBlock(View)) -> Anchor(V) {
+    id := elementId(site);
+    drag := useState(f32, 0.0, site).ptr;
+    if isPresented.* {
+        dismiss := mem.closure(||_{ isPresented } { isPresented.* = false; });
+        insets := context.fluentSafeInsets;
+        pad := EdgeInsets{ top = 24.0, left = 20.0 + insets.left, bottom = 20.0 + insets.bottom, right = 20.0 + insets.right };
+        panel := SheetPanel{ child = body(id, dismiss, surface(14.0, pad), 12.0, content), id = id, drag = drag, dismiss = dismiss };
+        layer().present(.{ id = id.value, kind = .sheet, placement = .bottom, dismiss = dismiss, offset = drag.*,
+            content = panel });
+    } else {
+        drag.* = 0.0;
+    }
+    Anchor(V){ child = v, id = id }
+}
+
+private TooltipWait :: struct {
+    // When the pointer came to rest on the view.
+    since: ?i64 = null;
+    // Whether a pointer went down since, which hides the tooltip until the
+    // pointer leaves.
+    spent: bool = false;
+}
+
+// Whether the hovering pointer is on the anchor `id` in the committed frame.
+private hovers :: (id: u64) -> bool {
+    input := context.fluentInput;
+    if input == null or input.snap == null then return false;
+    p := input.hover ?? return false;
+    for a in input.snap.anchorList {
+        if a.id == id and a.frame.contains(p) then return true
+    }
+    false
+}
+
+// A tooltip of `text` over `v`. The id and how long the pointer has rested
+// on `v` are this call site's.
+tooltip :: (v: $V/View, text: string, site: SiteId = siteOf(@caller)) -> Anchor(V) {
+    id := elementId(site);
+    wait := useState(TooltipWait, .{}, site).ptr;
+    if !hovers(id.value) {
+        wait.* = .{};
+    } else {
+        now := context.fluentFrameNs;
+        if context.fluentInput.sequences.len > 0 { wait.spent = true; }
+        since := wait.since ?? now;
+        wait.since = since;
+        if !wait.spent and now - since >= TOOLTIP_DELAY_NS {
+            tip := place(Label{ text = text, fontSize = context.fluentFontSize * 0.8125, color = palette().background },
+                Mod{ bg = palette().text, corner = 6.0, padding = EdgeInsets.symmetric(8.0, 4.0) });
+            layer().present(.{ id = id.value, kind = .tooltip, placement = .above(id.value), content = tip });
+        }
+    }
+    Anchor(V){ child = v, id = id }
+}
+
+Toast :: struct {
+    text: string;
+    key: u64;
+    // The frame clock's reading at the build that first showed it.
+    shownNs: ?i64 = null;
+}
+
+// The app's toasts, the oldest first. Each toast draws a key no toast of
+// this queue has had, and the queue keeps a copy of its text.
+ToastQueue :: struct {
+    toasts: List(Toast);
+    nextKey: u64 = 0;
+    duration: i64 = TOAST_NS;
+
+    init :: (gpa: Allocator, duration: i64 = TOAST_NS) -> ToastQueue => .{ toasts = .{ allocator = gpa }, duration = duration };
+
+    post :: (self: *ToastQueue, text: string) {
+        self.toasts.append(.{ text = self.toasts.allocator.clone(text), key = self.nextKey });
+        self.nextKey += 1;
+    }
+
+    dismiss :: (self: *ToastQueue, key: u64) {
+        for t, i in self.toasts, 0.. {
+            if t.key == key {
+                self.drop(i);
+                return;
+            }
+        }
+    }
+
+    drop :: (self: *ToastQueue, i: i64) {
+        t := self.toasts.remove(i);
+        self.toasts.allocator.free(t.text);
+    }
+
+    deinit :: (self: *ToastQueue) {
+        for t in self.toasts { self.toasts.allocator.free(t.text); }
+        self.toasts.deinit()
+    }
+}
+
+// The toasts of `queue` over the bottom of the screen, the newest lowest.
+// A toast that has shown for the queue's duration leaves the queue at this
+// build. The id is this call site's.
+toasts :: (v: $V/View, queue: *ToastQueue, site: SiteId = siteOf(@caller)) -> Anchor(V) {
+    id := elementId(site);
+    now := context.fluentFrameNs;
+    i := 0;
+    while i < queue.toasts.len {
+        t: *Toast = *queue.toasts.items[i];
+        shown := t.shownNs ?? now;
+        t.shownNs = shown;
+        if now - shown >= queue.duration {
+            queue.drop(i);
+        } else {
+            i += 1;
+        }
+    }
+    if queue.toasts.len > 0 {
+        stack := VStack{ spacing = TOAST_SPACING, alignment = .center };
+        for t in queue.toasts {
+            key := t.key;
+            text := context.allocator.clone(t.text);
+            prev := context.fluentUi.enterKey(key);
+            item : View = tappable(place(Label{ text = text, color = palette().background },
+                Mod{ bg = palette().text, corner = 20.0, padding = EdgeInsets.symmetric(16.0, 10.0) }),
+                mem.closure(||_{ queue, key } { queue.dismiss(key) }), says = .button(text));
+            context.fluentUi.leaveKey(prev);
+            stack.children.append(item);
+        }
+        layer().present(.{ id = id.value, kind = .toast, placement = .bottomCenter, content = stack });
+    }
+    Anchor(V){ child = v, id = id }
+}
