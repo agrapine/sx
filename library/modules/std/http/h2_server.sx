@@ -125,20 +125,27 @@ private H2Ring :: struct {
     // the end.
     head: ?*H2RingSeg = null;
     retired: ?*H2RingSeg = null;
+    // The producer's: a load of `r` that it made before. `r` only grows,
+    // so the room that it gives is at most the room of the ring.
+    cachedR: i64 = 0;
 
-    // The producer: the bytes that its segment can still take.
-    room :: (self: *H2Ring) -> i64 {
-        seg := self.tail ?? { return 0; };
-        r := self.r.load(.acquire);
-        from := if r > seg.start then r else seg.start;
-        seg.cap - (self.w.load(.relaxed) - from)
+    // The producer: true where its segment can take `n` more bytes. It
+    // loads `r` only where `cachedR` gives too little room.
+    fits :: (self: *H2Ring, n: i64) -> bool {
+        seg := self.tail ?? { return false; };
+        w := self.w.load(.relaxed);
+        from := if self.cachedR > seg.start then self.cachedR else seg.start;
+        if seg.cap - (w - from) >= n { return true; }
+        self.cachedR = self.r.load(.acquire);
+        from = if self.cachedR > seg.start then self.cachedR else seg.start;
+        seg.cap - (w - from) >= n
     }
 
     // The producer: the `n` bytes after those it put, in one piece of a
     // segment with room for them, or null where they wrap or `n <= 0`.
     reserveSpan :: (self: *H2Ring, n: i64) -> ?[*]u8 {
         if n <= 0 { return null; }
-        if self.room() < n { self.addSegment(n); }
+        if !self.fits(n) { self.addSegment(n); }
         seg := self.tail?!;
         at := (self.w.load(.relaxed) - seg.start) & (seg.cap - 1);
         if at + n > seg.cap { return null; }
@@ -148,7 +155,7 @@ private H2Ring :: struct {
     // The producer: room for `n` more bytes, in a new segment where its
     // segment has too little.
     grow :: (self: *H2Ring, n: i64) {
-        if self.room() >= n { return; }
+        if self.fits(n) { return; }
         self.addSegment(n);
     }
 
@@ -195,7 +202,8 @@ private H2Ring :: struct {
         seg := self.head?!;
         end := w;
         while true {
-            nx := seg.next.load(.acquire) ?? { break; };
+            if seg.next.load(.relaxed) == null { break; }
+            nx := seg.next.load(.acquire)?!;
             // A segment linked after the load of `w` starts at or past `w`.
             if nx.start < end { end = nx.start; }
             if r < end { break; }
@@ -254,6 +262,7 @@ private H2Ring :: struct {
         self.first.store(last, .relaxed);
         self.w.store(0, .relaxed);
         self.r.store(0, .relaxed);
+        self.cachedR = 0;
     }
 
     deinit :: (self: *H2Ring) {
@@ -264,7 +273,7 @@ private H2Ring :: struct {
 // One stream of an H2ServerConn: a request and its response. A field is
 // the connection's or the handler's, as its comment says, or atomic. The
 // connection writes the request fields before the handler starts. The
-// fields that each call reads come first.
+// fields that each message reads come first.
 H2ServerStream :: struct {
     conn: *H2ServerConn;
     id: i64;
@@ -278,19 +287,8 @@ H2ServerStream :: struct {
     // The handler's: the whole body is in `inbox`, and the connection gives
     // the stream no more bytes.
     complete: bool = false;
-    // The handler is the one task of the group.
-    group: io.Group = .{};
-    // Backing bytes for `method`, `path` and `authority`.
-    meta: List(u8);
-    // Decoded regular request headers.
-    head: H2Fields;
-    // Per-stream handler arena, reset on reuse.
-    arena: mem.Arena;
     // The next stream of `conn.done`.
     doneNext: ?*H2ServerStream = null;
-    method: string = "";
-    path: string = "";
-    authority: string = "";
     // The connection's until the handler starts, then the handler's: the
     // body bytes that the handler did not read, from `inAt` on. Without
     // `streamBody`, the whole body that the handler reads.
@@ -351,6 +349,18 @@ H2ServerStream :: struct {
     // first bytes.
     headGiven: atomic.Atomic(bool);
     given: H2GivenHead = .{};
+    // The fields that the start and the end of the stream use.
+    // The handler is the one task of the group.
+    group: io.Group = .{};
+    // Backing bytes for `method`, `path` and `authority`.
+    meta: List(u8);
+    // Decoded regular request headers.
+    head: H2Fields;
+    // Per-stream handler arena, reset on reuse.
+    arena: mem.Arena;
+    method: string = "";
+    path: string = "";
+    authority: string = "";
     // The handler's, then the connection's once the handler returned. The
     // task of the handler, or `refuse`, writes it first.
     resp: Response = ---;
@@ -1173,14 +1183,16 @@ H2ServerConn :: struct {
         while t := g {
             g = t.attnNext;
             t.attnNext = null;
-            _ = t.attnQueued.swap(0, .seqCst);
+            // Only the connection clears the mark, and it reads the work of
+            // the handler after the clear.
+            t.attnQueued.store(0, .seqCst);
             if t.canceled.load(.acquire) or self.dead.load(.relaxed) { continue; }
             n := t.inConsumed.load(.acquire) - t.inCounted;
             if n > 0 {
                 t.inCounted += n;
                 self.handBack(t, n);
             }
-            self.pump(t);
+            self.pumpLive(t);
         }
         if newest == null { return; }
         oldest : ?*H2ServerStream = null;
@@ -1230,6 +1242,12 @@ H2ServerConn :: struct {
     // on `blockedStreams`.
     pump :: (self: *H2ServerConn, s: *H2ServerStream) {
         if s.canceled.load(.acquire) or self.dead.load(.relaxed) { return; }
+        self.pumpLive(s);
+    }
+
+    // `pump` of a stream that is not canceled, on a connection that is not
+    // dead.
+    pumpLive :: (self: *H2ServerConn, s: *H2ServerStream) {
         if !s.headSent and s.headGiven.load(.acquire) {
             h := s.given;
             self.sendHead(s, h.status, h.contentType, h.fields, h.extra, null, false);
@@ -1253,11 +1271,21 @@ H2ServerConn :: struct {
             if dataLeft > 0 {
                 n := h2Min(one.len + two.len, room);
                 last := s.final and !s.trailersDue and n == left;
-                head := h2FrameHead(n, H2_DATA, if last then H2_FLAG_END_STREAM else 0, s.id);
-                h2Put(*self.out, head[..]);
+                self.out.ensureCapacity(self.out.len + 9 + n);
+                o := *self.out.items.ptr[self.out.len];
+                o[0] = (n >> 16).(u8);
+                o[1] = (n >> 8).(u8);
+                o[2] = n.(u8);
+                o[3] = H2_DATA.(u8);
+                o[4] = if last then H2_FLAG_END_STREAM.(u8) else 0;
+                o[5] = (s.id >> 24).(u8);
+                o[6] = (s.id >> 16).(u8);
+                o[7] = (s.id >> 8).(u8);
+                o[8] = s.id.(u8);
                 k := h2Min(n, one.len);
-                h2Put(*self.out, one[0 .. k]);
-                if n > k { h2Put(*self.out, two[0 .. n - k]); }
+                c.memcpy(*o[9], one.ptr, k);
+                if n > k { c.memcpy(*o[9 + k], two.ptr, n - k); }
+                self.out.items.len += 9 + n;
                 self.flow.spend(*s.window, n);
                 s.outRing.take(n);
                 took = true;
@@ -1272,7 +1300,13 @@ H2ServerConn :: struct {
             s.tailAt += n;
             if last { s.sendEnded = true; }
         }
-        if took and s.outRing.queued() < H2S_OUT_HIGH { s.wakeSend(); }
+        // The `.seqCst` pair of the store of `r` in `take` with `give`.
+        if took and s.waitSend.load(.seqCst) != 0 {
+            if s.outRing.w.load(.acquire) - s.outRing.r.load(.relaxed) < H2S_OUT_HIGH {
+                s.waitSend.store(0, .relaxed);
+                s.bump();
+            }
+        }
         if !s.final or s.blocked { return; }
         if !s.sendEnded {
             if s.trailersDue {
@@ -1502,8 +1536,10 @@ impl BodyStream for H2ServerStream {
     peek :: (self: *H2ServerStream) -> ([]u8, bool, !BodyErr) {
         try self.check();
         if self.complete { return self.inbox.items[self.inAt..], true; }
-        // The connection stores the end after the last bytes.
-        ended := self.recvEnded.load(.acquire);
+        // The connection stores the end after the last bytes: an end that
+        // the relaxed load sees is loaded again with `.acquire`.
+        ended := self.recvEnded.load(.relaxed);
+        if ended { ended = self.recvEnded.load(.acquire); }
         if self.inAt == self.inbox.len {
             one, two, all := self.inRing.view();
             if one.len == all {
@@ -1542,9 +1578,10 @@ impl BodyStream for H2ServerStream {
         try self.check();
         self.took += self.uncounted;
         self.uncounted = 0;
-        moved := self.drain();
-        self.ask();
-        if moved > 0 or self.recvEnded.load(.acquire) { return; }
+        moved := 0;
+        if self.inRing.w.load(.relaxed) != self.inRing.r.load(.relaxed) { moved = self.drain(); }
+        if self.took != 0 { self.ask(); }
+        if moved > 0 { return; }
         seen := @atomicLoad(u32, *self.word, .acquire);
         // The `.seqCst` pair with `wakeRecv`: either the connection sees the
         // wait, or this load sees its bytes or its end.
@@ -1660,7 +1697,7 @@ private attend :: ufcs (self: *H2ServerStream) {
     conn := self.conn;
     cur : ?*H2ServerStream = null;
     while true {
-        cur = conn.attention.load(.acquire);
+        cur = conn.attention.load(.relaxed);
         self.attnNext = cur;
         if conn.attention.compareExchange(cur, self, .seqCst, .relaxed) == null { break; }
     }
@@ -1712,6 +1749,12 @@ private give :: ufcs (self: *H2ServerStream, resp: *Response, bytes: []u8, reser
         self.outRing.put(bytes);
     }
     self.attend();
+    ring := *self.outRing;
+    w := ring.w.load(.relaxed);
+    if w - ring.cachedR < H2S_OUT_HIGH { return; }
+    ring.cachedR = ring.r.load(.acquire);
+    if w - ring.cachedR < H2S_OUT_HIGH { return; }
+    // `write` and `commit` checked the stream before this call.
     canceled := false;
     while self.outRing.queued() >= H2S_OUT_HIGH and !self.canceled.load(.acquire) and !conn.dead.load(.acquire) {
         if d := self.deadline { if time.monoNs() >= d { break; } }
