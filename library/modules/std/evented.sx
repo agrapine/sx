@@ -135,16 +135,20 @@ evented :: scope {
         // fiber are written once. A park writes the address and the state,
         // after `park.leave` of the park before it returned.
         pw: park.Waiter = .{};
-        // The index of the timer in the heap of `home`, or null.
+        // The slot of the timer in the wheel of `home`, or null. `timerNs`
+        // is its deadline, and `timerNext` and `timerPrev` link the list of
+        // the slot.
         timerAt: ?i64 = null;
+        timerNs: i64 = 0;
+        timerNext: *Fiber = null;
+        timerPrev: *Fiber = null;
         // Set where a futex wake ended the local park.
         woken: bool = false;
-        // Set while the fiber is on the list of the local parks of its
-        // worker with no wait list, timer or descriptor: `bareNext` and
-        // `barePrev` link it.
-        bare: bool = false;
-        bareNext: *Fiber = null;
-        barePrev: *Fiber = null;
+        // Set while the fiber is on the list of the cancelable local parks
+        // of its worker: `cancelNext` and `cancelPrev` link it.
+        listed: bool = false;
+        cancelNext: *Fiber = null;
+        cancelPrev: *Fiber = null;
         // The first fiber runs on the stack of the thread that called
         // `setup`, and its `stack` holds no block.
         stack: Stack = ---;
@@ -222,11 +226,6 @@ evented :: scope {
     GROUP_COUNT   : u32 : 0x7fffffff;
     GROUP_WAITERS : u32 : 0x80000000;
 
-    Timer :: struct {
-        deadlineNs: i64;
-        fiber: *Fiber;
-    }
-
     // The fields that other threads write come first. A gap of one cache
     // line keeps them off the lines of the fields of the thread, and off the
     // lines of the next worker.
@@ -290,15 +289,18 @@ evented :: scope {
         yieldCount: i64 = 0;
         free: *Fiber = null;
         freeCount: i64 = 0;
-        // The local parks with no wait list, timer or descriptor, which only
-        // a cancel request ends.
-        bareHead: *Fiber = null;
+        // The cancelable local parks, which a cancel request walks.
+        cancelHead: *Fiber = null;
         // The fibers run since the last poll of the loop.
         turns: i64 = 0;
         loop: event.Loop = ---;
-        // A binary min-heap on `deadlineNs`. Each entry is the timer of the
-        // pending park of its fiber.
-        timers: List(Timer) = .{};
+        // The timer wheel: the head of the list of each slot, a bit for each
+        // slot that holds a timer, the tick that the wheel reached, and the
+        // count of its timers.
+        wheel: [WHEEL_LEVELS * WHEEL_SLOTS]*Fiber = ---;
+        wheelBits: [WHEEL_LEVELS * 4]u64 = ---;
+        wheelTick: i64 = 0;
+        wheelCount: i64 = 0;
         // Indexed by descriptor.
         fdSlots: List(FdSlot) = .{};
         thread: usize = 0;
@@ -413,7 +415,7 @@ evented :: scope {
                 w.idleStack = .{ block = .{ ptr = null, len = 0 } };
                 w.idleRing = .{};
                 w.current = null;
-                w.bareHead = null;
+                w.cancelHead = null;
                 w.prev = null;
                 w.runHead = null;
                 w.runTail = null;
@@ -427,7 +429,7 @@ evented :: scope {
                 w.freeCount = 0;
                 w.turns = 0;
                 w.home = .{ value = null };
-                w.timers = .{ allocator = self.allocator };
+                wheelInit(w, park.monoNs());
                 w.fdSlots = .{ allocator = self.allocator };
                 w.wakes = .{ value = null };
                 w.idle = .{ value = 0 };
@@ -823,7 +825,6 @@ evented :: scope {
                     w := f.owner;
                     while true {
                         if takeRequest(f) { raise .Canceled; }
-                        addBare(w, f);
                         holdLocal(w, f, null, f.protection == .unblocked);
                         switchOutLocal(w, f);
                     }
@@ -1838,7 +1839,6 @@ evented :: scope {
                     freeFiber(self, g);
                     g = nxt;
                 }
-                w.timers.deinit();
                 w.fdSlots.deinit();
                 // No wake calls `wakeLoop` of the inbox once it is back.
                 if inb := w.inbox {
@@ -3031,9 +3031,10 @@ evented :: scope {
     }
 
     // Adds the timer of the local park of `f`. A cancel finds a cancelable
-    // park by its state.
+    // park on the list of `w`.
     holdLocal :: (w: *Worker, f: *Fiber, deadlineNs: ?i64, cancelable: bool) {
         if d := deadlineNs { addTimer(w, f, d); }
+        if cancelable { listCancelable(w, f); }
         f.pending = .none;
         f.state.store(if cancelable then PARKED_C else PARKED, .relaxed);
     }
@@ -3045,26 +3046,26 @@ evented :: scope {
         if rec.linked { unlinkLocal(w, rec); }
         if f.timerAt != null { removeTimer(w, f); }
         if f.hasFd { removeFdWaiter(w, f); }
-        if f.bare { removeBare(w, f); }
+        if f.listed { unlistCancelable(w, f); }
         f.home = null;
         f.state.store(READY, .relaxed);
         pushLocal(w, f);
     }
 
-    addBare :: (w: *Worker, f: *Fiber) {
-        f.bare = true;
-        f.barePrev = null;
-        f.bareNext = w.bareHead;
-        if w.bareHead != null { w.bareHead.barePrev = f; }
-        w.bareHead = f;
+    listCancelable :: (w: *Worker, f: *Fiber) {
+        f.listed = true;
+        f.cancelPrev = null;
+        f.cancelNext = w.cancelHead;
+        if w.cancelHead != null { w.cancelHead.cancelPrev = f; }
+        w.cancelHead = f;
     }
 
-    removeBare :: (w: *Worker, f: *Fiber) {
-        f.bare = false;
-        if f.barePrev != null { f.barePrev.bareNext = f.bareNext; } else { w.bareHead = f.bareNext; }
-        if f.bareNext != null { f.bareNext.barePrev = f.barePrev; }
-        f.bareNext = null;
-        f.barePrev = null;
+    unlistCancelable :: (w: *Worker, f: *Fiber) {
+        f.listed = false;
+        if f.cancelPrev != null { f.cancelPrev.cancelNext = f.cancelNext; } else { w.cancelHead = f.cancelNext; }
+        if f.cancelNext != null { f.cancelNext.cancelPrev = f.cancelPrev; }
+        f.cancelNext = null;
+        f.cancelPrev = null;
     }
 
     // Wakes at most `max` local waiters of `addr`, in the order they began
@@ -3119,54 +3120,13 @@ evented :: scope {
     }
 
     // Ends each cancelable local park of `w` whose cancel request is
-    // stored: the parks on an address, on no wait, on a descriptor, and on a
-    // timer only.
+    // stored.
     cancelLocal :: (w: *Worker) {
-        for k in 0..park.SLOTS / 64 {
-            bits := w.localOcc[k];
-            while bits != 0 {
-                b := @bitTrailingZeros(bits);
-                bits &= bits - 1;
-                rec := w.localSlots[k * 64 + b].head;
-                while rec != null {
-                    nxt := rec.next;
-                    cancelIfAsked(w, rec.fiber.(*Fiber));
-                    rec = nxt;
-                }
-            }
-        }
-        b := w.bareHead;
-        while b != null {
-            nxt := b.bareNext;
-            cancelIfAsked(w, b);
-            b = nxt;
-        }
-        items := w.fdSlots.items;
-        for j in 0..w.fdSlots.len {
-            sl : *FdSlot = *items[j];
-            l := sl.read;
-            while l != null {
-                nxt := l.next;
-                cancelIfAsked(w, l.fiber);
-                l = nxt;
-            }
-            l = sl.write;
-            while l != null {
-                nxt := l.next;
-                cancelIfAsked(w, l.fiber);
-                l = nxt;
-            }
-        }
-        // An unpark takes the timer out of the heap. Its sift can move a
-        // timer that the walk did not check yet to the index of the unpark,
-        // never above it, so the walk goes down and checks that index again.
-        i := w.timers.len - 1;
-        while i >= 0 {
-            if cancelIfAsked(w, w.timers.items[i].fiber) {
-                if i > w.timers.len - 1 { i = w.timers.len - 1; }
-                continue;
-            }
-            i -= 1;
+        f := w.cancelHead;
+        while f != null {
+            nxt := f.cancelNext;
+            cancelIfAsked(w, f);
+            f = nxt;
         }
     }
 
@@ -3208,82 +3168,149 @@ evented :: scope {
 
     // --- timers ------------------------------------------------------------------
 
-    nearestTimer :: (w: *Worker) -> ?i64 {
-        if w.timers.len == 0 { return null; }
-        return w.timers.items[0].deadlineNs;
+    // The timers of a worker are a wheel of 3 levels of 256 slots. A tick is
+    // 2^18 ns (262 us). Level 0 holds the timers of the next 256 ticks, one
+    // slot for each tick; level 1 the next 2^16 ticks, a slot for 256 ticks;
+    // level 2 the next 2^24 ticks, and its last slot each later timer. A
+    // timer is in the list of its slot, linked through its fiber, and
+    // `timerAt` is the index of the slot. `wheelTick` is the tick that the
+    // wheel reached: at each multiple of 256 the slot of level 1 that starts
+    // there moves down, and at each multiple of 2^16 the slot of level 2.
+    WHEEL_SHIFT :: 18;
+    WHEEL_SLOTS :: 256;
+    WHEEL_LEVELS :: 3;
+
+    wheelInit :: (w: *Worker, now: i64) {
+        for i in 0..WHEEL_LEVELS * WHEEL_SLOTS { w.wheel[i] = null; }
+        for i in 0..WHEEL_LEVELS * 4 { w.wheelBits[i] = 0; }
+        w.wheelTick = now >> WHEEL_SHIFT;
+        w.wheelCount = 0;
     }
 
-    placeTimer :: (w: *Worker, i: i64, t: Timer) {
-        w.timers.items[i] = t;
-        t.fiber.timerAt = i;
+    // The slot of a timer of tick `t` where the wheel is at `w.wheelTick`.
+    slotFor :: (w: *Worker, t: i64) -> i64 {
+        now := w.wheelTick;
+        if t <= now { return now & 255; }
+        d := t - now;
+        if d < 256 { return t & 255; }
+        if d < 65536 { return 256 + ((t >> 8) & 255); }
+        if d < 16777216 { return 512 + ((t >> 16) & 255); }
+        return 512 + (((now >> 16) + 255) & 255);
     }
 
-    siftUp :: (w: *Worker, at: i64) {
-        i := at;
-        t := w.timers.items[i];
-        while i > 0 {
-            up := (i - 1) / 2;
-            p := w.timers.items[up];
-            if p.deadlineNs <= t.deadlineNs { break; }
-            placeTimer(w, i, p);
-            i = up;
-        }
-        placeTimer(w, i, t);
-    }
-
-    siftDown :: (w: *Worker, at: i64) {
-        i := at;
-        n := w.timers.len;
-        t := w.timers.items[i];
-        while true {
-            l := i * 2 + 1;
-            if l >= n { break; }
-            m := l;
-            if l + 1 < n and w.timers.items[l + 1].deadlineNs < w.timers.items[l].deadlineNs { m = l + 1; }
-            if w.timers.items[m].deadlineNs >= t.deadlineNs { break; }
-            placeTimer(w, i, w.timers.items[m]);
-            i = m;
-        }
-        placeTimer(w, i, t);
+    linkTimer :: (w: *Worker, f: *Fiber) {
+        i := slotFor(w, f.timerNs >> WHEEL_SHIFT);
+        f.timerAt = i;
+        f.timerPrev = null;
+        f.timerNext = w.wheel[i];
+        if f.timerNext != null { f.timerNext.timerPrev = f; }
+        w.wheel[i] = f;
+        w.wheelBits[i >> 6] |= (1).(u64) << (i & 63).(u64);
     }
 
     addTimer :: (w: *Worker, f: *Fiber, deadlineNs: i64) {
         f.home = w;
-        w.timers.append(Timer{ deadlineNs = deadlineNs, fiber = f });
-        siftUp(w, w.timers.len - 1);
+        if w.wheelCount == 0 { w.wheelTick = park.monoNs() >> WHEEL_SHIFT; }
+        f.timerNs = deadlineNs;
+        linkTimer(w, f);
+        w.wheelCount += 1;
     }
 
-    // Takes the timer of `f` out of the heap of `w`.
+    unlinkTimer :: (w: *Worker, f: *Fiber, i: i64) {
+        if f.timerPrev != null { f.timerPrev.timerNext = f.timerNext; } else { w.wheel[i] = f.timerNext; }
+        if f.timerNext != null { f.timerNext.timerPrev = f.timerPrev; }
+        if w.wheel[i] == null { w.wheelBits[i >> 6] &= ~((1).(u64) << (i & 63).(u64)); }
+        f.timerNext = null;
+        f.timerPrev = null;
+    }
+
+    // Takes the timer of `f` out of the wheel of `w`.
     removeTimer :: (w: *Worker, f: *Fiber) {
         i := f.timerAt ?? { return; };
         f.timerAt = null;
-        last := w.timers.len - 1;
-        if i == last {
-            w.timers.len -= 1;
-            return;
-        }
-        moved := w.timers.items[last];
-        w.timers.len -= 1;
-        placeTimer(w, i, moved);
-        if i > 0 and w.timers.items[(i - 1) / 2].deadlineNs > moved.deadlineNs { siftUp(w, i); } else { siftDown(w, i); }
+        unlinkTimer(w, f, i);
+        w.wheelCount -= 1;
     }
 
-    // Each timer in the heap is the timer of a fiber in its park: a fiber
-    // that another wake made ready loses its timer before it runs.
+    // Moves each timer of slot `i` of level 1 or 2 to the slot that the
+    // tick of the wheel now gives it.
+    cascade :: (w: *Worker, i: i64) {
+        f := w.wheel[i];
+        w.wheel[i] = null;
+        w.wheelBits[i >> 6] &= ~((1).(u64) << (i & 63).(u64));
+        while f != null {
+            nxt := f.timerNext;
+            linkTimer(w, f);
+            f = nxt;
+        }
+    }
+
+    // The first slot of level 0 at or after `from` that holds a timer.
+    nextSlot :: (w: *Worker, from: i64) -> ?i64 {
+        if from >= WHEEL_SLOTS { return null; }
+        k := from >> 6;
+        bits := w.wheelBits[k] & (~(0).(u64) << (from & 63).(u64));
+        while true {
+            if bits != 0 { return k * 64 + @bitTrailingZeros(bits).(i64); }
+            k += 1;
+            if k == 4 { return null; }
+            bits = w.wheelBits[k];
+        }
+        return null;
+    }
+
+    // The end of the first tick that holds a timer, or the start of the
+    // tick where the wheel next moves a slot down. Null where the wheel
+    // holds no timer. A timer fires at most one tick after its deadline.
+    nearestTimer :: (w: *Worker) -> ?i64 {
+        if w.wheelCount == 0 { return null; }
+        lap := w.wheelTick & ~(255).(i64);
+        if i := nextSlot(w, w.wheelTick & 255) { return (lap + i + 1) << WHEEL_SHIFT; }
+        return (lap + 256) << WHEEL_SHIFT;
+    }
+
+    // Ends the park of the fiber `f` of the timer that fired.
+    fireTimer :: (w: *Worker, f: *Fiber) {
+        if w.local {
+            unparkLocal(w, f);
+            return;
+        }
+        removeTimer(w, f);
+        if claimFiber(f) {
+            dropHome(w, f);
+            place(w.core, w, f);
+        }
+    }
+
+    // Moves the wheel to the tick of the clock and fires each timer whose
+    // deadline passed. Each timer in the wheel is the timer of a fiber in
+    // its park: a fiber that another wake made ready loses its timer before
+    // it runs.
     fireTimers :: (w: *Worker) {
-        if w.timers.len == 0 { return; }
+        if w.wheelCount == 0 { return; }
         now := park.monoNs();
-        while w.timers.len > 0 and w.timers.items[0].deadlineNs <= now {
-            f := w.timers.items[0].fiber;
-            if w.local {
-                unparkLocal(w, f);
-                continue;
+        nowTick := now >> WHEEL_SHIFT;
+        while w.wheelTick < nowTick {
+            idx := w.wheelTick & 255;
+            while w.wheel[idx] != null { fireTimer(w, w.wheel[idx]); }
+            if w.wheelCount == 0 {
+                w.wheelTick = nowTick;
+                return;
             }
-            removeTimer(w, f);
-            if claimFiber(f) {
-                dropHome(w, f);
-                place(w.core, w, f);
+            target := (w.wheelTick | 255) + 1;
+            if nxt := nextSlot(w, idx + 1) { target = (w.wheelTick & ~(255).(i64)) + nxt; }
+            if target > nowTick { target = nowTick; }
+            w.wheelTick = target;
+            if (target & 255) == 0 {
+                if ((target >> 8) & 255) == 0 { cascade(w, 512 + ((target >> 16) & 255)); }
+                cascade(w, 256 + ((target >> 8) & 255));
             }
+        }
+        f := w.wheel[nowTick & 255];
+        while f != null {
+            nxt := f.timerNext;
+            if f.timerNs <= now { fireTimer(w, f); }
+            f = nxt;
         }
     }
 
@@ -3460,6 +3487,8 @@ evented :: scope {
         f.home = null;
         f.owner = null;
         f.timerAt = null;
+        f.timerNext = null;
+        f.timerPrev = null;
         f.rd = .{ fiber = f, want = .read };
         f.wr = .{ fiber = f, want = .write };
         f.links = .{ ptr = null, len = 0 };
@@ -3467,9 +3496,9 @@ evented :: scope {
         f.wakeNext = null;
         f.hasFd = false;
         f.woken = false;
-        f.bare = false;
-        f.bareNext = null;
-        f.barePrev = null;
+        f.listed = false;
+        f.cancelNext = null;
+        f.cancelPrev = null;
         f.pw = .{ kind = .fiber, fiber = f, owner = core, claim = claimEntry, ready = readyEntry };
     }
 
