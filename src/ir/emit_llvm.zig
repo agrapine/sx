@@ -1423,7 +1423,11 @@ pub const LLVMEmitter = struct {
                 .vtable => |func_ids| {
                     var field_vals = std.ArrayList(c.LLVMValueRef).empty;
                     defer field_vals.deinit(self.alloc);
-                    for (func_ids) |fid| {
+                    for (func_ids) |slot| {
+                        const fid = slot orelse {
+                            field_vals.append(self.alloc, c.LLVMConstNull(self.cached_ptr)) catch unreachable;
+                            continue;
+                        };
                         const llvm_func = self.func_map.get(fid.index()) orelse {
                             std.debug.print(
                                 "error: vtable global '{s}' references function '{s}' which has no declaration\n",

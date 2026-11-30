@@ -1799,7 +1799,10 @@ structural on the argument tuple after alias resolution — no
 display-name truncation participates in any symbol or cache key.
 
 **Emission points.** Vtables emit on first use of a pair. Marker/empty
-vtables are emitted like any other. The `(typeId, Q) → vtable-or-null`
+vtables are emitted like any other. A slot holds its method's thunk only
+when a call in the program dispatches that slot of the interface. Every
+other slot is null, and its method is compiled only if code calls it
+directly. The `(typeId, Q) → vtable-or-null`
 re-erasure table of §6.4 emits per target interface when a re-erasure
 to `Q`, a runtime conformance `is` against `Q`, or a `p.(?Q)` probe on
 an erased receiver exists. The result handle reuses `p`'s ctx and
