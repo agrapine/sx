@@ -769,6 +769,13 @@ fn ensureDispatchedMethod(self: *Lowering, proto_ty: TypeId, proto_name: []const
 pub const ProtocolDispatch = struct {
     /// One entry per dispatchable method, in slot order.
     dispatched: []bool,
+    /// The slots whose dispatch fills the vtables now. A dispatch of the slot
+    /// in a method that this fill lowers fills the other vtables too, and does
+    /// not settle the slot.
+    filling: []bool,
+    /// The slots whose thunk each vtable holds, filled outside a fold. A vtable
+    /// made later gets the thunk when it is made.
+    settled: []bool,
     /// In the order of each pair's first erasure.
     vtables: std.ArrayList(*ConcreteVtable) = .empty,
 };
@@ -790,10 +797,16 @@ pub const ConcreteVtable = struct {
 
 fn protocolDispatchOf(self: *Lowering, key: lower.ProtocolKey, methods: []const ProtocolMethodInfo) *ProtocolDispatch {
     if (self.protocol_dispatch.get(key)) |d| return d;
-    const dispatched = self.alloc.alloc(bool, dispatchableCount(methods)) catch @panic("out of memory");
-    @memset(dispatched, false);
+    const count = dispatchableCount(methods);
     const d = self.alloc.create(ProtocolDispatch) catch @panic("out of memory");
-    d.* = .{ .dispatched = dispatched };
+    d.* = .{
+        .dispatched = self.alloc.alloc(bool, count) catch @panic("out of memory"),
+        .filling = self.alloc.alloc(bool, count) catch @panic("out of memory"),
+        .settled = self.alloc.alloc(bool, count) catch @panic("out of memory"),
+    };
+    @memset(d.dispatched, false);
+    @memset(d.filling, false);
+    @memset(d.settled, false);
     self.protocol_dispatch.put(key, d) catch @panic("out of memory");
     return d;
 }
@@ -838,25 +851,34 @@ fn completeVtable(self: *Lowering, vt: *ConcreteVtable, pd: ProtocolDeclInfo, di
 
 /// Record that a call reads `slot` of `proto_ty`'s vtables, and put the slot's
 /// thunk into each vtable that exists. A vtable made later gets it at once.
-/// Outside a fold, each vtable of a slot that is dispatched already holds its
-/// thunk. In a fold, it records the body that holds the call: an attempt that
-/// returns a thunk to its stub returns each body that calls through the
-/// thunk's slot. A call lowered while the fold awaits is lowered again, so it
-/// records nothing.
+/// The outermost dispatch of the slot that ends outside a fold settles it, and
+/// a dispatch of a settled slot does nothing more. In a fold, it records the
+/// body that holds the call: an attempt that returns a thunk to its stub
+/// returns each body that calls through the thunk's slot. A call lowered while
+/// the fold awaits is lowered again, so it records nothing.
 fn markDispatched(self: *Lowering, proto_ty: TypeId, pd: ProtocolDeclInfo, slot: usize) void {
     if (self.expansion.awaiting()) return;
     const identity_ty: ?TypeId = if (self.protocol_ast_by_type.contains(proto_ty)) proto_ty else null;
     const d = protocolDispatchOf(self, self.protocolResolver().protocolKey(identity_ty, pd.name), pd.methods);
-    const was = d.dispatched[slot];
-    if (was and !self.expansion.scheduled()) return;
+    if (d.settled[slot]) return;
     if (self.expansion.folding) if (self.builder.cursor.func) |func|
         self.fold_dispatches.append(self.alloc, .{ .func = func, .dispatch = d, .slot = slot }) catch @panic("out of memory");
+    const was = d.dispatched[slot];
     d.dispatched[slot] = true;
+    const outermost = !d.filling[slot];
+    d.filling[slot] = true;
+    defer if (outermost) {
+        d.filling[slot] = false;
+    };
     const method = slotMethod(pd.methods, slot);
     var i: usize = 0;
     while (i < d.vtables.items.len and !self.expansion.awaiting()) : (i += 1)
         fillSlot(self, d.vtables.items[i], pd.name, method, slot);
-    if (self.expansion.awaiting()) d.dispatched[slot] = was;
+    if (self.expansion.awaiting()) {
+        d.dispatched[slot] = was;
+        return;
+    }
+    if (outermost and !self.expansion.scheduled()) d.settled[slot] = true;
 }
 
 /// Get or create the vtable slots of a (protocol, concrete_type) pair: one
