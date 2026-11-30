@@ -69,7 +69,7 @@ The script does these steps:
    and the log says why.
 4. It builds the sx compiler (`zig build -Doptimize=ReleaseFast`, or the
    compiler that `SX` names), compiles `sx/server.sx` with
-   `--self-contained --opt 3` for `x86_64-linux-gnu`, and builds
+   `--cpu x86-64-v3 --self-contained --opt 3` for `x86_64-linux-gnu`, and builds
    `httparena-sx` from `debian:bookworm-slim`.
 5. It runs `./scripts/validate.sh sx`. A failure stops the run.
 6. It runs `./scripts/benchmark.sh <framework> <profiles> --save` for sx and

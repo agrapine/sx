@@ -10,9 +10,9 @@ import unittest
 REPORT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "report.py")
 
 
-def raw(rps):
+def raw(rps, bandwidth="0"):
     return {"rps": rps, "cpu": "50%", "p99_latency": "1.5ms", "avg_latency": "0.5ms",
-            "memory": "10MiB", "status_2xx": rps * 5, "language": "X"}
+            "memory": "10MiB", "status_2xx": rps * 5, "language": "X", "bandwidth": bandwidth}
 
 
 def row(rps):
@@ -22,17 +22,18 @@ def row(rps):
 
 
 class Report(unittest.TestCase):
-    def run_report(self, results, base=None):
-        """latest.json of report.py on `results` ({profile: {conns: {fw: rps}}})."""
+    def run_report(self, results, base=None, profiles="baseline,json-h2c"):
+        """latest.json of report.py on `results` ({profile: {conns: {fw: rps}}},
+        or {fw: (rps, bandwidth)})."""
         with tempfile.TemporaryDirectory() as d:
             for profile, by_conns in results.items():
                 for conns, rows in by_conns.items():
                     os.makedirs(os.path.join(d, "arena", "results", profile, conns))
-                    for fw, rps in rows.items():
+                    for fw, result in rows.items():
                         with open(os.path.join(d, "arena", "results", profile, conns, fw + ".json"), "w") as f:
-                            json.dump(raw(rps), f)
+                            json.dump(raw(*result) if isinstance(result, tuple) else raw(result), f)
             args = [sys.executable, REPORT, "--httparena", os.path.join(d, "arena"),
-                    "--out", os.path.join(d, "out"), "--profiles", "baseline,json-h2c",
+                    "--out", os.path.join(d, "out"), "--profiles", profiles,
                     "--frameworks", "sx proa actix"]
             if base is not None:
                 with open(os.path.join(d, "base.json"), "w") as f:
@@ -61,6 +62,19 @@ class Report(unittest.TestCase):
         summary = {(e["profile"], e["connections"]): e for e in out["summary"]}
         self.assertEqual(summary[("baseline", 512)]["sx_rank"], 3)
         self.assertNotIn("sx_rank", summary[("json-h2c", 512)])
+
+    def test_json_comp_ranks_by_effective_rps(self):
+        out = self.run_report(
+            {"json-comp": {"512": {"sx": (100, "97.66KB/s"), "proa": (200, "390.63KB/s")}}},
+            profiles="json-comp")
+        rows = out["profiles"]["json-comp"]["512"]
+        self.assertAlmostEqual(rows["sx"]["bpr"], 1000, delta=1)
+        self.assertAlmostEqual(rows["proa"]["bpr"], 2000, delta=1)
+        self.assertAlmostEqual(rows["sx"]["effective_rps"], 100, delta=0.5)
+        self.assertAlmostEqual(rows["proa"]["effective_rps"], 50, delta=0.5)
+        summary = {(e["profile"], e["connections"]): e for e in out["summary"]}
+        self.assertEqual(summary[("json-comp", 512)]["sx_rank"], 1)
+        self.assertAlmostEqual(summary[("json-comp", 512)]["sx_vs_leader"], 1.0)
 
 
 if __name__ == "__main__":

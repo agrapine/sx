@@ -16,13 +16,19 @@ import sys
 # request (lower is better), as HttpArena's own score does.
 FIXED_RATE = {"latency-10k", "latency-1m", "8gbit"}
 
+# The profiles that score the size of the responses, as HttpArena's own score
+# does: an entry's effective RPS is rps * (min bpr / bpr)^2, where bpr is its
+# bytes per response and min bpr is the least bpr of the profile and
+# connection count.
+COMPRESSED = {"json-comp"}
+
 
 def number(text, units):
     """The value of a text like '1.5ms' or '230MiB' in the base unit of
     `units`, or None."""
     if text is None:
         return None
-    m = re.match(r"^\s*([0-9.]+)\s*([A-Za-zµ%]*)\s*$", str(text))
+    m = re.match(r"^\s*([0-9.]+)\s*([A-Za-zµ%/]*)\s*$", str(text))
     if not m:
         return None
     unit = m.group(2)
@@ -34,6 +40,9 @@ def number(text, units):
 LATENCY = {"ns": 1e-6, "us": 1e-3, "µs": 1e-3, "ms": 1.0, "s": 1000.0, "": 1.0}
 MEMORY = {"B": 1 / 1048576, "KiB": 1 / 1024, "MiB": 1.0, "GiB": 1024.0, "kB": 1 / 1048.576,
           "MB": 1 / 1.048576, "GB": 1000 / 1.048576, "": 1.0}
+# Bytes per second. HttpArena writes KB/s, MB/s and GB/s in powers of 1024.
+BANDWIDTH = {"B/s": 1.0, "KB/s": 1024.0, "MB/s": 1024.0 ** 2, "GB/s": 1024.0 ** 3,
+             "KiB/s": 1024.0, "MiB/s": 1024.0 ** 2, "GiB/s": 1024.0 ** 3}
 
 
 def conns_order(conns):
@@ -70,6 +79,9 @@ def load(root, profiles, frameworks):
                     "rate_ratio": raw.get("rate_ratio"),
                     "language": raw.get("language", ""),
                 }
+                if profile in COMPRESSED:
+                    bandwidth = number(raw.get("bandwidth"), BANDWIDTH)
+                    row["bpr"] = bandwidth / row["rps"] if bandwidth and row["rps"] else None
                 out.setdefault(profile, {}).setdefault(conns, {})[fw] = row
     return out
 
@@ -87,9 +99,22 @@ def merge_base(data, base, profiles, frameworks):
         data[profile] = {c: by_conns[c] for c in sorted(by_conns, key=conns_order)}
 
 
+def score_compressed(rows):
+    """Sets the effective_rps of each row of `rows` from its bpr. A row with no
+    bpr has no effective_rps."""
+    least = min((r["bpr"] for r in rows.values() if r.get("bpr")), default=None)
+    for r in rows.values():
+        bpr = r.get("bpr")
+        r["effective_rps"] = r["rps"] * (least / bpr) ** 2 if bpr and least else None
+
+
 def ranked(profile, rows):
     """The frameworks of `rows`, best first."""
-    if profile in FIXED_RATE:
+    if profile in COMPRESSED:
+        def key(fw):
+            eff = rows[fw].get("effective_rps")
+            return (0 if eff is not None else 1, -(eff or 0), -rows[fw]["rps"])
+    elif profile in FIXED_RATE:
         def key(fw):
             r = rows[fw]
             cost = r["cpu_per_req_us"]
@@ -133,6 +158,9 @@ def main():
     if a.base_json:
         with open(a.base_json) as f:
             merge_base(data, json.load(f)["profiles"], profiles, frameworks)
+    for profile in COMPRESSED:
+        for rows in data.get(profile, {}).values():
+            score_compressed(rows)
 
     measured_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta = {
@@ -154,6 +182,9 @@ def main():
                 if profile in FIXED_RATE:
                     cost, lead_cost = own["cpu_per_req_us"], lead["cpu_per_req_us"]
                     entry["sx_vs_leader"] = (lead_cost / cost) if cost and lead_cost else None
+                elif profile in COMPRESSED:
+                    eff, lead_eff = own["effective_rps"], lead["effective_rps"]
+                    entry["sx_vs_leader"] = (eff / lead_eff) if eff is not None and lead_eff else None
                 else:
                     entry["sx_vs_leader"] = (own["rps"] / lead["rps"]) if lead["rps"] else None
             summary.append(entry)
@@ -172,6 +203,9 @@ def main():
     lines.append("On `latency-10k`, `latency-1m` and `8gbit` the load generator offers a fixed rate. "
                  "There the rank comes from the CPU time per request of the entries that held 95% of the rate, "
                  "and `sx / leader` is the CPU time per request of the leader divided by that of sx. "
+                 "On `json-comp` the rank comes from the effective RPS, `rps * (min B/resp / B/resp)^2`, "
+                 "where B/resp is the bytes per response, and `sx / leader` is the effective RPS of sx "
+                 "divided by that of the leader. "
                  "On the other profiles `sx / leader` is the RPS of sx divided by that of the leader.")
     lines.append("")
     lines.append("## Summary")
@@ -194,10 +228,14 @@ def main():
             lines.append(f"## {profile}, {conns} connections")
             lines.append("")
             fixed = profile in FIXED_RATE
+            compressed = profile in COMPRESSED
             head = "| # | Framework | RPS | CPU% | p99 | RSS | 2xx |"
             rule = "|---:|---|---:|---:|---:|---:|---:|"
             if fixed:
                 head += " CPU µs/req | Rate held |"
+                rule += "---:|---:|"
+            if compressed:
+                head += " B/resp | Effective RPS |"
                 rule += "---:|---:|"
             lines.append(head)
             lines.append(rule)
@@ -209,6 +247,8 @@ def main():
                 if fixed:
                     ratio = r["rate_ratio"]
                     row += f" {fmt(r['cpu_per_req_us'], 3)} | {fmt(ratio * 100 if ratio is not None else None, 1, '%')} |"
+                if compressed:
+                    row += f" {fmt(r.get('bpr'))} | {fmt(r.get('effective_rps'))} |"
                 lines.append(row)
     with open(os.path.join(a.out, "REPORT.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
