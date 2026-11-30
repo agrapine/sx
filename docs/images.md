@@ -24,7 +24,8 @@ through it.
 RGBA), and gives them at 8 bits a sample. A palette expands to RGB, and a
 `tRNS` chunk adds alpha. `jpeg.decode` gives the EXIF orientation it reads as
 `orientation`, and gives the pixels as they are stored. The lossy WebP output is the same, byte for
-byte, as the output of libwebp's `dwebp`.
+byte, as the output of libwebp's `dwebp`. `gif.decode(data, most = n)` stops
+after `n` frames, and reads no more of the file.
 
 `std/codecs/image.sx` reads any of the four formats:
 
@@ -36,11 +37,12 @@ defer b.deinit();
 ```
 
 `image.sniff(data)` gives the format that the signature of the file shows.
-`image.decode` gives the first frame of an animation, and turns a JPEG upright
-by its EXIF orientation. A file in no format of the four fails with
-`.UnknownFormat`. A file that is cut short or not valid fails with
-`.InvalidData`, or with `.UnsupportedFormat` for a feature the decoders do
-not read (for example an arithmetic-coded JPEG or a lossless JPEG).
+`image.decode` gives the first frame of an animation, and composes no frame
+after it. It turns a JPEG upright by its EXIF orientation. A file in no
+format of the four fails with `.UnknownFormat`. A file that is cut short or
+not valid fails with `.InvalidData`, or with `.UnsupportedFormat` for a
+feature the decoders do not read (for example an arithmetic-coded JPEG or a
+lossless JPEG).
 
 ## The image cache and the image view
 
