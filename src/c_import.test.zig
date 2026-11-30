@@ -266,22 +266,27 @@ test "cSourceCacheKey: the CPU and the features vary the key" {
     try std.testing.expect(v3 != v3_avx512);
 }
 
-/// Compiles `source` for x86-64 Linux with the `--cpu` CPU. True when Clang
-/// compiles it.
-fn compilesForCpu(source: []const u8, cpu: ?[*:0]const u8) !bool {
+/// The object Clang makes from `source`, written to a file named `name`, with
+/// `args` and the `--cpu` CPU. Null when Clang does not compile it.
+fn compileSource(name: []const u8, source: []const u8, args: []const [*c]const u8, cpu: ?[*:0]const u8) !llvm.c.LLVMMemoryBufferRef {
     const io = testIo();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "unit.c", .data = source });
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = source });
     var buf: [4096]u8 = undefined;
     const len = try tmp.dir.realPath(io, &buf);
-    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/unit.c", .{buf[0..len]}, 0);
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/{s}", .{ buf[0..len], name }, 0);
     defer std.testing.allocator.free(path);
 
-    var args = [_][*c]const u8{ "-target", "x86_64-linux-gnu" };
     var err_msg: [*c]u8 = null;
-    const obj = llvm.c.sx_clang_compile_to_object(path.ptr, &args, args.len, cpu, null, &err_msg);
+    const obj = llvm.c.sx_clang_compile_to_object(path.ptr, @constCast(args.ptr), @intCast(args.len), cpu, null, &err_msg);
     if (err_msg != null) std.c.free(err_msg);
+    return obj;
+}
+
+/// True when Clang compiles `source` for `triple` with the `--cpu` CPU.
+fn compilesForCpu(triple: [*:0]const u8, source: []const u8, cpu: ?[*:0]const u8) !bool {
+    const obj = try compileSource("unit.c", source, &.{ "-target", triple }, cpu);
     if (obj == null) return false;
     llvm.c.LLVMDisposeMemoryBuffer(obj);
     return true;
@@ -294,6 +299,17 @@ test "@import c compiles a source for the --cpu CPU" {
         \\#endif
         \\int f(void) { return 1; }
     ;
-    try std.testing.expect(!try compilesForCpu(needs_avx2, null));
-    try std.testing.expect(try compilesForCpu(needs_avx2, "x86-64-v3"));
+    try std.testing.expect(!try compilesForCpu("x86_64-linux-gnu", needs_avx2, null));
+    try std.testing.expect(try compilesForCpu("x86_64-linux-gnu", needs_avx2, "x86-64-v3"));
+}
+
+test "an AArch64 --cpu gives the features of the CPU to the C compile" {
+    const needs_aes =
+        \\#ifndef __ARM_FEATURE_AES
+        \\#error "the unit compiles without AES"
+        \\#endif
+        \\int f(void) { return 1; }
+    ;
+    try std.testing.expect(!try compilesForCpu("aarch64-linux-gnu", needs_aes, null));
+    try std.testing.expect(try compilesForCpu("aarch64-linux-gnu", needs_aes, "neoverse-n1"));
 }

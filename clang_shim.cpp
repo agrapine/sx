@@ -12,6 +12,7 @@
 #include <clang/Frontend/CompilerInvocation.h>
 #include <clang/Frontend/FrontendAction.h>
 #include <clang/Frontend/Utils.h>
+#include <clang/Options/Options.h>
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringExtras.h>
@@ -221,17 +222,36 @@ struct DriverJobs {
           drv("clang", llvm::sys::getDefaultTargetTriple(), diags) {}
 };
 
+/// The driver flag that selects `cpu` for the `-target` of `args`: `-march`
+/// on x86, where `-mcpu` only tunes, and `-mcpu` elsewhere. A CPU that the
+/// driver selects brings its features to the `-cc1` and `-cc1as` jobs, which
+/// a CPU set on a job after the driver does not.
+static std::string cpuFlag(const clang::driver::Driver &drv,
+                           const char **args, int num_args, const char *cpu)
+{
+    bool contains_error = false;
+    llvm::opt::InputArgList parsed = drv.ParseArgStrings(
+        llvm::ArrayRef<const char *>(args, num_args), /*UseDriverMode=*/false,
+        contains_error);
+    llvm::Triple triple(llvm::Triple::normalize(
+        parsed.getLastArgValue(clang::options::OPT_target, drv.getTargetTriple())));
+    return (triple.isX86() ? "-march=" : "-mcpu=") + std::string(cpu);
+}
+
 /// Runs the clang driver over `filename` with `-c`, the user args and
-/// `extra_flags`, without executing its jobs. Returns nullptr on failure
-/// (sets out_error).
+/// `extra_flags`, without executing its jobs. A non-null `cpu` goes to the
+/// driver as `cpuFlag` gives it. Returns nullptr on failure (sets out_error).
 static std::unique_ptr<DriverJobs>
 buildDriverJobs(const char *filename,
                 const char **args, int num_args,
                 const llvm::SmallVectorImpl<const char *> &extra_flags,
+                const char *cpu,
                 char **out_error)
 {
     auto jobs = std::make_unique<DriverJobs>();
     jobs->drv.setCheckInputsExist(false);
+    std::optional<std::string> cpu_flag;
+    if (cpu) cpu_flag = cpuFlag(jobs->drv, args, num_args, cpu);
 
     llvm::SmallVector<const char *, 32> driver_args;
     driver_args.push_back("clang");
@@ -251,6 +271,7 @@ buildDriverJobs(const char *filename,
 
     for (const auto *f : extra_flags)
         driver_args.push_back(f);
+    if (cpu_flag) driver_args.push_back(cpu_flag->c_str());
     for (int i = 0; i < num_args; i++)
         driver_args.push_back(args[i]);
     driver_args.push_back(filename);
@@ -273,13 +294,12 @@ static std::vector<std::string> splitFeatures(const char *features) {
     return out;
 }
 
-/// A CompilerInstance for one cc1 job. A non-null `cpu` replaces the CPU the
-/// driver picked and tunes for it too, as `-march` does. `features` follow the
-/// driver's, so they win.
+/// A CompilerInstance for one cc1 job. `features` follow the driver's, so
+/// they win.
 static std::unique_ptr<clang::CompilerInstance>
 createCompilerInstance(const llvm::opt::ArgStringList &cc1_args,
                        clang::DiagnosticsEngine &diags,
-                       const char *cpu, const char *features,
+                       const char *features,
                        std::unique_ptr<clang::DiagnosticConsumer> consumer,
                        char **out_error)
 {
@@ -292,10 +312,6 @@ createCompilerInstance(const llvm::opt::ArgStringList &cc1_args,
     }
 
     clang::TargetOptions &target_opts = invocation->getTargetOpts();
-    if (cpu) {
-        target_opts.CPU = cpu;
-        target_opts.TuneCPU.clear();
-    }
     for (std::string &feature : splitFeatures(features))
         target_opts.FeaturesAsWritten.push_back(std::move(feature));
 
@@ -320,11 +336,11 @@ buildCompilerInstance(const char *filename,
                       std::unique_ptr<clang::DiagnosticConsumer> consumer,
                       char **out_error)
 {
-    auto jobs = buildDriverJobs(filename, args, num_args, extra_flags, out_error);
+    auto jobs = buildDriverJobs(filename, args, num_args, extra_flags, cpu, out_error);
     if (!jobs) return nullptr;
     const auto &cmd = llvm::cast<clang::driver::Command>(
         *jobs->comp->getJobs().begin());
-    return createCompilerInstance(cmd.getArguments(), jobs->diags, cpu, features,
+    return createCompilerInstance(cmd.getArguments(), jobs->diags, features,
                                   std::move(consumer), out_error);
 }
 
@@ -637,7 +653,7 @@ static LLVMMemoryBufferRef compileAssemblyToObject(const char *filename,
 {
     llvm::SmallVector<const char *, 4> extra;
     extra.push_back("-fPIC");
-    auto jobs = buildDriverJobs(filename, args, num_args, extra, out_error);
+    auto jobs = buildDriverJobs(filename, args, num_args, extra, cpu, out_error);
     if (!jobs) return nullptr;
 
     const clang::driver::Command *preprocess = nullptr;
@@ -655,7 +671,6 @@ static LLVMMemoryBufferRef compileAssemblyToObject(const char *filename,
     }
 
     AssemblerArgs as = parseAssemblerArgs(assemble->getArguments());
-    if (cpu) as.cpu = cpu;
     for (std::string &feature : splitFeatures(features))
         as.features.push_back(std::move(feature));
 
@@ -663,7 +678,7 @@ static LLVMMemoryBufferRef compileAssemblyToObject(const char *filename,
     if (preprocess) {
         auto consumer = std::make_unique<CapturingDiagnosticConsumer>();
         auto *diagnostics = consumer.get();
-        auto CI = createCompilerInstance(preprocess->getArguments(), jobs->diags, cpu,
+        auto CI = createCompilerInstance(preprocess->getArguments(), jobs->diags,
                                          features, std::move(consumer), out_error);
         if (!CI) return nullptr;
         std::string text;

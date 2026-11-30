@@ -54,9 +54,10 @@ LLVMModuleRef sx_clang_compile_to_module(
 /* --- C or assembly source compilation to native object code --- */
 
 /* A `.S` source is preprocessed, then assembled; a `.s` source is assembled;
-   any other source compiles as C. A non-null `cpu` (an LLVM CPU name) replaces
-   the driver's CPU; `features` (comma-separated, `+avx2,-sse4a`) follow the
-   driver's. */
+   any other source compiles as C. A non-null `cpu` (an LLVM CPU name) goes to
+   the driver as `-march` on x86 and as `-mcpu` elsewhere, so the driver gives
+   the features of the CPU; `features` (comma-separated, `+avx2,-sse4a`) follow
+   the driver's. */
 LLVMMemoryBufferRef sx_clang_compile_to_object(
     const char *filename,
     const char **args, int num_args,
