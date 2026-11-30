@@ -383,6 +383,15 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
+        // The Objective-C runtime finds a class only in a loaded image, and a
+        // program can name the classes of a framework with no C symbol of
+        // it, so each `@framework` loads here as a built binary links it. A
+        // framework the host does not have (UIKit on macOS) is skipped.
+        if (comptime @import("builtin").os.tag == .macos) {
+            const fws = extractFrameworks(allocator, root) catch std.process.exit(1);
+            for (fws) |fw| loadFramework(allocator, fw, target_config.framework_paths);
+        }
+
         // JIT from precompiled object (relocation only, no IR compilation)
         sx.llvm_api.initNativeTarget();
         timer.mark();
@@ -1172,6 +1181,19 @@ fn extractFrameworks(allocator: std.mem.Allocator, root: *const sx.ast.Node) ![]
     };
     try walker.walk(&fws, &seen, allocator, root.data.root.decls);
     return try fws.toOwnedSlice(allocator);
+}
+
+/// Loads the framework `name` from the first of the `-F` paths, the system's
+/// and the host's framework directories that holds it.
+fn loadFramework(allocator: std.mem.Allocator, name: []const u8, user_paths: []const []const u8) void {
+    const host_paths = [_][]const u8{ "/System/Library/Frameworks", "/Library/Frameworks" };
+    const all_paths = [_][]const []const u8{ user_paths, &host_paths };
+    for (&all_paths) |paths| {
+        for (paths) |dir| {
+            const full = std.fmt.allocPrintSentinel(allocator, "{s}/{s}.framework/{s}", .{ dir, name, name }, 0) catch continue;
+            if (std.c.dlopen(full.ptr, .{ .NOW = true }) != null) return;
+        }
+    }
 }
 
 /// Try to dlopen a library by name, searching user paths, host paths, and common naming conventions.
