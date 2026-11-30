@@ -261,6 +261,15 @@ evented :: scope {
         idleRing: trace.Ring = .{};
         idleStack: Stack = ---;
         current: *Fiber = null;
+        // Counts the switches to a fiber and the turns of the loop. Only the
+        // thread of the worker writes it.
+        beat: atomic.Atomic(u64) = .{ value = 0 };
+        // The value of `beat` at the last sample of the watchdog, the time
+        // of the sample where `beat` last changed, and the value that the
+        // watchdog reported. Only the watchdog writes them.
+        sampleBeat: u64 = 0;
+        sampleNs: i64 = 0;
+        reportedBeat: ?u64 = null;
         // The fiber that switched off its stack last. The context that runs
         // next on the thread settles it.
         prev: *Fiber = null;
@@ -316,6 +325,11 @@ evented :: scope {
         // at one time. A fiber past it parks until one of them returns.
         // Null: no limit.
         syncLimit: ?i64 = null;
+        // The time that a worker can run one fiber with no switch. A worker
+        // past it, in a blocking call or in a loop that does not wait, is
+        // reported once on stderr by the watchdog thread of the process.
+        // Null: the watchdog does not sample the core.
+        stallLimitMs: ?i64 = null;
         allocator: Allocator = mem.cAllocator;
         // The workers, each at the start of a cache line, in `workersBlock`.
         workers: [*]WorkerSlot = null;
@@ -354,6 +368,8 @@ evented :: scope {
         stopping: atomic.Atomic(u32) = .{ value = 0 };
         // The trace ring that was active on thread 0 at `setup`.
         outerRing: *trace.Ring = null;
+        // The next core of the list of the watchdog.
+        watchNext: *Core = null;
         gap4: [park.LINE]u8 = ---;
 
         // Makes the calling code the first fiber of the core, on thread 0.
@@ -396,6 +412,10 @@ evented :: scope {
                 w.fdSlots = .{ allocator = self.allocator };
                 w.wakes = .{ value = null };
                 w.idle = .{ value = 0 };
+                w.beat = .{ value = 0 };
+                w.sampleBeat = 0;
+                w.sampleNs = 0;
+                w.reportedBeat = null;
                 w.thread = 0;
                 w.stealAt = 0;
                 w.seeded = false;
@@ -449,6 +469,7 @@ evented :: scope {
             self.active.store(1, .release);
             w0.current = main;
             setWorker(w0);
+            if self.stallLimitMs != null { watchAdd(self); }
         }
 
         dropWorkers :: (self: *Core) {
@@ -1763,6 +1784,7 @@ evented :: scope {
                 w := workerAt(self, i);
                 c.pthread_join(w.thread, null);
             }
+            if self.stallLimitMs != null { watchRemove(self); }
             setWorker(null);
             for i in 0..n {
                 w := workerAt(self, i);
@@ -2040,6 +2062,7 @@ evented :: scope {
         if n != null {
             w.turns += 1;
             w.current = n;
+            beat(w);
             n.state.store(RUNNING, .relaxed);
             to = *n.ctx;
             ring = *n.ring;
@@ -2062,6 +2085,7 @@ evented :: scope {
         if n != null {
             w.turns += 1;
             w.current = n;
+            beat(w);
             n.state.store(RUNNING, .relaxed);
             to = *n.ctx;
             ring = *n.ring;
@@ -2107,6 +2131,7 @@ evented :: scope {
     // the fiber left pending.
     run :: (w: *Worker, f: *Fiber) {
         w.current = f;
+        beat(w);
         f.state.store(RUNNING, .relaxed);
         trace.swap(*f.ring);
         fib.fiber.swapContext(*w.idleCtx, *f.ctx);
@@ -2260,6 +2285,7 @@ evented :: scope {
         core := w.core;
         evs : [MAXEV]event.Event = ---;
         while true {
+            beat(w);
             takeWakes(w);
             drainInbox(w);
             while w.turns < POLL_EVERY {
@@ -2587,6 +2613,151 @@ evented :: scope {
         core.active.store(n + 1, .release);
         core.spawnLock.unlock();
         return true;
+    }
+
+    beat :: (w: *Worker) {
+        w.beat.store(w.beat.load(.relaxed) + 1, .release);
+    }
+
+    // The watchdog: one thread of the process that samples the cores with a
+    // `stallLimitMs`. It runs while its list holds a core.
+    Watch :: struct {
+        lock: park.Lock = .{};
+        cores: *Core = null;
+        running: bool = false;
+        thread: usize = 0;
+    }
+    watch : Watch = .{};
+
+    watchAdd :: (core: *Core) {
+        watch.lock.lock();
+        now := park.monoNs();
+        for i in 0..core.workerCount {
+            w := workerAt(core, i);
+            w.sampleNs = now;
+        }
+        core.watchNext = watch.cores;
+        watch.cores = core;
+        if !watch.running {
+            if c.pthread_create(*watch.thread, null, watchEntry, null) == 0 {
+                c.pthread_detach(watch.thread);
+                watch.running = true;
+            }
+        }
+        watch.lock.unlock();
+    }
+
+    // Once it returns, the watchdog reads no field of `core`.
+    watchRemove :: (core: *Core) {
+        watch.lock.lock();
+        at : **Core = *watch.cores;
+        while at.* != null {
+            if at.* == core {
+                at.* = core.watchNext;
+                break;
+            }
+            at = *at.*.watchNext;
+        }
+        core.watchNext = null;
+        watch.lock.unlock();
+    }
+
+    watchEntry :: (arg: *void) -> *void abi(.c) {
+        while true {
+            watch.lock.lock();
+            if watch.cores == null {
+                watch.running = false;
+                watch.lock.unlock();
+                return null;
+            }
+            // A sample for each quarter of the smallest limit.
+            tickMs : i64 = 1000;
+            now := park.monoNs();
+            core := watch.cores;
+            while core != null {
+                limit := core.stallLimitMs ?? 1000;
+                if limit / 4 < tickMs { tickMs = limit / 4; }
+                sampleCore(core, now, limit);
+                core = core.watchNext;
+            }
+            watch.lock.unlock();
+            if tickMs < 1 { tickMs = 1; }
+            c.usleep((tickMs * 1000).(u32));
+        }
+        return null;
+    }
+
+    // Reports each worker of `core` that runs one fiber with no change of
+    // its `beat` for `limitMs` or more, once for each value of `beat`.
+    sampleCore :: (core: *Core, now: i64, limitMs: i64) {
+        n := core.active.load(.acquire);
+        for i in 0..n {
+            w := workerAt(core, i);
+            b := w.beat.load(.acquire);
+            f := w.current;
+            if f == null or b != w.sampleBeat {
+                w.sampleBeat = b;
+                w.sampleNs = now;
+                continue;
+            }
+            if now - w.sampleNs < limitMs * 1000000 { continue; }
+            if r := w.reportedBeat { if r == b { continue; } }
+            w.reportedBeat = b;
+            reportStall(w, f, limitMs);
+        }
+    }
+
+    reportStall :: (w: *Worker, f: *Fiber, limitMs: i64) {
+        buf : [160]u8 = ---;
+        n := putText(*buf, 0, "sx: watchdog: worker ");
+        n = putDecimal(*buf, n, w.index);
+        n = putText(*buf, n, " stayed in the fiber at 0x");
+        n = putHex(*buf, n, @reinterpret(u64, f));
+        n = putText(*buf, n, " for ");
+        n = putDecimal(*buf, n, limitMs);
+        n = putText(*buf, n, " ms or more\n");
+        _ = c.write(2, *buf[0], n);
+    }
+
+    putText :: (buf: *[160]u8, at: i64, text: string) -> i64 {
+        n := at;
+        for ch in text {
+            buf[n] = ch;
+            n += 1;
+        }
+        return n;
+    }
+
+    putDecimal :: (buf: *[160]u8, at: i64, v: i64) -> i64 {
+        digits : [20]u8 = ---;
+        k := 0;
+        x := v;
+        while true {
+            digits[k] = (48 + x % 10).(u8);
+            k += 1;
+            x /= 10;
+            if x == 0 { break; }
+        }
+        n := at;
+        while k > 0 {
+            k -= 1;
+            buf[n] = digits[k];
+            n += 1;
+        }
+        return n;
+    }
+
+    putHex :: (buf: *[160]u8, at: i64, v: u64) -> i64 {
+        n := at;
+        shift : i64 = 60;
+        while shift > 0 and ((v >> shift.(u64)) & 15) == 0 { shift -= 4; }
+        while shift >= 0 {
+            d := ((v >> shift.(u64)) & 15).(u8);
+            buf[n] = if d < 10 then 48 + d else 87 + d;
+            n += 1;
+            shift -= 4;
+        }
+        return n;
     }
 
     workerEntry :: (arg: *void) -> *void abi(.c) {
