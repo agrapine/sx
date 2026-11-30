@@ -27,19 +27,20 @@ process :: scope {
         }
         argv : [3]string = .[ "/bin/sh", "-c", cmd ];
         child := try context.io.processSpawn(.{ argv = argv[0 .. 3], stdout = .pipe });
+        stdout := child.stdout?!;
         sb := StringBuilder.init();
         buf : [4096]u8 = ---;
         parts : [1][]u8 = .[ buf[0 .. 4096] ];
         failed : ?OpErr = null;
         while true {
-            n := context.io.operate(.fileReadStreaming(.{ handle = child.stdout, data = parts[0 .. 1] })) catch |e| { failed = e; 0 };
+            n := context.io.operate(.fileReadStreaming(.{ handle = stdout, data = parts[0 .. 1] })) catch |e| { failed = e; 0 };
             if n == 0 { break; }
             sb.write(buf[0 .. n]);
         }
         out := sb.finish();
-        files : [1]i64 = .[ child.stdout.(i64) ];
+        files : [1]i64 = .[ stdout.(i64) ];
         context.io.fileClose(files[0 .. 1]);
-        child.stdout = -1;
+        child.stdout = null;
         if e := failed {
             context.io.childKill(*child);
             mem.free(context.allocator, out);
@@ -171,7 +172,7 @@ process :: scope {
     // Cwd and Exec: the child cannot enter opts.cwd or exec argv[0]. spawn has reaped
     // it, and posix.errno() reads the errno of its failed chdir or execvp.
     // Terminal: the pseudo-terminal for opts.terminal cannot be opened.
-    SpawnErr :: error { EmptyArgv; Pipe; Fork; Terminal; Cwd; Exec }
+    SpawnErr :: error { Canceled; EmptyArgv; Pipe; Fork; Terminal; Cwd; Exec }
 
     // NoGroup: the child was spawned without newGroup or terminal, or has been reaped.
     // Signal: kill failed, and posix.errno() reads why.
@@ -200,12 +201,13 @@ process :: scope {
 
 
 
-    // A reaped pid and closed or unpiped standard descriptors are -1.
+    // A reaped child has no pid, and a closed or unpiped standard stream no
+    // descriptor.
     Child :: struct {
-        pid:    i32 = -1;
-        stdin:  i32 = -1;
-        stdout: i32 = -1;
-        stderr: i32 = -1;
+        pid:    ?i32 = null;
+        stdin:  ?i32 = null;
+        stdout: ?i32 = null;
+        stderr: ?i32 = null;
         // The pseudo-terminal's master, until terminalClose.
         terminal: ?i32 = null;
         status: ?i32 = null;
@@ -215,42 +217,44 @@ process :: scope {
         // Writes `line` to the stdin pipe of the child, and gives the count
         // of bytes written.
         stdinWrite :: (self: *Child, line: []u8) -> (i64, !OpErr) {
-            return try context.io.operate(.fileWriteStreaming(.{ handle = self.stdin, header = line, data = .[] }));
+            fd := self.stdin ?? { raise .NotConnected; };
+            return try context.io.operate(.fileWriteStreaming(.{ handle = fd, header = line, data = .[] }));
         }
         // Reads from a pipe of the child into `buf`, and gives the count of
         // bytes; 0 at the end.
         stdoutRead :: (self: *Child, buf: []u8) -> (i64, !OpErr) {
-            return try readFd(self.stdout, buf);
+            return try readFd(self.stdout ?? { raise .NotConnected; }, buf);
         }
         stderrRead :: (self: *Child, buf: []u8) -> (i64, !OpErr) {
-            return try readFd(self.stderr, buf);
+            return try readFd(self.stderr ?? { raise .NotConnected; }, buf);
         }
         // Writes reach the child as typed input, which the terminal echoes by default.
         terminalWrite :: (self: *Child, bytes: []u8) -> (i64, !OpErr) {
-            return try context.io.operate(.fileWriteStreaming(.{ handle = self.terminal?!, header = bytes, data = .[] }));
+            fd := self.terminal ?? { raise .NotConnected; };
+            return try context.io.operate(.fileWriteStreaming(.{ handle = fd, header = bytes, data = .[] }));
         }
         // Once no process holds the slave open, a read gives 0 on Darwin and fails on Linux.
         terminalRead :: (self: *Child, buf: []u8) -> (i64, !OpErr) {
-            return try readFd(self.terminal?!, buf);
+            return try readFd(self.terminal ?? { raise .NotConnected; }, buf);
         }
 
         stdinClose :: (self: *Child) {
-            if self.stdin >= 0 { closeFd(self.stdin); self.stdin = -1; }
+            if fd := self.stdin { closeFd(fd); self.stdin = null; }
         }
         stdoutClose :: (self: *Child) {
-            if self.stdout >= 0 { closeFd(self.stdout); self.stdout = -1; }
+            if fd := self.stdout { closeFd(fd); self.stdout = null; }
         }
         stderrClose :: (self: *Child) {
-            if self.stderr >= 0 { closeFd(self.stderr); self.stderr = -1; }
+            if fd := self.stderr { closeFd(fd); self.stderr = null; }
         }
         terminalClose :: (self: *Child) {
             if fd := self.terminal { closeFd(fd); self.terminal = null; }
         }
 
-        // kill(-1, sig) broadcasts; kill(0, sig) targets the process group.
+        // The result of kill(2) on the child: -1 where it was reaped.
         kill :: (self: *Child, sig: i32) -> i32 {
-            if self.pid <= 0 { return -1; }
-            return c.kill(self.pid, sig);
+            pid := self.pid ?? { return -1; };
+            return c.kill(pid, sig);
         }
 
         // Sends sig to every process in the child's group, its unreaped leader included. An
@@ -259,42 +263,43 @@ process :: scope {
         // raises .NoGroup: clear a finished child's leftovers before wait. A forked pid
         // exceeds 1, so -pid never means kill(0) or kill(-1).
         killGroup :: (self: *Child, sig: i32) -> !KillErr {
-            if !self.leadsGroup or self.pid <= 0 { raise .NoGroup; }
+            if !self.leadsGroup { raise .NoGroup; }
+            pid := self.pid ?? { raise .NoGroup; };
             // Darwin's kill(-pid) fails on a group whose only member is the zombie leader.
-            if c.kill(-self.pid, sig) != 0 and c.kill(self.pid, sig) != 0 { raise .Signal; }
+            if c.kill(-pid, sig) != 0 and c.kill(pid, sig) != 0 { raise .Signal; }
         }
 
         // Sends SIGTERM to the child and reaps it, and gives its status.
         terminate :: (self: *Child) -> ?i32 {
-            if self.pid <= 0 { return self.status; }
+            if self.pid == null { return self.status; }
             cp := ChildProcess{ pid = self.pid };
             context.io.childKill(*cp);
             if t := cp.term { self.status = statusOf(t); }
-            self.pid = -1;
+            self.pid = null;
             return self.status;
         }
 
         // Waits until the child ends, and gives its status. A reaped child
         // answers from the stored status, because the kernel reuses pids.
         wait :: (self: *Child) -> (i32, !ProcErr) {
-            if self.pid <= 0 { return self.status ?? { raise .NoChild; }; }
+            if self.pid == null { return self.status ?? { raise .NoChild; }; }
             cp := ChildProcess{ pid = self.pid };
             t := try context.io.childWait(*cp);
             self.status = statusOf(t);
-            self.pid = -1;
+            self.pid = null;
             return self.status?!;
         }
 
         // The status of the child where it ended, else null. It does not
         // wait.
         tryWait :: (self: *Child) -> ?i32 {
-            if self.pid <= 0 { return self.status; }
+            pid := self.pid ?? { return self.status; };
             raw : i32 = 0;
             while true {
-                r := c.waitpid(self.pid, *raw, WNOHANG);
-                if r == self.pid {
+                r := c.waitpid(pid, *raw, WNOHANG);
+                if r == pid {
                     self.status = decodeStatus(raw);
-                    self.pid = -1;
+                    self.pid = null;
                     return self.status;
                 }
                 if r == 0 { return null; }
@@ -324,6 +329,7 @@ process :: scope {
             cwd = opts.cwd, env = opts.env, inheritEnv = opts.inheritEnv, newGroup = opts.newGroup, terminal = size, fds = opts.fds,
         }) catch |e| {
             match e {
+                case .Canceled: raise .Canceled;
                 case .EmptyArgv: raise .EmptyArgv;
                 case .Fork: raise .Fork;
                 case .Terminal: raise .Terminal;
@@ -331,9 +337,8 @@ process :: scope {
                 case .Exec: |code| { posix.setErrno(code); raise .Exec; }
                 else: raise .Pipe;
             }
-            raise .Pipe;
         };
-        return Child{ pid = made.pid ?? -1, stdin = made.stdin, stdout = made.stdout, stderr = made.stderr, terminal = made.terminal, leadsGroup = made.leadsGroup };
+        return Child{ pid = made.pid, stdin = made.stdin, stdout = made.stdout, stderr = made.stderr, terminal = made.terminal, leadsGroup = made.leadsGroup };
     }
 
     stdIoOf :: (s: Stdio) -> StdIo {
