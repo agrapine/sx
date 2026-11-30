@@ -1,0 +1,346 @@
+// Text with ANSI escape sequences, read into rich text as a terminal shows
+// it (`@import "modules/ui/ansi.sx"` brings in `ansi`).
+//
+// SGR (`ESC [ … m`) sets the style of the text after it: 1 bold, 2 faint,
+// 3 italic, 4 and 21 underline, 7 inverse, 8 hidden and 9 strikethrough, each
+// with its reset (22 to 29), 0 or an empty list resets all. 30 to 37 and 90
+// to 97 name a colour of the 16, 38;5;N one of the 256, and 38;2;R;G;B one of
+// 24 bits, and 39 is the colour of the base style again; 40 to 49 and 100 to
+// 107 do the same for the background. The colon forms (`38:5:N`,
+// `38:2::R:G:B`) read as the semicolon forms. OSC 8 (`ESC ] 8 ; ; URI ST`)
+// makes the text after it a link to URI, and an empty URI ends the link.
+// An OSC string ends at ST (`ESC \`) or BEL, and a DCS (`ESC P`), SOS
+// (`ESC X`), PM (`ESC ^`) or APC (`ESC _`) string at ST. Every other escape
+// sequence and control character shows nothing, except a line feed and a
+// tab. A carriage return that no line feed follows starts its line again:
+// the text after it takes the place of the text of the line before it.
+ansi :: scope {
+    @import "modules/std.sx";
+    @import "modules/ui/types.sx";
+    @import "modules/ui/glyph_cache.sx";
+    @import "modules/ui/paragraph.sx";
+
+    // The colours of a terminal: the 16 colours that SGR 30 to 37 and 90
+    // to 97 name, in that order, and the background, which inverse text that
+    // has no background colour takes as its colour.
+    Colors :: struct {
+        named: [16]Color;
+        background: Color;
+    }
+
+    COLORS_DARK :: Colors{
+        named = .[
+            Color{ r = 0, g = 0, b = 0, a = 255 },
+            Color{ r = 205, g = 49, b = 49, a = 255 },
+            Color{ r = 13, g = 188, b = 121, a = 255 },
+            Color{ r = 229, g = 229, b = 16, a = 255 },
+            Color{ r = 36, g = 114, b = 200, a = 255 },
+            Color{ r = 188, g = 63, b = 188, a = 255 },
+            Color{ r = 17, g = 168, b = 205, a = 255 },
+            Color{ r = 229, g = 229, b = 229, a = 255 },
+            Color{ r = 102, g = 102, b = 102, a = 255 },
+            Color{ r = 241, g = 76, b = 76, a = 255 },
+            Color{ r = 35, g = 209, b = 139, a = 255 },
+            Color{ r = 245, g = 245, b = 67, a = 255 },
+            Color{ r = 59, g = 142, b = 234, a = 255 },
+            Color{ r = 214, g = 112, b = 214, a = 255 },
+            Color{ r = 41, g = 184, b = 219, a = 255 },
+            Color{ r = 255, g = 255, b = 255, a = 255 },
+        ],
+        background = Color{ r = 18, g = 23, b = 33, a = 255 },
+    };
+
+    COLORS_LIGHT :: Colors{
+        named = .[
+            Color{ r = 0, g = 0, b = 0, a = 255 },
+            Color{ r = 205, g = 49, b = 49, a = 255 },
+            Color{ r = 0, g = 128, b = 0, a = 255 },
+            Color{ r = 148, g = 152, b = 0, a = 255 },
+            Color{ r = 4, g = 81, b = 165, a = 255 },
+            Color{ r = 188, g = 5, b = 188, a = 255 },
+            Color{ r = 5, g = 152, b = 188, a = 255 },
+            Color{ r = 85, g = 85, b = 85, a = 255 },
+            Color{ r = 102, g = 102, b = 102, a = 255 },
+            Color{ r = 205, g = 49, b = 49, a = 255 },
+            Color{ r = 20, g = 206, b = 20, a = 255 },
+            Color{ r = 181, g = 186, b = 0, a = 255 },
+            Color{ r = 4, g = 81, b = 165, a = 255 },
+            Color{ r = 188, g = 5, b = 188, a = 255 },
+            Color{ r = 5, g = 152, b = 188, a = 255 },
+            Color{ r = 165, g = 165, b = 165, a = 255 },
+        ],
+        background = Color{ r = 255, g = 255, b = 255, a = 255 },
+    };
+
+    colorsFor :: (appearance: Appearance) -> Colors {
+        match appearance {
+            case .light: COLORS_LIGHT;
+            case .dark: COLORS_DARK;
+        }
+    }
+
+    // The colour that SGR 38;5;N names: one of the 16, of the 6 by 6 by 6
+    // cube, or of the 24 greys. Null for an N past 255.
+    indexed :: (colors: Colors, n: i64) -> ?Color {
+        if n < 0 or n > 255 { return null; }
+        if n < 16 { return colors.named[n]; }
+        if n < 232 {
+            k := n - 16;
+            return Color{ r = cubeLevel(k / 36), g = cubeLevel(k / 6 % 6), b = cubeLevel(k % 6), a = 255 };
+        }
+        grey := (8 + (n - 232) * 10).(u8);
+        Color{ r = grey, g = grey, b = grey, a = 255 }
+    }
+
+    private cubeLevel :: (i: i64) -> u8 => if i == 0 then 0 else (55 + i * 40).(u8);
+
+    // The style SGR has set so far: a null colour is the base style's.
+    private Sgr :: struct {
+        fg: ?Color = null;
+        bg: ?Color = null;
+        bold: bool = false;
+        faint: bool = false;
+        italic: bool = false;
+        underline: bool = false;
+        inverse: bool = false;
+        hidden: bool = false;
+        strike: bool = false;
+    }
+
+    private faded :: (p: Paint) -> Paint {
+        match p {
+            case Color: |c| c.withAlpha((c.a.(i64) * 3 / 5).(u8));
+            else: p
+        }
+    }
+
+    private styleOf :: (s: Sgr, base: TextStyle, colors: Colors) -> TextStyle {
+        out := base;
+        fg : Paint = base.color;
+        if c := s.fg { fg = c; }
+        bg : ?Paint = base.background;
+        if c := s.bg { bg = c; }
+        if s.inverse {
+            front : Paint = colors.background;
+            if b := bg { front = b; }
+            bg = fg;
+            fg = front;
+        }
+        if s.faint { fg = faded(fg); }
+        if s.hidden { fg = COLOR_TRANSPARENT; }
+        out.color = fg;
+        out.background = bg;
+        if s.bold { out.font.weight = WEIGHT_BOLD; }
+        if s.italic { out.font.italic = true; }
+        if s.underline { out.underline = true; }
+        if s.strike { out.strikethrough = true; }
+        out
+    }
+
+    // The parameters of one CSI sequence, read a group at a time: a group is
+    // one number and the numbers that colons join to it.
+    private Params :: struct {
+        text: string;
+        at: i64 = 0;
+
+        more :: (self: *Params) -> bool => self.at <= self.text.len;
+
+        // The next number of the group, and whether a colon joined it to the
+        // number before it. An empty number is 0.
+        number :: (self: *Params) -> i64 {
+            v : i64 = 0;
+            while self.at < self.text.len and '0' <= self.text[self.at] <= '9' {
+                if v < 100000 { v = v * 10 + (self.text[self.at] - '0').(i64); }
+                self.at += 1;
+            }
+            v
+        }
+
+        // Moves past the separator after a number: true when it is a colon.
+        colon :: (self: *Params) -> bool {
+            if self.at < self.text.len and self.text[self.at] == ':' {
+                self.at += 1;
+                return true;
+            }
+            self.at += 1;
+            false
+        }
+    }
+
+    // The colour that the numbers after 38, 48 or 58 name: `5;N` or
+    // `2;R;G;B`, in either form. Null for a form it does not know.
+    private extended :: (p: *Params, colors: Colors, joined: bool) -> ?Color {
+        if !p.more() { return null; }
+        mode := p.number();
+        inGroup := p.colon();
+        if mode == 5 {
+            n := p.number();
+            p.colon();
+            return indexed(colors, n);
+        }
+        if mode != 2 { return null; }
+        // A colon form may give a colour space before R, G and B.
+        start := p.at;
+        count := 1;
+        if joined and inGroup {
+            i := start;
+            while i < p.text.len and p.text[i] != ';' {
+                if p.text[i] == ':' { count += 1; }
+                i += 1;
+            }
+            if count >= 4 {
+                p.number();
+                p.colon();
+            }
+        }
+        r := p.number();
+        p.colon();
+        g := p.number();
+        p.colon();
+        b := p.number();
+        p.colon();
+        Color{ r = clampByte(r), g = clampByte(g), b = clampByte(b), a = 255 }
+    }
+
+    private clampByte :: (v: i64) -> u8 => if v > 255 then 255 else v.(u8);
+
+    private applySgr :: (s: *Sgr, text: string, colors: Colors) {
+        p : Params = .{ text = text };
+        if text.len == 0 {
+            s.* = .{};
+            return;
+        }
+        while p.more() {
+            code := p.number();
+            joined := p.colon();
+            if code == 0 { s.* = .{}; }
+            else if code == 1 { s.bold = true; }
+            else if code == 2 { s.faint = true; }
+            else if code == 3 { s.italic = true; }
+            else if code == 4 or code == 21 { s.underline = true; }
+            else if code == 7 { s.inverse = true; }
+            else if code == 8 { s.hidden = true; }
+            else if code == 9 { s.strike = true; }
+            else if code == 22 { s.bold = false; s.faint = false; }
+            else if code == 23 { s.italic = false; }
+            else if code == 24 { s.underline = false; }
+            else if code == 27 { s.inverse = false; }
+            else if code == 28 { s.hidden = false; }
+            else if code == 29 { s.strike = false; }
+            else if 30 <= code <= 37 { s.fg = colors.named[code - 30]; }
+            else if code == 38 { s.fg = extended(*p, colors, joined); }
+            else if code == 39 { s.fg = null; }
+            else if 40 <= code <= 47 { s.bg = colors.named[code - 40]; }
+            else if code == 48 { s.bg = extended(*p, colors, joined); }
+            else if code == 49 { s.bg = null; }
+            else if code == 58 { extended(*p, colors, joined); }
+            else if 90 <= code <= 97 { s.fg = colors.named[code - 90 + 8]; }
+            else if 100 <= code <= 107 { s.bg = colors.named[code - 100 + 8]; }
+        }
+    }
+
+    // The text of `src` without its escape sequences, appended to `rich` in
+    // the styles they set over `base`. A link's target is a view of `src`.
+    append :: (rich: *RichText, src: string, base: TextStyle, colors: Colors) {
+        sgr : Sgr = .{};
+        link : ?string = null;
+        pending : List(u8) = .{};
+        defer pending.deinit();
+        lineStart := rich.bytes.len;
+        while lineStart > 0 and rich.bytes.items[lineStart - 1] != '\n' { lineStart -= 1; }
+        i : i64 = 0;
+        while i < src.len {
+            c := src[i];
+            if c == 0x1b and i + 1 < src.len {
+                kind := src[i + 1];
+                if kind == '[' {
+                    j := i + 2;
+                    while j < src.len and 0x30 <= src[j] <= 0x3f { j += 1; }
+                    params := src[i + 2..j];
+                    while j < src.len and 0x20 <= src[j] <= 0x2f { j += 1; }
+                    if j >= src.len { break; }
+                    if src[j] == 'm' and (params.len == 0 or '0' <= params[0] <= '9' or params[0] == ';' or params[0] == ':') {
+                        flush(rich, *pending, sgr, link, base, colors);
+                        applySgr(*sgr, params, colors);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+                if kind == ']' or kind == 'P' or kind == 'X' or kind == '^' or kind == '_' {
+                    j := i + 2;
+                    end := src.len;
+                    next := src.len;
+                    while j < src.len {
+                        if src[j] == 0x07 and kind == ']' { end = j; next = j + 1; break; }
+                        if src[j] == 0x1b and j + 1 < src.len and src[j + 1] == '\\' { end = j; next = j + 2; break; }
+                        j += 1;
+                    }
+                    body := src[i + 2..end];
+                    if kind == ']' and body.len >= 2 and body[0] == '8' and body[1] == ';' {
+                        flush(rich, *pending, sgr, link, base, colors);
+                        k := 2;
+                        while k < body.len and body[k] != ';' { k += 1; }
+                        target := if k < body.len then body[k + 1..] else body[body.len..];
+                        link = if target.len == 0 then null else target;
+                    }
+                    i = next;
+                    continue;
+                }
+                j := i + 1;
+                while j < src.len and 0x20 <= src[j] <= 0x2f { j += 1; }
+                i = j + 1;
+                continue;
+            }
+            if c == '\r' {
+                if i + 1 < src.len and src[i + 1] == '\n' {
+                    i += 1;
+                    continue;
+                }
+                pending.len = 0;
+                truncate(rich, lineStart);
+                i += 1;
+                continue;
+            }
+            if c == '\n' {
+                pending.append(c);
+                flush(rich, *pending, sgr, link, base, colors);
+                lineStart = rich.bytes.len;
+                i += 1;
+                continue;
+            }
+            if c == '\t' or (c >= 0x20 and c != 0x7f) {
+                pending.append(c);
+            }
+            i += 1;
+        }
+        flush(rich, *pending, sgr, link, base, colors);
+    }
+
+    // The text of `src` without its escape sequences, in the styles they
+    // set over `base`.
+    richText :: (src: string, base: TextStyle, colors: Colors) -> RichText {
+        rich : RichText = .{};
+        append(*rich, src, base, colors);
+        rich
+    }
+
+    private flush :: (rich: *RichText, pending: *List(u8), sgr: Sgr, link: ?string, base: TextStyle, colors: Colors) {
+        if pending.len == 0 { return; }
+        rich.append(string{ ptr = pending.items.ptr, len = pending.len }, styleOf(sgr, base, colors), link);
+        pending.len = 0;
+    }
+
+    // Drops the text of `rich` from byte `at` on, and the runs it held.
+    private truncate :: (rich: *RichText, at: i64) {
+        while rich.runs.len > 0 {
+            n := rich.runs.len;
+            before := if n > 1 then rich.runs.items[n - 2].end else 0;
+            if before < at { break; }
+            rich.runs.pop();
+        }
+        if rich.runs.len > 0 and rich.runs.items[rich.runs.len - 1].end > at {
+            rich.runs.items[rich.runs.len - 1].end = at;
+        }
+        rich.bytes.len = at;
+    }
+}

@@ -458,6 +458,19 @@ fluent.richLabel(rich.text(), rich.runs.items, mem.closure(|target: string| { op
 
 Text runs in either direction by the Unicode Bidirectional Algorithm (UAX #9). A paragraph takes the direction of its first strong letter, or the `fluent.TextDirection` it names; each line shows in the order the algorithm gives, and a right-to-left paragraph aligns its lines to the right. The caret and the hit test follow the direction of the glyph under them.
 
+**Markdown, highlighted code and ANSI text** — three modules give rich text. `markdown.parse(src, markdown.styles())` (`modules/ui/markdown.sx`) reads GitHub Flavored Markdown into a `markdown.Document` of blocks: paragraphs, headings, code, quotes, lists with task items, tables, images, HTML and rules. The text of each block is a `RichText`: emphasis is italic, strong text bold, code monospace on a background, deleted text struck through, and a link underlined in the accent colour with its target. `markdown.styles()` takes the palette, font and size in force, and `deinit` frees the document. `highlight.append(rich, src, language, base, colors)` (`modules/ui/highlight.sx`) adds source in bash, JavaScript, Markdown, Python, TypeScript or XML in the colours of its tokens, and `highlight.languageNamed` reads a code block's info word. A Markdown code block in one of these languages is highlighted. `ansi.append(rich, src, base, colors)` (`modules/ui/ansi.sx`) reads text with ANSI escape sequences: SGR sets the 16, 256 and 24-bit colours, bold, faint, italic, underline, inverse, hidden and strikethrough, OSC 8 sets links, and the other sequences show nothing. Each module has `COLORS_LIGHT`, `COLORS_DARK` and `colorsFor(appearance)`.
+
+```sx
+doc := markdown.parse("# Notes\n\nRead the [guide](https://example.com).\n", markdown.styles());
+for b in doc.blocks.items {
+    match b {
+        case .paragraph: |r| fluent.richLabel(r.text(), r.runs.items);
+        else: {}
+    }
+}
+doc.deinit();
+```
+
 **Fluent text selection** — `fluent.selectable(view)` is a selection area: each `Label` and `RichLabel` drawn in it declares its text to it in reading order, and a selection runs from a byte of one text to a byte of the same or a later one, over the runs of each text and the texts between. A root holds one selection, `root.selection`, and the area tints the selected text behind its glyphs.
 
 ```sx
