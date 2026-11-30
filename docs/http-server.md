@@ -121,7 +121,7 @@ allocator and **never shares allocator state across threads**.
 - **The Server's constructing allocator must be thread-safe in pool mode**
   (`GPA`/malloc — never an `Arena`). The pool worker hand-off and the
   completion path touch it from multiple threads.
-- **`GPA` is thread-safe** (malloc/free, atomic counters). **`Arena`
+- **`GPA` is thread-safe** (malloc/free). **`Arena`
   allocates from any thread** when its parent is thread-safe. Its `reset` and
   `deinit` are not thread-safe. **Every other context-flowing allocator is not
   thread-safe** — never share one across threads.

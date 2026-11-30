@@ -12,6 +12,7 @@ pub const c = @cImport({
     @cInclude("llvm-c/BitReader.h");
     @cInclude("llvm-c/BitWriter.h");
     @cInclude("llvm-c/Linker.h");
+    @cInclude("llvm-c/Object.h");
 
     // Clang shim for C header parsing + source compilation
     @cInclude("clang_shim.h");
