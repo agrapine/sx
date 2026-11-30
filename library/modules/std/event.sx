@@ -172,6 +172,12 @@ event :: scope {
         wakeUdata: i64 = 0;
         ops: ur.RingOps = .{};
         wakeTag: ?u64 = null;
+        // The fd of each enter, and IORING_ENTER_REGISTERED_RING where it is
+        // the index that `start` registered.
+        enterFd: i32 = 0;
+        enterFlags: u32 = 0;
+        // Made with IORING_SETUP_R_DISABLED: `start` enables it.
+        disabled: bool = false;
 
         // A ring of 256 submissions and 4096 completions, or null where the
         // kernel refuses io_uring or lacks a feature the ring needs.
@@ -180,6 +186,48 @@ event :: scope {
             fd := ur.setup(256, 4096, ur.IORING_SETUP_COOP_TASKRUN | ur.IORING_SETUP_TASKRUN_FLAG, *p)
                 ?? ur.setup(256, 4096, 0, *p)
                 ?? { return null; };
+            return Ring.mapRing(fd, *p);
+        }
+
+        // The ring of one thread, which only that thread enters: 4096
+        // submissions and 16384 completions. The first setup that the kernel
+        // takes: SINGLE_ISSUER and DEFER_TASKRUN with NO_SQARRAY, then
+        // without it, then COOP_TASKRUN, then no flag. With `disabled`, a
+        // SINGLE_ISSUER ring takes no submission before `start`, so the
+        // thread that calls `start` is its submitter.
+        initOwned :: (disabled: bool) -> ?Ring {
+            p : ur.Params = .{};
+            single := ur.IORING_SETUP_SINGLE_ISSUER | ur.IORING_SETUP_DEFER_TASKRUN | ur.IORING_SETUP_TASKRUN_FLAG | ur.IORING_SETUP_SUBMIT_ALL;
+            if disabled { single |= ur.IORING_SETUP_R_DISABLED; }
+            got := ur.setup(4096, 16384, single | ur.IORING_SETUP_NO_SQARRAY, *p);
+            if got == null { got = ur.setup(4096, 16384, single, *p); }
+            if fd := got {
+                r := Ring.mapRing(fd, *p) ?? { return null; };
+                r.disabled = disabled;
+                return r;
+            }
+            fd := ur.setup(4096, 16384, ur.IORING_SETUP_COOP_TASKRUN | ur.IORING_SETUP_TASKRUN_FLAG | ur.IORING_SETUP_SUBMIT_ALL, *p)
+                ?? ur.setup(4096, 16384, 0, *p)
+                ?? { return null; };
+            return Ring.mapRing(fd, *p);
+        }
+
+        // On the thread that enters the ring: enables a disabled ring, and
+        // registers the ring with the thread where the kernel can.
+        start :: (self: *Ring) -> bool {
+            if self.disabled {
+                if !ur.enableRing(self.fd) { return false; }
+                self.disabled = false;
+            }
+            if i := ur.registerRing(self.fd) {
+                self.enterFd = i;
+                self.enterFlags = ur.IORING_ENTER_REGISTERED_RING;
+            }
+            return true;
+        }
+
+        // Maps the queues of the ring `fd` that `p` describes.
+        mapRing :: (fd: i32, p: *ur.Params) -> ?Ring {
             need := ur.IORING_FEAT_SINGLE_MMAP | ur.IORING_FEAT_NODROP | ur.IORING_FEAT_EXT_ARG;
             if (p.features & need) != need { c.close(fd); return null; }
             sqLen := p.sqOff.array.(i64) + p.sqEntries.(i64) * 4;
@@ -193,7 +241,7 @@ event :: scope {
                 return null;
             };
             r : Ring = .{
-                fd = fd, region = region, regionLen = regionLen,
+                fd = fd, enterFd = fd, region = region, regionLen = regionLen,
                 sqesMap = sqesMap, sqes = sqesMap.([*]ur.Sqe), sqesLen = sqesLen,
                 sqHead = ringAt(region, p.sqOff.head).(*atomic.Atomic(u32)),
                 sqTail = ringAt(region, p.sqOff.tail).(*atomic.Atomic(u32)),
@@ -206,30 +254,44 @@ event :: scope {
                 cqes = ringAt(region, p.cqOff.cqes).([*]ur.Cqe),
             };
             if (p.features & ur.IORING_FEAT_CQE_SKIP) != 0 { r.removeFlags = ur.IOSQE_CQE_SKIP_SUCCESS; }
-            // Slot i of the submission array names entry i, for good.
-            arr := ringAt(region, p.sqOff.array).([*]u32);
-            i : u32 = 0;
-            while i < p.sqEntries {
-                arr[i.(i64)] = i;
-                i += 1;
+            if (p.flags & ur.IORING_SETUP_NO_SQARRAY) == 0 {
+                // Slot i of the submission array names entry i, for good.
+                arr := ringAt(region, p.sqOff.array).([*]u32);
+                i : u32 = 0;
+                while i < p.sqEntries {
+                    arr[i.(i64)] = i;
+                    i += 1;
+                }
             }
             r.tail = r.sqTail.load(.relaxed);
             return r;
         }
 
-        // Removes every poll in flight before the ring closes: the kernel
-        // tears a closed ring down later, and until then a poll holds its
-        // file open (a listener keeps its port). Where the enter fails, the
-        // teardown of the ring removes the polls.
-        close :: (self: *Ring) {
+        // Removes every poll in flight: the kernel tears a closed ring down
+        // later, and until then a poll holds its file open (a listener keeps
+        // its port). Where the enter fails (a SINGLE_ISSUER ring that another
+        // thread enters), the teardown of the ring removes the polls.
+        removePolls :: (self: *Ring) {
             fd : i32 = 0;
             while fd.(i64) < self.watches.len {
                 self.delRead(fd);
                 self.delWrite(fd);
                 fd += 1;
             }
-            if t := self.wakeTag { self.pollRemove(t); }
+            if t := self.wakeTag {
+                self.pollRemove(t);
+                self.wakeTag = null;
+            }
             self.submit(0, ur.IORING_ENTER_GETEVENTS, null) catch {};
+        }
+
+        // Another thread than the thread of `start` can close the ring: the
+        // registered index is of that thread, so the enter names the ring by
+        // its fd.
+        close :: (self: *Ring) {
+            self.enterFd = self.fd;
+            self.enterFlags = 0;
+            self.removePolls();
             ur.munmap(self.sqesMap, self.sqesLen);
             ur.munmap(self.region, self.regionLen);
             c.close(self.fd);
@@ -416,13 +478,13 @@ event :: scope {
             while self.backlog.len > 0 {
                 self.fill();
                 self.sqTail.store(self.tail, .release);
-                ur.enter(self.fd, self.tail - self.sqHead.load(.acquire), 0, 0, *arg) catch |e| match e {
+                ur.enter(self.enterFd, self.tail - self.sqHead.load(.acquire), 0, self.enterFlags, *arg) catch |e| match e {
                     case .Interrupted: {}
                     else: { raise e; }
                 };
             }
             self.sqTail.store(self.tail, .release);
-            try ur.enter(self.fd, self.tail - self.sqHead.load(.acquire), minComplete, flags | ext, *arg);
+            try ur.enter(self.enterFd, self.tail - self.sqHead.load(.acquire), minComplete, flags | ext | self.enterFlags, *arg);
             return;
         }
 
@@ -777,9 +839,10 @@ event :: scope {
 
         // The loop of `io.Evented`: on io_uring where the kernel runs each
         // ring operation of `io.Uring`, else on epoll.
-        initEvented :: () -> (Loop, !Error) {
+        // With `disabled`, the ring takes no submission before `start`.
+        initEvented :: (disabled: bool) -> (Loop, !Error) {
             inline if @host.os == .linux {
-                if r := Ring.init() {
+                if r := Ring.initOwned(disabled) {
                     rr := r;
                     if ops := ur.probeRingOps(rr.fd) {
                         rr.ops = ops;
@@ -794,11 +857,11 @@ event :: scope {
 
         // The loop of `io.Uring`: on io_uring, where the kernel runs each
         // of its ring operations.
-        initUring :: () -> (Loop, !Error) {
+        initUring :: (disabled: bool) -> (Loop, !Error) {
             inline if @host.os == .android {
                 raise .Init;
             } else {
-                r := Ring.init() ?? { raise .Init; };
+                r := Ring.initOwned(disabled) ?? { raise .Init; };
                 ops := ur.probeRingOps(r.fd) ?? {
                     rr := r;
                     rr.close();
@@ -807,6 +870,19 @@ event :: scope {
                 r.ops = ops;
                 return Loop{ ring = r };
             }
+        }
+
+        // On the thread that waits in the loop, before its first submission:
+        // see `Ring.start`. False where the kernel refuses to enable the ring.
+        start :: (self: *Loop) -> bool {
+            if self.ring == null { return true; }
+            return self.ring?!.start();
+        }
+
+        // On the thread that waits in the loop, before another thread closes
+        // it: see `Ring.removePolls`.
+        removePolls :: (self: *Loop) {
+            if self.ring != null { self.ring?!.removePolls(); }
         }
 
         // Whether the loop has a ring whose kernel runs `opcode`.
