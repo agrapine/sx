@@ -48,7 +48,7 @@ event :: scope {
     @import "modules/std/list.sx";
     @import "modules/std/socket.sx";
     kqb  :: @import "modules/std/net/kqueue.sx";
-    @import "modules/std/time.sx";
+    @import "modules/std/park.sx";
     // The Linux and Android backends are imported inside the `inline if` of
     // those targets below, never unconditionally. event.sx rides the std.sx
     // barrel, so an unconditional `@import "epoll.sx"` would register the
@@ -79,6 +79,15 @@ event :: scope {
         err: bool = false;
         user: bool = false;   // a wake() delivery, not fd readiness
         nbytes: i64 = 0;
+        // The completion of a ring operation, with its result in `op.res`.
+        op: ?*RingOp = null;
+    }
+
+    // A ring operation in flight. The kernel writes its result to `res`,
+    // and the owner of the loop sets `done` and wakes it.
+    RingOp :: struct {
+        res: i32 = 0;
+        done: u32 = 0;
     }
 
     inline if @host.os == .linux or @host.os == .android {
@@ -114,6 +123,9 @@ event :: scope {
     TAG_WRITE  :u64: 1;
     TAG_WAKE   :u64: 2;
     TAG_REMOVE :u64: 3;
+    // The tag of a ring operation: the address of its `RingOp` with bit 63
+    // set, which no user address has.
+    TAG_OP     :u64: 0x8000000000000000;
 
     // The kernel adds the timeout of a wait to its clock in an i64 of
     // nanoseconds, so a longer wait goes to the kernel in parts.
@@ -156,6 +168,7 @@ event :: scope {
         backlog: List(ur.Sqe) = .{};
         wakeFd: ?i32 = null;        // eventfd, created by addWake
         wakeUdata: i64 = 0;
+        ops: ur.RingOps = .{};
         wakeTag: ?u64 = null;
 
         // A ring of 256 submissions and 4096 completions, or null where the
@@ -290,9 +303,11 @@ event :: scope {
             }
         }
 
+        // The sequence number fills bits 34 to 62. Bit 63 stays clear, so a
+        // poll tag is never taken for a `TAG_OP` tag.
         nextTag :: (self: *Ring, kind: u64, fd: i32) -> u64 {
             self.seq += 1;
-            return (self.seq << 34) | (fd.(u32).(u64) << 2) | kind;
+            return ((self.seq << 34) & ~TAG_OP) | (fd.(u32).(u64) << 2) | kind;
         }
 
         // Writes `e` into the next free submission entry. Where the queue is
@@ -322,6 +337,27 @@ event :: scope {
                 c.memmove(*self.backlog.items.ptr[0], *self.backlog.items.ptr[k], rest * @sizeOf(ur.Sqe));
             }
             self.backlog.len = rest;
+        }
+
+        // Whether the kernel runs the ring operation `opcode`.
+        runs :: (self: *Ring, opcode: u8) -> bool {
+            if opcode == ur.IORING_OP_BIND { return self.ops.bind; }
+            if opcode == ur.IORING_OP_FTRUNCATE { return self.ops.ftruncate; }
+            return true;
+        }
+
+        // Queues the ring operation `e`. Its completion is an event whose
+        // `op` is `op`.
+        pushOp :: (self: *Ring, e: ur.Sqe, op: *RingOp) {
+            s := e;
+            s.userData = @reinterpret(usize, op).(u64) | TAG_OP;
+            self.push(s);
+        }
+
+        // Asks the kernel to end the operation of `op` with ECANCELED. The
+        // operation still posts its completion.
+        cancelOp :: (self: *Ring, op: *RingOp) {
+            self.push(ur.Sqe{ opcode = ur.IORING_OP_ASYNC_CANCEL, fd = -1, addr = @reinterpret(usize, op).(u64) | TAG_OP, userData = TAG_REMOVE });
         }
 
         pollAdd :: (self: *Ring, fd: i32, events: u32, tag: u64) {
@@ -397,6 +433,13 @@ event :: scope {
             while head != tail and n < out.len {
                 cqe := self.cqes[(head & self.cqMask).(i64)];
                 head += 1;
+                if (cqe.userData & TAG_OP) != 0 {
+                    op := @reinterpret(*RingOp, (cqe.userData & ~TAG_OP).(usize));
+                    op.res = cqe.res;
+                    out[n] = Event{ op = op };
+                    n += 1;
+                    continue;
+                }
                 kind := cqe.userData & 3;
                 fd := ((cqe.userData >> 2) & 0xffffffff).(u32).(i32);
                 if kind == TAG_REMOVE { continue; }
@@ -478,7 +521,7 @@ event :: scope {
             deadline : ?i64 = null;
             left : i64 = 0;
             if timeoutMs > 0 {
-                now := time.monoNs();
+                now := park.monoNs();
                 left = if timeoutMs > (i64.max - now) / 1000000 then i64.max - now else timeoutMs * 1000000;
                 deadline = now + left;
             }
@@ -497,7 +540,7 @@ event :: scope {
                 n = self.reap(out);
                 if n > 0 { return n; }
                 if d := deadline {
-                    left = d - time.monoNs();
+                    left = d - park.monoNs();
                     if left <= 0 { return 0; }
                 }
             }
@@ -687,14 +730,56 @@ event :: scope {
             return Loop{ poller = p };
         }
 
-        // A loop on io_uring only. Android has none.
-        initRing :: () -> (Loop, !Error) {
+        // The loop of `io.Evented`: on io_uring where the kernel runs each
+        // ring operation of `io.Uring`, else on epoll.
+        initEvented :: () -> (Loop, !Error) {
+            inline if @host.os == .linux {
+                if r := Ring.init() {
+                    rr := r;
+                    if ops := ur.probeRingOps(rr.fd) {
+                        rr.ops = ops;
+                        return Loop{ ring = rr };
+                    }
+                    rr.close();
+                }
+            }
+            p := try EpollLoop.init();
+            return Loop{ poller = p };
+        }
+
+        // The loop of `io.Uring`: on io_uring, where the kernel runs each
+        // of its ring operations.
+        initUring :: () -> (Loop, !Error) {
             inline if @host.os == .android {
                 raise .Init;
             } else {
                 r := Ring.init() ?? { raise .Init; };
+                ops := ur.probeRingOps(r.fd) ?? {
+                    rr := r;
+                    rr.close();
+                    raise .Init;
+                };
+                r.ops = ops;
                 return Loop{ ring = r };
             }
+        }
+
+        // Whether the loop has a ring whose kernel runs `opcode`.
+        runs :: (self: *Loop, opcode: u8) -> bool {
+            if self.ring == null { return false; }
+            return self.ring?!.runs(opcode);
+        }
+
+        // Queues the ring operation `e`, and gives false where the loop has
+        // no ring or its kernel does not run `e`.
+        pushOp :: (self: *Loop, e: ur.Sqe, op: *RingOp) -> bool {
+            if !self.runs(e.opcode) { return false; }
+            self.ring?!.pushOp(e, op);
+            return true;
+        }
+
+        cancelOp :: (self: *Loop, op: *RingOp) {
+            if self.ring != null { self.ring?!.cancelOp(op); }
         }
 
         // A loop on epoll only.
@@ -861,18 +946,18 @@ event :: scope {
 
     // The absolute monotonic instant `ms` from now.
     deadlineIn :: (ms: i64) -> i64 {
-        return time.monoMs() + ms;
+        return (park.monoNs() / 1_000_000) + ms;
     }
 
     // True once `deadline` has passed.
     expired :: (deadline: i64) -> bool {
-        return time.monoMs() >= deadline;
+        return (park.monoNs() / 1_000_000) >= deadline;
     }
 
     // Milliseconds until `deadline`, floored at 0 — the value to hand
     // `wait` so the loop wakes exactly when the nearest deadline fires.
     remainingMs :: (deadline: i64) -> i64 {
-        left := deadline - time.monoMs();
+        left := deadline - (park.monoNs() / 1_000_000);
         if left < 0 { return 0; }
         return left;
     }

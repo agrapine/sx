@@ -1,13 +1,21 @@
-// std.fs — target-independent filesystem facade.
+// std.fs — files and directories on `context.io`.
 //
-// Platform ABI details live under std/fs/. Paths are UTF-8 at the sx
-// boundary; the Windows backend converts them to UTF-16 before calling Win32.
-// File is a small by-value handle whose portable slot holds either a POSIX
-// descriptor or the bits of a Win32 HANDLE. Code that runs at compile time
-// works on the file system of the machine that runs the compiler, through
-// std/fs/comptime.sx, whatever the target.
+// Paths are UTF-8 at the sx boundary. A `Dir` and a `File` hold the handle of
+// the OS: a POSIX descriptor, or the bits of a Win32 HANDLE. A path function
+// works relative to `cwd()`. On Windows the path functions and the methods
+// of `File` call the Win32 backend of std/fs/windows.sx, which has no slots
+// of `Io` yet. Code that runs at compile time works on the file system of the
+// machine that runs the compiler, through std/fs/comptime.sx, whatever the
+// target.
 
 fs :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/list.sx";
+    @import "modules/std/c.sx";
+    inline if @host.os != .windows {
+        @import "modules/std/io.sx";
+    }
     inline if @host.os == .windows {
         @import "modules/std/fs/windows.sx";
     } else {
@@ -16,11 +24,65 @@ fs :: scope {
     @import "modules/std/fs/comptime.sx";
 
     OpenMode :: enum i32 { read = 0; write = 1; append = 2; readWrite = 3; }
-    SeekFrom :: enum i32 { set = 0; current = 1; end = 2; }
+
+    // The directory of the current working directory.
+    cwd :: () -> Dir { Dir{ handle = fsCwd() } }
+
+    Dir :: struct {
+        handle: i64;
+
+        // The handle of `cwd()` stays open.
+        close :: (self: Dir) {
+            if self.handle == fsCwd() { return; }
+            hs : [1]i64 = .[ self.handle ];
+            context.io.dirClose(hs[0 .. 1]);
+        }
+
+        openDir :: (self: Dir, path: string, options: OpenDirOptions = .{}) -> (Dir, !OpErr) {
+            return Dir{ handle = try context.io.dirOpenDir(self.handle, path, options) };
+        }
+
+        openFile :: (self: Dir, path: string, options: OpenFileOptions = .{}) -> (File, !OpErr) {
+            return File{ fd = try context.io.dirOpenFile(self.handle, path, options) };
+        }
+
+        createFile :: (self: Dir, path: string, options: CreateFileOptions = .{}) -> (File, !OpErr) {
+            return File{ fd = try context.io.dirCreateFile(self.handle, path, options) };
+        }
+
+        createDir :: (self: Dir, path: string, permissions: u32 = 493) -> !OpErr {
+            try context.io.dirCreateDir(self.handle, path, permissions);
+        }
+
+        createDirPath :: (self: Dir, path: string, permissions: u32 = 493) -> (CreatePathStatus, !OpErr) {
+            return try context.io.dirCreateDirPath(self.handle, path, permissions);
+        }
+
+        deleteFile :: (self: Dir, path: string) -> !OpErr { try context.io.dirDeleteFile(self.handle, path); }
+        deleteDir :: (self: Dir, path: string) -> !OpErr { try context.io.dirDeleteDir(self.handle, path); }
+
+        rename :: (self: Dir, oldPath: string, newDir: Dir, newPath: string) -> !OpErr {
+            try context.io.dirRename(self.handle, oldPath, newDir.handle, newPath);
+        }
+
+        stat :: (self: Dir) -> (FileStat, !OpErr) { return try context.io.dirStat(self.handle); }
+
+        statFile :: (self: Dir, path: string, options: StatFileOptions = .{}) -> (FileStat, !OpErr) {
+            return try context.io.dirStatFile(self.handle, path, options);
+        }
+
+        access :: (self: Dir, path: string, options: AccessOptions = .{}) -> !OpErr {
+            try context.io.dirAccess(self.handle, path, options);
+        }
+
+        // Lists the entries of the directory, which `openDir` opened with
+        // `iterate`. `buffer` holds the raw entries of the OS.
+        reader :: (self: Dir, buffer: []u8) -> DirReader {
+            return DirReader{ dir = self.handle, buffer = buffer };
+        }
+    }
 
     File :: struct {
-        // The portable handle slot is wide enough for both a POSIX descriptor and
-        // the bits of a Win32 HANDLE.
         fd: i64 = -1;
 
         isValid :: (self: *File) -> bool {
@@ -28,145 +90,413 @@ fs :: scope {
             self != null and fsFileIsValid(self.fd)
         }
 
-        close :: (self: *File) -> bool {
-            if !self.isValid() { return false; }
-            ok := if @isComptime() then fsComptimeClose(self.fd) else fsFileClose(self.fd);
+        close :: (self: *File) {
+            if !self.isValid() { return; }
+            if @isComptime() {
+                @comptimeFsClose(self.fd) catch {};
+                self.fd = -1;
+                return;
+            }
+            inline if @host.os == .windows {
+                fsFileClose(self.fd);
+            } else {
+                fl : [1]i64 = .[ self.fd ];
+                context.io.fileClose(fl[0 .. 1]);
+            }
             self.fd = -1;
-            ok
         }
 
-        read :: (self: *File, output: string) -> i64 {
-            if !self.isValid() { return -1; }
-            if @isComptime() { return @comptimeFsRead(self.fd, output) catch -1; }
-            fsFileRead(self.fd, output)
+        // Reads at the cursor of the file. 0 at the end.
+        read :: (self: *File, output: string) -> (i64, !OpErr) {
+            if @isComptime() { return try @comptimeFsRead(self.fd, output); }
+            inline if @host.os == .windows {
+                n := fsFileRead(self.fd, output);
+                if n < 0 { raise fsWindowsErr(); }
+                return n;
+            } else {
+                parts : [1][]u8 = .[ output ];
+                return try context.io.operate(.fileReadStreaming(.{ handle = self.fd, data = parts[0 .. 1] }));
+            }
         }
 
-        write :: (self: *File, data: string) -> i64 {
-            if !self.isValid() { return -1; }
-            if @isComptime() { return @comptimeFsWrite(self.fd, data) catch -1; }
-            fsFileWrite(self.fd, data)
+        // Writes at the cursor of the file, and gives the count of bytes
+        // written.
+        write :: (self: *File, data: string) -> (i64, !OpErr) {
+            if @isComptime() { return try @comptimeFsWrite(self.fd, data); }
+            inline if @host.os == .windows {
+                n := fsFileWrite(self.fd, data);
+                if n < 0 { raise fsWindowsErr(); }
+                return n;
+            } else {
+                none : [0][]u8 = ---;
+                return try context.io.operate(.fileWriteStreaming(.{ handle = self.fd, header = data, data = none[0 .. 0] }));
+            }
         }
 
-        // Set the file's length. The file position is unspecified afterwards;
-        // callers that keep writing must seek explicitly.
-        truncate :: (self: *File, len: i64) -> bool {
-            if !self.isValid() { return false; }
-            if @isComptime() { return fsComptimeTruncate(self.fd, len); }
-            fsFileTruncate(self.fd, len)
+        writeAll :: (self: *File, data: string) -> !OpErr {
+            at := 0;
+            while at < data.len { at += try self.write(data[at .. data.len]); }
         }
 
-        seek :: (self: *File, offset: i64, from: SeekFrom) -> i64 {
-            if !self.isValid() { return -1; }
-            if @isComptime() { return @comptimeFsSeek(self.fd, offset, from.(i32)) catch -1; }
-            fsFileSeek(self.fd, offset, from)
+        // Reads at `offset`, and moves no cursor. 0 at or past the end.
+        readAt :: (self: *File, output: string, offset: i64) -> (i64, !OpErr) {
+            if @isComptime() { return try fsComptimeReadAt(self.fd, output, offset); }
+            inline if @host.os == .windows {
+                return try fsFileReadAt(self.fd, output, offset);
+            } else {
+                parts : [1][]u8 = .[ output ];
+                return try context.io.fileReadPositional(self.fd, parts[0 .. 1], offset);
+            }
+        }
+
+        // Writes at `offset`, and moves no cursor.
+        writeAt :: (self: *File, data: string, offset: i64) -> (i64, !OpErr) {
+            if @isComptime() { return try fsComptimeWriteAt(self.fd, data, offset); }
+            inline if @host.os == .windows {
+                return try fsFileWriteAt(self.fd, data, offset);
+            } else {
+                none : [0][]u8 = ---;
+                return try context.io.fileWritePositional(self.fd, data, none[0 .. 0], 0, offset);
+            }
+        }
+
+        // Sets the length of the file. The cursor does not move.
+        truncate :: (self: *File, len: i64) -> !OpErr {
+            if @isComptime() { try @comptimeFsSetLength(self.fd, len); return; }
+            inline if @host.os == .windows {
+                if !fsFileTruncate(self.fd, len) { raise fsWindowsErr(); }
+            } else {
+                try context.io.fileSetLength(self.fd, len);
+            }
+        }
+
+        seekTo :: (self: *File, offset: i64) -> !OpErr {
+            if @isComptime() { _ = try @comptimeFsSeek(self.fd, offset, 0); return; }
+            inline if @host.os == .windows {
+                if fsFileSeek(self.fd, offset, 0) < 0 { raise fsWindowsErr(); }
+            } else {
+                try context.io.fileSeekTo(self.fd, offset);
+            }
+        }
+        seekBy :: (self: *File, offset: i64) -> !OpErr {
+            if @isComptime() { _ = try @comptimeFsSeek(self.fd, offset, 1); return; }
+            inline if @host.os == .windows {
+                if fsFileSeek(self.fd, offset, 1) < 0 { raise fsWindowsErr(); }
+            } else {
+                try context.io.fileSeekBy(self.fd, offset);
+            }
+        }
+
+        stat :: (self: *File) -> (FileStat, !OpErr) { return try context.io.fileStat(self.fd); }
+        length :: (self: *File) -> (i64, !OpErr) {
+            if @isComptime() {
+                at := try @comptimeFsSeek(self.fd, 0, 1);
+                end := try @comptimeFsSeek(self.fd, 0, 2);
+                _ = try @comptimeFsSeek(self.fd, at, 0);
+                return end;
+            }
+            inline if @host.os == .windows {
+                at := fsFileSeek(self.fd, 0, 1);
+                end := fsFileSeek(self.fd, 0, 2);
+                if at < 0 or end < 0 or fsFileSeek(self.fd, at, 0) < 0 { raise fsWindowsErr(); }
+                return end;
+            } else {
+                return try context.io.fileLength(self.fd);
+            }
+        }
+        sync :: (self: *File) -> !OpErr { try context.io.fileSync(self.fd); }
+
+        // A reader over the file at `offset`, which moves no cursor of the OS.
+        reader :: (self: *File, buffer: []u8, offset: i64 = 0) -> FileReader {
+            return FileReader{ interface = .{ buffer = buffer, stream = fileStream }, file = self.fd, pos = offset };
         }
     }
 
-    openFile :: (path: string, mode: OpenMode) -> ?File {
+    // The `stream` of the reader of a `File`.
+    private fileStream :: (r: *Reader, out: []u8) -> (i64, !OpErr) {
+        fr := @reinterpret(*FileReader, r);
+        parts : [1][]u8 = .[ out ];
+        n := 0;
+        if fr.mode == .positional {
+            n = try context.io.fileReadPositional(fr.file, parts[0 .. 1], fr.pos);
+        } else {
+            n = try context.io.operate(.fileReadStreaming(.{ handle = fr.file, data = parts[0 .. 1] }));
+        }
+        fr.pos += n;
+        if n == 0 { fr.size = fr.pos; }
+        return n;
+    }
+
+    openFile :: (path: string, mode: OpenMode) -> (File, !OpErr) {
+        if @isComptime() { return File{ fd = try @comptimeFsOpen(path, mode.(i32)) }; }
+        inline if @host.os == .windows {
+            h := fsOpenHandle(path, mode.(i32));
+            if !fsFileIsValid(h) { raise fsWindowsErr(); }
+            return File{ fd = h };
+        } else {
+            match mode {
+                case .read: return try cwd().openFile(path, .{});
+                case .readWrite: return try cwd().openFile(path, .{ mode = .readWrite });
+                case .write: return try cwd().createFile(path, .{});
+                case .append: return try cwd().createFile(path, .{ append = true, truncate = false });
+            }
+        }
+    }
+
+    // The bytes of the file at path, owned, from context.allocator. It reads
+    // to the end of the file: the length that the OS reports is the room of
+    // the first read. A regular file or a block device with a length is read
+    // at offsets. Anything else is read at its cursor from a room of 4096
+    // bytes: a pipe, and a file of procfs or FUSE that reports a length of 0
+    // and can refuse a read at an offset.
+    readFile :: (path: string) -> (string, !OpErr) {
+        if @isComptime() { return try fsComptimeReadFile(path); }
+        inline if @host.os == .windows {
+            return fsReadFile(path) ?? { raise fsWindowsErr(); };
+        } else {
+            f := try cwd().openFile(path, .{});
+            defer f.close();
+            st := try f.stat();
+            positional := (st.kind == .file or st.kind == .blockDevice) and st.size > 0;
+            room := if positional then st.size + 1 else 4096;
+            buf := context.allocator.allocBytes(room + 1).([*]u8);
+            at := 0;
+            while true {
+                if at == room {
+                    grown := context.allocator.allocBytes(2 * room + 1).([*]u8);
+                    c.memcpy(grown, buf, at);
+                    context.allocator.deallocBytes(buf);
+                    buf = grown;
+                    room = 2 * room;
+                }
+                chunk := string{ ptr = *buf[at], len = room - at };
+                made := (if positional then f.readAt(chunk, at) else f.read(chunk)) catch |e| {
+                    context.allocator.deallocBytes(buf);
+                    raise e;
+                };
+                if made == 0 { break; }
+                at += made;
+            }
+            buf[at] = 0;
+            return string{ ptr = buf, len = at };
+        }
+    }
+
+    writeFile :: (path: string, data: string) -> !OpErr {
+        if @isComptime() { try fsComptimeWriteWhole(path, OpenMode.write.(i32), data); return; }
+        inline if @host.os == .windows {
+            if !fsWriteFile(path, data) { raise fsWindowsErr(); }
+        } else {
+            f := try cwd().createFile(path, .{});
+            defer f.close();
+            try f.writeAll(data);
+        }
+    }
+
+    appendFile :: (path: string, data: string) -> !OpErr {
+        if @isComptime() { try fsComptimeWriteWhole(path, OpenMode.append.(i32), data); return; }
+        inline if @host.os == .windows {
+            if !fsAppendFile(path, data) { raise fsWindowsErr(); }
+        } else {
+            f := try cwd().createFile(path, .{ append = true, truncate = false });
+            defer f.close();
+            try f.writeAll(data);
+        }
+    }
+
+    // False where path names nothing, or a directory on it is missing.
+    exists :: (path: string) -> (bool, !OpErr.Canceled) {
         if @isComptime() {
-            handle := fsComptimeOpen(path, mode.(i32)) ?? { return null; };
-            return File{ fd = handle };
+            @comptimeFsAccess(path) catch { return false; };
+            return true;
         }
-        handle := fsOpenHandle(path, mode);
-        if !fsFileIsValid(handle) { return null; }
-        File{ fd = handle }
+        inline if @host.os == .windows {
+            return fsExists(path);
+        } else {
+            context.io.dirAccess(fsCwd(), path, .{}) catch |e| {
+                if e == .Canceled { raise .Canceled; }
+                return false;
+            };
+            return true;
+        }
     }
-    // The bytes of the file at path, owned, from context.allocator; null when
-    // it cannot be opened or read whole.
-    readFile :: (path: string) -> ?string {
-        if @isComptime() { return fsComptimeReadFile(path); }
-        fsReadFile(path)
+
+    deleteFile :: (path: string) -> !OpErr {
+        if @isComptime() { try @comptimeFsDeleteFile(path); return; }
+        inline if @host.os == .windows {
+            if !fsDeleteFile(path) { raise fsWindowsErr(); }
+        } else {
+            try context.io.dirDeleteFile(fsCwd(), path);
+        }
     }
-    writeFile :: (path: string, data: string) -> bool {
-        if @isComptime() { return fsComptimeWriteWhole(path, OpenMode.write.(i32), data); }
-        fsWriteFile(path, data)
+    deleteDir :: (path: string) -> !OpErr {
+        if @isComptime() { try @comptimeFsDeleteDir(path); return; }
+        inline if @host.os == .windows {
+            if !fsDeleteDir(path) { raise fsWindowsErr(); }
+        } else {
+            try context.io.dirDeleteDir(fsCwd(), path);
+        }
     }
-    appendFile :: (path: string, data: string) -> bool {
-        if @isComptime() { return fsComptimeWriteWhole(path, OpenMode.append.(i32), data); }
-        fsAppendFile(path, data)
+    createDir :: (path: string) -> !OpErr {
+        if @isComptime() { try @comptimeFsCreateDir(path, 493); return; }
+        inline if @host.os == .windows {
+            if !fsCreateDir(path) { raise fsWindowsErr(); }
+        } else {
+            try context.io.dirCreateDir(fsCwd(), path, 493);
+        }
     }
-    exists :: (path: string) -> bool {
-        if @isComptime() { return fsComptimeExists(path); }
-        fsExists(path)
+    // Creates each missing directory of path. An existing directory is no
+    // error.
+    createDirAll :: (path: string) -> !OpErr {
+        if path.len == 0 { return; }
+        if @isComptime() { try fsComptimeCreateDirAll(path); return; }
+        inline if @host.os == .windows {
+            if !fsCreateDirAll(path) { raise fsWindowsErr(); }
+        } else {
+            _ = try context.io.dirCreateDirPath(fsCwd(), path, 493);
+        }
     }
-    deleteFile :: (path: string) -> bool {
-        if @isComptime() { return fsComptimeDeleteFile(path); }
-        fsDeleteFile(path)
+    setMode :: (path: string, mode: u32) -> !OpErr {
+        if @isComptime() { try @comptimeFsSetMode(path, mode); return; }
+        inline if @host.os == .windows {
+            if !fsSetMode(path, mode) { raise fsWindowsErr(); }
+        } else {
+            try context.io.dirSetFilePermissions(fsCwd(), path, mode, .{});
+        }
     }
-    deleteDir :: (path: string) -> bool {
-        if @isComptime() { return fsComptimeDeleteDir(path); }
-        fsDeleteDir(path)
+    move :: (oldPath: string, newPath: string) -> !OpErr {
+        if @isComptime() { try @comptimeFsRename(oldPath, newPath); return; }
+        inline if @host.os == .windows {
+            if !fsMove(oldPath, newPath) { raise fsWindowsErr(); }
+        } else {
+            try context.io.dirRename(fsCwd(), oldPath, fsCwd(), newPath);
+        }
     }
-    createDir :: (path: string) -> bool {
-        if @isComptime() { return fsComptimeCreateDir(path); }
-        fsCreateDir(path)
+
+    // Copies the bytes of source to destination, which it creates or
+    // truncates.
+    copyFile :: (source: string, destination: string) -> !OpErr {
+        if @isComptime() { try fsComptimeCopyFile(source, destination); return; }
+        inline if @host.os == .windows {
+            if !fsCopyFile(source, destination) { raise fsWindowsErr(); }
+        } else {
+            src := try cwd().openFile(source, .{});
+            defer src.close();
+            dst := try cwd().createFile(destination, .{});
+            defer dst.close();
+            buf := mem.alloc(context.allocator, u8, 65536);
+            defer mem.free(context.allocator, buf);
+            r := src.reader(buf);
+            _ = try context.io.fileWriteFileStreaming(dst.fd, "", *r, null);
+        }
     }
-    createDirAll :: (path: string) -> bool {
-        if @isComptime() { return fsComptimeCreateDirAll(path); }
-        fsCreateDirAll(path)
-    }
-    setMode :: (path: string, mode: u32) -> bool {
-        if @isComptime() { return fsComptimeSetMode(path, mode); }
-        fsSetMode(path, mode)
-    }
-    move :: (oldPath: string, newPath: string) -> bool {
-        if @isComptime() { return fsComptimeMove(oldPath, newPath); }
-        fsMove(oldPath, newPath)
-    }
-    copyFile :: (source: string, destination: string) -> bool {
-        if @isComptime() { return fsComptimeCopyFile(source, destination); }
-        fsCopyFile(source, destination)
-    }
+
     // The last component of `path`, borrowed from it.
     basename :: (path: string) -> string { fsBasename(path) }
     // The directory part of `path`, borrowed from it. A `path` with none
     // gives a static string: "" when empty, on posix "/" when rooted, "."
     // otherwise.
     dirname :: (path: string) -> string { fsDirname(path) }
+
     // The absolute path with `.`, `..` and every symlink resolved, owned, from
-    // context.allocator; null when path does not exist or cannot be traversed.
-    realPath :: (path: string) -> ?string {
-        if @isComptime() { return fsComptimeRealPath(path); }
-        fsRealPath(path)
-    }
-    // The names of the entries of the directory at path, without `.` and
-    // `..`, in the order the platform lists them. The slice and each name are
-    // owned, from context.allocator; null when path cannot be listed.
-    listDir :: (path: string) -> ?[]string {
-        if @isComptime() { return fsComptimeListDir(path); }
-        fsListDir(path)
-    }
-
-    // Failed carries the errno, or on Windows the GetLastError code; at compile
-    // time, the errno of the machine that runs the compiler.
-    LinkErr :: error {
-        Exists;      // path already names a file, directory or link
-        Missing;     // a directory on path is missing, or path names nothing
-        Denied;      // a directory on path refuses the access
-        NotLink;     // path names something other than a symbolic link
-        Failed: i32;
-    }
-    // Makes a symbolic link at path holding target as given; target need not exist.
-    symlink :: (target: string, path: string) -> !LinkErr {
-        if @isComptime() { try fsComptimeSymlink(target, path); return; }
-        try fsSymlink(target, path);
-    }
-    // The target the symbolic link at path holds, as stored, owned, from
     // context.allocator.
-    readLink :: (path: string) -> (string, !LinkErr) {
-        if @isComptime() { return try fsComptimeReadLink(path); }
-        return try fsReadLink(path);
+    realPath :: (path: string) -> (string, !OpErr) {
+        if @isComptime() { return try fsComptimeRealPath(path); }
+        inline if @host.os == .windows {
+            return fsRealPath(path) ?? { raise fsWindowsErr(); };
+        } else {
+            buf := mem.alloc(context.allocator, u8, 4096);
+            if buf.ptr == null { raise .SystemResources; }
+            defer mem.free(context.allocator, buf);
+            n := try context.io.dirRealPathFile(fsCwd(), path, buf);
+            return mem.clone(context.allocator, buf[0 .. n]);
+        }
     }
 
-    // Whole-second modification timestamps. These are deliberately small
-    // portable adapters rather than public platform stat/FileTime layouts.
-    modifiedSeconds :: (file: *File) -> (i64, bool) {
-        if file == null or !file.isValid() { return 0, false; }
-        if @isComptime() { return fsComptimeModifiedSeconds(file.fd); }
-        fsModifiedSecondsHandle(file.fd)
+    // The names of the entries of the directory at path, without `.` and
+    // `..`, in the order the OS lists them. The slice and each name are
+    // owned, from context.allocator.
+    listDir :: (path: string) -> ([]string, !OpErr) {
+        if @isComptime() { return try fsComptimeListDir(path); }
+        inline if @host.os == .windows {
+            return fsListDir(path) ?? { raise fsWindowsErr(); };
+        } else {
+            d := try cwd().openDir(path, .{ iterate = true });
+            defer d.close();
+            raw := mem.alloc(context.allocator, u8, 8192);
+            defer mem.free(context.allocator, raw);
+            r := d.reader(raw);
+            names := List(string).withCapacity(16);
+            entries : [32]DirEntry = ---;
+            while true {
+                n := context.io.dirRead(*r, entries[0 .. 32]) catch |e| {
+                    for name in names.items { mem.free(context.allocator, name); }
+                    names.deinit();
+                    raise e;
+                };
+                if n == 0 { break; }
+                for i in 0..n { names.append(mem.clone(context.allocator, entries[i].name)); }
+            }
+            return names.items;
+        }
     }
-    setModifiedSeconds :: (path: string, seconds: i64) -> bool {
-        if @isComptime() { return fsComptimeSetModifiedSeconds(path, seconds); }
-        fsSetModifiedSeconds(path, seconds)
+
+    // Makes a symbolic link at path that holds target as given. Target need
+    // not exist.
+    symlink :: (target: string, path: string) -> !OpErr {
+        if @isComptime() { try @comptimeFsSymLink(target, path); return; }
+        inline if @host.os == .windows {
+            try fsSymlink(target, path);
+        } else {
+            try context.io.dirSymLink(fsCwd(), target, path, .{});
+        }
+    }
+
+    // The target that the symbolic link at path holds, as stored, owned, from
+    // context.allocator.
+    readLink :: (path: string) -> (string, !OpErr) {
+        if @isComptime() { return try fsComptimeReadLink(path); }
+        inline if @host.os == .windows {
+            return try fsReadLink(path);
+        } else {
+            room := 1024;
+            while true {
+                buf := mem.alloc(context.allocator, u8, room);
+                n := context.io.dirReadLink(fsCwd(), path, buf) catch |e| {
+                    mem.free(context.allocator, buf);
+                    if e == .NameTooLong and room < 1048576 {
+                        room *= 2;
+                        continue;
+                    }
+                    raise e;
+                };
+                out := mem.clone(context.allocator, buf[0 .. n]);
+                mem.free(context.allocator, buf);
+                return out;
+            }
+            raise .NameTooLong;
+        }
+    }
+
+    // Whole seconds of the modification time.
+    modifiedSeconds :: (file: *File) -> (i64, !OpErr) {
+        if @isComptime() { return try @comptimeFsModifiedSeconds(file.fd); }
+        inline if @host.os == .windows {
+            seconds, ok := fsModifiedSecondsHandle(file.fd);
+            if !ok { raise fsWindowsErr(); }
+            return seconds;
+        } else {
+            st := try file.stat();
+            return st.mtime.ns / 1_000_000_000;
+        }
+    }
+
+    setModifiedSeconds :: (path: string, seconds: i64) -> !OpErr {
+        if @isComptime() { try @comptimeFsSetModifiedSeconds(path, seconds); return; }
+        inline if @host.os == .windows {
+            if !fsSetModifiedSeconds(path, seconds) { raise fsWindowsErr(); }
+        } else {
+            try context.io.dirSetTimestamps(fsCwd(), path, .{ modify = .at(.{ ns = seconds * 1_000_000_000 }) });
+        }
     }
 }
