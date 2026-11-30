@@ -23,8 +23,11 @@ DURATION="${DURATION:-5s}"
 # 32000 connections of the async profile.
 ASYNC_CONNS="${ASYNC_CONNS:-24000}"
 # The open-file limit of the toolbox. HttpArena's scripts give it to each server
-# container. fs.nr_open is the most that the host allows.
-NOFILE="${NOFILE:-$(cat /proc/sys/fs/nr_open 2>/dev/null || echo 1048576)}"
+# container. It is the fs.nr_open of the host, at most 2097152. On a systemd host
+# fs.nr_open is 2^30 or more, and a process that scans or sizes a table by
+# RLIMIT_NOFILE hangs or runs out of memory at that limit.
+NR_OPEN=$(cat /proc/sys/fs/nr_open 2>/dev/null || echo 1048576)
+NOFILE="${NOFILE:-$((NR_OPEN < 2097152 ? NR_OPEN : 2097152))}"
 REBUILD_IMAGES="${REBUILD_IMAGES:-0}"
 PUSH_RESULTS="${PUSH_RESULTS:-0}"
 TARGET_BRANCH="${TARGET_BRANCH:-}"
