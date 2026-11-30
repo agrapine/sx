@@ -587,6 +587,9 @@ event :: scope {
     Reg :: struct {
         mask: u32 = 0;
         udata: i64 = 0;
+        // A registration of `watchOnce`: the kernel ends it at its first
+        // event.
+        once: bool = false;
     }
 
     EpollLoop :: struct {
@@ -661,6 +664,36 @@ event :: scope {
             self.applyMask(fd, r.mask & ~ep.EPOLLOUT, r.udata);
         }
 
+        // Arms a wait for one event of `fd`, readable (`write` false) or
+        // writable, beside the armed wait of the other direction. The first
+        // event of `fd` ends the armed waits of both directions. The
+        // registration stays in the kernel between waits, so each wait is
+        // one EPOLL_CTL_MOD.
+        watchOnce :: (self: *EpollLoop, fd: i32, write: bool, udata: i64) -> !Error {
+            if fd < 0 { raise .Register; }
+            at := fd.(i64);
+            while self.regs.len <= at { self.regs.append(null); }
+            mask := if write then ep.EPOLLOUT else ep.EPOLLIN | ep.EPOLLRDHUP;
+            known := false;
+            if r := self.regs.items[at] {
+                mask |= r.mask;
+                known = true;
+            }
+            if !ep.epSet(self.epfd, fd, mask | ep.EPOLLONESHOT, known) { raise .Register; }
+            self.regs.items[at] = Reg{ mask = mask, udata = udata, once = true };
+            return;
+        }
+
+        // Ends the armed wait of `fd` for one direction. The kernel keeps
+        // the interest until the next event of `fd` or the next
+        // `watchOnce`: an event can then come with no wait of its
+        // direction.
+        unwatchOnce :: (self: *EpollLoop, fd: i32, write: bool) {
+            r := self.regOf(fd) ?? { return; };
+            bit := if write then ep.EPOLLOUT else ep.EPOLLIN | ep.EPOLLRDHUP;
+            self.regs.items[fd.(i64)] = Reg{ mask = r.mask & ~bit, udata = r.udata, once = true };
+        }
+
         // The loop's wake channel: an eventfd registered for EPOLLIN. wake()
         // from any thread writes the 8-byte counter, making wait() return an
         // Event carrying `udata` with `.user` set. (kqueue uses EVFILT_USER;
@@ -704,7 +737,10 @@ event :: scope {
                     e.user = true;
                     e.udata = self.wakeUdata;
                 } else {
-                    if r := self.regOf(fd) { e.udata = r.udata; }
+                    if r := self.regOf(fd) {
+                        e.udata = r.udata;
+                        if r.once { self.regs.items[fd.(i64)] = Reg{ udata = r.udata, once = true }; }
+                    }
                     if ep.evReadable(evr) { e.readable = true; }
                     if ep.evWritable(evr) { e.writable = true; }
                     if ep.evEof(evr)      { e.eof = true; }
@@ -827,6 +863,25 @@ event :: scope {
             self.poller.delWrite(fd);
         }
 
+        // A wait of `fd` for one direction that ends at an event of `fd`:
+        // on epoll the first event of `fd` ends the waits of both
+        // directions. On the ring the interest stays, like `addRead` and
+        // `addWrite`, until `unwatchOnce`.
+        watchOnce :: (self: *Loop, fd: i32, write: bool, udata: i64) -> !Error {
+            if self.ring != null {
+                if write { try self.ring?!.addWrite(fd, udata); } else { try self.ring?!.addRead(fd, udata); }
+                return;
+            }
+            try self.poller.watchOnce(fd, write, udata);
+        }
+        unwatchOnce :: (self: *Loop, fd: i32, write: bool) {
+            if self.ring != null {
+                if write { self.ring?!.delWrite(fd); } else { self.ring?!.delRead(fd); }
+                return;
+            }
+            self.poller.unwatchOnce(fd, write);
+        }
+
         addWake :: (self: *Loop, udata: i64) -> !Error {
             if self.ring != null { try self.ring?!.addWake(udata); return; }
             try self.poller.addWake(udata);
@@ -916,14 +971,13 @@ event :: scope {
             kqb.kqApply(self.kq, kqb.kevChange(fd, kqb.EVFILT_WRITE, kqb.EV_DELETE, 0));
         }
 
-        // Adds `fd` to the read (`write` false) or the write filter, or
-        // deletes it from that filter, in the `kevent` call of the next
-        // `wait`. The change takes the place of a queued change of the same
-        // descriptor and filter. An add that fails comes from a later
-        // `wait` as an event of `fd` with `err`.
-        queueChange :: (self: *Loop, fd: i32, write: bool, add: bool, udata: i64) -> !Error {
+        // Applies `flags` to `fd` in the read (`write` false) or the write
+        // filter, in the `kevent` call of the next `wait`. The change takes
+        // the place of a queued change of the same descriptor and filter. An
+        // add that fails comes from a later `wait` as an event of `fd` with
+        // `err`.
+        queueChange :: (self: *Loop, fd: i32, write: bool, flags: u16, udata: i64) -> !Error {
             filter := if write then kqb.EVFILT_WRITE else kqb.EVFILT_READ;
-            flags := if add then kqb.EV_ADD else kqb.EV_DELETE;
             ch := kqb.kevChange(fd, filter, flags, udata);
             at := fd.(i64);
             while self.queued.len <= at { self.queued.append(KqQueued{}); }
@@ -941,6 +995,18 @@ event :: scope {
             place.* = pending.len.(u32);
             self.changes.append(ch);
             return;
+        }
+
+        // A wait of `fd` for one direction that ends at its first event: an
+        // `EV_ADD | EV_ENABLE | EV_DISPATCH` in the `kevent` call of the next
+        // `wait`. The event disables the filter and keeps it, and the next
+        // wait enables it again: on Darwin an `EV_ADD` alone does not enable
+        // a disabled filter.
+        watchOnce :: (self: *Loop, fd: i32, write: bool, udata: i64) -> !Error {
+            try self.queueChange(fd, write, kqb.EV_ADD | kqb.EV_ENABLE | kqb.EV_DISPATCH, udata);
+        }
+        unwatchOnce :: (self: *Loop, fd: i32, write: bool) -> !Error {
+            try self.queueChange(fd, write, kqb.EV_DELETE, 0);
         }
 
         // Applies the queued changes now, in one `kevent` call that does not
