@@ -150,26 +150,36 @@ evented :: scope {
         rec: Task = .{};
         ring: trace.Ring = .{};
         body: Closure() -> void = ---;
-        // The links of the read and the write list of the fd slot of the
-        // pending `.fd` or `.fdWake` park.
+        // The waits of a pending `.fd` or `.fdWake` park for `fd`: `rd` for
+        // `wantRead`, `wr` for `wantWrite`.
         rd: FdLink = .{};
         wr: FdLink = .{};
+        // The waits of a pending batch park: the first `linkCount` links of
+        // `links`. The block is from the allocator of the core, and stays
+        // with the record for its next batch park.
+        links: []FdLink = ---;
+        linkCount: i64 = 0;
         // The allocation that holds the record.
         block: *void = null;
     }
 
+    // A wait of `fiber` for `fd` to be ready for `want`: a link of the read
+    // or the write list of the slot of `fd`.
     FdLink :: struct {
-        next: *Fiber = null;
-        prev: *Fiber = null;
+        fiber: *Fiber = null;
+        next: *FdLink = null;
+        prev: *FdLink = null;
+        fd: i32 = 0;
+        want: FdWant = .read;
         linked: bool = false;
     }
 
-    // The fibers that wait for one descriptor to be ready to read or to
-    // write. The loop of the worker holds one registration for each list
-    // that is not empty.
+    // The waits for one descriptor to be ready to read or to write. The loop
+    // of the worker holds one registration for each list that is not empty.
+    // A fiber has at most one wait on a list.
     FdSlot :: struct {
-        read: *Fiber = null;
-        write: *Fiber = null;
+        read: *FdLink = null;
+        write: *FdLink = null;
     }
 
     // A task that `async`, `concurrent` or a group starts. The record is in
@@ -1261,12 +1271,24 @@ evented :: scope {
         }
 
         // Attempts each submitted entry of `b` without a wait, and runs a file
-        // entry as a synchronous call. Where none completed, parks on the
-        // first entry that would wait, until it is ready or `deadlineNs`.
+        // entry as a synchronous call. Where none completed, parks on one
+        // wait for the descriptor of each entry that would wait and on one
+        // timer for `deadlineNs`, until the first of them fires. A thread
+        // that is no fiber of the core waits in one `poll` of the entries.
         awaitBatch :: (self: *Core, b: *Batch, deadlineNs: ?i64) -> !BatchErr {
             self.checkCancel() catch { raise .Canceled; };
+            f := currentFiber(self) ?? {
+                _ = try sysio.pollBatch(self, b, deadlineNs);
+                return;
+            };
+            if f.links.len < b.entries.len {
+                grown := mem.alloc(self.allocator, FdLink, b.entries.len);
+                if grown.ptr == null { raise .ConcurrencyUnavailable; }
+                if f.links.ptr != null { mem.free(self.allocator, f.links); }
+                f.links = grown;
+            }
             while true {
-                first : ?i64 = null;
+                n := 0;
                 done := 0;
                 for i in 0..b.entries.len {
                     e : *BatchEntry = *b.entries[i];
@@ -1293,32 +1315,79 @@ evented :: scope {
                             continue;
                         };
                     }
-                    if n := got {
-                        e.count = n;
+                    if k := got {
+                        e.count = k;
                         e.err = null;
                         e.state = .completed;
                         done += 1;
-                    } else if first == null {
-                        first = i;
+                    } else {
+                        fd := fdOf_(sysio.handleOf(e.op));
+                        want := sysio.wantOf(e.op);
+                        if !hasLink(f, n, fd, want) {
+                            f.links[n] = .{ fiber = f, fd = fd, want = want };
+                            n += 1;
+                        }
                     }
                 }
                 if done > 0 { return; }
-                at := first ?? { return; };
-                // The other entries are attempted again at least each
-                // millisecond.
-                until := park.monoNs() + 1_000_000;
-                if d := deadlineNs {
-                    if park.monoNs() >= d { raise .Timeout; }
-                    if d < until { until = d; }
-                }
-                op := b.entries[at].op;
-                _ = self.waitFd(fdOf_(sysio.handleOf(op)), sysio.wantOf(op), until) catch { raise .Canceled; };
+                if n == 0 { return; }
+                if d := deadlineNs { if park.monoNs() >= d { raise .Timeout; } }
+                self.waitLinks(f, n, deadlineNs) catch { raise .Canceled; };
             }
         }
 
-        // With no deadline, `awaitBatch` raises only `Canceled`.
+        // Parks the current fiber `f` until the loop of its worker reports
+        // the descriptor of one of the first `n` links of `f` ready, or until
+        // the clock of `time.monoNs` reaches `deadlineNs`. The unpark takes
+        // each link off its list and the timer out of the heap.
+        waitLinks :: (self: *Core, f: *Fiber, n: i64, deadlineNs: ?i64) -> !IoErr.Canceled {
+            if takeRequest(f) { raise .Canceled; }
+            cancelable := f.protection == .unblocked;
+            f.wantRead = false;
+            f.wantWrite = false;
+            f.fdReady = false;
+            f.linkCount = n;
+            if self.mode == .pinned and f.owner.local {
+                w := f.owner;
+                addFdWaiter(w, f);
+                holdLocal(w, f, deadlineNs, cancelable);
+                switchOutLocal(w, f);
+            } else {
+                f.deadlineNs = deadlineNs;
+                f.pending = .fd;
+                f.parkCancelable = cancelable;
+                if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
+                switchOut(f);
+            }
+            f.linkCount = 0;
+            if takeRequest(f) { raise .Canceled; }
+        }
+
+        // With no deadline, `awaitBatch` raises `Canceled`, or
+        // `ConcurrencyUnavailable` where it has no room for its waits: then
+        // the first submitted entry runs to its completion.
         batchAwaitAsync :: (self: *Core, b: *Batch) -> !IoErr.Canceled {
-            self.awaitBatch(b, null) catch { raise .Canceled; };
+            self.awaitBatch(b, null) catch |e| {
+                if e == .Canceled { raise .Canceled; }
+                try self.runFirst(b);
+            };
+        }
+
+        // Runs the first submitted entry of `b` to its completion.
+        runFirst :: (self: *Core, b: *Batch) -> !IoErr.Canceled {
+            for i in 0..b.entries.len {
+                e : *BatchEntry = *b.entries[i];
+                if e.state != .submitted { continue; }
+                e.count = self.operate(e.op) catch |err| {
+                    if err == .Canceled { raise .Canceled; }
+                    e.err = err;
+                    e.state = .completed;
+                    return;
+                };
+                e.err = null;
+                e.state = .completed;
+                return;
+            }
         }
 
         batchAwaitConcurrent :: (self: *Core, b: *Batch, timeout: Timeout) -> !BatchErr {
@@ -2797,17 +2866,17 @@ evented :: scope {
         items := w.fdSlots.items;
         for j in 0..w.fdSlots.len {
             sl : *FdSlot = *items[j];
-            f := sl.read;
-            while f != null {
-                nxt := f.rd.next;
-                cancelIfAsked(w, f);
-                f = nxt;
+            l := sl.read;
+            while l != null {
+                nxt := l.next;
+                cancelIfAsked(w, l.fiber);
+                l = nxt;
             }
-            f = sl.write;
-            while f != null {
-                nxt := f.wr.next;
-                cancelIfAsked(w, f);
-                f = nxt;
+            l = sl.write;
+            while l != null {
+                nxt := l.next;
+                cancelIfAsked(w, l.fiber);
+                l = nxt;
             }
         }
         // An unpark takes the timer out of the heap. Its sift can move a
@@ -2948,67 +3017,73 @@ evented :: scope {
         return *items[fd.(i64)];
     }
 
-    headOf :: (s: *FdSlot, want: FdWant) -> **Fiber {
+    headOf :: (s: *FdSlot, want: FdWant) -> **FdLink {
         return if want == .read then *s.read else *s.write;
     }
 
-    linkOf :: (f: *Fiber, want: FdWant) -> *FdLink {
-        return if want == .read then *f.rd else *f.wr;
-    }
-
-    // Adds `f` to the list of its descriptor for each of its wants, and
-    // registers a list with the loop where it was empty.
+    // Adds each wait of `f` to the list of its descriptor, and registers a
+    // list with the loop where it was empty.
     addFdWaiter :: (w: *Worker, f: *Fiber) {
-        if f.wantRead { linkFd(w, f, .read); }
-        if f.wantWrite { linkFd(w, f, .write); }
+        if f.wantRead {
+            f.rd.fd = f.fd;
+            linkFd(w, *f.rd);
+        }
+        if f.wantWrite {
+            f.wr.fd = f.fd;
+            linkFd(w, *f.wr);
+        }
+        for i in 0..f.linkCount { linkFd(w, *f.links[i]); }
         f.hasFd = true;
         f.home = w;
     }
 
-    linkFd :: (w: *Worker, f: *Fiber, want: FdWant) {
-        h := headOf(slotOf(w, f.fd), want);
+    linkFd :: (w: *Worker, l: *FdLink) {
+        h := headOf(slotOf(w, l.fd), l.want);
         if h.* == null {
-            e := if want == .read then w.loop.addRead(f.fd, f.fd.(i64)) else w.loop.addWrite(f.fd, f.fd.(i64));
+            e := if l.want == .read then w.loop.addRead(l.fd, l.fd.(i64)) else w.loop.addWrite(l.fd, l.fd.(i64));
             if e {
-                print("evented: the loop refused a wait on fd {}\n", f.fd);
+                print("evented: the loop refused a wait on fd {}\n", l.fd);
                 c.abort();
             }
         }
-        l := linkOf(f, want);
         l.prev = null;
         l.next = h.*;
-        if l.next != null { linkOf(l.next, want).prev = f; }
-        h.* = f;
+        if l.next != null { l.next.prev = l; }
+        h.* = l;
         l.linked = true;
     }
 
     removeFdWaiter :: (w: *Worker, f: *Fiber) {
-        if f.rd.linked { unlinkFd(w, f, .read); }
-        if f.wr.linked { unlinkFd(w, f, .write); }
+        if f.rd.linked { unlinkFd(w, *f.rd); }
+        if f.wr.linked { unlinkFd(w, *f.wr); }
+        for i in 0..f.linkCount {
+            if f.links[i].linked { unlinkFd(w, *f.links[i]); }
+        }
         f.hasFd = false;
     }
 
-    unlinkFd :: (w: *Worker, f: *Fiber, want: FdWant) {
-        h := headOf(slotOf(w, f.fd), want);
-        l := linkOf(f, want);
-        if l.prev == null { h.* = l.next; } else { linkOf(l.prev, want).next = l.next; }
-        if l.next != null { linkOf(l.next, want).prev = l.prev; }
+    unlinkFd :: (w: *Worker, l: *FdLink) {
+        h := headOf(slotOf(w, l.fd), l.want);
+        if l.prev == null { h.* = l.next; } else { l.prev.next = l.next; }
+        if l.next != null { l.next.prev = l.prev; }
         l.next = null;
         l.prev = null;
         l.linked = false;
         if h.* == null {
-            if want == .read { w.loop.delRead(f.fd); } else { w.loop.delWrite(f.fd); }
+            if l.want == .read { w.loop.delRead(l.fd); } else { w.loop.delWrite(l.fd); }
         }
     }
 
     // Wakes each fiber that waits for `fd` to be ready for `want`. A fiber
     // that another wake made ready stays on the list until this worker
-    // takes its wake.
+    // takes its wake. A wake takes each wait of its fiber off its list: the
+    // next link is of another fiber.
     fireFd :: (w: *Worker, fd: i32, want: FdWant) {
         if fd.(i64) >= w.fdSlots.len { return; }
-        f := headOf(slotOf(w, fd), want).*;
-        while f != null {
-            nxt := linkOf(f, want).next;
+        l := headOf(slotOf(w, fd), want).*;
+        while l != null {
+            nxt := l.next;
+            f := l.fiber;
             if w.local {
                 f.fdReady = true;
                 unparkLocal(w, f);
@@ -3017,8 +3092,17 @@ evented :: scope {
                 dropHome(w, f);
                 place(w.core, w, f);
             }
-            f = nxt;
+            l = nxt;
         }
+    }
+
+    // Whether one of the first `n` links of `f` waits for `fd` to be ready
+    // for `want`.
+    hasLink :: (f: *Fiber, n: i64, fd: i32, want: FdWant) -> bool {
+        for k in 0..n {
+            if f.links[k].fd == fd and f.links[k].want == want { return true; }
+        }
+        return false;
     }
 
     // --- fibers and stacks ---------------------------------------------------------
@@ -3069,6 +3153,7 @@ evented :: scope {
     }
 
     freeFiber :: (core: *Core, f: *Fiber) {
+        if f.links.ptr != null { mem.free(core.allocator, f.links); }
         core.allocator.deallocBytes(f.block);
     }
 
@@ -3097,8 +3182,10 @@ evented :: scope {
         f.home = null;
         f.owner = null;
         f.timerAt = null;
-        f.rd = .{};
-        f.wr = .{};
+        f.rd = .{ fiber = f, want = .read };
+        f.wr = .{ fiber = f, want = .write };
+        f.links = .{ ptr = null, len = 0 };
+        f.linkCount = 0;
         f.wakeNext = null;
         f.hasFd = false;
         f.woken = false;
