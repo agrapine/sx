@@ -204,7 +204,7 @@ const Reach = struct {
     fn constant(self: *Reach, value: ConstantValue) void {
         switch (value) {
             .func_ref => |fid| self.func(fid),
-            .vtable => |fids| for (fids) |fid| self.func(fid),
+            .vtable => |fids| for (fids) |slot| if (slot) |fid| self.func(fid),
             .aggregate => |elems| for (elems) |e| self.constant(e),
             .global_ref => |gid| self.global(gid),
             .int, .float, .boolean, .string, .null_val, .undef, .zeroinit => {},

@@ -32,6 +32,7 @@ const Module = ir_module.Module;
 const compiler_hooks = @import("compiler_hooks.zig");
 const Value = @import("comptime_value.zig").Value;
 const comptime_vm = @import("comptime_vm.zig");
+const reachability = @import("reachability.zig");
 
 // The vendored error-trace ring buffer (library/vendors/sx_trace_runtime/sx_trace.c)
 // is linked into the compiler. Comptime `@run` evaluation pushes frames to it via
@@ -279,7 +280,7 @@ pub const LLVMEmitter = struct {
     /// Runtime-reachable set + the parent edges that found each function.
     /// Computed once at the top of `emit`; used to report the CALL PATH when a
     /// compile-time-only function is reachable from the binary.
-    reach: ?@import("reachability.zig").Reachability = null,
+    reach: ?reachability.Reachability = null,
 
     // Allocator for temporary bookkeeping
     alloc: Allocator,
@@ -342,6 +343,8 @@ pub const LLVMEmitter = struct {
     // Whether the current function being emitted is "main" (needs i32 return for JIT)
     current_func_is_main: bool = false,
     current_func_idx: u32 = 0,
+    /// The IR block whose instructions `emitInst` emits.
+    current_block: *const Block = undefined,
 
     // Cached composite types
     string_struct_type: ?c.LLVMTypeRef,
@@ -605,7 +608,7 @@ pub const LLVMEmitter = struct {
         // compile-time-only callee found in that set is a staging error, and the
         // path is what makes it actionable — the immediate caller alone rarely
         // says why a `@run`-only helper ended up in the runtime graph.
-        if (@import("reachability.zig").compute(self.alloc, self.ir_mod)) |r| {
+        if (reachability.compute(self.alloc, self.ir_mod)) |r| {
             self.reach = r;
         } else |_| {
             // OOM computing reachability: leave `reach` null. The gates below
@@ -743,18 +746,27 @@ pub const LLVMEmitter = struct {
     }
 
     /// The module's function for the C symbol `name`, declared as `fn_ty` when
-    /// absent. The symbol always takes its exact name: an internal function
-    /// holding it yields, renamed to a dotted name no C identifier can be, and
-    /// every reference follows because references hold the function value.
+    /// absent. The symbol always takes its exact name: a function that is not
+    /// external and holds it (an `export "sx.foo"` after an internal `foo`)
+    /// yields, renamed to a unique name, and every reference follows because
+    /// references hold the function value.
     pub fn cFunction(self: *LLVMEmitter, name: [:0]const u8, fn_ty: c.LLVMTypeRef) c.LLVMValueRef {
         const holder = c.LLVMGetNamedFunction(self.llvm_module, name.ptr) orelse
             return c.LLVMAddFunction(self.llvm_module, name.ptr, fn_ty);
-        if (c.LLVMGetLinkage(holder) != c.LLVMInternalLinkage) return holder;
+        if (c.LLVMGetLinkage(holder) == c.LLVMExternalLinkage) return holder;
         c.LLVMSetValueName2(holder, "", 0);
         const symbol = c.LLVMAddFunction(self.llvm_module, name.ptr, fn_ty);
         // Reclaiming a taken name uniquifies it as `name.N`.
         c.LLVMSetValueName2(holder, name.ptr, name.len);
         return symbol;
+    }
+
+    /// The symbol of a function the program neither exports nor imports. The
+    /// `sx.` prefix makes it a name no C symbol has, so neither a C function
+    /// the module declares nor a runtime call LLVM emits by name (`round` for
+    /// `llvm.round`, `memcpy`) binds to it.
+    fn internalSymbol(self: *LLVMEmitter, name: []const u8) [:0]u8 {
+        return std.fmt.allocPrintSentinel(self.alloc, "sx.{s}", .{name}, 0) catch unreachable;
     }
 
     /// Lazy-declare an extern C runtime function. Returns (fn-value, fn-type).
@@ -1411,7 +1423,11 @@ pub const LLVMEmitter = struct {
                 .vtable => |func_ids| {
                     var field_vals = std.ArrayList(c.LLVMValueRef).empty;
                     defer field_vals.deinit(self.alloc);
-                    for (func_ids) |fid| {
+                    for (func_ids) |slot| {
+                        const fid = slot orelse {
+                            field_vals.append(self.alloc, c.LLVMConstNull(self.cached_ptr)) catch unreachable;
+                            continue;
+                        };
                         const llvm_func = self.func_map.get(fid.index()) orelse {
                             std.debug.print(
                                 "error: vtable global '{s}' references function '{s}' which has no declaration\n",
@@ -1958,13 +1974,16 @@ pub const LLVMEmitter = struct {
 
         const is_var_arg: c_int = if (func.is_c_variadic) 1 else 0;
         const fn_type = c.LLVMFunctionType(ret_ty, param_types.ptr, param_count, is_var_arg);
-        const name_z = self.alloc.dupeZ(u8, name) catch unreachable;
-        defer self.alloc.free(name_z);
+        const symbol = if (func.linkage == .external)
+            self.alloc.dupeZ(u8, name) catch unreachable
+        else
+            self.internalSymbol(name);
+        defer self.alloc.free(symbol);
 
         const llvm_func = if (func.linkage == .external)
-            self.cFunction(name_z, fn_type)
+            self.cFunction(symbol, fn_type)
         else
-            c.LLVMAddFunction(self.llvm_module, name_z.ptr, fn_type);
+            c.LLVMAddFunction(self.llvm_module, symbol.ptr, fn_type);
 
         // sret(<RetType>) attribute on the prepended pointer param.
         // LLVMAttributeIndex 1 = first parameter (0 = return value).
@@ -2139,6 +2158,7 @@ pub const LLVMEmitter = struct {
             // Reset ref_counter to this block's actual starting ref
             // (blocks may not be in emission order due to nested control flow)
             self.ref_counter = block.first_ref;
+            self.current_block = &func.blocks.items[bi];
 
             for (block.insts.items, 0..) |instruction, inst_i| {
                 _ = inst_i;
@@ -2193,42 +2213,10 @@ pub const LLVMEmitter = struct {
         return result;
     }
 
-    /// The blocks reachable from the entry. Caller owns the slice.
+    /// The blocks reachable from the entry in compiled code. Caller owns the
+    /// slice.
     fn reachableBlocks(self: *LLVMEmitter, func: *const Function) []bool {
-        const seen = self.alloc.alloc(bool, func.blocks.items.len) catch unreachable;
-        @memset(seen, false);
-        if (seen.len == 0) return seen;
-
-        var stack = std.ArrayList(u32).empty;
-        defer stack.deinit(self.alloc);
-        seen[0] = true;
-        stack.append(self.alloc, 0) catch unreachable;
-
-        while (stack.pop()) |bi| {
-            for (func.blocks.items[bi].insts.items) |instruction| {
-                switch (instruction.op) {
-                    .br => |branch| self.markReachable(branch.target, seen, &stack),
-                    .cond_br => |cb| {
-                        self.markReachable(cb.then_target, seen, &stack);
-                        self.markReachable(cb.else_target, seen, &stack);
-                    },
-                    .switch_br => |sw| {
-                        for (sw.cases) |case| self.markReachable(case.target, seen, &stack);
-                        for (sw.category_cases) |case| self.markReachable(case.target, seen, &stack);
-                        self.markReachable(sw.default, seen, &stack);
-                    },
-                    else => {},
-                }
-            }
-        }
-        return seen;
-    }
-
-    fn markReachable(self: *LLVMEmitter, target: BlockId, seen: []bool, stack: *std.ArrayList(u32)) void {
-        const bi = target.index();
-        if (bi >= seen.len or seen[bi]) return;
-        seen[bi] = true;
-        stack.append(self.alloc, @intCast(bi)) catch unreachable;
+        return reachability.compiledBlocks(self.alloc, func) catch @panic("out of memory");
     }
 
     /// After emitting all blocks, fill in PHI incoming values from branch args.
@@ -2250,6 +2238,10 @@ pub const LLVMEmitter = struct {
                         self.addEdge(func, func_idx, src_bb, 0, branch.target, branch.args);
                     },
                     .cond_br => |cb| {
+                        if (reachability.testsComptime(&block, cb.cond)) {
+                            self.addEdge(func, func_idx, src_bb, 0, cb.else_target, cb.else_args);
+                            continue;
+                        }
                         self.addEdge(func, func_idx, src_bb, 0, cb.then_target, cb.then_args);
                         self.addEdge(func, func_idx, src_bb, 1, cb.else_target, cb.else_args);
                     },
@@ -2448,7 +2440,10 @@ pub const LLVMEmitter = struct {
             .ret_void => self.ops().emitRetVoid(),
             .@"unreachable" => self.ops().emitUnreachable(),
             .br => |branch| self.ops().emitBr(branch, func_idx),
-            .cond_br => |cbr| self.ops().emitCondBr(cbr, func_idx),
+            .cond_br => |cbr| if (reachability.testsComptime(self.current_block, cbr.cond))
+                self.ops().emitBr(.{ .target = cbr.else_target, .args = cbr.else_args }, func_idx)
+            else
+                self.ops().emitCondBr(cbr, func_idx),
 
             // ── Struct ops ────────────────────────────────────────────
             .struct_init => |agg| self.ops().emitStructInit(instruction, agg),

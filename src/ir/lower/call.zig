@@ -2217,7 +2217,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
             // protocol value as its first param).
             if (self.getProtocolInfo(obj_ty)) |proto_info| {
                 if (protocolHasMethod(proto_info, fa.field)) {
-                    return self.emitProtocolDispatch(obj, proto_info, fa.field, args.items, c.callee.span);
+                    return self.emitProtocolDispatch(obj, obj_ty, proto_info, fa.field, args.items, c.callee.span);
                 }
             }
 
@@ -2230,7 +2230,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                     if (self.getProtocolInfo(oi.pointer.pointee)) |proto_info| {
                         if (protocolHasMethod(proto_info, fa.field)) {
                             const pv = self.builder.load(obj, oi.pointer.pointee);
-                            return self.emitProtocolDispatch(pv, proto_info, fa.field, args.items, c.callee.span);
+                            return self.emitProtocolDispatch(pv, oi.pointer.pointee, proto_info, fa.field, args.items, c.callee.span);
                         }
                     }
                 }
@@ -2249,7 +2249,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                     const pay_ty = opt_info.optional.child;
                     if (self.getProtocolInfo(pay_ty)) |proto_info| {
                         if (protocolHasMethod(proto_info, fa.field)) {
-                            return self.emitProtocolDispatch(obj, proto_info, fa.field, args.items, c.callee.span);
+                            return self.emitProtocolDispatch(obj, pay_ty, proto_info, fa.field, args.items, c.callee.span);
                         }
                     }
                     // `?*P` (optional VIEW): the optional of a
@@ -2263,7 +2263,7 @@ pub fn lowerCall(self: *Lowering, c_in: *const ast.Call) Ref {
                             if (self.getProtocolInfo(pay_info.pointer.pointee)) |proto_info| {
                                 if (protocolHasMethod(proto_info, fa.field)) {
                                     const pv = self.builder.load(obj, pay_info.pointer.pointee);
-                                    return self.emitProtocolDispatch(pv, proto_info, fa.field, args.items, c.callee.span);
+                                    return self.emitProtocolDispatch(pv, pay_info.pointer.pointee, proto_info, fa.field, args.items, c.callee.span);
                                 }
                             }
                         }
@@ -3079,6 +3079,26 @@ pub fn resolveBuiltin(name: []const u8) ?inst_mod.BuiltinId {
         .@"@emitObject",
         .@"@link",
         .@"@buildFlags",
+        .@"@comptimeFsOpen",
+        .@"@comptimeFsClose",
+        .@"@comptimeFsRead",
+        .@"@comptimeFsWrite",
+        .@"@comptimeFsSeek",
+        .@"@comptimeFsSetLength",
+        .@"@comptimeFsModifiedSeconds",
+        .@"@comptimeFsAccess",
+        .@"@comptimeFsCreateDir",
+        .@"@comptimeFsDeleteFile",
+        .@"@comptimeFsDeleteDir",
+        .@"@comptimeFsRename",
+        .@"@comptimeFsSetMode",
+        .@"@comptimeFsSetModifiedSeconds",
+        .@"@comptimeFsRealPath",
+        .@"@comptimeFsSymLink",
+        .@"@comptimeFsReadLink",
+        .@"@comptimeFsOpenDir",
+        .@"@comptimeFsReadDir",
+        .@"@comptimeFsCloseDir",
         .@"@buildOptions",
         .@"@onBuild",
         .@"@rawIntern",
@@ -3430,6 +3450,26 @@ fn isAtomicIntrinsic(name: []const u8) bool {
         .@"@emitObject",
         .@"@link",
         .@"@buildFlags",
+        .@"@comptimeFsOpen",
+        .@"@comptimeFsClose",
+        .@"@comptimeFsRead",
+        .@"@comptimeFsWrite",
+        .@"@comptimeFsSeek",
+        .@"@comptimeFsSetLength",
+        .@"@comptimeFsModifiedSeconds",
+        .@"@comptimeFsAccess",
+        .@"@comptimeFsCreateDir",
+        .@"@comptimeFsDeleteFile",
+        .@"@comptimeFsDeleteDir",
+        .@"@comptimeFsRename",
+        .@"@comptimeFsSetMode",
+        .@"@comptimeFsSetModifiedSeconds",
+        .@"@comptimeFsRealPath",
+        .@"@comptimeFsSymLink",
+        .@"@comptimeFsReadLink",
+        .@"@comptimeFsOpenDir",
+        .@"@comptimeFsReadDir",
+        .@"@comptimeFsCloseDir",
         .@"@buildOptions",
         .@"@onBuild",
         .@"@rawIntern",
@@ -3746,6 +3786,26 @@ fn isVolatileIntrinsic(name: []const u8) bool {
         .@"@emitObject",
         .@"@link",
         .@"@buildFlags",
+        .@"@comptimeFsOpen",
+        .@"@comptimeFsClose",
+        .@"@comptimeFsRead",
+        .@"@comptimeFsWrite",
+        .@"@comptimeFsSeek",
+        .@"@comptimeFsSetLength",
+        .@"@comptimeFsModifiedSeconds",
+        .@"@comptimeFsAccess",
+        .@"@comptimeFsCreateDir",
+        .@"@comptimeFsDeleteFile",
+        .@"@comptimeFsDeleteDir",
+        .@"@comptimeFsRename",
+        .@"@comptimeFsSetMode",
+        .@"@comptimeFsSetModifiedSeconds",
+        .@"@comptimeFsRealPath",
+        .@"@comptimeFsSymLink",
+        .@"@comptimeFsReadLink",
+        .@"@comptimeFsOpenDir",
+        .@"@comptimeFsReadDir",
+        .@"@comptimeFsCloseDir",
         .@"@buildOptions",
         .@"@onBuild",
         .@"@rawIntern",
@@ -4436,6 +4496,26 @@ fn isReflectionCall(name: []const u8) bool {
         .@"@emitObject",
         .@"@link",
         .@"@buildFlags",
+        .@"@comptimeFsOpen",
+        .@"@comptimeFsClose",
+        .@"@comptimeFsRead",
+        .@"@comptimeFsWrite",
+        .@"@comptimeFsSeek",
+        .@"@comptimeFsSetLength",
+        .@"@comptimeFsModifiedSeconds",
+        .@"@comptimeFsAccess",
+        .@"@comptimeFsCreateDir",
+        .@"@comptimeFsDeleteFile",
+        .@"@comptimeFsDeleteDir",
+        .@"@comptimeFsRename",
+        .@"@comptimeFsSetMode",
+        .@"@comptimeFsSetModifiedSeconds",
+        .@"@comptimeFsRealPath",
+        .@"@comptimeFsSymLink",
+        .@"@comptimeFsReadLink",
+        .@"@comptimeFsOpenDir",
+        .@"@comptimeFsReadDir",
+        .@"@comptimeFsCloseDir",
         .@"@buildOptions",
         .@"@onBuild",
         .@"@rawIntern",
