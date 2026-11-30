@@ -27,9 +27,11 @@ pub const JniClassEmission = struct {
 pub const TargetConfig = struct {
     /// Target triple (e.g. "aarch64-apple-darwin"). Null = host default.
     triple: ?[*:0]const u8 = null,
-    /// CPU name (e.g. "generic", "apple-m1"). Null = "generic".
+    /// LLVM CPU name (e.g. "x86-64-v3", "apple-m1"). Null = "generic" for sx
+    /// code and Clang's default CPU of the triple for `@import c`. `--cpu
+    /// native` becomes the host's name and features (`resolveCpu`).
     cpu: ?[*:0]const u8 = null,
-    /// CPU features string (e.g. "+avx2"). Null = "".
+    /// CPU features string (e.g. "+avx2,-sse4a"). Null = "".
     features: ?[*:0]const u8 = null,
     /// Optimization level.
     opt_level: OptLevel = .default,
@@ -245,6 +247,30 @@ pub const TargetConfig = struct {
         const dt = c.LLVMGetDefaultTargetTriple();
         defer c.LLVMDisposeMessage(dt);
         return std.mem.indexOf(u8, std.mem.span(dt), needle) != null;
+    }
+
+    /// Replaces `--cpu native` with the LLVM name and the features of the host
+    /// CPU, and `--cpu generic` with the default. `native` with a target of
+    /// another architecture is `error.NativeCpuForeignArch`.
+    pub fn resolveCpu(self: *TargetConfig, allocator: std.mem.Allocator) !void {
+        const cpu = std.mem.span(self.cpu orelse return);
+        if (std.mem.eql(u8, cpu, "generic")) {
+            self.cpu = null;
+            return;
+        }
+        if (!std.mem.eql(u8, cpu, "native")) return;
+        const host_arch = switch (builtin.cpu.arch) {
+            .aarch64 => self.isAarch64(),
+            .x86_64 => self.isX86_64(),
+            else => self.triple == null,
+        };
+        if (!host_arch) return error.NativeCpuForeignArch;
+        const name = c.LLVMGetHostCPUName();
+        defer c.LLVMDisposeMessage(name);
+        const features = c.LLVMGetHostCPUFeatures();
+        defer c.LLVMDisposeMessage(features);
+        self.cpu = (try allocator.dupeZ(u8, std.mem.span(name))).ptr;
+        self.features = (try allocator.dupeZ(u8, std.mem.span(features))).ptr;
     }
 
     pub fn getCpu(self: TargetConfig) [*:0]const u8 {

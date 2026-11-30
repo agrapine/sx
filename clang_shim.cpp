@@ -11,12 +11,31 @@
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/CompilerInvocation.h>
 #include <clang/Frontend/FrontendAction.h>
+#include <clang/Frontend/Utils.h>
 
 #include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
+#include <llvm/MC/MCAsmBackend.h>
+#include <llvm/MC/MCAsmInfo.h>
+#include <llvm/MC/MCCodeEmitter.h>
+#include <llvm/MC/MCContext.h>
+#include <llvm/MC/MCInstrInfo.h>
+#include <llvm/MC/MCObjectFileInfo.h>
+#include <llvm/MC/MCObjectWriter.h>
+#include <llvm/MC/MCParser/MCAsmParser.h>
+#include <llvm/MC/MCParser/MCTargetAsmParser.h>
+#include <llvm/MC/MCRegisterInfo.h>
+#include <llvm/MC/MCStreamer.h>
+#include <llvm/MC/MCSubtargetInfo.h>
+#include <llvm/MC/MCTargetOptions.h>
 #include <llvm/MC/TargetRegistry.h>
+#include <llvm/Support/CodeGen.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/Path.h>
+#include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
@@ -189,26 +208,30 @@ static std::string findClangResourceDir() {
 #endif
 }
 
-/// Build a CompilerInstance from user args + filename using the Driver.
-/// Returns nullptr on failure (sets out_error).
-static std::unique_ptr<clang::CompilerInstance>
-buildCompilerInstance(const char *filename,
-                      const char **args, int num_args,
-                      const llvm::SmallVectorImpl<const char *> &extra_flags,
-                      std::unique_ptr<clang::DiagnosticConsumer> consumer,
-                      char **out_error)
-{
-    // LLVM 21+: DiagnosticOptions is a plain value passed by reference (no
-    // longer an IntrusiveRefCntPtr). It must outlive `diags` — both are locals
-    // in this scope, declared opts-before-engine, so destruction order is safe.
+/// The driver's compilation of one input. The compilation refers to the
+/// driver and the driver to the diagnostics engine, so the three live together.
+struct DriverJobs {
     clang::DiagnosticOptions diagOpts;
-    auto diagIDs = new clang::DiagnosticIDs();
-    clang::DiagnosticsEngine diags(diagIDs, diagOpts,
-                                    new clang::IgnoringDiagConsumer());
+    clang::DiagnosticsEngine diags;
+    clang::driver::Driver drv;
+    std::unique_ptr<clang::driver::Compilation> comp;
 
-    clang::driver::Driver drv("clang",
-                               llvm::sys::getDefaultTargetTriple(), diags);
-    drv.setCheckInputsExist(false);
+    DriverJobs()
+        : diags(new clang::DiagnosticIDs(), diagOpts, new clang::IgnoringDiagConsumer()),
+          drv("clang", llvm::sys::getDefaultTargetTriple(), diags) {}
+};
+
+/// Runs the clang driver over `filename` with `-c`, the user args and
+/// `extra_flags`, without executing its jobs. Returns nullptr on failure
+/// (sets out_error).
+static std::unique_ptr<DriverJobs>
+buildDriverJobs(const char *filename,
+                const char **args, int num_args,
+                const llvm::SmallVectorImpl<const char *> &extra_flags,
+                char **out_error)
+{
+    auto jobs = std::make_unique<DriverJobs>();
+    jobs->drv.setCheckInputsExist(false);
 
     llvm::SmallVector<const char *, 32> driver_args;
     driver_args.push_back("clang");
@@ -232,17 +255,34 @@ buildCompilerInstance(const char *filename,
         driver_args.push_back(args[i]);
     driver_args.push_back(filename);
 
-    std::unique_ptr<clang::driver::Compilation> comp(
-        drv.BuildCompilation(driver_args));
-    if (!comp || comp->getJobs().empty()) {
+    jobs->comp.reset(jobs->drv.BuildCompilation(driver_args));
+    if (!jobs->comp || jobs->comp->getJobs().empty()) {
         if (out_error) *out_error = strdup("failed to build compilation");
         return nullptr;
     }
+    return jobs;
+}
 
-    const auto &cmd = llvm::cast<clang::driver::Command>(
-        *comp->getJobs().begin());
-    const auto &cc1_args = cmd.getArguments();
+/// The comma-separated `features` as target features (`+avx2`, `-sse4a`).
+static std::vector<std::string> splitFeatures(const char *features) {
+    std::vector<std::string> out;
+    if (!features) return out;
+    llvm::SmallVector<llvm::StringRef, 64> parts;
+    llvm::StringRef(features).split(parts, ',', -1, false);
+    for (llvm::StringRef part : parts) out.push_back(part.str());
+    return out;
+}
 
+/// A CompilerInstance for one cc1 job. A non-null `cpu` replaces the CPU the
+/// driver picked and tunes for it too, as `-march` does. `features` follow the
+/// driver's, so they win.
+static std::unique_ptr<clang::CompilerInstance>
+createCompilerInstance(const llvm::opt::ArgStringList &cc1_args,
+                       clang::DiagnosticsEngine &diags,
+                       const char *cpu, const char *features,
+                       std::unique_ptr<clang::DiagnosticConsumer> consumer,
+                       char **out_error)
+{
     auto invocation = std::make_shared<clang::CompilerInvocation>();
     bool ok = clang::CompilerInvocation::CreateFromArgs(
         *invocation, cc1_args, diags);
@@ -250,6 +290,14 @@ buildCompilerInstance(const char *filename,
         if (out_error) *out_error = strdup("failed to create compiler invocation");
         return nullptr;
     }
+
+    clang::TargetOptions &target_opts = invocation->getTargetOpts();
+    if (cpu) {
+        target_opts.CPU = cpu;
+        target_opts.TuneCPU.clear();
+    }
+    for (std::string &feature : splitFeatures(features))
+        target_opts.FeaturesAsWritten.push_back(std::move(feature));
 
     // The invocation is constructor-injected.
     // createDiagnostics(DiagnosticConsumer*) is the convenience overload; it
@@ -260,6 +308,24 @@ buildCompilerInstance(const char *filename,
     CI->getDiagnosticOpts().VerifyDiagnostics = false;
     CI->createDiagnostics(consumer.release());
     return CI;
+}
+
+/// Build a CompilerInstance from user args + filename using the Driver.
+/// Returns nullptr on failure (sets out_error).
+static std::unique_ptr<clang::CompilerInstance>
+buildCompilerInstance(const char *filename,
+                      const char **args, int num_args,
+                      const llvm::SmallVectorImpl<const char *> &extra_flags,
+                      const char *cpu, const char *features,
+                      std::unique_ptr<clang::DiagnosticConsumer> consumer,
+                      char **out_error)
+{
+    auto jobs = buildDriverJobs(filename, args, num_args, extra_flags, out_error);
+    if (!jobs) return nullptr;
+    const auto &cmd = llvm::cast<clang::driver::Command>(
+        *jobs->comp->getJobs().begin());
+    return createCompilerInstance(cmd.getArguments(), jobs->diags, cpu, features,
+                                  std::move(consumer), out_error);
 }
 
 extern "C" SxCHeaderInfo *sx_clang_parse_header(
@@ -273,7 +339,7 @@ extern "C" SxCHeaderInfo *sx_clang_parse_header(
 
     auto consumer = std::make_unique<CapturingDiagnosticConsumer>();
     auto *diagnostics = consumer.get();
-    auto CI = buildCompilerInstance(filename, args, num_args, extra,
+    auto CI = buildCompilerInstance(filename, args, num_args, extra, nullptr, nullptr,
                                     std::move(consumer), out_error);
     if (!CI) return nullptr;
 
@@ -326,7 +392,7 @@ extern "C" LLVMModuleRef sx_clang_compile_to_module(
     llvm::LLVMContext &ctx = *llvm::unwrap(ctx_ref);
 
     llvm::SmallVector<const char *, 4> extra;
-    auto CI = buildCompilerInstance(filename, args, num_args, extra,
+    auto CI = buildCompilerInstance(filename, args, num_args, extra, nullptr, nullptr,
                                     std::make_unique<CapturingDiagnosticConsumer>(), out_error);
     if (!CI) return nullptr;
 
@@ -349,29 +415,40 @@ extern "C" LLVMModuleRef sx_clang_compile_to_module(
 /* C source compilation to native object code                          */
 /* ------------------------------------------------------------------ */
 
-extern "C" LLVMMemoryBufferRef sx_clang_compile_to_object(
-    const char *filename,
-    const char **args, int num_args,
-    char **out_error)
-{
-    // Initialize LLVM targets (idempotent)
+static void initializeAllTargets() {
     llvm::InitializeAllTargets();
     llvm::InitializeAllTargetMCs();
     llvm::InitializeAllAsmPrinters();
     llvm::InitializeAllAsmParsers();
+}
 
+static LLVMMemoryBufferRef objectBuffer(const llvm::SmallVectorImpl<char> &obj) {
+    auto buf = llvm::MemoryBuffer::getMemBufferCopy(
+        llvm::StringRef(obj.data(), obj.size()), "c_import.o");
+    return llvm::wrap(buf.release());
+}
+
+static LLVMMemoryBufferRef compileCToObject(const char *filename,
+                                            const char **args, int num_args,
+                                            const char *cpu, const char *features,
+                                            char **out_error)
+{
     // Use a local context — the module is temporary, only .o bytes are kept
     llvm::LLVMContext ctx;
 
     llvm::SmallVector<const char *, 4> extra;
     extra.push_back("-fPIC");
-    auto CI = buildCompilerInstance(filename, args, num_args, extra,
-                                    std::make_unique<CapturingDiagnosticConsumer>(), out_error);
+    auto consumer = std::make_unique<CapturingDiagnosticConsumer>();
+    auto *diagnostics = consumer.get();
+    auto CI = buildCompilerInstance(filename, args, num_args, extra, cpu, features,
+                                    std::move(consumer), out_error);
     if (!CI) return nullptr;
 
     clang::EmitLLVMOnlyAction action(&ctx);
     if (!CI->ExecuteAction(action)) {
-        if (out_error) *out_error = strdup("clang compilation failed");
+        if (out_error)
+            *out_error = strdup(
+                diagnostics->first_error.value_or("clang compilation failed").c_str());
         return nullptr;
     }
 
@@ -391,12 +468,19 @@ extern "C" LLVMMemoryBufferRef sx_clang_compile_to_object(
         return nullptr;
     }
 
+    // The CPU, the features and the optimization level of the invocation, as
+    // Clang's own backend takes them. Creating the target filled `Features`.
+    const clang::TargetOptions &target_opts = CI->getTargetOpts();
+    llvm::CodeGenOptLevel opt_level =
+        llvm::CodeGenOpt::getLevel(CI->getCodeGenOpts().OptimizationLevel)
+            .value_or(llvm::CodeGenOptLevel::Default);
     llvm::TargetOptions opts;
     opts.EmulatedTLS = CI->getCodeGenOpts().EmulatedTLS;
     opts.UseInitArray = CI->getCodeGenOpts().UseInitArray;
     auto TM = std::unique_ptr<llvm::TargetMachine>(
-        target->createTargetMachine(triple, "generic", "", opts,
-                                     llvm::Reloc::PIC_));
+        target->createTargetMachine(triple, target_opts.CPU,
+                                    llvm::join(target_opts.Features, ","), opts,
+                                    llvm::Reloc::PIC_, std::nullopt, opt_level));
     if (!TM) {
         if (out_error) *out_error = strdup("failed to create target machine");
         return nullptr;
@@ -415,10 +499,205 @@ extern "C" LLVMMemoryBufferRef sx_clang_compile_to_object(
     }
     PM.run(*mod);
 
-    // Return as LLVMMemoryBufferRef
-    auto buf = llvm::MemoryBuffer::getMemBufferCopy(
-        llvm::StringRef(obj_buf.data(), obj_buf.size()), "c_import.o");
-    return llvm::wrap(buf.release());
+    return objectBuffer(obj_buf);
+}
+
+/* ------------------------------------------------------------------ */
+/* Assembly source compilation to native object code                   */
+/* ------------------------------------------------------------------ */
+
+/// Writes the preprocessed text of the input into `out`, as `-E` does.
+class PreprocessToStringAction : public clang::PreprocessorFrontendAction {
+    std::string &out;
+
+public:
+    explicit PreprocessToStringAction(std::string &out) : out(out) {}
+
+protected:
+    void ExecuteAction() override {
+        clang::CompilerInstance &CI = getCompilerInstance();
+        llvm::raw_string_ostream os(out);
+        clang::DoPrintPreprocessedInput(CI.getPreprocessor(), &os,
+                                        CI.getPreprocessorOutputOpts());
+    }
+};
+
+/// What the cc1as job of the driver gives the assembler.
+struct AssemblerArgs {
+    std::string triple;
+    std::string cpu;
+    std::vector<std::string> features;
+    std::vector<std::string> include_dirs;
+};
+
+static AssemblerArgs parseAssemblerArgs(const llvm::opt::ArgStringList &cc1as_args) {
+    AssemblerArgs out;
+    for (size_t i = 0; i < cc1as_args.size(); i++) {
+        llvm::StringRef arg = cc1as_args[i];
+        bool has_value = i + 1 < cc1as_args.size();
+        if (arg == "-triple" && has_value) out.triple = cc1as_args[++i];
+        else if (arg == "-target-cpu" && has_value) out.cpu = cc1as_args[++i];
+        else if (arg == "-target-feature" && has_value) out.features.push_back(cc1as_args[++i]);
+        else if (arg == "-I" && has_value) out.include_dirs.push_back(cc1as_args[++i]);
+        else if (arg.starts_with("-I")) out.include_dirs.push_back(arg.drop_front(2).str());
+    }
+    return out;
+}
+
+/// The first error of an assembly, as `<file>:<line>: <message>`.
+struct FirstAsmError {
+    std::optional<std::string> message;
+
+    void note(const llvm::SMDiagnostic &diag) {
+        if (diag.getKind() != llvm::SourceMgr::DK_Error || message) return;
+        message = (diag.getFilename() + ":" + llvm::Twine(diag.getLineNo()) + ": " +
+                   diag.getMessage()).str();
+    }
+};
+
+/// Assembles `source` with LLVM MC for `as`, as the cc1as job would.
+static LLVMMemoryBufferRef assembleToObject(std::unique_ptr<llvm::MemoryBuffer> source,
+                                            const AssemblerArgs &as,
+                                            char **out_error)
+{
+    llvm::Triple triple(as.triple);
+    std::string err_str;
+    const llvm::Target *target = llvm::TargetRegistry::lookupTarget(triple, err_str);
+    if (!target) {
+        if (out_error) *out_error = strdup(("target lookup failed: " + err_str).c_str());
+        return nullptr;
+    }
+
+    FirstAsmError first_error;
+    llvm::SourceMgr src_mgr;
+    src_mgr.AddNewSourceBuffer(std::move(source), llvm::SMLoc());
+    src_mgr.setIncludeDirs(as.include_dirs);
+
+    llvm::MCTargetOptions mc_options;
+    std::unique_ptr<llvm::MCRegisterInfo> mri(target->createMCRegInfo(triple));
+    std::unique_ptr<llvm::MCAsmInfo> mai(target->createMCAsmInfo(*mri, triple, mc_options));
+    std::unique_ptr<llvm::MCSubtargetInfo> sti(
+        target->createMCSubtargetInfo(triple, as.cpu, llvm::join(as.features, ",")));
+    std::unique_ptr<llvm::MCInstrInfo> mcii(target->createMCInstrInfo());
+    if (!mri || !mai || !sti || !mcii) {
+        if (out_error) *out_error = strdup("the target has no assembler");
+        return nullptr;
+    }
+
+    llvm::MCContext mc_ctx(triple, mai.get(), mri.get(), sti.get(), &src_mgr, &mc_options);
+    mc_ctx.setDiagnosticHandler(
+        [&first_error](const llvm::SMDiagnostic &diag, bool, const llvm::SourceMgr &,
+                       std::vector<const llvm::MDNode *> &) { first_error.note(diag); });
+    std::unique_ptr<llvm::MCObjectFileInfo> mofi(
+        target->createMCObjectFileInfo(mc_ctx, /*PIC=*/true));
+    mc_ctx.setObjectFileInfo(mofi.get());
+
+    llvm::SmallVector<char, 0> obj_buf;
+    llvm::raw_svector_ostream os(obj_buf);
+    std::unique_ptr<llvm::MCAsmBackend> mab(
+        target->createMCAsmBackend(*sti, *mri, mc_options));
+    std::unique_ptr<llvm::MCCodeEmitter> emitter(target->createMCCodeEmitter(*mcii, mc_ctx));
+    if (!mab || !emitter) {
+        if (out_error) *out_error = strdup("the target has no assembler");
+        return nullptr;
+    }
+    std::unique_ptr<llvm::MCObjectWriter> writer = mab->createObjectWriter(os);
+    std::unique_ptr<llvm::MCStreamer> streamer(target->createMCObjectStreamer(
+        triple, mc_ctx, std::move(mab), std::move(writer), std::move(emitter), *sti));
+    // A Mach-O object without a build version makes ld64 warn and guess the
+    // platform.
+    if (triple.isOSBinFormatMachO() && triple.isOSDarwin())
+        streamer->emitVersionForTarget(triple, llvm::VersionTuple(), nullptr,
+                                       llvm::VersionTuple());
+
+    std::unique_ptr<llvm::MCAsmParser> parser(
+        llvm::createMCAsmParser(src_mgr, mc_ctx, *streamer, *mai));
+    std::unique_ptr<llvm::MCTargetAsmParser> target_parser(
+        target->createMCAsmParser(*sti, *parser, *mcii, mc_options));
+    if (!target_parser) {
+        if (out_error) *out_error = strdup("the target has no assembly parser");
+        return nullptr;
+    }
+    parser->setTargetParser(*target_parser);
+    bool failed = parser->Run(/*NoInitialTextSection=*/false);
+    if (failed || first_error.message) {
+        if (out_error)
+            *out_error = strdup(first_error.message.value_or("assembly failed").c_str());
+        return nullptr;
+    }
+    return objectBuffer(obj_buf);
+}
+
+/// A `.S` source goes through the preprocessor job of the driver, then the
+/// assembler. A `.s` source goes to the assembler as it is.
+static LLVMMemoryBufferRef compileAssemblyToObject(const char *filename,
+                                                   const char **args, int num_args,
+                                                   const char *cpu, const char *features,
+                                                   char **out_error)
+{
+    llvm::SmallVector<const char *, 4> extra;
+    extra.push_back("-fPIC");
+    auto jobs = buildDriverJobs(filename, args, num_args, extra, out_error);
+    if (!jobs) return nullptr;
+
+    const clang::driver::Command *preprocess = nullptr;
+    const clang::driver::Command *assemble = nullptr;
+    for (const clang::driver::Command &job : jobs->comp->getJobs()) {
+        const auto &job_args = job.getArguments();
+        if (job_args.empty()) continue;
+        llvm::StringRef mode = job_args.front();
+        if (mode == "-cc1") preprocess = &job;
+        else if (mode == "-cc1as") assemble = &job;
+    }
+    if (!assemble) {
+        if (out_error) *out_error = strdup("the driver made no assembler job");
+        return nullptr;
+    }
+
+    AssemblerArgs as = parseAssemblerArgs(assemble->getArguments());
+    if (cpu) as.cpu = cpu;
+    for (std::string &feature : splitFeatures(features))
+        as.features.push_back(std::move(feature));
+
+    std::unique_ptr<llvm::MemoryBuffer> source;
+    if (preprocess) {
+        auto consumer = std::make_unique<CapturingDiagnosticConsumer>();
+        auto *diagnostics = consumer.get();
+        auto CI = createCompilerInstance(preprocess->getArguments(), jobs->diags, cpu,
+                                         features, std::move(consumer), out_error);
+        if (!CI) return nullptr;
+        std::string text;
+        PreprocessToStringAction action(text);
+        if (!CI->ExecuteAction(action)) {
+            if (out_error)
+                *out_error = strdup(
+                    diagnostics->first_error.value_or("preprocessing failed").c_str());
+            return nullptr;
+        }
+        source = llvm::MemoryBuffer::getMemBufferCopy(text, filename);
+    } else {
+        auto file = llvm::MemoryBuffer::getFile(filename);
+        if (!file) {
+            if (out_error)
+                *out_error = strdup(("cannot read: " + file.getError().message()).c_str());
+            return nullptr;
+        }
+        source = std::move(*file);
+    }
+    return assembleToObject(std::move(source), as, out_error);
+}
+
+extern "C" LLVMMemoryBufferRef sx_clang_compile_to_object(
+    const char *filename,
+    const char **args, int num_args,
+    const char *cpu, const char *features,
+    char **out_error)
+{
+    initializeAllTargets();
+    llvm::StringRef ext = llvm::sys::path::extension(filename);
+    if (ext == ".S" || ext == ".s")
+        return compileAssemblyToObject(filename, args, num_args, cpu, features, out_error);
+    return compileCToObject(filename, args, num_args, cpu, features, out_error);
 }
 
 /* ------------------------------------------------------------------ */

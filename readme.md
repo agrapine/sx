@@ -42,7 +42,7 @@ sx lsp                   # start language server
 ```
 --target <triple>   macos, linux, windows, wasm (or a full triple)
 --opt <level>       none, less, default, aggressive
---cpu <name>        target CPU
+--cpu <name>        LLVM CPU name, or native for the host CPU
 -o <path>           output path
 ```
 
@@ -262,6 +262,8 @@ __stdinp  : *void extern;
     @source "vendors/mylib/impl.c";
 };
 ```
+
+An `@source` compiles for the `--cpu` CPU at the `--opt` level. A `.S` source goes through the C preprocessor and then the assembler, and a `.s` source goes to the assembler.
 
 ### Inline assembly
 

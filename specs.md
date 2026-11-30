@@ -6841,7 +6841,7 @@ a warnings-only build still exits 0.
 | Flag | Description |
 |------|-------------|
 | `--target <target>` | Target triple or shorthand (default: host) |
-| `--cpu <name>` | CPU name (default: generic) |
+| `--cpu <name>` | LLVM CPU name for the sx code and the `@import c` sources (default: generic). `native` gives the name and the features of the host CPU, and is an error with a `--target` of another architecture |
 | `--opt <level>` | Optimization: `none`/`0`, `less`/`1`, `default`/`2`, `aggressive`/`3` |
 | `-o <path>` | Output path (overrides `outputPath`) |
 

@@ -222,6 +222,7 @@ pub fn main(init: std.process.Init) !void {
     target_config.lib_paths = try lib_paths.toOwnedSlice(allocator);
     target_config.framework_paths = try framework_paths.toOwnedSlice(allocator);
     target_config.extra_link_flags = try link_flags.toOwnedSlice(allocator);
+    resolveCpu(allocator, &target_config) catch std.process.exit(1);
 
     // Auto-discover iOS SDK once so both the C compile path and the link
     // path see the same sysroot. Honors any explicit --sysroot.
@@ -439,6 +440,19 @@ fn compileCForBuild(allocator: std.mem.Allocator, io: std.Io, comp: *sx.core.Com
     return try sx.c_import.writeCObjectFiles(allocator, io, obj_bufs, tmp_dir);
 }
 
+/// Resolves `--cpu` (`TargetConfig.resolveCpu`) once `--target` is known.
+pub fn resolveCpu(allocator: std.mem.Allocator, target_config: *sx.target.TargetConfig) !void {
+    target_config.resolveCpu(allocator) catch |err| switch (err) {
+        error.NativeCpuForeignArch => {
+            std.debug.print("error: --cpu native gives the CPU of the host ({s}), and the target '{s}' has a different architecture\n", .{
+                @tagName(@import("builtin").cpu.arch), std.mem.span(target_config.triple.?),
+            });
+            return error.CompileError;
+        },
+        else => return err,
+    };
+}
+
 pub fn parseOptLevel(s: []const u8) ?sx.target.TargetConfig.OptLevel {
     if (std.mem.eql(u8, s, "none") or std.mem.eql(u8, s, "0")) return .none;
     if (std.mem.eql(u8, s, "less") or std.mem.eql(u8, s, "1")) return .less;
@@ -461,7 +475,7 @@ fn printUsage() void {
         \\
         \\Options:
         \\  --target <target>   Target triple or shorthand: wasm, macos, linux, windows, ios, ios-sim (default: host)
-        \\  --cpu <name>        CPU name (default: generic)
+        \\  --cpu <name>        LLVM CPU name, or native for the host CPU (default: generic)
         \\  --opt <level>       Optimization: none/0, less/1, default/2, aggressive/3
         \\  -o <path>           Output path
         \\  -L <path>           Library search path (repeatable)

@@ -218,6 +218,7 @@ pub fn run(
     target_config.lib_paths = try lib_paths.toOwnedSlice(allocator);
     target_config.framework_paths = try framework_paths.toOwnedSlice(allocator);
     target_config.extra_link_flags = try link_flags.toOwnedSlice(allocator);
+    try main.resolveCpu(allocator, &target_config);
 
     if (target_config.isIOS() and target_config.sysroot == null) {
         const sdk_name: []const u8 = if (target_config.isIOSSimulator()) "iphonesimulator" else "iphoneos";
@@ -1114,7 +1115,7 @@ fn printTestUsage() void {
         \\  --emit-obj           Keep debug object (DWARF) for lldb/gdb
         \\  --no-cache           Bypass the cached test binary
         \\  --target <target>    Cross-compile target
-        \\  --cpu <name>         Target CPU name
+        \\  --cpu <name>         LLVM CPU name, or native for the host CPU
         \\  -L <path>            Library search path (repeatable)
         \\  -F <path>            Framework search path (repeatable)
         \\  --lflags <flag>      Extra linker flag (repeatable)
