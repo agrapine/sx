@@ -303,6 +303,11 @@ evented :: scope {
         freeCount: i64 = 0;
         // The color of the next new fiber stack of the worker.
         stackColor: u32 = 0;
+        // The fibers that the thread of the worker started, and the fibers
+        // that returned on it. Only that thread writes them; `deinit` reads
+        // them.
+        started: atomic.Atomic(u64) = .{ value = 0 };
+        returned: atomic.Atomic(u64) = .{ value = 0 };
         // The fibers run since the last poll of the loop.
         turns: i64 = 0;
         loop: event.Loop = ---;
@@ -373,9 +378,13 @@ evented :: scope {
         // write: a fiber that starts or returns, a worker that goes idle, a
         // `concurrent` in `.pinned`, and a thread that is no worker.
         gap0: [park.LINE]u8 = ---;
-        // Fibers that did not return yet, the first fiber included.
-        live: atomic.Atomic(i64) = .{ value = 0 };
-        // 1 once only the first fiber is live. `deinit` waits on it.
+        // The fibers that threads which are no worker of the core started.
+        // A worker counts its own starts and returns (`Worker.started`,
+        // `Worker.returned`).
+        outsideStarts: atomic.Atomic(u64) = .{ value = 0 };
+        // 1 while `deinit` waits for the fibers. A fiber that returns then
+        // sets `drained` and wakes it.
+        draining: atomic.Atomic(u32) = .{ value = 0 };
         drained: atomic.Atomic(u32) = .{ value = 0 };
         gap1: [park.LINE]u8 = ---;
         // The workers that wait in their loop.
@@ -456,6 +465,8 @@ evented :: scope {
                 w.free = null;
                 w.freeCount = 0;
                 w.stackColor = 0;
+                w.started = .{ value = 0 };
+                w.returned = .{ value = 0 };
                 w.turns = 0;
                 w.home = .{ value = null };
                 wheelInit(w, park.monoNs());
@@ -523,11 +534,24 @@ evented :: scope {
             main.cs = *main.cancel;
             self.outerRing = trace.swap(*main.ring);
             self.first = main;
-            self.live.store(1, .relaxed);
+            self.outsideStarts.store(0, .relaxed);
+            self.draining.store(0, .relaxed);
             self.active.store(1, .release);
             setCurrent(w0, main);
             setWorker(w0);
             if self.stallLimitMs != null { watchAdd(self); }
+        }
+
+        // The fibers that did not return yet, the first fiber included, or
+        // more. The returns are read before the starts: the start of each
+        // return that the first pass reads came before that return, so the
+        // second pass reads it, and the count is never too low.
+        liveFibers :: (self: *Core) -> i64 {
+            back : u64 = 0;
+            for i in 0..self.workerCount { back += workerAt(self, i).returned.load(.seqCst); }
+            begun : u64 = 1 + self.outsideStarts.load(.seqCst);
+            for i in 0..self.workerCount { begun += workerAt(self, i).started.load(.seqCst); }
+            return (begun - back).(i64);
         }
 
         dropWorkers :: (self: *Core) {
@@ -592,7 +616,11 @@ evented :: scope {
             f.protection = .unblocked;
             f.parkCancelable = false;
             bootContext(*f.ctx, f.bootTop, @reinterpret(u64, fiberEntry), @reinterpret(usize, f));
-            self.live.fetchAdd(1, .relaxed);
+            if w != null and w.core == self {
+                w.started.store(w.started.load(.relaxed) + 1, .relaxed);
+            } else {
+                self.outsideStarts.fetchAdd(1, .relaxed);
+            }
             f.state.store(READY, .release);
             f.next = null;
             place(self, w, f);
@@ -1854,14 +1882,16 @@ evented :: scope {
         // Waits until each fiber but the first returned, brings the first fiber
         // back to thread 0, and stops the other threads.
         deinit :: (self: *Core) {
-            // With the `.seqCst` pair of the last fiber in `settle`, either
-            // this load sees its decrement or its store of `drained` comes
-            // after this one.
+            // With the `.seqCst` pair of a fiber that returns in `settle`,
+            // either `liveFibers` sees its return or it reads `draining` and
+            // stores `drained` after this load.
+            self.draining.store(1, .seqCst);
             while true {
                 self.drained.store(0, .seqCst);
-                if self.live.load(.seqCst) <= 1 { break; }
+                if self.liveFibers() <= 1 { break; }
                 self.wait(*self.drained.value, 0, null);
             }
+            self.draining.store(0, .relaxed);
             f := self.first;
             if currentWorker() != workerAt(self, 0) {
                 f.pending = .home;
@@ -2380,7 +2410,8 @@ evented :: scope {
                 // A task of a group has no awaiter that holds its fiber.
                 t := f.task;
                 if t == null or t.group != null or t.refs.fetchSub(1, .acqRel) == 1 { recycle(core, w, f); }
-                if core.live.fetchSub(1, .seqCst) == 2 {
+                w.returned.store(w.returned.load(.relaxed) + 1, .seqCst);
+                if core.draining.load(.seqCst) != 0 {
                     core.drained.store(1, .seqCst);
                     wakeOn(w, *core.drained.value, 1);
                 }
