@@ -820,13 +820,15 @@ pub const Vm = struct {
             },
             // A vtable global is a struct of function pointers; each slot holds
             // the encoded func-ref an indirect comptime call dispatches through,
-            // and relocates to the function's symbol on escape.
+            // and relocates to the function's symbol on escape. A slot no call
+            // dispatches holds null.
             .vtable => |fids| {
                 if (ty.isBuiltin() or table.get(ty) != .@"struct") return self.failMsg("comptime VM: vtable const at a non-struct type");
                 const s = table.get(ty).@"struct";
-                for (fids, 0..) |fid, i| {
+                for (fids, 0..) |slot, i| {
                     if (i >= s.fields.len) break;
-                    try self.writeField(table, addr + fieldOffset(table, ty, @intCast(i)), s.fields[i].ty, funcRefWord(fid));
+                    const word: Reg = if (slot) |fid| funcRefWord(fid) else null_addr;
+                    try self.writeField(table, addr + fieldOffset(table, ty, @intCast(i)), s.fields[i].ty, word);
                 }
             },
         }

@@ -984,8 +984,9 @@ pub const ConstantValue = union(enum) {
     undef,
     zeroinit,
     aggregate: []const ConstantValue,
-    /// Vtable constant: struct of function pointers, used for protocol vtable globals.
-    vtable: []const FuncId,
+    /// Vtable constant: struct of function pointers, used for protocol vtable
+    /// globals. A null slot is one that no call dispatches.
+    vtable: []const ?FuncId,
     /// Function pointer leaf, for static initializers that include
     /// function addresses inside nested aggregates (e.g. an `inline`
     /// protocol value `{ ctx, typeId, fn…}` in the process-wide
@@ -1006,7 +1007,7 @@ pub const ConstantValue = union(enum) {
             .aggregate => |elems| elems.len == b.aggregate.len and for (elems, b.aggregate) |x, y| {
                 if (!x.eql(y)) break false;
             } else true,
-            .vtable => |ids| std.mem.eql(FuncId, ids, b.vtable),
+            .vtable => |ids| std.mem.eql(?FuncId, ids, b.vtable),
             .func_ref => |v| v == b.func_ref,
             .global_ref => |v| v == b.global_ref,
         };

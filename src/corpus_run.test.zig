@@ -178,23 +178,11 @@ fn isLowerHex(c: u8) bool {
 
 /// Collapse `0x` + 4-or-more lowercase-hex digits to `0xADDR` so heap/fn
 /// addresses don't desync snapshots. (The path-collapse rule is intentionally
-/// omitted — see file header.) Collapse `__lambda_` + digits to `__lambda_N`:
-/// the number orders the lambdas of the whole program, std's host-specific
-/// ones included.
+/// omitted — see file header.)
 fn normalizeStd(arena: std.mem.Allocator, in: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < in.len) {
-        const lambda = "__lambda_";
-        if (std.mem.startsWith(u8, in[i..], lambda)) {
-            var j = i + lambda.len;
-            while (j < in.len and in[j] >= '0' and in[j] <= '9') j += 1;
-            if (j > i + lambda.len) {
-                try out.appendSlice(arena, "__lambda_N");
-                i = j;
-                continue;
-            }
-        }
         if (in[i] == '0' and i + 1 < in.len and in[i + 1] == 'x') {
             var j = i + 2;
             while (j < in.len and isLowerHex(in[j])) j += 1;
@@ -2093,12 +2081,6 @@ test "object cache: a compile that reaches the host is never served" {
         try std.testing.expectEqualStrings("building Boxed\n42\n", r.stdout);
         try std.testing.expect(!timedStageRecorded(r.stderr, "cache"));
     }
-}
-
-test "normalizeStd: a lambda's number is not checked" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    try std.testing.expectEqualStrings("fn __lambda_N, __lambda", try normalizeStd(arena.allocator(), "fn __lambda_636, __lambda"));
 }
 
 test "splitTimedStderr: table stripped, jit stage parsed, body preserved" {
