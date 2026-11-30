@@ -1,0 +1,388 @@
+// Images in a fluent tree: a cache that decodes image files on threads of its
+// own and keeps what it decoded within a budget of bytes, a view that draws
+// one fitted into its frame while it shows a placeholder until the decode is
+// done, and the zoom of an image viewer.
+@import "modules/std.sx";
+@import "modules/std/c.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/math.sx";
+@import "modules/std/thread.sx";
+@import "modules/std/codecs/image.sx";
+@import "modules/ui/types.sx";
+@import "modules/ui/render.sx";
+@import "modules/ui/fluent/view.sx";
+@import "modules/ui/fluent/identity.sx";
+@import "modules/ui/fluent/state.sx";
+@import "modules/ui/fluent/loop.sx";
+@import "modules/ui/fluent/environment.sx";
+@import "modules/ui/draw.sx";
+@import "modules/ui/svg.sx";
+
+ImagePhase :: enum {
+    decoding;
+    ready;
+    failed;
+}
+
+// One image file the cache was handed, by its key. Its bitmap is set once
+// its phase is `ready`.
+ImageEntry :: struct {
+    key: string;
+    // The file, which the cache holds until the decode is done.
+    data: string;
+    bitmap: Bitmap;
+    // The phase, which the decoding thread writes.
+    state: ImagePhase = .decoding;
+    lastUse: i64 = 0;
+    cache: *ImageCache;
+
+    phase :: (self: *ImageEntry) -> ImagePhase => @atomicLoad(ImagePhase, *self.state, .acquire);
+}
+
+ImageCache :: struct {
+    allocator: Allocator = ---;
+    // How many bytes of pixels the decoded images keep at most, and how
+    // many they hold, which the decoding threads add to.
+    budget: i64 = 0;
+    entries: List(*ImageEntry) = .{};
+    // Each entry of `entries` by its key. A key of the map is the `key`
+    // string of its entry, so it leaves the map before the entry is freed.
+    byKey: HashMap(string, *ImageEntry) = .{};
+    used: i64 = 0;
+    // How many decodes have not ended.
+    pending: i64 = 0;
+    pool: thread.Pool = .{};
+    // The entries that the full queue of the pool did not take yet, oldest
+    // first. `mu` guards the list.
+    waiting: List(*ImageEntry) = .{};
+    mu: thread.Mutex = .{};
+    // The clocks of the last three frames that drew from the cache, latest
+    // first: an image drawn in one of them stays.
+    frames: [3]?i64 = .[null, null, null];
+
+    // The cache decodes on `workers` threads and keeps the images it decoded
+    // within `budget` bytes of pixels. Its workers hold its address, so it
+    // is set up where it stays until `deinit`.
+    setup :: (self: *ImageCache, budget: i64 = 64 << 20, workers: i64 = 2) -> !thread.Error {
+        self.* = .{ allocator = context.allocator, budget = budget, entries = .{ allocator = context.allocator }, byKey = .{ allocator = context.allocator }, waiting = .{ allocator = context.allocator } };
+        try self.mu.setup();
+        self.pool.setup(workers, 256) catch |e| {
+            self.mu.deinit();
+            raise e;
+        };
+    }
+
+    // The entry of `key`. The first time the cache sees `key` it copies
+    // `data` and decodes it on one of its threads. While the queue of the
+    // threads is full, the entry waits in the cache.
+    load :: (self: *ImageCache, key: string, data: string) -> *ImageEntry {
+        now := context.fluentFrameNs;
+        if now != self.frames[0] {
+            self.frames[2] = self.frames[1];
+            self.frames[1] = self.frames[0];
+            self.frames[0] = now;
+            self.trim();
+        }
+        if e := self.find(key) {
+            e.lastUse = now;
+            return e;
+        }
+        e := mem.make(self.allocator, ImageEntry{
+            key = mem.clone(self.allocator, key),
+            data = mem.clone(self.allocator, data),
+            bitmap = .{ id = nextBitmapId(), width = 0, height = 0, pixels = "" },
+            lastUse = now,
+            cache = self,
+        });
+        self.entries.append(e);
+        self.byKey.put(e.key, e);
+        @atomicFetchAdd(i64, *self.pending, 1, .acqRel);
+        self.mu.lock();
+        self.waiting.append(e);
+        self.submitWaiting();
+        self.mu.unlock();
+        e
+    }
+
+    // Gives the waiting entries to the pool, oldest first, while its queue
+    // takes them. The caller holds `mu`.
+    submitWaiting :: (self: *ImageCache) {
+        n : i64 = 0;
+        while n < self.waiting.len and self.pool.submit(decodeEntry, @reinterpret(usize, self.waiting.items[n])) { n += 1; }
+        if n == 0 { return; }
+        for k in n..self.waiting.len { self.waiting.items[k - n] = self.waiting.items[k]; }
+        self.waiting.len = self.waiting.len - n;
+    }
+
+    find :: (self: *ImageCache, key: string) -> ?*ImageEntry => self.byKey.get(key);
+
+    // Waits until every decode the cache started has ended.
+    settle :: (self: *ImageCache) {
+        while @atomicLoad(i64, *self.pending, .acquire) > 0 { c.usleep(500); }
+    }
+
+    // Lets go of decoded images, the one drawn longest ago first, until the
+    // pixels fit the budget. One drawn in the last three frames stays, as
+    // does one still decoding.
+    trim :: (self: *ImageCache) {
+        since := self.frames[2] ?? return;
+        while @atomicLoad(i64, *self.used, .acquire) > self.budget {
+            oldest : ?i64 = null;
+            for i in 0..self.entries.len {
+                e := self.entries.items[i];
+                if e.phase() == .decoding or e.lastUse >= since { continue; }
+                if o := oldest {
+                    if e.lastUse < self.entries.items[o].lastUse { oldest = i; }
+                } else {
+                    oldest = i;
+                }
+            }
+            i := oldest ?? return;
+            e := self.entries.items[i];
+            self.byKey.remove(e.key);
+            self.release(e);
+            self.entries.swapRemove(i);
+        }
+    }
+
+    // The decodes in the queue of the pool end first. An entry that still
+    // waits is not decoded.
+    deinit :: (self: *ImageCache) {
+        self.pool.deinit();
+        self.mu.deinit();
+        for e in self.entries.items { self.release(e); }
+        self.entries.deinit();
+        self.byKey.deinit();
+        self.waiting.deinit();
+    }
+
+    release :: (self: *ImageCache, e: *ImageEntry) {
+        if e.phase() == .ready {
+            @atomicFetchSub(i64, *self.used, e.bitmap.pixels.len, .acqRel);
+            self.allocator.deallocBytes(e.bitmap.pixels.ptr);
+        }
+        if e.data.len > 0 { self.allocator.deallocBytes(e.data.ptr); }
+        self.allocator.deallocBytes(e.key.ptr);
+        self.allocator.deallocBytes(e);
+    }
+}
+
+// What a cache's worker runs for an entry: the decode, through the cache's
+// allocator. Then the worker gives the pool the entries that wait.
+private decodeEntry :: (arg: usize) {
+    e := @reinterpret(*ImageEntry, arg);
+    cache := e.cache;
+    push .{ allocator = cache.allocator } {
+        b, failure := image.decode(e.data);
+        cache.allocator.deallocBytes(e.data.ptr);
+        e.data = "";
+        if failure {
+            @atomicStore(ImagePhase, *e.state, .failed, .release);
+        } else {
+            e.bitmap.width = b.width;
+            e.bitmap.height = b.height;
+            e.bitmap.pixels = b.pixels;
+            @atomicFetchAdd(i64, *cache.used, b.pixels.len, .acqRel);
+            @atomicStore(ImagePhase, *e.state, .ready, .release);
+        }
+    }
+    cache.mu.lock();
+    cache.submitWaiting();
+    cache.mu.unlock();
+    @atomicFetchSub(i64, *cache.pending, 1, .acqRel);
+}
+
+// How an image takes its frame: whole inside it, or covering it.
+ImageFit :: enum {
+    fit;
+    fill;
+}
+
+// The zoom of an image viewer: the scale over the fitted image, between
+// `least` and `most`, and how far its centre stands from the frame's.
+ImageZoom :: struct {
+    scale: f32 = 1.0;
+    offset: Point = .{ x = 0.0, y = 0.0 };
+    least: f32 = 1.0;
+    most: f32 = 8.0;
+    // Where a pinch or a pan started from.
+    startScale: f32 = 1.0;
+    startOffset: Point = .{ x = 0.0, y = 0.0 };
+    // The time and the place of the last tap, for a double tap.
+    tapNs: ?i64 = null;
+    tapAt: Point = .{ x = 0.0, y = 0.0 };
+    downAt: Point = .{ x = 0.0, y = 0.0 };
+
+    // Scales to `scale` and keeps the image point under `at` where it is.
+    // `frame` is the view's frame and `content` the fitted image's size.
+    zoomAt :: (self: *ImageZoom, frame: Frame, content: Size, at: Point, scale: f32) {
+        s := math.min(math.max(scale, self.least), self.most);
+        cx := frame.midX() + self.offset.x;
+        cy := frame.midY() + self.offset.y;
+        k := s / self.scale;
+        self.offset = .{ x = at.x - (at.x - cx) * k - frame.midX(), y = at.y - (at.y - cy) * k - frame.midY() };
+        self.scale = s;
+        self.hold(frame, content);
+    }
+
+    // Keeps the image over the frame: no edge moves inside the frame past
+    // the side it faces, and an image narrower than the frame stays centred.
+    hold :: (self: *ImageZoom, frame: Frame, content: Size) {
+        w := content.width * self.scale;
+        h := content.height * self.scale;
+        ox := math.max((w - frame.size.width) * 0.5, 0.0);
+        oy := math.max((h - frame.size.height) * 0.5, 0.0);
+        self.offset = .{ x = math.min(math.max(self.offset.x, -ox), ox), y = math.min(math.max(self.offset.y, -oy), oy) };
+    }
+}
+
+// A wheel's step of this many units scales the image by e.
+private WHEEL_UNITS :f32: 240.0;
+
+// The most time between two taps that make a double tap.
+private DOUBLE_TAP_NS :: 400_000_000;
+
+// The scale a double tap goes to from no zoom.
+private DOUBLE_TAP_SCALE :f32: 2.0;
+
+// The image of `entry`, fitted into its frame by `fit`. It says `label` as
+// an image. While the decode runs, and where it failed, it draws a
+// placeholder in the palette's surface. With `zoom` it is a viewer: a
+// pinch, the wheel and a double tap zoom it, and a drag moves it.
+ImageView :: @OpenVariant(View) {
+    entry: *ImageEntry;
+    fitMode: ImageFit = .fit;
+    zoom: ?*ImageZoom = null;
+    label: string = "";
+    placeholder: Color = palette().surface;
+    id: ElementId;
+
+    fit :: (self: *ImageView, proposal: ProposedSize) -> Size {
+        n := natural(self.entry) ?? {
+            return Size{ width = proposal.width ?? 0.0, height = proposal.height ?? 0.0 };
+        };
+        if w := proposal.width {
+            if h := proposal.height {
+                if self.fitMode == .fill or self.zoom != null { return Size{ width = w, height = h }; }
+                s := math.min(w / n.width, h / n.height);
+                return Size{ width = n.width * s, height = n.height * s };
+            }
+            return Size{ width = w, height = w * n.height / n.width };
+        }
+        if h := proposal.height { return Size{ width = h * n.width / n.height, height = h }; }
+        n
+    }
+
+    layout :: (self: *ImageView, bounds: Frame) {}
+
+    render :: (self: *ImageView, rc: *RenderContext, frame: Frame) {
+        rc.say(frame, .image(self.label));
+        e := self.entry;
+        if e.phase() != .ready {
+            rc.addRect(frame, self.placeholder);
+            return;
+        }
+        content := fitted(frame, e, self.fitMode);
+        shown := content;
+        if z := self.zoom {
+            w := content.size.width * z.scale;
+            h := content.size.height * z.scale;
+            shown = Frame.make(frame.midX() + z.offset.x - w * 0.5, frame.midY() + z.offset.y - h * 0.5, w, h);
+            declareZoom(rc, self.id.value, frame, content.size, z);
+        }
+        rc.pushClip(frame);
+        rc.addBitmap(shown, *e.bitmap);
+        rc.popClip();
+    }
+}
+
+// The size of the entry's image in points, a pixel each; null until it is
+// decoded.
+private natural :: (e: *ImageEntry) -> ?Size {
+    if e.phase() != .ready { return null; }
+    Size{ width = e.bitmap.width.(f32), height = e.bitmap.height.(f32) }
+}
+
+// Where the image stands in `frame` with no zoom: centred and scaled to fit
+// inside it or to cover it.
+private fitted :: (frame: Frame, e: *ImageEntry, mode: ImageFit) -> Frame {
+    w := e.bitmap.width.(f32);
+    h := e.bitmap.height.(f32);
+    sx := frame.size.width / w;
+    sy := frame.size.height / h;
+    s := if mode == .fit then math.min(sx, sy) else math.max(sx, sy);
+    Frame.make(frame.midX() - w * s * 0.5, frame.midY() - h * s * 0.5, w * s, h * s)
+}
+
+// The regions a viewer zooms and moves through.
+private declareZoom :: (rc: *RenderContext, id: u64, frame: Frame, content: Size, z: *ImageZoom) {
+    rc.pinchRegion(id, frame, mem.closure(|g: *PinchGesture|_{ z, frame, content } {
+        if g.phase == .began { z.startScale = z.scale; }
+        z.zoomAt(frame, content, g.midpoint, z.startScale * g.scale);
+    }));
+    rc.scrollRegion(id, frame, mem.closure(|g: *ScrollGesture|_{ z, frame, content } {
+        if g.phase != .wheel { return; }
+        // The wheel zooms around the middle of the frame.
+        z.zoomAt(frame, content, .{ x = frame.midX(), y = frame.midY() }, z.scale * math.exp(-g.delta.y / WHEEL_UNITS));
+    }));
+    rc.panRegion(id, frame, .any, mem.closure(|g: *PanGesture|_{ z, frame, content } {
+        if g.phase == .began { z.startOffset = z.offset; }
+        z.offset = z.startOffset.add(g.translation);
+        z.hold(frame, content);
+    }));
+    policy := mem.closure(|p: Point|_{ z } -> HitPolicy {
+        z.downAt = p;
+        .tap
+    });
+    rc.hitRegion(id, frame, policy, mem.closure(||_{ z, frame, content } {
+        now := context.fluentFrameNs;
+        if t := z.tapNs {
+            if now - t <= DOUBLE_TAP_NS and z.downAt.distance(z.tapAt) <= 24.0 {
+                z.tapNs = null;
+                if z.scale > z.least {
+                    z.zoomAt(frame, content, z.downAt, z.least);
+                    z.offset = .{ x = 0.0, y = 0.0 };
+                } else {
+                    z.zoomAt(frame, content, z.downAt, DOUBLE_TAP_SCALE);
+                }
+                return;
+            }
+        }
+        z.tapNs = now;
+        z.tapAt = z.downAt;
+    }));
+}
+
+// The image file `data` of `key`, decoded by `cache` and drawn by `fit`.
+imageView :: (cache: *ImageCache, key: string, data: string, fit: ImageFit = .fit, label: string = "", site: SiteId = siteOf(@caller)) -> ImageView {
+    ImageView{ entry = cache.load(key, data), fitMode = fit, label = label, id = elementId(site) }
+}
+
+// An image viewer: the image fitted into its frame, which a pinch, the
+// wheel and a double tap zoom and a drag moves.
+zoomImage :: (cache: *ImageCache, key: string, data: string, label: string = "", site: SiteId = siteOf(@caller)) -> ImageView {
+    z := useState(ImageZoom, .{}, site).ptr;
+    ImageView{ entry = cache.load(key, data), zoom = z, label = label, id = elementId(site) }
+}
+
+// An SVG icon drawn `size` points square in `color`, which is its
+// `currentColor`. It says `label` as an image, and nothing without one.
+IconView :: @OpenVariant(View) {
+    icon: *SvgIcon;
+    size: f32 = 24.0;
+    color: Color = palette().text;
+    label: ?string = null;
+
+    fit :: (self: *IconView, proposal: ProposedSize) -> Size => Size{ width = self.size, height = self.size };
+
+    layout :: (self: *IconView, bounds: Frame) {}
+
+    render :: (self: *IconView, rc: *RenderContext, frame: Frame) {
+        if l := self.label { rc.say(frame, .image(l)); }
+        dc := DrawContext.init(rc, frame);
+        self.icon.draw(*dc, Frame.make(0.0, 0.0, frame.size.width, frame.size.height), self.color);
+    }
+}
+
+icon :: (svg: *SvgIcon, size: f32 = 24.0, color: Color = palette().text, label: ?string = null) -> IconView =>
+    IconView{ icon = svg, size = size, color = color, label = label };

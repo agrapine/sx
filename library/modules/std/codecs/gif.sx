@@ -1,0 +1,309 @@
+// GIF decoding (GIF87a and GIF89a): every frame, composed on the logical
+// screen as a viewer shows it, with its delay.
+
+gif :: scope {
+    @import "modules/std/core.sx";
+    @import "modules/std/c.sx";
+    @import "modules/std/list.sx";
+    @import "modules/std/mem.sx";
+
+    Error :: error {
+        InvalidSignature;
+        TruncatedData;
+        InvalidData;
+    }
+
+    // One picture of the animation: the whole logical screen in RGBA, 8 bits
+    // a channel, rows top-down and tightly packed. A pixel that no frame
+    // drew yet is transparent.
+    Frame :: struct {
+        pixels: string;
+        // How long the frame shows, in milliseconds.
+        delayMs: i64;
+    }
+
+    // `frames` and the pixels of each come from `allocator`, through which
+    // `deinit` frees them. `loops` is how many times the animation plays,
+    // null for no end.
+    Image :: struct {
+        allocator: Allocator = context.allocator;
+        width: i64;
+        height: i64;
+        frames: []Frame;
+        loops: ?i64;
+
+        deinit :: (self: *Image) {
+            for f in self.frames { self.allocator.deallocBytes(f.pixels.ptr); }
+            self.allocator.deallocBytes(self.frames.ptr);
+        }
+    }
+
+    // Whether `data` opens as a GIF file does.
+    sniff :: (data: string) -> bool =>
+        data.len >= 6 and (data[0..6] == "GIF87a" or data[0..6] == "GIF89a");
+
+    // With `most`, the decode stops after that many frames and reads no
+    // more of the file.
+    decode :: (data: string, most: ?i64 = null) -> (Image, !Error) {
+        if data.len < 13 { raise .TruncatedData; }
+        if !sniff(data) { raise .InvalidSignature; }
+        width := u16At(data, 6);
+        height := u16At(data, 8);
+        if width < 1 or height < 1 { raise .InvalidData; }
+        flags := data[10].(i64);
+        at : i64 = 13;
+        global : string = "";
+        if (flags & 0x80) != 0 {
+            n := 3 * (1 << ((flags & 7) + 1));
+            if at + n > data.len { raise .TruncatedData; }
+            global = data[at..at + n];
+            at += n;
+        }
+
+        frames : List(Frame) = .{};
+        size := width * height * 4;
+        canvas := mem.alloc(context.allocator, u8, size);
+        c.memset(canvas.ptr, 0, size);
+        saved := mem.alloc(context.allocator, u8, size);
+        indices := mem.alloc(context.allocator, u8, size);
+        loops : ?i64 = 1;
+        delay : i64 = 0;
+        transparent : ?i64 = null;
+        disposal : i64 = 0;
+
+        failure : ?Error = null;
+        while failure == null {
+            if at >= data.len { failure = .TruncatedData; break; }
+            block := data[at];
+            at += 1;
+            if block == 0x3b { break; }
+            if block == 0x21 {
+                if at >= data.len { failure = .TruncatedData; break; }
+                label := data[at];
+                at += 1;
+                first := true;
+                while true {
+                    if at >= data.len { failure = .TruncatedData; break; }
+                    n := data[at].(i64);
+                    at += 1;
+                    if n == 0 { break; }
+                    if at + n > data.len { failure = .TruncatedData; break; }
+                    sub := data[at..at + n];
+                    if label == 0xf9 and first and n >= 4 {
+                        disposal = (sub[0].(i64) >> 2) & 7;
+                        delay = u16At(sub, 1) * 10;
+                        transparent = if (sub[0] & 1) != 0 then sub[3].(i64) else null;
+                    }
+                    if label == 0xff and first and n == 11 and (sub == "NETSCAPE2.0" or sub == "ANIMEXTS1.0") {
+                        if at + n + 4 <= data.len and data[at + n] >= 3 and data[at + n + 1] == 1 {
+                            count := u16At(data, at + n + 2);
+                            loops = if count == 0 then null else count + 1;
+                        }
+                    }
+                    first = false;
+                    at += n;
+                }
+                continue;
+            }
+            if block != 0x2c { failure = .InvalidData; break; }
+            if at + 9 > data.len { failure = .TruncatedData; break; }
+            fx := u16At(data, at);
+            fy := u16At(data, at + 2);
+            fw := u16At(data, at + 4);
+            fh := u16At(data, at + 6);
+            fflags := data[at + 8].(i64);
+            at += 9;
+            palette := global;
+            if (fflags & 0x80) != 0 {
+                n := 3 * (1 << ((fflags & 7) + 1));
+                if at + n > data.len { failure = .TruncatedData; break; }
+                palette = data[at..at + n];
+                at += n;
+            }
+            if at >= data.len { failure = .TruncatedData; break; }
+            minCode := data[at].(i64);
+            at += 1;
+            if minCode < 1 or minCode > 11 { failure = .InvalidData; break; }
+            if fw * fh > size { failure = .InvalidData; break; }
+            pixels := indices[0..fw * fh];
+            at = lzw(data, at, minCode, pixels) ?? { failure = .TruncatedData; break; };
+
+            if disposal == 3 { c.memcpy(saved.ptr, canvas.ptr, size); }
+            interlaced := (fflags & 0x40) != 0;
+            row : i64 = 0;
+            pass : i64 = 0;
+            for r in 0..fh {
+                y := fy + row;
+                if y < height {
+                    for col in 0..fw {
+                        x := fx + col;
+                        if x >= width { break; }
+                        k := pixels[r * fw + col].(i64);
+                        if t := transparent { if k == t { continue; } }
+                        o := (y * width + x) * 4;
+                        if 3 * k + 2 < palette.len {
+                            canvas[o] = palette[3 * k];
+                            canvas[o + 1] = palette[3 * k + 1];
+                            canvas[o + 2] = palette[3 * k + 2];
+                            canvas[o + 3] = 255;
+                        }
+                    }
+                }
+                if interlaced {
+                    row += interlaceStep(pass);
+                    while row >= fh and pass < 3 {
+                        pass += 1;
+                        row = interlaceStart(pass);
+                    }
+                } else {
+                    row += 1;
+                }
+            }
+            shown := mem.alloc(context.allocator, u8, size);
+            c.memcpy(shown.ptr, canvas.ptr, size);
+            frames.append(.{ pixels = shown, delayMs = delay });
+            if m := most { if frames.len >= m { break; } }
+
+            if disposal == 2 {
+                for y in fy..math_min(fy + fh, height) {
+                    for x in fx..math_min(fx + fw, width) {
+                        o := (y * width + x) * 4;
+                        canvas[o] = 0;
+                        canvas[o + 1] = 0;
+                        canvas[o + 2] = 0;
+                        canvas[o + 3] = 0;
+                    }
+                }
+            } else if disposal == 3 {
+                c.memcpy(canvas.ptr, saved.ptr, size);
+            }
+            transparent = null;
+            disposal = 0;
+            delay = 0;
+        }
+        context.allocator.deallocBytes(canvas.ptr);
+        context.allocator.deallocBytes(saved.ptr);
+        context.allocator.deallocBytes(indices.ptr);
+        if failure == null and frames.len == 0 { failure = .InvalidData; }
+        if e := failure {
+            for f in frames.items { context.allocator.deallocBytes(f.pixels.ptr); }
+            frames.deinit();
+            raise e;
+        }
+        .{ allocator = context.allocator, width = width, height = height, frames = frames.items, loops = loops }
+    }
+
+    private math_min :: (a: i64, b: i64) -> i64 => if a < b then a else b;
+
+    private u16At :: (data: string, at: i64) -> i64 => data[at].(i64) | (data[at + 1].(i64) << 8);
+
+    private interlaceStart :: (pass: i64) -> i64 {
+        if pass == 1 { return 4; }
+        if pass == 2 { return 2; }
+        if pass == 3 { return 1; }
+        0
+    }
+
+    private interlaceStep :: (pass: i64) -> i64 {
+        if pass == 0 or pass == 1 { return 8; }
+        if pass == 2 { return 4; }
+        2
+    }
+
+    // Decodes the LZW sub-blocks at `start` into `out`, and gives the offset
+    // past the block terminator, or null where the data ends first. Codes
+    // past the end of `out` are dropped, and pixels the data leaves out
+    // stay 0.
+    private lzw :: (data: string, start: i64, minCode: i64, out: []u8) -> ?i64 {
+        prefix : [4096]u16 = ---;
+        suffix : [4096]u8 = ---;
+        firsts : [4096]u8 = ---;
+        stack : [4097]u8 = ---;
+        clear := 1 << minCode;
+        eoi := clear + 1;
+        for k in 0..clear {
+            suffix[k] = k.(u8);
+            firsts[k] = k.(u8);
+            prefix[k] = 0;
+        }
+        codeSize := minCode + 1;
+        avail := clear + 2;
+        old : ?i64 = null;
+        bits : i64 = 0;
+        count : i64 = 0;
+        written : i64 = 0;
+        at := start;
+        left : i64 = 0;
+        done := false;
+        c.memset(out.ptr, 0, out.len);
+        while !done {
+            if left == 0 {
+                if at >= data.len { return null; }
+                left = data[at].(i64);
+                at += 1;
+                if left == 0 { break; }
+                if at + left > data.len { return null; }
+            }
+            bits |= data[at].(i64) << count;
+            at += 1;
+            left -= 1;
+            count += 8;
+            while count >= codeSize and !done {
+                code := bits & ((1 << codeSize) - 1);
+                bits >>= codeSize;
+                count -= codeSize;
+                if code == clear {
+                    codeSize = minCode + 1;
+                    avail = clear + 2;
+                    old = null;
+                    continue;
+                }
+                if code == eoi { done = true; break; }
+                prev := old ?? {
+                    if code >= clear { done = true; break; }
+                    if written < out.len { out[written] = code.(u8); written += 1; }
+                    old = code;
+                    continue;
+                };
+                current := code;
+                depth : i64 = 0;
+                if code >= avail {
+                    if code > avail { done = true; break; }
+                    stack[depth] = firsts[prev];
+                    depth += 1;
+                    code = prev;
+                }
+                while code >= clear {
+                    stack[depth] = suffix[code];
+                    depth += 1;
+                    code = prefix[code].(i64);
+                }
+                stack[depth] = code.(u8);
+                depth += 1;
+                while depth > 0 {
+                    depth -= 1;
+                    if written < out.len { out[written] = stack[depth]; written += 1; }
+                }
+                if avail < 4096 {
+                    prefix[avail] = prev.(u16);
+                    suffix[avail] = code.(u8);
+                    firsts[avail] = firsts[prev];
+                    avail += 1;
+                    if avail == (1 << codeSize) and codeSize < 12 { codeSize += 1; }
+                }
+                old = current;
+            }
+        }
+        if !done { return at; }
+        while true {
+            if left > 0 { at += left; left = 0; }
+            if at >= data.len { return null; }
+            n := data[at].(i64);
+            at += 1;
+            if n == 0 { break; }
+            left = n;
+            if at + left > data.len { return null; }
+        }
+        at
+    }
+}
