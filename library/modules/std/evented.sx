@@ -1514,6 +1514,9 @@ evented :: scope {
 
         netAccept :: (self: *Core, server: i64) -> (NetSocket, !OpErr) {
             self.checkCancel() catch { raise .Canceled; };
+            inline if @host.os == .linux {
+                if s := try ringAccept(self, server) { return s; }
+            }
             while true {
                 if sysio.readyNow(server, .read) {
                     if s := try sysio.acceptOnce(self, server, true) { return s; }
@@ -1534,6 +1537,9 @@ evented :: scope {
         }
 
         connectFiber :: (self: *Core, fd: i32, address: *NetAddress, deadlineNs: ?i64) -> !OpErr {
+            inline if @host.os == .linux {
+                if try ringConnect(self, fd, address, deadlineNs) { return; }
+            }
             if try sysio.connectStart(self, fd, address) { return; }
             r := self.parkFd(fd, .write, deadlineNs) catch { raise .Canceled; };
             if r == .timedOut { raise .Timeout; }
@@ -1898,6 +1904,7 @@ evented :: scope {
         @import "modules/std/fs/posix_abi.sx";
 
         ECANCELED_UR :i32: 125;
+        ETIMEDOUT_UR :i32: 110;
 
         // Whether `ringRun` of `opcode` runs on the ring of the current
         // worker: a fiber calls it, and the kernel of the ring runs `opcode`.
@@ -1916,6 +1923,13 @@ evented :: scope {
         // cancellation point. A fiber of a local worker parks on no wait
         // list: the loop reads the fiber from `op.waiter` and makes it ready.
         ringRun :: (core: *Core, e: ur.Sqe) -> (?i32, !OpErr.Canceled) {
+            return try ringRunUntil(core, e, null);
+        }
+
+        // `ringRun` that cancels the operation at `deadlineNs`: a completion
+        // that the cancel ends gives -ETIMEDOUT. Only a fiber of a local
+        // worker passes a deadline.
+        ringRunUntil :: (core: *Core, e: ur.Sqe, deadlineNs: ?i64) -> (?i32, !OpErr.Canceled) {
             f := currentFiber(core) ?? { return null; };
             w := currentWorker();
             if takeRequest(f) { raise .Canceled; }
@@ -1924,21 +1938,32 @@ evented :: scope {
             cancelable := core.mode == .pinned and f.protection == .unblocked;
             if core.mode == .pinned and w.local {
                 canceled := false;
+                timedOut := false;
+                end := deadlineNs;
                 while op.done == 0 {
                     op.waiter = f;
-                    holdLocal(w, f, null, cancelable);
+                    holdLocal(w, f, end, cancelable);
                     switchOutLocal(w, f);
                     op.waiter = null;
-                    if op.done == 0 and cancelable and takeRequest(f) {
+                    if op.done != 0 { break; }
+                    if cancelable and takeRequest(f) {
                         w.loop.cancelOp(*op);
                         cancelable = false;
                         canceled = true;
+                        end = null;
+                    } else if d := end {
+                        if park.monoNs() >= d {
+                            w.loop.cancelOp(*op);
+                            timedOut = true;
+                            end = null;
+                        }
                     }
                 }
                 if canceled {
                     if op.res == -ECANCELED_UR { raise .Canceled; }
                     core.recancel();
                 }
+                if timedOut and op.res == -ECANCELED_UR { return -ETIMEDOUT_UR; }
                 return op.res;
             }
             while @atomicLoad(u32, *op.done, .acquire) == 0 {
@@ -2009,6 +2034,45 @@ evented :: scope {
         // The kernel takes the length of a RECV or a SEND as a signed int and
         // caps one transfer at MAX_RW_COUNT.
         RING_LEN_MAX :i64: 0x7ffff000;
+
+        SOCK_NONBLOCK_UR :u32: 0x800;
+        SOCK_CLOEXEC_UR  :u32: 0x80000;
+
+        // Accepts a connection of `server` on the ring of the current worker:
+        // the kernel waits for it. The new socket is non-blocking and
+        // close-on-exec. Null where the caller is no fiber of a `.pinned`
+        // worker on io_uring, and where the completion is EAGAIN.
+        ringAccept :: (core: *Core, server: i64) -> (?NetSocket, !OpErr) {
+            if core.mode != .pinned or !ringReady(core, ur.IORING_OP_ACCEPT) { return null; }
+            while true {
+                a : NetAddress = .{};
+                a.len = 128;
+                r := try ringRun(core, .{ opcode = ur.IORING_OP_ACCEPT, fd = sysio.fdOf(server), addr = @reinterpret(usize, *a.buf[0]).(u64), off = @reinterpret(usize, *a.len).(u64), opFlags = SOCK_NONBLOCK_UR | SOCK_CLOEXEC_UR }) ?? { return null; };
+                if r >= 0 { return NetSocket{ handle = r.(i64), address = a }; }
+                if r == -posix.EAGAIN { return null; }
+                if r != -posix.ECONNABORTED and r != -posix.EINTR { raise sysio.netErrOf(-r); }
+                core.checkCancel() catch { raise .Canceled; };
+            }
+            return null;
+        }
+
+        // Connects `fd` to `address` on the ring of the current worker. False
+        // where the caller is no fiber of a `.pinned` worker on io_uring, and
+        // for a deadline where the worker is not local: the caller then runs
+        // the connect syscall.
+        ringConnect :: (core: *Core, fd: i32, address: *NetAddress, deadlineNs: ?i64) -> (bool, !OpErr) {
+            if core.mode != .pinned or !ringReady(core, ur.IORING_OP_CONNECT) { return false; }
+            if deadlineNs != null and !currentWorker().local { return false; }
+            r := try ringRunUntil(core, .{ opcode = ur.IORING_OP_CONNECT, fd = fd, addr = @reinterpret(usize, *address.buf[0]).(u64), off = address.len.(u64) }, deadlineNs) ?? { return false; };
+            if r == 0 { return true; }
+            if r == -posix.EINPROGRESS {
+                w := core.parkFd(fd, .write, deadlineNs) catch { raise .Canceled; };
+                if w == .timedOut { raise .Timeout; }
+                try sysio.connectResult(fd);
+                return true;
+            }
+            raise sysio.netErrOf(-r);
+        }
 
         ringLen :: (n: i64) -> u32 {
             return if n > RING_LEN_MAX then RING_LEN_MAX.(u32) else n.(u32);
