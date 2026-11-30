@@ -544,6 +544,7 @@ struct AssemblerArgs {
     std::string cpu;
     std::vector<std::string> features;
     std::vector<std::string> include_dirs;
+    bool no_exec_stack = false;
 };
 
 static AssemblerArgs parseAssemblerArgs(const llvm::opt::ArgStringList &cc1as_args) {
@@ -556,6 +557,7 @@ static AssemblerArgs parseAssemblerArgs(const llvm::opt::ArgStringList &cc1as_ar
         else if (arg == "-target-feature" && has_value) out.features.push_back(cc1as_args[++i]);
         else if (arg == "-I" && has_value) out.include_dirs.push_back(cc1as_args[++i]);
         else if (arg.starts_with("-I")) out.include_dirs.push_back(arg.drop_front(2).str());
+        else if (arg == "-mnoexecstack") out.no_exec_stack = true;
     }
     return out;
 }
@@ -590,6 +592,7 @@ static LLVMMemoryBufferRef assembleToObject(std::unique_ptr<llvm::MemoryBuffer> 
     src_mgr.setIncludeDirs(as.include_dirs);
 
     llvm::MCTargetOptions mc_options;
+    mc_options.MCNoExecStack = as.no_exec_stack;
     std::unique_ptr<llvm::MCRegisterInfo> mri(target->createMCRegInfo(triple));
     std::unique_ptr<llvm::MCAsmInfo> mai(target->createMCAsmInfo(*mri, triple, mc_options));
     std::unique_ptr<llvm::MCSubtargetInfo> sti(
@@ -600,12 +603,13 @@ static LLVMMemoryBufferRef assembleToObject(std::unique_ptr<llvm::MemoryBuffer> 
         return nullptr;
     }
 
+    // The context points to the object file info, so the info outlives it.
+    std::unique_ptr<llvm::MCObjectFileInfo> mofi;
     llvm::MCContext mc_ctx(triple, mai.get(), mri.get(), sti.get(), &src_mgr, &mc_options);
     mc_ctx.setDiagnosticHandler(
         [&first_error](const llvm::SMDiagnostic &diag, bool, const llvm::SourceMgr &,
                        std::vector<const llvm::MDNode *> &) { first_error.note(diag); });
-    std::unique_ptr<llvm::MCObjectFileInfo> mofi(
-        target->createMCObjectFileInfo(mc_ctx, /*PIC=*/true));
+    mofi.reset(target->createMCObjectFileInfo(mc_ctx, /*PIC=*/true));
     mc_ctx.setObjectFileInfo(mofi.get());
 
     llvm::SmallVector<char, 0> obj_buf;

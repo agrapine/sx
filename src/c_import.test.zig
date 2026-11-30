@@ -292,6 +292,37 @@ fn compilesForCpu(triple: [*:0]const u8, source: []const u8, cpu: ?[*:0]const u8
     return true;
 }
 
+fn exportsSymbol(obj: llvm.c.LLVMMemoryBufferRef, name: []const u8) !bool {
+    var err_msg: [*c]u8 = null;
+    const list = llvm.c.sx_clang_object_exported_symbols(obj, &err_msg);
+    if (list == null) {
+        std.c.free(err_msg);
+        return error.NotAnObject;
+    }
+    defer llvm.c.sx_clang_free_symbol_list(list);
+    for (0..@intCast(list.*.num_names)) |i| {
+        if (std.mem.eql(u8, std.mem.span(list.*.names[i]), name)) return true;
+    }
+    return false;
+}
+
+fn hasSection(obj: llvm.c.LLVMMemoryBufferRef, name: []const u8) !bool {
+    var err_msg: [*c]u8 = null;
+    const binary = llvm.c.LLVMCreateBinary(obj, null, &err_msg);
+    if (binary == null) {
+        llvm.c.LLVMDisposeMessage(err_msg);
+        return error.NotAnObject;
+    }
+    defer llvm.c.LLVMDisposeBinary(binary);
+    const it = llvm.c.LLVMObjectFileCopySectionIterator(binary);
+    defer llvm.c.LLVMDisposeSectionIterator(it);
+    while (llvm.c.LLVMObjectFileIsSectionIteratorAtEnd(binary, it) == 0) : (llvm.c.LLVMMoveToNextSection(it)) {
+        const section = llvm.c.LLVMGetSectionName(it) orelse continue;
+        if (std.mem.eql(u8, std.mem.span(section), name)) return true;
+    }
+    return false;
+}
+
 test "@import c compiles a source for the --cpu CPU" {
     const needs_avx2 =
         \\#ifndef __AVX2__
@@ -312,4 +343,45 @@ test "an AArch64 --cpu gives the features of the CPU to the C compile" {
     ;
     try std.testing.expect(!try compilesForCpu("aarch64-linux-gnu", needs_aes, null));
     try std.testing.expect(try compilesForCpu("aarch64-linux-gnu", needs_aes, "neoverse-n1"));
+}
+
+test "a .S source goes through the preprocessor and a .s source does not" {
+    const source =
+        \\#define ENTRY sx_entry
+        \\.text
+        \\.globl ENTRY
+        \\ENTRY:
+        \\  ret
+        \\
+    ;
+    const args: []const [*c]const u8 = &.{ "-target", "x86_64-linux-gnu" };
+    const preprocessed = try compileSource("entry.S", source, args, null);
+    try std.testing.expect(preprocessed != null);
+    defer llvm.c.LLVMDisposeMemoryBuffer(preprocessed);
+    try std.testing.expect(try exportsSymbol(preprocessed, "sx_entry"));
+    try std.testing.expect(!try exportsSymbol(preprocessed, "ENTRY"));
+
+    const as_written = try compileSource("entry.s", source, args, null);
+    try std.testing.expect(as_written != null);
+    defer llvm.c.LLVMDisposeMemoryBuffer(as_written);
+    try std.testing.expect(try exportsSymbol(as_written, "ENTRY"));
+}
+
+test "an assembly source with --noexecstack marks the stack not executable" {
+    const source =
+        \\.text
+        \\.globl sx_entry
+        \\sx_entry:
+        \\  ret
+        \\
+    ;
+    const plain = try compileSource("entry.s", source, &.{ "-target", "x86_64-linux-gnu" }, null);
+    try std.testing.expect(plain != null);
+    defer llvm.c.LLVMDisposeMemoryBuffer(plain);
+    try std.testing.expect(!try hasSection(plain, ".note.GNU-stack"));
+
+    const no_exec_stack = try compileSource("entry.s", source, &.{ "-target", "x86_64-linux-gnu", "-Wa,--noexecstack" }, null);
+    try std.testing.expect(no_exec_stack != null);
+    defer llvm.c.LLVMDisposeMemoryBuffer(no_exec_stack);
+    try std.testing.expect(try hasSection(no_exec_stack, ".note.GNU-stack"));
 }
