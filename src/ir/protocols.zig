@@ -123,15 +123,15 @@ pub const ProtocolResolver = struct {
     }
 
     pub fn protocolConcreteKey(self: ProtocolResolver, proto_ty: ?TypeId, p_name: []const u8, ty: TypeId) lower.ProtocolConcreteKey {
-        const key = self.protocolKey(proto_ty, p_name);
-        return .{ .protocol = key.protocol, .protocol_name = key.protocol_name, .concrete = ty };
-    }
-
-    pub fn protocolKey(self: ProtocolResolver, proto_ty: ?TypeId, p_name: []const u8) lower.ProtocolKey {
         return .{
             .protocol = proto_ty orelse .unresolved,
             .protocol_name = self.l.module.types.internString(p_name),
+            .concrete = ty,
         };
+    }
+
+    pub fn protocolKey(self: ProtocolResolver, proto_ty: ?TypeId, p_name: []const u8) lower.ProtocolKey {
+        return .{ .protocol = proto_ty, .protocol_name = self.l.module.types.internString(p_name) };
     }
 
     /// Is an `impl <p_name> for <ty>` DECLARATION recorded for this pair? The

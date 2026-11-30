@@ -770,15 +770,22 @@ pub const ProtocolDispatch = struct {
     /// One entry per dispatchable method, in slot order.
     dispatched: []bool,
     /// In the order of each pair's first erasure.
-    vtables: std.ArrayList(ConcreteVtable) = .empty,
+    vtables: std.ArrayList(*ConcreteVtable) = .empty,
 };
 
 /// The slots of one concrete type's vtable, with the pair its thunks are for.
 pub const ConcreteVtable = struct {
+    dispatch: *const ProtocolDispatch,
     proto_ty: TypeId,
     concrete_type_name: []const u8,
     concrete_ty: TypeId,
+    /// The thunk at each slot, null at a slot that no call dispatches. A
+    /// non-null slot's concrete method is lowered. The vtable global's
+    /// initializer shares the slice.
     slots: []?FuncId,
+    /// The slots whose fill is lowering the concrete method. A call or an
+    /// erasure in that method does not fill the slot again.
+    filling: []bool,
 };
 
 fn protocolDispatchOf(self: *Lowering, key: lower.ProtocolKey, methods: []const ProtocolMethodInfo) *ProtocolDispatch {
@@ -802,77 +809,82 @@ fn slotMethod(methods: []const ProtocolMethodInfo, slot: usize) ProtocolMethodIn
     unreachable;
 }
 
-/// Put the thunk of `method` at `slot` of `vt`. Making the thunk lowers the
-/// concrete method, which can dispatch other slots and erase other pairs, so
-/// the lists of `protocol_dispatch` can grow under the call. A thunk whose body
-/// ended while the fold awaits returns to its stub with the attempt, and the
-/// slot stays null for the next attempt to fill.
-fn fillSlot(self: *Lowering, vt: ConcreteVtable, proto_name: []const u8, method: ProtocolMethodInfo, slot: usize) void {
-    const thunk = self.createProtocolThunk(vt.proto_ty, proto_name, vt.concrete_type_name, vt.concrete_ty, method);
-    if (self.expansion.awaiting()) {
-        self.awaited_bodies.append(self.alloc, thunk) catch @panic("out of memory");
-        _ = self.poisons_before_error.remove(thunk);
-        return;
-    }
+/// Put the thunk of `method` at `slot` of `vt`, when the slot is null and no
+/// fill of it is lowering the concrete method now. The concrete method is
+/// lowered first: it can dispatch other slots and erase other pairs, so the
+/// lists of `protocol_dispatch` can grow under the call. A fill that ends while
+/// the fold awaits makes no thunk.
+fn fillSlot(self: *Lowering, vt: *ConcreteVtable, proto_name: []const u8, method: ProtocolMethodInfo, slot: usize) void {
+    if (vt.slots[slot] != null or vt.filling[slot]) return;
+    vt.filling[slot] = true;
+    defer vt.filling[slot] = false;
+    const concrete = ensureDispatchedMethod(self, vt.proto_ty, proto_name, vt.concrete_type_name, vt.concrete_ty, method.name);
+    if (self.expansion.awaiting()) return;
+    const thunk = self.createProtocolThunk(vt.proto_ty, proto_name, vt.concrete_type_name, vt.concrete_ty, method, concrete);
     vt.slots[slot] = thunk;
+    if (self.expansion.folding) self.fold_bodies.append(self.alloc, .{ .thunk = .{ .func = thunk, .vtable = vt, .slot = slot } }) catch @panic("out of memory");
 }
 
-/// Fill each null slot of `vt` that a call dispatches, and lower again each
-/// method a fold returned to its stub.
-fn completeVtable(self: *Lowering, vt: ConcreteVtable, pd: ProtocolDeclInfo, dispatched: []const bool) void {
-    for (vt.slots, 0..) |thunk, slot| {
-        const method = slotMethod(pd.methods, slot);
-        if (thunk != null) {
-            _ = ensureDispatchedMethod(self, vt.proto_ty, pd.name, vt.concrete_type_name, vt.concrete_ty, method.name);
-        } else if (dispatched[slot]) fillSlot(self, vt, pd.name, method, slot);
+/// Fill each null slot of `vt` that a call dispatches, until the fold awaits.
+fn completeVtable(self: *Lowering, vt: *ConcreteVtable, pd: ProtocolDeclInfo, dispatched: []const bool) void {
+    var slot: usize = 0;
+    for (pd.methods) |method| {
+        if (!method.dispatchable) continue;
+        defer slot += 1;
+        if (self.expansion.awaiting()) return;
+        if (dispatched[slot]) fillSlot(self, vt, pd.name, method, slot);
     }
 }
 
 /// Record that a call reads `slot` of `proto_ty`'s vtables, and put the slot's
-/// thunk into each vtable that exists. A vtable made later gets it at once. A
-/// call lowered while the fold awaits is lowered again, so it records nothing.
+/// thunk into each vtable that exists. A vtable made later gets it at once.
+/// Outside a fold, each vtable of a slot that is dispatched already holds its
+/// thunk. In a fold, it records the body that holds the call: an attempt that
+/// returns a thunk to its stub returns each body that calls through the
+/// thunk's slot. A call lowered while the fold awaits is lowered again, so it
+/// records nothing.
 fn markDispatched(self: *Lowering, proto_ty: TypeId, pd: ProtocolDeclInfo, slot: usize) void {
     if (self.expansion.awaiting()) return;
     const identity_ty: ?TypeId = if (self.protocol_ast_by_type.contains(proto_ty)) proto_ty else null;
     const d = protocolDispatchOf(self, self.protocolResolver().protocolKey(identity_ty, pd.name), pd.methods);
+    const was = d.dispatched[slot];
+    if (was and !self.expansion.scheduled()) return;
+    if (self.expansion.folding) if (self.builder.cursor.func) |func|
+        self.fold_dispatches.append(self.alloc, .{ .func = func, .dispatch = d, .slot = slot }) catch @panic("out of memory");
     d.dispatched[slot] = true;
     const method = slotMethod(pd.methods, slot);
     var i: usize = 0;
-    while (i < d.vtables.items.len) : (i += 1) {
-        const vt = d.vtables.items[i];
-        if (vt.slots[slot] != null) {
-            _ = ensureDispatchedMethod(self, vt.proto_ty, pd.name, vt.concrete_type_name, vt.concrete_ty, method.name);
-        } else fillSlot(self, vt, pd.name, method, slot);
-    }
+    while (i < d.vtables.items.len and !self.expansion.awaiting()) : (i += 1)
+        fillSlot(self, d.vtables.items[i], pd.name, method, slot);
+    if (self.expansion.awaiting()) d.dispatched[slot] = was;
 }
 
 /// Get or create the vtable slots of a (protocol, concrete_type) pair: one
 /// entry per dispatchable method, the thunk where a call dispatches the slot
 /// and null elsewhere. A slot that a call dispatches later gets its thunk then,
-/// in this same slice. Outside a wait, `completeVtable` runs on the slots.
+/// in this same slice.
 pub fn getOrCreateThunks(self: *Lowering, proto_ty: TypeId, concrete_type_name: []const u8, concrete_ty: TypeId) []const ?FuncId {
     const pd = self.getProtocolInfo(proto_ty) orelse return &.{};
     const identity_ty: ?TypeId = if (self.protocol_ast_by_type.contains(proto_ty)) proto_ty else null;
     const key = self.protocolResolver().protocolConcreteKey(identity_ty, pd.name, concrete_ty);
-    const d = protocolDispatchOf(self, key.protocolKey(), pd.methods);
-    const vt: ConcreteVtable = .{
-        .proto_ty = proto_ty,
-        .concrete_type_name = concrete_type_name,
-        .concrete_ty = concrete_ty,
-        .slots = self.protocol_thunk_map.get(key) orelse blk: {
-            // The slots are registered before any thunk is made: a concrete
-            // method lowered for a slot can erase this pair again.
-            const slots = self.alloc.alloc(?FuncId, d.dispatched.len) catch @panic("out of memory");
-            @memset(slots, null);
-            self.protocol_thunk_map.put(key, slots) catch @panic("out of memory");
-            d.vtables.append(self.alloc, .{
-                .proto_ty = proto_ty,
-                .concrete_type_name = self.alloc.dupe(u8, concrete_type_name) catch @panic("out of memory"),
-                .concrete_ty = concrete_ty,
-                .slots = slots,
-            }) catch @panic("out of memory");
-            break :blk slots;
-        },
+    const d = protocolDispatchOf(self, self.protocolResolver().protocolKey(identity_ty, pd.name), pd.methods);
+    const vt = self.protocol_thunk_map.get(key) orelse blk: {
+        const slots = self.alloc.alloc(?FuncId, d.dispatched.len) catch @panic("out of memory");
+        @memset(slots, null);
+        const filling = self.alloc.alloc(bool, d.dispatched.len) catch @panic("out of memory");
+        @memset(filling, false);
+        const vt = self.alloc.create(ConcreteVtable) catch @panic("out of memory");
+        vt.* = .{
+            .dispatch = d,
+            .proto_ty = proto_ty,
+            .concrete_type_name = self.alloc.dupe(u8, concrete_type_name) catch @panic("out of memory"),
+            .concrete_ty = concrete_ty,
+            .slots = slots,
+            .filling = filling,
+        };
+        self.protocol_thunk_map.put(key, vt) catch @panic("out of memory");
+        d.vtables.append(self.alloc, vt) catch @panic("out of memory");
+        break :blk vt;
     };
     if (!self.expansion.awaiting()) completeVtable(self, vt, pd, d.dispatched);
     return vt.slots;
@@ -1139,8 +1151,8 @@ fn emitDefaultContextGlobalImpl(self: *Lowering, mode: enum { early, final }) vo
 }
 
 /// Create a thunk function: __thunk_ConcreteType_Protocol_method(ctx: *void, args...) -> ret
-/// The thunk calls ConcreteType.method(ctx, args...).
-pub fn createProtocolThunk(self: *Lowering, proto_ty: TypeId, proto_name: []const u8, concrete_type_name: []const u8, concrete_ty: TypeId, method: ProtocolMethodInfo) FuncId {
+/// The thunk calls `selected_fid`, the lowered ConcreteType.method(ctx, args...).
+pub fn createProtocolThunk(self: *Lowering, proto_ty: TypeId, proto_name: []const u8, concrete_type_name: []const u8, concrete_ty: TypeId, method: ProtocolMethodInfo, selected_fid: ?FuncId) FuncId {
     // Build params: [__sx_ctx]? + ctx: *void + method params.
     // Thunks are sx-side functions, so they get the implicit __sx_ctx
     // at slot 0 when it's enabled program-wide. The concrete protocol
@@ -1177,8 +1189,6 @@ pub fn createProtocolThunk(self: *Lowering, proto_ty: TypeId, proto_name: []cons
     if (thunk_has_ctx) self.current_ctx_ref = Ref.fromIndex(0);
     const entry_block = self.builder.appendBlock(self.module.types.internString("entry"), &.{});
     self.builder.switchToBlock(entry_block);
-
-    const selected_fid = ensureDispatchedMethod(self, proto_ty, proto_name, concrete_type_name, concrete_ty, method.name);
 
     // Call the concrete method: ConcreteType.method(__sx_ctx?, ctx, args...).
     // The concrete method is itself an sx function that takes the

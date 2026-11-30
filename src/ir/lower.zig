@@ -211,16 +211,14 @@ pub const ProtocolConcreteKey = struct {
     protocol: TypeId,
     protocol_name: types.StringId,
     concrete: TypeId,
-
-    pub fn protocolKey(key: ProtocolConcreteKey) ProtocolKey {
-        return .{ .protocol = key.protocol, .protocol_name = key.protocol_name };
-    }
 };
 
-/// The protocol of a `ProtocolConcreteKey`: the identity that a call through
-/// an erased value dispatches on.
+/// The identity that a call through an erased value dispatches on.
 pub const ProtocolKey = struct {
-    protocol: TypeId,
+    /// Exact nullary-protocol nominal identity. A parameterized runtime
+    /// instance has none, and its canonical mangled `protocol_name` tells it
+    /// apart.
+    protocol: ?TypeId,
     protocol_name: types.StringId,
 };
 
@@ -726,6 +724,8 @@ pub const FoldBody = union(enum) {
     lambda: struct { func: FuncId, key: LambdaKey },
     /// A compile-time evaluation's wrapper: its reader lowers a new one.
     wrapper: FuncId,
+    /// A protocol thunk: its vtable slot is null until a fill makes it again.
+    thunk: struct { func: FuncId, vtable: *lower_protocol.ConcreteVtable, slot: usize },
     /// A `@run` module constant: it leaves the program index, and its global
     /// no longer runs `wrapper`, which has a record of its own.
     constant: struct { declaration: imports_mod.DeclId, global: inst_mod.GlobalId, wrapper: FuncId },
@@ -737,6 +737,7 @@ pub const FoldBody = union(enum) {
             .instance => |i| i.func,
             .lambda => |l| l.func,
             .wrapper => |f| f,
+            .thunk => |t| t.func,
             .constant => |c| c.wrapper,
         };
     }
@@ -749,10 +750,19 @@ pub const FoldRefusal = struct {
     func: FuncId,
 };
 
+/// A call through a protocol that a fold attempt lowered before its first
+/// wait: the body that holds it, and the slot it reads.
+pub const FoldDispatch = struct {
+    func: FuncId,
+    dispatch: *const lower_protocol.ProtocolDispatch,
+    slot: usize,
+};
+
 /// Where a fold attempt's records begin.
 pub const FoldMark = struct {
     bodies: usize,
     refusals: usize,
+    dispatches: usize,
 };
 
 /// A top-level nominal author's location: its declaring environment when
@@ -829,8 +839,8 @@ pub const Lowering = struct {
     /// result as the success of `(R, !error {})`: the callable a `!$E` bound
     /// takes from a callable with no channel.
     lifted_callables: std.AutoHashMap(TypeId, TypeId),
-    /// Lambdas, compile-time evaluation wrappers and protocol thunks whose
-    /// body ended while the current fold attempt awaited.
+    /// Lambdas and compile-time evaluation wrappers whose body ended while
+    /// the current fold attempt awaited.
     awaited_bodies: std.ArrayList(FuncId) = .empty,
     /// The `poison`s each function's body holds that were emitted while no
     /// error stood.
@@ -841,6 +851,9 @@ pub const Lowering = struct {
     /// The refusals of a return nothing typed that the fold attempts in
     /// progress reported before their first wait.
     fold_refusals: std.ArrayList(FoldRefusal) = .empty,
+    /// The calls through a protocol that the fold attempts in progress lowered
+    /// before their first wait.
+    fold_dispatches: std.ArrayList(FoldDispatch) = .empty,
     /// The slot of each lambda a fold attempt returned to its stub, by its
     /// literal and the body forming it.
     returned_lambdas: std.AutoHashMapUnmanaged(LambdaKey, FuncId) = .empty,
@@ -1369,9 +1382,7 @@ pub const Lowering = struct {
     /// returning it); this map carries the full value Ref so a lowering-time
     /// consumer can read the whole bound value (`comptimeValueRefNamed`).
     comptime_value_ref_bindings: ?std.StringHashMap(Ref) = null,
-    /// The thunk at each slot of a pair's vtable, null at a slot that no call
-    /// dispatches. The vtable global's initializer shares the slice.
-    protocol_thunk_map: std.AutoHashMap(ProtocolConcreteKey, []?FuncId),
+    protocol_thunk_map: std.AutoHashMap(ProtocolConcreteKey, *lower_protocol.ConcreteVtable),
     protocol_dispatch: std.AutoHashMap(ProtocolKey, *lower_protocol.ProtocolDispatch),
     protocol_vtable_type_map: std.StringHashMap(TypeId), // protocol name → vtable struct TypeId
     protocol_vtable_type_by_type: std.AutoHashMap(TypeId, TypeId),
@@ -2309,7 +2320,7 @@ pub const Lowering = struct {
             .struct_instance_bindings = std.StringHashMap(InstanceBindings).init(module.alloc),
             .struct_instance_template = std.StringHashMap([]const u8).init(module.alloc),
             .struct_instance_author = std.StringHashMap(*const ast.StructDecl).init(module.alloc),
-            .protocol_thunk_map = std.AutoHashMap(ProtocolConcreteKey, []?FuncId).init(module.alloc),
+            .protocol_thunk_map = std.AutoHashMap(ProtocolConcreteKey, *lower_protocol.ConcreteVtable).init(module.alloc),
             .protocol_dispatch = std.AutoHashMap(ProtocolKey, *lower_protocol.ProtocolDispatch).init(module.alloc),
             .protocol_vtable_type_map = std.StringHashMap(TypeId).init(module.alloc),
             .protocol_vtable_type_by_type = std.AutoHashMap(TypeId, TypeId).init(module.alloc),
@@ -4810,16 +4821,16 @@ pub const Lowering = struct {
 
     /// Where the records of a fold attempt beginning now start.
     pub fn foldMark(self: *const Lowering) FoldMark {
-        return .{ .bodies = self.fold_bodies.items.len, .refusals = self.fold_refusals.items.len };
+        return .{ .bodies = self.fold_bodies.items.len, .refusals = self.fold_refusals.items.len, .dispatches = self.fold_dispatches.items.len };
     }
 
     /// End the fold attempt whose records start at `mark`; `outer` holds when
     /// it runs inside another attempt, which keeps what this one finished.
     ///
     /// An attempt that ends awaiting drops what it reported from its first
-    /// wait on. It returns to their stubs the lambdas, wrappers and thunks
-    /// whose body ended while it awaited, and drops the memo entries and
-    /// formation instances of those lambdas. Of the bodies and `@run` constants it
+    /// wait on. It returns to their stubs the lambdas and wrappers whose body
+    /// ended while it awaited, and drops the memo entries and formation
+    /// instances of those lambdas. Of the bodies and `@run` constants it
     /// finished before that wait, it returns to their stubs those that hold a
     /// `poison` no error explains, and with them every one that names a body
     /// or constant returned, until no more join. Its next attempt lowers each
@@ -4830,13 +4841,14 @@ pub const Lowering = struct {
         defer if (!outer or self.expansion.awaiting()) {
             self.fold_bodies.shrinkRetainingCapacity(mark.bodies);
             self.fold_refusals.shrinkRetainingCapacity(mark.refusals);
+            self.fold_dispatches.shrinkRetainingCapacity(mark.dispatches);
         };
         if (!self.expansion.awaiting()) return;
         self.dropReportsSince(self.speculation);
         for (self.awaited_bodies.items) |fid| self.module.discardToStub(fid);
         self.dropLambdaEntries(self.awaited_bodies.items);
 
-        var set = ReturnSet.init(self, self.fold_bodies.items[mark.bodies..]);
+        var set = ReturnSet.init(self, self.fold_bodies.items[mark.bodies..], self.fold_dispatches.items[mark.dispatches..]);
         defer set.deinit(self.alloc);
         if (!set.any) return;
         var joined = true;
@@ -4866,6 +4878,11 @@ pub const Lowering = struct {
                     self.module.discardToStub(fid);
                     _ = self.poisons_before_error.remove(fid);
                 },
+                .thunk => |b| {
+                    self.module.discardToStub(b.func);
+                    _ = self.poisons_before_error.remove(b.func);
+                    b.vtable.slots[b.slot] = null;
+                },
                 .constant => |b| {
                     self.program_index.dropFact(.global, b.declaration);
                     self.module.globals.items[b.global.index()].comptime_func = null;
@@ -4888,14 +4905,15 @@ pub const Lowering = struct {
     /// them return to their stubs.
     const ReturnSet = struct {
         bodies: []const FoldBody,
+        dispatches: []const FoldDispatch,
         returned: []bool,
         by_func: std.AutoHashMapUnmanaged(FuncId, usize) = .empty,
         by_global: std.AutoHashMapUnmanaged(inst_mod.GlobalId, usize) = .empty,
         any: bool = false,
 
         /// Each body that holds a `poison` no error explains returns.
-        fn init(l: *Lowering, bodies: []const FoldBody) ReturnSet {
-            var set = ReturnSet{ .bodies = bodies, .returned = l.alloc.alloc(bool, bodies.len) catch @panic("out of memory") };
+        fn init(l: *Lowering, bodies: []const FoldBody, dispatches: []const FoldDispatch) ReturnSet {
+            var set = ReturnSet{ .bodies = bodies, .dispatches = dispatches, .returned = l.alloc.alloc(bool, bodies.len) catch @panic("out of memory") };
             for (bodies, set.returned, 0..) |body, *r, i| {
                 r.* = l.poisons_before_error.contains(body.func());
                 set.any = set.any or r.*;
@@ -4912,8 +4930,9 @@ pub const Lowering = struct {
         }
 
         /// Whether the function `fid` names a returned body or constant: by a
-        /// call, a closure, a function reference, or a read of a global that
-        /// is such a constant or whose initializer names such a body.
+        /// call, a closure, a function reference, a call through a protocol
+        /// slot whose thunk is such a body, or a read of a global that is such
+        /// a constant or whose initializer names such a body.
         fn names(set: *const ReturnSet, l: *Lowering, fid: FuncId) bool {
             for (l.module.getFunction(fid).blocks.items) |block| for (block.insts.items) |i| switch (i.op) {
                 .call => |c| if (set.reaches(l, c.callee)) return true,
@@ -4922,6 +4941,17 @@ pub const Lowering = struct {
                 .global_get, .global_addr => |g| if (set.globalNames(l, g)) return true,
                 else => {},
             };
+            for (set.dispatches) |d| {
+                if (d.func == fid and set.slotReturned(d)) return true;
+            }
+            return false;
+        }
+
+        fn slotReturned(set: *const ReturnSet, d: FoldDispatch) bool {
+            for (set.bodies, set.returned) |body, r| {
+                if (!r or body != .thunk) continue;
+                if (body.thunk.vtable.dispatch == d.dispatch and body.thunk.slot == d.slot) return true;
+            }
             return false;
         }
 
