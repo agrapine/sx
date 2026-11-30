@@ -10,6 +10,7 @@
 @import "modules/std/socket.sx";
 @import "modules/std/process.sx";
 @import "modules/std/time.sx";
+@import "modules/std/io.sx";
 @import "modules/std/term.sx";
 
 // The write end of the open session's signal pipe.
@@ -247,41 +248,45 @@ Session :: struct {
             }
             settling := self.keys.waiting();
             if settling and (timeout ?? term.ESCAPE_WAIT_MS) >= term.ESCAPE_WAIT_MS { timeout = term.ESCAPE_WAIT_MS; }
-            fds : [3]socket.PollFd = .[
-                .{ fd = self.input, events = socket.POLLIN },
-                .{ fd = self.signals[0], events = socket.POLLIN },
-                .{ fd = self.wakes[0], events = socket.POLLIN },
-            ];
-            ready := socket.poll(*fds[0], 3, (timeout ?? -1).(i32));
-            if ready < 0 {
-                if posix.errno() == posix.EINTR { continue; }
-                raise .Read;
-            }
-            if ready == 0 {
+            // One read of each of the input, the signal pipe and the wake
+            // pipe; the batch returns once one of them completed.
+            inBuf : [256]u8 = ---;
+            sigBuf : [1]u8 = ---;
+            wakeBuf : [64]u8 = ---;
+            inPart : [1][]u8 = .[ inBuf[0 .. 256] ];
+            sigPart : [1][]u8 = .[ sigBuf[0 .. 1] ];
+            wakePart : [1][]u8 = .[ wakeBuf[0 .. 64] ];
+            entries : [3]BatchEntry = ---;
+            b := Batch{ entries = entries[0 .. 3] };
+            b.add(0, .fileReadStreaming(.{ handle = self.input.(i32).(i64), data = inPart[0 .. 1] }));
+            b.add(1, .fileReadStreaming(.{ handle = self.signals[0].(i32).(i64), data = sigPart[0 .. 1] }));
+            b.add(2, .fileReadStreaming(.{ handle = self.wakes[0].(i32).(i64), data = wakePart[0 .. 1] }));
+            wait : Timeout = .none;
+            if t := timeout { wait = io.ms(t); }
+            timedOut := false;
+            b.awaitConcurrent(wait) catch |e| {
+                b.cancel();
+                if e != .Timeout { raise .Read; }
+                timedOut = true;
+            };
+            if timedOut {
                 if settling {
                     if k := self.keys.next(true) { return try self.keyEvent(k); }
                 }
                 continue;
             }
-            if fds[1].revents != 0 {
-                b : [1]u8 = ---;
-                if c.read(self.signals[0], b[0 ..].ptr, 1) == 1 { return try self.signalEvent(b[0]); }
+            b.cancel();
+            // Input that came with a signal or a wake stays in the decoder
+            // for the next call.
+            if entries[0].state == .completed {
+                if entries[0].err != null { raise .Read; }
+                if entries[0].count == 0 { raise .Closed; }
+                self.keys.feed(inBuf[0 .. entries[0].count]);
             }
-            if fds[2].revents != 0 {
-                drain : [64]u8 = ---;
-                c.read(self.wakes[0], drain[0 ..].ptr, drain.len);
-                return .wake;
+            if entries[1].state == .completed and entries[1].err == null and entries[1].count == 1 {
+                return try self.signalEvent(sigBuf[0]);
             }
-            if fds[0].revents != 0 {
-                buf : [256]u8 = ---;
-                n := c.read(self.input, buf[0 ..].ptr, buf.len);
-                if n == 0 { raise .Closed; }
-                if n < 0 {
-                    if posix.errno() == posix.EINTR { continue; }
-                    raise .Read;
-                }
-                self.keys.feed(buf[0 .. n.(i64)]);
-            }
+            if entries[2].state == .completed { return .wake; }
         }
         raise .Closed;
     }

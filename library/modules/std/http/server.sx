@@ -1563,54 +1563,26 @@ Server :: struct {
             if cfg.reusePort or cfg.bindAddr.len > 0 { raise .Config; }
             ua, uok := socket.addrUnix(cfg.unixPath);
             if !uok { raise .Bind; }   // empty / overflows sun_path
-            lfd = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0);
-            if lfd < 0 { raise .Bind; }
-            if !socket.setCloexec(lfd) { c.close(lfd); raise .Bind; }
             // The path belongs to the server (documented contract): a
             // stale socket file from a previous run would fail the bind —
             // remove it. A path we cannot unlink fails at bind, loud.
             fs.deleteFile(cfg.unixPath) catch {};
-            if socket.bindTo(lfd, *ua) != 0 { c.close(lfd); raise .Bind; }
-            if socket.listen(lfd, cfg.backlog) != 0 { c.close(lfd); raise .Bind; }
+            h := context.io.netListenUnix(*ua, .{ backlog = cfg.backlog }) catch { raise .Bind; };
+            lfd = h.(i32);
             if !socket.setNonblocking(lfd) { c.close(lfd); raise .Bind; }
         } else {
             btext := if cfg.bindAddr.len > 0 then cfg.bindAddr else "0.0.0.0";
             ba, bok := socket.parseAddr(btext, cfg.port);
             if !bok { raise .Bind; }   // not a numeric address literal
-            fam := socket.addrFamily(*ba);
-            lfd = socket.socket(fam, socket.SOCK_STREAM, 0);
-            if lfd < 0 { raise .Bind; }
-            // the listener must not leak into fork/exec'd children (an
-            // inherited listener keeps the port bound after Server.close).
-            // Conn fds get CLOEXEC at accept (acceptConnNb).
-            if !socket.setCloexec(lfd) { c.close(lfd); raise .Bind; }
-            one : i32 = 1;
-            socket.setsockopt(lfd, socket.SOL_SOCKET, socket.SO_REUSEADDR, *one, 4);
-            // opt-in port sharing. A refused setsockopt is a hard Bind
-            // fault — silently continuing would bind WITHOUT sharing and the
-            // next instance's bind would fail mysteriously.
-            if cfg.reusePort {
-                if socket.setsockopt(lfd, socket.SOL_SOCKET, socket.SO_REUSEPORT, *one, 4) != 0 {
-                    c.close(lfd);
-                    raise .Bind;
-                }
-            }
-            // a v6 listener gets IPV6_V6ONLY set EXPLICITLY from the
-            // config — "::" is deterministic dual-stack by default, never
-            // the OS's sysctl-dependent choice. Refusal is a hard Bind
-            // fault (same rationale as reusePort).
-            if fam == socket.AF_INET6 {
-                v6only : i32 = if cfg.ipv6Only then 1 else 0;
-                if socket.setsockopt(lfd, socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, *v6only, 4) != 0 {
-                    c.close(lfd);
-                    raise .Bind;
-                }
-            }
-            if socket.bindTo(lfd, *ba) != 0 { c.close(lfd); raise .Bind; }
-            bound := socket.localPort(lfd);
-            if bound == null { c.close(lfd); raise .Bind; }
+            // A v6 listener gets IPV6_V6ONLY set from the config: "::" is
+            // dual-stack by default, never the sysctl choice of the OS. The
+            // listener is close-on-exec, so a child does not keep the port
+            // bound after Server.close. Conn fds get CLOEXEC at accept
+            // (acceptConnNb).
+            ls := context.io.netListenIp(*ba, .{ reuseAddress = true, reusePort = cfg.reusePort, backlog = cfg.backlog, ipv6Only = cfg.ipv6Only }) catch { raise .Bind; };
+            lfd = ls.handle.(i32);
+            bound := socket.addrPort(*ls.address) ?? { c.close(lfd); raise .Bind; };
             cfg.port = bound;
-            if socket.listen(lfd, cfg.backlog) != 0 { c.close(lfd); raise .Bind; }
             if !socket.setNonblocking(lfd) { c.close(lfd); raise .Bind; }
         }
 
@@ -2341,7 +2313,7 @@ Server :: struct {
             consec += 1;
             self.emit(EventKind.LISTEN_ERROR, -1, consec);
             if consec < LOOP_FAULT_LIMIT {
-                c.usleep((consec * 10000).(u32));
+                context.io.sleep(io.ms(consec * 10)) catch {};
             }
         }
         loopDead := consec >= LOOP_FAULT_LIMIT;
@@ -4286,7 +4258,7 @@ Server :: struct {
         // against the CONN_LINGER arm (which ignores writable) until the
         // linger deadline.
         self.tlsWantDrop(slot);
-        socket.shutdown(c.fd, socket.SHUT_WR);
+        context.io.netShutdown(c.fd, .send) catch {};
         are := false;
         self.loop.addRead(c.fd, slot) catch { are = true; };
         if are {   // can't watch the fd: fall back to the abrupt close

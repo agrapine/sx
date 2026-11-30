@@ -28,8 +28,8 @@ socket :: scope {
     setsockopt :: (fd: i32, level: i32, optname: i32, optval: *i32, optlen: u32) -> i32 extern c.libc;
     bind       :: (fd: i32, addr: *SockAddr, addrlen: u32) -> i32 extern c.libc;
     listen     :: (fd: i32, backlog: i32) -> i32 extern c.libc;
-    accept     :: (fd: i32, addr: *SockAddr, addrlen: *u32) -> i32 extern c.libc;
-    connect    :: (fd: i32, addr: *SockAddr, addrlen: u32) -> i32 extern c.libc;
+    private connectStart :: (fd: i32, addr: *SockAddr, addrlen: u32) -> i32 extern c.libc "connect";
+    private acceptNow :: (fd: i32, addr: *SockAddr, addrlen: *u32) -> i32 extern c.libc "accept";
     shutdown   :: (fd: i32, how: i32) -> i32 extern c.libc;
     socketpair :: (domain: i32, kind: i32, protocol: i32, fds: *i32) -> i32 extern c.libc;
     getsockname :: (fd: i32, addr: *SockAddr, addrlen: *u32) -> i32 extern c.libc;
@@ -69,8 +69,33 @@ socket :: scope {
         return bind(fd, @reinterpret(*SockAddr, *a.buf[0]), a.len);
     }
 
+    // Starts a connect of the non-blocking socket `fd` to `a`. EINPROGRESS
+    // where it goes on in the background.
     connectTo :: (fd: i32, a: *Addr) -> i32 {
-        return connect(fd, @reinterpret(*SockAddr, *a.buf[0]), a.len);
+        return connectStart(fd, @reinterpret(*SockAddr, *a.buf[0]), a.len);
+    }
+
+    // Waits for a connection on the listening socket `fd` through
+    // `netAccept`, and gives its socket in blocking mode, as accept(2) gives
+    // it. A fiber implementation of `Io` gives it non-blocking.
+    accept :: (fd: i32) -> (i32, !OpErr) {
+        s := try context.io.netAccept(fd.(i64));
+        conn := s.handle.(i32);
+        setBlocking(conn);
+        return conn;
+    }
+
+    // Connects a stream socket to the IPv4 address `sa` through
+    // `netConnectIp`, and gives the socket in blocking mode, as socket(2)
+    // makes it.
+    connect :: (sa: *SockAddr) -> (i32, !OpErr) {
+        a : Addr = .{};
+        c.memcpy(*a.buf[0], sa, @sizeOf(SockAddr));
+        a.len = @sizeOf(SockAddr).(u32);
+        s := try context.io.netConnectIp(*a, .{});
+        conn := s.handle.(i32);
+        setBlocking(conn);
+        return conn;
     }
 
     // The port an inet socket is bound to — after a port-0 bind, the one the
@@ -97,21 +122,7 @@ socket :: scope {
         while i < n { dst[i] = src[i]; i += 1; }
     }
 
-    // ── poll + socket-level error/timeouts ──
-    // pollfd is byte-identical on darwin + linux. `nfds` is i64.
-    PollFd :: struct {
-        fd:      i32 = -1;
-        events:  i16 = 0;
-        revents: i16 = 0;
-    }
-
-    POLLIN  :i16: 0x0001;
-    POLLOUT :i16: 0x0004;
-    POLLERR :i16: 0x0008;
-    POLLHUP :i16: 0x0010;
-
-    poll :: (fds: *PollFd, nfds: i64, timeoutMs: i32) -> i32 extern c.libc;
-
+    // ── socket-level error/timeouts ──
     getsockopt :: (fd: i32, level: i32, optname: i32, optval: *i32, optlen: *u32) -> i32 extern c.libc;
 
     // Bound every subsequent blocking read/write on `fd` to `ms` milliseconds
@@ -511,6 +522,13 @@ socket :: scope {
         return e == posix.ECONNRESET;
     }
 
+    // Put `fd` in blocking mode. False when fcntl refuses.
+    setBlocking :: (fd: i32) -> bool {
+        flags := c.fcntl(fd, F_GETFL);
+        if flags < 0 { return false; }
+        return c.fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) >= 0;
+    }
+
     // Put `fd` in nonblocking mode (reads/writes/accepts return EAGAIN
     // instead of parking the thread). False when fcntl refuses.
     setNonblocking :: (fd: i32) -> bool {
@@ -527,6 +545,7 @@ socket :: scope {
     }
 
     // Failure classes for the _nb wrappers.
+    //   Canceled   — the task was canceled in the wait of a datagram.
     //   WouldBlock — no data/space/pending connection right now; wait for
     //                readiness and retry.
     //   Closed     — the peer is gone: EOF on read, EPIPE/ECONNRESET on
@@ -534,6 +553,7 @@ socket :: scope {
     //   Fault      — any other errno. A stream fd that faults is broken; a
     //                datagram socket's Fault is described under datagrams.
     Error :: error {
+        Canceled;
         WouldBlock;
         Closed;
         Fault;
@@ -544,7 +564,7 @@ socket :: scope {
     // surfaced — the listener is fine.
     acceptNb :: (fd: i32) -> (i32, !Error) {
         while true {
-            conn := accept(fd, null, null);
+            conn := acceptNow(fd, null, null);
             if conn >= 0 { return conn; }
             e := errno();
             if e == posix.EINTR or e == posix.ECONNABORTED { continue; }
@@ -587,41 +607,29 @@ socket :: scope {
 
     // ── datagrams ─────────────────────────────────────────────────
     // A SOCK_DGRAM socket has no peer to lose: its sends and receives raise
-    // WouldBlock or Fault, never Closed. A Fault can concern one datagram
-    // alone (too long for the protocol; a destination with no route, no local
-    // address or another address family; a connected socket's peer port
-    // refusing an earlier datagram), and the socket stays usable.
+    // WouldBlock, Canceled or Fault, never Closed. A Fault can concern one
+    // datagram alone (too long for the protocol; a destination with no route,
+    // no local address or another address family; a connected socket's peer
+    // port refusing an earlier datagram), and the socket stays usable.
 
-    private sendto   :: (fd: i32, buf: [*]u8, len: i64, flags: i32, to: [*]u8, tolen: u32) -> isize extern c.libc;
-    private recvfrom :: (fd: i32, buf: [*]u8, cap: i64, flags: i32, from: [*]u8, fromlen: *u32) -> isize extern c.libc;
-
-    // Send `len` bytes to `to` as one datagram. The kernel takes a datagram
-    // whole or not at all, so there is no partial count.
+    // Send `len` bytes to `to` as one datagram, through `operate`. The kernel
+    // takes a datagram whole or not at all, so there is no partial count.
     sendTo :: (fd: i32, buf: [*]u8, len: i64, to: *Addr) -> !Error {
-        while true {
-            if sendto(fd, buf, len, 0, *to.buf[0], to.len) >= 0 { return; }
-            e := errno();
-            if e == posix.EINTR { continue; }
-            if isWouldblock(e) { raise .WouldBlock; }
-            raise .Fault;
-        }
-        raise .Fault;
+        _ = context.io.operate(.netSend(.{ handle = fd, data = buf[0 .. len], to = to })) catch |e| { raise errorOf(e); };
     }
 
-    // Receive one datagram: its length and its sender's address. An empty
-    // datagram is a length of 0, not an EOF. A datagram longer than `cap` is
-    // cut to `cap` bytes and the rest of it discarded.
+    // Receive one datagram, through `operate`: its length and its sender's
+    // address. An empty datagram is a length of 0, not an EOF. A datagram
+    // longer than `cap` is cut to `cap` bytes and the rest of it discarded.
     recvFrom :: (fd: i32, buf: [*]u8, cap: i64) -> (i64, Addr, !Error) {
         from : Addr = .{};
-        while true {
-            from.len = 128;
-            n := recvfrom(fd, buf, cap, 0, *from.buf[0], *from.len);
-            if n >= 0 { return n, from; }
-            e := errno();
-            if e == posix.EINTR { continue; }
-            if isWouldblock(e) { raise .WouldBlock; }
-            raise .Fault;
-        }
-        raise .Fault;
+        n := context.io.operate(.netReceive(.{ handle = fd, data = buf[0 .. cap], from = *from })) catch |e| { raise errorOf(e); };
+        return n, from;
+    }
+
+    private errorOf :: (e: OpErr) -> Error {
+        if e == .WouldBlock { return .WouldBlock; }
+        if e == .Canceled { return .Canceled; }
+        return .Fault;
     }
 }

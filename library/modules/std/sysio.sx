@@ -1239,8 +1239,14 @@ sysio :: scope {
         return try operate(io, op);
     }
 
-    PollFd :: socket.PollFd;
-    poll :: socket.poll;
+    // pollfd is byte-identical on darwin and linux.
+    PollFd :: struct {
+        fd:      i32 = -1;
+        events:  i16 = 0;
+        revents: i16 = 0;
+    }
+    poll :: (fds: *PollFd, nfds: i64, timeoutMs: i32) -> i32 extern c.libc;
+    accept :: (fd: i32, addr: *socket.SockAddr, addrlen: *u32) -> i32 extern c.libc;
 
     // The milliseconds to the end of `timeout`, rounded up; -1 for none.
     pollMs :: (deadlineNs: ?i64, nowNs: i64) -> i32 {
@@ -1833,9 +1839,9 @@ sysio :: scope {
         return -1;
     }
 
-    setOpt :: (fd: i32, level: i32, name: i32, on: bool) {
+    setOpt :: (fd: i32, level: i32, name: i32, on: bool) -> bool {
         v : i32 = if on then 1 else 0;
-        socket.setsockopt(fd, level, name, *v, 4);
+        return socket.setsockopt(fd, level, name, *v, 4) == 0;
     }
 
     // The local address of `fd`.
@@ -1849,8 +1855,13 @@ sysio :: scope {
     netListenIp :: (io: $I, address: *NetAddress, options: ListenOptions, nonblocking: bool) -> (NetSocket, !OpErr) {
         fd := try newSocket(io, familyOf(address), options.mode, nonblocking);
         if options.reuseAddress { setOpt(fd, socket.SOL_SOCKET, socket.SO_REUSEADDR, true); }
-        if options.reusePort { setOpt(fd, socket.SOL_SOCKET, socket.SO_REUSEPORT, true); }
-        if socket.bindTo(fd, address) != 0 or socket.listen(fd, options.backlog) != 0 {
+        // A refused option fails the listen: a listener without it would
+        // take the port in another way than the caller asked.
+        refused := options.reusePort and !setOpt(fd, socket.SOL_SOCKET, socket.SO_REUSEPORT, true);
+        if v6 := options.ipv6Only {
+            if familyOf(address) == socket.AF_INET6 and !setOpt(fd, socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, v6) { refused = true; }
+        }
+        if refused or socket.bindTo(fd, address) != 0 or socket.listen(fd, options.backlog) != 0 {
             e := netErrOf(posix.errno());
             c.close(fd);
             raise e;
@@ -1885,7 +1896,7 @@ sysio :: scope {
         while true {
             a : NetAddress = .{};
             a.len = 128;
-            fd := socket.accept(fdOf(server), @reinterpret(*socket.SockAddr, *a.buf[0]), *a.len);
+            fd := accept(fdOf(server), @reinterpret(*socket.SockAddr, *a.buf[0]), *a.len);
             if fd >= 0 {
                 socket.setCloexec(fd);
                 socket.setNoSigpipe(fd);
@@ -1900,15 +1911,17 @@ sysio :: scope {
         return null;
     }
 
-    // Starts a connect. Gives true where it completed, false where a
-    // non-blocking socket connects in the background.
+    // Starts a connect. Gives true where it completed, false where it goes on
+    // in the background: on a non-blocking socket, or after a signal
+    // interrupted it, because connect(2) then goes on in the kernel and a
+    // second connect gives EALREADY.
     connectStart :: (io: $I, fd: i32, address: *NetAddress) -> (bool, !OpErr) {
-        while socket.connectTo(fd, address) != 0 {
-            code := posix.errno();
-            if code == posix.EINPROGRESS { return false; }
-            try netRetry(io);
-        }
-        return true;
+        if socket.connectTo(fd, address) == 0 { return true; }
+        code := posix.errno();
+        if code == posix.EINPROGRESS { return false; }
+        if code != posix.EINTR { raise netErrOf(code); }
+        io.checkCancel() catch { raise .Canceled; };
+        return false;
     }
 
     // The outcome of a connect that ran in the background.
