@@ -562,11 +562,11 @@ event :: scope {
 
     // ── epoll backend (linux, where the kernel refuses io_uring) ──────────
     // epoll reports a single 64-bit `data` per event and carries ONE
-    // registration per fd, so the Loop keeps a tiny table: each `Reg` records
-    // the fd's current combined interest mask and the caller's udata. The fd
-    // itself is stashed in epoll's `data` (so `epoll_wait` reports which fd
-    // fired); the table recovers the udata and lets add/del compose the mask
-    // into an EPOLL_CTL_ADD / MOD / DEL.
+    // registration per fd, so the Loop keeps a table indexed by fd: each
+    // `Reg` records the fd's current combined interest mask and the caller's
+    // udata. The fd itself is stashed in epoll's `data` (so `epoll_wait`
+    // reports which fd fired); the table recovers the udata and lets add/del
+    // compose the mask into an EPOLL_CTL_ADD / MOD / DEL.
     //
     // One semantic difference from the kqueue backend: epoll has a SINGLE
     // udata per fd (not per direction), so registering read and write on the
@@ -575,7 +575,6 @@ event :: scope {
     // udata on the fd/connection (the universal pattern), so this is
     // invisible in practice; pass the same udata for both directions of a fd.
     Reg :: struct {
-        fd: i32 = -1;
         mask: u32 = 0;
         udata: i64 = 0;
     }
@@ -584,7 +583,8 @@ event :: scope {
         epfd: i32 = -1;
         wakeFd: i32 = -1;        // eventfd, lazily created by addWake
         wakeUdata: i64 = 0;
-        regs: List(Reg) = .{};
+        // Indexed by fd: the registration of the fd, or null.
+        regs: List(?Reg) = .{};
 
         init :: () -> (EpollLoop, !Error) {
             e := ep.epCreate();
@@ -600,35 +600,29 @@ event :: scope {
             self.wakeFd = -1;
         }
 
-        // Index of the registration for `fd`, or null. A linear scan: a loop
-        // of the M:1 / per-worker model watches few fds.
-        regIndex :: (self: *EpollLoop, fd: i32) -> ?i64 {
-            i := 0;
-            while i < self.regs.len {
-                if self.regs.items[i].fd == fd { return i; }
-                i += 1;
-            }
-            return null;
+        // The registration of `fd`, or null.
+        regOf :: (self: *EpollLoop, fd: i32) -> ?Reg {
+            if fd < 0 or fd.(i64) >= self.regs.len { return null; }
+            return self.regs.items[fd.(i64)];
         }
 
         // Drive `fd`'s registration to interest `mask`: ADD a new fd, MOD an
         // existing one, or DEL (and forget) when the mask drops to zero. The
         // table is kept in lockstep with the kernel. True on success.
         applyMask :: (self: *EpollLoop, fd: i32, mask: u32, udata: i64) -> bool {
-            if idx := self.regIndex(fd) {
+            if fd < 0 { return false; }
+            at := fd.(i64);
+            if self.regOf(fd) != null {
                 if mask == 0 {
-                    ok := ep.epCtl(self.epfd, ep.EPOLL_CTL_DEL, fd, 0);
-                    // swap-remove the forgotten reg (order is irrelevant).
-                    self.regs.items[idx] = self.regs.items[self.regs.len - 1];
-                    self.regs.len = self.regs.len - 1;
-                    return ok;
+                    self.regs.items[at] = null;
+                    return ep.epCtl(self.epfd, ep.EPOLL_CTL_DEL, fd, 0);
                 }
-                self.regs.items[idx].mask = mask;
-                self.regs.items[idx].udata = udata;
+                self.regs.items[at] = Reg{ mask = mask, udata = udata };
                 return ep.epCtl(self.epfd, ep.EPOLL_CTL_MOD, fd, mask);
             }
             if mask == 0 { return true; }
-            self.regs.append(Reg{ fd = fd, mask = mask, udata = udata });
+            while self.regs.len <= at { self.regs.append(null); }
+            self.regs.items[at] = Reg{ mask = mask, udata = udata };
             return ep.epCtl(self.epfd, ep.EPOLL_CTL_ADD, fd, mask);
         }
 
@@ -636,25 +630,23 @@ event :: scope {
         // `Event.eof` — matching kqueue's EV_EOF, which comes for free.
         addRead :: (self: *EpollLoop, fd: i32, udata: i64) -> !Error {
             mask := ep.EPOLLIN | ep.EPOLLRDHUP;
-            if idx := self.regIndex(fd) { mask = self.regs.items[idx].mask | mask; }
+            if r := self.regOf(fd) { mask = r.mask | mask; }
             if !self.applyMask(fd, mask, udata) { raise .Register; }
             return;
         }
         delRead :: (self: *EpollLoop, fd: i32) {
-            idx := self.regIndex(fd) ?? { return; };
-            mask := self.regs.items[idx].mask & ~(ep.EPOLLIN | ep.EPOLLRDHUP);
-            self.applyMask(fd, mask, self.regs.items[idx].udata);
+            r := self.regOf(fd) ?? { return; };
+            self.applyMask(fd, r.mask & ~(ep.EPOLLIN | ep.EPOLLRDHUP), r.udata);
         }
         addWrite :: (self: *EpollLoop, fd: i32, udata: i64) -> !Error {
             mask := ep.EPOLLOUT;
-            if idx := self.regIndex(fd) { mask = self.regs.items[idx].mask | mask; }
+            if r := self.regOf(fd) { mask = r.mask | mask; }
             if !self.applyMask(fd, mask, udata) { raise .Register; }
             return;
         }
         delWrite :: (self: *EpollLoop, fd: i32) {
-            idx := self.regIndex(fd) ?? { return; };
-            mask := self.regs.items[idx].mask & ~ep.EPOLLOUT;
-            self.applyMask(fd, mask, self.regs.items[idx].udata);
+            r := self.regOf(fd) ?? { return; };
+            self.applyMask(fd, r.mask & ~ep.EPOLLOUT, r.udata);
         }
 
         // The loop's wake channel: an eventfd registered for EPOLLIN. wake()
@@ -700,7 +692,7 @@ event :: scope {
                     e.user = true;
                     e.udata = self.wakeUdata;
                 } else {
-                    if idx := self.regIndex(fd) { e.udata = self.regs.items[idx].udata; }
+                    if r := self.regOf(fd) { e.udata = r.udata; }
                     if ep.evReadable(evr) { e.readable = true; }
                     if ep.evWritable(evr) { e.writable = true; }
                     if ep.evEof(evr)      { e.eof = true; }
