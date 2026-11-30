@@ -196,6 +196,9 @@ evented :: scope {
         write: *FdLink = null;
         readArmed: bool = false;
         writeArmed: bool = false;
+        // The loop refused to arm a wait on the descriptor: the slot is in
+        // `Worker.refused`.
+        refused: bool = false;
     }
 
     // A task that `async`, `concurrent` or a group starts. The record is in
@@ -309,6 +312,10 @@ evented :: scope {
         wheelCount: i64 = 0;
         // Indexed by descriptor.
         fdSlots: List(FdSlot) = .{};
+        // The descriptors that the loop refused to wait on (a descriptor that
+        // is closed, or that the loop cannot poll). The next turn of the loop
+        // wakes their waits, and the next call on each gives its error.
+        refused: List(i32) = .{};
         thread: usize = 0;
         stealAt: i64 = 0;
         rng: [4]u64 = ---;
@@ -437,6 +444,7 @@ evented :: scope {
                 w.home = .{ value = null };
                 wheelInit(w, park.monoNs());
                 w.fdSlots = .{ allocator = self.allocator };
+                w.refused = .{ allocator = self.allocator };
                 w.wakes = .{ value = null };
                 w.idle = .{ value = 0 };
                 w.beat = .{ value = 0 };
@@ -1851,6 +1859,7 @@ evented :: scope {
                     g = nxt;
                 }
                 w.fdSlots.deinit();
+                w.refused.deinit();
                 // No wake calls `wakeLoop` of the inbox once it is back.
                 if inb := w.inbox {
                     w.inbox = null;
@@ -1929,7 +1938,9 @@ evented :: scope {
         // the completion gives their count. The send rides the
         // `io_uring_enter` of the next wait of the loop. Null where the
         // caller is no fiber of a `.pinned` worker on io_uring, where `op`
-        // waits for readiness only, and for a datagram with an address.
+        // waits for readiness only, for a datagram with an address, and where
+        // the completion is EAGAIN: the caller then attempts and waits on the
+        // descriptor.
         ringNet :: (core: *Core, op: Operation) -> (?i64, !OpErr) {
             if core.mode != .pinned or !ringReady(core, ur.IORING_OP_RECV) { return null; }
             if sysio.readinessOf(op) != null { return null; }
@@ -1946,7 +1957,7 @@ evented :: scope {
                     n := sysio.writeVecOf(*iov, o.header, o.data, o.splat);
                     if n == 0 { return 0; }
                     msg = sysio.msgOf(*iov[0], n);
-                    e = .{ opcode = ur.IORING_OP_SENDMSG, fd = sysio.fdOf(o.handle), addr = @reinterpret(usize, *msg).(u64), opFlags = MSG_NOSIGNAL_UR };
+                    e = .{ opcode = ur.IORING_OP_SENDMSG, fd = sysio.fdOf(o.handle), addr = @reinterpret(usize, *msg).(u64), len = 1, opFlags = MSG_NOSIGNAL_UR };
                 }
                 case .netReceive: |o| {
                     if o.from != null { return null; }
@@ -1958,13 +1969,22 @@ evented :: scope {
                 }
                 else: { return null; }
             }
-            r := try ringRun(core, e) ?? { return null; };
-            if r < 0 { raise sysio.errOf(-r); }
-            return r.(i64);
+            while true {
+                r := try ringRun(core, e) ?? { return null; };
+                if r >= 0 { return r.(i64); }
+                if r == -posix.EAGAIN { return null; }
+                if r != -posix.EINTR { raise sysio.netErrOf(-r); }
+                core.checkCancel() catch { raise .Canceled; };
+            }
+            return 0;
         }
 
+        // The kernel takes the length of a RECV or a SEND as a signed int and
+        // caps one transfer at MAX_RW_COUNT.
+        RING_LEN_MAX :i64: 0x7ffff000;
+
         ringLen :: (n: i64) -> u32 {
-            return if n > u32.max.(i64) then u32.max else n.(u32);
+            return if n > RING_LEN_MAX then RING_LEN_MAX.(u32) else n.(u32);
         }
 
         addrOf :: (p: [*:0]u8) -> u64 { return @reinterpret(usize, p).(u64); }
@@ -2403,7 +2423,7 @@ evented :: scope {
                 timeout = if left == 0 then 0 else left / 1000000 + 1;
             }
             n : i64 = 0;
-            if busy or timeout == 0 {
+            if busy or timeout == 0 or w.refused.len > 0 {
                 n2, e2 := w.loop.wait(.{ ptr = *evs[0], len = MAXEV }, 0);
                 if e2 { c.abort(); }
                 n = n2;
@@ -2429,6 +2449,7 @@ evented :: scope {
                 if ev.user { continue; }
                 takeFdEvent(w, ev);
             }
+            if w.refused.len > 0 { fireRefused(w); }
             fireTimers(w);
         }
     }
@@ -3517,11 +3538,27 @@ evented :: scope {
 
     arm :: (w: *Worker, fd: i32, write: bool, armed: *bool) {
         e := w.loop.watchOnce(fd, write, fd.(i64));
-        if e {
-            print("evented: the loop refused a wait on fd {}\n", fd);
-            c.abort();
+        if !e {
+            armed.* = true;
+            return;
         }
-        armed.* = true;
+        s := slotOf(w, fd);
+        if s.refused { return; }
+        s.refused = true;
+        w.refused.append(fd);
+    }
+
+    // Wakes the waits of each descriptor that the loop refused to arm.
+    fireRefused :: (w: *Worker) {
+        k := 0;
+        while k < w.refused.len {
+            fd := w.refused.items[k];
+            slotOf(w, fd).refused = false;
+            fireFd(w, fd, .read);
+            fireFd(w, fd, .write);
+            k += 1;
+        }
+        w.refused.clear();
     }
 
     // Wakes each fiber that waits for `fd` to be ready for `want`. A fiber
