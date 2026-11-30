@@ -44,8 +44,8 @@ echo "  -> ok"
 
 # `zig build test` is the sole regression runner: unit tests + the example
 # corpus + the LSP sweep all live in it. no_build_noise.sh runs it and also
-# asserts it stays silent on success.
-run_check "tests + corpus (quiet on success)" ./tests/no_build_noise.sh
+# asserts it prints only the corpus progress on success.
+run_check "tests + corpus (only progress on success)" ./tests/no_build_noise.sh
 run_check "corpus ignores an ambient stdlib"  ./tests/stdlib_pairing.sh
 run_check "shim compile carries the target"   ./tests/shim_target_flags.sh
 run_check "macOS build reads no SDK header"   ./tests/macos_bundled_libc.sh
