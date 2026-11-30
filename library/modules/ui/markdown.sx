@@ -1,0 +1,1892 @@
+// GitHub Flavored Markdown read into blocks of rich text (`@import
+// "modules/ui/markdown.sx"` brings in `markdown`).
+//
+// `parse` reads a document in two passes, as the CommonMark spec lays out:
+// the first takes the lines into a tree of blocks, and the second reads the
+// text of each paragraph, heading and table cell for its inlines once the
+// link reference definitions of the whole document are known. The blocks
+// are those of CommonMark with the tables and task list items of GFM; the
+// inlines are those of CommonMark with the strikethrough and extended
+// autolinks of GFM. An HTML block shows its source as code. An inline HTML
+// tag shows nothing, except `<br>`, which breaks its line. A paragraph that
+// holds one image and nothing else is an image block; an image among other
+// text shows its description as a link to its source, or to the target of
+// the link that holds it.
+//
+// The text of a block is a `RichText` in its styles: emphasis is italic,
+// strong text bold, a code span monospace on a background, deleted text
+// struck through and a link underlined in the link colour, which also
+// carries its target. A soft line break is a space and a hard line break a
+// line feed. A code block in a language that `highlight` knows is
+// highlighted. A document owns its blocks, their text and their strings:
+// `deinit` frees them.
+markdown :: scope {
+    @import "modules/std.sx";
+    @import "modules/std/mem.sx";
+    @import "modules/std/ascii.sx";
+    @import "modules/std/html_entities.sx";
+    @import "modules/ui/types.sx";
+    @import "modules/ui/glyph_cache.sx";
+    @import "modules/ui/font.sx";
+    @import "modules/ui/paragraph.sx";
+    @import "modules/ui/highlight.sx";
+    @import "modules/ui/fluent/environment.sx";
+
+    // The look of a document's text. A heading's size is `headingScale` of
+    // its level times the size of `text`, and code is `codeScale` of it.
+    Styles :: struct {
+        text: TextStyle;
+        headingScale: [6]f32 = .[2.0, 1.5, 1.25, 1.0, 0.875, 0.85];
+        headingWeight: i64 = WEIGHT_SEMIBOLD;
+        codeScale: f32 = 0.85;
+        // Behind a code span.
+        codeBackground: Color;
+        link: Color;
+        // The text in a block quote.
+        quote: Color;
+        syntax: highlight.Colors;
+    }
+
+    // Body text in `base` and the colours of `p`, and code in `syntax`.
+    stylesFor :: (p: Palette, syntax: highlight.Colors, base: TextStyle) -> Styles {
+        text := base;
+        text.color = p.text;
+        Styles{
+            text = text,
+            codeBackground = p.track.withAlpha(p.track.a / 2),
+            link = p.accent,
+            quote = p.mutedText,
+            syntax = syntax,
+        }
+    }
+
+    // The styles in force: the palette of the context's appearance and its
+    // font and size.
+    styles :: () -> Styles {
+        base : TextStyle = .{ size = context.fluentFontSize };
+        base.font = Font{ family = context.fluentFontFamily, weight = context.fluentFontWeight, features = context.fluentFontFeatures };
+        stylesFor(palette(), highlight.colorsFor(context.fluentAppearance), base)
+    }
+
+    Align :: enum { none; left; center; right; }
+
+    Block :: enum {
+        paragraph: RichText;
+        heading: Heading;
+        code: Code;
+        quote: List(Block);
+        list: ListBlock;
+        table: Table;
+        image: Image;
+        html: RichText;
+        rule;
+    }
+
+    // `level` is 1 to 6.
+    Heading :: struct {
+        level: i64;
+        text: RichText;
+    }
+
+    // `language` is the first word of the fence's info string, null for an
+    // indented block or a fence with none.
+    Code :: struct {
+        language: ?string;
+        text: RichText;
+    }
+
+    // `start` is the number of the first item of an ordered list, null for
+    // a bullet list. A tight list has no blank line between its items or
+    // between the blocks of an item.
+    ListBlock :: struct {
+        start: ?i64;
+        tight: bool;
+        items: List(Item);
+    }
+
+    // `checked` says whether a task item is checked, null for an item that
+    // is no task.
+    Item :: struct {
+        checked: ?bool;
+        blocks: List(Block);
+    }
+
+    // `rows` holds the body rows, each with as many cells as the header.
+    Table :: struct {
+        align: List(Align);
+        head: List(RichText);
+        rows: List(List(RichText));
+    }
+
+    Image :: struct {
+        source: string;
+        description: string;
+        title: ?string;
+    }
+
+    Document :: struct {
+        blocks: List(Block);
+        arena: *Arena;
+        allocator: Allocator;
+
+        deinit :: (self: *Document) {
+            self.arena.deinit();
+            self.allocator.free(self.arena);
+        }
+    }
+
+    parse :: (src: string, styles: Styles) -> Document {
+        parent := context.allocator;
+        arena := mem.make(parent, Arena.init(parent, 16384));
+        blocks : List(Block) = .{ allocator = arena };
+        push .{ allocator = arena } {
+            p := Parser.init(src);
+            p.run();
+            c : Converter = .{ refs = *p.refs, styles = styles };
+            c.blocks(p.doc, styles.text, *blocks);
+        }
+        Document{ blocks = blocks, arena = arena, allocator = parent }
+    }
+
+    private Kind :: enum { document; quote; list; item; paragraph; heading; fenced; indented; html; rule; table; }
+
+    // The kinds of HTML block, 1 to 7 in the CommonMark spec.
+    private HtmlKind :: enum { raw; comment; instruction; declaration; cdata; block; tag; }
+
+    private Node :: struct {
+        kind: Kind;
+        parent: ?*Node = null;
+        children: List(*Node) = .{};
+        open: bool = true;
+        content: List(u8) = .{};
+        startLine: i64 = 0;
+        endLine: i64 = 0;
+        level: i64 = 0;
+        fenceChar: u8 = 0;
+        fenceLen: i64 = 0;
+        fenceOffset: i64 = 0;
+        info: string = "";
+        htmlKind: ?HtmlKind = null;
+        ordered: bool = false;
+        bullet: u8 = 0;
+        delimiter: u8 = 0;
+        start: i64 = 1;
+        markerOffset: i64 = 0;
+        padding: i64 = 0;
+        tight: bool = true;
+        align: List(Align) = .{};
+        rows: List(string) = .{};
+    }
+
+    private Ref :: struct {
+        label: string;
+        destination: string;
+        title: ?string;
+    }
+
+    private Step :: enum { matched; failed; done; }
+    private Start :: enum { none; container; leaf; }
+
+    private canContain :: (parent: Kind, child: Kind) -> bool {
+        match parent {
+            case .document: child != .item;
+            case .quote: child != .item;
+            case .item: child != .item;
+            case .list: child == .item;
+            else: false
+        }
+    }
+
+    private acceptsLines :: (k: Kind) -> bool => k == .paragraph or k == .fenced or k == .indented or k == .html or k == .table;
+
+    private isSpaceOrTab :: (c: u8) -> bool => c == ' ' or c == '\t';
+
+    // An ASCII punctuation character, which a backslash escapes.
+    private isPunct :: (c: u8) -> bool => (0x21 <= c <= 0x2f) or (0x3a <= c <= 0x40) or (0x5b <= c <= 0x60) or (0x7b <= c <= 0x7e);
+
+    private isAt :: (s: string, i: i64, c: u8) -> bool => i < s.len and s[i] == c;
+
+    private spaceOrTabAt :: (s: string, i: i64) -> bool => i < s.len and isSpaceOrTab(s[i]);
+
+    private isBlank :: (s: string) -> bool {
+        for c in s { if c != ' ' and c != '\t' and c != '\r' and c != '\n' { return false; } }
+        true
+    }
+
+    private Parser :: struct {
+        src: string;
+        doc: *Node;
+        tip: *Node;
+        oldtip: *Node;
+        lastMatched: *Node;
+        line: string = "";
+        lineNumber: i64 = 0;
+        offset: i64 = 0;
+        column: i64 = 0;
+        nextNonspace: i64 = 0;
+        nextNonspaceColumn: i64 = 0;
+        indent: i64 = 0;
+        indented: bool = false;
+        blank: bool = false;
+        partialTab: bool = false;
+        allClosed: bool = true;
+        refs: List(Ref) = .{};
+
+        init :: (src: string) -> Parser {
+            doc := mem.make(context.allocator, Node{ kind = .document });
+            Parser{ src = src, doc = doc, tip = doc, oldtip = doc, lastMatched = doc }
+        }
+
+        run :: (p: *Parser) {
+            i : i64 = 0;
+            while i < p.src.len {
+                j := i;
+                while j < p.src.len and p.src[j] != '\n' { j += 1; }
+                e := j;
+                if e > i and p.src[e - 1] == '\r' { e -= 1; }
+                p.incorporate(p.src[i..e]);
+                i = j + 1;
+            }
+            while p.tip != p.doc { p.finalize(p.tip, p.lineNumber); }
+            p.finalize(p.doc, p.lineNumber);
+        }
+
+        findNextNonspace :: (p: *Parser) {
+            i := p.offset;
+            cols := p.column;
+            while i < p.line.len {
+                c := p.line[i];
+                if c == ' ' {
+                    i += 1;
+                    cols += 1;
+                } else if c == '\t' {
+                    i += 1;
+                    cols += 4 - cols % 4;
+                } else {
+                    break;
+                }
+            }
+            p.blank = i >= p.line.len;
+            p.nextNonspace = i;
+            p.nextNonspaceColumn = cols;
+            p.indent = cols - p.column;
+            p.indented = p.indent >= 4;
+        }
+
+        advanceNextNonspace :: (p: *Parser) {
+            p.offset = p.nextNonspace;
+            p.column = p.nextNonspaceColumn;
+            p.partialTab = false;
+        }
+
+        // Moves `count` bytes on, or `count` columns where `columns`, a
+        // tab taking the columns to the next tab stop.
+        advanceOffset :: (p: *Parser, count: i64, columns: bool) {
+            n := count;
+            while n > 0 and p.offset < p.line.len {
+                if p.line[p.offset] == '\t' {
+                    toTab := 4 - p.column % 4;
+                    if columns {
+                        p.partialTab = toTab > n;
+                        step := if toTab > n then n else toTab;
+                        p.column += step;
+                        if !p.partialTab { p.offset += 1; }
+                        n -= step;
+                    } else {
+                        p.partialTab = false;
+                        p.column += toTab;
+                        p.offset += 1;
+                        n -= 1;
+                    }
+                } else {
+                    p.partialTab = false;
+                    p.offset += 1;
+                    p.column += 1;
+                    n -= 1;
+                }
+            }
+        }
+
+        addLine :: (p: *Parser) {
+            if p.partialTab {
+                p.offset += 1;
+                for 0..(4 - p.column % 4) { p.tip.content.append(' '); }
+            }
+            if p.tip.kind == .table {
+                row := p.line[p.offset..];
+                if !isBlank(row) { p.tip.rows.append(row); }
+                return;
+            }
+            for b in p.line[p.offset..] { p.tip.content.append(b); }
+            p.tip.content.append('\n');
+        }
+
+        addChild :: (p: *Parser, kind: Kind) -> *Node {
+            while !canContain(p.tip.kind, kind) { p.finalize(p.tip, p.lineNumber - 1); }
+            n := mem.make(context.allocator, Node{ kind = kind, parent = p.tip, startLine = p.lineNumber });
+            p.tip.children.append(n);
+            p.tip = n;
+            n
+        }
+
+        closeUnmatched :: (p: *Parser) {
+            if p.allClosed { return; }
+            while p.oldtip != p.lastMatched {
+                parent := p.oldtip.parent?!;
+                p.finalize(p.oldtip, p.lineNumber - 1);
+                p.oldtip = parent;
+            }
+            p.allClosed = true;
+        }
+
+        finalize :: (p: *Parser, block: *Node, line: i64) {
+            block.open = false;
+            block.endLine = line;
+            match block.kind {
+                case .paragraph: {
+                    text := contentOf(block);
+                    at := 0;
+                    while at < text.len and text[at] == '[' {
+                        n := parseReference(text[at..], *p.refs) ?? break;
+                        at += n;
+                    }
+                    if at > 0 {
+                        rest := text[at..];
+                        block.content.len = 0;
+                        for b in rest { block.content.append(b); }
+                    }
+                    if isBlank(contentOf(block)) { unlink(block); }
+                }
+                case .fenced: {
+                    text := contentOf(block);
+                    nl := 0;
+                    while nl < text.len and text[nl] != '\n' { nl += 1; }
+                    block.info = unescape(ascii.trimSpace(text[0..nl]));
+                    body := if nl < text.len then text[nl + 1..] else text[text.len..];
+                    copy : List(u8) = .{};
+                    for b in body { copy.append(b); }
+                    block.content = copy;
+                }
+                case .indented: {
+                    text := contentOf(block);
+                    end := text.len;
+                    while end > 0 {
+                        s := end - 1;
+                        while s > 0 and text[s - 1] != '\n' { s -= 1; }
+                        if !isBlank(text[s..end]) { break; }
+                        end = s;
+                    }
+                    block.content.len = end;
+                }
+                case .item: {
+                    if block.children.len > 0 {
+                        block.endLine = block.children.items[block.children.len - 1].endLine;
+                    } else {
+                        block.endLine = block.startLine;
+                    }
+                }
+                case .list: {
+                    items := block.children.items;
+                    for k in 0..items.len {
+                        item := items[k];
+                        if k + 1 < items.len and items[k + 1].startLine > item.endLine + 1 { block.tight = false; }
+                        kids := item.children.items;
+                        for j in 0..kids.len {
+                            if j + 1 < kids.len and kids[j + 1].startLine > kids[j].endLine + 1 { block.tight = false; }
+                        }
+                    }
+                    if items.len > 0 { block.endLine = items[items.len - 1].endLine; }
+                }
+                else: {}
+            }
+            if above := block.parent { p.tip = above; }
+        }
+
+        incorporate :: (p: *Parser, line: string) {
+            p.line = line;
+            p.lineNumber += 1;
+            p.offset = 0;
+            p.column = 0;
+            p.blank = false;
+            p.partialTab = false;
+            p.oldtip = p.tip;
+            container := p.doc;
+            while container.children.len > 0 {
+                last := container.children.items[container.children.len - 1];
+                if !last.open { break; }
+                container = last;
+                p.findNextNonspace();
+                step := p.continueBlock(container);
+                if step == .done { return; }
+                if step == .failed {
+                    container = container.parent?!;
+                    break;
+                }
+            }
+            p.allClosed = container == p.oldtip;
+            p.lastMatched = container;
+            matchedLeaf := container.kind != .paragraph and container.kind != .table and acceptsLines(container.kind);
+            while !matchedLeaf {
+                p.findNextNonspace();
+                if !p.indented and !maybeSpecial(p.line, p.nextNonspace) {
+                    p.advanceNextNonspace();
+                    break;
+                }
+                start := p.tryStarts(container);
+                if start == .none {
+                    p.advanceNextNonspace();
+                    break;
+                }
+                container = p.tip;
+                if start == .leaf { matchedLeaf = true; }
+            }
+            if !p.allClosed and !p.blank and p.tip.kind == .paragraph {
+                p.addLine();
+                return;
+            }
+            p.closeUnmatched();
+            if acceptsLines(container.kind) {
+                p.addLine();
+                if kind := container.htmlKind {
+                    if htmlEnds(kind, p.line[p.offset..]) { p.finalize(container, p.lineNumber); }
+                }
+            } else if p.offset < p.line.len and !p.blank {
+                p.addChild(.paragraph);
+                p.advanceNextNonspace();
+                p.addLine();
+            }
+        }
+
+        continueBlock :: (p: *Parser, n: *Node) -> Step {
+            line := p.line;
+            match n.kind {
+                case .quote: {
+                    if p.indented or !isAt(line, p.nextNonspace, '>') { return .failed; }
+                    p.advanceNextNonspace();
+                    p.advanceOffset(1, false);
+                    if spaceOrTabAt(line, p.offset) { p.advanceOffset(1, true); }
+                    return .matched;
+                }
+                case .item: {
+                    if p.blank {
+                        if n.children.len == 0 { return .failed; }
+                        p.advanceNextNonspace();
+                        return .matched;
+                    }
+                    if p.indent >= n.markerOffset + n.padding {
+                        p.advanceOffset(n.markerOffset + n.padding, true);
+                        return .matched;
+                    }
+                    return .failed;
+                }
+                case .fenced: {
+                    if p.indent <= 3 and isAt(line, p.nextNonspace, n.fenceChar) {
+                        k := p.nextNonspace;
+                        while k < line.len and line[k] == n.fenceChar { k += 1; }
+                        if k - p.nextNonspace >= n.fenceLen and isBlank(line[k..]) {
+                            p.finalize(n, p.lineNumber);
+                            return .done;
+                        }
+                    }
+                    i := n.fenceOffset;
+                    while i > 0 and spaceOrTabAt(line, p.offset) {
+                        p.advanceOffset(1, true);
+                        i -= 1;
+                    }
+                    return .matched;
+                }
+                case .indented: {
+                    if p.indent >= 4 {
+                        p.advanceOffset(4, true);
+                    } else if p.blank {
+                        p.advanceNextNonspace();
+                    } else {
+                        return .failed;
+                    }
+                    return .matched;
+                }
+                case .html: {
+                    if p.blank and (n.htmlKind == .block or n.htmlKind == .tag) { return .failed; }
+                    return .matched;
+                }
+                case .paragraph: return if p.blank then .failed else .matched;
+                case .table: return if p.blank then .failed else .matched;
+                case .list: return .matched;
+                else: return .failed;
+            }
+        }
+
+        tryStarts :: (p: *Parser, container: *Node) -> Start {
+            line := p.line;
+            nn := p.nextNonspace;
+            rest := line[nn..];
+            // A block quote.
+            if !p.indented and isAt(line, nn, '>') {
+                p.advanceNextNonspace();
+                p.advanceOffset(1, false);
+                if spaceOrTabAt(line, p.offset) { p.advanceOffset(1, true); }
+                p.closeUnmatched();
+                p.addChild(.quote);
+                return .container;
+            }
+            // An ATX heading.
+            if !p.indented and isAt(line, nn, '#') {
+                n := 0;
+                while n < rest.len and rest[n] == '#' { n += 1; }
+                if n <= 6 and (n == rest.len or isSpaceOrTab(rest[n])) {
+                    p.closeUnmatched();
+                    h := p.addChild(.heading);
+                    h.level = n;
+                    text := atxText(rest[n..]);
+                    for b in text { h.content.append(b); }
+                    p.offset = line.len;
+                    return .leaf;
+                }
+            }
+            // A code fence.
+            if !p.indented and (isAt(line, nn, '`') or isAt(line, nn, '~')) {
+                f := rest[0];
+                n := 0;
+                while n < rest.len and rest[n] == f { n += 1; }
+                tick := false;
+                if f == '`' { for b in rest[n..] { if b == '`' { tick = true; } } }
+                if n >= 3 and !tick {
+                    p.closeUnmatched();
+                    c := p.addChild(.fenced);
+                    c.fenceChar = f;
+                    c.fenceLen = n;
+                    c.fenceOffset = p.indent;
+                    p.advanceNextNonspace();
+                    p.advanceOffset(n, false);
+                    return .leaf;
+                }
+            }
+            // An HTML block.
+            if !p.indented and isAt(line, nn, '<') {
+                if kind := htmlStart(rest) {
+                    lazy := !p.allClosed and !p.blank and p.tip.kind == .paragraph;
+                    if kind != .tag or (container.kind != .paragraph and !lazy) {
+                        p.closeUnmatched();
+                        b := p.addChild(.html);
+                        b.htmlKind = kind;
+                        return .leaf;
+                    }
+                }
+            }
+            // The delimiter row of a table under the header row a paragraph
+            // ends with.
+            if !p.indented and container.kind == .paragraph and container == p.tip {
+                if p.tableStart(container, rest) { return .leaf; }
+            }
+            // A setext heading underline.
+            if !p.indented and container.kind == .paragraph and (isAt(line, nn, '=') or isAt(line, nn, '-')) {
+                c := rest[0];
+                n := 0;
+                while n < rest.len and rest[n] == c { n += 1; }
+                if isBlank(rest[n..]) {
+                    p.closeUnmatched();
+                    text := contentOf(container);
+                    at := 0;
+                    while at < text.len and text[at] == '[' {
+                        k := parseReference(text[at..], *p.refs) ?? break;
+                        at += k;
+                    }
+                    if !isBlank(text[at..]) {
+                        kept := text[at..];
+                        copy : List(u8) = .{};
+                        for b in kept { copy.append(b); }
+                        container.content = copy;
+                        container.kind = .heading;
+                        container.level = if c == '=' then 1 else 2;
+                        p.offset = line.len;
+                        return .leaf;
+                    }
+                }
+            }
+            // A thematic break.
+            if !p.indented and isRule(rest) {
+                p.closeUnmatched();
+                p.addChild(.rule);
+                p.offset = line.len;
+                return .leaf;
+            }
+            // A list item.
+            if !p.indented or container.kind == .list {
+                if p.listItem(container) { return .container; }
+            }
+            // An indented code block.
+            if p.indented and p.tip.kind != .paragraph and !p.blank {
+                p.advanceOffset(4, true);
+                p.closeUnmatched();
+                p.addChild(.indented);
+                return .leaf;
+            }
+            .none
+        }
+
+        listItem :: (p: *Parser, container: *Node) -> bool {
+            if p.indent >= 4 { return false; }
+            line := p.line;
+            nn := p.nextNonspace;
+            ordered := false;
+            bullet : u8 = 0;
+            delimiter : u8 = 0;
+            start : i64 = 1;
+            markerLen := 0;
+            if nn < line.len and (line[nn] == '-' or line[nn] == '+' or line[nn] == '*') {
+                bullet = line[nn];
+                markerLen = 1;
+            } else {
+                k := nn;
+                v : i64 = 0;
+                while k < line.len and ascii.isDigit(line[k]) and k - nn < 9 {
+                    v = v * 10 + (line[k] - '0').(i64);
+                    k += 1;
+                }
+                if k == nn or k >= line.len or (line[k] != '.' and line[k] != ')') { return false; }
+                if container.kind == .paragraph and v != 1 { return false; }
+                ordered = true;
+                delimiter = line[k];
+                start = v;
+                markerLen = k + 1 - nn;
+            }
+            after := nn + markerLen;
+            if after < line.len and !isSpaceOrTab(line[after]) { return false; }
+            if container.kind == .paragraph and isBlank(line[after..]) { return false; }
+            markerOffset := p.indent;
+            p.advanceNextNonspace();
+            p.advanceOffset(markerLen, true);
+            spacesCol := p.column;
+            spacesOffset := p.offset;
+            while true {
+                p.advanceOffset(1, true);
+                if !(p.column - spacesCol < 5 and spaceOrTabAt(line, p.offset)) { break; }
+            }
+            blankItem := p.offset >= line.len;
+            spaces := p.column - spacesCol;
+            padding := 0;
+            if spaces >= 5 or spaces < 1 or blankItem {
+                padding = markerLen + 1;
+                p.column = spacesCol;
+                p.offset = spacesOffset;
+                p.partialTab = false;
+                if spaceOrTabAt(line, p.offset) { p.advanceOffset(1, true); }
+            } else {
+                padding = markerLen + spaces;
+            }
+            p.closeUnmatched();
+            t := p.tip;
+            sameList := t.kind == .list and t.ordered == ordered and t.bullet == bullet and t.delimiter == delimiter;
+            if !sameList {
+                l := p.addChild(.list);
+                l.ordered = ordered;
+                l.bullet = bullet;
+                l.delimiter = delimiter;
+                l.start = start;
+            }
+            item := p.addChild(.item);
+            item.markerOffset = markerOffset;
+            item.padding = padding;
+            true
+        }
+
+        tableStart :: (p: *Parser, para: *Node, row: string) -> bool {
+            if !(row[0] == '|' or row[0] == ':' or row[0] == '-') { return false; }
+            cells := splitRow(row);
+            if cells.len == 0 { return false; }
+            align : List(Align) = .{};
+            for cell in cells.items {
+                c := ascii.trimSpace(cell);
+                if c.len == 0 { return false; }
+                left := c[0] == ':';
+                right := c[c.len - 1] == ':';
+                a := if left then 1 else 0;
+                b := if right then c.len - 1 else c.len;
+                if b <= a { return false; }
+                for k in a..b { if c[k] != '-' { return false; } }
+                align.append(if left and right then .center else if left then .left else if right then .right else .none);
+            }
+            text := contentOf(para);
+            end := text.len - 1;
+            s := end;
+            while s > 0 and text[s - 1] != '\n' { s -= 1; }
+            header := text[s..end];
+            if !hasPipe(row) and !hasPipe(header) { return false; }
+            if splitRow(header).len != align.len { return false; }
+            p.closeUnmatched();
+            headerCopy := mem.clone(context.allocator, header);
+            if s == 0 {
+                para.kind = .table;
+                para.content.len = 0;
+                para.align = align;
+                para.rows.append(headerCopy);
+            } else {
+                para.content.len = s;
+                t := p.addChild(.table);
+                t.startLine = p.lineNumber - 1;
+                t.align = align;
+                t.rows.append(headerCopy);
+            }
+            p.offset = p.line.len;
+            true
+        }
+    }
+
+    private contentOf :: (n: *Node) -> string => string{ ptr = n.content.items.ptr, len = n.content.len };
+
+    private unlink :: (n: *Node) {
+        parent := n.parent ?? return;
+        for k in 0..parent.children.len {
+            if parent.children.items[k] == n {
+                parent.children.remove(k);
+                return;
+            }
+        }
+    }
+
+    private maybeSpecial :: (s: string, i: i64) -> bool {
+        if i >= s.len { return false; }
+        c := s[i];
+        c == '#' or c == '`' or c == '~' or c == '*' or c == '+' or c == '_' or c == '=' or c == '<' or c == '>' or c == '-' or c == '|' or c == ':' or ascii.isDigit(c)
+    }
+
+    private hasPipe :: (s: string) -> bool {
+        for c in s { if c == '|' { return true; } }
+        false
+    }
+
+    // The text of an ATX heading after its opening `#`s: trimmed, without a
+    // closing sequence of `#`s.
+    private atxText :: (s: string) -> string {
+        t := ascii.trimSpace(s);
+        e := t.len;
+        while e > 0 and t[e - 1] == '#' { e -= 1; }
+        if e == 0 { return t[0..0]; }
+        if isSpaceOrTab(t[e - 1]) { return ascii.trimSpaceRight(t[0..e]); }
+        t
+    }
+
+    private isRule :: (s: string) -> bool {
+        if s.len == 0 { return false; }
+        c := s[0];
+        if c != '*' and c != '-' and c != '_' { return false; }
+        n := 0;
+        for b in s {
+            if b == c { n += 1; } else if !isSpaceOrTab(b) { return false; }
+        }
+        n >= 3
+    }
+
+    // The cells of a table row, split at each pipe that no backslash
+    // escapes, without a leading or a trailing pipe.
+    private splitRow :: (row: string) -> List(string) {
+        s := ascii.trimSpace(row);
+        cells : List(string) = .{};
+        if s.len > 0 and s[0] == '|' { s = s[1..]; }
+        if s.len > 0 and s[s.len - 1] == '|' and !(s.len > 1 and s[s.len - 2] == '\\') { s = s[0..s.len - 1]; }
+        start := 0;
+        i := 0;
+        while i < s.len {
+            if s[i] == '\\' {
+                i += 2;
+                continue;
+            }
+            if s[i] == '|' {
+                cells.append(s[start..i]);
+                start = i + 1;
+            }
+            i += 1;
+        }
+        cells.append(s[start..]);
+        cells
+    }
+
+    private BLOCK_TAGS : [62]string : .[
+        "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center", "col", "colgroup",
+        "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+        "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe", "legend",
+        "li", "link", "main", "menu", "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param",
+        "search", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul",
+    ];
+
+    private RAW_TAGS : [4]string : .["script", "pre", "style", "textarea"];
+
+    private startsWithFold :: (s: string, i: i64, word: string) -> bool {
+        if i + word.len > s.len { return false; }
+        for k in 0..word.len { if ascii.toLowerByte(s[i + k]) != word[k] { return false; } }
+        true
+    }
+
+    // The kind of the HTML block that line `s` starts. Null where it starts
+    // none.
+    private htmlStart :: (s: string) -> ?HtmlKind {
+        for t in RAW_TAGS {
+            if startsWithFold(s, 1, t) {
+                k := 1 + t.len;
+                if k == s.len or isSpaceOrTab(s[k]) or s[k] == '>' { return .raw; }
+            }
+        }
+        if startsWithFold(s, 0, "<!--") { return .comment; }
+        if startsWithFold(s, 0, "<?") { return .instruction; }
+        if s.len > 2 and s[1] == '!' and ascii.isAlpha(s[2]) { return .declaration; }
+        if startsWithFold(s, 0, "<![cdata[") { return .cdata; }
+        k := if isAt(s, 1, '/') then 2 else 1;
+        for t in BLOCK_TAGS {
+            if startsWithFold(s, k, t) {
+                e := k + t.len;
+                if e == s.len or isSpaceOrTab(s[e]) or s[e] == '>' or (s[e] == '/' and isAt(s, e + 1, '>')) { return .block; }
+            }
+        }
+        if end := tagEnd(s, 0) {
+            if isBlank(s[end..]) and !(isAt(s, 1, '!') or isAt(s, 1, '?')) { return .tag; }
+        }
+        null
+    }
+
+    private contains :: (s: string, word: string) -> bool {
+        if word.len > s.len { return false; }
+        for i in 0..s.len - word.len + 1 { if startsWithFold(s, i, word) { return true; } }
+        false
+    }
+
+    // Whether line `s` is the last line of an HTML block of `kind`. A block
+    // of kind `block` or `tag` has no last line: a blank line ends it.
+    private htmlEnds :: (kind: HtmlKind, s: string) -> bool {
+        match kind {
+            case .raw: return contains(s, "</script>") or contains(s, "</pre>") or contains(s, "</style>") or contains(s, "</textarea>");
+            case .comment: return contains(s, "-->");
+            case .instruction: return contains(s, "?>");
+            case .declaration: return contains(s, ">");
+            case .cdata: return contains(s, "]]>");
+            case .block: return false;
+            case .tag: return false;
+        }
+    }
+
+    // The end of the HTML tag, comment, processing instruction, declaration
+    // or CDATA section at `i`. Null where none is there.
+    private tagEnd :: (s: string, i: i64) -> ?i64 {
+        if !isAt(s, i, '<') { return null; }
+        if startsWithFold(s, i, "<!--") {
+            k := i + 4;
+            while k + 3 <= s.len {
+                if s[k..k + 3] == "-->" { return k + 3; }
+                k += 1;
+            }
+            return null;
+        }
+        if startsWithFold(s, i, "<![cdata[") {
+            k := i + 9;
+            while k + 3 <= s.len {
+                if s[k..k + 3] == "]]>" { return k + 3; }
+                k += 1;
+            }
+            return null;
+        }
+        if isAt(s, i + 1, '?') or (isAt(s, i + 1, '!') and i + 2 < s.len and ascii.isAlpha(s[i + 2])) {
+            k := i + 2;
+            while k < s.len and s[k] != '>' { k += 1; }
+            return if k < s.len then k + 1 else null;
+        }
+        k := i + 1;
+        closing := isAt(s, k, '/');
+        if closing { k += 1; }
+        if k >= s.len or !ascii.isAlpha(s[k]) { return null; }
+        while k < s.len and (ascii.isAlnum(s[k]) or s[k] == '-') { k += 1; }
+        if closing {
+            while k < s.len and ascii.isSpace(s[k]) { k += 1; }
+            return if isAt(s, k, '>') then k + 1 else null;
+        }
+        while true {
+            gap := k;
+            while k < s.len and ascii.isSpace(s[k]) { k += 1; }
+            if isAt(s, k, '>') { return k + 1; }
+            if isAt(s, k, '/') and isAt(s, k + 1, '>') { return k + 2; }
+            if k == gap or k >= s.len { return null; }
+            if !(ascii.isAlpha(s[k]) or s[k] == '_' or s[k] == ':') { return null; }
+            while k < s.len and (ascii.isAlnum(s[k]) or s[k] == '_' or s[k] == ':' or s[k] == '.' or s[k] == '-') { k += 1; }
+            v := k;
+            while v < s.len and ascii.isSpace(s[v]) { v += 1; }
+            if isAt(s, v, '=') {
+                v += 1;
+                while v < s.len and ascii.isSpace(s[v]) { v += 1; }
+                if v >= s.len { return null; }
+                q := s[v];
+                if q == '"' or q == '\'' {
+                    v += 1;
+                    while v < s.len and s[v] != q { v += 1; }
+                    if v >= s.len { return null; }
+                    v += 1;
+                } else {
+                    start := v;
+                    while v < s.len and !ascii.isSpace(s[v]) and s[v] != '"' and s[v] != '\'' and s[v] != '=' and s[v] != '<' and s[v] != '>' and s[v] != '`' { v += 1; }
+                    if v == start { return null; }
+                }
+                k = v;
+            }
+        }
+        null
+    }
+
+    // Reads the link reference definition at the start of `s` into `refs`
+    // and gives how many bytes it takes. Null where `s` starts with none.
+    private parseReference :: (s: string, refs: *List(Ref)) -> ?i64 {
+        labelEnd := linkLabel(s, 0) ?? return null;
+        if !isAt(s, labelEnd, ':') { return null; }
+        label := normalizeLabel(s[1..labelEnd - 1]);
+        if label.len == 0 { return null; }
+        i := skipSpaceNewline(s, labelEnd + 1);
+        dest := linkDestination(s, i) ?? return null;
+        // Only `<>` writes an empty destination here.
+        if dest.end == i { return null; }
+        i = dest.end;
+        beforeTitle := i;
+        j := skipSpaceNewline(s, i);
+        title : ?string = null;
+        if j > beforeTitle {
+            if t := linkTitle(s, j) {
+                if isBlankToLineEnd(s, t.end) {
+                    title = t.text;
+                    i = t.end;
+                }
+            }
+        }
+        if !isBlankToLineEnd(s, i) { return null; }
+        while i < s.len and s[i] != '\n' { i += 1; }
+        if i < s.len { i += 1; }
+        for r in refs.items { if r.label == label { return i; } }
+        refs.append(Ref{ label = label, destination = dest.text, title = title });
+        i
+    }
+
+    private isBlankToLineEnd :: (s: string, i: i64) -> bool {
+        k := i;
+        while k < s.len and s[k] != '\n' {
+            if !isSpaceOrTab(s[k]) { return false; }
+            k += 1;
+        }
+        true
+    }
+
+    private skipSpaceNewline :: (s: string, i: i64) -> i64 {
+        k := i;
+        lines := 0;
+        while k < s.len and (isSpaceOrTab(s[k]) or s[k] == '\n') {
+            if s[k] == '\n' {
+                lines += 1;
+                if lines > 1 { break; }
+            }
+            k += 1;
+        }
+        k
+    }
+
+    // The end of the link label at `i`, past its `]`: at most 999 bytes
+    // between brackets that no unescaped bracket holds. Null where none is
+    // there.
+    private linkLabel :: (s: string, i: i64) -> ?i64 {
+        if !isAt(s, i, '[') { return null; }
+        k := i + 1;
+        while k < s.len and k - i <= 1000 {
+            c := s[k];
+            if c == '\\' and k + 1 < s.len { k += 2; continue; }
+            if c == '[' { return null; }
+            if c == ']' { return if isBlank(s[i + 1..k]) then null else k + 1; }
+            k += 1;
+        }
+        null
+    }
+
+    // A label as a reference matches it: trimmed, its runs of white space
+    // made one space, and its ASCII letters in lower case.
+    private normalizeLabel :: (s: string) -> string {
+        out : List(u8) = .{};
+        space := false;
+        for c in ascii.trimSpace(s) {
+            if ascii.isSpace(c) {
+                space = true;
+                continue;
+            }
+            if space { out.append(' '); }
+            space = false;
+            out.append(ascii.toLowerByte(c));
+        }
+        string{ ptr = out.items.ptr, len = out.len }
+    }
+
+    private Part :: struct {
+        text: string;
+        end: i64;
+    }
+
+    // The link destination at `i`: `<…>`, or bytes with balanced
+    // parentheses and no space or control character. Its text has its
+    // escapes and entities read.
+    private linkDestination :: (s: string, i: i64) -> ?Part {
+        if isAt(s, i, '<') {
+            k := i + 1;
+            while k < s.len {
+                c := s[k];
+                if c == '\\' and k + 1 < s.len { k += 2; continue; }
+                if c == '>' { return Part{ text = unescape(s[i + 1..k]), end = k + 1 }; }
+                if c == '<' or c == '\n' { return null; }
+                k += 1;
+            }
+            return null;
+        }
+        k := i;
+        depth := 0;
+        while k < s.len {
+            c := s[k];
+            if c == '\\' and k + 1 < s.len and isPunct(s[k + 1]) { k += 2; continue; }
+            if c == '(' { depth += 1; }
+            if c == ')' {
+                if depth == 0 { break; }
+                depth -= 1;
+            }
+            if c <= 0x20 or c == 0x7f { break; }
+            k += 1;
+        }
+        if depth != 0 { return null; }
+        Part{ text = unescape(s[i..k]), end = k }
+    }
+
+    private linkTitle :: (s: string, i: i64) -> ?Part {
+        if i >= s.len { return null; }
+        open := s[i];
+        close : u8 = if open == '(' then ')' else open;
+        if open != '"' and open != '\'' and open != '(' { return null; }
+        k := i + 1;
+        while k < s.len {
+            c := s[k];
+            if c == '\\' and k + 1 < s.len { k += 2; continue; }
+            if c == close { return Part{ text = unescape(s[i + 1..k]), end = k + 1 }; }
+            if open == '(' and c == '(' { return null; }
+            k += 1;
+        }
+        null
+    }
+
+    // `s` with its backslash escapes and entity references read.
+    private unescape :: (s: string) -> string {
+        out : List(u8) = .{};
+        i := 0;
+        while i < s.len {
+            c := s[i];
+            if c == '\\' and i + 1 < s.len and isPunct(s[i + 1]) {
+                out.append(s[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == '&' {
+                if n := entity(s, i, *out) {
+                    i += n;
+                    continue;
+                }
+            }
+            out.append(c);
+            i += 1;
+        }
+        string{ ptr = out.items.ptr, len = out.len }
+    }
+
+    // Appends the text of the entity reference at `i` to `out` and
+    // gives how many bytes the reference takes. Null where none is there.
+    private entity :: (s: string, i: i64, out: *List(u8)) -> ?i64 {
+        k := i + 1;
+        if isAt(s, k, '#') {
+            k += 1;
+            hex := isAt(s, k, 'x') or isAt(s, k, 'X');
+            if hex { k += 1; }
+            start := k;
+            v : i64 = 0;
+            while k < s.len and k - start < (if hex then 6 else 7) and (if hex then ascii.isHexDigit(s[k]) else ascii.isDigit(s[k])) {
+                d := s[k];
+                digit := if ascii.isDigit(d) then (d - '0').(i64) else (ascii.toLowerByte(d) - 'a').(i64) + 10;
+                v = v * (if hex then 16 else 10) + digit;
+                k += 1;
+            }
+            if k == start or !isAt(s, k, ';') { return null; }
+            cp : u32 = if v == 0 or v > 0x10ffff or (0xd800 <= v <= 0xdfff) then 0xfffd else v.(u32);
+            encodeUtf8(cp, out);
+            return k + 1 - i;
+        }
+        start := k;
+        while k < s.len and ascii.isAlnum(s[k]) and k - start < 32 { k += 1; }
+        if k == start or !isAt(s, k, ';') { return null; }
+        text := htmlEntities.text(s[start..k]) ?? return null;
+        for c in text { out.append(c); }
+        k + 1 - i
+    }
+
+    private encodeUtf8 :: (cp: u32, out: *List(u8)) {
+        if cp < 0x80 {
+            out.append(cp.(u8));
+        } else if cp < 0x800 {
+            out.append((0xc0 | (cp >> 6)).(u8));
+            out.append((0x80 | (cp & 0x3f)).(u8));
+        } else if cp < 0x10000 {
+            out.append((0xe0 | (cp >> 12)).(u8));
+            out.append((0x80 | ((cp >> 6) & 0x3f)).(u8));
+            out.append((0x80 | (cp & 0x3f)).(u8));
+        } else {
+            out.append((0xf0 | (cp >> 18)).(u8));
+            out.append((0x80 | ((cp >> 12) & 0x3f)).(u8));
+            out.append((0x80 | ((cp >> 6) & 0x3f)).(u8));
+            out.append((0x80 | (cp & 0x3f)).(u8));
+        }
+    }
+
+    private PieceKind :: enum { text; delimiter; linkStart; linkEnd; code; softBreak; hardBreak; }
+
+    // One piece of a block's inline content, in the order of the text. A
+    // delimiter run keeps `count` of its bytes as text once emphasis has
+    // taken the others: it closes the matches of `closes` with the bytes on
+    // its left and opens those of `opens` with the bytes on its right.
+    private Piece :: struct {
+        kind: PieceKind;
+        text: string = "";
+        ch: u8 = 0;
+        count: i64 = 0;
+        length: i64 = 0;
+        canOpen: bool = false;
+        canClose: bool = false;
+        gone: bool = false;
+        opens: Marks = .{};
+        closes: Marks = .{};
+        destination: string = "";
+        title: ?string = null;
+        image: bool = false;
+    }
+
+    private Marks :: struct {
+        em: i64 = 0;
+        strong: i64 = 0;
+        strike: i64 = 0;
+    }
+
+    private Bracket :: struct {
+        piece: i64;
+        delimiters: i64;
+        after: i64;
+        image: bool;
+        active: bool = true;
+    }
+
+    private Inlines :: struct {
+        s: string;
+        refs: *List(Ref);
+        pos: i64 = 0;
+        textStart: i64 = 0;
+        pieces: List(Piece) = .{};
+        delimiters: List(i64) = .{};
+        brackets: List(Bracket) = .{};
+
+        // The text from `textStart` to `pos` as a text piece.
+        flushText :: (self: *Inlines) {
+            if self.pos > self.textStart {
+                self.pieces.append(Piece{ kind = .text, text = self.s[self.textStart..self.pos] });
+            }
+            self.textStart = self.pos;
+        }
+
+        add :: (self: *Inlines, piece: Piece, end: i64) {
+            self.flushText();
+            self.pieces.append(piece);
+            self.pos = end;
+            self.textStart = end;
+        }
+
+        literal :: (self: *Inlines, text: string, end: i64) {
+            self.add(Piece{ kind = .text, text = text }, end);
+        }
+
+        run :: (self: *Inlines) {
+            s := self.s;
+            while self.pos < s.len {
+                i := self.pos;
+                c := s[i];
+                if c == '\\' {
+                    if isAt(s, i + 1, '\n') {
+                        self.add(Piece{ kind = .hardBreak }, i + 2);
+                        self.skipLeadingSpace();
+                        continue;
+                    }
+                    if i + 1 < s.len and isPunct(s[i + 1]) {
+                        self.literal(s[i + 1..i + 2], i + 2);
+                        continue;
+                    }
+                } else if c == '\n' {
+                    self.lineBreak();
+                    continue;
+                } else if c == '`' {
+                    self.codeSpan();
+                    continue;
+                } else if c == '*' or c == '_' or c == '~' {
+                    self.delimiterRun();
+                    continue;
+                } else if c == '[' {
+                    self.flushText();
+                    self.brackets.append(Bracket{ piece = self.pieces.len, delimiters = self.delimiters.len, after = i + 1, image = false });
+                    self.literal(s[i..i + 1], i + 1);
+                    continue;
+                } else if c == '!' and isAt(s, i + 1, '[') {
+                    self.flushText();
+                    self.brackets.append(Bracket{ piece = self.pieces.len, delimiters = self.delimiters.len, after = i + 2, image = true });
+                    self.literal(s[i..i + 2], i + 2);
+                    continue;
+                } else if c == ']' {
+                    self.closeBracket();
+                    continue;
+                } else if c == '<' {
+                    if self.angle() { continue; }
+                } else if c == '&' {
+                    out : List(u8) = .{};
+                    if n := entity(s, i, *out) {
+                        self.literal(string{ ptr = out.items.ptr, len = out.len }, i + n);
+                        continue;
+                    }
+                } else if ascii.isAlnum(c) and (i == 0 or isAutolinkBoundary(s[i - 1])) {
+                    if self.extendedAutolink() { continue; }
+                }
+                self.pos = i + 1;
+            }
+            self.flushText();
+            self.emphasis(0);
+        }
+
+        skipLeadingSpace :: (self: *Inlines) {
+            while self.pos < self.s.len and isSpaceOrTab(self.s[self.pos]) { self.pos += 1; }
+            self.textStart = self.pos;
+        }
+
+        // A line ending: a hard break after two spaces or more, a soft
+        // break otherwise, the spaces around it dropped.
+        lineBreak :: (self: *Inlines) {
+            i := self.pos;
+            k := i;
+            while k > self.textStart and self.s[k - 1] == ' ' { k -= 1; }
+            hard := i - k >= 2;
+            self.pos = k;
+            self.flushText();
+            self.add(Piece{ kind = if hard then .hardBreak else .softBreak }, i + 1);
+            self.skipLeadingSpace();
+        }
+
+        codeSpan :: (self: *Inlines) {
+            s := self.s;
+            i := self.pos;
+            n := 0;
+            while i + n < s.len and s[i + n] == '`' { n += 1; }
+            k := i + n;
+            while k < s.len {
+                if s[k] != '`' {
+                    k += 1;
+                    continue;
+                }
+                m := 0;
+                while k + m < s.len and s[k + m] == '`' { m += 1; }
+                if m == n {
+                    out : List(u8) = .{};
+                    for b in s[i + n..k] { out.append(if b == '\n' then ' ' else b); }
+                    text := string{ ptr = out.items.ptr, len = out.len };
+                    if text.len >= 2 and text[0] == ' ' and text[text.len - 1] == ' ' and !isBlank(text) {
+                        text = text[1..text.len - 1];
+                    }
+                    self.add(Piece{ kind = .code, text = text }, k + m);
+                    return;
+                }
+                k += m;
+            }
+            self.literal(s[i..i + n], i + n);
+        }
+
+        delimiterRun :: (self: *Inlines) {
+            s := self.s;
+            i := self.pos;
+            c := s[i];
+            n := 0;
+            while i + n < s.len and s[i + n] == c { n += 1; }
+            if c == '~' and n > 2 {
+                self.literal(s[i..i + n], i + n);
+                return;
+            }
+            before : u8 = if i == 0 then '\n' else s[i - 1];
+            after : u8 = if i + n >= s.len then '\n' else s[i + n];
+            afterSpace := ascii.isSpace(after);
+            afterPunct := isPunct(after);
+            beforeSpace := ascii.isSpace(before);
+            beforePunct := isPunct(before);
+            left := !afterSpace and (!afterPunct or beforeSpace or beforePunct);
+            right := !beforeSpace and (!beforePunct or afterSpace or afterPunct);
+            canOpen := left;
+            canClose := right;
+            if c == '_' {
+                canOpen = left and (!right or beforePunct);
+                canClose = right and (!left or afterPunct);
+            }
+            self.flushText();
+            if canOpen or canClose { self.delimiters.append(self.pieces.len); }
+            self.add(Piece{ kind = .delimiter, text = s[i..i + n], ch = c, count = n, length = n, canOpen = canOpen, canClose = canClose }, i + n);
+        }
+
+        // Matches the delimiter runs from `bottom` on into emphasis, strong
+        // emphasis and strikethrough by the rules of the CommonMark spec.
+        emphasis :: (self: *Inlines, bottom: i64) {
+            d := self.delimiters.items;
+            floors : [18]i64 = ---;
+            for k in 0..18 { floors[k] = bottom - 1; }
+            ci := bottom;
+            while ci < d.len {
+                closer : *Piece = *self.pieces.items[d[ci]];
+                if closer.gone or !closer.canClose {
+                    ci += 1;
+                    continue;
+                }
+                cls := classOf(closer.ch) * 6 + (closer.length % 3) * 2 + (if closer.canOpen then 1 else 0);
+                oi := ci - 1;
+                found := false;
+                while oi > floors[cls] and oi >= bottom {
+                    opener : *Piece = *self.pieces.items[d[oi]];
+                    if !opener.gone and opener.ch == closer.ch and opener.canOpen and opener.count > 0 {
+                        odd := (closer.canOpen or opener.canClose) and closer.length % 3 != 0 and (opener.length + closer.length) % 3 == 0;
+                        if closer.ch == '~' { odd = opener.count != closer.count; }
+                        if !odd {
+                            found = true;
+                            break;
+                        }
+                    }
+                    oi -= 1;
+                }
+                if !found {
+                    floors[cls] = ci - 1;
+                    if !closer.canOpen { closer.gone = true; }
+                    ci += 1;
+                    continue;
+                }
+                opener : *Piece = *self.pieces.items[d[oi]];
+                use := if closer.ch == '~' then closer.count else if closer.count >= 2 and opener.count >= 2 then 2 else 1;
+                opener.count -= use;
+                closer.count -= use;
+                if closer.ch == '~' {
+                    opener.opens.strike += 1;
+                    closer.closes.strike += 1;
+                } else if use == 2 {
+                    opener.opens.strong += 1;
+                    closer.closes.strong += 1;
+                } else {
+                    opener.opens.em += 1;
+                    closer.closes.em += 1;
+                }
+                for k in oi + 1..ci { self.pieces.items[d[k]].gone = true; }
+                if opener.count == 0 { opener.gone = true; }
+                if closer.count == 0 {
+                    closer.gone = true;
+                    ci += 1;
+                }
+            }
+            for k in bottom..d.len { self.pieces.items[d[k]].gone = true; }
+            self.delimiters.len = bottom;
+        }
+
+        closeBracket :: (self: *Inlines) {
+            s := self.s;
+            i := self.pos;
+            if self.brackets.len == 0 {
+                self.literal(s[i..i + 1], i + 1);
+                return;
+            }
+            opener := self.brackets.items[self.brackets.len - 1];
+            if !opener.active {
+                self.brackets.pop();
+                self.literal(s[i..i + 1], i + 1);
+                return;
+            }
+            destination : ?string = null;
+            title : ?string = null;
+            end := i + 1;
+            if isAt(s, i + 1, '(') {
+                k := skipSpaceNewline(s, i + 2);
+                if dest := linkDestination(s, k) {
+                    j := skipSpaceNewline(s, dest.end);
+                    t : ?string = null;
+                    if j > dest.end {
+                        if tt := linkTitle(s, j) {
+                            t = tt.text;
+                            j = skipSpaceNewline(s, tt.end);
+                        }
+                    }
+                    if isAt(s, j, ')') {
+                        destination = dest.text;
+                        title = t;
+                        end = j + 1;
+                    }
+                }
+            }
+            if destination == null {
+                label := s[opener.after..i];
+                after := i + 1;
+                if labelEnd := linkLabel(s, i + 1) {
+                    label = s[i + 2..labelEnd - 1];
+                    after = labelEnd;
+                } else if isAt(s, i + 1, '[') and isAt(s, i + 2, ']') {
+                    after = i + 3;
+                }
+                key := normalizeLabel(label);
+                for r in self.refs.items {
+                    if r.label == key {
+                        destination = r.destination;
+                        title = r.title;
+                        end = after;
+                        break;
+                    }
+                }
+            }
+            target := destination ?? {
+                self.brackets.pop();
+                self.literal(s[i..i + 1], i + 1);
+                return;
+            };
+            self.flushText();
+            start : *Piece = *self.pieces.items[opener.piece];
+            start.kind = .linkStart;
+            start.destination = target;
+            start.title = title;
+            start.image = opener.image;
+            self.add(Piece{ kind = .linkEnd }, end);
+            self.emphasis(opener.delimiters);
+            self.brackets.pop();
+            if !opener.image {
+                for k in 0..self.brackets.len {
+                    if !self.brackets.items[k].image { self.brackets.items[k].active = false; }
+                }
+            }
+        }
+
+        // An autolink or an inline HTML tag at `<`: true where one is there.
+        angle :: (self: *Inlines) -> bool {
+            s := self.s;
+            i := self.pos;
+            if end := autolinkEnd(s, i) {
+                body := s[i + 1..end - 1];
+                target := body;
+                if !hasColon(body) { target = concatInArena("mailto:", body); }
+                self.add(Piece{ kind = .linkStart, destination = target }, i + 1);
+                self.literal(body, end - 1);
+                self.add(Piece{ kind = .linkEnd }, end);
+                return true;
+            }
+            if end := tagEnd(s, i) {
+                if startsWithFold(s, i, "<br") and (isAt(s, i + 3, '>') or isAt(s, i + 3, '/') or (i + 3 < s.len and ascii.isSpace(s[i + 3]))) {
+                    self.add(Piece{ kind = .hardBreak }, end);
+                    return true;
+                }
+                self.add(Piece{ kind = .text, text = s[i..i] }, end);
+                return true;
+            }
+            false
+        }
+
+        // A GFM extended autolink at a word's start: `www.`, `http://` or
+        // `https://` and a domain, or an email address. None starts after a
+        // `[` or `![` that is still open.
+        extendedAutolink :: (self: *Inlines) -> bool {
+            if self.brackets.len > 0 { return false; }
+            s := self.s;
+            i := self.pos;
+            prefix := "";
+            if startsWithFold(s, i, "www.") {
+                prefix = "http://";
+            } else if startsWithFold(s, i, "http://") or startsWithFold(s, i, "https://") {
+                prefix = "";
+            } else {
+                return self.emailAutolink();
+            }
+            k := i;
+            if prefix.len == 0 {
+                while s[k] != ':' { k += 1; }
+                k += 3;
+            }
+            domainStart := k;
+            while k < s.len and (ascii.isAlnum(s[k]) or s[k] == '-' or s[k] == '_' or s[k] == '.' or s[k] >= 0x80) { k += 1; }
+            if !validDomain(s[domainStart..k]) { return false; }
+            while k < s.len and !ascii.isSpace(s[k]) and s[k] != '<' { k += 1; }
+            end := trimAutolink(s, i, k);
+            text := s[i..end];
+            target := if prefix.len > 0 then concatInArena(prefix, text) else text;
+            self.add(Piece{ kind = .linkStart, destination = target }, i);
+            self.literal(text, end);
+            self.add(Piece{ kind = .linkEnd }, end);
+            true
+        }
+
+        emailAutolink :: (self: *Inlines) -> bool {
+            s := self.s;
+            i := self.pos;
+            k := i;
+            while k < s.len and (ascii.isAlnum(s[k]) or s[k] == '.' or s[k] == '-' or s[k] == '_' or s[k] == '+') { k += 1; }
+            if !isAt(s, k, '@') or k == i { return false; }
+            k += 1;
+            start := k;
+            while k < s.len and (ascii.isAlnum(s[k]) or s[k] == '-' or s[k] == '_' or s[k] == '.') { k += 1; }
+            while k > start and s[k - 1] == '.' { k -= 1; }
+            domain := s[start..k];
+            if !hasDot(domain) or s[k - 1] == '-' or s[k - 1] == '_' { return false; }
+            text := s[i..k];
+            self.add(Piece{ kind = .linkStart, destination = concatInArena("mailto:", text) }, i);
+            self.literal(text, k);
+            self.add(Piece{ kind = .linkEnd }, k);
+            true
+        }
+    }
+
+    private classOf :: (c: u8) -> i64 => if c == '*' then 0 else if c == '_' then 1 else 2;
+
+    private hasColon :: (s: string) -> bool {
+        for c in s { if c == ':' { return true; } }
+        false
+    }
+
+    private hasDot :: (s: string) -> bool {
+        for c in s { if c == '.' { return true; } }
+        false
+    }
+
+    private concatInArena :: (a: string, b: string) -> string {
+        out : List(u8) = .{};
+        for c in a { out.append(c); }
+        for c in b { out.append(c); }
+        string{ ptr = out.items.ptr, len = out.len }
+    }
+
+    private isAutolinkBoundary :: (c: u8) -> bool => ascii.isSpace(c) or c == '*' or c == '_' or c == '~' or c == '(';
+
+    // The end of the URI or email autolink at `<`, past its `>`.
+    private autolinkEnd :: (s: string, i: i64) -> ?i64 {
+        k := i + 1;
+        if k < s.len and ascii.isAlpha(s[k]) {
+            j := k + 1;
+            while j < s.len and (ascii.isAlnum(s[j]) or s[j] == '+' or s[j] == '.' or s[j] == '-') { j += 1; }
+            if isAt(s, j, ':') and j - k >= 2 and j - k <= 32 {
+                j += 1;
+                while j < s.len and s[j] > 0x20 and s[j] != '<' and s[j] != '>' { j += 1; }
+                if isAt(s, j, '>') { return j + 1; }
+            }
+        }
+        j := k;
+        while j < s.len and (ascii.isAlnum(s[j]) or isEmailByte(s[j])) { j += 1; }
+        if j == k or !isAt(s, j, '@') { return null; }
+        j += 1;
+        start := j;
+        while j < s.len and (ascii.isAlnum(s[j]) or s[j] == '-' or s[j] == '.') { j += 1; }
+        if j == start or !isAt(s, j, '>') { return null; }
+        j + 1
+    }
+
+    private isEmailByte :: (c: u8) -> bool {
+        for e in ".!#$%&'*+/=?^_`{|}~-" { if c == e { return true; } }
+        false
+    }
+
+    private validDomain :: (d: string) -> bool {
+        if d.len == 0 { return false; }
+        dots := 0;
+        last := 0;
+        for k in 0..d.len { if d[k] == '.' { dots += 1; last = k; } }
+        if dots == 0 or last == d.len - 1 { return false; }
+        for k in last..d.len { if d[k] == '_' { return false; } }
+        true
+    }
+
+    // The end of an extended autolink from `i` to `k` without the
+    // punctuation that ends a sentence, a `)` that no `(` in it opens, or
+    // what reads as an entity reference.
+    private trimAutolink :: (s: string, i: i64, k: i64) -> i64 {
+        e := k;
+        while e > i {
+            c := s[e - 1];
+            if c == '?' or c == '!' or c == '.' or c == ',' or c == ':' or c == '*' or c == '_' or c == '~' or c == '\'' or c == '"' {
+                e -= 1;
+                continue;
+            }
+            if c == ')' {
+                opens := 0;
+                closes := 0;
+                for b in s[i..e] {
+                    if b == '(' { opens += 1; }
+                    if b == ')' { closes += 1; }
+                }
+                if closes > opens {
+                    e -= 1;
+                    continue;
+                }
+            }
+            if c == ';' {
+                j := e - 1;
+                while j > i and ascii.isAlnum(s[j - 1]) { j -= 1; }
+                if j > i and s[j - 1] == '&' and j < e - 1 {
+                    e = j - 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        e
+    }
+
+    // What sets the style of a piece of text.
+    private Look :: struct {
+        em: i64 = 0;
+        strong: i64 = 0;
+        strike: i64 = 0;
+        code: bool = false;
+        link: ?string = null;
+
+        same :: (self: Look, other: Look) -> bool {
+            if (self.em > 0) != (other.em > 0) or (self.strong > 0) != (other.strong > 0) or (self.strike > 0) != (other.strike > 0) or self.code != other.code { return false; }
+            if a := self.link {
+                if b := other.link { return a.ptr == b.ptr and a.len == b.len; }
+                return false;
+            }
+            other.link == null
+        }
+    }
+
+    private Writer :: struct {
+        rich: RichText = .{};
+        pending: List(u8) = .{};
+        look: Look = .{};
+        base: TextStyle;
+        styles: Styles;
+
+        write :: (self: *Writer, text: string, look: Look) {
+            if text.len == 0 { return; }
+            if !self.look.same(look) { self.flush(); }
+            self.look = look;
+            for b in text { self.pending.append(b); }
+        }
+
+        flush :: (self: *Writer) {
+            if self.pending.len == 0 { return; }
+            s := self.base;
+            l := self.look;
+            if l.strong > 0 and s.font.weight < WEIGHT_BOLD { s.font.weight = WEIGHT_BOLD; }
+            if l.em > 0 { s.font.italic = true; }
+            if l.strike > 0 { s.strikethrough = true; }
+            if l.code {
+                s.font.monospace = true;
+                s.size = s.size * self.styles.codeScale;
+                s.background = self.styles.codeBackground;
+            }
+            if l.link != null {
+                s.color = self.styles.link;
+                s.underline = true;
+            }
+            self.rich.append(string{ ptr = self.pending.items.ptr, len = self.pending.len }, s, l.link);
+            self.pending.len = 0;
+        }
+
+        finish :: (self: *Writer) -> RichText {
+            self.flush();
+            self.rich
+        }
+    }
+
+    private Converter :: struct {
+        refs: *List(Ref);
+        styles: Styles;
+
+        inlines :: (self: *Converter, text: string) -> List(Piece) {
+            p : Inlines = .{ s = ascii.trimSpace(text), refs = self.refs };
+            p.run();
+            p.pieces
+        }
+
+        rich :: (self: *Converter, text: string, base: TextStyle) -> RichText {
+            pieces := self.inlines(text);
+            self.write(pieces.items, base)
+        }
+
+        write :: (self: *Converter, pieces: []Piece, base: TextStyle) -> RichText {
+            w : Writer = .{ base = base, styles = self.styles };
+            look : Look = .{};
+            links : List(Look) = .{};
+            for piece in pieces {
+                match piece.kind {
+                    case .text: w.write(piece.text, look);
+                    case .delimiter: {
+                        look.em -= piece.closes.em;
+                        look.strong -= piece.closes.strong;
+                        look.strike -= piece.closes.strike;
+                        w.write(piece.text[0..piece.count], look);
+                        look.em += piece.opens.em;
+                        look.strong += piece.opens.strong;
+                        look.strike += piece.opens.strike;
+                    }
+                    case .linkStart: {
+                        links.append(look);
+                        if !piece.image or look.link == null { look.link = piece.destination; }
+                    }
+                    case .linkEnd: {
+                        if outer := links.pop() { look.link = outer.link; }
+                    }
+                    case .code: {
+                        c := look;
+                        c.code = true;
+                        w.write(piece.text, c);
+                    }
+                    case .softBreak: w.write(" ", look);
+                    case .hardBreak: w.write("\n", look);
+                }
+            }
+            w.finish()
+        }
+
+        // The image a paragraph holds where it holds one and nothing else.
+        loneImage :: (self: *Converter, pieces: []Piece) -> ?Image {
+            if pieces.len < 2 { return null; }
+            first := pieces[0];
+            if first.kind != .linkStart or !first.image or pieces[pieces.len - 1].kind != .linkEnd { return null; }
+            depth := 0;
+            for k in 0..pieces.len {
+                if pieces[k].kind == .linkStart { depth += 1; }
+                if pieces[k].kind == .linkEnd {
+                    depth -= 1;
+                    if depth == 0 and k != pieces.len - 1 { return null; }
+                }
+            }
+            alt : List(u8) = .{};
+            for piece in pieces[1..pieces.len - 1] {
+                if piece.kind == .text or piece.kind == .code { for b in piece.text { alt.append(b); } }
+                if piece.kind == .delimiter { for b in piece.text[0..piece.count] { alt.append(b); } }
+                if piece.kind == .softBreak { alt.append(' '); }
+            }
+            Image{ source = first.destination, description = string{ ptr = alt.items.ptr, len = alt.len }, title = first.title }
+        }
+
+        codeStyle :: (self: *Converter, base: TextStyle) -> TextStyle {
+            s := base;
+            s.font.monospace = true;
+            s.size = base.size * self.styles.codeScale;
+            s
+        }
+
+        blocks :: (self: *Converter, parent: *Node, base: TextStyle, out: *List(Block)) {
+            for n in parent.children.items {
+                match n.kind {
+                    case .paragraph: {
+                        pieces := self.inlines(contentOf(n));
+                        if img := self.loneImage(pieces.items) {
+                            out.append(.image(img));
+                        } else {
+                            out.append(.paragraph(self.write(pieces.items, base)));
+                        }
+                    }
+                    case .heading: {
+                        s := base;
+                        s.size = base.size * self.styles.headingScale[n.level - 1];
+                        s.font.weight = self.styles.headingWeight;
+                        out.append(.heading(Heading{ level = n.level, text = self.rich(contentOf(n), s) }));
+                    }
+                    case .fenced: out.append(.code(self.code(n, base)));
+                    case .indented: out.append(.code(self.code(n, base)));
+                    case .html: {
+                        text := contentOf(n);
+                        if text.len > 0 and text[text.len - 1] == '\n' { text = text[0..text.len - 1]; }
+                        rich : RichText = .{};
+                        rich.append(text, self.codeStyle(base));
+                        out.append(.html(rich));
+                    }
+                    case .rule: out.append(.rule);
+                    case .quote: {
+                        s := base;
+                        s.color = self.styles.quote;
+                        inner : List(Block) = .{};
+                        self.blocks(n, s, *inner);
+                        out.append(.quote(inner));
+                    }
+                    case .list: out.append(.list(self.list(n, base)));
+                    case .table: out.append(.table(self.table(n, base)));
+                    else: {}
+                }
+            }
+        }
+
+        code :: (self: *Converter, n: *Node, base: TextStyle) -> Code {
+            text := contentOf(n);
+            if text.len > 0 and text[text.len - 1] == '\n' { text = text[0..text.len - 1]; }
+            language : ?string = null;
+            if n.kind == .fenced and n.info.len > 0 {
+                w := 0;
+                while w < n.info.len and !ascii.isSpace(n.info[w]) { w += 1; }
+                language = n.info[0..w];
+            }
+            style := self.codeStyle(base);
+            rich : RichText = .{};
+            known : ?highlight.Language = null;
+            if name := language { known = highlight.languageNamed(name); }
+            if lang := known {
+                highlight.append(*rich, text, lang, style, self.styles.syntax);
+            } else if text.len > 0 {
+                rich.append(text, style);
+            }
+            Code{ language = language, text = rich }
+        }
+
+        list :: (self: *Converter, n: *Node, base: TextStyle) -> ListBlock {
+            items : List(Item) = .{};
+            for item in n.children.items {
+                checked : ?bool = null;
+                if item.children.len > 0 {
+                    first := item.children.items[0];
+                    if first.kind == .paragraph {
+                        t := contentOf(first);
+                        if t.len > 3 and t[0] == '[' and t[2] == ']' and (t[1] == ' ' or t[1] == 'x' or t[1] == 'X') and isSpaceOrTab(t[3]) {
+                            checked = t[1] != ' ';
+                            rest : List(u8) = .{};
+                            for b in t[3..] { rest.append(b); }
+                            first.content = rest;
+                        }
+                    }
+                }
+                blocks : List(Block) = .{};
+                self.blocks(item, base, *blocks);
+                items.append(Item{ checked = checked, blocks = blocks });
+            }
+            ListBlock{ start = if n.ordered then n.start else null, tight = n.tight, items = items }
+        }
+
+        table :: (self: *Converter, n: *Node, base: TextStyle) -> Table {
+            head : List(RichText) = .{};
+            rows : List(List(RichText)) = .{};
+            bold := base;
+            if bold.font.weight < WEIGHT_SEMIBOLD { bold.font.weight = WEIGHT_SEMIBOLD; }
+            for r in 0..n.rows.len {
+                cells := splitRow(n.rows.items[r]);
+                row : List(RichText) = .{};
+                for c in 0..n.align.len {
+                    text := if c < cells.len then unpipe(cells.items[c]) else "";
+                    row.append(self.rich(text, if r == 0 then bold else base));
+                }
+                if r == 0 { head = row; } else { rows.append(row); }
+            }
+            Table{ align = n.align, head = head, rows = rows }
+        }
+    }
+
+    // A cell's text with each `\|` read as `|`.
+    private unpipe :: (s: string) -> string {
+        out : List(u8) = .{};
+        i := 0;
+        while i < s.len {
+            if s[i] == '\\' and isAt(s, i + 1, '|') {
+                out.append('|');
+                i += 2;
+                continue;
+            }
+            out.append(s[i]);
+            i += 1;
+        }
+        string{ ptr = out.items.ptr, len = out.len }
+    }
+}
