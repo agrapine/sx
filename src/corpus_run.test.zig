@@ -1249,6 +1249,43 @@ fn workerCount() usize {
     return @max(1, @min(@as(usize, 8), cores -| 2));
 }
 
+/// Whether a sweep prints progress lines while it runs. Only `main`, whose
+/// run inherits stdio, sweeps with `.progress`: a sweep in the test binary
+/// stays quiet (see `corpusVerbose`).
+const Report = enum { quiet, progress };
+
+/// A `.progress` sweep prints a line at each `PROGRESS_STEPS`-th part of its
+/// examples. The build runner draws no progress on a pipe, so these lines are
+/// the only output of `zig build test` on a pipe until it ends.
+const PROGRESS_STEPS = 20;
+
+/// Whether the `done`-th finished example of `total` prints a progress line:
+/// the first one at or past each `PROGRESS_STEPS`-th part of `total`. The last
+/// example always prints.
+fn reportsAt(done: usize, total: usize) bool {
+    return done * PROGRESS_STEPS / total != (done - 1) * PROGRESS_STEPS / total;
+}
+
+const Progress = struct {
+    label: []const u8,
+    total: usize,
+    done: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(usize) = .init(0),
+
+    /// A line names the failed count only when an example failed, so that a
+    /// passing sweep prints no failure word.
+    fn finished(progress: *Progress, out: *const Outcome) void {
+        const failure: usize = @intFromBool(out.failure != null);
+        const failed = progress.failed.fetchAdd(failure, .monotonic) + failure;
+        const done = progress.done.fetchAdd(1, .monotonic) + 1;
+        if (!reportsAt(done, progress.total)) return;
+        if (failed == 0)
+            std.debug.print("[corpus-run] {s}: {d}/{d} done\n", .{ progress.label, done, progress.total })
+        else
+            std.debug.print("[corpus-run] {s}: {d}/{d} done, {d} failed\n", .{ progress.label, done, progress.total, failed });
+    }
+};
+
 const WorkerCtx = struct {
     results_gpa: std.mem.Allocator,
     repo_root: []const u8,
@@ -1257,6 +1294,7 @@ const WorkerCtx = struct {
     outcomes: []Outcome,
     queue: []const usize, // indices into items/outcomes
     next: *std.atomic.Value(usize),
+    progress: ?*Progress,
 };
 
 /// Pool worker: claim queue slots until drained. Each worker owns a private
@@ -1270,6 +1308,7 @@ fn workerMain(ctx: *const WorkerCtx) void {
         if (qi >= ctx.queue.len) return;
         const i = ctx.queue[qi];
         runOneCaught(ctx.results_gpa, io, ctx.repo_root, ctx.mode, &ctx.items[i], &ctx.outcomes[i]);
+        if (ctx.progress) |progress| progress.finished(&ctx.outcomes[i]);
     }
 }
 
@@ -1360,6 +1399,7 @@ fn sweepRoot(
     root_dir: []const u8,
     filter: []const u8,
     mode: Mode,
+    report: Report,
     failures: *std.ArrayList([]const u8),
 ) !Sweep {
     // Repo root (parent of examples/) is the child's cwd: relative source
@@ -1407,6 +1447,7 @@ fn sweepRoot(
     }
     try parallel_q.appendSlice(a, capped_q.items);
 
+    var progress: Progress = .{ .label = root_base, .total = items.items.len };
     var next = std.atomic.Value(usize).init(0);
     var ctx = WorkerCtx{
         .results_gpa = fail_gpa,
@@ -1416,6 +1457,10 @@ fn sweepRoot(
         .outcomes = outcomes,
         .queue = parallel_q.items,
         .next = &next,
+        .progress = switch (report) {
+            .quiet => null,
+            .progress => &progress,
+        },
     };
     const jobs = @min(workerCount(), @max(parallel_q.items.len, 1));
     var threads: std.ArrayList(std.Thread) = .empty;
@@ -1432,6 +1477,7 @@ fn sweepRoot(
     // Wall-clock-sensitive examples run alone on the quiesced machine.
     for (serial_q.items) |i| {
         runOneCaught(fail_gpa, io, repo_root, mode, &items.items[i], &outcomes[i]);
+        if (ctx.progress) |p| p.finished(&outcomes[i]);
     }
 
     // Report strictly in collection order — deterministic regardless of the
@@ -1502,7 +1548,8 @@ fn corpusVerbose() bool {
     return std.c.getenv("SX_CORPUS_VERBOSE") != null;
 }
 
-fn reportFailures(label: []const u8, ran: usize, failures: []const []const u8) !void {
+/// Print the failures of a sweep, and return whether it passed.
+fn reportFailures(label: []const u8, ran: usize, failures: []const []const u8) bool {
     if (failures.len > 0 or corpusVerbose())
         std.debug.print("[corpus-run] {s}: {d} ran, {d} failed\n", .{ label, ran, failures.len });
     for (failures) |f| std.debug.print("FAIL {s}\n", .{f});
@@ -1516,18 +1563,32 @@ fn reportFailures(label: []const u8, ran: usize, failures: []const []const u8) !
         \\  ───────────────────────────────────────────────────────────────────
         \\
     , .{});
-    try std.testing.expect(failures.len == 0);
+    return failures.len == 0;
 }
 
-test "examples corpus: every examples/*.sx runs and matches its snapshot" {
-    const io = test_io();
+/// Every examples/*.sx runs and matches its snapshot. `zig build test` runs
+/// this file as the `corpus` executable, whose run inherits stdio, so the
+/// sweep's progress lines reach a pipe while it runs.
+pub fn main(init: std.process.Init) !u8 {
     var failures: std.ArrayList([]const u8) = .empty;
-    defer failures.deinit(std.testing.allocator);
+    defer failures.deinit(init.gpa);
 
-    const sweep = try sweepRoot(std.testing.allocator, io, corpus_paths.examples_dir, corpus_paths.name, if (corpus_paths.update_goldens) .update else .verify, &failures);
-    defer for (failures.items) |f| std.testing.allocator.free(f);
-    try std.testing.expect(sweep.selected > 0);
-    try reportFailures("examples", sweep.ran, failures.items);
+    const sweep = try sweepRoot(init.gpa, init.io, corpus_paths.examples_dir, corpus_paths.name, if (corpus_paths.update_goldens) .update else .verify, .progress, &failures);
+    defer for (failures.items) |f| init.gpa.free(f);
+    if (sweep.selected == 0) {
+        std.debug.print("[corpus-run] examples: the sweep selects no example\n", .{});
+        return 1;
+    }
+    return if (reportFailures("examples", sweep.ran, failures.items)) 0 else 1;
+}
+
+test "progress: a sweep prints a line at each twentieth of its examples and at its last, or at each example of a sweep of fewer" {
+    for ([_]usize{ 7, 2913 }) |total| {
+        var lines: usize = 0;
+        for (1..total + 1) |done| lines += @intFromBool(reportsAt(done, total));
+        try std.testing.expectEqual(@min(total, PROGRESS_STEPS), lines);
+        try std.testing.expect(reportsAt(total, total));
+    }
 }
 
 test "sweepRoot: a selected example that skips on this host stays selected; an unmatched filter selects none" {
@@ -1562,12 +1623,12 @@ test "sweepRoot: a selected example that skips on this host stays selected; an u
     var failures: std.ArrayList([]const u8) = .empty;
     defer failures.deinit(std.testing.allocator);
 
-    const matched = try sweepRoot(std.testing.allocator, io, corpus_abs, "corpus/gated/elsewhere.sx", .verify, &failures);
+    const matched = try sweepRoot(std.testing.allocator, io, corpus_abs, "corpus/gated/elsewhere.sx", .verify, .quiet, &failures);
     try std.testing.expectEqual(@as(usize, 1), matched.selected);
     try std.testing.expectEqual(@as(usize, 0), matched.ran);
     try std.testing.expect(failures.items.len == 0);
 
-    const unmatched = try sweepRoot(std.testing.allocator, io, corpus_abs, "corpus/gated/absent.sx", .verify, &failures);
+    const unmatched = try sweepRoot(std.testing.allocator, io, corpus_abs, "corpus/gated/absent.sx", .verify, .quiet, &failures);
     try std.testing.expectEqual(@as(usize, 0), unmatched.selected);
 }
 
@@ -1603,7 +1664,7 @@ test "sweepRoot: an example with no snapshots fails a verify and an unnamed upda
         defer failures.deinit(std.testing.allocator);
         defer for (failures.items) |f| std.testing.allocator.free(f);
 
-        const sweep = try sweepRoot(std.testing.allocator, io, corpus_abs, "", mode, &failures);
+        const sweep = try sweepRoot(std.testing.allocator, io, corpus_abs, "", mode, .quiet, &failures);
         try std.testing.expectEqual(@as(usize, 2), sweep.selected);
         try std.testing.expectEqual(@as(usize, 1), failures.items.len);
         try std.testing.expectEqualStrings("bare: corpus/cat/bare.sx has no snapshots — record them with `zig build test -Dupdate-goldens -Dname=corpus/cat/bare.sx` or delete it; a module an example imports lives in a subdirectory", failures.items[0]);
@@ -1643,7 +1704,7 @@ test "sweepRoot update: a named example with no snapshots records them; a matchi
     defer failures.deinit(std.testing.allocator);
     defer for (failures.items) |f| std.testing.allocator.free(f);
 
-    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "corpus/pinned/stale.sx,corpus/fresh/new.sx", .update, &failures);
+    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "corpus/pinned/stale.sx,corpus/fresh/new.sx", .update, .quiet, &failures);
     try std.testing.expectEqual(@as(usize, 2), updated.ran);
     try std.testing.expect(failures.items.len == 0);
 
@@ -1660,7 +1721,7 @@ test "sweepRoot update: a named example with no snapshots records them; a matchi
         try std.testing.expectEqualStrings(s[1], try std.Io.Dir.readFileAlloc(.cwd(), io, path, a, .limited(MAX_OUTPUT)));
     }
 
-    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, &failures);
+    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures);
     try std.testing.expectEqual(@as(usize, 2), verified.ran);
     try std.testing.expect(failures.items.len == 0);
 }
@@ -1837,11 +1898,11 @@ test "ir_only: valid cross-target example expects compile exit 0 and preserves r
     defer failures.deinit(std.testing.allocator);
     defer for (failures.items) |f| std.testing.allocator.free(f);
 
-    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, &failures);
+    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures);
     try std.testing.expectEqual(@as(usize, 1), verified.ran);
     try std.testing.expectEqual(@as(usize, 0), failures.items.len);
 
-    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .update, &failures);
+    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .update, .quiet, &failures);
     try std.testing.expectEqual(@as(usize, 1), updated.ran);
     try std.testing.expectEqual(@as(usize, 0), failures.items.len);
 
@@ -1880,11 +1941,11 @@ test "self_contained: a cross-target AOT example links without executing and pre
     defer failures.deinit(std.testing.allocator);
     defer for (failures.items) |f| std.testing.allocator.free(f);
 
-    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, &failures);
+    const verified = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .verify, .quiet, &failures);
     try std.testing.expectEqual(@as(usize, 1), verified.ran);
     try std.testing.expectEqual(@as(usize, 0), failures.items.len);
 
-    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .update, &failures);
+    const updated = try sweepRoot(std.testing.allocator, io, corpus_abs, "", .update, .quiet, &failures);
     try std.testing.expectEqual(@as(usize, 1), updated.ran);
     try std.testing.expectEqual(@as(usize, 0), failures.items.len);
 
