@@ -924,10 +924,32 @@ sysio :: scope {
         MSG_PEEK     :i32: 2;
         MSG_DONTWAIT :i32: 0x80;
         MSG_SEND     :i32: 0;
+        PIPE_BUF     :: 512;
+        MsgHdr :: struct {
+            name: *void = null;
+            nameLen: u32 = 0;
+            iov: *IoVec = null;
+            iovLen: i32 = 0;
+            control: *void = null;
+            controlLen: u32 = 0;
+            flags: i32 = 0;
+        }
+        msgOf :: (iov: *IoVec, n: i32) -> MsgHdr { return .{ iov = iov, iovLen = n }; }
     } else {
         MSG_PEEK     :i32: 2;
         MSG_DONTWAIT :i32: 0x40;
         MSG_SEND     :i32: 0x4000;
+        PIPE_BUF     :: 4096;
+        MsgHdr :: struct {
+            name: *void = null;
+            nameLen: u32 = 0;
+            iov: *IoVec = null;
+            iovLen: u64 = 0;
+            control: *void = null;
+            controlLen: u64 = 0;
+            flags: i32 = 0;
+        }
+        msgOf :: (iov: *IoVec, n: i32) -> MsgHdr { return .{ iov = iov, iovLen = n.(u64) }; }
     }
     POLLIN  :i16: 1;
     POLLOUT :i16: 4;
@@ -936,6 +958,7 @@ sysio :: scope {
     recvfrom :: (fd: i32, buf: [*]u8, cap: i64, flags: i32, from: [*]u8, fromlen: *u32) -> isize extern c.libc;
     readv    :: (fd: i32, iov: *IoVec, n: i32) -> isize extern c.libc;
     writev   :: (fd: i32, iov: *IoVec, n: i32) -> isize extern c.libc;
+    sendmsg  :: (fd: i32, msg: *MsgHdr, flags: i32) -> isize extern c.libc;
 
     IoVec :: struct {
         base: [*]u8 = null;
@@ -1015,13 +1038,22 @@ sysio :: scope {
         return n.(i32);
     }
 
-    // One attempt of `op`. `nowait` asks a socket for no wait.
+    // One attempt of `op`. `nowait` asks a socket for no wait. An operation
+    // with no bytes to move gives 0 and makes no syscall.
     attempt :: (op: Operation, nowait: bool) -> isize {
         iov : [IOV_MAX]IoVec = ---;
         flags : i32 = if nowait then MSG_DONTWAIT else 0;
         match op {
-            case .fileReadStreaming: |o| { return readv(fdOf(o.handle), *iov[0], vecOf(*iov, o.data)); }
-            case .fileWriteStreaming: |o| { return writev(fdOf(o.handle), *iov[0], writeVecOf(*iov, o.header, o.data, o.splat)); }
+            case .fileReadStreaming: |o| {
+                n := vecOf(*iov, o.data);
+                if n == 0 { return 0; }
+                return readv(fdOf(o.handle), *iov[0], n);
+            }
+            case .fileWriteStreaming: |o| {
+                n := writeVecOf(*iov, o.header, o.data, o.splat);
+                if n == 0 { return 0; }
+                return writev(fdOf(o.handle), *iov[0], n);
+            }
             case .deviceIoControl: |o| { return c.ioctl(fdOf(o.handle), o.request.(usize), o.arg).(isize); }
             case .netReceive: |o| {
                 if o.peek { flags |= MSG_PEEK; }
@@ -1036,7 +1068,11 @@ sysio :: scope {
                 return sendto(fdOf(o.handle), o.data.ptr, o.data.len, flags | MSG_SEND, null, 0);
             }
             case .netRead: |o| {
-                if !nowait { return readv(fdOf(o.handle), *iov[0], vecOf(*iov, o.data)); }
+                if !nowait {
+                    n := vecOf(*iov, o.data);
+                    if n == 0 { return 0; }
+                    return readv(fdOf(o.handle), *iov[0], n);
+                }
                 // A read that waits for nothing takes the first slice.
                 for part in o.data {
                     if part.len > 0 { return recvfrom(fdOf(o.handle), part.ptr, part.len, flags, null, null); }
@@ -1044,10 +1080,10 @@ sysio :: scope {
                 return 0;
             }
             case .netWrite: |o| {
-                if !nowait { return writev(fdOf(o.handle), *iov[0], writeVecOf(*iov, o.header, o.data, o.splat)); }
                 n := writeVecOf(*iov, o.header, o.data, o.splat);
                 if n == 0 { return 0; }
-                return sendto(fdOf(o.handle), iov[0].base, iov[0].len, flags | MSG_SEND, null, 0);
+                msg := msgOf(*iov[0], n);
+                return sendmsg(fdOf(o.handle), *msg, flags | MSG_SEND);
             }
         }
         return 0;
@@ -1098,9 +1134,35 @@ sysio :: scope {
         return 0;
     }
 
-    // One attempt of `op` that waits for nothing. Null where it would wait.
-    operateNow :: (io: $I, op: Operation) -> (?i64, !OpErr) {
-        if isNet(op) {
+    // How a fiber implementation runs a stream operation. A descriptor in
+    // non-blocking mode takes an attempt, then the fd wait. A regular file, a
+    // block device, an ioctl and the descriptors 0, 1 and 2 take a
+    // synchronous call. A blocking pipe, socket or terminal takes a poll,
+    // then an operation that the poll made ready.
+    StreamMode :: enum { nonBlocking; sync; polled; }
+
+    streamModeOf :: (op: Operation) -> StreamMode {
+        match op {
+            case .deviceIoControl: return .sync;
+            else: {}
+        }
+        if isNet(op) { return .nonBlocking; }
+        fd := fdOf(handleOf(op));
+        if fd >= 0 and fd <= 2 { return .sync; }
+        flags := c.fcntl(fd, socket.F_GETFL);
+        if flags >= 0 and (flags & socket.O_NONBLOCK) != 0 { return .nonBlocking; }
+        b : StatBuf = .{};
+        if c.fstat(fd, *b.raw[0]) == 0 {
+            k := statOf(*b).kind;
+            if k == .file or k == .blockDevice { return .sync; }
+        }
+        return .polled;
+    }
+
+    // One attempt of `op` in `mode`, which is not `sync`, that waits for
+    // nothing. Null where it would wait.
+    operateNow :: (io: $I, op: Operation, mode: StreamMode) -> (?i64, !OpErr) {
+        if mode == .nonBlocking {
             while true {
                 n := attempt(op, true);
                 if n >= 0 { return n; }
@@ -1109,21 +1171,19 @@ sysio :: scope {
             }
         }
         pfd : PollFd = .{ fd = fdOf(handleOf(op)), events = if wantOf(op) == .write then POLLOUT else POLLIN };
-        if poll(*pfd, 1, 0) == 0 { return null; }
+        while true {
+            r := poll(*pfd, 1, 0);
+            if r == 0 { return null; }
+            if r > 0 { break; }
+            try netRetry(io);
+        }
         // A write of at most PIPE_BUF bytes to a ready pipe does not wait.
         match op {
             case .fileWriteStreaming: |o| {
-                small := o;
-                one : [1][]u8 = ---;
-                if o.header.len > 0 {
-                    one[0] = o.header[0 .. if o.header.len > 512 then 512 else o.header.len];
-                } else {
-                    part : []u8 = "";
-                    for d in o.data { if d.len > 0 { part = d; break; } }
-                    one[0] = part[0 .. if part.len > 512 then 512 else part.len];
-                }
-                small = .{ handle = o.handle, data = one[0 .. 1] };
-                return try operate(io, .fileWriteStreaming(small));
+                iov : [IOV_MAX]IoVec = ---;
+                if writeVecOf(*iov, o.header, o.data, o.splat) == 0 { return 0; }
+                one : [1][]u8 = .[ iov[0].base[0 .. if iov[0].len > PIPE_BUF then PIPE_BUF else iov[0].len] ];
+                return try operate(io, .fileWriteStreaming(.{ handle = o.handle, data = one[0 .. 1] }));
             }
             else: {}
         }
@@ -1141,9 +1201,10 @@ sysio :: scope {
         return if q > 2147483647 then 2147483647 else q.(i32);
     }
 
-    // The submitted entries of `b`, the first `MAX_POLL`, polled until one
-    // is ready or `deadlineNs`; then each ready one runs. Gives the count of
-    // entries that completed.
+    // The submitted entries of `b`, polled until one is ready or
+    // `deadlineNs`; then each ready one runs. Gives the count of entries that
+    // completed. More than `MAX_POLL` entries, or a poll that fails, give
+    // `ConcurrencyUnavailable`.
     MAX_POLL :: 64;
 
     pollBatch :: (io: $I, b: *Batch, deadlineNs: ?i64) -> (i64, !BatchErr) {
@@ -1163,7 +1224,7 @@ sysio :: scope {
             r := poll(*pfds[0], n, pollMs(deadlineNs, park.monoNs()));
             if r > 0 { break; }
             if r == 0 { raise .Timeout; }
-            if posix.errno() != posix.EINTR { raise BatchErr.Canceled; }
+            if posix.errno() != posix.EINTR { raise .ConcurrencyUnavailable; }
             io.checkCancel() catch { raise .Canceled; };
         }
         done := 0;
