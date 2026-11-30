@@ -2532,6 +2532,11 @@ SxFoo     :: @ObjcClass("SxFoo")    export { counter: i32; bump :: (self: *Self)
 
 - `@library "name"` must be assigned to a named constant. The library is passed
   to the linker (`-lname` on Unix, `name.lib` on Windows).
+- `@framework "Name"` passes `-framework Name` to the linker of an Apple target.
+  On a macOS host, `sx run` loads each framework that the program declares
+  before `main` starts, so the Objective-C runtime finds the classes of a
+  framework that no C symbol of the program names. A framework that the host
+  does not have (UIKit on macOS) is skipped.
 - `extern lib_ref` declares a function (or `<name> : <type> extern;` a data
   global) as an external C symbol. The library reference is optional: when present
   it is passed to the linker (`-lname` on Unix); when omitted, the symbol must
