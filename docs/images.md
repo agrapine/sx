@@ -9,7 +9,9 @@ web page draws inline and draws them on a canvas.
 
 Each decoder is a scope of its own module. The JPEG, WebP and GIF decoders
 give RGBA pixels, 8 bits a channel with straight alpha, rows top-down and
-tightly packed, from `context.allocator`.
+tightly packed, from `context.allocator`. A `gif.Image` and an `image.Bitmap`
+keep the allocator that their pixels come from, and `deinit` frees the pixels
+through it.
 
 | Module | Decodes |
 |---|---|
@@ -101,6 +103,7 @@ properties, as attributes and in `style`:
 
 Path data takes every command, arcs included.
 
-`icon.draw(dc, frame, color)` draws the view box fitted into `frame` and
-centred in it. `currentColor` is `color`. `fluent.icon(svg, size, color,
-label)` is a view that draws an icon `size` points square.
+An `SvgIcon` keeps the allocator of the parse, and `icon.deinit()` frees the
+icon through it. `icon.draw(dc, frame, color)` draws the view box fitted into
+`frame` and centred in it. `currentColor` is `color`. `fluent.icon(svg, size,
+color, label)` is a view that draws an icon `size` points square.
