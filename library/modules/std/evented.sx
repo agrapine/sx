@@ -144,11 +144,11 @@ evented :: scope {
         timerPrev: *Fiber = null;
         // Set where a futex wake ended the local park.
         woken: bool = false;
-        // Set while the fiber is on the list of the cancelable local parks
-        // of its worker: `cancelNext` and `cancelPrev` link it.
-        listed: bool = false;
+        // 1 from the time another thread pushes the fiber on the cancel
+        // stack of its worker (`Worker.cancels`) until the worker takes it
+        // off. `cancelNext` links the stack.
+        cancelQueued: atomic.Atomic(u32) = .{ value = 0 };
         cancelNext: *Fiber = null;
-        cancelPrev: *Fiber = null;
         // The first fiber runs on the stack of the thread that called
         // `setup`, and its `stack` holds no block.
         stack: Stack = ---;
@@ -254,6 +254,9 @@ evented :: scope {
         // In `.stealing`, an idle worker that asks this one for half of its
         // FIFO list.
         wanted: atomic.Atomic(?*Worker) = .{ value = null };
+        // The local fibers that a thread of another worker asked to cancel,
+        // newest first.
+        cancels: atomic.Atomic(?*Fiber) = .{ value = null };
         gap0: [park.LINE]u8 = ---;
         core: *Core = null;
         index: i64 = 0;
@@ -298,8 +301,6 @@ evented :: scope {
         yieldCount: i64 = 0;
         free: *Fiber = null;
         freeCount: i64 = 0;
-        // The cancelable local parks, which a cancel request walks.
-        cancelHead: *Fiber = null;
         // The fibers run since the last poll of the loop.
         turns: i64 = 0;
         loop: event.Loop = ---;
@@ -428,7 +429,7 @@ evented :: scope {
                 w.idleStack = .{ block = .{ ptr = null, len = 0 } };
                 w.idleRing = .{};
                 w.current = null;
-                w.cancelHead = null;
+                w.cancels = .{ value = null };
                 w.prev = null;
                 w.runHead = null;
                 w.runTail = null;
@@ -3214,11 +3215,9 @@ evented :: scope {
         if sl.head == null { w.localOcc[(i >> 6).(i64)] &= ~((1).(u64) << (i & 63)); }
     }
 
-    // Adds the timer of the local park of `f`. A cancel finds a cancelable
-    // park on the list of `w`.
+    // Adds the timer of the local park of `f`.
     holdLocal :: (w: *Worker, f: *Fiber, deadlineNs: ?i64, cancelable: bool) {
         if d := deadlineNs { addTimer(w, f, d); }
-        if cancelable { listCancelable(w, f); }
         f.pending = .none;
         f.state.store(if cancelable then PARKED_C else PARKED, .relaxed);
     }
@@ -3230,26 +3229,9 @@ evented :: scope {
         if rec.linked { unlinkLocal(w, rec); }
         if f.timerAt != null { removeTimer(w, f); }
         if f.hasFd { removeFdWaiter(w, f); }
-        if f.listed { unlistCancelable(w, f); }
         f.home = null;
         f.state.store(READY, .relaxed);
         pushLocal(w, f);
-    }
-
-    listCancelable :: (w: *Worker, f: *Fiber) {
-        f.listed = true;
-        f.cancelPrev = null;
-        f.cancelNext = w.cancelHead;
-        if w.cancelHead != null { w.cancelHead.cancelPrev = f; }
-        w.cancelHead = f;
-    }
-
-    unlistCancelable :: (w: *Worker, f: *Fiber) {
-        f.listed = false;
-        if f.cancelPrev != null { f.cancelPrev.cancelNext = f.cancelNext; } else { w.cancelHead = f.cancelNext; }
-        if f.cancelNext != null { f.cancelNext.cancelPrev = f.cancelPrev; }
-        f.cancelNext = null;
-        f.cancelPrev = null;
     }
 
     // Wakes at most `max` local waiters of `addr`, in the order they began
@@ -3300,27 +3282,30 @@ evented :: scope {
         } else {
             for i in 0..n.(i64) { wakeLocal(w, wakes[i].addr, wakes[i].max); }
         }
-        if (fl & park.CANCEL_PENDING) != 0 { cancelLocal(w); }
+        if (fl & park.CANCEL_PENDING) != 0 { takeCancels(w); }
     }
 
-    // Ends each cancelable local park of `w` whose cancel request is
-    // stored.
-    cancelLocal :: (w: *Worker) {
-        f := w.cancelHead;
+    // Takes the cancel stack of `w`, and ends the local park of each of its
+    // fibers where the park is cancelable and the request is stored.
+    takeCancels :: (w: *Worker) {
+        f := w.cancels.swap(null, .seqCst) ?? { return; };
         while f != null {
             nxt := f.cancelNext;
-            cancelIfAsked(w, f);
+            f.cancelQueued.store(0, .seqCst);
+            if f.state.load(.relaxed) == PARKED_C and f.cs.load(.seqCst) == REQUESTED { unparkLocal(w, f); }
             f = nxt;
         }
     }
 
-    // Ends the local park of `f` where it is cancelable and its request is
-    // stored, and gives true where it did.
-    cancelIfAsked :: (w: *Worker, f: *Fiber) -> bool {
-        if f.state.load(.relaxed) != PARKED_C { return false; }
-        if f.cs.load(.acquire) != REQUESTED { return false; }
-        unparkLocal(w, f);
-        return true;
+    // Pushes `f` on the cancel stack of its worker `o`, where it is not on
+    // it yet.
+    pushCancel :: (o: *Worker, f: *Fiber) {
+        if f.cancelQueued.swap(1, .seqCst) != 0 { return; }
+        while true {
+            cur := o.cancels.load(.acquire);
+            f.cancelNext = cur ?? null;
+            if o.cancels.compareExchange(cur, f, .seqCst, .relaxed) == null { break; }
+        }
     }
 
     // Before the loop of `w` waits: the bits of the empty slots go out of
@@ -3347,6 +3332,7 @@ evented :: scope {
             if f.state.load(.relaxed) == PARKED_C { unparkLocal(o, f); }
             return;
         }
+        pushCancel(o, f);
         park.postCancel(o.inbox?!);
     }
 
@@ -3704,6 +3690,10 @@ evented :: scope {
     // Gives the done fiber `f` to the free list of `w`, or frees it where `w`
     // is no worker of `core` or its list is full.
     recycle :: (core: *Core, w: *Worker, f: *Fiber) {
+        // A fiber on the cancel stack of its worker leaves it first: a
+        // thread that pushes it is between its flag and its push for a few
+        // instructions at most.
+        while f.cancelQueued.load(.seqCst) != 0 { takeCancels(f.owner); }
         if f.rec.heap != null {
             core.allocator.deallocBytes(f.rec.heap);
             f.rec.heap = null;
@@ -3785,9 +3775,8 @@ evented :: scope {
         f.wakeNext = null;
         f.hasFd = false;
         f.woken = false;
-        f.listed = false;
+        f.cancelQueued = .{ value = 0 };
         f.cancelNext = null;
-        f.cancelPrev = null;
         f.pw = .{ kind = .fiber, fiber = f, owner = core, claim = claimEntry, ready = readyEntry };
     }
 
