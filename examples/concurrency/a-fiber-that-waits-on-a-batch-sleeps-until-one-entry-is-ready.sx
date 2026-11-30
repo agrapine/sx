@@ -1,0 +1,65 @@
+// A fiber that waits on a `Batch` parks on one wait for the socket of each
+// entry and on one timer. A write to the socket of the second entry ends the
+// park. A batch whose sockets get no data ends at its timeout, and the
+// thread of the fiber sleeps until then: the process makes few context
+// switches in the wait.
+@import "modules/std.sx";
+@import "modules/std/io.sx";
+@import "modules/std/core.sx";
+
+// `struct rusage` of Darwin and of 64-bit Linux: 2 `timeval`s, then 14
+// `long`s, of which the last 2 are `ru_nvcsw` and `ru_nivcsw`.
+Rusage :: struct { words: [18]i64; }
+getrusage :: (who: i32, usage: *Rusage) -> i32 extern c.libc;
+
+switches :: () -> i64 {
+    u : Rusage = ---;
+    _ = getrusage(0, *u);
+    return u.words[16] + u.words[17];
+}
+
+run :: (label: string) -> !OpErr {
+    first := try context.io.netSocketCreatePair(.{});
+    second := try context.io.netSocketCreatePair(.{});
+    abuf : [16]u8 = ---;
+    aparts : [1][]u8 = .[ abuf[0 .. 16] ];
+    bbuf : [16]u8 = ---;
+    bparts : [1][]u8 = .[ bbuf[0 .. 16] ];
+    entries : [2]BatchEntry = ---;
+    b := Batch{ entries = entries[0 .. 2] };
+    b.add(0, .netRead(.{ handle = first[1], data = aparts[0 .. 1] }));
+    b.add(1, .netRead(.{ handle = second[1], data = bparts[0 .. 1] }));
+    peer := second[0];
+    writer, e := io.concurrent(||_{ peer } -> (i64, !OpErr) {
+        io.sleep(io.ms(50)) catch {};
+        hello := "ping";
+        return try io.operate(.netWrite(.{ handle = peer, header = hello[0 .. 4], data = .[] }));
+    });
+    if e { raise .Unsupported; }
+    b.awaitConcurrent(io.ms(5000)) catch |err| { print("{}: batch: {}\n", label, err); };
+    print("{}: a write to the second socket completed entry {}\n", label, b.next() ?? -1);
+    _ = writer.await() catch 0;
+    b.add(1, .netRead(.{ handle = second[1], data = bparts[0 .. 1] }));
+    before := switches();
+    b.awaitConcurrent(io.ms(300)) catch |err| { print("{}: a batch with no data: {}\n", label, err); };
+    print("{}: fewer than 30 context switches in the wait: {}\n", label, switches() - before < 30);
+    b.cancel();
+    socks : [4]i64 = .[ first[0], first[1], second[0], second[1] ];
+    context.io.netClose(socks[0 .. 4]);
+}
+
+main :: () -> i32 {
+    pinned : io.Evented = .{ threadLimit = 1 };
+    pinned.setup() catch { return 1; };
+    push .{ io = *pinned } {
+        run("pinned") catch |e| { print("pinned failed: {}\n", e); };
+    }
+    pinned.deinit();
+    stealing : io.Evented = .{ threadLimit = 1, mode = .stealing };
+    stealing.setup() catch { return 1; };
+    push .{ io = *stealing } {
+        run("stealing") catch |e| { print("stealing failed: {}\n", e); };
+    }
+    stealing.deinit();
+    return 0;
+}

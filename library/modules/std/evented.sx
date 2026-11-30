@@ -41,6 +41,11 @@ evented :: scope {
     @import "modules/std/fmt.sx";
     @import "modules/std/random.sx";
     @import "modules/std/threaded.sx";
+    @import "modules/std/sysio.sx";
+    inline if @host.os != .windows {
+        @import "modules/std/posix.sx";
+        @import "modules/std/socket.sx";
+    }
     fib :: @import "modules/std/fiber.sx";
 
     MAX_STEAL :: 4;
@@ -145,26 +150,36 @@ evented :: scope {
         rec: Task = .{};
         ring: trace.Ring = .{};
         body: Closure() -> void = ---;
-        // The links of the read and the write list of the fd slot of the
-        // pending `.fd` or `.fdWake` park.
+        // The waits of a pending `.fd` or `.fdWake` park for `fd`: `rd` for
+        // `wantRead`, `wr` for `wantWrite`.
         rd: FdLink = .{};
         wr: FdLink = .{};
+        // The waits of a pending batch park: the first `linkCount` links of
+        // `links`. The block is from the allocator of the core, and stays
+        // with the record for its next batch park.
+        links: []FdLink = ---;
+        linkCount: i64 = 0;
         // The allocation that holds the record.
         block: *void = null;
     }
 
+    // A wait of `fiber` for `fd` to be ready for `want`: a link of the read
+    // or the write list of the slot of `fd`.
     FdLink :: struct {
-        next: *Fiber = null;
-        prev: *Fiber = null;
+        fiber: *Fiber = null;
+        next: *FdLink = null;
+        prev: *FdLink = null;
+        fd: i32 = 0;
+        want: FdWant = .read;
         linked: bool = false;
     }
 
-    // The fibers that wait for one descriptor to be ready to read or to
-    // write. The loop of the worker holds one registration for each list
-    // that is not empty.
+    // The waits for one descriptor to be ready to read or to write. The loop
+    // of the worker holds one registration for each list that is not empty.
+    // A fiber has at most one wait on a list.
     FdSlot :: struct {
-        read: *Fiber = null;
-        write: *Fiber = null;
+        read: *FdLink = null;
+        write: *FdLink = null;
     }
 
     // A task that `async`, `concurrent` or a group starts. The record is in
@@ -277,6 +292,8 @@ evented :: scope {
         seeded: bool = false;
         gap1: [park.LINE]u8 = ---;
     }
+
+    fdOf_ :: (handle: i64) -> i32 { return handle.(i32); }
 
     // A worker in a whole number of cache lines.
     WorkerSlot :: struct {
@@ -776,7 +793,7 @@ evented :: scope {
             if !w.seeded {
                 seed : [32]u8 = ---;
                 took := self.beginSync();
-                random.fill(.{ ptr = *seed[0], len = 32 });
+                random.osFill(.{ ptr = *seed[0], len = 32 });
                 self.endSync(took);
                 // The fiber can have moved to another worker in the wait
                 // for a permit.
@@ -802,7 +819,7 @@ evented :: scope {
         // blocks until the OS has seeded it.
         randomSecure :: (self: *Core, buffer: []u8) {
             took := self.beginSync();
-            random.fill(buffer);
+            random.osFill(buffer);
             self.endSync(took);
         }
 
@@ -874,6 +891,728 @@ evented :: scope {
             return woken;
         }
 
+        // The cancellation point before a synchronous syscall, then the
+        // permit of `beginSync`.
+        beginOp :: (self: *Core) -> (bool, !OpErr.Canceled) {
+            self.checkCancel() catch { raise .Canceled; };
+            return self.beginSync();
+        }
+
+        dirCreateDir :: (self: *Core, dir: i64, path: string, permissions: u32) -> !OpErr {
+            inline if @host.os == .linux {
+                if ringReady(self, ur.IORING_OP_MKDIRAT) {
+                    z := sysio.pathZ(path);
+                    defer mem.free(context.allocator, z);
+                    if r := try ringPath(self, ur.IORING_OP_MKDIRAT, dir, z, permissions, 0, 0) { try ringVoid(r); return; }
+                }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.dirCreateDir(self, dir, path, permissions);
+        }
+        dirCreateDirPath :: (self: *Core, dir: i64, path: string, permissions: u32) -> (CreatePathStatus, !OpErr) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.dirCreateDirPath(self, dir, path, permissions);
+        }
+        dirCreateDirPathOpen :: (self: *Core, dir: i64, path: string, permissions: u32, options: OpenDirOptions) -> (i64, !OpErr) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.dirCreateDirPathOpen(self, dir, path, permissions, options);
+        }
+        dirOpenDir :: (self: *Core, dir: i64, path: string, options: OpenDirOptions) -> (i64, !OpErr) {
+            inline if @host.os == .linux {
+                flags := FS_POSIX_O_RDONLY | sysio.O_DIRECTORY | sysio.O_CLOEXEC;
+                if !options.followSymlinks { flags |= sysio.O_NOFOLLOW; }
+                if fd := try ringOpen(self, dir, path, flags, 0) { return fd; }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.dirOpenDir(self, dir, path, options);
+        }
+        dirStat :: (self: *Core, dir: i64) -> (FileStat, !OpErr) {
+            if sysio.isCwd(dir) { return try self.dirStatFile(dir, ".", .{}); }
+            inline if @host.os == .linux {
+                if st := try ringStat(self, dir, "", ur.AT_EMPTY_PATH_UR) { return st; }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.dirStat(self, dir);
+        }
+        dirStatFile :: (self: *Core, dir: i64, path: string, options: StatFileOptions) -> (FileStat, !OpErr) {
+            inline if @host.os == .linux {
+                if ringReady(self, ur.IORING_OP_STATX) {
+                    z := sysio.pathZ(path);
+                    defer mem.free(context.allocator, z);
+                    flags : u32 = if options.followSymlinks then 0 else sysio.AT_SYMLINK_NOFOLLOW.(u32);
+                    if st := try ringStat(self, dir, z, flags) { return st; }
+                }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.dirStatFile(self, dir, path, options);
+        }
+        dirAccess :: (self: *Core, dir: i64, path: string, options: AccessOptions) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.dirAccess(self, dir, path, options);
+        }
+        dirCreateFile :: (self: *Core, dir: i64, path: string, options: CreateFileOptions) -> (i64, !OpErr) {
+            inline if @host.os == .linux {
+                if options.lock == .none {
+                    flags := FS_POSIX_O_CREAT | sysio.O_CLOEXEC;
+                    flags |= if options.read then FS_POSIX_O_RDWR else FS_POSIX_O_WRONLY;
+                    if options.append { flags |= FS_POSIX_O_APPEND; }
+                    if options.truncate { flags |= FS_POSIX_O_TRUNC; }
+                    if options.exclusive { flags |= sysio.O_EXCL; }
+                    if fd := try ringOpen(self, dir, path, flags, options.permissions) { return fd; }
+                }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.dirCreateFile(self, dir, path, options);
+        }
+        dirCreateFileAtomic :: (self: *Core, dir: i64, path: string, options: CreateFileAtomicOptions) -> (AtomicFile, !OpErr) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.dirCreateFileAtomic(self, dir, path, options);
+        }
+        dirOpenFile :: (self: *Core, dir: i64, path: string, options: OpenFileOptions) -> (i64, !OpErr) {
+            inline if @host.os == .linux {
+                if options.lock == .none {
+                    flags := sysio.O_CLOEXEC | sysio.O_NOCTTY;
+                    match options.mode {
+                        case .readOnly: flags |= FS_POSIX_O_RDONLY;
+                        case .writeOnly: flags |= FS_POSIX_O_WRONLY;
+                        case .readWrite: flags |= FS_POSIX_O_RDWR;
+                    }
+                    if !options.followSymlinks { flags |= sysio.O_NOFOLLOW; }
+                    if fd := try ringOpen(self, dir, path, flags, 0) { return fd; }
+                }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.dirOpenFile(self, dir, path, options);
+        }
+        dirClose :: (self: *Core, dirs: []i64) {
+            inline if @host.os == .linux {
+                if dirs.len > 0 and ringClose(self, dirs[0]) {
+                    for d in dirs[1 ..] { _ = ringClose(self, d); }
+                    return;
+                }
+            }
+            took := self.beginSync();
+            sysio.dirClose(self, dirs);
+            self.endSync(took);
+        }
+        dirRead :: (self: *Core, reader: *DirReader, entries: []DirEntry) -> (i64, !OpErr) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.dirRead(self, reader, entries);
+        }
+        dirRealPath :: (self: *Core, dir: i64, out: []u8) -> (i64, !OpErr) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.dirRealPath(self, dir, out);
+        }
+        dirRealPathFile :: (self: *Core, dir: i64, path: string, out: []u8) -> (i64, !OpErr) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.dirRealPathFile(self, dir, path, out);
+        }
+        dirDeleteFile :: (self: *Core, dir: i64, path: string) -> !OpErr {
+            inline if @host.os == .linux {
+                if ringReady(self, ur.IORING_OP_UNLINKAT) {
+                    z := sysio.pathZ(path);
+                    defer mem.free(context.allocator, z);
+                    if r := try ringPath(self, ur.IORING_OP_UNLINKAT, dir, z, 0, 0, 0) { try ringVoid(r); return; }
+                }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.dirDeleteFile(self, dir, path);
+        }
+        dirDeleteDir :: (self: *Core, dir: i64, path: string) -> !OpErr {
+            inline if @host.os == .linux {
+                if ringReady(self, ur.IORING_OP_UNLINKAT) {
+                    z := sysio.pathZ(path);
+                    defer mem.free(context.allocator, z);
+                    if r := try ringPath(self, ur.IORING_OP_UNLINKAT, dir, z, 0, sysio.AT_REMOVEDIR.(u32), 0) { try ringVoid(r); return; }
+                }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.dirDeleteDir(self, dir, path);
+        }
+        dirRename :: (self: *Core, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !OpErr {
+            inline if @host.os == .linux {
+                if try ringTwoPaths(self, ur.IORING_OP_RENAMEAT, oldDir, oldPath, newDir, newPath, 0) { return; }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.dirRename(self, oldDir, oldPath, newDir, newPath);
+        }
+        dirRenamePreserve :: (self: *Core, oldDir: i64, oldPath: string, newDir: i64, newPath: string) -> !OpErr {
+            inline if @host.os == .linux {
+                if try ringTwoPaths(self, ur.IORING_OP_RENAMEAT, oldDir, oldPath, newDir, newPath, ur.RENAME_NOREPLACE_UR) { return; }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.dirRenamePreserve(self, oldDir, oldPath, newDir, newPath);
+        }
+        dirSymLink :: (self: *Core, dir: i64, target: string, path: string, flags: SymLinkFlags) -> !OpErr {
+            inline if @host.os == .linux {
+                if ringReady(self, ur.IORING_OP_SYMLINKAT) {
+                    t := sysio.pathZ(target);
+                    defer mem.free(context.allocator, t);
+                    z := sysio.pathZ(path);
+                    defer mem.free(context.allocator, z);
+                    if r := try ringRun(self, .{ opcode = ur.IORING_OP_SYMLINKAT, fd = dir.(i32), addr = addrOf(t), off = addrOf(z) }) { try ringVoid(r); return; }
+                }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.dirSymLink(self, dir, target, path, flags);
+        }
+        dirReadLink :: (self: *Core, dir: i64, path: string, out: []u8) -> (i64, !OpErr) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.dirReadLink(self, dir, path, out);
+        }
+        dirSetOwner :: (self: *Core, dir: i64, uid: ?u32, gid: ?u32) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.dirSetOwner(self, dir, uid, gid);
+        }
+        dirSetFileOwner :: (self: *Core, dir: i64, path: string, uid: ?u32, gid: ?u32, options: OwnerOptions) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.dirSetFileOwner(self, dir, path, uid, gid, options);
+        }
+        dirSetPermissions :: (self: *Core, dir: i64, permissions: u32) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.dirSetPermissions(self, dir, permissions);
+        }
+        dirSetFilePermissions :: (self: *Core, dir: i64, path: string, permissions: u32, options: OwnerOptions) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.dirSetFilePermissions(self, dir, path, permissions, options);
+        }
+        dirSetTimestamps :: (self: *Core, dir: i64, path: string, options: SetTimestampsOptions) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.dirSetTimestamps(self, dir, path, options);
+        }
+        dirHardLink :: (self: *Core, oldDir: i64, oldPath: string, newDir: i64, newPath: string, options: HardLinkOptions) -> !OpErr {
+            inline if @host.os == .linux {
+                flags : u32 = if options.followSymlinks then sysio.AT_SYMLINK_FOLLOW.(u32) else 0;
+                if try ringTwoPaths(self, ur.IORING_OP_LINKAT, oldDir, oldPath, newDir, newPath, flags) { return; }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.dirHardLink(self, oldDir, oldPath, newDir, newPath, options);
+        }
+        fileStat :: (self: *Core, file: i64) -> (FileStat, !OpErr) {
+            inline if @host.os == .linux {
+                if st := try ringStat(self, file, "", ur.AT_EMPTY_PATH_UR) { return st; }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.fileStat(self, file);
+        }
+        fileLength :: (self: *Core, file: i64) -> (i64, !OpErr) {
+            inline if @host.os == .linux {
+                if st := try ringStat(self, file, "", ur.AT_EMPTY_PATH_UR) { return st.size; }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.fileLength(self, file);
+        }
+        fileClose :: (self: *Core, files: []i64) {
+            inline if @host.os == .linux {
+                if files.len > 0 and ringClose(self, files[0]) {
+                    for f in files[1 ..] { _ = ringClose(self, f); }
+                    return;
+                }
+            }
+            took := self.beginSync();
+            sysio.fileClose(self, files);
+            self.endSync(took);
+        }
+        fileWritePositional :: (self: *Core, file: i64, header: []u8, data: [][]u8, splat: i64, offset: i64) -> (i64, !OpErr) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.fileWritePositional(self, file, header, data, splat, offset);
+        }
+        fileWriteFileStreaming :: (self: *Core, file: i64, header: []u8, reader: *FileReader, limit: ?i64) -> (i64, !OpErr) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.fileWriteFileStreaming(self, file, header, reader, limit);
+        }
+        fileWriteFilePositional :: (self: *Core, file: i64, header: []u8, reader: *FileReader, limit: ?i64, offset: i64) -> (i64, !OpErr) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.fileWriteFilePositional(self, file, header, reader, limit, offset);
+        }
+        fileReadPositional :: (self: *Core, file: i64, data: [][]u8, offset: i64) -> (i64, !OpErr) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.fileReadPositional(self, file, data, offset);
+        }
+        fileSeekBy :: (self: *Core, file: i64, offset: i64) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.fileSeekBy(self, file, offset);
+        }
+        fileSeekTo :: (self: *Core, file: i64, offset: i64) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.fileSeekTo(self, file, offset);
+        }
+        fileSync :: (self: *Core, file: i64) -> !OpErr {
+            inline if @host.os == .linux {
+                if r := try ringRun(self, .{ opcode = ur.IORING_OP_FSYNC, fd = file.(i32) }) { try ringVoid(r); return; }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.fileSync(self, file);
+        }
+        fileIsTty :: (self: *Core, file: i64) -> (bool, !OpErr.Canceled) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.fileIsTty(self, file);
+        }
+        fileEnableAnsiEscapeCodes :: (self: *Core, file: i64) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.fileEnableAnsiEscapeCodes(self, file);
+        }
+        fileSupportsAnsiEscapeCodes :: (self: *Core, file: i64) -> (bool, !OpErr.Canceled) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.fileSupportsAnsiEscapeCodes(self, file);
+        }
+        fileSetLength :: (self: *Core, file: i64, length: i64) -> !OpErr {
+            inline if @host.os == .linux {
+                if length < 0 { raise .InvalidArgument; }
+                if r := try ringRun(self, .{ opcode = ur.IORING_OP_FTRUNCATE, fd = file.(i32), off = length.(u64) }) { try ringVoid(r); return; }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.fileSetLength(self, file, length);
+        }
+        fileSetOwner :: (self: *Core, file: i64, uid: ?u32, gid: ?u32) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.fileSetOwner(self, file, uid, gid);
+        }
+        fileSetPermissions :: (self: *Core, file: i64, permissions: u32) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.fileSetPermissions(self, file, permissions);
+        }
+        fileSetTimestamps :: (self: *Core, file: i64, options: SetTimestampsOptions) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.fileSetTimestamps(self, file, options);
+        }
+        fileLock :: (self: *Core, file: i64, lock: FileLock) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.fileLock(self, file, lock);
+        }
+        fileTryLock :: (self: *Core, file: i64, lock: FileLock) -> (bool, !OpErr) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.fileTryLock(self, file, lock);
+        }
+        fileUnlock :: (self: *Core, file: i64) {
+            took := self.beginSync();
+            sysio.fileUnlock(self, file);
+            self.endSync(took);
+        }
+        fileDowngradeLock :: (self: *Core, file: i64) -> !OpErr {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.fileDowngradeLock(self, file);
+        }
+        fileRealPath :: (self: *Core, file: i64, out: []u8) -> (i64, !OpErr) {
+            took := try self.beginOp();
+            defer self.endSync(took);
+            return try sysio.fileRealPath(self, file, out);
+        }
+        fileHardLink :: (self: *Core, file: i64, dir: i64, path: string, options: HardLinkOptions) -> !OpErr {
+            inline if @host.os == .linux {
+                if try ringTwoPaths(self, ur.IORING_OP_LINKAT, file, "", dir, path, ur.AT_EMPTY_PATH_UR) { return; }
+            }
+            took := try self.beginOp();
+            defer self.endSync(took);
+            try sysio.fileHardLink(self, file, dir, path, options);
+        }
+
+        // A socket, a pipe or a terminal: an attempt that waits for nothing,
+        // then the fd wait. A regular file, an ioctl and the descriptors 1
+        // and 2 take a synchronous call.
+        operate :: (self: *Core, op: Operation) -> (i64, !OpErr) {
+            mode := sysio.streamModeOf(op);
+            if mode == .sync {
+                took := self.beginOp() catch { raise .Canceled; };
+                defer self.endSync(took);
+                return try sysio.operate(self, op);
+            }
+            self.checkCancel() catch { raise .Canceled; };
+            fd := sysio.handleOf(op);
+            while true {
+                if n := try sysio.operateNow(self, op, mode) { return n; }
+                _ = self.waitFd(fdOf_(fd), sysio.wantOf(op), null) catch { raise .Canceled; };
+            }
+            return 0;
+        }
+
+        // Attempts each submitted entry of `b` without a wait, and runs a file
+        // entry as a synchronous call. Where none completed, parks on one
+        // wait for the descriptor of each entry that would wait and on one
+        // timer for `deadlineNs`, until the first of them fires. A thread
+        // that is no fiber of the core waits in one `poll` of the entries.
+        awaitBatch :: (self: *Core, b: *Batch, deadlineNs: ?i64) -> !BatchErr {
+            self.checkCancel() catch { raise .Canceled; };
+            f := currentFiber(self) ?? {
+                _ = try sysio.pollBatch(self, b, deadlineNs);
+                return;
+            };
+            if f.links.len < b.entries.len {
+                grown := mem.alloc(self.allocator, FdLink, b.entries.len);
+                if grown.ptr == null { raise .ConcurrencyUnavailable; }
+                if f.links.ptr != null { mem.free(self.allocator, f.links); }
+                f.links = grown;
+            }
+            while true {
+                n := 0;
+                done := 0;
+                for i in 0..b.entries.len {
+                    e : *BatchEntry = *b.entries[i];
+                    if e.state != .submitted { continue; }
+                    mode := sysio.streamModeOf(e.op);
+                    got : ?i64 = null;
+                    if mode == .sync {
+                        took := self.beginOp() catch { raise .Canceled; };
+                        got = sysio.operate(self, e.op) catch |err| {
+                            self.endSync(took);
+                            if err == .Canceled { raise .Canceled; }
+                            e.err = err;
+                            e.state = .completed;
+                            done += 1;
+                            continue;
+                        };
+                        self.endSync(took);
+                    } else {
+                        got = sysio.operateNow(self, e.op, mode) catch |err| {
+                            if err == .Canceled { raise .Canceled; }
+                            e.err = err;
+                            e.state = .completed;
+                            done += 1;
+                            continue;
+                        };
+                    }
+                    if k := got {
+                        e.count = k;
+                        e.err = null;
+                        e.state = .completed;
+                        done += 1;
+                    } else {
+                        fd := fdOf_(sysio.handleOf(e.op));
+                        want := sysio.wantOf(e.op);
+                        if !hasLink(f, n, fd, want) {
+                            f.links[n] = .{ fiber = f, fd = fd, want = want };
+                            n += 1;
+                        }
+                    }
+                }
+                if done > 0 { return; }
+                if n == 0 { return; }
+                if d := deadlineNs { if park.monoNs() >= d { raise .Timeout; } }
+                self.waitLinks(f, n, deadlineNs) catch { raise .Canceled; };
+            }
+        }
+
+        // Parks the current fiber `f` until the loop of its worker reports
+        // the descriptor of one of the first `n` links of `f` ready, or until
+        // the clock of `time.monoNs` reaches `deadlineNs`. The unpark takes
+        // each link off its list and the timer out of the heap.
+        waitLinks :: (self: *Core, f: *Fiber, n: i64, deadlineNs: ?i64) -> !IoErr.Canceled {
+            if takeRequest(f) { raise .Canceled; }
+            cancelable := f.protection == .unblocked;
+            f.wantRead = false;
+            f.wantWrite = false;
+            f.fdReady = false;
+            f.linkCount = n;
+            if self.mode == .pinned and f.owner.local {
+                w := f.owner;
+                addFdWaiter(w, f);
+                holdLocal(w, f, deadlineNs, cancelable);
+                switchOutLocal(w, f);
+            } else {
+                f.deadlineNs = deadlineNs;
+                f.pending = .fd;
+                f.parkCancelable = cancelable;
+                if cancelable { f.state.store(PARKING_C, .seqCst); } else { f.state.store(PARKING, .release); }
+                switchOut(f);
+            }
+            f.linkCount = 0;
+            if takeRequest(f) { raise .Canceled; }
+        }
+
+        // With no deadline, `awaitBatch` raises `Canceled`, or
+        // `ConcurrencyUnavailable` where it has no room for its waits: then
+        // the first submitted entry runs to its completion.
+        batchAwaitAsync :: (self: *Core, b: *Batch) -> !IoErr.Canceled {
+            self.awaitBatch(b, null) catch |e| {
+                if e == .Canceled { raise .Canceled; }
+                try self.runFirst(b);
+            };
+        }
+
+        // Runs the first submitted entry of `b` to its completion.
+        runFirst :: (self: *Core, b: *Batch) -> !IoErr.Canceled {
+            for i in 0..b.entries.len {
+                e : *BatchEntry = *b.entries[i];
+                if e.state != .submitted { continue; }
+                e.count = self.operate(e.op) catch |err| {
+                    if err == .Canceled { raise .Canceled; }
+                    e.err = err;
+                    e.state = .completed;
+                    return;
+                };
+                e.err = null;
+                e.state = .completed;
+                return;
+            }
+        }
+
+        batchAwaitConcurrent :: (self: *Core, b: *Batch, timeout: Timeout) -> !BatchErr {
+            try self.awaitBatch(b, threaded.deadlineOf(timeout));
+        }
+
+        // The fd waits of a batch end inside the call that made them.
+        batchCancel :: (self: *Core, b: *Batch) {
+            for i in 0..b.entries.len {
+                if b.entries[i].state == .submitted { b.entries[i].state = .unused; }
+            }
+        }
+
+        // Parks on a descriptor that becomes readable at the exit of the
+        // child: a pidfd on Linux, a kqueue with `EVFILT_PROC` elsewhere.
+        childWait :: (self: *Core, child: *ChildProcess) -> (ChildTerm, !ProcErr) {
+            self.checkCancel() catch { raise .Canceled; };
+            inline if @host.os == .linux {
+                if t := try ringWait(self, child) { return t; }
+            }
+            if t := try sysio.reap(self, child, sysio.WNOHANG) { return t; }
+            pid := child.pid ?? { raise .NoChild; };
+            efd := sysio.exitFd(pid) ?? {
+                took := self.beginOp() catch { raise .Canceled; };
+                defer self.endSync(took);
+                return try sysio.childWait(self, child);
+            };
+            defer c.close(efd);
+            while true {
+                if t := try sysio.reap(self, child, sysio.WNOHANG) { return t; }
+                _ = self.waitFd(efd, .read, null) catch { raise .Canceled; };
+            }
+            raise .NoChild;
+        }
+
+        childKill :: (self: *Core, child: *ChildProcess) {
+            pid := child.pid ?? { return; };
+            c.kill(pid, sysio.SIGTERM);
+            old := self.swapCancelProtection(.blocked);
+            _ = self.childWait(child) catch .unknown(0);
+            _ = self.swapCancelProtection(old);
+        }
+
+        netAccept :: (self: *Core, server: i64) -> (NetSocket, !OpErr) {
+            self.checkCancel() catch { raise .Canceled; };
+            while true {
+                if sysio.readyNow(server, .read) {
+                    if s := try sysio.acceptOnce(self, server, true) { return s; }
+                }
+                _ = self.waitFd(fdOf_(server), .read, null) catch { raise .Canceled; };
+            }
+            raise .Unsupported;
+        }
+
+        netConnectIp :: (self: *Core, address: *NetAddress, options: ConnectOptions) -> (NetSocket, !OpErr) {
+            self.checkCancel() catch { raise .Canceled; };
+            fd := try sysio.newSocket(self, sysio.familyOf(address), options.mode, true);
+            self.connectFiber(fd, address, threaded.deadlineOf(options.timeout)) catch |e| {
+                c.close(fd);
+                raise e;
+            };
+            return .{ handle = fd, address = address.* };
+        }
+
+        connectFiber :: (self: *Core, fd: i32, address: *NetAddress, deadlineNs: ?i64) -> !OpErr {
+            if try sysio.connectStart(self, fd, address) { return; }
+            r := self.waitFd(fd, .write, deadlineNs) catch { raise .Canceled; };
+            if r == .timedOut { raise .Timeout; }
+            try sysio.connectResult(fd);
+        }
+
+        netConnectUnix :: (self: *Core, address: *NetAddress) -> (i64, !OpErr) {
+            self.checkCancel() catch { raise .Canceled; };
+            fd := try sysio.newSocket(self, sysio.AF_UNIX, .stream, true);
+            self.connectFiber(fd, address, null) catch |e| {
+                c.close(fd);
+                raise e;
+            };
+            return fd.(i64);
+        }
+
+        netWriteFile :: (self: *Core, handle: i64, header: []u8, reader: *FileReader, limit: ?i64) -> (i64, !OpErr) {
+            return try sysio.netWriteFile(self, handle, header, reader, limit);
+        }
+
+        netLookup :: (self: *Core, host: string, results: *void, options: LookupOptions) -> !OpErr {
+            took := self.beginOp() catch { raise .Canceled; };
+            defer self.endSync(took);
+            try sysio.netLookup(self, host, results, options);
+        }
+
+        fileMemoryMapCreate :: (self: *Core, file: i64, options: MemoryMapOptions) -> (MemoryMap, !OpErr) {
+            took := self.beginOp() catch { raise .Canceled; };
+            defer self.endSync(took);
+            return try sysio.fileMemoryMapCreate(self, file, options);
+        }
+        fileMemoryMapDestroy :: (self: *Core, map: *MemoryMap) {
+            sysio.fileMemoryMapDestroy(self, map);
+        }
+        fileMemoryMapSetLength :: (self: *Core, map: *MemoryMap, length: i64) -> !OpErr {
+            took := self.beginOp() catch { raise .Canceled; };
+            defer self.endSync(took);
+            try sysio.fileMemoryMapSetLength(self, map, length);
+        }
+        fileMemoryMapRead :: (self: *Core, map: *MemoryMap) -> !OpErr {
+            took := self.beginOp() catch { raise .Canceled; };
+            defer self.endSync(took);
+            try sysio.fileMemoryMapRead(self, map);
+        }
+        fileMemoryMapWrite :: (self: *Core, map: *MemoryMap) -> !OpErr {
+            took := self.beginOp() catch { raise .Canceled; };
+            defer self.endSync(took);
+            try sysio.fileMemoryMapWrite(self, map);
+        }
+        processExecutableOpen :: (self: *Core, options: OpenFileOptions) -> (i64, !OpErr) {
+            took := self.beginOp() catch { raise .Canceled; };
+            defer self.endSync(took);
+            return try sysio.processExecutableOpen(self, options);
+        }
+        processExecutablePath :: (self: *Core, out: []u8) -> (i64, !OpErr) {
+            took := self.beginOp() catch { raise .Canceled; };
+            defer self.endSync(took);
+            return try sysio.processExecutablePath(self, out);
+        }
+        lockStderr :: (self: *Core, mode: ?TerminalMode) -> (LockedStderr, !IoErr.Canceled) {
+            return try sysio.lockStderr(self, mode);
+        }
+        tryLockStderr :: (self: *Core, mode: ?TerminalMode) -> (?LockedStderr, !IoErr.Canceled) {
+            return try sysio.tryLockStderr(self, mode);
+        }
+        unlockStderr :: (self: *Core) {
+            sysio.unlockStderr(self);
+        }
+        processCurrentPath :: (self: *Core, out: []u8) -> (i64, !OpErr) {
+            took := self.beginOp() catch { raise .Canceled; };
+            defer self.endSync(took);
+            return try sysio.processCurrentPath(self, out);
+        }
+        processSetCurrentDir :: (self: *Core, dir: i64) -> !OpErr {
+            took := self.beginOp() catch { raise .Canceled; };
+            defer self.endSync(took);
+            try sysio.processSetCurrentDir(self, dir);
+        }
+        processSetCurrentPath :: (self: *Core, path: string) -> !OpErr {
+            took := self.beginOp() catch { raise .Canceled; };
+            defer self.endSync(took);
+            try sysio.processSetCurrentPath(self, path);
+        }
+        processReplace :: (self: *Core, options: ReplaceOptions) -> !ProcErr {
+            took := self.beginOp() catch { raise .Canceled; };
+            defer self.endSync(took);
+            try sysio.processReplace(self, options);
+        }
+        processSpawn :: (self: *Core, options: SpawnOptions) -> (ChildProcess, !ProcErr) {
+            took := self.beginOp() catch { raise .Canceled; };
+            defer self.endSync(took);
+            return try sysio.processSpawn(self, options);
+        }
+        progressParentFile :: (self: *Core) -> (i64, !InheritErr) {
+            return try sysio.progressParentFile(self);
+        }
+        inheritParentDir :: (self: *Core, handle: i64) -> (i64, !InheritErr) {
+            return try sysio.inheritParentDir(self, handle);
+        }
+        inheritParentFile :: (self: *Core, handle: i64) -> (i64, !InheritErr) {
+            return try sysio.inheritParentFile(self, handle);
+        }
+        netListenIp :: (self: *Core, address: *NetAddress, options: ListenOptions) -> (NetSocket, !OpErr) {
+            return try sysio.netListenIp(self, address, options, true);
+        }
+        netBindIp :: (self: *Core, address: *NetAddress, options: BindOptions) -> (NetSocket, !OpErr) {
+            inline if @host.os == .linux {
+                if currentFiber(self) != null and currentWorker().loop.runs(ur.IORING_OP_BIND) {
+                    fd := try sysio.newSocket(self, sysio.familyOf(address), options.mode, false);
+                    if options.reuseAddress { sysio.setOpt(fd, socket.SOL_SOCKET, socket.SO_REUSEADDR, true); }
+                    r := ringRun(self, .{ opcode = ur.IORING_OP_BIND, fd = fd, addr = @reinterpret(usize, *address.buf[0]).(u64), off = address.len.(u64) }) catch {
+                        c.close(fd);
+                        raise .Canceled;
+                    };
+                    if res := r {
+                        if res < 0 {
+                            c.close(fd);
+                            raise sysio.netErrOf(-res);
+                        }
+                        return .{ handle = fd, address = sysio.localOf(fd) };
+                    }
+                    c.close(fd);
+                }
+            }
+            return try sysio.netBindIp(self, address, options);
+        }
+        netListenUnix :: (self: *Core, address: *NetAddress, options: UnixListenOptions) -> (i64, !OpErr) {
+            return try sysio.netListenUnix(self, address, options, true);
+        }
+        netSocketCreatePair :: (self: *Core, options: CreatePairOptions) -> ([2]i64, !OpErr) {
+            return try sysio.netSocketCreatePair(self, options);
+        }
+        netClose :: (self: *Core, sockets: []i64) {
+            inline if @host.os == .linux {
+                if sockets.len > 0 and ringClose(self, sockets[0]) {
+                    for k in sockets[1 ..] { _ = ringClose(self, k); }
+                    return;
+                }
+            }
+            sysio.netClose(self, sockets);
+        }
+        netShutdown :: (self: *Core, handle: i64, how: ShutdownHow) -> !OpErr {
+            inline if @host.os == .linux {
+                h := socket.SHUT_RDWR;
+                if how == .recv { h = socket.SHUT_RD; }
+                if how == .send { h = socket.SHUT_WR; }
+                if r := try ringRun(self, .{ opcode = ur.IORING_OP_SHUTDOWN, fd = handle.(i32), len = h.(u32) }) {
+                    if r < 0 { raise sysio.netErrOf(-r); }
+                    return;
+                }
+            }
+            try sysio.netShutdown(self, handle, how);
+        }
+        netInterfaceNameResolve :: (self: *Core, name: *InterfaceName) -> (NetInterface, !OpErr) {
+            return try sysio.netInterfaceNameResolve(self, name);
+        }
+        netInterfaceName :: (self: *Core, iface: NetInterface) -> (InterfaceName, !OpErr) {
+            return try sysio.netInterfaceName(self, iface);
+        }
+
         // Parks the current fiber until the loop of its worker reports `fd`
         // ready for `want`, or until the clock of `time.monoNs` reaches
         // `deadlineNs`. A cancel request ends the wait with `Canceled`.
@@ -899,7 +1638,7 @@ evented :: scope {
                     switchOutLocal(w, f);
                     if takeRequest(f) { raise .Canceled; }
                     if f.fdReady { return .ready; }
-                    if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
+                    if d := deadlineNs { if park.monoNs() >= d { return .timedOut; } }
                 }
             }
             while true {
@@ -914,7 +1653,7 @@ evented :: scope {
                 switchOut(f);
                 if takeRequest(f) { raise .Canceled; }
                 if f.fdReady { return .ready; }
-                if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
+                if d := deadlineNs { if park.monoNs() >= d { return .timedOut; } }
             }
             return .timedOut;
         }
@@ -945,7 +1684,7 @@ evented :: scope {
                 if takeRequest(f) { raise .Canceled; }
                 if f.fdReady { return .ready; }
                 if f.woken { return .woken; }
-                if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
+                if d := deadlineNs { if park.monoNs() >= d { return .timedOut; } }
                 return .woken;
             }
             if @atomicLoad(u32, word, .acquire) != expected { return .woken; }
@@ -968,7 +1707,7 @@ evented :: scope {
             if takeRequest(f) { raise .Canceled; }
             if f.fdReady { return .ready; }
             if released { return .woken; }
-            if d := deadlineNs { if time.monoNs() >= d { return .timedOut; } }
+            if d := deadlineNs { if park.monoNs() >= d { return .timedOut; } }
             return .woken;
         }
 
@@ -983,7 +1722,7 @@ evented :: scope {
         sleepUntil :: (self: *Core, deadlineNs: i64) -> !IoErr.Canceled {
             try self.checkCancel();
             word : u32 = 0;
-            while time.monoNs() < deadlineNs {
+            while park.monoNs() < deadlineNs {
                 try self.waitCancelable(*word, 0, deadlineNs);
             }
         }
@@ -1057,14 +1796,176 @@ evented :: scope {
 
     // The loop keeps the allocator of the context: the caller pushes the
     // allocator of the core, never the one of the fiber that starts a worker.
+    // --- the ring operations of `io.Uring` ---------------------------------------
+
+    inline if @host.os == .linux {
+        ur :: @import "modules/std/net/uring.sx";
+        @import "modules/std/fs/posix_abi.sx";
+
+        ECANCELED_UR :i32: 125;
+
+        // Whether `ringRun` of `opcode` runs on the ring of the current
+        // worker: a fiber calls it, and the kernel of the ring runs `opcode`.
+        ringReady :: (core: *Core, opcode: u8) -> bool {
+            if currentFiber(core) == null { return false; }
+            return currentWorker().loop.runs(opcode);
+        }
+
+        // Runs `e` on the ring of the current worker, and gives the result of
+        // its completion: a value, or a negated errno. Null where the caller
+        // is no fiber of a worker on io_uring: the caller then runs the
+        // syscall body. The kernel holds the buffers of `e` until the
+        // completion, so the fiber waits for it. In `.pinned` mode a cancel
+        // request submits ASYNC_CANCEL. In `.stealing` mode the fiber can go
+        // on on the thread of another ring, so the request stays for the next
+        // cancellation point.
+        ringRun :: (core: *Core, e: ur.Sqe) -> (?i32, !OpErr.Canceled) {
+            f := currentFiber(core) ?? { return null; };
+            w := currentWorker();
+            if takeRequest(f) { raise .Canceled; }
+            op : event.RingOp = .{};
+            if !w.loop.pushOp(e, *op) { return null; }
+            cancelable := core.mode == .pinned and f.protection == .unblocked;
+            while @atomicLoad(u32, *op.done, .acquire) == 0 {
+                if !cancelable {
+                    core.wait(*op.done, 0, null);
+                    continue;
+                }
+                _ = core.waitCancelable(*op.done, 0, null) catch {
+                    w.loop.cancelOp(*op);
+                    while @atomicLoad(u32, *op.done, .acquire) == 0 { core.wait(*op.done, 0, null); }
+                    if op.res == -ECANCELED_UR { raise .Canceled; }
+                    core.recancel();
+                    return op.res;
+                };
+            }
+            return op.res;
+        }
+
+        addrOf :: (p: [*:0]u8) -> u64 { return @reinterpret(usize, p).(u64); }
+
+        // A ring operation on the path `z` of `dir`, as a void result.
+        ringPath :: (core: *Core, opcode: u8, dir: i64, z: [*:0]u8, len: u32, opFlags: u32, off: u64) -> (?i32, !OpErr.Canceled) {
+            return try ringRun(core, .{ opcode = opcode, fd = dir.(i32), addr = addrOf(z), len = len, opFlags = opFlags, off = off });
+        }
+
+        ringVoid :: (r: i32) -> !OpErr {
+            if r < 0 { raise sysio.errOf(-r); }
+        }
+
+        // struct statx: 256 bytes.
+        StatxBuf :: struct { raw: [256]u8 = ---; }
+
+        statxLoad :: ($T: Type, b: *StatxBuf, at: i64) -> T {
+            v : T = 0;
+            c.memcpy(*v, *b.raw[at], @sizeOf(T));
+            return v;
+        }
+
+        statxTime :: (b: *StatxBuf, at: i64) -> Timestamp {
+            return .{ ns = statxLoad(i64, b, at) * 1_000_000_000 + statxLoad(u32, b, at + 8).(i64) };
+        }
+
+        statOfStatx :: (b: *StatxBuf) -> FileStat {
+            mode := statxLoad(u16, b, 28).(u32);
+            return .{
+                inode = statxLoad(u64, b, 32),
+                size = statxLoad(i64, b, 40),
+                permissions = mode & 0o7777,
+                kind = sysio.kindOfMode(mode),
+                links = statxLoad(u32, b, 16).(u64),
+                atime = statxTime(b, 64),
+                mtime = statxTime(b, 112),
+                ctime = statxTime(b, 96),
+            };
+        }
+
+        // The stat of `z` of `dir` through STATX; an empty `z` with
+        // AT_EMPTY_PATH is `dir` itself.
+        ringStat :: (core: *Core, dir: i64, z: [*:0]u8, flags: u32) -> (?FileStat, !OpErr) {
+            b : StatxBuf = .{};
+            r := try ringPath(core, ur.IORING_OP_STATX, dir, z, ur.STATX_BASIC_STATS, flags, @reinterpret(usize, *b).(u64)) ?? { return null; };
+            try ringVoid(r);
+            return statOfStatx(*b);
+        }
+
+        ringOpen :: (core: *Core, dir: i64, path: string, flags: i32, permissions: u32) -> (?i64, !OpErr) {
+            if !ringReady(core, ur.IORING_OP_OPENAT) { return null; }
+            z := sysio.pathZ(path);
+            defer mem.free(context.allocator, z);
+            r := try ringPath(core, ur.IORING_OP_OPENAT, dir, z, permissions, flags.(u32), 0) ?? { return null; };
+            try ringVoid(r);
+            return r.(i64);
+        }
+
+        // A close is no cancellation point: it runs with protection blocked.
+        ringClose :: (core: *Core, handle: i64) -> bool {
+            old := core.swapCancelProtection(.blocked);
+            r := ringRun(core, .{ opcode = ur.IORING_OP_CLOSE, fd = handle.(i32) }) catch null;
+            _ = core.swapCancelProtection(old);
+            return r != null;
+        }
+
+        ringTwoPaths :: (core: *Core, opcode: u8, oldDir: i64, oldPath: string, newDir: i64, newPath: string, flags: u32) -> (bool, !OpErr) {
+            if !ringReady(core, opcode) { return false; }
+            a := sysio.pathZ(oldPath);
+            defer mem.free(context.allocator, a);
+            b := sysio.pathZ(newPath);
+            defer mem.free(context.allocator, b);
+            r := try ringPath(core, opcode, oldDir, a, newDir.(u32), flags, addrOf(b)) ?? { return false; };
+            try ringVoid(r);
+            return true;
+        }
+
+        // siginfo_t of a reaped child: si_code at 8, si_status at 24.
+        SigInfo :: struct { raw: [128]u8 = ---; }
+        P_PID_UR :u32: 1;
+        WEXITED_UR :i32: 4;
+
+        // Reaps the child through WAITID. Null where the ring cannot.
+        ringWait :: (core: *Core, child: *ChildProcess) -> (?ChildTerm, !ProcErr) {
+            if t := child.term { return t; }
+            pid := child.pid ?? { raise .NoChild; };
+            info : SigInfo = .{};
+            c.memset(*info.raw[0], 0, 128);
+            r := ringRun(core, .{ opcode = ur.IORING_OP_WAITID, fd = pid, len = P_PID_UR, spliceFdIn = WEXITED_UR, off = @reinterpret(usize, *info).(u64) }) catch { raise .Canceled; };
+            res := r ?? { return null; };
+            if res == -posix.ECHILD {
+                child.pid = null;
+                raise .NoChild;
+            }
+            if res < 0 { raise ProcErr.Unexpected{-res}; }
+            code := statxLoadSig(*info, 8);
+            status := statxLoadSig(*info, 24);
+            t : ChildTerm = .unknown(status);
+            if code == 1 { t = .exited(status); }
+            if code == 2 or code == 3 { t = .signal(status); }
+            if code == 5 { t = .stopped(status); }
+            child.term = t;
+            child.pid = null;
+            return t;
+        }
+
+        statxLoadSig :: (b: *SigInfo, at: i64) -> i32 {
+            v : i32 = 0;
+            c.memcpy(*v, *b.raw[at], 4);
+            return v;
+        }
+    }
+
     openBackend :: (backend: ?Backend) -> (event.Loop, !event.Error) {
         b := backend ?? {
-            lp := try event.Loop.init();
-            return lp;
+            inline if @host.os == .linux or @host.os == .android {
+                lp := try event.Loop.initEvented();
+                return lp;
+            } else {
+                lp := try event.Loop.init();
+                return lp;
+            }
         };
         inline if @host.os == .linux or @host.os == .android {
             if b == .uring {
-                lp := try event.Loop.initRing();
+                lp := try event.Loop.initUring();
                 return lp;
             }
             if b == .epoll {
@@ -1391,6 +2292,11 @@ evented :: scope {
             }
             for i in 0..n {
                 ev := evs[i];
+                if op := ev.op {
+                    @atomicStore(u32, *op.done, 1, .release);
+                    wakeOn(w, *op.done, 1);
+                    continue;
+                }
                 if ev.user { continue; }
                 if ev.readable or ev.eof or ev.err { fireFd(w, ev.fd, .read); }
                 if ev.writable or ev.err or (ev.eof and !ev.readable) { fireFd(w, ev.fd, .write); }
@@ -1960,17 +2866,17 @@ evented :: scope {
         items := w.fdSlots.items;
         for j in 0..w.fdSlots.len {
             sl : *FdSlot = *items[j];
-            f := sl.read;
-            while f != null {
-                nxt := f.rd.next;
-                cancelIfAsked(w, f);
-                f = nxt;
+            l := sl.read;
+            while l != null {
+                nxt := l.next;
+                cancelIfAsked(w, l.fiber);
+                l = nxt;
             }
-            f = sl.write;
-            while f != null {
-                nxt := f.wr.next;
-                cancelIfAsked(w, f);
-                f = nxt;
+            l = sl.write;
+            while l != null {
+                nxt := l.next;
+                cancelIfAsked(w, l.fiber);
+                l = nxt;
             }
         }
         // An unpark takes the timer out of the heap. Its sift can move a
@@ -2088,7 +2994,7 @@ evented :: scope {
     // that another wake made ready loses its timer before it runs.
     fireTimers :: (w: *Worker) {
         if w.timers.len == 0 { return; }
-        now := time.monoNs();
+        now := park.monoNs();
         while w.timers.len > 0 and w.timers.items[0].deadlineNs <= now {
             f := w.timers.items[0].fiber;
             if w.local {
@@ -2111,67 +3017,73 @@ evented :: scope {
         return *items[fd.(i64)];
     }
 
-    headOf :: (s: *FdSlot, want: FdWant) -> **Fiber {
+    headOf :: (s: *FdSlot, want: FdWant) -> **FdLink {
         return if want == .read then *s.read else *s.write;
     }
 
-    linkOf :: (f: *Fiber, want: FdWant) -> *FdLink {
-        return if want == .read then *f.rd else *f.wr;
-    }
-
-    // Adds `f` to the list of its descriptor for each of its wants, and
-    // registers a list with the loop where it was empty.
+    // Adds each wait of `f` to the list of its descriptor, and registers a
+    // list with the loop where it was empty.
     addFdWaiter :: (w: *Worker, f: *Fiber) {
-        if f.wantRead { linkFd(w, f, .read); }
-        if f.wantWrite { linkFd(w, f, .write); }
+        if f.wantRead {
+            f.rd.fd = f.fd;
+            linkFd(w, *f.rd);
+        }
+        if f.wantWrite {
+            f.wr.fd = f.fd;
+            linkFd(w, *f.wr);
+        }
+        for i in 0..f.linkCount { linkFd(w, *f.links[i]); }
         f.hasFd = true;
         f.home = w;
     }
 
-    linkFd :: (w: *Worker, f: *Fiber, want: FdWant) {
-        h := headOf(slotOf(w, f.fd), want);
+    linkFd :: (w: *Worker, l: *FdLink) {
+        h := headOf(slotOf(w, l.fd), l.want);
         if h.* == null {
-            e := if want == .read then w.loop.addRead(f.fd, f.fd.(i64)) else w.loop.addWrite(f.fd, f.fd.(i64));
+            e := if l.want == .read then w.loop.addRead(l.fd, l.fd.(i64)) else w.loop.addWrite(l.fd, l.fd.(i64));
             if e {
-                print("evented: the loop refused a wait on fd {}\n", f.fd);
+                print("evented: the loop refused a wait on fd {}\n", l.fd);
                 c.abort();
             }
         }
-        l := linkOf(f, want);
         l.prev = null;
         l.next = h.*;
-        if l.next != null { linkOf(l.next, want).prev = f; }
-        h.* = f;
+        if l.next != null { l.next.prev = l; }
+        h.* = l;
         l.linked = true;
     }
 
     removeFdWaiter :: (w: *Worker, f: *Fiber) {
-        if f.rd.linked { unlinkFd(w, f, .read); }
-        if f.wr.linked { unlinkFd(w, f, .write); }
+        if f.rd.linked { unlinkFd(w, *f.rd); }
+        if f.wr.linked { unlinkFd(w, *f.wr); }
+        for i in 0..f.linkCount {
+            if f.links[i].linked { unlinkFd(w, *f.links[i]); }
+        }
         f.hasFd = false;
     }
 
-    unlinkFd :: (w: *Worker, f: *Fiber, want: FdWant) {
-        h := headOf(slotOf(w, f.fd), want);
-        l := linkOf(f, want);
-        if l.prev == null { h.* = l.next; } else { linkOf(l.prev, want).next = l.next; }
-        if l.next != null { linkOf(l.next, want).prev = l.prev; }
+    unlinkFd :: (w: *Worker, l: *FdLink) {
+        h := headOf(slotOf(w, l.fd), l.want);
+        if l.prev == null { h.* = l.next; } else { l.prev.next = l.next; }
+        if l.next != null { l.next.prev = l.prev; }
         l.next = null;
         l.prev = null;
         l.linked = false;
         if h.* == null {
-            if want == .read { w.loop.delRead(f.fd); } else { w.loop.delWrite(f.fd); }
+            if l.want == .read { w.loop.delRead(l.fd); } else { w.loop.delWrite(l.fd); }
         }
     }
 
     // Wakes each fiber that waits for `fd` to be ready for `want`. A fiber
     // that another wake made ready stays on the list until this worker
-    // takes its wake.
+    // takes its wake. A wake takes each wait of its fiber off its list: the
+    // next link is of another fiber.
     fireFd :: (w: *Worker, fd: i32, want: FdWant) {
         if fd.(i64) >= w.fdSlots.len { return; }
-        f := headOf(slotOf(w, fd), want).*;
-        while f != null {
-            nxt := linkOf(f, want).next;
+        l := headOf(slotOf(w, fd), want).*;
+        while l != null {
+            nxt := l.next;
+            f := l.fiber;
             if w.local {
                 f.fdReady = true;
                 unparkLocal(w, f);
@@ -2180,8 +3092,17 @@ evented :: scope {
                 dropHome(w, f);
                 place(w.core, w, f);
             }
-            f = nxt;
+            l = nxt;
         }
+    }
+
+    // Whether one of the first `n` links of `f` waits for `fd` to be ready
+    // for `want`.
+    hasLink :: (f: *Fiber, n: i64, fd: i32, want: FdWant) -> bool {
+        for k in 0..n {
+            if f.links[k].fd == fd and f.links[k].want == want { return true; }
+        }
+        return false;
     }
 
     // --- fibers and stacks ---------------------------------------------------------
@@ -2232,6 +3153,7 @@ evented :: scope {
     }
 
     freeFiber :: (core: *Core, f: *Fiber) {
+        if f.links.ptr != null { mem.free(core.allocator, f.links); }
         core.allocator.deallocBytes(f.block);
     }
 
@@ -2260,8 +3182,10 @@ evented :: scope {
         f.home = null;
         f.owner = null;
         f.timerAt = null;
-        f.rd = .{};
-        f.wr = .{};
+        f.rd = .{ fiber = f, want = .read };
+        f.wr = .{ fiber = f, want = .write };
+        f.links = .{ ptr = null, len = 0 };
+        f.linkCount = 0;
         f.wakeNext = null;
         f.hasFd = false;
         f.woken = false;
