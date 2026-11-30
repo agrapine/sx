@@ -3245,28 +3245,73 @@ evented :: scope {
         }
     }
 
-    // The first slot of level 0 at or after `from` that holds a timer.
-    nextSlot :: (w: *Worker, from: i64) -> ?i64 {
-        if from >= WHEEL_SLOTS { return null; }
-        k := from >> 6;
-        bits := w.wheelBits[k] & (~(0).(u64) << (from & 63).(u64));
-        while true {
-            if bits != 0 { return k * 64 + @bitTrailingZeros(bits).(i64); }
+    // The first slot of level `lv` in `lo..hi` that holds a timer.
+    occupied :: (w: *Worker, lv: i64, lo: i64, hi: i64) -> ?i64 {
+        k := lo >> 6;
+        mask := ~(0).(u64) << (lo & 63).(u64);
+        while k < 4 and k * 64 < hi {
+            bits := w.wheelBits[lv * 4 + k] & mask;
+            if bits != 0 {
+                i := k * 64 + @bitTrailingZeros(bits).(i64);
+                if i < hi { return i; }
+                return null;
+            }
+            mask = ~(0).(u64);
             k += 1;
-            if k == 4 { return null; }
-            bits = w.wheelBits[k];
         }
         return null;
     }
 
+    // The steps from slot `from` of level `lv` to the first slot at or
+    // after it, in the order of the ring, that holds a timer.
+    ringSteps :: (w: *Worker, lv: i64, from: i64) -> ?i64 {
+        if i := occupied(w, lv, from, 256) { return i - from; }
+        if i := occupied(w, lv, 0, from) { return i + 256 - from; }
+        return null;
+    }
+
+    // The first tick after the tick of the wheel where a slot of level 1
+    // or 2 that holds a timer moves down. A slot of level 1 moves down at
+    // the start of its 256 ticks, a slot of level 2 at the start of its
+    // 2^16 ticks.
+    nextCascade :: (w: *Worker) -> ?i64 {
+        t := w.wheelTick;
+        best : ?i64 = null;
+        if s := ringSteps(w, 1, ((t >> 8) + 1) & 255) { best = ((t >> 8) + 1 + s) << 8; }
+        if s := ringSteps(w, 2, ((t >> 16) + 1) & 255) {
+            at := ((t >> 16) + 1 + s) << 16;
+            if b := best { if at < b { best = at; } } else { best = at; }
+        }
+        return best;
+    }
+
+    // The first tick after the tick of the wheel where `fireTimers` has
+    // work: a slot of level 0 that holds a timer, or a slot that moves
+    // down.
+    nextMove :: (w: *Worker) -> ?i64 {
+        t := w.wheelTick;
+        best := nextCascade(w);
+        if s := ringSteps(w, 0, (t + 1) & 255) {
+            at := t + 1 + s;
+            if b := best { if at < b { best = at; } } else { best = at; }
+        }
+        return best;
+    }
+
     // The end of the first tick that holds a timer, or the start of the
-    // tick where the wheel next moves a slot down. Null where the wheel
-    // holds no timer. A timer fires at most one tick after its deadline.
+    // first tick where a slot that holds a timer moves down. Null where the
+    // wheel holds no timer. A timer fires at most one tick after its
+    // deadline.
     nearestTimer :: (w: *Worker) -> ?i64 {
         if w.wheelCount == 0 { return null; }
-        lap := w.wheelTick & ~(255).(i64);
-        if i := nextSlot(w, w.wheelTick & 255) { return (lap + i + 1) << WHEEL_SHIFT; }
-        return (lap + 256) << WHEEL_SHIFT;
+        t := w.wheelTick;
+        best := nextCascade(w);
+        if s := ringSteps(w, 0, t & 255) {
+            at := t + s + 1;
+            if b := best { if at < b { best = at; } } else { best = at; }
+        }
+        b := best ?? { return null; };
+        return b << WHEEL_SHIFT;
     }
 
     // Ends the park of the fiber `f` of the timer that fired.
@@ -3297,8 +3342,7 @@ evented :: scope {
                 w.wheelTick = nowTick;
                 return;
             }
-            target := (w.wheelTick | 255) + 1;
-            if nxt := nextSlot(w, idx + 1) { target = (w.wheelTick & ~(255).(i64)) + nxt; }
+            target := nextMove(w) ?? nowTick;
             if target > nowTick { target = nowTick; }
             w.wheelTick = target;
             if (target & 255) == 0 {
