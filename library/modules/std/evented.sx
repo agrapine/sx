@@ -139,6 +139,12 @@ evented :: scope {
         timerAt: ?i64 = null;
         // Set where a futex wake ended the local park.
         woken: bool = false;
+        // Set while the fiber is on the list of the local parks of its
+        // worker with no wait list, timer or descriptor: `bareNext` and
+        // `barePrev` link it.
+        bare: bool = false;
+        bareNext: *Fiber = null;
+        barePrev: *Fiber = null;
         // The first fiber runs on the stack of the thread that called
         // `setup`, and its `stack` holds no block.
         stack: Stack = ---;
@@ -260,16 +266,13 @@ evented :: scope {
         // runs, so that the loop writes no frame to the ring of a fiber.
         idleRing: trace.Ring = .{};
         idleStack: Stack = ---;
+        // The running fiber, null while the loop runs or waits. Only the
+        // thread of the worker writes it, with `setCurrent`. The watchdog
+        // reads it.
         current: *Fiber = null;
         // Counts the switches to a fiber and the turns of the loop. Only the
         // thread of the worker writes it.
         beat: atomic.Atomic(u64) = .{ value = 0 };
-        // The value of `beat` at the last sample of the watchdog, the time
-        // of the sample where `beat` last changed, and the value that the
-        // watchdog reported. Only the watchdog writes them.
-        sampleBeat: u64 = 0;
-        sampleNs: i64 = 0;
-        reportedBeat: ?u64 = null;
         // The fiber that switched off its stack last. The context that runs
         // next on the thread settles it.
         prev: *Fiber = null;
@@ -287,6 +290,9 @@ evented :: scope {
         yieldCount: i64 = 0;
         free: *Fiber = null;
         freeCount: i64 = 0;
+        // The local parks with no wait list, timer or descriptor, which only
+        // a cancel request ends.
+        bareHead: *Fiber = null;
         // The fibers run since the last poll of the loop.
         turns: i64 = 0;
         loop: event.Loop = ---;
@@ -300,6 +306,13 @@ evented :: scope {
         rng: [4]u64 = ---;
         seeded: bool = false;
         gap1: [park.LINE]u8 = ---;
+        // The value of `beat` at the last sample of the watchdog, the time
+        // of the sample where `beat` last changed, and the value that the
+        // watchdog reported. Only the watchdog touches them.
+        sampleBeat: u64 = 0;
+        sampleNs: i64 = 0;
+        reportedBeat: ?u64 = null;
+        gap2: [park.LINE]u8 = ---;
     }
 
     fdOf_ :: (handle: i64) -> i32 { return handle.(i32); }
@@ -370,11 +383,20 @@ evented :: scope {
         outerRing: *trace.Ring = null;
         // The next core of the list of the watchdog.
         watchNext: *Core = null;
+        // The referent of the `Io` handle of the core: the core, or the
+        // `io.Backed` that holds it.
+        front: *void = null;
+        // The affinity mask of the thread of `setup` before a `.pinned` core
+        // of more than one worker bound it to its CPU. `deinit` gives it
+        // back.
+        callerMask: ?threaded.CpuSet = null;
         gap4: [park.LINE]u8 = ---;
 
         // Makes the calling code the first fiber of the core, on thread 0.
         setup :: (self: *Core) -> !IoErr.Failed {
+            self.front = self.(*void);
             if l := self.threadLimit { if l < 0 { raise .Failed; } }
+            if l := self.stallLimitMs { if l <= 0 or l > MAX_STALL_MS { raise .Failed; } }
             if limit := self.syncLimit {
                 if limit <= 0 or limit > 4294967295 { raise .Failed; }
                 self.syncFree.store(limit.(u32), .relaxed);
@@ -395,6 +417,7 @@ evented :: scope {
                 w.idleStack = .{ block = .{ ptr = null, len = 0 } };
                 w.idleRing = .{};
                 w.current = null;
+                w.bareHead = null;
                 w.prev = null;
                 w.runHead = null;
                 w.runTail = null;
@@ -467,8 +490,17 @@ evented :: scope {
             self.first = main;
             self.live.store(1, .relaxed);
             self.active.store(1, .release);
-            w0.current = main;
+            setCurrent(w0, main);
             setWorker(w0);
+            inline if @host.os == .linux {
+                if self.mode == .pinned and n > 1 {
+                    mask : threaded.CpuSet = .{};
+                    if threaded.threadMask(*mask) {
+                        self.callerMask = mask;
+                        threaded.pinToCpu(0);
+                    }
+                }
+            }
             if self.stallLimitMs != null { watchAdd(self); }
         }
 
@@ -798,6 +830,17 @@ evented :: scope {
             if d := threaded.deadlineOf(timeout) {
                 try self.sleepUntil(d);
                 return;
+            }
+            if f := currentFiber(self) {
+                if self.mode == .pinned and f.owner.local {
+                    w := f.owner;
+                    while true {
+                        if takeRequest(f) { raise .Canceled; }
+                        addBare(w, f);
+                        holdLocal(w, f, null, f.protection == .unblocked);
+                        switchOutLocal(w, f);
+                    }
+                }
             }
             word : u32 = 0;
             while true { try self.waitCancelable(*word, 0, null); }
@@ -1798,6 +1841,13 @@ evented :: scope {
                 c.pthread_join(w.thread, null);
             }
             if self.stallLimitMs != null { watchRemove(self); }
+            inline if @host.os == .linux {
+                if m := self.callerMask {
+                    mask := m;
+                    threaded.setThreadMask(*mask);
+                    self.callerMask = null;
+                }
+            }
             setWorker(null);
             for i in 0..n {
                 w := workerAt(self, i);
@@ -2074,7 +2124,7 @@ evented :: scope {
         ring := *w.idleRing;
         if n != null {
             w.turns += 1;
-            w.current = n;
+            setCurrent(w, n);
             beat(w);
             n.state.store(RUNNING, .relaxed);
             to = *n.ctx;
@@ -2097,7 +2147,7 @@ evented :: scope {
         ring := *w.idleRing;
         if n != null {
             w.turns += 1;
-            w.current = n;
+            setCurrent(w, n);
             beat(w);
             n.state.store(RUNNING, .relaxed);
             to = *n.ctx;
@@ -2134,7 +2184,7 @@ evented :: scope {
     // The first switch of the first fiber starts the loop of thread 0: the
     // loop does first what that fiber left pending.
     idleEntry :: (w: *Worker) abi(.c) {
-        w.current = null;
+        setCurrent(w, null);
         settlePrev(w);
         idleLoop(w);
         c.abort();
@@ -2143,12 +2193,12 @@ evented :: scope {
     // Runs `f` on the thread of `w` until it parks or returns, then does what
     // the fiber left pending.
     run :: (w: *Worker, f: *Fiber) {
-        w.current = f;
+        setCurrent(w, f);
         beat(w);
         f.state.store(RUNNING, .relaxed);
         trace.swap(*f.ring);
         fib.fiber.swapContext(*w.idleCtx, *f.ctx);
-        w.current = null;
+        setCurrent(w, null);
         settlePrev(w);
     }
 
@@ -2628,19 +2678,42 @@ evented :: scope {
         return true;
     }
 
-    beat :: (w: *Worker) {
-        w.beat.store(w.beat.load(.relaxed) + 1, .release);
+    setCurrent :: (w: *Worker, f: *Fiber) {
+        @atomicStore(*Fiber, *w.current, f, .relaxed);
     }
 
+    beat :: (w: *Worker) {
+        w.beat.store(w.beat.load(.relaxed) + 1, .relaxed);
+    }
+
+    // The largest `stallLimitMs`: its nanoseconds stay below 2^63.
+    MAX_STALL_MS :: 9000000000000;
+
     // The watchdog: one thread of the process that samples the cores with a
-    // `stallLimitMs`. It runs while its list holds a core.
+    // `stallLimitMs`. It runs while its list holds a core. A change of the
+    // list adds one to `changes` and wakes it.
     Watch :: struct {
         lock: park.Lock = .{};
         cores: *Core = null;
         running: bool = false;
         thread: usize = 0;
+        changes: u32 = 0;
     }
     watch : Watch = .{};
+
+    // The reports of one sample, written to stderr after the watchdog
+    // releases `watch.lock`.
+    STALL_REPORTS :: 8;
+    StallReports :: struct {
+        text: [STALL_REPORTS][160]u8 = ---;
+        len: [STALL_REPORTS]i64 = ---;
+        count: i64 = 0;
+    }
+
+    watchChanged :: () {
+        @atomicStore(u32, *watch.changes, @atomicLoad(u32, *watch.changes, .relaxed) + 1, .release);
+        park.wake(*watch.changes, 1);
+    }
 
     watchAdd :: (core: *Core) {
         watch.lock.lock();
@@ -2657,6 +2730,7 @@ evented :: scope {
                 watch.running = true;
             }
         }
+        watchChanged();
         watch.lock.unlock();
     }
 
@@ -2672,10 +2746,12 @@ evented :: scope {
             at = *at.*.watchNext;
         }
         core.watchNext = null;
+        watchChanged();
         watch.lock.unlock();
     }
 
     watchEntry :: (arg: *void) -> *void abi(.c) {
+        reports : StallReports = .{};
         while true {
             watch.lock.lock();
             if watch.cores == null {
@@ -2686,28 +2762,32 @@ evented :: scope {
             // A sample for each quarter of the smallest limit.
             tickMs : i64 = 1000;
             now := park.monoNs();
+            reports.count = 0;
             core := watch.cores;
             while core != null {
                 limit := core.stallLimitMs ?? 1000;
                 if limit / 4 < tickMs { tickMs = limit / 4; }
-                sampleCore(core, now, limit);
+                sampleCore(core, now, limit, *reports);
                 core = core.watchNext;
             }
+            seen := @atomicLoad(u32, *watch.changes, .acquire);
             watch.lock.unlock();
+            for i in 0..reports.count { _ = c.write(2, *reports.text[i][0], reports.len[i]); }
             if tickMs < 1 { tickMs = 1; }
-            c.usleep((tickMs * 1000).(u32));
+            _ = park.waitThread(*watch.changes, seen, now + tickMs * 1000000);
         }
         return null;
     }
 
     // Reports each worker of `core` that runs one fiber with no change of
-    // its `beat` for `limitMs` or more, once for each value of `beat`.
-    sampleCore :: (core: *Core, now: i64, limitMs: i64) {
+    // its `beat` for `limitMs` or more, once for each value of `beat`. A
+    // report past the room of `reports` waits for the next sample.
+    sampleCore :: (core: *Core, now: i64, limitMs: i64, reports: *StallReports) {
         n := core.active.load(.acquire);
         for i in 0..n {
             w := workerAt(core, i);
-            b := w.beat.load(.acquire);
-            f := w.current;
+            b := w.beat.load(.relaxed);
+            f := @atomicLoad(*Fiber, *w.current, .relaxed);
             if f == null or b != w.sampleBeat {
                 w.sampleBeat = b;
                 w.sampleNs = now;
@@ -2715,21 +2795,23 @@ evented :: scope {
             }
             if now - w.sampleNs < limitMs * 1000000 { continue; }
             if r := w.reportedBeat { if r == b { continue; } }
+            if reports.count == STALL_REPORTS { continue; }
             w.reportedBeat = b;
-            reportStall(w, f, limitMs);
+            k := reports.count;
+            reports.len[k] = reportStall(*reports.text[k], w, f, limitMs);
+            reports.count = k + 1;
         }
     }
 
-    reportStall :: (w: *Worker, f: *Fiber, limitMs: i64) {
-        buf : [160]u8 = ---;
-        n := putText(*buf, 0, "sx: watchdog: worker ");
-        n = putDecimal(*buf, n, w.index);
-        n = putText(*buf, n, " stayed in the fiber at 0x");
-        n = putHex(*buf, n, @reinterpret(u64, f));
-        n = putText(*buf, n, " for ");
-        n = putDecimal(*buf, n, limitMs);
-        n = putText(*buf, n, " ms or more\n");
-        _ = c.write(2, *buf[0], n);
+    reportStall :: (buf: *[160]u8, w: *Worker, f: *Fiber, limitMs: i64) -> i64 {
+        n := putText(buf, 0, "sx: watchdog: worker ");
+        n = putDecimal(buf, n, w.index);
+        n = putText(buf, n, " stayed in the fiber at 0x");
+        n = putHex(buf, n, @reinterpret(u64, f));
+        n = putText(buf, n, " for ");
+        n = putDecimal(buf, n, limitMs);
+        n = putText(buf, n, " ms or more\n");
+        return n;
     }
 
     putText :: (buf: *[160]u8, at: i64, text: string) -> i64 {
@@ -2775,7 +2857,9 @@ evented :: scope {
 
     workerEntry :: (arg: *void) -> *void abi(.c) {
         w : *Worker = arg.(*Worker);
-        inline if @host.os == .linux or @host.os == .android {
+        // Android leaves its threads to the scheduler of its big and
+        // little cores.
+        inline if @host.os == .linux {
             if w.core.mode == .pinned { threaded.pinToCpu(w.index); }
         }
         setWorker(w);
@@ -2981,9 +3065,26 @@ evented :: scope {
         if rec.linked { unlinkLocal(w, rec); }
         if f.timerAt != null { removeTimer(w, f); }
         if f.hasFd { removeFdWaiter(w, f); }
+        if f.bare { removeBare(w, f); }
         f.home = null;
         f.state.store(READY, .relaxed);
         pushLocal(w, f);
+    }
+
+    addBare :: (w: *Worker, f: *Fiber) {
+        f.bare = true;
+        f.barePrev = null;
+        f.bareNext = w.bareHead;
+        if w.bareHead != null { w.bareHead.barePrev = f; }
+        w.bareHead = f;
+    }
+
+    removeBare :: (w: *Worker, f: *Fiber) {
+        f.bare = false;
+        if f.barePrev != null { f.barePrev.bareNext = f.bareNext; } else { w.bareHead = f.bareNext; }
+        if f.bareNext != null { f.bareNext.barePrev = f.barePrev; }
+        f.bareNext = null;
+        f.barePrev = null;
     }
 
     // Wakes at most `max` local waiters of `addr`, in the order they began
@@ -3038,7 +3139,8 @@ evented :: scope {
     }
 
     // Ends each cancelable local park of `w` whose cancel request is
-    // stored: the parks on an address, on a descriptor, and on a timer only.
+    // stored: the parks on an address, on no wait, on a descriptor, and on a
+    // timer only.
     cancelLocal :: (w: *Worker) {
         for k in 0..park.SLOTS / 64 {
             bits := w.localOcc[k];
@@ -3052,6 +3154,12 @@ evented :: scope {
                     rec = nxt;
                 }
             }
+        }
+        b := w.bareHead;
+        while b != null {
+            nxt := b.bareNext;
+            cancelIfAsked(w, b);
+            b = nxt;
         }
         items := w.fdSlots.items;
         for j in 0..w.fdSlots.len {
@@ -3379,6 +3487,9 @@ evented :: scope {
         f.wakeNext = null;
         f.hasFd = false;
         f.woken = false;
+        f.bare = false;
+        f.bareNext = null;
+        f.barePrev = null;
         f.pw = .{ kind = .fiber, fiber = f, owner = core, claim = claimEntry, ready = readyEntry };
     }
 
