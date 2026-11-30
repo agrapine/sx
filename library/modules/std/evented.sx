@@ -1313,8 +1313,10 @@ evented :: scope {
         }
 
         // A socket, a pipe or a terminal: an attempt that waits for nothing,
-        // then the fd wait. A regular file, an ioctl and the descriptors 1
-        // and 2 take a synchronous call.
+        // then the fd wait. On io_uring a fiber of a `.pinned` worker runs a
+        // socket receive or send on the ring instead (`ringNet`). A regular
+        // file, an ioctl and the descriptors 1 and 2 take a synchronous
+        // call.
         operate :: (self: *Core, op: Operation) -> (i64, !OpErr) {
             mode := sysio.streamModeOf(op);
             if mode == .sync {
@@ -1324,6 +1326,9 @@ evented :: scope {
             }
             self.checkCancel() catch { raise .Canceled; };
             fd := sysio.handleOf(op);
+            inline if @host.os == .linux {
+                if n := try ringNet(self, op) { return n; }
+            }
             while true {
                 if n := try sysio.operateNow(self, op, mode) { return n; }
                 _ = self.parkFd(fdOf_(fd), sysio.wantOf(op), null) catch { raise .Canceled; };
@@ -1914,6 +1919,52 @@ evented :: scope {
                 };
             }
             return op.res;
+        }
+
+        MSG_PEEK_UR     :u32: 0x2;
+        MSG_NOSIGNAL_UR :u32: 0x4000;
+
+        // Runs the receive or the send of `op` on the ring of the current
+        // worker: the kernel waits for the socket and moves the bytes, and
+        // the completion gives their count. The send rides the
+        // `io_uring_enter` of the next wait of the loop. Null where the
+        // caller is no fiber of a `.pinned` worker on io_uring, where `op`
+        // waits for readiness only, and for a datagram with an address.
+        ringNet :: (core: *Core, op: Operation) -> (?i64, !OpErr) {
+            if core.mode != .pinned or !ringReady(core, ur.IORING_OP_RECV) { return null; }
+            if sysio.readinessOf(op) != null { return null; }
+            e : ur.Sqe = .{};
+            iov : [sysio.IOV_MAX]sysio.IoVec = ---;
+            msg : sysio.MsgHdr = ---;
+            match op {
+                case .netRead: |o| {
+                    n := sysio.vecOf(*iov, o.data);
+                    if n == 0 { return 0; }
+                    e = .{ opcode = ur.IORING_OP_READV, fd = sysio.fdOf(o.handle), addr = @reinterpret(usize, *iov[0]).(u64), len = n.(u32) };
+                }
+                case .netWrite: |o| {
+                    n := sysio.writeVecOf(*iov, o.header, o.data, o.splat);
+                    if n == 0 { return 0; }
+                    msg = sysio.msgOf(*iov[0], n);
+                    e = .{ opcode = ur.IORING_OP_SENDMSG, fd = sysio.fdOf(o.handle), addr = @reinterpret(usize, *msg).(u64), opFlags = MSG_NOSIGNAL_UR };
+                }
+                case .netReceive: |o| {
+                    if o.from != null { return null; }
+                    e = .{ opcode = ur.IORING_OP_RECV, fd = sysio.fdOf(o.handle), addr = @reinterpret(usize, o.data.ptr).(u64), len = ringLen(o.data.len), opFlags = if o.peek then MSG_PEEK_UR else 0 };
+                }
+                case .netSend: |o| {
+                    if o.to != null { return null; }
+                    e = .{ opcode = ur.IORING_OP_SEND, fd = sysio.fdOf(o.handle), addr = @reinterpret(usize, o.data.ptr).(u64), len = ringLen(o.data.len), opFlags = MSG_NOSIGNAL_UR };
+                }
+                else: { return null; }
+            }
+            r := try ringRun(core, e) ?? { return null; };
+            if r < 0 { raise sysio.errOf(-r); }
+            return r.(i64);
+        }
+
+        ringLen :: (n: i64) -> u32 {
+            return if n > u32.max.(i64) then u32.max else n.(u32);
         }
 
         addrOf :: (p: [*:0]u8) -> u64 { return @reinterpret(usize, p).(u64); }
