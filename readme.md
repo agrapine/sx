@@ -49,6 +49,7 @@ sx lsp                   # start language server
 ## Standard library guides
 
 - [Compression, PNG, and ZIP](docs/compression.md)
+- [Images: decoders, the image view and SVG icons](docs/images.md)
 - [Miniz-to-stdlib crosswalk](docs/compression-miniz-crosswalk.md)
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
@@ -370,6 +371,8 @@ printAny(pkt);   // walk with @field / anyElement — no copies
 **Audio** — `@import "modules/std/audio.sx"`. `audio.openOutput(rate, channels, fill)` opens the default output (CoreAudio on macOS) and calls `fill` for interleaved `f32` frames on the device's thread; `audio.opus.decode(bytes)` reads Ogg Opus into an `audio.Clip`.
 
 **Secure store** — `@import "modules/platform/secure_store.sx"`. `secureStore.put(name, value)`, `secureStore.get(name)` (`?string`, null when absent) and `secureStore.delete(name)` keep named secrets in the Keychain on iOS and macOS and under an Android Keystore key on Android, whose Activity calls `secureStore.attach(context.jni, activity)` in `onCreate`.
+
+**Time zone and locale** — `@import "modules/platform/locale.sx"`, through Foundation on iOS and macOS. `locale.zone()` is the IANA name of the zone in force, and `locale.zoneNamed(name)` the `Zone` the host knows by that name (`?Zone`). `locale.localTime(at, zone)` is the wall clock of unix second `at` in a zone: its `civil` date and time, its `weekday` and its `offset` east of UTC. `locale.tag()` is the locale in force as a BCP 47 tag, which an app hands to `fluent.UiRoot.locale`. `locale.styled(at, date, time)` writes an instant in a date style and a time style (`.none`, `.short` … `.full`), `locale.fields(at, skeleton)` writes the fields that a UTS #35 skeleton names in the order of the locale (`"EEEdMMM"` is `Fri 30 Oct` in en-GB and `Fri, Oct 30` in en-US), and `locale.relative(value, unit, numeric)` writes `in 3 hours`, or `yesterday` with `.auto`. The zone and the locale in force are the host's, and `push .{ localeZone = …, localeTag = … }` sets others, as a test does. Any other target refuses a call when it compiles.
 
 **Share, links, badges, background fetch** — on a `Platform` (`modules/platform/api.sx`). `share(items, anchor)` hands `ShareItem`s (`.text`, `.url`) to the system share sheet. `setBadge(count)` badges the app icon: iOS asks for notification permission at the first count above 0, and Android launchers badge from notifications alone. A link the app is opened with arrives as `PlatformEvent.openUrl`, for the schemes and domains `@BuildOptions.addUrlScheme` / `addLinkDomain` claim; an Android Activity hands `onNewIntent` to `sxAndroidOpenIntent`. `scheduleBackgroundFetch(interval)` has the system run the app's fetch in the background: `UIKitPlatform.backgroundFetch` with `@BuildOptions.backgroundFetch` on iOS, and on Android the app's `JobService` class, named in `AndroidPlatform.backgroundFetchService`, whose `onStartJob` calls `sxAndroidStartBackgroundFetch`.
 

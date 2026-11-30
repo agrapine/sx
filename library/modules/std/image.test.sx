@@ -1,0 +1,148 @@
+@import "modules/std.sx";
+@import "modules/std/mem.sx";
+@import "modules/std/test.sx";
+@import "modules/std/codecs/image.sx";
+@import "modules/std/codecs/jpeg.sx";
+@import "modules/std/codecs/gif.sx";
+
+imageTest :: scope {
+    DIR :: "library/modules/std/testdata/images/";
+    FILES : [4]string : .["photo.jpg", "photo.webp", "badge.webp", "spinner.gif"];
+    CUT : [5]string : .["photo.jpg", "photo.webp", "badge.webp", "spinner.gif", "palette-interlaced.png"];
+
+    // The file, owned by `context.allocator`.
+    read :: (name: string) -> (string, !test.TestError) {
+        path := concat(DIR, name);
+        found := fs.readFile(path);
+        context.allocator.deallocBytes(path.ptr);
+        data := found ?? {
+            try test.expect(false, "a test image is missing");
+            @panic("unreachable");
+        };
+        data
+    }
+}
+
+@test("each format decodes to the size it stands at") {
+    w : [4]i64 = .[24, 40, 16, 12];
+    h : [4]i64 = .[40, 24, 16, 12];
+    for i in 0..4 {
+        data := try imageTest.read(imageTest.FILES[i]);
+        b := image.decode(data) catch |e| {
+            try test.expect(false, "a test image does not decode");
+            return;
+        };
+        try test.expect(b.width == w[i] and b.height == h[i]);
+        try test.expect(b.pixels.len == w[i] * h[i] * 4);
+        b.deinit();
+        context.allocator.deallocBytes(data.ptr);
+    }
+}
+
+@test("every cut and every changed byte of an image file decodes or fails") {
+    for name in imageTest.CUT {
+        data := try imageTest.read(name);
+        copy := mem.alloc(context.allocator, u8, data.len);
+        for n in 0..data.len {
+            b, failure := image.decode(data[0..n]);
+            if !failure { b.deinit(); }
+            for k in 0..data.len { copy[k] = data[k]; }
+            copy[n] = copy[n] ^ 0x5a;
+            c2, failure2 := image.decode(copy);
+            if !failure2 { c2.deinit(); }
+        }
+        context.allocator.deallocBytes(copy.ptr);
+        context.allocator.deallocBytes(data.ptr);
+    }
+}
+
+@test("a JPEG frame of 89 components fails as unsupported") {
+    data := try imageTest.read("photo.jpg");
+    copy := mem.clone(context.allocator, data);
+    // The frame header's component count.
+    copy[203] = 89;
+    j, failure := jpeg.decode(copy);
+    context.allocator.deallocBytes(copy.ptr);
+    context.allocator.deallocBytes(data.ptr);
+    try test.expect(failure == .UnsupportedFormat);
+}
+
+@test("a JPEG Huffman table of more codes than its lengths hold fails as invalid") {
+    // Two codes of 1 bit leave room for no code of 2 bits, and the table
+    // gives four.
+    bytes : [31]u8 = .[
+        0xff, 0xd8, 0xff, 0xc4, 0x00, 0x19, 0x13,
+        2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 2, 3, 4, 5, 6, 0xff, 0xd9,
+    ];
+    j, failure := jpeg.decode(string{ ptr = *bytes[0], len = 31 });
+    try test.expect(failure == .InvalidData);
+}
+
+@test("a decoded image frees its pixels through the allocator it was decoded with") {
+    photo := try imageTest.read("photo.jpg");
+    spinner := try imageTest.read("spinner.gif");
+    decoder := mem.TrackingAllocator.init(context.allocator);
+    b : image.Bitmap = ---;
+    g : gif.Image = ---;
+    decoded := false;
+    push .{ allocator = decoder } {
+        bitmap, failure := image.decode(photo);
+        frames, failure2 := gif.decode(spinner);
+        b = bitmap;
+        g = frames;
+        decoded = !failure and !failure2;
+    }
+    try test.expect(decoded);
+    b.deinit();
+    g.deinit();
+    context.allocator.deallocBytes(photo.ptr);
+    context.allocator.deallocBytes(spinner.ptr);
+    try test.expectEqual(decoder.leakCount(), 0);
+}
+
+@test("an animated GIF decodes to its first frame through a few screens of bytes") {
+    // A 100 x 100 screen and 40 frames of 1 pixel each.
+    frames :: 40;
+    screen :: 100 * 100 * 4;
+    data := mem.alloc(context.allocator, u8, 19 + frames * 15 + 1);
+    head : [19]u8 = .[0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 100, 0, 100, 0, 0x80, 0, 0, 0, 0, 0, 255, 255, 255];
+    one : [15]u8 = .[0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0];
+    for k in 0..19 { data[k] = head[k]; }
+    for f in 0..frames {
+        for k in 0..15 { data[19 + f * 15 + k] = one[k]; }
+    }
+    data[19 + frames * 15] = 0x3b;
+    decoder := mem.TrackingAllocator.init(context.allocator);
+    b : image.Bitmap = ---;
+    decoded := false;
+    push .{ allocator = decoder } {
+        bitmap, failure := image.decode(data);
+        b = bitmap;
+        decoded = !failure;
+    }
+    context.allocator.deallocBytes(data.ptr);
+    try test.expect(decoded);
+    try test.expect(b.width == 100 and b.height == 100 and b.pixels[3] == 255);
+    b.deinit();
+    try test.expect(decoder.totalAllocBytes.load(.relaxed) <= 5 * screen);
+}
+
+@test("a file of no format the codecs read fails as unknown") {
+    b, failure := image.decode("not an image");
+    try test.expect(failure == .UnknownFormat);
+}
+
+@test("an interlaced PNG of 2-bit palette indices and their alphas decodes to RGBA") {
+    data := try imageTest.read("palette-interlaced.png");
+    want := try imageTest.read("palette-interlaced.rgba");
+    b := image.decode(data) catch |e| {
+        try test.expect(false, "the PNG does not decode");
+        return;
+    };
+    same := b.width == 13 and b.height == 11 and b.pixels == want;
+    b.deinit();
+    context.allocator.deallocBytes(data.ptr);
+    context.allocator.deallocBytes(want.ptr);
+    try test.expect(same);
+}

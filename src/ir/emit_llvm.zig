@@ -3750,13 +3750,16 @@ pub const LLVMEmitter = struct {
         return c.LLVMConstArray(elem_ty, vals.ptr, n);
     }
 
+    /// The fat pointer `{ ptr, len }` of a private global that holds every
+    /// byte of `str`, a NUL before its end included, and a terminator.
     pub fn emitStringConstant(self: *LLVMEmitter, str: []const u8) c.LLVMValueRef {
-        // LLVMBuildGlobalStringPtr needs a null-terminated C string
-        const str_z = self.alloc.dupeZ(u8, str) catch unreachable;
-        defer self.alloc.free(str_z);
-
-        // Create a global constant string and return a fat pointer { ptr, len }
-        const str_global = c.LLVMBuildGlobalStringPtr(self.builder, str_z.ptr, "str");
+        const str_const = self.emitTerminatedBytes(str);
+        const str_global = c.LLVMAddGlobal(self.llvm_module, c.LLVMTypeOf(str_const), "str");
+        c.LLVMSetInitializer(str_global, str_const);
+        c.LLVMSetLinkage(str_global, c.LLVMPrivateLinkage);
+        c.LLVMSetGlobalConstant(str_global, 1);
+        c.LLVMSetUnnamedAddress(str_global, c.LLVMGlobalUnnamedAddr);
+        c.LLVMSetAlignment(str_global, 1);
         const len_val = c.LLVMConstInt(self.cached_i64, str.len, 0);
         const str_ty = self.getStringStructType();
         const undef = c.LLVMGetUndef(str_ty);
