@@ -146,7 +146,8 @@ evented :: scope {
         woken: bool = false;
         // 1 from the time another thread pushes the fiber on the cancel
         // stack of its worker (`Worker.cancels`) until the worker takes it
-        // off. `cancelNext` links the stack.
+        // off, 2 where the fiber returned meanwhile and its worker recycles
+        // it when it takes it off. `cancelNext` links the stack.
         cancelQueued: atomic.Atomic(u32) = .{ value = 0 };
         cancelNext: *Fiber = null;
         // The first fiber runs on the stack of the thread that called
@@ -507,12 +508,14 @@ evented :: scope {
                 }
             }
             w0.loop.addWake(-1) catch {
+                inline if @host.os == .linux { w0.loop.stop(); }
                 w0.loop.close();
                 self.dropWorkers();
                 raise .Failed;
             };
             w0.idleStack = newStack(self, 0);
             if w0.idleStack.block.ptr == null {
+                inline if @host.os == .linux { w0.loop.stop(); }
                 w0.loop.close();
                 self.dropWorkers();
                 raise .Failed;
@@ -522,6 +525,7 @@ evented :: scope {
             main := newFiber(self);
             if main == null {
                 freeStack(self, w0.idleStack);
+                inline if @host.os == .linux { w0.loop.stop(); }
                 w0.loop.close();
                 self.dropWorkers();
                 raise .Failed;
@@ -1911,6 +1915,15 @@ evented :: scope {
             setWorker(null);
             for i in 0..n {
                 w := workerAt(self, i);
+                q : *Fiber = w.cancels.swap(null, .seqCst) ?? null;
+                while q != null {
+                    nxt := q.cancelNext;
+                    if q.cancelQueued.swap(0, .seqCst) == 2 {
+                        freeStack(self, q.stack);
+                        freeFiber(self, q);
+                    }
+                    q = nxt;
+                }
                 g := w.free;
                 while g != null {
                     nxt := g.next;
@@ -1925,6 +1938,9 @@ evented :: scope {
                     w.inbox = null;
                     w.local = false;
                     park.returnInbox(inb);
+                }
+                inline if @host.os == .linux {
+                    if i == 0 { w.loop.stop(); }
                 }
                 w.loop.close();
                 if sh := w.shard {
@@ -2113,7 +2129,10 @@ evented :: scope {
             if deadlineNs != null and !currentWorker().local { return false; }
             r := try ringRunUntil(core, .{ opcode = ur.IORING_OP_CONNECT, fd = fd, addr = @reinterpret(usize, *address.buf[0]).(u64), off = address.len.(u64) }, deadlineNs) ?? { return false; };
             if r == 0 { return true; }
-            if r == -posix.EINPROGRESS {
+            // An interrupted connect goes on in the background, as of
+            // `sysio.connectStart`.
+            if r == -posix.EINTR { core.checkCancel() catch { raise .Canceled; }; }
+            if r == -posix.EINPROGRESS or r == -posix.EINTR {
                 w := core.parkFd(fd, .write, deadlineNs) catch { raise .Canceled; };
                 if w == .timedOut { raise .Timeout; }
                 try sysio.connectResult(fd);
@@ -3077,7 +3096,7 @@ evented :: scope {
         setWorker(w);
         trace.swap(*w.idleRing);
         idleLoop(w);
-        inline if @host.os == .linux { w.loop.removePolls(); }
+        inline if @host.os == .linux { w.loop.stop(); }
         return null;
     }
 
@@ -3334,13 +3353,21 @@ evented :: scope {
     }
 
     // Takes the cancel stack of `w`, and ends the local park of each of its
-    // fibers where the park is cancelable and the request is stored.
+    // fibers where the park is cancelable and the request is stored. Runs
+    // on the thread of `w` only, where the state of its fibers stays. The
+    // flag clears before the request is read, so a later request pushes the
+    // fiber again. A fiber in no park can return, and another thread can
+    // recycle it once the flag is 0: the swap is the last read of it.
     takeCancels :: (w: *Worker) {
         f := w.cancels.swap(null, .seqCst) ?? { return; };
         while f != null {
             nxt := f.cancelNext;
-            f.cancelQueued.store(0, .seqCst);
-            if f.state.load(.relaxed) == PARKED_C and f.cs.load(.seqCst) == REQUESTED { unparkLocal(w, f); }
+            if f.state.load(.relaxed) == PARKED_C {
+                f.cancelQueued.store(0, .seqCst);
+                if f.cs.load(.seqCst) == REQUESTED { unparkLocal(w, f); }
+            } else if f.cancelQueued.swap(0, .seqCst) == 2 {
+                recycle(w.core, w, f);
+            }
             f = nxt;
         }
     }
@@ -3738,10 +3765,17 @@ evented :: scope {
     // Gives the done fiber `f` to the free list of `w`, or frees it where `w`
     // is no worker of `core` or its list is full.
     recycle :: (core: *Core, w: *Worker, f: *Fiber) {
-        // A fiber on the cancel stack of its worker leaves it first: a
-        // thread that pushes it is between its flag and its push for a few
-        // instructions at most.
-        while f.cancelQueued.load(.seqCst) != 0 { takeCancels(f.owner); }
+        // A fiber on the cancel stack of its worker leaves it first. On the
+        // thread of that worker: a thread that pushes it is between its flag
+        // and its push for a few instructions at most. On another thread the
+        // worker recycles it when it takes its stack.
+        if f.cancelQueued.load(.seqCst) != 0 {
+            if w != f.owner {
+                if f.cancelQueued.compareExchange(1, 2, .seqCst, .seqCst) == null { return; }
+            } else {
+                while f.cancelQueued.load(.seqCst) != 0 { takeCancels(w); }
+            }
+        }
         if f.rec.heap != null {
             core.allocator.deallocBytes(f.rec.heap);
             f.rec.heap = null;
