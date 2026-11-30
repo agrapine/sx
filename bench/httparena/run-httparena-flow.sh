@@ -22,6 +22,12 @@ DURATION="${DURATION:-5s}"
 # zen's ip_local_port_range (32768-60999) holds 28232 ports, fewer than the
 # 32000 connections of the async profile.
 ASYNC_CONNS="${ASYNC_CONNS:-24000}"
+# The open-file limit of the toolbox. HttpArena's scripts give it to each server
+# container. It is the fs.nr_open of the host, at most 2097152. On a systemd host
+# fs.nr_open is 2^30 or more, and a process that scans or sizes a table by
+# RLIMIT_NOFILE hangs or runs out of memory at that limit.
+NR_OPEN=$(cat /proc/sys/fs/nr_open 2>/dev/null || echo 1048576)
+NOFILE="${NOFILE:-$((NR_OPEN < 2097152 ? NR_OPEN : 2097152))}"
 REBUILD_IMAGES="${REBUILD_IMAGES:-0}"
 PUSH_RESULTS="${PUSH_RESULTS:-0}"
 TARGET_BRANCH="${TARGET_BRANCH:-}"
@@ -180,7 +186,7 @@ build_sx() {
     mkdir -p "$fw"
     cp "$HERE/sx/meta.json" "$HERE/sx/Dockerfile" "$fw/"
     log "building bench/httparena/sx/server.sx"
-    (cd "$REPO" && "$SX" build --target x86_64-linux-gnu --self-contained --opt 3 \
+    (cd "$REPO" && "$SX" build --target x86_64-linux-gnu --cpu x86-64-v3 --self-contained --opt 3 \
         bench/httparena/sx/server.sx -o "$fw/server")
     docker build -q -t httparena-sx "$fw" >/dev/null
     log "image httparena-sx: built"
@@ -193,7 +199,7 @@ start_toolbox() {
     docker run -d --name "$NETNS" --cgroupns host \
         --user "$(id -u):$(id -g)" --group-add "$(stat -c %g /var/run/docker.sock)" -e HOME=/tmp \
         --security-opt seccomp=unconfined \
-        --ulimit nofile=1048576:1048576 --ulimit memlock=-1:-1 \
+        --ulimit nofile="$NOFILE:$NOFILE" --ulimit memlock=-1:-1 \
         -v /var/run/docker.sock:/var/run/docker.sock \
         -v /sys/fs/cgroup:/sys/fs/cgroup:ro \
         -v "$HTTPARENA_DIR:$HTTPARENA_DIR" -w "$HTTPARENA_DIR" \

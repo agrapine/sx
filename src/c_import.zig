@@ -70,10 +70,10 @@ pub fn selectCCompile(
 /// TRANSITIVE quoted includes BY CONTENT (`dep_bytes` — editing any
 /// header the compile actually reads invalidates), defines / flags /
 /// include dirs in declaration order, the libc header dirs the unit
-/// compiles against, the toolchain version, the Clang target, and the
-/// sysroot. Section tags keep equal strings in different roles
-/// distinct (a define never aliases a flag, an absent triple never
-/// aliases an empty one).
+/// compiles against, the toolchain version, the Clang target, the
+/// sysroot, and the `--cpu` CPU and features. Section tags keep equal
+/// strings in different roles distinct (a define never aliases a flag,
+/// an absent triple never aliases an empty one).
 pub fn cSourceCacheKey(
     source_bytes: []const u8,
     header_bytes: []const []const u8,
@@ -85,9 +85,11 @@ pub fn cSourceCacheKey(
     llvm_version: []const u8,
     triple: ?[]const u8,
     sysroot: ?[]const u8,
+    cpu: ?[]const u8,
+    features: ?[]const u8,
 ) u64 {
     const Wyhash = std.hash.Wyhash;
-    var key = Wyhash.hash(0, "sx-c-import-v1");
+    var key = Wyhash.hash(0, "sx-c-import-v2");
     key = Wyhash.hash(key, source_bytes);
     key = Wyhash.hash(key, "\x01headers");
     for (header_bytes) |hb| key = Wyhash.hash(key, hb);
@@ -110,6 +112,14 @@ pub fn cSourceCacheKey(
     if (sysroot) |sr| {
         key = Wyhash.hash(key, "\x01sysroot");
         key = Wyhash.hash(key, sr);
+    }
+    if (cpu) |cp| {
+        key = Wyhash.hash(key, "\x01cpu");
+        key = Wyhash.hash(key, cp);
+    }
+    if (features) |f| {
+        key = Wyhash.hash(key, "\x01features");
+        key = Wyhash.hash(key, f);
     }
     return key;
 }
@@ -636,6 +646,8 @@ pub fn compileCToObjects(
                         llvm_version,
                         selection.clang_triple,
                         target_config.sysroot,
+                        if (target_config.cpu) |cp| std.mem.span(cp) else null,
+                        if (target_config.features) |f| std.mem.span(f) else null,
                     );
                     cache_path = try std.fmt.allocPrintSentinel(allocator, ".sx-cache/c-{x:0>16}.o", .{key}, 0);
                     if (loadCachedObject(cache_path.?)) |cached| {
@@ -653,6 +665,8 @@ pub fn compileCToObjects(
                 src_z.ptr,
                 args_ptr,
                 args_len,
+                target_config.cpu,
+                target_config.features,
                 &err_msg,
             );
 
@@ -775,6 +789,8 @@ pub fn compileCWithEmcc(
                         &.{}, // emcc brings emscripten's own libc headers
                         emcc_version.?,
                         triple,
+                        null,
+                        null,
                         null,
                     );
                     cache_path = try std.fmt.allocPrintSentinel(allocator, ".sx-cache/c-{x:0>16}.o", .{key}, 0);

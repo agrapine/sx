@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const target = @import("target.zig");
 const TargetConfig = target.TargetConfig;
 
@@ -96,4 +97,34 @@ test "expandTargetTriple expands shorthands and passes full triples through" {
     const raw = try target.expandTargetTriple(a, "riscv64-linux-gnu");
     defer a.free(raw);
     try std.testing.expectEqualStrings("riscv64-linux-gnu", raw);
+}
+
+test "resolveCpu: generic is the default CPU, and a named CPU stays" {
+    var generic: TargetConfig = .{ .cpu = "generic" };
+    try generic.resolveCpu(std.testing.allocator);
+    try std.testing.expect(generic.cpu == null);
+
+    var named: TargetConfig = .{ .cpu = "x86-64-v3" };
+    try named.resolveCpu(std.testing.allocator);
+    try std.testing.expectEqualStrings("x86-64-v3", std.mem.span(named.cpu.?));
+    try std.testing.expect(named.features == null);
+}
+
+test "resolveCpu: native is the host CPU, with features only where the host gives them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var native: TargetConfig = .{ .cpu = "native" };
+    try native.resolveCpu(arena.allocator());
+    const cpu = std.mem.span(native.cpu.?);
+    try std.testing.expect(cpu.len > 0);
+    try std.testing.expect(!std.mem.eql(u8, cpu, "native"));
+    if (native.features) |features| try std.testing.expect(std.mem.span(features).len > 0);
+}
+
+test "resolveCpu: native for a target of another architecture is an error" {
+    var foreign: TargetConfig = .{
+        .cpu = "native",
+        .triple = if (builtin.cpu.arch == .x86_64) "aarch64-linux-gnu" else "x86_64-linux-gnu",
+    };
+    try std.testing.expectError(error.NativeCpuForeignArch, foreign.resolveCpu(std.testing.allocator));
 }

@@ -334,11 +334,14 @@ fn nameMatchesFilter(filter: []const u8, rel_path: []const u8) bool {
 /// (.exit/.stdout/.stderr/.ir) stay separate — they are regenerated data, not
 /// config. An unknown key is `error.UnknownField` (std.json default
 /// `ignore_unknown_fields = false`), surfaced as a loud test failure — never a
-/// silent ignore. Future directives (`cpu`, `link`, `cwd`) are just new
+/// silent ignore. Future directives (`link`, `cwd`) are just new
 /// optional fields here, no new sidecar file.
 const BuildConfig = struct {
     aot: bool = false,
     target: ?[]const u8 = null,
+    /// The `--cpu` of every `sx` invocation of the example (`native`, an LLVM
+    /// CPU name).
+    cpu: ?[]const u8 = null,
     /// Bundle smoke-test directive (requires `aot`). After a successful build the
     /// runner asserts each `expect` entry exists under `app` (repo-relative, and
     /// inside `SANDBOX_DIR` — the runner deletes it), then `rm -rf`s the `app`.
@@ -565,16 +568,14 @@ fn categoryHostOs(rel_prefix: []const u8) ?[]const u8 {
     return null;
 }
 
-/// `base` with `--target <t>` appended when `target` is set, else `base`
-/// unchanged. `--target` is a global `sx` flag (main.zig), valid after any
-/// subcommand.
-fn withTarget(a: std.mem.Allocator, base: []const []const u8, target: ?[]const u8) ![]const []const u8 {
-    const t = target orelse return base;
-    const v = try a.alloc([]const u8, base.len + 2);
-    @memcpy(v[0..base.len], base);
-    v[base.len] = "--target";
-    v[base.len + 1] = t;
-    return v;
+/// `base` with `--target <t>` and `--cpu <c>` appended for the ones `cfg`
+/// sets. Both are global `sx` flags (main.zig), valid after any subcommand.
+fn withTargetFlags(a: std.mem.Allocator, base: []const []const u8, cfg: BuildConfig) ![]const []const u8 {
+    var v: std.ArrayList([]const u8) = .empty;
+    try v.appendSlice(a, base);
+    if (cfg.target) |t| try v.appendSlice(a, &.{ "--target", t });
+    if (cfg.cpu) |cp| try v.appendSlice(a, &.{ "--cpu", cp });
+    return v.items;
 }
 
 /// True when an Android SDK directory is discoverable: `$ANDROID_HOME`, then
@@ -1025,7 +1026,7 @@ fn runOne(
             return;
         }
         const ir_res = std.process.run(a, io, .{
-            .argv = try withTarget(a, &.{ corpus_paths.sx_exe, "ir", rel_path, "--opt", "0" }, cfg.target),
+            .argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "ir", rel_path, "--opt", "0" }, cfg),
             .cwd = .{ .path = repo_root },
             .timeout = deadline(io),
         }) catch |err| {
@@ -1044,8 +1045,7 @@ fn runOne(
         // linker error on stderr.
         const bin_path = try (try SandboxPath.own(a, "aot_{s}", .{name})).abs(a, repo_root);
         var build_argv: std.ArrayList([]const u8) = .empty;
-        try build_argv.appendSlice(a, &.{ corpus_paths.sx_exe, "build", rel_path, "-o", bin_path });
-        if (cfg.target) |t| try build_argv.appendSlice(a, &.{ "--target", t });
+        try build_argv.appendSlice(a, try withTargetFlags(a, &.{ corpus_paths.sx_exe, "build", rel_path, "-o", bin_path }, cfg));
         if (cfg.self_contained) try build_argv.append(a, "--self-contained");
         const build_res = std.process.run(a, io, .{
             .argv = build_argv.items,
@@ -1127,7 +1127,7 @@ fn runOne(
         if (slots) |s| s.waitUncancelable(io);
         defer if (slots) |s| s.post(io);
         const run_res = std.process.run(a, io, .{
-            .argv = try withTarget(a, &.{ corpus_paths.sx_exe, "run", rel_path, "--time", "--cache" }, cfg.target),
+            .argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "run", rel_path, "--time", "--cache" }, cfg),
             .cwd = .{ .path = repo_root },
             .timeout = deadline(io),
         }) catch |err| {
@@ -1151,7 +1151,7 @@ fn runOne(
     // update mode never CREATES new .ir files. ---
     if (!ir_only and ir_raw != null) {
         const ir_res = std.process.run(a, io, .{
-            .argv = try withTarget(a, &.{ corpus_paths.sx_exe, "ir", rel_path, "--opt", "0" }, cfg.target),
+            .argv = try withTargetFlags(a, &.{ corpus_paths.sx_exe, "ir", rel_path, "--opt", "0" }, cfg),
             .cwd = .{ .path = repo_root },
             .timeout = deadline(io),
         }) catch |err| {

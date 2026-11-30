@@ -2,6 +2,7 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const c_import = @import("c_import.zig");
 const target = @import("target.zig");
+const llvm = @import("llvm_api.zig");
 
 const SRC = "int f(void) { return 1; }";
 const HDR = "int f(void);";
@@ -11,7 +12,7 @@ const VER = "19.1.7";
 const none: []const []const u8 = &.{};
 
 fn baseKey() u64 {
-    return c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk");
+    return c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk", null, null);
 }
 
 test "C compile purpose separates host JIT from a native Linux link target" {
@@ -34,47 +35,47 @@ test "cSourceCacheKey: stable when nothing changes" {
 }
 
 test "cSourceCacheKey: source bytes vary the key" {
-    const other = c_import.cSourceCacheKey("int f(void) { return 2; }", &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk");
+    const other = c_import.cSourceCacheKey("int f(void) { return 2; }", &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk", null, null);
     try std.testing.expect(baseKey() != other);
 }
 
 test "cSourceCacheKey: declared header content varies the key" {
-    const other = c_import.cSourceCacheKey(SRC, &.{"int f(void); int g(void);"}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk");
+    const other = c_import.cSourceCacheKey(SRC, &.{"int f(void); int g(void);"}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk", null, null);
     try std.testing.expect(baseKey() != other);
 }
 
 test "cSourceCacheKey: transitive dep content varies the key" {
-    const other = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{"#define INNER 2"}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk");
+    const other = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{"#define INNER 2"}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk", null, null);
     try std.testing.expect(baseKey() != other);
 
     // a header is not a dep (same string, different role)
-    const as_header = c_import.cSourceCacheKey(SRC, &.{"X"}, none, none, none, none, none, VER, null, null);
-    const as_dep = c_import.cSourceCacheKey(SRC, none, &.{"X"}, none, none, none, none, VER, null, null);
+    const as_header = c_import.cSourceCacheKey(SRC, &.{"X"}, none, none, none, none, none, VER, null, null, null, null);
+    const as_dep = c_import.cSourceCacheKey(SRC, none, &.{"X"}, none, none, none, none, VER, null, null, null, null);
     try std.testing.expect(as_header != as_dep);
 }
 
 test "cSourceCacheKey: defines vary the key (value and order)" {
-    const v2 = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=2"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk");
+    const v2 = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=2"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk", null, null);
     try std.testing.expect(baseKey() != v2);
 
-    const ab = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{ "A=1", "B=1" }, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk");
-    const ba = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{ "B=1", "A=1" }, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk");
+    const ab = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{ "A=1", "B=1" }, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk", null, null);
+    const ba = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{ "B=1", "A=1" }, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk", null, null);
     try std.testing.expect(ab != ba);
 }
 
 test "cSourceCacheKey: flags vary the key" {
-    const other = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O3"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk");
+    const other = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O3"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk", null, null);
     try std.testing.expect(baseKey() != other);
 }
 
 test "cSourceCacheKey: a define is not a flag (same string, different role)" {
-    const as_define = c_import.cSourceCacheKey(SRC, none, none, &.{"X"}, none, none, none, VER, null, null);
-    const as_flag = c_import.cSourceCacheKey(SRC, none, none, none, &.{"X"}, none, none, VER, null, null);
+    const as_define = c_import.cSourceCacheKey(SRC, none, none, &.{"X"}, none, none, none, VER, null, null, null, null);
+    const as_flag = c_import.cSourceCacheKey(SRC, none, none, none, &.{"X"}, none, none, VER, null, null, null, null);
     try std.testing.expect(as_define != as_flag);
 }
 
 test "cSourceCacheKey: include dirs vary the key" {
-    const other = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"other"}, none, VER, "arm64-apple-darwin", "/sdk");
+    const other = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"other"}, none, VER, "arm64-apple-darwin", "/sdk", null, null);
     try std.testing.expect(baseKey() != other);
 }
 
@@ -82,22 +83,22 @@ test "cSourceCacheKey: libc dirs vary the key" {
     // Same source, same flags, same (absent) --target: only the libc differs.
     // A native Linux build varies it by how the link resolves, so an object
     // compiled against glibc must never be served to a musl link.
-    const musl = c_import.cSourceCacheKey(SRC, none, none, none, none, none, &.{"/zig/libc/include/x86_64-linux-musl"}, VER, null, null);
-    const glibc = c_import.cSourceCacheKey(SRC, none, none, none, none, none, &.{"/zig/libc/include/x86-linux-gnu"}, VER, null, null);
-    const host = c_import.cSourceCacheKey(SRC, none, none, none, none, none, none, VER, null, null);
+    const musl = c_import.cSourceCacheKey(SRC, none, none, none, none, none, &.{"/zig/libc/include/x86_64-linux-musl"}, VER, null, null, null, null);
+    const glibc = c_import.cSourceCacheKey(SRC, none, none, none, none, none, &.{"/zig/libc/include/x86-linux-gnu"}, VER, null, null, null, null);
+    const host = c_import.cSourceCacheKey(SRC, none, none, none, none, none, none, VER, null, null, null, null);
     try std.testing.expect(musl != glibc);
     try std.testing.expect(musl != host);
     try std.testing.expect(glibc != host);
 }
 
 test "cSourceCacheKey: a libc dir is not an include dir (same string, different role)" {
-    const as_inc = c_import.cSourceCacheKey(SRC, none, none, none, none, &.{"X"}, none, VER, null, null);
-    const as_libc = c_import.cSourceCacheKey(SRC, none, none, none, none, none, &.{"X"}, VER, null, null);
+    const as_inc = c_import.cSourceCacheKey(SRC, none, none, none, none, &.{"X"}, none, VER, null, null, null, null);
+    const as_libc = c_import.cSourceCacheKey(SRC, none, none, none, none, none, &.{"X"}, VER, null, null, null, null);
     try std.testing.expect(as_inc != as_libc);
 }
 
 test "cSourceCacheKey: llvm version varies the key" {
-    const other = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, "20.0.0", "arm64-apple-darwin", "/sdk");
+    const other = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, "20.0.0", "arm64-apple-darwin", "/sdk", null, null);
     try std.testing.expect(baseKey() != other);
 }
 
@@ -112,14 +113,14 @@ test "objectMagicOk: accepts Mach-O and ELF, rejects garbage and truncation" {
 }
 
 test "cSourceCacheKey: triple and sysroot vary the key; absent is not empty" {
-    const other_triple = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "x86_64-apple-darwin", "/sdk");
+    const other_triple = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "x86_64-apple-darwin", "/sdk", null, null);
     try std.testing.expect(baseKey() != other_triple);
 
-    const other_sysroot = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/ndk");
+    const other_sysroot = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/ndk", null, null);
     try std.testing.expect(baseKey() != other_sysroot);
 
-    const absent = c_import.cSourceCacheKey(SRC, none, none, none, none, none, none, VER, null, null);
-    const empty = c_import.cSourceCacheKey(SRC, none, none, none, none, none, none, VER, "", "");
+    const absent = c_import.cSourceCacheKey(SRC, none, none, none, none, none, none, VER, null, null, null, null);
+    const empty = c_import.cSourceCacheKey(SRC, none, none, none, none, none, none, VER, "", "", null, null);
     try std.testing.expect(absent != empty);
 }
 
@@ -256,4 +257,131 @@ test "scanQuotedIncludes: quoted forms collected in order, angle and noise skipp
     try std.testing.expectEqualStrings("a.h", out.items[0]);
     try std.testing.expectEqualStrings("sub/b.h", out.items[1]);
     try std.testing.expectEqualStrings("c.h", out.items[2]);
+}
+
+test "cSourceCacheKey: the CPU and the features vary the key" {
+    const v3 = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk", "x86-64-v3", null);
+    try std.testing.expect(baseKey() != v3);
+    const v3_avx512 = c_import.cSourceCacheKey(SRC, &.{HDR}, &.{DEP}, &.{"A=1"}, &.{"-O2"}, &.{"inc"}, none, VER, "arm64-apple-darwin", "/sdk", "x86-64-v3", "+avx512f");
+    try std.testing.expect(v3 != v3_avx512);
+}
+
+/// The object Clang makes from `source`, written to a file named `name`, with
+/// `args` and the `--cpu` CPU. Null when Clang does not compile it.
+fn compileSource(name: []const u8, source: []const u8, args: []const [*c]const u8, cpu: ?[*:0]const u8) !llvm.c.LLVMMemoryBufferRef {
+    const io = testIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = source });
+    var buf: [4096]u8 = undefined;
+    const len = try tmp.dir.realPath(io, &buf);
+    const path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/{s}", .{ buf[0..len], name }, 0);
+    defer std.testing.allocator.free(path);
+
+    var err_msg: [*c]u8 = null;
+    const obj = llvm.c.sx_clang_compile_to_object(path.ptr, @constCast(args.ptr), @intCast(args.len), cpu, null, &err_msg);
+    if (err_msg != null) std.c.free(err_msg);
+    return obj;
+}
+
+/// True when Clang compiles `source` for `triple` with the `--cpu` CPU.
+fn compilesForCpu(triple: [*:0]const u8, source: []const u8, cpu: ?[*:0]const u8) !bool {
+    const obj = try compileSource("unit.c", source, &.{ "-target", triple }, cpu);
+    if (obj == null) return false;
+    llvm.c.LLVMDisposeMemoryBuffer(obj);
+    return true;
+}
+
+fn exportsSymbol(obj: llvm.c.LLVMMemoryBufferRef, name: []const u8) !bool {
+    var err_msg: [*c]u8 = null;
+    const list = llvm.c.sx_clang_object_exported_symbols(obj, &err_msg);
+    if (list == null) {
+        std.c.free(err_msg);
+        return error.NotAnObject;
+    }
+    defer llvm.c.sx_clang_free_symbol_list(list);
+    for (0..@intCast(list.*.num_names)) |i| {
+        if (std.mem.eql(u8, std.mem.span(list.*.names[i]), name)) return true;
+    }
+    return false;
+}
+
+fn hasSection(obj: llvm.c.LLVMMemoryBufferRef, name: []const u8) !bool {
+    var err_msg: [*c]u8 = null;
+    const binary = llvm.c.LLVMCreateBinary(obj, null, &err_msg);
+    if (binary == null) {
+        llvm.c.LLVMDisposeMessage(err_msg);
+        return error.NotAnObject;
+    }
+    defer llvm.c.LLVMDisposeBinary(binary);
+    const it = llvm.c.LLVMObjectFileCopySectionIterator(binary);
+    defer llvm.c.LLVMDisposeSectionIterator(it);
+    while (llvm.c.LLVMObjectFileIsSectionIteratorAtEnd(binary, it) == 0) : (llvm.c.LLVMMoveToNextSection(it)) {
+        const section = llvm.c.LLVMGetSectionName(it) orelse continue;
+        if (std.mem.eql(u8, std.mem.span(section), name)) return true;
+    }
+    return false;
+}
+
+test "@import c compiles a source for the --cpu CPU" {
+    const needs_avx2 =
+        \\#ifndef __AVX2__
+        \\#error "the unit compiles without AVX2"
+        \\#endif
+        \\int f(void) { return 1; }
+    ;
+    try std.testing.expect(!try compilesForCpu("x86_64-linux-gnu", needs_avx2, null));
+    try std.testing.expect(try compilesForCpu("x86_64-linux-gnu", needs_avx2, "x86-64-v3"));
+}
+
+test "an AArch64 --cpu gives the features of the CPU to the C compile" {
+    const needs_aes =
+        \\#ifndef __ARM_FEATURE_AES
+        \\#error "the unit compiles without AES"
+        \\#endif
+        \\int f(void) { return 1; }
+    ;
+    try std.testing.expect(!try compilesForCpu("aarch64-linux-gnu", needs_aes, null));
+    try std.testing.expect(try compilesForCpu("aarch64-linux-gnu", needs_aes, "neoverse-n1"));
+}
+
+test "a .S source goes through the preprocessor and a .s source does not" {
+    const source =
+        \\#define ENTRY sx_entry
+        \\.text
+        \\.globl ENTRY
+        \\ENTRY:
+        \\  ret
+        \\
+    ;
+    const args: []const [*c]const u8 = &.{ "-target", "x86_64-linux-gnu" };
+    const preprocessed = try compileSource("entry.S", source, args, null);
+    try std.testing.expect(preprocessed != null);
+    defer llvm.c.LLVMDisposeMemoryBuffer(preprocessed);
+    try std.testing.expect(try exportsSymbol(preprocessed, "sx_entry"));
+    try std.testing.expect(!try exportsSymbol(preprocessed, "ENTRY"));
+
+    const as_written = try compileSource("entry.s", source, args, null);
+    try std.testing.expect(as_written != null);
+    defer llvm.c.LLVMDisposeMemoryBuffer(as_written);
+    try std.testing.expect(try exportsSymbol(as_written, "ENTRY"));
+}
+
+test "an assembly source with --noexecstack marks the stack not executable" {
+    const source =
+        \\.text
+        \\.globl sx_entry
+        \\sx_entry:
+        \\  ret
+        \\
+    ;
+    const plain = try compileSource("entry.s", source, &.{ "-target", "x86_64-linux-gnu" }, null);
+    try std.testing.expect(plain != null);
+    defer llvm.c.LLVMDisposeMemoryBuffer(plain);
+    try std.testing.expect(!try hasSection(plain, ".note.GNU-stack"));
+
+    const no_exec_stack = try compileSource("entry.s", source, &.{ "-target", "x86_64-linux-gnu", "-Wa,--noexecstack" }, null);
+    try std.testing.expect(no_exec_stack != null);
+    defer llvm.c.LLVMDisposeMemoryBuffer(no_exec_stack);
+    try std.testing.expect(try hasSection(no_exec_stack, ".note.GNU-stack"));
 }
