@@ -250,8 +250,9 @@ pub const TargetConfig = struct {
     }
 
     /// Replaces `--cpu native` with the LLVM name and the features of the host
-    /// CPU, and `--cpu generic` with the default. `native` with a target of
-    /// another architecture is `error.NativeCpuForeignArch`.
+    /// CPU, and `--cpu generic` with the default. A host that gives no
+    /// features (Apple Silicon) leaves `features` null. `native` with a target
+    /// of another architecture is `error.NativeCpuForeignArch`.
     pub fn resolveCpu(self: *TargetConfig, allocator: std.mem.Allocator) !void {
         const cpu = std.mem.span(self.cpu orelse return);
         if (std.mem.eql(u8, cpu, "generic")) {
@@ -270,7 +271,8 @@ pub const TargetConfig = struct {
         const features = c.LLVMGetHostCPUFeatures();
         defer c.LLVMDisposeMessage(features);
         self.cpu = (try allocator.dupeZ(u8, std.mem.span(name))).ptr;
-        self.features = (try allocator.dupeZ(u8, std.mem.span(features))).ptr;
+        const host_features = std.mem.span(features);
+        self.features = if (host_features.len == 0) null else (try allocator.dupeZ(u8, host_features)).ptr;
     }
 
     pub fn getCpu(self: TargetConfig) [*:0]const u8 {
