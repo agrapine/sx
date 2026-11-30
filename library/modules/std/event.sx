@@ -861,16 +861,25 @@ event :: scope {
     } else {
 
     // ── kqueue backend (darwin) ────────────────────────────────────────────
-    // The most changes that `queueChange` holds for the next `wait`. The
-    // event list of `wait` has room for an error of each of them.
-    KQ_CHANGES :: 32;
+    // The most events of one `kevent` wait.
+    KQ_EVENTS :: 64;
+
+    // The places in the change list of the queued changes of a descriptor.
+    KqQueued :: struct {
+        read: ?u32 = null;
+        write: ?u32 = null;
+    }
 
     Loop :: struct {
         kq: i32 = -1;
         wakeUdata: i64 = 0;
         // The changes that the next `wait` applies in its `kevent` call.
-        changes: [KQ_CHANGES]kqb.Kevent = ---;
-        changeCount: i64 = 0;
+        changes: List(kqb.Kevent) = .{};
+        // Adds that failed in a `submit`, which the next `wait` reports.
+        failed: List(kqb.Kevent) = .{};
+        // Indexed by descriptor. A place counts only while the entry there
+        // is a queued change of that descriptor and filter.
+        queued: List(KqQueued) = .{};
 
         init :: () -> (Loop, !Error) {
             q := kqb.kqueue();
@@ -881,6 +890,9 @@ event :: scope {
         close :: (self: *Loop) {
             if self.kq >= 0 { c.close(self.kq); }
             self.kq = -1;
+            self.queued.deinit();
+            self.changes.deinit();
+            self.failed.deinit();
         }
 
         // The kqueue descriptor. It is readable while an event is pending, so
@@ -906,17 +918,43 @@ event :: scope {
 
         // Adds `fd` to the read (`write` false) or the write filter, or
         // deletes it from that filter, in the `kevent` call of the next
-        // `wait`. An add that fails comes from that `wait` as an event of
-        // `fd` with `err`. A full list applies its changes at once.
-        queueChange :: (self: *Loop, fd: i32, write: bool, add: bool, udata: i64) {
-            if self.changeCount == KQ_CHANGES {
-                for i in 0..self.changeCount { kqb.kqApply(self.kq, self.changes[i]); }
-                self.changeCount = 0;
-            }
+        // `wait`. The change takes the place of a queued change of the same
+        // descriptor and filter. An add that fails comes from a later
+        // `wait` as an event of `fd` with `err`.
+        queueChange :: (self: *Loop, fd: i32, write: bool, add: bool, udata: i64) -> !Error {
             filter := if write then kqb.EVFILT_WRITE else kqb.EVFILT_READ;
             flags := if add then kqb.EV_ADD else kqb.EV_DELETE;
-            self.changes[self.changeCount] = kqb.kevChange(fd, filter, flags, udata);
-            self.changeCount += 1;
+            ch := kqb.kevChange(fd, filter, flags, udata);
+            at := fd.(i64);
+            while self.queued.len <= at { self.queued.append(KqQueued{}); }
+            items := self.queued.items;
+            q : *KqQueued = *items[at];
+            place := if write then *q.write else *q.read;
+            pending := self.changes.items;
+            if i := place.* {
+                k := i.(i64);
+                if k < pending.len and pending[k].ident == ch.ident and pending[k].filter == filter {
+                    pending[k] = ch;
+                    return;
+                }
+            }
+            place.* = pending.len.(u32);
+            self.changes.append(ch);
+            return;
+        }
+
+        // Applies the queued changes now, in one `kevent` call that does not
+        // wait. An add that fails stays in the list for the next `wait`.
+        submit :: (self: *Loop) -> !Error {
+            pending := self.changes.items;
+            if pending.len == 0 { return; }
+            if !kqb.kqSubmit(self.kq, pending) { raise .Register; }
+            for i in 0..pending.len {
+                ev := pending[i];
+                if ev.data != 0 and (ev.flags & kqb.EV_DELETE) == 0 { self.failed.append(ev); }
+            }
+            self.changes.clear();
+            return;
         }
 
         // Register the loop's wake channel: wake() from ANY thread makes
@@ -936,23 +974,39 @@ event :: scope {
             kqb.kqApply(self.kq, ch);
         }
 
-        // kevent applies each interest change at once.
+        // Hands the queued interest changes to the kernel now.
         flush :: (self: *Loop) -> !Error {
+            try self.submit();
             return;
         }
 
         // Fill `out` with ready events, waiting at most `timeoutMs`
         // (negative = forever). Returns the count; 0 is a timeout. The
-        // queued changes apply first, in the same `kevent` call.
+        // queued changes apply first, in the same `kevent` call where the
+        // events have room for an error of each. Adds that failed come
+        // back first, with no wait.
         wait :: (self: *Loop, out: []Event, timeoutMs: i64) -> (i64, !Error) {
-            raw : [64]kqb.Kevent = ---;
-            cap : i64 = 64;
+            raw : [KQ_EVENTS]kqb.Kevent = ---;
+            cap : i64 = KQ_EVENTS;
             if out.len < cap { cap = out.len; }
+            if self.failed.len > 0 or self.changes.len > cap {
+                try self.submit();
+                if self.failed.len > 0 {
+                    m := 0;
+                    while m < cap {
+                        ev := self.failed.pop() ?? { break; };
+                        out[m] = eventOf(ev);
+                        m += 1;
+                    }
+                    return m;
+                }
+            }
             n := 0;
-            if self.changeCount > 0 {
-                if cap < self.changeCount { cap = if self.changeCount < 64 then self.changeCount else 64; }
-                n = kqb.kqWaitChanges(self.kq, *self.changes[0], self.changeCount.(i32), *raw[0], cap.(i32), timeoutMs);
-                self.changeCount = 0;
+            pending := self.changes.items;
+            if pending.len > 0 {
+                first : *kqb.Kevent = *pending[0];
+                n = kqb.kqWaitChanges(self.kq, first, pending.len.(i32), *raw[0], cap.(i32), timeoutMs);
+                self.changes.clear();
             } else {
                 n = kqb.kqWait(self.kq, *raw[0], cap.(i32), timeoutMs);
             }
@@ -963,17 +1017,21 @@ event :: scope {
             for i in 0..n.(i64) {
                 ev := raw[i];
                 if (ev.flags & kqb.EV_ERROR) != 0 and (ev.flags & kqb.EV_DELETE) != 0 { continue; }
-                e : Event = .{ fd = ev.ident.(i32), udata = ev.udata.(i64), nbytes = ev.data };
-                if ev.filter == kqb.EVFILT_READ  { e.readable = true; }
-                if ev.filter == kqb.EVFILT_WRITE { e.writable = true; }
-                if ev.filter == kqb.EVFILT_USER  { e.user = true; }
-                if (ev.flags & kqb.EV_EOF) != 0   { e.eof = true; }
-                if (ev.flags & kqb.EV_ERROR) != 0 { e.err = true; }
-                out[k] = e;
+                out[k] = eventOf(ev);
                 k += 1;
             }
             return k;
         }
+    }
+
+    eventOf :: (ev: kqb.Kevent) -> Event {
+        e : Event = .{ fd = ev.ident.(i32), udata = ev.udata.(i64), nbytes = ev.data };
+        if ev.filter == kqb.EVFILT_READ  { e.readable = true; }
+        if ev.filter == kqb.EVFILT_WRITE { e.writable = true; }
+        if ev.filter == kqb.EVFILT_USER  { e.user = true; }
+        if (ev.flags & kqb.EV_EOF) != 0   { e.eof = true; }
+        if (ev.flags & kqb.EV_ERROR) != 0 { e.err = true; }
+        return e;
     }
 
     }
