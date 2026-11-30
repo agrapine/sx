@@ -42,6 +42,12 @@ build omits (sessions/snapshots, deprecated API). The loadable-extension
 entry points are compiled but unbound, as are the FTS5 custom-tokenizer
 and auxiliary-function callback APIs.
 
+Each connection keeps a progress handler set. Every 1000 virtual-machine
+steps it asks `context.io` of the call that steps (`Stmt.step`,
+`Sqlite.exec`) for the cancel request of its task. A request interrupts
+the statement, and the call raises `Canceled`. The VFS calls libc, so a
+statement holds its thread under every `Io` until the next check.
+
 `SQLITE_ENABLE_FTS5` compiles in the built-in FTS5 virtual-table, query,
 and ranking surface. It is available through SQL — `CREATE VIRTUAL TABLE
 … USING fts5`, `MATCH`, `bm25()`, and the `rank` column.

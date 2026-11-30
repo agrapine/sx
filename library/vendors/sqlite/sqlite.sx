@@ -121,6 +121,64 @@ sqlite :: scope {
     // the connection's mutex held; a non-zero return interrupts it.
     ProgressHandler :: (*void) -> i32 abi(.c);
 
+    sqlite3_set_clientdata :: (db: usize, name: [*:0]u8, data: *void, destroy: ?ClientDataDestroy) -> i32 extern lib "sqlite3_set_clientdata";
+    // void (*)(void *data): runs when the connection closes.
+    ClientDataDestroy :: (*void) -> void abi(.c);
+
+    // The cancel watch of a connection. Its progress handler stays set:
+    // every `every` virtual-machine steps it runs the handler of
+    // `progressHandler` once `nOps` steps passed, then asks the `Io` of the
+    // call that steps whether its task has a cancel request. `step` and
+    // `exec` store the `Io` of their caller.
+    CANCEL_OPS : i32 : 1000;
+
+    Watch :: struct {
+        allocator: Allocator;
+        io: Io = ---;
+        canceled: bool = false;
+        handler: ?ProgressHandler = null;
+        arg: *void = null;
+        nOps: i32 = 0;
+        left: i32 = 0;
+        every: i32 = CANCEL_OPS;
+    }
+
+    watchProgress :: (arg: *void) -> i32 abi(.c) {
+        w := arg.(*Watch);
+        if h := w.handler {
+            w.left -= w.every;
+            if w.left <= 0 {
+                w.left += w.nOps;
+                if h(w.arg) != 0 { return 1; }
+            }
+        }
+        w.io.checkCancel() catch {
+            w.canceled = true;
+            return 1;
+        };
+        0
+    }
+
+    freeWatch :: (data: *void) abi(.c) {
+        w := data.(*Watch);
+        a := w.allocator;
+        a.deallocBytes(data);
+    }
+
+    // Gives the connection `h` its cancel watch, or false where SQLite has
+    // no room for it.
+    attachWatch :: (h: usize) -> ?*Watch {
+        w := context.allocator.create(Watch);
+        if w == null { return null; }
+        w.* = Watch{ allocator = context.allocator, io = context.io };
+        if sqlite3_set_clientdata(h, "sx.cancel", w, freeWatch) != SQLITE_OK {
+            context.allocator.deallocBytes(w);
+            return null;
+        }
+        sqlite3_progress_handler(h, CANCEL_OPS, watchProgress, w);
+        return w;
+    }
+
     // ── FFI: statements ───────────────────────────────────────────────────
     sqlite3_prepare_v2   :: (db: usize, sql: [*]u8, nbyte: i32, outStmt: *usize, outTail: usize) -> i32 extern lib "sqlite3_prepare_v2";
     sqlite3_prepare_v3   :: (db: usize, sql: [*]u8, nbyte: i32, prepFlags: u32, outStmt: *usize, outTail: usize) -> i32 extern lib "sqlite3_prepare_v3";
@@ -346,6 +404,7 @@ sqlite :: scope {
         Prepare;
         Bind;
         Step;
+        Canceled;   // the task of the call has a cancel request: SQLite interrupted the statement
         Blob;
         Backup;
         Serialize;
@@ -462,6 +521,7 @@ sqlite :: scope {
     Stmt :: struct {
         handle: usize;
         db: usize;
+        watch: *Watch;
 
         // ── binding ──
         bindText :: (self: *Stmt, idx: i32, s: string) -> !Error {
@@ -515,12 +575,17 @@ sqlite :: scope {
         }
 
         // ── execution ──
-        // SQLITE_ROW / SQLITE_DONE on success; anything else raises with the
-        // detail left in the connection's errmsg.
+        // SQLITE_ROW / SQLITE_DONE on success. A cancel request of the task
+        // of the caller interrupts the statement and raises Canceled.
+        // Anything else raises Step with the detail left in the connection's
+        // errmsg.
         step :: (self: *Stmt) -> (i32, !Error) {
+            self.watch.io = context.io;
+            self.watch.canceled = false;
             rc := sqlite3_step(self.handle);
-            if rc != SQLITE_ROW and rc != SQLITE_DONE { raise .Step; }
-            return rc;
+            if rc == SQLITE_ROW or rc == SQLITE_DONE { return rc; }
+            if rc == SQLITE_INTERRUPT and self.watch.canceled { raise .Canceled; }
+            raise .Step;
         }
         reset :: (self: *Stmt) {
             sqlite3_reset(self.handle);
@@ -626,6 +691,7 @@ sqlite :: scope {
     // already-closed handle. Schema-qualified queries default to "main".
     Sqlite :: struct {
         handle: usize;
+        watch: *Watch = null;
 
         open :: (path: string) -> (Sqlite, !Error) {
             h : usize = 0;
@@ -636,7 +702,11 @@ sqlite :: scope {
                 if h != 0 { sqlite3_close(h); }
                 raise .Open;
             }
-            return Sqlite{ handle = h };
+            w := attachWatch(h) ?? {
+                sqlite3_close(h);
+                raise .Open;
+            };
+            return Sqlite{ handle = h, watch = w };
         }
 
         openV2 :: (path: string, flags: i32) -> (Sqlite, !Error) {
@@ -648,7 +718,11 @@ sqlite :: scope {
                 if h != 0 { sqlite3_close(h); }
                 raise .Open;
             }
-            return Sqlite{ handle = h };
+            w := attachWatch(h) ?? {
+                sqlite3_close(h);
+                raise .Open;
+            };
+            return Sqlite{ handle = h, watch = w };
         }
 
         close :: (self: *Sqlite) {
@@ -663,20 +737,24 @@ sqlite :: scope {
         }
 
         // Run one or more ;-separated statements with no result rows
-        // (DDL, pragmas, BEGIN/COMMIT). Detail via errmsg on failure.
+        // (DDL, pragmas, BEGIN/COMMIT). A cancel request of the task of the
+        // caller raises Canceled. Detail via errmsg on failure.
         exec :: (self: *Sqlite, sql: string) -> !Error {
             sqlZ := context.allocator.cloneZ(sql);
             defer context.allocator.free(sqlZ);
+            self.watch.io = context.io;
+            self.watch.canceled = false;
             rc := sqlite3_exec(self.handle, sqlZ, 0, 0, 0);
-            if rc != SQLITE_OK { raise .Exec; }
-            return;
+            if rc == SQLITE_OK { return; }
+            if rc == SQLITE_INTERRUPT and self.watch.canceled { raise .Canceled; }
+            raise .Exec;
         }
 
         prepare :: (self: *Sqlite, sql: string) -> (Stmt, !Error) {
             sh : usize = 0;
             rc := sqlite3_prepare_v2(self.handle, sql.ptr, sql.len.(i32), *sh, 0);
             if rc != SQLITE_OK { raise .Prepare; }
-            return Stmt{ handle = sh, db = self.handle };
+            return Stmt{ handle = sh, db = self.handle, watch = self.watch };
         }
         // prepare with SQLITE_PREPARE_* flags (e.g. PERSISTENT for the
         // statement cache a storage layer keeps hot).
@@ -684,7 +762,7 @@ sqlite :: scope {
             sh : usize = 0;
             rc := sqlite3_prepare_v3(self.handle, sql.ptr, sql.len.(i32), flags, *sh, 0);
             if rc != SQLITE_OK { raise .Prepare; }
-            return Stmt{ handle = sh, db = self.handle };
+            return Stmt{ handle = sh, db = self.handle, watch = self.watch };
         }
 
         // ── errors ──
@@ -748,10 +826,18 @@ sqlite :: scope {
             return sqlite3_total_changes64(self.handle);
         }
         // Call `handler(arg)` every `nOps` virtual-machine steps of each
-        // statement on this connection; an integrity check counts its
-        // pages as steps. A null handler clears it.
+        // statement on this connection, where `nOps` is at most CANCEL_OPS,
+        // and else at the first multiple of CANCEL_OPS steps past each
+        // `nOps`; an integrity check counts its pages as steps. A null
+        // handler clears it.
         progressHandler :: (self: *Sqlite, nOps: i32, handler: ?ProgressHandler, arg: *void) {
-            sqlite3_progress_handler(self.handle, nOps, handler, arg);
+            w := self.watch;
+            w.handler = if nOps > 0 then handler else null;
+            w.arg = arg;
+            w.nOps = nOps;
+            w.left = nOps;
+            w.every = if w.handler != null and nOps < CANCEL_OPS then nOps else CANCEL_OPS;
+            sqlite3_progress_handler(self.handle, w.every, watchProgress, w);
         }
         // `reset` sets the highwater back to the current value, and the
         // cache counters back to 0.
