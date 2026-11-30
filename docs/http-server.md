@@ -74,8 +74,8 @@ Three dispatch models, chosen by `Config`:
   loop of the server parks on its own descriptor while it waits, so the
   handler tasks run. `run` and `close` run under the same `context.io`.
   Fibers and a pool together are rejected (`HttpErr.Config`). A wait of a
-  handler through `context.io` (`context.io.waitFd`, `io.sleep`, a client
-  call) parks its task. `run` cancels the handler tasks that remain and
+  handler through `context.io` (`io.operate`, `io.sleep`, a client call)
+  parks its task. `run` cancels the handler tasks that remain and
   returns once each returned. `resp.stream` producers follow
   the INLINE lifetime contract (the fiber's stack is gone when the producer is
   pulled — `ctx` must be caller-owned). Fiber handlers run on a **128 KB
