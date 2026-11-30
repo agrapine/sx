@@ -49,7 +49,7 @@ evented :: scope {
     fib :: @import "modules/std/fiber.sx";
 
     MAX_STEAL :: 4;
-    MAXEV :: 64;
+    MAXEV :: 256;
     // The free fibers that a worker keeps. A fiber past it is freed.
     FREE_MAX :: 256;
     // The fibers that a thread runs before it polls its loop with no wait.
@@ -1906,7 +1906,8 @@ evented :: scope {
         // completion, so the fiber waits for it. In `.pinned` mode a cancel
         // request submits ASYNC_CANCEL. In `.stealing` mode the fiber can go
         // on on the thread of another ring, so the request stays for the next
-        // cancellation point.
+        // cancellation point. A fiber of a local worker parks on no wait
+        // list: the loop reads the fiber from `op.waiter` and makes it ready.
         ringRun :: (core: *Core, e: ur.Sqe) -> (?i32, !OpErr.Canceled) {
             f := currentFiber(core) ?? { return null; };
             w := currentWorker();
@@ -1914,6 +1915,25 @@ evented :: scope {
             op : event.RingOp = .{};
             if !w.loop.pushOp(e, *op) { return null; }
             cancelable := core.mode == .pinned and f.protection == .unblocked;
+            if core.mode == .pinned and w.local {
+                canceled := false;
+                while op.done == 0 {
+                    op.waiter = f;
+                    holdLocal(w, f, null, cancelable);
+                    switchOutLocal(w, f);
+                    op.waiter = null;
+                    if op.done == 0 and cancelable and takeRequest(f) {
+                        w.loop.cancelOp(*op);
+                        cancelable = false;
+                        canceled = true;
+                    }
+                }
+                if canceled {
+                    if op.res == -ECANCELED_UR { raise .Canceled; }
+                    core.recancel();
+                }
+                return op.res;
+            }
             while @atomicLoad(u32, *op.done, .acquire) == 0 {
                 if !cancelable {
                     core.wait(*op.done, 0, null);
@@ -2443,7 +2463,14 @@ evented :: scope {
                 ev := evs[i];
                 if op := ev.op {
                     @atomicStore(u32, *op.done, 1, .release);
-                    wakeOn(w, *op.done, 1);
+                    if op.waiter == null {
+                        wakeOn(w, *op.done, 1);
+                        continue;
+                    }
+                    // A cancel can make the fiber ready before the completion.
+                    g : *Fiber = op.waiter.(*Fiber);
+                    st := g.state.load(.relaxed);
+                    if st == PARKED or st == PARKED_C { unparkLocal(w, g); }
                     continue;
                 }
                 if ev.user { continue; }
