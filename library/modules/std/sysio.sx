@@ -70,6 +70,9 @@ sysio :: scope {
             ETXTBSY   :i32: 26;
             F_GETPATH :i32: 50;
             RENAME_EXCL :u32: 4;
+            // Opens a file only to name it: O_EVTONLY with O_NONBLOCK here,
+            // O_PATH on Linux. The open of a FIFO does not wait for a writer.
+            O_PATHONLY :i32: 0x8004;
         case .ios:
             O_EXCL      :i32: 0x0800;
             O_NOFOLLOW  :i32: 0x0100;
@@ -95,6 +98,7 @@ sysio :: scope {
             ETXTBSY   :i32: 26;
             F_GETPATH :i32: 50;
             RENAME_EXCL :u32: 4;
+            O_PATHONLY :i32: 0x8004;
         else:
             O_EXCL      :i32: 0x0080;
             // aarch64 takes the values of asm-generic, x86-64 its own.
@@ -125,6 +129,7 @@ sysio :: scope {
             EDQUOT    :i32: 122;
             ETXTBSY   :i32: 26;
             RENAME_NOREPLACE :u32: 1;
+            O_PATHONLY :i32: 0x200000;
     }
     inline if @host.os == .macos or @host.os == .ios {
         renameatx_np :: (oldDir: i32, oldPath: [*:0]u8, newDir: i32, newPath: [*:0]u8, flags: u32) -> i32 extern c.libc;
@@ -317,7 +322,12 @@ sysio :: scope {
         return -1;
     }
 
+    // The handle of `fs.cwd()` names no open file: a slot on the directory
+    // itself works on its path ".".
+    isCwd :: (dir: i64) -> bool { return dir == FS_POSIX_AT_FDCWD.(i64); }
+
     dirStat :: (io: $I, dir: i64) -> (FileStat, !OpErr) {
+        if isCwd(dir) { return try dirStatFile(io, dir, ".", .{}); }
         return try fileStat(io, dir);
     }
 
@@ -410,25 +420,35 @@ sysio :: scope {
     dirCreateFileAtomic :: (io: $I, dir: i64, path: string, options: CreateFileAtomicOptions) -> (AtomicFile, !OpErr) {
         slash := path.len - 1;
         while slash >= 0 and path[slash] != '/' { slash -= 1; }
-        out : AtomicFile = .{ dest = mem.clone(context.allocator, path) };
+        out : AtomicFile = .{ replace = options.replace };
         if slash > 0 {
             parent := path[0 .. slash];
             if options.makePath { _ = try dirCreateDirPath(io, dir, parent, 493); }
             out.dir = try dirOpenDir(io, dir, parent, .{});
         } else if slash == 0 {
             out.dir = try dirOpenDir(io, dir, "/", .{});
+        } else if isCwd(dir) {
+            out.dir = dir;
         } else {
-            out.dir = dup(fdOf(dir)).(i64);
-            if dir == FS_POSIX_AT_FDCWD.(i64) { out.dir = dir; }
+            while true {
+                fd := c.fcntl(fdOf(dir), F_DUPFD_CLOEXEC, 0);
+                if fd >= 0 {
+                    out.dir = fd.(i64);
+                    break;
+                }
+                try retry(io);
+            }
         }
         while true {
             tmpName(io, *out);
             out.file = dirCreateFile(io, out.dir, out.tmpName[0 .. out.tmpLen], .{ exclusive = true, permissions = options.permissions }) catch |e| {
                 if e == .PathAlreadyExists { continue; }
+                if !isCwd(out.dir) { c.close(fdOf(out.dir)); }
                 raise e;
             };
             break;
         }
+        out.dest = mem.clone(context.allocator, path[slash + 1 .. path.len]);
         return out;
     }
 
@@ -500,14 +520,21 @@ sysio :: scope {
             }
             at := r.index;
             reclen := load16(r.buffer, at + DIRENT_RECLEN);
+            // A record of length 0 ends the records of the buffer.
+            if reclen == 0 {
+                r.index = r.end;
+                continue;
+            }
             r.index += reclen;
+            ino : u64 = 0;
+            c.memcpy(*ino, *r.buffer[at + DIRENT_INO], 8);
+            // A deleted entry has the inode 0.
+            if ino == 0 { continue; }
             nameAt := at + DIRENT_NAME;
             n := 0;
             while r.buffer[nameAt + n] != 0 { n += 1; }
             name := string{ ptr = *r.buffer[nameAt], len = n };
             if name[0] == '.' and (n == 1 or (n == 2 and name[1] == '.')) { continue; }
-            ino : u64 = 0;
-            c.memcpy(*ino, *r.buffer[at + DIRENT_INO], 8);
             entries[count] = .{ name = name, kind = kindOfDirent(r.buffer[at + DIRENT_TYPE]), inode = ino };
             count += 1;
         }
@@ -521,13 +548,14 @@ sysio :: scope {
     }
 
     dirRealPath :: (io: $I, dir: i64, out: []u8) -> (i64, !OpErr) {
+        if isCwd(dir) { return try dirRealPathFile(io, dir, ".", out); }
         return try fileRealPath(io, dir, out);
     }
 
     dirRealPathFile :: (io: $I, dir: i64, path: string, out: []u8) -> (i64, !OpErr) {
         z := pathZ(path);
         defer mem.free(context.allocator, z);
-        fd := try openLocked(io, dir, z, FS_POSIX_O_RDONLY | O_CLOEXEC | O_NOCTTY, 0, null);
+        fd := try openLocked(io, dir, z, O_PATHONLY | O_CLOEXEC | O_NOCTTY, 0, null);
         defer c.close(fdOf(fd));
         return try fileRealPath(io, fd, out);
     }
@@ -539,7 +567,7 @@ sysio :: scope {
             // Linux gives EISDIR for a directory, and macOS gives EPERM.
             if posix.errno() == posix.EPERM {
                 b : StatBuf = .{};
-                if fstatat(fdOf(dir), z, *b.raw[0], AT_SYMLINK_NOFOLLOW) == 0 and kindOfMode(load(u32, *b, ST_MODE)) == .directory { raise .IsDir; }
+                if fstatat(fdOf(dir), z, *b.raw[0], AT_SYMLINK_NOFOLLOW) == 0 and statOf(*b).kind == .directory { raise .IsDir; }
                 raise .PermissionDenied;
             }
             try retry(io);
@@ -599,6 +627,10 @@ sysio :: scope {
     idOf :: (id: ?u32) -> u32 { return id ?? 4294967295; }
 
     dirSetOwner :: (io: $I, dir: i64, uid: ?u32, gid: ?u32) -> !OpErr {
+        if isCwd(dir) {
+            try dirSetFileOwner(io, dir, ".", uid, gid, .{});
+            return;
+        }
         try fileSetOwner(io, dir, uid, gid);
     }
 
@@ -610,6 +642,10 @@ sysio :: scope {
     }
 
     dirSetPermissions :: (io: $I, dir: i64, permissions: u32) -> !OpErr {
+        if isCwd(dir) {
+            try dirSetFilePermissions(io, dir, ".", permissions, .{});
+            return;
+        }
         try fileSetPermissions(io, dir, permissions);
     }
 
