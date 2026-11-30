@@ -1190,11 +1190,11 @@ sysio :: scope {
 
     // How a fiber implementation runs a stream operation. A descriptor in
     // non-blocking mode takes an attempt, then the fd wait. A regular file, a
-    // block device, an ioctl and the descriptors 1 and 2 take a synchronous
-    // call. A blocking pipe, socket or terminal takes a poll, then an
-    // operation that the poll made ready. Stdin is classified as any other
-    // descriptor, because a read of a terminal or a pipe can wait without
-    // end.
+    // block device, an ioctl, the descriptors 1 and 2 and a descriptor that
+    // is not open take a synchronous call. A blocking pipe, socket or
+    // terminal takes a poll, then an operation that the poll made ready.
+    // Stdin is classified as any other descriptor, because a read of a
+    // terminal or a pipe can wait without end.
     StreamMode :: enum { nonBlocking; sync; polled; }
 
     streamModeOf :: (op: Operation) -> StreamMode {
@@ -1206,7 +1206,8 @@ sysio :: scope {
         fd := fdOf(handleOf(op));
         if fd == 1 or fd == 2 { return .sync; }
         flags := c.fcntl(fd, socket.F_GETFL);
-        if flags >= 0 and (flags & socket.O_NONBLOCK) != 0 { return .nonBlocking; }
+        if flags < 0 { return .sync; }
+        if (flags & socket.O_NONBLOCK) != 0 { return .nonBlocking; }
         b : StatBuf = .{};
         if c.fstat(fd, *b.raw[0]) == 0 {
             k := statOf(*b).kind;
@@ -1264,24 +1265,37 @@ sysio :: scope {
     }
 
     // The submitted entries of `b`, polled until one is ready or
-    // `deadlineNs`; then each ready one runs. Gives the count of entries that
-    // completed. More than `MAX_POLL` entries, or a poll that fails, give
-    // `ConcurrencyUnavailable`.
+    // `deadlineNs`; then each ready one runs. An entry on a negative
+    // descriptor, which `poll` skips, runs at once and no poll follows. Gives
+    // the count of entries that completed. More than `MAX_POLL` entries, or
+    // a poll that fails, give `ConcurrencyUnavailable`.
     MAX_POLL :: 64;
 
     pollBatch :: (io: $I, b: *Batch, deadlineNs: ?i64) -> (i64, !BatchErr) {
         pfds : [MAX_POLL]PollFd = ---;
         at : [MAX_POLL]i64 = ---;
         n := 0;
+        over := false;
+        done := 0;
         for i in 0..b.entries.len {
             e : *BatchEntry = *b.entries[i];
             if e.state != .submitted { continue; }
-            if n == MAX_POLL { raise .ConcurrencyUnavailable; }
-            pfds[n] = .{ fd = fdOf(handleOf(e.op)), events = if wantOf(e.op) == .write then POLLOUT else POLLIN };
+            fd := fdOf(handleOf(e.op));
+            if fd < 0 {
+                runEntry(io, e) catch { raise .Canceled; };
+                done += 1;
+                continue;
+            }
+            if n == MAX_POLL {
+                over = true;
+                continue;
+            }
+            pfds[n] = .{ fd = fd, events = if wantOf(e.op) == .write then POLLOUT else POLLIN };
             at[n] = i;
             n += 1;
         }
-        if n == 0 { return 0; }
+        if done > 0 or n == 0 { return done; }
+        if over { raise .ConcurrencyUnavailable; }
         while true {
             r := poll(*pfds[0], n, pollMs(deadlineNs, park.monoNs()));
             if r > 0 { break; }
@@ -1289,22 +1303,25 @@ sysio :: scope {
             if posix.errno() != posix.EINTR { raise .ConcurrencyUnavailable; }
             io.checkCancel() catch { raise .Canceled; };
         }
-        done := 0;
         for k in 0..n {
             if pfds[k].revents == 0 { continue; }
-            e : *BatchEntry = *b.entries[at[k]];
-            e.count = operate(io, e.op) catch |err| {
-                if err == .Canceled { raise .Canceled; }
-                e.err = err;
-                e.state = .completed;
-                done += 1;
-                continue;
-            };
-            e.err = null;
-            e.state = .completed;
+            runEntry(io, *b.entries[at[k]]) catch { raise .Canceled; };
             done += 1;
         }
         return done;
+    }
+
+    // Runs the operation of `e` with a blocking syscall, and completes `e`
+    // with its count or its error.
+    runEntry :: (io: $I, e: *BatchEntry) -> !IoErr.Canceled {
+        e.count = operate(io, e.op) catch |err| {
+            if err == .Canceled { raise .Canceled; }
+            e.err = err;
+            e.state = .completed;
+            return;
+        };
+        e.err = null;
+        e.state = .completed;
     }
 
 
